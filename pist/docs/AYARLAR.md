@@ -122,6 +122,19 @@ servislerinden önce build edilir (Maven 3.9+ gerekir).
 | `build` | Varsayılan `mvn -q -DskipTests install`. |
 | `base` | Worktree base'i; `[worktree] base`'i ezer. |
 
+## `[update]`: Otomatik güncelleme
+
+```toml
+[update]
+auto = true                  # pencere açılınca yeni sürümü arka planda kur (varsayılan açık)
+# repo = "sahip/repo"        # varsayılan: bu pist.exe'yi yayınlayan repo
+# base = "https://github.com"  # ya da aynı yol düzenini kullanan bir ayna
+# proxy = "http://proxy:8080"  # curl için; yoksa HTTPS_PROXY kullanılır
+```
+
+Yalnız yayın etiketiyle derlenmiş sürümler kendiliğinden güncellenir; yerel derleme için
+`pist update --force`. İndirme Windows ile gelen `curl.exe` ile yapılır.
+
 ## Gruplar ve gizlenen servisler
 
 Bunlar `pist.toml`'a yazılmaz; penceredeki **Grupla / gizle** ile ayarlanır ve `~/.pist/state.json`'da durur.

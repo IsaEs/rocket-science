@@ -307,6 +307,7 @@ pub fn run() -> io::Result<()> {
         ])
         .build(tauri::generate_context!())
         .map_err(io::Error::other)?;
+    crate::background_update();
     // `pist start/stop/status` ve `pist mcp` açık pencereye buradan ulaşır.
     if let Err(e) = control::serve(runner.clone()) {
         eprintln!("pist: yerel kontrol açılamadı: {e}");
