@@ -102,6 +102,8 @@ radar bb create-pr --project CORE --repo payment-service --from-ref feature/PROJ
 radar bb comment-pr --project CORE --repo payment-service --pr 7 --text "Please review this" --path src/main.rs --line 42 --line-type ADDED --dry-run
 radar bb comment-pr --project CORE --repo payment-service --pr 7 --text-file comment.txt --path src/main.rs --line 42 --line-type CONTEXT --file-type FROM --diff-type RANGE --from-hash abc --to-hash def --dry-run
 radar bb review-status --project CORE --repo payment-service --pr 7 --user-slug ada --status APPROVED --dry-run
+radar bb approve --project CORE --repo payment-service --pr 7 --dry-run
+radar bb decline --project CORE --repo payment-service --pr 7 --comment "Out of scope" --dry-run
 radar bb builds abc123def
 
 # OpenShift / Kubernetes REST API
@@ -287,7 +289,7 @@ they become defaults; tool parameters can override them.
 ## MCP Server Mode (`radar mcp`)
 
 `radar mcp` starts a JSON-RPC 2.0 Model Context Protocol server over STDIO and
-exposes 51 tools (`jira_*`, `tempo_*`, `confluence_*`, `bitbucket_*`, `oc_*`,
+exposes 53 tools (`jira_*`, `tempo_*`, `confluence_*`, `bitbucket_*`, `oc_*`,
 `graylog_search`, `graylog_streams`, `sonar_status`, `fortify_issues`, `jenkins_job`, `jenkins_build`, `jenkins_log`,
 `radar_diagnose`, `radar_service_health`, `radar_release_check`, `radar_trace`, and `radar_live_versions`).
 
@@ -308,6 +310,16 @@ interactive CLI prompts for reviewer names; when stdin is not a terminal,
 and review write operations support `--dry-run` to preview the payload without
 writing to the API. Select the user explicitly with `--user-slug` to change a
 review status.
+
+`radar bb approve` (MCP: `bitbucket_approve_pr`) runs pre-approval checks
+before approving: the PR is `OPEN` and not a draft, you are not its author,
+there is no merge conflict, and no build on the latest commit is `FAILED` or
+`INPROGRESS`. Missing build status, open tasks, or not being a reviewer are
+only warnings. If a check fails, nothing is approved, the report lists the
+reasons, and the CLI exits with code `2`; `--force` approves anyway. Without
+`--user-slug`, the token owner is used. `radar bb decline` (MCP:
+`bitbucket_decline_pr`) declines an open PR using its current version; with
+`--comment` it first adds the reason as a PR comment.
 
 For draft PRs, use `--draft` in the CLI or `"draft": true` with the
 `bitbucket_create_pr` MCP tool. Bitbucket Data Center 8.18 or later is

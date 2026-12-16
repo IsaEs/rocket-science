@@ -103,6 +103,8 @@ radar bb create-pr --project CORE --repo payment-service --from-ref feature/PROJ
 radar bb comment-pr --project CORE --repo payment-service --pr 7 --text "Burayı gözden geçirin" --path src/main.rs --line 42 --line-type ADDED --dry-run
 radar bb comment-pr --project CORE --repo payment-service --pr 7 --text-file comment.txt --path src/main.rs --line 42 --line-type CONTEXT --file-type FROM --diff-type RANGE --from-hash abc --to-hash def --dry-run
 radar bb review-status --project CORE --repo payment-service --pr 7 --user-slug ada --status APPROVED --dry-run
+radar bb approve --project CORE --repo payment-service --pr 7 --dry-run
+radar bb decline --project CORE --repo payment-service --pr 7 --comment "Kapsam dışı" --dry-run
 radar bb builds abc123def
 
 # OpenShift / Kubernetes REST API
@@ -282,7 +284,7 @@ kılar.
 
 ## MCP Sunucu Modu (`radar mcp`)
 
-`radar mcp` komutu STDIO üzerinden JSON-RPC 2.0 tabanlı Model Context Protocol sunucusu başlatır ve 51 aracı (`jira_*`, `tempo_*`, `confluence_*`, `bitbucket_*`, `oc_*`, `graylog_search`, `graylog_streams`, `sonar_status`, `fortify_issues`, `jenkins_job`, `jenkins_build`, `jenkins_log`, `radar_diagnose`, `radar_service_health`, `radar_release_check`, `radar_trace`, `radar_live_versions`) dışarı açar.
+`radar mcp` komutu STDIO üzerinden JSON-RPC 2.0 tabanlı Model Context Protocol sunucusu başlatır ve 53 aracı (`jira_*`, `tempo_*`, `confluence_*`, `bitbucket_*`, `oc_*`, `graylog_search`, `graylog_streams`, `sonar_status`, `fortify_issues`, `jenkins_job`, `jenkins_build`, `jenkins_log`, `radar_diagnose`, `radar_service_health`, `radar_release_check`, `radar_trace`, `radar_live_versions`) dışarı açar.
 
 Commit ve branch listeleme sayfalıdır; `--start` ve `--limit` ile sonraki
 sayfalar alınır. Yanıtta Bitbucket `values` ve sayfalama alanları korunur;
@@ -298,6 +300,16 @@ terminal değilse `--reviewers` veya ayar ister. MCP çağrısında da ayar yoks
 `reviewers` parametresi verilmelidir. Yeni Bitbucket PR/comment/review yazma
 işlemlerinde `--dry-run` API'ye yazmadan payload önizler. Review durumunu
 değiştirmek için kullanıcı `--user-slug` ile açıkça seçilir.
+
+`radar bb approve` (MCP: `bitbucket_approve_pr`) onaydan önce ön kontrol
+yapar: PR `OPEN` ve taslak değil, PR'ın yazarı siz değilsiniz, merge conflict
+yok ve son commit'te `FAILED` ya da `INPROGRESS` build yok. Build durumunun
+olmaması, açık görevler veya reviewer olmamak yalnızca uyarıdır. Bir kontrol
+başarısızsa onay gönderilmez, rapor gerekçeleri listeler ve CLI `2` çıkış
+koduyla döner; `--force` yine de onaylar. `--user-slug` verilmezse token
+sahibi kullanılır. `radar bb decline` (MCP: `bitbucket_decline_pr`) açık PR'ı
+güncel versiyonuyla reddeder; `--comment` verilirse önce gerekçeyi PR'a yorum
+olarak ekler.
 
 Draft PR için CLI'da `--draft`, MCP'de `bitbucket_create_pr` aracına
 `"draft": true` kullanılır. Bitbucket Data Center 8.18 veya üzeri gereklidir;
