@@ -14,10 +14,16 @@ permissions:
 jobs:
   radar:
     uses: ./.github/workflows/radar.yml
+    with:
+      release_tag: ${{ inputs.tag }}
   ted:
     uses: ./.github/workflows/ted.yml
+    with:
+      release_tag: ${{ inputs.tag }}
   pist:
     uses: ./.github/workflows/pist.yml
+    with:
+      release_tag: ${{ inputs.tag }}
 
   publish:
     needs: [radar, ted, pist]
@@ -34,4 +40,6 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           ls -l dist
-          gh release create "$TAG" dist/*.exe --target "$GITHUB_SHA" --title "$TAG" --generate-notes
+          # Self-update verifies downloads against this file.
+          (cd dist && sha256sum *.exe > SHA256SUMS && cat SHA256SUMS)
+          gh release create "$TAG" dist/*.exe dist/SHA256SUMS --target "$GITHUB_SHA" --title "$TAG" --generate-notes

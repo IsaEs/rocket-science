@@ -12,6 +12,11 @@ on:
       - ".github/workflows/pist.yml"
   workflow_dispatch:
   workflow_call:
+    inputs:
+      release_tag:
+        description: Release tag embedded in the binary for self-update (empty for CI builds)
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -22,6 +27,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Embedded at build time for `<tool> update`: the release tag and the repo to update from.
+  RELEASE_TAG: ${{ inputs.release_tag }}
+  UPDATE_REPO: ${{ github.repository }}
 
 jobs:
   windows:
