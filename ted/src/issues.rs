@@ -17,6 +17,8 @@ pub struct MainTask {
     pub status_category: String,
     pub issue_type: String,
     pub priority: String,
+    /// Latest `updated` of the task or any of the user's sub-tasks under it (Jira timestamp).
+    pub updated: String,
     /// The user's own sub-tasks under this main task, in Jira's order.
     pub children: Vec<Child>,
 }
@@ -40,8 +42,32 @@ fn task_from(key: &str, fields: &Value) -> MainTask {
         status_category: text(&fields["status"]["statusCategory"]["key"]),
         issue_type: text(&fields["issuetype"]["name"]),
         priority: text(&fields["priority"]["name"]),
+        updated: text(&fields["updated"]),
         children: Vec::new(),
     }
+}
+
+/// Jira timestamps share one format and offset per server, so string order is time order.
+fn touch(task: &mut MainTask, updated: &str) {
+    if updated > task.updated.as_str() {
+        task.updated = updated.to_string();
+    }
+}
+
+/// Fills what a parent stub (from a sub-task's `parent` field) left empty.
+fn merge(task: &mut MainTask, full: MainTask) {
+    for (slot, value) in [
+        (&mut task.summary, full.summary),
+        (&mut task.status, full.status),
+        (&mut task.status_category, full.status_category),
+        (&mut task.issue_type, full.issue_type),
+        (&mut task.priority, full.priority),
+    ] {
+        if slot.is_empty() {
+            *slot = value;
+        }
+    }
+    touch(task, &full.updated);
 }
 
 /// Folds a Jira search result into main tasks, keeping the search order.
@@ -63,17 +89,20 @@ pub fn main_tasks(search: &Value) -> Vec<MainTask> {
                         tasks.len() - 1
                     }
                 };
+                touch(
+                    &mut tasks[index],
+                    fields["updated"].as_str().unwrap_or_default(),
+                );
                 tasks[index].children.push(Child {
                     key: key.to_string(),
                     summary: text(&fields["summary"]),
                     status: text(&fields["status"]["name"]),
                 });
             }
-            None => {
-                if !tasks.iter().any(|t| t.key == key) {
-                    tasks.push(task_from(key, fields));
-                }
-            }
+            None => match tasks.iter_mut().find(|t| t.key == key) {
+                Some(existing) => merge(existing, task_from(key, fields)),
+                None => tasks.push(task_from(key, fields)),
+            },
         }
     }
     tasks
@@ -173,7 +202,8 @@ mod tests {
                 "summary": "UI part", "status": { "name": "Open" },
                 "issuetype": { "name": "Sub-task", "subtask": true },
                 "parent": { "key": "P-10", "fields": { "summary": "Checkout" } } } },
-            { "key": "P-10", "fields": { "summary": "Checkout", "issuetype": { "name": "Story" } } }
+            { "key": "P-10", "fields": { "summary": "Checkout", "issuetype": { "name": "Story" },
+                "updated": "2026-12-14T09:00:00.000+0300" } }
         ]});
         let tasks = main_tasks(&search);
         assert_eq!(tasks.len(), 2);
@@ -183,6 +213,26 @@ mod tests {
         assert_eq!(tasks[0].children[1].key, "P-12");
         assert_eq!(tasks[1].key, "P-20");
         assert!(tasks[1].children.is_empty());
+        assert_eq!(tasks[0].issue_type, "Story");
+        assert_eq!(tasks[0].updated, "2026-12-14T09:00:00.000+0300");
+    }
+
+    #[test]
+    fn parent_stub_is_completed_and_updated_follows_newest_subtask() {
+        let search = json!({ "issues": [
+            { "key": "P-11", "fields": {
+                "summary": "Part", "updated": "2026-12-15T10:00:00.000+0300",
+                "issuetype": { "name": "Sub-task", "subtask": true },
+                "parent": { "key": "P-10", "fields": { "summary": "Checkout" } } } },
+            { "key": "P-10", "fields": { "summary": "Checkout", "issuetype": { "name": "Bug" },
+                "status": { "name": "Open", "statusCategory": { "key": "new" } },
+                "updated": "2026-12-01T10:00:00.000+0300" } }
+        ]});
+        let tasks = main_tasks(&search);
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].issue_type, "Bug");
+        assert_eq!(tasks[0].status_category, "new");
+        assert_eq!(tasks[0].updated, "2026-12-15T10:00:00.000+0300");
     }
 
     #[test]

@@ -131,3 +131,17 @@ details summary { cursor: pointer; }
 .wiki table.wiki-table th, .wiki table.wiki-table td { border: 1px solid #d0d7de; padding: 3px 6px; text-align: left; }
 .wiki .mention { color: #0969da; }
 .wiki li > ul, .wiki li > ol { margin-bottom: 0; }
+.row { grid-template-columns: 110px auto minmax(0, 1fr) auto; }
+.row .sub { grid-column: 2 / 5; }
+.row .summary { overflow-wrap: anywhere; }
+.type { font-size: 11px; padding: 1px 6px; border-radius: 4px; white-space: nowrap; border: 1px solid var(--line); color: var(--muted); max-width: 120px; overflow: hidden; text-overflow: ellipsis; }
+.type.story { color: #1a7f37; border-color: #1a7f37; }
+.type.bug { color: #cf222e; border-color: #cf222e; }
+.type.epic { color: #8250df; border-color: #8250df; }
+.type.task { color: #0969da; border-color: #0969da; }
+table.live { table-layout: auto; }
+table.live td.key { white-space: nowrap; width: 1%; padding-right: 16px; }
+table.live td.ref { width: 100%; }
+table.live td.ref input, input.ref { width: 100%; min-width: 320px; box-sizing: border-box; font-family: ui-monospace, Consolas, monospace; font-size: 13px; }
+table.live td.actions { white-space: nowrap; width: 1%; }
+table.live td { vertical-align: middle; }

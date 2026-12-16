@@ -9,6 +9,7 @@ type MainTask = {
   status_category: string;
   issue_type: string;
   priority: string;
+  updated: string;
   children: Child[];
 };
 type Detail = {
@@ -149,14 +150,26 @@ let selectedKey = "";
 async function renderIssues(): Promise<void> {
   const filter = h("input", { class: "grow", type: "search", placeholder: "Filtrele (anahtar, başlık, durum)" });
   const refresh = h("button", { type: "button", textContent: "Yenile" });
+  const sort = h(
+    "select",
+    { ariaLabel: "Sıralama" },
+    ...[
+      ["status", "Duruma göre"],
+      ["updated", "Son güncellenen"],
+      ["type", "Tipe göre"],
+      ["key", "Anahtara göre"],
+    ].map(([value, label]) => h("option", { value, textContent: label })),
+  );
+  sort.value = localStorage.getItem("ted.issues.sort") ?? "status";
   const list = h("div", { class: "list" }, h("p", { class: "muted", textContent: "Yükleniyor…" }));
   const panel = h("div", { class: "panel" }, h("p", { class: "muted", textContent: "Detay için bir işe tıklayın." }));
-  view.replaceChildren(h("div", { class: "bar" }, filter, refresh), h("div", { class: "split" }, list, panel));
+  view.replaceChildren(h("div", { class: "bar" }, filter, sort, refresh), h("div", { class: "split" }, list, panel));
 
   const draw = () => {
     const q = filter.value.trim().toLowerCase();
-    const shown = tasks.filter((t) =>
-      !q || [t.key, t.summary, t.status].some((v) => v.toLowerCase().includes(q)),
+    const shown = sortTasks(
+      tasks.filter((t) => !q || [t.key, t.summary, t.status, t.issue_type].some((v) => v.toLowerCase().includes(q))),
+      sort.value,
     );
     if (shown.length === 0) {
       list.replaceChildren(h("p", { class: "muted", textContent: "Gösterilecek iş yok." }));
@@ -168,7 +181,8 @@ async function renderIssues(): Promise<void> {
           "div",
           { class: `row${t.key === selectedKey ? " selected" : ""}`, tabIndex: 0 },
           h("span", { class: "key", textContent: t.key }),
-          h("span", { textContent: t.summary || "(başlık yok)" }),
+          h("span", { class: `type ${typeClass(t.issue_type)}`, textContent: t.issue_type || "-", title: t.issue_type }),
+          h("span", { class: "summary", textContent: t.summary || "(başlık yok)" }),
           pill(t.status, t.status_category),
           t.children.length > 0 &&
             h("span", {
@@ -202,8 +216,40 @@ async function renderIssues(): Promise<void> {
     }
   };
   filter.addEventListener("input", draw);
+  sort.addEventListener("change", () => {
+    localStorage.setItem("ted.issues.sort", sort.value);
+    draw();
+  });
   refresh.addEventListener("click", () => void load());
   await load();
+}
+
+function typeClass(issueType: string): string {
+  const t = issueType.toLowerCase();
+  if (/bug|hata/.test(t)) return "bug";
+  if (/story|hikaye/.test(t)) return "story";
+  if (/epic/.test(t)) return "epic";
+  return "task";
+}
+
+// In progress first, then to do, then done; inside a group the most recently updated first.
+const STATUS_ORDER: Record<string, number> = { indeterminate: 0, new: 1, done: 2 };
+
+function sortTasks(items: MainTask[], by: string): MainTask[] {
+  const newest = (a: MainTask, b: MainTask) => b.updated.localeCompare(a.updated);
+  const keyOrder = (a: MainTask, b: MainTask) => {
+    const [pa, na] = a.key.split("-");
+    const [pb, nb] = b.key.split("-");
+    return pa.localeCompare(pb) || Number(nb) - Number(na);
+  };
+  const status = (t: MainTask) => STATUS_ORDER[t.status_category] ?? 1;
+  const compare: Record<string, (a: MainTask, b: MainTask) => number> = {
+    status: (a, b) => status(a) - status(b) || newest(a, b),
+    updated: newest,
+    type: (a, b) => a.issue_type.localeCompare(b.issue_type, "tr") || status(a) - status(b) || newest(a, b),
+    key: keyOrder,
+  };
+  return [...items].sort(compare[by] ?? compare.status);
 }
 
 async function showDetail(panel: HTMLElement, task: MainTask): Promise<void> {
@@ -478,15 +524,15 @@ async function renderLive(): Promise<void> {
 
   const draw = (live: Live) => {
     const rows = Object.entries(live.services).map(([service, reference]) => {
-      const input = h("input", { class: "grow", value: reference, ariaLabel: `${service} canlı sürümü` });
+      const input = h("input", { class: "ref", value: reference, title: reference, ariaLabel: `${service} canlı sürümü` });
       const set = h("button", { type: "button", textContent: "Kaydet" });
       const remove = h("button", { type: "button", class: "ghost", textContent: "Sil" });
       set.addEventListener("click", () => void save(service, input.value.trim(), set));
       remove.addEventListener("click", () => void save(service, "", remove));
-      return h("tr", {}, h("td", { class: "key", textContent: service }), h("td", {}, input), h("td", {}, set, remove));
+      return h("tr", {}, h("td", { class: "key", textContent: service }), h("td", { class: "ref" }, input), h("td", { class: "actions" }, set, remove));
     });
     const newService = h("input", { placeholder: "servis" });
-    const newRef = h("input", { class: "grow", placeholder: "origin/release/…" });
+    const newRef = h("input", { class: "grow ref", placeholder: "origin/release/…" });
     const add = h("button", { type: "button", textContent: "Ekle" });
     add.addEventListener("click", () => void save(newService.value.trim(), newRef.value.trim(), add));
     body.replaceChildren(
@@ -495,7 +541,7 @@ async function renderLive(): Promise<void> {
         ? h("p", { class: "muted", textContent: "Liste boş." })
         : h(
             "table",
-            {},
+            { class: "live" },
             h("thead", {}, h("tr", {}, ...["Servis", "Tag / branch", ""].map((t) => h("th", { textContent: t })))),
             h("tbody", {}, ...rows),
           ),
