@@ -134,9 +134,9 @@ async function showDetail(panel, task) {
             d.subtasks.length > 0 &&
                 h("table", {}, ...d.subtasks.map((s) => h("tr", {}, h("td", { class: "key", textContent: s.key + (mine.has(s.key) ? " ★" : "") }), h("td", { textContent: s.summary ?? "" }), h("td", {}, pill(s.status))))),
             h("h3", { textContent: "Açıklama" }),
-            h("div", { class: "desc", textContent: d.description || "Açıklama yok." }),
+            wikiBlock(d.description, "Açıklama yok."),
             d.comments.length > 0 && h("h3", { textContent: "Son yorumlar" }),
-            ...d.comments.map((c) => h("div", {}, h("div", { class: "meta", textContent: `${c.author ?? "-"} · ${(c.created ?? "").slice(0, 16).replace("T", " ")}` }), h("div", { class: "desc", textContent: c.body ?? "" }))),
+            ...d.comments.map((c) => h("div", {}, h("div", { class: "meta", textContent: `${c.author ?? "-"} · ${(c.created ?? "").slice(0, 16).replace("T", " ")}` }), wikiBlock(c.body))),
         ]));
     }
     catch (error) {
@@ -1541,3 +1541,228 @@ document.querySelectorAll("button.tab").forEach((b) => b.addEventListener("click
 void refreshStatus();
 setInterval(() => void refreshStatus(), 60000);
 show("issues");
+// ---------- Jira wiki markup ----------
+// Jira Data Center returns descriptions and comments as wiki markup. This renders the
+// common subset with DOM nodes only (no innerHTML), so issue text can never inject markup.
+function wikiBlock(text, empty = "") {
+    const box = h("div", { class: "desc wiki" });
+    const source = (text ?? "").replace(/\r\n?/g, "\n");
+    if (!source.trim()) {
+        box.append(empty);
+        return box;
+    }
+    box.append(...wikiBlocks(source.split("\n")));
+    return box;
+}
+function wikiBlocks(lines) {
+    const out = [];
+    let para = [];
+    const flush = () => {
+        if (para.length) {
+            const p = h("p");
+            para.forEach((line, i) => {
+                if (i > 0)
+                    p.append(h("br"));
+                p.append(...wikiInline(line));
+            });
+            out.push(p);
+            para = [];
+        }
+    };
+    for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        const trimmed = line.trim();
+        const fence = /^\{(code|noformat|quote|panel)(?::[^}]*)?\}(.*)$/.exec(trimmed);
+        if (fence) {
+            flush();
+            const kind = fence[1];
+            const body = [];
+            let rest = fence[2];
+            const close = `{${kind}}`;
+            let j = i;
+            for (;;) {
+                const end = rest.indexOf(close);
+                if (end >= 0) {
+                    if (rest.slice(0, end))
+                        body.push(rest.slice(0, end));
+                    break;
+                }
+                if (j > i || rest)
+                    body.push(rest);
+                j++;
+                if (j >= lines.length)
+                    break;
+                rest = lines[j];
+            }
+            i = j;
+            if (kind === "code" || kind === "noformat") {
+                out.push(h("pre", {}, h("code", { textContent: body.join("\n").replace(/^\n+|\n+$/g, "") })));
+            }
+            else {
+                const inner = wikiBlocks(body);
+                out.push(kind === "quote" ? h("blockquote", {}, ...inner) : h("div", { class: "panel" }, ...inner));
+            }
+            continue;
+        }
+        if (!trimmed) {
+            flush();
+            continue;
+        }
+        const heading = /^h([1-6])\.\s+(.*)$/.exec(trimmed);
+        if (heading) {
+            flush();
+            const level = Math.min(6, Number(heading[1]) + 2);
+            out.push(h(`h${level}`, {}, ...wikiInline(heading[2])));
+            continue;
+        }
+        if (/^bq\.\s/.test(trimmed)) {
+            flush();
+            out.push(h("blockquote", {}, ...wikiInline(trimmed.slice(3).trim())));
+            continue;
+        }
+        if (/^-{4,}$/.test(trimmed)) {
+            flush();
+            out.push(h("hr"));
+            continue;
+        }
+        if (/^[*#-]+\s/.test(trimmed)) {
+            flush();
+            const items = [];
+            while (i < lines.length && /^[*#-]+\s/.test(lines[i].trim()))
+                items.push(lines[i++].trim());
+            i--;
+            // a top-level switch between bullets and numbers starts a new list
+            let group = [];
+            for (const item of items) {
+                if (group.length && (item[0] === "#") !== (group[0][0] === "#")) {
+                    out.push(wikiList(group));
+                    group = [];
+                }
+                group.push(item);
+            }
+            out.push(wikiList(group));
+            continue;
+        }
+        if (trimmed.startsWith("|")) {
+            flush();
+            const rows = [];
+            while (i < lines.length && lines[i].trim().startsWith("|"))
+                rows.push(lines[i++].trim());
+            i--;
+            out.push(wikiTable(rows));
+            continue;
+        }
+        para.push(line);
+    }
+    flush();
+    return out;
+}
+function wikiList(items) {
+    const root = { el: null };
+    const stack = [];
+    for (const item of items) {
+        const m = /^([*#-]+)\s+(.*)$/.exec(item);
+        if (!m)
+            continue;
+        const markers = m[1].replace(/-/g, "*");
+        while (stack.length > markers.length || (stack.length && stack[stack.length - 1].marker !== markers.slice(0, stack.length)))
+            stack.pop();
+        while (stack.length < markers.length) {
+            const marker = markers.slice(0, stack.length + 1);
+            const list = h(marker.endsWith("#") ? "ol" : "ul");
+            const parent = stack[stack.length - 1];
+            if (parent) {
+                const last = parent.el.lastElementChild ?? parent.el.appendChild(h("li"));
+                last.append(list);
+            }
+            else if (!root.el) {
+                root.el = list;
+            }
+            else {
+                root.el.append(list);
+            }
+            stack.push({ marker, el: list });
+        }
+        stack[stack.length - 1].el.append(h("li", {}, ...wikiInline(m[2])));
+    }
+    return root.el ?? h("ul");
+}
+function wikiTable(rows) {
+    const table = h("table", { class: "wiki-table" });
+    for (const row of rows) {
+        const tr = h("tr");
+        const cells = row.replace(/\|+\s*$/, "").split(/(\|\|?)/);
+        // split keeps the separators: ["", "||", "a", "||", "b"]
+        for (let k = 1; k < cells.length; k += 2) {
+            const header = cells[k] === "||";
+            const content = (cells[k + 1] ?? "").trim();
+            tr.append(h(header ? "th" : "td", {}, ...wikiInline(content)));
+        }
+        table.append(tr);
+    }
+    return table;
+}
+const WIKI_INLINE = /\{\{(.+?)\}\}|\[([^\]|]+)\|([^\]]+)\]|\[(~[^\]]+|https?:\/\/[^\]\s]+|mailto:[^\]\s]+)\]|!([^!\s][^!]*?)!|\{color:([#a-zA-Z0-9]+)\}([\s\S]*?)\{color\}|(https?:\/\/[^\s<>"\]|]+)|\\\\|(?<![\w*])\*(?!\s)([^*]+?)(?<!\s)\*(?![\w*])|(?<![\w_])_(?!\s)([^_]+?)(?<!\s)_(?![\w_])|(?<![\w-])-(?![\s-])([^-]+?)(?<![\s-])-(?![\w-])|(?<![\w+])\+(?!\s)([^+]+?)(?<!\s)\+(?![\w+])|\?\?(.+?)\?\?|\^([^^\s]+)\^|(?<!\w)~([^~\s]+)~/g;
+function safeHref(url) {
+    return /^(https?:\/\/|mailto:)/i.test(url.trim()) ? url.trim() : null;
+}
+function wikiLink(label, url) {
+    const href = safeHref(url);
+    const children = typeof label === "string" ? [label] : label;
+    return href ? h("a", { href, target: "_blank", rel: "noreferrer" }, ...children) : h("span", {}, ...children);
+}
+function wikiInline(text) {
+    const out = [];
+    let last = 0;
+    WIKI_INLINE.lastIndex = 0;
+    const source = text.replace(/\\([*_\-+^~{}[\]|!?])/g, "\u0000$1");
+    const plain = (s) => document.createTextNode(s.replace(/\u0000/g, ""));
+    const matches = [...source.matchAll(WIKI_INLINE)];
+    for (const m of matches) {
+        const at = m.index ?? 0;
+        if (at < last)
+            continue;
+        if (at > last)
+            out.push(plain(source.slice(last, at)));
+        last = at + m[0].length;
+        const [, mono, label, url, bare, image, color, colored, auto, bold, italic, strike, under, cite, sup, sub] = m;
+        if (mono !== undefined)
+            out.push(h("code", { textContent: mono.replace(/\u0000/g, "") }));
+        else if (label !== undefined) {
+            const target = url.trim();
+            out.push(target.startsWith("~") ? h("span", { class: "mention", textContent: "@" + target.slice(1) }) : wikiLink(wikiInline(label), target));
+        }
+        else if (bare !== undefined)
+            out.push(bare.startsWith("~") ? h("span", { class: "mention", textContent: "@" + bare.slice(1) }) : wikiLink(bare, bare));
+        else if (image !== undefined) {
+            const name = image.split("|")[0].trim();
+            out.push(safeHref(name) ? wikiLink(`[görsel: ${name}]`, name) : h("span", { class: "muted", textContent: `[ek: ${name}]` }));
+        }
+        else if (color !== undefined) {
+            const span = h("span", {}, ...wikiInline(colored));
+            span.style.color = color;
+            out.push(span);
+        }
+        else if (auto !== undefined)
+            out.push(wikiLink(auto, auto));
+        else if (m[0] === "\\\\")
+            out.push(h("br"));
+        else if (bold !== undefined)
+            out.push(h("strong", {}, ...wikiInline(bold)));
+        else if (italic !== undefined)
+            out.push(h("em", {}, ...wikiInline(italic)));
+        else if (strike !== undefined)
+            out.push(h("s", {}, ...wikiInline(strike)));
+        else if (under !== undefined)
+            out.push(h("u", {}, ...wikiInline(under)));
+        else if (cite !== undefined)
+            out.push(h("cite", {}, ...wikiInline(cite)));
+        else if (sup !== undefined)
+            out.push(h("sup", { textContent: sup }));
+        else if (sub !== undefined)
+            out.push(h("sub", { textContent: sub }));
+    }
+    if (last < source.length)
+        out.push(plain(source.slice(last)));
+    return out;
+}
