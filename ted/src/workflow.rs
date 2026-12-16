@@ -86,10 +86,18 @@ impl Workflow {
             if steps.insert(step.id.as_str(), step).is_some() {
                 bail!("Duplicate step id: {}", step.id);
             }
-            if let Action::Radar { argv } = &step.action
-                && (argv.is_empty() || argv.iter().any(|arg| arg.is_empty()))
-            {
-                bail!("Radar step {} requires non-empty argv", step.id);
+            if let Action::Radar { argv } = &step.action {
+                if argv.is_empty() || argv.iter().any(|arg| arg.is_empty()) {
+                    bail!("Radar step {} requires non-empty argv", step.id);
+                }
+                if validate_radar_shape(argv).is_err()
+                    && (argv[0].starts_with('-') || argv.iter().take(2).any(|a| a.contains("${")))
+                {
+                    bail!(
+                        "Radar step {}: the command words must be literal (e.g. [\"jira\", \"search\", ...])",
+                        step.id
+                    );
+                }
             }
         }
         for step in &self.steps {
@@ -129,6 +137,24 @@ impl Workflow {
         let inputs = inputs
             .as_object()
             .context("Workflow inputs must be a JSON object")?;
+
+        // Commands beyond the typed adapters must be read-only per `radar capabilities`.
+        let generic: Vec<&Step> = self
+            .steps
+            .iter()
+            .filter(|s| matches!(&s.action, Action::Radar { argv } if validate_radar_shape(argv).is_err()))
+            .collect();
+        if !generic.is_empty() {
+            let caps = radar.capabilities().await.context(
+                "Cannot read radar capabilities (generic steps need a radar with `radar capabilities`)",
+            )?;
+            for step in generic {
+                if let Action::Radar { argv } = &step.action {
+                    crate::radar_bridge::check_read_command(&caps, argv)
+                        .with_context(|| format!("Step {}", step.id))?;
+                }
+            }
+        }
 
         // Check the entire workflow before starting any external process.
         for step in &self.steps {
@@ -190,7 +216,14 @@ impl Workflow {
             };
             let args = values
                 .into_iter()
-                .map(|arg| resolve(arg, inputs, &outputs))
+                .map(|arg| {
+                    let value = resolve(arg, inputs, &outputs)?;
+                    // A referenced value can never become an option of radar.
+                    if parse_reference(arg)?.is_some() && value.starts_with('-') {
+                        bail!("Resolved value {value:?} must not start with '-'");
+                    }
+                    Ok(value)
+                })
                 .collect::<Result<Vec<_>>>()
                 .with_context(|| format!("Step {}: cannot resolve arguments", step.id))?;
             let output = match &step.action {
@@ -201,6 +234,9 @@ impl Workflow {
                 )?,
                 Action::Radar { argv } => {
                     let request = match argv[0].as_str() {
+                        _ if validate_radar_shape(argv).is_err() => {
+                            ReadRequest::Raw { argv: &args }
+                        }
                         "jira" => ReadRequest::JiraIssue { key: &args[0] },
                         "confluence" => ReadRequest::ConfluencePage { id: &args[0] },
                         "bb" if argv[1] == "diff" => ReadRequest::BitbucketDiff {
@@ -262,8 +298,12 @@ fn validate_radar_shape(argv: &[String]) -> Result<()> {
     }
 }
 
+/// Arguments that may hold references: the typed adapters' value slots, or
+/// every argument of a generic (capabilities-checked) command.
 fn radar_values(argv: &[String]) -> Result<Vec<&str>> {
-    validate_radar_shape(argv)?;
+    if validate_radar_shape(argv).is_err() {
+        return Ok(argv.iter().map(String::as_str).collect());
+    }
     if argv[0] != "bb" {
         Ok(vec![&argv[2]])
     } else {

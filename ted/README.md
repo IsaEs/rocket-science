@@ -103,9 +103,16 @@ TED_TEST_RADAR_BIN=/absolute/path/to/radar cargo test --test radar_bridge -- --i
 kontrol etmez. `mock-radar`, argümanlara bakarak bir işlem gerçekleştirmez;
 verilen JSON dosyasını döndürür ve hiçbir süreç başlatmaz.
 
-`workflow run`, yerel `git-diff` ve yalnız `jira view`, `confluence read`,
-`bb diff`, `bb view-pr` ve `bb pr-comments` radar adımlarını sırayla çalıştırır;
-desteklenmeyen adımlar ilk dış çağrıdan önce reddedilir. Girdiler JSON nesnesidir.
+`workflow run`, yerel `git-diff` ve radar adımlarını sırayla çalıştırır.
+`jira view`, `confluence read`, `bb diff`, `bb view-pr` ve `bb pr-comments`
+yanıtı doğrulanan tipli adımlardır. Diğer radar komutları (ör.
+`["jira", "search", "--jql", "${inputs.jql}", "--all"]`) yalnız
+`radar capabilities` (bu komutu içeren radar, şema sürümü 1) onları `read` olarak
+listeliyorsa ve kullanılan her `--seçenek` o komutta varsa çalışır; yazan
+komutlar, bilinmeyen seçenekler, `--profile` gibi genel bayraklar ve `-` ile
+başlayan referans değerleri reddedilir. Komut sözcükleri sabit olmalıdır.
+Desteklenmeyen adımlar ilk komut çalışmadan önce reddedilir (yalnız
+`radar capabilities` okunur). Girdiler JSON nesnesidir.
 Argümanın tamamı `${inputs.issue}` veya `${steps.task./fields/parent/key}`
 şeklinde bir referans olabilir. Adım referansları `needs` içinde doğrudan
 bağımlılık gerektirir; değer string, sayı veya boolean olmalıdır. Eksik değer

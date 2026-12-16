@@ -3,6 +3,17 @@ use std::{env, fs, process, thread, time::Duration};
 fn main() {
     let args: Vec<_> = env::args().skip(1).collect();
     assert_eq!(&args[..2], &["--json", "--fresh"]);
+    // Metadata only: not counted as executing a command.
+    if args.last().map(String::as_str) == Some("capabilities") {
+        println!(
+            r#"{{"schema":"radar.capabilities","schema_version":1,"commands":[
+            {{"path":"jira view","access":"read","options":["extra-fields"]}},
+            {{"path":"jira search","access":"read","options":["jql","limit","start","all","fields"]}},
+            {{"path":"jira create","access":"write","options":["project","summary","fields","dry-run"]}},
+            {{"path":"bb review-status","access":"read","options":["project","repo","pr"]}}]}}"#
+        );
+        return;
+    }
     fs::write("executed", "yes").unwrap();
     let key = args.last().unwrap().as_str();
     if args.iter().any(|arg| arg == "live") {
