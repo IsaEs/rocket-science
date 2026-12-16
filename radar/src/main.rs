@@ -941,8 +941,23 @@ fn summarize_section(key: &str, data: &Value) -> String {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<std::process::ExitCode> {
+/// The command dispatcher is one large future; Windows gives the main thread only
+/// 1 MiB of stack (debug builds overflow it), so run it on a thread with a larger stack.
+fn main() -> Result<std::process::ExitCode> {
+    std::thread::Builder::new()
+        .name("radar-main".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?
+                .block_on(run())
+        })?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+async fn run() -> Result<std::process::ExitCode> {
     let raw_args = std::env::args_os().skip(1).collect::<Vec<_>>();
     let cli =
         Cli::parse_from(std::iter::once(std::ffi::OsString::from("radar")).chain(raw_args.clone()));

@@ -345,8 +345,23 @@ enum AgentCommand {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// The command dispatcher is one large future; Windows gives the main thread only
+/// 1 MiB of stack, so run it on a thread with a larger stack.
+fn main() -> Result<()> {
+    std::thread::Builder::new()
+        .name("ted-main".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?
+                .block_on(run())
+        })?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+async fn run() -> Result<()> {
     match Cli::parse().command {
         Command::Config {
             command: ValidateCommand::Validate { path },
