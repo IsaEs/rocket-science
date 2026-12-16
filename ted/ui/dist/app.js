@@ -1302,6 +1302,67 @@ async function drawStory(body) {
     if (storyState.key && !storyState.report)
         void go();
 }
+const GATE_STATUS = {
+    approved: ["Onaylandı", "done"],
+    waiting: ["Bekliyor", ""],
+    would_approve: ["Onaylanacak", ""],
+    review: ["Review", ""],
+    skipped: ["Atlandı", ""],
+    failed: ["Hata", "failed"],
+};
+/// Auto-approve panel on the PR screen: switch, rules, last run and history.
+async function drawGate(box) {
+    const gate = await api("/pr-gate").catch(() => null);
+    if (!gate || !gate.available) {
+        box.replaceChildren();
+        return;
+    }
+    const box_ = h("input", { type: "checkbox", checked: gate.on });
+    box_.addEventListener("change", async () => {
+        box_.disabled = true;
+        try {
+            const s = await api("/settings");
+            await api("/settings", { method: "PUT", body: JSON.stringify({ ...s, pr_gate: box_.checked }) });
+        }
+        catch (error) {
+            box_.checked = !box_.checked;
+            showError(box, error);
+        }
+        box_.disabled = false;
+    });
+    const run = h("button", { type: "button", textContent: "Şimdi kontrol et" });
+    run.addEventListener("click", async () => {
+        run.disabled = true;
+        run.textContent = "Kontrol ediliyor…";
+        try {
+            await api("/pr-gate/run", { method: "POST" });
+            await drawGate(box);
+        }
+        catch (error) {
+            showError(box, error);
+            run.disabled = false;
+            run.textContent = "Şimdi kontrol et";
+        }
+    });
+    const ruleText = (r) => [
+        `hedef ${r.target_pattern}`,
+        r.source_pattern ? `kaynak ${r.source_pattern}` : "",
+        r.comment ? `${r.comment.author_pattern} yorumu ${r.comment.text_pattern}` : "",
+        r.limits?.max_files != null ? `≤${r.limits.max_files} dosya` : "",
+        r.limits?.max_changed_lines != null ? `≤${r.limits.max_changed_lines} satır` : "",
+    ]
+        .filter(Boolean)
+        .join(", ");
+    const rules = gate.rules.filter((r) => r.decision === "auto_approve").map((r) => r.id).join(", ");
+    const ruleList = h("ol", { class: "small" }, ...gate.rules.map((r) => h("li", {}, h("b", { textContent: r.id }), ` → ${r.decision === "auto_approve" ? "otomatik onay" : "review"}: ${ruleText(r)}`)));
+    const checked = gate.state.checked_at ? `son kontrol ${ago(Date.parse(gate.state.checked_at))} önce` : "henüz kontrol edilmedi";
+    const items = gate.state.items.filter((i) => i.status !== "approved" || i.approved_at);
+    const today = new Date().toDateString();
+    const approvedToday = gate.state.history.filter((x) => x.approved && new Date(x.at).toDateString() === today).length;
+    const rows = items.map((i) => h("div", { class: "row" }, h("span", { class: "key", textContent: `#${i.id}` }), h("span", { textContent: i.title }), pill(GATE_STATUS[i.status][0], GATE_STATUS[i.status][1]), h("span", { class: "sub", textContent: `${i.repo} · ${i.author} · ${i.from} → ${i.to}${i.message ? ` · ${i.message}` : ""}` })));
+    const history = gate.state.history.slice(0, 30).map((x) => h("div", { class: "row" }, h("span", { class: "key", textContent: `#${x.id}` }), h("span", { textContent: `${x.repo}: ${x.title}` }), pill(x.approved ? "Onaylandı" : "Onaylanmadı", x.approved ? "done" : "failed"), h("span", { class: "sub", textContent: `${ago(Date.parse(x.at))} önce · → ${x.to}${x.approved ? "" : ` · ${x.message}`}` })));
+    box.replaceChildren(h("details", { class: "gate" }, h("summary", {}, h("b", { textContent: "Otomatik onay " }), h("span", { class: "muted small", textContent: `${gate.on ? "açık" : "kapalı"} · ${rules} · ${checked} · bugün ${approvedToday} onay` })), h("div", { class: "bar" }, h("label", { class: "toggle" }, box_, ` Her ${gate.interval_minutes} dk'da kurala uyan PR'ları onayla`), h("span", { class: "grow" }), run), gate.error ? h("p", { class: "error", textContent: gate.error }) : null, h("details", {}, h("summary", { class: "small", textContent: "Kurallar (ilk eşleşen kazanır)" }), ruleList), h("p", { class: "muted small", textContent: "radar onaydan önce PR'ın açık, taslak olmadığını, sizin açmadığınızı, conflict olmadığını ve build'lerin geçtiğini kontrol eder; geçmeyenler sonraki kontrolde tekrar denenir. Yorum yazılmaz, decline yapılmaz." }), h("div", { class: "list" }, ...(rows.length ? rows : [h("p", { class: "muted pad", textContent: "Kurala uyan açık PR yok." })])), history.length ? h("details", {}, h("summary", { textContent: "Onay geçmişi" }), h("div", { class: "list" }, ...history)) : null));
+}
 const prState = { list: [], group: "", find: "", selected: "" };
 function ago(ms) {
     if (!ms)
@@ -1315,7 +1376,9 @@ async function renderPrs() {
     const chips = h("span", { class: "bar inline" });
     const find = h("input", { class: "grow", type: "search", value: prState.find, placeholder: "Repo, başlık veya PROJ-123 ara", ariaLabel: "PR ara" });
     const refresh = h("button", { type: "button", textContent: "Yenile" });
-    view.replaceChildren(h("p", { class: "muted small", textContent: "Sonar pipeline'da yalnız release branch'lerinde çalışır: PR için \"geçti\" denmez, hedef release branch'in son analizi bilgi olarak gösterilir." }), h("div", { class: "bar" }, chips, find, refresh), h("div", { class: "split" }, list, panel));
+    const gateBox = h("div", {});
+    void drawGate(gateBox);
+    view.replaceChildren(gateBox, h("p", { class: "muted small", textContent: "Sonar pipeline'da yalnız release branch'lerinde çalışır: PR için \"geçti\" denmez, hedef release branch'in son analizi bilgi olarak gösterilir." }), h("div", { class: "bar" }, chips, find, refresh), h("div", { class: "split" }, list, panel));
     const key = (p) => `${p.project}/${p.repo}/${p.id}`;
     const draw = () => {
         const groups = [...new Set(prState.list.map((p) => p.group))];

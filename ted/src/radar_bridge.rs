@@ -140,6 +140,17 @@ pub enum WriteRequest<'a> {
         pr: u64,
         user_slug: &'a str,
     },
+    /// Approve a PR through radar's checked approve (`bb approve`): radar first
+    /// verifies state, draft, author, merge conflicts and builds and only then
+    /// approves. Use [`RadarBridge::approve_checked`], which also reads the
+    /// "not approved" report radar returns with exit code 2.
+    BitbucketApproveChecked {
+        project: &'a str,
+        repo: &'a str,
+        pr: u64,
+        /// Empty = the token owner.
+        user_slug: &'a str,
+    },
     /// Moves an issue through a workflow transition, optionally setting fields.
     JiraTransition {
         key: &'a str,
@@ -153,6 +164,9 @@ pub enum WriteRequest<'a> {
         reference: &'a str,
     },
 }
+
+/// Exit code radar uses for "checks failed, report on stdout" (approve, release-check).
+const NO_GO_EXIT_CODE: i32 = 2;
 
 /// Flags ted passes itself; a workflow may not override them.
 const GLOBAL_FLAGS: &[&str] = &["--json", "--fresh", "--no-daemon", "--profile"];
@@ -259,7 +273,27 @@ impl<'a> RadarBridge<'a> {
         Ok(data)
     }
 
+    /// Radar's checked approve. Returns its report whether or not the PR was
+    /// approved (`approved` = true/false); errors only when radar could not run
+    /// the checks at all.
+    pub async fn approve_checked(&self, request: WriteRequest<'_>) -> Result<Value> {
+        if !matches!(request, WriteRequest::BitbucketApproveChecked { .. }) {
+            bail!("approve_checked only runs a checked approve");
+        }
+        let args = request.args()?;
+        let data = self.exec_allowing(args, &[NO_GO_EXIT_CODE]).await?;
+        if !data.is_object() || !data["approved"].is_boolean() {
+            bail!("Radar returned an invalid approve report");
+        }
+        Ok(data)
+    }
+
     async fn exec(&self, args: Vec<String>) -> Result<Value> {
+        self.exec_allowing(args, &[]).await
+    }
+
+    /// Like `exec`, but a listed non-zero exit code with JSON on stdout is a result.
+    async fn exec_allowing(&self, args: Vec<String>, ok_codes: &[i32]) -> Result<Value> {
         self.config.validate()?;
         let mut command = Command::new(self.config.resolved_executable());
         command.arg("--json").arg("--fresh");
@@ -304,7 +338,7 @@ impl<'a> RadarBridge<'a> {
                 );
             }
         };
-        if !status.success() {
+        if !status.success() && !status.code().is_some_and(|code| ok_codes.contains(&code)) {
             let message = String::from_utf8_lossy(&stderr);
             bail!("Radar exited with {status}: {}", message.trim());
         }
@@ -734,6 +768,34 @@ impl WriteRequest<'_> {
                     "--status".into(),
                     "APPROVED".into(),
                 ])
+            }
+            Self::BitbucketApproveChecked {
+                project,
+                repo,
+                pr,
+                user_slug,
+            } => {
+                if !valid_identifier(project)
+                    || !valid_identifier(repo)
+                    || *pr == 0
+                    || (!user_slug.is_empty() && !valid_identifier(user_slug))
+                {
+                    bail!("Invalid Bitbucket project, repository, PR number or user");
+                }
+                let mut args = vec![
+                    "bb".into(),
+                    "approve".into(),
+                    "--project".into(),
+                    (*project).into(),
+                    "--repo".into(),
+                    (*repo).into(),
+                    "--pr".into(),
+                    pr.to_string(),
+                ];
+                if !user_slug.is_empty() {
+                    args.extend(["--user-slug".into(), (*user_slug).into()]);
+                }
+                Ok(args)
             }
             Self::JiraTransition {
                 key,

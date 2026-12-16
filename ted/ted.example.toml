@@ -141,6 +141,32 @@ user_slug = ""                         # your Bitbucket user slug; enables "Onay
 review_command = []                    # e.g. ["claude", "-p"]; the diff goes to that tool's provider
 review_instructions = ""
 
+# Optional: automatic PR approval (see docs/KULLANIM.md §17). Rules are tried in
+# order; the first rule whose conditions all hold decides. radar's `bb approve`
+# still refuses closed/draft/own PRs, conflicts and failed or running builds.
+[pr_gate]
+enabled = false            # default of the UI switch
+interval_minutes = 5
+notify = true
+
+# [[pr_gate.rules]]
+# id = "epic"
+# target_pattern = '^epic/'
+# decision = "auto_approve"
+#
+# [[pr_gate.rules]]
+# id = "ai-bugfix"
+# source_pattern = '^bugfix/'
+# target_pattern = '.'
+# decision = "auto_approve"
+# comment = { author_pattern = '(?i)^ai-reviewer$', text_pattern = '(?i)\bapprove\b' }
+# limits = { max_files = 5 }   # optional; also max_changed_lines
+#
+# [[pr_gate.rules]]
+# id = "release"
+# target_pattern = '^release/'
+# decision = "review"      # never auto-approve these
+
 # Optional: self-update. Release builds check the release they came from at start and
 # every interval_hours, install new ted/radar/pist binaries next to ted.exe and restart
 # the daemon (the open UI tab keeps working). `ted update` does the same by hand.

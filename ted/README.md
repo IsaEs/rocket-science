@@ -98,6 +98,8 @@ cargo run -- update --check
 cargo run -- issues --config ted.toml --cwd /path/to/radar-settings
 cargo run -- worklog --config ted.toml --cwd /path/to/radar-settings prepare --date 2026-12-15
 cargo run -- worklog --config ted.toml --cwd /path/to/radar-settings send --date 2026-12-15
+# Automatic PR approval by [[pr_gate.rules]] (needs radar with `bb approve`):
+cargo run -- pr gate --config ted.toml --cwd /path/to/radar-settings --dry-run
 # Live versions (service -> tag/branch), shared with pist via radar `live` (needs radar with `radar live`):
 cargo run -- live --config ted.toml --cwd /path/to/radar-settings
 cargo run -- live --config ted.toml --cwd /path/to/radar-settings set order origin/release/DEMO-1

@@ -21,6 +21,8 @@ pub struct TedConfig {
     #[serde(default)]
     pub prs: crate::prs::PrConfig,
     #[serde(default)]
+    pub pr_gate: crate::pr_gate::PrGateConfig,
+    #[serde(default)]
     pub update: UpdateConfig,
     #[serde(default)]
     pub deploy: crate::deploy::DeployConfig,
@@ -406,6 +408,7 @@ impl TedConfig {
         self.trace.validate()?;
         self.compare.validate()?;
         self.prs.validate()?;
+        self.pr_gate.validate()?;
         self.deploy.validate()?;
         if self.daemon.port == 0 {
             bail!("daemon.port must not be 0");

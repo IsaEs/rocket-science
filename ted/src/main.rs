@@ -5,7 +5,7 @@ use ted::{
     agent::{self, Provider},
     config::TedConfig,
     deployment::Comparison,
-    git_diff,
+    git_diff, pr_gate,
     pr_policy::{PrPolicy, PrSnapshot},
     radar_bridge::{MockRadar, RadarBridge, ReadRequest, WriteRequest},
     release_inventory::Inventory,
@@ -321,6 +321,18 @@ enum PrCommand {
         #[arg(long)]
         snapshot: PathBuf,
     },
+    /// Approve PRs waiting for your review that match an auto_approve rule in
+    /// `[[pr_gate.rules]]` (one pass; the daemon repeats it on a timer).
+    Gate {
+        #[arg(long)]
+        config: PathBuf,
+        /// Directory from which radar resolves its settings.
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        /// Only show what would be approved.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -476,6 +488,37 @@ async fn run() -> Result<()> {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&policy.evaluate(&snapshot)?)?
+            );
+        }
+        Command::Pr {
+            command:
+                PrCommand::Gate {
+                    config,
+                    cwd,
+                    dry_run,
+                },
+        } => {
+            let (settings, state_dir) = load_config(&config)?;
+            if !settings.pr_gate.has_auto_rules() {
+                bail!("No auto_approve rule in [[pr_gate.rules]]");
+            }
+            let (state, outcome) = pr_gate::run(
+                &RadarBridge::new(&settings.radar, &cwd),
+                &settings.pr_gate,
+                &settings.prs.user_slug,
+                &pr_gate::Store::new(&state_dir),
+                dry_run,
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&state.items)?);
+            eprintln!(
+                "{} PR approved{}",
+                outcome.approved.len(),
+                if dry_run {
+                    " (dry run: nothing sent)"
+                } else {
+                    ""
+                }
             );
         }
         Command::Diff { repo, base, head } => {
