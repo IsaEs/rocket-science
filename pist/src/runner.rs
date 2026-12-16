@@ -196,7 +196,7 @@ fn kill_tree(pid: u32, force: bool) {
     let _ = command.stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 
-fn port_open(port: u16) -> bool {
+pub(crate) fn port_open(port: u16) -> bool {
     ["127.0.0.1", "::1"].iter().any(|host| {
         host.parse().is_ok_and(|ip| {
             TcpStream::connect_timeout(&SocketAddr::new(ip, port), Duration::from_millis(200))
