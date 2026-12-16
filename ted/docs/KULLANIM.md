@@ -534,3 +534,73 @@ ted deploy --config ted.toml --cwd /path/to/radar-settings            # listeler
 ted deploy --config ted.toml status --json
 ted deploy --config ted.toml run dev PROJ-123 --yes                   # elle deploy
 ```
+
+## 17. PR otomatik onay
+
+Ayarlanan kurallara uyan ve sizden review bekleyen PR'ları onaylar. radar'ın
+`bb approve` komutu gerekir (radar >= 0.8.0). Kurallar ted.toml içinde
+`[[pr_gate.rules]]` olarak yazılır, sırayla denenir ve **ilk eşleşen kural
+karar verir**. Bir kuralın her koşulu sağlanmazsa sonraki kurala geçilir.
+
+```toml
+[prs]
+user_slug = "kullanici.adi"     # kendi PR'larınızı ve önceki onayınızı tanımak için
+
+[pr_gate]
+enabled = true                  # UI'daki anahtarın varsayılanı
+interval_minutes = 5
+notify = true                   # onay ve hata bildirimi ("Bildirim göster" de açık olmalı)
+
+# Hedefi epic/* olan her PR
+[[pr_gate.rules]]
+id = "epic"
+target_pattern = '^epic/'
+decision = "auto_approve"
+
+# Kaynağı bugfix/* olan ve AI reviewer'ın son yorumu "approve" diyen PR
+[[pr_gate.rules]]
+id = "ai-bugfix"
+source_pattern = '^bugfix/'
+target_pattern = '.'
+decision = "auto_approve"
+comment = { author_pattern = '(?i)^ai-reviewer$', text_pattern = '(?i)\bapprove\b' }
+
+# develop'a giden, en fazla 5 dosya değiştiren PR
+[[pr_gate.rules]]
+id = "small-develop"
+target_pattern = '^develop$'
+decision = "auto_approve"
+limits = { max_files = 5 }     # isteğe bağlı: max_changed_lines = 200
+
+# release/* her zaman sizde kalsın (aşağıdaki kurallar denenmez)
+[[pr_gate.rules]]
+id = "release"
+target_pattern = '^release/'
+decision = "review"
+```
+
+Kural koşulları (hepsi birlikte sağlanmalı):
+
+- `target_pattern` / `source_pattern`: hedef ve kaynak branch regex'i.
+- `comment`: kaynağa son push'tan sonra yazılmış yorumlar arasında
+  `author_pattern` ile eşleşen yazarın (slug, kullanıcı adı veya görünen ad)
+  **en son** yorumu `text_pattern` ile eşleşmeli. Push sonrası AI yeni yorum
+  yazmadıysa kural uygulanmaz.
+- `limits`: `max_files` ve/veya `max_changed_lines`. Diff eksik veya binary
+  dosya içeriyorsa PR atlanır (otomatik onaylanmaz).
+
+Yorumlar ve diff yalnızca o PR'ın branch'lerine uyan bir kural istiyorsa okunur.
+
+Onayı radar verir: PR açık değilse, taslaksa, sizin PR'ınızsa, conflict varsa
+veya build kırık/çalışıyorsa onaylamaz. Bu PR'lar "Bekliyor" olarak listelenir
+ve bir sonraki kontrolde tekrar denenir. TED yorum yazmaz, decline yapmaz.
+
+- **UI**: PR ekranının üstündeki "Otomatik onay" bölümü: aç/kapat anahtarı,
+  "Şimdi kontrol et", kurallar, kurala uyan açık PR'lar ve onay geçmişi.
+  Durum `<state_dir>/pr-gate.json` içinde saklanır.
+- **CLI**: tek seferlik çalıştırma; `--dry-run` hiçbir şey göndermez.
+
+```sh
+ted pr gate --config ted.toml --cwd /path/to/radar-settings --dry-run
+ted pr gate --config ted.toml --cwd /path/to/radar-settings
+```

@@ -7,6 +7,7 @@ pub mod deployment;
 pub mod git_diff;
 pub mod issues;
 pub mod notify;
+pub mod pr_gate;
 pub mod pr_policy;
 pub mod prs;
 pub mod radar_bridge;

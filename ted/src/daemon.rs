@@ -4,7 +4,7 @@
 
 use crate::config::TedConfig;
 use crate::radar_bridge::{RadarBridge, ReadRequest, WriteRequest};
-use crate::{compare, deploy, issues, prs, trace, worklog};
+use crate::{compare, deploy, issues, pr_gate, prs, trace, worklog};
 use anyhow::{Context, Result};
 use axum::{
     Json, Router,
@@ -49,6 +49,10 @@ pub struct App {
     /// Serializes git actions and config writes.
     git_lock: Mutex<()>,
     drafts: prs::DraftStore,
+    gate_store: pr_gate::Store,
+    /// Serializes PR gate runs (timer and "run now").
+    gate_lock: Mutex<()>,
+    gate_error: Mutex<Option<String>>,
     deploy_store: deploy::Store,
     /// Serializes deploy checks and deploys, so one task is never deployed twice.
     deploy_lock: Mutex<()>,
@@ -56,26 +60,36 @@ pub struct App {
     restart: tokio::sync::Notify,
 }
 
-/// Switches the user can flip in the UI; defaults come from `[worklog]`.
+/// Switches the user can flip in the UI; defaults come from `[worklog]` and `[pr_gate]`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Settings {
     pub auto_send: bool,
     pub notify: bool,
+    /// Automatic PR approval; missing in older settings files.
+    #[serde(default)]
+    pub pr_gate: Option<bool>,
     /// Automatic deploy; unset follows `[deploy] auto`.
     #[serde(default)]
     pub auto_deploy: Option<bool>,
 }
 
 impl Settings {
-    fn load(path: &std::path::Path, cfg: &crate::config::WorklogConfig) -> Self {
-        std::fs::read_to_string(path)
+    fn load(path: &std::path::Path, cfg: &TedConfig) -> Self {
+        let mut settings = std::fs::read_to_string(path)
             .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
+            .and_then(|text| serde_json::from_str::<Self>(&text).ok())
             .unwrap_or(Self {
-                auto_send: cfg.auto_send,
-                notify: cfg.notify,
+                auto_send: cfg.worklog.auto_send,
+                notify: cfg.worklog.notify,
+                pr_gate: None,
                 auto_deploy: None,
-            })
+            });
+        settings.pr_gate.get_or_insert(cfg.pr_gate.enabled);
+        settings
+    }
+
+    fn pr_gate(&self) -> bool {
+        self.pr_gate.unwrap_or(false)
     }
 }
 
@@ -149,7 +163,7 @@ pub async fn run(options: Options) -> Result<Exit> {
         Some(token) => token,
         None => random_token()?,
     };
-    let settings = Settings::load(&settings_path, &options.config.worklog);
+    let settings = Settings::load(&settings_path, &options.config);
     let app = Arc::new(App {
         settings: Mutex::new(settings),
         settings_path,
@@ -158,6 +172,9 @@ pub async fn run(options: Options) -> Result<Exit> {
         compare_store: compare::store::Store::new(&options.state_dir),
         git_lock: Mutex::new(()),
         drafts: prs::DraftStore::new(&options.state_dir),
+        gate_store: pr_gate::Store::new(&options.state_dir),
+        gate_lock: Mutex::new(()),
+        gate_error: Mutex::new(None),
         deploy_store: deploy::Store::new(&options.state_dir),
         deploy_lock: Mutex::new(()),
         config: options.config,
@@ -191,6 +208,14 @@ pub async fn run(options: Options) -> Result<Exit> {
     }
 
     tokio::spawn(scheduler(Arc::clone(&app)));
+    if app.config.pr_gate.has_auto_rules() {
+        println!(
+            "PR auto-approve checks every {} min while it is on in the UI (now {}).",
+            app.config.pr_gate.interval_minutes,
+            if settings.pr_gate() { "on" } else { "off" }
+        );
+        tokio::spawn(gate_loop(Arc::clone(&app)));
+    }
     if app.config.deploy.enabled {
         tokio::spawn(deployer(Arc::clone(&app)));
     }
@@ -314,6 +339,8 @@ pub fn router(app: Arc<App>) -> Router {
             post(publish_pr_drafts),
         )
         .route("/prs/{project}/{repo}/{id}/approve", post(approve_pr))
+        .route("/pr-gate", get(gate_state))
+        .route("/pr-gate/run", post(gate_run))
         .route("/compare/config", get(compare_config))
         .route("/compare/overview", get(compare_overview))
         .route("/compare/diff/{service}/{comparison}", get(compare_diff))
@@ -436,6 +463,10 @@ async fn get_settings(State(app): State<Arc<App>>) -> Response {
 
 async fn put_settings(State(app): State<Arc<App>>, Json(body): Json<Settings>) -> Response {
     let mut settings = app.settings.lock().await;
+    let mut body = body;
+    if body.pr_gate.is_none() {
+        body.pr_gate = settings.pr_gate;
+    }
     if let Some(dir) = app.settings_path.parent() {
         std::fs::create_dir_all(dir).ok();
     }
@@ -898,6 +929,85 @@ async fn notify_sent(app: &App, draft: &worklog::Draft, before: &[String]) {
         .collect::<Vec<_>>()
         .join(" · ");
     crate::notify::show(summary, body).await;
+}
+
+async fn gate_state(State(app): State<Arc<App>>) -> Response {
+    let cfg = &app.config.pr_gate;
+    Json(json!({
+        "available": cfg.has_auto_rules(),
+        "on": app.settings.lock().await.pr_gate(),
+        "interval_minutes": cfg.interval_minutes,
+        "rules": cfg.rules,
+        "error": *app.gate_error.lock().await,
+        "state": app.gate_store.load(),
+    }))
+    .into_response()
+}
+
+async fn gate_run(State(app): State<Arc<App>>) -> Response {
+    if !app.config.pr_gate.has_auto_rules() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "ted.toml içinde [[pr_gate.rules]] auto_approve kuralı yok",
+        );
+    }
+    match run_gate(&app).await {
+        Ok(()) => gate_state(State(app)).await,
+        Err(err) => failure(err),
+    }
+}
+
+/// One gate pass; notifies about approvals and new failures.
+async fn run_gate(app: &App) -> Result<()> {
+    let _guard = app.gate_lock.lock().await;
+    let result = pr_gate::run(
+        &app.bridge(),
+        &app.config.pr_gate,
+        &app.config.prs.user_slug,
+        &app.gate_store,
+        false,
+    )
+    .await;
+    let outcome = match result {
+        Ok((_, outcome)) => {
+            *app.gate_error.lock().await = None;
+            outcome
+        }
+        Err(err) => {
+            *app.gate_error.lock().await = Some(format!("{err:#}"));
+            return Err(err);
+        }
+    };
+    for label in &outcome.approved {
+        println!("PR auto-approved: {label}");
+    }
+    if app.config.pr_gate.notify && app.settings.lock().await.notify {
+        if !outcome.approved.is_empty() {
+            crate::notify::show(
+                format!("{} PR otomatik onaylandı", outcome.approved.len()),
+                outcome.approved.join("\n"),
+            )
+            .await;
+        }
+        if !outcome.failed.is_empty() {
+            crate::notify::show("PR otomatik onaylanamadı".into(), outcome.failed.join("\n")).await;
+        }
+    }
+    Ok(())
+}
+
+async fn gate_loop(app: Arc<App>) {
+    let every = Duration::from_secs(u64::from(app.config.pr_gate.interval_minutes) * 60);
+    let mut interval = tokio::time::interval(every);
+    loop {
+        interval.tick().await;
+        if !app.settings.lock().await.pr_gate() {
+            continue;
+        }
+        if let Err(err) = run_gate(&app).await {
+            eprintln!("PR gate failed: {err:#}");
+        }
+    }
 }
 
 async fn scheduler(app: Arc<App>) {

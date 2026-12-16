@@ -145,6 +145,8 @@ table.live td.ref { width: 100%; }
 table.live td.ref input, input.ref { width: 100%; min-width: 320px; box-sizing: border-box; font-family: ui-monospace, Consolas, monospace; font-size: 13px; }
 table.live td.actions { white-space: nowrap; width: 1%; }
 table.live td { vertical-align: middle; }
+details.gate { border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; margin-bottom: 8px; background: var(--soft); }
+details.gate .list { max-height: 260px; overflow: auto; margin-top: 6px; }
 
 /* Deploy */
 .row.deploy { grid-template-columns: minmax(0, 1fr) auto auto; cursor: default; }
