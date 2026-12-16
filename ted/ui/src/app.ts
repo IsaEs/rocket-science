@@ -917,7 +917,8 @@ async function renderTrace(): Promise<void> {
 type CmpEnv = { id: string; label: string; color: string; kind: "code" | "config"; live: boolean; application: string; values: string };
 type CmpView = { id: string; left: string; right: string; file: "application" | "values"; live: boolean; label: string };
 type CmpSummary = { changed: number; added: number; removed: number; excluded: number; same: number; total: number };
-type CmpCell = { left_exists: boolean; right_exists: boolean; summary: CmpSummary; error: string | null };
+type CmpState = "same" | "different" | "missing_left" | "missing_right" | "missing_both" | "error";
+type CmpCell = { state: CmpState; complete: boolean; left_exists: boolean; right_exists: boolean; summary: CmpSummary; error: string | null };
 type Overview = {
   environments: CmpEnv[];
   comparisons: CmpView[];
@@ -936,7 +937,7 @@ type CmpRow = {
   right: { value: string; line: number } | null;
   excluded_by: string | null;
 };
-type DiffView = { service: string; comparison: string; left: FileView; right: FileView; rows: CmpRow[]; summary: CmpSummary };
+type DiffView = { service: string; comparison: string; state: CmpState; complete: boolean; left: FileView; right: FileView; rows: CmpRow[]; summary: CmpSummary };
 type HistoryEntry = {
   id: string;
   at: string;
@@ -1018,7 +1019,7 @@ function openDiff(service: string, comparison: string): void {
 function cellContent(cell: CmpCell | undefined): HTMLElement {
   if (!cell) return h("span", { class: "muted", textContent: "-" });
   if (cell.error) return h("span", { class: "error", textContent: "hata", title: cell.error });
-  if (!cell.left_exists && !cell.right_exists) return h("span", { class: "muted", textContent: "dosya yok" });
+  if (cell.state === "missing_both") return h("span", { class: "muted", textContent: "dosya yok" });
   const s = cell.summary;
   const parts = compact([
     !cell.left_exists && h("span", { class: "warn", textContent: "sol yok " }),
@@ -1028,7 +1029,8 @@ function cellContent(cell: CmpCell | undefined): HTMLElement {
     s.added > 0 && h("span", { class: "d-added", textContent: `+${s.added} ` }),
     s.excluded > 0 && h("span", { class: "muted", textContent: `⊘${s.excluded}` }),
   ]);
-  return parts.length ? h("span", {}, ...parts) : h("span", { class: "ok", textContent: "✓ aynı" });
+  if (cell.state === "same") return h("span", { class: "ok", textContent: "✓ aynı" });
+  return parts.length ? h("span", {}, ...parts) : h("span", { class: "warn", textContent: "karşılaştırılamadı" });
 }
 
 async function drawDashboard(body: HTMLElement): Promise<void> {
@@ -1044,8 +1046,8 @@ async function drawDashboard(body: HTMLElement): Promise<void> {
   for (const row of Object.values(o.cells))
     for (const c of Object.values(row)) {
       diffs += c.summary.total;
-      if (!c.left_exists || !c.right_exists) missing++;
-      else if (c.summary.total === 0) clean++;
+      if (!c.complete) missing++;
+      else if (c.state === "same") clean++;
     }
   const kpi = (label: string, value: number, kind = "") => h("div", { class: `kpi ${kind}` }, h("b", { textContent: String(value) }), h("span", { textContent: label }));
   const groups: [string, (c: CmpView) => boolean][] = [
@@ -1322,7 +1324,7 @@ async function drawDiff(body: HTMLElement): Promise<void> {
     }
     const rows = d.rows.filter(matches);
     if (rows.length === 0) {
-      table.replaceChildren(h("p", { class: "muted", textContent: d.summary.total === 0 && cmp.filter === "diff" ? "Fark yok." : "Filtreye uyan anahtar yok." }));
+      table.replaceChildren(h("p", { class: "muted", textContent: !d.complete ? "Dosyalardan biri yok veya okunamadı; bu bir eşitlik sonucu değildir." : d.summary.total === 0 && cmp.filter === "diff" ? "Fark yok." : "Filtreye uyan anahtar yok." }));
       return;
     }
     const all = h("input", { type: "checkbox", ariaLabel: "Hepsini seç" });
@@ -1378,7 +1380,7 @@ async function drawDiff(body: HTMLElement): Promise<void> {
       "div",
       { class: "panel confirm" },
       h("h3", { textContent: `${rows.length} anahtar ${envLabel(o, d[src].env)} → ${envLabel(o, d[to].env)}` }),
-      h("p", { class: "muted small", textContent: `Hedef dosya: ${d[to].path ?? "-"}. Önce yedek alınır; Geçmiş'ten geri alınabilir. Kaynakta olmayan anahtar hedeften silinir.` }),
+      h("p", { class: "muted small", textContent: `Hedef dosya: ${d[to].path ?? "-"}. Önce yedek alınır ve doğrulanır; Geçmiş'ten geri alınabilir. Kaynakta olmayan anahtar yalnız bu onayla hedeften silinir.` }),
       h(
         "table",
         {},
@@ -1400,7 +1402,8 @@ async function drawDiff(body: HTMLElement): Promise<void> {
         ),
       ),
     );
-    const ok = h("button", { type: "button", class: "primary", textContent: "Taşı" });
+    const deletes = rows.filter((r) => !r[src]).length;
+    const ok = h("button", { type: "button", class: "primary", textContent: deletes ? `Taşı ve ${deletes} anahtarı sil` : "Taşı" });
     const cancel = h("button", { type: "button", textContent: "Vazgeç" });
     const note = h("div");
     dialog.append(h("div", { class: "bar" }, h("span", { class: "grow" }), cancel, ok), note);
@@ -1410,7 +1413,7 @@ async function drawDiff(body: HTMLElement): Promise<void> {
       for (const [key, input] of inputs) if (input.value !== input.dataset.original && input.value !== "") overrides[key] = input.value;
       ok.disabled = true;
       try {
-        const entry = await api<HistoryEntry>("/compare/apply", { method: "POST", body: JSON.stringify({ service: d.service, comparison: d.comparison, to, keys, overrides }) });
+        const entry = await api<HistoryEntry>("/compare/apply", { method: "POST", body: JSON.stringify({ service: d.service, comparison: d.comparison, to, keys, overrides, allow_delete: deletes > 0 }) });
         cmp.overview = null;
         await renderCompare();
         view.firstElementChild?.after(h("p", { class: "ok", textContent: `${entry.keys.length} anahtar yazıldı (${entry.file}). Geçmiş'ten geri alabilirsiniz.` }));

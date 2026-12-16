@@ -177,7 +177,8 @@ enum CompareCommand {
         #[arg(long)]
         comparison: String,
     },
-    /// Copy keys to one side (backup + history). Keys missing in the source are deleted.
+    /// Copy keys to one side (backup + history). Keys missing in the source
+    /// are deleted only with --allow-delete.
     Apply {
         #[arg(long)]
         service: String,
@@ -186,8 +187,22 @@ enum CompareCommand {
         /// `right` copies left -> right, `left` copies right -> left.
         #[arg(long)]
         to: String,
+        /// Allow deleting target keys that the source does not have.
+        #[arg(long)]
+        allow_delete: bool,
+        /// Show what would be written and deleted; change nothing.
+        #[arg(long)]
+        dry_run: bool,
         #[arg(required = true)]
         keys: Vec<String>,
+    },
+    /// Import exclusion rules from the old config-compare settings.json.
+    ImportExclusions {
+        /// Old settings file (with `exclusions` and `comparisons`) or a JSON array of rules.
+        file: PathBuf,
+        /// Report what would be imported; change nothing.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// What a Jira story changed and whether its config keys exist in every environment.
     Story { key: String },
@@ -673,19 +688,34 @@ async fn run() -> Result<()> {
                     service,
                     comparison,
                     to,
+                    allow_delete,
+                    dry_run,
                     keys,
-                } => serde_json::to_value(api::apply(
-                    cfg,
-                    &cache,
-                    &store,
-                    &api::ApplyRequest {
+                } => {
+                    let request = api::ApplyRequest {
                         service,
                         comparison,
                         to,
                         keys,
                         overrides: Default::default(),
-                    },
-                )?)?,
+                        allow_delete,
+                    };
+                    if dry_run {
+                        serde_json::to_value(api::preview(cfg, &cache, &request)?)?
+                    } else {
+                        serde_json::to_value(api::apply(cfg, &cache, &store, &request)?)?
+                    }
+                }
+                CompareCommand::ImportExclusions { file, dry_run } => {
+                    let text = std::fs::read_to_string(&file)
+                        .with_context(|| format!("{} okunamadı", file.display()))?;
+                    let (list, report) =
+                        ted::compare::import::legacy_exclusions(cfg, &store.exclusions()?, &text)?;
+                    if !dry_run && report.imported > 0 {
+                        store.save_exclusions(list)?;
+                    }
+                    serde_json::json!({ "dry_run": dry_run, "report": report })
+                }
                 CompareCommand::Story { key } => serde_json::to_value(
                     ted::compare::story::check(&RadarBridge::new(&settings.radar, &cwd), cfg, &key)
                         .await?,

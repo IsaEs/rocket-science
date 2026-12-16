@@ -10,7 +10,6 @@ use super::{CompareConfig, FileKind, RepoKind, Service, format::ConfigFile, form
 use crate::radar_bridge::{RadarBridge, ReadRequest};
 use anyhow::{Result, bail};
 use futures_util::{StreamExt, stream};
-use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
 use std::{collections::BTreeMap, path::Path, time::Duration};
@@ -235,7 +234,7 @@ pub async fn check(
         })
         .collect();
 
-    let secret = Regex::new(&cfg.secret_pattern)?;
+    let secrets = super::Secrets::new(cfg)?;
     let code_env = cfg.environments.iter().find(|e| e.kind == RepoKind::Code);
     let config_envs: Vec<_> = cfg
         .environments
@@ -253,7 +252,7 @@ pub async fn check(
             );
             break;
         };
-        configs.push(config_check(cfg, service, code_env, &config_envs, &keys, &secret).await);
+        configs.push(config_check(cfg, service, code_env, &config_envs, &keys, &secrets).await);
     }
     Ok(StoryReport {
         issue,
@@ -269,7 +268,7 @@ async fn config_check(
     code_env: &super::Environment,
     config_envs: &[&super::Environment],
     keys: &[String],
-    secret: &Regex,
+    secrets: &super::Secrets,
 ) -> ConfigCheck {
     let mut out = ConfigCheck {
         service: service.id.clone(),
@@ -328,13 +327,7 @@ async fn config_check(
         out.note = Some(format!("{rel} story branch'inde yok"));
         return out;
     };
-    let mask = |key: &str, v: &str| {
-        if cfg.mask_secrets && secret.is_match(key) && !super::is_placeholder(v) {
-            super::MASK.to_string()
-        } else {
-            v.to_string()
-        }
-    };
+    let mask = |key: &str, v: &str| secrets.show(key, v);
     let env_files: Vec<(String, Option<ConfigFile>)> = config_envs
         .iter()
         .map(|e| {
