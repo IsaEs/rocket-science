@@ -46,9 +46,9 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
-          cp target/release/radar.exe dist/radar-windows-x86_64.exe
+          cp target/release/radar.exe dist/radar.exe
       - uses: actions/upload-artifact@v4
         with:
           name: radar-windows-x86_64
-          path: radar/dist/radar-windows-x86_64.exe
+          path: radar/dist/radar.exe
           if-no-files-found: error

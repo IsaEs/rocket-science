@@ -17,8 +17,9 @@ use ted::{
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
+    /// Without a command, TED starts the local UI (same as `ted daemon`).
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -86,11 +87,15 @@ enum Command {
     },
     /// Run the local UI and the daily worklog draft scheduler (loopback only).
     Daemon {
+        /// Defaults to ./ted.toml, then ted.toml next to the executable (created from the example if missing).
         #[arg(long)]
-        config: PathBuf,
+        config: Option<PathBuf>,
         /// Directory from which radar resolves its settings.
         #[arg(long, default_value = ".")]
         cwd: PathBuf,
+        /// Do not open the UI in the browser.
+        #[arg(long)]
+        no_open: bool,
     },
     /// Prepare, review and send the day's worklog.
     Worklog {
@@ -362,7 +367,12 @@ fn main() -> Result<()> {
 }
 
 async fn run() -> Result<()> {
-    match Cli::parse().command {
+    let command = Cli::parse().command.unwrap_or(Command::Daemon {
+        config: None,
+        cwd: PathBuf::from("."),
+        no_open: false,
+    });
+    match command {
         Command::Config {
             command: ValidateCommand::Validate { path },
         } => {
@@ -468,12 +478,21 @@ async fn run() -> Result<()> {
                 bail!("Deployment comparison contains incomplete evidence");
             }
         }
-        Command::Daemon { config, cwd } => {
+        Command::Daemon {
+            config,
+            cwd,
+            no_open,
+        } => {
+            let config = match config {
+                Some(path) => path,
+                None => default_config_path()?,
+            };
             let (settings, state_dir) = load_config(&config)?;
             ted::daemon::run(ted::daemon::Options {
                 config: settings,
                 radar_cwd: cwd,
                 state_dir,
+                open_browser: !no_open,
             })
             .await?;
         }
@@ -707,6 +726,29 @@ async fn run() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// ./ted.toml if present, else ted.toml next to the executable; that file is created
+/// from the bundled example when missing so a double-clicked ted.exe still starts.
+fn default_config_path() -> Result<PathBuf> {
+    let local = PathBuf::from("ted.toml");
+    if local.is_file() {
+        return Ok(local);
+    }
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let path = exe_dir.join("ted.toml");
+    if !path.is_file() {
+        fs::write(&path, include_str!("../ted.example.toml"))
+            .with_context(|| format!("Cannot create {}", path.display()))?;
+        eprintln!(
+            "Created {} from the example; edit it, then restart TED.",
+            path.display()
+        );
+    }
+    Ok(path)
 }
 
 /// Loads and validates the configuration; returns it with the resolved state directory.

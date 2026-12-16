@@ -156,7 +156,7 @@ impl<'a> RadarBridge<'a> {
 
     async fn exec(&self, args: Vec<String>) -> Result<Value> {
         self.config.validate()?;
-        let mut command = Command::new(&self.config.executable);
+        let mut command = Command::new(self.config.resolved_executable());
         command.arg("--json").arg("--fresh");
         if self.config.no_daemon {
             command.arg("--no-daemon");

@@ -382,6 +382,31 @@ impl TedConfig {
 }
 
 impl RadarConfig {
+    /// A bare name such as `radar` is first looked up next to the TED executable
+    /// (`radar.exe`, then the release asset name), so both tools can sit in one folder
+    /// without PATH changes; otherwise the value is used as given (PATH lookup).
+    pub fn resolved_executable(&self) -> PathBuf {
+        let bare = self.executable.components().count() == 1 && !self.executable.is_absolute();
+        if bare
+            && let Some(dir) = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(PathBuf::from))
+        {
+            let name = self.executable.to_string_lossy();
+            let stem = name.strip_suffix(".exe").unwrap_or(&name);
+            for candidate in [
+                format!("{stem}{}", std::env::consts::EXE_SUFFIX),
+                format!("{stem}-windows-x86_64.exe"),
+            ] {
+                let path = dir.join(candidate);
+                if path.is_file() {
+                    return path;
+                }
+            }
+        }
+        self.executable.clone()
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.executable.as_os_str().is_empty() {
             bail!("radar.executable must not be empty");

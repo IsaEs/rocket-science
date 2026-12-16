@@ -46,9 +46,9 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
-          cp target/release/pist.exe dist/pist-windows-x86_64.exe
+          cp target/release/pist.exe dist/pist.exe
       - uses: actions/upload-artifact@v4
         with:
           name: pist-windows-x86_64
-          path: pist/dist/pist-windows-x86_64.exe
+          path: pist/dist/pist.exe
           if-no-files-found: error

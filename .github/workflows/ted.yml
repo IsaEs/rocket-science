@@ -53,9 +53,9 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
-          cp target/release/ted.exe dist/ted-windows-x86_64.exe
+          cp target/release/ted.exe dist/ted.exe
       - uses: actions/upload-artifact@v4
         with:
           name: ted-windows-x86_64
-          path: ted/dist/ted-windows-x86_64.exe
+          path: ted/dist/ted.exe
           if-no-files-found: error

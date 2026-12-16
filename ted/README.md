@@ -38,6 +38,13 @@ release veya test kanıtını doğrulamaz ve işlem yapmaz.
 kontrolü ile kullanıcı tarafından tanımlanmış soruları gösterir.
 `ted deployment compare`, seçilen commit için Jira, PR ve build kanıtlarını
 karşılaştırır; deployment başarısını veya verilerin güncelliğini belirlemez.
+Arayüzü açmanın en kısa yolu `ted.exe`'yi komutsuz çalıştırmaktır (çift tıklama
+dahil): `ted daemon` başlar, token'lı adres tarayıcıda açılır (`--no-open` ile
+kapatılır). `--config` verilmezse önce `./ted.toml`, sonra exe'nin yanındaki
+`ted.toml` kullanılır; yoksa örnekten oluşturulur. `radar.executable = "radar"`
+gibi yalın bir ad önce ted.exe ile aynı klasörde (`radar.exe` veya
+`radar-windows-x86_64.exe`) aranır, sonra PATH'te.
+
 `ted daemon`, yalnız `127.0.0.1` üzerinde çalışan yerel bir arayüz açar: basit
 Jira listesi (yalnız ana task'lar, tıklayınca detay ve ana task durumu) ve günlük
 worklog. Her iş günü `run_at` (varsayılan 16:50) saatinde ayarlı task

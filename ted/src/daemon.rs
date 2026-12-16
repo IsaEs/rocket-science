@@ -80,6 +80,27 @@ pub struct Options {
     pub config: TedConfig,
     pub radar_cwd: PathBuf,
     pub state_dir: PathBuf,
+    /// Open the tokenised UI address in the default browser after start.
+    pub open_browser: bool,
+}
+
+/// Best effort; the address is printed and written to daemon.url anyway.
+fn open_in_browser(url: &str) {
+    #[cfg(windows)]
+    let result = std::process::Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let result = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let result = std::process::Command::new("xdg-open")
+        .arg(url)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    if let Err(error) = result {
+        eprintln!("Cannot open the browser ({error}); open the address above yourself.");
+    }
 }
 
 fn random_token() -> Result<String> {
@@ -118,6 +139,9 @@ pub async fn run(options: Options) -> Result<()> {
         eprintln!("Cannot write {}: {error}", url_file.display());
     }
     println!("TED daemon: {url}");
+    if options.open_browser {
+        open_in_browser(&url);
+    }
     if settings.auto_send {
         println!(
             "Worklogs are prepared and sent at {} on workdays (automatic sending is on; switch it off in the UI).",
