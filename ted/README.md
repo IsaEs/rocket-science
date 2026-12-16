@@ -45,6 +45,17 @@ kapatılır). `--config` verilmezse önce `./ted.toml`, sonra exe'nin yanındaki
 gibi yalın bir ad önce ted.exe ile aynı klasörde (`radar.exe` veya
 `radar-windows-x86_64.exe`) aranır, sonra PATH'te.
 
+**Otomatik güncelleme.** Yayından gelen `ted.exe` (`ted --version` çıktısında
+`(v...)` görünür) daemon açıldıktan kısa süre sonra ve `[update] interval_hours`
+(varsayılan 6) saatte bir en son GitHub yayınına bakar. Yeni sürüm varsa
+`ted.exe`'yi ve yanındaki `radar.exe` / `pist.exe`'yi indirir, yayında
+`SHA256SUMS` varsa özetleri doğrular, dosyaları değiştirir, bildirim gösterir ve
+sürmekte olan worklog/git işlemi bitince daemon'u yeniden başlatır; açık sekme
+aynı token'la çalışmaya devam eder. Elle: `ted update` (`--check` yalnız bakar,
+`--force` yerel derlemeyi de değiştirir). Varsayılan kaynak bu sürümü yayınlayan
+repodur; `[update]` ile kapatılabilir, repo/ayna/proxy değiştirilebilir. İndirme
+Windows ile gelen `curl.exe` ile yapılır.
+
 `ted daemon`, yalnız `127.0.0.1` üzerinde çalışan yerel bir arayüz açar: basit
 Jira listesi (yalnız ana task'lar, tıklayınca detay ve ana task durumu) ve günlük
 worklog. Her iş günü `run_at` (varsayılan 16:50) saatinde ayarlı task
@@ -78,6 +89,8 @@ cargo run -- radar --config ted.toml --cwd /path/to/radar-settings bb-pr DEMO sa
 cargo run -- radar --config ted.toml --cwd /path/to/radar-settings bb-activities DEMO sample 42
 # Worklog daemon + Jira list (requires radar >= 0.7.0):
 cargo run -- daemon --config ted.toml --cwd /path/to/radar-settings
+# Self-update of ted + radar/pist next to it (release builds):
+cargo run -- update --check
 cargo run -- issues --config ted.toml --cwd /path/to/radar-settings
 cargo run -- worklog --config ted.toml --cwd /path/to/radar-settings prepare --date 2026-12-15
 cargo run -- worklog --config ted.toml --cwd /path/to/radar-settings send --date 2026-12-15

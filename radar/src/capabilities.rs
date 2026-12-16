@@ -84,6 +84,7 @@ const LOCAL: &[&str] = &[
     "init",
     "setup",
     "doctor",
+    "update",
     "cache status",
     "cache clear",
     "daemon start",

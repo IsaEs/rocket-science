@@ -62,6 +62,7 @@ pist start PROJ-123 [shopping]                  # açık pencerede başlat (serv
 pist stop [shopping]                            # açık pencerede durdur (servissiz: hepsi)
 pist status [--json]
 pist mcp                                        # yapay zeka araçları için MCP sunucusu (stdio)
+pist update [--check] [--force]                 # en son yayından güncelle
 ```
 
 `pist worktree`, servisin ana klonunda `git fetch` yapar ve worktree'yi
@@ -121,6 +122,15 @@ içinde çalışır ve istemci kapanınca durdurulur.
   Diskteki loglar ve penceredeki log akışı maskesizdir.
 - JSON biçimli loglar ayrıştırılmaz. Tarayıcı konsolundaki frontend hataları yakalanmaz.
 - Windows'ta `npm` yerine `npm.cmd` yaz.
+
+## Güncelleme
+
+Yayından gelen `pist.exe` (`pist --version` çıktısında `(v...)` görünür) pencere açılınca en son
+GitHub yayınına arka planda bakar; yeni sürüm varsa indirir, yayında `SHA256SUMS` varsa özetini
+doğrular ve dosyayı değiştirir. Yeni sürüm pencere bir sonraki açılışta gelir. Elle:
+`pist update` (`--check` yalnız bakar, `--force` yerel derlemeyi de değiştirir). Kapatmak ya da
+kaynağı değiştirmek için `[update]` ayarı: [docs/AYARLAR.md](docs/AYARLAR.md). ted, yanındaki
+`pist.exe`'yi kendisi de günceller.
 
 ## Windows exe'si
 

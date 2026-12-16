@@ -11,6 +11,7 @@ mod logs;
 mod mcp;
 mod runner;
 mod scan;
+mod selfupdate;
 
 use clap::{Parser, Subcommand};
 use config::name;
@@ -22,7 +23,7 @@ use std::sync::{Arc, Mutex};
 
 /// Feature servislerini çalıştırır, loglarını toplar ve hatalarını özetler.
 #[derive(Parser)]
-#[command(name = "pist", version)]
+#[command(name = "pist", version = selfupdate::version())]
 struct Cli {
     /// Komut verilmezse masaüstü penceresi açılır.
     #[command(subcommand)]
@@ -112,6 +113,15 @@ enum Cmd {
     },
     /// Yapay zeka araçları için MCP sunucusu (stdio)
     Mcp,
+    /// pist'i en son yayından günceller (pist.toml [update] ayarlarıyla)
+    Update {
+        /// Yalnız yeni sürüm olup olmadığını söyler, indirmez
+        #[arg(long)]
+        check: bool,
+        /// Yerel (etiketsiz) derlemeyi de en son yayınla değiştirir
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 fn log_root() -> io::Result<PathBuf> {
@@ -535,8 +545,82 @@ fn execute(command: Cmd) -> io::Result<u8> {
             drop(out);
             mcp::serve()?;
         }
+        Cmd::Update { check, force } => {
+            drop(out);
+            return update(check, force);
+        }
     }
     Ok(0)
+}
+
+/// pist.toml yoksa ya da okunamıyorsa varsayılan ayarlar.
+fn update_settings() -> config::Update {
+    config::Config::load().map(|c| c.update).unwrap_or_default()
+}
+
+fn update_source(settings: &config::Update) -> io::Result<selfupdate::Source> {
+    selfupdate::Source::resolve(
+        settings.repo.as_deref(),
+        settings.base.as_deref(),
+        settings.proxy.as_deref(),
+    )
+    .map_err(config::err)
+}
+
+/// `pist update`: en son yayını bulur, gerekirse indirip çalışan dosyanın yerine koyar.
+fn update(check_only: bool, force: bool) -> io::Result<u8> {
+    let source = update_source(&update_settings())?;
+    let exe = std::env::current_exe()?;
+    selfupdate::cleanup(&exe);
+    let (current, latest) = match selfupdate::check(&source).map_err(config::err)? {
+        selfupdate::Status::UpToDate(tag) => {
+            println!("pist güncel ({tag}).");
+            return Ok(0);
+        }
+        selfupdate::Status::Available { current, latest } => (current, latest),
+    };
+    let from = current.as_deref().unwrap_or("yerel derleme");
+    if check_only {
+        println!("Yeni sürüm var: {from} -> {latest}. Kurmak için: pist update");
+    } else if current.is_none() && !force {
+        println!(
+            "Bu yerel bir derleme (sürüm etiketi yok); en son yayın {latest}. Yine de kurmak için: pist update --force"
+        );
+    } else {
+        selfupdate::install(&source, "pist", &latest, &exe).map_err(config::err)?;
+        println!("pist {from} -> {latest} güncellendi; pencereyi yeniden açınca geçerli olur.");
+    }
+    Ok(0)
+}
+
+/// Pencere açılınca arka planda: eski dosyaları temizler, yeni yayın varsa kurar.
+/// Etiketsiz (yerel) derlemeler ve `[update] auto = false` dokunulmaz.
+pub fn background_update() {
+    std::thread::spawn(|| {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        selfupdate::cleanup(&exe);
+        let settings = update_settings();
+        if !settings.auto || selfupdate::current_tag().is_none() {
+            return;
+        }
+        let result = update_source(&settings)
+            .and_then(|source| Ok((selfupdate::check(&source).map_err(config::err)?, source)))
+            .and_then(|(status, source)| match status {
+                selfupdate::Status::Available { latest, .. } => {
+                    selfupdate::install(&source, "pist", &latest, &exe)
+                        .map(|_| Some(latest))
+                        .map_err(config::err)
+                }
+                selfupdate::Status::UpToDate(_) => Ok(None),
+            });
+        match result {
+            Ok(Some(tag)) => eprintln!("pist: {tag} kuruldu; bir sonraki açılışta geçerli"),
+            Ok(None) => {}
+            Err(e) => eprintln!("pist: güncelleme denetlenemedi: {e}"),
+        }
+    });
 }
 
 /// Çift tıklamayla açıldıysa (konsol yalnız bize aitse) konsol penceresini kapat.

@@ -37,6 +37,11 @@ repos = "C:/work/repos"        # ana klonlarının durduğu klasör (Repoları t
 # run = "npm.cmd run dev -- --port {port} --strictPort"
 # build = "npm.cmd ci"                 # node_modules yoksa bir kez çalışır
 
+# [update]                           # yeni sürüm pencere açılınca arka planda kurulur
+# auto = true
+# repo = "sahip/repo"                  # varsayılan: bu sürümü yayınlayan repo
+# proxy = "http://proxy:8080"
+
 # [libs.integration]                   # worktree'si olan profilde servislerden önce build edilir
 # build = "mvn -q -DskipTests install"
 "#;
@@ -93,6 +98,33 @@ pub struct Config {
     pub versions: Versions,
     #[serde(default)]
     pub worktree: Worktree,
+    #[serde(default)]
+    pub update: Update,
+}
+
+/// Kendini güncelleme (`pist update` ve pencere açılışındaki otomatik kontrol).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Update {
+    /// Pencere açılınca yeni sürümü arka planda kurar (bir sonraki açılışta geçerli).
+    pub auto: bool,
+    /// Yayın kaynağı, `sahip/repo`. Varsayılan: bu sürümü yayınlayan repo.
+    pub repo: Option<String>,
+    /// GitHub ya da aynı yol düzenini kullanan bir ayna. Varsayılan `https://github.com`.
+    pub base: Option<String>,
+    /// curl için proxy, ör. `http://proxy:8080`.
+    pub proxy: Option<String>,
+}
+
+impl Default for Update {
+    fn default() -> Self {
+        Update {
+            auto: true,
+            repo: None,
+            base: None,
+            proxy: None,
+        }
+    }
 }
 
 /// `pist worktree` yeni branch'i nereden ve hangi adla açar.

@@ -10,6 +10,7 @@ mod live;
 mod mcp;
 mod output;
 mod release_check;
+mod selfupdate;
 mod setup;
 mod tools;
 mod trace;
@@ -58,7 +59,7 @@ macro_rules! println {
 #[derive(Parser)]
 #[command(
     name = "radar",
-    version,
+    version = selfupdate::version(),
     about = "Kurumsal Data Center CLI & MCP Sunucusu"
 )]
 struct Cli {
@@ -249,6 +250,24 @@ enum Commands {
     },
     /// settings.json ve ENV token yapılandırmalarını denetler (gizli değerleri yazdırmaz)
     Doctor,
+    /// radar'ı en son yayından günceller (yayın etiketiyle derlenmiş sürümler için)
+    Update {
+        /// Yalnız yeni sürüm olup olmadığını söyler, indirmez
+        #[arg(long)]
+        check: bool,
+        /// Yerel (etiketsiz) derlemeyi de en son yayınla değiştirir
+        #[arg(long)]
+        force: bool,
+        /// Yayın kaynağı, sahip/repo (varsayılan: bu sürümü yayınlayan repo)
+        #[arg(long, env = "RADAR_UPDATE_REPO")]
+        repo: Option<String>,
+        /// GitHub ya da aynı yol düzenini kullanan bir ayna (varsayılan https://github.com)
+        #[arg(long, env = "RADAR_UPDATE_BASE")]
+        base: Option<String>,
+        /// curl için proxy, ör. http://proxy:8080
+        #[arg(long)]
+        proxy: Option<String>,
+    },
     /// Bu radar sürümünün komut ve MCP araçlarını okuma/yazma sınıfıyla JSON olarak verir (şema sürümlü)
     Capabilities,
     /// Canlıda çalışan sürümler (servis -> tag/branch); pist ve ted ile ortak dosya
@@ -1062,6 +1081,21 @@ async fn run() -> Result<std::process::ExitCode> {
         execute_daemon_command(cli.json, action, internal).await?;
         return Ok(std::process::ExitCode::SUCCESS);
     }
+    if let Commands::Update {
+        check,
+        force,
+        repo,
+        base,
+        proxy,
+    } = cli.command
+    {
+        let json = cli.json;
+        return tokio::task::spawn_blocking(move || {
+            run_update(json, check, force, repo, base, proxy)
+        })
+        .await
+        .context("Güncelleme görevi çöktü")?;
+    }
     if !cli.no_daemon && should_forward_to_daemon(&cli) {
         if let Some(args) = raw_args
             .iter()
@@ -1091,10 +1125,74 @@ async fn run() -> Result<std::process::ExitCode> {
     }
 }
 
+/// `radar update`: en son yayını bulur, gerekirse indirip çalışan dosyanın yerine koyar.
+fn run_update(
+    json: bool,
+    check_only: bool,
+    force: bool,
+    repo: Option<String>,
+    base: Option<String>,
+    proxy: Option<String>,
+) -> Result<std::process::ExitCode> {
+    let source = selfupdate::Source::resolve(repo.as_deref(), base.as_deref(), proxy.as_deref())
+        .map_err(anyhow::Error::msg)?;
+    let exe = std::env::current_exe().context("Çalışan dosyanın yolu bulunamadı")?;
+    selfupdate::cleanup(&exe);
+    let (current, latest) = match selfupdate::check(&source).map_err(anyhow::Error::msg)? {
+        selfupdate::Status::UpToDate(tag) => (Some(tag.clone()), tag),
+        selfupdate::Status::Available { current, latest } => (current, latest),
+    };
+    let up_to_date = current.as_deref() == Some(latest.as_str());
+    let local_build = current.is_none();
+    let should_install = !check_only && !up_to_date && (!local_build || force);
+    let installed = if should_install {
+        selfupdate::install(&source, "radar", &latest, &exe).map_err(anyhow::Error::msg)?
+            == selfupdate::Outcome::Installed
+    } else {
+        false
+    };
+    if installed {
+        // Arka plandaki daemon eski sürümle çalışıyor; bir sonraki komut yenisini başlatır.
+        let _ = std::process::Command::new(&exe)
+            .args(["daemon", "stop"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    if json {
+        print_json(&serde_json::json!({
+            "current": current,
+            "latest": latest,
+            "repo": source.repo,
+            "update_available": !up_to_date,
+            "updated": installed,
+        }))?;
+    } else if up_to_date {
+        println!("radar güncel ({latest}).");
+    } else if installed {
+        println!(
+            "radar {latest} sürümüne güncellendi ({}). Yeni sürüm bir sonraki çalıştırmada açılır.",
+            exe.display()
+        );
+    } else if local_build && !check_only {
+        println!(
+            "Bu yerel bir derleme (sürüm etiketi yok); en son yayın {latest}. Yine de kurmak için: radar update --force"
+        );
+    } else {
+        println!(
+            "Yeni sürüm var: {} -> {latest}. Kurmak için: radar update",
+            current.as_deref().unwrap_or("yerel derleme")
+        );
+    }
+    Ok(std::process::ExitCode::SUCCESS)
+}
+
 fn should_forward_to_daemon(cli: &Cli) -> bool {
     !matches!(
         &cli.command,
         Commands::Daemon { .. }
+            | Commands::Update { .. }
             | Commands::Mcp
             | Commands::Init { .. }
             | Commands::Setup { .. }
@@ -1345,6 +1443,7 @@ async fn execute_cli(
             return Ok(());
         }
         Commands::Daemon { .. } => anyhow::bail!("Daemon yönetimi doğrudan çalıştırılmalıdır"),
+        Commands::Update { .. } => anyhow::bail!("Güncelleme doğrudan çalıştırılmalıdır"),
         _ => {}
     }
 
@@ -2514,6 +2613,7 @@ async fn execute_cli(
         | Commands::Capabilities
         | Commands::Live { .. }
         | Commands::Cache { .. }
+        | Commands::Update { .. }
         | Commands::Daemon { .. } => {
             unreachable!("Handled before loading settings")
         }
