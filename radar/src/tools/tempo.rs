@@ -1,0 +1,370 @@
+//! Tempo Timesheets (Jira Data Center eklentisi) istemcisi.
+//!
+//! Tempo, Jira ile aynı adreste ve aynı kişisel erişim token'ıyla çalışır; bu
+//! yüzden ayrı bir ayar gerekmez, profildeki `jira` bağlantısı kullanılır.
+//! Kullanılan uçlar: `POST /rest/tempo-timesheets/4/worklogs`,
+//! `POST /rest/tempo-timesheets/4/worklogs/search`,
+//! `GET /rest/tempo-core/1/work-attribute`.
+
+use crate::client::RadarHttp;
+use crate::config::ServiceEndpoint;
+use crate::tools::worktime::{parse_duration_seconds, tempo_started, validate_date};
+use crate::tools::{
+    opt_bool, opt_str, opt_string_array, path_segment, req_str, McpToolSpec, ServiceTool,
+};
+use anyhow::{anyhow, bail, Result};
+use async_trait::async_trait;
+use serde_json::{json, Map, Value};
+use zeroize::Zeroizing;
+
+pub struct TempoClient<'a> {
+    http: &'a RadarHttp,
+    site: String,
+    token: Zeroizing<String>,
+}
+
+/// Tempo worklog arama ölçütleri. `workers` boşsa token sahibi kullanılır.
+#[derive(Default)]
+pub struct WorklogSearch<'a> {
+    pub from: &'a str,
+    pub to: &'a str,
+    pub workers: Vec<String>,
+    pub issues: Vec<String>,
+    pub projects: Vec<String>,
+}
+
+pub struct AddTempoWorklog<'a> {
+    pub issue: &'a str,
+    pub date: &'a str,
+    pub start: &'a str,
+    pub time_spent_seconds: u64,
+    pub comment: Option<&'a str>,
+    /// `anahtar=değer` çiftleri; anahtar Tempo iş özniteliği anahtarıdır (örn. `_Account_`).
+    pub attributes: Vec<(String, String)>,
+    pub worker: Option<&'a str>,
+    /// Verilirse yoruma eklenir; aynı gün ve issue'da bu işareti taşıyan kayıt varsa yeniden yazılmaz.
+    pub idempotency_key: Option<&'a str>,
+    pub dry_run: bool,
+}
+
+impl<'a> TempoClient<'a> {
+    pub fn new(http: &'a RadarHttp, jira: &ServiceEndpoint) -> Result<Self> {
+        let base = jira.base_url("Jira")?;
+        let site = base
+            .strip_suffix("/rest/api/2")
+            .unwrap_or(&base)
+            .trim_end_matches('/')
+            .to_string();
+        Ok(Self {
+            http,
+            site,
+            token: jira.resolved_token()?,
+        })
+    }
+
+    async fn get(&self, path: &str) -> Result<Value> {
+        let url = format!("{}{path}", self.site);
+        self.http
+            .send_json(self.http.get(&url).bearer_auth(&*self.token), "Tempo")
+            .await
+    }
+
+    async fn post(&self, path: &str, body: &Value) -> Result<Value> {
+        let url = format!("{}{path}", self.site);
+        self.http
+            .send_json(
+                self.http.post(&url).bearer_auth(&*self.token).json(body),
+                "Tempo",
+            )
+            .await
+    }
+
+    /// Token sahibinin Jira kullanıcı anahtarı (Tempo `worker` alanı).
+    pub async fn current_worker(&self) -> Result<String> {
+        let me = self.get("/rest/api/2/myself").await?;
+        me["key"]
+            .as_str()
+            .or_else(|| me["name"].as_str())
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("Jira kullanıcı anahtarı okunamadı (/rest/api/2/myself)"))
+    }
+
+    pub async fn attributes(&self) -> Result<Value> {
+        self.get("/rest/tempo-core/1/work-attribute").await
+    }
+
+    pub async fn search(&self, query: &WorklogSearch<'_>) -> Result<Value> {
+        let from = validate_date(query.from)?;
+        let to = validate_date(query.to)?;
+        if from > to {
+            bail!("Başlangıç günü bitiş gününden sonra olamaz: {from} > {to}");
+        }
+        let workers = if query.workers.is_empty() {
+            vec![self.current_worker().await?]
+        } else {
+            query.workers.clone()
+        };
+        let mut body = json!({ "from": from, "to": to, "worker": workers });
+        if !query.issues.is_empty() {
+            body["taskKey"] = json!(query.issues);
+        }
+        if !query.projects.is_empty() {
+            body["projectKey"] = json!(query.projects);
+        }
+        let data = self
+            .post("/rest/tempo-timesheets/4/worklogs/search", &body)
+            .await?;
+        let worklogs = data.as_array().cloned().unwrap_or_default();
+        let total_seconds: u64 = worklogs
+            .iter()
+            .filter_map(|log| log["timeSpentSeconds"].as_u64())
+            .sum();
+        Ok(json!({
+            "from": from,
+            "to": to,
+            "worker": body["worker"],
+            "total_seconds": total_seconds,
+            "count": worklogs.len(),
+            "worklogs": worklogs
+        }))
+    }
+
+    /// İsteğe bağlı öznitelikleri Tempo'nun beklediği nesneye çevirir; bilinmeyen anahtarı reddeder.
+    async fn resolve_attributes(&self, pairs: &[(String, String)]) -> Result<Value> {
+        if pairs.is_empty() {
+            return Ok(json!({}));
+        }
+        let catalog = self.attributes().await?;
+        let catalog = catalog.as_array().cloned().unwrap_or_default();
+        let mut out = Map::new();
+        for (key, value) in pairs {
+            let found = catalog
+                .iter()
+                .find(|attr| attr["key"].as_str() == Some(key.as_str()))
+                .ok_or_else(|| {
+                    let known: Vec<_> = catalog.iter().filter_map(|a| a["key"].as_str()).collect();
+                    anyhow!(
+                        "Tempo özniteliği bulunamadı: {key}. Mevcut anahtarlar: {}",
+                        known.join(", ")
+                    )
+                })?;
+            let mut attr = json!({ "key": key, "value": value });
+            if let Some(id) = found.get("id").filter(|id| !id.is_null()) {
+                attr["workAttributeId"] = id.clone();
+            }
+            if let Some(name) = found["name"].as_str() {
+                attr["name"] = json!(name);
+            }
+            out.insert(key.clone(), attr);
+        }
+        Ok(Value::Object(out))
+    }
+
+    pub async fn add_worklog(&self, req: &AddTempoWorklog<'_>) -> Result<Value> {
+        let started = tempo_started(req.date, req.start)?;
+        let worker = match req.worker {
+            Some(worker) => worker.to_string(),
+            None => self.current_worker().await?,
+        };
+        let marker = req
+            .idempotency_key
+            .map(str::trim)
+            .filter(|key| !key.is_empty());
+        if let Some(marker) = marker {
+            let existing = self
+                .search(&WorklogSearch {
+                    from: req.date,
+                    to: req.date,
+                    workers: vec![worker.clone()],
+                    issues: vec![req.issue.to_string()],
+                    projects: Vec::new(),
+                })
+                .await?;
+            let duplicate = existing["worklogs"].as_array().and_then(|logs| {
+                logs.iter()
+                    .find(|log| log["comment"].as_str().is_some_and(|c| c.contains(marker)))
+            });
+            if let Some(duplicate) = duplicate {
+                return Ok(json!({
+                    "skipped": true,
+                    "reason": "Aynı işaretli kayıt zaten var",
+                    "idempotency_key": marker,
+                    "existing": duplicate
+                }));
+            }
+        }
+        let issue = self
+            .get(&format!(
+                "/rest/api/2/issue/{}?fields=summary",
+                path_segment(req.issue)
+            ))
+            .await?;
+        let issue_id = issue["id"]
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| issue["id"].as_u64().map(|id| id.to_string()))
+            .ok_or_else(|| anyhow!("Jira issue kimliği okunamadı: {}", req.issue))?;
+        let mut comment = req.comment.unwrap_or("").trim().to_string();
+        if let Some(marker) = marker {
+            if !comment.is_empty() {
+                comment.push_str("\n\n");
+            }
+            comment.push_str(marker);
+        }
+        let body = json!({
+            "worker": worker,
+            "originTaskId": issue_id,
+            "started": started,
+            "timeSpentSeconds": req.time_spent_seconds,
+            "comment": comment,
+            "includeNonWorkingDays": false,
+            "attributes": self.resolve_attributes(&req.attributes).await?,
+        });
+        let path = "/rest/tempo-timesheets/4/worklogs";
+        if req.dry_run {
+            return Ok(json!({
+                "dry_run": true,
+                "method": "POST",
+                "path": format!("{}{path}", self.site),
+                "issue": req.issue,
+                "body": body
+            }));
+        }
+        let created = self.post(path, &body).await?;
+        Ok(json!({ "issue": req.issue, "created": created }))
+    }
+}
+
+/// `anahtar=değer` biçimindeki öznitelik argümanlarını ayrıştırır.
+pub fn parse_attribute_pairs(values: &[String]) -> Result<Vec<(String, String)>> {
+    values
+        .iter()
+        .map(|pair| {
+            let (key, value) = pair
+                .split_once('=')
+                .ok_or_else(|| anyhow!("Öznitelik anahtar=değer biçiminde olmalı: {pair}"))?;
+            let (key, value) = (key.trim(), value.trim());
+            if key.is_empty() || value.is_empty() {
+                bail!("Öznitelik anahtarı ve değeri boş olamaz: {pair}");
+            }
+            Ok((key.to_string(), value.to_string()))
+        })
+        .collect()
+}
+
+fn attribute_pairs_from_object(args: &Value) -> Result<Vec<(String, String)>> {
+    let Some(value) = args.get("attributes") else {
+        return Ok(Vec::new());
+    };
+    let object = value
+        .as_object()
+        .ok_or_else(|| anyhow!("Parametre 'attributes' nesne olmalı"))?;
+    object
+        .iter()
+        .map(|(key, value)| {
+            let value = match value {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                _ => bail!("Öznitelik değeri string veya sayı olmalı: {key}"),
+            };
+            Ok((key.clone(), value))
+        })
+        .collect()
+}
+
+#[async_trait]
+impl<'a> ServiceTool for TempoClient<'a> {
+    fn tool_specs() -> Vec<McpToolSpec> {
+        vec![
+            McpToolSpec {
+                name: "tempo_worklogs",
+                description: "Tempo Timesheets worklog kayıtlarını tarih aralığına göre arar (varsayılan: token sahibi).",
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "from": { "type": "string", "description": "Başlangıç günü (YYYY-MM-DD)" },
+                        "to": { "type": "string", "description": "Bitiş günü (YYYY-MM-DD)" },
+                        "workers": { "type": "array", "items": { "type": "string" }, "description": "Jira kullanıcı anahtarları" },
+                        "issues": { "type": "array", "items": { "type": "string" }, "description": "Issue anahtarları" },
+                        "projects": { "type": "array", "items": { "type": "string" }, "description": "Proje anahtarları" }
+                    },
+                    "required": ["from", "to"]
+                }),
+            },
+            McpToolSpec {
+                name: "tempo_worklog_add",
+                description: "Tempo Timesheets'e worklog yazar; iş öznitelikleri ve tekrar yazımı önleyen idempotency_key destekler. dry_run ile önizler.",
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "issue": { "type": "string", "description": "Jira issue anahtarı" },
+                        "date": { "type": "string", "description": "Gün (YYYY-MM-DD)" },
+                        "start": { "type": "string", "description": "Başlangıç saati (HH:MM, varsayılan 09:00)" },
+                        "time": { "type": "string", "description": "Süre (örn. 90m, 1h30m)" },
+                        "comment": { "type": "string" },
+                        "attributes": { "type": "object", "description": "Tempo iş öznitelikleri: { \"_Account_\": \"ACC-1\" }" },
+                        "worker": { "type": "string", "description": "Jira kullanıcı anahtarı (varsayılan: token sahibi)" },
+                        "idempotency_key": { "type": "string", "description": "Yoruma eklenen benzersiz işaret; aynı gün ve issue'da varsa yazılmaz" },
+                        "dry_run": { "type": "boolean", "default": false }
+                    },
+                    "required": ["issue", "date", "time"]
+                }),
+            },
+            McpToolSpec {
+                name: "tempo_attributes",
+                description: "Tempo iş özniteliklerini (anahtar, ad, tip, zorunluluk) listeler.",
+                input_schema: json!({ "type": "object", "properties": {} }),
+            },
+        ]
+    }
+
+    async fn call_tool(&self, tool_name: &str, args: &Value) -> Result<Value> {
+        match tool_name {
+            "tempo_worklogs" => {
+                self.search(&WorklogSearch {
+                    from: req_str(args, "from")?,
+                    to: req_str(args, "to")?,
+                    workers: opt_string_array(args, "workers")?,
+                    issues: opt_string_array(args, "issues")?,
+                    projects: opt_string_array(args, "projects")?,
+                })
+                .await
+            }
+            "tempo_worklog_add" => {
+                self.add_worklog(&AddTempoWorklog {
+                    issue: req_str(args, "issue")?,
+                    date: req_str(args, "date")?,
+                    start: opt_str(args, "start").unwrap_or("09:00"),
+                    time_spent_seconds: parse_duration_seconds(req_str(args, "time")?)?,
+                    comment: opt_str(args, "comment"),
+                    attributes: attribute_pairs_from_object(args)?,
+                    worker: opt_str(args, "worker"),
+                    idempotency_key: opt_str(args, "idempotency_key"),
+                    dry_run: opt_bool(args, "dry_run"),
+                })
+                .await
+            }
+            "tempo_attributes" => self.attributes().await,
+            _ => Err(anyhow!("Bilinmeyen Tempo aracı: {tool_name}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attribute_pairs_require_key_and_value() {
+        let pairs =
+            parse_attribute_pairs(&["_Account_=ACC-1".into(), " _Team_ = 6 ".into()]).unwrap();
+        assert_eq!(pairs[0], ("_Account_".into(), "ACC-1".into()));
+        assert_eq!(pairs[1], ("_Team_".into(), "6".into()));
+        assert!(parse_attribute_pairs(&["novalue".into()]).is_err());
+        assert!(parse_attribute_pairs(&["=x".into()]).is_err());
+        let from_object =
+            attribute_pairs_from_object(&json!({"attributes": {"_Team_": 6}})).unwrap();
+        assert_eq!(from_object, vec![("_Team_".to_string(), "6".to_string())]);
+        assert!(attribute_pairs_from_object(&json!({"attributes": {"_Team_": true}})).is_err());
+    }
+}

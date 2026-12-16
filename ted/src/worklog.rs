@@ -1,0 +1,898 @@
+//! Daily worklog drafts: collect the day's activity, split the workday across
+//! issues, let the user edit the draft, then send it through radar.
+//!
+//! Nothing is sent without an explicit `send` call. Each Tempo entry carries an
+//! idempotency key, so a repeated send never creates a duplicate entry.
+
+use crate::config::{WorklogBackend, WorklogConfig};
+use crate::git_diff::git;
+use crate::radar_bridge::{RadarBridge, ReadRequest, WriteRequest, valid_date, valid_issue_key};
+use anyhow::{Context, Result, bail};
+use chrono::{Local, NaiveDate, NaiveTime, TimeZone};
+use futures_util::StreamExt;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+const COMMIT_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryStatus {
+    Draft,
+    Sent,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Entry {
+    pub key: String,
+    #[serde(default)]
+    pub summary: String,
+    pub minutes: u32,
+    #[serde(default)]
+    pub comment: String,
+    /// Number of the user's commits that referenced this issue on the day.
+    #[serde(default)]
+    pub commits: u32,
+    /// Whether the configured Jira query returned this issue.
+    #[serde(default)]
+    pub from_jira: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub issue_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_summary: Option<String>,
+    /// The daily meeting entry.
+    #[serde(default)]
+    pub meeting: bool,
+    pub status: EntryStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Draft {
+    pub date: String,
+    pub prepared_at: String,
+    pub target_minutes: u32,
+    /// Minutes already in Tempo for the day before this draft was prepared.
+    pub already_logged_minutes: u32,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    pub entries: Vec<Entry>,
+    /// Set once the daemon has tried the automatic send for this day.
+    #[serde(default)]
+    pub auto_send_attempted: bool,
+}
+
+impl Draft {
+    pub fn total_minutes(&self) -> u32 {
+        self.entries.iter().map(|e| e.minutes).sum()
+    }
+
+    pub fn has_sent_entries(&self) -> bool {
+        self.entries.iter().any(|e| e.status == EntryStatus::Sent)
+    }
+}
+
+/// User edits to a draft: the full list of entries that should remain.
+#[derive(Debug, Deserialize)]
+pub struct EntryEdit {
+    pub key: String,
+    pub minutes: u32,
+    #[serde(default)]
+    pub comment: String,
+}
+
+pub struct Store {
+    dir: PathBuf,
+}
+
+impl Store {
+    pub fn new(state_dir: &Path) -> Self {
+        Self {
+            dir: state_dir.join("worklog"),
+        }
+    }
+
+    fn path(&self, date: &str) -> Result<PathBuf> {
+        if !valid_date(date) || NaiveDate::parse_from_str(date, "%Y-%m-%d").is_err() {
+            bail!("Date must be a valid YYYY-MM-DD day");
+        }
+        Ok(self.dir.join(format!("{date}.json")))
+    }
+
+    pub fn load(&self, date: &str) -> Result<Option<Draft>> {
+        let path = self.path(date)?;
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                Ok(Some(serde_json::from_str(&text).with_context(|| {
+                    format!("Invalid draft file {}", path.display())
+                })?))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).with_context(|| format!("Cannot read {}", path.display())),
+        }
+    }
+
+    /// Writes atomically so a crash never leaves a half-written draft.
+    pub fn save(&self, draft: &Draft) -> Result<()> {
+        let path = self.path(&draft.date)?;
+        std::fs::create_dir_all(&self.dir)
+            .with_context(|| format!("Cannot create {}", self.dir.display()))?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(draft)?)
+            .with_context(|| format!("Cannot write {}", tmp.display()))?;
+        std::fs::rename(&tmp, &path).with_context(|| format!("Cannot write {}", path.display()))
+    }
+}
+
+/// `90` → `1s 30dk`, `480` → `8s`, `30` → `30dk`.
+pub fn format_minutes(minutes: u32) -> String {
+    match (minutes / 60, minutes % 60) {
+        (0, m) => format!("{m}dk"),
+        (h, 0) => format!("{h}s"),
+        (h, m) => format!("{h}s {m}dk"),
+    }
+}
+
+pub fn today() -> String {
+    Local::now().format("%Y-%m-%d").to_string()
+}
+
+/// Whether the daemon should run the day's worklog for `now` (local time).
+pub fn is_due(cfg: &WorklogConfig, now: chrono::DateTime<Local>) -> bool {
+    use chrono::Datelike;
+    let weekday = now.weekday().number_from_monday() as u8;
+    let at = NaiveTime::parse_from_str(&cfg.run_at, "%H:%M").ok();
+    cfg.workdays.contains(&weekday) && at.is_some_and(|at| now.time() >= at)
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Candidate {
+    pub key: String,
+    pub summary: String,
+    pub issue_type: String,
+    pub parent: Option<String>,
+    pub parent_summary: Option<String>,
+    /// Last Jira update, as returned by Jira (ISO 8601).
+    pub updated: String,
+    pub weight: u32,
+    pub commits: u32,
+    pub comment: String,
+    /// Commit ids already counted, so Bitbucket and local repos never double count.
+    pub seen: std::collections::BTreeSet<String>,
+}
+
+impl Candidate {
+    fn add_commit(&mut self, id: &str, subject: &str, weight: u32) {
+        if !id.is_empty() && !self.seen.insert(id.to_string()) {
+            return;
+        }
+        self.commits += 1;
+        self.weight += weight;
+        let subject = subject.lines().next().unwrap_or("").trim();
+        if !subject.is_empty()
+            && !self.comment.contains(subject)
+            && self.comment.len() + subject.len() < 240
+        {
+            if !self.comment.is_empty() {
+                self.comment.push_str("; ");
+            }
+            self.comment.push_str(subject);
+        }
+    }
+}
+
+/// Splits `minutes` across candidates in `rounding` steps, weighted by activity.
+/// Heavier candidates come first; if there are more candidates than steps the
+/// lightest ones get nothing.
+pub fn allocate(
+    mut candidates: Vec<Candidate>,
+    minutes: u32,
+    rounding: u32,
+) -> Vec<(Candidate, u32)> {
+    let rounding = rounding.max(1);
+    let units = minutes / rounding;
+    if units == 0 || candidates.is_empty() {
+        return Vec::new();
+    }
+    candidates.sort_by(|a, b| b.weight.cmp(&a.weight).then_with(|| a.key.cmp(&b.key)));
+    candidates.truncate(units as usize);
+    let total_weight: u64 = candidates.iter().map(|c| u64::from(c.weight.max(1))).sum();
+    let spare = u64::from(units) - candidates.len() as u64;
+    let mut shares: Vec<(u64, u64)> = candidates
+        .iter()
+        .map(|c| {
+            let exact = spare * u64::from(c.weight.max(1));
+            (exact / total_weight, exact % total_weight)
+        })
+        .collect();
+    let mut left = spare - shares.iter().map(|(whole, _)| whole).sum::<u64>();
+    let mut order: Vec<usize> = (0..shares.len()).collect();
+    order.sort_by(|&a, &b| shares[b].1.cmp(&shares[a].1).then(a.cmp(&b)));
+    for index in order {
+        if left == 0 {
+            break;
+        }
+        shares[index].0 += 1;
+        left -= 1;
+    }
+    candidates
+        .into_iter()
+        .zip(shares)
+        .map(|(c, (extra, _))| (c, ((1 + extra) as u32) * rounding))
+        .collect()
+}
+
+/// Fetches worklog-able issues (configured types) from Jira, matches them to the
+/// day's commits, and fills the workday: meeting first, then the related issues.
+pub async fn prepare(bridge: &RadarBridge<'_>, cfg: &WorklogConfig, date: &str) -> Result<Draft> {
+    let day = NaiveDate::parse_from_str(date, "%Y-%m-%d").context("Date must use YYYY-MM-DD")?;
+    let mut warnings = Vec::new();
+
+    let mut candidates = jira_candidates(bridge, cfg, date).await?;
+    let meeting = pick_meeting(cfg, &mut candidates, &mut warnings);
+
+    if cfg.bitbucket_commits {
+        let mut keys: Vec<String> = candidates.iter().map(|c| c.key.clone()).collect();
+        keys.extend(candidates.iter().filter_map(|c| c.parent.clone()));
+        keys.sort();
+        keys.dedup();
+        if keys.len() > MAX_COMMIT_LOOKUPS {
+            warnings.push(format!(
+                "Only the first {MAX_COMMIT_LOOKUPS} issues were checked for commits"
+            ));
+            keys.truncate(MAX_COMMIT_LOOKUPS);
+        }
+        let lookups = futures_util::stream::iter(keys.into_iter().map(|key| async move {
+            let result = bridge
+                .read(ReadRequest::JiraCommits {
+                    key: &key,
+                    from: date,
+                    to: date,
+                })
+                .await;
+            (key, result)
+        }))
+        .buffer_unordered(COMMIT_LOOKUP_PARALLELISM)
+        .collect::<Vec<_>>()
+        .await;
+        let mut failed = 0;
+        for (key, result) in lookups {
+            match result {
+                Ok(data) => {
+                    let commits: Vec<(String, String)> = data["commits"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|c| authored_by(c, &cfg.commit_authors))
+                        .map(|c| {
+                            (
+                                c["id"].as_str().unwrap_or("").to_string(),
+                                c["message"].as_str().unwrap_or("").to_string(),
+                            )
+                        })
+                        .collect();
+                    credit(&mut candidates, &key, &commits);
+                }
+                Err(_) => failed += 1,
+            }
+        }
+        if failed > 0 {
+            warnings.push(format!("Commits could not be read for {failed} issue(s)"));
+        }
+    }
+
+    let pattern = Regex::new(&cfg.key_pattern).context("Invalid worklog.key_pattern")?;
+    for repo in &cfg.repos {
+        match commits_for_day(repo, day).await {
+            Ok(commits) => {
+                for (hash, source, subject) in commits {
+                    let text = format!("{subject} {source}");
+                    let mut keys: Vec<&str> =
+                        pattern.find_iter(&text).map(|m| m.as_str()).collect();
+                    keys.sort();
+                    keys.dedup();
+                    for key in keys {
+                        credit(&mut candidates, key, &[(hash.clone(), subject.clone())]);
+                    }
+                }
+            }
+            Err(error) => warnings.push(format!("{}: {error:#}", repo.display())),
+        }
+    }
+
+    let mut already = 0u32;
+    if cfg.backend == WorklogBackend::Tempo {
+        match bridge
+            .read(ReadRequest::TempoWorklogs {
+                from: date,
+                to: date,
+            })
+            .await
+        {
+            Ok(data) => {
+                already = data["total_seconds"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .min(u64::from(u32::MAX)) as u32
+                    / 60;
+            }
+            Err(error) => warnings.push(format!("Tempo: {error:#}")),
+        }
+    }
+
+    let mut remaining = cfg.day_minutes.saturating_sub(already);
+    if remaining == 0 {
+        warnings.push("The day is already fully logged".into());
+    }
+    let mut entries = Vec::new();
+    if let Some(meeting) = meeting {
+        let minutes = cfg.meeting.minutes.min(remaining);
+        if minutes > 0 {
+            remaining -= minutes;
+            let comment = cfg.meeting.comment.clone();
+            entries.push(entry(meeting, minutes, comment, true));
+        }
+    }
+
+    let mut related: Vec<Candidate> = candidates
+        .iter()
+        .filter(|c| c.commits > 0)
+        .cloned()
+        .collect();
+    if related.is_empty() && remaining > 0 {
+        related = fallback(&candidates, date);
+        if related.is_empty() {
+            warnings.push("No worklog-able issues found for this day".into());
+        } else {
+            warnings.push(
+                "No commits found for this day; time was given to the most recently updated issue(s)"
+                    .into(),
+            );
+        }
+    }
+    for (c, minutes) in allocate(related, remaining, cfg.rounding_minutes) {
+        let comment = if c.comment.is_empty() {
+            cfg.default_comment.clone()
+        } else {
+            c.comment.clone()
+        };
+        entries.push(entry(c, minutes, comment, false));
+    }
+
+    Ok(Draft {
+        date: date.to_string(),
+        prepared_at: Local::now().to_rfc3339(),
+        target_minutes: cfg.day_minutes,
+        already_logged_minutes: already,
+        warnings,
+        entries,
+        auto_send_attempted: false,
+    })
+}
+
+const MAX_COMMIT_LOOKUPS: usize = 60;
+const COMMIT_LOOKUP_PARALLELISM: usize = 6;
+
+fn entry(c: Candidate, minutes: u32, comment: String, meeting: bool) -> Entry {
+    Entry {
+        key: c.key,
+        summary: c.summary,
+        minutes,
+        comment,
+        commits: c.commits,
+        from_jira: true,
+        issue_type: c.issue_type,
+        parent: c.parent,
+        parent_summary: c.parent_summary,
+        meeting,
+        status: EntryStatus::Draft,
+        error: None,
+        note: None,
+    }
+}
+
+/// Builds the candidate JQL from the template.
+pub fn candidate_jql(cfg: &WorklogConfig, date: &str) -> String {
+    let types = cfg
+        .issue_types
+        .iter()
+        .map(|t| format!("\"{}\"", t.trim()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    cfg.jql
+        .replace("{issue_types}", &types)
+        .replace("{date}", date)
+}
+
+async fn jira_candidates(
+    bridge: &RadarBridge<'_>,
+    cfg: &WorklogConfig,
+    date: &str,
+) -> Result<Vec<Candidate>> {
+    let jql = candidate_jql(cfg, date);
+    let data = bridge
+        .read(ReadRequest::JiraSearch {
+            jql: &jql,
+            fields: "summary,status,issuetype,parent,updated",
+            limit: 100,
+        })
+        .await
+        .context("Cannot load worklog issues from Jira")?;
+    Ok(parse_candidates(&data, &cfg.issue_types))
+}
+
+/// Keeps issues whose type is one of `issue_types` (case-insensitive).
+pub fn parse_candidates(data: &serde_json::Value, issue_types: &[String]) -> Vec<Candidate> {
+    let wanted: Vec<String> = issue_types
+        .iter()
+        .map(|t| t.trim().to_lowercase())
+        .collect();
+    data["issues"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|issue| {
+            let key = issue["key"].as_str().filter(|k| valid_issue_key(k))?;
+            let fields = &issue["fields"];
+            let issue_type = fields["issuetype"]["name"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            if !wanted.contains(&issue_type.to_lowercase()) {
+                return None;
+            }
+            Some(Candidate {
+                key: key.to_string(),
+                summary: fields["summary"].as_str().unwrap_or("").to_string(),
+                issue_type,
+                parent: fields["parent"]["key"]
+                    .as_str()
+                    .filter(|k| valid_issue_key(k))
+                    .map(str::to_string),
+                parent_summary: fields["parent"]["fields"]["summary"]
+                    .as_str()
+                    .map(str::to_string),
+                updated: fields["updated"].as_str().unwrap_or("").to_string(),
+                ..Candidate::default()
+            })
+        })
+        .collect()
+}
+
+/// Removes and returns the meeting issue: the configured key, or the most
+/// recently updated candidate of the configured type.
+fn pick_meeting(
+    cfg: &WorklogConfig,
+    candidates: &mut Vec<Candidate>,
+    warnings: &mut Vec<String>,
+) -> Option<Candidate> {
+    if cfg.meeting.minutes == 0 {
+        return None;
+    }
+    if let Some(key) = &cfg.meeting.issue {
+        let found = candidates.iter().position(|c| &c.key == key);
+        return Some(match found {
+            Some(index) => candidates.remove(index),
+            None => Candidate {
+                key: key.clone(),
+                ..Candidate::default()
+            },
+        });
+    }
+    let wanted = cfg.meeting.issue_type.as_deref()?.trim().to_lowercase();
+    let index = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.issue_type.to_lowercase() == wanted)
+        .max_by(|(_, a), (_, b)| a.updated.cmp(&b.updated))
+        .map(|(i, _)| i);
+    match index {
+        Some(index) => Some(candidates.remove(index)),
+        None => {
+            warnings.push(format!(
+                "No open \"{}\" issue found for the meeting entry",
+                cfg.meeting.issue_type.as_deref().unwrap_or("")
+            ));
+            None
+        }
+    }
+}
+
+/// Credits commits on `key` to the candidate with that key, or, when `key` is a
+/// parent, to every candidate under it. A commit is counted once per candidate.
+fn credit(candidates: &mut [Candidate], key: &str, commits: &[(String, String)]) {
+    if commits.is_empty() {
+        return;
+    }
+    let direct = candidates.iter().any(|c| c.key == key);
+    for c in candidates.iter_mut() {
+        let weight = if c.key == key {
+            2
+        } else if !direct && c.parent.as_deref() == Some(key) {
+            1
+        } else {
+            continue;
+        };
+        for (id, subject) in commits {
+            c.add_commit(id, subject, weight);
+        }
+    }
+}
+
+fn authored_by(commit: &serde_json::Value, authors: &[String]) -> bool {
+    if authors.is_empty() {
+        return true;
+    }
+    let name = commit["author"].as_str().unwrap_or("").to_lowercase();
+    let email = commit["author_email"].as_str().unwrap_or("").to_lowercase();
+    authors.iter().any(|a| {
+        let a = a.trim().to_lowercase();
+        !a.is_empty() && (a == name || a == email)
+    })
+}
+
+/// Issues updated on `date`, or else the single most recently updated issue.
+fn fallback(candidates: &[Candidate], date: &str) -> Vec<Candidate> {
+    let today: Vec<Candidate> = candidates
+        .iter()
+        .filter(|c| c.updated.starts_with(date))
+        .cloned()
+        .collect();
+    if !today.is_empty() {
+        return today;
+    }
+    candidates
+        .iter()
+        .max_by(|a, b| a.updated.cmp(&b.updated))
+        .cloned()
+        .into_iter()
+        .collect()
+}
+
+/// `(hash, source ref, subject)` of the configured git user's commits on `day`, across all refs.
+async fn commits_for_day(repo: &Path, day: NaiveDate) -> Result<Vec<(String, String, String)>> {
+    let email = git(repo, &["config", "user.email"], 1024)
+        .await
+        .context("git user.email is not set")?;
+    let email = email.trim();
+    if email.is_empty() {
+        bail!("git user.email is not set");
+    }
+    let next = day.succ_opt().context("Invalid date")?;
+    let author = format!("--author={email}");
+    let since = format!("--since={day} 00:00:00");
+    let until = format!("--until={next} 00:00:00");
+    let out = git(
+        repo,
+        &[
+            "log",
+            "--all",
+            "--source",
+            "--no-merges",
+            "--fixed-strings",
+            &author,
+            &since,
+            &until,
+            "--format=%H%x1f%S%x1f%s",
+        ],
+        COMMIT_OUTPUT_LIMIT,
+    )
+    .await?;
+    let mut seen = std::collections::HashSet::new();
+    Ok(out
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\u{1f}');
+            let hash = parts.next()?;
+            let source = parts.next()?.to_string();
+            let subject = parts.next()?.to_string();
+            seen.insert(hash.to_string())
+                .then_some((hash.to_string(), source, subject))
+        })
+        .collect())
+}
+
+/// Replaces the draft's unsent entries with the user's edits. Sent entries stay as they are.
+pub fn apply_edits(draft: &mut Draft, edits: Vec<EntryEdit>) -> Result<()> {
+    let sent: Vec<Entry> = draft
+        .entries
+        .iter()
+        .filter(|e| e.status == EntryStatus::Sent)
+        .cloned()
+        .collect();
+    let mut entries = sent.clone();
+    for edit in edits {
+        let key = edit.key.trim().to_string();
+        if !valid_issue_key(&key) {
+            bail!("Invalid issue key: {key}");
+        }
+        if edit.minutes > 24 * 60 || edit.comment.len() > 4000 {
+            bail!("Entry for {key} is too long");
+        }
+        if sent.iter().any(|e| e.key == key) {
+            continue;
+        }
+        if entries.iter().any(|e| e.key == key) {
+            bail!("Duplicate entry for {key}");
+        }
+        let previous = draft.entries.iter().find(|e| e.key == key);
+        entries.push(Entry {
+            key: key.clone(),
+            summary: previous.map(|p| p.summary.clone()).unwrap_or_default(),
+            minutes: edit.minutes,
+            comment: edit.comment.trim().to_string(),
+            commits: previous.map_or(0, |p| p.commits),
+            from_jira: previous.is_some_and(|p| p.from_jira),
+            issue_type: previous.map(|p| p.issue_type.clone()).unwrap_or_default(),
+            parent: previous.and_then(|p| p.parent.clone()),
+            parent_summary: previous.and_then(|p| p.parent_summary.clone()),
+            meeting: previous.is_some_and(|p| p.meeting),
+            status: EntryStatus::Draft,
+            error: None,
+            note: None,
+        });
+    }
+    draft.entries = entries;
+    Ok(())
+}
+
+/// Sends every unsent entry with minutes, in order, saving after each one.
+pub async fn send(
+    bridge: &RadarBridge<'_>,
+    cfg: &WorklogConfig,
+    store: &Store,
+    draft: &mut Draft,
+) -> Result<()> {
+    let day = NaiveDate::parse_from_str(&draft.date, "%Y-%m-%d").context("Invalid draft date")?;
+    let mut cursor =
+        NaiveTime::parse_from_str(&cfg.start, "%H:%M").context("Invalid worklog.start")?;
+    let attributes: Vec<(String, String)> = cfg.attributes.clone().into_iter().collect();
+    for index in 0..draft.entries.len() {
+        let entry = draft.entries[index].clone();
+        let start = cursor.format("%H:%M").to_string();
+        cursor = cursor
+            .overflowing_add_signed(chrono::TimeDelta::minutes(i64::from(entry.minutes)))
+            .0;
+        if entry.status == EntryStatus::Sent || entry.minutes == 0 {
+            continue;
+        }
+        let result = match cfg.backend {
+            WorklogBackend::Tempo => {
+                let key = format!("[ted:{}:{}]", draft.date, entry.key);
+                bridge
+                    .write(WriteRequest::TempoWorklogAdd {
+                        issue: &entry.key,
+                        date: &draft.date,
+                        start: &start,
+                        minutes: entry.minutes,
+                        comment: &entry.comment,
+                        attributes: &attributes,
+                        idempotency_key: &key,
+                    })
+                    .await
+            }
+            WorklogBackend::Jira => {
+                let offset = local_offset(day, &start);
+                bridge
+                    .write(WriteRequest::JiraWorklogAdd {
+                        issue: &entry.key,
+                        date: &draft.date,
+                        start: &start,
+                        utc_offset: &offset,
+                        minutes: entry.minutes,
+                        comment: &entry.comment,
+                    })
+                    .await
+            }
+        };
+        let target = &mut draft.entries[index];
+        match result {
+            Ok(data) => {
+                target.status = EntryStatus::Sent;
+                target.error = None;
+                target.note = (data["skipped"] == true)
+                    .then(|| "Already in Tempo; not written again".to_string());
+            }
+            Err(error) => {
+                target.status = EntryStatus::Failed;
+                target.error = Some(format!("{error:#}"));
+            }
+        }
+        store.save(draft)?;
+    }
+    Ok(())
+}
+
+fn local_offset(day: NaiveDate, start: &str) -> String {
+    let time = NaiveTime::parse_from_str(start, "%H:%M").unwrap_or_default();
+    let seconds = Local
+        .from_local_datetime(&day.and_time(time))
+        .earliest()
+        .map_or(0, |dt| dt.offset().local_minus_utc());
+    let sign = if seconds < 0 { '-' } else { '+' };
+    let seconds = seconds.unsigned_abs();
+    format!("{sign}{:02}:{:02}", seconds / 3600, (seconds % 3600) / 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn candidate(key: &str, weight: u32) -> Candidate {
+        Candidate {
+            key: key.into(),
+            weight,
+            ..Candidate::default()
+        }
+    }
+
+    #[test]
+    fn allocation_fills_the_day_in_rounding_steps_by_weight() {
+        let out = allocate(
+            vec![
+                candidate("A-1", 1),
+                candidate("B-1", 4),
+                candidate("C-1", 1),
+            ],
+            480,
+            15,
+        );
+        let minutes: Vec<_> = out.iter().map(|(c, m)| (c.key.as_str(), *m)).collect();
+        assert_eq!(minutes.iter().map(|(_, m)| m).sum::<u32>(), 480);
+        assert_eq!(minutes[0].0, "B-1");
+        assert!(minutes[0].1 > minutes[1].1);
+        assert!(minutes.iter().all(|(_, m)| m % 15 == 0));
+    }
+
+    #[test]
+    fn allocation_drops_light_candidates_when_time_is_short() {
+        let out = allocate(vec![candidate("A-1", 1), candidate("B-1", 3)], 15, 15);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0.key, "B-1");
+        assert!(allocate(vec![candidate("A-1", 1)], 10, 15).is_empty());
+    }
+
+    #[test]
+    fn edits_keep_sent_entries_and_reject_bad_keys() {
+        let mut draft = Draft {
+            date: "2026-12-15".into(),
+            prepared_at: String::new(),
+            target_minutes: 480,
+            already_logged_minutes: 0,
+            warnings: Vec::new(),
+            auto_send_attempted: false,
+            entries: vec![
+                Entry {
+                    key: "A-1".into(),
+                    summary: "Sent".into(),
+                    minutes: 60,
+                    comment: String::new(),
+                    commits: 0,
+                    from_jira: true,
+                    issue_type: String::new(),
+                    parent: None,
+                    parent_summary: None,
+                    meeting: false,
+                    status: EntryStatus::Sent,
+                    error: None,
+                    note: None,
+                },
+                Entry {
+                    key: "B-1".into(),
+                    summary: "Draft".into(),
+                    minutes: 60,
+                    comment: String::new(),
+                    commits: 2,
+                    from_jira: false,
+                    issue_type: String::new(),
+                    parent: None,
+                    parent_summary: None,
+                    meeting: false,
+                    status: EntryStatus::Draft,
+                    error: None,
+                    note: None,
+                },
+            ],
+        };
+        apply_edits(
+            &mut draft,
+            vec![
+                EntryEdit {
+                    key: "A-1".into(),
+                    minutes: 5,
+                    comment: String::new(),
+                },
+                EntryEdit {
+                    key: "B-1".into(),
+                    minutes: 90,
+                    comment: "x".into(),
+                },
+                EntryEdit {
+                    key: "C-1".into(),
+                    minutes: 30,
+                    comment: String::new(),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(draft.entries.len(), 3);
+        assert_eq!(draft.entries[0].minutes, 60);
+        assert_eq!(draft.entries[1].minutes, 90);
+        assert_eq!(draft.entries[1].commits, 2);
+        assert!(
+            apply_edits(
+                &mut draft,
+                vec![EntryEdit {
+                    key: "bad".into(),
+                    minutes: 1,
+                    comment: String::new()
+                }]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn local_offset_is_formatted_with_sign() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let offset = local_offset(day, "09:00");
+        assert_eq!(offset.len(), 6);
+        assert!(offset.starts_with('+') || offset.starts_with('-'));
+    }
+
+    #[test]
+    fn jql_lists_configured_types_and_date() {
+        let cfg = WorklogConfig {
+            issue_types: vec!["Dev Task".into(), "Bugfix Task".into()],
+            ..WorklogConfig::default()
+        };
+        let jql = candidate_jql(&cfg, "2026-12-15");
+        assert!(jql.contains(r#"issuetype in ("Dev Task", "Bugfix Task")"#));
+        assert!(jql.contains(r#"resolved >= "2026-12-15""#));
+    }
+
+    #[test]
+    fn commits_credit_sub_tasks_once_and_parents_spread_to_children() {
+        let mut list = vec![
+            Candidate {
+                key: "A-2".into(),
+                parent: Some("A-1".into()),
+                ..Candidate::default()
+            },
+            Candidate {
+                key: "A-3".into(),
+                parent: Some("A-1".into()),
+                ..Candidate::default()
+            },
+        ];
+        let commit = vec![("h1".to_string(), "A-2 work".to_string())];
+        credit(&mut list, "A-2", &commit);
+        credit(&mut list, "A-2", &commit);
+        credit(&mut list, "A-1", &[("h2".into(), "A-1 story".into())]);
+        assert_eq!((list[0].commits, list[0].weight), (2, 3));
+        assert_eq!((list[1].commits, list[1].weight), (1, 1));
+        assert_eq!(list[0].comment, "A-2 work; A-1 story");
+    }
+
+    #[test]
+    fn fallback_prefers_issues_updated_that_day() {
+        let c = |key: &str, updated: &str| Candidate {
+            key: key.into(),
+            updated: updated.into(),
+            ..Candidate::default()
+        };
+        let list = vec![c("A-1", "2026-12-10T10:00"), c("A-2", "2026-12-14T10:00")];
+        assert_eq!(fallback(&list, "2026-12-15")[0].key, "A-2");
+        let list = vec![c("A-1", "2026-12-15T10:00"), c("A-2", "2026-12-15T11:00")];
+        assert_eq!(fallback(&list, "2026-12-15").len(), 2);
+        assert_eq!(format_minutes(90), "1s 30dk");
+        assert_eq!(format_minutes(480), "8s");
+    }
+}

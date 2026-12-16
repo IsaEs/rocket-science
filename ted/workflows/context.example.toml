@@ -1,0 +1,31 @@
+version = 1
+id = "pr-context"
+
+[[triggers]]
+type = "cli"
+command = "context"
+
+[[steps]]
+id = "diff"
+action = { type = "radar", argv = ["bb", "diff", "--project", "${inputs.project}", "--repo", "${inputs.repo}", "--pr", "${inputs.pr}"] }
+
+[[steps]]
+id = "pr"
+action = { type = "radar", argv = ["bb", "view-pr", "--project", "${inputs.project}", "--repo", "${inputs.repo}", "--pr", "${inputs.pr}"] }
+
+[[steps]]
+id = "activities"
+action = { type = "radar", argv = ["bb", "pr-comments", "--project", "${inputs.project}", "--repo", "${inputs.repo}", "--pr", "${inputs.pr}"] }
+
+[[steps]]
+id = "issue"
+action = { type = "radar", argv = ["jira", "view", "${inputs.issue}"] }
+
+[[steps]]
+id = "story"
+needs = ["issue"]
+action = { type = "radar", argv = ["jira", "view", "${steps.issue./fields/parent/key}"] }
+
+[[steps]]
+id = "document"
+action = { type = "radar", argv = ["confluence", "read", "${inputs.page}"] }

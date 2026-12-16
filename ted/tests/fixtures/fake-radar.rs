@@ -1,0 +1,137 @@
+use std::{env, fs, process, thread, time::Duration};
+
+fn main() {
+    let args: Vec<_> = env::args().skip(1).collect();
+    assert_eq!(&args[..2], &["--json", "--fresh"]);
+    fs::write("executed", "yes").unwrap();
+    let key = args.last().unwrap().as_str();
+    if args.iter().any(|arg| arg == "live") {
+        let rest: Vec<_> = args.iter().skip_while(|arg| *arg != "live").skip(1).cloned().collect();
+        if !rest.is_empty() {
+            fs::write("live-write", rest.join(" ")).unwrap();
+        }
+        println!(r#"{{"path":"live.toml","services":{{"order":"origin/release/DEMO-1"}}}}"#);
+        return;
+    }
+    if args.iter().any(|arg| arg == "graylog") {
+        assert!(args.iter().any(|arg| arg.starts_with("--query=")));
+        fs::write("graylog-args", args.join(" ")).unwrap();
+        if args.windows(2).any(|p| p == ["--stream-id", "bad"]) {
+            eprintln!("stream not found");
+            process::exit(1);
+        }
+        let second = args.windows(2).any(|p| p == ["--stream-id", "s2"]);
+        if second {
+            println!(r#"{{"messages":[{{"message":{{"_id":"m2","timestamp":"2026-12-15T10:00:01.000Z","trxId":"T1","logType":"feResponse","methodName":"/order"}}}},{{"message":{{"_id":"m1","timestamp":"2026-12-15T10:00:00.000Z","trxId":"T1","logType":"feRequest","methodName":"/order"}}}}]}}"#);
+        } else {
+            println!(r#"{{"messages":[{{"message":{{"_id":"m1","timestamp":"2026-12-15T10:00:00.000Z","trxId":"T1","logType":"feRequest","methodName":"/order"}}}}]}}"#);
+        }
+        return;
+    }
+    if args.iter().any(|arg| arg == "dashboard-prs") {
+        let role = args.windows(2).find(|p| p[0] == "--role").map(|p| p[1].clone()).unwrap();
+        let title = if role == "reviewer" { "DEMO-1 add coupon" } else { "DEMO-7 timeout" };
+        println!(r#"{{"values":[{{"id":42,"title":"{title}","updatedDate":1765800000000,"fromRef":{{"displayId":"feature/DEMO-1-coupon","latestCommit":"0123456789abcdef0123456789abcdef01234567"}},"toRef":{{"displayId":"release/r1","repository":{{"slug":"coupon-svc","project":{{"key":"DEMO"}}}}}},"author":{{"user":{{"displayName":"Dev"}}}},"reviewers":[{{"approved":true}},{{"approved":false}}],"links":{{"self":[{{"href":"https://bitbucket.example/pr/42"}}]}}}}]}}"#);
+        return;
+    }
+    if args.iter().any(|arg| arg == "sonar") {
+        fs::write("sonar-args", args.join(" ")).unwrap();
+        println!(r#"{{"project":"sample","quality_gate":{{"status":"OK"}},"measures":[]}}"#);
+        return;
+    }
+    if args.iter().any(|arg| arg == "comment-pr" || arg == "review-status") {
+        fs::write("bb-write", args.join(" ")).unwrap();
+        println!(r#"{{"id":1}}"#);
+        return;
+    }
+    if args.iter().any(|arg| arg == "view-pr") && args.windows(2).any(|p| p == ["--repo", "coupon-svc"]) {
+        println!(r#"{{"pull_request":{{"id":42,"state":"OPEN","title":"DEMO-1 add coupon","description":"Adds coupon limit","fromRef":{{"displayId":"feature/DEMO-1-coupon","latestCommit":"0123456789abcdef0123456789abcdef01234567"}},"toRef":{{"displayId":"release/r1","repository":{{"slug":"coupon-svc","project":{{"key":"DEMO"}}}}}},"reviewers":[]}},"changes":[{{"type":"MODIFY","path":{{"toString":"src/main/resources/application.yml"}}}}]}}"#);
+        return;
+    }
+    if args.iter().any(|arg| arg == "diff") && args.windows(2).any(|p| p == ["--repo", "coupon-svc"]) {
+        println!(r#"{{"diffs":[{{"destination":{{"toString":"src/main/resources/application.yml"}},"hunks":[{{"segments":[{{"type":"CONTEXT","lines":[{{"source":1,"destination":1,"line":"coupon:"}}]}},{{"type":"ADDED","lines":[{{"source":1,"destination":2,"line":"  max: 250"}}]}}]}}]}}]}}"#);
+        return;
+    }
+    if args.iter().any(|arg| arg == "confluence") {
+        if key == "999" {
+            println!(r#"{{"id":"999","body":{{}}}}"#);
+        } else {
+            println!(r#"{{"id":"{key}","body":{{"storage":{{"value":"Example"}}}}}}"#);
+        }
+        return;
+    }
+    if args.iter().any(|arg| arg == "jira") && args.iter().any(|arg| arg == "commits") {
+        let commits = match key {
+            "DEMO-3" => r#"[{"id":"c1","author":"Dev","message":"DEMO-3 add endpoint","timestamp":"2026-12-15T10:00:00.000+0300"}]"#,
+            "DEMO-1" => r#"[{"repository":"order","id":"c2","author":"Dev","message":"DEMO-1 refactor","timestamp":"2026-12-15T11:00:00.000+0300"},{"id":"c3","author":"Other","message":"DEMO-1 other","timestamp":"2026-12-15T12:00:00.000+0300"}]"#,
+            _ => "[]",
+        };
+        println!(r#"{{"issue":"{key}","commits":{commits}}}"#);
+        return;
+    }
+    if args.first().map(String::as_str) == Some("--json") && args.iter().any(|arg| arg == "search") {
+        assert!(args.windows(2).any(|p| p[0] == "--jql"));
+        let parent = r#"{"key":"DEMO-1","fields":{"summary":"Parent","status":{"name":"In Progress"}}}"#;
+        println!(
+            r#"{{"issues":[{{"key":"DEMO-1","fields":{{"summary":"Parent","status":{{"name":"In Progress"}},"issuetype":{{"name":"Story","subtask":false}}}}}},{{"key":"DEMO-3","fields":{{"summary":"Child","updated":"2026-12-14T09:00:00.000+0300","status":{{"name":"Open"}},"issuetype":{{"name":"Dev Task","subtask":true}},"parent":{parent}}}}},{{"key":"DEMO-5","fields":{{"summary":"Child 2","updated":"2026-12-10T09:00:00.000+0300","status":{{"name":"Open"}},"issuetype":{{"name":"Dev Task","subtask":true}},"parent":{parent}}}}},{{"key":"DEMO-9","fields":{{"summary":"Meetings","updated":"2026-12-01T09:00:00.000+0300","status":{{"name":"Open"}},"issuetype":{{"name":"Ops Task","subtask":true}},"parent":{{"key":"DEMO-8","fields":{{"summary":"Operations","status":{{"name":"Open"}}}}}}}}}}]}}"#
+        );
+        return;
+    }
+    if args.iter().any(|arg| arg == "tempo") {
+        if args.iter().any(|arg| arg == "worklogs") {
+            println!(r#"{{"total_seconds":3600,"worklogs":[{{"issue":{{"key":"DEMO-1"}},"timeSpentSeconds":3600}}]}}"#);
+        } else {
+            assert!(args.iter().any(|arg| arg == "worklog-add"));
+            assert!(args.windows(2).any(|p| p[0] == "--idempotency-key" && p[1].starts_with("[ted:")));
+            fs::write("worklog-add", args.join(" ")).unwrap();
+            println!(r#"{{"tempoWorklogId":1,"issue":{{"key":"{key}"}}}}"#);
+        }
+        return;
+    }
+    if args.iter().any(|arg| arg == "bb") {
+        if args.iter().any(|arg| arg == "builds") {
+            let scenario = fs::read_to_string("build-scenario").unwrap_or_default();
+            if scenario == "partial" {
+                println!(r#"{{"values":[{{"key":"example-build","state":"SUCCESSFUL"}}],"isLastPage":false}}"#);
+            } else if scenario == "failed" {
+                println!(r#"{{"values":[{{"key":"example-build","state":"FAILED"}}],"isLastPage":true}}"#);
+            } else {
+                println!(r#"{{"values":[{{"key":"example-build","state":"SUCCESSFUL","updatedDate":123}}],"isLastPage":true}}"#);
+            }
+            return;
+        }
+        assert!(args.windows(2).any(|p| p == ["--project", "EXAMPLE"] || p == ["--project", "DEMO"]));
+        assert!(args.windows(2).any(|p| p == ["--pr", "42"]));
+        let invalid = args.windows(2).any(|p| p == ["--repo", "bad"]);
+        if args.iter().any(|arg| arg == "view-pr") {
+            if invalid {
+                println!(r#"{{"pull_request":{{"id":43}},"changes":[]}}"#);
+            } else {
+                let changed = args.windows(2).any(|p| p == ["--repo", "changing"]);
+                let second = fs::read_to_string("pr-count").is_ok();
+                if changed { fs::write("pr-count", "1").unwrap(); }
+                let commit = if changed && second { "1111111111111111111111111111111111111111" } else { "0123456789abcdef0123456789abcdef01234567" };
+                println!(r#"{{"pull_request":{{"id":42,"state":"OPEN","fromRef":{{"latestCommit":"{commit}"}},"toRef":{{"latestCommit":"1111111111111111111111111111111111111111"}}}},"changes":[]}}"#);
+            }
+        } else if args.iter().any(|arg| arg == "pr-comments") {
+            if invalid {
+                println!(r#"{{"activities":{{}}}}"#);
+            } else {
+                println!(r#"{{"activities":[]}}"#);
+            }
+        } else {
+            println!(r#"{{"diffs":[]}}"#);
+        }
+        return;
+    }
+    match key {
+        "ERROR-1" => { eprintln!("simulated radar error"); process::exit(7); }
+        "INVALID-1" => println!("invalid JSON"),
+        "MISMATCH-1" => println!(r#"{{"key":"OTHER-1","fields":{{}}}}"#),
+        "LONG-1" => println!("{}", "x".repeat(4096)),
+        "STDERR-1" => eprintln!("{}", "x".repeat(70 * 1024)),
+        "SLOW-1" => thread::sleep(Duration::from_secs(3)),
+        "MISSING-1" => println!(r#"{{"key":"MISSING-1","fields":{{}}}}"#),
+        _ => println!(r#"{{"key":"{key}","fields":{{"summary":"Example","parent":{{"key":"DEMO-2"}},"customfield_12345":"0123456789abcdef0123456789abcdef01234567"}}}}"#),
+    }
+}

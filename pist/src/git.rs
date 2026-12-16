@@ -1,0 +1,440 @@
+//! Yerel repo işlemleri: sürüm (tag/branch) listesi, canlı kopyası ve mevcut worktree'ler.
+//! Kullanıcının reposuna yazan tek işlem `fetch`.
+
+use crate::config::{err, Config, Sort, Versions};
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn run(repo: &Path, args: &[&OsStr]) -> io::Result<String> {
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        // Pencereden çalışırken şifre sorusu cevapsız kalıp asılı durmasın.
+        .env("GIT_TERMINAL_PROMPT", "0");
+    crate::runner::hide_window(&mut command);
+    let output = command
+        .output()
+        .map_err(|e| err(format!("git çalıştırılamadı: {e}")))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        Err(err(format!(
+            "git ({}): {}",
+            repo.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )))
+    }
+}
+
+macro_rules! git {
+    ($repo:expr, $($arg:expr),+) => {
+        run($repo, &[$(AsRef::<OsStr>::as_ref($arg)),+])
+    };
+}
+
+/// Git'e argüman olarak verilebilecek bir tag/branch adı mı?
+pub fn is_ref(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with(['-', '/', '.'])
+        && !value.contains("..")
+        && value
+            .chars()
+            .all(|c| c.is_alphanumeric() || "-_./".contains(c))
+}
+
+/// Çalıştırılabilecek sürümler, zamana göre. `prefix` yoksa tag'ler ve ana branch'ler.
+pub fn versions(repo: &Path, rules: &Versions) -> io::Result<Vec<String>> {
+    let sort = match rules.sort {
+        Sort::Newest => "--sort=-creatordate",
+        Sort::Oldest => "--sort=creatordate",
+    };
+    let refs = git!(
+        repo,
+        "for-each-ref",
+        sort,
+        "--format=%(refname)",
+        "refs/tags",
+        "refs/heads",
+        "refs/remotes/origin"
+    )?;
+    let prefix = rules.prefix.as_deref().map(|p| p.trim_end_matches('*'));
+    let wanted = |name: &str, branch: bool| match prefix {
+        Some(prefix) => name.starts_with(prefix),
+        None => {
+            !branch || matches!(name, "main" | "master" | "develop") || name.starts_with("release")
+        }
+    };
+    let remote: BTreeSet<&str> = refs
+        .lines()
+        .filter_map(|r| r.strip_prefix("refs/remotes/origin/"))
+        .collect();
+    let found = refs.lines().filter_map(|full| {
+        if let Some(tag) = full.strip_prefix("refs/tags/") {
+            wanted(tag, false).then(|| tag.to_string())
+        } else if let Some(branch) = full.strip_prefix("refs/heads/") {
+            // origin'deki karşılığı varsa o gösterilir: yerel kopya eski kalmış olabilir.
+            (wanted(branch, true) && !remote.contains(branch)).then(|| branch.to_string())
+        } else {
+            let branch = full.strip_prefix("refs/remotes/origin/")?;
+            (branch != "HEAD" && wanted(branch, true)).then(|| format!("origin/{branch}"))
+        }
+    });
+    Ok(found.filter(|r| is_ref(r)).collect())
+}
+
+pub fn commit(repo: &Path, reference: &str) -> io::Result<String> {
+    if !is_ref(reference) {
+        return Err(err(format!("geçersiz sürüm adı: {reference}")));
+    }
+    let spec = format!("{reference}^{{commit}}");
+    git!(repo, "rev-parse", "--verify", &spec)
+        .map(|out| out.trim().to_string())
+        .map_err(|_| err(format!("'{reference}' bu repoda yok: {}", repo.display())))
+}
+
+pub fn fetch(repo: &Path) -> io::Result<()> {
+    git!(repo, "fetch", "--tags", "--quiet").map(drop)
+}
+
+/// Canlı sürümü build etmek için ayrı bir klon açar; nesneler repodan paylaşılır ve
+/// kullanıcının worktree listesine bir şey eklenmez.
+pub fn clone_at(repo: &Path, dir: &Path, commit: &str) -> io::Result<()> {
+    // Yarıda kalan kopya hazır sayılmasın: yana klonla, bitince adını ver.
+    let part = dir.with_extension("part");
+    if part.exists() {
+        std::fs::remove_dir_all(&part)?;
+    }
+    git!(
+        repo,
+        "clone",
+        "--quiet",
+        "--no-checkout",
+        "--shared",
+        ".",
+        &part
+    )?;
+    git!(&part, "checkout", "--quiet", "--detach", commit)?;
+    std::fs::rename(&part, dir)
+}
+
+/// (klasör, branch) listesi; branch'siz olanlar atlanır.
+fn worktrees(repo: &Path) -> io::Result<Vec<(PathBuf, String)>> {
+    let list = git!(repo, "worktree", "list", "--porcelain")?;
+    let mut found = Vec::new();
+    let mut path = None;
+    for line in list.lines() {
+        if let Some(value) = line.strip_prefix("worktree ") {
+            path = Some(PathBuf::from(value));
+        } else if let Some(branch) = line.strip_prefix("branch refs/heads/") {
+            if let Some(path) = path.take() {
+                found.push((path, branch.to_string()));
+            }
+        }
+    }
+    Ok(found)
+}
+
+pub fn current_branch(dir: &Path) -> Option<String> {
+    let name = git!(dir, "rev-parse", "--abbrev-ref", "HEAD").ok()?;
+    Some(name.trim().to_string())
+}
+
+/// "PROJ-12", "feature/PROJ-12-sepet" içinde geçer ama "feature/PROJ-123" içinde geçmez.
+fn mentions(branch: &str, profile: &str) -> bool {
+    let (branch, profile) = (branch.to_lowercase(), profile.to_lowercase());
+    branch.match_indices(&profile).any(|(at, found)| {
+        let before = branch[..at].chars().next_back();
+        let after = branch[at + found.len()..].chars().next();
+        ![before, after]
+            .iter()
+            .any(|c| c.is_some_and(char::is_alphanumeric))
+    })
+}
+
+/// Profilin bu repo için worktree'si: önce `.worktrees/<profil>/<ad>`, yoksa adında
+/// profil geçen tek worktree (elle başka yere açılmış olabilir).
+pub fn feature_dir(
+    config: &Config,
+    profile: &str,
+    id: &str,
+    repo: &Path,
+) -> io::Result<Option<PathBuf>> {
+    let conventional = config.worktree(profile, id);
+    if conventional.is_dir() {
+        return Ok(Some(conventional));
+    }
+    if !repo.is_dir() {
+        return Ok(None);
+    }
+    let mut matches: Vec<PathBuf> = worktrees(repo)?
+        .into_iter()
+        .filter(|(dir, branch)| mentions(branch, profile) && dir.is_dir())
+        .map(|(dir, _)| dir)
+        .collect();
+    if matches.len() > 1 {
+        return Err(err(format!(
+            "'{profile}' için birden fazla worktree var: {matches:?}"
+        )));
+    }
+    Ok(matches.pop())
+}
+
+/// `pist worktree` sonucu.
+#[derive(Debug, serde::Serialize)]
+pub struct Prepared {
+    pub dir: PathBuf,
+    pub branch: String,
+    /// "found": zaten vardı, "existing": var olan branch açıldı, "new": yeni branch.
+    pub how: &'static str,
+}
+
+/// Profil için servisin (veya kütüphanenin) worktree'sini `.worktrees/<profil>/<ad>` altına
+/// açar. Adında profil geçen bir branch varsa (yerelde veya origin'de) o kullanılır, yoksa
+/// base'ten `[worktree] branch` adıyla yeni branch açılır. Zaten varsa dokunmaz.
+pub fn prepare(config: &Config, profile: &str, id: &str) -> io::Result<Prepared> {
+    let repo = config.repo(id);
+    if let Some(dir) = feature_dir(config, profile, id, &repo)? {
+        let branch = current_branch(&dir).unwrap_or_default();
+        return Ok(Prepared {
+            dir,
+            branch,
+            how: "found",
+        });
+    }
+    if !repo.is_dir() {
+        return Err(err(format!("repo yok: {}", repo.display())));
+    }
+    // Uzaktaki branch'ler ve güncel base için; ağ yoksa yereldekilerle devam edilir.
+    let _ = git!(&repo, "fetch", "--quiet", "origin");
+    let dir = config.worktree(profile, id);
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let refs = git!(
+        &repo,
+        "for-each-ref",
+        "--format=%(refname)",
+        "refs/heads",
+        "refs/remotes/origin"
+    )?;
+    let mut local = BTreeSet::new();
+    let mut names = BTreeSet::new();
+    for full in refs.lines() {
+        let (name, is_local) = match full.strip_prefix("refs/heads/") {
+            Some(name) => (name, true),
+            None => match full.strip_prefix("refs/remotes/origin/") {
+                Some(name) => (name, false),
+                None => continue,
+            },
+        };
+        if name != "HEAD" && mentions(name, profile) && is_ref(name) {
+            names.insert(name.to_string());
+            if is_local {
+                local.insert(name.to_string());
+            }
+        }
+    }
+    if names.len() > 1 {
+        return Err(err(format!(
+            "{id}: adında '{profile}' geçen birden fazla branch var: {names:?}; birini silin veya worktree'yi elle açın"
+        )));
+    }
+    let (branch, how) = match names.pop_first() {
+        Some(name) if local.contains(&name) => {
+            git!(&repo, "worktree", "add", "--quiet", &dir, &name)?;
+            (name, "existing")
+        }
+        Some(name) => {
+            let remote = format!("origin/{name}");
+            git!(&repo, "worktree", "add", "--quiet", "--track", "-b", &name, &dir, &remote)?;
+            (name, "existing")
+        }
+        None => {
+            let name = config.branch(profile);
+            let base = match config.base(id) {
+                Some(base) => base.to_string(),
+                None => default_base(&repo),
+            };
+            for value in [&name, &base] {
+                if !is_ref(value) {
+                    return Err(err(format!("geçersiz branch adı: {value}")));
+                }
+            }
+            git!(
+                &repo,
+                "worktree",
+                "add",
+                "--quiet",
+                "--no-track",
+                "-b",
+                &name,
+                &dir,
+                &base
+            )?;
+            (name, "new")
+        }
+    };
+    Ok(Prepared { dir, branch, how })
+}
+
+/// Base yazılmadıysa origin'in varsayılan branch'i, o da yoksa repodaki açık hal.
+fn default_base(repo: &Path) -> String {
+    let remote = git!(repo, "rev-parse", "--verify", "--quiet", "origin/HEAD");
+    if remote.is_ok() {
+        "origin/HEAD"
+    } else {
+        "HEAD"
+    }
+    .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ticket_numbers_do_not_match_longer_ones() {
+        assert!(mentions("feature/PROJ-12-sepet", "proj-12"));
+        assert!(mentions("PROJ-12", "PROJ-12"));
+        assert!(!mentions("feature/PROJ-123", "PROJ-12"));
+        assert!(!mentions("feature/XPROJ-12", "PROJ-12"));
+    }
+
+    #[test]
+    fn filters_by_prefix_and_sorts_by_time() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let repo = std::env::temp_dir().join(format!("pist-refs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(&repo).unwrap();
+        let at = |date: &str, args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["-c", "user.email=t@example.com", "-c", "user.name=t"])
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .env("GIT_COMMITTER_DATE", date)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        let commit = ["commit", "-q", "--allow-empty", "-m", "x"];
+        at("2026-01-01T00:00:00Z", &["init", "-q", "-b", "main"]);
+        at("2026-01-01T00:00:00Z", &commit);
+        // Adı büyük ama eski olan sürüm: sıralama ada göre olsaydı başa geçerdi.
+        at("2026-01-01T00:00:00Z", &["branch", "release/9"]);
+        at("2026-02-01T00:00:00Z", &commit);
+        at("2026-02-01T00:00:00Z", &["branch", "release/10"]);
+        at("2026-02-01T00:00:00Z", &["tag", "v1"]);
+        at(
+            "2026-02-01T00:00:00Z",
+            &["update-ref", "refs/remotes/origin/release/10", "HEAD"],
+        );
+
+        let mut rules = Versions {
+            prefix: Some("release/*".into()),
+            sort: Sort::Newest,
+        };
+        assert_eq!(
+            versions(&repo, &rules).unwrap(),
+            ["origin/release/10", "release/9"]
+        );
+        rules.sort = Sort::Oldest;
+        assert_eq!(
+            versions(&repo, &rules).unwrap(),
+            ["release/9", "origin/release/10"]
+        );
+        let all = versions(&repo, &Versions::default()).unwrap();
+        assert!(all.contains(&"v1".to_string()) && all.contains(&"main".to_string()));
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn prepares_new_or_existing_branches() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("pist-prepare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let origin = root.join("origin");
+        std::fs::create_dir_all(&origin).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let ok = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.email=t@example.com", "-c", "user.name=t"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&origin, &["init", "-q", "-b", "develop"]);
+        git(&origin, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        git(&origin, &["branch", "feature/PROJ-2-cart"]);
+        let repos = root.join("work/repos");
+        std::fs::create_dir_all(&repos).unwrap();
+        git(&repos, &["clone", "-q", origin.to_str().unwrap(), "shop"]);
+        let config = Config::parse(&format!(
+            "workspace = '{}'\n[services.shop]\nport = 1\n",
+            root.join("work").display()
+        ))
+        .unwrap();
+
+        let made = prepare(&config, "PROJ-1", "shop").unwrap();
+        assert_eq!((made.branch.as_str(), made.how), ("feature/PROJ-1", "new"));
+        assert_eq!(made.dir, config.worktree("PROJ-1", "shop"));
+        assert!(made.dir.join(".git").exists());
+        let again = prepare(&config, "PROJ-1", "shop").unwrap();
+        assert_eq!(again.how, "found");
+
+        // Bitbucket'ta açılmış branch kullanılır, yenisi açılmaz.
+        let remote = prepare(&config, "PROJ-2", "shop").unwrap();
+        assert_eq!(
+            (remote.branch.as_str(), remote.how),
+            ("feature/PROJ-2-cart", "existing")
+        );
+        let upstream = Command::new("git")
+            .arg("-C")
+            .arg(&remote.dir)
+            .args(["rev-parse", "--abbrev-ref", "@{u}"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&upstream.stdout).trim(),
+            "origin/feature/PROJ-2-cart"
+        );
+
+        let named = Config::parse(&format!(
+            "workspace = '{}'\n[worktree]\nbranch = 'bugfix/{{profile}}'\nbase = 'origin/develop'\n[services.shop]\nport = 1\n",
+            root.join("work").display()
+        ))
+        .unwrap();
+        assert_eq!(
+            prepare(&named, "PROJ-3", "shop").unwrap().branch,
+            "bugfix/PROJ-3"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn refuses_option_like_refs() {
+        assert!(is_ref("origin/release-1.2"));
+        for bad in ["-x", "--upload-pack=x", "a..b", "a b", ""] {
+            assert!(!is_ref(bad), "{bad}");
+        }
+    }
+}

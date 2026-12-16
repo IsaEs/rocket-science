@@ -1,0 +1,20 @@
+# Example schema only; TED does not execute workflows yet.
+version = 1
+id = "pr-review"
+
+[[triggers]]
+type = "cli"
+command = "review"
+
+[[steps]]
+id = "diff"
+action = { type = "radar", argv = ["bb", "diff", "--project", "${inputs.project}", "--repo", "${inputs.repo}", "--pr", "${inputs.pr}"] }
+
+[[steps]]
+id = "jira"
+action = { type = "radar", argv = ["jira", "view", "${inputs.issue}"] }
+
+[[steps]]
+id = "draft"
+needs = ["diff", "jira"]
+action = { type = "review-draft" }

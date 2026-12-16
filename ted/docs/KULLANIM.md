@@ -1,0 +1,471 @@
+# TED kullanım kılavuzu
+
+TED bir ön sürümdür. CLI, konfigürasyon doğrulaması, salt-okunur workflow ve
+yerel PR politikası değerlendirmesi sunar. Radar ayrı bir programdır;
+Copilot/Claude oturumları da ayrı CLI araçlarıyla yürütülür. TED dış sisteme
+yalnız worklog yazar (bölüm 12); gerçek PR review yapmaz. Bu kılavuz
+v0.3.0 kaynak ve binary'sini anlatır; PR ayrıntısı, aktivite, diff, release
+envanteri, Story hazırlığı ve deployment karşılaştırması v0.1.1'de yoktur.
+
+## 1. Kurulum
+
+GitHub sürümünden işletim sisteminize uygun TED binary'sini indirin. Windows
+binary'sini `ted.exe` olarak yeniden adlandırın ve PATH'e ekleyin. macOS/Linux'ta
+binary'yi `ted` olarak adlandırıp yürütme izni verin:
+
+```sh
+chmod +x ./ted
+./ted --version
+./ted --help
+```
+
+Komut örneklerinde `ted` PATH'te varsayılır; Windows PowerShell'de aynı klasörde
+`.\ted.exe`, macOS/Linux'ta `./ted` kullanabilirsiniz. Kaynaktan derlemek için
+Rust toolchain kurulu olmalıdır:
+
+```sh
+git clone https://github.com/IsaEs/rocket-science.git
+cd rocket-science/ted
+cargo build --release --locked
+```
+
+Çıktı `target/release/ted` veya Windows'ta `target\release\ted.exe` olur.
+Örnek config ve workflow dosyaları binary'ye gömülmez; kaynak reposundan alın.
+
+## 2. Radar ve TED yapılandırması
+
+Radar'ı ayrıca kurun. Radar ayarları ve tokenları TED konfigürasyonundan
+ayrıdır. `radar init` ile ayar şablonunu oluşturun, profil ve bağlantıları
+düzenleyin; tokenları Radar'ın belgelenmiş ortam değişkenleriyle sağlayın.
+`radar doctor` ile ayarları kontrol edin. `--cwd`, radar'ın yerel
+`settings.json` arayacağı dizindir; dosya orada yoksa radar kendi global ayar
+arama kuralını uygular. Yanlış profile veya sunucuya bağlanmamak için kontrol
+edin. Özel URL ve tokenları örnek dosyalara veya Git'e koymayın.
+
+Repo kökünden `ted.example.toml` dosyasını `ted.toml` olarak kopyalayın:
+
+```sh
+cp ted.example.toml ted.toml
+ted config validate ted.toml
+```
+
+PowerShell: `Copy-Item ted.example.toml ted.toml`. `[radar].executable`
+PATH'teki `radar`/`radar.exe` veya mutlak binary yolu olabilir. Göreli binary
+yolu radar'ın `--cwd` dizinine göre çözülür. Windows yolunda TOML için örneğin
+`executable = 'C:\tools\radar.exe'` kullanın. `timeout_seconds` 1–600,
+`max_output_bytes` 1–67108864 aralığındadır; `no_daemon = true` radar IPC'sini
+atlar. `workflows.directory` boş olamaz, ancak mevcut sürümde workflow keşfi
+yapılmaz; dosya yolu açıkça verilir. Doğrulama binary varlığını ve bağlantıyı
+test etmez.
+
+PR ayrıntıları ve aktiviteleri için `bb view-pr` ve `bb pr-comments` destekleyen
+radar kaynak derlemesi gerekir; radar 0.2.0 yayınlanmış binary'si bunlardan
+öncedir. Parent kullanan örnek ayrıca `jira view` yanıtında `fields.parent` gerektirir.
+Story ve deployment komutları `jira view --extra-fields` desteği gerektirir;
+bu iki Radar değişikliği için v0.4.1 veya daha yeni sürüm kullanın.
+Radar sürümünü ve `radar bb --help` çıktısını kontrol edin.
+
+## 3. Tekil okumalar
+
+Örneklerdeki kimlikleri ve yolu kendi ortamınıza göre değiştirin:
+
+```sh
+ted radar --config ted.toml --cwd /path/to/radar-settings jira-issue DEMO-1
+ted radar --config ted.toml --cwd /path/to/radar-settings confluence-page 42
+ted radar --config ted.toml --cwd /path/to/radar-settings bb-diff DEMO sample 42
+ted radar --config ted.toml --cwd /path/to/radar-settings bb-pr DEMO sample 42
+ted radar --config ted.toml --cwd /path/to/radar-settings bb-activities DEMO sample 42
+```
+
+Radar shell üzerinden çalıştırılmaz; TED `--json --fresh` kullanır. PR sonucu
+`pull_request` ve `changes`, aktivite sonucu `activities` içerir. Aktiviteler
+radar'ın döndürdüğü ham olaylardır, yalnız açık yorumlar olarak filtrelenmez.
+Diff'in tamamlandığı veya anlık görüntülerin aynı commit'e ait olduğu garanti
+edilmez. Radar PR değişiklik ve aktivitelerini en fazla 2.000 kayıtla sınırlar;
+eksik sayfalama bilgisini de tam sonuç gibi döndürebilir. TED bu listelerin
+eksiksizliğini doğrulamaz; karar veya review için tam bağlam kabul etmeyin.
+İşlem hataları stderr ve sıfır olmayan exit code ile bildirilir.
+
+## 4. Workflow çalıştırma ve düzenleme
+
+Örnek değerleri `examples/workflow-inputs.json` dosyasından inceleyin;
+gerçek girdileri Git dışında özel bir dosyada oluşturun. Şema örneği:
+
+```json
+{"project":"DEMO","repo":"sample","pr":42,"issue":"DEMO-1","page":"42"}
+```
+
+Proje ve PR yer tutucudur. Issue'nun bir parent'ı olmalı ve Confluence sayfa ID'si
+açıkça verilmelidir. Ardından:
+
+```sh
+ted workflow validate workflows/context.example.toml
+ted workflow run workflows/context.example.toml --config ted.toml \
+  --inputs /path/to/private-inputs.json --trigger context \
+  --cwd /path/to/radar-settings
+```
+
+PowerShell'de komutu tek satırda yazın. `validate` yalnız yapı ve DAG'ı
+denetler; eylemin uygulanmış olduğunu veya dış sisteme erişimi doğrulamaz.
+Örneğin `pr-review.example.toml` doğrulanabilir ama `review-draft`
+uygulanmadığından çalıştırılamaz.
+
+Kendi TOML workflow'unuzu oluşturabilirsiniz:
+
+```toml
+version = 1
+id = "my-context"
+[[triggers]]
+type = "cli"
+command = "context"
+[[steps]]
+id = "task"
+action = { type = "radar", argv = ["jira", "view", "${inputs.issue}"] }
+[[steps]]
+id = "parent"
+needs = ["task"]
+action = { type = "radar", argv = ["jira", "view", "${steps.task./fields/parent/key}"] }
+```
+
+Desteklenen tam komut şekilleri `jira view KEY`, `confluence read ID` ve
+`bb diff|view-pr|pr-comments --project PROJECT --repo REPO --pr NUMBER`'dır.
+Ayrıca `type = "git-diff"` adımı `repo`, `base`, `head` alanlarıyla yerel
+commit diff'i üretir; örnek için `workflows/commit-diff.example.toml` dosyasına
+bakın. Göreli repo yolu TED'in başlatıldığı dizine göredir, radar `--cwd`
+dizinine değil. Yalnız bu salt-okunur işlemler çalıştırılır. Bağımlılıklar `needs` ile
+tanımlanır; adımlar seri yürütülür, ilk hata çalışmayı durdurur. Bir
+argümanın tamamı `${inputs.name}` veya `${steps.id./json/pointer}` olabilir.
+Adım referansı doğrudan `needs` gerektirir; değer string, sayı veya boolean
+olmalıdır. JSON pointer `~0` ve `~1` kaçışlarını kullanır.
+
+Çıktı `workflow`, `trigger` ve sırayla `steps` (`id`, `output`) içeren JSON'dur.
+TED sonucu otomatik kaydetmez. Yönlendirme yaparsanız dosya hassas veri
+içerebilir; erişimini sınırlayın ve Git'e eklemeyin.
+
+## 5. Yerel commit diff'i
+
+```sh
+ted diff --repo /path/to/repo --base FULL_BASE_COMMIT --head FULL_HEAD_COMMIT
+```
+
+Her iki değer tam 40 veya 64 karakterli commit object ID olmalıdır; branch adı
+ve kısaltılmış hash kabul edilmez. Git ayrıca kurulu olmalıdır. TED base ile
+head'in ortak atasını bulup o commit ile head arasındaki patch'i `base`, `head`,
+`merge_base`, `patch` alanları olan JSON olarak döndürür. Binary patch dahil
+edilir; rename tespiti yapılmaz. Commit'lenmemiş ve takip edilmeyen dosyalar
+dahil değildir; bu eski geliştirme diff'inin tam karşılığı değildir. Git
+komutları 30 saniye ve 16 MiB çıktı sınırıyla çalışır. Limit aşımı, UTF-8
+olmayan çıktı veya birden fazla merge-base hata verir; eksik diff başarı gibi
+sunulmaz. İşlem checkout, fetch veya push yapmaz.
+
+Çalışma ağacındaki mevcut değişiklikleri incelemek için:
+
+```sh
+ted worktree-diff --repo /path/to/repo
+```
+
+JSON `head`, `patch` ve `untracked` alanlarını içerir. Patch, index ve çalışma
+ağacındaki takip edilen dosyaların HEAD'e göre **birleşik net değişimidir**;
+staged ve unstaged patch'leri ayrı göstermez. Takip edilmeyen ve ignore
+edilmemiş dosyaların yalnız yolları listelenir, içerikleri patch'e dahil
+edilmez. Repo kökündeki `.ted` hem patch hem listeden çıkarılır. Submodule
+değişikliği yalnız Git'in diff gösterimiyle sunulur, içeriği ayrı toplanmaz.
+Unmerged index hata verir. HEAD başlangıç ve bitişte kontrol edilir; ancak
+çalışma ağacı eşzamanlı değişirse atomik bir snapshot garantisi yoktur.
+UTF-8 olmayan dosya yolları veya limit aşımı hata verir. Sonuç hassas içerik
+barındırabilir.
+
+## 6. Release envanteri
+
+`examples/release-inventory.toml` şemasını kopyalayarak her servis için worktree
+kökünü ve seçtiğiniz tam `refs/heads/...` veya `refs/remotes/...` kaynak/hedef
+ref'lerini belirtin:
+
+```sh
+ted release inventory --input /path/to/private-inventory.toml
+```
+
+Göreli repo yolları envanter dosyasının bulunduğu dizine göredir. İsteğe bağlı
+`expected_source_commit`, kaynak ref'in eşleşmesi gereken tam commit ID'sidir.
+TED yerel Git ref'lerini, çalışma ağacının HEAD commit'ini ve temiz olup
+olmadığını okur; ağ erişimi, fetch, branch seçimi, push veya PR işlemi yapmaz.
+Takip edilmeyen dosyalar da çalışma ağacını kirli sayar; Git tarafından yok
+sayılan dosyalar sayılmaz. Kontrol atomik bir anlık görüntü değildir; HEAD
+kontrol sırasında değişirse hata döner, diğer eşzamanlı değişiklikler
+yakalanmayabilir. Uzak takip ref'leri eski olabilir; mevcut uzak durumu
+temsil ettikleri varsayılmaz. Her ref için `ok`, `missing` veya `error` ve varsa
+commit/hata gösterilir. En az bir eksik veya hatalı ref ya da başarısız
+çalışma ağacı kontrolü varsa JSON yine çıktı
+olarak verilir, komut sıfır olmayan kodla biter. `refs_complete` yalnız bu ref
+kontrollerinin sonucudur; `worktrees_complete` çalışma ağacı kontrollerinin
+başarısını gösterir, temiz oldukları anlamına gelmez. Bunların hiçbiri release
+hazırlığı veya işlem yetkisi değildir
+(`readiness = "not_assessed"`).
+
+İsteğe bağlı release, version, issue, pr ve test_evidence değerleri kullanıcının
+verdiği doğrulanmamış metindir; kanıtın kaynağı veya güncelliği TED tarafından
+incelenmez. Çıktının `observed_at_unix` zamanı genel çalışmanın veya servis bazındaki yerel
+kontrolün başlangıcıdır; bu girdilerin veya uzak sistemin gözlem zamanı değildir.
+Envanter ve çıktıda hassas veri bulunabilir; token yazmayın ve özel dosyaları
+Git'e eklemeyin.
+
+## 7. Jira Story hazırlığı
+
+`examples/story-checks.toml` dosyasındaki kontrolleri özel bir dosyada kendi
+Jira alanlarınıza göre düzenleyin:
+
+```sh
+ted story prepare DEMO-1 --checks /path/to/private-story-checks.toml \
+  --config ted.toml --cwd /path/to/radar-settings
+```
+
+Komut radar ile tek issue okur; yazma veya modele veri gönderimi yapmaz.
+Kontroller `/fields/` altındaki JSON pointer'larla alan varlığını inceler.
+`present`, alanın dolu olduğunu; `empty`, boş dizi/nesne/metni;
+`missing_or_unreturned` ise boş/null veya radar yanıtında olmayan alanı
+gösterir. Sonuncusu Jira'da alanın gerçekten eksik olduğunu kanıtlamaz:
+alan izin nedeniyle döndürülmemiş olabilir. TED kontrollerde seçilen alan ID'lerini
+Radar'a ek alan olarak iletir ve dönen alan değerini çıktıda gösterir. Her kontrolün kategorisi, sorusu ve kabul
+kriteri ipucu kullanıcı yapılandırmasındandır. Bunlar model tarafından
+üretilmez; etiket veya bağlantı varlığı refinement ya da development task
+tamamlandığı anlamına gelmez (`assessment = "not_assessed"`).
+Çıktı kullanıcı verisi içerebilir; uygun şekilde koruyun.
+
+## 8. PR ve deployment kanıtları
+
+`examples/deployment-compare.toml` dosyasını özel bir dosyaya kopyalayın.
+PR ve issue kimliğini, Jira'da deploy edilmiş tam commit ID'sini içeren alanın
+JSON pointer'ını, karşılaştırılacak tam commit'i ve açıkça seçilmiş build key'ini
+belirtin:
+
+```sh
+ted deployment compare --input /path/to/private-deployment-compare.toml \
+  --config ted.toml --cwd /path/to/radar-settings
+```
+
+Komut radar ile issue, PR ve seçilmiş commit'in build sonucunu okur; PR kaynak
+ve hedef commit'i ile durumunu tekrar kontrol eder. Jira alanı veya PR kaynak
+commit'i seçilmiş commit'ten farklıysa `mismatch`; aynıysa `match`; PR değişmiş
+veya gerekli kanıt erişilememişse `unknown` döner. Build key'i tam bir sonuçla
+eşleşmeli ve sonuç sayfalamasının tamamlandığı belirtilmelidir. Eksik/erişilemeyen
+kanıt hata olarak kalır; diğer gözlemler JSON içinde korunur ve komut sıfır
+olmayan kodla biter.
+
+Gözlem zamanları yanıtların alındığı yerel zamandır; uzak kayıtların ne kadar
+güncel olduğu ve deployment hazırlığı değerlendirilmez. `match` başarılı build
+veya deploy demek değildir; build `state` ayrıca incelenmelidir. Komutun sıfır
+çıkış kodu yalnız gerekli verilerin okunabildiğini belirtir; uyuşma, başarılı
+build veya deployment onayı değildir. Örnek ayarlar kurumunuzun alanlarını
+ve build seçimini temsil etmez.
+
+## 9. Yerel PR kural değerlendirmesi
+
+```sh
+ted pr evaluate --policy examples/pr-policy.toml --snapshot examples/pr-snapshot.json
+```
+
+Bu komut PR çekmez veya onaylamaz. `skip`, `blocked`, `review`, `auto_approve`
+kararı yalnız dosyadaki verilere dayanan tavsiyedir. Kaynak/hedef commit için
+tam 40 veya 64 karakterli hexadecimal object ID gerekir. Eşikli otomatik onayda
+eksik, tamamlanmamış veya binary diff engellenir. Veri güncelliği, gerçek
+reviewer ataması ve diff eksiksizliği TED tarafından doğrulanmaz.
+
+## 10. Copilot veya Claude oturumu
+
+Gerçek terminalden, ayrı kurulu ve giriş yapılmış sağlayıcı CLI'sıyla:
+
+```sh
+ted agent start --provider copilot --cwd /path/to/workspace --approve-data
+ted agent start --provider claude --cwd /path/to/workspace --approve-data
+```
+
+`--model` ve `--agent`, sağlayıcının kendi model ve ajan adlarını seçer;
+`--executable` farklı binary yolu içindir. `--approve-data` her çalışmada
+gerekir. TED workflow çıktısı göndermez; sağlayıcı kendi çalışma alanı,
+önceden verilmiş izinler, hook ve kayıtlarını kullanabilir. Claude manuel izin
+moduyla açılır, Copilot için `COPILOT_ALLOW_ALL` ortam değişkeni kaldırılır.
+TED sağlayıcının kayıtlı izinlerini sıfırlamaz veya tek oturum kontrolcüsünü
+garanti etmez. Kurumsal veri göndermeden önce izinleri ve politikaları inceleyin.
+
+## 11. Sık karşılaşılan sorunlar
+
+- **Cannot start radar**: binary yolunu, PATH'i ve `--cwd` dizinini kontrol edin.
+- **Invalid or mismatched response**: radar sürümü/API şeması veya istenen kimlik
+  beklenen sonuçla uyuşmuyor olabilir.
+- **JSON pointer not found**: parent gibi alan yoktur veya workflow yolu
+  yanlıştır; Jira alan ve radar sürümünü kontrol edin.
+- **Timed out / output exceeded**: radar erişimini ve ayarlı limitleri kontrol
+  edin. Limit yükseltmek diff'in eksiksizliğini garanti etmez.
+- **review-draft is not implemented**: taslak örneği henüz yürütülebilir değildir.
+- **Interactive agent sessions require a terminal**: terminalden çalıştırın;
+  sağlayıcı izin istemleri pipe veya yönlendirme üzerinden desteklenmez.
+
+## 12. Worklog daemonu ve Jira listesi
+
+radar 0.7.0 veya üstü gerekir (`jira search`, `jira commits`, `tempo worklogs`,
+`tempo worklog-add`). Ayarlar `ted.toml` içindeki `[jira]`, `[worklog]`,
+`[worklog.meeting]` ve `[daemon]` bölümleridir; örnek için `ted.example.toml`.
+Şirkete özgü task tipleri, JQL, Tempo attribute'ları ve isimler yalnız bu
+dosyada tutulur.
+
+```sh
+ted daemon --config ted.toml --cwd /path/to/radar-settings
+```
+
+Daemon yalnız `127.0.0.1:<port>` üzerinde dinler ve her açılışta yeni bir oturum
+anahtarı üretir. Terminalde yazan `http://127.0.0.1:7878/#token=...` adresini
+açın; adres `<state_dir>/daemon.url` dosyasına da yazılır.
+
+- **Jira**: `[jira].jql` sonucu listelenir. Sub-task'lar ayrı satır olmaz, ana
+  task'ın altında görünür. Satıra tıklayınca açıklama, son yorumlar,
+  sub-task'lar ve ana task durumu gösterilir.
+- **Worklog adayları**: worklog yalnız sub-task'lara girilebildiği için
+  `issue_types` içindeki tipler (ör. geliştirme, bugfix, operasyonel task)
+  Jira'dan çekilir (`jql`, `{issue_types}` ve `{date}` yer tutucularıyla).
+- **Commit eşleştirme**: her aday ve üst (ana) task'ı için Jira development
+  panelindeki Bitbucket commit'leri o güne göre okunur (`radar jira commits`).
+  Sub-task'ı anan commit o sub-task'a, ana task'ı anan commit altındaki tüm
+  adaylara sayılır. `commit_authors` ile yalnız sizin commit'leriniz sayılır.
+  İsteğe bağlı `repos` yerel repolardaki commit'leri de ekler; aynı commit iki
+  kez sayılmaz.
+- **Gün doldurma**: önce `[worklog.meeting]` toplantı kaydı (sabit `issue` veya
+  `issue_type` tipindeki en güncel aday), sonra kalan süre commit'i olan
+  adaylara ağırlıklı ve `rounding_minutes` adımlarıyla dağıtılır. Tempo'da o
+  gün zaten girilmiş süre düşülür; toplam `day_minutes` (varsayılan 8 saat)
+  olur. O gün commit yoksa gün içinde güncellenen, o da yoksa en son
+  güncellenen aday kullanılır ve uyarı gösterilir.
+- **Otomatik gönderim**: iş günlerinde `run_at` (varsayılan 16:50) saatinde
+  taslak hazırlanır; `auto_send` açıksa o gün için **bir kez** gönderilir.
+  Her kayıt `[ted:TARİH:KEY]` anahtarıyla gider; radar aynı anahtarlı kaydı
+  tekrar oluşturmaz. Kayıtlar `start` (varsayılan 08:00) saatinden itibaren
+  sırayla yerleştirilir.
+- **Bildirim**: `notify` açıksa gönderim (otomatik veya "Gönder" ile) sonrası
+  masaüstü bildirimi gösterilir; hata olursa o da bildirilir.
+- **Ayarlar**: "Otomatik gönder" ve "Bildirim göster" arayüzdeki Worklog
+  sekmesinden açılıp kapanır; seçim `<state_dir>/settings.json` dosyasında
+  saklanır ve `ted.toml` varsayılanlarının önüne geçer.
+- Taslak `<state_dir>/worklog/TARİH.json` dosyasındadır. Gönderimden önce
+  arayüzden süre ve yorumları düzenleyebilir, satır ekleyip silebilirsiniz.
+  Gönderilmiş satırlar kilitlenir; hata alanlar tekrar gönderilebilir.
+
+Terminalden aynı işler:
+
+```sh
+ted issues --config ted.toml --cwd /path/to/radar-settings
+ted worklog --config ted.toml --cwd /path/to/radar-settings prepare [--date YYYY-MM-DD] [--force]
+ted worklog --config ted.toml --cwd /path/to/radar-settings show [--date YYYY-MM-DD]
+ted worklog --config ted.toml --cwd /path/to/radar-settings send [--date YYYY-MM-DD]
+```
+
+Arayüz TypeScript ile `ui/src` altında yazılır ve derlenmiş `ui/dist/app.js`
+binary'ye gömülür. Değiştirdikten sonra: `npm ci --prefix ui && npx --prefix ui tsc -p ui`.
+
+## 13. Karşılaştır (ortam config'leri)
+
+Servislerin `application` ve `values` dosyalarını yerel checkout'lardan okuyup
+ortamlar arasında karşılaştırır. Ayarlar `ted.toml` içindeki `[compare]`
+bölümüdür (örnek: `ted.example.toml`). Yol şablonlarında `{kök}` adları
+`[compare.roots]`'tan, `{service}` servis id'sinden, diğer `{ad}`'lar servisin
+`vars` alanından gelir; `{ext}` sırasıyla `yml`, `yaml`, `properties`
+(values için yalnız `yml`, `yaml`) uzantılarından var olanı seçer.
+
+- **Dashboard**: servis × karşılaştırma matrisi (`~` farklı, `−` yalnız solda,
+  `+` yalnız sağda, `⊘` istisna). Application / Values ve LIVE ortamlı
+  karşılaştırmalar ayrı gruplarda. Altta ortam başına hangi branch'in
+  karşılaştırıldığı görünür (`.git`'ten okunur, git komutu çalıştırmaz).
+- **Karşılaştır**: anahtar tablosu veya satır satır görünüm. Dosya kutularında
+  branch@commit, upstream'e göre ↑/↓ ve dosyada commitlenmemiş değişiklik
+  uyarısı. `→` / `←` ile tek anahtar, kutucuklarla toplu taşıma. Onay ekranında
+  her anahtarın yeni değeri düzenlenebilir; gizli (maskeli) değer boş
+  bırakılırsa kaynaktaki gerçek değer kopyalanır. Kaynakta olmayan anahtar
+  hedeften silinir, boş kalan üst anahtarlar da kaldırılır. Yorumlar ve
+  dokunulmayan satırlar olduğu gibi kalır. Liste içindeki öğeler (`list[0].x`)
+  gösterilir ama taşınmaz.
+- **Geçmiş**: her yazmadan önce hedef dosya `<state_dir>/compare/backups/`
+  altına yedeklenir. **Geri al**, dosya o işlemden sonra değişmediyse yedeği
+  geri yükler.
+- **İstisnalar**: glob (`image.*`, `**.version`) veya regex desenleri; servis ve
+  karşılaştırma bazında, tüm farkı ya da yalnız değer farkını gizler.
+  `<state_dir>/compare/exclusions.json` dosyasında saklanır.
+- Gizli anahtarlar (`secret_pattern`) arayüzde ve satır görünümünde maskelenir.
+  Yedekler gerçek değerleri içerir ve makineden çıkmaz.
+
+```sh
+ted compare --config ted.toml overview
+ted compare --config ted.toml diff --service order --comparison dev-prod
+ted compare --config ted.toml apply --service order --comparison dev-prod --to right feature.retries
+ted compare --config ted.toml history
+ted compare --config ted.toml undo <id>
+```
+
+## 14. Trace
+
+Bir işlemin tüm loglarını Graylog'da (radar `graylog search` ile) bulur ve
+işlem (transaction) gruplarına ayırır. Ayarlar `[trace]` bölümündedir; alan
+adlarının hiçbiri koda gömülü değildir:
+
+- `group_by`: grubu belirleyen alanlar (ilk dolu olan kullanılır).
+- `type_field`, `types`: log tipi alanı ve çiplerin etiketi, rengi, yönü
+  (`in` ←, `out` →). Ayarda olmayan tipler de çip olarak görünür.
+- `search_fields`: arama kutusunun yanındaki alan seçimi (`All` ham Graylog
+  sorgusu gönderir).
+- `detail_fields`: detay panelinin üstündeki alanlar.
+- `chunk_field`, `chunk_key`: parçalı mesajlar; "Parçaları birleştir" bunları
+  sırayla birleştirir.
+- `complete_types`, `error_types`: grubun "OK Complete" / "ERROR" durumu.
+- `environments`: radar Graylog ortamı ve seçilebilir stream'ler. Birden çok
+  stream paralel aranır, aynı mesaj bir kez gösterilir.
+
+```sh
+ted trace --config ted.toml --cwd /path/to/radar-settings --field correlationId --env test abc-123
+```
+
+Karşılaştır'daki dosya kutularında git düğmeleri vardır: **Fetch** (yalnız
+`fetch origin`, çalışma dosyalarına dokunmaz), **Branch değiştir** (yerel veya
+`origin/*`; commitlenmemiş/takipsiz dosya varsa engellenir, otomatik stash
+yapılmaz), **Branch aç** (şu anki commit'ten, değişiklikler taşınır) ve
+**Commit** (yalnız seçilen dosyalar; detached HEAD'de ve conflict varken
+engellenir, push yapılmaz). Aynı anda tek git işlemi veya config yazması çalışır.
+
+### Story kontrolü
+
+Karşılaştır → **Story kontrolü** bir story anahtarı alır:
+
+- Story ve sub-task'larının Jira development panelindeki commit'leri (radar
+  `jira commits`) repo bazında listelenir.
+- Commit'i olan repo bir `[[compare.services]]` kaydına eşlenirse (`repository`,
+  yoksa `vars.repo`, yoksa servis id'si), kod ortamının (`kind = "code"`) yerel
+  checkout'ında adında story/sub-task anahtarı geçen en yeni branch bulunur
+  (önce yerel, sonra `origin/*`; fetch yapılmaz).
+- Story branch'indeki config dosyası `compare.story_base` (boşsa `origin/HEAD`,
+  `origin/main`, `origin/master`) ile ortak commit'e göre karşılaştırılır.
+  Eklenen/değişen/silinen her anahtar için config ortamlarındaki değer gösterilir;
+  eklenen ama ortamda olmayan anahtar **eksik** olarak işaretlenir.
+- "Raporu kopyala" kısa bir özet verir; "Karşılaştır ekranında aç" ilgili
+  karşılaştırmaya geçer.
+
+```sh
+ted compare --config ted.toml --cwd /path/to/radar-settings story PROJ-123
+```
+
+## 15. PR'lar ve review taslağı
+
+radar'ın `bb dashboard-prs` komutu gerekir. Ayarlar `[prs]` bölümündedir.
+
+- Liste: "Benden review bekleyen" ve "Benim açtıklarım" (tüm repolar). Repo,
+  başlık, yazar veya Jira anahtarıyla aranır.
+- Detay: build durumu (PR'ın son commit'i), onay sayısı ve config kuralı.
+  `config_file_pattern` ile eşleşen dosya değiştiyse uyarı gösterilir; buradan
+  Story kontrolüne geçilir.
+- **Sonar**: pipeline Sonar'ı yalnız release branch'lerinde çalıştırır. Bu
+  yüzden PR için "geçti" gösterilmez. Hedef `release_branch_pattern` ile
+  eşleşirse hedef branch'in son analizi "son analiz" etiketiyle gösterilir;
+  eşleşmezse "bu hedefte çalışmaz" yazar ve Sonar'a istek atılmaz.
+- Diff: dosya listesi ve satır numaralı değişiklikler.
+- **Review taslağı**: `review_command` (ör. `["claude", "-p"]`) ayarlıysa
+  "Taslak üret", diff'i ve açıklamayı o araca gönderir. Kod, aracın sağlayıcısına
+  gider; komutu bilerek ayarlayın. Taslaklar `<state_dir>/reviews/` altında
+  saklanır ve düzenlenebilir. Yalnız seçilenler, onaydan sonra PR yorumu olarak
+  yayınlanır. Satır diff'te varsa yorum o satıra, yoksa dosyaya/PR'a eklenir.
+- **Onayla**: `user_slug` ayarlıysa görünür; onaydan sonra Bitbucket'ta PR'ı
+  onaylar.

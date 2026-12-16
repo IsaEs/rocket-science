@@ -1,0 +1,14 @@
+# Illustrative values only. Rules are evaluated in order.
+version = 1
+
+[[rules]]
+id = "small-fix"
+source_pattern = '^fix/.+$'
+target_pattern = '^release/.+$'
+decision = "auto_approve"
+limits = { max_files = 3, max_changed_lines = 100 }
+
+[[rules]]
+id = "release-review"
+target_pattern = '^release/.+$'
+decision = "review"

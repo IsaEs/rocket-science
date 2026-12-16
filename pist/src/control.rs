@@ -1,0 +1,178 @@
+//! Açık pencereye yerelden komut: `pist start/stop/status` ve `pist mcp` servisleri
+//! pencerenin çalıştırdığı süreçlerde başlatır ve durdurur.
+//!
+//! Pencere açılınca 127.0.0.1 üzerinde rastgele bir portu dinler ve portu, rastgele bir
+//! anahtarla `~/.pist/control.json` dosyasına yazar. İstek ve cevap tek satır JSON'dur.
+
+use crate::config::{self, err, Config, Source, State};
+use crate::runner::Runner;
+use serde_json::{json, Value};
+use std::collections::hash_map::RandomState;
+use std::fs;
+use std::hash::{BuildHasher, Hasher};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const MAX_REQUEST: u64 = 64 * 1024;
+
+fn file() -> io::Result<std::path::PathBuf> {
+    Ok(config::home()?.join("control.json"))
+}
+
+/// Yerel kullanım için yeterli rastgelelikte anahtar (işletim sistemi tohumlu SipHash).
+fn token() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    (0..4)
+        .map(|i| {
+            let mut hasher = RandomState::new().build_hasher();
+            hasher.write_u128(nanos ^ i);
+            hasher.write_u32(std::process::id());
+            format!("{:016x}", hasher.finish())
+        })
+        .collect()
+}
+
+/// Pencere açıkken arka planda dinler.
+pub fn serve(runner: Arc<Runner>) -> io::Result<()> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let port = listener.local_addr()?.port();
+    let key = token();
+    let info = json!({ "port": port, "token": key, "pid": std::process::id() });
+    config::write_atomic(&file()?, info.to_string().as_bytes())?;
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let runner = runner.clone();
+            let key = key.clone();
+            thread::spawn(move || {
+                let _ = answer(&runner, &key, stream);
+            });
+        }
+    });
+    Ok(())
+}
+
+/// Pencere kapanırken: eski dosya başka bir sürece yönlendirmesin.
+pub fn forget() {
+    if let Ok(path) = file() {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn answer(runner: &Arc<Runner>, key: &str, stream: TcpStream) -> io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut line = String::new();
+    BufReader::new((&stream).take(MAX_REQUEST)).read_line(&mut line)?;
+    let reply = match serde_json::from_str::<Value>(&line) {
+        Ok(request) if request["token"].as_str() == Some(key) => match apply(runner, &request) {
+            Ok(result) => json!({ "pist": true, "result": result }),
+            Err(e) => json!({ "pist": true, "error": e.to_string() }),
+        },
+        _ => json!({ "pist": true, "error": "geçersiz istek" }),
+    };
+    let mut stream = stream;
+    writeln!(stream, "{reply}")
+}
+
+/// Açık pencereye istek gönderir. Pencere yoksa `None`.
+pub fn send(request: &Value) -> io::Result<Option<Value>> {
+    let Ok(text) = fs::read_to_string(file()?) else {
+        return Ok(None);
+    };
+    let Ok(info) = serde_json::from_str::<Value>(&text) else {
+        return Ok(None);
+    };
+    let (Some(port), Some(key)) = (info["port"].as_u64(), info["token"].as_str()) else {
+        return Ok(None);
+    };
+    let Ok(port) = u16::try_from(port) else {
+        return Ok(None);
+    };
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    // Pencere zorla kapandıysa dosya kalır ama bağlantı kurulamaz.
+    let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(500)) else {
+        return Ok(None);
+    };
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    let mut request = request.clone();
+    request["token"] = json!(key);
+    writeln!(stream, "{request}")?;
+    let mut line = String::new();
+    BufReader::new(stream.take(MAX_REQUEST * 16)).read_line(&mut line)?;
+    let reply: Value =
+        serde_json::from_str(&line).map_err(|_| err("pencereden cevap okunamadı"))?;
+    if reply["pist"] != json!(true) {
+        return Ok(None);
+    }
+    match reply["error"].as_str() {
+        Some(message) => Err(err(message)),
+        None => Ok(Some(reply["result"].clone())),
+    }
+}
+
+pub fn names(value: &Value) -> io::Result<Vec<String>> {
+    match value {
+        Value::Null => Ok(Vec::new()),
+        Value::Array(items) => items
+            .iter()
+            .map(|v| {
+                let name = v.as_str().ok_or_else(|| err("servis adı metin olmalı"))?;
+                config::name(name).map_err(err)
+            })
+            .collect(),
+        _ => Err(err("services bir liste olmalı")),
+    }
+}
+
+/// `start`, `stop`, `status` işlemleri; pencerede de `pist mcp`'nin kendi sürecinde de aynı.
+pub fn apply(runner: &Arc<Runner>, request: &Value) -> io::Result<Value> {
+    match request["op"].as_str() {
+        Some("status") => Ok(json!(runner.statuses())),
+        Some("start") => {
+            let profile = request["profile"]
+                .as_str()
+                .ok_or_else(|| err("profile gerekli"))?;
+            let profile = config::name(profile).map_err(err)?;
+            let config = Config::load()?;
+            let state = State::load()?;
+            let mut services = names(&request["services"])?;
+            if services.is_empty() {
+                // Profildeki servisler: işareti kaldırılanlar ve gizliler hariç.
+                services = state
+                    .members(&config, &profile)
+                    .into_iter()
+                    .filter(|(id, source)| {
+                        *source != Source::Off
+                            && !state.hidden.contains(id)
+                            && config.services.contains_key(id)
+                    })
+                    .map(|(id, _)| id)
+                    .collect();
+            }
+            if services.is_empty() {
+                return Err(err(format!(
+                    "'{profile}' profilinde servis yok; servis adlarını verin"
+                )));
+            }
+            for service in &services {
+                runner.start(config.clone(), &state, &profile, service)?;
+            }
+            Ok(json!({ "started": services }))
+        }
+        Some("stop") => {
+            let mut services = names(&request["services"])?;
+            if services.is_empty() {
+                services = runner.statuses().into_keys().collect();
+            }
+            for service in &services {
+                runner.stop(service);
+            }
+            Ok(json!({ "stopped": services }))
+        }
+        _ => Err(err("bilinmeyen işlem")),
+    }
+}

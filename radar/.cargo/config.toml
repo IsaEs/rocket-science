@@ -1,0 +1,2 @@
+[alias]
+build-native = ["build", "--release", "--config", "build.rustflags=[\"-C\", \"target-cpu=native\"]"]

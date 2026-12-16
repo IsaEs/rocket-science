@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <title>pist</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <aside>
+    <h1>pist</h1>
+    <div class="caption">Profiller</div>
+    <nav id="profiles"></nav>
+    <form id="newProfile">
+      <input id="newName" placeholder="PROJ-123" aria-label="Yeni profil adı">
+      <button title="Profil ekle">+</button>
+    </form>
+    <div class="grow"></div>
+    <button id="openVersions" class="ghost">Canlı sürümler</button>
+    <button id="openSettings" class="ghost">Ayarlar</button>
+  </aside>
+  <main>
+    <header>
+      <h2 id="title"></h2>
+      <input id="serviceSearch" type="search" placeholder="Servis ara" aria-label="Servis ara">
+      <button id="openLayout" class="ghost">Grupla / gizle</button>
+      <div class="grow"></div>
+      <button id="deleteProfile" class="ghost danger">Profili sil</button>
+      <button id="stopAll">Hepsini durdur</button>
+      <button id="startAll" class="primary">Seçilenleri başlat</button>
+    </header>
+    <div id="banner" role="alert" hidden></div>
+    <section id="services"></section>
+    <div id="split" role="separator" aria-orientation="horizontal" aria-label="Servis ve log alanını boyutlandır" tabindex="0" title="Sürükleyerek boyutlandır"></div>
+    <section id="logs">
+      <div class="bar">
+        <strong>Loglar</strong>
+        <div class="grow"></div>
+        <input id="search" type="search" placeholder="Ara" aria-label="Loglarda ara">
+        <select id="serviceFilter" aria-label="Servis filtresi"></select>
+        <button id="errorsOnly" aria-pressed="false">Yalnız hata</button>
+        <button id="clear" class="ghost">Temizle</button>
+      </div>
+      <div id="log" tabindex="0"></div>
+      <button id="toBottom" class="primary" hidden>En alta ↓</button>
+    </section>
+  </main>
+
+  <dialog id="versions">
+    <h3>Canlı sürümler</h3>
+    <p class="muted">Seçmezsen repo diskte nasılsa o çalışır. Canlıdaki tag'i seçersen o commit'ten bir kez build edilir.</p>
+    <div id="versionRows"></div>
+    <div class="actions"><span id="fetchResult" role="status"></span><button id="fetch">Güncelle (git fetch)</button></div>
+    <form method="dialog" class="actions"><button>Kapat</button></form>
+  </dialog>
+
+  <dialog id="layout">
+    <h3>Gruplar ve gizlenenler</h3>
+    <p class="muted">Gruplar Canlı listesinde birlikte başlatılır; bir servis birden çok grupta olabilir. "Göster" işaretini kaldırdığın servis listede görünmez ve toplu başlatmaya katılmaz.</p>
+    <form id="newGroup" class="bar"><input id="groupName" placeholder="essential" aria-label="Yeni grup adı"><button>Grup ekle</button><span id="layoutResult" role="status"></span></form>
+    <div id="layoutRows"></div>
+    <form method="dialog" class="actions"><button>Kapat</button></form>
+  </dialog>
+
+  <dialog id="settings">
+    <h3>Ayarlar</h3>
+    <div class="bar">
+      <select id="target" aria-label="Dosya"></select>
+      <div class="grow"></div>
+      <div id="views" role="group" aria-label="Görünüm">
+        <button id="viewForm" aria-pressed="true">Form</button>
+        <button id="viewFile" aria-pressed="false">Dosya</button>
+      </div>
+    </div>
+    <div id="form" hidden></div>
+    <textarea id="content" spellcheck="false" aria-label="Dosya içeriği"></textarea>
+    <div class="actions"><span id="saveResult" role="status"></span><button id="scan">Repoları tara</button><button id="save" class="primary">Kaydet</button></div>
+    <form method="dialog" class="actions"><button>Kapat</button></form>
+  </dialog>
+  <script src="app.js"></script>
+</body>
+</html>

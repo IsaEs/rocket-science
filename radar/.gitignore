@@ -1,0 +1,4 @@
+/target
+settings.json
+*.exe
+.DS_Store

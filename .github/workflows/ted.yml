@@ -1,0 +1,60 @@
+name: ted
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "ted/**"
+      - ".github/workflows/ted.yml"
+  pull_request:
+    paths:
+      - "ted/**"
+      - ".github/workflows/ted.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ted-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: ted (windows-x86_64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: ted
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ted
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci --prefix ui
+      - run: npx --prefix ui tsc -p ui
+      - name: UI build is up to date
+        run: git diff --exit-code ui/dist
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Stage binary
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp target/release/ted.exe dist/ted-windows-x86_64.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ted-windows-x86_64
+          path: ted/dist/ted-windows-x86_64.exe
+          if-no-files-found: error

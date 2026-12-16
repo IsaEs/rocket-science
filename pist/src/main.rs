@@ -1,0 +1,527 @@
+mod app;
+mod config;
+mod control;
+#[cfg(all(test, unix))]
+mod e2e;
+mod form;
+mod git;
+mod live;
+mod logs;
+mod mcp;
+mod runner;
+mod scan;
+
+use clap::{Parser, Subcommand};
+use config::name;
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+use std::sync::{Arc, Mutex};
+
+/// Feature servislerini çalıştırır, loglarını toplar ve hatalarını özetler.
+#[derive(Parser)]
+#[command(name = "pist", version)]
+struct Cli {
+    /// Komut verilmezse masaüstü penceresi açılır.
+    #[command(subcommand)]
+    command: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Bir servisi çalıştır ve çıktısını kaydet: pist run PROJ-1 shopping -- java -jar app.jar
+    Run {
+        #[arg(value_parser = name)]
+        feature: String,
+        #[arg(value_parser = name)]
+        service: String,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Kayıtlı feature ve servisleri listele
+    List,
+    /// Hataları gruplayıp özetle (her servisin son çalıştırması)
+    Errors {
+        #[arg(value_parser = name)]
+        feature: String,
+        #[arg(short, long, value_parser = name)]
+        service: Option<String>,
+        /// Eski çalıştırmaları da tara
+        #[arg(long)]
+        all: bool,
+        /// WARN satırlarını da ekle
+        #[arg(long)]
+        warn: bool,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Tek bir hatanın tam stack trace'i
+    Show {
+        #[arg(value_parser = name)]
+        feature: String,
+        id: String,
+    },
+    /// Ham log satırları (son çalıştırma)
+    Logs {
+        #[arg(value_parser = name)]
+        feature: String,
+        #[arg(short, long, value_parser = name)]
+        service: Option<String>,
+        /// Yalnız bu metni içeren satırlar
+        #[arg(short, long)]
+        grep: Option<String>,
+        /// Servis başına son satır sayısı
+        #[arg(short = 'n', long, default_value_t = 100)]
+        lines: usize,
+    },
+    /// Jira task'ı (profil) için servislerin worktree'lerini aç: pist worktree PROJ-123 shopping
+    Worktree {
+        #[arg(value_parser = name)]
+        feature: String,
+        /// Verilmezse profilde Feature işaretli servisler
+        #[arg(value_parser = name)]
+        services: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Açık penceredeki profilin servislerini başlat (servis verilmezse profildekiler)
+    Start {
+        #[arg(value_parser = name)]
+        feature: String,
+        #[arg(value_parser = name)]
+        services: Vec<String>,
+    },
+    /// Açık penceredeki servisleri durdur (servis verilmezse hepsi)
+    Stop {
+        #[arg(value_parser = name)]
+        services: Vec<String>,
+    },
+    /// Açık penceredeki servislerin durumu
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Yapay zeka araçları için MCP sunucusu (stdio)
+    Mcp,
+}
+
+fn log_root() -> io::Result<PathBuf> {
+    Ok(config::home()?.join("logs"))
+}
+
+fn entries(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut found: Vec<PathBuf> = fs::read_dir(dir)?
+        .map(|e| e.map(|e| e.path()))
+        .collect::<io::Result<_>>()?;
+    found.sort();
+    Ok(found)
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into()
+}
+
+/// (servis, log dosyaları). Dosya adı başlangıç zamanı olduğu için sıralıdır.
+fn runs(feature: &str, only: Option<&str>, all: bool) -> io::Result<Vec<(String, Vec<PathBuf>)>> {
+    let dir = log_root()?.join(feature);
+    if !dir.is_dir() {
+        return Err(io::Error::other(format!(
+            "'{feature}' için log yok; `pist list` ile bakın"
+        )));
+    }
+    let mut out = Vec::new();
+    for service in entries(&dir)?.into_iter().filter(|p| p.is_dir()) {
+        let id = file_name(&service);
+        if only.is_some_and(|o| o != id) {
+            continue;
+        }
+        let mut files = entries(&service)?;
+        files.retain(|f| f.extension().is_some_and(|e| e == "log"));
+        if !all {
+            files = files.pop().into_iter().collect();
+        }
+        out.push((id, files));
+    }
+    if out.is_empty() {
+        return Err(io::Error::other("bu servis için log yok"));
+    }
+    Ok(out)
+}
+
+/// Windows konsolu UTF-8 dışı yazabilir; okunamayan baytlar satırı düşürmez.
+fn read_lines(path: &Path) -> io::Result<Vec<String>> {
+    BufReader::new(File::open(path)?)
+        .split(b'\n')
+        .map(|l| {
+            l.map(|b| {
+                String::from_utf8_lossy(&b)
+                    .trim_end_matches('\r')
+                    .to_string()
+            })
+        })
+        .collect()
+}
+
+// shortcut: Ctrl+C pist'i de kapatır, servisin kapanış logları eksik kalabilir.
+fn run(feature: &str, service: &str, command: &[String]) -> io::Result<u8> {
+    let file = runner::create_log(feature, service)?;
+    let sink = Arc::new(Mutex::new(runner::Sink::new(
+        file,
+        service,
+        Default::default(),
+        true,
+    )));
+    let mut child = Command::new(&command[0])
+        .args(&command[1..])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| io::Error::other(format!("'{}' başlatılamadı: {e}", command[0])))?;
+    let pumps = [
+        runner::pump(child.stdout.take().expect("piped"), sink.clone()),
+        runner::pump(child.stderr.take().expect("piped"), sink),
+    ];
+    let status = child.wait()?;
+    for p in pumps {
+        let _ = p.join();
+    }
+    Ok(status.code().map_or(1, |c| u8::try_from(c).unwrap_or(1)))
+}
+
+fn list_of(value: &serde_json::Value) -> String {
+    value
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default()
+}
+
+/// Hata grupları ve hiç olay tanınamayan servisler.
+fn collect(
+    feature: &str,
+    service: Option<&str>,
+    all: bool,
+    warn: bool,
+) -> io::Result<(Vec<logs::Group>, Vec<String>)> {
+    let mut groups = Vec::new();
+    let mut unknown = Vec::new();
+    for (service, files) in runs(feature, service, all)? {
+        let mut lines = 0;
+        let mut recognized = false;
+        for path in files {
+            let text = read_lines(&path)?;
+            lines += text.len();
+            let events = logs::parse(text);
+            recognized |= events.iter().any(|e| !e.level.is_empty());
+            logs::add_errors(&mut groups, &service, &events, warn);
+        }
+        if lines > 0 && !recognized {
+            unknown.push(service);
+        }
+    }
+    // En son görülen hata en üstte.
+    groups.sort_by(|a, b| b.last.cmp(&a.last));
+    Ok((groups, unknown))
+}
+
+/// Log klasörü olan profiller ve servisleri.
+pub(crate) fn logged() -> io::Result<std::collections::BTreeMap<String, Vec<String>>> {
+    let mut out = std::collections::BTreeMap::new();
+    let root = log_root()?;
+    if root.is_dir() {
+        for feature in entries(&root)?.into_iter().filter(|p| p.is_dir()) {
+            let services: Vec<_> = entries(&feature)?
+                .iter()
+                .filter(|p| p.is_dir())
+                .map(|s| file_name(s))
+                .collect();
+            out.insert(file_name(&feature), services);
+        }
+    }
+    Ok(out)
+}
+
+/// Hata özeti (toplam, tanınmayan servisler, maskelenmiş ilk `limit` grup).
+pub(crate) fn report(
+    feature: &str,
+    service: Option<&str>,
+    all: bool,
+    warn: bool,
+    limit: usize,
+) -> io::Result<(usize, Vec<String>, Vec<logs::Group>)> {
+    let (mut groups, unknown) = collect(feature, service, all, warn)?;
+    let total = groups.len();
+    groups.truncate(limit);
+    groups.iter_mut().for_each(logs::Group::redact);
+    Ok((total, unknown, groups))
+}
+
+/// Tek hatanın maskelenmiş stack trace'i.
+pub(crate) fn stack(feature: &str, id: &str) -> io::Result<Vec<String>> {
+    let (groups, _) = collect(feature, None, true, true)?;
+    let group = groups
+        .into_iter()
+        .find(|g| g.id == id)
+        .ok_or_else(|| io::Error::other(format!("'{id}' bulunamadı")))?;
+    Ok(group.stack.iter().map(|l| logs::redact(l)).collect())
+}
+
+/// Son çalıştırmanın maskelenmiş ham satırları, `[servis] satır` biçiminde.
+pub(crate) fn tail(
+    feature: &str,
+    service: Option<&str>,
+    grep: Option<&str>,
+    lines: usize,
+) -> io::Result<Vec<String>> {
+    let mut out = Vec::new();
+    for (service, files) in runs(feature, service, false)? {
+        for path in files {
+            let mut text = read_lines(&path)?;
+            if let Some(g) = grep {
+                text.retain(|l| l.contains(g));
+            }
+            for line in &text[text.len().saturating_sub(lines)..] {
+                out.push(format!("[{service}] {}", logs::redact(line)));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Servis başına worktree hazırlama sonucu. Servis verilmezse profilde Feature olanlar.
+pub(crate) fn prepare(
+    feature: &str,
+    services: Vec<String>,
+) -> io::Result<Vec<(String, Result<git::Prepared, String>)>> {
+    let config = config::Config::load()?;
+    let mut services = services;
+    if services.is_empty() {
+        let state = config::State::load()?;
+        services = state
+            .profiles
+            .get(feature)
+            .into_iter()
+            .flatten()
+            .filter(|(_, source)| **source == config::Source::Feature)
+            .map(|(id, _)| id.clone())
+            .collect();
+    }
+    if services.is_empty() {
+        return Err(io::Error::other(format!(
+            "'{feature}' profilinde Feature servis yok; servis adlarını verin"
+        )));
+    }
+    for id in &services {
+        if !config.services.contains_key(id) && !config.libs.contains_key(id) {
+            return Err(io::Error::other(format!("'{id}' pist.toml içinde yok")));
+        }
+    }
+    Ok(services
+        .into_iter()
+        .map(|id| {
+            let result = git::prepare(&config, feature, &id).map_err(|e| e.to_string());
+            (id, result)
+        })
+        .collect())
+}
+
+/// Açık pencereye istek; pencere yoksa anlaşılır hata.
+fn window(request: serde_json::Value) -> io::Result<serde_json::Value> {
+    control::send(&request)?.ok_or_else(|| {
+        io::Error::other("pist penceresi açık değil; önce `pist` ile aç (veya `pist mcp` kullan)")
+    })
+}
+
+fn execute(command: Cmd) -> io::Result<u8> {
+    let mut out = io::stdout().lock();
+    match command {
+        Cmd::Run {
+            feature,
+            service,
+            command,
+        } => {
+            drop(out);
+            return run(&feature, &service, &command);
+        }
+        Cmd::List => {
+            for (feature, services) in logged()? {
+                writeln!(out, "{feature}: {}", services.join(", "))?;
+            }
+        }
+        Cmd::Errors {
+            feature,
+            service,
+            all,
+            warn,
+            limit,
+            json,
+        } => {
+            let (total, unknown, groups) = report(&feature, service.as_deref(), all, warn, limit)?;
+            for s in &unknown {
+                eprintln!("uyarı: {s} logunun biçimi tanınmadı; `pist logs` ile bakın");
+            }
+            if json {
+                let value = serde_json::json!({
+                    "feature": feature,
+                    "total": total,
+                    "unrecognized": unknown,
+                    "errors": groups,
+                });
+                writeln!(out, "{value}")?;
+            } else {
+                writeln!(out, "{feature}: {total} farklı hata")?;
+                for g in groups {
+                    let mut block = format!(
+                        "\n[{}] {} {} x{}  {} -> {}\n  mesaj: {}\n",
+                        g.id, g.service, g.level, g.count, g.first, g.last, g.message
+                    );
+                    for (label, value) in [
+                        ("exception", g.exception),
+                        ("kök neden", g.root_cause),
+                        ("yer", g.location),
+                    ] {
+                        if let Some(value) = value {
+                            block.push_str(&format!("  {label}: {value}\n"));
+                        }
+                    }
+                    write!(out, "{block}")?;
+                }
+            }
+        }
+        Cmd::Show { feature, id } => {
+            for line in stack(&feature, &id)? {
+                writeln!(out, "{line}")?;
+            }
+        }
+        Cmd::Logs {
+            feature,
+            service,
+            grep,
+            lines,
+        } => {
+            for line in tail(&feature, service.as_deref(), grep.as_deref(), lines)? {
+                writeln!(out, "{line}")?;
+            }
+        }
+        Cmd::Worktree {
+            feature,
+            services,
+            json,
+        } => {
+            let results = prepare(&feature, services)?;
+            let failed = results.iter().filter(|(_, r)| r.is_err()).count();
+            if json {
+                let value: serde_json::Map<String, serde_json::Value> = results
+                    .into_iter()
+                    .map(|(id, r)| {
+                        let v = match r {
+                            Ok(p) => serde_json::json!(p),
+                            Err(e) => serde_json::json!({ "error": e }),
+                        };
+                        (id, v)
+                    })
+                    .collect();
+                writeln!(out, "{}", serde_json::Value::Object(value))?;
+            } else {
+                for (id, result) in results {
+                    match result {
+                        Ok(p) => {
+                            let how = match p.how {
+                                "found" => "zaten vardı",
+                                "existing" => "var olan branch açıldı",
+                                _ => "yeni branch",
+                            };
+                            writeln!(out, "{id}: {} ⎇ {} ({how})", p.dir.display(), p.branch)?;
+                        }
+                        Err(e) => writeln!(out, "{id}: HATA {e}")?,
+                    }
+                }
+            }
+            if failed > 0 {
+                return Ok(1);
+            }
+        }
+        Cmd::Start { feature, services } => {
+            let result = window(serde_json::json!({
+                "op": "start", "profile": feature, "services": services
+            }))?;
+            writeln!(out, "başlatılıyor: {}", list_of(&result["started"]))?;
+        }
+        Cmd::Stop { services } => {
+            let result = window(serde_json::json!({ "op": "stop", "services": services }))?;
+            writeln!(out, "durduruluyor: {}", list_of(&result["stopped"]))?;
+        }
+        Cmd::Status { json } => {
+            let result = window(serde_json::json!({ "op": "status" }))?;
+            if json {
+                writeln!(out, "{result}")?;
+            } else if let Some(map) = result.as_object() {
+                for (id, s) in map {
+                    let detail = s["detail"].as_str().unwrap_or_default();
+                    writeln!(
+                        out,
+                        "{id}: {} {} :{} {}",
+                        s["state"].as_str().unwrap_or_default(),
+                        s["profile"].as_str().unwrap_or_default(),
+                        s["port"],
+                        detail
+                    )?;
+                }
+            }
+        }
+        Cmd::Mcp => {
+            drop(out);
+            mcp::serve()?;
+        }
+    }
+    Ok(0)
+}
+
+/// Çift tıklamayla açıldıysa (konsol yalnız bize aitse) konsol penceresini kapat.
+/// Tek exe hem CLI hem pencere olsun diye; açılışta konsol bir an görünebilir.
+fn detach_own_console() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+            fn FreeConsole() -> i32;
+        }
+        let mut list = [0u32; 2];
+        // SAFETY: tampon boyutu doğru veriliyor; iki çağrı da başka bellek almaz.
+        unsafe {
+            if GetConsoleProcessList(list.as_mut_ptr(), 2) == 1 {
+                FreeConsole();
+            }
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let result = match Cli::parse().command {
+        Some(command) => execute(command),
+        None => {
+            detach_own_console();
+            app::run().map(|()| 0)
+        }
+    };
+    match result {
+        Ok(code) => ExitCode::from(code),
+        // `pist logs ... | head` gibi erken kapanan boru hata değildir.
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("pist: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

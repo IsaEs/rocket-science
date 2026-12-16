@@ -1,0 +1,139 @@
+version = 1
+
+[radar]
+executable = "radar"
+timeout_seconds = 60
+max_output_bytes = 16777216
+no_daemon = false
+
+[workflows]
+directory = "workflows"
+
+# Optional: Jira list in `ted daemon` UI and `ted issues`. Sub-tasks are shown under their main task.
+[jira]
+jql = "assignee = currentUser() AND resolution = Unresolved ORDER BY updated DESC"
+limit = 50
+
+# Optional: daily worklog. At run_at on workdays the daemon pulls your open
+# worklog-able issues (issue_types) from Jira, matches them to the day's
+# Bitbucket commits (through Jira's development panel), adds the meeting entry
+# and fills day_minutes exactly. With auto_send it sends once and shows a
+# notification; both switches can also be flipped in the UI.
+[worklog]
+backend = "tempo"          # or "jira"
+run_at = "16:50"
+auto_send = true
+notify = true
+workdays = [1, 2, 3, 4, 5]
+day_minutes = 480
+start = "08:00"
+rounding_minutes = 15
+issue_types = ["Sub-task"]  # e.g. ["Development Task", "Bugfix Task", "Operational Task"]
+jql = "assignee = currentUser() AND issuetype in ({issue_types}) AND (resolution = Unresolved OR resolved >= \"{date}\") ORDER BY updated DESC"
+bitbucket_commits = true
+commit_authors = []         # your Bitbucket display name or e-mail; empty = all linked commits
+repos = []                  # optional local repos, e.g. ["../my-service"]
+key_pattern = "[A-Z][A-Z0-9]+-\\d+"
+default_comment = "Development"
+
+[worklog.meeting]           # daily meeting entry, added first; minutes = 0 disables it
+# issue = "PROJ-123"        # a fixed issue, or:
+# issue_type = "Operational Task"
+minutes = 30
+comment = "Meeting"
+
+[worklog.attributes]        # Tempo work attributes, sent with every entry
+# _Account_ = "EXAMPLE-ACCOUNT"
+
+[daemon]
+port = 7878
+state_dir = ".ted"
+
+# Optional: Trace screen (Graylog through radar). Field names are your log schema's.
+[trace]
+range_seconds = 3600
+limit = 300
+group_by = ["trxId", "transactionId", "correlationId"]
+type_field = "logType"
+message_fields = ["full_message", "message"]
+summary_fields = ["methodName", "url", "message"]
+chunk_field = "chunkId"
+chunk_key = ["correlationId", "methodName", "logType"]
+complete_types = ["feResponse", "apiResponse"]
+error_types = ["error"]
+search_fields = [
+  { label = "Correlation ID", field = "correlationId" },
+  { label = "Transaction ID", field = "trxId" },
+]
+detail_fields = [
+  { label = "Servis", field = "serviceName" },
+  { label = "Metot", field = "methodName" },
+]
+types = [
+  { value = "feRequest", label = "FE Request", color = "#0969da", direction = "in" },
+  { value = "feResponse", label = "FE Response", color = "#8250df", direction = "out" },
+]
+
+[[trace.environments]]
+name = "test"
+graylog_environment = "test"     # radar --graylog-environment; empty = radar default
+streams = [{ id = "000000000000000000000001", label = "Uygulama" }]
+
+# Optional: config comparison between environments.
+[compare]
+mask_secrets = true
+backup = true
+story_base = ""   # story check base ref; empty tries origin/HEAD, origin/main, origin/master
+
+[compare.roots]
+workspace = "/path/to/workspace"
+deploy = "/path/to/deploy-configs"
+
+[[compare.environments]]
+id = "repo"
+label = "Repo"
+kind = "code"
+application = "{workspace}/{repo}/src/main/resources/application.{ext}"
+
+[[compare.environments]]
+id = "dev"
+label = "DEV"
+kind = "config"
+application = "{deploy}/dev/{chart}/application.{ext}"
+values = "{deploy}/dev/{chart}/values.{ext}"
+
+[[compare.environments]]
+id = "prod"
+label = "PROD"
+kind = "config"
+live = true
+application = "{deploy}/prod/{chart}/application.{ext}"
+values = "{deploy}/prod/{chart}/values.{ext}"
+
+[[compare.comparisons]]
+left = "repo"
+right = "dev"
+
+[[compare.comparisons]]
+left = "dev"
+right = "prod"
+
+[[compare.comparisons]]
+left = "dev"
+right = "prod"
+file = "values"
+
+[[compare.services]]
+id = "order"
+label = "Order"
+vars = { repo = "order-service", chart = "order" }
+repository = "order-service"   # Bitbucket repo name for the story check (default: vars.repo)
+# Optional: PR screen (needs radar with `bb dashboard-prs`).
+[prs]
+limit = 50
+release_branch_pattern = "^release/"   # Sonar runs only on these targets in the pipeline
+sonar_project = "{repo}"               # {project}, {repo}; empty hides Sonar
+sonar_branch = false                   # true asks Sonar for the target branch (Developer Edition+)
+user_slug = ""                         # your Bitbucket user slug; enables "Onayla"
+review_command = []                    # e.g. ["claude", "-p"]; the diff goes to that tool's provider
+review_instructions = ""

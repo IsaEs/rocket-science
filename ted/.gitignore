@@ -1,0 +1,6 @@
+/target
+/ted.toml
+/.ted/
+/.env
+/.env.*
+/ui/node_modules/

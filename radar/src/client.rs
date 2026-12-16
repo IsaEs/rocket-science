@@ -1,0 +1,595 @@
+use crate::cache::{
+    cache_key, cache_policy, invalidation_target, service_id, CacheHit, CacheStore, CacheWrite,
+};
+use crate::config::{CacheConfig, NetworkConfig};
+use anyhow::{anyhow, Context, Result};
+use reqwest::{Client, Request, RequestBuilder};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+use tokio::sync::Semaphore;
+
+const MAX_CONCURRENT_REQUESTS: usize = 16;
+
+#[cfg(test)]
+pub type MockHandler = Arc<dyn Fn(&reqwest::Request) -> (u16, String) + Send + Sync>;
+
+#[derive(Clone)]
+pub struct RadarHttp {
+    client: Client,
+    request_limit: Arc<Semaphore>,
+    cache: Option<Arc<CacheStore>>,
+    profile: String,
+    fresh: bool,
+    refreshing: Arc<Mutex<HashSet<String>>>,
+    refresh_count: Arc<AtomicUsize>,
+    refresh_notify: Arc<tokio::sync::Notify>,
+    #[cfg(test)]
+    mock: Option<MockHandler>,
+}
+
+struct RefreshCounterGuard {
+    count: Arc<AtomicUsize>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for RefreshCounterGuard {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, Ordering::AcqRel);
+        self.notify.notify_one();
+    }
+}
+
+impl RadarHttp {
+    #[cfg(test)]
+    pub fn new(net: &NetworkConfig) -> Result<Self> {
+        Self::build(net, None, String::new(), false)
+    }
+
+    pub fn new_with_cache(
+        net: &NetworkConfig,
+        profile: &str,
+        cache_config: &CacheConfig,
+        fresh: bool,
+    ) -> Result<Self> {
+        let cache = if cache_config.enabled {
+            Some(Arc::new(CacheStore::open_default(
+                cache_config.encrypt_at_rest,
+            )?))
+        } else {
+            None
+        };
+        Self::build(net, cache, profile.to_string(), fresh)
+    }
+
+    fn build(
+        net: &NetworkConfig,
+        cache: Option<Arc<CacheStore>>,
+        profile: String,
+        fresh: bool,
+    ) -> Result<Self> {
+        Self::build_with_client(build_reqwest_client(net)?, cache, profile, fresh)
+    }
+
+    fn build_with_client(
+        client: Client,
+        cache: Option<Arc<CacheStore>>,
+        profile: String,
+        fresh: bool,
+    ) -> Result<Self> {
+        Ok(Self {
+            client,
+            request_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+            cache,
+            profile,
+            fresh,
+            refreshing: Arc::new(Mutex::new(HashSet::new())),
+            refresh_count: Arc::new(AtomicUsize::new(0)),
+            refresh_notify: Arc::new(tokio::sync::Notify::new()),
+            #[cfg(test)]
+            mock: None,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn with_mock(handler: MockHandler) -> Self {
+        Self {
+            client: Client::new(),
+            request_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+            cache: None,
+            profile: String::new(),
+            fresh: false,
+            refreshing: Arc::new(Mutex::new(HashSet::new())),
+            refresh_count: Arc::new(AtomicUsize::new(0)),
+            refresh_notify: Arc::new(tokio::sync::Notify::new()),
+            mock: Some(handler),
+        }
+    }
+
+    /// Aynı bağlantı havuzunu kullanan, cache okumasını atlayan bir kopya döner.
+    pub fn fresh_copy(&self) -> Self {
+        let mut copy = self.clone();
+        copy.fresh = true;
+        copy
+    }
+
+    pub fn get(&self, url: &str) -> RequestBuilder {
+        self.client.get(url)
+    }
+
+    pub fn post(&self, url: &str) -> RequestBuilder {
+        self.client.post(url)
+    }
+
+    pub fn put(&self, url: &str) -> RequestBuilder {
+        self.client.put(url)
+    }
+
+    pub fn patch(&self, url: &str) -> RequestBuilder {
+        self.client.patch(url)
+    }
+
+    pub fn delete(&self, url: &str) -> RequestBuilder {
+        self.client.delete(url)
+    }
+
+    /// Executes a request and parses JSON, surfacing HTTP status and response body on failure.
+    pub async fn send_json(&self, req: RequestBuilder, service: &str) -> Result<Value> {
+        let (text, stale) = self.send_text_with_cache_state(req, service).await?;
+        if text.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        let mut value = serde_json::from_str::<Value>(&text)
+            .with_context(|| format!("{service} API geçersiz JSON döndürdü"))?;
+        if stale {
+            if let Value::Object(object) = &mut value {
+                object.insert(
+                    "_radar_cache".to_string(),
+                    serde_json::json!({ "status": "stale" }),
+                );
+            }
+        }
+        Ok(value)
+    }
+
+    /// Executes a request and returns raw response text, surfacing HTTP status and body on failure.
+    pub async fn send_text(&self, req: RequestBuilder, service: &str) -> Result<String> {
+        self.send_text_with_cache_state(req, service)
+            .await
+            .map(|(body, _)| body)
+    }
+
+    async fn send_text_with_cache_state(
+        &self,
+        req: RequestBuilder,
+        service: &str,
+    ) -> Result<(String, bool)> {
+        let request = req
+            .build()
+            .with_context(|| format!("{service} isteği oluşturulamadı"))?;
+        let method = request.method().as_str().to_string();
+        let path = request.url().path().to_string();
+        let url = request.url().as_str().to_string();
+        let service_key = service_id(service).to_string();
+        // Jenkins job names can look like other APIs' paths, and build state must be live.
+        let policy = cache_policy(&method, &path).filter(|_| service_key != "jenkins");
+        let cache_key = policy
+            .as_ref()
+            .map(|_| cache_key(&self.profile, &service_key, &url));
+        let generation = if cache_key.is_some() {
+            self.cache
+                .as_ref()
+                .map(|cache| cache.generation())
+                .transpose()?
+        } else {
+            None
+        };
+
+        if !self.fresh {
+            if let (Some(cache), Some(key)) = (&self.cache, cache_key.as_deref()) {
+                match cache.get(key, &self.profile)? {
+                    CacheHit::Fresh(body) => {
+                        return Ok((
+                            String::from_utf8(body).context("Cache yanıtı UTF-8 değil")?,
+                            false,
+                        ));
+                    }
+                    CacheHit::Stale(body) => {
+                        self.schedule_refresh(request.try_clone(), key, service, policy)?;
+                        eprintln!(
+                            "Radar: {service} yanıtı stale cache'den veriliyor; arka planda yenileniyor"
+                        );
+                        return Ok((
+                            String::from_utf8(body).context("Cache yanıtı UTF-8 değil")?,
+                            true,
+                        ));
+                    }
+                    CacheHit::Miss => {}
+                }
+            }
+        }
+
+        let body = self.send_upstream(request, service).await?;
+        if let (Some(cache), Some(key), Some((tier, resource))) =
+            (&self.cache, cache_key.as_deref(), policy)
+        {
+            cache.put_at_generation(
+                CacheWrite {
+                    key,
+                    profile: &self.profile,
+                    service: &service_key,
+                    resource: &resource,
+                    tier,
+                    payload: body.as_bytes(),
+                },
+                generation,
+            )?;
+        } else if let Some(cache) = &self.cache {
+            if let Some((service, fragment)) = invalidation_target(&method, &path) {
+                if fragment == "*" {
+                    cache.invalidate_service(&self.profile, service)?;
+                } else {
+                    cache.invalidate_resource(&self.profile, service, &fragment)?;
+                }
+            }
+        }
+        Ok((body, false))
+    }
+
+    fn schedule_refresh(
+        &self,
+        request: Option<Request>,
+        key: &str,
+        service: &str,
+        policy: Option<(crate::cache::CacheTier, String)>,
+    ) -> Result<()> {
+        let Some(request) = request else {
+            return Ok(());
+        };
+        let mut refreshing = self
+            .refreshing
+            .lock()
+            .map_err(|_| anyhow!("Cache yenileme kilidi kullanılamıyor"))?;
+        if !refreshing.insert(key.to_string()) {
+            return Ok(());
+        }
+        drop(refreshing);
+
+        let http = self.clone();
+        let key = key.to_string();
+        let service = service.to_string();
+        let generation = self
+            .cache
+            .as_ref()
+            .map(|cache| cache.generation())
+            .transpose()?;
+        let refresh_guard = RefreshCounterGuard {
+            count: Arc::clone(&self.refresh_count),
+            notify: Arc::clone(&self.refresh_notify),
+        };
+        self.refresh_count.fetch_add(1, Ordering::AcqRel);
+        tokio::spawn(async move {
+            let _refresh_guard = refresh_guard;
+            match http.send_upstream(request, &service).await {
+                Ok(body) => {
+                    if let (Some(cache), Some((tier, resource))) = (&http.cache, policy) {
+                        if let Err(err) = cache.put_at_generation(
+                            CacheWrite {
+                                key: &key,
+                                profile: &http.profile,
+                                service: service_id(&service),
+                                resource: &resource,
+                                tier,
+                                payload: body.as_bytes(),
+                            },
+                            generation,
+                        ) {
+                            eprintln!("Radar cache yenilemesi başarısız: {err:#}");
+                        }
+                    }
+                }
+                Err(err) => eprintln!("Radar cache arka plan yenilemesi başarısız: {err:#}"),
+            }
+            match http.refreshing.lock() {
+                Ok(mut refreshing) => {
+                    refreshing.remove(&key);
+                }
+                Err(_) => eprintln!("Radar cache yenileme kilidi kullanılamıyor"),
+            }
+        });
+        Ok(())
+    }
+
+    pub async fn wait_for_cache_refreshes(&self) -> Result<()> {
+        loop {
+            let notified = self.refresh_notify.notified();
+            if self.refresh_count.load(Ordering::Acquire) == 0 {
+                return Ok(());
+            }
+            notified.await;
+        }
+    }
+
+    async fn send_upstream(&self, request: Request, service: &str) -> Result<String> {
+        let _permit = self
+            .request_limit
+            .acquire()
+            .await
+            .context("HTTP eşzamanlılık izni alınamadı")?;
+
+        #[cfg(test)]
+        if let Some(handler) = &self.mock {
+            let (status_code, body) = handler(&request);
+            if !(200..300).contains(&status_code) {
+                let preview: String = body.chars().take(400).collect();
+                return Err(anyhow!("{service} HTTP {status_code}: {preview}"));
+            }
+            return Ok(body);
+        }
+
+        let resp = self
+            .client
+            .execute(request)
+            .await
+            .with_context(|| format!("{service} isteği gönderilemedi"))?;
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .with_context(|| format!("{service} yanıtı okunamadı"))?;
+
+        if !status.is_success() {
+            let preview: String = body.chars().take(400).collect();
+            return Err(anyhow!("{service} HTTP {status}: {preview}"));
+        }
+
+        Ok(body)
+    }
+}
+
+#[derive(Default)]
+pub struct HttpClientPool {
+    clients: Mutex<HashMap<NetworkConfig, Client>>,
+}
+
+impl HttpClientPool {
+    fn client(&self, network: &NetworkConfig) -> Result<Client> {
+        let mut clients = self
+            .clients
+            .lock()
+            .map_err(|_| anyhow!("HTTP client pool lock is poisoned"))?;
+        if let Some(client) = clients.get(network) {
+            return Ok(client.clone());
+        }
+        let client = build_reqwest_client(network)?;
+        clients.insert(network.clone(), client.clone());
+        Ok(client)
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> Result<usize> {
+        self.clients
+            .lock()
+            .map(|clients| clients.len())
+            .map_err(|_| anyhow!("HTTP client pool lock is poisoned"))
+    }
+}
+
+fn build_reqwest_client(net: &NetworkConfig) -> Result<Client> {
+    let mut builder = Client::builder()
+        .timeout(Duration::from_secs(net.timeout_seconds))
+        .danger_accept_invalid_certs(net.accept_invalid_certs)
+        .pool_max_idle_per_host(10)
+        .tcp_nodelay(true)
+        .gzip(true)
+        .brotli(true)
+        .user_agent(concat!("radar-cli/", env!("CARGO_PKG_VERSION")));
+
+    if net.bypass_proxy {
+        builder = builder.no_proxy();
+    }
+    Ok(builder.build()?)
+}
+
+pub fn build_http_client_with_cache(
+    net: &NetworkConfig,
+    profile: &str,
+    cache: &CacheConfig,
+    fresh: bool,
+) -> Result<RadarHttp> {
+    RadarHttp::new_with_cache(net, profile, cache, fresh)
+}
+
+pub fn build_http_client_with_pool(
+    net: &NetworkConfig,
+    profile: &str,
+    cache_config: &CacheConfig,
+    fresh: bool,
+    pool: &HttpClientPool,
+) -> Result<RadarHttp> {
+    let cache = if cache_config.enabled {
+        Some(Arc::new(CacheStore::open_default(
+            cache_config.encrypt_at_rest,
+        )?))
+    } else {
+        None
+    };
+    RadarHttp::build_with_client(pool.client(net)?, cache, profile.to_string(), fresh)
+}
+
+static SHARED_HTTP_CLIENT_POOL: OnceLock<HttpClientPool> = OnceLock::new();
+
+pub fn build_http_client_with_shared_pool(
+    net: &NetworkConfig,
+    profile: &str,
+    cache_config: &CacheConfig,
+    fresh: bool,
+) -> Result<RadarHttp> {
+    let pool = SHARED_HTTP_CLIENT_POOL.get_or_init(HttpClientPool::default);
+    build_http_client_with_pool(net, profile, cache_config, fresh, pool)
+}
+
+/// Appends `suffix` (e.g. `"/api"`) only if `base` does not already end with it.
+pub fn normalize_api_base(base: &str, suffix: &str) -> String {
+    let trimmed = base.trim_end_matches('/');
+    if trimmed.ends_with(suffix) {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}{suffix}")
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use crate::cache::CacheStore;
+    use crate::config::NetworkConfig;
+    use std::path::PathBuf;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    fn network() -> NetworkConfig {
+        NetworkConfig {
+            accept_invalid_certs: false,
+            timeout_seconds: 30,
+            bypass_proxy: true,
+        }
+    }
+
+    #[test]
+    fn shared_client_pool_reuses_clients_for_matching_network_settings() {
+        let pool = HttpClientPool::default();
+        let network = network();
+        let _first = pool.client(&network).unwrap();
+        let _second = pool.client(&network).unwrap();
+        assert_eq!(pool.len().unwrap(), 1);
+    }
+
+    fn temporary_cache_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "radar-http-cache-{name}-{}.redb",
+            std::process::id()
+        ))
+    }
+
+    fn remove_cache_files(path: &PathBuf) {
+        let _ = std::fs::remove_file(path);
+        let mut lock_name = path.as_os_str().to_os_string();
+        lock_name.push(".lock");
+        let _ = std::fs::remove_file(PathBuf::from(lock_name));
+    }
+
+    async fn serve_json_requests(listener: TcpListener, count: usize) {
+        for value in 1..=count {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read_half, mut writer) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            while reader.read_line(&mut line).await.unwrap() > 0 && line != "\r\n" && line != "\n" {
+                line.clear();
+            }
+            let body = format!(r#"{{"value":{value}}}"#);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            writer.write_all(response.as_bytes()).await.unwrap();
+            writer.flush().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_hit_is_profile_isolated_and_fresh_forces_network_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_json_requests(listener, 3));
+        let path = temporary_cache_path("profile");
+        let cache = Arc::new(CacheStore::open(&path, false).unwrap());
+        let prod =
+            RadarHttp::build(&network(), Some(Arc::clone(&cache)), "prod".into(), false).unwrap();
+        let uat =
+            RadarHttp::build(&network(), Some(Arc::clone(&cache)), "uat".into(), false).unwrap();
+        let fresh = RadarHttp::build(&network(), Some(cache), "prod".into(), true).unwrap();
+        let url = format!("http://{address}/rest/api/2/search?jql=project%3DCORE");
+
+        assert_eq!(
+            prod.send_json(prod.get(&url), "Jira").await.unwrap()["value"],
+            1
+        );
+        assert_eq!(
+            prod.send_json(prod.get(&url), "Jira").await.unwrap()["value"],
+            1
+        );
+        assert_eq!(
+            uat.send_json(uat.get(&url), "Jira").await.unwrap()["value"],
+            2
+        );
+        assert_eq!(
+            fresh.send_json(fresh.get(&url), "Jira").await.unwrap()["value"],
+            3
+        );
+        server.await.unwrap();
+        drop((prod, uat, fresh));
+        remove_cache_files(&path);
+    }
+
+    #[tokio::test]
+    async fn stale_content_is_marked_and_refreshed_in_background() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_json_requests(listener, 2));
+        let path = temporary_cache_path("swr");
+        let cache = Arc::new(CacheStore::open(&path, false).unwrap());
+        let http =
+            RadarHttp::build(&network(), Some(Arc::clone(&cache)), "prod".into(), false).unwrap();
+        let url = format!("http://{address}/rest/api/content/42");
+        assert_eq!(
+            http.send_json(http.get(&url), "Confluence").await.unwrap()["value"],
+            1
+        );
+        let key = cache_key("prod", "confluence", &url);
+        cache
+            .set_entry_age(&key, crate::cache::CacheTier::Content.ttl_seconds().0 + 1)
+            .unwrap();
+
+        let stale = http.send_json(http.get(&url), "Confluence").await.unwrap();
+        assert_eq!(stale["value"], 1);
+        assert_eq!(stale["_radar_cache"]["status"], "stale");
+        http.wait_for_cache_refreshes().await.unwrap();
+        assert_eq!(
+            http.send_json(http.get(&url), "Confluence").await.unwrap()["value"],
+            2
+        );
+        server.await.unwrap();
+        drop((http, cache));
+        remove_cache_files(&path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_api_base;
+
+    #[test]
+    fn normalize_api_base_avoids_duplicate_suffix() {
+        assert_eq!(
+            normalize_api_base("https://graylog.local/", "/api"),
+            "https://graylog.local/api"
+        );
+        assert_eq!(
+            normalize_api_base("https://graylog.local/api/", "/api"),
+            "https://graylog.local/api"
+        );
+        assert_eq!(
+            normalize_api_base("https://fortify.local/ssc", "/api/v1"),
+            "https://fortify.local/ssc/api/v1"
+        );
+        assert_eq!(
+            normalize_api_base("https://fortify.local/ssc/api/v1", "/api/v1"),
+            "https://fortify.local/ssc/api/v1"
+        );
+    }
+}

@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TED</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <strong>TED</strong>
+  <nav>
+    <button type="button" data-view="issues" class="tab active">İşler</button>
+    <button type="button" data-view="worklog" class="tab">Worklog <span id="badge" hidden>●</span></button>
+    <button type="button" data-view="prs" class="tab">PR'lar</button>
+    <button type="button" data-view="compare" class="tab">Karşılaştır</button>
+    <button type="button" data-view="trace" class="tab">Trace</button>
+    <button type="button" data-view="live" class="tab">Canlı sürümler</button>
+  </nav>
+  <span id="status"></span>
+</header>
+<main id="view"></main>
+<script src="/app.js"></script>
+</body>
+</html>

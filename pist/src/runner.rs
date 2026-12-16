@@ -1,0 +1,821 @@
+//! Servisleri build eder, başlatır, durdurur ve çıktılarını toplar.
+
+use crate::config::{self, err, Config, Service, Source, State};
+use crate::git;
+use crate::logs;
+use serde::Serialize;
+use std::collections::{BTreeMap, VecDeque};
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const BUFFER_LINES: usize = 20_000;
+const STOP_WAIT: Duration = Duration::from_secs(10);
+
+/// Panikleyen bir iş parçacığı tüm uygulamayı kilitlemesin.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// ~/.pist/logs/<profil>/<servis>/<başlangıç>.log
+pub fn create_log(profile: &str, service: &str) -> io::Result<File> {
+    let dir = config::home()?.join("logs").join(profile).join(service);
+    fs::create_dir_all(&dir)?;
+    let started = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_millis();
+    File::options()
+        .create(true)
+        .append(true)
+        .open(dir.join(format!("{started}.log")))
+}
+
+#[derive(Clone, Serialize)]
+pub struct Line {
+    pub seq: u64,
+    pub service: String,
+    pub level: String,
+    pub text: String,
+}
+
+#[derive(Default)]
+pub struct Buffer {
+    next: u64,
+    lines: VecDeque<Line>,
+}
+
+/// Bir servisin çıktısının gittiği yer: log dosyası ve arayüz tamponu.
+pub struct Sink {
+    pub file: File,
+    service: String,
+    level: String,
+    buffer: Arc<Mutex<Buffer>>,
+    echo: bool,
+    failed: bool,
+}
+
+impl Sink {
+    pub fn new(file: File, service: &str, buffer: Arc<Mutex<Buffer>>, echo: bool) -> Sink {
+        Sink {
+            file,
+            service: service.to_string(),
+            level: String::new(),
+            buffer,
+            echo,
+            failed: false,
+        }
+    }
+
+    fn write(&mut self, raw: &[u8]) {
+        if let Err(e) = self.file.write_all(raw) {
+            if !self.failed {
+                eprintln!("pist: log yazılamıyor: {e}");
+                self.failed = true;
+            }
+        }
+        if self.echo {
+            let _ = io::stdout().write_all(raw);
+            return; // CLI modunda arayüz tamponuna gerek yok.
+        }
+        let text = String::from_utf8_lossy(raw);
+        self.push(text.trim_end_matches(['\r', '\n']));
+    }
+
+    fn push(&mut self, text: &str) {
+        // Zaman damgasız satır (stack trace) önceki satırın seviyesini alır.
+        if let Some(event) = logs::parse([text.to_string()]).first() {
+            if !event.level.is_empty() {
+                self.level = event.level.clone();
+            }
+        }
+        let mut buffer = lock(&self.buffer);
+        buffer.next += 1;
+        let line = Line {
+            seq: buffer.next,
+            service: self.service.clone(),
+            level: self.level.clone(),
+            text: text.to_string(),
+        };
+        buffer.lines.push_back(line);
+        if buffer.lines.len() > BUFFER_LINES {
+            buffer.lines.pop_front();
+        }
+    }
+
+    /// pist'in kendi mesajı; `pist errors` görsün diye log satırı biçiminde yazılır.
+    fn note(&mut self, level: &str, message: &str) {
+        let seconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.write(format!("{} {level} --- [pist] : {message}\n", utc(seconds)).as_bytes());
+    }
+}
+
+/// Unix saniyesinden "2026-12-13T10:00:00Z" (Howard Hinnant, civil_from_days).
+fn utc(seconds: u64) -> String {
+    let (days, rest) = (seconds / 86_400, seconds % 86_400);
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
+}
+
+pub fn pump(source: impl Read + Send + 'static, sink: Arc<Mutex<Sink>>) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let mut reader = BufReader::new(source);
+        let mut line = Vec::new();
+        while matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+            lock(&sink).write(&line);
+            line.clear();
+        }
+    })
+}
+
+/// Arayüzden başlatılan süreçler için ayrı konsol penceresi açılmasın.
+pub fn hide_window(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    #[cfg(not(windows))]
+    let _ = command;
+}
+
+fn shell(script: &str) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut command = Command::new("cmd");
+        command.raw_arg("/S /C").raw_arg(format!("\"{script}\""));
+        command
+    }
+    #[cfg(not(windows))]
+    {
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        command
+    }
+}
+
+/// Süreci alt süreçleriyle birlikte kapatır.
+fn kill_tree(pid: u32, force: bool) {
+    #[cfg(windows)]
+    let mut command = {
+        // Windows'ta nazik kapatma yok; her zaman zorla.
+        let _ = force;
+        let mut command = Command::new("taskkill");
+        command.args(["/T", "/F", "/PID", &pid.to_string()]);
+        command
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut command = Command::new("kill");
+        let signal = if force { "-KILL" } else { "-TERM" };
+        command.args([signal, "--", &format!("-{pid}")]);
+        command
+    };
+    hide_window(&mut command);
+    let _ = command.stdout(Stdio::null()).stderr(Stdio::null()).status();
+}
+
+fn port_open(port: u16) -> bool {
+    ["127.0.0.1", "::1"].iter().any(|host| {
+        host.parse().is_ok_and(|ip| {
+            TcpStream::connect_timeout(&SocketAddr::new(ip, port), Duration::from_millis(200))
+                .is_ok()
+        })
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Phase {
+    Preparing,
+    Starting,
+    Running,
+    Stopped,
+    Failed,
+}
+
+#[derive(Clone, Serialize)]
+pub struct Status {
+    pub profile: String,
+    pub source: Source,
+    pub version: Option<String>,
+    pub port: u16,
+    /// Feature'da çalışan worktree'nin branch'i.
+    pub branch: Option<String>,
+    pub state: Phase,
+    pub detail: String,
+}
+
+struct Slot {
+    /// Her başlatma/durdurmada artar; eski işçi kendini iptal edilmiş sayar.
+    generation: u64,
+    pid: Option<u32>,
+    port: u16,
+    status: Status,
+    sink: Option<Arc<Mutex<Sink>>>,
+}
+
+#[derive(Default)]
+pub struct Runner {
+    slots: Mutex<BTreeMap<String, Slot>>,
+    buffer: Arc<Mutex<Buffer>>,
+    /// Feature build'leri sırayla: paralel `mvn install` aynı target/ klasörünü ezer.
+    // shortcut: kütüphane her servis için yeniden build edilir.
+    building: Mutex<()>,
+}
+
+/// İşçinin bir başlatma boyunca taşıdığı bilgiler.
+struct Job {
+    config: Config,
+    profile: String,
+    service: String,
+    source: Source,
+    version: Option<String>,
+    generation: u64,
+}
+
+impl Runner {
+    pub fn lines_after(&self, seq: u64) -> Vec<Line> {
+        let buffer = lock(&self.buffer);
+        let mut lines: Vec<Line> = buffer
+            .lines
+            .iter()
+            .rev()
+            .take_while(|l| l.seq > seq)
+            .take(3000)
+            .cloned()
+            .collect();
+        lines.reverse();
+        lines
+    }
+
+    pub fn statuses(&self) -> BTreeMap<String, Status> {
+        // Port yoklaması kilit dışında yapılır.
+        let starting: Vec<(String, u16, u64)> = lock(&self.slots)
+            .iter()
+            .filter(|(_, s)| s.status.state == Phase::Starting)
+            .map(|(id, s)| (id.clone(), s.port, s.generation))
+            .collect();
+        for (id, port, generation) in starting {
+            if port_open(port) {
+                if let Some(slot) = lock(&self.slots).get_mut(&id) {
+                    if slot.generation == generation && slot.status.state == Phase::Starting {
+                        slot.status.state = Phase::Running;
+                    }
+                }
+            }
+        }
+        lock(&self.slots)
+            .iter()
+            .map(|(id, s)| (id.clone(), s.status.clone()))
+            .collect()
+    }
+
+    /// Aktif profil değişince çalışan servislerin logları da o profile yazılır;
+    /// böylece `pist errors <profil>` test sırasındaki tüm servisleri görür.
+    fn activate(&self, profile: &str) -> io::Result<()> {
+        for (id, slot) in lock(&self.slots).iter_mut() {
+            if slot.pid.is_none() || slot.status.profile == profile {
+                continue;
+            }
+            if let Some(sink) = &slot.sink {
+                lock(sink).file = create_log(profile, id)?;
+                slot.status.profile = profile.to_string();
+            }
+        }
+        Ok(())
+    }
+
+    /// Çalışıyorsa önce durdurur. Build ve indirme arka planda yapılır.
+    pub fn start(
+        self: &Arc<Self>,
+        config: Config,
+        state: &State,
+        profile: &str,
+        service: &str,
+    ) -> io::Result<()> {
+        config::name(profile).map_err(err)?;
+        let port = config.service(service)?.port;
+        let source = match state.members(&config, profile).get(service) {
+            Some(Source::Feature) => Source::Feature,
+            _ => Source::Live,
+        };
+        let version = (source == Source::Live)
+            .then(|| state.live.get(service).cloned())
+            .flatten();
+        self.activate(profile)?;
+        let generation = {
+            let mut slots = lock(&self.slots);
+            let status = Status {
+                profile: profile.to_string(),
+                source,
+                version: version.clone(),
+                port,
+                branch: None,
+                state: Phase::Preparing,
+                detail: String::new(),
+            };
+            let slot = slots.entry(service.to_string()).or_insert(Slot {
+                generation: 0,
+                pid: None,
+                port,
+                status: status.clone(),
+                sink: None,
+            });
+            slot.generation += 1;
+            slot.port = port;
+            slot.status = status;
+            if let Some(pid) = slot.pid {
+                kill_tree(pid, false);
+            }
+            slot.generation
+        };
+        let job = Job {
+            config,
+            profile: profile.to_string(),
+            service: service.to_string(),
+            source,
+            version,
+            generation,
+        };
+        let runner = self.clone();
+        thread::spawn(move || runner.work(job));
+        Ok(())
+    }
+
+    pub fn stop(self: &Arc<Self>, service: &str) {
+        let pid = {
+            let mut slots = lock(&self.slots);
+            let Some(slot) = slots.get_mut(service) else {
+                return;
+            };
+            slot.generation += 1;
+            slot.status.state = Phase::Stopped;
+            slot.status.detail.clear();
+            slot.pid
+        };
+        if let Some(pid) = pid {
+            kill_tree(pid, false);
+            let runner = self.clone();
+            let service = service.to_string();
+            thread::spawn(move || runner.wait_exit(&service, pid));
+        }
+    }
+
+    /// Süreç süresinde kapanmazsa zorla kapatır.
+    fn wait_exit(&self, service: &str, pid: u32) {
+        let deadline = Instant::now() + STOP_WAIT;
+        while lock(&self.slots).get(service).and_then(|s| s.pid) == Some(pid) {
+            if Instant::now() > deadline {
+                kill_tree(pid, true);
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Uygulama kapanırken: hiçbir süreç arkada kalmasın.
+    pub fn shutdown(self: &Arc<Self>) {
+        let running: Vec<(String, u32)> = {
+            let mut slots = lock(&self.slots);
+            slots
+                .iter_mut()
+                .filter_map(|(id, s)| {
+                    s.generation += 1;
+                    s.pid.map(|pid| (id.clone(), pid))
+                })
+                .collect()
+        };
+        for (_, pid) in &running {
+            kill_tree(*pid, false);
+        }
+        for (service, pid) in running {
+            self.wait_exit(&service, pid);
+        }
+    }
+
+    fn current(&self, job: &Job) -> bool {
+        lock(&self.slots)
+            .get(&job.service)
+            .is_some_and(|s| s.generation == job.generation)
+    }
+
+    fn set(&self, job: &Job, state: Phase, detail: &str) {
+        if let Some(slot) = lock(&self.slots).get_mut(&job.service) {
+            if slot.generation == job.generation {
+                slot.status.state = state;
+                slot.status.detail = detail.to_string();
+            }
+        }
+    }
+
+    fn work(&self, job: Job) {
+        // Aynı servisin önceki süreci portu bırakana kadar bekle.
+        let previous = lock(&self.slots).get(&job.service).and_then(|s| s.pid);
+        if let Some(pid) = previous {
+            self.wait_exit(&job.service, pid);
+            while lock(&self.slots).get(&job.service).and_then(|s| s.pid) == Some(pid) {
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+        if !self.current(&job) {
+            return;
+        }
+        let sink = match create_log(&job.profile, &job.service) {
+            Ok(file) => Arc::new(Mutex::new(Sink::new(
+                file,
+                &job.service,
+                self.buffer.clone(),
+                false,
+            ))),
+            Err(e) => return self.set(&job, Phase::Failed, &e.to_string()),
+        };
+        if let Some(slot) = lock(&self.slots).get_mut(&job.service) {
+            slot.sink = Some(sink.clone());
+        }
+        match self.launch(&job, &sink) {
+            Ok(status) => {
+                let detail = format!("süreç kapandı ({status})");
+                if self.current(&job) {
+                    lock(&sink).note("ERROR", &detail);
+                }
+                self.set(&job, Phase::Failed, &detail);
+            }
+            Err(e) => {
+                if self.current(&job) {
+                    lock(&sink).note("ERROR", &e.to_string());
+                }
+                self.set(&job, Phase::Failed, &e.to_string());
+            }
+        }
+    }
+
+    /// Süreci başlatır, çıktısını toplar ve kapanmasını bekler.
+    fn supervise(
+        &self,
+        job: &Job,
+        sink: &Arc<Mutex<Sink>>,
+        mut command: Command,
+        phase: Phase,
+    ) -> io::Result<ExitStatus> {
+        hide_window(&mut command);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let (mut child, pid) = {
+            // Kilit altında başlat: araya giren "durdur" süreci kaçırmasın.
+            let mut slots = lock(&self.slots);
+            let slot = slots
+                .get_mut(&job.service)
+                .filter(|s| s.generation == job.generation)
+                .ok_or_else(|| err("iptal edildi"))?;
+            let child = command.spawn().map_err(|e| {
+                err(format!(
+                    "'{}' başlatılamadı: {e}",
+                    command.get_program().to_string_lossy()
+                ))
+            })?;
+            let pid = child.id();
+            slot.pid = Some(pid);
+            slot.status.state = phase;
+            (child, pid)
+        };
+        let mut pumps = Vec::new();
+        if let Some(out) = child.stdout.take() {
+            pumps.push(pump(out, sink.clone()));
+        }
+        if let Some(out) = child.stderr.take() {
+            pumps.push(pump(out, sink.clone()));
+        }
+        let status = child.wait();
+        // Arkada daemon bırakan build'ler boruyu açık tutabilir; sonsuza dek bekleme.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while pumps.iter().any(|p| !p.is_finished()) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        if let Some(slot) = lock(&self.slots).get_mut(&job.service) {
+            if slot.pid == Some(pid) {
+                slot.pid = None;
+            }
+        }
+        status
+    }
+
+    fn step(
+        &self,
+        job: &Job,
+        sink: &Arc<Mutex<Sink>>,
+        script: &str,
+        dir: &Path,
+        env: &BTreeMap<String, String>,
+    ) -> io::Result<()> {
+        lock(sink).note("INFO", &format!("{} > {script}", dir.display()));
+        let mut command = shell(script);
+        command.current_dir(dir).envs(env);
+        let status = self.supervise(job, sink, command, Phase::Preparing)?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(err(format!("komut başarısız ({status}): {script}")))
+        }
+    }
+
+    fn launch(&self, job: &Job, sink: &Arc<Mutex<Sink>>) -> io::Result<ExitStatus> {
+        let service = job.config.service(&job.service)?;
+        let port = service.port.to_string();
+        let env: BTreeMap<String, String> = service
+            .env
+            .iter()
+            .map(|(k, v)| (k.clone(), v.replace("{port}", &port)))
+            .collect();
+        let command = match &service.run {
+            Some(run) => {
+                let dir = self.source_dir(job, sink)?;
+                // shortcut: yalnız node_modules yoksa kurulum yapılır; bağımlılık
+                // değiştiyse elle kurmak gerekir.
+                if let Some(build) = &service.build {
+                    if !dir.join("node_modules").is_dir() {
+                        self.step(job, sink, build, &dir, &env)?;
+                    }
+                }
+                let mut command = shell(&run.replace("{port}", &port));
+                command.current_dir(dir);
+                command
+            }
+            None => {
+                let jar = match job.source {
+                    Source::Live | Source::Off => self.live_jar(job, sink, service, &env)?,
+                    Source::Feature => {
+                        let dir = self.source_dir(job, sink)?;
+                        self.build(job, sink, service, &dir, &env)?
+                    }
+                };
+                self.java(job, service, &jar)?
+            }
+        };
+        let mut command = command;
+        command.envs(&env);
+        if port_open(service.port) {
+            return Err(err(format!("{port} portu dolu")));
+        }
+        self.supervise(job, sink, command, Phase::Starting)
+    }
+
+    /// Build edilecek veya çalıştırılacak kaynak: feature'da worktree, canlıda
+    /// seçilen sürümün ayrı klonu.
+    fn source_dir(&self, job: &Job, sink: &Arc<Mutex<Sink>>) -> io::Result<PathBuf> {
+        let repo = job.config.repo(&job.service);
+        match job.source {
+            Source::Feature => {
+                let dir = git::feature_dir(&job.config, &job.profile, &job.service, &repo)?
+                    .ok_or_else(|| {
+                        err(format!(
+                            "worktree yok: {} veya branch adında '{}' geçen bir worktree",
+                            job.config.worktree(&job.profile, &job.service).display(),
+                            job.profile
+                        ))
+                    })?;
+                // Arayüz hangi branch'in çalıştığını göstersin.
+                let branch = git::current_branch(&dir);
+                if let Some(slot) = lock(&self.slots).get_mut(&job.service) {
+                    if slot.generation == job.generation {
+                        slot.status.branch = branch;
+                    }
+                }
+                Ok(dir)
+            }
+            Source::Live | Source::Off => {
+                // Sürüm seçilmemişse repo diskte nasılsa öyle çalışır.
+                let Some(version) = job.version.as_deref() else {
+                    if !repo.is_dir() {
+                        return Err(err(format!("repo yok: {}", repo.display())));
+                    }
+                    lock(sink).note("INFO", "sürüm seçilmemiş: repodaki açık hali çalışıyor");
+                    return Ok(repo);
+                };
+                // Klasör commit'e göre: branch ilerlerse yeni kopya açılır.
+                let commit = git::commit(&repo, version)?;
+                let dir = config::home()?
+                    .join("tags")
+                    .join(&job.service)
+                    // Kısa ad: Windows'un 260 karakterlik yol sınırı.
+                    .join(&commit[..12]);
+                if !dir.is_dir() {
+                    lock(sink).note("INFO", &format!("kaynak hazırlanıyor: {version}"));
+                    if let Some(parent) = dir.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    git::clone_at(&repo, &dir, &commit)?;
+                }
+                Ok(dir)
+            }
+        }
+    }
+
+    /// Canlı jar commit başına bir kez build edilir, sonra hazır kullanılır.
+    fn live_jar(
+        &self,
+        job: &Job,
+        sink: &Arc<Mutex<Sink>>,
+        service: &Service,
+        env: &BTreeMap<String, String>,
+    ) -> io::Result<PathBuf> {
+        // Repodaki hal commit'lenmemiş değişiklik içerebilir: her seferinde build edilir.
+        let Some(version) = job.version.as_deref() else {
+            let dir = self.source_dir(job, sink)?;
+            return self.build(job, sink, service, &dir, env);
+        };
+        let commit = git::commit(&job.config.repo(&job.service), version)?;
+        let folder = config::home()?.join("jars").join(&job.service);
+        let cached = folder.join(format!("{commit}.jar"));
+        if cached.is_file() {
+            lock(sink).note("INFO", &format!("canlı sürüm {version}: hazır jar"));
+            return Ok(cached);
+        }
+        let dir = self.source_dir(job, sink)?;
+        let built = self.build(job, sink, service, &dir, env)?;
+        fs::create_dir_all(&folder)?;
+        // Yarım kopya hazır sayılmasın.
+        let part = folder.join(format!("{commit}.part"));
+        fs::copy(built, &part)?;
+        fs::rename(part, &cached)?;
+        Ok(cached)
+    }
+
+    fn build(
+        &self,
+        job: &Job,
+        sink: &Arc<Mutex<Sink>>,
+        service: &Service,
+        dir: &Path,
+        env: &BTreeMap<String, String>,
+    ) -> io::Result<PathBuf> {
+        let _turn = lock(&self.building);
+        // Servisin kendi JDK'sı varsa Maven da onunla çalışsın.
+        let mut env = env.clone();
+        let java = service.java.as_deref().or(job.config.java.as_deref());
+        if let Some(home) = java.and_then(|j| Path::new(j).parent()?.parent()) {
+            if !home.as_os_str().is_empty() {
+                env.entry("JAVA_HOME".to_string())
+                    .or_insert_with(|| home.display().to_string());
+            }
+        }
+        // Kütüphane worktree'leri yalnız feature build'inde kullanılır.
+        let mut libs = Vec::new();
+        if job.source == Source::Feature {
+            for (id, lib) in &job.config.libs {
+                let repo = job.config.repo(id);
+                if let Some(dir) = git::feature_dir(&job.config, &job.profile, id, &repo)? {
+                    libs.push((dir, lib));
+                }
+            }
+        }
+        // Kütüphane değiştiyse profile özel Maven deposu: ortak ~/.m2 ezilmez,
+        // yalnız okunur (Maven 3.9+).
+        let flags = if libs.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " \"-Dmaven.repo.local={}\" \"-Dmaven.repo.local.tail={}\"",
+                config::home()?.join("m2").join(&job.profile).display(),
+                job.config.maven_repo()?.display()
+            )
+        };
+        let maven = |script: &str| {
+            let is_maven = script
+                .split_whitespace()
+                .next()
+                .is_some_and(|w| w.contains("mvn"));
+            if is_maven {
+                format!("{script}{flags}")
+            } else {
+                script.to_string()
+            }
+        };
+        for (lib_dir, lib) in libs {
+            let script = lib.build.as_deref().unwrap_or("mvn -q -DskipTests install");
+            self.step(job, sink, &maven(script), &lib_dir, &env)?;
+        }
+        let script = service
+            .build
+            .as_deref()
+            .unwrap_or("mvn -q -DskipTests package");
+        // Dosya saatleri kaba olabilir: küçük bir pay bırak.
+        let started = SystemTime::now() - Duration::from_secs(2);
+        self.step(job, sink, &maven(script), dir, &env)?;
+        let jar_dir = dir.join(service.jar_dir.as_deref().unwrap_or(Path::new("target")));
+        largest_jar(&jar_dir, started)
+    }
+
+    /// Jar kopyadan çalışır: Windows çalışan dosyayı kilitler, yeniden build patlar.
+    fn java(&self, job: &Job, service: &Service, jar: &Path) -> io::Result<Command> {
+        let run = config::home()?.join("run").join(&job.profile);
+        fs::create_dir_all(&run)?;
+        let copy = run.join(format!("{}.jar", job.service));
+        fs::copy(jar, &copy)?;
+        let options = match fs::read_to_string(job.config.vmoptions_path(&job.service)?) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && service.vmoptions.is_none() => {
+                String::new()
+            }
+            Err(e) => return Err(err(format!("vmoptions okunamadı: {e}"))),
+        };
+        let options: Vec<&str> = options
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect();
+        let java = service.java.as_deref().or(job.config.java.as_deref());
+        let mut command = Command::new(java.unwrap_or("java"));
+        if !options.iter().any(|o| o.starts_with("-Xmx")) {
+            command.arg("-Xmx512m");
+        }
+        command
+            .args(["-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8"])
+            .args(options)
+            .arg(format!("-Dserver.port={}", service.port))
+            .arg("-jar")
+            .arg(&copy)
+            .current_dir(run);
+        Ok(command)
+    }
+}
+
+/// Çalıştırılabilir (fat) jar, klasördeki en büyük jar'dır.
+/// Bu build'de yazılan jar'ların en büyüğü (yoksa hepsinin): `target` içinde kalan eski
+/// sürümün jar'ı yanlışlıkla çalışmasın.
+fn largest_jar(dir: &Path, since: SystemTime) -> io::Result<PathBuf> {
+    let entries =
+        fs::read_dir(dir).map_err(|e| err(format!("{} okunamadı: {e}", dir.display())))?;
+    let mut jars = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let file = entry.file_name().to_string_lossy().into_owned();
+        let extra = ["-sources.jar", "-javadoc.jar", "-tests.jar"];
+        if file.ends_with(".jar") && !extra.iter().any(|s| file.ends_with(s)) {
+            let meta = entry.metadata()?;
+            jars.push((meta.modified()? >= since, meta.len(), entry.path()));
+        }
+    }
+    jars.into_iter()
+        .max()
+        .map(|(_, _, path)| path)
+        .ok_or_else(|| err(format!("{} içinde jar yok", dir.display())))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn prefers_the_freshly_built_jar_over_a_bigger_stale_one() {
+        let dir = std::env::temp_dir().join(format!("pist-jar-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("new.jar"), [0; 10]).unwrap();
+        std::fs::write(dir.join("old.jar"), [0; 20]).unwrap();
+        let hour_ago = SystemTime::now() - Duration::from_secs(3600);
+        let old = std::fs::File::options()
+            .write(true)
+            .open(dir.join("old.jar"));
+        old.unwrap().set_modified(hour_ago).unwrap();
+        let since = SystemTime::now() - Duration::from_secs(60);
+        assert!(super::largest_jar(&dir, since)
+            .unwrap()
+            .ends_with("new.jar"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn formats_utc() {
+        assert_eq!(super::utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(super::utc(951_827_696), "2000-02-29T12:34:56Z");
+        assert_eq!(super::utc(1_797_156_000), "2026-12-13T10:00:00Z");
+    }
+}

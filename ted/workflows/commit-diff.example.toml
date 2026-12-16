@@ -1,0 +1,10 @@
+version = 1
+id = "commit-diff"
+
+[[triggers]]
+type = "cli"
+command = "diff"
+
+[[steps]]
+id = "diff"
+action = { type = "git-diff", repo = "${inputs.repo}", base = "${inputs.base}", head = "${inputs.head}" }

@@ -1,0 +1,29 @@
+version = 1
+
+[[checks]]
+id = "description"
+category = "other"
+pointer = "/fields/description"
+question = "What behavior and constraints should the story describe?"
+acceptance_hint = "Describe observable behavior and its expected outcome."
+
+[[checks]]
+id = "subtasks"
+category = "subtasks"
+pointer = "/fields/subtasks"
+question = "Which subtasks are needed?"
+acceptance_hint = "Confirm which work items are required."
+
+[[checks]]
+id = "refinement"
+category = "refinement"
+pointer = "/fields/labels"
+question = "Is refinement complete and recorded?"
+acceptance_hint = "Record the agreed refinement evidence."
+
+[[checks]]
+id = "development_tasks"
+category = "development_tasks"
+pointer = "/fields/issuelinks"
+question = "Which linked development tasks should be checked?"
+acceptance_hint = "Identify development tasks and their repositories."

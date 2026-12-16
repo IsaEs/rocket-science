@@ -1,0 +1,159 @@
+# Ayarlar
+
+Ayarların tamamı tek dosyadadır: `~/.pist/pist.toml` (Windows'ta `%USERPROFILE%\.pist\pist.toml`).
+Uygulamada **Ayarlar**'dan düzenlenir; **Kaydet** dosyayı doğrular ve yazar. **Form** görünümünde her
+ayar açıklamalı bir kutudadır (servisler ve kütüphaneler eklenip kaldırılabilir); **Dosya** görünümü
+ham metindir. Formdan kaydederken dosyadaki yorumlar ve dokunulmayan satırlar korunur.
+`PIST_HOME` ortam değişkeni `~/.pist` klasörünün yerini değiştirir.
+
+Yazım [TOML](https://toml.io)'dur. Windows yollarında `/` kullan. En üstteki tek satırlık ayarlar
+(`workspace`, `repos` …) ilk `[blok]` başlığından önce yazılmalıdır.
+
+## Örnek
+
+```toml
+workspace = "C:/work"
+repos = "C:/work/repos"
+java = "C:/jdk-25/bin/java.exe"
+
+[versions]
+prefix = "release/*"
+sort = "newest"
+
+[services.gateway]
+port = 8080
+
+[services.shopping]
+port = 8081
+repo = "C:/work/repos/shopping-service"
+jar_dir = "app/target"
+build = "mvn -q -DskipTests package"
+env = { SPRING_PROFILES_ACTIVE = "test" }
+
+[services.frontend]
+port = 5173
+run = "npm.cmd run dev -- --port {port} --strictPort"
+build = "npm.cmd ci"
+
+[libs.integration]
+build = "mvn -q -DskipTests install"
+```
+
+## Genel
+
+| Ayar | Zorunlu | Açıklama |
+|---|---|---|
+| `workspace` | evet | Çalışma klasörü. Feature worktree'leri `<workspace>/.worktrees` altında aranır. |
+| `repos` | hayır | Ana klonların klasörü. Yazılmazsa `<workspace>/repos`. **Repoları tara** buraya bakar. |
+| `java` | hayır | Servisleri çalıştıran (ve build eden) Java. Yazılmazsa `PATH`'teki `java`. |
+| `maven_repo` | hayır | Ortak Maven deposu. Yazılmazsa `~/.m2/repository`. Yalnız kütüphane worktree'si varken kullanılır. |
+
+## `[versions]`: Canlı sürümler listesi
+
+| Ayar | Varsayılan | Açıklama |
+|---|---|---|
+| `prefix` | yok | Yalnız adı bununla başlayan tag ve branch'ler listelenir. `release/*` ile `release/` aynıdır. `origin/` eki sayılmaz: `release/*`, `origin/release/1.2`'yi de bulur. |
+| `sort` | `"newest"` | `"newest"`: yeniden eskiye. `"oldest"`: eskiden yeniye. |
+
+Zaman: branch ve hafif tag için son commit'in, açıklamalı (annotated) tag için tag'in tarihidir.
+
+`prefix` yazılmazsa bütün tag'ler ile `main`, `master`, `develop` ve `release…` branch'leri gelir.
+Bir branch hem yerelde hem `origin`'de varsa yalnız `origin/…` gösterilir. Yeni branch'ler için
+pencerede **Güncelle (git fetch)**.
+
+### Seçilen canlı sürümler: ortak dosya
+
+Pencerede seçtiğin sürümler `~/.live-versions.toml`'a yazılır (yeri `LIVE_VERSIONS_FILE` ile
+değişir). Bu dosyayı radar (`radar live`) ve ted de okur; biri değiştirince diğerleri aynısını görür.
+Elle de düzenlenebilir:
+
+```toml
+version = 1
+
+[services]
+order = "origin/release/PROJ-1_2027"
+shopping = "v1.4.2"
+```
+
+Eski sürümde seçimler `~/.pist/state.json`'daydı; dosya yoksa ilk açılışta oradan taşınır.
+
+## `[worktree]`: `pist worktree` ve **Worktree aç**
+
+| Ayar | Varsayılan | Açıklama |
+|---|---|---|
+| `base` | `origin/HEAD` | Yeni branch'in çıkacağı yer, ör. `origin/develop`. Servis veya kütüphanede `base` yazılırsa o geçerlidir. `origin` yoksa repodaki açık hal. |
+| `branch` | `feature/{profile}` | Yeni branch'in adı; `{profile}` profil adıyla (Jira anahtarı) değişir. |
+
+Adında profil geçen bir branch zaten varsa (yerelde veya `origin`'de) yeni branch açılmaz, o kullanılır.
+Birden fazla varsa hata verir; worktree'yi elle aç.
+
+```toml
+[worktree]
+base = "origin/develop"
+branch = "feature/{profile}"
+```
+
+## `[services.<ad>]`
+
+`<ad>` repo klasörünün adıdır (harf, rakam, `-`, `_`, `.`). Noktalı adı tırnakla: `[services."shop.api"]`.
+
+| Ayar | Zorunlu | Açıklama |
+|---|---|---|
+| `port` | evet | Servisin portu. İki servis aynı portu kullanamaz. Java'ya `-Dserver.port` olarak verilir. |
+| `repo` | hayır | Klasör adı servis adından farklıysa veya başka yerdeyse ana klonun yolu. |
+| `build` | hayır | Jar üreten komut. Varsayılan `mvn -q -DskipTests package`. |
+| `jar_dir` | hayır | Jar'ın oluştuğu klasör (repoya göre). Varsayılan `target`; çok modüllü projede `modül/target`. |
+| `java` | hayır | Bu servise özel Java. Build sırasında `JAVA_HOME` da buradan verilir. |
+| `env` | hayır | Ortam değişkenleri. Değerde `{port}` servisin portuyla değişir. |
+| `vmoptions` | hayır | JVM seçenekleri dosyası (`~/.pist`'e göre). Varsayılan `vm/<ad>.vmoptions`. |
+| `run` | hayır | Yazılırsa servis jar değildir (ör. frontend); bu komut çalışır. `{port}` kullanılabilir. |
+| `base` | hayır | Bu reponun worktree base'i (ör. `origin/main`); `[worktree] base`'i ezer. |
+
+`run` olan serviste `build`, yalnız `node_modules` yoksa bir kez çalışan hazırlık komutudur.
+
+## `[libs.<ad>]`
+
+Servislerin kullandığı ortak kütüphaneler. Profilde kütüphanenin worktree'si varsa feature
+servislerinden önce build edilir (Maven 3.9+ gerekir).
+
+| Ayar | Açıklama |
+|---|---|
+| `repo` | Ana klonun yolu (varsayılan `<repos>/<ad>`). |
+| `build` | Varsayılan `mvn -q -DskipTests install`. |
+| `base` | Worktree base'i; `[worktree] base`'i ezer. |
+
+## Gruplar ve gizlenen servisler
+
+Bunlar `pist.toml`'a yazılmaz; penceredeki **Grupla / gizle** ile ayarlanır ve `~/.pist/state.json`'da durur.
+
+- **Grup** (ör. `essential`, `notification`): Canlı listesinde ayrı bölüm olur; **Grubu başlat** / **Grubu durdur**
+  ile topluca çalışır. Bir servis birden çok grupta olabilir.
+- **Gizleme**: "Göster" işareti kaldırılan servis listede ve toplu başlatmada yer almaz. `pist.toml`'dan
+  silinmez; aynı pencereden geri açılır. Çalışan servis, durdurulabilsin diye görünür kalır.
+
+## Feature profili: worktree'den çalıştırma
+
+1. `workspace`, `.worktrees` klasörünü içeren klasör olmalı. pist şuraya bakar:
+   `<workspace>/.worktrees/<profil adı>/<servis adı>`. Orada yoksa, reponun worktree'lerinden
+   branch adında profil adı geçen tek olanı alır.
+2. Sol altta profil adını yaz (ör. `PROJ-123`). `.worktrees/PROJ-123/<servis adı>` klasörü olan
+   servisler kendiliğinden **Feature** olarak seçili gelir; **Seçilenleri başlat**. Worktree her
+   başlatmada build edilir. İşaretini kaldırdığın servis yeniden otomatik seçilmez.
+   Feature yaptığın servisin worktree'si yoksa satırdaki **Worktree aç** onu açar (bkz. `[worktree]`).
+3. Worktree'deki klasör bir servis değil de başka servisin bağımlılığıysa (ortak kütüphane),
+   `[services.<ad>]` yerine `[libs.<ad>]` yaz; feature servislerinden önce `mvn install` edilir.
+
+## vmoptions dosyaları
+
+`~/.pist/vm/<servis>.vmoptions`; **Ayarlar** penceresinde dosya listesinden seçilip düzenlenir.
+Satır başına bir seçenek, `#` ile başlayan satırlar yorumdur:
+
+```text
+# bellek
+-Xmx1g
+-Dspring.profiles.active=test
+```
+
+## Eski ayarlar
+
+`nexus`, `nexus_insecure_http`, `artifact` ve `tag` artık kullanılmaz; dosyada kalırsa yok sayılır.

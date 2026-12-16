@@ -1,0 +1,87 @@
+#![cfg(unix)]
+
+use std::process::Command;
+
+#[test]
+fn run_captures_output_and_errors_reports_it() {
+    let home = std::env::temp_dir().join(format!("pist-test-{}", std::process::id()));
+    let pist = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_pist"))
+            .env("PIST_HOME", &home)
+            .env("LIVE_VERSIONS_FILE", home.join("live.toml"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    // Exception aynı akışta: stdout ile stderr arasındaki sıra garanti değildir.
+    let script =
+        "echo '2026-12-13T10:00:00Z ERROR 1 --- [main] a.B : boom password=\\\"hunter2\\\"'; \
+                  echo 'com.acme.Boom: bad'; echo from-stderr >&2; exit 3";
+    let run = pist(&["run", "PROJ-1", "shop", "--", "sh", "-c", script]);
+    assert_eq!(run.status.code(), Some(3));
+
+    let out = pist(&["errors", "PROJ-1", "--json"]);
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["total"], 1);
+    assert_eq!(json["errors"][0]["exception"], "com.acme.Boom: bad");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("hunter2"));
+
+    let id = json["errors"][0]["id"].as_str().unwrap();
+    assert!(
+        String::from_utf8_lossy(&pist(&["show", "PROJ-1", id]).stdout).contains("com.acme.Boom")
+    );
+    assert!(String::from_utf8_lossy(&pist(&["logs", "PROJ-1"]).stdout).contains("from-stderr"));
+    assert!(!pist(&["errors", "../x"]).status.success());
+
+    std::fs::write(home.join("logs/.DS_Store"), "x").unwrap();
+    std::fs::write(home.join("logs/PROJ-1/.DS_Store"), "x").unwrap();
+    assert!(pist(&["list"]).status.success());
+    assert!(pist(&["errors", "PROJ-1", "--all"]).status.success());
+
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn window_commands_explain_and_mcp_answers() {
+    let home = std::env::temp_dir().join(format!("pist-mcp-{}", std::process::id()));
+    let status = Command::new(env!("CARGO_BIN_EXE_pist"))
+        .env("PIST_HOME", &home)
+        .env("LIVE_VERSIONS_FILE", home.join("live.toml"))
+        .arg("status")
+        .output()
+        .unwrap();
+    assert!(!status.status.success());
+    assert!(String::from_utf8_lossy(&status.stderr).contains("pencere"));
+
+    use std::io::Write;
+    let mut mcp = Command::new(env!("CARGO_BIN_EXE_pist"))
+        .env("PIST_HOME", &home)
+        .env("LIVE_VERSIONS_FILE", home.join("live.toml"))
+        .arg("mcp")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let requests = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list"}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"stop"}}"#,
+    ];
+    let mut stdin = mcp.stdin.take().unwrap();
+    for r in requests {
+        writeln!(stdin, "{r}").unwrap();
+    }
+    drop(stdin);
+    let out = mcp.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let replies: Vec<serde_json::Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 3);
+    assert_eq!(replies[0]["result"]["serverInfo"]["name"], "pist");
+    assert_eq!(replies[1]["result"]["isError"], false, "{}", replies[1]);
+    assert_eq!(replies[2]["result"]["isError"], false, "{}", replies[2]);
+    let _ = std::fs::remove_dir_all(&home);
+}

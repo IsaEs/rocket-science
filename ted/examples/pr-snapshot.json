@@ -1,0 +1,20 @@
+{
+  "project": "EXAMPLE",
+  "repo": "sample",
+  "pr": 42,
+  "state": "open",
+  "draft": false,
+  "assigned_to_me": true,
+  "is_own": false,
+  "source_branch": "fix/example",
+  "target_branch": "release/example",
+  "source_commit": "1111111111111111111111111111111111111111",
+  "target_commit": "2222222222222222222222222222222222222222",
+  "change_stats": {
+    "complete": true,
+    "has_binary": false,
+    "files": 2,
+    "added": 40,
+    "deleted": 10
+  }
+}

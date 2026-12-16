@@ -1,0 +1,946 @@
+use std::{path::PathBuf, process::Command, sync::OnceLock};
+use ted::{
+    config::RadarConfig,
+    deployment::Comparison,
+    radar_bridge::{RadarBridge, ReadRequest, WriteRequest},
+    story::StoryChecks,
+    workflow::Workflow,
+};
+use tempfile::TempDir;
+
+fn fake_radar() -> PathBuf {
+    static BINARY: OnceLock<(TempDir, PathBuf)> = OnceLock::new();
+    BINARY
+        .get_or_init(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let binary = dir
+                .path()
+                .join(format!("fake-radar{}", std::env::consts::EXE_SUFFIX));
+            let status = Command::new("rustc")
+                .args(["--edition=2021", "tests/fixtures/fake-radar.rs", "-o"])
+                .arg(&binary)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            (dir, binary)
+        })
+        .1
+        .clone()
+}
+
+#[tokio::test]
+async fn deployment_comparison_reports_matches_and_failed_build_without_declaring_readiness() {
+    let cwd = tempfile::tempdir().unwrap();
+    let cfg = config();
+    let input = Comparison::parse(include_str!("../examples/deployment-compare.toml")).unwrap();
+    let bridge = RadarBridge::new(&cfg, cwd.path());
+    let report = serde_json::to_value(input.inspect(&bridge).await.unwrap()).unwrap();
+    assert_eq!(report["commit_comparison"], "match");
+    assert_eq!(report["build"]["value"]["state"], "SUCCESSFUL");
+    assert_eq!(report["deployment_readiness"], "not_assessed");
+    assert_eq!(report["freshness"], "not_assessed");
+    std::fs::write(cwd.path().join("build-scenario"), "failed").unwrap();
+    let report = serde_json::to_value(input.inspect(&bridge).await.unwrap()).unwrap();
+    assert_eq!(report["build"]["value"]["state"], "FAILED");
+    assert_eq!(report["deployment_readiness"], "not_assessed");
+}
+
+#[tokio::test]
+async fn deployment_comparison_preserves_partial_errors_and_detects_changed_pr() {
+    let cwd = tempfile::tempdir().unwrap();
+    let cfg = config();
+    let bridge = RadarBridge::new(&cfg, cwd.path());
+    let example = include_str!("../examples/deployment-compare.toml");
+    std::fs::write(cwd.path().join("build-scenario"), "partial").unwrap();
+    let input = Comparison::parse(&example.replace("DEMO-1", "MISSING-1")).unwrap();
+    let report = input.inspect(&bridge).await.unwrap();
+    assert!(!report.complete());
+    let report = serde_json::to_value(report).unwrap();
+    assert_eq!(report["jira"]["status"], "error");
+    assert_eq!(report["build"]["status"], "error");
+    assert_eq!(report["pr"]["status"], "ok");
+    assert_eq!(report["commit_comparison"], "unknown");
+    let changing = Comparison::parse(&example.replace("sample", "changing")).unwrap();
+    let report = serde_json::to_value(changing.inspect(&bridge).await.unwrap()).unwrap();
+    assert_eq!(report["commit_comparison"], "unknown");
+    assert_ne!(
+        report["pr"]["value"]["source_commit"],
+        report["pr_recheck"]["value"]["source_commit"]
+    );
+}
+
+#[tokio::test]
+async fn deployment_comparison_distinguishes_mismatched_hash_and_rejects_bad_input() {
+    let cwd = tempfile::tempdir().unwrap();
+    let cfg = config();
+    let example = include_str!("../examples/deployment-compare.toml");
+    let input = Comparison::parse(&example.replace(
+        "0123456789abcdef0123456789abcdef01234567",
+        "1111111111111111111111111111111111111111",
+    ))
+    .unwrap();
+    let report = input
+        .inspect(&RadarBridge::new(&cfg, cwd.path()))
+        .await
+        .unwrap();
+    assert!(report.complete());
+    assert_eq!(
+        serde_json::to_value(report).unwrap()["commit_comparison"],
+        "mismatch"
+    );
+    assert!(Comparison::parse(&example.replace("customfield_12345", "bad~2field")).is_err());
+    assert!(
+        Comparison::parse(&example.replace("0123456789abcdef0123456789abcdef01234567", "abc"))
+            .is_err()
+    );
+    let bad =
+        Comparison::parse(&example.replace("repo = \"sample\"", "repo = \"../other\"")).unwrap();
+    let new_cwd = tempfile::tempdir().unwrap();
+    assert!(
+        bad.inspect(&RadarBridge::new(&cfg, new_cwd.path()))
+            .await
+            .is_err()
+    );
+    assert!(!new_cwd.path().join("executed").exists());
+}
+
+#[test]
+fn deployment_compare_cli_outputs_partial_evidence_on_failure() {
+    let cwd = tempfile::tempdir().unwrap();
+    let config = cwd.path().join("ted.toml");
+    let input = cwd.path().join("compare.toml");
+    let executable = toml::Value::String(fake_radar().to_string_lossy().into_owned());
+    std::fs::write(&config, format!(
+        "version = 1\n[radar]\nexecutable = {executable}\n[workflows]\ndirectory = \"workflows\"\n"
+    )).unwrap();
+    std::fs::write(&input, include_str!("../examples/deployment-compare.toml")).unwrap();
+    std::fs::write(cwd.path().join("build-scenario"), "partial").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_ted"))
+        .args(["deployment", "compare", "--input"])
+        .arg(&input)
+        .arg("--config")
+        .arg(&config)
+        .arg("--cwd")
+        .arg(cwd.path())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["build"]["status"], "error");
+    assert_eq!(report["jira"]["status"], "ok");
+    assert_eq!(report["pr"]["status"], "ok");
+}
+
+#[test]
+fn story_checks_distinguish_empty_missing_and_present_without_assuming_maturity() {
+    let checks = StoryChecks::parse(include_str!("../examples/story-checks.toml")).unwrap();
+    let issue = serde_json::json!({
+        "key": "DEMO-1",
+        "fields": {"description": "Example", "subtasks": [], "labels": ["something"]}
+    });
+    let report = serde_json::to_value(checks.evaluate(&issue).unwrap()).unwrap();
+    assert_eq!(report["assessment"], "not_assessed");
+    assert_eq!(report["checks"][0]["presence"], "present");
+    assert_eq!(report["checks"][0]["value"], "Example");
+    assert!(report["checks"][0]["question"].is_null());
+    assert_eq!(report["checks"][1]["presence"], "empty");
+    assert!(report["checks"][1]["question"].is_string());
+    assert_eq!(report["checks"][2]["presence"], "present");
+    assert_eq!(report["checks"][3]["presence"], "missing_or_unreturned");
+}
+
+#[test]
+fn story_prepare_cli_reads_from_radar_and_rejects_bad_config_before_spawn() {
+    let cwd = tempfile::tempdir().unwrap();
+    let config = cwd.path().join("ted.toml");
+    let checks = cwd.path().join("checks.toml");
+    let executable = toml::Value::String(fake_radar().to_string_lossy().into_owned());
+    std::fs::write(&config, format!(
+        "version = 1\n[radar]\nexecutable = {executable}\n[workflows]\ndirectory = \"workflows\"\n"
+    )).unwrap();
+    std::fs::write(&checks, include_str!("../examples/story-checks.toml")).unwrap();
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_ted"))
+            .args(["story", "prepare", "DEMO-1", "--checks"])
+            .arg(&checks)
+            .arg("--config")
+            .arg(&config)
+            .arg("--cwd")
+            .arg(cwd.path())
+            .output()
+            .unwrap()
+    };
+    let output = run();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["issue"], "DEMO-1");
+    assert_eq!(report["checks"][0]["presence"], "missing_or_unreturned");
+    std::fs::remove_file(cwd.path().join("executed")).unwrap();
+    std::fs::write(&checks, "version = 1\nchecks = []").unwrap();
+    assert!(!run().status.success());
+    assert!(!cwd.path().join("executed").exists());
+}
+
+#[test]
+fn story_checks_reject_invalid_pointers_and_duplicate_ids() {
+    let example = include_str!("../examples/story-checks.toml");
+    assert!(
+        StoryChecks::parse(&example.replace("/fields/description", "fields/description")).is_err()
+    );
+    assert!(
+        StoryChecks::parse(&example.replace("/fields/description", "/fields/bad~2escape")).is_err()
+    );
+    assert!(
+        StoryChecks::parse(&example.replace("id = \"subtasks\"", "id = \"description\"")).is_err()
+    );
+}
+
+fn config() -> RadarConfig {
+    RadarConfig {
+        executable: fake_radar(),
+        timeout_seconds: 5,
+        max_output_bytes: 1024,
+        no_daemon: true,
+    }
+}
+
+#[tokio::test]
+async fn reads_issue_and_diff_with_fresh_json_and_configured_cwd() {
+    let cwd = tempfile::tempdir().unwrap();
+    let cfg = config();
+    let bridge = RadarBridge::new(&cfg, cwd.path());
+    let issue = bridge
+        .read(ReadRequest::JiraIssue { key: "DEMO-1" })
+        .await
+        .unwrap();
+    assert_eq!(issue["key"], "DEMO-1");
+    let diff = bridge
+        .read(ReadRequest::BitbucketDiff {
+            project: "EXAMPLE",
+            repo: "sample",
+            pr: 42,
+        })
+        .await
+        .unwrap();
+    assert_eq!(diff["diffs"], serde_json::json!([]));
+    assert!(cwd.path().join("executed").exists());
+}
+
+#[tokio::test]
+async fn rejects_invalid_requests_before_spawning() {
+    let cwd = tempfile::tempdir().unwrap();
+    let cfg = config();
+    let bridge = RadarBridge::new(&cfg, cwd.path());
+    assert!(
+        bridge
+            .read(ReadRequest::JiraIssue { key: "--help" })
+            .await
+            .is_err()
+    );
+    assert!(
+        bridge
+            .read(ReadRequest::BitbucketDiff {
+                project: "EXAMPLE",
+                repo: "../other",
+                pr: 1
+            })
+            .await
+            .is_err()
+    );
+    assert!(
+        bridge
+            .read(ReadRequest::ConfluencePage { id: "../1" })
+            .await
+            .is_err()
+    );
+    assert!(!cwd.path().join("executed").exists());
+}
+
+#[tokio::test]
+async fn reads_confluence_page_and_rejects_missing_content() {
+    let cwd = tempfile::tempdir().unwrap();
+    let cfg = config();
+    let bridge = RadarBridge::new(&cfg, cwd.path());
+    let page = bridge
+        .read(ReadRequest::ConfluencePage { id: "42" })
+        .await
+        .unwrap();
+    assert_eq!(page["body"]["storage"]["value"], "Example");
+    let error = bridge
+        .read(ReadRequest::ConfluencePage { id: "999" })
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("invalid or mismatched Confluence page"));
+}
+
+#[tokio::test]
+async fn reads_pr_details_and_activities_and_rejects_bad_responses() {
+    let cwd = tempfile::tempdir().unwrap();
+    let cfg = config();
+    let bridge = RadarBridge::new(&cfg, cwd.path());
+    for repo in ["sample", "bad"] {
+        let pr = bridge
+            .read(ReadRequest::BitbucketPr {
+                project: "EXAMPLE",
+                repo,
+                pr: 42,
+            })
+            .await;
+        let activities = bridge
+            .read(ReadRequest::BitbucketActivities {
+                project: "EXAMPLE",
+                repo,
+                pr: 42,
+            })
+            .await;
+        if repo == "bad" {
+            assert!(
+                format!("{:#}", pr.unwrap_err()).contains("invalid or mismatched Bitbucket PR")
+            );
+            assert!(
+                format!("{:#}", activities.unwrap_err())
+                    .contains("invalid Bitbucket PR activities")
+            );
+        } else {
+            assert_eq!(pr.unwrap()["pull_request"]["id"], 42);
+            assert_eq!(activities.unwrap()["activities"], serde_json::json!([]));
+        }
+    }
+}
+
+#[tokio::test]
+async fn surfaces_process_errors_invalid_json_and_wrong_response() {
+    let cwd = tempfile::tempdir().unwrap();
+    let cfg = config();
+    let bridge = RadarBridge::new(&cfg, cwd.path());
+    for (key, expected) in [
+        ("ERROR-1", "simulated radar error"),
+        ("INVALID-1", "invalid JSON"),
+        ("MISMATCH-1", "mismatched Jira issue"),
+        ("LONG-1", "exceeded"),
+        ("STDERR-1", "exceeded 65536 bytes"),
+    ] {
+        let error = bridge
+            .read(ReadRequest::JiraIssue { key })
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
+    }
+}
+
+#[test]
+fn rejects_invalid_bridge_limits() {
+    let mut cfg = config();
+    for timeout in [0, 601] {
+        cfg.timeout_seconds = timeout;
+        assert!(cfg.validate().is_err());
+    }
+    cfg.timeout_seconds = 5;
+    for limit in [0, 64 * 1024 * 1024 + 1] {
+        cfg.max_output_bytes = limit;
+        assert!(cfg.validate().is_err());
+    }
+}
+
+#[tokio::test]
+async fn workflow_executes_dependencies_and_resolves_step_output() {
+    let text = r#"
+version = 1
+id = "context"
+[[triggers]]
+type = "cli"
+command = "run"
+[[steps]]
+id = "second"
+needs = ["first"]
+action = { type = "radar", argv = ["jira", "view", "${steps.first./key}"] }
+[[steps]]
+id = "first"
+action = { type = "radar", argv = ["jira", "view", "${inputs.issue}"] }
+"#;
+    let workflow = Workflow::parse(text).unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let cfg = config();
+    let result = workflow
+        .run(
+            "run",
+            &serde_json::json!({"issue": "DEMO-1"}),
+            &RadarBridge::new(&cfg, cwd.path()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.steps[0].id, "first");
+    assert_eq!(result.steps[1].id, "second");
+    assert_eq!(result.steps[1].output["key"], "DEMO-1");
+}
+
+#[tokio::test]
+async fn workflow_preflight_rejects_unsafe_and_invalid_workflows_before_spawning() {
+    let base = r#"
+version = 1
+id = "context"
+[[triggers]]
+type = "cli"
+command = "run"
+[[steps]]
+id = "first"
+action = { type = "radar", argv = ["jira", "view", "${inputs.issue}"] }
+[[steps]]
+id = "second"
+needs = ["first"]
+action = { type = "radar", argv = ["jira", "view", "${steps.first./key}"] }
+"#;
+    let cases = [
+        (
+            base.replace(
+                "jira\", \"view\", \"${steps.first./key}",
+                "jira\", \"delete\", \"${steps.first./key}",
+            ),
+            serde_json::json!({"issue":"DEMO-1"}),
+            "run",
+        ),
+        (
+            base.replace("needs = [\"first\"]", ""),
+            serde_json::json!({"issue":"DEMO-1"}),
+            "run",
+        ),
+        (base.to_owned(), serde_json::json!({}), "run"),
+        (base.to_owned(), serde_json::json!({"issue": {}}), "run"),
+        (
+            base.to_owned(),
+            serde_json::json!({"issue":"DEMO-1"}),
+            "other",
+        ),
+        (
+            base.replace("${steps.first./key}", "prefix-${steps.first./key}"),
+            serde_json::json!({"issue":"DEMO-1"}),
+            "run",
+        ),
+        (
+            base.replace(
+                "type = \"radar\", argv = [\"jira\", \"view\", \"${steps.first./key}\"]",
+                "type = \"review-draft\"",
+            ),
+            serde_json::json!({"issue":"DEMO-1"}),
+            "run",
+        ),
+        (
+            base.replace(
+                "[\"jira\", \"view\", \"${steps.first./key}\"]",
+                "[\"bb\", \"review-status\", \"--project\", \"EXAMPLE\", \"--repo\", \"sample\", \"--pr\", \"42\"]",
+            ),
+            serde_json::json!({"issue":"DEMO-1"}),
+            "run",
+        ),
+    ];
+    for (text, inputs, trigger) in cases {
+        let cwd = tempfile::tempdir().unwrap();
+        let cfg = config();
+        let error = Workflow::parse(&text)
+            .unwrap()
+            .run(trigger, &inputs, &RadarBridge::new(&cfg, cwd.path()))
+            .await;
+        assert!(error.is_err(), "workflow unexpectedly succeeded: {text}");
+        assert!(!cwd.path().join("executed").exists());
+    }
+}
+
+#[test]
+fn workflow_cli_runs_context_example() {
+    let cwd = tempfile::tempdir().unwrap();
+    let cfg = cwd.path().join("ted.toml");
+    let executable = toml::Value::String(fake_radar().to_string_lossy().into_owned());
+    std::fs::write(
+        &cfg,
+        format!("version = 1\n[radar]\nexecutable = {executable}\n[workflows]\ndirectory = \"workflows\"\n"),
+    ).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_ted"))
+        .args([
+            "workflow",
+            "run",
+            "workflows/context.example.toml",
+            "--config",
+        ])
+        .arg(&cfg)
+        .args([
+            "--inputs",
+            "examples/workflow-inputs.json",
+            "--trigger",
+            "context",
+            "--cwd",
+        ])
+        .arg(cwd.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["steps"][0]["id"], "diff");
+    assert_eq!(result["steps"][1]["output"]["pull_request"]["id"], 42);
+    assert_eq!(
+        result["steps"][2]["output"]["activities"],
+        serde_json::json!([])
+    );
+    assert_eq!(result["steps"][3]["output"]["key"], "DEMO-1");
+    assert_eq!(result["steps"][4]["output"]["key"], "DEMO-2");
+    assert_eq!(result["steps"][5]["output"]["id"], "42");
+}
+
+#[tokio::test]
+async fn terminates_timed_out_process() {
+    let cwd = tempfile::tempdir().unwrap();
+    let mut cfg = config();
+    cfg.timeout_seconds = 1;
+    let start = std::time::Instant::now();
+    let error = RadarBridge::new(&cfg, cwd.path())
+        .read(ReadRequest::JiraIssue { key: "SLOW-1" })
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("timed out"));
+    assert!(start.elapsed() < std::time::Duration::from_secs(3));
+}
+
+#[test]
+fn cli_uses_configured_radar_and_cwd() {
+    let cwd = tempfile::tempdir().unwrap();
+    let cfg = cwd.path().join("ted.toml");
+    let executable = toml::Value::String(fake_radar().to_string_lossy().into_owned());
+    std::fs::write(
+        &cfg,
+        format!("version = 1\n[radar]\nexecutable = {executable}\n[workflows]\ndirectory = \"workflows\"\n"),
+    ).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_ted"))
+        .args(["radar", "--config"])
+        .arg(&cfg)
+        .arg("--cwd")
+        .arg(cwd.path())
+        .args(["jira-issue", "DEMO-1"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["key"], "DEMO-1");
+    assert!(cwd.path().join("executed").exists());
+}
+
+#[tokio::test]
+#[ignore = "requires TED_TEST_RADAR_BIN pointing to a radar executable"]
+async fn real_radar_contract_against_local_http() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        time::{Duration, Instant},
+    };
+
+    let binary = PathBuf::from(std::env::var_os("TED_TEST_RADAR_BIN").expect("TED_TEST_RADAR_BIN"));
+    let cwd = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut paths = Vec::new();
+        while paths.len() < 14 && Instant::now() < deadline {
+            let (mut stream, _) = match listener.accept() {
+                Ok(connection) => connection,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(error) => panic!("Local mock server failed: {error}"),
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.split_whitespace().next(), Some("GET"));
+            let path = line.split_whitespace().nth(1).unwrap().to_string();
+            loop {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            let body = if path.starts_with("/rest/api/2/issue/DEMO-1") {
+                assert!(path.contains("parent"));
+                r#"{"key":"DEMO-1","fields":{"summary":"Synthetic","parent":{"key":"DEMO-2"},"customfield_12345":"0123456789abcdef0123456789abcdef01234567"}}"#
+            } else if path.starts_with("/rest/api/2/issue/DEMO-2") {
+                assert!(path.contains("parent"));
+                r#"{"key":"DEMO-2","fields":{"summary":"Parent"}}"#
+            } else if path
+                .starts_with("/rest/api/1.0/projects/DEMO/repos/sample/pull-requests/42/diff")
+            {
+                r#"{"diffs":[]}"#
+            } else if path
+                .starts_with("/rest/api/1.0/projects/DEMO/repos/sample/pull-requests/42/changes")
+            {
+                r#"{"values":[{"path":{"toString":"src/example.rs"}}],"isLastPage":true}"#
+            } else if path
+                .starts_with("/rest/api/1.0/projects/DEMO/repos/sample/pull-requests/42/activities")
+            {
+                r#"{"values":[{"action":"COMMENTED"}],"isLastPage":true}"#
+            } else if path.starts_with(
+                "/rest/build-status/1.0/commits/0123456789abcdef0123456789abcdef01234567",
+            ) {
+                r#"{"values":[{"key":"example-build","state":"SUCCESSFUL","updatedDate":123}],"isLastPage":true}"#
+            } else if path == "/rest/api/1.0/projects/DEMO/repos/sample/pull-requests/42" {
+                r#"{"id":42,"state":"OPEN","fromRef":{"latestCommit":"0123456789abcdef0123456789abcdef01234567"},"toRef":{"latestCommit":"1111111111111111111111111111111111111111"}}"#
+            } else if path.starts_with("/rest/api/content/42") {
+                r#"{"id":"42","body":{"storage":{"value":"<p>Synthetic</p>"}}}"#
+            } else {
+                panic!("Unexpected request path: {path}");
+            };
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+            paths.push(path);
+        }
+        paths
+    });
+    let settings = serde_json::json!({
+        "active_profile": "default",
+        "network": { "accept_invalid_certs": false, "timeout_seconds": 5, "bypass_proxy": true },
+        "cache": { "enabled": false },
+        "profiles": { "default": {
+            "jira": { "url": format!("http://{address}"), "token": "synthetic" },
+            "bitbucket": { "url": format!("http://{address}"), "token": "synthetic" },
+            "confluence": { "url": format!("http://{address}"), "token": "synthetic" }
+        }}
+    });
+    std::fs::write(cwd.path().join("settings.json"), settings.to_string()).unwrap();
+    let cfg = RadarConfig {
+        executable: binary,
+        timeout_seconds: 10,
+        max_output_bytes: 4096,
+        no_daemon: true,
+    };
+    let bridge = RadarBridge::new(&cfg, cwd.path());
+    let workflow = Workflow::parse(
+        r#"
+version = 1
+id = "context"
+[[triggers]]
+type = "cli"
+command = "run"
+[[steps]]
+id = "task"
+action = { type = "radar", argv = ["jira", "view", "${inputs.issue}"] }
+[[steps]]
+id = "story"
+needs = ["task"]
+action = { type = "radar", argv = ["jira", "view", "${steps.task./fields/parent/key}"] }
+[[steps]]
+id = "diff"
+action = { type = "radar", argv = ["bb", "diff", "--project", "DEMO", "--repo", "sample", "--pr", "42"] }
+[[steps]]
+id = "document"
+action = { type = "radar", argv = ["confluence", "read", "42"] }
+[[steps]]
+id = "pr"
+action = { type = "radar", argv = ["bb", "view-pr", "--project", "DEMO", "--repo", "sample", "--pr", "42"] }
+[[steps]]
+id = "activities"
+action = { type = "radar", argv = ["bb", "pr-comments", "--project", "DEMO", "--repo", "sample", "--pr", "42"] }
+"#,
+    )
+    .unwrap();
+    let result = workflow
+        .run("run", &serde_json::json!({"issue": "DEMO-1"}), &bridge)
+        .await
+        .unwrap();
+    assert_eq!(result.steps[0].output["fields"]["parent"]["key"], "DEMO-2");
+    assert_eq!(result.steps[1].output["key"], "DEMO-2");
+    assert_eq!(result.steps[2].output["diffs"], serde_json::json!([]));
+    assert_eq!(result.steps[3].output["body_markdown"], "Synthetic");
+    assert_eq!(result.steps[4].output["pull_request"]["id"], 42);
+    assert_eq!(
+        result.steps[4].output["changes"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        result.steps[5].output["activities"][0]["action"],
+        "COMMENTED"
+    );
+    let checks = StoryChecks::parse(include_str!("../examples/story-checks.toml")).unwrap();
+    let fields = checks.fields();
+    let issue = bridge
+        .read(ReadRequest::JiraIssueFields {
+            key: "DEMO-1",
+            extra_fields: &fields,
+        })
+        .await
+        .unwrap();
+    let story_report = serde_json::to_value(checks.evaluate(&issue).unwrap()).unwrap();
+    assert_eq!(
+        story_report["checks"][0]["presence"],
+        "missing_or_unreturned"
+    );
+    let comparison =
+        Comparison::parse(include_str!("../examples/deployment-compare.toml")).unwrap();
+    let report = serde_json::to_value(comparison.inspect(&bridge).await.unwrap()).unwrap();
+    assert_eq!(report["commit_comparison"], "match");
+    assert_eq!(report["build"]["value"]["state"], "SUCCESSFUL");
+    let paths = server.join().unwrap();
+    assert_eq!(paths.len(), 14);
+    assert!(
+        paths
+            .iter()
+            .any(|path| path.starts_with("/rest/api/2/issue/DEMO-1")
+                && path.contains("customfield_12345"))
+    );
+}
+
+#[tokio::test]
+async fn worklog_prepare_and_send_use_radar_and_never_duplicate_sent_entries() {
+    use ted::{
+        config::{JiraListConfig, MeetingConfig, WorklogConfig},
+        issues,
+        worklog::{self, EntryStatus, Store},
+    };
+    let cwd = tempfile::tempdir().unwrap();
+    let cfg = config();
+    let bridge = RadarBridge::new(&cfg, cwd.path());
+
+    let tasks = issues::list(&bridge, &JiraListConfig::default())
+        .await
+        .unwrap();
+    let keys: Vec<_> = tasks.iter().map(|t| t.key.as_str()).collect();
+    assert_eq!(
+        keys,
+        ["DEMO-1", "DEMO-8"],
+        "sub-tasks fold into their parent"
+    );
+
+    let wl = WorklogConfig {
+        issue_types: vec!["dev task".into(), "Ops Task".into()],
+        commit_authors: vec!["dev".into()],
+        meeting: MeetingConfig {
+            issue_type: Some("Ops Task".into()),
+            ..MeetingConfig::default()
+        },
+        ..WorklogConfig::default()
+    };
+    let mut draft = worklog::prepare(&bridge, &wl, "2026-12-15").await.unwrap();
+    assert_eq!(draft.already_logged_minutes, 60);
+    assert_eq!(
+        draft.total_minutes(),
+        wl.day_minutes - 60,
+        "fills the day exactly"
+    );
+    assert!(draft.entries[0].meeting);
+    assert_eq!(draft.entries[0].key, "DEMO-9");
+    assert_eq!(draft.entries[0].minutes, 30);
+    let work: Vec<_> = draft.entries[1..]
+        .iter()
+        .map(|e| (e.key.as_str(), e.commits))
+        .collect();
+    assert_eq!(
+        work,
+        [("DEMO-3", 2), ("DEMO-5", 1)],
+        "only commit-related sub-tasks"
+    );
+    assert!(draft.entries[1].minutes > draft.entries[2].minutes);
+    assert!(draft.entries.iter().all(|e| e.status == EntryStatus::Draft));
+
+    let state = tempfile::tempdir().unwrap();
+    let store = Store::new(state.path());
+    worklog::send(&bridge, &wl, &store, &mut draft)
+        .await
+        .unwrap();
+    assert!(draft.entries.iter().all(|e| e.status == EntryStatus::Sent));
+    let sent = std::fs::read_to_string(cwd.path().join("worklog-add")).unwrap();
+    assert!(sent.contains("[ted:2026-12-15:"));
+
+    std::fs::remove_file(cwd.path().join("worklog-add")).unwrap();
+    worklog::send(&bridge, &wl, &store, &mut draft)
+        .await
+        .unwrap();
+    assert!(
+        !cwd.path().join("worklog-add").exists(),
+        "sent entries are not resent"
+    );
+    assert!(store.load("2026-12-15").unwrap().is_some());
+}
+
+#[tokio::test]
+async fn reads_and_writes_live_versions_through_radar() {
+    let cwd = tempfile::tempdir().unwrap();
+    let cfg = config();
+    let bridge = RadarBridge::new(&cfg, cwd.path());
+    let live = bridge.read(ReadRequest::LiveVersions).await.unwrap();
+    assert_eq!(live["services"]["order"], "origin/release/DEMO-1");
+    bridge
+        .write(WriteRequest::LiveSet {
+            service: "order",
+            reference: "origin/release/DEMO-2",
+        })
+        .await
+        .unwrap();
+    let written = std::fs::read_to_string(cwd.path().join("live-write")).unwrap();
+    assert_eq!(written, "set order origin/release/DEMO-2");
+    bridge
+        .write(WriteRequest::LiveSet {
+            service: "order",
+            reference: "",
+        })
+        .await
+        .unwrap();
+    let written = std::fs::read_to_string(cwd.path().join("live-write")).unwrap();
+    assert_eq!(written, "unset order");
+    for (service, reference) in [
+        ("../x", "v1"),
+        ("order", "--upload-pack=x"),
+        ("order", "a..b"),
+    ] {
+        assert!(
+            bridge
+                .write(WriteRequest::LiveSet { service, reference })
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn trace_search_merges_streams_dedupes_and_reports_failed_stream() {
+    use ted::{
+        config::{TraceConfig, TraceEnvironment, TraceStream},
+        trace::{self, SearchRequest},
+    };
+    let cwd = tempfile::tempdir().unwrap();
+    let cfg = config();
+    let bridge = RadarBridge::new(&cfg, cwd.path());
+    let trace_cfg = TraceConfig {
+        environments: vec![TraceEnvironment {
+            name: "Test".into(),
+            graylog_environment: "test".into(),
+            streams: vec![TraceStream {
+                id: "s1".into(),
+                label: "App".into(),
+            }],
+        }],
+        ..TraceConfig::default()
+    };
+    let request = SearchRequest {
+        value: "abc-1".into(),
+        field: "correlationId".into(),
+        environment: "Test".into(),
+        streams: vec!["s1".into(), "s2".into(), "bad".into()],
+        range_seconds: Some(900),
+    };
+    let result = trace::search(&bridge, &trace_cfg, &request).await.unwrap();
+    assert_eq!(result.query, r#"correlationId:"abc-1""#);
+    assert_eq!(result.total, 2, "duplicate message ids are merged");
+    assert_eq!(result.groups.len(), 1);
+    assert!(result.groups[0].complete);
+    assert_eq!(result.groups[0].logs[0].log_type, "feRequest");
+    assert_eq!(result.warnings.len(), 1, "failed stream becomes a warning");
+    let args = std::fs::read_to_string(cwd.path().join("graylog-args")).unwrap();
+    assert!(args.contains("--graylog-environment test graylog search"));
+    assert!(args.contains("--range 900 --limit 300"));
+
+    let unknown = SearchRequest {
+        environment: "Prod".into(),
+        ..request
+    };
+    assert!(trace::search(&bridge, &trace_cfg, &unknown).await.is_err());
+    let only_bad = SearchRequest {
+        value: "x".into(),
+        streams: vec!["bad".into()],
+        ..SearchRequest::default()
+    };
+    assert!(trace::search(&bridge, &trace_cfg, &only_bad).await.is_err());
+}
+
+#[tokio::test]
+async fn pr_screen_lists_details_and_publishes_only_selected_drafts() {
+    use ted::prs::{self, Draft, Drafts, PrConfig};
+    let cwd = tempfile::tempdir().unwrap();
+    let cfg = config();
+    let bridge = RadarBridge::new(&cfg, cwd.path());
+    let pc = PrConfig {
+        user_slug: "me".into(),
+        ..PrConfig::default()
+    };
+    let list = prs::list(&bridge, &pc).await.unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].group, "Benden review bekleyen");
+    assert_eq!(list[0].issue.as_deref(), Some("DEMO-1"));
+
+    let d = prs::detail(&bridge, &pc, "DEMO", "coupon-svc", 42)
+        .await
+        .unwrap();
+    let sonar = d.sonar.as_ref().unwrap();
+    assert!(sonar.applies, "release target");
+    assert_eq!(sonar.status.as_deref(), Some("OK"));
+    assert_eq!(d.config_files, ["src/main/resources/application.yml"]);
+    assert!(
+        !std::fs::read_to_string(cwd.path().join("sonar-args"))
+            .unwrap()
+            .contains("--branch")
+    );
+
+    let feature_target = PrConfig {
+        release_branch_pattern: "^main$".into(),
+        ..pc.clone()
+    };
+    std::fs::remove_file(cwd.path().join("sonar-args")).unwrap();
+    let d2 = prs::detail(&bridge, &feature_target, "DEMO", "coupon-svc", 42)
+        .await
+        .unwrap();
+    assert!(!d2.sonar.unwrap().applies);
+    assert!(
+        !cwd.path().join("sonar-args").exists(),
+        "no Sonar call for non-release targets"
+    );
+
+    let files = prs::diff(&bridge, "DEMO", "coupon-svc", 42).await.unwrap();
+    let mut drafts = Drafts {
+        head: d.head.clone(),
+        drafts: vec![
+            Draft {
+                severity: "Önemli".into(),
+                path: "src/main/resources/application.yml".into(),
+                line: 2,
+                text: "limit?".into(),
+                published: false,
+            },
+            Draft {
+                severity: "Not".into(),
+                path: "x".into(),
+                line: 0,
+                text: "skip".into(),
+                published: false,
+            },
+        ],
+    };
+    let errors = prs::publish(&bridge, "DEMO", "coupon-svc", 42, &mut drafts, &[0], &files)
+        .await
+        .unwrap();
+    assert!(errors.is_empty());
+    assert!(drafts.drafts[0].published && !drafts.drafts[1].published);
+    let written = std::fs::read_to_string(cwd.path().join("bb-write")).unwrap();
+    assert!(
+        written.contains("--path=src/main/resources/application.yml --line 2 --line-type ADDED")
+    );
+    prs::approve(&bridge, &pc, "DEMO", "coupon-svc", 42)
+        .await
+        .unwrap();
+    assert!(
+        std::fs::read_to_string(cwd.path().join("bb-write"))
+            .unwrap()
+            .contains("--user-slug me --status APPROVED")
+    );
+}

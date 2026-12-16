@@ -1,0 +1,740 @@
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand, ValueEnum};
+use std::{fs, io::IsTerminal, path::PathBuf};
+use ted::{
+    agent::{self, Provider},
+    config::TedConfig,
+    deployment::Comparison,
+    git_diff,
+    pr_policy::{PrPolicy, PrSnapshot},
+    radar_bridge::{MockRadar, RadarBridge, ReadRequest, WriteRequest},
+    release_inventory::Inventory,
+    story::StoryChecks,
+    workflow::Workflow,
+    worklog,
+};
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Validate a TED configuration file without starting a daemon.
+    Config {
+        #[command(subcommand)]
+        command: ValidateCommand,
+    },
+    /// Validate a workflow without executing it.
+    Workflow {
+        #[command(subcommand)]
+        command: WorkflowCommand,
+    },
+    /// Evaluate a local PR snapshot without taking any external action.
+    Pr {
+        #[command(subcommand)]
+        command: PrCommand,
+    },
+    /// Compare committed changes from a merge base, without modifying the repository.
+    Diff {
+        #[arg(long)]
+        repo: PathBuf,
+        /// Full object ID of the target/base commit.
+        #[arg(long)]
+        base: String,
+        /// Full object ID of the source/head commit.
+        #[arg(long)]
+        head: String,
+    },
+    /// Inspect tracked worktree changes and list untracked files.
+    WorktreeDiff {
+        #[arg(long)]
+        repo: PathBuf,
+    },
+    /// Inspect explicitly selected local release refs without modifying repositories.
+    Release {
+        #[command(subcommand)]
+        command: ReleaseCommand,
+    },
+    /// Prepare a read-only Jira story field checklist.
+    Story {
+        #[command(subcommand)]
+        command: StoryCommand,
+    },
+    /// Compare selected PR, Jira and build observations without taking action.
+    Deployment {
+        #[command(subcommand)]
+        command: DeploymentCommand,
+    },
+    /// Fetch supported read-only data using radar.
+    Radar {
+        #[arg(long)]
+        config: PathBuf,
+        /// Directory from which radar resolves its settings.
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        #[command(subcommand)]
+        command: RadarCommand,
+    },
+    /// Hand off to an interactive Copilot or Claude session.
+    Agent {
+        #[command(subcommand)]
+        command: AgentCommand,
+    },
+    /// Run the local UI and the daily worklog draft scheduler (loopback only).
+    Daemon {
+        #[arg(long)]
+        config: PathBuf,
+        /// Directory from which radar resolves its settings.
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+    },
+    /// Prepare, review and send the day's worklog.
+    Worklog {
+        #[arg(long)]
+        config: PathBuf,
+        /// Directory from which radar resolves its settings.
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        #[command(subcommand)]
+        command: WorklogCommand,
+    },
+    /// List main Jira tasks (sub-tasks folded into their parent).
+    Issues {
+        #[arg(long)]
+        config: PathBuf,
+        /// Directory from which radar resolves its settings.
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+    },
+    /// Live versions (service -> tag/branch), shared with pist through radar.
+    Live {
+        #[arg(long)]
+        config: PathBuf,
+        /// Directory from which radar resolves its settings.
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        #[command(subcommand)]
+        command: Option<LiveCommand>,
+    },
+    /// Compare service config files between environments (see `[compare]`).
+    Compare {
+        #[arg(long)]
+        config: PathBuf,
+        /// Directory from which radar resolves its settings (story check).
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        #[command(subcommand)]
+        command: CompareCommand,
+    },
+    /// Search the logs of a transaction in Graylog and group them (see `[trace]`).
+    Trace {
+        #[arg(long)]
+        config: PathBuf,
+        /// Directory from which radar resolves its settings.
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        /// A configured search field (e.g. correlationId); omit for a raw Graylog query.
+        #[arg(long, default_value = "")]
+        field: String,
+        /// A configured environment name.
+        #[arg(long, default_value = "")]
+        env: String,
+        /// Stream id to search; repeat for several. Omit for all streams.
+        #[arg(long = "stream")]
+        streams: Vec<String>,
+        /// Relative range in seconds (default from config).
+        #[arg(long)]
+        range: Option<u32>,
+        value: String,
+    },
+    /// Return a local JSON fixture; does not launch radar.
+    MockRadar {
+        #[arg(long)]
+        fixture: PathBuf,
+        #[arg(required = true, last = true)]
+        args: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum CompareCommand {
+    /// Difference counts for every service and comparison.
+    Overview,
+    /// Key differences of one service in one comparison.
+    Diff {
+        #[arg(long)]
+        service: String,
+        /// Comparison id, e.g. `dev-prod` or `dev-prod-values`.
+        #[arg(long)]
+        comparison: String,
+    },
+    /// Copy keys to one side (backup + history). Keys missing in the source are deleted.
+    Apply {
+        #[arg(long)]
+        service: String,
+        #[arg(long)]
+        comparison: String,
+        /// `right` copies left -> right, `left` copies right -> left.
+        #[arg(long)]
+        to: String,
+        #[arg(required = true)]
+        keys: Vec<String>,
+    },
+    /// What a Jira story changed and whether its config keys exist in every environment.
+    Story { key: String },
+    /// Recent writes.
+    History,
+    /// Restore the file of a history entry from its backup.
+    Undo { id: String },
+}
+
+#[derive(Subcommand)]
+enum LiveCommand {
+    /// Show the list (default).
+    List,
+    /// Set the live tag/branch of a service.
+    Set { service: String, reference: String },
+    /// Remove a service from the list.
+    Unset { service: String },
+}
+
+#[derive(Subcommand)]
+enum WorklogCommand {
+    /// Build a draft from commits, Jira and existing Tempo entries.
+    Prepare {
+        /// Day (YYYY-MM-DD); defaults to today.
+        #[arg(long)]
+        date: Option<String>,
+        /// Replace an existing unsent draft.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Print the saved draft.
+    Show {
+        #[arg(long)]
+        date: Option<String>,
+    },
+    /// Send the draft's unsent entries. This writes to Tempo or Jira.
+    Send {
+        #[arg(long)]
+        date: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ValidateCommand {
+    Validate { path: PathBuf },
+}
+
+#[derive(Subcommand)]
+enum WorkflowCommand {
+    Validate {
+        path: PathBuf,
+    },
+    /// Run supported read-only steps in dependency order.
+    Run {
+        path: PathBuf,
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        inputs: PathBuf,
+        #[arg(long)]
+        trigger: String,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum PrCommand {
+    Evaluate {
+        #[arg(long)]
+        policy: PathBuf,
+        #[arg(long)]
+        snapshot: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum ReleaseCommand {
+    Inventory {
+        #[arg(long)]
+        input: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum StoryCommand {
+    Prepare {
+        issue: String,
+        #[arg(long)]
+        checks: PathBuf,
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum DeploymentCommand {
+    Compare {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum RadarCommand {
+    JiraIssue {
+        key: String,
+    },
+    ConfluencePage {
+        id: String,
+    },
+    BbDiff {
+        project: String,
+        repo: String,
+        pr: u64,
+    },
+    BbPr {
+        project: String,
+        repo: String,
+        pr: u64,
+    },
+    BbActivities {
+        project: String,
+        repo: String,
+        pr: u64,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum AgentProvider {
+    Copilot,
+    Claude,
+}
+
+#[derive(Subcommand)]
+enum AgentCommand {
+    /// Start an interactive provider session; TED sends no workflow data.
+    Start {
+        #[arg(long, value_enum)]
+        provider: AgentProvider,
+        /// Explicitly acknowledge that the provider may access and transmit workspace data.
+        #[arg(long)]
+        approve_data: bool,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        /// Override the provider executable path.
+        #[arg(long)]
+        executable: Option<PathBuf>,
+        #[arg(long)]
+        model: Option<String>,
+        /// Name of an existing provider-native agent.
+        #[arg(long)]
+        agent: Option<String>,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    match Cli::parse().command {
+        Command::Config {
+            command: ValidateCommand::Validate { path },
+        } => {
+            let config = TedConfig::parse(&read(&path)?)?;
+            config.validate()?;
+            println!("Configuration valid: {}", path.display());
+        }
+        Command::Workflow {
+            command: WorkflowCommand::Validate { path },
+        } => {
+            let workflow = Workflow::parse(&read(&path)?)?;
+            workflow.validate()?;
+            println!("Workflow valid: {}", workflow.id);
+        }
+        Command::Workflow {
+            command:
+                WorkflowCommand::Run {
+                    path,
+                    config,
+                    inputs,
+                    trigger,
+                    cwd,
+                },
+        } => {
+            let workflow = Workflow::parse(&read(&path)?)?;
+            let config = TedConfig::parse(&read(&config)?)?;
+            config.validate()?;
+            let inputs =
+                serde_json::from_str(&read(&inputs)?).context("Invalid workflow inputs JSON")?;
+            let result = workflow
+                .run(&trigger, &inputs, &RadarBridge::new(&config.radar, &cwd))
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        Command::Pr {
+            command: PrCommand::Evaluate { policy, snapshot },
+        } => {
+            let policy = PrPolicy::parse(&read(&policy)?)?;
+            let snapshot: PrSnapshot =
+                serde_json::from_str(&read(&snapshot)?).context("Invalid PR snapshot")?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&policy.evaluate(&snapshot)?)?
+            );
+        }
+        Command::Diff { repo, base, head } => {
+            let result = git_diff::committed_diff(&repo, &base, &head).await?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        Command::WorktreeDiff { repo } => {
+            let result = git_diff::worktree_diff(&repo).await?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        Command::Release {
+            command: ReleaseCommand::Inventory { input },
+        } => {
+            let inventory = Inventory::parse(&read(&input)?)?;
+            let dir = input
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            let report = inventory.inspect(dir).await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if !report.complete() {
+                bail!("Release inventory contains missing or failed Git checks");
+            }
+        }
+        Command::Story {
+            command:
+                StoryCommand::Prepare {
+                    issue,
+                    checks,
+                    config,
+                    cwd,
+                },
+        } => {
+            let checks = StoryChecks::parse(&read(&checks)?)?;
+            let config = TedConfig::parse(&read(&config)?)?;
+            config.validate()?;
+            let fields = checks.fields();
+            let issue = RadarBridge::new(&config.radar, &cwd)
+                .read(ReadRequest::JiraIssueFields {
+                    key: &issue,
+                    extra_fields: &fields,
+                })
+                .await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&checks.evaluate(&issue)?)?
+            );
+        }
+        Command::Deployment {
+            command: DeploymentCommand::Compare { input, config, cwd },
+        } => {
+            let input = Comparison::parse(&read(&input)?)?;
+            let config = TedConfig::parse(&read(&config)?)?;
+            config.validate()?;
+            let report = input
+                .inspect(&RadarBridge::new(&config.radar, &cwd))
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if !report.complete() {
+                bail!("Deployment comparison contains incomplete evidence");
+            }
+        }
+        Command::Daemon { config, cwd } => {
+            let (settings, state_dir) = load_config(&config)?;
+            ted::daemon::run(ted::daemon::Options {
+                config: settings,
+                radar_cwd: cwd,
+                state_dir,
+            })
+            .await?;
+        }
+        Command::Issues { config, cwd } => {
+            let (settings, _) = load_config(&config)?;
+            let bridge = RadarBridge::new(&settings.radar, &cwd);
+            for task in ted::issues::list(&bridge, &settings.jira).await? {
+                println!("{:<12} {:<18} {}", task.key, task.status, task.summary);
+                for child in task.children {
+                    println!("  {:<10} {:<18} {}", child.key, child.status, child.summary);
+                }
+            }
+        }
+        Command::Live {
+            config,
+            cwd,
+            command,
+        } => {
+            let (settings, _) = load_config(&config)?;
+            let bridge = RadarBridge::new(&settings.radar, &cwd);
+            let write = |service, reference| WriteRequest::LiveSet { service, reference };
+            match command.unwrap_or(LiveCommand::List) {
+                LiveCommand::List => {}
+                LiveCommand::Set { service, reference } => {
+                    bridge.write(write(&service, &reference)).await?;
+                }
+                LiveCommand::Unset { service } => {
+                    bridge.write(write(&service, "")).await?;
+                }
+            }
+            let live = bridge.read(ReadRequest::LiveVersions).await?;
+            if let Some(services) = live["services"].as_object() {
+                for (service, reference) in services {
+                    println!("{service:<32} {}", reference.as_str().unwrap_or("-"));
+                }
+            }
+        }
+        Command::Worklog {
+            config,
+            cwd,
+            command,
+        } => {
+            let (settings, state_dir) = load_config(&config)?;
+            let bridge = RadarBridge::new(&settings.radar, &cwd);
+            let store = worklog::Store::new(&state_dir);
+            match command {
+                WorklogCommand::Prepare { date, force } => {
+                    let date = date.unwrap_or_else(worklog::today);
+                    if let Some(existing) = store.load(&date)? {
+                        if existing.has_sent_entries() {
+                            bail!(
+                                "Some entries for {date} were already sent; edit the draft instead"
+                            );
+                        }
+                        if !force {
+                            bail!("A draft for {date} already exists; use --force to replace it");
+                        }
+                    }
+                    let draft = worklog::prepare(&bridge, &settings.worklog, &date).await?;
+                    store.save(&draft)?;
+                    print_draft(&draft);
+                }
+                WorklogCommand::Show { date } => {
+                    let date = date.unwrap_or_else(worklog::today);
+                    let draft = store
+                        .load(&date)?
+                        .with_context(|| format!("No draft for {date}"))?;
+                    print_draft(&draft);
+                }
+                WorklogCommand::Send { date } => {
+                    let date = date.unwrap_or_else(worklog::today);
+                    let mut draft = store
+                        .load(&date)?
+                        .with_context(|| format!("No draft for {date}"))?;
+                    worklog::send(&bridge, &settings.worklog, &store, &mut draft).await?;
+                    print_draft(&draft);
+                    if draft
+                        .entries
+                        .iter()
+                        .any(|e| e.status == worklog::EntryStatus::Failed)
+                    {
+                        bail!("Some worklog entries failed; fix them and run send again");
+                    }
+                }
+            }
+        }
+        Command::Radar {
+            config,
+            cwd,
+            command,
+        } => {
+            let settings = TedConfig::parse(&read(&config)?)?;
+            settings.validate()?;
+            let request = match &command {
+                RadarCommand::JiraIssue { key } => ReadRequest::JiraIssue { key },
+                RadarCommand::ConfluencePage { id } => ReadRequest::ConfluencePage { id },
+                RadarCommand::BbDiff { project, repo, pr } => ReadRequest::BitbucketDiff {
+                    project,
+                    repo,
+                    pr: *pr,
+                },
+                RadarCommand::BbPr { project, repo, pr } => ReadRequest::BitbucketPr {
+                    project,
+                    repo,
+                    pr: *pr,
+                },
+                RadarCommand::BbActivities { project, repo, pr } => {
+                    ReadRequest::BitbucketActivities {
+                        project,
+                        repo,
+                        pr: *pr,
+                    }
+                }
+            };
+            let result = RadarBridge::new(&settings.radar, &cwd)
+                .read(request)
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        Command::Agent {
+            command:
+                AgentCommand::Start {
+                    provider,
+                    approve_data,
+                    cwd,
+                    executable,
+                    model,
+                    agent,
+                },
+        } => {
+            if !approve_data {
+                bail!("Starting an agent requires --approve-data for this run");
+            }
+            if !std::io::stdin().is_terminal()
+                || !std::io::stdout().is_terminal()
+                || !std::io::stderr().is_terminal()
+            {
+                bail!("Interactive agent sessions require a terminal for stdin, stdout and stderr");
+            }
+            let provider = match provider {
+                AgentProvider::Copilot => Provider::Copilot,
+                AgentProvider::Claude => Provider::Claude,
+            };
+            let executable = executable.unwrap_or_else(|| PathBuf::from(provider.executable()));
+            agent::start(
+                provider,
+                &executable,
+                &cwd,
+                model.as_deref(),
+                agent.as_deref(),
+            )?;
+        }
+        Command::Compare {
+            config,
+            cwd,
+            command,
+        } => {
+            use ted::compare::{Cache, api, store::Store};
+            let (settings, state_dir) = load_config(&config)?;
+            let cfg = &settings.compare;
+            let cache = Cache::default();
+            let store = Store::new(&state_dir);
+            let output = match command {
+                CompareCommand::Overview => {
+                    serde_json::to_value(api::overview(cfg, &cache, &store.exclusions()?)?)?
+                }
+                CompareCommand::Diff {
+                    service,
+                    comparison,
+                } => {
+                    let mut view =
+                        api::diff_view(cfg, &cache, &store.exclusions()?, &service, &comparison)?;
+                    view.left.lines.clear();
+                    view.right.lines.clear();
+                    serde_json::to_value(view)?
+                }
+                CompareCommand::Apply {
+                    service,
+                    comparison,
+                    to,
+                    keys,
+                } => serde_json::to_value(api::apply(
+                    cfg,
+                    &cache,
+                    &store,
+                    &api::ApplyRequest {
+                        service,
+                        comparison,
+                        to,
+                        keys,
+                        overrides: Default::default(),
+                    },
+                )?)?,
+                CompareCommand::Story { key } => serde_json::to_value(
+                    ted::compare::story::check(&RadarBridge::new(&settings.radar, &cwd), cfg, &key)
+                        .await?,
+                )?,
+                CompareCommand::History => serde_json::to_value(store.history()?)?,
+                CompareCommand::Undo { id } => serde_json::to_value(store.undo(&id)?)?,
+            };
+            println!("{}", serde_json::to_string_pretty(&output)?);
+        }
+        Command::Trace {
+            config,
+            cwd,
+            field,
+            env,
+            streams,
+            range,
+            value,
+        } => {
+            let (settings, _) = load_config(&config)?;
+            let request = ted::trace::SearchRequest {
+                value,
+                field,
+                environment: env,
+                streams,
+                range_seconds: range,
+            };
+            let result = ted::trace::search(
+                &RadarBridge::new(&settings.radar, &cwd),
+                &settings.trace,
+                &request,
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        Command::MockRadar { fixture, args } => {
+            let output = MockRadar::from_json(&read(&fixture)?)?.execute(&args)?;
+            println!("{}", serde_json::to_string_pretty(&output)?);
+        }
+    }
+    Ok(())
+}
+
+/// Loads and validates the configuration; returns it with the resolved state directory.
+fn load_config(path: &PathBuf) -> Result<(TedConfig, PathBuf)> {
+    let config = TedConfig::parse(&read(path)?)?;
+    config.validate()?;
+    let state_dir = if config.daemon.state_dir.is_absolute() {
+        config.daemon.state_dir.clone()
+    } else {
+        path.parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join(&config.daemon.state_dir)
+    };
+    Ok((config, state_dir))
+}
+
+fn print_draft(draft: &worklog::Draft) {
+    println!(
+        "{}  target {}m, already logged {}m, draft {}m",
+        draft.date,
+        draft.target_minutes,
+        draft.already_logged_minutes,
+        draft.total_minutes()
+    );
+    for warning in &draft.warnings {
+        println!("  ! {warning}");
+    }
+    for entry in &draft.entries {
+        let status = match entry.status {
+            worklog::EntryStatus::Draft => "draft",
+            worklog::EntryStatus::Sent => "sent",
+            worklog::EntryStatus::Failed => "FAILED",
+        };
+        println!(
+            "  {:<12} {:>4}m  {:<6} {}",
+            entry.key, entry.minutes, status, entry.comment
+        );
+        if let Some(error) = &entry.error {
+            println!("               {error}");
+        }
+    }
+}
+
+fn read(path: &PathBuf) -> Result<String> {
+    fs::read_to_string(path).with_context(|| format!("Cannot read {}", path.display()))
+}

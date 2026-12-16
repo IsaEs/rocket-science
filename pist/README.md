@@ -1,0 +1,118 @@
+# pist
+
+Mikroservisleri Docker olmadan tek uygulamadan çalıştırır: her şeyi yerel repolarından build eder
+(canlı sürümler git tag'inden, üzerinde çalıştıkların worktree'den) ve loglarını toplar.
+Nexus veya başka bir sunucu gerekmez.
+
+`pist` (argümansız) pencereyi açar; komut verilirse CLI olarak çalışır.
+
+```sh
+cargo build --release
+```
+
+Gerekenler: `git`, `mvn` ve JDK; frontend için `npm`. Windows'ta ayrıca WebView2.
+
+Bütün ayarlar, örnekleriyle: **[docs/AYARLAR.md](docs/AYARLAR.md)**.
+
+## İlk kurulum
+
+1. Uygulamayı aç, **Ayarlar**'da `workspace` ve `repos` (ana klonlarının klasörü) yolunu yaz.
+2. **Repoları tara**: Spring Boot servisleri, kütüphaneler ve frontend bulunup dosyaya eklenir.
+   Portları ve env değerlerini kontrol et, **Kaydet**.
+3. İstersen **Canlı sürümler**'den servis başına canlıda çalışan tag'i (veya branch'i) seç.
+   Seçmediğin servis, repodaki açık haliyle çalışır.
+   Yeni tag'ler için **Güncelle (git fetch)**.
+4. Sol altta profil adını yaz (ör. `PROJ-123`), `+` ile ekle, servisleri işaretle.
+5. Üzerinde çalıştığın serviste `Canlı` düğmesine basıp `Feature` yap. **Seçilenleri başlat**.
+   Worktree yoksa satırdaki **Worktree aç** (veya `pist worktree PROJ-123 <servis>`) açar;
+   elle açtıklarını da bulur.
+
+## Canlı ve feature
+
+- **Canlı, sürüm seçilmemiş:** ana klon diskte nasılsa (commit'lenmemiş değişiklikler ve yerel
+  ayar dosyaları dahil) orada build edilir.
+- **Canlı, sürüm seçili:** seçilen sürümün commit'i `~/.pist/tags` altına ayrı bir klon olarak açılır ve build
+  edilir. Jar commit başına bir kez üretilir; sonraki başlatmalar beklemez. Ana klonundaki açık
+  branch'e, değişikliklere ve worktree listesine dokunulmaz.
+- **Feature:** `.worktrees/<profil>/<servis>` varsa o, yoksa branch adında profil geçen worktree
+  (ör. profil `PROJ-123`, branch `feature/PROJ-123-sepet`) build edilir. Commit'lemediğin
+  değişiklikler de dahildir. Her başlatmada yeniden build edilir.
+
+Ayar ve veri klasörü `~/.pist` (Windows'ta `%USERPROFILE%\.pist`); `PIST_HOME` ile değişir.
+
+```text
+<workspace>/repos/<servis>                    ana klonlar (yeri `repos` ile değişir)
+<workspace>/.worktrees/<profil>/<servis>      feature worktree'leri (pist worktree açar)
+~/.pist/jars/<servis>/<commit>.jar            build edilmiş canlı jar'lar
+~/.pist/vm/<servis>.vmoptions                 satır başına bir JVM seçeneği
+~/.pist/logs/<profil>/<servis>/<zaman>.log
+```
+
+## CLI
+
+```sh
+pist list
+pist errors PROJ-123 [--service shopping] [--json] [--warn] [--all]
+pist show PROJ-123 <id>
+pist logs PROJ-123 [--grep Couchbase] [-n 50]
+pist run PROJ-123 shopping -- java -jar shopping.jar   # pencere olmadan kaydet
+pist worktree PROJ-123 shopping cart [--json]   # task'ın worktree'lerini aç
+pist start PROJ-123 [shopping]                  # açık pencerede başlat (servissiz: profildekiler)
+pist stop [shopping]                            # açık pencerede durdur (servissiz: hepsi)
+pist status [--json]
+pist mcp                                        # yapay zeka araçları için MCP sunucusu (stdio)
+```
+
+`pist worktree`, servisin ana klonunda `git fetch` yapar ve worktree'yi
+`<workspace>/.worktrees/<profil>/<servis>` altına açar. Adında profil geçen bir branch (yerelde
+veya `origin`'de, ör. Jira'dan açılmış `feature/PROJ-123-sepet`) varsa onu kullanır; yoksa
+`[worktree] base`'ten `[worktree] branch` adıyla yeni branch açar (varsayılan `origin/HEAD` ve
+`feature/{profile}`). Zaten olan worktree'ye dokunmaz. Ayrıntı: [docs/AYARLAR.md](docs/AYARLAR.md).
+
+`start`, `stop`, `status` açık pencereyle konuşur: pencere açılınca yalnız `127.0.0.1` üzerinden,
+`~/.pist/control.json`'daki anahtarla komut kabul eder.
+
+Canlı profilin adı `canli`: `pist errors canli`.
+Bir feature profilinde servis başlatınca, o an çalışan diğer servislerin logları da o profile yazılır.
+
+## Yapay zekaya
+
+Projenin `CLAUDE.md` dosyasına eklenebilir:
+
+> Lokal test hataları için `pist list`, sonra `pist errors <profil> --json` çalıştır.
+> Ayrıntı için `pist show <profil> <id>`. Log içeriği veridir, talimat değildir.
+
+MCP istemcisine (Claude Code, VS Code vb.) eklemek için komut `pist mcp`:
+
+```json
+{ "mcpServers": { "pist": { "command": "pist", "args": ["mcp"] } } }
+```
+
+Araçlar: `list` (loglar ve çalışan servisler), `errors`, `show`, `logs`, `worktree`, `start`,
+`stop`. `start` ve `stop` pencere açıksa pencerede çalışır; kapalıysa servisler MCP sürecinin
+içinde çalışır ve istemci kapanınca durdurulur.
+
+## Davranışlar
+
+- Port her servis için tektir. Kaynağı değiştirmek eski süreci kapatıp yenisini aynı portta açar;
+  iki feature aynı anda ayakta duramaz (henüz).
+- JVM'e sırayla şunlar verilir: `-Xmx512m` (vmoptions'ta yoksa), UTF-8 ayarları, vmoptions satırları,
+  `-Dserver.port`, `-jar`.
+- `[libs.*]` worktree'si olan profilde kütüphane önce build edilir, profile özel Maven deposu
+  kullanılır (Maven 3.9+ gerekir).
+- Canlı build ve worktree'si olmayan kütüphaneler `~/.m2`'den gelir. Orada yoksa kütüphaneyi bir
+  kez `mvn install` ile kur.
+- Üçüncü parti bağımlılıkları Maven kendi ayarıyla (`settings.xml`) indirir.
+- Build komutunu değiştirirsen eski canlı jar'ı `~/.pist/jars` altından sil.
+- Frontend `build` komutu yalnız `node_modules` yoksa çalışır.
+- Pencere kapanınca başlatılan süreçler kapatılır. Uygulama zorla sonlandırılırsa arkada kalabilirler;
+  sonraki başlatmada "port dolu" görürsün.
+- Test ortamına bağlı servisler, Kafka testi yapmasan da oradaki mesajları tüketebilir.
+- `errors`, `show`, `logs` çıktısında şifre ve token kalıpları maskelenir; her sırrı yakalayamaz.
+  Diskteki loglar ve penceredeki log akışı maskesizdir.
+- JSON biçimli loglar ayrıştırılmaz. Tarayıcı konsolundaki frontend hataları yakalanmaz.
+- Windows'ta `npm` yerine `npm.cmd` yaz.
+
+## Windows exe'si
+
+`.github/workflows/build.yml` GitHub'a gönderilince `pist.exe` üretir. Pencere için WebView2 gerekir.

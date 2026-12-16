@@ -1,0 +1,26 @@
+# rocket-science
+
+Günlük geliştirme işlerini CLI temelli, yapay zekâ destekli ve hızlı bir akışa çeviren araçlar.
+Her araç kendi klasöründe, ayrı bir Rust projesi olarak durur.
+
+| Klasör | Ne yapar |
+| --- | --- |
+| [`radar/`](radar/) | Jira, Tempo, Confluence, Bitbucket, OpenShift, Graylog, SonarQube, Fortify ve Jenkins için tek binary CLI + MCP sunucusu. |
+| [`ted/`](ted/) | radar üzerinden çalışan orkestratör: worklog, PR'lar, karşılaştırma, trace ekranları ve iş akışları. |
+| [`pist/`](pist/) | Java mikroservislerini Docker olmadan yerelde çalıştırır, logları ve hataları toplar. |
+
+Şirkete özgü hiçbir değer (host, proje anahtarı, servis adı, alan id'si) koda gömülü değildir;
+hepsi her aracın kendi ayar dosyasından okunur. Ayrıntılar her klasörün README'sinde.
+
+## Build
+
+Her araç için ayrı bir GitHub Actions workflow'u vardır (`.github/workflows/radar.yml`,
+`ted.yml`, `pist.yml`). Bir workflow yalnız kendi klasöründe değişiklik olduğunda çalışır;
+Actions sekmesinden **Run workflow** ile elle de tetiklenebilir. Çıktı, Windows x86_64
+binary'si olarak workflow artifact'ına yüklenir.
+
+Yerelde:
+
+```sh
+cd radar && cargo build --release --locked
+```

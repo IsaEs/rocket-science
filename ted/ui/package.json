@@ -1,0 +1,11 @@
+{
+  "name": "ted-ui",
+  "private": true,
+  "scripts": {
+    "build": "tsc -p .",
+    "check": "tsc -p . --noEmit"
+  },
+  "devDependencies": {
+    "typescript": "5.7.3"
+  }
+}

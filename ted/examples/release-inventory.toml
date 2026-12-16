@@ -1,0 +1,12 @@
+version = 1
+
+[[services]]
+id = "example-service"
+repo = "/path/to/repository"
+source_ref = "refs/heads/example-source"
+target_ref = "refs/remotes/origin/example-target"
+release = "example-release"
+version = "1.2.3"
+issue = "DEMO-1"
+pr = "DEMO/sample/42"
+test_evidence = "Tests have not been independently verified by TED."

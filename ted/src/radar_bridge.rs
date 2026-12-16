@@ -1,0 +1,780 @@
+use crate::config::RadarConfig;
+use anyhow::{Context, Result, bail};
+use serde_json::Value;
+use std::{path::Path, process::Stdio, time::Duration};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    process::Command,
+    time::timeout,
+};
+
+const STDERR_LIMIT: usize = 64 * 1024;
+
+pub enum ReadRequest<'a> {
+    JiraIssue {
+        key: &'a str,
+    },
+    JiraIssueFields {
+        key: &'a str,
+        extra_fields: &'a [String],
+    },
+    ConfluencePage {
+        id: &'a str,
+    },
+    BitbucketDiff {
+        project: &'a str,
+        repo: &'a str,
+        pr: u64,
+    },
+    BitbucketPr {
+        project: &'a str,
+        repo: &'a str,
+        pr: u64,
+    },
+    BitbucketActivities {
+        project: &'a str,
+        repo: &'a str,
+        pr: u64,
+    },
+    BitbucketBuilds {
+        commit: &'a str,
+    },
+    JiraSearch {
+        jql: &'a str,
+        fields: &'a str,
+        limit: u32,
+    },
+    TempoWorklogs {
+        from: &'a str,
+        to: &'a str,
+    },
+    /// Bitbucket commits linked to an issue (Jira development panel); empty dates = all.
+    JiraCommits {
+        key: &'a str,
+        from: &'a str,
+        to: &'a str,
+    },
+    /// Live versions (service -> tag/branch) from the file shared with pist.
+    LiveVersions,
+    /// The user's PRs across repositories (radar `bb dashboard-prs`).
+    BitbucketDashboardPrs {
+        /// author, reviewer or participant.
+        role: &'a str,
+        limit: u32,
+    },
+    /// Quality gate of a SonarQube project, optionally of a branch.
+    SonarStatus {
+        project: &'a str,
+        /// Empty = the project's main analysis.
+        branch: &'a str,
+    },
+    /// Graylog relative search (radar `graylog search`).
+    GraylogSearch {
+        /// radar Graylog environment; empty uses radar's default.
+        environment: &'a str,
+        query: &'a str,
+        range_seconds: u32,
+        limit: u32,
+        /// Empty searches every stream the token can read.
+        stream_id: &'a str,
+    },
+}
+
+/// Radar commands that change external systems.
+pub enum WriteRequest<'a> {
+    TempoWorklogAdd {
+        issue: &'a str,
+        date: &'a str,
+        start: &'a str,
+        minutes: u32,
+        comment: &'a str,
+        attributes: &'a [(String, String)],
+        idempotency_key: &'a str,
+    },
+    JiraWorklogAdd {
+        issue: &'a str,
+        date: &'a str,
+        start: &'a str,
+        utc_offset: &'a str,
+        minutes: u32,
+        comment: &'a str,
+    },
+    /// A PR comment, optionally on a line of the diff.
+    BitbucketComment {
+        project: &'a str,
+        repo: &'a str,
+        pr: u64,
+        text: &'a str,
+        /// Empty = general comment.
+        path: &'a str,
+        line: u32,
+        /// ADDED, REMOVED or CONTEXT (with `line`).
+        line_type: &'a str,
+    },
+    /// Approve a PR as `user_slug`.
+    BitbucketApprove {
+        project: &'a str,
+        repo: &'a str,
+        pr: u64,
+        user_slug: &'a str,
+    },
+    /// Writes one entry of the local live-versions file shared with pist;
+    /// an empty reference removes the service.
+    LiveSet {
+        service: &'a str,
+        reference: &'a str,
+    },
+}
+
+pub struct RadarBridge<'a> {
+    config: &'a RadarConfig,
+    cwd: &'a Path,
+}
+
+impl<'a> RadarBridge<'a> {
+    pub fn new(config: &'a RadarConfig, cwd: &'a Path) -> Self {
+        Self { config, cwd }
+    }
+
+    pub async fn read(&self, request: ReadRequest<'_>) -> Result<Value> {
+        let args = request.args()?;
+        let data = self.exec(args).await?;
+        request.validate_response(&data)?;
+        Ok(data)
+    }
+
+    /// Runs a radar command that changes an external system. Callers must obtain
+    /// the user's approval before calling this.
+    pub async fn write(&self, request: WriteRequest<'_>) -> Result<Value> {
+        let args = request.args()?;
+        let data = self.exec(args).await?;
+        if !data.is_object() {
+            bail!("Radar returned an invalid write result");
+        }
+        Ok(data)
+    }
+
+    async fn exec(&self, args: Vec<String>) -> Result<Value> {
+        self.config.validate()?;
+        let mut command = Command::new(&self.config.executable);
+        command.arg("--json").arg("--fresh");
+        if self.config.no_daemon {
+            command.arg("--no-daemon");
+        }
+        let mut child = command
+            .args(args)
+            .current_dir(self.cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .with_context(|| {
+                format!(
+                    "Cannot start radar executable {}",
+                    self.config.executable.display()
+                )
+            })?;
+        let stdout = child.stdout.take().context("Radar stdout is unavailable")?;
+        let stderr = child.stderr.take().context("Radar stderr is unavailable")?;
+        let wait = async {
+            tokio::try_join!(
+                child.wait(),
+                read_limited(stdout, self.config.max_output_bytes),
+                read_limited(stderr, STDERR_LIMIT)
+            )
+        };
+        let result = timeout(Duration::from_secs(self.config.timeout_seconds), wait).await;
+        let (status, stdout, stderr) = match result {
+            Ok(Ok(output)) => output,
+            Ok(Err(error)) => {
+                let _ = child.kill().await;
+                return Err(error).context("Failed to read radar output");
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                bail!(
+                    "Radar command timed out after {} seconds",
+                    self.config.timeout_seconds
+                );
+            }
+        };
+        if !status.success() {
+            let message = String::from_utf8_lossy(&stderr);
+            bail!("Radar exited with {status}: {}", message.trim());
+        }
+        serde_json::from_slice(&stdout).context("Radar returned invalid JSON")
+    }
+}
+
+impl ReadRequest<'_> {
+    pub(crate) fn validate(&self) -> Result<()> {
+        self.args().map(|_| ())
+    }
+
+    fn args(&self) -> Result<Vec<String>> {
+        match self {
+            Self::JiraIssue { key } => {
+                if !valid_issue_key(key) {
+                    bail!("Invalid Jira issue key");
+                }
+                Ok(vec!["jira".into(), "view".into(), (*key).into()])
+            }
+            Self::JiraIssueFields { key, extra_fields } => {
+                if !valid_issue_key(key)
+                    || extra_fields.is_empty()
+                    || extra_fields.iter().any(|field| {
+                        field.is_empty()
+                            || !field
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    })
+                {
+                    bail!("Invalid Jira issue key or field IDs");
+                }
+                Ok(vec![
+                    "jira".into(),
+                    "view".into(),
+                    "--extra-fields".into(),
+                    extra_fields.join(","),
+                    (*key).into(),
+                ])
+            }
+            Self::BitbucketBuilds { commit } => {
+                crate::git_diff::validate_object_id(commit)?;
+                Ok(vec!["bb".into(), "builds".into(), (*commit).into()])
+            }
+            Self::JiraSearch { jql, fields, limit } => {
+                if jql.trim().is_empty() || jql.contains('\n') {
+                    bail!("JQL must be a non-empty single line");
+                }
+                if fields.is_empty()
+                    || !fields
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b',')
+                    || !(1..=100).contains(limit)
+                {
+                    bail!("Invalid Jira search fields or limit");
+                }
+                Ok(vec![
+                    "jira".into(),
+                    "search".into(),
+                    "--jql".into(),
+                    (*jql).into(),
+                    "--limit".into(),
+                    limit.to_string(),
+                    "--fields".into(),
+                    (*fields).into(),
+                ])
+            }
+            Self::JiraCommits { key, from, to } => {
+                let date_ok = |d: &str| d.is_empty() || valid_date(d);
+                if !valid_issue_key(key) || !date_ok(from) || !date_ok(to) {
+                    bail!("Invalid issue key or date");
+                }
+                let mut args = vec!["jira".into(), "commits".into()];
+                for (flag, value) in [("--from", from), ("--to", to)] {
+                    if !value.is_empty() {
+                        args.push(flag.into());
+                        args.push((*value).into());
+                    }
+                }
+                args.push((*key).into());
+                Ok(args)
+            }
+            Self::LiveVersions => Ok(vec!["live".into()]),
+            Self::BitbucketDashboardPrs { role, limit } => {
+                if !matches!(*role, "author" | "reviewer" | "participant")
+                    || !(1..=100).contains(limit)
+                {
+                    bail!("Invalid PR role or limit");
+                }
+                Ok(vec![
+                    "bb".into(),
+                    "dashboard-prs".into(),
+                    "--role".into(),
+                    (*role).into(),
+                    "--limit".into(),
+                    limit.to_string(),
+                ])
+            }
+            Self::SonarStatus { project, branch } => {
+                if !valid_sonar_key(project) {
+                    bail!("Invalid SonarQube project key");
+                }
+                let mut args = vec![
+                    "sonar".into(),
+                    "status".into(),
+                    "--project".into(),
+                    (*project).into(),
+                ];
+                if !branch.is_empty() {
+                    if !valid_ref(branch) {
+                        bail!("Invalid branch name");
+                    }
+                    args.push("--branch".into());
+                    args.push((*branch).into());
+                }
+                Ok(args)
+            }
+            Self::GraylogSearch {
+                environment,
+                query,
+                range_seconds,
+                limit,
+                stream_id,
+            } => {
+                if query.trim().is_empty() || query.len() > 4000 || query.contains(['\n', '\r']) {
+                    bail!("Graylog query must be a non-empty single line");
+                }
+                if !(1..=30 * 86400).contains(range_seconds) || !(1..=300).contains(limit) {
+                    bail!("Invalid Graylog range or limit");
+                }
+                let mut args = Vec::new();
+                if !environment.is_empty() {
+                    if !crate::trace::valid_token(environment) {
+                        bail!("Invalid Graylog environment");
+                    }
+                    args.push("--graylog-environment".into());
+                    args.push((*environment).into());
+                }
+                args.extend([
+                    "graylog".into(),
+                    "search".into(),
+                    format!("--query={query}"),
+                    "--range".into(),
+                    range_seconds.to_string(),
+                    "--limit".into(),
+                    limit.to_string(),
+                ]);
+                if !stream_id.is_empty() {
+                    if !crate::trace::valid_token(stream_id) {
+                        bail!("Invalid Graylog stream id");
+                    }
+                    args.push("--stream-id".into());
+                    args.push((*stream_id).into());
+                }
+                Ok(args)
+            }
+            Self::TempoWorklogs { from, to } => {
+                if !valid_date(from) || !valid_date(to) {
+                    bail!("Dates must use YYYY-MM-DD");
+                }
+                Ok(vec![
+                    "tempo".into(),
+                    "worklogs".into(),
+                    "--from".into(),
+                    (*from).into(),
+                    "--to".into(),
+                    (*to).into(),
+                ])
+            }
+            Self::ConfluencePage { id } => {
+                if id.is_empty()
+                    || !id.bytes().all(|b| b.is_ascii_digit())
+                    || !id.bytes().any(|b| b != b'0')
+                {
+                    bail!("Invalid Confluence page ID");
+                }
+                Ok(vec!["confluence".into(), "read".into(), (*id).into()])
+            }
+            Self::BitbucketDiff { project, repo, pr }
+            | Self::BitbucketPr { project, repo, pr }
+            | Self::BitbucketActivities { project, repo, pr } => {
+                if !valid_identifier(project) || !valid_identifier(repo) || *pr == 0 {
+                    bail!("Invalid Bitbucket project, repository, or PR number");
+                }
+                let operation = match self {
+                    Self::BitbucketDiff { .. } => "diff",
+                    Self::BitbucketPr { .. } => "view-pr",
+                    Self::BitbucketActivities { .. } => "pr-comments",
+                    _ => unreachable!(),
+                };
+                Ok(vec![
+                    "bb".into(),
+                    operation.into(),
+                    "--project".into(),
+                    (*project).into(),
+                    "--repo".into(),
+                    (*repo).into(),
+                    "--pr".into(),
+                    pr.to_string(),
+                ])
+            }
+        }
+    }
+
+    fn validate_response(&self, data: &Value) -> Result<()> {
+        match self {
+            Self::JiraIssue { key } | Self::JiraIssueFields { key, .. } => {
+                if data["key"].as_str() != Some(*key) || !data["fields"].is_object() {
+                    bail!("Radar returned an invalid or mismatched Jira issue");
+                }
+            }
+            Self::ConfluencePage { id } => {
+                if data["id"].as_str() != Some(*id) || !data["body"]["storage"]["value"].is_string()
+                {
+                    bail!("Radar returned an invalid or mismatched Confluence page");
+                }
+            }
+            Self::BitbucketDiff { .. } => {
+                if !data["diffs"].is_array() {
+                    bail!("Radar returned an invalid Bitbucket diff");
+                }
+            }
+            Self::BitbucketPr { pr, .. } => {
+                if data["pull_request"]["id"].as_u64() != Some(*pr) || !data["changes"].is_array() {
+                    bail!("Radar returned an invalid or mismatched Bitbucket PR");
+                }
+            }
+            Self::BitbucketActivities { .. } => {
+                if !data["activities"].is_array() {
+                    bail!("Radar returned invalid Bitbucket PR activities");
+                }
+            }
+            Self::BitbucketBuilds { .. } => {
+                if !data["values"].is_array() {
+                    bail!("Radar returned invalid Bitbucket build status");
+                }
+            }
+            Self::JiraSearch { .. } => {
+                if !data["issues"].is_array() {
+                    bail!("Radar returned an invalid Jira search result");
+                }
+            }
+            Self::TempoWorklogs { .. } => {
+                if !data["worklogs"].is_array() {
+                    bail!("Radar returned invalid Tempo worklogs");
+                }
+            }
+            Self::JiraCommits { key, .. } => {
+                if data["issue"] != *key || !data["commits"].is_array() {
+                    bail!("Radar returned invalid Jira commits");
+                }
+            }
+            Self::BitbucketDashboardPrs { .. } => {
+                if !data["values"].is_array() {
+                    bail!("Radar returned an invalid PR list");
+                }
+            }
+            Self::SonarStatus { .. } => {
+                if !data.is_object() {
+                    bail!("Radar returned an invalid SonarQube status");
+                }
+            }
+            Self::GraylogSearch { .. } => {
+                if !data["messages"].is_array() {
+                    bail!("Radar returned an invalid Graylog search result");
+                }
+            }
+            Self::LiveVersions => {
+                if !data["services"].is_object() {
+                    bail!("Radar returned invalid live versions");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl WriteRequest<'_> {
+    fn args(&self) -> Result<Vec<String>> {
+        match self {
+            Self::BitbucketComment {
+                project,
+                repo,
+                pr,
+                text,
+                path,
+                line,
+                line_type,
+            } => {
+                if !valid_identifier(project) || !valid_identifier(repo) || *pr == 0 {
+                    bail!("Invalid Bitbucket project, repository, or PR number");
+                }
+                if text.trim().is_empty() || text.len() > 30_000 {
+                    bail!("Comment must not be empty");
+                }
+                let mut args = vec![
+                    "bb".into(),
+                    "comment-pr".into(),
+                    "--project".into(),
+                    (*project).into(),
+                    "--repo".into(),
+                    (*repo).into(),
+                    "--pr".into(),
+                    pr.to_string(),
+                    format!("--text={text}"),
+                ];
+                if !path.is_empty() {
+                    if path.starts_with('-') || path.contains("..") || path.contains('\n') {
+                        bail!("Invalid file path");
+                    }
+                    args.push(format!("--path={path}"));
+                    if *line > 0 {
+                        if !matches!(*line_type, "ADDED" | "REMOVED" | "CONTEXT") {
+                            bail!("Invalid line type");
+                        }
+                        args.extend([
+                            "--line".into(),
+                            line.to_string(),
+                            "--line-type".into(),
+                            (*line_type).into(),
+                        ]);
+                    }
+                }
+                Ok(args)
+            }
+            Self::BitbucketApprove {
+                project,
+                repo,
+                pr,
+                user_slug,
+            } => {
+                if !valid_identifier(project)
+                    || !valid_identifier(repo)
+                    || *pr == 0
+                    || !valid_identifier(user_slug)
+                {
+                    bail!("Invalid Bitbucket project, repository, PR number or user");
+                }
+                Ok(vec![
+                    "bb".into(),
+                    "review-status".into(),
+                    "--project".into(),
+                    (*project).into(),
+                    "--repo".into(),
+                    (*repo).into(),
+                    "--pr".into(),
+                    pr.to_string(),
+                    "--user-slug".into(),
+                    (*user_slug).into(),
+                    "--status".into(),
+                    "APPROVED".into(),
+                ])
+            }
+            Self::LiveSet { service, reference } => {
+                if !valid_identifier(service) {
+                    bail!("Invalid service name");
+                }
+                if reference.is_empty() {
+                    return Ok(vec!["live".into(), "unset".into(), (*service).into()]);
+                }
+                if !valid_ref(reference) {
+                    bail!("Invalid tag or branch name");
+                }
+                Ok(vec![
+                    "live".into(),
+                    "set".into(),
+                    (*service).into(),
+                    (*reference).into(),
+                ])
+            }
+            Self::TempoWorklogAdd {
+                issue,
+                date,
+                start,
+                minutes,
+                comment,
+                attributes,
+                idempotency_key,
+            } => {
+                validate_worklog(issue, date, start, *minutes, comment)?;
+                if idempotency_key.trim().is_empty() || idempotency_key.contains('\n') {
+                    bail!("Idempotency key must be a non-empty single line");
+                }
+                let mut args = vec![
+                    "tempo".into(),
+                    "worklog-add".into(),
+                    "--date".into(),
+                    (*date).into(),
+                    "--start".into(),
+                    (*start).into(),
+                    "--time".into(),
+                    format!("{minutes}m"),
+                    "--idempotency-key".into(),
+                    (*idempotency_key).into(),
+                ];
+                if !comment.trim().is_empty() {
+                    args.push("--comment".into());
+                    args.push((*comment).into());
+                }
+                for (key, value) in attributes.iter() {
+                    if key.is_empty()
+                        || key.contains('=')
+                        || value.is_empty()
+                        || value.contains('\n')
+                    {
+                        bail!("Invalid Tempo attribute");
+                    }
+                    args.push("--attr".into());
+                    args.push(format!("{key}={value}"));
+                }
+                args.push((*issue).into());
+                Ok(args)
+            }
+            Self::JiraWorklogAdd {
+                issue,
+                date,
+                start,
+                utc_offset,
+                minutes,
+                comment,
+            } => {
+                validate_worklog(issue, date, start, *minutes, comment)?;
+                let offset = utc_offset.as_bytes();
+                if offset.len() != 6
+                    || !matches!(offset[0], b'+' | b'-')
+                    || offset[3] != b':'
+                    || !offset[1..3]
+                        .iter()
+                        .chain(&offset[4..])
+                        .all(u8::is_ascii_digit)
+                {
+                    bail!("UTC offset must use +HH:MM");
+                }
+                let mut args = vec![
+                    "jira".into(),
+                    "worklog-add".into(),
+                    "--date".into(),
+                    (*date).into(),
+                    "--start".into(),
+                    (*start).into(),
+                    "--utc-offset".into(),
+                    (*utc_offset).into(),
+                    "--time".into(),
+                    format!("{minutes}m"),
+                ];
+                if !comment.trim().is_empty() {
+                    args.push("--comment".into());
+                    args.push((*comment).into());
+                }
+                args.push((*issue).into());
+                Ok(args)
+            }
+        }
+    }
+}
+
+fn validate_worklog(
+    issue: &str,
+    date: &str,
+    start: &str,
+    minutes: u32,
+    comment: &str,
+) -> Result<()> {
+    if !valid_issue_key(issue) || !valid_date(date) || !valid_clock(start) {
+        bail!("Invalid worklog issue key, date or start time");
+    }
+    if !(1..=24 * 60).contains(&minutes) {
+        bail!("Worklog minutes must be between 1 and 1440");
+    }
+    if comment.len() > 4000 {
+        bail!("Worklog comment is too long");
+    }
+    Ok(())
+}
+
+pub(crate) fn valid_date(value: &str) -> bool {
+    let b = value.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+}
+
+pub(crate) fn valid_clock(value: &str) -> bool {
+    let b = value.as_bytes();
+    b.len() == 5
+        && b[2] == b':'
+        && value[0..2].parse::<u8>().is_ok_and(|h| h < 24)
+        && value[3..5].parse::<u8>().is_ok_and(|m| m < 60)
+}
+
+pub(crate) fn valid_issue_key(key: &str) -> bool {
+    let Some((project, number)) = key.split_once('-') else {
+        return false;
+    };
+    project
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_uppercase())
+        && project
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        && !number.is_empty()
+        && number.bytes().all(|b| b.is_ascii_digit())
+        && number.bytes().any(|b| b != b'0')
+}
+
+/// A tag or branch name that git (and radar) accept as an argument.
+fn valid_ref(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with(['-', '/', '.'])
+        && !value.contains("..")
+        && value
+            .chars()
+            .all(|c| c.is_alphanumeric() || "-_./".contains(c))
+}
+
+fn valid_sonar_key(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 400
+        && !value.starts_with('-')
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+fn valid_identifier(value: &str) -> bool {
+    value
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphanumeric())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && !value.contains("..")
+}
+
+pub(crate) async fn read_limited(
+    mut stream: impl AsyncRead + Unpin,
+    limit: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut output = Vec::new();
+    let mut buffer = [0; 8192];
+    loop {
+        let n = stream.read(&mut buffer).await?;
+        if n == 0 {
+            return Ok(output);
+        }
+        if n > limit.saturating_sub(output.len()) {
+            return Err(std::io::Error::other(format!(
+                "Radar output exceeded {limit} bytes"
+            )));
+        }
+        output.extend_from_slice(&buffer[..n]);
+    }
+}
+
+/// A local fixture adapter, not a connection to radar.
+pub struct MockRadar {
+    response: Value,
+}
+
+impl MockRadar {
+    pub fn from_json(text: &str) -> Result<Self> {
+        Ok(Self {
+            response: serde_json::from_str(text).context("Invalid mock radar JSON fixture")?,
+        })
+    }
+
+    pub fn execute(&self, args: &[String]) -> Result<Value> {
+        if args.is_empty() || args.iter().any(|arg| arg.is_empty()) {
+            bail!("Mock radar requires non-empty command arguments");
+        }
+        Ok(self.response.clone())
+    }
+}

@@ -1,0 +1,309 @@
+# Radar (`radar` / `radar.exe`)
+
+[Türkçe](README.md) · [English](README.en.md)
+
+[![radar](https://github.com/IsaEs/rocket-science/actions/workflows/radar.yml/badge.svg)](https://github.com/IsaEs/rocket-science/actions/workflows/radar.yml)
+
+Kurumsal Data Center ortamları (**Jira, Tempo, Confluence, Bitbucket, OpenShift, Graylog, SonarQube, Fortify, Jenkins**) için tek binary olarak çalışan **Rust CLI ve MCP (Model Context Protocol) Sunucusu**.
+
+**Bölümler:** [Hızlı Başlangıç](#hızlı-başlangıç) · [CLI Kullanım Örnekleri](#cli-kullanım-örnekleri) · [Worklog ve Tempo](#worklog-ve-tempo) · [Canlıya çıkış kapısı](#canlıya-çıkış-kapısı-radar-release-check) · [Yerel cache](#yerel-cache) · [Graylog ve OpenShift bağlantıları](#graylog-ortamları-ve-openshift-clusterları) · [MCP Sunucusu](#mcp-sunucu-modu-radar-mcp) · [Test ve Doğrulama](#test-ve-doğrulama)
+
+## Hızlı Başlangıç
+
+1. `radar init` (veya `~/.radar/settings.json` için `radar init --global`) ile yapılandırma şablonunu oluşturup kurum içi URL'lerinizi girin.
+2. Token değerlerini ortam değişkeni (`RADAR_JIRA_TOKEN`, `RADAR_CONFLUENCE_TOKEN`, `RADAR_BB_TOKEN`, `RADAR_OCP_TOKEN`, `RADAR_GRAYLOG_TOKEN`, `RADAR_SONAR_TOKEN`, `RADAR_FORTIFY_TOKEN`, `RADAR_JENKINS_TOKEN`) olarak tanımlayın.
+3. Kurulumu doğrulayın, derleyin ve çalıştırın:
+
+```bash
+cargo build --release
+./target/release/radar doctor
+./target/release/radar --help
+```
+
+> Windows'ta derlendiğinde veya GitHub Actions `radar` workflow'u çalıştırıldığında çıktı tek dosya (`radar.exe`) olarak üretilir.
+
+Linux ve Windows derlemeleri varsayılan olarak `mimalloc` kullanır. Sistem
+allocator'ına dönmek için `cargo build --release --no-default-features`
+kullanılabilir. Yalnızca derlemenin yapıldığı makinede çalıştırılacak binary
+için `cargo build-native` ile CPU'ya özgü optimizasyonlar etkinleştirilebilir.
+Bu binary farklı işlemcilerde çalışmayabilir; dağıtılacak sürümler için standart
+`cargo build --release` kullanın.
+
+Linux'ta normal servis komutları güvenli yerel daemon üzerinden çalışır; ilk
+çağrı daemon'ı başlatırken komutu mevcut süreçte çalıştırır. macOS Unix-socket
+code path'i eklendi, CI doğrulaması bekliyor. `--no-daemon` tek çağrı için IPC'yi
+atlar. MCP ve Windows komutları standalone çalışır. Daemon'ı yönetmek için
+`radar daemon status|stop` kullanın.
+
+## CLI Kullanım Örnekleri
+
+İlk kurulumda `radar setup` sihirbazı servis URL'lerini, Graylog ortamlarını,
+OpenShift cluster'larını ve varsayılan reviewer listesini sorar. Token girişleri
+ekranda gösterilmez; işletim sisteminin keyring'ine kaydedilir. `--global`
+ayarları `~/.radar/settings.json` altına yazar; varsayılan konum çalışma
+dizinindeki `settings.json` dosyasıdır. `--force` mevcut dosyanın tamamını,
+diğer profiller dahil, yeni yapılandırmayla değiştirir. Sonucu `radar doctor`
+ile doğrulayabilirsiniz.
+
+Tüm komutlar global `--json` (deterministik JSON çıktı), `--profile <NAME>` ve
+`--fresh` (cache okumalarını atlayıp ağdan güncel yanıt alma) bayraklarını destekler:
+
+```bash
+# Jira Data Center
+radar jira search --jql "project = PROJ AND status != Done" --limit 10
+radar jira view PROJ-123
+radar jira view PROJ-123 --extra-fields customfield_12345,customfield_67890
+radar jira comment PROJ-123 --text "Loglar incelendi"
+radar jira transition PROJ-123 --to "In Progress"
+radar jira transition PROJ-123 --transition-id 21 --fields '{"resolution":{"name":"Done"}}'
+radar jira create -p PROJ -s "Yeni görev" --issue-type Task --priority High
+radar jira update PROJ-123 --priority High --labels triage,ready
+radar jira assign PROJ-123 --username ada
+radar jira transitions PROJ-123
+radar jira subtasks PROJ-123
+radar jira editmeta PROJ-123
+radar jira editmeta PROJ-123 --search customfield
+radar jira create -p PROJ -s "Yeni görev" --description-file description.txt
+radar jira priorities
+radar jira user ada
+radar jira search --jql "project = PROJ" --fields key,summary,status
+radar jira worklogs PROJ-123 --from 2026-12-15 --to 2026-12-15
+radar jira commits PROJ-123 --from 2026-12-15 --to 2026-12-15   # Jira development panelindeki Bitbucket commit'leri
+radar jira worklog-add PROJ-123 --date 2026-12-15 --start 09:30 --utc-offset +03:00 --time 1h30m --comment "Analiz" --dry-run
+
+# Tempo Timesheets (Jira bağlantısı ve token'ı kullanılır)
+radar tempo worklogs --from 2026-12-15
+radar tempo worklog-add PROJ-123 --date 2026-12-15 --time 90m --comment "Kod inceleme" --attr _Account_=ACC-1 --idempotency-key "[auto:2026-12-15:1]" --dry-run
+radar tempo attributes
+
+# Confluence Data Center (XHTML -> Markdown dönüşümlü)
+radar confluence search --cql 'text ~ "payment" AND space = "ARCH"'
+radar confluence read 4242
+radar confluence read 4242 --storage --json
+radar confluence spaces --limit 50
+radar confluence space OPS
+radar confluence create-page --space OPS --title "Runbook" --content '<p>İçerik</p>'
+radar confluence update-page 4242 --content '<p>Güncel içerik</p>'
+radar confluence update-page 4242 --storage-file page.xml
+
+# Bitbucket Data Center
+radar bb prs --project CORE --repo payment-service --state OPEN
+radar bb dashboard-prs --role reviewer
+radar bb commits --project CORE --repo payment-service --ref main --limit 25
+radar bb branches --project CORE --repo payment-service --filter feature
+radar bb diff --project CORE --repo payment-service --pr 7 --path src/main.rs --context-lines 15 --format compact
+radar bb view-pr --project CORE --repo payment-service --pr 7
+radar bb pr-comments --project CORE --repo payment-service --pr 7
+radar bb create-pr --project CORE --repo payment-service --from-ref feature/PROJ-123 --to-ref main --title "PROJ-123: update" --dry-run
+radar bb create-pr --project CORE --repo payment-service --from-ref feature/PROJ-123 --to-ref main --title "PROJ-123: update" --draft
+radar bb comment-pr --project CORE --repo payment-service --pr 7 --text "Burayı gözden geçirin" --path src/main.rs --line 42 --line-type ADDED --dry-run
+radar bb comment-pr --project CORE --repo payment-service --pr 7 --text-file comment.txt --path src/main.rs --line 42 --line-type CONTEXT --file-type FROM --diff-type RANGE --from-hash abc --to-hash def --dry-run
+radar bb review-status --project CORE --repo payment-service --pr 7 --user-slug ada --status APPROVED --dry-run
+radar bb builds abc123def
+
+# OpenShift / Kubernetes REST API
+radar oc pods -n prod-core
+radar oc logs payment-service-7b9d -n prod-core --tail 100
+radar oc rollout-restart payment-service -n prod-core
+radar oc pods --cluster test
+
+# Graylog, SonarQube ve Fortify SSC
+radar graylog search --query "level:ERROR AND service:payment" --range 900
+radar graylog search --query "level:ERROR" --from 2026-12-08T00:00:00.000Z --to 2026-12-08T01:00:00.000Z --fields timestamp,message
+radar graylog search --query "level:ERROR" --stream-id stream-id
+radar graylog search --graylog-environment test --query "level:ERROR"
+radar graylog streams
+radar sonar status --project payment-service
+radar sonar status --project payment-service --branch release/2027-01
+radar fortify issues --project 88 --severity critical_high
+
+# Jenkins (settings.json: url, username, API token)
+radar jenkins job --job team/payment-service
+radar jenkins build --job team/payment-service/main
+radar jenkins log --job team/payment-service/main --build lastFailedBuild --lines 200
+
+# Çapraz Sistem Korelasyonu (tokio::join! ile paralel)
+radar diagnose PROJ-123 --project CORE --repo payment-service --sonar-project payment-service --json
+radar service-health payment-service -n prod-core --fortify-version 88
+radar service-health payment-service --cluster test --graylog-environment test
+radar trace 7f3c9e2a-41b8 -n prod-core --pod-filter order --range 1800
+
+# Canlıya çıkış kapısı (GO: çıkış 0, NO-GO: çıkış 2)
+radar release-check --project CORE --repo payment-service --pr 7 --sonar-project payment-service --fortify-version 88
+radar release-check --project CORE --repo payment-service --pr 7 --issue PROJ-123 --min-approvals 1 --strict --json
+
+# Cache yönetimi
+radar cache status
+radar cache clear
+```
+
+## Trace (`radar trace`)
+
+`radar trace <ID>` bir correlation/trace id'yi Graylog'da (`"<ID>"` tam eşleşme,
+`--range` saniye) ve OpenShift namespace'indeki çalışan pod'ların son `--tail`
+satırında aynı anda arar. Sonuçlar zamana göre tek akışta birleşir; aynı
+kaynaktan art arda gelen aynı satır `[xN]` olarak sıkıştırılır. `--pod-filter`
+pod adına göre daraltır (en fazla 40 pod taranır, fazlası raporda belirtilir),
+`--skip-pods` yalnız Graylog'u arar. Bir kaynak hata verirse diğerinin sonucu
+yine gösterilir. MCP'de `radar_trace` aracı aynı parametreleri alır.
+
+## Worklog ve Tempo
+
+`radar jira worklog-add` Jira'nın kendi worklog API'sine yazar ve kalan tahmini
+değiştirmez (`adjustEstimate=leave`). `--start` ve `--utc-offset` birlikte
+`started` alanını oluşturur; UTC farkı verilmezse `+00:00` kullanılır.
+`radar jira worklogs` tüm kayıtları getirir, `--from`/`--to` ile güne göre süzer.
+
+Tempo Timesheets kuruluysa `radar tempo` komutları ayrı ayar istemez; profildeki
+`jira` adresi ve token'ı kullanılır. Uçlar: `POST /rest/tempo-timesheets/4/worklogs`,
+`POST /rest/tempo-timesheets/4/worklogs/search` ve `GET /rest/tempo-core/1/work-attribute`.
+
+- `worker` verilmezse token sahibi (`/rest/api/2/myself` anahtarı) kullanılır.
+- `--start` Jira sunucusunun saat dilimindeki yerel saattir (varsayılan `09:00`).
+- `--attr anahtar=değer` tekrarlanabilir; anahtar `radar tempo attributes`
+  listesinde yoksa istek gönderilmeden hata döner. Kurumunuza özgü öznitelik
+  anahtarları ve değerleri koda gömülmez, komutu çağıran araç verir.
+- `--idempotency-key` yorumun sonuna eklenir. Aynı gün, aynı issue ve aynı
+  kişide bu işareti taşıyan bir kayıt varsa yeni kayıt yazılmaz ve
+  `"skipped": true` döner; otomatik akışlarda güvenli tekrar deneme sağlar.
+- `--dry-run` yalnızca okuma isteklerini (kullanıcı, issue, öznitelik ve
+  idempotency kontrolü) yapar, yazacağı payload'u gösterir.
+
+## Canlıya çıkış kapısı (`radar release-check`)
+
+`radar release-check` bir Bitbucket PR'ının canlıya çıkışa hazır olup
+olmadığına karar verir ve CI/CD adımı olarak doğrudan kullanılabilir: `GO` için
+`0`, `NO-GO` için `2` koduyla çıkar (diğer hatalar `1`). Kontroller paralel
+çalışır ve her zaman canlı veri okur (cache atlanır):
+
+| Kontrol | Geçme koşulu |
+| --- | --- |
+| Jira | Issue `jira_statuses` içindeki bir statüde. Anahtar `--issue` ile, yoksa PR başlığından, o da yoksa kaynak branch adından alınır. |
+| Bitbucket | PR açık ve taslak değil, en az `min_pr_approvals` onayı var, `NEEDS_WORK` veren reviewer yok ve merge conflict yok. |
+| SonarQube | `--sonar-project` Quality Gate durumu `OK`. |
+| Fortify | `--fortify-version` Critical bulgu sayısı en fazla `max_fortify_critical`; High yalnızca `max_fortify_high` tanımlıysa denetlenir. |
+
+Kapı "fail closed" çalışır: servis hatası `NO-GO` sayılır. Servisi
+yapılandırılmamış veya `--sonar-project` / `--fortify-version` verilmemiş
+kontroller atlandı olarak raporlanır ve `--strict` kullanılmadıkça kapıyı
+kapatmaz. Kurallar aktif profilin `release_gate` alanından okunur
+(`settings.example.json`'a bakın) ve çağrı başına `--min-approvals`,
+`--jira-status`, `--max-fortify-critical` ve `--max-fortify-high` ile ezilebilir.
+`radar_release_check` MCP aracı aynı parametreleri alır ve `verdict`,
+`blocking`, `skipped` ile kontrol ayrıntılarını döner.
+
+## Canlı sürümler (`radar live`)
+
+Hangi servisin canlıda hangi tag/branch'ten çalıştığını tutar. Dosya pist ve ted ile ortaktır:
+`~/.live-versions.toml` (yeri `LIVE_VERSIONS_FILE` ile değişir). pist'te **Canlı sürümler**'den
+seçilen sürüm buraya yazılır; radar ve ted aynısını görür. settings.json gerekmez.
+
+```bash
+radar live                                        # listeyi göster
+radar live set order origin/release/PROJ-1_2027   # yaz
+radar live unset order                            # çıkar
+radar live path                                   # dosyanın yeri
+```
+
+```toml
+version = 1
+
+[services]
+order = "origin/release/PROJ-1_2027"
+shopping = "v1.4.2"
+```
+
+MCP'de `radar_live_versions` aynı listeyi döner.
+
+## Yerel cache
+
+Cache varsayılan olarak açıktır; eski `settings.json` dosyalarında da varsayılan
+ayarlarla çalışır. `settings.json` içindeki `cache.enabled` ile kapatılabilir,
+hassas içeriklerin diskte korunması için `cache.encrypt_at_rest` açılabilir (OS
+keyring gerektirir). Yalnızca izin verilen salt-okunur API yanıtları saklanır;
+profiller/URL'ler ayrıdır, Graylog aramaları ve OpenShift pod logları cache dışıdır.
+Topology ve Confluence içeriği stale-while-revalidate kullanır; stale yanıtlar JSON
+çıktısında `_radar_cache.status = "stale"` ile işaretlenir. Ayrıntılar için
+[ADR-0004](docs/adr/0004-local-cache-and-freshness.md).
+
+## Graylog ortamları ve OpenShift cluster'ları
+
+Her profil içinde `graylog_environments` ve `openshift_clusters` altında adlandırılmış
+bağlantılar tanımlanabilir; örnek için `settings.example.json` dosyasına bakın. Her
+bağlantının kendi URL ve token'ı, her cluster'ın ayrıca kendi `default_namespace` değeri
+vardır. Örnekteki test bağlantıları için `RADAR_GRAYLOG_TEST_TOKEN` ve
+`RADAR_OCP_TEST_TOKEN` da tanımlanmalıdır.
+
+`graylog_default_environment` ve `openshift_default_cluster` varsayılan adları belirler.
+Eski tekli `graylog` ve `openshift` yapılandırmaları kullanılmaya devam edilebilir:
+varsayılan ad yoksa önce eski bağlantı, o da yoksa tek adlandırılmış bağlantı kullanılır.
+Birden fazla bağlantı için varsayılan veya açık seçim gereklidir; bilinmeyen adlar hata
+üretir. `--graylog-environment` ve `--cluster` seçimi varsayılanları geçersiz kılar;
+`doctor` tüm bağlantıları ayrı ayrı denetler.
+
+MCP'de `graylog_search` / `graylog_streams` için `graylog_environment`, `oc_*` araçları için `cluster`,
+`radar_diagnose` ve `radar_service_health` için her iki alan kullanılabilir. MCP
+sunucusu bu seçimlerle başlatılırsa (`radar mcp --cluster test
+--graylog-environment test`) bunlar varsayılan olur; araç parametreleri onları geçersiz
+kılar.
+
+## MCP Sunucu Modu (`radar mcp`)
+
+`radar mcp` komutu STDIO üzerinden JSON-RPC 2.0 tabanlı Model Context Protocol sunucusu başlatır ve 51 aracı (`jira_*`, `tempo_*`, `confluence_*`, `bitbucket_*`, `oc_*`, `graylog_search`, `graylog_streams`, `sonar_status`, `fortify_issues`, `jenkins_job`, `jenkins_build`, `jenkins_log`, `radar_diagnose`, `radar_service_health`, `radar_release_check`, `radar_trace`, `radar_live_versions`) dışarı açar.
+
+Commit ve branch listeleme sayfalıdır; `--start` ve `--limit` ile sonraki
+sayfalar alınır. Yanıtta Bitbucket `values` ve sayfalama alanları korunur;
+her commit veya branch için bulunan Jira anahtarları `jira_keys` alanındadır.
+`--description-file`, `--storage-file`/`--content-file` ve `--text-file`
+yolları komutu çalıştıran istemcinin çalışma dizinine göre çözülür.
+
+Bitbucket PR reviewer varsayılanı aktif profilin `bitbucket_default_reviewers`
+alanında dizi olarak tanımlanır (örn. `["ada", "reviewer2"]`). Sıralama:
+`--reviewers` > settings.json > geriye uyumlu `BITBUCKET_DEFAULT_REVIEWERS`
+ortam değişkeni. Bunlar boşsa etkileşimli CLI reviewer adlarını ister; stdin
+terminal değilse `--reviewers` veya ayar ister. MCP çağrısında da ayar yoksa
+`reviewers` parametresi verilmelidir. Yeni Bitbucket PR/comment/review yazma
+işlemlerinde `--dry-run` API'ye yazmadan payload önizler. Review durumunu
+değiştirmek için kullanıcı `--user-slug` ile açıkça seçilir.
+
+Draft PR için CLI'da `--draft`, MCP'de `bitbucket_create_pr` aracına
+`"draft": true` kullanılır. Bitbucket Data Center 8.18 veya üzeri gereklidir;
+gerçek oluşturmadan önce sunucu sürümü kontrol edilir. Sunucu yanıtı draft
+durumunu doğrulamazsa tekrar denemeden önce oluşan PR kontrol edilmelidir.
+
+```json
+{
+  "profiles": {
+    "default": {
+      "bitbucket_default_reviewers": ["ada", "reviewer2"]
+    }
+  }
+}
+```
+
+Liste boş bırakılırsa CLI kullanıcıya reviewer adlarını sorar.
+`--reviewers ada,reviewer2` ile varsayılanlar tek komut için geçersiz kılınır.
+
+Eski köprü CLI yeteneklerinin kapsamı, mevcut Radar farkları ve henüz kontratı
+bulunmayan yardımcı işlemler için [parity analizine](docs/LEGACY_BRIDGE_PARITY.md)
+bakın.
+
+Örnek MCP istemci yapılandırması:
+
+```json
+{
+  "mcpServers": {
+    "radar": {
+      "command": "/path/to/radar",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+## Test ve Doğrulama
+
+```bash
+cargo test
+cargo clippy --all-targets -- -D warnings
+```

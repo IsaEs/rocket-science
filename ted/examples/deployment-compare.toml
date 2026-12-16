@@ -1,0 +1,8 @@
+version = 1
+project = "DEMO"
+repo = "sample"
+pr = 42
+issue = "DEMO-1"
+deployed_commit_pointer = "/fields/customfield_12345"
+expected_commit = "0123456789abcdef0123456789abcdef01234567"
+build_key = "example-build"

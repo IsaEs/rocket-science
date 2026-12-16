@@ -1,0 +1,150 @@
+# TED
+
+`ted`, `radar` ve Copilot/Claude ajanları için tasarlanan yapılandırılabilir bir
+Rust CLI orkestratörüdür. Dış sistem entegrasyonlarını `radar` üstlenir; ajan
+yürütmesi Copilot veya Claude'un kendi agent ve skill mekanizmaları üzerinden
+yapılacaktır. TED'e özgü agent veya skill dizinleri oluşturulmaz; workflow ve
+diğer davranışlar dış yapılandırmayla düzenlenir.
+
+Hedef dağıtım tek TED binary'sidir: Windows'ta `ted.exe`. Radar ve seçilen ajan
+CLI'ı ayrı araçlardır; TED bunları binary içine gömme iddiasında değildir.
+
+`ted` CLI olarak kullanılabilir; isteğe bağlı kalıcı daemon ve JavaScript
+eklentileriyle genişletilebilir bir web arayüzü hedeflenmektedir. Çekirdek,
+şirketlerden ve belirli çalışma alanlarından bağımsız tutulur.
+Özel yerel `ted.toml`, `.ted/` ve `.env` dosyaları Git dışında tutulur; bu,
+başka yollardaki gizli bilgilerin otomatik korunacağını garanti etmez.
+
+## Ön sürüm
+
+Bu belgedeki PR ayrıntısı, aktivite, diff, release envanteri, Story hazırlığı ve
+deployment karşılaştırması komutları v0.2.0 ve sonrasındadır; worklog daemon'u,
+`ted issues` ve `ted worklog` v0.3.0 ile gelir (radar 0.7.0 gerekir).
+
+Bu sürüm TOML konfigürasyonu ve workflow yapısını doğrular, yerel bir PR anlık
+görüntüsünü yapılandırılabilir kurallarla değerlendirir ve radar üzerinden
+salt-okunur Jira issue, Confluence sayfası, Bitbucket PR ayrıntıları,
+aktiviteleri ve diff verisini alabilir.
+CLI workflow'ları bu radar işlemlerini bağımlılık sırasıyla çalıştırabilir.
+Copilot veya Claude'un kendi interaktif terminal oturumuna geçiş desteklenir.
+`ted diff` yerel Git commit'leri arasında merge-base üzerinden salt-okunur
+patch oluşturur; çalışma ağacı ve takip edilmeyen dosyalar dahil edilmez.
+`ted worktree-diff` HEAD'e göre staged/unstaged değişiklikleri gösterir ve
+takip edilmeyen dosyaların yalnız yollarını listeler.
+`ted release inventory`, açıkça seçilen yerel branch ref'lerini ve worktree
+durumunu kontrol eder;
+release veya test kanıtını doğrulamaz ve işlem yapmaz.
+`ted story prepare`, radar ile tek Jira issue okur ve yapılandırılabilir alan
+kontrolü ile kullanıcı tarafından tanımlanmış soruları gösterir.
+`ted deployment compare`, seçilen commit için Jira, PR ve build kanıtlarını
+karşılaştırır; deployment başarısını veya verilerin güncelliğini belirlemez.
+`ted daemon`, yalnız `127.0.0.1` üzerinde çalışan yerel bir arayüz açar: basit
+Jira listesi (yalnız ana task'lar, tıklayınca detay ve ana task durumu) ve günlük
+worklog. Her iş günü `run_at` (varsayılan 16:50) saatinde ayarlı task
+tiplerindeki sub-task'lar Jira'dan çekilir, o günün Bitbucket commit'leriyle
+eşleştirilir, toplantı kaydı eklenir ve gün (varsayılan 8 saat) tam doldurulur.
+Otomatik gönderim ve bildirim arayüzden açılıp kapanabilir; her kayıt
+`[ted:TARİH:KEY]` anahtarıyla tekrar girilmeden gönderilir. Ayrıntı:
+[docs/KULLANIM.md](docs/KULLANIM.md#12-worklog-daemonu-ve-jira-listesi).
+JavaScript eklenti host'u, otomatik ajan bağlam aktarımı, review ve worklog
+dışındaki yazma işlemleri **henüz uygulanmadı**. Doğrulama, radar komutlarının
+varlığını veya güvenliğini kontrol etmez; yalnızca yapı ve bağımlılıkları
+kontrol eder.
+
+```sh
+cargo test
+cargo run -- config validate ted.example.toml
+cargo run -- workflow validate workflows/pr-review.example.toml
+cargo run -- workflow run workflows/context.example.toml --config ted.toml --inputs examples/workflow-inputs.json --trigger context --cwd /path/to/radar-settings
+cargo run -- mock-radar --fixture tests/fixtures/radar-diff.json -- bb diff
+cargo run -- pr evaluate --policy examples/pr-policy.toml --snapshot examples/pr-snapshot.json
+cargo run -- diff --repo /path/to/repo --base FULL_BASE_COMMIT --head FULL_HEAD_COMMIT
+cargo run -- worktree-diff --repo /path/to/repo
+cargo run -- release inventory --input examples/release-inventory.toml
+cargo run -- story prepare DEMO-1 --checks examples/story-checks.toml --config ted.toml --cwd /path/to/radar-settings
+cargo run -- deployment compare --input examples/deployment-compare.toml --config ted.toml --cwd /path/to/radar-settings
+# Configured radar executable and radar settings are required:
+cargo run -- radar --config ted.toml --cwd /path/to/radar-settings jira-issue DEMO-1
+cargo run -- radar --config ted.toml --cwd /path/to/radar-settings confluence-page 42
+cargo run -- radar --config ted.toml --cwd /path/to/radar-settings bb-diff DEMO sample 42
+cargo run -- radar --config ted.toml --cwd /path/to/radar-settings bb-pr DEMO sample 42
+cargo run -- radar --config ted.toml --cwd /path/to/radar-settings bb-activities DEMO sample 42
+# Worklog daemon + Jira list (requires radar >= 0.7.0):
+cargo run -- daemon --config ted.toml --cwd /path/to/radar-settings
+cargo run -- issues --config ted.toml --cwd /path/to/radar-settings
+cargo run -- worklog --config ted.toml --cwd /path/to/radar-settings prepare --date 2026-12-15
+cargo run -- worklog --config ted.toml --cwd /path/to/radar-settings send --date 2026-12-15
+# Live versions (service -> tag/branch), shared with pist via radar `live` (needs radar with `radar live`):
+cargo run -- live --config ted.toml --cwd /path/to/radar-settings
+cargo run -- live --config ted.toml --cwd /path/to/radar-settings set order origin/release/DEMO-1
+# Config comparison between environments ([compare]) and Graylog trace ([trace]):
+cargo run -- compare --config ted.toml overview
+cargo run -- compare --config ted.toml diff --service order --comparison dev-prod
+cargo run -- trace --config ted.toml --cwd /path/to/radar-settings --field correlationId abc-123
+# Interactive terminal only; consent is required on each start:
+cargo run -- agent start --provider copilot --cwd /path/to/workspace --approve-data
+```
+
+İsteğe bağlı gerçek radar sözleşme testi, yalnızca yerel sahte HTTP sunucusu ve
+geçici sentetik ayarlar kullanır. Önce radar'ı güncel kaynak kodundan derleyin:
+
+```sh
+TED_TEST_RADAR_BIN=/absolute/path/to/radar cargo test --test radar_bridge -- --ignored
+```
+
+`config validate`, radar executable'ının veya workflow dizininin varlığını
+kontrol etmez. `mock-radar`, argümanlara bakarak bir işlem gerçekleştirmez;
+verilen JSON dosyasını döndürür ve hiçbir süreç başlatmaz.
+
+`workflow run`, yerel `git-diff` ve yalnız `jira view`, `confluence read`,
+`bb diff`, `bb view-pr` ve `bb pr-comments` radar adımlarını sırayla çalıştırır;
+desteklenmeyen adımlar ilk dış çağrıdan önce reddedilir. Girdiler JSON nesnesidir.
+Argümanın tamamı `${inputs.issue}` veya `${steps.task./fields/parent/key}`
+şeklinde bir referans olabilir. Adım referansları `needs` içinde doğrudan
+bağımlılık gerektirir; değer string, sayı veya boolean olmalıdır. Eksik değer
+veya adım hatası çalışmayı durdurur. Sonuç JSON'u tüm adım çıktılarını içerir;
+hassas veri içerebileceğinden stdout'u uygun şekilde koruyun. İşlem otomatik
+yeniden denenmez veya kalıcı olarak kaydedilmez. `pr-review.example.toml`
+henüz uygulanmamış `review-draft` adımı içerdiği için çalıştırılamaz.
+Çalışan örnek, issue'nun parent alanını kullanır ve Confluence sayfa ID'sini
+ayrı girdi olarak ister; link keşfi veya kullanıcıya soru sorma henüz yoktur.
+Parent adımı, `jira view` yanıtında `fields.parent` döndüren bir radar
+derlemesi gerektirir. Bu radar değişikliği henüz yayımlanmış bir sürümde
+bulunmuyor; mevcut radar sürümlerinde örnek eksik parent hatasıyla durabilir.
+PR ve aktivite adımları ayrıca bu komutları destekleyen güncel radar derlemesi
+gerektirir. Aktiviteler filtrelenmez: çözülmüş yorumlar ve diğer olaylar da
+dönebilir; sonuç bir review veya otomatik onay değildir.
+Radar sayfalama sınırı ve eksik sayfa yanıtları nedeniyle PR değişikliklerinin
+ve aktivitelerin eksiksizliği bu aşamada doğrulanmaz.
+
+`agent start` doğrudan sağlayıcının interaktif CLI'ını açar; TED prompt veya
+workflow çıktısı göndermez ve sohbeti kaydetmez. `--approve-data` o çalışmada
+sağlayıcının çalışma alanı verilerine erişip bunları gönderebileceğini kabul eder;
+her başlatmada gereklidir. Model ve sağlayıcının kendi ajanı `--model` ve
+`--agent` ile seçilebilir. Claude manuel izin modunda başlatılır; Copilot için
+`COPILOT_ALLOW_ALL` aktarılmaz. Sağlayıcı yapılandırması, önceden verilmiş
+izinler, hook'lar ve kendi oturum kayıtları yine geçerli olabilir: bunları
+sağlayıcı tarafında inceleyin. TED bu geçişte araç izinlerini bağımsız olarak
+zorlamaz, resume veya tek kontrolcü garantisi vermez.
+
+`radar` komutu radar'ı shell kullanmadan `--json --fresh` ile başlatır;
+`--cwd` radar'ın kendi `settings.json` aramasını belirler. TED konfigürasyonu
+ve radar ayarları farklı dosyalardır. `radar.executable` için PATH'teki ad veya
+mutlak yol kullanın; göreli yollar radar'ın çalışma dizinine göre çözülür.
+`timeout_seconds`, `max_output_bytes` ve `no_daemon` TED yapılandırmasındadır.
+Geçersiz kimlikler, hatalı JSON, uyumsuz sonuç, aşırı çıktı ve süreç hataları
+açıkça hata olarak döner. Ham diff içeriğinin eksiksizliği bu komut tarafından
+garanti edilmez; review veya otomatik onay için ek kontroller gereklidir.
+
+`pr evaluate` yalnız verilen JSON anlık görüntüsünü değerlendirir; PR çekmez,
+ajan çalıştırmaz, onay veya yorum göndermez. Kurallar sıralıdır; eşikler
+aşılırsa sonraki kurala geçilir. Eşikli otomatik onay için eksik veya binary
+diff `blocked` sonucudur. Sonuçta kaynak/hedef commit kimlikleri bulunur;
+anlık görüntü güncelliği ve reviewer kimliği bu komut tarafından doğrulanmaz.
+Örnek kurallar gerçek bir kuruluşun politikası değildir.
+
+Mimari analiz, uyumluluk açıkları ve geçiş planı:
+[docs/ANALIZ.md](docs/ANALIZ.md).
+
+Kurulum, Windows/macOS/Linux komutları, workflow yazımı ve sorun giderme:
+[Kullanım kılavuzu](docs/KULLANIM.md).

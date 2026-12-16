@@ -1,0 +1,73 @@
+{
+  "active_profile": "default",
+  "network": {
+    "accept_invalid_certs": false,
+    "timeout_seconds": 30,
+    "bypass_proxy": true
+  },
+  "cache": {
+    "enabled": true,
+    "encrypt_at_rest": false
+  },
+  "profiles": {
+    "default": {
+      "jira": {
+        "url": "https://jira.company.local",
+        "token": "ENV:RADAR_JIRA_TOKEN"
+      },
+      "confluence": {
+        "url": "https://confluence.company.local",
+        "token": "ENV:RADAR_CONFLUENCE_TOKEN"
+      },
+      "bitbucket": {
+        "url": "https://bitbucket.company.local",
+        "token": "ENV:RADAR_BB_TOKEN"
+      },
+      "bitbucket_default_reviewers": [],
+      "release_gate": {
+        "min_pr_approvals": 2,
+        "jira_statuses": ["Approved", "Ready for Release"],
+        "require_sonar_pass": true,
+        "max_fortify_critical": 0,
+        "max_fortify_high": null
+      },
+      "sonarqube": {
+        "url": "https://sonar.company.local",
+        "token": "ENV:RADAR_SONAR_TOKEN"
+      },
+      "fortify": {
+        "url": "https://fortify.company.local/ssc",
+        "token": "ENV:RADAR_FORTIFY_TOKEN"
+      },
+      "jenkins": {
+        "url": "https://jenkins.company.local",
+        "username": "your.username",
+        "token": "ENV:RADAR_JENKINS_TOKEN"
+      },
+      "graylog_default_environment": "prod",
+      "graylog_environments": {
+        "prod": {
+          "url": "https://graylog.company.local/api",
+          "token": "ENV:RADAR_GRAYLOG_TOKEN"
+        },
+        "test": {
+          "url": "https://graylog-test.company.local/api",
+          "token": "ENV:RADAR_GRAYLOG_TEST_TOKEN"
+        }
+      },
+      "openshift_default_cluster": "prod",
+      "openshift_clusters": {
+        "prod": {
+          "api_url": "https://api.ocp.company.local:6443",
+          "token": "ENV:RADAR_OCP_TOKEN",
+          "default_namespace": "prod-core"
+        },
+        "test": {
+          "api_url": "https://api.ocp-test.company.local:6443",
+          "token": "ENV:RADAR_OCP_TEST_TOKEN",
+          "default_namespace": "test-core"
+        }
+      }
+    }
+  }
+}

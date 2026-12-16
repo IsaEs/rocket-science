@@ -1,0 +1,671 @@
+const invoke = window.__TAURI__.core.invoke;
+const $ = (id) => document.getElementById(id);
+const LIVE = "canli";
+const STATE = { preparing: "hazırlanıyor", starting: "başlıyor", running: "çalışıyor", stopped: "durdu", failed: "hata" };
+
+let data = { services: [], live: {}, profiles: {}, groups: {}, hidden: [], status: {} };
+let profile = LIVE;
+let rendered = "";
+let lines = [];
+let trees = {}; // servis -> feature worktree'si { found, dir, branch }
+let lastSeq = 0;
+const sections = JSON.parse(localStorage.getItem("sections") || "{}"); // bölüm -> açık mı
+
+// Log ve ayar metinleri güvenilmez veridir: her yerde textContent kullanılır.
+function el(tag, props = {}, ...children) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+}
+
+function banner(message) {
+  $("banner").textContent = message || "";
+  $("banner").hidden = !message;
+}
+
+async function call(command, args) {
+  try {
+    const result = await invoke(command, args);
+    banner(data.error);
+    return result;
+  } catch (e) {
+    banner(String(e));
+    throw e;
+  }
+}
+
+/** Profilde kayıt yoksa canlı profil tüm servisleri içerir, yenisi hiçbirini. */
+function members() {
+  if (data.profiles[profile]) return data.profiles[profile];
+  return profile === LIVE ? Object.fromEntries(data.services.map((s) => [s.name, "live"])) : {};
+}
+
+async function save(services) {
+  await call("save_profile", { name: profile, services });
+  await refresh();
+  await loadTrees();
+}
+
+const busy = (status) => status && ["preparing", "starting", "running"].includes(status.state);
+const isHidden = (name) => data.hidden.includes(name);
+// "off": feature profilinde işareti elle kaldırılmış.
+const inProfile = (set, name) => name in set && set[name] !== "off";
+// Gizli servis çalışıyorsa durdurulabilsin diye yine görünür.
+const shown = (service) => !isHidden(service.name) || busy(data.status[service.name]);
+/** Toplu başlatmaya girenler. */
+// Profilde kalmış ama artık servis olmayan adlar (ör. libs'e taşınan) atlanır.
+const selected = () => data.services.map((s) => s.name).filter((name) => inProfile(members(), name) && !isHidden(name));
+
+function row(service) {
+  const { name } = service;
+  const set = members();
+  const included = inProfile(set, name);
+  const source = included ? set[name] : "live";
+  const status = data.status[name];
+  const version = data.live[name];
+
+  const check = el("input", { type: "checkbox", checked: included, ariaLabel: `${name} profile dahil` });
+  check.onchange = () => {
+    const next = { ...members() };
+    if (check.checked) next[name] = profile !== LIVE && trees[name]?.found ? "feature" : "live";
+    else if (profile === LIVE) delete next[name];
+    else next[name] = "off";
+    save(next);
+  };
+
+  // Canlı profilde düğme sürümü seçtirir, feature profilinde Canlı/Feature değiştirir.
+  const live = version || "repodaki hal";
+  const pick = el("button", {
+    className: `pick ${source === "feature" ? "feature" : ""}`,
+    textContent: profile === LIVE ? live : source === "feature" ? "Feature" : `Canlı · ${live}`,
+    title: profile === LIVE ? `${live} (sürüm seçmek için tıkla)` : `${source === "feature" ? "Feature" : live} (Canlı / Feature değiştir)`,
+  });
+  pick.onclick = async () => {
+    if (profile === LIVE) return openVersions(name);
+    await save({ ...members(), [name]: source === "feature" ? "live" : "feature" });
+    // Çalışıyorsa yeni kaynaktan aynı portta yeniden başlat.
+    if (busy(status)) await call("start", { profile, service: name });
+  };
+
+  const feature = included && source === "feature";
+  const tree = feature ? trees[name] : undefined;
+  const missing = tree && !tree.found && !busy(status);
+
+  // Çalışan kaynak, bu profilin istediğinden farklıysa (ör. Canlı'da başka bir feature) açıkça yazılır.
+  const runsFeature = busy(status) && status.source === "feature";
+  const wanted = feature ? `feature:${profile}` : `live:${version || ""}`;
+  const actual = runsFeature ? `feature:${status.profile}` : `live:${status?.version || ""}`;
+  const other = busy(status) && actual !== wanted;
+
+  let detail = status ? STATE[status.state] : "kapalı";
+  if (busy(status) && !runsFeature) detail += ` · ${status.version || "repodaki hal"}`;
+  const branch = runsFeature ? status.branch : tree?.found ? tree.branch : undefined;
+  if (branch) detail += ` · ⎇ ${branch}`;
+  if (status?.detail) detail += ` · ${status.detail}`;
+  if (other) detail += " · seçimden farklı (↻ seçimle başlatır)";
+  if (missing) detail = `worktree yok: ${tree.dir}`;
+  // Hangi feature'ın çalıştığı ayrı etiketle gösterilir.
+  const badge = runsFeature
+    ? el("span", { className: "badge", textContent: status.profile, title: `${status.profile} feature'ı çalışıyor` })
+    : "";
+
+  const action = el("button", { textContent: missing ? "Worktree aç" : busy(status) ? "Durdur" : "Başlat" });
+  action.onclick = async () => {
+    if (missing) {
+      action.disabled = true;
+      action.textContent = "açılıyor…";
+      await call("prepare_worktree", { profile, service: name }).catch(() => {});
+      render(); // başarısızsa düğme geri gelsin
+      return loadTrees();
+    }
+    await call(busy(status) ? "stop" : "start", busy(status) ? { service: name } : { profile, service: name });
+    refresh();
+  };
+  const restart = el("button", { textContent: "↻", title: other ? "Bu profilin seçimiyle yeniden başlat" : "Yeniden başlat", ariaLabel: `${name} yeniden başlat`, hidden: !busy(status) });
+  restart.onclick = async () => {
+    await call("start", { profile, service: name });
+    refresh();
+  };
+
+  const title = el("button", { className: "ghost name", textContent: name, title: `${name}: yalnız bunun loglarını göster` });
+  title.onclick = () => filterLogs($("serviceFilter").value === name ? "" : name);
+
+  // Gruplu görünümde seçili olmamak servisi geri plana atmaz.
+  const dim = !included && !busy(status) && !(profile === LIVE && Object.keys(data.groups).length);
+
+  return el("div", { className: `row ${status?.state || ""} ${dim ? "off" : ""} ${other ? "other" : ""}` },
+    check,
+    el("span", { className: "dot" }),
+    title,
+    pick,
+    el("span", { className: "muted", textContent: service.port }),
+    el("span", { className: "state" }, badge, el("span", { textContent: detail, title: tree?.found ? `${detail}\n${tree.dir}` : detail })),
+    el("span", { className: "acts" }, restart, action));
+}
+
+async function startMany(names) {
+  for (const name of names) {
+    const status = data.status[name];
+    const source = members()[name] === "feature" ? "feature" : "live";
+    if (busy(status) && status.source === source && (source === "live" || status.profile === profile)) continue;
+    await call("start", { profile, service: name }).catch(() => {});
+  }
+  refresh();
+}
+async function stopMany(names) {
+  await Promise.all(names.map((service) => call("stop", { service })));
+  refresh();
+}
+
+/** Açılıp kapanabilen bölüm: başlık, düğmeler ve satırlar. Arama varken hep açık. */
+function section(key, label, services, actions = []) {
+  // "Diğer servisler" açılana kadar kapalı durur.
+  const open = Boolean($("serviceSearch").value.trim()) || (sections[key] ?? key !== "others");
+  const toggle = el("button", { className: "ghost toggle", textContent: `${open ? "▾" : "▸"} ${label} (${services.length})`, ariaExpanded: String(open) });
+  toggle.onclick = () => {
+    sections[key] = !open;
+    localStorage.setItem("sections", JSON.stringify(sections));
+    render();
+  };
+  return [el("div", { className: "group" }, toggle, el("span", { className: "grow" }), ...actions), ...(open ? services.map(row) : [])];
+}
+
+/** Canlı'da gruplar (varsa), yoksa seçililer üstte ve diğerleri ayrı bölümde. */
+function serviceList() {
+  const query = $("serviceSearch").value.trim().toLowerCase();
+  const match = (s) => s.name.toLowerCase().includes(query);
+  const found = data.services.filter((s) => shown(s) && match(s));
+  const hidden = data.services.filter((s) => !shown(s)).length;
+  const note = [];
+  if (hidden) {
+    const button = el("button", { className: "ghost muted", textContent: `${hidden} servis gizli · göster / düzenle` });
+    button.onclick = openLayout;
+    note.push(button);
+  }
+
+  const groups = profile === LIVE ? Object.entries(data.groups) : [];
+  if (groups.length) {
+    const sections = groups.flatMap(([group, names]) => {
+      const inside = found.filter((s) => names.includes(s.name));
+      if (query && !inside.length) return [];
+      // Düğmeler arama süzgecinden bağımsız, grubun tamamına işler.
+      const all = data.services.filter((s) => names.includes(s.name) && !isHidden(s.name)).map((s) => s.name);
+      const running = names.filter((name) => busy(data.status[name]));
+      const stop = el("button", { textContent: "Grubu durdur", disabled: !running.length });
+      stop.onclick = () => stopMany(running);
+      const start = el("button", { className: "primary", textContent: "Grubu başlat", disabled: !all.length });
+      start.onclick = () => startMany(all);
+      return section(`group:${group}`, group, inside, [stop, start]);
+    });
+    const rest = found.filter((s) => !groups.some(([, names]) => names.includes(s.name)));
+    return [...sections, ...(rest.length ? section("rest", "Grupsuz", rest) : []), ...note];
+  }
+
+  const set = members();
+  // Çalışan servis kapalı bölümde gözden kaybolmasın.
+  const top = (s) => inProfile(set, s.name) || busy(data.status[s.name]);
+  const chosen = found.filter(top);
+  const others = found.filter((s) => !top(s));
+  return [...chosen.map(row), ...libraries(), ...(others.length ? section("others", "Diğer servisler", others) : []), ...note];
+}
+
+/** Feature profilinde worktree'si olan kütüphaneler. */
+function libraries() {
+  const names = Object.keys(trees).filter((n) => trees[n].found && !data.services.some((s) => s.name === n));
+  if (profile === LIVE || !names.length) return [];
+  return [el("div", { className: "section", textContent: "Servislerden önce build edilecek kütüphaneler" }),
+    ...names.map((name) => el("div", { className: "row" },
+      el("span"), el("span", { className: "dot" }), el("span", { className: "name", textContent: name }),
+      el("span"), el("span"),
+      el("span", { className: "state", textContent: `⎇ ${trees[name].branch || ""}`, title: trees[name].dir })))];
+}
+
+async function loadTrees() {
+  const wanted = profile;
+  const found = wanted === LIVE ? {} : await invoke("worktrees", { profile: wanted }).catch((e) => { banner(String(e)); return {}; });
+  if (wanted !== profile || JSON.stringify(found) === JSON.stringify(trees)) return;
+  trees = found;
+  render();
+}
+
+function render() {
+  const names = [...new Set([LIVE, ...Object.keys(data.profiles), profile])];
+  $("profiles").replaceChildren(...names.map((name) => {
+    const button = el("button", { className: `ghost ${name === profile ? "active" : ""}`, textContent: name === LIVE ? "Canlı" : name });
+    button.onclick = () => { profile = name; trees = {}; render(); loadTrees(); };
+    return button;
+  }));
+  $("title").textContent = profile === LIVE ? "Canlı" : profile;
+  $("deleteProfile").hidden = profile === LIVE || !data.profiles[profile];
+  $("services").replaceChildren(...(data.services.length
+    ? serviceList()
+    : [el("p", { className: "muted", textContent: "Henüz servis yok. Ayarlar'da repo yolunu yazıp Repoları tara." })]));
+
+  const count = selected().length;
+  $("startAll").textContent = `Seçilenleri başlat (${count})`;
+  $("startAll").disabled = !count;
+
+  const filter = $("serviceFilter");
+  const chosen = filter.value;
+  filter.replaceChildren(el("option", { value: "", textContent: "Tüm servisler" }),
+    ...data.services.filter(shown).map((s) => el("option", { value: s.name, textContent: s.name })));
+  filter.value = data.services.some((s) => s.name === chosen && shown(s)) ? chosen : "";
+}
+
+async function refresh() {
+  const next = await invoke("snapshot").catch((e) => { banner(String(e)); return null; });
+  if (!next) return;
+  const json = JSON.stringify(next);
+  if (json === rendered) return; // değişmediyse çizme: tıklama kaybolmasın
+  if (next.error !== data.error) banner(next.error);
+  rendered = json;
+  data = next;
+  render();
+}
+
+function visible(line) {
+  const service = $("serviceFilter").value;
+  const text = $("search").value.toLowerCase();
+  if (service && line.service !== service) return false;
+  if ($("errorsOnly").ariaPressed === "true" && !["ERROR", "FATAL"].includes(line.level)) return false;
+  return !text || line.text.toLowerCase().includes(text);
+}
+
+// Framework satırları soluk kalır ki kendi kodun ve "Caused by" göze çarpsın.
+const FRAME = /^\s+(at (java\.|javax\.|jakarta\.|jdk\.|sun\.|org\.springframework|org\.apache|org\.hibernate)|\.\.\. \d+ )/;
+const logLine = (line) =>
+  el("div", { className: `${line.level} ${FRAME.test(line.text) ? "frame" : ""} ${line.text.startsWith("Caused by") ? "cause" : ""}` },
+    el("b", { textContent: `${line.service} ` }), line.text);
+
+function draw(added, reset) {
+  const log = $("log");
+  const atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+  if (reset) log.replaceChildren();
+  log.append(...added.filter(visible).map(logLine));
+  while (log.childElementCount > 3000) log.firstChild.remove();
+  if (atEnd || reset) log.scrollTop = log.scrollHeight;
+}
+
+function filterLogs(service) {
+  $("serviceFilter").value = service;
+  draw(lines, true);
+}
+$("log").onclick = (event) => {
+  if (event.target.tagName !== "B") return;
+  const service = event.target.textContent.trim();
+  filterLogs($("serviceFilter").value === service ? "" : service);
+};
+$("log").onscroll = () => {
+  const log = $("log");
+  $("toBottom").hidden = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+};
+$("toBottom").onclick = () => ($("log").scrollTop = $("log").scrollHeight);
+
+$("serviceSearch").oninput = () => render();
+
+function resizeServices(height) {
+  const fitted = Math.max(90, Math.min(height, window.innerHeight - 220));
+  $("services").style.height = `${fitted}px`;
+  localStorage.setItem("split", fitted);
+}
+$("split").onpointerdown = (down) => {
+  const split = $("split");
+  const from = $("services").offsetHeight;
+  split.setPointerCapture(down.pointerId);
+  split.onpointermove = (move) => resizeServices(from + move.clientY - down.clientY);
+  split.onlostpointercapture = () => (split.onpointermove = null);
+};
+$("split").onkeydown = (event) => {
+  const step = { ArrowUp: -40, ArrowDown: 40 }[event.key];
+  if (!step) return;
+  event.preventDefault();
+  resizeServices($("services").offsetHeight + step);
+};
+if (localStorage.getItem("split")) resizeServices(Number(localStorage.getItem("split")));
+
+async function pull() {
+  const added = await invoke("lines", { after: lastSeq }).catch(() => []);
+  if (!added.length) return;
+  lastSeq = added[added.length - 1].seq;
+  lines = lines.concat(added).slice(-6000);
+  draw(added, false);
+}
+
+$("serviceFilter").onchange = $("search").oninput = () => draw(lines, true);
+$("errorsOnly").onclick = () => {
+  $("errorsOnly").ariaPressed = String($("errorsOnly").ariaPressed !== "true");
+  draw(lines, true);
+};
+$("clear").onclick = () => { lines = []; draw(lines, true); };
+
+$("newProfile").onsubmit = async (event) => {
+  event.preventDefault();
+  const name = $("newName").value.trim();
+  if (!name) return;
+  if (!data.profiles[name]) await call("save_profile", { name, services: {} });
+  profile = name;
+  $("newName").value = "";
+  rendered = "";
+  await refresh();
+};
+/** Yanlış tıklamaya karşı ikinci tıklama ister. */
+function confirmed(button) {
+  if (button.textContent === "Emin misin?") return true;
+  const label = button.textContent;
+  button.textContent = "Emin misin?";
+  setTimeout(() => (button.textContent = label), 3000);
+  return false;
+}
+$("deleteProfile").onclick = async () => {
+  const button = $("deleteProfile");
+  if (!confirmed(button)) return;
+  button.textContent = "Profili sil";
+  await call("delete_profile", { name: profile });
+  profile = LIVE;
+  rendered = "";
+  await refresh();
+};
+
+$("startAll").onclick = () => startMany(selected());
+$("stopAll").onclick = () => stopMany(Object.keys(data.status));
+
+function versionRows(focus) {
+  const set = members();
+  const ordered = data.services.filter(shown).sort((a, b) => inProfile(set, b.name) - inProfile(set, a.name));
+  const rows = ordered.map((service) => {
+    const saved = data.live[service.name] || "";
+    const select = el("select", { ariaLabel: `${service.name} canlı sürümü` },
+      el("option", { value: saved, textContent: saved || "Yükleniyor…" }));
+    const note = el("span", { textContent: service.name });
+    invoke("versions", { service: service.name }).then((versions) => {
+      const all = saved && !versions.includes(saved) ? [saved, ...versions] : versions;
+      select.replaceChildren(el("option", { value: "", textContent: "Repodaki açık hali" }),
+        ...all.map((v) => el("option", { value: v, textContent: v })));
+      select.value = saved;
+      if (service.name === focus) select.focus();
+      if (!versions.length) note.textContent = `${service.name}: filtreye uyan tag/branch yok`;
+    }).catch((e) => {
+      note.textContent = `${service.name}: ${e}`;
+      select.replaceChildren(el("option", { value: saved, textContent: saved || "Alınamadı" }));
+    });
+    select.onchange = async () => {
+      await invoke("set_live", { service: service.name, version: select.value })
+        .catch((e) => (note.textContent = `${service.name}: ${e}`));
+      refresh();
+    };
+    return el("div", { className: "version" }, note, select);
+  });
+  $("versionRows").replaceChildren(...(rows.length ? rows
+    : [el("p", { textContent: "Henüz servis yok." })]));
+}
+function openVersions(focus) {
+  $("fetchResult").textContent = "";
+  $("versions").showModal();
+  versionRows(focus);
+}
+$("openVersions").onclick = () => openVersions();
+$("fetch").onclick = async () => {
+  $("fetchResult").textContent = "Alınıyor…";
+  try {
+    const failed = await invoke("fetch");
+    $("fetchResult").textContent = failed.length ? failed.join(" | ") : "Güncel";
+  } catch (e) {
+    $("fetchResult").textContent = String(e);
+  }
+  versionRows();
+};
+
+async function saveLayout(groups, hidden) {
+  try {
+    await invoke("save_layout", { groups, hidden });
+    $("layoutResult").textContent = "";
+  } catch (e) {
+    $("layoutResult").textContent = String(e);
+  }
+  await refresh();
+  layoutRows();
+}
+const toggled = (list, name, on) => (on ? [...new Set([...list, name])] : list.filter((n) => n !== name));
+
+function layoutRows() {
+  const groups = Object.keys(data.groups);
+  const box = (checked, label, change) => {
+    const input = el("input", { type: "checkbox", checked, ariaLabel: label });
+    input.onchange = () => change(input.checked);
+    return el("td", {}, input);
+  };
+  const head = groups.map((group) => {
+    const remove = el("button", { className: "ghost danger", textContent: "×", title: `${group} grubunu sil` });
+    remove.onclick = () => {
+      if (!confirmed(remove)) return;
+      const next = { ...data.groups };
+      delete next[group];
+      saveLayout(next, data.hidden);
+    };
+    return el("th", {}, group, remove);
+  });
+  const rows = data.services.map(({ name }) => el("tr", {},
+    el("td", { textContent: name }),
+    box(!isHidden(name), `${name} göster`, (on) => saveLayout(data.groups, toggled(data.hidden, name, !on))),
+    ...groups.map((group) => box(data.groups[group].includes(name), `${name}, ${group} grubunda`,
+      (on) => saveLayout({ ...data.groups, [group]: toggled(data.groups[group], name, on) }, data.hidden)))));
+  $("layoutRows").replaceChildren(el("table", {},
+    el("thead", {}, el("tr", {}, el("th", { textContent: "Servis" }), el("th", { textContent: "Göster" }), ...head)),
+    el("tbody", {}, ...rows)));
+}
+function openLayout() {
+  $("layoutResult").textContent = "";
+  $("layout").showModal();
+  layoutRows();
+}
+$("openLayout").onclick = openLayout;
+$("newGroup").onsubmit = async (event) => {
+  event.preventDefault();
+  const name = $("groupName").value.trim();
+  if (!name) return;
+  $("groupName").value = "";
+  if (!data.groups[name]) await saveLayout({ ...data.groups, [name]: [] }, data.hidden);
+};
+
+// Ayarlar: pist.toml form (VS Code ayarları gibi) veya dosya olarak düzenlenir.
+// Form değerleri dosyaya işlenirken yorumlar ve dokunulmayan satırlar korunur.
+const FIELDS = {
+  general: [
+    ["workspace", "Çalışma klasörü", "Feature worktree'leri <workspace>/.worktrees altında aranır ve açılır."],
+    ["repos", "Repo klasörü", "Ana klonların klasörü. Boşsa <workspace>/repos. Repoları tara buraya bakar."],
+    ["java", "Java", "Servisleri çalıştıran ve build eden java. Boşsa PATH'teki java."],
+    ["maven_repo", "Maven deposu", "Ortak Maven deposu. Boşsa ~/.m2/repository."],
+  ],
+  worktree: [
+    ["base", "Base", "Yeni branch'in çıkacağı yer, ör. origin/develop. Boşsa origin/HEAD."],
+    ["branch", "Branch adı", "{profile} profil adıyla değişir. Boşsa feature/{profile}. Adında profil geçen branch varsa o kullanılır."],
+  ],
+  versions: [
+    ["prefix", "Önek", "Canlı sürümler listesinde yalnız bununla başlayan tag ve branch'ler, ör. release/*."],
+    ["sort", "Sıralama", "Yeniden eskiye veya eskiden yeniye.", ["", "newest", "oldest"]],
+  ],
+  service: [
+    ["port", "Port", "Servisin portu; iki servis aynı portu kullanamaz.", "number"],
+    ["repo", "Repo", "Klasör adı servis adından farklıysa ana klonun yolu."],
+    ["build", "Build komutu", "Boşsa mvn -q -DskipTests package. run varsa yalnız node_modules yokken çalışır."],
+    ["jar_dir", "Jar klasörü", "Jar'ın oluştuğu klasör (repoya göre). Boşsa target."],
+    ["java", "Java", "Bu servise özel java; build de bu JDK ile yapılır."],
+    ["run", "Çalıştırma komutu", "Yazılırsa servis jar değildir (ör. frontend). {port} kullanılabilir."],
+    ["base", "Worktree base", "Bu reponun worktree base'i; genel ayarı ezer."],
+    ["vmoptions", "vmoptions dosyası", "~/.pist'e göre. Boşsa vm/<servis>.vmoptions."],
+    ["env", "Ortam değişkenleri", "Satır başına AD=değer. {port} servisin portuyla değişir.", "env"],
+  ],
+  lib: [
+    ["repo", "Repo", "Ana klonun yolu. Boşsa <repos>/<ad>."],
+    ["build", "Build komutu", "Boşsa mvn -q -DskipTests install."],
+    ["base", "Worktree base", "Bu reponun worktree base'i; genel ayarı ezer."],
+  ],
+};
+let formValues = null; // form açıkken pist.toml'un değerleri
+const isForm = () => !$("target").value && localStorage.getItem("settingsView") !== "file";
+
+/** Boş alan anahtarı siler. */
+function setValue(object, key, value) {
+  if (value === "" || value === undefined || (typeof value === "object" && !Object.keys(value).length)) delete object[key];
+  else object[key] = value;
+}
+
+function field(object, [key, label, help, kind], path) {
+  const id = `f-${path}-${key}`.replace(/[^\w-]/g, "_");
+  let input;
+  if (Array.isArray(kind)) {
+    input = el("select", { id }, ...kind.map((v) => el("option", { value: v, textContent: v || "varsayılan" })));
+    input.value = object[key] ?? "";
+    input.onchange = () => setValue(object, key, input.value);
+  } else if (kind === "env") {
+    input = el("textarea", { id, spellcheck: false, value: Object.entries(object[key] || {}).map(([k, v]) => `${k}=${v}`).join("\n") });
+    input.oninput = () => {
+      const env = {};
+      for (const line of input.value.split("\n")) {
+        const at = line.indexOf("=");
+        if (at > 0) env[line.slice(0, at).trim()] = line.slice(at + 1).trim();
+      }
+      setValue(object, key, env);
+    };
+  } else {
+    input = el("input", { id, type: kind === "number" ? "number" : "text", value: object[key] ?? "", spellcheck: false });
+    input.oninput = () => setValue(object, key, kind === "number" && input.value !== "" ? Number(input.value) : input.value);
+  }
+  return el("div", { className: "field" },
+    el("label", { htmlFor: id }, label, el("code", { textContent: path ? `${path}.${key}` : key })),
+    el("div", { className: "muted", textContent: help }), input);
+}
+
+/** Servis veya kütüphane listesi: her biri açılır kapanır kutu. */
+function entries(kind, title, placeholder) {
+  const group = formValues[kind] || {};
+  const boxes = Object.keys(group).sort().map((name) => {
+    const remove = el("button", { className: "ghost danger", textContent: "Kaldır", type: "button" });
+    remove.onclick = (event) => { event.preventDefault(); delete group[name]; drawForm(); };
+    const port = kind === "services" && group[name].port ? `:${group[name].port}` : "";
+    const box = el("details", {},
+      el("summary", {}, el("span", { textContent: `${name} ${port}` }), el("span", { className: "grow" }), remove),
+      ...FIELDS[kind === "services" ? "service" : "lib"].map((f) => field(group[name], f, `${kind}.${name}`)));
+    box.dataset.name = `${kind}.${name}`;
+    return box;
+  });
+  const name = el("input", { placeholder, ariaLabel: `Yeni ${title}` });
+  const add = el("button", { textContent: "Ekle", type: "button" });
+  add.onclick = () => {
+    const id = name.value.trim();
+    if (!/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(id)) return ($("saveResult").textContent = "Ad: harf, rakam, - _ .");
+    formValues[kind] = { ...group, [id]: group[id] || (kind === "services" ? { port: 8080 } : {}) };
+    drawForm([`${kind}.${id}`]);
+  };
+  return [el("h4", { textContent: title }), ...boxes, el("div", { className: "add" }, name, add)];
+}
+
+function drawForm(opened = []) {
+  const open = [...$("form").querySelectorAll("details[open]")].map((d) => d.dataset.name).concat(opened);
+  const section = (key) => (formValues[key] = formValues[key] || {});
+  const scroll = $("form").scrollTop;
+  $("form").replaceChildren(
+    el("h4", { textContent: "Genel" }), ...FIELDS.general.map((f) => field(formValues, f, "")),
+    el("h4", { textContent: "Worktree" }), ...FIELDS.worktree.map((f) => field(section("worktree"), f, "worktree")),
+    el("h4", { textContent: "Canlı sürümler" }), ...FIELDS.versions.map((f) => field(section("versions"), f, "versions")),
+    ...entries("services", "Servisler", "shopping"),
+    ...entries("libs", "Kütüphaneler", "integration"));
+  for (const box of $("form").querySelectorAll("details")) {
+    if (open.includes(box.dataset.name)) box.open = true;
+  }
+  $("form").scrollTop = scroll;
+}
+
+/** Formdaki değerleri dosya metnine işler. Boş bölümler ([worktree] gibi) yazılmaz. */
+async function formToFile() {
+  if (!formValues) return;
+  for (const key of ["worktree", "versions", "services", "libs"]) setValue(formValues, key, formValues[key]);
+  $("content").value = await invoke("settings_apply", { content: $("content").value, values: formValues });
+}
+
+async function showView() {
+  const form = isForm();
+  $("views").hidden = Boolean($("target").value);
+  $("viewForm").ariaPressed = String(form);
+  $("viewFile").ariaPressed = String(!form);
+  if (form) {
+    try {
+      formValues = await invoke("settings_values", { content: $("content").value });
+      drawForm();
+    } catch (e) {
+      // Dosya bozuksa önce dosyada düzeltilsin.
+      formValues = null;
+      localStorage.setItem("settingsView", "file");
+      $("saveResult").textContent = `${e} · Dosya görünümünde düzelt.`;
+      return showView();
+    }
+  } else {
+    formValues = null;
+  }
+  $("form").hidden = !form;
+  $("content").hidden = form;
+}
+
+async function switchView(view) {
+  try {
+    if (view === "file") await formToFile();
+    localStorage.setItem("settingsView", view);
+    $("saveResult").textContent = "";
+    await showView();
+  } catch (e) {
+    $("saveResult").textContent = String(e);
+  }
+}
+$("viewForm").onclick = () => switchView("form");
+$("viewFile").onclick = () => switchView("file");
+
+async function loadFile() {
+  $("saveResult").textContent = "";
+  try {
+    $("content").value = await invoke("read_settings", { target: $("target").value });
+  } catch (e) {
+    $("content").value = "";
+    $("saveResult").textContent = String(e);
+  }
+  await showView();
+}
+$("openSettings").onclick = () => {
+  $("target").replaceChildren(el("option", { value: "", textContent: "pist.toml (servisler ve env)" }),
+    ...data.services.filter((s) => s.jar && !isHidden(s.name)).map((s) =>
+      el("option", { value: s.name, textContent: `${s.name}.vmoptions` })));
+  $("settings").showModal();
+  loadFile();
+};
+$("target").onchange = loadFile;
+$("save").onclick = async () => {
+  try {
+    await formToFile();
+    await invoke("save_settings", { target: $("target").value, content: $("content").value });
+    $("saveResult").textContent = "Kaydedildi";
+    refresh();
+  } catch (e) {
+    $("saveResult").textContent = String(e);
+  }
+};
+$("scan").onclick = async () => {
+  if ($("target").value) return ($("saveResult").textContent = "Tarama pist.toml için.");
+  try {
+    await formToFile();
+    const next = await invoke("scan_repos", { content: $("content").value });
+    if (next) $("content").value = next;
+    if (formValues) await showView();
+    $("saveResult").textContent = next ? "Eklendi. Portları kontrol edip Kaydet'e bas." : "Yeni repo bulunamadı.";
+  } catch (e) {
+    $("saveResult").textContent = String(e);
+  }
+};
+
+let ticks = 0;
+async function tick() {
+  await refresh();
+  await pull();
+  // Elle açılan/silinen worktree'ler de görünsün.
+  if (ticks++ % 8 === 0) await loadTrees();
+  setTimeout(tick, 600);
+}
+tick();
