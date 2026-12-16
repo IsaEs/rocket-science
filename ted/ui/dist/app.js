@@ -747,7 +747,7 @@ function cellContent(cell) {
         return h("span", { class: "muted", textContent: "-" });
     if (cell.error)
         return h("span", { class: "error", textContent: "hata", title: cell.error });
-    if (!cell.left_exists && !cell.right_exists)
+    if (cell.state === "missing_both")
         return h("span", { class: "muted", textContent: "dosya yok" });
     const s = cell.summary;
     const parts = compact([
@@ -758,7 +758,9 @@ function cellContent(cell) {
         s.added > 0 && h("span", { class: "d-added", textContent: `+${s.added} ` }),
         s.excluded > 0 && h("span", { class: "muted", textContent: `⊘${s.excluded}` }),
     ]);
-    return parts.length ? h("span", {}, ...parts) : h("span", { class: "ok", textContent: "✓ aynı" });
+    if (cell.state === "same")
+        return h("span", { class: "ok", textContent: "✓ aynı" });
+    return parts.length ? h("span", {}, ...parts) : h("span", { class: "warn", textContent: "karşılaştırılamadı" });
 }
 async function drawDashboard(body) {
     const o = await api("/compare/overview");
@@ -773,9 +775,9 @@ async function drawDashboard(body) {
     for (const row of Object.values(o.cells))
         for (const c of Object.values(row)) {
             diffs += c.summary.total;
-            if (!c.left_exists || !c.right_exists)
+            if (!c.complete)
                 missing++;
-            else if (c.summary.total === 0)
+            else if (c.state === "same")
                 clean++;
         }
     const kpi = (label, value, kind = "") => h("div", { class: `kpi ${kind}` }, h("b", { textContent: String(value) }), h("span", { textContent: label }));
@@ -998,7 +1000,7 @@ async function drawDiff(body) {
         }
         const rows = d.rows.filter(matches);
         if (rows.length === 0) {
-            table.replaceChildren(h("p", { class: "muted", textContent: d.summary.total === 0 && cmp.filter === "diff" ? "Fark yok." : "Filtreye uyan anahtar yok." }));
+            table.replaceChildren(h("p", { class: "muted", textContent: !d.complete ? "Dosyalardan biri yok veya okunamadı; bu bir eşitlik sonucu değildir." : d.summary.total === 0 && cmp.filter === "diff" ? "Fark yok." : "Filtreye uyan anahtar yok." }));
             return;
         }
         const all = h("input", { type: "checkbox", ariaLabel: "Hepsini seç" });
@@ -1031,7 +1033,7 @@ async function drawDiff(body) {
         const src = to === "right" ? "left" : "right";
         const rows = d.rows.filter((r) => keys.includes(r.key));
         const inputs = new Map();
-        const dialog = h("div", { class: "panel confirm" }, h("h3", { textContent: `${rows.length} anahtar ${envLabel(o, d[src].env)} → ${envLabel(o, d[to].env)}` }), h("p", { class: "muted small", textContent: `Hedef dosya: ${d[to].path ?? "-"}. Önce yedek alınır; Geçmiş'ten geri alınabilir. Kaynakta olmayan anahtar hedeften silinir.` }), h("table", {}, h("thead", {}, h("tr", {}, ...["Anahtar", "Şimdiki", "Yeni değer"].map((t) => h("th", { textContent: t })))), h("tbody", {}, ...rows.map((r) => {
+        const dialog = h("div", { class: "panel confirm" }, h("h3", { textContent: `${rows.length} anahtar ${envLabel(o, d[src].env)} → ${envLabel(o, d[to].env)}` }), h("p", { class: "muted small", textContent: `Hedef dosya: ${d[to].path ?? "-"}. Önce yedek alınır ve doğrulanır; Geçmiş'ten geri alınabilir. Kaynakta olmayan anahtar yalnız bu onayla hedeften silinir.` }), h("table", {}, h("thead", {}, h("tr", {}, ...["Anahtar", "Şimdiki", "Yeni değer"].map((t) => h("th", { textContent: t })))), h("tbody", {}, ...rows.map((r) => {
             const source = r[src];
             const current = r[to];
             if (!source)
@@ -1043,7 +1045,8 @@ async function drawDiff(body) {
             input.dataset.original = original;
             return h("tr", {}, h("td", { class: "mono", textContent: r.key }), h("td", { class: "val", textContent: current?.value ?? "—" }), h("td", {}, input));
         }))));
-        const ok = h("button", { type: "button", class: "primary", textContent: "Taşı" });
+        const deletes = rows.filter((r) => !r[src]).length;
+        const ok = h("button", { type: "button", class: "primary", textContent: deletes ? `Taşı ve ${deletes} anahtarı sil` : "Taşı" });
         const cancel = h("button", { type: "button", textContent: "Vazgeç" });
         const note = h("div");
         dialog.append(h("div", { class: "bar" }, h("span", { class: "grow" }), cancel, ok), note);
@@ -1055,7 +1058,7 @@ async function drawDiff(body) {
                     overrides[key] = input.value;
             ok.disabled = true;
             try {
-                const entry = await api("/compare/apply", { method: "POST", body: JSON.stringify({ service: d.service, comparison: d.comparison, to, keys, overrides }) });
+                const entry = await api("/compare/apply", { method: "POST", body: JSON.stringify({ service: d.service, comparison: d.comparison, to, keys, overrides, allow_delete: deletes > 0 }) });
                 cmp.overview = null;
                 await renderCompare();
                 view.firstElementChild?.after(h("p", { class: "ok", textContent: `${entry.keys.length} anahtar yazıldı (${entry.file}). Geçmiş'ten geri alabilirsiniz.` }));

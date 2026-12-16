@@ -1,4 +1,5 @@
 mod app;
+mod check;
 mod config;
 mod control;
 #[cfg(all(test, unix))]
@@ -42,6 +43,11 @@ enum Cmd {
     },
     /// Kayıtlı feature ve servisleri listele
     List,
+    /// Başlatmadan önce ayarı denetle: aynı repo, dolu port, benzer/eski servis adları
+    Check {
+        #[arg(long)]
+        json: bool,
+    },
     /// Hataları gruplayıp özetle (her servisin son çalıştırması)
     Errors {
         #[arg(value_parser = name)]
@@ -244,6 +250,24 @@ fn collect(
     Ok((groups, unknown))
 }
 
+/// `pist check` bulguları; açık pencerede çalışan servislerin portu dolu sayılmaz.
+pub(crate) fn checks() -> io::Result<Vec<check::Finding>> {
+    let config = config::Config::load()?;
+    let state = config::State::load()?;
+    let running: std::collections::BTreeSet<String> =
+        match control::send(&serde_json::json!({ "op": "status" })) {
+            Ok(Some(serde_json::Value::Object(map))) => map.keys().cloned().collect(),
+            _ => Default::default(),
+        };
+    Ok(check::check(
+        &config,
+        &state,
+        &logged()?,
+        &running,
+        runner::port_open,
+    ))
+}
+
 /// Log klasörü olan profiller ve servisleri.
 pub(crate) fn logged() -> io::Result<std::collections::BTreeMap<String, Vec<String>>> {
     let mut out = std::collections::BTreeMap::new();
@@ -362,6 +386,34 @@ fn execute(command: Cmd) -> io::Result<u8> {
         } => {
             drop(out);
             return run(&feature, &service, &command);
+        }
+        Cmd::Check { json } => {
+            let found = checks()?;
+            let errors = found
+                .iter()
+                .filter(|f| f.level == check::Level::Error)
+                .count();
+            if json {
+                writeln!(out, "{}", serde_json::to_string_pretty(&found)?)?;
+            } else if found.is_empty() {
+                writeln!(out, "Sorun bulunmadı.")?;
+            } else {
+                for f in &found {
+                    let level = match f.level {
+                        check::Level::Error => "HATA ",
+                        check::Level::Warning => "uyarı",
+                    };
+                    writeln!(
+                        out,
+                        "{level} {}: {}",
+                        f.service.as_deref().unwrap_or("-"),
+                        f.message
+                    )?;
+                }
+            }
+            if errors > 0 {
+                return Ok(1);
+            }
         }
         Cmd::List => {
             for (feature, services) in logged()? {

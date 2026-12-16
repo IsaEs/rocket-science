@@ -370,7 +370,11 @@ bölümüdür (örnek: `ted.example.toml`). Yol şablonlarında `{kök}` adları
 (values için yalnız `yml`, `yaml`) uzantılarından var olanı seçer.
 
 - **Dashboard**: servis × karşılaştırma matrisi (`~` farklı, `−` yalnız solda,
-  `+` yalnız sağda, `⊘` istisna). Application / Values ve LIVE ortamlı
+  `+` yalnız sağda, `⊘` istisna). Bir tarafta dosya yoksa ya da okunamıyorsa
+  hücre "sol yok" / "sağ yok" / "hata" gösterir; bu hiçbir zaman "aynı" sayılmaz.
+  JSON'da her hücrenin `state` alanı (`same`, `different`, `missing_left`,
+  `missing_right`, `missing_both`, `error`) ve `complete` bayrağı vardır;
+  sayılar yalnız `complete: true` iken karşılaştırma sonucudur. Application / Values ve LIVE ortamlı
   karşılaştırmalar ayrı gruplarda. Altta ortam başına hangi branch'in
   karşılaştırıldığı görünür (`.git`'ten okunur, git komutu çalıştırmaz).
 - **Karşılaştır**: anahtar tablosu veya satır satır görünüm. Dosya kutularında
@@ -378,25 +382,50 @@ bölümüdür (örnek: `ted.example.toml`). Yol şablonlarında `{kök}` adları
   uyarısı. `→` / `←` ile tek anahtar, kutucuklarla toplu taşıma. Onay ekranında
   her anahtarın yeni değeri düzenlenebilir; gizli (maskeli) değer boş
   bırakılırsa kaynaktaki gerçek değer kopyalanır. Kaynakta olmayan anahtar
-  hedeften silinir, boş kalan üst anahtarlar da kaldırılır. Yorumlar ve
+  yalnız açık onayla hedeften silinir (düğme "Taşı ve N anahtarı sil" olur;
+  CLI'da `--allow-delete`), boş kalan üst anahtarlar da kaldırılır. Yorumlar ve
   dokunulmayan satırlar olduğu gibi kalır. Liste içindeki öğeler (`list[0].x`)
   gösterilir ama taşınmaz.
 - **Geçmiş**: her yazmadan önce hedef dosya `<state_dir>/compare/backups/`
-  altına yedeklenir. **Geri al**, dosya o işlemden sonra değişmediyse yedeği
-  geri yükler.
+  altına yedeklenir ve yedek geri okunup doğrulanmadan hedefe yazılmaz
+  (`backup = false` artık yok sayılır). **Geri al**, dosya o işlemden sonra
+  değişmediyse yedeği geri yükler; ted'in oluşturduğu dosyayı siler.
 - **İstisnalar**: glob (`image.*`, `**.version`) veya regex desenleri; servis ve
   karşılaştırma bazında, tüm farkı ya da yalnız değer farkını gizler.
-  `<state_dir>/compare/exclusions.json` dosyasında saklanır.
-- Gizli anahtarlar (`secret_pattern`) arayüzde ve satır görünümünde maskelenir.
+  `<state_dir>/compare/exclusions.json` dosyasında saklanır. Eski
+  config-compare aracının kuralları `import-exclusions` ile alınır (aşağıda).
+- Gizli anahtarlar (`secret_pattern`) ve kimlik bilgisi içeren değerler
+  (`secret_value_pattern`; varsayılanı URL içindeki `kullanıcı:şifre@` ve
+  `password=...` gibi parçaları yakalar) arayüzde, CLI `diff` çıktısında, satır
+  görünümünde ve story kontrolünde maskelenir.
   Yedekler gerçek değerleri içerir ve makineden çıkmaz.
 
 ```sh
 ted compare --config ted.toml overview
 ted compare --config ted.toml diff --service order --comparison dev-prod
+ted compare --config ted.toml apply --service order --comparison dev-prod --to right --dry-run feature.retries
 ted compare --config ted.toml apply --service order --comparison dev-prod --to right feature.retries
+ted compare --config ted.toml apply --service order --comparison dev-prod --to right --allow-delete old.key
 ted compare --config ted.toml history
 ted compare --config ted.toml undo <id>
 ```
+
+### Eski istisna kurallarını içe aktarma
+
+```sh
+ted compare --config ted.toml import-exclusions --dry-run /path/to/old/settings.json
+ted compare --config ted.toml import-exclusions /path/to/old/settings.json
+```
+
+Dosya, eski aracın `settings.json`'ı (`exclusions` + `comparisons`) ya da
+yalnız kural listesi olabilir. Eski karşılaştırma id'leri, eski `comparisons`
+listesindeki sol/sağ ortam ve dosya türü üzerinden ted id'lerine
+(`sol-sağ`, values için `sol-sağ-values`) çevrilir. Rapor şunları ayrı verir:
+alınan, zaten var olan, alınamayan kurallar (ted'de karşılığı olmayan
+karşılaştırma veya derlenemeyen regex, nedeniyle), ted ayarlarında olmayan
+servisler ve davranış farkı olan regex kuralları (eski araç regex'i ham dosya
+satırıyla da eşleyebiliyordu). Alınamayan kural varsa fark sayıları eski araçla
+birebir karşılaştırılamaz. Önce `--dry-run` ile raporu inceleyin.
 
 ## 14. Trace
 

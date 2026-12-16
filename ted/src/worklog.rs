@@ -235,7 +235,7 @@ pub async fn prepare(bridge: &RadarBridge<'_>, cfg: &WorklogConfig, date: &str) 
     let day = NaiveDate::parse_from_str(date, "%Y-%m-%d").context("Date must use YYYY-MM-DD")?;
     let mut warnings = Vec::new();
 
-    let mut candidates = jira_candidates(bridge, cfg, date).await?;
+    let mut candidates = jira_candidates(bridge, cfg, date, &mut warnings).await?;
     let meeting = pick_meeting(cfg, &mut candidates, &mut warnings);
 
     if cfg.bitbucket_commits {
@@ -415,6 +415,7 @@ async fn jira_candidates(
     bridge: &RadarBridge<'_>,
     cfg: &WorklogConfig,
     date: &str,
+    warnings: &mut Vec<String>,
 ) -> Result<Vec<Candidate>> {
     let jql = candidate_jql(cfg, date);
     let data = bridge
@@ -425,6 +426,9 @@ async fn jira_candidates(
         })
         .await
         .context("Cannot load worklog issues from Jira")?;
+    if let Some(note) = crate::radar_bridge::incomplete_search(&data) {
+        warnings.push(note);
+    }
     Ok(parse_candidates(&data, &cfg.issue_types))
 }
 

@@ -90,7 +90,7 @@ pub fn glob_to_regex(glob: &str) -> Result<Regex> {
         .context("Geçersiz desen")
 }
 
-fn compile_one(e: &Exclusion) -> Result<Regex> {
+pub(crate) fn compile_one(e: &Exclusion) -> Result<Regex> {
     match e.kind {
         PatternKind::Glob => glob_to_regex(&e.pattern),
         PatternKind::Regex => RegexBuilder::new(&e.pattern)
@@ -269,6 +269,11 @@ impl Store {
             (Some(old), true) => {
                 let path = self.dir.join("backups").join(format!("{id}.bak"));
                 write_atomic(&path, old)?;
+                // Never touch the target unless the backup reads back intact.
+                let copy = std::fs::read_to_string(&path).context("Yedek doğrulanamadı")?;
+                if content_hash(&copy) != content_hash(old) {
+                    bail!("Yedek doğrulanamadı: {}", path.display());
+                }
                 Some(path)
             }
             _ => None,

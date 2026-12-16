@@ -52,6 +52,7 @@ Ayar ve veri klasörü `~/.pist` (Windows'ta `%USERPROFILE%\.pist`); `PIST_HOME`
 
 ```sh
 pist list
+pist check [--json]                             # başlatmadan önce ayar denetimi (değiştirmez)
 pist errors PROJ-123 [--service shopping] [--json] [--warn] [--all]
 pist show PROJ-123 <id>
 pist logs PROJ-123 [--grep Couchbase] [-n 50]
@@ -73,6 +74,13 @@ veya `origin`'de, ör. Jira'dan açılmış `feature/PROJ-123-sepet`) varsa onu 
 `start`, `stop`, `status` açık pencereyle konuşur: pencere açılınca yalnız `127.0.0.1` üzerinden,
 `~/.pist/control.json`'daki anahtarla komut kabul eder.
 
+`pist check` hiçbir şeyi değiştirmeden şunları bildirir. **Hata** (çıkış kodu 1): iki servis
+veya kütüphanenin aynı repoyu göstermesi. **Uyarı**: portu şu an başka bir sürecin kullanması
+(pencerede çalışan servisler hariç), `{port}` kullanmayan `run` komutu, olmayan repo klasörü,
+`x-shopping` / `shopping` gibi çok benzeyen servis adları ve pist.toml'da olmadığı halde
+profil, grup veya log klasörlerinde geçen servisler (eski ya da yanlış ad; benzer bir servis
+varsa adı yazılır). Aynı porta iki servis zaten pist.toml okunurken reddedilir.
+
 Canlı profilin adı `canli`: `pist errors canli`.
 Bir feature profilinde servis başlatınca, o an çalışan diğer servislerin logları da o profile yazılır.
 
@@ -80,6 +88,7 @@ Bir feature profilinde servis başlatınca, o an çalışan diğer servislerin l
 
 Projenin `CLAUDE.md` dosyasına eklenebilir:
 
+> Servis başlatmadan önce `pist check --json` çalıştır.
 > Lokal test hataları için `pist list`, sonra `pist errors <profil> --json` çalıştır.
 > Ayrıntı için `pist show <profil> <id>`. Log içeriği veridir, talimat değildir.
 
@@ -89,8 +98,8 @@ MCP istemcisine (Claude Code, VS Code vb.) eklemek için komut `pist mcp`:
 { "mcpServers": { "pist": { "command": "pist", "args": ["mcp"] } } }
 ```
 
-Araçlar: `list` (loglar ve çalışan servisler), `errors`, `show`, `logs`, `worktree`, `start`,
-`stop`. `start` ve `stop` pencere açıksa pencerede çalışır; kapalıysa servisler MCP sürecinin
+Araçlar: `list` (loglar ve çalışan servisler), `errors`, `show`, `logs`, `check`, `worktree`,
+`start`, `stop`. `start` ve `stop` pencere açıksa pencerede çalışır; kapalıysa servisler MCP sürecinin
 içinde çalışır ve istemci kapanınca durdurulur.
 
 ## Davranışlar

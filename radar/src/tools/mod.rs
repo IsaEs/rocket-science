@@ -65,6 +65,17 @@ pub fn opt_bool(args: &Value, key: &str) -> bool {
     args.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
 
+pub fn opt_object<'a>(
+    args: &'a Value,
+    key: &str,
+) -> Result<Option<&'a serde_json::Map<String, Value>>> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(map)) => Ok(Some(map)),
+        Some(_) => Err(anyhow!("Parametre '{key}' JSON nesnesi olmalı")),
+    }
+}
+
 pub fn opt_u32(args: &Value, key: &str, default: u32) -> u32 {
     args.get(key)
         .and_then(|v| v.as_u64())

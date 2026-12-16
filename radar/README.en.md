@@ -66,6 +66,10 @@ radar jira create -p PROJ -s "New task" --description-file description.txt
 radar jira priorities
 radar jira user ada
 radar jira search --jql "project = PROJ" --fields key,summary,status
+radar jira search --jql "project = PROJ" --start 100 --limit 100        # paging (startAt)
+radar jira search --jql "project = PROJ" --all                           # every result (at most 5000)
+radar jira create -p PROJ -s "New task" --issue-type Story --fields '{"customfield_10010": {"value": "Team A"}}' --dry-run
+radar jira update PROJ-123 --fields-file fields.json --dry-run
 radar jira worklogs PROJ-123 --from 2026-12-15 --to 2026-12-15
 radar jira commits PROJ-123 --from 2026-12-15 --to 2026-12-15   # Bitbucket commits from Jira's development panel
 radar jira worklog-add PROJ-123 --date 2026-12-15 --start 09:30 --utc-offset +03:00 --time 1h30m --comment "Analysis" --dry-run
@@ -98,6 +102,8 @@ radar bb create-pr --project CORE --repo payment-service --from-ref feature/PROJ
 radar bb comment-pr --project CORE --repo payment-service --pr 7 --text "Please review this" --path src/main.rs --line 42 --line-type ADDED --dry-run
 radar bb comment-pr --project CORE --repo payment-service --pr 7 --text-file comment.txt --path src/main.rs --line 42 --line-type CONTEXT --file-type FROM --diff-type RANGE --from-hash abc --to-hash def --dry-run
 radar bb review-status --project CORE --repo payment-service --pr 7 --user-slug ada --status APPROVED --dry-run
+radar bb approve --project CORE --repo payment-service --pr 7 --dry-run
+radar bb decline --project CORE --repo payment-service --pr 7 --comment "Out of scope" --dry-run
 radar bb builds abc123def
 
 # OpenShift / Kubernetes REST API
@@ -135,6 +141,20 @@ radar release-check --project CORE --repo payment-service --pr 7 --issue PROJ-12
 radar cache status
 radar cache clear
 ```
+
+`jira search` returns `total`, `returned`, `complete`, `next_start` and `error`.
+`complete: true` only when nothing after the returned issues remains and no page
+failed. When a page after the first fails, the issues read so far are printed
+with `error` set and the command exits with code 3; in text mode an incomplete
+result is reported on stderr.
+
+`jira create` / `jira update` accept `--fields` (or `--fields-file`): extra
+entries for Jira's `fields` object, custom fields included; a field also set by
+another option is an error. `--dry-run` writes nothing and returns the request
+body plus a `check`: for create, required fields missing for the project and
+issue type (`missing_required`) and fields not on its create screen
+(`unknown_fields`); for update, fields not in the issue's editmeta. Empty
+description and labels are no longer sent.
 
 ## Trace (`radar trace`)
 
@@ -219,6 +239,20 @@ shopping = "v1.4.2"
 
 In MCP mode, `radar_live_versions` returns the same list.
 
+## Capabilities (`radar capabilities`)
+
+```bash
+radar capabilities
+```
+
+Prints every CLI command and MCP tool of this radar build as JSON:
+`schema: "radar.capabilities"`, `schema_version` (bumped on incompatible shape
+changes), `radar_version`, exit codes, and per command its `access` (`read`,
+`write`, `local`), `dry_run` support and option names. Needs no settings.json.
+Callers such as ted use it to check that a command exists and only reads before
+running it. Every new command must be classified in `src/capabilities.rs` (a test
+enforces it).
+
 ## Local Cache
 
 Caching is enabled by default, including for older `settings.json` files. Set
@@ -275,7 +309,7 @@ updates the radar next to it.
 ## MCP Server Mode (`radar mcp`)
 
 `radar mcp` starts a JSON-RPC 2.0 Model Context Protocol server over STDIO and
-exposes 51 tools (`jira_*`, `tempo_*`, `confluence_*`, `bitbucket_*`, `oc_*`,
+exposes 53 tools (`jira_*`, `tempo_*`, `confluence_*`, `bitbucket_*`, `oc_*`,
 `graylog_search`, `graylog_streams`, `sonar_status`, `fortify_issues`, `jenkins_job`, `jenkins_build`, `jenkins_log`,
 `radar_diagnose`, `radar_service_health`, `radar_release_check`, `radar_trace`, and `radar_live_versions`).
 
@@ -296,6 +330,16 @@ interactive CLI prompts for reviewer names; when stdin is not a terminal,
 and review write operations support `--dry-run` to preview the payload without
 writing to the API. Select the user explicitly with `--user-slug` to change a
 review status.
+
+`radar bb approve` (MCP: `bitbucket_approve_pr`) runs pre-approval checks
+before approving: the PR is `OPEN` and not a draft, you are not its author,
+there is no merge conflict, and no build on the latest commit is `FAILED` or
+`INPROGRESS`. Missing build status, open tasks, or not being a reviewer are
+only warnings. If a check fails, nothing is approved, the report lists the
+reasons, and the CLI exits with code `2`; `--force` approves anyway. Without
+`--user-slug`, the token owner is used. `radar bb decline` (MCP:
+`bitbucket_decline_pr`) declines an open PR using its current version; with
+`--comment` it first adds the reason as a PR comment.
 
 For draft PRs, use `--draft` in the CLI or `"draft": true` with the
 `bitbucket_create_pr` MCP tool. Bitbucket Data Center 8.18 or later is

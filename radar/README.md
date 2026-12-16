@@ -67,6 +67,10 @@ radar jira create -p PROJ -s "Yeni görev" --description-file description.txt
 radar jira priorities
 radar jira user ada
 radar jira search --jql "project = PROJ" --fields key,summary,status
+radar jira search --jql "project = PROJ" --start 100 --limit 100        # sayfalama (startAt)
+radar jira search --jql "project = PROJ" --all                           # tüm sonuçlar (en fazla 5000)
+radar jira create -p PROJ -s "Yeni görev" --issue-type Story --fields '{"customfield_10010": {"value": "Ekip A"}}' --dry-run
+radar jira update PROJ-123 --fields-file alanlar.json --dry-run
 radar jira worklogs PROJ-123 --from 2026-12-15 --to 2026-12-15
 radar jira commits PROJ-123 --from 2026-12-15 --to 2026-12-15   # Jira development panelindeki Bitbucket commit'leri
 radar jira worklog-add PROJ-123 --date 2026-12-15 --start 09:30 --utc-offset +03:00 --time 1h30m --comment "Analiz" --dry-run
@@ -99,6 +103,8 @@ radar bb create-pr --project CORE --repo payment-service --from-ref feature/PROJ
 radar bb comment-pr --project CORE --repo payment-service --pr 7 --text "Burayı gözden geçirin" --path src/main.rs --line 42 --line-type ADDED --dry-run
 radar bb comment-pr --project CORE --repo payment-service --pr 7 --text-file comment.txt --path src/main.rs --line 42 --line-type CONTEXT --file-type FROM --diff-type RANGE --from-hash abc --to-hash def --dry-run
 radar bb review-status --project CORE --repo payment-service --pr 7 --user-slug ada --status APPROVED --dry-run
+radar bb approve --project CORE --repo payment-service --pr 7 --dry-run
+radar bb decline --project CORE --repo payment-service --pr 7 --comment "Kapsam dışı" --dry-run
 radar bb builds abc123def
 
 # OpenShift / Kubernetes REST API
@@ -136,6 +142,21 @@ radar release-check --project CORE --repo payment-service --pr 7 --issue PROJ-12
 radar cache status
 radar cache clear
 ```
+
+`jira search` sonucu `total`, `returned`, `complete`, `next_start` ve `error`
+alanlarını içerir. `complete: true` yalnız sorgunun kalan sonucu yoksa ve hiçbir
+sayfa hata vermediyse döner. İlk sayfadan sonra bir sayfa hata verirse okunan
+sonuçlar `error` ile basılır ve komut 3 koduyla çıkar; metin modunda eksik
+sonuçlar stderr'e uyarı olarak yazılır.
+
+`jira create` / `jira update` için `--fields` (veya `--fields-file`) Jira
+`fields` nesnesine ek alanlar ekler (custom field'lar dahil); diğer seçeneklerle
+aynı alan iki kez verilirse hata döner. `--dry-run` hiçbir şey yazmaz: gönderilecek
+gövdeyi ve bir alan kontrolünü (`check`) döndürür. Create'te kontrol, proje +
+issue tipinin oluşturma ekranına göre eksik zorunlu alanları
+(`missing_required`) ve ekranda olmayan alanları (`unknown_fields`) listeler;
+update'te issue'nun editmeta'sına göre düzenlenemeyen alanları listeler. Boş
+açıklama ve etiket artık gönderilmez.
 
 ## Trace (`radar trace`)
 
@@ -215,6 +236,20 @@ shopping = "v1.4.2"
 
 MCP'de `radar_live_versions` aynı listeyi döner.
 
+## Yetenekler (`radar capabilities`)
+
+```bash
+radar capabilities
+```
+
+Bu radar sürümünün tüm CLI komutlarını ve MCP araçlarını JSON olarak verir:
+`schema: "radar.capabilities"`, `schema_version` (şekil uyumsuz değişirse
+artar), `radar_version`, çıkış kodları ve her komut için `access` (`read`,
+`write`, `local`), `dry_run` desteği ve seçenek adları. settings.json
+gerektirmez. ted gibi araçlar bir komutu çalıştırmadan önce var olduğunu ve
+yalnız okuduğunu buradan doğrular. Yeni komut ekleyen her değişiklik onu
+`src/capabilities.rs` içinde sınıflandırmak zorundadır (test bunu denetler).
+
 ## Yerel cache
 
 Cache varsayılan olarak açıktır; eski `settings.json` dosyalarında da varsayılan
@@ -268,7 +303,7 @@ yanındaki radar'ı kendisi de günceller.
 
 ## MCP Sunucu Modu (`radar mcp`)
 
-`radar mcp` komutu STDIO üzerinden JSON-RPC 2.0 tabanlı Model Context Protocol sunucusu başlatır ve 51 aracı (`jira_*`, `tempo_*`, `confluence_*`, `bitbucket_*`, `oc_*`, `graylog_search`, `graylog_streams`, `sonar_status`, `fortify_issues`, `jenkins_job`, `jenkins_build`, `jenkins_log`, `radar_diagnose`, `radar_service_health`, `radar_release_check`, `radar_trace`, `radar_live_versions`) dışarı açar.
+`radar mcp` komutu STDIO üzerinden JSON-RPC 2.0 tabanlı Model Context Protocol sunucusu başlatır ve 53 aracı (`jira_*`, `tempo_*`, `confluence_*`, `bitbucket_*`, `oc_*`, `graylog_search`, `graylog_streams`, `sonar_status`, `fortify_issues`, `jenkins_job`, `jenkins_build`, `jenkins_log`, `radar_diagnose`, `radar_service_health`, `radar_release_check`, `radar_trace`, `radar_live_versions`) dışarı açar.
 
 Commit ve branch listeleme sayfalıdır; `--start` ve `--limit` ile sonraki
 sayfalar alınır. Yanıtta Bitbucket `values` ve sayfalama alanları korunur;
@@ -284,6 +319,16 @@ terminal değilse `--reviewers` veya ayar ister. MCP çağrısında da ayar yoks
 `reviewers` parametresi verilmelidir. Yeni Bitbucket PR/comment/review yazma
 işlemlerinde `--dry-run` API'ye yazmadan payload önizler. Review durumunu
 değiştirmek için kullanıcı `--user-slug` ile açıkça seçilir.
+
+`radar bb approve` (MCP: `bitbucket_approve_pr`) onaydan önce ön kontrol
+yapar: PR `OPEN` ve taslak değil, PR'ın yazarı siz değilsiniz, merge conflict
+yok ve son commit'te `FAILED` ya da `INPROGRESS` build yok. Build durumunun
+olmaması, açık görevler veya reviewer olmamak yalnızca uyarıdır. Bir kontrol
+başarısızsa onay gönderilmez, rapor gerekçeleri listeler ve CLI `2` çıkış
+koduyla döner; `--force` yine de onaylar. `--user-slug` verilmezse token
+sahibi kullanılır. `radar bb decline` (MCP: `bitbucket_decline_pr`) açık PR'ı
+güncel versiyonuyla reddeder; `--comment` verilirse önce gerekçeyi PR'a yorum
+olarak ekler.
 
 Draft PR için CLI'da `--draft`, MCP'de `bitbucket_create_pr` aracına
 `"draft": true` kullanılır. Bitbucket Data Center 8.18 veya üzeri gereklidir;

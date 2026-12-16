@@ -431,12 +431,29 @@ action = { type = "radar", argv = ["jira", "view", "${steps.first./key}"] }
         (
             base.replace(
                 "[\"jira\", \"view\", \"${steps.first./key}\"]",
-                "[\"bb\", \"review-status\", \"--project\", \"EXAMPLE\", \"--repo\", \"sample\", \"--pr\", \"42\"]",
+                "[\"jira\", \"create\", \"--project\", \"EXAMPLE\", \"--summary\", \"x\"]",
             ),
             serde_json::json!({"issue":"DEMO-1"}),
             "run",
         ),
     ];
+    let extra = [
+        // Unknown option of a read command.
+        base.replace(
+            "[\"jira\", \"view\", \"${steps.first./key}\"]",
+            "[\"jira\", \"search\", \"--jql\", \"x\", \"--delete\"]",
+        ),
+        // Global flags are ted's.
+        base.replace(
+            "[\"jira\", \"view\", \"${steps.first./key}\"]",
+            "[\"jira\", \"search\", \"--jql\", \"x\", \"--profile\", \"p\"]",
+        ),
+    ];
+    let cases = cases.into_iter().chain(
+        extra
+            .into_iter()
+            .map(|t| (t, serde_json::json!({"issue":"DEMO-1"}), "run")),
+    );
     for (text, inputs, trigger) in cases {
         let cwd = tempfile::tempdir().unwrap();
         let cfg = config();
@@ -943,4 +960,55 @@ async fn pr_screen_lists_details_and_publishes_only_selected_drafts() {
             .unwrap()
             .contains("--user-slug me --status APPROVED")
     );
+}
+
+#[tokio::test]
+async fn workflow_runs_read_commands_listed_by_radar_capabilities() {
+    let text = r#"
+version = 1
+id = "search"
+[[triggers]]
+type = "cli"
+command = "run"
+[[steps]]
+id = "list"
+action = { type = "radar", argv = ["jira", "search", "--jql", "${inputs.jql}", "--all"] }
+"#;
+    let cwd = tempfile::tempdir().unwrap();
+    let cfg = config();
+    let bridge = RadarBridge::new(&cfg, cwd.path());
+    let run = Workflow::parse(text)
+        .unwrap()
+        .run(
+            "run",
+            &serde_json::json!({"jql": "project = DEMO"}),
+            &bridge,
+        )
+        .await
+        .unwrap();
+    assert_eq!(run.steps[0].output["issues"][0]["key"], "DEMO-1");
+
+    // A referenced value can never turn into an option.
+    let cwd = tempfile::tempdir().unwrap();
+    let bridge = RadarBridge::new(&cfg, cwd.path());
+    let injected = Workflow::parse(text)
+        .unwrap()
+        .run("run", &serde_json::json!({"jql": "--fields"}), &bridge)
+        .await;
+    assert!(injected.is_err());
+    assert!(!cwd.path().join("executed").exists());
+}
+
+#[test]
+fn incomplete_search_is_reported() {
+    use ted::radar_bridge::incomplete_search;
+    assert!(
+        incomplete_search(&serde_json::json!({"issues": []})).is_none(),
+        "old radar"
+    );
+    assert!(incomplete_search(&serde_json::json!({"complete": true, "issues": []})).is_none());
+    let note =
+        incomplete_search(&serde_json::json!({"complete": false, "total": 250, "issues": [1, 2]}))
+            .unwrap();
+    assert!(note.contains("2 of 250"), "{note}");
 }
