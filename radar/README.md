@@ -234,6 +234,20 @@ shopping = "v1.4.2"
 
 MCP'de `radar_live_versions` aynı listeyi döner.
 
+## Yetenekler (`radar capabilities`)
+
+```bash
+radar capabilities
+```
+
+Bu radar sürümünün tüm CLI komutlarını ve MCP araçlarını JSON olarak verir:
+`schema: "radar.capabilities"`, `schema_version` (şekil uyumsuz değişirse
+artar), `radar_version`, çıkış kodları ve her komut için `access` (`read`,
+`write`, `local`), `dry_run` desteği ve seçenek adları. settings.json
+gerektirmez. ted gibi araçlar bir komutu çalıştırmadan önce var olduğunu ve
+yalnız okuduğunu buradan doğrular. Yeni komut ekleyen her değişiklik onu
+`src/capabilities.rs` içinde sınıflandırmak zorundadır (test bunu denetler).
+
 ## Yerel cache
 
 Cache varsayılan olarak açıktır; eski `settings.json` dosyalarında da varsayılan

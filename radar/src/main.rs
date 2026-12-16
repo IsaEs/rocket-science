@@ -1,4 +1,5 @@
 mod cache;
+mod capabilities;
 mod client;
 mod config;
 mod correlation;
@@ -248,6 +249,8 @@ enum Commands {
     },
     /// settings.json ve ENV token yapılandırmalarını denetler (gizli değerleri yazdırmaz)
     Doctor,
+    /// Bu radar sürümünün komut ve MCP araçlarını okuma/yazma sınıfıyla JSON olarak verir (şema sürümlü)
+    Capabilities,
     /// Canlıda çalışan sürümler (servis -> tag/branch); pist ve ted ile ortak dosya
     Live {
         #[command(subcommand)]
@@ -1062,6 +1065,7 @@ fn should_forward_to_daemon(cli: &Cli) -> bool {
             | Commands::Init { .. }
             | Commands::Setup { .. }
             | Commands::Doctor
+            | Commands::Capabilities
             | Commands::Live { .. }
             | Commands::Cache { .. }
     ) && !matches!(
@@ -1253,6 +1257,10 @@ async fn execute_cli(
             } else {
                 print!("{}", live::render_text(&report));
             }
+            return Ok(());
+        }
+        Commands::Capabilities => {
+            print_json(&capabilities::document())?;
             return Ok(());
         }
         Commands::Doctor => {
@@ -2426,6 +2434,7 @@ async fn execute_cli(
         | Commands::Init { .. }
         | Commands::Setup { .. }
         | Commands::Doctor
+        | Commands::Capabilities
         | Commands::Live { .. }
         | Commands::Cache { .. }
         | Commands::Daemon { .. } => {

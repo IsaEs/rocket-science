@@ -237,6 +237,20 @@ shopping = "v1.4.2"
 
 In MCP mode, `radar_live_versions` returns the same list.
 
+## Capabilities (`radar capabilities`)
+
+```bash
+radar capabilities
+```
+
+Prints every CLI command and MCP tool of this radar build as JSON:
+`schema: "radar.capabilities"`, `schema_version` (bumped on incompatible shape
+changes), `radar_version`, exit codes, and per command its `access` (`read`,
+`write`, `local`), `dry_run` support and option names. Needs no settings.json.
+Callers such as ted use it to check that a command exists and only reads before
+running it. Every new command must be classified in `src/capabilities.rs` (a test
+enforces it).
+
 ## Local Cache
 
 Caching is enabled by default, including for older `settings.json` files. Set
