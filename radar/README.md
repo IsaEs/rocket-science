@@ -67,6 +67,10 @@ radar jira create -p PROJ -s "Yeni görev" --description-file description.txt
 radar jira priorities
 radar jira user ada
 radar jira search --jql "project = PROJ" --fields key,summary,status
+radar jira search --jql "project = PROJ" --start 100 --limit 100        # sayfalama (startAt)
+radar jira search --jql "project = PROJ" --all                           # tüm sonuçlar (en fazla 5000)
+radar jira create -p PROJ -s "Yeni görev" --issue-type Story --fields '{"customfield_10010": {"value": "Ekip A"}}' --dry-run
+radar jira update PROJ-123 --fields-file alanlar.json --dry-run
 radar jira worklogs PROJ-123 --from 2026-12-15 --to 2026-12-15
 radar jira commits PROJ-123 --from 2026-12-15 --to 2026-12-15   # Jira development panelindeki Bitbucket commit'leri
 radar jira worklog-add PROJ-123 --date 2026-12-15 --start 09:30 --utc-offset +03:00 --time 1h30m --comment "Analiz" --dry-run
@@ -136,6 +140,21 @@ radar release-check --project CORE --repo payment-service --pr 7 --issue PROJ-12
 radar cache status
 radar cache clear
 ```
+
+`jira search` sonucu `total`, `returned`, `complete`, `next_start` ve `error`
+alanlarını içerir. `complete: true` yalnız sorgunun kalan sonucu yoksa ve hiçbir
+sayfa hata vermediyse döner. İlk sayfadan sonra bir sayfa hata verirse okunan
+sonuçlar `error` ile basılır ve komut 3 koduyla çıkar; metin modunda eksik
+sonuçlar stderr'e uyarı olarak yazılır.
+
+`jira create` / `jira update` için `--fields` (veya `--fields-file`) Jira
+`fields` nesnesine ek alanlar ekler (custom field'lar dahil); diğer seçeneklerle
+aynı alan iki kez verilirse hata döner. `--dry-run` hiçbir şey yazmaz: gönderilecek
+gövdeyi ve bir alan kontrolünü (`check`) döndürür. Create'te kontrol, proje +
+issue tipinin oluşturma ekranına göre eksik zorunlu alanları
+(`missing_required`) ve ekranda olmayan alanları (`unknown_fields`) listeler;
+update'te issue'nun editmeta'sına göre düzenlenemeyen alanları listeler. Boş
+açıklama ve etiket artık gönderilmez.
 
 ## Trace (`radar trace`)
 

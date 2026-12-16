@@ -3,11 +3,12 @@ use crate::config::ServiceEndpoint;
 use crate::tools::bitbucket::jira_keys;
 use crate::tools::worktime::{jira_started, parse_duration_seconds, validate_date};
 use crate::tools::{
-    opt_bool, opt_str, opt_string_array, opt_u32, path_segment, req_str, McpToolSpec, ServiceTool,
+    opt_bool, opt_object, opt_str, opt_string_array, opt_u32, path_segment, req_str, McpToolSpec,
+    ServiceTool,
 };
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use zeroize::Zeroizing;
 
 pub struct CreateIssueRequest<'a> {
@@ -19,6 +20,45 @@ pub struct CreateIssueRequest<'a> {
     pub labels: &'a [String],
     pub parent: Option<&'a str>,
     pub assignee: Option<&'a str>,
+    /// Extra Jira `fields` (e.g. `customfield_10010`), merged into the body.
+    pub extra_fields: Option<&'a Map<String, Value>>,
+    pub dry_run: bool,
+}
+
+/// Jira sayfa boyutu üst sınırı (sunucular genelde 100'e kırpar).
+pub const SEARCH_PAGE_SIZE: u32 = 100;
+/// `--all` için güvenlik sınırı.
+pub const SEARCH_ALL_CAP: u32 = 5000;
+
+/// Merges `extra` into `fields`; a field given twice is an error.
+pub fn merge_extra_fields(fields: &mut Value, extra: Option<&Map<String, Value>>) -> Result<()> {
+    let Some(extra) = extra else {
+        return Ok(());
+    };
+    let target = fields
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("Jira fields bir JSON nesnesi olmalı"))?;
+    for (id, value) in extra {
+        if id.trim().is_empty() {
+            anyhow::bail!("Boş Jira alan adı");
+        }
+        if target.contains_key(id) {
+            anyhow::bail!("Jira alanı iki kez verildi: {id} (hem seçenek hem --fields)");
+        }
+        target.insert(id.clone(), value.clone());
+    }
+    Ok(())
+}
+
+/// Parses a `--fields` JSON object.
+pub fn parse_fields_object(text: &str) -> Result<Map<String, Value>> {
+    match serde_json::from_str::<Value>(text) {
+        Ok(Value::Object(map)) => Ok(map),
+        Ok(_) => {
+            anyhow::bail!("--fields bir JSON nesnesi olmalı (örn. {{\"customfield_10010\": 5}})")
+        }
+        Err(e) => anyhow::bail!("Geçersiz --fields JSON: {e}"),
+    }
 }
 
 pub struct AddWorklogRequest<'a> {
@@ -48,24 +88,188 @@ impl<'a> JiraClient<'a> {
         })
     }
 
-    pub async fn search_jql_fields(
+    /// JQL search over several pages. `limit` results from `start` (or up to
+    /// [`SEARCH_ALL_CAP`] with `all`). The result keeps Jira's shape (`startAt`,
+    /// `total`, `issues`) and says whether it is complete: `complete` is true
+    /// only when nothing after the returned issues remains and no page failed.
+    /// A failure after the first page returns what was read with `error` set.
+    pub async fn search_paged(
         &self,
         jql: &str,
-        max_results: u32,
         fields: Option<&str>,
+        start: u32,
+        limit: u32,
+        all: bool,
     ) -> Result<Value> {
-        let endpoint = format!("{}/search", self.api_base);
         let fields = fields.unwrap_or("summary,status,assignee,priority,updated");
-        let req = self.http.get(&endpoint).bearer_auth(&*self.token).query(&[
-            ("jql", jql),
-            ("maxResults", &max_results.min(100).to_string()),
-            ("fields", fields),
-        ]);
-        self.http.send_json(req, "Jira").await
+        let wanted = if all {
+            SEARCH_ALL_CAP
+        } else {
+            limit.clamp(1, SEARCH_ALL_CAP)
+        };
+        let endpoint = format!("{}/search", self.api_base);
+        let mut issues: Vec<Value> = Vec::new();
+        let mut total: Option<u64> = None;
+        let mut pages = 0u32;
+        let mut error = None;
+        let mut cursor = u64::from(start);
+        while (issues.len() as u32) < wanted {
+            let size = (wanted - issues.len() as u32).min(SEARCH_PAGE_SIZE);
+            let req = self.http.get(&endpoint).bearer_auth(&*self.token).query(&[
+                ("jql", jql),
+                ("startAt", &cursor.to_string()),
+                ("maxResults", &size.to_string()),
+                ("fields", fields),
+            ]);
+            let page = match self.http.send_json(req, "Jira").await {
+                Ok(page) => page,
+                Err(e) if pages == 0 => return Err(e),
+                Err(e) => {
+                    error = Some(format!("{e:#}"));
+                    break;
+                }
+            };
+            pages += 1;
+            total = page["total"].as_u64().or(total);
+            let batch = page["issues"].as_array().cloned().unwrap_or_default();
+            if batch.is_empty() {
+                break;
+            }
+            let short = (batch.len() as u32) < size;
+            cursor += batch.len() as u64;
+            issues.extend(batch);
+            // Without `total`, a short page is the last one.
+            if total.map_or(short, |t| cursor >= t) {
+                break;
+            }
+        }
+        issues.truncate(wanted as usize);
+        let end = u64::from(start) + issues.len() as u64;
+        let remaining = total.map(|t| t.saturating_sub(end));
+        let complete = error.is_none() && remaining == Some(0);
+        Ok(json!({
+            "startAt": start,
+            "maxResults": wanted,
+            "total": total,
+            "issues": issues,
+            "returned": issues.len(),
+            "pages": pages,
+            "complete": complete,
+            "next_start": if complete { Value::Null } else { json!(end) },
+            "error": error,
+        }))
     }
 
-    pub async fn search_jql(&self, jql: &str, max_results: u32) -> Result<Value> {
-        self.search_jql_fields(jql, max_results, None).await
+    /// Reports required fields that `fields` lacks and field ids Jira does not
+    /// offer for this project and issue type. Read-only.
+    pub async fn create_check(&self, project: &str, issue_type: &str, fields: &Value) -> Value {
+        match self.create_fields(project, issue_type).await {
+            Ok(meta) => field_check(&meta, fields, true),
+            Err(e) => json!({ "checked": false, "error": format!("{e:#}") }),
+        }
+    }
+
+    /// Like [`Self::create_check`] for an update, against the issue's editmeta.
+    pub async fn update_check(&self, key: &str, fields: &Value) -> Value {
+        match self.edit_metadata(key).await {
+            Ok(meta) => {
+                let meta: Vec<(String, String, bool)> = meta["fields"]
+                    .as_object()
+                    .map(|m| {
+                        m.iter()
+                            .map(|(id, f)| {
+                                (
+                                    id.clone(),
+                                    f["name"].as_str().unwrap_or(id).to_string(),
+                                    false,
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                field_check(&meta, fields, false)
+            }
+            Err(e) => json!({ "checked": false, "error": format!("{e:#}") }),
+        }
+    }
+
+    /// (field id, name, required without default) for a create screen.
+    async fn create_fields(
+        &self,
+        project: &str,
+        issue_type: &str,
+    ) -> Result<Vec<(String, String, bool)>> {
+        let types_url = format!(
+            "{}/issue/createmeta/{}/issuetypes",
+            self.api_base,
+            path_segment(project)
+        );
+        let types = self
+            .http
+            .send_json(
+                self.http
+                    .get(&types_url)
+                    .bearer_auth(&*self.token)
+                    .query(&[("maxResults", "200")]),
+                "Jira",
+            )
+            .await;
+        let row = |id: &str, f: &Value| {
+            (
+                id.to_string(),
+                f["name"].as_str().unwrap_or(id).to_string(),
+                f["required"].as_bool().unwrap_or(false)
+                    && !f["hasDefaultValue"].as_bool().unwrap_or(false),
+            )
+        };
+        if let Ok(types) = types {
+            let list = types["values"].as_array().cloned().unwrap_or_default();
+            let found = list
+                .iter()
+                .find(|t| {
+                    t["name"]
+                        .as_str()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(issue_type))
+                })
+                .ok_or_else(|| anyhow!("{project} projesinde '{issue_type}' issue tipi yok"))?;
+            let id = found["id"].as_str().unwrap_or_default();
+            let url = format!("{types_url}/{}", path_segment(id));
+            let data = self
+                .http
+                .send_json(
+                    self.http
+                        .get(&url)
+                        .bearer_auth(&*self.token)
+                        .query(&[("maxResults", "500")]),
+                    "Jira",
+                )
+                .await?;
+            return Ok(data["values"]
+                .as_array()
+                .map(|v| {
+                    v.iter()
+                        .map(|f| row(f["fieldId"].as_str().unwrap_or_default(), f))
+                        .collect()
+                })
+                .unwrap_or_default());
+        }
+        // Older Jira: one call with expanded fields.
+        let url = format!("{}/issue/createmeta", self.api_base);
+        let data = self
+            .http
+            .send_json(
+                self.http.get(&url).bearer_auth(&*self.token).query(&[
+                    ("projectKeys", project),
+                    ("issuetypeNames", issue_type),
+                    ("expand", "projects.issuetypes.fields"),
+                ]),
+                "Jira",
+            )
+            .await?;
+        let fields = data["projects"][0]["issuetypes"][0]["fields"]
+            .as_object()
+            .ok_or_else(|| anyhow!("{project} / {issue_type} için oluşturma alanları okunamadı"))?;
+        Ok(fields.iter().map(|(id, f)| row(id, f)).collect())
     }
 
     pub async fn view_issue(&self, key: &str) -> Result<Value> {
@@ -110,13 +314,36 @@ impl<'a> JiraClient<'a> {
     }
 
     pub async fn create_issue(&self, issue: &CreateIssueRequest<'_>) -> Result<Value> {
+        let (endpoint, body) = self.create_body(issue)?;
+        if issue.dry_run {
+            let check = self
+                .create_check(issue.project, issue.issue_type, &body["fields"])
+                .await;
+            return Ok(json!({
+                "dry_run": true, "method": "POST", "path": endpoint, "body": body, "check": check
+            }));
+        }
+        let req = self
+            .http
+            .post(&endpoint)
+            .bearer_auth(&*self.token)
+            .json(&body);
+        self.http.send_json(req, "Jira").await
+    }
+
+    fn create_body(&self, issue: &CreateIssueRequest<'_>) -> Result<(String, Value)> {
         let mut fields = json!({
             "project": { "key": issue.project },
             "summary": issue.summary,
-            "description": issue.description,
             "issuetype": { "name": issue.issue_type },
-            "labels": issue.labels,
         });
+        // Empty values are left out: Jira rejects fields missing from the screen.
+        if !issue.description.is_empty() {
+            fields["description"] = json!(issue.description);
+        }
+        if !issue.labels.is_empty() {
+            fields["labels"] = json!(issue.labels);
+        }
         if let Some(priority) = issue.priority {
             fields["priority"] = json!({ "name": priority });
         }
@@ -126,21 +353,30 @@ impl<'a> JiraClient<'a> {
         if let Some(assignee) = issue.assignee {
             fields["assignee"] = json!({ "name": assignee });
         }
+        merge_extra_fields(&mut fields, issue.extra_fields)?;
         let endpoint = format!("{}/issue", self.api_base);
-        let req = self
-            .http
-            .post(&endpoint)
-            .bearer_auth(&*self.token)
-            .json(&json!({ "fields": fields }));
-        self.http.send_json(req, "Jira").await
+        Ok((endpoint, json!({ "fields": fields })))
     }
 
-    pub async fn update_issue(&self, key: &str, fields: Value) -> Result<Value> {
+    /// `dry_run` returns the request and a field check instead of writing.
+    pub async fn update_issue_with(
+        &self,
+        key: &str,
+        fields: Value,
+        dry_run: bool,
+    ) -> Result<Value> {
         let object = fields
             .as_object()
             .filter(|fields| !fields.is_empty())
             .ok_or_else(|| anyhow!("Güncellenecek en az bir Jira alanı belirtilmeli"))?;
         let endpoint = format!("{}/issue/{}", self.api_base, path_segment(key));
+        if dry_run {
+            let check = self.update_check(key, &fields).await;
+            return Ok(json!({
+                "dry_run": true, "method": "PUT", "path": endpoint,
+                "body": { "fields": object }, "check": check
+            }));
+        }
         let req = self
             .http
             .put(&endpoint)
@@ -430,12 +666,14 @@ impl<'a> ServiceTool for JiraClient<'a> {
         vec![
             McpToolSpec {
                 name: "jira_search",
-                description: "Jira Data Center üzerinde JQL sorgusu ile issue arar.",
+                description: "Jira Data Center üzerinde JQL sorgusu ile issue arar. Sonuç `complete`, `total`, `next_start` ve kısmi hata için `error` içerir.",
                 input_schema: json!({
                     "type": "object",
                     "properties": {
                         "jql": { "type": "string", "description": "JQL sorgusu (varsayılan: açık atananlar)" },
-                        "limit": { "type": "integer", "description": "Maksimum sonuç sayısı (varsayılan: 10)", "default": 10 },
+                        "limit": { "type": "integer", "description": "Maksimum sonuç sayısı (varsayılan: 10, sayfalar halinde en fazla 5000)", "default": 10 },
+                        "start": { "type": "integer", "description": "Başlangıç sırası (startAt, varsayılan 0)", "default": 0 },
+                        "all": { "type": "boolean", "description": "Tüm sonuçları sayfalayarak getirir (en fazla 5000)" },
                         "fields": { "type": "string", "description": "Dönen alanlar, virgülle ayrılmış" }
                     }
                 }),
@@ -492,14 +730,16 @@ impl<'a> ServiceTool for JiraClient<'a> {
                         "priority": { "type": "string" },
                         "labels": { "type": "array", "items": { "type": "string" } },
                         "parent": { "type": "string" },
-                        "assignee": { "type": "string" }
+                        "assignee": { "type": "string" },
+                        "fields": { "type": "object", "description": "Ek Jira alanları (örn. {\"customfield_10010\": 5}); diğer parametrelerle çakışamaz" },
+                        "dry_run": { "type": "boolean", "description": "true ise oluşturmadan gövdeyi ve eksik zorunlu/bilinmeyen alanları gösterir" }
                     },
                     "required": ["project", "summary"]
                 }),
             },
             McpToolSpec {
                 name: "jira_update",
-                description: "Jira issue özetini, açıklamasını, önceliğini, etiketlerini veya atananını günceller.",
+                description: "Jira issue özetini, açıklamasını, önceliğini, etiketlerini, atananını veya özel alanlarını (fields) günceller.",
                 input_schema: json!({
                     "type": "object",
                     "properties": {
@@ -508,7 +748,9 @@ impl<'a> ServiceTool for JiraClient<'a> {
                         "description": { "type": "string" },
                         "priority": { "type": "string" },
                         "labels": { "type": "array", "items": { "type": "string" } },
-                        "assignee": { "type": "string" }
+                        "assignee": { "type": "string" },
+                        "fields": { "type": "object", "description": "Ek Jira alanları (örn. {\"customfield_10010\": 5}); diğer parametrelerle çakışamaz" },
+                        "dry_run": { "type": "boolean", "description": "true ise yazmadan gövdeyi ve editmeta'da olmayan alanları gösterir" }
                     },
                     "required": ["key"]
                 }),
@@ -618,8 +860,14 @@ impl<'a> ServiceTool for JiraClient<'a> {
                 let jql = opt_str(args, "jql")
                     .unwrap_or("assignee = currentUser() AND resolution = Unresolved");
                 let limit = opt_u32(args, "limit", 10);
-                self.search_jql_fields(jql, limit, opt_str(args, "fields"))
-                    .await
+                self.search_paged(
+                    jql,
+                    opt_str(args, "fields"),
+                    opt_u32(args, "start", 0),
+                    limit,
+                    opt_bool(args, "all"),
+                )
+                .await
             }
             "jira_view" => self.view_issue(req_str(args, "key")?).await,
             "jira_comment" => {
@@ -647,6 +895,8 @@ impl<'a> ServiceTool for JiraClient<'a> {
                     labels: &labels,
                     parent: opt_str(args, "parent"),
                     assignee: opt_str(args, "assignee"),
+                    extra_fields: opt_object(args, "fields")?,
+                    dry_run: opt_bool(args, "dry_run"),
                 })
                 .await
             }
@@ -667,7 +917,9 @@ impl<'a> ServiceTool for JiraClient<'a> {
                 if let Some(assignee) = opt_str(args, "assignee") {
                     fields["assignee"] = json!({ "name": assignee });
                 }
-                self.update_issue(req_str(args, "key")?, fields).await
+                merge_extra_fields(&mut fields, opt_object(args, "fields")?)?;
+                self.update_issue_with(req_str(args, "key")?, fields, opt_bool(args, "dry_run"))
+                    .await
             }
             "jira_assign" => {
                 self.assign_issue(req_str(args, "key")?, req_str(args, "username")?)
@@ -721,6 +973,38 @@ impl<'a> ServiceTool for JiraClient<'a> {
 }
 
 /// Jira dev-status yanıtındaki depo/commit ağacını düz listeye çevirir.
+/// `meta`: (field id, name, required without default).
+fn field_check(meta: &[(String, String, bool)], fields: &Value, create: bool) -> Value {
+    let given = fields.as_object();
+    let has = |id: &str| given.is_some_and(|g| g.contains_key(id));
+    let missing: Vec<Value> = if create {
+        meta.iter()
+            .filter(|(id, _, required)| {
+                *required && !has(id) && id != "project" && id != "issuetype"
+            })
+            .map(|(id, name, _)| json!({ "id": id, "name": name }))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let unknown: Vec<&String> = given
+        .map(|g| {
+            g.keys()
+                .filter(|k| {
+                    !meta.iter().any(|(id, _, _)| id == *k)
+                        && !(create && matches!(k.as_str(), "project" | "issuetype"))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    json!({
+        "checked": true,
+        "ok": missing.is_empty() && unknown.is_empty(),
+        "missing_required": missing,
+        "unknown_fields": unknown,
+    })
+}
+
 pub fn flatten_dev_commits(data: &Value, from: Option<&str>, to: Option<&str>) -> Vec<Value> {
     let mut commits = Vec::new();
     for detail in data["detail"].as_array().into_iter().flatten() {
