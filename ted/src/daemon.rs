@@ -4,7 +4,7 @@
 
 use crate::config::TedConfig;
 use crate::radar_bridge::{RadarBridge, ReadRequest, WriteRequest};
-use crate::{compare, issues, prs, trace, worklog};
+use crate::{compare, deploy, issues, prs, trace, worklog};
 use anyhow::{Context, Result};
 use axum::{
     Json, Router,
@@ -49,6 +49,9 @@ pub struct App {
     /// Serializes git actions and config writes.
     git_lock: Mutex<()>,
     drafts: prs::DraftStore,
+    deploy_store: deploy::Store,
+    /// Serializes deploy checks and deploys, so one task is never deployed twice.
+    deploy_lock: Mutex<()>,
     /// Signalled after a self-update replaced ted.exe; the server stops and restarts.
     restart: tokio::sync::Notify,
 }
@@ -58,6 +61,9 @@ pub struct App {
 pub struct Settings {
     pub auto_send: bool,
     pub notify: bool,
+    /// Automatic deploy; unset follows `[deploy] auto`.
+    #[serde(default)]
+    pub auto_deploy: Option<bool>,
 }
 
 impl Settings {
@@ -68,6 +74,7 @@ impl Settings {
             .unwrap_or(Self {
                 auto_send: cfg.auto_send,
                 notify: cfg.notify,
+                auto_deploy: None,
             })
     }
 }
@@ -151,6 +158,8 @@ pub async fn run(options: Options) -> Result<Exit> {
         compare_store: compare::store::Store::new(&options.state_dir),
         git_lock: Mutex::new(()),
         drafts: prs::DraftStore::new(&options.state_dir),
+        deploy_store: deploy::Store::new(&options.state_dir),
+        deploy_lock: Mutex::new(()),
         config: options.config,
         radar_cwd: options.radar_cwd,
         token,
@@ -182,6 +191,9 @@ pub async fn run(options: Options) -> Result<Exit> {
     }
 
     tokio::spawn(scheduler(Arc::clone(&app)));
+    if app.config.deploy.enabled {
+        tokio::spawn(deployer(Arc::clone(&app)));
+    }
     if app.config.update.enabled && crate::selfupdate::current_tag().is_some() {
         tokio::spawn(updater(Arc::clone(&app)));
     }
@@ -279,6 +291,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/worklog/{date}/prepare", post(prepare_draft))
         .route("/worklog/{date}/send", post(send_draft))
         .route("/settings", get(get_settings).put(put_settings))
+        .route("/deploy", get(deploy_state))
+        .route("/deploy/refresh", post(deploy_refresh))
+        .route("/deploy/{env}/{key}", post(deploy_now))
         .route("/live", get(list_live))
         .route("/live/{service}", put(set_live))
         .route("/trace/config", get(trace_config))
@@ -414,7 +429,9 @@ impl App {
 }
 
 async fn get_settings(State(app): State<Arc<App>>) -> Response {
-    Json(*app.settings.lock().await).into_response()
+    let mut settings = *app.settings.lock().await;
+    settings.auto_deploy = Some(settings.auto_deploy.unwrap_or(app.config.deploy.auto));
+    Json(settings).into_response()
 }
 
 async fn put_settings(State(app): State<Arc<App>>, Json(body): Json<Settings>) -> Response {
@@ -433,7 +450,9 @@ async fn put_settings(State(app): State<Arc<App>>, Json(body): Json<Settings>) -
         );
     }
     *settings = body;
-    Json(*settings).into_response()
+    let mut shown = *settings;
+    shown.auto_deploy = Some(shown.auto_deploy.unwrap_or(app.config.deploy.auto));
+    Json(shown).into_response()
 }
 
 async fn status(State(app): State<Arc<App>>) -> Response {
@@ -967,6 +986,178 @@ async fn run_day(app: &App, today: &str, auto_send: bool) -> Result<String> {
                 .sum()
         )
     ))
+}
+
+// ---------- Deploy ----------
+
+impl App {
+    async fn auto_deploy(&self) -> bool {
+        self.settings
+            .lock()
+            .await
+            .auto_deploy
+            .unwrap_or(self.config.deploy.auto)
+    }
+
+    async fn notify(&self, summary: String, body: String) {
+        if self.settings.lock().await.notify {
+            crate::notify::show(summary, body).await;
+        }
+    }
+}
+
+async fn deploy_view(app: &App, state: &deploy::State) -> Value {
+    let cfg = &app.config.deploy;
+    json!({
+        "enabled": cfg.enabled,
+        "auto": app.auto_deploy().await,
+        "interval_seconds": cfg.interval_seconds,
+        "settle_seconds": cfg.settle_seconds,
+        "environments": cfg.environments.iter().map(|e| json!({
+            "name": e.name,
+            "label": if e.label.is_empty() { e.name.to_uppercase() } else { e.label.clone() },
+            "auto": e.auto,
+        })).collect::<Vec<_>>(),
+        "state": state,
+    })
+}
+
+async fn deploy_state(State(app): State<Arc<App>>) -> Response {
+    let state = app.deploy_store.load();
+    Json(deploy_view(&app, &state).await).into_response()
+}
+
+async fn deploy_refresh(State(app): State<Arc<App>>) -> Response {
+    if !app.config.deploy.enabled {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Deploy takibi kapalı: ted.toml [deploy] enabled = true",
+        );
+    }
+    match deploy_cycle(&app).await {
+        Ok(state) => Json(deploy_view(&app, &state).await).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+/// A deploy the user asked for in the UI (after confirming it there).
+async fn deploy_now(
+    State(app): State<Arc<App>>,
+    UrlPath((env, key)): UrlPath<(String, String)>,
+) -> Response {
+    let _guard = app.deploy_lock.lock().await;
+    let mut state = app.deploy_store.load();
+    let Some(item) = state
+        .items
+        .iter_mut()
+        .find(|i| i.env == env && i.key == key)
+    else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "Görev deploy listesinde yok; listeyi yenileyin.",
+        );
+    };
+    if item.attempt.is_some() {
+        return error(StatusCode::CONFLICT, "Bu görev için deploy zaten sürüyor.");
+    }
+    let result = deploy::trigger(
+        &app.bridge(),
+        &app.config.deploy,
+        item,
+        false,
+        deploy::now(),
+    )
+    .await;
+    if let Err(err) = app.deploy_store.save(&state) {
+        return failure(err);
+    }
+    match result {
+        Ok(message) => {
+            println!("{message}");
+            Json(deploy_view(&app, &state).await).into_response()
+        }
+        Err(err) => failure(err),
+    }
+}
+
+/// Checks deploy tasks every `deploy.interval_seconds`.
+async fn deployer(app: Arc<App>) {
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let every = Duration::from_secs(app.config.deploy.interval_seconds);
+    loop {
+        if let Err(err) = deploy_cycle(&app).await {
+            eprintln!("Deploy check failed: {err:#}");
+        }
+        tokio::time::sleep(every).await;
+    }
+}
+
+/// One check: read Jira/Bitbucket, report finished deploys, then start the
+/// automatic deploys that are due (one at a time, each saved before the next).
+async fn deploy_cycle(app: &App) -> Result<deploy::State> {
+    let _guard = app.deploy_lock.lock().await;
+    let cfg = &app.config.deploy;
+    let previous = app.deploy_store.load();
+    let bridge = app.bridge();
+    let (mut state, events) = deploy::refresh(&bridge, cfg, &previous, deploy::now()).await;
+    app.deploy_store.save(&state)?;
+    for event in events {
+        match event {
+            deploy::Event::Deployed { env, key, service } => {
+                app.notify(
+                    format!("Deploy tamamlandı: {service}"),
+                    format!("{env} · {key}"),
+                )
+                .await;
+            }
+            deploy::Event::Failed {
+                env,
+                key,
+                service,
+                message,
+            } => {
+                app.notify(
+                    format!("Deploy başarısız: {service}"),
+                    format!("{env} · {key}\n{message}"),
+                )
+                .await;
+            }
+        }
+    }
+    if !app.auto_deploy().await {
+        return Ok(state);
+    }
+    for index in 0..state.items.len() {
+        let item = &state.items[index];
+        let env_auto = cfg.environment(&item.env).is_some_and(|e| e.auto);
+        if !env_auto || !item.auto_deploy_due(deploy::now(), cfg.settle_seconds) {
+            continue;
+        }
+        let item = &mut state.items[index];
+        let commits = item.pending_count;
+        match deploy::trigger(&bridge, cfg, item, true, deploy::now()).await {
+            Ok(message) => {
+                println!("Otomatik deploy: {message}");
+                let body = if commits > 0 {
+                    format!("{} · {} · {commits} yeni commit", item.env, item.key)
+                } else {
+                    format!("{} · {}", item.env, item.key)
+                };
+                app.notify(format!("Otomatik deploy başladı: {}", item.service), body)
+                    .await;
+            }
+            Err(err) => {
+                eprintln!("Otomatik deploy {} {}: {err:#}", item.env, item.key);
+                app.notify(
+                    format!("Otomatik deploy başlatılamadı: {}", item.service),
+                    format!("{} · {}\n{err:#}", item.env, item.key),
+                )
+                .await;
+            }
+        }
+        app.deploy_store.save(&state)?;
+    }
+    Ok(state)
 }
 
 #[cfg(test)]

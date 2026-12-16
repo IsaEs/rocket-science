@@ -191,7 +191,7 @@ async function renderWorklog() {
     const toggles = [];
     if (settings) {
         const toggle = (name, label) => {
-            const box = h("input", { type: "checkbox", checked: settings[name] });
+            const box = h("input", { type: "checkbox", checked: Boolean(settings[name]) });
             box.addEventListener("change", async () => {
                 box.disabled = true;
                 try {
@@ -199,7 +199,7 @@ async function renderWorklog() {
                     void refreshStatus();
                 }
                 catch (error) {
-                    box.checked = settings[name];
+                    box.checked = Boolean(settings[name]);
                     showError(body, error);
                 }
                 box.disabled = false;
@@ -1553,6 +1553,141 @@ async function drawDrafts(base, d, box) {
     draw();
     box.replaceChildren(h("div", { class: "bar" }, gen, h("span", { class: "muted small", textContent: "Yalnız seçtiklerin yayınlanır; düzenlemeler kaydedilir." })), list, h("div", { class: "bar" }, h("span", { class: "grow" }), publish), msg);
 }
+const PHASES = {
+    failed: ["Başarısız", "failed", 0],
+    error: ["Hata", "failed", 1],
+    pending: ["Deploy bekliyor", "indeterminate", 2],
+    deploying: ["Deploy ediliyor", "indeterminate", 3],
+    building: ["Build sürüyor", "indeterminate", 4],
+    unknown: ["Doğrulanamadı", "", 5],
+    up_to_date: ["Güncel", "done", 6],
+};
+const deployOpen = new Set();
+let deployOnlyAction = false;
+async function renderDeploy() {
+    const body = h("div", {}, h("p", { class: "muted", textContent: "Yükleniyor…" }));
+    const info = h("span", { class: "muted small" });
+    const refresh = h("button", { type: "button", textContent: "Şimdi kontrol et" });
+    const auto = h("input", { type: "checkbox" });
+    const only = h("input", { type: "checkbox", checked: deployOnlyAction });
+    view.replaceChildren(h("div", { class: "bar" }, h("label", { class: "toggle" }, auto, " Otomatik deploy"), h("label", { class: "toggle" }, only, " Yalnız aksiyon gerekenler"), h("span", { class: "grow" }), info, refresh), body);
+    let data = null;
+    const short = (c) => (c ? c.slice(0, 8) : "-");
+    const secAgo = (t) => (t ? ago(t * 1000) : "");
+    const draw = () => {
+        if (!data)
+            return;
+        auto.checked = data.auto;
+        info.textContent = data.state.checked_at ? `son kontrol ${secAgo(data.state.checked_at)} önce · ${Math.round(data.interval_seconds / 60)} dk'da bir` : "henüz kontrol edilmedi";
+        if (!data.enabled) {
+            body.replaceChildren(h("p", { class: "muted", textContent: "Deploy takibi kapalı. ted.toml içinde [deploy] enabled = true yapın (ted.example.toml'a bakın)." }));
+            return;
+        }
+        const out = data.state.errors.map((e) => h("p", { class: "error", textContent: e }));
+        for (const env of data.environments) {
+            const items = data.state.items
+                .filter((i) => i.env === env.name && (!deployOnlyAction || i.phase !== "up_to_date"))
+                .sort((a, b) => PHASES[a.phase][2] - PHASES[b.phase][2] || b.pending_count - a.pending_count || a.service.localeCompare(b.service));
+            out.push(h("div", { class: "grp", textContent: `${env.label} · ${items.length}${env.auto ? "" : " · otomatik deploy kapalı"}` }));
+            out.push(h("div", { class: "list" }, ...(items.length ? items.map(card) : [h("p", { class: "muted pad", textContent: "Görev yok." })])));
+        }
+        body.replaceChildren(...out);
+    };
+    const card = (i) => {
+        const id = `${i.env}/${i.key}`;
+        const [label, kind] = PHASES[i.phase];
+        const open = deployOpen.has(id);
+        const lines = [];
+        lines.push(h("div", { class: "sub" }, `${i.key} · ${i.status}${i.repo ? ` · ${i.repo}` : ""}${i.branch ? ` · ⎇ ${i.branch}` : ""}`));
+        if (i.head)
+            lines.push(h("div", { class: "sub" }, `deploy: ${short(i.deployed)} → branch: ${short(i.head)}${i.pending_count ? ` · ${i.pending_count}${i.pending_more ? "+" : ""} commit bekliyor` : ""}`));
+        lines.push(h("div", { class: "sub" }, `Deployed version: ${i.version ?? "—"} · Build: ${i.build_status ?? "—"} `, i.build_url && safeHref(i.build_url) ? h("a", { href: safeHref(i.build_url) ?? "", target: "_blank", rel: "noopener noreferrer", textContent: "build" }) : null));
+        if (i.error)
+            lines.push(h("div", { class: "sub error", textContent: i.error }));
+        if (i.attempt)
+            lines.push(h("div", { class: "sub warn", textContent: `${i.attempt.auto ? "Otomatik deploy" : "Deploy"} ${secAgo(i.attempt.at)} önce başlatıldı (${short(i.attempt.target)}); Jira bekleniyor` }));
+        if (i.last)
+            lines.push(h("div", { class: `sub ${i.last.ok ? "" : "error"}`, textContent: `Son ${i.last.auto ? "otomatik " : ""}deploy ${secAgo(i.last.at)} önce · ${short(i.last.target)} · ${i.last.message}` }));
+        if (open && i.pending.length) {
+            lines.push(h("ul", { class: "sub" }, ...i.pending.map((c) => h("li", {}, h("code", { textContent: short(c.id) }), ` ${c.message} `, h("span", { class: "muted", textContent: `${c.author}${c.time ? ` · ${ago(c.time)} önce` : ""}` })))));
+        }
+        const actions = [];
+        if (i.pending.length) {
+            const b = h("button", { type: "button", class: "ghost", textContent: open ? "Commitleri gizle" : "Commitler" });
+            b.addEventListener("click", () => {
+                if (open)
+                    deployOpen.delete(id);
+                else
+                    deployOpen.add(id);
+                draw();
+            });
+            actions.push(b);
+        }
+        if (i.head && !i.attempt) {
+            const needs = i.phase === "pending" || i.phase === "failed" || i.phase === "unknown";
+            const b = h("button", { type: "button", class: needs ? "" : "ghost", textContent: i.pending_count ? `Deploy (${i.pending_count})` : needs ? "Deploy" : "Yeniden deploy" });
+            b.addEventListener("click", () => void deployNow(i, b));
+            actions.push(b);
+        }
+        return h("div", { class: "row deploy" }, h("span", { class: "key", textContent: i.service }), pill(label, kind), h("span", { class: "actions" }, ...actions), ...lines);
+    };
+    const deployNow = async (i, button) => {
+        const list = i.pending.slice(0, 8).map((c) => `• ${c.message}`).join("\n");
+        if (!confirm(`${i.service} · ${i.env} deploy edilsin mi?\n\nJira ${i.key} üzerinden deploy geçişi tetiklenecek.\n${i.branch ?? ""} @ ${short(i.head)}${list ? `\n\n${list}` : ""}`))
+            return;
+        button.disabled = true;
+        try {
+            data = await api(`/deploy/${encodeURIComponent(i.env)}/${encodeURIComponent(i.key)}`, { method: "POST" });
+            draw();
+        }
+        catch (error) {
+            button.disabled = false;
+            alertError(error);
+        }
+    };
+    const alertError = (error) => {
+        body.prepend(h("p", { class: "error", textContent: error instanceof Error ? error.message : String(error) }));
+    };
+    auto.addEventListener("change", async () => {
+        auto.disabled = true;
+        try {
+            const settings = await api("/settings");
+            const saved = await api("/settings", { method: "PUT", body: JSON.stringify({ ...settings, auto_deploy: auto.checked }) });
+            if (data)
+                data.auto = Boolean(saved.auto_deploy);
+            draw();
+        }
+        catch (error) {
+            auto.checked = !auto.checked;
+            alertError(error);
+        }
+        auto.disabled = false;
+    });
+    only.addEventListener("change", () => {
+        deployOnlyAction = only.checked;
+        draw();
+    });
+    refresh.addEventListener("click", async () => {
+        refresh.disabled = true;
+        info.textContent = "kontrol ediliyor…";
+        try {
+            data = await api("/deploy/refresh", { method: "POST" });
+            draw();
+        }
+        catch (error) {
+            draw();
+            alertError(error);
+        }
+        refresh.disabled = false;
+    });
+    try {
+        data = await api("/deploy");
+        draw();
+    }
+    catch (error) {
+        showError(body, error);
+    }
+}
 // ---------- Shell ----------
 let statusCache = null;
 async function refreshStatus() {
@@ -1576,7 +1711,7 @@ async function refreshStatus() {
 }
 function show(name) {
     document.querySelectorAll("button.tab").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
-    const views = { worklog: renderWorklog, live: renderLive, trace: renderTrace, compare: renderCompare, prs: renderPrs };
+    const views = { deploy: renderDeploy, worklog: renderWorklog, live: renderLive, trace: renderTrace, compare: renderCompare, prs: renderPrs };
     void (views[name] ?? renderIssues)();
 }
 document.querySelectorAll("button.tab").forEach((b) => b.addEventListener("click", () => show(b.dataset.view ?? "issues")));

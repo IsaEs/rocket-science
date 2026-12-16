@@ -130,6 +130,16 @@ enum Command {
         #[arg(long, default_value = ".")]
         cwd: PathBuf,
     },
+    /// Deploy tasks: what is deployed, what waits, and start a deploy (see `[deploy]`).
+    Deploy {
+        #[arg(long)]
+        config: PathBuf,
+        /// Directory from which radar resolves its settings.
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        #[command(subcommand)]
+        command: Option<DeployCommand>,
+    },
     /// Live versions (service -> tag/branch), shared with pist through radar.
     Live {
         #[arg(long)]
@@ -235,6 +245,25 @@ enum LiveCommand {
     Set { service: String, reference: String },
     /// Remove a service from the list.
     Unset { service: String },
+}
+
+#[derive(Subcommand)]
+enum DeployCommand {
+    /// Check Jira and Bitbucket and list deploy tasks (default; changes nothing).
+    Status {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start a deploy of a task now through the configured Jira transitions.
+    Run {
+        /// Environment name from `[[deploy.environments]]`.
+        env: String,
+        key: String,
+        /// Required: this changes Jira and starts a deploy.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -574,6 +603,74 @@ async fn run() -> Result<()> {
                 println!("{:<12} {:<18} {}", task.key, task.status, task.summary);
                 for child in task.children {
                     println!("  {:<10} {:<18} {}", child.key, child.status, child.summary);
+                }
+            }
+        }
+        Command::Deploy {
+            config,
+            cwd,
+            command,
+        } => {
+            let (settings, state_dir) = load_config(&config)?;
+            let cfg = &settings.deploy;
+            if !cfg.enabled {
+                bail!(
+                    "Deploy tracking is off: set [deploy] enabled = true in {}",
+                    config.display()
+                );
+            }
+            let bridge = RadarBridge::new(&settings.radar, &cwd);
+            let store = ted::deploy::Store::new(&state_dir);
+            let previous = store.load();
+            let (mut state, _) =
+                ted::deploy::refresh(&bridge, cfg, &previous, ted::deploy::now()).await;
+            match command.unwrap_or(DeployCommand::Status { json: false }) {
+                DeployCommand::Status { json } => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&state)?);
+                    } else {
+                        for e in &state.errors {
+                            eprintln!("{e}");
+                        }
+                        for i in &state.items {
+                            let short = |c: &Option<String>| {
+                                c.as_deref()
+                                    .map_or("-".to_string(), |c| c.chars().take(10).collect())
+                            };
+                            println!(
+                                "{:<6} {:<12} {:<28} {:<10} {} -> {} {}{}",
+                                i.env,
+                                i.key,
+                                i.service,
+                                format!("{:?}", i.phase).to_lowercase(),
+                                short(&i.deployed),
+                                short(&i.head),
+                                if i.pending_count > 0 {
+                                    format!("{} commit bekliyor", i.pending_count)
+                                } else {
+                                    String::new()
+                                },
+                                i.error
+                                    .as_deref()
+                                    .map(|e| format!(" ({e})"))
+                                    .unwrap_or_default()
+                            );
+                        }
+                    }
+                }
+                DeployCommand::Run { env, key, yes } => {
+                    if !yes {
+                        bail!("Starting a deploy changes Jira; repeat with --yes");
+                    }
+                    let item = state
+                        .items
+                        .iter_mut()
+                        .find(|i| i.env == env && i.key == key)
+                        .with_context(|| format!("{key} is not a deploy task of {env}"))?;
+                    let result =
+                        ted::deploy::trigger(&bridge, cfg, item, false, ted::deploy::now()).await;
+                    store.save(&state)?;
+                    println!("{}", result?);
                 }
             }
         }

@@ -150,3 +150,43 @@ interval_hours = 6
 # repo = "owner/repo"          # default: the repository that published this build
 # base = "https://github.com"  # or a mirror with the same paths
 # proxy = "http://proxy:8080"  # otherwise HTTPS_PROXY applies
+
+# Optional: deploy tracking and automatic deploy (needs radar with `bb branches`,
+# `bb commits`, `jira transitions`, `jira transition`). Every rule is here, nothing is
+# company specific in code. A task needs a deploy when its branch head differs from
+# the commit inside the Jira deployed version. Automatic deploy runs once per branch
+# head, after the head was stable for settle_seconds, never while a build runs, and
+# never on first sight of a task whose deployed commit is unknown.
+[deploy]
+enabled = false
+auto = true                       # default; the switch in the Deploy tab overrides it
+interval_seconds = 300
+settle_seconds = 120              # several quick pushes become one deploy
+attempt_timeout_minutes = 60      # a deploy Jira has not confirmed by then counts as failed
+repos = ["PROJ/service-a", "PROJ/service-b"]   # where the task branches live
+branch_pattern = "^epic/{key}([_-].*)?$"       # {key} = deploy task key
+service_pattern = '^(.*?)\s*-?\s*\[[^\]]*\]\s*$'  # first group of the summary = service name
+version_field = "customfield_10001"        # deployed version, e.g. app-1.2.3-<commit>
+build_status_field = "customfield_10002"   # last build result
+build_url_field = "customfield_10003"      # optional
+version_commit_pattern = '(?:^|[-_.+])([0-9a-fA-F]{7,40})$'
+success_values = ["success"]
+running_values = ["ongoing", "in progress", "building", "running", "pending"]
+failure_values = ["failure", "failed", "error"]
+deploy_transition = "(?i)^deploy$"   # Jira transition that starts a deploy
+reset_transition = "(?i)^back$"      # applied first when deploy is not available; "" = none
+max_commits = 50
+
+[[deploy.environments]]
+name = "dev"
+label = "DEV"
+jql = 'project = PROJ AND issuetype = Deployment AND summary ~ "APP_DEV"'
+auto = true
+transition_fields = { customfield_10004 = { value = "app-dev" } }   # sent with the deploy transition
+
+[[deploy.environments]]
+name = "test"
+label = "TEST"
+jql = 'project = PROJ AND issuetype = Deployment AND summary ~ "APP_TEST"'
+auto = false
+transition_fields = { customfield_10004 = { value = "app-test" } }
