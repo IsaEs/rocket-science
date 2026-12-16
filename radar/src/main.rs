@@ -752,6 +752,40 @@ enum BitbucketAction {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Pull request'i ön kontrollerle onaylar (durum, yazar, conflict, build)
+    Approve {
+        #[arg(short, long)]
+        project: String,
+        #[arg(short, long)]
+        repo: String,
+        #[arg(long)]
+        pr: u64,
+        /// Boşsa token sahibinin kullanıcı adı kullanılır
+        #[arg(long)]
+        user_slug: Option<String>,
+        /// Başarısız ön kontrollere rağmen onaylar
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Açık pull request'i reddeder (decline)
+    Decline {
+        #[arg(short, long)]
+        project: String,
+        #[arg(short, long)]
+        repo: String,
+        #[arg(long)]
+        pr: u64,
+        /// Decline öncesi PR'a eklenecek gerekçe yorumu
+        #[arg(long)]
+        comment: Option<String>,
+        /// PR versiyonu (boşsa güncel versiyon okunur)
+        #[arg(long)]
+        version: Option<u64>,
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1879,6 +1913,49 @@ async fn execute_cli(
                 } => {
                     let data = bb
                         .set_pr_status(&project, &repo, pr, &user_slug, &status, dry_run)
+                        .await?;
+                    print_json(&data)?;
+                }
+                BitbucketAction::Approve {
+                    project,
+                    repo,
+                    pr,
+                    user_slug,
+                    force,
+                    dry_run,
+                } => {
+                    let data = bb
+                        .approve_pr(&tools::bitbucket::ApprovePullRequest {
+                            project: &project,
+                            repo: &repo,
+                            pr_id: pr,
+                            user_slug: user_slug.as_deref(),
+                            force,
+                            dry_run,
+                        })
+                        .await?;
+                    print_json(&data)?;
+                    if data["approved"] != true && data["dry_run"] != true {
+                        return Err(ExitStatus(release_check::NO_GO_EXIT_CODE).into());
+                    }
+                }
+                BitbucketAction::Decline {
+                    project,
+                    repo,
+                    pr,
+                    comment,
+                    version,
+                    dry_run,
+                } => {
+                    let data = bb
+                        .decline_pr(&tools::bitbucket::DeclinePullRequest {
+                            project: &project,
+                            repo: &repo,
+                            pr_id: pr,
+                            version,
+                            comment: comment.as_deref(),
+                            dry_run,
+                        })
                         .await?;
                     print_json(&data)?;
                 }

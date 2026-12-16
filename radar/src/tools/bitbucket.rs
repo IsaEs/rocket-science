@@ -38,6 +38,25 @@ pub struct CreatePullRequest<'a> {
     pub dry_run: bool,
 }
 
+pub struct ApprovePullRequest<'a> {
+    pub project: &'a str,
+    pub repo: &'a str,
+    pub pr_id: u64,
+    /// Boşsa token sahibinin kullanıcı adı kullanılır.
+    pub user_slug: Option<&'a str>,
+    pub force: bool,
+    pub dry_run: bool,
+}
+
+pub struct DeclinePullRequest<'a> {
+    pub project: &'a str,
+    pub repo: &'a str,
+    pub pr_id: u64,
+    pub version: Option<u64>,
+    pub comment: Option<&'a str>,
+    pub dry_run: bool,
+}
+
 pub struct BitbucketClient<'a> {
     http: &'a RadarHttp,
     root_url: String,
@@ -514,6 +533,176 @@ impl<'a> BitbucketClient<'a> {
             .await
     }
 
+    /// Token sahibinin Bitbucket kullanıcı adını (slug) döner.
+    pub async fn current_user_slug(&self) -> Result<String> {
+        let endpoint = format!("{}/plugins/servlet/applinks/whoami", self.root_url);
+        let name = self
+            .http
+            .fresh_copy()
+            .send_text(
+                self.http.get(&endpoint).bearer_auth(&*self.token),
+                "Bitbucket",
+            )
+            .await?;
+        let name = name.trim();
+        if name.is_empty() {
+            anyhow::bail!("Bitbucket kullanıcısı belirlenemedi; --user-slug verin");
+        }
+        Ok(name.to_string())
+    }
+
+    /// PR'ı onaylamadan önce durum, yazar, conflict ve build kontrollerini yapar.
+    /// Kontrol başarısızsa onay gönderilmez (`force` ile atlanabilir).
+    pub async fn approve_pr(&self, input: &ApprovePullRequest<'_>) -> Result<Value> {
+        if input.project.trim().is_empty() || input.repo.trim().is_empty() {
+            anyhow::bail!("project ve repo boş olamaz");
+        }
+        let user_slug = match input.user_slug.map(str::trim) {
+            Some(slug) if !slug.is_empty() => slug.to_string(),
+            _ => self.current_user_slug().await?,
+        };
+        let live = self.http.fresh_copy();
+        let base = self.pr_base(input.project, input.repo, input.pr_id);
+        let pr = live
+            .send_json(self.http.get(&base).bearer_auth(&*self.token), "Bitbucket")
+            .await?;
+        let merge = if pr["state"] == "OPEN" {
+            live.send_json(
+                self.http
+                    .get(&format!("{base}/merge"))
+                    .bearer_auth(&*self.token),
+                "Bitbucket Merge",
+            )
+            .await
+            .unwrap_or_else(|err| json!({ "_error": err.to_string() }))
+        } else {
+            Value::Null
+        };
+        let builds = match pr["fromRef"]["latestCommit"].as_str() {
+            Some(commit) if !commit.trim().is_empty() => {
+                let endpoint = format!(
+                    "{}/rest/build-status/1.0/commits/{}",
+                    self.root_url,
+                    path_segment(commit.trim())
+                );
+                live.send_json(
+                    self.http.get(&endpoint).bearer_auth(&*self.token),
+                    "Bitbucket Build Status",
+                )
+                .await
+                .unwrap_or_else(|err| json!({ "_error": err.to_string() }))
+            }
+            _ => Value::Null,
+        };
+        let validation = evaluate_approval(&pr, &merge, &builds, &user_slug);
+        let passed = validation["ok"].as_bool() == Some(true);
+        let already = validation["already_approved"].as_bool() == Some(true);
+        let mut report = json!({
+            "project": input.project,
+            "repo": input.repo,
+            "pr": input.pr_id,
+            "user_slug": user_slug,
+            "validation": validation,
+            "forced": input.force && !passed,
+            "approved": false,
+        });
+        if already {
+            report["approved"] = json!(true);
+            report["message"] = json!("PR bu kullanıcı tarafından zaten onaylanmış");
+            return Ok(report);
+        }
+        if !passed && !input.force {
+            report["message"] =
+                json!("Ön kontroller başarısız; onay gönderilmedi (--force ile zorlanabilir)");
+            return Ok(report);
+        }
+        let result = self
+            .set_pr_status(
+                input.project,
+                input.repo,
+                input.pr_id,
+                &user_slug,
+                "APPROVED",
+                input.dry_run,
+            )
+            .await?;
+        if input.dry_run {
+            report["dry_run"] = json!(true);
+            report["request"] = result;
+        } else {
+            report["approved"] = json!(true);
+            report["result"] = result;
+        }
+        Ok(report)
+    }
+
+    /// Açık bir PR'ı reddeder (decline). İstenirse önce gerekçe yorumu ekler.
+    pub async fn decline_pr(&self, input: &DeclinePullRequest<'_>) -> Result<Value> {
+        if input.project.trim().is_empty() || input.repo.trim().is_empty() {
+            anyhow::bail!("project ve repo boş olamaz");
+        }
+        let comment = input.comment.map(str::trim).filter(|c| !c.is_empty());
+        let base = self.pr_base(input.project, input.repo, input.pr_id);
+        let pr = self
+            .http
+            .fresh_copy()
+            .send_json(self.http.get(&base).bearer_auth(&*self.token), "Bitbucket")
+            .await?;
+        let state = pr["state"].as_str().unwrap_or("UNKNOWN");
+        if state != "OPEN" {
+            anyhow::bail!("PR #{} OPEN değil ({state}); decline edilemez", input.pr_id);
+        }
+        let version = match input.version {
+            Some(version) => version,
+            None => pr["version"]
+                .as_u64()
+                .ok_or_else(|| anyhow!("Bitbucket PR versiyonu okunamadı"))?,
+        };
+        let endpoint = format!("{base}/decline?version={version}");
+        let body = json!({ "version": version });
+        if input.dry_run {
+            return Ok(json!({
+                "dry_run": true,
+                "method": "POST",
+                "path": endpoint,
+                "body": body,
+                "comment": comment,
+                "title": pr["title"],
+            }));
+        }
+        let comment_result = match comment {
+            Some(text) => Some(
+                self.http
+                    .send_json(
+                        self.http
+                            .post(&format!("{base}/comments"))
+                            .bearer_auth(&*self.token)
+                            .json(&json!({ "text": text })),
+                        "Bitbucket",
+                    )
+                    .await?,
+            ),
+            None => None,
+        };
+        let result = self
+            .http
+            .send_json(
+                self.http
+                    .post(&endpoint)
+                    .bearer_auth(&*self.token)
+                    .json(&body),
+                "Bitbucket",
+            )
+            .await?;
+        Ok(json!({
+            "declined": true,
+            "pr": input.pr_id,
+            "state": result["state"],
+            "comment_id": comment_result.as_ref().map(|c| c["id"].clone()),
+            "result": result,
+        }))
+    }
+
     fn pr_base(&self, project: &str, repo: &str, pr_id: u64) -> String {
         format!(
             "{}/projects/{}/repos/{}/pull-requests/{pr_id}",
@@ -751,6 +940,38 @@ impl<'a> ServiceTool for BitbucketClient<'a> {
                     "required": ["project", "repo", "pr", "user_slug", "status"]
                 }),
             },
+            McpToolSpec {
+                name: "bitbucket_approve_pr",
+                description: "PR'ı ön kontrollerle onaylar: OPEN/draft, kendi PR'ı, merge conflict ve son commit build durumu. Kontrol başarısızsa onay gönderilmez (force ile zorlanır); user_slug boşsa token sahibi kullanılır.",
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "project": { "type": "string" },
+                        "repo": { "type": "string" },
+                        "pr": { "type": "integer" },
+                        "user_slug": { "type": "string" },
+                        "force": { "type": "boolean", "default": false },
+                        "dry_run": { "type": "boolean", "default": false }
+                    },
+                    "required": ["project", "repo", "pr"]
+                }),
+            },
+            McpToolSpec {
+                name: "bitbucket_decline_pr",
+                description: "Açık PR'ı reddeder (decline); comment verilirse önce gerekçe yorumu ekler. dry_run ile önizler.",
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "project": { "type": "string" },
+                        "repo": { "type": "string" },
+                        "pr": { "type": "integer" },
+                        "comment": { "type": "string" },
+                        "version": { "type": "integer" },
+                        "dry_run": { "type": "boolean", "default": false }
+                    },
+                    "required": ["project", "repo", "pr"]
+                }),
+            },
         ]
     }
 
@@ -920,9 +1141,151 @@ impl<'a> ServiceTool for BitbucketClient<'a> {
                 )
                 .await
             }
+            "bitbucket_approve_pr" | "bitbucket_decline_pr" => {
+                let pr_id = args.get("pr").and_then(Value::as_u64).ok_or_else(|| {
+                    anyhow!("Eksik veya geçersiz parametre: 'pr' (integer bekleniyor)")
+                })?;
+                let flag = |key: &str| args.get(key).and_then(Value::as_bool).unwrap_or(false);
+                if tool_name == "bitbucket_approve_pr" {
+                    self.approve_pr(&ApprovePullRequest {
+                        project: req_str(args, "project")?,
+                        repo: req_str(args, "repo")?,
+                        pr_id,
+                        user_slug: opt_str(args, "user_slug"),
+                        force: flag("force"),
+                        dry_run: flag("dry_run"),
+                    })
+                    .await
+                } else {
+                    self.decline_pr(&DeclinePullRequest {
+                        project: req_str(args, "project")?,
+                        repo: req_str(args, "repo")?,
+                        pr_id,
+                        version: args.get("version").and_then(Value::as_u64),
+                        comment: opt_str(args, "comment"),
+                        dry_run: flag("dry_run"),
+                    })
+                    .await
+                }
+            }
             _ => Err(anyhow!("Bilinmeyen Bitbucket aracı: {tool_name}")),
         }
     }
+}
+
+/// Onay öncesi kontrolleri değerlendirir. `fail` olan kontrol varsa `ok` false olur;
+/// `warn` olanlar onayı engellemez.
+pub fn evaluate_approval(pr: &Value, merge: &Value, builds: &Value, user_slug: &str) -> Value {
+    let mut checks = Vec::new();
+    let mut check = |name: &str, status: &str, detail: String| {
+        checks.push(json!({ "name": name, "status": status, "detail": detail }));
+    };
+    let same_user = |user: &Value| {
+        [&user["slug"], &user["name"]]
+            .iter()
+            .filter_map(|v| v.as_str())
+            .any(|v| v.eq_ignore_ascii_case(user_slug))
+    };
+
+    let state = pr["state"].as_str().unwrap_or("UNKNOWN");
+    if state == "OPEN" {
+        check("state", "pass", "PR açık".into());
+    } else {
+        check("state", "fail", format!("PR durumu OPEN değil: {state}"));
+    }
+    if pr["draft"].as_bool() == Some(true) {
+        check("draft", "fail", "PR taslak (draft) durumunda".into());
+    }
+    if same_user(&pr["author"]["user"]) {
+        check("author", "fail", "Kendi PR'ınızı onaylayamazsınız".into());
+    } else {
+        check(
+            "author",
+            "pass",
+            format!(
+                "Yazar: {}",
+                pr["author"]["user"]["displayName"]
+                    .as_str()
+                    .or_else(|| pr["author"]["user"]["name"].as_str())
+                    .unwrap_or("-")
+            ),
+        );
+    }
+    let reviewers = pr["reviewers"].as_array().cloned().unwrap_or_default();
+    let me = reviewers.iter().find(|r| same_user(&r["user"]));
+    let already_approved = me.is_some_and(|r| r["status"] == "APPROVED" || r["approved"] == true);
+    if me.is_none() {
+        check(
+            "reviewer",
+            "warn",
+            format!("{user_slug} PR'da reviewer değil; onay katılımcı olarak eklenir"),
+        );
+    }
+
+    if let Some(err) = merge["_error"].as_str() {
+        check("merge", "fail", format!("Merge kontrolü okunamadı: {err}"));
+    } else if merge["conflicted"].as_bool() == Some(true) {
+        check(
+            "merge",
+            "fail",
+            "Hedef branch ile merge conflict var".into(),
+        );
+    } else if !merge.is_null() {
+        check("merge", "pass", "Conflict yok".into());
+    }
+
+    if let Some(err) = builds["_error"].as_str() {
+        check("builds", "fail", format!("Build durumu okunamadı: {err}"));
+    } else {
+        let values = builds["values"].as_array().cloned().unwrap_or_default();
+        let named = |wanted: &str| -> Vec<String> {
+            values
+                .iter()
+                .filter(|b| b["state"] == wanted)
+                .map(|b| {
+                    b["name"]
+                        .as_str()
+                        .or_else(|| b["key"].as_str())
+                        .unwrap_or("build")
+                        .to_string()
+                })
+                .collect()
+        };
+        let failed = named("FAILED");
+        let running = named("INPROGRESS");
+        if !failed.is_empty() {
+            check(
+                "builds",
+                "fail",
+                format!("Başarısız build: {}", failed.join(", ")),
+            );
+        } else if !running.is_empty() {
+            check(
+                "builds",
+                "fail",
+                format!("Devam eden build: {}", running.join(", ")),
+            );
+        } else if values.is_empty() {
+            check("builds", "warn", "Son commit için build durumu yok".into());
+        } else {
+            check("builds", "pass", format!("{} build başarılı", values.len()));
+        }
+    }
+
+    let open_tasks = pr["properties"]["openTaskCount"].as_u64().unwrap_or(0);
+    if open_tasks > 0 {
+        check("tasks", "warn", format!("{open_tasks} açık görev var"));
+    }
+
+    let ok = !checks.iter().any(|c| c["status"] == "fail");
+    json!({
+        "ok": ok,
+        "already_approved": already_approved,
+        "title": pr["title"],
+        "from": pr["fromRef"]["displayId"],
+        "to": pr["toRef"]["displayId"],
+        "checks": checks,
+    })
 }
 
 pub fn parse_reviewer_list(value: &str) -> Result<Vec<String>> {

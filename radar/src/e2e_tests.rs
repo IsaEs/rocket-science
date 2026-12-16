@@ -1896,3 +1896,192 @@ async fn dashboard_prs_and_sonar_branch_send_expected_queries() {
         "invalid role is rejected before a request"
     );
 }
+
+type Calls = Arc<Mutex<Vec<(String, String, String)>>>;
+
+fn approval_mock(pr: serde_json::Value, builds: serde_json::Value) -> (RadarHttp, Calls) {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&requests);
+    let http = RadarHttp::with_mock(Arc::new(move |req| {
+        let path = req.url().path().to_string();
+        let query = req.url().query().unwrap_or_default().to_string();
+        let body = req
+            .body()
+            .and_then(|b| b.as_bytes())
+            .map(|b| String::from_utf8_lossy(b).to_string())
+            .unwrap_or_default();
+        let method = req.method().as_str().to_string();
+        recorded
+            .lock()
+            .unwrap()
+            .push((method.clone(), format!("{path}?{query}"), body));
+        let base = "/rest/api/1.0/projects/CORE/repos/pay/pull-requests/7";
+        match (method.as_str(), path.as_str()) {
+            ("GET", "/plugins/servlet/applinks/whoami") => (200, "bob\n".to_string()),
+            ("GET", p) if p == base => (200, pr.to_string()),
+            ("GET", p) if p == format!("{base}/merge") => (
+                200,
+                json!({ "canMerge": false, "conflicted": false, "vetoes": [] }).to_string(),
+            ),
+            ("GET", "/rest/build-status/1.0/commits/abc123") => (200, builds.to_string()),
+            ("PUT", p) if p == format!("{base}/participants/bob") => {
+                (200, json!({ "status": "APPROVED" }).to_string())
+            }
+            ("POST", p) if p == format!("{base}/comments") => {
+                (201, json!({ "id": 55 }).to_string())
+            }
+            ("POST", p) if p == format!("{base}/decline") => (
+                200,
+                json!({ "id": 7, "state": "DECLINED", "version": 4 }).to_string(),
+            ),
+            _ => (
+                404,
+                json!({ "error": format!("{method} {path}") }).to_string(),
+            ),
+        }
+    }));
+    (http, requests)
+}
+
+fn open_pr() -> serde_json::Value {
+    json!({
+        "id": 7, "version": 3, "state": "OPEN", "title": "PROJ-1 fix",
+        "author": { "user": { "name": "ada", "slug": "ada", "displayName": "Ada" } },
+        "reviewers": [{ "user": { "name": "bob", "slug": "bob" }, "status": "UNAPPROVED" }],
+        "fromRef": { "displayId": "feature/PROJ-1", "latestCommit": "abc123" },
+        "toRef": { "displayId": "main" }
+    })
+}
+
+#[tokio::test]
+async fn bitbucket_approve_validates_before_approving() {
+    let profile = mock_profile("https://dc.company.local");
+    let ctx = McpContext::new(None, None, None);
+    let args = json!({ "project": "CORE", "repo": "pay", "pr": 7 });
+    let ok_builds = json!({ "values": [{ "state": "SUCCESSFUL", "name": "CI" }] });
+
+    let (http, requests) = approval_mock(open_pr(), ok_builds.clone());
+    let report = dispatch_tool(&http, &profile, "bitbucket_approve_pr", &args, &ctx)
+        .await
+        .unwrap();
+    assert_eq!(report["approved"], true);
+    assert_eq!(report["user_slug"], "bob");
+    assert_eq!(report["validation"]["ok"], true);
+    assert!(requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(m, p, _)| m == "PUT" && p.contains("/participants/bob")));
+
+    let failed_builds = json!({ "values": [{ "state": "FAILED", "name": "CI" }] });
+    let (http, requests) = approval_mock(open_pr(), failed_builds.clone());
+    let report = dispatch_tool(&http, &profile, "bitbucket_approve_pr", &args, &ctx)
+        .await
+        .unwrap();
+    assert_eq!(report["approved"], false);
+    assert_eq!(report["validation"]["ok"], false);
+    assert!(!requests.lock().unwrap().iter().any(|(m, _, _)| m == "PUT"));
+
+    let mut forced = args.clone();
+    forced["force"] = json!(true);
+    let (http, _) = approval_mock(open_pr(), failed_builds);
+    let report = dispatch_tool(&http, &profile, "bitbucket_approve_pr", &forced, &ctx)
+        .await
+        .unwrap();
+    assert_eq!(report["approved"], true);
+    assert_eq!(report["forced"], true);
+
+    let mut own = args.clone();
+    own["user_slug"] = json!("ada");
+    let (http, requests) = approval_mock(open_pr(), ok_builds.clone());
+    let report = dispatch_tool(&http, &profile, "bitbucket_approve_pr", &own, &ctx)
+        .await
+        .unwrap();
+    assert_eq!(report["approved"], false);
+    assert!(!requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, p, _)| p.contains("whoami")));
+
+    let mut approved_pr = open_pr();
+    approved_pr["reviewers"][0]["status"] = json!("APPROVED");
+    let (http, requests) = approval_mock(approved_pr, ok_builds.clone());
+    let report = dispatch_tool(&http, &profile, "bitbucket_approve_pr", &args, &ctx)
+        .await
+        .unwrap();
+    assert_eq!(report["approved"], true);
+    assert!(!requests.lock().unwrap().iter().any(|(m, _, _)| m == "PUT"));
+
+    let mut dry = args.clone();
+    dry["dry_run"] = json!(true);
+    let (http, requests) = approval_mock(open_pr(), ok_builds);
+    let report = dispatch_tool(&http, &profile, "bitbucket_approve_pr", &dry, &ctx)
+        .await
+        .unwrap();
+    assert_eq!(report["dry_run"], true);
+    assert_eq!(report["request"]["body"]["status"], "APPROVED");
+    assert!(!requests.lock().unwrap().iter().any(|(m, _, _)| m == "PUT"));
+}
+
+#[tokio::test]
+async fn bitbucket_decline_uses_current_version_and_adds_reason() {
+    let profile = mock_profile("https://dc.company.local");
+    let ctx = McpContext::new(None, None, None);
+    let builds = json!({ "values": [] });
+
+    let (http, requests) = approval_mock(open_pr(), builds.clone());
+    let preview = dispatch_tool(
+        &http,
+        &profile,
+        "bitbucket_decline_pr",
+        &json!({ "project": "CORE", "repo": "pay", "pr": 7, "dry_run": true }),
+        &ctx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(preview["dry_run"], true);
+    assert!(preview["path"]
+        .as_str()
+        .unwrap()
+        .ends_with("/decline?version=3"));
+    assert!(requests.lock().unwrap().iter().all(|(m, _, _)| m == "GET"));
+
+    let (http, requests) = approval_mock(open_pr(), builds.clone());
+    let result = dispatch_tool(
+        &http,
+        &profile,
+        "bitbucket_decline_pr",
+        &json!({ "project": "CORE", "repo": "pay", "pr": 7, "comment": "Kapsam dışı" }),
+        &ctx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["declined"], true);
+    assert_eq!(result["state"], "DECLINED");
+    assert_eq!(result["comment_id"], 55);
+    let posts: Vec<_> = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, _, _)| m == "POST")
+        .cloned()
+        .collect();
+    assert_eq!(posts.len(), 2);
+    assert!(posts[0].1.contains("/comments") && posts[0].2.contains("Kapsam dışı"));
+    assert!(posts[1].1.ends_with("/decline?version=3"));
+
+    let mut merged = open_pr();
+    merged["state"] = json!("MERGED");
+    let (http, requests) = approval_mock(merged, builds);
+    assert!(dispatch_tool(
+        &http,
+        &profile,
+        "bitbucket_decline_pr",
+        &json!({ "project": "CORE", "repo": "pay", "pr": 7 }),
+        &ctx,
+    )
+    .await
+    .is_err());
+    assert!(!requests.lock().unwrap().iter().any(|(m, _, _)| m == "POST"));
+}
