@@ -1588,13 +1588,74 @@ show("issues");
 // common subset with DOM nodes only (no innerHTML), so issue text can never inject markup.
 function wikiBlock(text, empty = "") {
     const box = h("div", { class: "desc wiki" });
-    const source = (text ?? "").replace(/\r\n?/g, "\n");
+    let source = (text ?? "").replace(/\r\n?/g, "\n");
+    // HTML that arrived entity-escaped (&lt;p&gt;…) is decoded once, then sanitised like any HTML.
+    if (!looksLikeHtml(source) && /&lt;\/?(p|div|br|span|strong|b|ul|ol|li|table|tr|td|a)\b/i.test(source)) {
+        source = new DOMParser().parseFromString(source, "text/html").body.textContent ?? source;
+    }
     if (!source.trim()) {
         box.append(empty);
         return box;
     }
-    box.append(...wikiBlocks(source.split("\n")));
+    box.append(...(looksLikeHtml(source) ? htmlNodes(source) : wikiBlocks(source.split("\n"))));
     return box;
+}
+// Some Jira setups (rich-text editor plugins, imported issues, e-mail handlers) store
+// descriptions and comments as HTML. It is parsed inertly with DOMParser (no scripts run,
+// nothing is attached to the page) and rebuilt from an allow-list of tags: attributes are
+// dropped except a checked http(s)/mailto href, so issue text can never inject markup.
+const HTML_HINT = /<\/?(p|div|br|span|strong|b|em|i|u|s|ul|ol|li|table|tbody|thead|tr|td|th|h[1-6]|a|font|pre|code|blockquote|img|hr)\b[^>]*>/i;
+function looksLikeHtml(text) {
+    return HTML_HINT.test(text) && !/\{html\}/i.test(text);
+}
+const HTML_KEEP = {
+    p: "p", div: "div", span: "span", br: "br", hr: "hr",
+    b: "strong", strong: "strong", i: "em", em: "em", u: "u", s: "s", strike: "s", del: "s", ins: "u",
+    sub: "sub", sup: "sup", code: "code", tt: "code", kbd: "code", pre: "pre", blockquote: "blockquote", cite: "cite",
+    ul: "ul", ol: "ol", li: "li", dl: "dl", dt: "dt", dd: "dd",
+    table: "table", thead: "thead", tbody: "tbody", tfoot: "tfoot", tr: "tr", th: "th", td: "td", caption: "caption",
+    h1: "h3", h2: "h3", h3: "h4", h4: "h5", h5: "h6", h6: "h6",
+    font: "span", center: "div", section: "div", article: "div", header: "div", footer: "div", main: "div",
+};
+const HTML_DROP = new Set(["script", "style", "iframe", "object", "embed", "noscript", "template", "head", "title", "meta", "link", "svg", "math", "form", "input", "button", "select", "textarea"]);
+function htmlNodes(html) {
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    return Array.from(doc.body.childNodes).flatMap(cleanNode);
+}
+function cleanNode(node) {
+    if (node.nodeType === Node.TEXT_NODE)
+        return [document.createTextNode(node.textContent ?? "")];
+    if (node.nodeType !== Node.ELEMENT_NODE)
+        return [];
+    const el = node;
+    const tag = el.tagName.toLowerCase();
+    if (HTML_DROP.has(tag))
+        return [];
+    const children = () => Array.from(el.childNodes).flatMap(cleanNode);
+    if (tag === "a") {
+        const href = safeHref(el.getAttribute("href") ?? "");
+        const inner = children();
+        return [href ? h("a", { href, target: "_blank", rel: "noreferrer" }, ...inner) : h("span", {}, ...inner)];
+    }
+    if (tag === "img") {
+        const name = (el.getAttribute("alt") || el.getAttribute("src") || "görsel").split("/").pop() ?? "görsel";
+        return [h("span", { class: "muted", textContent: `[görsel: ${name}]` })];
+    }
+    if (tag === "table")
+        return [h("table", { class: "wiki-table" }, ...children())];
+    const mapped = HTML_KEEP[tag];
+    if (!mapped)
+        return children(); // unknown wrapper: keep its content only
+    const out = document.createElement(mapped);
+    if (mapped === "th" || mapped === "td") {
+        for (const attr of ["colspan", "rowspan"]) {
+            const v = Number(el.getAttribute(attr));
+            if (Number.isInteger(v) && v > 1 && v < 50)
+                out.setAttribute(attr, String(v));
+        }
+    }
+    out.append(...children());
+    return [out];
 }
 function wikiBlocks(lines) {
     const out = [];
@@ -1614,7 +1675,7 @@ function wikiBlocks(lines) {
     for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
         const trimmed = line.trim();
-        const fence = /^\{(code|noformat|quote|panel)(?::[^}]*)?\}(.*)$/.exec(trimmed);
+        const fence = /^\{(code|noformat|quote|panel|html)(?::[^}]*)?\}(.*)$/.exec(trimmed);
         if (fence) {
             flush();
             const kind = fence[1];
@@ -1637,7 +1698,10 @@ function wikiBlocks(lines) {
                 rest = lines[j];
             }
             i = j;
-            if (kind === "code" || kind === "noformat") {
+            if (kind === "html") {
+                out.push(h("div", {}, ...htmlNodes(body.join("\n"))));
+            }
+            else if (kind === "code" || kind === "noformat") {
                 out.push(h("pre", {}, h("code", { textContent: body.join("\n").replace(/^\n+|\n+$/g, "") })));
             }
             else {
