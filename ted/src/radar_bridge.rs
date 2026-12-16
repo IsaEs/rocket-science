@@ -68,6 +68,11 @@ pub enum ReadRequest<'a> {
         /// Empty = the project's main analysis.
         branch: &'a str,
     },
+    /// Any radar command that `radar capabilities` lists as `read`; the caller
+    /// must check that first (see [`check_read_command`]).
+    Raw {
+        argv: &'a [String],
+    },
     /// Graylog relative search (radar `graylog search`).
     GraylogSearch {
         /// radar Graylog environment; empty uses radar's default.
@@ -126,6 +131,78 @@ pub enum WriteRequest<'a> {
     },
 }
 
+/// Flags ted passes itself; a workflow may not override them.
+const GLOBAL_FLAGS: &[&str] = &["--json", "--fresh", "--no-daemon", "--profile"];
+
+/// `radar capabilities` schema ted understands.
+pub const CAPABILITIES_SCHEMA_VERSION: u64 = 1;
+
+/// A note when a radar `jira search` result is known to be incomplete
+/// (newer radar reports `complete`; older radar says nothing).
+pub fn incomplete_search(data: &Value) -> Option<String> {
+    if data["complete"].as_bool() != Some(false) {
+        return None;
+    }
+    let returned = data["issues"].as_array().map_or(0, Vec::len);
+    let total = data["total"]
+        .as_u64()
+        .map_or_else(|| "?".to_string(), |t| t.to_string());
+    Some(match data["error"].as_str() {
+        Some(e) => format!("Jira search returned {returned} of {total} issues (page error: {e})"),
+        None => {
+            format!("Jira search returned {returned} of {total} issues; the list is incomplete")
+        }
+    })
+}
+
+/// Checks `argv` against a `radar capabilities` document: the command must
+/// exist, be classified `read`, and every `--option` must be one it accepts.
+/// Returns the command path.
+pub fn check_read_command(capabilities: &Value, argv: &[String]) -> Result<String> {
+    if capabilities["schema"] != "radar.capabilities" {
+        bail!("radar does not report capabilities; update radar");
+    }
+    let version = capabilities["schema_version"].as_u64().unwrap_or(0);
+    if version != CAPABILITIES_SCHEMA_VERSION {
+        bail!("Unsupported radar capabilities schema version {version}");
+    }
+    let commands = capabilities["commands"]
+        .as_array()
+        .context("radar capabilities lists no commands")?;
+    let command = commands
+        .iter()
+        .filter_map(|c| {
+            let path = c["path"].as_str()?;
+            let words: Vec<&str> = path.split(' ').collect();
+            (argv.len() >= words.len() && argv.iter().zip(&words).all(|(a, w)| a == w))
+                .then_some((words.len(), c))
+        })
+        .max_by_key(|(n, _)| *n)
+        .map(|(_, c)| c)
+        .with_context(|| format!("radar has no command `{}`", argv.join(" ")))?;
+    let path = command["path"].as_str().unwrap_or_default().to_string();
+    if command["access"] != "read" {
+        bail!(
+            "radar `{path}` is not read-only ({}); workflows only run read commands",
+            command["access"].as_str().unwrap_or("unknown")
+        );
+    }
+    let options: Vec<&str> = command["options"]
+        .as_array()
+        .map(|o| o.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let skip = path.split(' ').count();
+    for arg in &argv[skip..] {
+        if let Some(name) = arg.strip_prefix("--") {
+            let name = name.split_once('=').map_or(name, |(n, _)| n);
+            if !options.contains(&name) {
+                bail!("radar `{path}` has no option --{name}");
+            }
+        }
+    }
+    Ok(path)
+}
+
 pub struct RadarBridge<'a> {
     config: &'a RadarConfig,
     cwd: &'a Path,
@@ -134,6 +211,11 @@ pub struct RadarBridge<'a> {
 impl<'a> RadarBridge<'a> {
     pub fn new(config: &'a RadarConfig, cwd: &'a Path) -> Self {
         Self { config, cwd }
+    }
+
+    /// `radar capabilities` of the configured radar.
+    pub async fn capabilities(&self) -> Result<Value> {
+        self.exec(vec!["capabilities".into()]).await
     }
 
     pub async fn read(&self, request: ReadRequest<'_>) -> Result<Value> {
@@ -214,6 +296,15 @@ impl ReadRequest<'_> {
 
     fn args(&self) -> Result<Vec<String>> {
         match self {
+            Self::Raw { argv } => {
+                if argv.is_empty() || argv.iter().any(|a| a.is_empty() || a.contains('\n')) {
+                    bail!("Radar command must be non-empty single-line arguments");
+                }
+                if argv.iter().any(|a| GLOBAL_FLAGS.contains(&a.as_str())) {
+                    bail!("Radar global flags are set by ted");
+                }
+                Ok(argv.to_vec())
+            }
             Self::JiraIssue { key } => {
                 if !valid_issue_key(key) {
                     bail!("Invalid Jira issue key");
@@ -406,6 +497,11 @@ impl ReadRequest<'_> {
 
     fn validate_response(&self, data: &Value) -> Result<()> {
         match self {
+            Self::Raw { .. } => {
+                if !data.is_object() && !data.is_array() {
+                    bail!("Radar returned an invalid result");
+                }
+            }
             Self::JiraIssue { key } | Self::JiraIssueFields { key, .. } => {
                 if data["key"].as_str() != Some(*key) || !data["fields"].is_object() {
                     bail!("Radar returned an invalid or mismatched Jira issue");

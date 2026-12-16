@@ -2,6 +2,7 @@ use crate::client::RadarHttp;
 use crate::config::{NetworkConfig, ProfileConfig, ServiceEndpoint};
 use crate::correlation::{diagnose_issue, service_health, DiagnoseOptions, ServiceHealthOptions};
 use crate::mcp::{dispatch_tool, McpContext};
+use crate::tools;
 use crate::tools::bitbucket::BitbucketClient;
 use crate::tools::confluence::ConfluenceClient;
 use crate::tools::fortify::FortifyClient;
@@ -1246,7 +1247,7 @@ async fn all_seven_clients_send_expected_auth_headers_and_paths() {
     // Jira
     let jira = JiraClient::new(&http, profile.jira.as_ref().unwrap()).unwrap();
     let res = jira
-        .search_jql_fields("project = PROJ", 5, None)
+        .search_paged("project = PROJ", None, 0, 5, false)
         .await
         .unwrap();
     assert_eq!(res["issues"][0]["key"], "PROJ-101");
@@ -1894,6 +1895,184 @@ async fn dashboard_prs_and_sonar_branch_send_expected_queries() {
         requests.len(),
         3,
         "invalid role is rejected before a request"
+    );
+}
+
+fn query_param(query: &str, name: &str) -> Option<u64> {
+    query.split('&').find_map(|kv| {
+        let (k, v) = kv.split_once('=')?;
+        (k == name).then(|| v.parse().ok()).flatten()
+    })
+}
+
+/// Jira with 250 issues; pages after `fail_from` (startAt) fail with 500.
+fn paged_jira(fail_from: Option<u64>) -> (RadarHttp, Arc<Mutex<Vec<String>>>) {
+    let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+    let recorded_bg = Arc::clone(&recorded);
+    let http = RadarHttp::with_mock(Arc::new(move |req| {
+        let query = req.url().query().unwrap_or("").to_string();
+        recorded_bg.lock().unwrap().push(query.clone());
+        let start = query_param(&query, "startAt").unwrap_or(0);
+        let max = query_param(&query, "maxResults").unwrap_or(50).min(100);
+        if fail_from.is_some_and(|f| start >= f) {
+            return (500, "down".to_string());
+        }
+        let issues: Vec<_> = (start..(start + max).min(250))
+            .map(|i| json!({ "key": format!("PROJ-{i}"), "fields": {} }))
+            .collect();
+        (
+            200,
+            json!({ "startAt": start, "maxResults": max, "total": 250, "issues": issues })
+                .to_string(),
+        )
+    }));
+    (http, recorded)
+}
+
+#[tokio::test]
+async fn jira_search_pages_and_reports_completeness() {
+    let (http, recorded) = paged_jira(None);
+    let profile = mock_profile("https://jira.local");
+    let jira = JiraClient::new(&http, profile.jira.as_ref().unwrap()).unwrap();
+
+    let first = jira.search_paged("x", None, 0, 10, false).await.unwrap();
+    assert_eq!(first["returned"], 10);
+    assert_eq!(first["complete"], false);
+    assert_eq!(first["next_start"], 10);
+    assert_eq!(first["total"], 250);
+
+    let page = jira.search_paged("x", None, 240, 50, false).await.unwrap();
+    assert_eq!(page["returned"], 10);
+    assert_eq!(page["complete"], true);
+    assert!(page["next_start"].is_null());
+
+    recorded.lock().unwrap().clear();
+    let all = jira.search_paged("x", None, 0, 10, true).await.unwrap();
+    assert_eq!(all["returned"], 250);
+    assert_eq!(all["complete"], true);
+    assert_eq!(all["pages"], 3);
+    assert_eq!(all["issues"][249]["key"], "PROJ-249");
+    let starts: Vec<u64> = recorded
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|q| query_param(q, "startAt"))
+        .collect();
+    assert_eq!(starts, vec![0, 100, 200]);
+
+    let big = jira.search_paged("x", None, 0, 150, false).await.unwrap();
+    assert_eq!(big["returned"], 150, "limit above one page is honoured");
+}
+
+#[tokio::test]
+async fn jira_search_returns_partial_results_with_error() {
+    let (http, _) = paged_jira(Some(100));
+    let profile = mock_profile("https://jira.local");
+    let jira = JiraClient::new(&http, profile.jira.as_ref().unwrap()).unwrap();
+    let partial = jira.search_paged("x", None, 0, 0, true).await.unwrap();
+    assert_eq!(partial["returned"], 100);
+    assert_eq!(partial["complete"], false);
+    assert_eq!(partial["next_start"], 100);
+    assert!(partial["error"].is_string());
+
+    let (http, _) = paged_jira(Some(0));
+    let jira = JiraClient::new(&http, profile.jira.as_ref().unwrap()).unwrap();
+    assert!(
+        jira.search_paged("x", None, 0, 10, false).await.is_err(),
+        "nothing read: plain error"
+    );
+}
+
+#[tokio::test]
+async fn jira_create_and_update_dry_run_with_custom_fields() {
+    let recorded = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let recorded_bg = Arc::clone(&recorded);
+    let http = RadarHttp::with_mock(Arc::new(move |req| {
+        let method = req.method().as_str().to_string();
+        let path = req.url().path().to_string();
+        recorded_bg
+            .lock()
+            .unwrap()
+            .push((method.clone(), path.clone()));
+        match (method.as_str(), path.as_str()) {
+            ("GET", "/rest/api/2/issue/createmeta/PROJ/issuetypes") => (
+                200,
+                json!({ "values": [{ "id": "10001", "name": "Story" }] }).to_string(),
+            ),
+            ("GET", "/rest/api/2/issue/createmeta/PROJ/issuetypes/10001") => (
+                200,
+                json!({ "values": [
+                    { "fieldId": "summary", "name": "Summary", "required": true, "hasDefaultValue": false },
+                    { "fieldId": "priority", "name": "Priority", "required": true, "hasDefaultValue": true },
+                    { "fieldId": "customfield_1", "name": "Team", "required": true, "hasDefaultValue": false },
+                    { "fieldId": "customfield_2", "name": "Points", "required": false, "hasDefaultValue": false }
+                ]})
+                .to_string(),
+            ),
+            ("GET", "/rest/api/2/issue/PROJ-1/editmeta") => (
+                200,
+                json!({ "fields": { "summary": { "name": "Summary" }, "customfield_2": { "name": "Points" } } })
+                    .to_string(),
+            ),
+            _ => (404, String::new()),
+        }
+    }));
+    let profile = mock_profile("https://jira.local");
+    let jira = JiraClient::new(&http, profile.jira.as_ref().unwrap()).unwrap();
+    let extra =
+        tools::jira::parse_fields_object(r#"{"customfield_2": 5, "customfield_9": "x"}"#).unwrap();
+    let out = jira
+        .create_issue(&tools::jira::CreateIssueRequest {
+            project: "PROJ",
+            summary: "S",
+            description: "",
+            issue_type: "story",
+            priority: None,
+            labels: &[],
+            parent: None,
+            assignee: None,
+            extra_fields: Some(&extra),
+            dry_run: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(out["dry_run"], true);
+    assert_eq!(out["body"]["fields"]["customfield_2"], 5);
+    assert_eq!(out["check"]["missing_required"][0]["id"], "customfield_1");
+    assert_eq!(out["check"]["unknown_fields"], json!(["customfield_9"]));
+    assert_eq!(out["check"]["ok"], false);
+
+    let dup = tools::jira::parse_fields_object(r#"{"summary": "again"}"#).unwrap();
+    let err = jira
+        .create_issue(&tools::jira::CreateIssueRequest {
+            project: "PROJ",
+            summary: "S",
+            description: "",
+            issue_type: "Story",
+            priority: None,
+            labels: &[],
+            parent: None,
+            assignee: None,
+            extra_fields: Some(&dup),
+            dry_run: true,
+        })
+        .await;
+    assert!(err.is_err(), "a field given twice is refused");
+    assert!(tools::jira::parse_fields_object("[1]").is_err());
+
+    let upd = jira
+        .update_issue_with(
+            "PROJ-1",
+            json!({ "customfield_2": 3, "customfield_9": 1 }),
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(upd["method"], "PUT");
+    assert_eq!(upd["check"]["unknown_fields"], json!(["customfield_9"]));
+    assert!(
+        recorded.lock().unwrap().iter().all(|(m, _)| m == "GET"),
+        "dry runs only read"
     );
 }
 

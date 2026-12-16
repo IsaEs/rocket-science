@@ -65,6 +65,12 @@ fn tools() -> Value {
             &["profile"],
         ),
         tool(
+            "check",
+            "Başlatmadan önce ayarı denetler (değiştirmez): aynı repoyu gösteren servisler (error), dolu portlar, {port} kullanmayan run komutu, olmayan repo, benzer adlar, ayarda olmayıp durumda/loglarda geçen servisler (warning).",
+            json!({}),
+            &[],
+        ),
+        tool(
             "worktree",
             "Profil (Jira task'ı) için servislerin worktree'lerini açar. Adında profil geçen branch varsa onu, yoksa base'ten yeni branch açar. Var olana dokunmaz.",
             json!({ "profile": profile, "services": services }),
@@ -169,6 +175,7 @@ impl Server {
                 )?;
                 json!({ "lines": lines, "note": NOTE })
             }
+            "check" => json!({ "findings": crate::checks()? }),
             "worktree" => {
                 let services = control::names(&args["services"])?;
                 let results: serde_json::Map<String, Value> =
@@ -299,7 +306,7 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            ["list", "errors", "show", "logs", "worktree", "start", "stop"]
+            ["list", "errors", "show", "logs", "check", "worktree", "start", "stop"]
         );
         let bad = server
             .handle(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"errors","arguments":{"profile":"../x"}}}"#)

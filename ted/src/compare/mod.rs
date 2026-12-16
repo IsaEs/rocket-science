@@ -6,6 +6,7 @@
 pub mod api;
 pub mod format;
 pub mod git;
+pub mod import;
 pub mod store;
 pub mod story;
 
@@ -22,13 +23,65 @@ use std::{
 
 pub const MASK: &str = "••••••";
 
+/// Credentials embedded in values: `scheme://user:pass@host`, `password=...`.
+pub const DEFAULT_SECRET_VALUE_PATTERN: &str =
+    r"(?i)(://[^/\s:@]+:[^/\s@]+@|(pass(word)?|pwd|secret|token)\s*=\s*[^&;,\s]+)";
+
+/// Decides which values are secret: by key name, or by what the value looks like.
+pub struct Secrets {
+    key: Regex,
+    value: Option<Regex>,
+    pub mask: bool,
+}
+
+impl Secrets {
+    pub fn new(cfg: &CompareConfig) -> Result<Self> {
+        Ok(Self {
+            key: Regex::new(&cfg.secret_pattern).context("compare.secret_pattern geçersiz")?,
+            value: match cfg.secret_value_pattern.trim() {
+                "" => None,
+                p => Some(Regex::new(p).context("compare.secret_value_pattern geçersiz")?),
+            },
+            mask: cfg.mask_secrets,
+        })
+    }
+
+    /// Masking forced on (overview cells never show values anyway).
+    pub fn always_mask(mut self) -> Self {
+        self.mask = true;
+        self
+    }
+
+    pub fn is_secret_key(&self, key: &str) -> bool {
+        self.key.is_match(key)
+    }
+
+    pub fn is_secret(&self, key: &str, value: &str) -> bool {
+        !is_placeholder(value)
+            && (self.key.is_match(key) || self.value.as_ref().is_some_and(|r| r.is_match(value)))
+    }
+
+    /// The value as it may be shown.
+    pub fn show(&self, key: &str, value: &str) -> String {
+        if self.mask && self.is_secret(key, value) {
+            MASK.into()
+        } else {
+            value.into()
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields, default)]
 pub struct CompareConfig {
-    /// Hide values of keys matching `secret_pattern` in the UI.
+    /// Hide values of keys matching `secret_pattern` (or values matching
+    /// `secret_value_pattern`) in the UI and the CLI.
     pub mask_secrets: bool,
     pub secret_pattern: String,
-    /// Copy the target file to the state directory before every write.
+    /// Values that look like credentials whatever their key is
+    /// (e.g. `user:pass@` in URLs, `password=` in connection strings).
+    pub secret_value_pattern: String,
+    /// Kept for old configs; a backup is always taken before a write.
     pub backup: bool,
     /// Named folders usable in path templates as `{name}`.
     pub roots: BTreeMap<String, PathBuf>,
@@ -46,6 +99,7 @@ impl Default for CompareConfig {
             mask_secrets: true,
             secret_pattern:
                 r"(?i)(pass(word)?|secret|token|api[-_]?key|private[-_]?key|credential)".into(),
+            secret_value_pattern: DEFAULT_SECRET_VALUE_PATTERN.into(),
             backup: true,
             roots: BTreeMap::new(),
             environments: Vec::new(),
@@ -155,6 +209,8 @@ fn valid_id(id: &str) -> bool {
 impl CompareConfig {
     pub fn validate(&self) -> Result<()> {
         Regex::new(&self.secret_pattern).context("compare.secret_pattern is not a valid regex")?;
+        Regex::new(&self.secret_value_pattern)
+            .context("compare.secret_value_pattern is not a valid regex")?;
         let mut seen = std::collections::HashSet::new();
         for env in &self.environments {
             if !valid_id(&env.id) || !seen.insert(env.id.as_str()) {
@@ -334,8 +390,7 @@ pub struct Summary {
 }
 
 pub struct DiffOptions<'a> {
-    pub secret: &'a Regex,
-    pub mask: bool,
+    pub secrets: &'a Secrets,
     pub exclusions: &'a [store::CompiledExclusion],
 }
 
@@ -385,9 +440,13 @@ pub fn diff(
                 (None, _) => Status::Added,
                 (_, None) => Status::Removed,
             };
-            let secret = opts.secret.is_match(key);
+            let secret = opts.secrets.is_secret_key(key)
+                || [lv, rv]
+                    .into_iter()
+                    .flatten()
+                    .any(|x| opts.secrets.is_secret(key, &x.value));
             let show = |leaf: &format::Leaf| Side {
-                value: if opts.mask && secret && !is_placeholder(&leaf.value) {
+                value: if opts.secrets.mask && secret && !is_placeholder(&leaf.value) {
                     MASK.into()
                 } else {
                     leaf.value.clone()
@@ -444,13 +503,13 @@ pub(crate) fn is_placeholder(value: &str) -> bool {
 }
 
 /// File lines for the side-by-side view, with secret values masked.
-pub fn masked_lines(file: &ConfigFile, secret: &Regex, mask: bool) -> Vec<String> {
+pub fn masked_lines(file: &ConfigFile, secrets: &Secrets) -> Vec<String> {
     let mut lines = file.lines.clone();
-    if !mask {
+    if !secrets.mask {
         return lines;
     }
     for leaf in &file.leaves {
-        if !secret.is_match(&leaf.display) || is_placeholder(&leaf.value) {
+        if !secrets.is_secret(&leaf.display, &leaf.value) {
             continue;
         }
         if let Some(line) = lines.get_mut(leaf.line.saturating_sub(1)) {

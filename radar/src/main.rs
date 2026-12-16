@@ -1,4 +1,5 @@
 mod cache;
+mod capabilities;
 mod client;
 mod config;
 mod correlation;
@@ -248,6 +249,8 @@ enum Commands {
     },
     /// settings.json ve ENV token yapılandırmalarını denetler (gizli değerleri yazdırmaz)
     Doctor,
+    /// Bu radar sürümünün komut ve MCP araçlarını okuma/yazma sınıfıyla JSON olarak verir (şema sürümlü)
+    Capabilities,
     /// Canlıda çalışan sürümler (servis -> tag/branch); pist ve ted ile ortak dosya
     Live {
         #[command(subcommand)]
@@ -315,8 +318,15 @@ enum JiraAction {
             default_value = "assignee = currentUser() AND resolution = Unresolved"
         )]
         jql: String,
+        /// En fazla sonuç (100'den büyükse sayfalar halinde alınır, en fazla 5000)
         #[arg(short, long, default_value_t = 10)]
         limit: u32,
+        /// Başlangıç sırası (Jira startAt); devam için önceki çıktının next_start değeri
+        #[arg(long, default_value_t = 0)]
+        start: u32,
+        /// Tüm sonuçları sayfalayarak getirir (en fazla 5000)
+        #[arg(long, conflicts_with = "limit")]
+        all: bool,
         /// Döndürülecek alanlar (virgülle ayrılmış)
         #[arg(long)]
         fields: Option<String>,
@@ -375,6 +385,15 @@ enum JiraAction {
         parent: Option<String>,
         #[arg(long)]
         assignee: Option<String>,
+        /// Ek Jira alanları JSON nesnesi (örn. '{"customfield_10010": 5}')
+        #[arg(long, conflicts_with = "fields_file")]
+        fields: Option<String>,
+        /// Ek Jira alanlarını içeren JSON dosyası
+        #[arg(long)]
+        fields_file: Option<PathBuf>,
+        /// Oluşturmadan gövdeyi ve eksik zorunlu / bilinmeyen alanları gösterir
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Jira issue alanlarını günceller
     Update {
@@ -391,6 +410,15 @@ enum JiraAction {
         labels: Option<Vec<String>>,
         #[arg(long)]
         assignee: Option<String>,
+        /// Ek Jira alanları JSON nesnesi (örn. '{"customfield_10010": 5}')
+        #[arg(long, conflicts_with = "fields_file")]
+        fields: Option<String>,
+        /// Ek Jira alanlarını içeren JSON dosyası
+        #[arg(long)]
+        fields_file: Option<PathBuf>,
+        /// Yazmadan gövdeyi ve issue'da düzenlenemeyen alanları gösterir
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Jira issue'yu kullanıcı adına atar
     Assign {
@@ -895,6 +923,31 @@ enum JenkinsAction {
     },
 }
 
+/// Exit code when a paged read stopped part way (results printed are incomplete).
+const PARTIAL_EXIT_CODE: u8 = 3;
+
+/// One stderr line when a search result is not the whole set.
+fn search_note(data: &Value) -> Option<String> {
+    if data["complete"].as_bool() == Some(true) {
+        return None;
+    }
+    let returned = data["returned"].as_u64().unwrap_or(0);
+    let total = data["total"]
+        .as_u64()
+        .map_or_else(|| "?".to_string(), |t| t.to_string());
+    let next = data["next_start"].as_u64();
+    Some(match (data["error"].as_str(), next) {
+        (Some(e), Some(n)) => format!(
+            "UYARI: kısmi sonuç ({returned}/{total}); sayfa hatası: {e}. Devam: --start {n}"
+        ),
+        (Some(e), None) => format!("UYARI: kısmi sonuç ({returned}/{total}); sayfa hatası: {e}"),
+        (None, Some(n)) => format!(
+            "{returned}/{total} sonuç gösterildi. Devamı için --start {n} veya --all kullanın."
+        ),
+        (None, None) => format!("{returned}/{total} sonuç gösterildi."),
+    })
+}
+
 fn print_json(val: &Value) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(val)?);
     Ok(())
@@ -1046,6 +1099,7 @@ fn should_forward_to_daemon(cli: &Cli) -> bool {
             | Commands::Init { .. }
             | Commands::Setup { .. }
             | Commands::Doctor
+            | Commands::Capabilities
             | Commands::Live { .. }
             | Commands::Cache { .. }
     ) && !matches!(
@@ -1239,6 +1293,10 @@ async fn execute_cli(
             }
             return Ok(());
         }
+        Commands::Capabilities => {
+            print_json(&capabilities::document())?;
+            return Ok(());
+        }
         Commands::Doctor => {
             let report = setup::run_doctor(cli.profile.as_deref())?;
             if cli.json {
@@ -1316,12 +1374,16 @@ async fn execute_cli(
                 .context("settings.json içinde jira ayarı yok")?;
             let jira = JiraClient::new(&http, cfg)?;
             match action {
-                JiraAction::Search { jql, limit, fields } => {
-                    let data = if let Some(fields) = fields.as_deref() {
-                        jira.search_jql_fields(&jql, limit, Some(fields)).await?
-                    } else {
-                        jira.search_jql(&jql, limit).await?
-                    };
+                JiraAction::Search {
+                    jql,
+                    limit,
+                    start,
+                    all,
+                    fields,
+                } => {
+                    let data = jira
+                        .search_paged(&jql, fields.as_deref(), start, limit, all)
+                        .await?;
                     if cli.json {
                         print_json(&data)?;
                     } else if let Some(issues) = data["issues"].as_array() {
@@ -1333,6 +1395,12 @@ async fn execute_cli(
                                 issue["fields"]["summary"].as_str().unwrap_or("-")
                             );
                         }
+                    }
+                    if let Some(note) = search_note(&data) {
+                        eprintln!("{note}");
+                    }
+                    if data["error"].is_string() {
+                        return Err(ExitStatus(PARTIAL_EXIT_CODE).into());
                     }
                 }
                 JiraAction::View { key, extra_fields } => {
@@ -1432,9 +1500,15 @@ async fn execute_cli(
                     labels,
                     parent,
                     assignee,
+                    fields,
+                    fields_file,
+                    dry_run,
                 } => {
                     let description =
                         input_text(&cwd, description, description_file)?.unwrap_or_default();
+                    let extra = input_text(&cwd, fields, fields_file)?
+                        .map(|text| tools::jira::parse_fields_object(&text))
+                        .transpose()?;
                     let data = jira
                         .create_issue(&tools::jira::CreateIssueRequest {
                             project: &project,
@@ -1445,6 +1519,8 @@ async fn execute_cli(
                             labels: &labels,
                             parent: parent.as_deref(),
                             assignee: assignee.as_deref(),
+                            extra_fields: extra.as_ref(),
+                            dry_run,
                         })
                         .await?;
                     print_json(&data)?;
@@ -1457,8 +1533,14 @@ async fn execute_cli(
                     priority,
                     labels,
                     assignee,
+                    fields: extra_text,
+                    fields_file,
+                    dry_run,
                 } => {
                     let description = input_text(&cwd, description, description_file)?;
+                    let extra = input_text(&cwd, extra_text, fields_file)?
+                        .map(|text| tools::jira::parse_fields_object(&text))
+                        .transpose()?;
                     let mut fields = serde_json::json!({});
                     if let Some(summary) = summary {
                         fields["summary"] = serde_json::json!(summary);
@@ -1475,7 +1557,8 @@ async fn execute_cli(
                     if let Some(assignee) = assignee {
                         fields["assignee"] = serde_json::json!({ "name": assignee });
                     }
-                    let data = jira.update_issue(&key, fields).await?;
+                    tools::jira::merge_extra_fields(&mut fields, extra.as_ref())?;
+                    let data = jira.update_issue_with(&key, fields, dry_run).await?;
                     print_json(&data)?;
                 }
                 JiraAction::Assign { key, username } => {
@@ -2428,6 +2511,7 @@ async fn execute_cli(
         | Commands::Init { .. }
         | Commands::Setup { .. }
         | Commands::Doctor
+        | Commands::Capabilities
         | Commands::Live { .. }
         | Commands::Cache { .. }
         | Commands::Daemon { .. } => {

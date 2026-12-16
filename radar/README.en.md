@@ -66,6 +66,10 @@ radar jira create -p PROJ -s "New task" --description-file description.txt
 radar jira priorities
 radar jira user ada
 radar jira search --jql "project = PROJ" --fields key,summary,status
+radar jira search --jql "project = PROJ" --start 100 --limit 100        # paging (startAt)
+radar jira search --jql "project = PROJ" --all                           # every result (at most 5000)
+radar jira create -p PROJ -s "New task" --issue-type Story --fields '{"customfield_10010": {"value": "Team A"}}' --dry-run
+radar jira update PROJ-123 --fields-file fields.json --dry-run
 radar jira worklogs PROJ-123 --from 2026-12-15 --to 2026-12-15
 radar jira commits PROJ-123 --from 2026-12-15 --to 2026-12-15   # Bitbucket commits from Jira's development panel
 radar jira worklog-add PROJ-123 --date 2026-12-15 --start 09:30 --utc-offset +03:00 --time 1h30m --comment "Analysis" --dry-run
@@ -137,6 +141,20 @@ radar release-check --project CORE --repo payment-service --pr 7 --issue PROJ-12
 radar cache status
 radar cache clear
 ```
+
+`jira search` returns `total`, `returned`, `complete`, `next_start` and `error`.
+`complete: true` only when nothing after the returned issues remains and no page
+failed. When a page after the first fails, the issues read so far are printed
+with `error` set and the command exits with code 3; in text mode an incomplete
+result is reported on stderr.
+
+`jira create` / `jira update` accept `--fields` (or `--fields-file`): extra
+entries for Jira's `fields` object, custom fields included; a field also set by
+another option is an error. `--dry-run` writes nothing and returns the request
+body plus a `check`: for create, required fields missing for the project and
+issue type (`missing_required`) and fields not on its create screen
+(`unknown_fields`); for update, fields not in the issue's editmeta. Empty
+description and labels are no longer sent.
 
 ## Trace (`radar trace`)
 
@@ -220,6 +238,20 @@ shopping = "v1.4.2"
 ```
 
 In MCP mode, `radar_live_versions` returns the same list.
+
+## Capabilities (`radar capabilities`)
+
+```bash
+radar capabilities
+```
+
+Prints every CLI command and MCP tool of this radar build as JSON:
+`schema: "radar.capabilities"`, `schema_version` (bumped on incompatible shape
+changes), `radar_version`, exit codes, and per command its `access` (`read`,
+`write`, `local`), `dry_run` support and option names. Needs no settings.json.
+Callers such as ted use it to check that a command exists and only reads before
+running it. Every new command must be classified in `src/capabilities.rs` (a test
+enforces it).
 
 ## Local Cache
 

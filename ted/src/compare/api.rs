@@ -1,11 +1,11 @@
 //! Views served to the UI (and the CLI) for the compare screens.
 
 use super::{
-    Cache, CompareConfig, Comparison, DiffOptions, FileKind, Row, Summary, diff, format::Format,
+    Cache, CompareConfig, Comparison, DiffOptions, FileKind, Row, Secrets, Summary, diff,
+    format::{Action, Format},
     git, masked_lines, store,
 };
 use anyhow::{Context, Result, bail};
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -22,8 +22,43 @@ pub struct ComparisonView {
     pub label: String,
 }
 
+/// What a comparison cell means. Counts are only a verdict when the state is
+/// `same` or `different`; a missing file is never "no difference".
+#[derive(Debug, Serialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CellState {
+    Same,
+    Different,
+    MissingLeft,
+    MissingRight,
+    #[default]
+    MissingBoth,
+    Error,
+}
+
+impl CellState {
+    pub fn of(left_exists: bool, right_exists: bool, error: bool, summary: &Summary) -> Self {
+        match (error, left_exists, right_exists) {
+            (true, _, _) => Self::Error,
+            (_, false, false) => Self::MissingBoth,
+            (_, false, true) => Self::MissingLeft,
+            (_, true, false) => Self::MissingRight,
+            _ if summary.total == 0 => Self::Same,
+            _ => Self::Different,
+        }
+    }
+
+    /// Both files were read, so the counts can be trusted as a comparison.
+    pub fn complete(self) -> bool {
+        matches!(self, Self::Same | Self::Different)
+    }
+}
+
 #[derive(Debug, Serialize, Default)]
 pub struct Cell {
+    pub state: CellState,
+    /// Same as `state` being `same` or `different`.
+    pub complete: bool,
     pub left_exists: bool,
     pub right_exists: bool,
     pub summary: Summary,
@@ -73,6 +108,8 @@ pub struct FileView {
 pub struct DiffView {
     pub service: String,
     pub comparison: String,
+    pub state: CellState,
+    pub complete: bool,
     pub left: FileView,
     pub right: FileView,
     pub rows: Vec<Row>,
@@ -89,6 +126,26 @@ pub struct ApplyRequest {
     pub keys: Vec<String>,
     #[serde(default)]
     pub overrides: BTreeMap<String, String>,
+    /// Keys the source lacks are deleted from the target only when this is set.
+    #[serde(default)]
+    pub allow_delete: bool,
+}
+
+/// What an apply would do, without writing anything.
+#[derive(Debug, Serialize)]
+pub struct ApplyPreview {
+    pub service: String,
+    pub comparison: String,
+    pub from: String,
+    pub to: String,
+    pub file: PathBuf,
+    /// The target file does not exist yet and would be created.
+    pub created: bool,
+    pub keys: Vec<store::KeyResult>,
+    /// Keys that would be removed from the target.
+    pub deletes: Vec<String>,
+    /// Always true: a backup is taken before every write.
+    pub backup: bool,
 }
 
 fn label(cfg: &CompareConfig, env: &str) -> String {
@@ -117,16 +174,12 @@ fn comparison_view(cfg: &CompareConfig, c: &Comparison) -> ComparisonView {
     }
 }
 
-fn secret_regex(cfg: &CompareConfig) -> Result<Regex> {
-    Regex::new(&cfg.secret_pattern).context("compare.secret_pattern geçersiz")
-}
-
 pub fn overview(
     cfg: &CompareConfig,
     cache: &Cache,
     exclusions: &[store::Exclusion],
 ) -> Result<Overview> {
-    let secret = secret_regex(cfg)?;
+    let secrets = Secrets::new(cfg)?.always_mask();
     let services: Vec<_> = cfg.services.iter().filter(|s| s.enabled).collect();
     let mut cells = BTreeMap::new();
     let mut branch_map: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
@@ -151,8 +204,7 @@ pub fn overview(
                     cell.right_exists = rf.is_some();
                     let compiled = store::compile(exclusions, &service.id, &c.id());
                     let opts = DiffOptions {
-                        secret: &secret,
-                        mask: true,
+                        secrets: &secrets,
                         exclusions: &compiled,
                     };
                     if lf.is_some() || rf.is_some() {
@@ -169,6 +221,13 @@ pub fn overview(
                 }
                 (Err(e), _) | (_, Err(e)) => cell.error = Some(format!("{e:#}")),
             }
+            cell.state = CellState::of(
+                cell.left_exists,
+                cell.right_exists,
+                cell.error.is_some(),
+                &cell.summary,
+            );
+            cell.complete = cell.state.complete();
             row.insert(c.id(), cell);
         }
         cells.insert(service.id.clone(), row);
@@ -249,7 +308,7 @@ pub fn diff_view(
     comparison: &str,
 ) -> Result<DiffView> {
     let r = resolve(cfg, service, comparison)?;
-    let secret = secret_regex(cfg)?;
+    let secrets = Secrets::new(cfg)?;
     let lf = match &r.left {
         Some(p) => cache.load(p)?,
         None => None,
@@ -260,8 +319,7 @@ pub fn diff_view(
     };
     let compiled = store::compile(exclusions, service, comparison);
     let opts = DiffOptions {
-        secret: &secret,
-        mask: cfg.mask_secrets,
+        secrets: &secrets,
         exclusions: &compiled,
     };
     let (rows, summary) = diff(lf.as_deref(), rf.as_deref(), &opts);
@@ -275,27 +333,37 @@ pub fn diff_view(
         errors: file.as_ref().map(|f| f.errors.clone()).unwrap_or_default(),
         lines: file
             .as_ref()
-            .map(|f| masked_lines(f, &secret, cfg.mask_secrets))
+            .map(|f| masked_lines(f, &secrets))
             .unwrap_or_default(),
         git: path.as_deref().map(git::fast).unwrap_or_default(),
     };
+    let left = view(&r.comparison.left, &r.left, &lf);
+    let right = view(&r.comparison.right, &r.right, &rf);
+    let state = CellState::of(
+        left.exists,
+        right.exists,
+        !left.errors.is_empty() || !right.errors.is_empty(),
+        &summary,
+    );
     Ok(DiffView {
         service: service.into(),
         comparison: comparison.into(),
-        left: view(&r.comparison.left, &r.left, &lf),
-        right: view(&r.comparison.right, &r.right, &rf),
+        state,
+        complete: state.complete(),
+        left,
+        right,
         rows,
         summary,
     })
 }
 
-/// Copies the selected keys and records the write. Returns the history entry.
-pub fn apply(
-    cfg: &CompareConfig,
-    cache: &Cache,
-    store: &store::Store,
-    request: &ApplyRequest,
-) -> Result<store::HistoryEntry> {
+struct Planned {
+    preview: ApplyPreview,
+    text: String,
+    to_path: PathBuf,
+}
+
+fn plan(cfg: &CompareConfig, cache: &Cache, request: &ApplyRequest) -> Result<Planned> {
     if request.keys.is_empty() || request.keys.len() > 2000 {
         bail!("Taşınacak anahtar seçilmedi");
     }
@@ -311,13 +379,16 @@ pub fn apply(
     if !source.errors.is_empty() {
         bail!("Kaynak dosya okunamadı: {}", source.errors.join("; "));
     }
-    let target = match cache.load(to_path)? {
-        Some(t) => t,
+    let (target, created) = match cache.load(to_path)? {
+        Some(t) => (t, false),
         None => {
             if !to_path.parent().is_some_and(|p| p.is_dir()) {
                 bail!("Hedef klasör yok: {}", to_path.display());
             }
-            std::sync::Arc::new(super::ConfigFile::parse(Format::of(to_path), ""))
+            (
+                std::sync::Arc::new(super::ConfigFile::parse(Format::of(to_path), "")),
+                true,
+            )
         }
     };
     if !target.errors.is_empty() {
@@ -337,23 +408,68 @@ pub fn apply(
         bail!("Anahtar dosyalarda yok: {k}");
     }
     let (text, results) = super::apply(&source, &target, &request.keys, &request.overrides)?;
-    cache.forget(to_path);
+    let keys: Vec<store::KeyResult> = results
+        .into_iter()
+        .map(|(key, action, edited)| store::KeyResult {
+            key,
+            action,
+            edited,
+        })
+        .collect();
+    let deletes = keys
+        .iter()
+        .filter(|k| k.action == Action::Deleted)
+        .map(|k| k.key.clone())
+        .collect();
+    Ok(Planned {
+        preview: ApplyPreview {
+            service: request.service.clone(),
+            comparison: request.comparison.clone(),
+            from: from.clone(),
+            to: to.clone(),
+            file: to_path.clone(),
+            created,
+            keys,
+            deletes,
+            backup: true,
+        },
+        text,
+        to_path: to_path.clone(),
+    })
+}
+
+/// What `apply` would write; nothing changes on disk.
+pub fn preview(cfg: &CompareConfig, cache: &Cache, request: &ApplyRequest) -> Result<ApplyPreview> {
+    Ok(plan(cfg, cache, request)?.preview)
+}
+
+/// Copies the selected keys and records the write. Returns the history entry.
+/// Refuses to delete keys unless `allow_delete` is set; always backs up first.
+pub fn apply(
+    cfg: &CompareConfig,
+    cache: &Cache,
+    store: &store::Store,
+    request: &ApplyRequest,
+) -> Result<store::HistoryEntry> {
+    let planned = plan(cfg, cache, request)?;
+    let p = planned.preview;
+    if !p.deletes.is_empty() && !request.allow_delete {
+        bail!(
+            "Bu işlem hedeften {} anahtar siler ({}); onaylamak için silmeye izin verin (CLI: --allow-delete)",
+            p.deletes.len(),
+            p.deletes.join(", ")
+        );
+    }
+    cache.forget(&planned.to_path);
     store.write(
-        cfg.backup,
-        to_path,
-        &text,
+        true,
+        &planned.to_path,
+        &planned.text,
         &request.service,
         &request.comparison,
-        from,
-        to,
-        results
-            .into_iter()
-            .map(|(key, action, edited)| store::KeyResult {
-                key,
-                action,
-                edited,
-            })
-            .collect(),
+        &p.from,
+        &p.to,
+        p.keys,
     )
 }
 

@@ -82,7 +82,10 @@ streams = [{ id = "000000000000000000000001", label = "Uygulama" }]
 # Optional: config comparison between environments.
 [compare]
 mask_secrets = true
-backup = true
+# secret_pattern = "(?i)(pass(word)?|secret|token|api[-_]?key|private[-_]?key|credential)"
+# Values that look like credentials whatever the key (default: user:pass@ in URLs, password=...):
+# secret_value_pattern = "..."
+backup = true     # ignored: a verified backup is always taken before a write
 story_base = ""   # story check base ref; empty tries origin/HEAD, origin/main, origin/master
 
 [compare.roots]
