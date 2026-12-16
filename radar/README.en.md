@@ -252,6 +252,26 @@ with `radar_diagnose` and `radar_service_health`. If the MCP server is started
 with these selections (`radar mcp --cluster test --graylog-environment test`),
 they become defaults; tool parameters can override them.
 
+## Updates (`radar update`)
+
+A radar built with a release tag (`radar --version` shows `(v...)`) finds the latest
+GitHub release, downloads the binary, checks it against the release's `SHA256SUMS` when
+present and replaces the running `radar.exe`. Running processes finish on the old
+version; the background daemon is stopped and starts on the new version with the next
+command.
+
+```bash
+radar update --check    # only report whether a new release exists
+radar update            # download and install
+radar update --force    # also replace a local (untagged) build
+radar update --repo owner/repo --base https://github.example.com --proxy http://proxy:8080
+```
+
+The default source is the repository that built the binary (`UPDATE_REPO` at build
+time, tag in `RELEASE_TAG`). `RADAR_UPDATE_REPO` / `RADAR_UPDATE_BASE` environment
+variables work too. Downloads use `curl` (bundled with Windows 10 and later). ted also
+updates the radar next to it.
+
 ## MCP Server Mode (`radar mcp`)
 
 `radar mcp` starts a JSON-RPC 2.0 Model Context Protocol server over STDIO and

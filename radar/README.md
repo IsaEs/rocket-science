@@ -247,6 +247,25 @@ sunucusu bu seçimlerle başlatılırsa (`radar mcp --cluster test
 --graylog-environment test`) bunlar varsayılan olur; araç parametreleri onları geçersiz
 kılar.
 
+## Güncelleme (`radar update`)
+
+Yayın etiketiyle derlenmiş radar (`radar --version` çıktısında `(v...)` görünür) en son
+GitHub yayınını bulur, dosyayı indirir, yayında `SHA256SUMS` varsa özeti doğrular ve
+çalışan `radar.exe`'nin yerine koyar. Çalışan süreçler eski sürümle biter; arka plandaki
+daemon durdurulur ve bir sonraki komutta yeni sürümle açılır.
+
+```bash
+radar update --check    # yalnız yeni sürüm var mı
+radar update            # indir ve kur
+radar update --force    # yerel (etiketsiz) derlemeyi de değiştir
+radar update --repo sahip/repo --base https://github.example.com --proxy http://proxy:8080
+```
+
+Varsayılan kaynak, bu sürümü üreten repodur (derlemede `UPDATE_REPO`, etiket
+`RELEASE_TAG`). `RADAR_UPDATE_REPO` / `RADAR_UPDATE_BASE` ortam değişkenleri de
+kullanılabilir. İndirme `curl` ile yapılır (Windows 10 ve sonrasında hazır gelir). ted
+yanındaki radar'ı kendisi de günceller.
+
 ## MCP Sunucu Modu (`radar mcp`)
 
 `radar mcp` komutu STDIO üzerinden JSON-RPC 2.0 tabanlı Model Context Protocol sunucusu başlatır ve 51 aracı (`jira_*`, `tempo_*`, `confluence_*`, `bitbucket_*`, `oc_*`, `graylog_search`, `graylog_streams`, `sonar_status`, `fortify_issues`, `jenkins_job`, `jenkins_build`, `jenkins_log`, `radar_diagnose`, `radar_service_health`, `radar_release_check`, `radar_trace`, `radar_live_versions`) dışarı açar.
