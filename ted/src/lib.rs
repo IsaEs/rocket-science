@@ -2,6 +2,7 @@ pub mod agent;
 pub mod compare;
 pub mod config;
 pub mod daemon;
+pub mod deploy;
 pub mod deployment;
 pub mod git_diff;
 pub mod issues;

@@ -498,3 +498,39 @@ radar'ın `bb dashboard-prs` komutu gerekir. Ayarlar `[prs]` bölümündedir.
   yayınlanır. Satır diff'te varsa yorum o satıra, yoksa dosyaya/PR'a eklenir.
 - **Onayla**: `user_slug` ayarlıysa görünür; onaydan sonra Bitbucket'ta PR'ı
   onaylar.
+
+## 16. Deploy takibi ve otomatik deploy
+
+radar'ın `bb branches`, `bb commits`, `jira transitions` ve `jira transition`
+komutları gerekir. Bütün kurallar `[deploy]` bölümündedir (örnek:
+`ted.example.toml`); kodda şirkete özel bir ad, alan veya geçiş yoktur.
+
+- **Görevler**: her `[[deploy.environments]]` için `jql` ile deploy görevleri
+  bulunur. Görevin branch'i `repos` içinde `branch_pattern` (`{key}` = görev
+  anahtarı) ile aranır, bulunan repo/branch hatırlanır.
+- **Durum**: Jira'daki `version_field` içinden `version_commit_pattern` ile
+  commit okunur (yalnız son build `success_values` içindeyse). Branch'in son
+  commit'i farklıysa görev "Deploy bekliyor" olur ve bekleyen commitler
+  listelenir. Build `running_values` içindeyse "Build sürüyor",
+  `failure_values` içindeyse "Başarısız" gösterilir.
+- **Deploy**: Jira'da `deploy_transition` ile eşleşen geçiş uygulanır; ortamın
+  `transition_fields` alanları geçişle gönderilir. Geçiş yoksa önce
+  `reset_transition` uygulanır. Sonuç Jira'dan izlenir: commit deployed
+  version'a gelince "Deploy tamamlandı", build düşerse veya
+  `attempt_timeout_minutes` içinde doğrulanmazsa "başarısız" bildirimi çıkar.
+- **Otomatik deploy** (Deploy sekmesindeki anahtar, ortamda `auto = true`):
+  daemon `interval_seconds`'ta bir kontrol eder ve şu kurallarla deploy eder:
+  - her branch head'i için **bir kez**; başarısız olan aynı head tekrar
+    denenmez, yeni push gelince yeniden denenir,
+  - head `settle_seconds` boyunca değişmediyse (art arda push'lar tek deploy olur),
+  - build sürerken veya ted'in başlattığı deploy açıkken asla,
+  - deployed commit'i bilinmeyen bir görev ilk görüldüğünde değil (açar açmaz
+    sürpriz deploy olmaz); sonraki push deploy edilir.
+- Bildirimler genel "Bildirim göster" ayarına uyar. Durum
+  `<state_dir>/deploy.json` dosyasında tutulur.
+
+```sh
+ted deploy --config ted.toml --cwd /path/to/radar-settings            # listeler, hiçbir şey değiştirmez
+ted deploy --config ted.toml status --json
+ted deploy --config ted.toml run dev PROJ-123 --yes                   # elle deploy
+```

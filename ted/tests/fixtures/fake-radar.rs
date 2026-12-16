@@ -15,6 +15,9 @@ fn main() {
         return;
     }
     fs::write("executed", "yes").unwrap();
+    if deploy(&args) {
+        return;
+    }
     let key = args.last().unwrap().as_str();
     if args.iter().any(|arg| arg == "live") {
         let rest: Vec<_> = args.iter().skip_while(|arg| *arg != "live").skip(1).cloned().collect();
@@ -145,4 +148,52 @@ fn main() {
         "MISSING-1" => println!(r#"{{"key":"MISSING-1","fields":{{}}}}"#),
         _ => println!(r#"{{"key":"{key}","fields":{{"summary":"Example","parent":{{"key":"DEMO-2"}},"customfield_12345":"0123456789abcdef0123456789abcdef01234567"}}}}"#),
     }
+}
+
+/// Deploy tracking scenario; files in the working directory drive it.
+fn deploy(args: &[String]) -> bool {
+    let has = |w: &str| args.iter().any(|a| a == w);
+    let read = |f: &str, d: &str| fs::read_to_string(f).unwrap_or_else(|_| d.to_string());
+    let base = "aaaaaaa000000000000000000000000000000000";
+    if args.windows(2).any(|p| p == ["--jql", "type = Deployment"]) {
+        let version = read("deploy-version", "app-1.0-aaaaaaa");
+        let build = read("deploy-build", "SUCCESS");
+        println!(
+            r#"{{"issues":[{{"key":"DEMO-5","fields":{{"summary":"Payments - [APP_DEV]","status":{{"name":"Open"}},"customfield_1":"{version}","customfield_2":{{"value":"{build}"}}}}}}]}}"#
+        );
+        return true;
+    }
+    if has("bb") && has("branches") {
+        let head = read("deploy-head", base);
+        println!(r#"{{"values":[{{"displayId":"epic/DEMO-5_dev","latestCommit":"{head}"}}],"isLastPage":true}}"#);
+        return true;
+    }
+    if has("bb") && has("commits") {
+        let head = read("deploy-head", base);
+        println!(
+            r#"{{"values":[{{"id":"{head}","message":"fix payment\nbody","author":{{"name":"dev"}},"authorTimestamp":1}},{{"id":"{base}","message":"old","author":{{"name":"dev"}},"authorTimestamp":0}}],"isLastPage":false}}"#
+        );
+        return true;
+    }
+    if has("transitions") {
+        if fs::metadata("deploy-reset-needed").is_ok() {
+            println!(r#"{{"transitions":[{{"id":"31","name":"Back"}}]}}"#);
+        } else {
+            println!(r#"{{"transitions":[{{"id":"21","name":"Deploy"}}]}}"#);
+        }
+        return true;
+    }
+    if has("transition") {
+        let mut log = read("deploy-writes", "");
+        let rest: Vec<_> = args.iter().skip_while(|a| *a != "transition").skip(1).cloned().collect();
+        log.push_str(&rest.join(" "));
+        log.push('\n');
+        fs::write("deploy-writes", log).unwrap();
+        if args.windows(2).any(|p| p == ["--transition-id", "31"]) {
+            fs::remove_file("deploy-reset-needed").unwrap();
+        }
+        println!(r#"{{"key":"DEMO-5","transition_id":"21"}}"#);
+        return true;
+    }
+    false
 }

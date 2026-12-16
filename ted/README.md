@@ -38,6 +38,10 @@ release veya test kanıtını doğrulamaz ve işlem yapmaz.
 kontrolü ile kullanıcı tarafından tanımlanmış soruları gösterir.
 `ted deployment compare`, seçilen commit için Jira, PR ve build kanıtlarını
 karşılaştırır; deployment başarısını veya verilerin güncelliğini belirlemez.
+`ted deploy` ve daemon'daki Deploy sekmesi deploy görevlerini izler (deploy edilen
+commit ↔ branch head, bekleyen commitler, build) ve isterseniz yeni push'ları
+otomatik deploy eder; tüm kurallar `[deploy]` ile ayarlanır. Ayrıntı:
+[docs/KULLANIM.md](docs/KULLANIM.md#16-deploy-takibi-ve-otomatik-deploy).
 Arayüzü açmanın en kısa yolu `ted.exe`'yi komutsuz çalıştırmaktır (çift tıklama
 dahil): `ted daemon` başlar, token'lı adres tarayıcıda açılır (`--no-open` ile
 kapatılır). `--config` verilmezse önce `./ted.toml`, sonra exe'nin yanındaki
