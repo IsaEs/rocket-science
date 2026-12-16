@@ -137,3 +137,13 @@ sonar_branch = false                   # true asks Sonar for the target branch (
 user_slug = ""                         # your Bitbucket user slug; enables "Onayla"
 review_command = []                    # e.g. ["claude", "-p"]; the diff goes to that tool's provider
 review_instructions = ""
+
+# Optional: self-update. Release builds check the release they came from at start and
+# every interval_hours, install new ted/radar/pist binaries next to ted.exe and restart
+# the daemon (the open UI tab keeps working). `ted update` does the same by hand.
+[update]
+enabled = true
+interval_hours = 6
+# repo = "owner/repo"          # default: the repository that published this build
+# base = "https://github.com"  # or a mirror with the same paths
+# proxy = "http://proxy:8080"  # otherwise HTTPS_PROXY applies

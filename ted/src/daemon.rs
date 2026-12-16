@@ -49,6 +49,8 @@ pub struct App {
     /// Serializes git actions and config writes.
     git_lock: Mutex<()>,
     drafts: prs::DraftStore,
+    /// Signalled after a self-update replaced ted.exe; the server stops and restarts.
+    restart: tokio::sync::Notify,
 }
 
 /// Switches the user can flip in the UI; defaults come from `[worklog]`.
@@ -82,6 +84,24 @@ pub struct Options {
     pub state_dir: PathBuf,
     /// Open the tokenised UI address in the default browser after start.
     pub open_browser: bool,
+    /// Reuse the session token from daemon.url (restart after a self-update), so an
+    /// open UI tab keeps working.
+    pub keep_session: bool,
+}
+
+/// How the daemon ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exit {
+    Stopped,
+    /// ted.exe was replaced by a self-update; start the new one.
+    Restart,
+}
+
+/// The token in a previous daemon.url, if it looks like one this daemon created.
+fn previous_token(url_file: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(url_file).ok()?;
+    let token = text.trim().split_once("#token=")?.1;
+    (token.len() == 48 && token.bytes().all(|b| b.is_ascii_hexdigit())).then(|| token.to_string())
 }
 
 /// Best effort; the address is printed and written to daemon.url anyway.
@@ -110,9 +130,18 @@ fn random_token() -> Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-pub async fn run(options: Options) -> Result<()> {
+pub async fn run(options: Options) -> Result<Exit> {
     let port = options.config.daemon.port;
     let settings_path = options.state_dir.join("settings.json");
+    let url_file = options.state_dir.join("daemon.url");
+    let token = match options
+        .keep_session
+        .then(|| previous_token(&url_file))
+        .flatten()
+    {
+        Some(token) => token,
+        None => random_token()?,
+    };
     let settings = Settings::load(&settings_path, &options.config.worklog);
     let app = Arc::new(App {
         settings: Mutex::new(settings),
@@ -124,17 +153,15 @@ pub async fn run(options: Options) -> Result<()> {
         drafts: prs::DraftStore::new(&options.state_dir),
         config: options.config,
         radar_cwd: options.radar_cwd,
-        token: random_token()?,
+        token,
         port,
         worklog_lock: Mutex::new(()),
         scheduler: Mutex::new(SchedulerState::default()),
+        restart: tokio::sync::Notify::new(),
     });
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
-        .await
-        .with_context(|| format!("Cannot listen on 127.0.0.1:{port}"))?;
+    let listener = bind(port).await?;
     let url = format!("http://127.0.0.1:{port}/#token={}", app.token);
     std::fs::create_dir_all(&options.state_dir).ok();
-    let url_file = options.state_dir.join("daemon.url");
     if let Err(error) = std::fs::write(&url_file, &url) {
         eprintln!("Cannot write {}: {error}", url_file.display());
     }
@@ -155,12 +182,92 @@ pub async fn run(options: Options) -> Result<()> {
     }
 
     tokio::spawn(scheduler(Arc::clone(&app)));
-    axum::serve(listener, router(app))
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+    if app.config.update.enabled && crate::selfupdate::current_tag().is_some() {
+        tokio::spawn(updater(Arc::clone(&app)));
+    }
+    let restart = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shutdown = {
+        let app = Arc::clone(&app);
+        let restart = Arc::clone(&restart);
+        async move {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                () = app.restart.notified() => {
+                    restart.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }
+    };
+    axum::serve(listener, router(Arc::clone(&app)))
+        .with_graceful_shutdown(shutdown)
         .await
-        .context("Daemon server failed")
+        .context("Daemon server failed")?;
+    Ok(if restart.load(std::sync::atomic::Ordering::SeqCst) {
+        Exit::Restart
+    } else {
+        Exit::Stopped
+    })
+}
+
+/// After a self-update restart the old process may still hold the port for a moment.
+async fn bind(port: u16) -> Result<tokio::net::TcpListener> {
+    let mut attempt = 0;
+    loop {
+        match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(listener) => return Ok(listener),
+            Err(_) if attempt < 20 => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("Cannot listen on 127.0.0.1:{port}"));
+            }
+        }
+    }
+}
+
+/// Checks for a new release shortly after start and then every `update.interval_hours`.
+/// Installs ted, radar and pist; when ted itself was replaced, waits for running
+/// worklog and git actions, then restarts the daemon.
+async fn updater(app: Arc<App>) {
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let every = Duration::from_secs(u64::from(app.config.update.interval_hours) * 3600);
+    loop {
+        let config = app.config.clone();
+        let result =
+            tokio::task::spawn_blocking(move || crate::update::run(&config, false, false)).await;
+        match result {
+            Ok(Ok(report)) => {
+                for tool in &report.tools {
+                    if tool.result.starts_with("failed") {
+                        eprintln!("Update {}: {}", tool.tool, tool.result);
+                    }
+                }
+                let installed = report.installed();
+                if !installed.is_empty() {
+                    println!("Updated to {}: {}", report.latest, installed.join(", "));
+                    crate::notify::show(
+                        format!("Güncellendi: {}", report.latest),
+                        if report.ted_installed() {
+                            format!("{} kuruldu; TED yeniden başlıyor.", installed.join(", "))
+                        } else {
+                            format!("{} kuruldu.", installed.join(", "))
+                        },
+                    )
+                    .await;
+                }
+                if report.ted_installed() {
+                    let _worklog = app.worklog_lock.lock().await;
+                    let _git = app.git_lock.lock().await;
+                    app.restart.notify_one();
+                    return;
+                }
+            }
+            Ok(Err(error)) => eprintln!("Update check failed: {error:#}"),
+            Err(error) => eprintln!("Update check failed: {error}"),
+        }
+        tokio::time::sleep(every).await;
+    }
 }
 
 pub fn router(app: Arc<App>) -> Router {
@@ -335,6 +442,7 @@ async fn status(State(app): State<Arc<App>>) -> Response {
     let today = worklog::today();
     let draft = app.store.load(&today).ok().flatten();
     Json(json!({
+        "version": crate::selfupdate::version(),
         "today": today,
         "backend": match app.config.worklog.backend {
             crate::config::WorklogBackend::Tempo => "tempo",

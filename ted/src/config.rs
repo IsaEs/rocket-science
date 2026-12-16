@@ -20,6 +20,36 @@ pub struct TedConfig {
     pub compare: crate::compare::CompareConfig,
     #[serde(default)]
     pub prs: crate::prs::PrConfig,
+    #[serde(default)]
+    pub update: UpdateConfig,
+}
+
+/// Self-update of ted and the radar/pist next to it from published releases.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields, default)]
+pub struct UpdateConfig {
+    /// The daemon checks at start and every `interval_hours`, installs new releases
+    /// and restarts itself. Only release builds (with a tag) update themselves.
+    pub enabled: bool,
+    pub interval_hours: u32,
+    /// `owner/repo`; defaults to the repository that published this build.
+    pub repo: Option<String>,
+    /// GitHub or a mirror with the same paths; defaults to https://github.com.
+    pub base: Option<String>,
+    /// Proxy for curl, e.g. http://proxy:8080; otherwise HTTPS_PROXY applies.
+    pub proxy: Option<String>,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_hours: 6,
+            repo: None,
+            base: None,
+            proxy: None,
+        }
+    }
 }
 
 /// Jira list shown by the daemon UI.
@@ -376,6 +406,9 @@ impl TedConfig {
         self.prs.validate()?;
         if self.daemon.port == 0 {
             bail!("daemon.port must not be 0");
+        }
+        if !(1..=168).contains(&self.update.interval_hours) {
+            bail!("update.interval_hours must be between 1 and 168");
         }
         Ok(())
     }

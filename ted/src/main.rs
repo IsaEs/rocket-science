@@ -15,7 +15,7 @@ use ted::{
 };
 
 #[derive(Parser)]
-#[command(version, about)]
+#[command(version = ted::selfupdate::version(), about)]
 struct Cli {
     /// Without a command, TED starts the local UI (same as `ted daemon`).
     #[command(subcommand)]
@@ -96,6 +96,21 @@ enum Command {
         /// Do not open the UI in the browser.
         #[arg(long)]
         no_open: bool,
+        /// Reuse the previous session token (used when restarting after an update).
+        #[arg(long, hide = true)]
+        keep_session: bool,
+    },
+    /// Update ted and the radar/pist next to it from the latest release.
+    Update {
+        /// Defaults like `ted daemon`: ./ted.toml, then ted.toml next to the executable.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Only report whether a new release exists.
+        #[arg(long)]
+        check: bool,
+        /// Also replace a local (untagged) build.
+        #[arg(long)]
+        force: bool,
     },
     /// Prepare, review and send the day's worklog.
     Worklog {
@@ -371,6 +386,7 @@ async fn run() -> Result<()> {
         config: None,
         cwd: PathBuf::from("."),
         no_open: false,
+        keep_session: false,
     });
     match command {
         Command::Config {
@@ -482,19 +498,59 @@ async fn run() -> Result<()> {
             config,
             cwd,
             no_open,
+            keep_session,
         } => {
             let config = match config {
                 Some(path) => path,
                 None => default_config_path()?,
             };
             let (settings, state_dir) = load_config(&config)?;
-            ted::daemon::run(ted::daemon::Options {
+            let exit = ted::daemon::run(ted::daemon::Options {
                 config: settings,
-                radar_cwd: cwd,
+                radar_cwd: cwd.clone(),
                 state_dir,
                 open_browser: !no_open,
+                keep_session,
             })
             .await?;
+            if exit == ted::daemon::Exit::Restart {
+                restart_daemon(&config, &cwd)?;
+            }
+        }
+        Command::Update {
+            config,
+            check,
+            force,
+        } => {
+            let config = match config {
+                Some(path) => path,
+                None => default_config_path()?,
+            };
+            let (settings, _) = load_config(&config)?;
+            let report =
+                tokio::task::spawn_blocking(move || ted::update::run(&settings, check, force))
+                    .await??;
+            println!(
+                "Latest release: {} (this ted: {})",
+                report.latest,
+                report.current.as_deref().unwrap_or("local build")
+            );
+            for tool in &report.tools {
+                println!(
+                    "  {:<6} {:<10} {}",
+                    tool.tool,
+                    tool.result,
+                    tool.path.display()
+                );
+            }
+            if report.current.is_none() && !force && !check {
+                println!(
+                    "Local build: nothing installed. Use `ted update --force` to install the release."
+                );
+            }
+            if report.tools.iter().any(|t| t.result.starts_with("failed")) {
+                anyhow::bail!("Some updates failed");
+            }
         }
         Command::Issues { config, cwd } => {
             let (settings, _) = load_config(&config)?;
@@ -725,6 +781,23 @@ async fn run() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&output)?);
         }
     }
+    Ok(())
+}
+
+/// Starts the freshly installed ted with the same configuration; the browser tab stays
+/// valid because the new daemon reuses the session token.
+fn restart_daemon(config: &std::path::Path, cwd: &std::path::Path) -> Result<()> {
+    let exe = std::env::current_exe()?;
+    println!("Restarting TED after the update...");
+    std::process::Command::new(&exe)
+        .arg("daemon")
+        .arg("--config")
+        .arg(std::path::absolute(config).unwrap_or_else(|_| config.to_path_buf()))
+        .arg("--cwd")
+        .arg(std::path::absolute(cwd).unwrap_or_else(|_| cwd.to_path_buf()))
+        .args(["--no-open", "--keep-session"])
+        .spawn()
+        .with_context(|| format!("Cannot start {}", exe.display()))?;
     Ok(())
 }
 
