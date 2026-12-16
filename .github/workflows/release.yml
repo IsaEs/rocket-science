@@ -1,0 +1,37 @@
+name: release
+
+# Builds radar, ted and pist for Windows and publishes them as one GitHub release.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to create, e.g. v2026.12.16
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  radar:
+    uses: ./.github/workflows/radar.yml
+  ted:
+    uses: ./.github/workflows/ted.yml
+  pist:
+    uses: ./.github/workflows/pist.yml
+
+  publish:
+    needs: [radar, ted, pist]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          ls -l dist
+          gh release create "$TAG" dist/*.exe --target "$GITHUB_SHA" --title "$TAG" --generate-notes

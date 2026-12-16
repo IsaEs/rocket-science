@@ -24,3 +24,8 @@ Yerelde:
 ```sh
 cd radar && cargo build --release --locked
 ```
+
+## Release
+
+Actions sekmesinde **release** workflow'u bir tag ile (ör. `v2026.12.16`) elle başlatılır.
+Üç aracı Windows için derler ve exe'leri tek bir GitHub release'e yükler.
