@@ -156,3 +156,5 @@ details.gate .list { max-height: 260px; overflow: auto; margin-top: 6px; }
 .row.deploy .sub.warn { color: var(--warn); }
 .row.deploy ul.sub { margin: 4px 0 0; padding-left: 18px; }
 .row.deploy .actions { display: flex; gap: 6px; }
+.devpr { border-top: 1px solid var(--line); padding: 6px 0; }
+.devpr .bar { margin: 0; }
