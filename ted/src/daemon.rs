@@ -8,7 +8,7 @@ use crate::{compare, deploy, issues, pr_gate, prs, trace, worklog};
 use anyhow::{Context, Result};
 use axum::{
     Json, Router,
-    extract::{Path as UrlPath, Request, State},
+    extract::{Path as UrlPath, Query, Request, State},
     http::{HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -58,6 +58,13 @@ pub struct App {
     deploy_lock: Mutex<()>,
     /// Signalled after a self-update replaced ted.exe; the server stops and restarts.
     restart: tokio::sync::Notify,
+    /// Last Jira task list, so the Jobs screen can show it before the live lookup returns.
+    issues_cache: Mutex<Option<CachedIssues>>,
+}
+
+struct CachedIssues {
+    tasks: Vec<issues::MainTask>,
+    at: Instant,
 }
 
 /// Switches the user can flip in the UI; defaults come from `[worklog]` and `[pr_gate]`.
@@ -184,6 +191,7 @@ pub async fn run(options: Options) -> Result<Exit> {
         worklog_lock: Mutex::new(()),
         scheduler: Mutex::new(SchedulerState::default()),
         restart: tokio::sync::Notify::new(),
+        issues_cache: Mutex::new(None),
     });
     let listener = bind(port).await?;
     let url = format!("http://127.0.0.1:{port}/#token={}", app.token);
@@ -208,6 +216,13 @@ pub async fn run(options: Options) -> Result<Exit> {
     }
 
     tokio::spawn(scheduler(Arc::clone(&app)));
+    // Warm the Jobs list so the first open of the screen has something to show.
+    tokio::spawn({
+        let app = Arc::clone(&app);
+        async move {
+            let _ = app.refresh_issues().await;
+        }
+    });
     if app.config.pr_gate.has_auto_rules() {
         println!(
             "PR auto-approve checks every {} min while it is on in the UI (now {}).",
@@ -312,6 +327,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/status", get(status))
         .route("/issues", get(list_issues))
         .route("/issues/{key}", get(issue_detail))
+        .route("/issues/{key}/dev", get(issue_dev))
         .route("/worklog/{date}", get(get_draft).put(save_draft))
         .route("/worklog/{date}/prepare", post(prepare_draft))
         .route("/worklog/{date}/send", post(send_draft))
@@ -452,6 +468,15 @@ fn failure(err: anyhow::Error) -> Response {
 impl App {
     fn bridge(&self) -> RadarBridge<'_> {
         RadarBridge::new(&self.config.radar, &self.radar_cwd)
+    }
+
+    async fn refresh_issues(&self) -> Result<Vec<issues::MainTask>> {
+        let tasks = issues::list(&self.bridge(), &self.config.jira).await?;
+        *self.issues_cache.lock().await = Some(CachedIssues {
+            tasks: tasks.clone(),
+            at: Instant::now(),
+        });
+        Ok(tasks)
     }
 }
 
@@ -802,9 +827,48 @@ async fn save_compare_exclusions(
     }
 }
 
-async fn list_issues(State(app): State<Arc<App>>) -> Response {
-    match issues::list(&app.bridge(), &app.config.jira).await {
+/// `?cached=1` answers at once from the last list (`tasks` is null before the first one);
+/// without it the list is fetched live and the cache is refreshed.
+async fn list_issues(
+    State(app): State<Arc<App>>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    if query.get("cached").is_some_and(|v| v == "1") {
+        return match &*app.issues_cache.lock().await {
+            Some(cached) => Json(json!({
+                "tasks": cached.tasks,
+                "age_seconds": cached.at.elapsed().as_secs(),
+            }))
+            .into_response(),
+            None => Json(json!({ "tasks": null })).into_response(),
+        };
+    }
+    match app.refresh_issues().await {
         Ok(tasks) => Json(json!({ "tasks": tasks })).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+/// Pull requests of a task and of the sub-tasks listed in `with` (comma separated).
+async fn issue_dev(
+    State(app): State<Arc<App>>,
+    UrlPath(key): UrlPath<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let mut keys = vec![key];
+    keys.extend(
+        query
+            .get("with")
+            .map(|with| {
+                with.split(',')
+                    .filter(|k| !k.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default(),
+    );
+    match issues::dev(&app.bridge(), &keys).await {
+        Ok(report) => Json(report).into_response(),
         Err(err) => failure(err),
     }
 }

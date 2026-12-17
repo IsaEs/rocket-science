@@ -72,6 +72,7 @@ radar jira create -p PROJ -s "New task" --issue-type Story --fields '{"customfie
 radar jira update PROJ-123 --fields-file fields.json --dry-run
 radar jira worklogs PROJ-123 --from 2026-12-15 --to 2026-12-15
 radar jira commits PROJ-123 --from 2026-12-15 --to 2026-12-15   # Bitbucket commits from Jira's development panel
+radar jira prs PROJ-123   # PRs from Jira's development panel (open, merged, declined)
 radar jira worklog-add PROJ-123 --date 2026-12-15 --start 09:30 --utc-offset +03:00 --time 1h30m --comment "Analysis" --dry-run
 
 # Tempo Timesheets (uses the Jira connection and token)

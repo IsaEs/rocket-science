@@ -61,8 +61,9 @@ repodur; `[update]` ile kapatılabilir, repo/ayna/proxy değiştirilebilir. İnd
 Windows ile gelen `curl.exe` ile yapılır.
 
 `ted daemon`, yalnız `127.0.0.1` üzerinde çalışan yerel bir arayüz açar: basit
-Jira listesi (yalnız ana task'lar, tıklayınca detay ve ana task durumu) ve günlük
-worklog. Her iş günü `run_at` (varsayılan 16:50) saatinde ayarlı task
+Jira listesi (yalnız ana task'lar; son liste önbellekten anında açılır, durumlar
+arkadan güncellenir; tıklayınca detay, ana task durumu ve işe bağlı PR'lar ile her
+PR'ın dosya farkı, `radar >= 0.9` gerekir: `radar jira prs`) ve günlük worklog. Her iş günü `run_at` (varsayılan 16:50) saatinde ayarlı task
 tiplerindeki sub-task'lar Jira'dan çekilir, o günün Bitbucket commit'leriyle
 eşleştirilir, toplantı kaydı eklenir ve gün (varsayılan 8 saat) tam doldurulur.
 Otomatik gönderim ve bildirim arayüzden açılıp kapanabilir; her kayıt
