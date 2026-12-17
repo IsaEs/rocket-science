@@ -469,6 +469,8 @@ enum JiraAction {
         #[arg(long)]
         to: Option<String>,
     },
+    /// Issue'ya bağlı Bitbucket pull request'lerini listeler (Jira development paneli)
+    Prs { key: String },
     /// Issue worklog kayıtlarını listeler
     Worklogs {
         key: String,
@@ -1687,6 +1689,24 @@ async fn execute_cli(
                 JiraAction::User { username } => {
                     let data = jira.user(&username).await?;
                     print_json(&data)?;
+                }
+                JiraAction::Prs { key } => {
+                    let data = jira.issue_prs(&key).await?;
+                    if cli.json {
+                        print_json(&data)?;
+                    } else {
+                        for pr in data["pull_requests"].as_array().into_iter().flatten() {
+                            println!(
+                                "{:<9} | {:<8} | #{:<6} | {} -> {} | {}",
+                                pr["status"].as_str().unwrap_or("-"),
+                                pr["repo"].as_str().unwrap_or("-"),
+                                pr["id"],
+                                pr["from"].as_str().unwrap_or("-"),
+                                pr["to"].as_str().unwrap_or("-"),
+                                pr["title"].as_str().unwrap_or("")
+                            );
+                        }
+                    }
                 }
                 JiraAction::Commits { key, from, to } => {
                     let data = jira
