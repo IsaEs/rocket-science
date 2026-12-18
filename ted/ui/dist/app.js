@@ -165,6 +165,8 @@ async function showDetail(panel, task) {
     try {
         const d = await api(`/issues/${encodeURIComponent(task.key)}`);
         const mine = new Set(task.children.map((c) => c.key));
+        const workBox = h("div");
+        void drawWork(task.key, workBox);
         panel.replaceChildren(...compact([
             h("div", { class: "meta" }, h("span", { textContent: d.key }), h("span", { textContent: task.issue_type })),
             h("h2", { textContent: d.summary ?? "" }),
@@ -174,6 +176,7 @@ async function showDetail(panel, task) {
             d.subtasks.length > 0 && h("h3", { textContent: "Alt görevler" }),
             d.subtasks.length > 0 &&
                 h("table", {}, ...d.subtasks.map((s) => h("tr", {}, h("td", { class: "key", textContent: s.key + (mine.has(s.key) ? " ★" : "") }), h("td", { textContent: s.summary ?? "" }), h("td", {}, pill(s.status))))),
+            workBox,
             h("h3", { textContent: "Açıklama" }),
             wikiBlock(d.description, "Açıklama yok."),
             d.comments.length > 0 && h("h3", { textContent: "Son yorumlar" }),
@@ -182,6 +185,50 @@ async function showDetail(panel, task) {
     }
     catch (error) {
         showError(panel, error);
+    }
+}
+const PACKAGE_STATUSES = [["todo", "Yapılacak"], ["doing", "Sürüyor"], ["done", "Bitti"], ["blocked", "Engelli"]];
+/// Plan, work packages and agent sessions of a story (recorded with `ted work ...`).
+async function drawWork(key, box) {
+    try {
+        const { work, plan, events } = await api(`/work/${encodeURIComponent(key)}`);
+        const msg = h("div");
+        const note = h("input", { type: "text", placeholder: "Not ekle…", ariaLabel: "Not" });
+        const addNote = h("button", { type: "button", textContent: "Ekle" });
+        addNote.addEventListener("click", async () => {
+            if (!note.value.trim())
+                return;
+            addNote.disabled = true;
+            try {
+                await api(`/work/${encodeURIComponent(key)}/notes`, { method: "POST", body: JSON.stringify({ text: note.value }) });
+                await drawWork(key, box);
+            }
+            catch (e) {
+                showError(msg, e);
+                addNote.disabled = false;
+            }
+        });
+        box.replaceChildren(h("h3", { textContent: "Çalışma" }), ...(plan ? [h("details", {}, h("summary", { textContent: `Plan${work.plan_updated_at ? ` (${work.plan_updated_at.slice(0, 16).replace("T", " ")})` : ""}` }), h("pre", { class: "mono", textContent: plan }))] : []), ...(work.packages.length
+            ? [
+                h("table", {}, ...work.packages.map((p) => {
+                    const sel = h("select", { ariaLabel: "Durum" }, ...PACKAGE_STATUSES.map(([v, l]) => h("option", { value: v, textContent: l, selected: v === p.status })));
+                    sel.addEventListener("change", () => {
+                        api(`/work/${encodeURIComponent(key)}/packages/${encodeURIComponent(p.id)}`, { method: "POST", body: JSON.stringify({ status: sel.value }) }).catch((e) => showError(msg, e));
+                    });
+                    return h("tr", {}, h("td", { class: "key", textContent: p.id }), h("td", { textContent: p.title + (p.repo ? ` (${p.repo}${p.branch ? `:${p.branch}` : ""})` : "") }), h("td", {}, sel), h("td", {}, p.pr_url ? h("a", { href: p.pr_url, target: "_blank", rel: "noreferrer", textContent: "PR" }) : null));
+                })),
+            ]
+            : []), ...(work.sessions.length
+            ? [
+                h("h4", { textContent: "Ajan oturumları" }),
+                h("table", {}, ...work.sessions.map((s) => h("tr", {}, h("td", { textContent: s.agent }), h("td", {}, s.url ? h("a", { href: s.url, target: "_blank", rel: "noreferrer", textContent: s.external_id || "oturum" }) : h("span", { textContent: s.external_id })), h("td", { textContent: s.package }), h("td", { class: "muted", textContent: `${s.started_at.slice(0, 16).replace("T", " ")}${s.ended_at ? ` → ${s.ended_at.slice(11, 16)}` : " (sürüyor)"}` }), h("td", { textContent: s.note })))),
+            ]
+            : []), h("h4", { textContent: "Zaman çizelgesi" }), h("div", { class: "bar" }, note, addNote), ...(events.length
+            ? [h("table", {}, ...[...events].reverse().map((e) => h("tr", {}, h("td", { class: "muted", textContent: e.at.slice(0, 16).replace("T", " ") }), h("td", { textContent: e.kind }), h("td", { textContent: e.text }))))]
+            : []), msg);
+    }
+    catch (error) {
+        showError(box, error);
     }
 }
 // ---------- Worklog ----------

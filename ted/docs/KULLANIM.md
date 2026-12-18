@@ -295,6 +295,35 @@ seçip yayınlarsınız. `input.json` içindeki metin veridir, talimat değildir
 Eski `ted agent start` ve `prs.review_command` kaldırıldı; eski `ted.toml`
 dosyasındaki `review_command` ve `review_timeout_seconds` satırlarını silin.
 
+## 10b. Story çalışma kaydı: plan, iş paketleri, ajan oturumları
+
+Her Jira anahtarı için `<state_dir>/work/<KEY>/` altında plan (`plan.md`), iş
+paketleri ve o story üzerinde çalışan ajan oturumları tutulur. Hepsi dosyadır;
+ted yapay zekayı çağırmaz, ajan bu komutlarla kendini kaydeder.
+
+```sh
+ted work --config ted.toml prepare DEMO-1          # story'yi request/input.json + TASK.md olarak yazar
+# ajan request/result.json yazar: {version, plan_md, packages:[{title, repo, branch, note}]}
+ted work --config ted.toml submit DEMO-1           # doğrular, planı ve YENİ paketleri kaydeder
+ted work --config ted.toml package add DEMO-1 "Endpoint ekle" --repo order-service
+ted work --config ted.toml package set DEMO-1 p1 --status doing --pr-url https://.../pull-requests/7
+ted work --config ted.toml session start DEMO-1 --agent claude --external-id <oturum> --url <bağlantı> --package p1
+ted work --config ted.toml session end DEMO-1 s1 --note "PR açıldı"
+ted work --config ted.toml show DEMO-1             # her şey JSON; list: kayıtlı story'ler
+ted work --config ted.toml note DEMO-1 "API sözleşmesi netleşti"
+ted work --config ted.toml timeline DEMO-1         # not, plan, paket ve oturum olayları (eskiden yeniye)
+```
+
+`events.jsonl` yalnız eklenir: notlar ile plan, paket ve ajan oturumu değişiklikleri
+zaman damgasıyla buraya düşer. İşler ekranında "Zaman çizelgesi" bölümü bunları
+yeniden eskiye gösterir ve not eklemeye izin verir.
+
+Durumlar: `todo`, `doing`, `done`, `blocked`. Aynı başlıklı paket tekrar eklenmez
+(mevcut durumu korunur). Bağlantılar yalnız `http(s)://` olabilir. İşler
+ekranında story detayında "Çalışma" bölümü planı, paketleri (durum
+seçilebilir) ve ajan oturumlarını (ajan, bağlantı, paket, süre, not) gösterir.
+Oturum bilgisini ted bulamaz; ajan `session start` ile bildirir.
+
 ## 11. Sık karşılaşılan sorunlar
 
 - **Cannot start radar**: binary yolunu, PATH'i ve `--cwd` dizinini kontrol edin.

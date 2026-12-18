@@ -19,5 +19,6 @@ pub mod sessions;
 pub mod story;
 pub mod trace;
 pub mod update;
+pub mod work;
 pub mod workflow;
 pub mod worklog;

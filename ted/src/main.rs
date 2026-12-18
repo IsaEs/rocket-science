@@ -84,6 +84,16 @@ enum Command {
         #[command(subcommand)]
         command: AgentCommand,
     },
+    /// Per-story plan, work packages and agent session log.
+    Work {
+        #[arg(long)]
+        config: PathBuf,
+        /// Directory from which radar resolves its settings.
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        #[command(subcommand)]
+        command: WorkCommand,
+    },
     /// PR review drafts as a file-based task for an outside agent.
     Review {
         #[arg(long)]
@@ -461,6 +471,82 @@ enum AgentCommand {
     Tasks {
         #[arg(long)]
         config: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum WorkCommand {
+    /// Stories that have work records.
+    List,
+    /// Plan, packages and agent sessions of one story (JSON).
+    Show { key: String },
+    /// Write the story and TASK.md for an agent to plan it; prints the folder.
+    Prepare { key: String },
+    /// Validate request/result.json; stores the plan and adds new packages.
+    Submit { key: String },
+    /// Add a note to the story's timeline.
+    Note { key: String, text: String },
+    /// The story's timeline (notes, plan, package and session changes), oldest first.
+    Timeline { key: String },
+    /// Work packages.
+    Package {
+        #[command(subcommand)]
+        command: PackageCommand,
+    },
+    /// Agent sessions that worked on the story.
+    Session {
+        #[command(subcommand)]
+        command: SessionCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum PackageCommand {
+    Add {
+        key: String,
+        title: String,
+        #[arg(long, default_value = "")]
+        repo: String,
+        #[arg(long, default_value = "")]
+        branch: String,
+    },
+    Set {
+        key: String,
+        id: String,
+        /// todo, doing, done or blocked.
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        pr_url: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum SessionCommand {
+    /// Record that an agent session started on the story; prints the session id.
+    Start {
+        key: String,
+        #[arg(long)]
+        agent: String,
+        /// The agent's own session id or name.
+        #[arg(long, default_value = "")]
+        external_id: String,
+        /// Link to the session.
+        #[arg(long, default_value = "")]
+        url: String,
+        /// Package id (p1, p2, ...) the session works on.
+        #[arg(long, default_value = "")]
+        package: String,
+        #[arg(long, default_value = "")]
+        note: String,
+    },
+    End {
+        key: String,
+        id: String,
+        #[arg(long)]
+        note: Option<String>,
     },
 }
 
@@ -959,6 +1045,96 @@ async fn run() -> Result<()> {
                 })
                 .collect();
             println!("{}", serde_json::to_string_pretty(&waiting)?);
+        }
+        Command::Work {
+            config,
+            cwd,
+            command,
+        } => {
+            let (settings, state_dir) = load_config(&config)?;
+            let store = ted::work::Store::new(&state_dir);
+            let print = |work: &ted::work::Work| -> Result<()> {
+                println!("{}", serde_json::to_string_pretty(work)?);
+                Ok(())
+            };
+            match command {
+                WorkCommand::List => println!("{}", serde_json::to_string_pretty(&store.keys()?)?),
+                WorkCommand::Show { key } => {
+                    let mut value = serde_json::to_value(store.load(&key)?)?;
+                    value["plan_file"] = store
+                        .dir(&key)?
+                        .join("plan.md")
+                        .display()
+                        .to_string()
+                        .into();
+                    println!("{}", serde_json::to_string_pretty(&value)?);
+                }
+                WorkCommand::Note { key, text } => store.add_note(&key, &text)?,
+                WorkCommand::Timeline { key } => {
+                    for e in store.timeline(&key)? {
+                        println!(
+                            "{}  {:<8} {}",
+                            e.at.chars().take(16).collect::<String>().replace('T', " "),
+                            e.kind,
+                            e.text
+                        );
+                    }
+                }
+                WorkCommand::Prepare { key } => {
+                    let dir = store
+                        .prepare(&RadarBridge::new(&settings.radar, &cwd), &key)
+                        .await?;
+                    println!("Folder: {}", dir.display());
+                    println!("Task:   {}", dir.join("TASK.md").display());
+                }
+                WorkCommand::Submit { key } => {
+                    let work = store.submit(&key)?;
+                    println!("Plan stored; {} package(s).", work.packages.len());
+                }
+                WorkCommand::Package {
+                    command:
+                        PackageCommand::Add {
+                            key,
+                            title,
+                            repo,
+                            branch,
+                        },
+                } => print(&store.add_package(&key, &title, &repo, &branch)?)?,
+                WorkCommand::Package {
+                    command:
+                        PackageCommand::Set {
+                            key,
+                            id,
+                            status,
+                            pr_url,
+                            note,
+                        },
+                } => print(&store.set_package(
+                    &key,
+                    &id,
+                    status.as_deref(),
+                    pr_url.as_deref(),
+                    note.as_deref(),
+                )?)?,
+                WorkCommand::Session {
+                    command:
+                        SessionCommand::Start {
+                            key,
+                            agent,
+                            external_id,
+                            url,
+                            package,
+                            note,
+                        },
+                } => {
+                    let (_, id) =
+                        store.start_session(&key, &agent, &external_id, &url, &package, &note)?;
+                    println!("{id}");
+                }
+                WorkCommand::Session {
+                    command: SessionCommand::End { key, id, note },
+                } => print(&store.end_session(&key, &id, note.as_deref())?)?,
+            }
         }
         Command::Review {
             config,
