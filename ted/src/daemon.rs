@@ -1425,7 +1425,14 @@ async fn prepare_draft(State(app): State<Arc<App>>, UrlPath(date): UrlPath<Strin
         Err(err) => return error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
         _ => {}
     }
-    let draft = match worklog::prepare(&app.bridge(), &app.config.worklog, &date).await {
+    let draft = match worklog::prepare(
+        &app.bridge(),
+        &app.config.worklog,
+        &app.store.commit_cache(),
+        &date,
+    )
+    .await
+    {
         Ok(draft) => draft,
         Err(err) => return failure(err),
     };
@@ -1693,7 +1700,13 @@ async fn run_day(app: &App, today: &str, auto_send: bool) -> Result<String> {
     let mut draft = match app.store.load(today)? {
         Some(draft) => draft,
         None => {
-            let draft = worklog::prepare(&app.bridge(), &app.config.worklog, today).await?;
+            let draft = worklog::prepare(
+                &app.bridge(),
+                &app.config.worklog,
+                &app.store.commit_cache(),
+                today,
+            )
+            .await?;
             app.store.save(&draft)?;
             draft
         }

@@ -92,10 +92,58 @@ pub struct Store {
     dir: PathBuf,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedLookup {
+    fetched_at: i64,
+    data: serde_json::Value,
+}
+
+/// Per-day cache of Jira commit lookups (`<state>/worklog/commits-<date>.json`).
+pub struct CommitCache {
+    dir: PathBuf,
+}
+
+impl CommitCache {
+    fn path(&self, date: &str) -> PathBuf {
+        self.dir.join(format!("commits-{date}.json"))
+    }
+
+    /// A missing or damaged file is just an empty cache.
+    fn load(&self, date: &str) -> std::collections::HashMap<String, CachedLookup> {
+        std::fs::read_to_string(self.path(date))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(
+        &self,
+        date: &str,
+        lookups: &std::collections::HashMap<String, CachedLookup>,
+    ) -> Result<()> {
+        if !valid_date(date) {
+            bail!("Date must be a valid YYYY-MM-DD day");
+        }
+        std::fs::create_dir_all(&self.dir)
+            .with_context(|| format!("Cannot create {}", self.dir.display()))?;
+        let path = self.path(date);
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec(lookups)?)
+            .with_context(|| format!("Cannot write {}", tmp.display()))?;
+        std::fs::rename(&tmp, &path).with_context(|| format!("Cannot write {}", path.display()))
+    }
+}
+
 impl Store {
     pub fn new(state_dir: &Path) -> Self {
         Self {
             dir: state_dir.join("worklog"),
+        }
+    }
+
+    pub fn commit_cache(&self) -> CommitCache {
+        CommitCache {
+            dir: self.dir.clone(),
         }
     }
 
@@ -231,7 +279,12 @@ pub fn allocate(
 
 /// Fetches worklog-able issues (configured types) from Jira, matches them to the
 /// day's commits, and fills the workday: meeting first, then the related issues.
-pub async fn prepare(bridge: &RadarBridge<'_>, cfg: &WorklogConfig, date: &str) -> Result<Draft> {
+pub async fn prepare(
+    bridge: &RadarBridge<'_>,
+    cfg: &WorklogConfig,
+    cache: &CommitCache,
+    date: &str,
+) -> Result<Draft> {
     let day = NaiveDate::parse_from_str(date, "%Y-%m-%d").context("Date must use YYYY-MM-DD")?;
     let mut warnings = Vec::new();
 
@@ -255,39 +308,81 @@ pub async fn prepare(bridge: &RadarBridge<'_>, cfg: &WorklogConfig, date: &str) 
             ));
             keys.truncate(MAX_COMMIT_LOOKUPS);
         }
-        let lookup = |key: String| async move {
-            let result = bridge
-                .read(ReadRequest::JiraCommits {
-                    key: &key,
-                    from: date,
-                    to: date,
-                })
-                .await;
-            (key, result)
-        };
-        let lookups = futures_util::stream::iter(keys.into_iter().map(lookup))
-            .buffer_unordered(COMMIT_LOOKUP_PARALLELISM)
-            .collect::<Vec<_>>()
-            .await;
-        // Parallel bursts can trip Jira rate limits; give each failed issue one calm retry.
+        // Lookups are cached per issue and day: a finished day never changes, today's
+        // lookups stay valid for a few minutes. Only the misses reach Jira.
+        let mut stored = cache.load(date);
+        let now = chrono::Utc::now().timestamp();
+        let past_day = day < Local::now().date_naive();
         let mut results = Vec::new();
-        let mut retry = Vec::new();
-        for (key, result) in lookups {
-            match result {
-                Ok(data) => results.push((key, data)),
-                Err(_) => retry.push(key),
+        let mut missing = Vec::new();
+        for key in keys {
+            match stored.get(&key) {
+                Some(hit) if past_day || now - hit.fetched_at < TODAY_CACHE_SECONDS => {
+                    results.push((key, hit.data.clone()));
+                }
+                _ => missing.push(key),
             }
         }
+        let rate_limited = std::sync::atomic::AtomicBool::new(false);
+        let lookups = futures_util::stream::iter(missing.into_iter().map(|key| {
+            let rate_limited = &rate_limited;
+            async move {
+                // After a rate limit, hammering on only makes it worse; skip the rest.
+                if rate_limited.load(std::sync::atomic::Ordering::Relaxed) {
+                    return (key, None);
+                }
+                let result = bridge
+                    .read(ReadRequest::JiraCommits {
+                        key: &key,
+                        from: date,
+                        to: date,
+                    })
+                    .await;
+                if let Err(error) = &result
+                    && format!("{error:#}").contains("429")
+                {
+                    rate_limited.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                (key, Some(result))
+            }
+        }))
+        .buffer_unordered(COMMIT_LOOKUP_PARALLELISM)
+        .collect::<Vec<_>>()
+        .await;
         let mut failed = 0;
+        let mut skipped = 0;
         let mut first_error = None;
-        for key in retry {
-            match lookup(key.clone()).await.1 {
-                Ok(data) => results.push((key, data)),
-                Err(error) => {
+        for (key, result) in lookups {
+            match result {
+                Some(Ok(data)) => {
+                    stored.insert(
+                        key.clone(),
+                        CachedLookup {
+                            fetched_at: now,
+                            data: data.clone(),
+                        },
+                    );
+                    results.push((key, data));
+                }
+                Some(Err(error)) => {
                     failed += 1;
                     first_error.get_or_insert_with(|| format!("{key}: {error:#}"));
                 }
+                None => skipped += 1,
             }
+        }
+        if let Err(error) = cache.save(date, &stored) {
+            warnings.push(format!("Commit cache could not be saved: {error:#}"));
+        }
+        if let Some(error) = first_error {
+            warnings.push(format!(
+                "Commits could not be read for {failed} issue(s); first error: {error}"
+            ));
+        }
+        if skipped > 0 {
+            warnings.push(format!(
+                "Jira rate limit hit; {skipped} issue(s) were not checked for commits. Prepare again in a minute: the ones already read are cached"
+            ));
         }
         for (key, data) in results {
             let commits: Vec<(String, String)> = data["commits"]
@@ -303,11 +398,6 @@ pub async fn prepare(bridge: &RadarBridge<'_>, cfg: &WorklogConfig, date: &str) 
                 })
                 .collect();
             credit(&mut candidates, &key, &commits);
-        }
-        if let Some(error) = first_error {
-            warnings.push(format!(
-                "Commits could not be read for {failed} issue(s); first error: {error}"
-            ));
         }
     }
 
@@ -401,7 +491,10 @@ pub async fn prepare(bridge: &RadarBridge<'_>, cfg: &WorklogConfig, date: &str) 
 }
 
 const MAX_COMMIT_LOOKUPS: usize = 60;
-const COMMIT_LOOKUP_PARALLELISM: usize = 6;
+/// Jira rate-limits bursts, so look commits up two at a time.
+const COMMIT_LOOKUP_PARALLELISM: usize = 2;
+/// How long today's commit lookups are reused.
+const TODAY_CACHE_SECONDS: i64 = 600;
 
 fn entry(c: Candidate, minutes: u32, comment: String, meeting: bool) -> Entry {
     Entry {
@@ -1046,5 +1139,26 @@ mod tests {
             ]
         );
         assert_eq!(list[1].summary, "Later");
+    }
+
+    #[test]
+    fn commit_cache_roundtrips_and_ignores_damaged_files() {
+        let dir = std::env::temp_dir().join(format!("ted-commit-cache-{}", std::process::id()));
+        let cache = Store::new(&dir).commit_cache();
+        assert!(cache.load("2026-12-15").is_empty());
+        let mut lookups = std::collections::HashMap::new();
+        lookups.insert(
+            "A-1".to_string(),
+            CachedLookup {
+                fetched_at: 7,
+                data: serde_json::json!({"commits": []}),
+            },
+        );
+        cache.save("2026-12-15", &lookups).unwrap();
+        assert_eq!(cache.load("2026-12-15")["A-1"].fetched_at, 7);
+        std::fs::write(cache.path("2026-12-16"), "not json").unwrap();
+        assert!(cache.load("2026-12-16").is_empty());
+        assert!(cache.save("nope", &lookups).is_err());
+        std::fs::remove_dir_all(dir).ok();
     }
 }
