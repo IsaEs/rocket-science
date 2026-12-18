@@ -2018,7 +2018,9 @@ async function drawHistory(body) {
     }
     const message = h("div");
     body.replaceChildren(message, h("table", {}, h("thead", {}, h("tr", {}, ...["Zaman", "Servis", "Yön", "Anahtarlar", "Dosya", ""].map((t) => h("th", { textContent: t })))), h("tbody", {}, ...list.map((e) => {
-        const undo = h("button", { type: "button", textContent: e.undone ? "Geri alındı" : "Geri al", disabled: e.undone });
+        // Writes to one file are undone newest first.
+        const newer = list.some((x) => x.file === e.file && !x.undone && x.id !== e.id && x.at > e.at);
+        const undo = h("button", { type: "button", textContent: e.undone ? "Geri alındı" : "Geri al", disabled: e.undone || newer, title: newer ? "Bu dosyada daha yeni bir işlem var; önce onu geri alın" : "" });
         undo.addEventListener("click", async () => {
             undo.disabled = true;
             try {
@@ -2028,10 +2030,11 @@ async function drawHistory(body) {
             }
             catch (error) {
                 showError(message, error);
+                message.scrollIntoView({ block: "center" });
                 undo.disabled = false;
             }
         });
-        return h("tr", { class: e.undone ? "muted" : "" }, h("td", { class: "nowrap", textContent: e.at.slice(0, 19).replace("T", " ") }), h("td", { textContent: e.service }), h("td", { class: "nowrap", textContent: `${envLabel(cmp.overview, e.from)} → ${envLabel(cmp.overview, e.to)}` }), h("td", {}, ...e.keys.map((k) => h("div", { class: "mono small", textContent: `${k.action === "deleted" ? "− " : ""}${k.key}${k.edited ? " (düzenlendi)" : ""}` }))), h("td", { class: "mono small path", textContent: e.file, title: e.file }), h("td", {}, undo));
+        return h("tr", { class: e.undone ? "muted" : "" }, h("td", { class: "nowrap", textContent: e.at.slice(0, 19).replace("T", " ") }), h("td", { textContent: e.service }), h("td", { class: "nowrap", textContent: `${envLabel(cmp.overview, e.from)} → ${envLabel(cmp.overview, e.to)}` }), h("td", {}, ...(e.keys.length ? e.keys.map((k) => h("div", { class: "mono small", textContent: `${k.action === "deleted" ? "− " : ""}${k.key}${k.edited ? " (düzenlendi)" : ""}` })) : [h("div", { class: "muted small", textContent: "satır görünümünden kayıt" })])), h("td", { class: "mono small path", textContent: e.file, title: e.file }), h("td", {}, undo));
     }))));
 }
 async function drawExclusions(body) {
