@@ -799,6 +799,7 @@ async fn run() -> Result<()> {
             let (settings, state_dir) = load_config(&config)?;
             let exit = ted::daemon::run(ted::daemon::Options {
                 config: settings,
+                config_path: config.clone(),
                 radar_cwd: cwd.clone(),
                 state_dir,
                 open_browser: !no_open,

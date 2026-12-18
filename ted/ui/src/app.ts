@@ -3074,7 +3074,7 @@ async function renderJenkins(): Promise<void> {
 
 function show(name: string): void {
   document.querySelectorAll<HTMLButtonElement>("button.tab").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
-  const views: Record<string, () => Promise<void>> = { deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, trace: renderTrace, analyzer: renderAnalyzer, compare: renderCompare, prs: renderPrs };
+  const views: Record<string, () => Promise<void>> = { deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, trace: renderTrace, analyzer: renderAnalyzer, compare: renderCompare, prs: renderPrs, config: renderConfig };
   void (views[name] ?? renderIssues)();
 }
 
@@ -3759,4 +3759,99 @@ function wikiInline(text: string): Node[] {
   }
   if (last < source.length) out.push(plain(source.slice(last)));
   return out;
+}
+
+// ---------- Settings (ted.toml editor) ----------
+// The file is edited as text so comments survive; the daemon validates before writing
+// and keeps a backup of the previous file.
+
+type ConfigFile = { path: string; text: string; sections: string[] };
+type ConfigSaved = { saved: boolean; restarting: boolean; backup: string | null; sections: string[] };
+
+async function renderConfig(): Promise<void> {
+  view.replaceChildren(h("p", { class: "muted", textContent: "Yükleniyor…" }));
+  let file: ConfigFile;
+  try {
+    file = await api<ConfigFile>("/config");
+  } catch (error) {
+    showError(view, error);
+    return;
+  }
+  let saved = file.text;
+  const editor = h("textarea", { spellcheck: false });
+  editor.value = file.text;
+  editor.rows = 32;
+  editor.style.fontFamily = "ui-monospace, monospace";
+  editor.style.whiteSpace = "pre";
+  const msg = h("p", { class: "muted small" });
+  const jump = h("select", {});
+  const fillSections = (sections: string[]) => {
+    jump.replaceChildren(h("option", { value: "", textContent: "Bölüme git…" }), ...sections.map((s) => h("option", { value: s, textContent: s })));
+  };
+  fillSections(file.sections);
+  jump.addEventListener("change", () => {
+    const name = jump.value;
+    if (!name) return;
+    const match = new RegExp(`^\\[\\[?${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[\\].]`, "m").exec(editor.value);
+    if (match) {
+      editor.focus();
+      editor.setSelectionRange(match.index, match.index);
+      const line = editor.value.slice(0, match.index).split("\n").length - 1;
+      editor.scrollTop = Math.max(0, line * 19 - 40);
+    }
+    jump.value = "";
+  });
+  const say = (text: string, cls = "muted small") => {
+    msg.className = cls;
+    msg.textContent = text;
+  };
+  const check = h("button", { type: "button", textContent: "Doğrula" });
+  const save = h("button", { type: "button", class: "primary", textContent: "Kaydet" });
+  const saveRestart = h("button", { type: "button", textContent: "Kaydet ve yeniden başlat" });
+  const reload = h("button", { type: "button", class: "ghost", textContent: "Diskten yeniden yükle" });
+  const buttons = [check, save, saveRestart, reload];
+  const busy = (on: boolean) => buttons.forEach((b) => (b.disabled = on));
+  const fail = (error: unknown) => say(error instanceof Error ? error.message : String(error), "error");
+  const body = (restart: boolean) => JSON.stringify({ text: editor.value, restart });
+
+  check.addEventListener("click", async () => {
+    busy(true);
+    try {
+      const r = await api<{ sections: string[] }>("/config/validate", { method: "POST", body: body(false) });
+      fillSections(r.sections);
+      say("Geçerli.", "ok small");
+    } catch (error) {
+      fail(error);
+    }
+    busy(false);
+  });
+  const doSave = async (restart: boolean) => {
+    busy(true);
+    try {
+      const r = await api<ConfigSaved>("/config", { method: "PUT", body: body(restart) });
+      saved = editor.value;
+      fillSections(r.sections);
+      say(
+        `Kaydedildi${r.backup ? ` (yedek: ${r.backup})` : ""}. ${r.restarting ? "Daemon yeniden başlıyor; sayfayı birkaç saniye sonra yenileyin." : "Değişiklikler daemon yeniden başlatılınca geçerli olur."}`,
+        "ok small",
+      );
+    } catch (error) {
+      fail(error);
+    }
+    busy(false);
+  };
+  save.addEventListener("click", () => void doSave(false));
+  saveRestart.addEventListener("click", () => void doSave(true));
+  reload.addEventListener("click", () => {
+    if (editor.value !== saved && !confirm("Kaydedilmemiş değişiklikler silinsin mi?")) return;
+    void renderConfig();
+  });
+  editor.addEventListener("input", () => say(editor.value === saved ? "" : "Kaydedilmemiş değişiklik var."));
+
+  view.replaceChildren(
+    h("div", { class: "bar" }, h("strong", { textContent: "ted.toml" }), h("span", { class: "muted small", textContent: file.path }), h("span", { class: "grow" }), jump, check, save, saveRestart, reload),
+    msg,
+    editor,
+    h("p", { class: "muted small", textContent: "Yorumlar korunur. Kaydetmeden önce dosya doğrulanır; geçersizse yazılmaz. Önceki hâl config-backups/ klasörüne yedeklenir (son 10)." }),
+  );
 }

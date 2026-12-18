@@ -38,6 +38,7 @@ const RETRY_AFTER: Duration = Duration::from_secs(600);
 
 pub struct App {
     config: TedConfig,
+    config_path: PathBuf,
     /// Directory from which radar resolves its settings.
     radar_cwd: PathBuf,
     store: worklog::Store,
@@ -134,6 +135,8 @@ struct SchedulerState {
 
 pub struct Options {
     pub config: TedConfig,
+    /// The ted.toml this daemon was started from (edited by the settings screen).
+    pub config_path: PathBuf,
     pub radar_cwd: PathBuf,
     pub state_dir: PathBuf,
     /// Open the tokenised UI address in the default browser after start.
@@ -217,6 +220,7 @@ pub async fn run(options: Options) -> Result<Exit> {
         jenkins_store: jenkins::Store::new(&options.state_dir),
         jenkins_lock: Mutex::new(()),
         config: options.config,
+        config_path: options.config_path,
         radar_cwd: options.radar_cwd,
         token,
         port,
@@ -396,6 +400,8 @@ pub fn router(app: Arc<App>) -> Router {
         )
         .route("/sessions/{date}/{id}/apply", post(apply_session))
         .route("/settings", get(get_settings).put(put_settings))
+        .route("/config", get(get_config).put(put_config))
+        .route("/config/validate", post(validate_config))
         .route("/deploy", get(deploy_state))
         .route("/deploy/refresh", post(deploy_refresh))
         .route("/deploy/{env}/{key}", post(deploy_now))
@@ -554,6 +560,50 @@ fn failure(err: anyhow::Error) -> Response {
 impl App {
     fn bridge(&self) -> RadarBridge<'_> {
         RadarBridge::new(&self.config.radar, &self.radar_cwd)
+    }
+}
+
+async fn get_config(State(app): State<Arc<App>>) -> Response {
+    match crate::config_edit::load(&app.config_path) {
+        Ok(loaded) => Json(loaded).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct ConfigBody {
+    text: String,
+    #[serde(default)]
+    restart: bool,
+}
+
+async fn validate_config(Json(body): Json<ConfigBody>) -> Response {
+    match crate::config_edit::validate_text(&body.text) {
+        Ok(()) => Json(json!({ "ok": true, "sections": crate::config_edit::sections(&body.text) }))
+            .into_response(),
+        Err(err) => error(StatusCode::UNPROCESSABLE_ENTITY, &format!("{err:#}")),
+    }
+}
+
+async fn put_config(State(app): State<Arc<App>>, Json(body): Json<ConfigBody>) -> Response {
+    let _guard = app.git_lock.lock().await;
+    if let Err(err) = crate::config_edit::validate_text(&body.text) {
+        return error(StatusCode::UNPROCESSABLE_ENTITY, &format!("{err:#}"));
+    }
+    match crate::config_edit::save(&app.config_path, &body.text) {
+        Ok(backup) => {
+            if body.restart {
+                app.restart.notify_one();
+            }
+            Json(json!({
+                "saved": true,
+                "restarting": body.restart,
+                "backup": backup.map(|b| b.display().to_string()),
+                "sections": crate::config_edit::sections(&body.text),
+            }))
+            .into_response()
+        }
+        Err(err) => failure(err),
     }
 }
 
