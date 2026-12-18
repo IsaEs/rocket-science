@@ -237,6 +237,12 @@ pub async fn prepare(bridge: &RadarBridge<'_>, cfg: &WorklogConfig, date: &str) 
 
     let mut candidates = jira_candidates(bridge, cfg, date, &mut warnings).await?;
     let meeting = pick_meeting(cfg, &mut candidates, &mut warnings);
+    // Other issues of the meeting type only joined the search for the meeting entry.
+    candidates.retain(|c| {
+        cfg.issue_types
+            .iter()
+            .any(|t| t.trim().eq_ignore_ascii_case(c.issue_type.trim()))
+    });
 
     if cfg.bitbucket_commits {
         let mut keys: Vec<String> = candidates.iter().map(|c| c.key.clone()).collect();
@@ -249,7 +255,7 @@ pub async fn prepare(bridge: &RadarBridge<'_>, cfg: &WorklogConfig, date: &str) 
             ));
             keys.truncate(MAX_COMMIT_LOOKUPS);
         }
-        let lookups = futures_util::stream::iter(keys.into_iter().map(|key| async move {
+        let lookup = |key: String| async move {
             let result = bridge
                 .read(ReadRequest::JiraCommits {
                     key: &key,
@@ -258,33 +264,50 @@ pub async fn prepare(bridge: &RadarBridge<'_>, cfg: &WorklogConfig, date: &str) 
                 })
                 .await;
             (key, result)
-        }))
-        .buffer_unordered(COMMIT_LOOKUP_PARALLELISM)
-        .collect::<Vec<_>>()
-        .await;
-        let mut failed = 0;
+        };
+        let lookups = futures_util::stream::iter(keys.into_iter().map(lookup))
+            .buffer_unordered(COMMIT_LOOKUP_PARALLELISM)
+            .collect::<Vec<_>>()
+            .await;
+        // Parallel bursts can trip Jira rate limits; give each failed issue one calm retry.
+        let mut results = Vec::new();
+        let mut retry = Vec::new();
         for (key, result) in lookups {
             match result {
-                Ok(data) => {
-                    let commits: Vec<(String, String)> = data["commits"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter(|c| authored_by(c, &cfg.commit_authors))
-                        .map(|c| {
-                            (
-                                c["id"].as_str().unwrap_or("").to_string(),
-                                c["message"].as_str().unwrap_or("").to_string(),
-                            )
-                        })
-                        .collect();
-                    credit(&mut candidates, &key, &commits);
-                }
-                Err(_) => failed += 1,
+                Ok(data) => results.push((key, data)),
+                Err(_) => retry.push(key),
             }
         }
-        if failed > 0 {
-            warnings.push(format!("Commits could not be read for {failed} issue(s)"));
+        let mut failed = 0;
+        let mut first_error = None;
+        for key in retry {
+            match lookup(key.clone()).await.1 {
+                Ok(data) => results.push((key, data)),
+                Err(error) => {
+                    failed += 1;
+                    first_error.get_or_insert_with(|| format!("{key}: {error:#}"));
+                }
+            }
+        }
+        for (key, data) in results {
+            let commits: Vec<(String, String)> = data["commits"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|c| authored_by(c, &cfg.commit_authors))
+                .map(|c| {
+                    (
+                        c["id"].as_str().unwrap_or("").to_string(),
+                        c["message"].as_str().unwrap_or("").to_string(),
+                    )
+                })
+                .collect();
+            credit(&mut candidates, &key, &commits);
+        }
+        if let Some(error) = first_error {
+            warnings.push(format!(
+                "Commits could not be read for {failed} issue(s); first error: {error}"
+            ));
         }
     }
 
@@ -398,10 +421,25 @@ fn entry(c: Candidate, minutes: u32, comment: String, meeting: bool) -> Entry {
     }
 }
 
+/// Types to fetch: the worklog types plus the meeting issue type, so the meeting
+/// issue is found even when its type is not an ordinary worklog type.
+fn fetched_types(cfg: &WorklogConfig) -> Vec<String> {
+    let mut types = cfg.issue_types.clone();
+    if cfg.meeting.minutes > 0
+        && cfg.meeting.issue.is_none()
+        && let Some(meeting) = cfg.meeting.issue_type.as_deref()
+        && !types
+            .iter()
+            .any(|t| t.trim().eq_ignore_ascii_case(meeting.trim()))
+    {
+        types.push(meeting.trim().to_string());
+    }
+    types
+}
+
 /// Builds the candidate JQL from the template.
 pub fn candidate_jql(cfg: &WorklogConfig, date: &str) -> String {
-    let types = cfg
-        .issue_types
+    let types = fetched_types(cfg)
         .iter()
         .map(|t| format!("\"{}\"", t.trim()))
         .collect::<Vec<_>>()
@@ -429,7 +467,7 @@ async fn jira_candidates(
     if let Some(note) = crate::radar_bridge::incomplete_search(&data) {
         warnings.push(note);
     }
-    Ok(parse_candidates(&data, &cfg.issue_types))
+    Ok(parse_candidates(&data, &fetched_types(cfg)))
 }
 
 /// Keeps issues whose type is one of `issue_types` (case-insensitive).
@@ -928,6 +966,24 @@ mod tests {
         let jql = candidate_jql(&cfg, "2026-12-15");
         assert!(jql.contains(r#"issuetype in ("Dev Task", "Bugfix Task")"#));
         assert!(jql.contains(r#"resolved >= "2026-12-15""#));
+    }
+
+    #[test]
+    fn jql_also_fetches_the_meeting_issue_type() {
+        let mut cfg = WorklogConfig {
+            issue_types: vec!["Dev Task".into()],
+            ..WorklogConfig::default()
+        };
+        cfg.meeting.issue_type = Some("Ops Task".into());
+        let jql = candidate_jql(&cfg, "2026-12-15");
+        assert!(jql.contains(r#"issuetype in ("Dev Task", "Ops Task")"#));
+        // Already a worklog type: not added twice (case-insensitive).
+        cfg.meeting.issue_type = Some("dev task".into());
+        assert!(candidate_jql(&cfg, "2026-12-15").contains(r#"issuetype in ("Dev Task")"#));
+        // A fixed meeting issue needs no extra type.
+        cfg.meeting.issue_type = Some("Ops Task".into());
+        cfg.meeting.issue = Some("OPS-1".into());
+        assert!(candidate_jql(&cfg, "2026-12-15").contains(r#"issuetype in ("Dev Task")"#));
     }
 
     #[test]
