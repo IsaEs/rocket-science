@@ -73,6 +73,7 @@ radar jira create -p PROJ -s "New task" --issue-type Story --fields '{"customfie
 radar jira update PROJ-123 --fields-file fields.json --dry-run
 radar jira worklogs PROJ-123 --from 2026-12-15 --to 2026-12-15
 radar jira commits PROJ-123 --from 2026-12-15 --to 2026-12-15   # Bitbucket commits from Jira's development panel
+radar jira prs PROJ-123   # PRs from Jira's development panel (open, merged, declined)
 radar jira worklog-add PROJ-123 --date 2026-12-15 --start 09:30 --utc-offset +03:00 --time 1h30m --comment "Analysis" --dry-run
 
 # Tempo Timesheets (uses the Jira connection and token)
@@ -107,6 +108,7 @@ radar bb prs --project CORE --repo payment-service --state OPEN
 radar bb dashboard-prs --role reviewer
 radar bb commits --project CORE --repo payment-service --ref main --limit 25
 radar bb branches --project CORE --repo payment-service --filter feature
+radar bb branches --project CORE --repo payment-service --filter release --order-by modification   # most recently changed first
 radar bb diff --project CORE --repo payment-service --pr 7 --path src/main.rs --context-lines 15 --format compact
 radar bb view-pr --project CORE --repo payment-service --pr 7
 radar bb pr-comments --project CORE --repo payment-service --pr 7

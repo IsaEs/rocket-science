@@ -4,9 +4,10 @@
 
 use crate::config::TedConfig;
 use crate::radar_bridge::{RadarBridge, ReadRequest, WriteRequest};
+use crate::read_cache::ReadCache;
 use crate::{
-    analyzer, compare, deploy, issues, jenkins, pr_gate, prs, review_task, sessions, trace, work,
-    worklog,
+    analyzer, compare, deploy, issues, jenkins, pr_gate, prs, releases, review_task, sessions,
+    trace, triage, work, worklog,
 };
 use anyhow::{Context, Result};
 use axum::{
@@ -67,6 +68,9 @@ pub struct App {
     jenkins_lock: Mutex<()>,
     /// Signalled after a self-update replaced ted.exe; the server stops and restarts.
     restart: tokio::sync::Notify,
+    /// Radar reads shown in the UI (lists, details); see `[daemon] cache_seconds`.
+    cache: ReadCache,
+    state_dir: PathBuf,
     analyzer_reports: analyzer::ReportStore,
     analyzer_jobs: std::sync::Mutex<AnalyzerJobs>,
 }
@@ -193,6 +197,7 @@ pub async fn run(options: Options) -> Result<Exit> {
         None => random_token()?,
     };
     let settings = Settings::load(&settings_path, &options.config);
+    let cache_ttl = Duration::from_secs(options.config.daemon.cache_seconds);
     let app = Arc::new(App {
         settings: Mutex::new(settings),
         settings_path,
@@ -218,6 +223,8 @@ pub async fn run(options: Options) -> Result<Exit> {
         worklog_lock: Mutex::new(()),
         scheduler: Mutex::new(SchedulerState::default()),
         restart: tokio::sync::Notify::new(),
+        cache: ReadCache::new(cache_ttl),
+        state_dir: options.state_dir.clone(),
         analyzer_reports: analyzer::ReportStore::new(&options.state_dir),
         analyzer_jobs: std::sync::Mutex::new(AnalyzerJobs::default()),
     });
@@ -244,6 +251,7 @@ pub async fn run(options: Options) -> Result<Exit> {
     }
 
     tokio::spawn(scheduler(Arc::clone(&app)));
+    tokio::spawn(warm_up(Arc::clone(&app)));
     if app.config.pr_gate.has_auto_rules() {
         println!(
             "PR auto-approve checks every {} min while it is on in the UI (now {}).",
@@ -288,6 +296,24 @@ pub async fn run(options: Options) -> Result<Exit> {
     } else {
         Exit::Stopped
     })
+}
+
+/// Fills the read cache once at start, so the first look at a tab does not wait for radar.
+async fn warm_up(app: Arc<App>) {
+    let issues = app.cache.get("issues", false, || async {
+        let tasks = issues::list(&app.bridge(), &app.config.jira).await?;
+        Ok(json!({ "tasks": tasks }))
+    });
+    let prs = app.cache.get("prs", false, || async {
+        Ok(serde_json::to_value(
+            prs::list(&app.bridge(), &app.config.prs).await?,
+        )?)
+    });
+    let live = app.cache.get("live", false, || async {
+        app.bridge().read(ReadRequest::LiveVersions).await
+    });
+    // Failures (an unconfigured section, radar down) show up when the tab opens.
+    let _ = tokio::join!(issues, prs, live);
 }
 
 /// After a self-update restart the old process may still hold the port for a moment.
@@ -356,6 +382,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/status", get(status))
         .route("/issues", get(list_issues))
         .route("/issues/{key}", get(issue_detail))
+        .route("/issues/{key}/dev", get(issue_dev))
         .route("/work/{key}", get(get_work))
         .route("/work/{key}/packages/{id}", post(set_work_package))
         .route("/work/{key}/notes", post(add_work_note))
@@ -377,6 +404,11 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/jenkins/log", get(jenkins_log))
         .route("/live", get(list_live))
         .route("/live/{service}", put(set_live))
+        .route(
+            "/releases/check",
+            get(last_release_check).post(check_releases),
+        )
+        .route("/triage", get(triage_state))
         .route("/trace/config", get(trace_config))
         .route("/trace/search", post(trace_search))
         .route("/analyzer/config", get(analyzer_config))
@@ -578,9 +610,57 @@ async fn status(State(app): State<Arc<App>>) -> Response {
     .into_response()
 }
 
-async fn list_live(State(app): State<Arc<App>>) -> Response {
-    match app.bridge().read(ReadRequest::LiveVersions).await {
+/// `?refresh=1` skips the daemon's read cache.
+#[derive(Deserialize, Default)]
+struct Fresh {
+    #[serde(default, deserialize_with = "flag")]
+    refresh: bool,
+}
+
+fn flag<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    let text = String::deserialize(d)?;
+    Ok(matches!(text.as_str(), "1" | "true" | "yes"))
+}
+
+async fn list_live(State(app): State<Arc<App>>, Query(q): Query<Fresh>) -> Response {
+    let loaded = app
+        .cache
+        .get("live", q.refresh, || async {
+            app.bridge().read(ReadRequest::LiveVersions).await
+        })
+        .await;
+    match loaded {
         Ok(live) => Json(live).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+/// Manual check: are the branches in the live versions list still the newest release branches?
+async fn check_releases(State(app): State<Arc<App>>) -> Response {
+    let bridge = app.bridge();
+    let result = async {
+        let live = bridge.read(ReadRequest::LiveVersions).await?;
+        let report = releases::check(&bridge, &app.config.releases, &live).await?;
+        releases::Store::new(&app.state_dir).save(&report)?;
+        Ok::<_, anyhow::Error>(report)
+    }
+    .await;
+    match result {
+        Ok(report) => Json(report).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+async fn last_release_check(State(app): State<Arc<App>>) -> Response {
+    match releases::Store::new(&app.state_dir).load() {
+        Ok(report) => Json(report).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+async fn triage_state(State(app): State<Arc<App>>) -> Response {
+    match triage::Store::new(&app.state_dir).list() {
+        Ok(runs) => Json(runs).into_response(),
         Err(err) => failure(err),
     }
 }
@@ -602,8 +682,9 @@ async fn set_live(
         reference: body.reference.trim(),
     };
     let written = app.bridge().write(request).await;
+    app.cache.invalidate("live");
     match written {
-        Ok(_) => list_live(State(app)).await,
+        Ok(_) => list_live(State(app), Query(Fresh::default())).await,
         Err(err) => failure(err),
     }
 }
@@ -770,22 +851,53 @@ async fn analyzer_delete_report(
 
 type PrPath = UrlPath<(String, String, u64)>;
 
-async fn list_prs(State(app): State<Arc<App>>) -> Response {
-    match prs::list(&app.bridge(), &app.config.prs).await {
+async fn list_prs(State(app): State<Arc<App>>, Query(q): Query<Fresh>) -> Response {
+    let loaded = app
+        .cache
+        .get("prs", q.refresh, || async {
+            Ok(serde_json::to_value(
+                prs::list(&app.bridge(), &app.config.prs).await?,
+            )?)
+        })
+        .await;
+    match loaded {
         Ok(list) => Json(list).into_response(),
         Err(err) => failure(err),
     }
 }
 
-async fn pr_detail(State(app): State<Arc<App>>, UrlPath((p, r, id)): PrPath) -> Response {
-    match prs::detail(&app.bridge(), &app.config.prs, &p, &r, id).await {
+async fn pr_detail(
+    State(app): State<Arc<App>>,
+    UrlPath((p, r, id)): PrPath,
+    Query(q): Query<Fresh>,
+) -> Response {
+    let loaded = app
+        .cache
+        .get(&format!("prs:{p}/{r}/{id}"), q.refresh, || async {
+            let d = prs::detail(&app.bridge(), &app.config.prs, &p, &r, id).await?;
+            Ok(serde_json::to_value(d)?)
+        })
+        .await;
+    match loaded {
         Ok(d) => Json(d).into_response(),
         Err(err) => failure(err),
     }
 }
 
-async fn pr_diff(State(app): State<Arc<App>>, UrlPath((p, r, id)): PrPath) -> Response {
-    match prs::diff(&app.bridge(), &p, &r, id).await {
+async fn pr_diff(
+    State(app): State<Arc<App>>,
+    UrlPath((p, r, id)): PrPath,
+    Query(q): Query<Fresh>,
+) -> Response {
+    let loaded = app
+        .cache
+        .get(&format!("prs:{p}/{r}/{id}:diff"), q.refresh, || async {
+            Ok(serde_json::to_value(
+                prs::diff(&app.bridge(), &p, &r, id).await?,
+            )?)
+        })
+        .await;
+    match loaded {
         Ok(d) => Json(d).into_response(),
         Err(err) => failure(err),
     }
@@ -844,6 +956,7 @@ async fn publish_pr_drafts(
         let mut drafts = app.drafts.load(&p, &r, id)?;
         let files = prs::diff(&bridge, &p, &r, id).await?;
         let errors = prs::publish(&bridge, &p, &r, id, &mut drafts, &body.indexes, &files).await?;
+        app.cache.invalidate(&format!("prs:{p}/{r}/{id}"));
         app.drafts.save(&p, &r, id, &drafts)?;
         Ok::<_, anyhow::Error>(json!({ "drafts": drafts, "errors": errors }))
     }
@@ -855,7 +968,9 @@ async fn publish_pr_drafts(
 }
 
 async fn approve_pr(State(app): State<Arc<App>>, UrlPath((p, r, id)): PrPath) -> Response {
-    match prs::approve(&app.bridge(), &app.config.prs, &p, &r, id).await {
+    let approved = prs::approve(&app.bridge(), &app.config.prs, &p, &r, id).await;
+    app.cache.invalidate("prs");
+    match approved {
         Ok(v) => Json(v).into_response(),
         Err(err) => failure(err),
     }
@@ -1018,15 +1133,62 @@ async fn save_compare_exclusions(
     }
 }
 
-async fn list_issues(State(app): State<Arc<App>>) -> Response {
-    match issues::list(&app.bridge(), &app.config.jira).await {
-        Ok(tasks) => Json(json!({ "tasks": tasks })).into_response(),
+async fn list_issues(State(app): State<Arc<App>>, Query(q): Query<Fresh>) -> Response {
+    let loaded = app
+        .cache
+        .get("issues", q.refresh, || async {
+            let tasks = issues::list(&app.bridge(), &app.config.jira).await?;
+            Ok(json!({ "tasks": tasks }))
+        })
+        .await;
+    match loaded {
+        Ok(mut value) => {
+            // Scores from the last agent triage, if one was submitted.
+            if let Ok(Some(scores)) = triage::Store::new(&app.state_dir).latest_scores() {
+                value["triage"] = scores;
+            }
+            Json(value).into_response()
+        }
         Err(err) => failure(err),
     }
 }
 
-async fn issue_detail(State(app): State<Arc<App>>, UrlPath(key): UrlPath<String>) -> Response {
-    match issues::detail(&app.bridge(), &key).await {
+/// Pull requests of a task and of the sub-tasks listed in `with` (comma separated).
+async fn issue_dev(
+    State(app): State<Arc<App>>,
+    UrlPath(key): UrlPath<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let mut keys = vec![key];
+    keys.extend(
+        query
+            .get("with")
+            .map(|with| {
+                with.split(',')
+                    .filter(|k| !k.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default(),
+    );
+    match issues::dev(&app.bridge(), &keys).await {
+        Ok(report) => Json(report).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+async fn issue_detail(
+    State(app): State<Arc<App>>,
+    UrlPath(key): UrlPath<String>,
+    Query(q): Query<Fresh>,
+) -> Response {
+    let loaded = app
+        .cache
+        .get(&format!("issue:{key}"), q.refresh, || async {
+            issues::detail(&app.bridge(), &key).await
+        })
+        .await;
+    match loaded {
         Ok(detail) => Json(detail).into_response(),
         Err(err) => failure(err),
     }
@@ -1272,6 +1434,9 @@ async fn run_gate(app: &App) -> Result<()> {
         false,
     )
     .await;
+    if matches!(&result, Ok((_, o)) if !o.approved.is_empty()) {
+        app.cache.invalidate("prs");
+    }
     let outcome = match result {
         Ok((_, outcome)) => {
             *app.gate_error.lock().await = None;

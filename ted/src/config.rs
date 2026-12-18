@@ -29,6 +29,10 @@ pub struct TedConfig {
     #[serde(default)]
     pub deploy: crate::deploy::DeployConfig,
     #[serde(default)]
+    pub releases: crate::releases::ReleasesConfig,
+    #[serde(default)]
+    pub triage: crate::triage::TriageConfig,
+    #[serde(default)]
     pub jenkins: crate::jenkins::JenkinsConfig,
 }
 
@@ -355,6 +359,9 @@ pub struct DaemonConfig {
     pub port: u16,
     /// Directory for drafts and daemon state; relative paths resolve from the config file.
     pub state_dir: PathBuf,
+    /// How long lists and details read through radar are reused before they are
+    /// fetched again; the refresh buttons always fetch.
+    pub cache_seconds: u64,
 }
 
 impl Default for DaemonConfig {
@@ -362,6 +369,7 @@ impl Default for DaemonConfig {
         Self {
             port: 7878,
             state_dir: PathBuf::from(".ted"),
+            cache_seconds: 300,
         }
     }
 }
@@ -416,6 +424,8 @@ impl TedConfig {
         self.prs.validate()?;
         self.pr_gate.validate()?;
         self.deploy.validate()?;
+        self.releases.validate()?;
+        self.triage.validate()?;
         if self.daemon.port == 0 {
             bail!("daemon.port must not be 0");
         }

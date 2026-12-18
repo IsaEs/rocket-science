@@ -210,6 +210,28 @@ enum Command {
         range: Option<u32>,
         value: String,
     },
+    /// Manual check: are the live versions still the newest release branches? (see `[releases]`)
+    Releases {
+        /// Defaults like `ted daemon`: ./ted.toml, then ted.toml next to the executable.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Directory from which radar resolves its settings.
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        #[command(subcommand)]
+        command: Option<ReleasesCommand>,
+    },
+    /// Jira list scoring as a file job for an outside agent; TED calls no model (see `[triage]`).
+    Triage {
+        /// Defaults like `ted daemon`: ./ted.toml, then ted.toml next to the executable.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Directory from which radar resolves its settings.
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        #[command(subcommand)]
+        command: TriageCommand,
+    },
     /// Scan Graylog over several days and group errors by exception (see `[analyzer]`); prints JSON.
     Analyze {
         #[arg(long)]
@@ -290,6 +312,43 @@ enum CompareCommand {
     History,
     /// Restore the file of a history entry from its backup.
     Undo { id: String },
+}
+
+#[derive(Subcommand)]
+enum ReleasesCommand {
+    /// Check now (default) and keep the report for the UI.
+    Check {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the last report without asking Bitbucket.
+    Last {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum TriageCommand {
+    /// Read the Jira list and write a run folder (input.json, TASK.md) for an agent.
+    Prepare,
+    /// Validate the agent's result.json and mark the run done.
+    Submit {
+        /// Run id, or `latest`.
+        #[arg(default_value = "latest")]
+        run: String,
+        /// Result file; default `<run folder>/result.json`.
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
+    /// Runs and their states (JSON), or one run.
+    Status { run: Option<String> },
+    /// The scores of a finished run.
+    Show {
+        #[arg(default_value = "latest")]
+        run: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -942,6 +1001,103 @@ async fn run() -> Result<()> {
                 }
             }
         }
+        Command::Releases {
+            config,
+            cwd,
+            command,
+        } => {
+            let path = config.map_or_else(default_config_path, Ok)?;
+            let (settings, state_dir) = load_config(&path)?;
+            let store = ted::releases::Store::new(&state_dir);
+            let (report, json) = match command.unwrap_or(ReleasesCommand::Check { json: false }) {
+                ReleasesCommand::Check { json } => {
+                    let bridge = RadarBridge::new(&settings.radar, &cwd);
+                    let live = bridge.read(ReadRequest::LiveVersions).await?;
+                    let report = ted::releases::check(&bridge, &settings.releases, &live).await?;
+                    store.save(&report)?;
+                    (report, json)
+                }
+                ReleasesCommand::Last { json } => (
+                    store
+                        .load()?
+                        .context("No release check yet; run `ted releases check`")?,
+                    json,
+                ),
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_release_report(&report);
+            }
+        }
+        Command::Triage {
+            config,
+            cwd,
+            command,
+        } => {
+            let path = config.map_or_else(default_config_path, Ok)?;
+            let (settings, state_dir) = load_config(&path)?;
+            let store = ted::triage::Store::new(&state_dir);
+            let cfg = &settings.triage;
+            match command {
+                TriageCommand::Prepare => {
+                    let rubric = if cfg.rubric.as_os_str().is_empty() {
+                        None
+                    } else {
+                        let file = path
+                            .parent()
+                            .unwrap_or_else(|| std::path::Path::new("."))
+                            .join(&cfg.rubric);
+                        Some(read(&file)?)
+                    };
+                    let bridge = RadarBridge::new(&settings.radar, &cwd);
+                    let run = ted::triage::prepare(
+                        &bridge,
+                        cfg,
+                        &settings.jira.jql,
+                        &store,
+                        rubric.as_deref(),
+                    )
+                    .await?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "run": run.id,
+                            "status": run.status,
+                            "issues": run.issues,
+                            "task": run.dir.join("TASK.md"),
+                            "input": run.dir.join("input.json"),
+                            "result": run.dir.join("result.json"),
+                            "submit": format!("ted triage submit {}", run.id),
+                        }))?
+                    );
+                }
+                TriageCommand::Submit { run, file } => {
+                    let state = store.submit(cfg, &run, file.as_deref())?;
+                    println!("Run {} done: {} issues scored.", state.id, state.issues);
+                }
+                TriageCommand::Status { run } => {
+                    let value = match run {
+                        Some(id) => serde_json::to_value(store.load(&id)?)?,
+                        None => serde_json::to_value(store.list()?)?,
+                    };
+                    println!("{}", serde_json::to_string_pretty(&value)?);
+                }
+                TriageCommand::Show { run } => {
+                    let state = store.load(&run)?;
+                    let result = store.result(&state)?;
+                    for item in &result.items {
+                        println!(
+                            "{:<14} {:>3}  {:<12} {}",
+                            item.key, item.score, item.readiness, item.note
+                        );
+                        for m in &item.missing {
+                            println!("                    - {m}");
+                        }
+                    }
+                }
+            }
+        }
         Command::Worklog {
             config,
             cwd,
@@ -1377,6 +1533,33 @@ fn load_config(path: &PathBuf) -> Result<(TedConfig, PathBuf)> {
             .join(&config.daemon.state_dir)
     };
     Ok((config, state_dir))
+}
+
+fn print_release_report(report: &ted::releases::Report) {
+    use ted::releases::Status;
+    println!("checked {}", report.checked_at);
+    for s in &report.services {
+        let status = match s.status {
+            Status::Current => "current",
+            Status::Outdated => "OUTDATED",
+            Status::NotFound => "not found",
+            Status::NotBranch => "not a branch (skipped)",
+            Status::NoRepo => "no repo configured",
+            Status::Error => "ERROR",
+        };
+        println!("{:<28} {:<40} {status}", s.service, s.live);
+        if s.status == Status::Outdated {
+            println!(
+                "{:<28} newer ({}): {}",
+                "",
+                s.newer_count,
+                s.newer.join(", ")
+            );
+        }
+        if let Some(e) = &s.error {
+            println!("{:<28} {e}", "");
+        }
+    }
 }
 
 fn print_draft(draft: &worklog::Draft) {

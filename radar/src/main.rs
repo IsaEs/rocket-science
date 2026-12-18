@@ -473,6 +473,8 @@ enum JiraAction {
         #[arg(long)]
         to: Option<String>,
     },
+    /// Issue'ya bağlı Bitbucket pull request'lerini listeler (Jira development paneli)
+    Prs { key: String },
     /// Issue worklog kayıtlarını listeler
     Worklogs {
         key: String,
@@ -772,6 +774,9 @@ enum BitbucketAction {
         repo: String,
         #[arg(long)]
         filter: Option<String>,
+        /// `modification` (en son değişen önce) veya `alphabetical`
+        #[arg(long, value_parser = ["modification", "alphabetical"])]
+        order_by: Option<String>,
         #[arg(long, default_value_t = 0)]
         start: u32,
         #[arg(short, long, default_value_t = 25)]
@@ -1851,6 +1856,24 @@ async fn execute_cli(
                     let data = jira.user(&username).await?;
                     print_json(&data)?;
                 }
+                JiraAction::Prs { key } => {
+                    let data = jira.issue_prs(&key).await?;
+                    if cli.json {
+                        print_json(&data)?;
+                    } else {
+                        for pr in data["pull_requests"].as_array().into_iter().flatten() {
+                            println!(
+                                "{:<9} | {:<8} | #{:<6} | {} -> {} | {}",
+                                pr["status"].as_str().unwrap_or("-"),
+                                pr["repo"].as_str().unwrap_or("-"),
+                                pr["id"],
+                                pr["from"].as_str().unwrap_or("-"),
+                                pr["to"].as_str().unwrap_or("-"),
+                                pr["title"].as_str().unwrap_or("")
+                            );
+                        }
+                    }
+                }
                 JiraAction::Commits { key, from, to } => {
                     let data = jira
                         .issue_commits(&key, from.as_deref(), to.as_deref())
@@ -2211,15 +2234,17 @@ async fn execute_cli(
                     project,
                     repo,
                     filter,
+                    order_by,
                     start,
                     limit,
                 } => {
                     print_json(
-                        &bb.list_repository_items(
+                        &bb.list_repository_items_ordered(
                             &project,
                             &repo,
                             "branches",
                             filter.as_deref(),
+                            order_by.as_deref(),
                             start,
                             limit,
                         )

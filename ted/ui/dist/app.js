@@ -71,7 +71,9 @@ function showError(target, error) {
 }
 // ---------- Issues ----------
 let tasks = [];
+let triage = null;
 let selectedKey = "";
+const ISSUES_CACHE = "ted.issues.cache";
 async function renderIssues() {
     const filter = h("input", { class: "grow", type: "search", placeholder: "Filtrele (anahtar, başlık, durum)" });
     const refresh = h("button", { type: "button", textContent: "Yenile" });
@@ -84,7 +86,8 @@ async function renderIssues() {
     sort.value = localStorage.getItem("ted.issues.sort") ?? "status";
     const list = h("div", { class: "list" }, h("p", { class: "muted", textContent: "Yükleniyor…" }));
     const panel = h("div", { class: "panel" }, h("p", { class: "muted", textContent: "Detay için bir işe tıklayın." }));
-    view.replaceChildren(h("div", { class: "bar" }, filter, sort, refresh), h("div", { class: "split" }, list, panel));
+    const note = h("span", { class: "muted" });
+    view.replaceChildren(h("div", { class: "bar" }, filter, sort, refresh, note), h("div", { class: "split" }, list, panel));
     const draw = () => {
         const q = filter.value.trim().toLowerCase();
         const shown = sortTasks(tasks.filter((t) => !q || [t.key, t.summary, t.status, t.issue_type].some((v) => v.toLowerCase().includes(q))), sort.value);
@@ -93,7 +96,7 @@ async function renderIssues() {
             return;
         }
         list.replaceChildren(...shown.map((t) => {
-            const row = h("div", { class: `row${t.key === selectedKey ? " selected" : ""}`, tabIndex: 0 }, h("span", { class: "key", textContent: t.key }), h("span", { class: `type ${typeClass(t.issue_type)}`, textContent: t.issue_type || "-", title: t.issue_type }), h("span", { class: "summary", textContent: t.summary || "(başlık yok)" }), pill(t.status, t.status_category), t.children.length > 0 &&
+            const row = h("div", { class: `row${t.key === selectedKey ? " selected" : ""}`, tabIndex: 0 }, h("span", { class: "key", textContent: t.key }), h("span", { class: `type ${typeClass(t.issue_type)}`, textContent: t.issue_type || "-", title: t.issue_type }), h("span", { class: "summary", textContent: t.summary || "(başlık yok)" }), pill(t.status, t.status_category), scoreBadge(t.key), t.children.length > 0 &&
                 h("span", {
                     class: "sub",
                     textContent: t.children.map((c) => `${c.key} · ${c.status}`).join("   "),
@@ -111,26 +114,54 @@ async function renderIssues() {
             return row;
         }));
     };
-    const load = async () => {
+    // The last list is shown at once (memory, then this browser's copy); the daemon's cached
+    // or live lookup follows and replaces it.
+    const load = async (fresh = false) => {
         refresh.disabled = true;
+        note.textContent = tasks.length > 0 ? "Güncelleniyor…" : "";
         try {
-            tasks = (await api("/issues")).tasks;
+            const got = await api(fresh ? "/issues?refresh=1" : "/issues");
+            tasks = got.tasks;
+            triage = got.triage ?? null;
+            localStorage.setItem(ISSUES_CACHE, JSON.stringify({ tasks }));
             draw();
+            note.textContent = `Güncellendi ${new Date().toTimeString().slice(0, 5)}`;
         }
         catch (error) {
-            showError(list, error);
+            if (tasks.length === 0)
+                showError(list, error);
+            else
+                note.textContent = `Güncellenemedi: ${error instanceof Error ? error.message : String(error)}`;
         }
         finally {
             refresh.disabled = false;
         }
     };
+    if (tasks.length === 0) {
+        try {
+            tasks = JSON.parse(localStorage.getItem(ISSUES_CACHE) ?? "{}").tasks ?? [];
+        }
+        catch {
+            tasks = [];
+        }
+    }
+    if (tasks.length > 0)
+        draw();
     filter.addEventListener("input", draw);
     sort.addEventListener("change", () => {
         localStorage.setItem("ted.issues.sort", sort.value);
         draw();
     });
-    refresh.addEventListener("click", () => void load());
+    refresh.addEventListener("click", () => void load(true));
     await load();
+}
+// Score from the last agent triage run (`ted triage submit`), if any.
+function scoreBadge(key) {
+    const s = triage?.items[key];
+    if (!s)
+        return false;
+    const level = s.score >= 85 ? "ok" : s.score >= 70 ? "mid" : s.score >= 50 ? "warn" : "bad";
+    return h("span", { class: `score ${level}`, textContent: `${s.score} · ${s.readiness}`, title: s.missing.join("\n") || s.note });
 }
 function typeClass(issueType) {
     const t = issueType.toLowerCase();
@@ -160,19 +191,80 @@ function sortTasks(items, by) {
     };
     return [...items].sort(compare[by] ?? compare.status);
 }
+function devStatusKind(status) {
+    return status === "MERGED" ? "done" : status === "DECLINED" ? "failed" : "indeterminate";
+}
+// Development done for a task (and its sub-tasks): the linked pull requests in any state,
+// each opening the same file diff as the PR screen.
+async function loadDev(box, task) {
+    box.replaceChildren(h("p", { class: "muted", textContent: "Geliştirme yükleniyor…" }));
+    try {
+        const keys = task.children.map((c) => c.key).join(",");
+        const report = await api(`/issues/${encodeURIComponent(task.key)}/dev${keys ? `?with=${encodeURIComponent(keys)}` : ""}`);
+        if (report.prs.length === 0) {
+            box.replaceChildren(h("p", { class: "muted", textContent: "Bu işe bağlı PR yok; geliştirme yapılmamış olabilir." }), ...report.warnings.map((w) => h("p", { class: "warn", textContent: w })));
+            return;
+        }
+        box.replaceChildren(...report.prs.map((p) => {
+            const diffBox = h("div", { class: "prdiff" });
+            diffBox.hidden = true;
+            const open = h("button", { type: "button", textContent: "Farkı göster", disabled: !p.can_diff });
+            if (!p.can_diff)
+                open.title = "Bitbucket adresi çözülemedi";
+            let loaded = false;
+            open.addEventListener("click", () => {
+                diffBox.hidden = !diffBox.hidden;
+                open.textContent = diffBox.hidden ? "Farkı göster" : "Farkı gizle";
+                if (!diffBox.hidden && !loaded) {
+                    loaded = true;
+                    diffBox.replaceChildren(h("p", { class: "muted", textContent: "Diff yükleniyor…" }));
+                    void loadDiff(`/prs/${encodeURIComponent(p.project)}/${encodeURIComponent(p.repo)}/${p.id}`, diffBox);
+                }
+            });
+            return h("div", { class: "devpr" }, h("div", { class: "bar" }, pill(p.status, devStatusKind(p.status)), h("span", { class: "key", textContent: `${p.repo || "-"} #${p.id}` }), h("span", { class: "grow", textContent: p.title }), open), h("div", { class: "meta" }, h("span", { class: "mono", textContent: `${p.from || "?"} → ${p.to || "?"}` }), p.author && h("span", { textContent: p.author }), p.updated && h("span", { textContent: p.updated.slice(0, 16).replace("T", " ") }), h("span", { textContent: p.issues.join(", ") }), p.url && h("a", { href: p.url, target: "_blank", rel: "noreferrer", textContent: "Bitbucket'ta aç" })), diffBox);
+        }), ...report.warnings.map((w) => h("p", { class: "warn", textContent: w })));
+    }
+    catch (error) {
+        showError(box, error);
+    }
+}
+function triageBlock(key) {
+    const s = triage?.items[key];
+    if (!s)
+        return [];
+    const when = (triage?.submitted_at ?? "").slice(0, 16).replace("T", " ");
+    return [
+        h("h3", { textContent: "Puanlama" }),
+        h("div", { class: "meta" }, scoreBadge(key), h("span", { class: "muted", textContent: `run ${triage?.run} · ${when}` })),
+        s.note && h("p", { textContent: s.note }),
+        s.missing.length > 0 && h("ul", {}, ...s.missing.map((m) => h("li", { textContent: m }))),
+        s.escapes.length > 0 && h("p", { class: "muted", textContent: "Analizden kaçanlar:" }),
+        s.escapes.length > 0 && h("ul", {}, ...s.escapes.map((m) => h("li", { textContent: m }))),
+    ];
+}
 async function showDetail(panel, task) {
-    panel.replaceChildren(h("p", { class: "muted", textContent: `${task.key} yükleniyor…` }));
+    // What the list already knows is shown immediately; Jira's full detail fills in below.
+    const head = [
+        h("div", { class: "meta" }, h("span", { textContent: task.key }), h("span", { textContent: task.issue_type })),
+        h("h2", { textContent: task.summary }),
+        h("div", { class: "meta" }, pill(task.status, task.status_category), task.priority && h("span", { textContent: `Öncelik: ${task.priority}` })),
+    ];
+    const devBox = h("div");
+    const body = h("div", {}, h("p", { class: "muted", textContent: `${task.key} ayrıntıları yükleniyor…` }));
+    panel.replaceChildren(...head, h("h3", { textContent: "Geliştirme" }), devBox, body);
+    void loadDev(devBox, task);
     try {
         const d = await api(`/issues/${encodeURIComponent(task.key)}`);
+        if (selectedKey !== task.key)
+            return;
         const mine = new Set(task.children.map((c) => c.key));
         const workBox = h("div");
         void drawWork(task.key, workBox);
-        panel.replaceChildren(...compact([
-            h("div", { class: "meta" }, h("span", { textContent: d.key }), h("span", { textContent: task.issue_type })),
-            h("h2", { textContent: d.summary ?? "" }),
-            h("div", { class: "meta" }, pill(d.status, d.status_category ?? ""), d.priority && h("span", { textContent: `Öncelik: ${d.priority}` }), d.assignee && h("span", { textContent: `Atanan: ${d.assignee}` }), d.updated && h("span", { textContent: `Güncellendi: ${d.updated.slice(0, 16).replace("T", " ")}` })),
+        body.replaceChildren(...compact([
+            h("div", { class: "meta" }, d.assignee && h("span", { textContent: `Atanan: ${d.assignee}` }), d.updated && h("span", { textContent: `Güncellendi: ${d.updated.slice(0, 16).replace("T", " ")}` })),
             d.parent &&
                 h("p", { class: "muted", textContent: `Üst iş: ${d.parent.key} ${d.parent.summary ?? ""} (${d.parent.status ?? "-"})` }),
+            ...triageBlock(task.key),
             d.subtasks.length > 0 && h("h3", { textContent: "Alt görevler" }),
             d.subtasks.length > 0 &&
                 h("table", {}, ...d.subtasks.map((s) => h("tr", {}, h("td", { class: "key", textContent: s.key + (mine.has(s.key) ? " ★" : "") }), h("td", { textContent: s.summary ?? "" }), h("td", {}, pill(s.status))))),
@@ -184,7 +276,51 @@ async function showDetail(panel, task) {
         ]));
     }
     catch (error) {
-        showError(panel, error);
+        showError(body, error);
+    }
+}
+const PACKAGE_STATUSES = [["todo", "Yapılacak"], ["doing", "Sürüyor"], ["done", "Bitti"], ["blocked", "Engelli"]];
+/// Plan, work packages and agent sessions of a story (recorded with `ted work ...`).
+async function drawWork(key, box) {
+    try {
+        const { work, plan, events } = await api(`/work/${encodeURIComponent(key)}`);
+        const msg = h("div");
+        const note = h("input", { type: "text", placeholder: "Not ekle…", ariaLabel: "Not" });
+        const addNote = h("button", { type: "button", textContent: "Ekle" });
+        addNote.addEventListener("click", async () => {
+            if (!note.value.trim())
+                return;
+            addNote.disabled = true;
+            try {
+                await api(`/work/${encodeURIComponent(key)}/notes`, { method: "POST", body: JSON.stringify({ text: note.value }) });
+                await drawWork(key, box);
+            }
+            catch (e) {
+                showError(msg, e);
+                addNote.disabled = false;
+            }
+        });
+        box.replaceChildren(h("h3", { textContent: "Çalışma" }), ...(plan ? [h("details", {}, h("summary", { textContent: `Plan${work.plan_updated_at ? ` (${work.plan_updated_at.slice(0, 16).replace("T", " ")})` : ""}` }), h("pre", { class: "mono", textContent: plan }))] : []), ...(work.packages.length
+            ? [
+                h("table", {}, ...work.packages.map((p) => {
+                    const sel = h("select", { ariaLabel: "Durum" }, ...PACKAGE_STATUSES.map(([v, l]) => h("option", { value: v, textContent: l, selected: v === p.status })));
+                    sel.addEventListener("change", () => {
+                        api(`/work/${encodeURIComponent(key)}/packages/${encodeURIComponent(p.id)}`, { method: "POST", body: JSON.stringify({ status: sel.value }) }).catch((e) => showError(msg, e));
+                    });
+                    return h("tr", {}, h("td", { class: "key", textContent: p.id }), h("td", { textContent: p.title + (p.repo ? ` (${p.repo}${p.branch ? `:${p.branch}` : ""})` : "") }), h("td", {}, sel), h("td", {}, p.pr_url ? h("a", { href: p.pr_url, target: "_blank", rel: "noreferrer", textContent: "PR" }) : null));
+                })),
+            ]
+            : []), ...(work.sessions.length
+            ? [
+                h("h4", { textContent: "Ajan oturumları" }),
+                h("table", {}, ...work.sessions.map((s) => h("tr", {}, h("td", { textContent: s.agent }), h("td", {}, s.url ? h("a", { href: s.url, target: "_blank", rel: "noreferrer", textContent: s.external_id || "oturum" }) : h("span", { textContent: s.external_id })), h("td", { textContent: s.package }), h("td", { class: "muted", textContent: `${s.started_at.slice(0, 16).replace("T", " ")}${s.ended_at ? ` → ${s.ended_at.slice(11, 16)}` : " (sürüyor)"}` }), h("td", { textContent: s.note })))),
+            ]
+            : []), h("h4", { textContent: "Zaman çizelgesi" }), h("div", { class: "bar" }, note, addNote), ...(events.length
+            ? [h("table", {}, ...[...events].reverse().map((e) => h("tr", {}, h("td", { class: "muted", textContent: e.at.slice(0, 16).replace("T", " ") }), h("td", { textContent: e.kind }), h("td", { textContent: e.text }))))]
+            : []), msg);
+    }
+    catch (error) {
+        showError(box, error);
     }
 }
 const PACKAGE_STATUSES = [["todo", "Yapılacak"], ["doing", "Sürüyor"], ["done", "Bitti"], ["blocked", "Engelli"]];
@@ -672,22 +808,61 @@ async function renderLive() {
             button.disabled = false;
         }
     };
+    let check = await api("/releases/check").catch(() => null);
+    let current = null;
+    const checkButton = h("button", { type: "button", textContent: "Güncelliği kontrol et" });
+    checkButton.addEventListener("click", async () => {
+        checkButton.disabled = true;
+        checkButton.textContent = "Kontrol ediliyor…";
+        message.className = "";
+        message.textContent = "";
+        try {
+            check = await api("/releases/check", { method: "POST" });
+        }
+        catch (error) {
+            message.className = "error";
+            message.textContent = String(error.message);
+        }
+        checkButton.disabled = false;
+        checkButton.textContent = "Güncelliği kontrol et";
+        if (current)
+            draw(current);
+    });
+    const STATUS = {
+        current: ["güncel", "ok"],
+        outdated: ["yeni release var", "warn"],
+        not_found: ["branch bulunamadı", "bad"],
+        not_branch: ["branch değil, atlandı", "muted"],
+        no_repo: ["repo tanımsız", "muted"],
+        error: ["hata", "bad"],
+    };
+    const freshness = (service, reference) => {
+        const c = check?.services.find((s) => s.service === service);
+        if (!c)
+            return h("span", { class: "muted", textContent: "-" });
+        if (c.live !== reference)
+            return h("span", { class: "muted", textContent: "değişti, tekrar kontrol et" });
+        const [label, cls] = STATUS[c.status] ?? [c.status, "muted"];
+        const extra = c.status === "outdated" ? `: ${c.newer.join(", ")}${c.newer_count > c.newer.length ? ` (+${c.newer_count - c.newer.length})` : ""}` : "";
+        return h("span", { class: cls, textContent: label + extra, title: c.error ?? c.repo ?? "" });
+    };
     const draw = (live) => {
+        current = live;
         const rows = Object.entries(live.services).map(([service, reference]) => {
             const input = h("input", { class: "ref", value: reference, title: reference, ariaLabel: `${service} canlı sürümü` });
             const set = h("button", { type: "button", textContent: "Kaydet" });
             const remove = h("button", { type: "button", class: "ghost", textContent: "Sil" });
             set.addEventListener("click", () => void save(service, input.value.trim(), set));
             remove.addEventListener("click", () => void save(service, "", remove));
-            return h("tr", {}, h("td", { class: "key", textContent: service }), h("td", { class: "ref" }, input), h("td", { class: "actions" }, set, remove));
+            return h("tr", {}, h("td", { class: "key", textContent: service }), h("td", { class: "ref" }, input), h("td", {}, freshness(service, reference)), h("td", { class: "actions" }, set, remove));
         });
         const newService = h("input", { placeholder: "servis" });
         const newRef = h("input", { class: "grow ref", placeholder: "origin/release/…" });
         const add = h("button", { type: "button", textContent: "Ekle" });
         add.addEventListener("click", () => void save(newService.value.trim(), newRef.value.trim(), add));
-        body.replaceChildren(h("p", { class: "muted", textContent: `pist ve radar ile ortak liste: ${live.path}` }), rows.length === 0
+        body.replaceChildren(h("div", { class: "bar" }, h("span", { class: "muted grow", textContent: `pist ve radar ile ortak liste: ${live.path}` }), check && h("span", { class: "muted", textContent: `Son kontrol: ${check.checked_at.slice(0, 16).replace("T", " ")}` }), checkButton), rows.length === 0
             ? h("p", { class: "muted", textContent: "Liste boş." })
-            : h("table", { class: "live" }, h("thead", {}, h("tr", {}, ...["Servis", "Tag / branch", ""].map((t) => h("th", { textContent: t })))), h("tbody", {}, ...rows)), h("div", { class: "bar" }, newService, newRef, add), message);
+            : h("table", { class: "live" }, h("thead", {}, h("tr", {}, ...["Servis", "Tag / branch", "Güncellik", ""].map((t) => h("th", { textContent: t })))), h("tbody", {}, ...rows)), h("div", { class: "bar" }, newService, newRef, add), message);
     };
     try {
         draw(await api("/live"));
@@ -1730,10 +1905,10 @@ async function renderPrs() {
         prState.find = find.value;
         draw();
     });
-    const load = async () => {
+    const load = async (fresh = false) => {
         refresh.disabled = true;
         try {
-            prState.list = await api("/prs");
+            prState.list = await api(fresh ? "/prs?refresh=1" : "/prs");
             draw();
             const sel = prState.list.find((p) => key(p) === prState.selected);
             if (sel)
@@ -1744,7 +1919,7 @@ async function renderPrs() {
         }
         refresh.disabled = false;
     };
-    refresh.addEventListener("click", () => void load());
+    refresh.addEventListener("click", () => void load(true));
     await load();
 }
 function buildPill(builds) {

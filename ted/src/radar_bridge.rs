@@ -54,6 +54,10 @@ pub enum ReadRequest<'a> {
         from: &'a str,
         to: &'a str,
     },
+    /// Pull requests linked to an issue (Jira development panel), any state.
+    JiraPrs {
+        key: &'a str,
+    },
     /// Live versions (service -> tag/branch) from the file shared with pist.
     LiveVersions,
     /// The user's PRs across repositories (radar `bb dashboard-prs`).
@@ -75,6 +79,12 @@ pub enum ReadRequest<'a> {
     },
     /// Branches of a repository whose name contains `filter`.
     BitbucketBranches {
+        project: &'a str,
+        repo: &'a str,
+        filter: &'a str,
+    },
+    /// Branches matching `filter`, most recently changed first (radar >= 0.9 `--order-by`).
+    BitbucketBranchesByChange {
         project: &'a str,
         repo: &'a str,
         filter: &'a str,
@@ -451,6 +461,12 @@ impl ReadRequest<'_> {
                 args.push((*key).into());
                 Ok(args)
             }
+            Self::JiraPrs { key } => {
+                if !valid_issue_key(key) {
+                    bail!("Invalid issue key");
+                }
+                Ok(vec!["jira".into(), "prs".into(), (*key).into()])
+            }
             Self::LiveVersions => Ok(vec!["live".into()]),
             Self::JenkinsJob { job } => {
                 if !valid_jenkins_job(job, true) {
@@ -495,6 +511,29 @@ impl ReadRequest<'_> {
                     (*repo).into(),
                     "--filter".into(),
                     (*filter).into(),
+                    "--limit".into(),
+                    "100".into(),
+                ])
+            }
+            Self::BitbucketBranchesByChange {
+                project,
+                repo,
+                filter,
+            } => {
+                if !valid_identifier(project) || !valid_identifier(repo) || !valid_ref(filter) {
+                    bail!("Invalid Bitbucket project, repository or branch filter");
+                }
+                Ok(vec![
+                    "bb".into(),
+                    "branches".into(),
+                    "--project".into(),
+                    (*project).into(),
+                    "--repo".into(),
+                    (*repo).into(),
+                    "--filter".into(),
+                    (*filter).into(),
+                    "--order-by".into(),
+                    "modification".into(),
                     "--limit".into(),
                     "100".into(),
                 ])
@@ -747,6 +786,11 @@ impl ReadRequest<'_> {
                     bail!("Radar returned invalid Jira commits");
                 }
             }
+            Self::JiraPrs { key } => {
+                if data["issue"] != *key || !data["pull_requests"].is_array() {
+                    bail!("Radar returned invalid Jira pull requests");
+                }
+            }
             Self::BitbucketDashboardPrs { .. } => {
                 if !data["values"].is_array() {
                     bail!("Radar returned an invalid PR list");
@@ -762,7 +806,9 @@ impl ReadRequest<'_> {
                     bail!("Radar returned an invalid Graylog search result");
                 }
             }
-            Self::BitbucketBranches { .. } | Self::BitbucketCommits { .. } => {
+            Self::BitbucketBranches { .. }
+            | Self::BitbucketBranchesByChange { .. }
+            | Self::BitbucketCommits { .. } => {
                 if !data["values"].is_array() {
                     bail!("Radar returned an invalid Bitbucket list");
                 }
@@ -1120,7 +1166,7 @@ fn valid_sonar_key(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
 
-fn valid_identifier(value: &str) -> bool {
+pub(crate) fn valid_identifier(value: &str) -> bool {
     value
         .bytes()
         .next()

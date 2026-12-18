@@ -652,6 +652,64 @@ ted pr gate --config ted.toml --cwd /path/to/radar-settings --dry-run
 ted pr gate --config ted.toml --cwd /path/to/radar-settings
 ```
 
+## 18. Canlı sürüm güncelliği (manuel)
+
+`ted releases` (veya **Canlı sürümler** ekranındaki **Güncelliği kontrol et**) ortak canlı
+sürüm listesindeki her branch için Bitbucket'taki release branch'lerine bakar (en son
+değişen önce) ve canlıdakinden daha yeni release branch'i olup olmadığını söyler.
+Kendiliğinden hiç çalışmaz, hiçbir şeyi değiştirmez. Son rapor `<state_dir>/release-check.json`.
+
+```sh
+ted releases            # kontrol et ve yazdır
+ted releases check --json
+ted releases last       # Bitbucket'a gitmeden son raporu göster
+```
+
+Durumlar: `current`, `outdated` (daha yeni release var), `not_found` (canlı branch listede yok),
+`not_branch` (tag gibi; atlanır), `no_repo` (`[releases]` içinde repo yok), `error`.
+`skip_pattern`'e uyan branch'ler (test, snapshot, hotfix) "daha yeni" sayılmaz.
+radar'ın `bb branches --order-by` desteği gerekir.
+
+## 19. Jira puanlama: dışarıdaki ajan için dosya işi
+
+TED modele bağlanmaz. İşi hazırlar, durumunu tutar ve sonucu doğrular; puanlamayı
+dışarıdaki bir ajan (Claude, Copilot ...) yapar.
+
+```sh
+ted triage prepare      # Jira listesini okur, run klasörü yazar, yolları JSON basar
+# ajan TASK.md'yi okur, input.json'u puanlar, result.json yazar, sonra:
+ted triage submit       # son run; ya da: ted triage submit <run> --file x.json
+ted triage status       # tüm run'lar ve durumları (JSON)
+ted triage show         # son bitmiş run'ın puanları
+```
+
+Run klasörü `<state_dir>/triage/<run>/`: `input.json` (işler, açıklama, son yorumlar,
+alt görevler, linkler ve `signals`: yaş, açıklama uzunluğu, kabul kriteri var mı, madde
+sayısı ...), `TASK.md` (kurallar ve sonuç biçimi; `[triage] rubric` dosyası buraya
+kopyalanır), `state.json` (`waiting` → `done`; yalnız TED yazar).
+
+`result.json` biçimi:
+
+```json
+{ "version": 1, "run": "<run>", "items": [
+  { "key": "PROJ-1", "score": 72, "readiness": "ready", "missing": ["..."], "escapes": [], "note": "..." }
+] }
+```
+
+Her anahtar tam bir kez olmalı, `score` 0-100, `readiness` `[triage] readiness` değerlerinden
+biri. Hatalı dosya reddedilir, tüm sorunlar yazılır ve run `waiting` kalır. Kabul edilince
+Jira listesinde her işin yanında puan ve karar, detayda eksikler görünür.
+
+Ajana tek satır yeter (ör. CLAUDE.md): "Jira puanlaması istenirse `ted triage prepare`
+çalıştır, çıktıdaki TASK.md'yi izle, sonunda `ted triage submit` çalıştır."
+
+## 20. Daemon hızı
+
+Jira listesi, iş detayı, PR listesi/detayı/diff'i ve canlı sürümler radar'dan bir kez okunur ve
+`[daemon] cache_seconds` (varsayılan 300) boyunca bellekten verilir; daemon açılırken
+liste, PR'lar ve canlı sürümler önceden yüklenir. Aynı anda gelen aynı istekler tek radar
+çağrısını bekler. **Yenile** düğmeleri her zaman taze veri alır; onay, yorum yayınlama ve
+canlı sürüm kaydetme ilgili önbelleği siler.
 ## 18. Graylog analizi
 
 **Analiz** sekmesi, birkaç günlük Graylog logunu radar üzerinden tarar ve hataları
