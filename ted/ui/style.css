@@ -207,6 +207,8 @@ textarea { width: 100%; border: 1px solid var(--line); background: var(--bg); bo
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; }
 .dot.pomodoro { background: var(--warn); }
 .dot.manual { background: var(--muted); }
+.blk.jira { background: var(--ok); }
+.srow .grow { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .qinfo { margin-bottom: 8px; }
 .qinfo code { background: var(--soft); padding: 1px 6px; border-radius: 4px; overflow-wrap: anywhere; }
 .qform { border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; margin-bottom: 12px; }

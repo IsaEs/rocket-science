@@ -439,6 +439,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/work/{key}/packages/{id}", post(set_work_package))
         .route("/work/{key}/notes", post(add_work_note))
         .route("/worklog/{date}", get(get_draft).put(save_draft))
+        .route("/worklog/{date}/logged", get(logged_worklogs))
         .route("/worklog/{date}/prepare", post(prepare_draft))
         .route("/worklog/{date}/send", post(send_draft))
         .route("/sessions/{date}", get(list_sessions).post(add_session))
@@ -1379,6 +1380,16 @@ async fn get_draft(State(app): State<Arc<App>>, UrlPath(date): UrlPath<String>) 
         Ok(Some(draft)) => Json(draft).into_response(),
         Ok(None) => error(StatusCode::NOT_FOUND, "No draft for this day"),
         Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
+async fn logged_worklogs(State(app): State<Arc<App>>, UrlPath(date): UrlPath<String>) -> Response {
+    if !crate::radar_bridge::valid_date(&date) {
+        return error(StatusCode::BAD_REQUEST, "Date must use YYYY-MM-DD");
+    }
+    match worklog::logged(&app.bridge(), &app.config.worklog, &date).await {
+        Ok(list) => Json(json!({ "logged": list })).into_response(),
+        Err(err) => failure(err),
     }
 }
 

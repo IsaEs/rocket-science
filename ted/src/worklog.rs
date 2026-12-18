@@ -725,6 +725,74 @@ fn local_offset(day: NaiveDate, start: &str) -> String {
     format!("{sign}{:02}:{:02}", seconds / 3600, (seconds % 3600) / 60)
 }
 
+/// A worklog already entered in Tempo, shown on the day timeline.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Logged {
+    pub key: String,
+    pub summary: String,
+    /// Minutes since midnight when the entry starts, when Tempo reports a time.
+    pub start_minute: Option<u32>,
+    pub minutes: u32,
+    pub comment: String,
+}
+
+/// Reads the worklogs already entered for `date`. Only Tempo can list them.
+pub async fn logged(
+    bridge: &RadarBridge<'_>,
+    cfg: &WorklogConfig,
+    date: &str,
+) -> Result<Vec<Logged>> {
+    if cfg.backend != WorklogBackend::Tempo {
+        return Ok(Vec::new());
+    }
+    let data = bridge
+        .read(ReadRequest::TempoWorklogs {
+            from: date,
+            to: date,
+        })
+        .await?;
+    Ok(parse_logged(&data))
+}
+
+pub fn parse_logged(data: &serde_json::Value) -> Vec<Logged> {
+    let mut list: Vec<Logged> = data["worklogs"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|log| {
+            let key = log["issue"]["key"]
+                .as_str()
+                .or_else(|| log["key"].as_str())?;
+            let seconds = log["timeSpentSeconds"].as_u64()?;
+            let started = ["started", "dateStarted", "timeStarted"]
+                .iter()
+                .find_map(|field| log[*field].as_str());
+            Some(Logged {
+                key: key.to_string(),
+                summary: log["issue"]["summary"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+                start_minute: started.and_then(start_minute),
+                minutes: seconds.div_ceil(60).min(u64::from(u32::MAX)) as u32,
+                comment: log["comment"].as_str().unwrap_or_default().to_string(),
+            })
+        })
+        .collect();
+    list.sort_by_key(|l| l.start_minute.unwrap_or(u32::MAX));
+    list
+}
+
+/// `2026-12-15T09:30:00.000` / `2026-12-15 09:30:00` / bare `09:30:00` → minutes.
+fn start_minute(text: &str) -> Option<u32> {
+    let time = text.split(['T', ' ']).next_back()?;
+    let mut parts = time.split(':');
+    let hour: u32 = parts.next()?.parse().ok()?;
+    let minute: u32 = parts.next()?.get(..2)?.parse().ok()?;
+    (hour < 24 && minute < 60).then_some(hour * 60 + minute)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -898,5 +966,29 @@ mod tests {
         assert_eq!(fallback(&list, "2026-12-15").len(), 2);
         assert_eq!(format_minutes(90), "1s 30dk");
         assert_eq!(format_minutes(480), "8s");
+    }
+
+    #[test]
+    fn parses_tempo_worklogs_for_the_timeline() {
+        let data = serde_json::json!({"worklogs":[
+            {"issue":{"key":"A-2","summary":"Later"},"timeSpentSeconds":1800,"started":"2026-12-15 13:00:00.000","comment":"x"},
+            {"issue":{"key":"A-1"},"timeSpentSeconds":90,"started":"2026-12-15T09:30:00.000+0300"},
+            {"issue":{"key":"A-3"},"timeSpentSeconds":600},
+            {"timeSpentSeconds":60}
+        ]});
+        let list = parse_logged(&data);
+        let got: Vec<_> = list
+            .iter()
+            .map(|l| (l.key.as_str(), l.start_minute, l.minutes))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("A-1", Some(570), 2),
+                ("A-2", Some(780), 30),
+                ("A-3", None, 10)
+            ]
+        );
+        assert_eq!(list[1].summary, "Later");
     }
 }

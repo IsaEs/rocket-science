@@ -425,7 +425,11 @@ function drawTimer(host) {
         timer.key = keyInput.value.trim().toUpperCase();
         saveTimer();
     });
-    const keys = h("datalist", { id: "wl-keys" }, ...knownKeys.map((k) => h("option", { value: k })));
+    const keys = h("datalist", { id: "wl-keys" }, ...knownKeys.map((k) => h("option", { value: k, label: titled(k) })));
+    const picked = h("div", { class: "muted small", textContent: summaries.get(timer.key) ?? "" });
+    keyInput.addEventListener("input", () => {
+        picked.textContent = summaries.get(keyInput.value.trim().toUpperCase()) ?? "";
+    });
     const clock = h("div", { class: "clock", textContent: clockText(shownSec()) });
     timerClock = clock;
     const running = timer.clock.start !== null;
@@ -483,34 +487,47 @@ function drawTimer(host) {
             return b;
         }))
         : null;
-    host.replaceChildren(h("h3", { textContent: "Zamanlayıcı" }), h("div", { class: "bar" }, keyInput, keys), h("div", { class: "bar" }, modeButton("pomodoro", "Pomodoro"), modeButton("stopwatch", "Kronometre")), clock, ...compact([durations]), h("div", { class: "bar" }, start, record, reset), ...compact([timerMessage ? h("p", { class: timerMessage.kind, textContent: timerMessage.text }) : null]));
+    host.replaceChildren(h("h3", { textContent: "Zamanlayıcı" }), h("div", { class: "bar" }, keyInput, keys), picked, h("div", { class: "bar" }, modeButton("pomodoro", "Pomodoro"), modeButton("stopwatch", "Kronometre")), clock, ...compact([durations]), h("div", { class: "bar" }, start, record, reset), ...compact([timerMessage ? h("p", { class: timerMessage.kind, textContent: timerMessage.text }) : null]));
 }
 function css(el, text) {
     el.style.cssText = text;
     return el;
 }
-function drawTimeline(host, sessions) {
+const summaries = new Map();
+const titled = (key) => (summaries.get(key) ? `${key} · ${summaries.get(key)}` : key);
+function drawTimeline(host, sessions, logged) {
     const spans = sessions.map((s) => {
         const from = new Date(s.started_at);
         const startMin = from.getHours() * 60 + from.getMinutes();
         return { s, startMin, endMin: Math.min(1440, startMin + Math.max(s.duration_sec / 60, 4)) };
     });
-    const lo = Math.floor(Math.min(WORK_START_HOUR * 60, ...spans.map((x) => x.startMin)) / 60) * 60;
-    const hi = Math.ceil(Math.max(WORK_END_HOUR * 60, ...spans.map((x) => x.endMin)) / 60) * 60;
+    const jira = logged.flatMap((l) => (l.start_minute === null ? [] : [{ l, startMin: l.start_minute, endMin: Math.min(1440, l.start_minute + Math.max(l.minutes, 4)) }]));
+    const all = [...spans, ...jira];
+    const lo = Math.floor(Math.min(WORK_START_HOUR * 60, ...all.map((x) => x.startMin)) / 60) * 60;
+    const hi = Math.ceil(Math.max(WORK_END_HOUR * 60, ...all.map((x) => x.endMin)) / 60) * 60;
     const pct = (min) => `${((min - lo) / (hi - lo)) * 100}%`;
+    const width = (from, to) => `${(((to - from) / (hi - lo)) * 100).toFixed(2)}%`;
     const track = h("div", { class: "track" });
     for (let m = lo; m <= hi; m += 60) {
         track.append(css(h("span", { class: "tick", textContent: String(m / 60).padStart(2, "0") }), `left:${pct(m)}`));
+    }
+    const jiraLane = h("div", { class: "lane" });
+    for (const { l, startMin, endMin } of jira) {
+        jiraLane.append(css(h("div", { class: "blk jira", title: `${l.key}${l.summary ? ` · ${l.summary}` : ""} · ${duration(l.minutes)}${l.comment ? `\n${l.comment}` : ""}` }), `left:${pct(startMin)};width:${width(startMin, endMin)}`));
     }
     const lane = h("div", { class: "lane" });
     for (const { s, startMin, endMin } of spans) {
         lane.append(css(h("div", {
             class: `blk ${s.kind}${s.applied ? " applied" : ""}`,
-            title: `${s.key} · ${new Date(s.started_at).toTimeString().slice(0, 5)} · ${duration(Math.round(s.duration_sec / 60))}`,
-        }), `left:${pct(startMin)};width:${(((endMin - startMin) / (hi - lo)) * 100).toFixed(2)}%`));
+            title: `${titled(s.key)} · ${new Date(s.started_at).toTimeString().slice(0, 5)} · ${duration(Math.round(s.duration_sec / 60))}`,
+        }), `left:${pct(startMin)};width:${width(startMin, endMin)}`));
     }
     const total = sessions.reduce((n, s) => n + s.duration_sec, 0);
-    host.replaceChildren(h("h3", { textContent: "Gün çizelgesi" }), lane, track, h("p", { class: "muted small", textContent: sessions.length === 0 ? "Bu gün kayıtlı oturum yok." : `${sessions.length} oturum · ${duration(Math.round(total / 60))}` }));
+    host.replaceChildren(h("h3", { textContent: "Gün çizelgesi" }), h("div", { class: "muted small", textContent: "Jira'da girilmiş" }), jiraLane, h("div", { class: "muted small", textContent: "Zamanlayıcı" }), lane, track, h("p", { class: "muted small", textContent: sessions.length === 0 ? "Bu gün kayıtlı oturum yok." : `${sessions.length} oturum · ${duration(Math.round(total / 60))}` }));
+}
+function drawLogged(host, logged, error) {
+    const total = (logged ?? []).reduce((n, l) => n + l.minutes, 0);
+    host.replaceChildren(h("h3", { textContent: logged ? `Jira'da girilmiş · ${duration(total)}` : "Jira'da girilmiş" }), ...(error ? [h("p", { class: "warn small", textContent: error })] : []), ...(logged && logged.length === 0 && !error ? [h("p", { class: "muted small", textContent: "Bu gün için kayıt yok." })] : []), ...(logged ?? []).map((l) => h("div", { class: "srow" }, h("span", { class: "key", textContent: l.key }), h("span", { class: "grow small", textContent: l.summary || summaries.get(l.key) || l.comment }), h("span", { class: "muted small nowrap", textContent: `${l.start_minute === null ? "" : `${String(Math.floor(l.start_minute / 60)).padStart(2, "0")}:${String(l.start_minute % 60).padStart(2, "0")} · `}${duration(l.minutes)}` }))));
 }
 function drawSessions(host, sessions, reload) {
     const message = h("p", { class: "small" });
@@ -550,7 +567,7 @@ function drawSessions(host, sessions, reload) {
                 del.disabled = false;
             }
         });
-        return h("div", { class: "srow" }, h("span", { class: `dot ${s.kind}` }), h("span", { class: "key", textContent: s.key }), h("span", { class: "muted small", textContent: `${hhmm(from)}–${hhmm(to)} · ${duration(Math.max(1, Math.round(s.duration_sec / 60)))}` }), add, del);
+        return h("div", { class: "srow" }, h("span", { class: `dot ${s.kind}` }), h("span", { class: "key", textContent: s.key, title: titled(s.key) }), h("span", { class: "muted small", textContent: `${summaries.get(s.key) ? `${summaries.get(s.key)} · ` : ""}${hhmm(from)}–${hhmm(to)} · ${duration(Math.max(1, Math.round(s.duration_sec / 60)))}` }), add, del);
     });
     host.replaceChildren(h("h3", { textContent: "Oturumlar" }), ...(rows.length ? rows : [h("p", { class: "muted small", textContent: "Henüz oturum yok." })]), message);
 }
@@ -576,6 +593,7 @@ async function renderWorklog() {
     const body = h("div", { class: "wl-main" }, h("p", { class: "muted", textContent: "Yükleniyor…" }));
     const timerHost = h("section", { class: "card" });
     const timelineHost = h("section", { class: "card" });
+    const loggedHost = h("section", { class: "card" });
     const sessionsHost = h("section", { class: "card" });
     const settings = await api("/settings").catch(() => null);
     const toggles = [];
@@ -599,17 +617,33 @@ async function renderWorklog() {
         toggle("auto_send", `${statusCache?.run_at ?? ""}'da otomatik gönder`);
         toggle("notify", "Bildirim göster");
     }
-    view.replaceChildren(h("div", { class: "bar" }, prev, day, next, today, h("span", { class: "grow" }), ...toggles), h("div", { class: "wl" }, h("aside", { class: "wl-side" }, timerHost, timelineHost, sessionsHost), body));
+    view.replaceChildren(h("div", { class: "bar" }, prev, day, next, today, h("span", { class: "grow" }), ...toggles), h("div", { class: "wl" }, h("aside", { class: "wl-side" }, timerHost, timelineHost, loggedHost, sessionsHost), body));
+    let logged = [];
+    let sessions = [];
+    const redrawDay = () => {
+        drawTimeline(timelineHost, sessions, logged);
+        drawSessions(sessionsHost, sessions, () => void reload());
+    };
     const reload = async () => {
         try {
-            const { sessions } = await api(`/sessions/${worklogDay}`);
-            drawTimeline(timelineHost, sessions);
-            drawSessions(sessionsHost, sessions, () => void reload());
+            sessions = (await api(`/sessions/${worklogDay}`)).sessions;
+            redrawDay();
         }
         catch (error) {
             showError(sessionsHost, error);
         }
     };
+    drawLogged(loggedHost, null, null);
+    void api(`/worklog/${worklogDay}/logged`)
+        .then((data) => {
+        logged = data.logged;
+        for (const l of logged)
+            if (l.summary)
+                summaries.set(l.key, l.summary);
+        drawLogged(loggedHost, logged, null);
+        redrawDay();
+    })
+        .catch((error) => drawLogged(loggedHost, [], `Jira kayıtları okunamadı: ${error.message}`));
     timerRedraw = () => drawTimer(timerHost);
     sessionsRefresh = () => void reload();
     drawTimer(timerHost);
@@ -617,7 +651,13 @@ async function renderWorklog() {
     if (knownKeys.length === 0) {
         void api("/issues")
             .then(({ tasks }) => {
-            knownKeys = tasks.flatMap((t) => [t.key, ...t.children.map((c) => c.key)]);
+            for (const t of tasks) {
+                summaries.set(t.key, t.summary);
+                for (const c of t.children)
+                    summaries.set(c.key, c.summary);
+            }
+            knownKeys = [...summaries.keys()];
+            redrawDay();
             if (document.contains(timerHost) && timerIdle())
                 drawTimer(timerHost);
         })
@@ -684,6 +724,9 @@ function drawDraft(body, draft) {
         minutes.addEventListener("input", updateTotal);
         tbody.append(tr);
     };
+    for (const e of draft.entries)
+        if (e.summary)
+            summaries.set(e.key, e.summary);
     draft.entries.forEach(addRow);
     const newKey = h("input", { placeholder: "PROJ-123", size: 12 });
     const add = h("button", { type: "button", textContent: "Satır ekle" });
