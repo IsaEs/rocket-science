@@ -72,14 +72,15 @@ fn summarize(key: &str, data: &Value) -> Value {
 }
 
 fn fetch(key: &str) -> io::Result<Value> {
-    let out = Command::new(radar())
-        .args(["--json", "jira", "view", key, "--extra-fields", "issuetype"])
-        .output()
-        .map_err(|e| {
-            err(format!(
-                "radar çalıştırılamadı ({e}); RADAR_BIN ile yolunu verebilirsin"
-            ))
-        })?;
+    let mut command = Command::new(radar());
+    command.args(["--json", "jira", "view", key, "--extra-fields", "issuetype"]);
+    // Pencereden çalışırken radar için konsol penceresi açılıp kapanmasın.
+    crate::runner::hide_window(&mut command);
+    let out = command.output().map_err(|e| {
+        err(format!(
+            "radar çalıştırılamadı ({e}); RADAR_BIN ile yolunu verebilirsin"
+        ))
+    })?;
     if !out.status.success() {
         let msg = String::from_utf8_lossy(&out.stderr);
         return Err(err(format!("radar: {}", msg.trim())));
