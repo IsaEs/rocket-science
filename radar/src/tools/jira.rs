@@ -450,18 +450,6 @@ impl<'a> JiraClient<'a> {
     ) -> Result<Value> {
         let from = from.map(validate_date).transpose()?;
         let to = to.map(validate_date).transpose()?;
-        let data = self.dev_status(key, "repository").await?;
-        Ok(json!({ "issue": key, "commits": flatten_dev_commits(&data, from, to) }))
-    }
-
-    /// Jira'nın development panelindeki (Bitbucket) pull request'leri getirir; durumdan
-    /// bağımsız (OPEN, MERGED, DECLINED) hepsi döner, en son güncellenen başta.
-    pub async fn issue_prs(&self, key: &str) -> Result<Value> {
-        let data = self.dev_status(key, "pullrequest").await?;
-        Ok(json!({ "issue": key, "pull_requests": flatten_dev_prs(&data) }))
-    }
-
-    async fn dev_status(&self, key: &str, data_type: &str) -> Result<Value> {
         let endpoint = format!("{}/issue/{}", self.api_base, path_segment(key));
         let req = self
             .http
@@ -477,9 +465,10 @@ impl<'a> JiraClient<'a> {
         let req = self.http.get(&endpoint).bearer_auth(&*self.token).query(&[
             ("issueId", id),
             ("applicationType", "stash"),
-            ("dataType", data_type),
+            ("dataType", "repository"),
         ]);
-        self.http.send_json(req, "Jira").await
+        let data = self.http.send_json(req, "Jira").await?;
+        Ok(json!({ "issue": key, "commits": flatten_dev_commits(&data, from, to) }))
     }
 
     /// Issue worklog kayıtlarını getirir; tarih aralığı verilirse `started` gününe göre süzer.
@@ -1049,94 +1038,10 @@ pub fn flatten_dev_commits(data: &Value, from: Option<&str>, to: Option<&str>) -
     commits
 }
 
-/// Bitbucket PR adresinden (`.../projects/P/repos/R/pull-requests/N` veya `/users/U/repos/...`)
-/// proje, repo ve PR numarasını çıkarır.
-fn parse_pr_url(url: &str) -> Option<(String, String, u64)> {
-    let parts: Vec<&str> = url.split(['?', '#']).next()?.split('/').collect();
-    let at = parts.iter().position(|p| *p == "repos")?;
-    if parts.get(at + 2) != Some(&"pull-requests") || at == 0 {
-        return None;
-    }
-    let project = parts[at - 1];
-    let project = if parts.get(at.wrapping_sub(2)) == Some(&"users") {
-        format!("~{}", project.to_ascii_uppercase())
-    } else {
-        project.to_string()
-    };
-    let repo = parts.get(at + 1)?;
-    let id = parts.get(at + 3)?.parse().ok()?;
-    Some((project, (*repo).to_string(), id))
-}
-
-/// Jira dev-status `pullrequest` yanıtını düz listeye çevirir; Bitbucket adresi
-/// çözülemeyen kayıtlar `project`/`repo`/`id` olmadan döner.
-pub fn flatten_dev_prs(data: &Value) -> Vec<Value> {
-    let mut prs = Vec::new();
-    for detail in data["detail"].as_array().into_iter().flatten() {
-        for pr in detail["pullRequests"].as_array().into_iter().flatten() {
-            let url = pr["url"].as_str().unwrap_or("");
-            let parsed = parse_pr_url(url);
-            let id = parsed.as_ref().map(|p| p.2).or_else(|| {
-                pr["id"]
-                    .as_str()
-                    .and_then(|id| id.trim_start_matches('#').parse().ok())
-            });
-            prs.push(json!({
-                "id": id,
-                "project": parsed.as_ref().map(|p| p.0.clone()),
-                "repo": parsed.as_ref().map(|p| p.1.clone()),
-                "title": pr["name"],
-                "status": pr["status"],
-                "author": pr["author"]["name"],
-                "from": pr["source"]["branch"],
-                "to": pr["destination"]["branch"],
-                "updated": pr["lastUpdate"],
-                "url": url,
-            }));
-        }
-    }
-    prs.sort_by(|a, b| {
-        b["updated"]
-            .as_str()
-            .unwrap_or("")
-            .cmp(a["updated"].as_str().unwrap_or(""))
-    });
-    prs
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{flatten_dev_commits, flatten_dev_prs, parse_pr_url};
+    use super::flatten_dev_commits;
     use serde_json::json;
-
-    #[test]
-    fn dev_prs_are_flattened_newest_first_with_repo_from_url() {
-        let data = json!({"detail": [{"pullRequests": [
-            {"id": "#7", "name": "DEMO-2 fix", "status": "MERGED",
-             "url": "https://git.example.test/projects/CORE/repos/pay/pull-requests/7",
-             "author": {"name": "ada"}, "lastUpdate": "2026-12-15T10:00:00.000+0300",
-             "source": {"branch": "feature/DEMO-2"}, "destination": {"branch": "main"}},
-            {"id": "#9", "name": "other", "status": "OPEN", "url": "weird",
-             "lastUpdate": "2026-12-16T10:00:00.000+0300"}
-        ]}]});
-        let prs = flatten_dev_prs(&data);
-        assert_eq!(prs.len(), 2);
-        assert_eq!(prs[0]["id"], 9);
-        assert!(prs[0]["project"].is_null());
-        assert_eq!(prs[1]["project"], "CORE");
-        assert_eq!(prs[1]["repo"], "pay");
-        assert_eq!(prs[1]["id"], 7);
-        assert_eq!(prs[1]["from"], "feature/DEMO-2");
-    }
-
-    #[test]
-    fn pr_urls_with_personal_repos_use_the_tilde_project() {
-        assert_eq!(
-            parse_pr_url("https://h/users/ada/repos/tools/pull-requests/3/overview"),
-            Some(("~ADA".into(), "tools".into(), 3))
-        );
-        assert_eq!(parse_pr_url("https://h/nothing"), None);
-    }
 
     #[test]
     fn dev_commits_are_flattened_and_filtered_by_day() {

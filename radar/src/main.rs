@@ -8,6 +8,10 @@ mod e2e_tests;
 mod ipc;
 mod live;
 mod mcp;
+mod mirror;
+mod mirror_graph;
+mod mirror_md;
+mod mirror_wiki;
 mod output;
 mod release_check;
 mod selfupdate;
@@ -469,8 +473,6 @@ enum JiraAction {
         #[arg(long)]
         to: Option<String>,
     },
-    /// Issue'ya bağlı Bitbucket pull request'lerini listeler (Jira development paneli)
-    Prs { key: String },
     /// Issue worklog kayıtlarını listeler
     Worklogs {
         key: String,
@@ -618,6 +620,132 @@ enum ConfluenceAction {
         content_file: Option<PathBuf>,
         #[arg(long)]
         title: Option<String>,
+    },
+    /// Sayfayı (ve alt ağacını) yerel markdown aynasına çeker
+    Pull {
+        /// Kök sayfa ID
+        page_id: String,
+        /// Ayna klasörü (yoksa RADAR_MIRROR_DIR)
+        #[arg(long, alias = "out", short = 'm')]
+        mirror: Option<PathBuf>,
+        /// Alt sayfaları çekme
+        #[arg(long)]
+        no_children: bool,
+        /// En fazla alt sayfa derinliği
+        #[arg(long, default_value_t = 10)]
+        depth: u32,
+        /// Yerel değişikliği olan sayfaların üstüne yaz
+        #[arg(long)]
+        overwrite_dirty: bool,
+    },
+    /// Aynada yerel değişikliği olan sayfaları listeler
+    Status {
+        #[arg(long, alias = "out", short = 'm')]
+        mirror: Option<PathBuf>,
+        /// Confluence'taki sürümle de karşılaştır (ağ gerekir)
+        #[arg(long)]
+        remote: bool,
+    },
+    /// Eski biçimdeki aynayı radar biçimine taşır (varsayılan: önizleme)
+    Migrate {
+        #[arg(long, alias = "out", short = 'm')]
+        mirror: Option<PathBuf>,
+        /// Gerçekten uygula
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Aynadan deterministik graf üretir ve sorgular
+    Graph {
+        #[command(subcommand)]
+        action: GraphAction,
+    },
+    /// Aynanın üstündeki wiki/zihinsel model katmanı (ajan yazar, radar denetler)
+    Wiki {
+        #[command(subcommand)]
+        action: WikiAction,
+    },
+    /// Aynadaki sayfalarda arar
+    Find {
+        term: String,
+        #[arg(long, alias = "out", short = 'm')]
+        mirror: Option<PathBuf>,
+        #[arg(short, long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Aynadaki page.md değişikliğini sürüm kontrolüyle Confluence'a gönderir
+    Push {
+        /// Sayfa ID veya sayfa klasörü
+        target: String,
+        #[arg(long, alias = "out", short = 'm')]
+        mirror: Option<PathBuf>,
+        /// Göndermeden XHTML üretir ve özet verir
+        #[arg(long)]
+        dry_run: bool,
+        /// Uzak sürüm çakışmasını aş
+        #[arg(long)]
+        force: bool,
+        /// Silinen ham blokları (makro, resim) onayla
+        #[arg(long)]
+        allow_removals: bool,
+        /// --dry-run ile üretilen XHTML'i dosyaya yaz
+        #[arg(long)]
+        outfile: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum GraphAction {
+    /// _graph/nodes.jsonl ve edges.jsonl üretir
+    Build {
+        #[arg(long, alias = "out", short = 'm')]
+        mirror: Option<PathBuf>,
+        /// Yalnız bu Jira proje anahtarlarını say (virgülle); boşsa genel desen
+        #[arg(long, value_delimiter = ',')]
+        jira_projects: Vec<String>,
+    },
+    /// Bir düğümün komşuları
+    Neighbors {
+        id: String,
+        #[arg(long, default_value_t = 1)]
+        depth: u32,
+        #[arg(long, alias = "out", short = 'm')]
+        mirror: Option<PathBuf>,
+    },
+    /// İki düğüm arasındaki en kısa yol
+    Path {
+        from: String,
+        to: String,
+        #[arg(long, alias = "out", short = 'm')]
+        mirror: Option<PathBuf>,
+    },
+    /// Hiçbir sayfayla bağlantısı olmayan sayfalar
+    Orphans {
+        #[arg(long, alias = "out", short = 'm')]
+        mirror: Option<PathBuf>,
+    },
+    /// Aynada olmayan sayfaya giden bağlantılar
+    BrokenLinks {
+        #[arg(long, alias = "out", short = 'm')]
+        mirror: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum WikiAction {
+    /// _wiki iskeletini ve ajan kurallarını (SCHEMA.md) oluşturur
+    Init {
+        #[arg(long, alias = "out", short = 'm')]
+        mirror: Option<PathBuf>,
+    },
+    /// Kaynak, bağlantı ve geçerlilik denetimi
+    Lint {
+        #[arg(long, alias = "out", short = 'm')]
+        mirror: Option<PathBuf>,
+    },
+    /// Kaynağı ilerlemiş (bayat) notlar
+    Stale {
+        #[arg(long, alias = "out", short = 'm')]
+        mirror: Option<PathBuf>,
     },
 }
 
@@ -969,6 +1097,31 @@ fn search_note(data: &Value) -> Option<String> {
     })
 }
 
+fn print_mirror_status(data: &Value, json: bool) -> Result<()> {
+    if json {
+        return print_json(data);
+    }
+    for page in data["pages"].as_array().into_iter().flatten() {
+        let dirty = page["dirty"] == true;
+        let ahead = page["remote_ahead"] == true;
+        if dirty || ahead {
+            println!(
+                "{}{} {} (id {}, v{})",
+                if dirty { "M" } else { " " },
+                if ahead { "U" } else { " " },
+                page["path"].as_str().unwrap_or("-"),
+                page["id"].as_str().unwrap_or("-"),
+                page["version"]
+            );
+        }
+    }
+    println!(
+        "{} sayfa, {} yerelde değişmiş (M), {} Confluence'ta daha yeni (U)",
+        data["total"], data["dirty"], data["remote_ahead"]
+    );
+    Ok(())
+}
+
 fn print_json(val: &Value) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(val)?);
     Ok(())
@@ -1206,6 +1359,14 @@ fn should_forward_to_daemon(cli: &Cli) -> bool {
         &cli.command,
         Commands::Bb {
             action: BitbucketAction::CreatePr { .. }
+        } | Commands::Confluence {
+            action: ConfluenceAction::Pull { .. }
+                | ConfluenceAction::Status { .. }
+                | ConfluenceAction::Find { .. }
+                | ConfluenceAction::Push { .. }
+                | ConfluenceAction::Migrate { .. }
+                | ConfluenceAction::Graph { .. }
+                | ConfluenceAction::Wiki { .. }
         }
     )
 }
@@ -1690,24 +1851,6 @@ async fn execute_cli(
                     let data = jira.user(&username).await?;
                     print_json(&data)?;
                 }
-                JiraAction::Prs { key } => {
-                    let data = jira.issue_prs(&key).await?;
-                    if cli.json {
-                        print_json(&data)?;
-                    } else {
-                        for pr in data["pull_requests"].as_array().into_iter().flatten() {
-                            println!(
-                                "{:<9} | {:<8} | #{:<6} | {} -> {} | {}",
-                                pr["status"].as_str().unwrap_or("-"),
-                                pr["repo"].as_str().unwrap_or("-"),
-                                pr["id"],
-                                pr["from"].as_str().unwrap_or("-"),
-                                pr["to"].as_str().unwrap_or("-"),
-                                pr["title"].as_str().unwrap_or("")
-                            );
-                        }
-                    }
-                }
                 JiraAction::Commits { key, from, to } => {
                     let data = jira
                         .issue_commits(&key, from.as_deref(), to.as_deref())
@@ -1795,13 +1938,179 @@ async fn execute_cli(
                 }
             }
         }
+        Commands::Confluence {
+            action: ConfluenceAction::Migrate { mirror, apply },
+        } => {
+            let dir = mirror::resolve_dir(&cwd, mirror)?;
+            print_json(&mirror::migrate(&dir, apply)?)?;
+        }
+        Commands::Confluence {
+            action: ConfluenceAction::Graph { action },
+        } => {
+            let data = match action {
+                GraphAction::Build {
+                    mirror,
+                    jira_projects,
+                } => mirror_graph::build(&mirror::resolve_dir(&cwd, mirror)?, &jira_projects)?,
+                GraphAction::Neighbors { id, depth, mirror } => {
+                    mirror_graph::neighbors(&mirror::resolve_dir(&cwd, mirror)?, &id, depth)?
+                }
+                GraphAction::Path { from, to, mirror } => {
+                    mirror_graph::path(&mirror::resolve_dir(&cwd, mirror)?, &from, &to)?
+                }
+                GraphAction::Orphans { mirror } => {
+                    mirror_graph::orphans(&mirror::resolve_dir(&cwd, mirror)?)?
+                }
+                GraphAction::BrokenLinks { mirror } => {
+                    mirror_graph::broken_links(&mirror::resolve_dir(&cwd, mirror)?)?
+                }
+            };
+            print_json(&data)?;
+        }
+        Commands::Confluence {
+            action: ConfluenceAction::Wiki { action },
+        } => {
+            let (data, strict) = match action {
+                WikiAction::Init { mirror } => (
+                    mirror_wiki::init(&mirror::resolve_dir(&cwd, mirror)?)?,
+                    false,
+                ),
+                WikiAction::Lint { mirror } => (
+                    mirror_wiki::lint(&mirror::resolve_dir(&cwd, mirror)?)?,
+                    true,
+                ),
+                WikiAction::Stale { mirror } => (
+                    mirror_wiki::stale(&mirror::resolve_dir(&cwd, mirror)?)?,
+                    false,
+                ),
+            };
+            print_json(&data)?;
+            if strict && data["errors"].as_u64().unwrap_or(0) > 0 {
+                std::io::Write::flush(&mut std::io::stdout())?;
+                return Err(ExitStatus(1).into());
+            }
+        }
+        Commands::Confluence {
+            action:
+                ConfluenceAction::Find {
+                    term,
+                    mirror,
+                    limit,
+                },
+        } => {
+            let dir = mirror::resolve_dir(&cwd, mirror)?;
+            let data = mirror::find(&dir, &term, limit)?;
+            if cli.json {
+                print_json(&data)?;
+            } else {
+                for hit in data["hits"].as_array().into_iter().flatten() {
+                    println!(
+                        "{}:{}: {}",
+                        hit["file"].as_str().unwrap_or("-"),
+                        hit["line"],
+                        hit["text"].as_str().unwrap_or("")
+                    );
+                }
+                println!("{} eşleşme", data["count"]);
+            }
+        }
+        Commands::Confluence {
+            action:
+                ConfluenceAction::Status {
+                    mirror,
+                    remote: false,
+                },
+        } => {
+            let dir = mirror::resolve_dir(&cwd, mirror)?;
+            let data = mirror::status(None, &dir).await?;
+            print_mirror_status(&data, cli.json)?;
+        }
         Commands::Confluence { action } => {
             let cfg = profile
                 .confluence
                 .as_ref()
                 .context("settings.json içinde confluence ayarı yok")?;
-            let confluence = ConfluenceClient::new(&http, cfg)?;
+            let fresh_http = http.fresh_copy();
+            let confluence = ConfluenceClient::new(&fresh_http, cfg)?;
             match action {
+                ConfluenceAction::Find { .. }
+                | ConfluenceAction::Migrate { .. }
+                | ConfluenceAction::Graph { .. }
+                | ConfluenceAction::Wiki { .. } => unreachable!("Yerel komut önce işlenir"),
+                ConfluenceAction::Pull {
+                    page_id,
+                    mirror,
+                    no_children,
+                    depth,
+                    overwrite_dirty,
+                } => {
+                    let dir = mirror::resolve_dir(&cwd, mirror)?;
+                    let data = mirror::pull(
+                        &confluence,
+                        &dir,
+                        &page_id,
+                        &mirror::PullOptions {
+                            children: !no_children,
+                            depth,
+                            overwrite_dirty,
+                        },
+                    )
+                    .await?;
+                    if cli.json {
+                        print_json(&data)?;
+                    } else {
+                        println!(
+                            "Çekildi: {}, atlandı (yerel değişiklik): {}, hata: {}",
+                            data["pulled"].as_array().map_or(0, Vec::len),
+                            data["skipped"].as_array().map_or(0, Vec::len),
+                            data["failed"].as_array().map_or(0, Vec::len)
+                        );
+                        for item in data["skipped"].as_array().into_iter().flatten() {
+                            println!(
+                                "  atlandı: {} ({})",
+                                item["title"].as_str().unwrap_or("-"),
+                                item["id"].as_str().unwrap_or("-")
+                            );
+                        }
+                        for item in data["failed"].as_array().into_iter().flatten() {
+                            println!(
+                                "  hata: {} {}",
+                                item["id"].as_str().unwrap_or("-"),
+                                item["reason"].as_str().unwrap_or("")
+                            );
+                        }
+                        println!("Ayna: {}", dir.display());
+                    }
+                }
+                ConfluenceAction::Status { mirror, remote } => {
+                    let dir = mirror::resolve_dir(&cwd, mirror)?;
+                    let data = mirror::status(remote.then_some(&confluence), &dir).await?;
+                    print_mirror_status(&data, cli.json)?;
+                }
+                ConfluenceAction::Push {
+                    target,
+                    mirror,
+                    dry_run,
+                    force,
+                    allow_removals,
+                    outfile,
+                } => {
+                    let dir = mirror::resolve_dir(&cwd, mirror)?;
+                    let data = mirror::push(
+                        &confluence,
+                        &dir,
+                        &cwd,
+                        &target,
+                        &mirror::PushOptions {
+                            dry_run,
+                            force,
+                            allow_removals,
+                            outfile,
+                        },
+                    )
+                    .await?;
+                    print_json(&data)?;
+                }
                 ConfluenceAction::Search { cql, limit } => {
                     let data = confluence.search_cql(&cql, limit).await?;
                     if cli.json {

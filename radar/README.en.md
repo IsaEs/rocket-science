@@ -2,7 +2,8 @@
 
 [Türkçe](README.md) · [English](README.en.md)
 
-[![radar](https://github.com/IsaEs/rocket-science/actions/workflows/radar.yml/badge.svg)](https://github.com/IsaEs/rocket-science/actions/workflows/radar.yml)
+[![CI](https://github.com/IsaEs/radar/actions/workflows/ci.yml/badge.svg)](https://github.com/IsaEs/radar/actions/workflows/ci.yml)
+[![Release](https://github.com/IsaEs/radar/actions/workflows/release.yml/badge.svg)](https://github.com/IsaEs/radar/actions/workflows/release.yml)
 
 A **Rust CLI and MCP (Model Context Protocol) server** distributed as a single binary for enterprise data center environments (**Jira, Tempo, Confluence, Bitbucket, OpenShift, Graylog, SonarQube, Fortify, and Jenkins**).
 
@@ -20,7 +21,7 @@ cargo build --release
 ./target/release/radar --help
 ```
 
-> On Windows, or when the GitHub Actions `radar` workflow runs, the build produces a standalone executable (`radar.exe` on Windows).
+> On Windows, or when the GitHub Actions `Release` workflow runs, the build produces a standalone executable (`radar.exe` on Windows).
 
 Linux and Windows builds use `mimalloc` by default. To use the system allocator,
 run `cargo build --release --no-default-features`. For a binary optimized only
@@ -72,7 +73,6 @@ radar jira create -p PROJ -s "New task" --issue-type Story --fields '{"customfie
 radar jira update PROJ-123 --fields-file fields.json --dry-run
 radar jira worklogs PROJ-123 --from 2026-12-15 --to 2026-12-15
 radar jira commits PROJ-123 --from 2026-12-15 --to 2026-12-15   # Bitbucket commits from Jira's development panel
-radar jira prs PROJ-123   # PRs from Jira's development panel (open, merged, declined)
 radar jira worklog-add PROJ-123 --date 2026-12-15 --start 09:30 --utc-offset +03:00 --time 1h30m --comment "Analysis" --dry-run
 
 # Tempo Timesheets (uses the Jira connection and token)
@@ -89,6 +89,18 @@ radar confluence space OPS
 radar confluence create-page --space OPS --title "Runbook" --content '<p>Content</p>'
 radar confluence update-page 4242 --content '<p>Updated content</p>'
 radar confluence update-page 4242 --storage-file page.xml
+
+# Confluence local mirror (markdown; agents work on files)
+radar confluence pull 4242 --mirror ~/confluence-mirror      # page + subtree
+radar confluence status --mirror ~/confluence-mirror --remote
+radar confluence find "timeout" --mirror ~/confluence-mirror
+radar confluence push 4242 --mirror ~/confluence-mirror --dry-run
+radar confluence push 4242 --mirror ~/confluence-mirror      # version-checked push
+radar confluence migrate --mirror ~/confluence-mirror        # migrate a legacy-format mirror (--apply to run)
+radar confluence graph build --mirror ~/confluence-mirror
+radar confluence graph neighbors 4242 --depth 2 --mirror ~/confluence-mirror
+radar confluence wiki init --mirror ~/confluence-mirror      # _wiki scaffold + agent rules
+radar confluence wiki lint --mirror ~/confluence-mirror      # source/version/link checks
 
 # Bitbucket Data Center
 radar bb prs --project CORE --repo payment-service --state OPEN
