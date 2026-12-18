@@ -61,9 +61,8 @@ repodur; `[update]` ile kapatılabilir, repo/ayna/proxy değiştirilebilir. İnd
 Windows ile gelen `curl.exe` ile yapılır.
 
 `ted daemon`, yalnız `127.0.0.1` üzerinde çalışan yerel bir arayüz açar: basit
-Jira listesi (yalnız ana task'lar; son liste önbellekten anında açılır, durumlar
-arkadan güncellenir; tıklayınca detay, ana task durumu ve işe bağlı PR'lar ile her
-PR'ın dosya farkı, `radar >= 0.9` gerekir: `radar jira prs`) ve günlük worklog. Her iş günü `run_at` (varsayılan 16:50) saatinde ayarlı task
+Jira listesi (yalnız ana task'lar, tıklayınca detay ve ana task durumu) ve günlük
+worklog. Her iş günü `run_at` (varsayılan 16:50) saatinde ayarlı task
 tiplerindeki sub-task'lar Jira'dan çekilir, o günün Bitbucket commit'leriyle
 eşleştirilir, toplantı kaydı eklenir ve gün (varsayılan 8 saat) tam doldurulur.
 Otomatik gönderim ve bildirim arayüzden açılıp kapanabilir; her kayıt
@@ -108,6 +107,8 @@ cargo run -- live --config ted.toml --cwd /path/to/radar-settings set order orig
 cargo run -- compare --config ted.toml overview
 cargo run -- compare --config ted.toml diff --service order --comparison dev-prod
 cargo run -- trace --config ted.toml --cwd /path/to/radar-settings --field correlationId abc-123
+# Graylog analyzer ([analyzer]): scan days of logs, group errors by exception class.
+cargo run -- analyze --config ted.toml --cwd /path/to/radar-settings --days 3 --top 20
 # File-based PR review for an outside agent (TED calls no model):
 cargo run -- review --config ted.toml prepare PROJ repo-name 42
 cargo run -- review --config ted.toml submit latest

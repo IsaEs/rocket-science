@@ -54,10 +54,6 @@ pub enum ReadRequest<'a> {
         from: &'a str,
         to: &'a str,
     },
-    /// Pull requests linked to an issue (Jira development panel), any state.
-    JiraPrs {
-        key: &'a str,
-    },
     /// Live versions (service -> tag/branch) from the file shared with pist.
     LiveVersions,
     /// The user's PRs across repositories (radar `bb dashboard-prs`).
@@ -103,6 +99,27 @@ pub enum ReadRequest<'a> {
         limit: u32,
         /// Empty searches every stream the token can read.
         stream_id: &'a str,
+    },
+    /// Graylog absolute search (radar `graylog search --from --to`).
+    GraylogSearchAbsolute {
+        environment: &'a str,
+        query: &'a str,
+        /// ISO 8601 UTC timestamps.
+        from: &'a str,
+        to: &'a str,
+        limit: u32,
+        stream_id: &'a str,
+    },
+    /// Jenkins job or folder with its last builds (read-only; empty job = root).
+    JenkinsJob {
+        job: &'a str,
+    },
+    /// Last lines of a Jenkins build's console output.
+    JenkinsLog {
+        job: &'a str,
+        /// Build number.
+        build: u64,
+        lines: u32,
     },
 }
 
@@ -434,13 +451,33 @@ impl ReadRequest<'_> {
                 args.push((*key).into());
                 Ok(args)
             }
-            Self::JiraPrs { key } => {
-                if !valid_issue_key(key) {
-                    bail!("Invalid issue key");
-                }
-                Ok(vec!["jira".into(), "prs".into(), (*key).into()])
-            }
             Self::LiveVersions => Ok(vec!["live".into()]),
+            Self::JenkinsJob { job } => {
+                if !valid_jenkins_job(job, true) {
+                    bail!("Invalid Jenkins job name");
+                }
+                let mut args = vec!["jenkins".into(), "job".into()];
+                if !job.is_empty() {
+                    args.push("--job".into());
+                    args.push((*job).into());
+                }
+                Ok(args)
+            }
+            Self::JenkinsLog { job, build, lines } => {
+                if !valid_jenkins_job(job, false) || !(1..=2000).contains(lines) {
+                    bail!("Invalid Jenkins job name or line count");
+                }
+                Ok(vec![
+                    "jenkins".into(),
+                    "log".into(),
+                    "--job".into(),
+                    (*job).into(),
+                    "--build".into(),
+                    build.to_string(),
+                    "--lines".into(),
+                    lines.to_string(),
+                ])
+            }
             Self::BitbucketBranches {
                 project,
                 repo,
@@ -567,6 +604,48 @@ impl ReadRequest<'_> {
                 }
                 Ok(args)
             }
+            Self::GraylogSearchAbsolute {
+                environment,
+                query,
+                from,
+                to,
+                limit,
+                stream_id,
+            } => {
+                if query.trim().is_empty() || query.len() > 4000 || query.contains(['\n', '\r']) {
+                    bail!("Graylog query must be a non-empty single line");
+                }
+                if !(1..=300).contains(limit) || !valid_timestamp(from) || !valid_timestamp(to) {
+                    bail!("Invalid Graylog range or limit");
+                }
+                let mut args = Vec::new();
+                if !environment.is_empty() {
+                    if !crate::trace::valid_token(environment) {
+                        bail!("Invalid Graylog environment");
+                    }
+                    args.push("--graylog-environment".into());
+                    args.push((*environment).into());
+                }
+                args.extend([
+                    "graylog".into(),
+                    "search".into(),
+                    format!("--query={query}"),
+                    "--from".into(),
+                    (*from).into(),
+                    "--to".into(),
+                    (*to).into(),
+                    "--limit".into(),
+                    limit.to_string(),
+                ]);
+                if !stream_id.is_empty() {
+                    if !crate::trace::valid_token(stream_id) {
+                        bail!("Invalid Graylog stream id");
+                    }
+                    args.push("--stream-id".into());
+                    args.push((*stream_id).into());
+                }
+                Ok(args)
+            }
             Self::TempoWorklogs { from, to } => {
                 if !valid_date(from) || !valid_date(to) {
                     bail!("Dates must use YYYY-MM-DD");
@@ -668,11 +747,6 @@ impl ReadRequest<'_> {
                     bail!("Radar returned invalid Jira commits");
                 }
             }
-            Self::JiraPrs { key } => {
-                if data["issue"] != *key || !data["pull_requests"].is_array() {
-                    bail!("Radar returned invalid Jira pull requests");
-                }
-            }
             Self::BitbucketDashboardPrs { .. } => {
                 if !data["values"].is_array() {
                     bail!("Radar returned an invalid PR list");
@@ -683,7 +757,7 @@ impl ReadRequest<'_> {
                     bail!("Radar returned an invalid SonarQube status");
                 }
             }
-            Self::GraylogSearch { .. } => {
+            Self::GraylogSearch { .. } | Self::GraylogSearchAbsolute { .. } => {
                 if !data["messages"].is_array() {
                     bail!("Radar returned an invalid Graylog search result");
                 }
@@ -696,6 +770,16 @@ impl ReadRequest<'_> {
             Self::JiraTransitions { .. } => {
                 if !data["transitions"].is_array() {
                     bail!("Radar returned invalid Jira transitions");
+                }
+            }
+            Self::JenkinsJob { .. } => {
+                if !data.is_object() {
+                    bail!("Radar returned an invalid Jenkins job");
+                }
+            }
+            Self::JenkinsLog { .. } => {
+                if !data["log"].is_string() {
+                    bail!("Radar returned an invalid Jenkins log");
                 }
             }
             Self::LiveVersions => {
@@ -960,6 +1044,17 @@ fn validate_worklog(
     Ok(())
 }
 
+/// `YYYY-MM-DDTHH:MM:SS(.fff)Z`, the form ted sends for absolute Graylog ranges.
+pub(crate) fn valid_timestamp(value: &str) -> bool {
+    value.len() >= 20
+        && value.len() <= 30
+        && value.ends_with('Z')
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_digit() || matches!(c, b'-' | b':' | b'T' | b'.' | b'Z'))
+        && value.contains('T')
+}
+
 pub(crate) fn valid_date(value: &str) -> bool {
     let b = value.as_bytes();
     b.len() == 10
@@ -976,6 +1071,18 @@ pub(crate) fn valid_clock(value: &str) -> bool {
         && b[2] == b':'
         && value[0..2].parse::<u8>().is_ok_and(|h| h < 24)
         && value[3..5].parse::<u8>().is_ok_and(|m| m < 60)
+}
+
+/// `folder/job`; control characters, `..` and leading `-` are rejected.
+fn valid_jenkins_job(job: &str, allow_empty: bool) -> bool {
+    if job.is_empty() {
+        return allow_empty;
+    }
+    !job.starts_with('-')
+        && !job.chars().any(char::is_control)
+        && job
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
 pub(crate) fn valid_issue_key(key: &str) -> bool {
@@ -1013,7 +1120,7 @@ fn valid_sonar_key(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
 
-pub(crate) fn valid_identifier(value: &str) -> bool {
+fn valid_identifier(value: &str) -> bool {
     value
         .bytes()
         .next()

@@ -17,6 +17,8 @@ pub struct TedConfig {
     #[serde(default)]
     pub trace: TraceConfig,
     #[serde(default)]
+    pub analyzer: crate::analyzer::AnalyzerConfig,
+    #[serde(default)]
     pub compare: crate::compare::CompareConfig,
     #[serde(default)]
     pub prs: crate::prs::PrConfig,
@@ -26,6 +28,8 @@ pub struct TedConfig {
     pub update: UpdateConfig,
     #[serde(default)]
     pub deploy: crate::deploy::DeployConfig,
+    #[serde(default)]
+    pub jenkins: crate::jenkins::JenkinsConfig,
 }
 
 /// Self-update of ted and the radar/pist next to it from published releases.
@@ -398,6 +402,7 @@ impl TedConfig {
             bail!("Unsupported TED configuration version: {}", self.version);
         }
         self.radar.validate()?;
+        self.jenkins.validate()?;
         if self.workflows.directory.as_os_str().is_empty() {
             bail!("workflows.directory must not be empty");
         }
@@ -406,6 +411,7 @@ impl TedConfig {
         }
         self.worklog.validate()?;
         self.trace.validate()?;
+        self.analyzer.validate()?;
         self.compare.validate()?;
         self.prs.validate()?;
         self.pr_gate.validate()?;
