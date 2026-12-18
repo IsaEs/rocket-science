@@ -502,6 +502,87 @@ async function drawWork(key: string, box: HTMLElement): Promise<void> {
   }
 }
 
+type WorkPackage = { id: string; title: string; repo: string; branch: string; status: string; pr_url: string; note: string };
+type AgentSession = { id: string; agent: string; external_id: string; url: string; package: string; started_at: string; ended_at: string | null; note: string };
+type WorkEvent = { at: string; kind: string; text: string };
+type WorkState = { work: { packages: WorkPackage[]; sessions: AgentSession[]; plan_updated_at: string | null }; plan: string; events: WorkEvent[] };
+const PACKAGE_STATUSES: [string, string][] = [["todo", "Yapılacak"], ["doing", "Sürüyor"], ["done", "Bitti"], ["blocked", "Engelli"]];
+
+/// Plan, work packages and agent sessions of a story (recorded with `ted work ...`).
+async function drawWork(key: string, box: HTMLElement): Promise<void> {
+  try {
+    const { work, plan, events } = await api<WorkState>(`/work/${encodeURIComponent(key)}`);
+    const msg = h("div");
+    const note = h("input", { type: "text", placeholder: "Not ekle…", ariaLabel: "Not" });
+    const addNote = h("button", { type: "button", textContent: "Ekle" });
+    addNote.addEventListener("click", async () => {
+      if (!note.value.trim()) return;
+      addNote.disabled = true;
+      try {
+        await api(`/work/${encodeURIComponent(key)}/notes`, { method: "POST", body: JSON.stringify({ text: note.value }) });
+        await drawWork(key, box);
+      } catch (e) {
+        showError(msg, e);
+        addNote.disabled = false;
+      }
+    });
+    box.replaceChildren(
+      h("h3", { textContent: "Çalışma" }),
+      ...(plan ? [h("details", {}, h("summary", { textContent: `Plan${work.plan_updated_at ? ` (${work.plan_updated_at.slice(0, 16).replace("T", " ")})` : ""}` }), h("pre", { class: "mono", textContent: plan }))] : []),
+      ...(work.packages.length
+        ? [
+            h(
+              "table",
+              {},
+              ...work.packages.map((p) => {
+                const sel = h("select", { ariaLabel: "Durum" }, ...PACKAGE_STATUSES.map(([v, l]) => h("option", { value: v, textContent: l, selected: v === p.status })));
+                sel.addEventListener("change", () => {
+                  api(`/work/${encodeURIComponent(key)}/packages/${encodeURIComponent(p.id)}`, { method: "POST", body: JSON.stringify({ status: sel.value }) }).catch((e) => showError(msg, e));
+                });
+                return h(
+                  "tr",
+                  {},
+                  h("td", { class: "key", textContent: p.id }),
+                  h("td", { textContent: p.title + (p.repo ? ` (${p.repo}${p.branch ? `:${p.branch}` : ""})` : "") }),
+                  h("td", {}, sel),
+                  h("td", {}, p.pr_url ? h("a", { href: p.pr_url, target: "_blank", rel: "noreferrer", textContent: "PR" }) : null),
+                );
+              }),
+            ),
+          ]
+        : []),
+      ...(work.sessions.length
+        ? [
+            h("h4", { textContent: "Ajan oturumları" }),
+            h(
+              "table",
+              {},
+              ...work.sessions.map((s) =>
+                h(
+                  "tr",
+                  {},
+                  h("td", { textContent: s.agent }),
+                  h("td", {}, s.url ? h("a", { href: s.url, target: "_blank", rel: "noreferrer", textContent: s.external_id || "oturum" }) : h("span", { textContent: s.external_id })),
+                  h("td", { textContent: s.package }),
+                  h("td", { class: "muted", textContent: `${s.started_at.slice(0, 16).replace("T", " ")}${s.ended_at ? ` → ${s.ended_at.slice(11, 16)}` : " (sürüyor)"}` }),
+                  h("td", { textContent: s.note }),
+                ),
+              ),
+            ),
+          ]
+        : []),
+      h("h4", { textContent: "Zaman çizelgesi" }),
+      h("div", { class: "bar" }, note, addNote),
+      ...(events.length
+        ? [h("table", {}, ...[...events].reverse().map((e) => h("tr", {}, h("td", { class: "muted", textContent: e.at.slice(0, 16).replace("T", " ") }), h("td", { textContent: e.kind }), h("td", { textContent: e.text }))))]
+        : []),
+      msg,
+    );
+  } catch (error) {
+    showError(box, error);
+  }
+}
+
 // ---------- Worklog ----------
 
 let worklogDay = localDay();
