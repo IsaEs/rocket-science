@@ -108,8 +108,10 @@ cargo run -- live --config ted.toml --cwd /path/to/radar-settings set order orig
 cargo run -- compare --config ted.toml overview
 cargo run -- compare --config ted.toml diff --service order --comparison dev-prod
 cargo run -- trace --config ted.toml --cwd /path/to/radar-settings --field correlationId abc-123
-# Interactive terminal only; consent is required on each start:
-cargo run -- agent start --provider copilot --cwd /path/to/workspace --approve-data
+# File-based PR review for an outside agent (TED calls no model):
+cargo run -- review --config ted.toml prepare PROJ repo-name 42
+cargo run -- review --config ted.toml submit latest
+cargo run -- agent tasks --config ted.toml
 ```
 
 İsteğe bağlı gerçek radar sözleşme testi, yalnızca yerel sahte HTTP sunucusu ve
@@ -151,15 +153,12 @@ dönebilir; sonuç bir review veya otomatik onay değildir.
 Radar sayfalama sınırı ve eksik sayfa yanıtları nedeniyle PR değişikliklerinin
 ve aktivitelerin eksiksizliği bu aşamada doğrulanmaz.
 
-`agent start` doğrudan sağlayıcının interaktif CLI'ını açar; TED prompt veya
-workflow çıktısı göndermez ve sohbeti kaydetmez. `--approve-data` o çalışmada
-sağlayıcının çalışma alanı verilerine erişip bunları gönderebileceğini kabul eder;
-her başlatmada gereklidir. Model ve sağlayıcının kendi ajanı `--model` ve
-`--agent` ile seçilebilir. Claude manuel izin modunda başlatılır; Copilot için
-`COPILOT_ALLOW_ALL` aktarılmaz. Sağlayıcı yapılandırması, önceden verilmiş
-izinler, hook'lar ve kendi oturum kayıtları yine geçerli olabilir: bunları
-sağlayıcı tarafında inceleyin. TED bu geçişte araç izinlerini bağımsız olarak
-zorlamaz, resume veya tek kontrolcü garantisi vermez.
+TED yapay zekayı çağırmaz ve bir ajan oturumu açmaz. Yapay zeka gerektiren işler
+dosya tabanlıdır: `ted review prepare <proje> <repo> <pr>` bir çalıştırma klasörüne
+`input.json` (PR ve satır numaralı diff) ile `TASK.md` yazar; harici ajan (Claude,
+Copilot, başka) `result.json` yazıp `ted review submit <run>` çalıştırır; TED sonucu
+diff'e karşı doğrular ve taslakları PR ekranına koyar. Bekleyen görevler:
+`ted agent tasks`.
 
 `radar` komutu radar'ı shell kullanmadan `--json --fresh` ile başlatır;
 `--cwd` radar'ın kendi `settings.json` aramasını belirler. TED konfigürasyonu

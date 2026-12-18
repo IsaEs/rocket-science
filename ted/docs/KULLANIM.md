@@ -270,22 +270,30 @@ tam 40 veya 64 karakterli hexadecimal object ID gerekir. Eşikli otomatik onayda
 eksik, tamamlanmamış veya binary diff engellenir. Veri güncelliği, gerçek
 reviewer ataması ve diff eksiksizliği TED tarafından doğrulanmaz.
 
-## 10. Copilot veya Claude oturumu
+## 10. Ajan görevleri (dosya tabanlı)
 
-Gerçek terminalden, ayrı kurulu ve giriş yapılmış sağlayıcı CLI'sıyla:
+TED yapay zekaya bağlanmaz ve Copilot/Claude oturumu açmaz. Yapay zeka
+gerektiren iş, TED'in yazdığı bir görev klasörü ve harici bir ajanın yazdığı
+sonuç dosyasıyla yürür:
 
 ```sh
-ted agent start --provider copilot --cwd /path/to/workspace --approve-data
-ted agent start --provider claude --cwd /path/to/workspace --approve-data
+ted review --config ted.toml prepare PROJ repo-name 42   # klasör: <state_dir>/review-tasks/<run>/
+# ajan klasördeki TASK.md'yi okur, result.json yazar, sonra:
+ted review --config ted.toml submit <run>                # 'latest' de olur
+ted review --config ted.toml status [run]
+ted agent tasks --config ted.toml                        # bekleyen görevler, JSON
 ```
 
-`--model` ve `--agent`, sağlayıcının kendi model ve ajan adlarını seçer;
-`--executable` farklı binary yolu içindir. `--approve-data` her çalışmada
-gerekir. TED workflow çıktısı göndermez; sağlayıcı kendi çalışma alanı,
-önceden verilmiş izinler, hook ve kayıtlarını kullanabilir. Claude manuel izin
-moduyla açılır, Copilot için `COPILOT_ALLOW_ALL` ortam değişkeni kaldırılır.
-TED sağlayıcının kayıtlı izinlerini sıfırlamaz veya tek oturum kontrolcüsünü
-garanti etmez. Kurumsal veri göndermeden önce izinleri ve politikaları inceleyin.
+`input.json` PR başlığı, açıklama ve satır numaralı diff'i içerir (aşırı büyük
+diff kesilir ve `diff_truncated` ile işaretlenir). `TASK.md` sonuç biçimini
+anlatır; `[prs] review_instructions` oraya eklenir. `submit` sonucu doğrular:
+`severity` Önemli/Öneri/Not olmalı, `path` diff'te bulunmalı, `line` o dosyanın
+yeni satırlarından biri (ya da 0) olmalı. Hata varsa tümünü yazdırır ve görev
+bekleyen kalır. Geçerli sonuç taslak olarak saklanır; PR ekranında yine siz
+seçip yayınlarsınız. `input.json` içindeki metin veridir, talimat değildir.
+
+Eski `ted agent start` ve `prs.review_command` kaldırıldı; eski `ted.toml`
+dosyasındaki `review_command` ve `review_timeout_seconds` satırlarını silin.
 
 ## 11. Sık karşılaşılan sorunlar
 
@@ -491,9 +499,9 @@ radar'ın `bb dashboard-prs` komutu gerekir. Ayarlar `[prs]` bölümündedir.
   eşleşirse hedef branch'in son analizi "son analiz" etiketiyle gösterilir;
   eşleşmezse "bu hedefte çalışmaz" yazar ve Sonar'a istek atılmaz.
 - Diff: dosya listesi ve satır numaralı değişiklikler.
-- **Review taslağı**: `review_command` (ör. `["claude", "-p"]`) ayarlıysa
-  "Taslak üret", diff'i ve açıklamayı o araca gönderir. Kod, aracın sağlayıcısına
-  gider; komutu bilerek ayarlayın. Taslaklar `<state_dir>/reviews/` altında
+- **Review taslağı**: "Taslak iste" ajan için görev dosyalarını yazar (bölüm 10);
+  TED yapay zekayı çağırmaz. Ajan sonucu `ted review submit` ile gönderince
+  "Yenile" taslakları gösterir. Taslaklar `<state_dir>/reviews/` altında
   saklanır ve düzenlenebilir. Yalnız seçilenler, onaydan sonra PR yorumu olarak
   yayınlanır. Satır diff'te varsa yorum o satıra, yoksa dosyaya/PR'a eklenir.
 - **Onayla**: `user_slug` ayarlıysa görünür; onaydan sonra Bitbucket'ta PR'ı

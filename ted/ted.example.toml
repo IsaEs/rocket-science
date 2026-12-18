@@ -138,8 +138,7 @@ release_branch_pattern = "^release/"   # Sonar runs only on these targets in the
 sonar_project = "{repo}"               # {project}, {repo}; empty hides Sonar
 sonar_branch = false                   # true asks Sonar for the target branch (Developer Edition+)
 user_slug = ""                         # your Bitbucket user slug; enables "Onayla"
-review_command = []                    # e.g. ["claude", "-p"]; the diff goes to that tool's provider
-review_instructions = ""
+review_instructions = ""               # copied into the review task file for the outside agent
 
 # Optional: automatic PR approval (see docs/KULLANIM.md §17). Rules are tried in
 # order; the first rule whose conditions all hold decides. radar's `bb approve`
