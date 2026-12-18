@@ -256,7 +256,6 @@ function tipBody(issue) {
   return [
     el("strong", { textContent: issue.summary || issue.key }),
     el("div", { className: "muted", textContent: meta || "—" }),
-    ...(issue.subtasks || []).map((s) => el("div", { className: "sub", textContent: `${s.key} · ${s.status || "?"} · ${s.summary || ""}` })),
     ...(issue.stale ? [el("div", { className: "muted", textContent: "Eski kayıt: Jira'ya ulaşılamadı." })] : []),
   ];
 }
