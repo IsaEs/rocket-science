@@ -54,6 +54,10 @@ pub enum ReadRequest<'a> {
         from: &'a str,
         to: &'a str,
     },
+    /// Pull requests linked to an issue (Jira development panel), any state.
+    JiraPrs {
+        key: &'a str,
+    },
     /// Live versions (service -> tag/branch) from the file shared with pist.
     LiveVersions,
     /// The user's PRs across repositories (radar `bb dashboard-prs`).
@@ -430,6 +434,12 @@ impl ReadRequest<'_> {
                 args.push((*key).into());
                 Ok(args)
             }
+            Self::JiraPrs { key } => {
+                if !valid_issue_key(key) {
+                    bail!("Invalid issue key");
+                }
+                Ok(vec!["jira".into(), "prs".into(), (*key).into()])
+            }
             Self::LiveVersions => Ok(vec!["live".into()]),
             Self::BitbucketBranches {
                 project,
@@ -656,6 +666,11 @@ impl ReadRequest<'_> {
             Self::JiraCommits { key, .. } => {
                 if data["issue"] != *key || !data["commits"].is_array() {
                     bail!("Radar returned invalid Jira commits");
+                }
+            }
+            Self::JiraPrs { key } => {
+                if data["issue"] != *key || !data["pull_requests"].is_array() {
+                    bail!("Radar returned invalid Jira pull requests");
                 }
             }
             Self::BitbucketDashboardPrs { .. } => {
@@ -998,7 +1013,7 @@ fn valid_sonar_key(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
 
-fn valid_identifier(value: &str) -> bool {
+pub(crate) fn valid_identifier(value: &str) -> bool {
     value
         .bytes()
         .next()

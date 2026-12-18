@@ -26,6 +26,11 @@ type Detail = {
   subtasks: { key: string; summary: string | null; status: string | null }[];
   comments: { author: string | null; created: string | null; body: string | null }[];
 };
+type DevPr = {
+  project: string; repo: string; id: number; title: string; status: string; author: string;
+  from: string; to: string; updated: string; url: string; issues: string[]; can_diff: boolean;
+};
+type DevReport = { prs: DevPr[]; warnings: string[] };
 type EntryStatus = "draft" | "sent" | "failed";
 type Entry = {
   key: string;
@@ -149,6 +154,7 @@ function showError(target: HTMLElement, error: unknown): void {
 
 let tasks: MainTask[] = [];
 let selectedKey = "";
+const ISSUES_CACHE = "ted.issues.cache";
 
 async function renderIssues(): Promise<void> {
   const filter = h("input", { class: "grow", type: "search", placeholder: "Filtrele (anahtar, başlık, durum)" });
@@ -166,7 +172,8 @@ async function renderIssues(): Promise<void> {
   sort.value = localStorage.getItem("ted.issues.sort") ?? "status";
   const list = h("div", { class: "list" }, h("p", { class: "muted", textContent: "Yükleniyor…" }));
   const panel = h("div", { class: "panel" }, h("p", { class: "muted", textContent: "Detay için bir işe tıklayın." }));
-  view.replaceChildren(h("div", { class: "bar" }, filter, sort, refresh), h("div", { class: "split" }, list, panel));
+  const note = h("span", { class: "muted" });
+  view.replaceChildren(h("div", { class: "bar" }, filter, sort, refresh, note), h("div", { class: "split" }, list, panel));
 
   const draw = () => {
     const q = filter.value.trim().toLowerCase();
@@ -207,17 +214,41 @@ async function renderIssues(): Promise<void> {
     );
   };
 
+  // The last list is shown at once (memory, then this browser's copy, then the daemon's);
+  // the live Jira lookup follows and replaces it, so status changes arrive afterwards.
   const load = async () => {
     refresh.disabled = true;
+    note.textContent = tasks.length > 0 ? "Güncelleniyor…" : "";
     try {
       tasks = (await api<{ tasks: MainTask[] }>("/issues")).tasks;
+      localStorage.setItem(ISSUES_CACHE, JSON.stringify({ tasks }));
       draw();
+      note.textContent = `Güncellendi ${new Date().toTimeString().slice(0, 5)}`;
     } catch (error) {
-      showError(list, error);
+      if (tasks.length === 0) showError(list, error);
+      else note.textContent = `Güncellenemedi: ${error instanceof Error ? error.message : String(error)}`;
     } finally {
       refresh.disabled = false;
     }
   };
+  if (tasks.length === 0) {
+    try {
+      tasks = (JSON.parse(localStorage.getItem(ISSUES_CACHE) ?? "{}") as { tasks?: MainTask[] }).tasks ?? [];
+    } catch {
+      tasks = [];
+    }
+  }
+  if (tasks.length > 0) draw();
+  else {
+    void api<{ tasks: MainTask[] | null }>("/issues?cached=1")
+      .then((r) => {
+        if (tasks.length === 0 && r.tasks) {
+          tasks = r.tasks;
+          draw();
+        }
+      })
+      .catch(() => undefined);
+  }
   filter.addEventListener("input", draw);
   sort.addEventListener("change", () => {
     localStorage.setItem("ted.issues.sort", sort.value);
@@ -255,19 +286,78 @@ function sortTasks(items: MainTask[], by: string): MainTask[] {
   return [...items].sort(compare[by] ?? compare.status);
 }
 
+function devStatusKind(status: string): string {
+  return status === "MERGED" ? "done" : status === "DECLINED" ? "failed" : "indeterminate";
+}
+
+// Development done for a task (and its sub-tasks): the linked pull requests in any state,
+// each opening the same file diff as the PR screen.
+async function loadDev(box: HTMLElement, task: MainTask): Promise<void> {
+  box.replaceChildren(h("p", { class: "muted", textContent: "Geliştirme yükleniyor…" }));
+  try {
+    const keys = task.children.map((c) => c.key).join(",");
+    const report = await api<DevReport>(`/issues/${encodeURIComponent(task.key)}/dev${keys ? `?with=${encodeURIComponent(keys)}` : ""}`);
+    if (report.prs.length === 0) {
+      box.replaceChildren(h("p", { class: "muted", textContent: "Bu işe bağlı PR yok; geliştirme yapılmamış olabilir." }), ...report.warnings.map((w) => h("p", { class: "warn", textContent: w })));
+      return;
+    }
+    box.replaceChildren(
+      ...report.prs.map((p) => {
+        const diffBox = h("div", { class: "prdiff" });
+        diffBox.hidden = true;
+        const open = h("button", { type: "button", textContent: "Farkı göster", disabled: !p.can_diff });
+        if (!p.can_diff) open.title = "Bitbucket adresi çözülemedi";
+        let loaded = false;
+        open.addEventListener("click", () => {
+          diffBox.hidden = !diffBox.hidden;
+          open.textContent = diffBox.hidden ? "Farkı göster" : "Farkı gizle";
+          if (!diffBox.hidden && !loaded) {
+            loaded = true;
+            diffBox.replaceChildren(h("p", { class: "muted", textContent: "Diff yükleniyor…" }));
+            void loadDiff(`/prs/${encodeURIComponent(p.project)}/${encodeURIComponent(p.repo)}/${p.id}`, diffBox);
+          }
+        });
+        return h(
+          "div",
+          { class: "devpr" },
+          h(
+            "div",
+            { class: "bar" },
+            pill(p.status, devStatusKind(p.status)),
+            h("span", { class: "key", textContent: `${p.repo || "-"} #${p.id}` }),
+            h("span", { class: "grow", textContent: p.title }),
+            open,
+          ),
+          h("div", { class: "meta" }, h("span", { class: "mono", textContent: `${p.from || "?"} → ${p.to || "?"}` }), p.author && h("span", { textContent: p.author }), p.updated && h("span", { textContent: p.updated.slice(0, 16).replace("T", " ") }), h("span", { textContent: p.issues.join(", ") }), p.url && h("a", { href: p.url, target: "_blank", rel: "noreferrer", textContent: "Bitbucket'ta aç" })),
+          diffBox,
+        );
+      }),
+      ...report.warnings.map((w) => h("p", { class: "warn", textContent: w })),
+    );
+  } catch (error) {
+    showError(box, error);
+  }
+}
+
 async function showDetail(panel: HTMLElement, task: MainTask): Promise<void> {
-  panel.replaceChildren(h("p", { class: "muted", textContent: `${task.key} yükleniyor…` }));
+  // What the list already knows is shown immediately; Jira's full detail fills in below.
+  const head = [
+    h("div", { class: "meta" }, h("span", { textContent: task.key }), h("span", { textContent: task.issue_type })),
+    h("h2", { textContent: task.summary }),
+    h("div", { class: "meta" }, pill(task.status, task.status_category), task.priority && h("span", { textContent: `Öncelik: ${task.priority}` })),
+  ];
+  const devBox = h("div");
+  const body = h("div", {}, h("p", { class: "muted", textContent: `${task.key} ayrıntıları yükleniyor…` }));
+  panel.replaceChildren(...head, h("h3", { textContent: "Geliştirme" }), devBox, body);
+  void loadDev(devBox, task);
   try {
     const d = await api<Detail>(`/issues/${encodeURIComponent(task.key)}`);
+    if (selectedKey !== task.key) return;
     const mine = new Set(task.children.map((c) => c.key));
-    panel.replaceChildren(...compact([
-      h("div", { class: "meta" }, h("span", { textContent: d.key }), h("span", { textContent: task.issue_type })),
-      h("h2", { textContent: d.summary ?? "" }),
+    body.replaceChildren(...compact([
       h(
         "div",
         { class: "meta" },
-        pill(d.status, d.status_category ?? ""),
-        d.priority && h("span", { textContent: `Öncelik: ${d.priority}` }),
         d.assignee && h("span", { textContent: `Atanan: ${d.assignee}` }),
         d.updated && h("span", { textContent: `Güncellendi: ${d.updated.slice(0, 16).replace("T", " ")}` }),
       ),
@@ -301,7 +391,7 @@ async function showDetail(panel: HTMLElement, task: MainTask): Promise<void> {
       ),
     ]));
   } catch (error) {
-    showError(panel, error);
+    showError(body, error);
   }
 }
 

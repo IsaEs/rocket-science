@@ -73,6 +73,7 @@ radar jira create -p PROJ -s "Yeni görev" --issue-type Story --fields '{"custom
 radar jira update PROJ-123 --fields-file alanlar.json --dry-run
 radar jira worklogs PROJ-123 --from 2026-12-15 --to 2026-12-15
 radar jira commits PROJ-123 --from 2026-12-15 --to 2026-12-15   # Jira development panelindeki Bitbucket commit'leri
+radar jira prs PROJ-123   # Jira development panelindeki PR'lar (açık, merge edilmiş, reddedilmiş)
 radar jira worklog-add PROJ-123 --date 2026-12-15 --start 09:30 --utc-offset +03:00 --time 1h30m --comment "Analiz" --dry-run
 
 # Tempo Timesheets (Jira bağlantısı ve token'ı kullanılır)
