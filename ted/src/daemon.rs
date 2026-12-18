@@ -358,6 +358,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/issues/{key}", get(issue_detail))
         .route("/work/{key}", get(get_work))
         .route("/work/{key}/packages/{id}", post(set_work_package))
+        .route("/work/{key}/notes", post(add_work_note))
         .route("/worklog/{date}", get(get_draft).put(save_draft))
         .route("/worklog/{date}/prepare", post(prepare_draft))
         .route("/worklog/{date}/send", post(send_draft))
@@ -1034,7 +1035,7 @@ async fn issue_detail(State(app): State<Arc<App>>, UrlPath(key): UrlPath<String>
 async fn get_work(State(app): State<Arc<App>>, UrlPath(key): UrlPath<String>) -> Response {
     let result = blocking(&app, move |app| {
         let work = app.work_store.load(&key)?;
-        Ok(json!({ "work": work, "plan": app.work_store.plan(&key)? }))
+        Ok(json!({ "work": work, "plan": app.work_store.plan(&key)?, "events": app.work_store.timeline(&key)? }))
     })
     .await;
     match result {
@@ -1066,6 +1067,22 @@ async fn set_work_package(
     .await;
     match result {
         Ok(w) => Json(w).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct NoteBody {
+    text: String,
+}
+
+async fn add_work_note(
+    State(app): State<Arc<App>>,
+    UrlPath(key): UrlPath<String>,
+    Json(body): Json<NoteBody>,
+) -> Response {
+    match blocking(&app, move |app| app.work_store.add_note(&key, &body.text)).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(err) => failure(err),
     }
 }

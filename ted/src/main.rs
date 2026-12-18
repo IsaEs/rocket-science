@@ -484,6 +484,10 @@ enum WorkCommand {
     Prepare { key: String },
     /// Validate request/result.json; stores the plan and adds new packages.
     Submit { key: String },
+    /// Add a note to the story's timeline.
+    Note { key: String, text: String },
+    /// The story's timeline (notes, plan, package and session changes), oldest first.
+    Timeline { key: String },
     /// Work packages.
     Package {
         #[command(subcommand)]
@@ -1064,6 +1068,17 @@ async fn run() -> Result<()> {
                         .to_string()
                         .into();
                     println!("{}", serde_json::to_string_pretty(&value)?);
+                }
+                WorkCommand::Note { key, text } => store.add_note(&key, &text)?,
+                WorkCommand::Timeline { key } => {
+                    for e in store.timeline(&key)? {
+                        println!(
+                            "{}  {:<8} {}",
+                            e.at.chars().take(16).collect::<String>().replace('T', " "),
+                            e.kind,
+                            e.text
+                        );
+                    }
                 }
                 WorkCommand::Prepare { key } => {
                     let dir = store

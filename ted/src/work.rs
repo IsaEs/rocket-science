@@ -9,6 +9,7 @@
 //! ```text
 //! <state_dir>/work/<KEY>/work.json        packages + agent sessions (TED owns it)
 //! <state_dir>/work/<KEY>/plan.md          the current plan
+//! <state_dir>/work/<KEY>/events.jsonl     timeline: notes, plan, package and session changes
 //! <state_dir>/work/<KEY>/request/{input.json,TASK.md,result.json}
 //! ```
 
@@ -58,6 +59,16 @@ pub struct AgentSession {
     pub ended_at: Option<String>,
     #[serde(default)]
     pub note: String,
+}
+
+/// One line of a story's timeline (`events.jsonl`, append only).
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct Event {
+    /// RFC 3339.
+    pub at: String,
+    /// note, plan, package, session
+    pub kind: String,
+    pub text: String,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq)]
@@ -216,6 +227,53 @@ impl Store {
         }
     }
 
+    /// Appends a timeline line. Timeline problems never fail the change itself.
+    fn log(&self, key: &str, kind: &str, text: &str) {
+        use std::io::Write;
+        let Ok(dir) = self.dir(key) else { return };
+        let event = Event {
+            at: now(),
+            kind: kind.into(),
+            text: text.trim().into(),
+        };
+        let Ok(mut line) = serde_json::to_string(&event) else {
+            return;
+        };
+        line.push('\n');
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("events.jsonl"))
+        {
+            let _ = file.write_all(line.as_bytes());
+        }
+    }
+
+    /// Timeline, oldest first. Unreadable lines are skipped.
+    pub fn timeline(&self, key: &str) -> Result<Vec<Event>> {
+        match std::fs::read_to_string(self.dir(key)?.join("events.jsonl")) {
+            Ok(t) => Ok(t
+                .lines()
+                .filter_map(|l| serde_json::from_str(l).ok())
+                .collect()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn add_note(&self, key: &str, text: &str) -> Result<()> {
+        if text.trim().is_empty() {
+            bail!("Note is empty");
+        }
+        if text.len() > 20_000 {
+            bail!("Note is too long (max 20000 bytes)");
+        }
+        self.dir(key)?;
+        self.log(key, "note", text);
+        Ok(())
+    }
+
     pub fn plan(&self, key: &str) -> Result<String> {
         match std::fs::read_to_string(self.dir(key)?.join("plan.md")) {
             Ok(t) => Ok(t),
@@ -287,6 +345,11 @@ impl Store {
         )?;
         work.plan_updated_at = Some(now());
         self.save(&work)?;
+        self.log(
+            key,
+            "plan",
+            &format!("Plan updated; {} package(s)", work.packages.len()),
+        );
         Ok(work)
     }
 
@@ -306,6 +369,7 @@ impl Store {
             note: String::new(),
         });
         self.save(&work)?;
+        self.log(key, "package", &format!("Added package: {title}"));
         Ok(work)
     }
 
@@ -338,7 +402,9 @@ impl Store {
         if let Some(n) = note {
             p.note = n.into();
         }
+        let line = format!("{} {} → {}", p.id, p.title, p.status);
         self.save(&work)?;
+        self.log(key, "package", &line);
         Ok(work)
     }
 
@@ -371,6 +437,7 @@ impl Store {
             note: note.into(),
         });
         self.save(&work)?;
+        self.log(key, "session", &format!("{agent} session {id} started"));
         Ok((work, id))
     }
 
@@ -387,7 +454,9 @@ impl Store {
         if let Some(n) = note {
             s.note = n.into();
         }
+        let line = format!("{} session {} ended", s.agent, s.id);
         self.save(&work)?;
+        self.log(key, "session", &line);
         Ok(work)
     }
 }
@@ -461,5 +530,24 @@ mod tests {
             ("doing", "p2")
         );
         assert_eq!(store.plan("DEMO-1").unwrap(), "# P");
+
+        store
+            .add_note("DEMO-1", " api sözleşmesi netleşti ")
+            .unwrap();
+        assert!(store.add_note("DEMO-1", "  ").is_err());
+        let kinds: Vec<_> = store
+            .timeline("DEMO-1")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            ["package", "package", "session", "session", "plan", "note"]
+        );
+        assert_eq!(
+            store.timeline("DEMO-1").unwrap().last().unwrap().text,
+            "api sözleşmesi netleşti"
+        );
     }
 }
