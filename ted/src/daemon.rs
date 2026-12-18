@@ -365,7 +365,16 @@ async fn warm_up(app: Arc<App>) {
         app.bridge().read(ReadRequest::LiveVersions).await
     });
     // Failures (an unconfigured section, radar down) show up when the tab opens.
-    let _ = tokio::join!(issues, prs, live);
+    let compare = tokio::task::spawn_blocking({
+        let app = Arc::clone(&app);
+        move || {
+            // Parse every configured file once so the first Karşılaştır screen is instant.
+            if let Ok(excl) = app.compare_store.exclusions() {
+                let _ = compare::api::overview(&app.config.compare, &app.compare_cache, &excl);
+            }
+        }
+    });
+    let _ = tokio::join!(issues, prs, live, compare);
 }
 
 /// After a self-update restart the old process may still hold the port for a moment.
@@ -505,9 +514,15 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/pr-gate", get(gate_state))
         .route("/pr-gate/run", post(gate_run))
         .route("/compare/config", get(compare_config))
+        .route("/compare/index", get(compare_index))
         .route("/compare/overview", get(compare_overview))
+        .route(
+            "/compare/gitdetail/{service}/{comparison}/{side}",
+            get(compare_git_detail),
+        )
         .route("/compare/diff/{service}/{comparison}", get(compare_diff))
         .route("/compare/apply", post(compare_apply))
+        .route("/compare/save-lines", post(compare_save_lines))
         .route(
             "/compare/git/{service}/{comparison}/{side}",
             get(compare_git_state).post(compare_git_action),
@@ -1137,6 +1152,26 @@ async fn blocking<T: Send + 'static>(
         .map_err(|e| anyhow::anyhow!("İş parçacığı hatası: {e}"))?
 }
 
+async fn compare_index(State(app): State<Arc<App>>) -> Response {
+    Json(compare::api::index(&app.config.compare)).into_response()
+}
+
+async fn compare_git_detail(
+    State(app): State<Arc<App>>,
+    UrlPath((service, comparison, side)): UrlPath<(String, String, String)>,
+) -> Response {
+    let cfg = &app.config.compare;
+    let read_only = compare::api::side_is_ref(cfg, &service, &comparison, &side).unwrap_or(false);
+    let path = match compare::api::side_path(cfg, &service, &comparison, &side) {
+        Ok(p) => p,
+        Err(e) => return error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+    };
+    if read_only {
+        return Json(compare::git::fast(&path)).into_response();
+    }
+    Json(compare::git::detail(&path).await).into_response()
+}
+
 async fn compare_overview(State(app): State<Arc<App>>) -> Response {
     let result = blocking(&app, |app| {
         let exclusions = app.compare_store.exclusions()?;
@@ -1165,15 +1200,29 @@ async fn compare_diff(
     })
     .await;
     match result {
-        Ok(mut view) => {
-            if let Some(p) = view.left.path.clone() {
-                view.left.git = compare::git::detail(&p).await;
-            }
-            if let Some(p) = view.right.path.clone() {
-                view.right.git = compare::git::detail(&p).await;
-            }
-            Json(view).into_response()
-        }
+        // Branch and commit come from .git at once; ahead/behind and "dirty" are
+        // fetched by the screen afterwards (`/compare/gitdetail`), they spawn git.
+        Ok(view) => Json(view).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
+async fn compare_save_lines(
+    State(app): State<Arc<App>>,
+    Json(request): Json<compare::api::SaveLinesRequest>,
+) -> Response {
+    let _guard = app.git_lock.lock().await;
+    let result = blocking(&app, move |app| {
+        compare::api::save_lines(
+            &app.config.compare,
+            &app.compare_cache,
+            &app.compare_store,
+            &request,
+        )
+    })
+    .await;
+    match result {
+        Ok(entries) => Json(entries).into_response(),
         Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
     }
 }

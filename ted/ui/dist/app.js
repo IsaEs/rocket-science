@@ -1327,6 +1327,7 @@ async function drawDashboard(body) {
 }
 function fileBox(f, side, d, panel) {
     const g = f.git;
+    const readOnly = !!f.reference;
     const base = `/compare/git/${encodeURIComponent(d.service)}/${encodeURIComponent(d.comparison)}/${side}`;
     const act = async (body, button) => {
         button.disabled = true;
@@ -1397,7 +1398,7 @@ function fileBox(f, side, d, panel) {
         }
         panel.replaceChildren(box);
     };
-    const buttons = g.root
+    const buttons = g.root && !readOnly
         ? h("div", { class: "bar inline" }, ...[
             ["Fetch", (b) => void act({ action: "fetch" }, b)],
             ["Branch değiştir", () => void dialog("checkout")],
@@ -1409,11 +1410,25 @@ function fileBox(f, side, d, panel) {
             return b;
         }))
         : null;
-    return h("div", { class: "filebox" }, h("div", {}, h("b", { textContent: envLabel(cmp.overview, f.env) }), " ", f.format ? pill(f.format) : null, f.exists ? null : pill("dosya yok", "failed")), h("div", { class: "mono small path", textContent: f.path ?? "(yol tanımlı değil)", title: f.path ?? "" }), h("div", { class: "small" }, g.branch || g.commit ? `⎇ ${g.branch ?? "(detached)"}@${g.commit ?? "?"}` : "git deposu değil", g.ahead ? ` ↑${g.ahead}` : "", g.behind ? ` ↓${g.behind}` : "", g.dirty ? h("span", { class: "warn", textContent: " · commitlenmemiş değişiklik" }) : null), ...f.errors.map((e) => h("div", { class: "error small", textContent: e })), buttons);
+    const gitLine = h("div", { class: "small" });
+    const drawGit = (g) => {
+        gitLine.replaceChildren(g.branch || g.commit ? `⎇ ${g.branch ?? "(detached)"}@${g.commit ?? "?"}` : "git deposu değil", readOnly ? h("span", { class: "muted", textContent: " · git ref'inden okunur (salt okunur)" }) : "", g.ahead ? ` ↑${g.ahead}` : "", g.behind ? ` ↓${g.behind}` : "", g.dirty ? h("span", { class: "warn", textContent: " · commitlenmemiş değişiklik" }) : "");
+    };
+    drawGit(g);
+    // ahead/behind and "dirty" need git processes: fetch them after the diff is on screen.
+    if (g.root)
+        void api(`/compare/gitdetail/${encodeURIComponent(d.service)}/${encodeURIComponent(d.comparison)}/${side}`)
+            .then((full) => {
+            if (gitLine.isConnected)
+                drawGit(full);
+        })
+            .catch(() => { });
+    return h("div", { class: "filebox" }, h("div", {}, h("b", { textContent: envLabel(cmp.overview, f.env) }), " ", f.format ? pill(f.format) : null, f.exists ? null : pill("dosya yok", "failed")), h("div", { class: "mono small path", textContent: f.path ?? "(yol tanımlı değil)", title: f.path ?? "" }), gitLine, ...f.errors.map((e) => h("div", { class: "error small", textContent: e })), buttons);
 }
 async function drawDiff(body) {
+    // Only the pickers are needed here: the cheap index, not the whole overview.
     if (!cmp.overview)
-        cmp.overview = await api("/compare/overview");
+        cmp.overview = await api("/compare/index");
     const o = cmp.overview;
     if (!cmp.service)
         cmp.service = o.services[0]?.id ?? "";
@@ -1504,7 +1519,7 @@ async function drawDiff(body) {
     };
     const drawRows = () => {
         if (cmp.mode === "line") {
-            table.replaceChildren(lineView(d));
+            table.replaceChildren(lineView(d, message, o));
             return;
         }
         const rows = d.rows.filter(matches);
@@ -1584,18 +1599,319 @@ async function drawDiff(body) {
     drawRows();
     content.replaceChildren(h("div", { class: "files" }, fileBox(d.left, "left", d, message), h("div", { class: "vs", textContent: "↔" }), fileBox(d.right, "right", d, message)), h("div", { class: "bar" }, filterChips, find, h("span", { class: "grow" }), modes), h("div", { class: "bar" }, bulk), message, table);
 }
-function lineView(d) {
-    const mark = (side) => {
-        const m = new Map();
-        for (const r of d.rows) {
-            const s = r[side];
-            if (s && r.status !== "same")
-                m.set(s.line, r.excluded_by ? "excluded" : r.status);
+const mergeDrafts = new Map();
+const items = (lines) => lines.map((x) => (x.src ? { s: x.src.s, i: x.src.i } : { t: x.t }));
+const sideDirty = (m, side) => JSON.stringify(items(m[side])) !== m.base[side];
+/** Aligned line diff: common prefix/suffix are trimmed, the middle uses an LCS table. Paired delete+add runs become "mod". */
+function alignLines(a, b) {
+    let p = 0;
+    while (p < a.length && p < b.length && a[p].k === b[p].k)
+        p++;
+    let q = 0;
+    while (q < a.length - p && q < b.length - p && a[a.length - 1 - q].k === b[b.length - 1 - q].k)
+        q++;
+    const n = a.length - p - q;
+    const m = b.length - p - q;
+    if (n * m > 6000000)
+        return null;
+    const w = m + 1;
+    const t = new Uint32Array((n + 1) * w);
+    for (let i = n - 1; i >= 0; i--)
+        for (let j = m - 1; j >= 0; j--)
+            t[i * w + j] = a[p + i].k === b[p + j].k ? t[(i + 1) * w + j + 1] + 1 : Math.max(t[(i + 1) * w + j], t[i * w + j + 1]);
+    const rows = [];
+    for (let i = 0; i < p; i++)
+        rows.push({ l: i, r: i, cls: "", h: -1 });
+    let i = 0;
+    let j = 0;
+    while (i < n || j < m) {
+        if (i < n && j < m && a[p + i].k === b[p + j].k) {
+            rows.push({ l: p + i, r: p + j, cls: "", h: -1 });
+            i++;
+            j++;
+            continue;
         }
-        return m;
+        const dels = [];
+        const adds = [];
+        while ((i < n || j < m) && !(i < n && j < m && a[p + i].k === b[p + j].k)) {
+            if (j >= m || (i < n && t[(i + 1) * w + j] >= t[i * w + j + 1]))
+                dels.push(p + i++);
+            else
+                adds.push(p + j++);
+        }
+        for (let k = 0; k < Math.max(dels.length, adds.length); k++)
+            rows.push({ l: dels[k] ?? null, r: adds[k] ?? null, cls: dels[k] != null && adds[k] != null ? "mod" : dels[k] != null ? "del" : "add", h: -1 });
+    }
+    for (let k = 0; k < q; k++)
+        rows.push({ l: a.length - q + k, r: b.length - q + k, cls: "", h: -1 });
+    return rows;
+}
+function lineView(d, message, o) {
+    const key = `${d.service}|${d.comparison}`;
+    const toLines = (f, side) => (f.exists ? f.lines : []).map((t, i) => {
+        const hash = f.secret_lines[i];
+        return { t, k: hash ? `${t}\0${hash}` : t, src: { s: side, i }, secret: !!hash };
+    });
+    let m = mergeDrafts.get(key);
+    if (!m || m.hashes.left !== d.left.hash || m.hashes.right !== d.right.hash) {
+        const left = toLines(d.left, "left");
+        const right = toLines(d.right, "right");
+        m = { left, right, base: { left: JSON.stringify(items(left)), right: JSON.stringify(items(right)) }, hashes: { left: d.left.hash, right: d.right.hash }, undo: [], redo: [], cur: -1, edit: false, onlyDiffs: false };
+        mergeDrafts.set(key, m);
+    }
+    const state = m;
+    const writable = { left: d.left.exists && !d.left.reference, right: d.right.exists && !d.right.reference };
+    const root = h("div", { class: "mg", tabIndex: 0 });
+    const bar = h("div", { class: "bar mg-bar" });
+    const grid = h("div", { class: "mg-grid" });
+    const scroll = h("div", { class: "mg-scroll" }, grid);
+    const map = h("div", { class: "mg-map" });
+    const status = h("div", { class: "muted small" });
+    let rows = [];
+    let hunks = [];
+    const snap = () => ({ left: state.left.slice(), right: state.right.slice() });
+    const checkpoint = () => {
+        state.undo.push(snap());
+        if (state.undo.length > 300)
+            state.undo.shift();
+        state.redo = [];
     };
-    const col = (f, marks) => h("div", { class: "lines" }, ...(f.exists ? f.lines : ["(dosya yok)"]).map((text, i) => h("div", { class: `ln ${marks.get(i + 1) ? `st-${marks.get(i + 1)}` : ""}` }, h("span", { class: "no", textContent: String(i + 1) }), h("span", { textContent: text || " " }))));
-    return h("div", { class: "split" }, col(d.left, mark("left")), col(d.right, mark("right")));
+    const insertAt = (side, row) => {
+        const key2 = side === "left" ? "l" : "r";
+        for (let i = row - 1; i >= 0; i--)
+            if (rows[i][key2] != null)
+                return rows[i][key2] + 1;
+        return 0;
+    };
+    const span = (hk, side) => {
+        const key2 = side === "left" ? "l" : "r";
+        let start = null;
+        let count = 0;
+        for (let i = hk.s; i <= hk.e; i++)
+            if (rows[i][key2] != null) {
+                if (start == null)
+                    start = rows[i][key2];
+                count++;
+            }
+        return { start: start ?? insertAt(side, hk.s), count };
+    };
+    const copyHunk = (hi, dir) => {
+        const from = dir === "right" ? "left" : "right";
+        const a = span(hunks[hi], from);
+        const b = span(hunks[hi], dir);
+        checkpoint();
+        state[dir].splice(b.start, b.count, ...state[from].slice(a.start, a.start + a.count));
+        paint();
+    };
+    const copyLine = (ri, dir) => {
+        const from = dir === "right" ? "left" : "right";
+        const row = rows[ri];
+        const f = from === "left" ? row.l : row.r;
+        const t = dir === "left" ? row.l : row.r;
+        checkpoint();
+        if (f != null && t != null)
+            state[dir][t] = state[from][f];
+        else if (f != null)
+            state[dir].splice(insertAt(dir, ri), 0, state[from][f]);
+        else if (t != null)
+            state[dir].splice(t, 1);
+        paint();
+    };
+    const copyAll = (dir) => {
+        const from = dir === "right" ? "left" : "right";
+        checkpoint();
+        state[dir] = state[from].map((x) => ({ ...x }));
+        paint();
+    };
+    const goto = (i) => {
+        if (!hunks.length)
+            return;
+        state.cur = (i + hunks.length) % hunks.length;
+        paint(true);
+    };
+    const save = async () => {
+        const body = { service: d.service, comparison: d.comparison, left_hash: d.left.hash, right_hash: d.right.hash, left: sideDirty(state, "left") ? items(state.left) : undefined, right: sideDirty(state, "right") ? items(state.right) : undefined };
+        try {
+            await api("/compare/save-lines", { method: "POST", body: JSON.stringify(body) });
+            mergeDrafts.delete(key);
+            cmp.overview = null;
+            await renderCompare();
+            view.firstElementChild?.after(h("p", { class: "ok", textContent: "Satırlar kaydedildi. Geçmiş'ten geri alabilirsiniz." }));
+        }
+        catch (error) {
+            showError(message, error);
+        }
+    };
+    const undo = () => {
+        const s = state.undo.pop();
+        if (!s)
+            return;
+        state.redo.push(snap());
+        state.left = s.left;
+        state.right = s.right;
+        paint();
+    };
+    const redo = () => {
+        const s = state.redo.pop();
+        if (!s)
+            return;
+        state.undo.push(snap());
+        state.left = s.left;
+        state.right = s.right;
+        paint();
+    };
+    const btn = (text, title, fn, extra = "", disabled = false) => {
+        const b = h("button", { type: "button", class: `small-btn ${extra}`, textContent: text, title, disabled });
+        b.addEventListener("click", fn);
+        return b;
+    };
+    const inline = (a, b) => {
+        const n = Math.min(a.length, b.length);
+        let p = 0;
+        while (p < n && a[p] === b[p])
+            p++;
+        let q = 0;
+        while (q < n - p && a[a.length - 1 - q] === b[b.length - 1 - q])
+            q++;
+        return [p, q];
+    };
+    const textCell = (side, idx, other, cls) => {
+        if (idx == null)
+            return [h("span", { class: "no" }), h("div", { class: "tx pad" })];
+        const ln = state[side][idx];
+        const cell = h("div", { class: "tx" });
+        if (cls === "mod" && other && !ln.secret && !other.secret) {
+            const [p, q] = inline(ln.t, other.t);
+            const mid = ln.t.slice(p, ln.t.length - q);
+            cell.append(ln.t.slice(0, p), mid ? h("mark", { textContent: mid }) : "", ln.t.slice(ln.t.length - q));
+        }
+        else
+            cell.textContent = ln.t || " ";
+        if (state.edit && writable[side] && !ln.secret) {
+            cell.contentEditable = "plaintext-only";
+            cell.spellcheck = false;
+            cell.addEventListener("focus", () => (cell.dataset.before = ln.t));
+            cell.addEventListener("blur", () => {
+                const text = (cell.textContent ?? "").replace(/[\r\n]+/g, " ");
+                if (text === (cell.dataset.before ?? ln.t) || text === ln.t)
+                    return;
+                checkpoint();
+                state[side][idx] = { t: text, k: text, src: null, secret: false };
+                paint();
+            });
+        }
+        return [h("span", { class: "no", textContent: String(idx + 1) }), cell];
+    };
+    const paint = (reveal = false) => {
+        const aligned = alignLines(state.left, state.right);
+        if (!aligned) {
+            grid.replaceChildren(h("p", { class: "muted", textContent: "Dosyalar satır görünümü için çok büyük; anahtar görünümünü kullanın." }));
+            return;
+        }
+        rows = aligned;
+        hunks = [];
+        for (let i = 0; i < rows.length; i++) {
+            if (!rows[i].cls)
+                continue;
+            const start = i;
+            while (i + 1 < rows.length && rows[i + 1].cls)
+                i++;
+            hunks.push({ s: start, e: i });
+            for (let k = start; k <= i; k++)
+                rows[k].h = hunks.length - 1;
+        }
+        if (state.cur >= hunks.length)
+            state.cur = hunks.length - 1;
+        const keep = new Uint8Array(rows.length);
+        rows.forEach((r, i) => {
+            if (r.cls)
+                for (let k = Math.max(0, i - 3); k <= Math.min(rows.length - 1, i + 3); k++)
+                    keep[k] = 1;
+        });
+        const out = [];
+        for (let i = 0; i < rows.length; i++) {
+            if (state.onlyDiffs && !keep[i]) {
+                let j = i;
+                while (j < rows.length && !keep[j])
+                    j++;
+                out.push(h("div", { class: "mg-fold", textContent: `⋯ ${j - i} değişmemiş satır` }));
+                i = j - 1;
+                continue;
+            }
+            const r = rows[i];
+            const first = !!r.cls && hunks[r.h].s === i;
+            const multi = !!r.cls && hunks[r.h].e > hunks[r.h].s;
+            const lt = r.l != null ? state.left[r.l] : null;
+            const rt = r.r != null ? state.right[r.r] : null;
+            const gut = h("div", { class: "gut" });
+            if (r.cls) {
+                const add = (text, title, fn, on) => gut.append(on ? btn(text, title, fn, "mg-b") : h("i"));
+                add("⇐", "Bloğu sola kopyala", () => copyHunk(r.h, "left"), writable.left && first);
+                add("‹", "Yalnız bu satırı sola kopyala", () => copyLine(i, "left"), writable.left && multi);
+                add("›", "Yalnız bu satırı sağa kopyala", () => copyLine(i, "right"), writable.right && multi);
+                add("⇒", "Bloğu sağa kopyala", () => copyHunk(r.h, "right"), writable.right && first);
+            }
+            const row = h("div", { class: `mg-row ${r.cls}${r.cls && r.h === state.cur ? " cur" : ""}` }, ...textCell("left", r.l, rt, r.cls), gut, ...textCell("right", r.r, lt, r.cls));
+            if (first)
+                row.dataset.hunk = String(r.h);
+            out.push(row);
+        }
+        const head = (f, side) => h("div", { class: "mg-h" }, h("b", { textContent: envLabel(o, f.env) }), f.reference ? h("span", { class: "muted small", textContent: ` ⎇ ${f.reference.name}` }) : null, !writable[side] ? h("span", { class: "pill", textContent: "salt okunur" }) : null, sideDirty(state, side) ? h("span", { class: "warn", textContent: " ● kaydedilmedi" }) : null);
+        grid.replaceChildren(h("div", { class: "mg-row mg-head" }, head(d.left, "left"), h("div", { class: "gut" }), head(d.right, "right")), ...out);
+        const total = rows.length || 1;
+        map.replaceChildren(...hunks.map((hk, i) => {
+            const s = h("span", { class: `${i === state.cur ? "cur" : ""}` });
+            s.style.top = `${(hk.s / total) * 100}%`;
+            s.style.height = `max(3px, ${((hk.e - hk.s + 1) / total) * 100}%)`;
+            s.addEventListener("click", () => goto(i));
+            return s;
+        }));
+        const dirty = ["left", "right"].filter((s) => sideDirty(state, s));
+        bar.replaceChildren(btn("▲", "Önceki fark (Alt+↑)", () => goto(state.cur - 1), "", !hunks.length), btn("▼", "Sonraki fark (Alt+↓)", () => goto(state.cur + 1), "", !hunks.length), h("span", { class: "muted small", textContent: hunks.length ? `${state.cur >= 0 ? state.cur + 1 : "–"} / ${hunks.length} fark` : "✓ Fark yok" }), btn("Tümü ⇒", "Soldaki dosyanın tamamını sağa kopyala", () => copyAll("right"), "", !writable.right || !hunks.length), btn("⇐ Tümü", "Sağdaki dosyanın tamamını sola kopyala", () => copyAll("left"), "", !writable.left || !hunks.length), btn("✎ Düzenle", "Satırları yerinde düzenle", () => {
+            state.edit = !state.edit;
+            paint();
+        }, state.edit ? "on" : "", !writable.left && !writable.right), btn("≡ Yalnız farklar", "Değişmemiş satırları katla", () => {
+            state.onlyDiffs = !state.onlyDiffs;
+            paint();
+        }, state.onlyDiffs ? "on" : ""), btn("↶", "Geri al (Ctrl+Z)", undo, "", !state.undo.length), btn("↷", "Yinele (Ctrl+Y)", redo, "", !state.redo.length), h("span", { class: "grow" }), ...(dirty.length
+            ? [
+                btn("Taslağı at", "Kaydedilmemiş değişiklikleri at", () => {
+                    mergeDrafts.delete(key);
+                    void renderCompare();
+                }),
+                btn(`Kaydet${dirty.length > 1 ? " (2 dosya)" : ""}`, "Ctrl+S — önce yedek alınır, Geçmiş'ten geri alınır", () => void save(), "primary"),
+            ]
+            : []));
+        const cnt = (c) => rows.filter((r) => r.cls === c).length;
+        status.textContent = `${state.left.length} / ${state.right.length} satır · − ${cnt("del")} yalnız solda · + ${cnt("add")} yalnız sağda · ~ ${cnt("mod")} farklı · Alt+↑↓ fark · Ctrl+Z/Y · Ctrl+S`;
+        if (reveal)
+            grid.querySelector(`[data-hunk="${state.cur}"]`)?.scrollIntoView({ block: "center" });
+    };
+    root.addEventListener("keydown", (e) => {
+        if (e.target instanceof HTMLElement && e.target.isContentEditable)
+            return;
+        if (e.altKey && e.key === "ArrowDown")
+            goto(state.cur + 1);
+        else if (e.altKey && e.key === "ArrowUp")
+            goto(state.cur - 1);
+        else if (e.altKey && e.key === "ArrowRight" && state.cur >= 0 && writable.right)
+            copyHunk(state.cur, "right");
+        else if (e.altKey && e.key === "ArrowLeft" && state.cur >= 0 && writable.left)
+            copyHunk(state.cur, "left");
+        else if (e.ctrlKey && e.key.toLowerCase() === "z")
+            undo();
+        else if (e.ctrlKey && e.key.toLowerCase() === "y")
+            redo();
+        else if (e.ctrlKey && e.key.toLowerCase() === "s" && (sideDirty(state, "left") || sideDirty(state, "right")))
+            void save();
+        else
+            return;
+        e.preventDefault();
+    });
+    // Both files live in one scrolling grid, so they always scroll together.
+    root.append(bar, h("div", { class: "mg-wrap" }, scroll, map), status);
+    paint();
+    return root;
 }
 async function drawHistory(body) {
     const list = await api("/compare/history");

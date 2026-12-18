@@ -54,7 +54,7 @@ impl CellState {
     }
 }
 
-#[derive(Debug, Serialize, Default)]
+#[derive(Debug, Serialize, Default, Clone)]
 pub struct Cell {
     pub state: CellState,
     /// Same as `state` being `same` or `different`.
@@ -102,6 +102,13 @@ pub struct FileView {
     pub errors: Vec<String>,
     pub lines: Vec<String>,
     pub git: git::GitInfo,
+    /// Set when the side is read from a git ref (read-only).
+    pub reference: Option<super::RefInfo>,
+    /// Hash of the file as shown; the line editor sends it back so a changed file is not overwritten.
+    pub hash: String,
+    /// 0-based lines whose value is masked, with a hash of the real line: the screen compares
+    /// by the hash and never edits them.
+    pub secret_lines: BTreeMap<usize, String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -174,74 +181,156 @@ fn comparison_view(cfg: &CompareConfig, c: &Comparison) -> ComparisonView {
     }
 }
 
+/// Services, comparisons and environments only: what the screens need to fill their pickers,
+/// without reading a single config file.
+pub fn index(cfg: &CompareConfig) -> Overview {
+    Overview {
+        environments: cfg.environments.clone(),
+        comparisons: cfg
+            .comparisons
+            .iter()
+            .map(|c| comparison_view(cfg, c))
+            .collect(),
+        services: cfg
+            .services
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| ServiceView {
+                id: s.id.clone(),
+                label: if s.label.is_empty() {
+                    s.id.clone()
+                } else {
+                    s.label.clone()
+                },
+            })
+            .collect(),
+        cells: BTreeMap::new(),
+        branches: Vec::new(),
+    }
+}
+
+type ServiceRow = (BTreeMap<String, Cell>, Vec<(String, String)>);
+
+fn service_row(
+    cfg: &CompareConfig,
+    cache: &Cache,
+    exclusions: &[store::Exclusion],
+    sig: &str,
+    secrets: &Secrets,
+    service: &super::Service,
+) -> ServiceRow {
+    let mut row = BTreeMap::new();
+    for c in &cfg.comparisons {
+        let (Some(l), Some(r)) = (cfg.env(&c.left), cfg.env(&c.right)) else {
+            continue;
+        };
+        let lp = cfg.resolve(service, l, c.file);
+        let rp = cfg.resolve(service, r, c.file);
+        let load = |env: &super::Environment, p: &Option<PathBuf>| match p {
+            Some(p) => cache.load_side(service, env, p).map(|(f, _)| f),
+            None => Ok(None),
+        };
+        let (lf, rf) = (load(l, &lp), load(r, &rp));
+        let cell = match (lf, rf) {
+            (Ok(lf), Ok(rf)) => cache.cell((service.id.clone(), c.id()), &lf, &rf, sig, || {
+                let mut cell = Cell {
+                    left_exists: lf.is_some(),
+                    right_exists: rf.is_some(),
+                    ..Cell::default()
+                };
+                let compiled = store::compile(exclusions, &service.id, &c.id());
+                let opts = DiffOptions {
+                    secrets,
+                    exclusions: &compiled,
+                };
+                if lf.is_some() || rf.is_some() {
+                    cell.summary = diff(lf.as_deref(), rf.as_deref(), &opts).1;
+                }
+                let parse_errors: Vec<_> = lf
+                    .iter()
+                    .chain(rf.iter())
+                    .flat_map(|f| f.errors.clone())
+                    .collect();
+                if !parse_errors.is_empty() {
+                    cell.error = Some(parse_errors.join("; "));
+                }
+                cell.state = CellState::of(
+                    cell.left_exists,
+                    cell.right_exists,
+                    cell.error.is_some(),
+                    &cell.summary,
+                );
+                cell.complete = cell.state.complete();
+                cell
+            }),
+            (Err(e), _) | (_, Err(e)) => {
+                let mut cell = Cell {
+                    error: Some(format!("{e:#}")),
+                    ..Cell::default()
+                };
+                cell.state = CellState::Error;
+                cell
+            }
+        };
+        row.insert(c.id(), cell);
+    }
+    let mut branches = Vec::new();
+    for env in &cfg.environments {
+        if let Some(path) = cfg.resolve(service, env, FileKind::Application) {
+            let branch = match env.ref_for(service) {
+                Some(r) if !r.is_empty() => Some(r),
+                Some(_) => None,
+                None => git::fast(&path).branch,
+            };
+            if let Some(branch) = branch {
+                branches.push((env.id.clone(), branch));
+            }
+        }
+    }
+    (row, branches)
+}
+
 pub fn overview(
     cfg: &CompareConfig,
     cache: &Cache,
     exclusions: &[store::Exclusion],
 ) -> Result<Overview> {
     let secrets = Secrets::new(cfg)?.always_mask();
+    let sig = serde_json::to_string(exclusions).unwrap_or_default();
     let services: Vec<_> = cfg.services.iter().filter(|s| s.enabled).collect();
+    // Services are independent: read and compare them on a few threads at once.
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(2, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let rows: std::sync::Mutex<Vec<Option<ServiceRow>>> =
+        std::sync::Mutex::new((0..services.len()).map(|_| None).collect());
+    std::thread::scope(|scope| {
+        for _ in 0..workers.min(services.len().max(1)) {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(service) = services.get(i) else {
+                        break;
+                    };
+                    let row = service_row(cfg, cache, exclusions, &sig, &secrets, service);
+                    rows.lock().unwrap()[i] = Some(row);
+                }
+            });
+        }
+    });
     let mut cells = BTreeMap::new();
     let mut branch_map: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
-    for service in &services {
-        let mut row = BTreeMap::new();
-        for c in &cfg.comparisons {
-            let (Some(l), Some(r)) = (cfg.env(&c.left), cfg.env(&c.right)) else {
-                continue;
-            };
-            let lp = cfg.resolve(service, l, c.file);
-            let rp = cfg.resolve(service, r, c.file);
-            let mut cell = Cell::default();
-            let load = |p: &Option<PathBuf>| -> Result<Option<std::sync::Arc<super::ConfigFile>>> {
-                match p {
-                    Some(p) => cache.load(p),
-                    None => Ok(None),
-                }
-            };
-            match (load(&lp), load(&rp)) {
-                (Ok(lf), Ok(rf)) => {
-                    cell.left_exists = lf.is_some();
-                    cell.right_exists = rf.is_some();
-                    let compiled = store::compile(exclusions, &service.id, &c.id());
-                    let opts = DiffOptions {
-                        secrets: &secrets,
-                        exclusions: &compiled,
-                    };
-                    if lf.is_some() || rf.is_some() {
-                        cell.summary = diff(lf.as_deref(), rf.as_deref(), &opts).1;
-                    }
-                    let parse_errors: Vec<_> = lf
-                        .iter()
-                        .chain(rf.iter())
-                        .flat_map(|f| f.errors.clone())
-                        .collect();
-                    if !parse_errors.is_empty() {
-                        cell.error = Some(parse_errors.join("; "));
-                    }
-                }
-                (Err(e), _) | (_, Err(e)) => cell.error = Some(format!("{e:#}")),
-            }
-            cell.state = CellState::of(
-                cell.left_exists,
-                cell.right_exists,
-                cell.error.is_some(),
-                &cell.summary,
-            );
-            cell.complete = cell.state.complete();
-            row.insert(c.id(), cell);
-        }
+    for (service, row) in services.iter().zip(rows.into_inner().unwrap()) {
+        let (row, branches) = row.unwrap_or_default();
         cells.insert(service.id.clone(), row);
-        for env in &cfg.environments {
-            if let Some(path) = cfg.resolve(service, env, FileKind::Application)
-                && let Some(branch) = git::fast(&path).branch
-            {
-                branch_map
-                    .entry(env.id.clone())
-                    .or_default()
-                    .entry(branch)
-                    .or_default()
-                    .push(service.id.clone());
-            }
+        for (env, branch) in branches {
+            branch_map
+                .entry(env)
+                .or_default()
+                .entry(branch)
+                .or_default()
+                .push(service.id.clone());
         }
     }
     let branches = cfg
@@ -258,29 +347,16 @@ pub fn overview(
         })
         .collect();
     Ok(Overview {
-        environments: cfg.environments.clone(),
-        comparisons: cfg
-            .comparisons
-            .iter()
-            .map(|c| comparison_view(cfg, c))
-            .collect(),
-        services: services
-            .iter()
-            .map(|s| ServiceView {
-                id: s.id.clone(),
-                label: if s.label.is_empty() {
-                    s.id.clone()
-                } else {
-                    s.label.clone()
-                },
-            })
-            .collect(),
         cells,
         branches,
+        ..index(cfg)
     })
 }
 
 struct Resolved<'a> {
+    service: &'a super::Service,
+    left_env: &'a super::Environment,
+    right_env: &'a super::Environment,
     comparison: &'a Comparison,
     left: Option<PathBuf>,
     right: Option<PathBuf>,
@@ -294,6 +370,9 @@ fn resolve<'a>(cfg: &'a CompareConfig, service: &str, comparison: &str) -> Resul
     let l = cfg.env(&c.left).context("Ortam yok")?;
     let r = cfg.env(&c.right).context("Ortam yok")?;
     Ok(Resolved {
+        service: s,
+        left_env: l,
+        right_env: r,
         comparison: c,
         left: cfg.resolve(s, l, c.file),
         right: cfg.resolve(s, r, c.file),
@@ -309,14 +388,12 @@ pub fn diff_view(
 ) -> Result<DiffView> {
     let r = resolve(cfg, service, comparison)?;
     let secrets = Secrets::new(cfg)?;
-    let lf = match &r.left {
-        Some(p) => cache.load(p)?,
-        None => None,
+    let load = |env: &super::Environment, p: &Option<PathBuf>| match p {
+        Some(p) => cache.load_side(r.service, env, p),
+        None => Ok((None, None)),
     };
-    let rf = match &r.right {
-        Some(p) => cache.load(p)?,
-        None => None,
-    };
+    let (lf, lref) = load(r.left_env, &r.left)?;
+    let (rf, rref) = load(r.right_env, &r.right)?;
     let compiled = store::compile(exclusions, service, comparison);
     let opts = DiffOptions {
         secrets: &secrets,
@@ -325,7 +402,8 @@ pub fn diff_view(
     let (rows, summary) = diff(lf.as_deref(), rf.as_deref(), &opts);
     let view = |env: &str,
                 path: &Option<PathBuf>,
-                file: &Option<std::sync::Arc<super::ConfigFile>>| FileView {
+                file: &Option<std::sync::Arc<super::ConfigFile>>,
+                reference: Option<super::RefInfo>| FileView {
         env: env.into(),
         path: path.clone(),
         exists: file.is_some(),
@@ -335,10 +413,38 @@ pub fn diff_view(
             .as_ref()
             .map(|f| masked_lines(f, &secrets))
             .unwrap_or_default(),
-        git: path.as_deref().map(git::fast).unwrap_or_default(),
+        git: match &reference {
+            Some(info) => git::GitInfo {
+                root: path
+                    .as_deref()
+                    .and_then(git::find_repo)
+                    .map(|(root, _)| root),
+                branch: Some(info.name.clone()),
+                commit: Some(info.commit.clone()).filter(|c| !c.is_empty()),
+                ..git::GitInfo::default()
+            },
+            None => path.as_deref().map(git::fast).unwrap_or_default(),
+        },
+        hash: file
+            .as_ref()
+            .map(|f| store::content_hash(&f.text))
+            .unwrap_or_default(),
+        secret_lines: file
+            .as_ref()
+            .map(|f| {
+                masked_lines(f, &secrets)
+                    .iter()
+                    .zip(&f.lines)
+                    .enumerate()
+                    .filter(|(_, (m, raw))| m != raw)
+                    .map(|(i, (_, raw))| (i, store::content_hash(raw)))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        reference,
     };
-    let left = view(&r.comparison.left, &r.left, &lf);
-    let right = view(&r.comparison.right, &r.right, &rf);
+    let left = view(&r.comparison.left, &r.left, &lf, lref);
+    let right = view(&r.comparison.right, &r.right, &rf, rref);
     let state = CellState::of(
         left.exists,
         right.exists,
@@ -368,14 +474,34 @@ fn plan(cfg: &CompareConfig, cache: &Cache, request: &ApplyRequest) -> Result<Pl
         bail!("Taşınacak anahtar seçilmedi");
     }
     let r = resolve(cfg, &request.service, &request.comparison)?;
-    let (from_path, to_path, from, to) = match request.to.as_str() {
-        "right" => (&r.left, &r.right, &r.comparison.left, &r.comparison.right),
-        "left" => (&r.right, &r.left, &r.comparison.right, &r.comparison.left),
+    let (from_path, to_path, from, to, from_env, to_env) = match request.to.as_str() {
+        "right" => (
+            &r.left,
+            &r.right,
+            &r.comparison.left,
+            &r.comparison.right,
+            r.left_env,
+            r.right_env,
+        ),
+        "left" => (
+            &r.right,
+            &r.left,
+            &r.comparison.right,
+            &r.comparison.left,
+            r.right_env,
+            r.left_env,
+        ),
         _ => bail!("Yön 'right' veya 'left' olmalı"),
     };
+    if to_env.ref_for(r.service).is_some() {
+        bail!("{to} bir git ref'inden okunuyor (salt okunur); buraya yazılamaz");
+    }
     let from_path = from_path.as_ref().context("Kaynak dosya yolu yok")?;
     let to_path = to_path.as_ref().context("Hedef dosya yolu yok")?;
-    let source = cache.load(from_path)?.context("Kaynak dosya bulunamadı")?;
+    let source = cache
+        .load_side(r.service, from_env, from_path)?
+        .0
+        .context("Kaynak dosya bulunamadı")?;
     if !source.errors.is_empty() {
         bail!("Kaynak dosya okunamadı: {}", source.errors.join("; "));
     }
@@ -487,4 +613,312 @@ pub fn side_path(
         _ => bail!("Taraf 'left' veya 'right' olmalı"),
     }
     .context("Bu taraf için dosya yolu tanımlı değil")
+}
+
+/// Whether one side of a comparison is read from a git ref (and so is read-only).
+pub fn side_is_ref(
+    cfg: &CompareConfig,
+    service: &str,
+    comparison: &str,
+    side: &str,
+) -> Result<bool> {
+    let r = resolve(cfg, service, comparison)?;
+    let env = if side == "left" {
+        r.left_env
+    } else {
+        r.right_env
+    };
+    Ok(env.ref_for(r.service).is_some())
+}
+
+/// One line of an edited file: new text, or a line of an original file by number.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum LineItem {
+    Text { t: String },
+    Orig { s: String, i: usize },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveLinesRequest {
+    pub service: String,
+    pub comparison: String,
+    /// New content per side; a side that is absent is not touched.
+    pub left: Option<Vec<LineItem>>,
+    pub right: Option<Vec<LineItem>>,
+    /// Hashes the screen was drawn from (both sides).
+    pub left_hash: String,
+    pub right_hash: String,
+}
+
+/// Writes the line editor's result. Lines that were not edited are taken from the
+/// files themselves, so masked values never travel through the screen.
+pub fn save_lines(
+    cfg: &CompareConfig,
+    cache: &Cache,
+    store: &store::Store,
+    request: &SaveLinesRequest,
+) -> Result<Vec<store::HistoryEntry>> {
+    let r = resolve(cfg, &request.service, &request.comparison)?;
+    let load = |env: &super::Environment, p: &Option<PathBuf>| match p {
+        Some(p) => cache.load_side(r.service, env, p).map(|x| x.0),
+        None => Ok(None),
+    };
+    let lf = load(r.left_env, &r.left)?;
+    let rf = load(r.right_env, &r.right)?;
+    let hash = |f: &Option<std::sync::Arc<super::ConfigFile>>| {
+        f.as_ref()
+            .map(|f| store::content_hash(&f.text))
+            .unwrap_or_default()
+    };
+    if hash(&lf) != request.left_hash || hash(&rf) != request.right_hash {
+        bail!("Dosyalar ekran açıldıktan sonra değişti; karşılaştırmayı yenileyin");
+    }
+    let mut entries = Vec::new();
+    for (side, items, file, path, env, from, to) in [
+        (
+            "left",
+            &request.left,
+            &lf,
+            &r.left,
+            r.left_env,
+            &r.comparison.right,
+            &r.comparison.left,
+        ),
+        (
+            "right",
+            &request.right,
+            &rf,
+            &r.right,
+            r.right_env,
+            &r.comparison.left,
+            &r.comparison.right,
+        ),
+    ] {
+        let Some(items) = items else { continue };
+        if env.ref_for(r.service).is_some() {
+            bail!("{to} bir git ref'inden okunuyor (salt okunur); buraya yazılamaz");
+        }
+        let path = path.as_ref().context("Dosya yolu tanımlı değil")?;
+        let origin = |s: &str| match s {
+            "left" => lf.as_ref(),
+            _ => rf.as_ref(),
+        };
+        let mut lines = Vec::with_capacity(items.len());
+        for item in items {
+            match item {
+                LineItem::Text { t } => {
+                    if t.contains(['\n', '\r']) {
+                        bail!("Satır birden fazla satır içeremez");
+                    }
+                    lines.push(t.clone());
+                }
+                LineItem::Orig { s, i } => {
+                    let line = origin(s)
+                        .and_then(|f| f.lines.get(*i))
+                        .context("Kaynak satır bulunamadı")?;
+                    lines.push(line.clone());
+                }
+            }
+        }
+        let (eol, trailing) = file.as_ref().map_or(("\n", true), |f| {
+            (if f.crlf { "\r\n" } else { "\n" }, f.trailing_newline)
+        });
+        let mut text = lines.join(eol);
+        if trailing && !lines.is_empty() {
+            text.push_str(eol);
+        }
+        let parsed = super::ConfigFile::parse(Format::of(path), &text);
+        if !parsed.errors.is_empty() && file.as_ref().is_none_or(|f| f.errors.is_empty()) {
+            bail!(
+                "Kaydedilecek dosya geçerli değil: {}",
+                parsed.errors.join("; ")
+            );
+        }
+        cache.forget(path);
+        entries.push(store.write(
+            true,
+            path,
+            &text,
+            &request.service,
+            &request.comparison,
+            from,
+            to,
+            Vec::new(),
+        )?);
+        let _ = side;
+    }
+    if entries.is_empty() {
+        bail!("Kaydedilecek değişiklik yok");
+    }
+    Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compare::{Environment, RepoKind, Service};
+    use std::process::Command;
+
+    fn git(dir: &std::path::Path, args: &[&str]) {
+        let ok = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+
+    fn env(id: &str, git_ref: &str) -> Environment {
+        Environment {
+            id: id.into(),
+            label: String::new(),
+            color: String::new(),
+            kind: RepoKind::Code,
+            live: !git_ref.is_empty(),
+            git_ref: git_ref.into(),
+            application: "{root}/application.yml".into(),
+            values: String::new(),
+        }
+    }
+
+    #[test]
+    fn live_side_reads_the_ref_not_the_working_tree_and_cells_are_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("application.yml"), "a: 1\nb: 2\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-q", "-m", "live"]);
+        git(root, &["tag", "v1"]);
+        // The checkout moved on: the working tree differs from the live tag.
+        std::fs::write(root.join("application.yml"), "a: 1\nb: 3\nc: 4\n").unwrap();
+
+        let mut cfg = CompareConfig::default();
+        cfg.roots.insert("root".into(), root.to_path_buf());
+        cfg.environments = vec![env("dev", ""), env("prod", "v1")];
+        cfg.comparisons = vec![Comparison {
+            left: "dev".into(),
+            right: "prod".into(),
+            file: FileKind::Application,
+        }];
+        cfg.services = vec![Service {
+            id: "svc".into(),
+            label: String::new(),
+            vars: BTreeMap::new(),
+            enabled: true,
+            repository: String::new(),
+            paths: BTreeMap::new(),
+        }];
+        cfg.validate().unwrap();
+        let cache = Cache::default();
+        let o = overview(&cfg, &cache, &[]).unwrap();
+        let cell = &o.cells["svc"]["dev-prod"];
+        assert_eq!(
+            (
+                cell.summary.changed,
+                cell.summary.added,
+                cell.summary.removed
+            ),
+            (1, 0, 1)
+        );
+        assert_eq!(
+            o.branches
+                .iter()
+                .find(|b| b.env == "prod")
+                .unwrap()
+                .branches[0]
+                .branch,
+            "v1"
+        );
+
+        let view = diff_view(&cfg, &cache, &[], "svc", "dev-prod").unwrap();
+        assert_eq!(view.right.reference.as_ref().unwrap().name, "v1");
+        let request = ApplyRequest {
+            service: "svc".into(),
+            comparison: "dev-prod".into(),
+            to: "right".into(),
+            keys: vec!["b".into()],
+            overrides: BTreeMap::new(),
+            allow_delete: false,
+        };
+        let err = preview(&cfg, &cache, &request).unwrap_err().to_string();
+        assert!(err.contains("salt okunur"), "{err}");
+        // Copying from the live side into the working tree is allowed.
+        let back = ApplyRequest {
+            to: "left".into(),
+            ..request
+        };
+        assert!(preview(&cfg, &cache, &back).is_ok());
+    }
+
+    #[test]
+    fn saves_lines_from_originals_and_refuses_read_only_or_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("application.yml"), "a: 1\npassword: s3cret\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-q", "-m", "x"]);
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(other.path().join("application.yml"), "a: 2\n").unwrap();
+        let mut cfg = CompareConfig::default();
+        cfg.roots.insert("root".into(), root.to_path_buf());
+        cfg.roots.insert("other".into(), other.path().to_path_buf());
+        let mut dev = env("dev", "");
+        dev.application = "{other}/application.yml".into();
+        cfg.environments = vec![dev, env("prod", "")];
+        cfg.comparisons = vec![Comparison {
+            left: "dev".into(),
+            right: "prod".into(),
+            file: FileKind::Application,
+        }];
+        cfg.services = vec![Service {
+            id: "svc".into(),
+            label: String::new(),
+            vars: BTreeMap::new(),
+            enabled: true,
+            repository: String::new(),
+            paths: BTreeMap::new(),
+        }];
+        let cache = Cache::default();
+        let st = store::Store::new(root.join("state").as_path());
+        let v = diff_view(&cfg, &cache, &[], "svc", "dev-prod").unwrap();
+        assert_eq!(
+            v.right.secret_lines.keys().copied().collect::<Vec<_>>(),
+            vec![1]
+        );
+        let req = |left: Vec<LineItem>, lh: &str| SaveLinesRequest {
+            service: "svc".into(),
+            comparison: "dev-prod".into(),
+            left: Some(left),
+            right: None,
+            left_hash: lh.into(),
+            right_hash: v.right.hash.clone(),
+        };
+        // Copy the masked right line into the left file without the secret ever being sent.
+        let items = vec![
+            LineItem::Orig {
+                s: "left".into(),
+                i: 0,
+            },
+            LineItem::Orig {
+                s: "right".into(),
+                i: 1,
+            },
+            LineItem::Text { t: "z: 9".into() },
+        ];
+        save_lines(&cfg, &cache, &st, &req(items, &v.left.hash)).unwrap();
+        let text = std::fs::read_to_string(other.path().join("application.yml")).unwrap();
+        assert_eq!(text, "a: 2\npassword: s3cret\nz: 9\n");
+        // The file changed since the screen was drawn.
+        let stale = save_lines(&cfg, &cache, &st, &req(vec![], &v.left.hash))
+            .unwrap_err()
+            .to_string();
+        assert!(stale.contains("değişti"), "{stale}");
+    }
 }

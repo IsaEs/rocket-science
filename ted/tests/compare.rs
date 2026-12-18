@@ -25,6 +25,7 @@ fn setup() -> (tempfile::TempDir, CompareConfig) {
         color: String::new(),
         kind: RepoKind::Config,
         live,
+        git_ref: String::new(),
         application: format!("{{base}}/{id}/{{service}}/application.{{ext}}"),
         values: String::new(),
     };
@@ -267,6 +268,7 @@ fn imports_legacy_exclusions() {
         color: String::new(),
         kind: RepoKind::Code,
         live: false,
+        git_ref: String::new(),
         application: "{base}/repo/{service}/application.{ext}".into(),
         values: String::new(),
     });

@@ -133,6 +133,11 @@ pub struct Environment {
     /// Only a label: comparisons with a live side are grouped separately.
     #[serde(default)]
     pub live: bool,
+    /// Read the files from this git ref instead of the working tree (e.g. `origin/master`, a tag),
+    /// so the result does not depend on what is checked out. `{live}` means the service's entry in
+    /// the shared live-versions file. Read-only: nothing is written to such a side.
+    #[serde(default, rename = "ref")]
+    pub git_ref: String,
     /// Path template of the application file; `{ext}` tries yml, yaml, properties.
     pub application: String,
     /// Path template of the values file (config repositories); `{ext}` tries yml, yaml.
@@ -303,22 +308,199 @@ impl CompareConfig {
 }
 
 type Cached = (SystemTime, u64, Arc<ConfigFile>);
+type RefFiles = HashMap<(String, String), Option<Arc<ConfigFile>>>;
 
-/// Parsed files, reused while size and modification time are unchanged.
+/// One overview cell, valid while both parsed files and the exclusions stay the same.
+pub struct CellEntry {
+    left: Option<Arc<ConfigFile>>,
+    right: Option<Arc<ConfigFile>>,
+    sig: String,
+    pub cell: api::Cell,
+}
+
+/// Parsed files, reused while size and modification time are unchanged; files read from a git
+/// ref are reused for as long as the ref points to the same commit.
 #[derive(Default)]
 pub struct Cache {
     files: Mutex<HashMap<PathBuf, Cached>>,
+    refs: Mutex<RefFiles>,
+    cells: Mutex<HashMap<(String, String), CellEntry>>,
+}
+
+fn same_file(a: &Option<Arc<ConfigFile>>, b: &Option<Arc<ConfigFile>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        _ => false,
+    }
+}
+
+/// `service = "ref"` entries of the live-versions file shared with pist and radar.
+fn live_versions() -> HashMap<String, String> {
+    let path = std::env::var_os("LIVE_VERSIONS_FILE")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|h| PathBuf::from(h).join(".live-versions.toml"))
+        });
+    let Some(text) = path.and_then(|p| std::fs::read_to_string(p).ok()) else {
+        return HashMap::new();
+    };
+    let Ok(value) = text.parse::<toml::Table>() else {
+        return HashMap::new();
+    };
+    value
+        .get("services")
+        .and_then(|v| v.as_table())
+        .map(|t| {
+            t.iter()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+impl Service {
+    /// Names this service may have in the live-versions file.
+    fn live_names(&self) -> Vec<&str> {
+        let mut names = Vec::new();
+        for n in [
+            self.repository.as_str(),
+            self.vars.get("repo").map_or("", String::as_str),
+            self.id.as_str(),
+        ] {
+            if !n.is_empty() && !names.contains(&n) {
+                names.push(n);
+            }
+        }
+        names
+    }
+}
+
+impl Environment {
+    /// The ref this environment reads for `service`, if it reads from git.
+    pub fn ref_for(&self, service: &Service) -> Option<String> {
+        let r = self.git_ref.trim();
+        if r.is_empty() {
+            return None;
+        }
+        if r == "{live}" {
+            let live = live_versions();
+            return Some(
+                service
+                    .live_names()
+                    .iter()
+                    .find_map(|n| live.get(*n).cloned())
+                    .unwrap_or_default(),
+            );
+        }
+        Some(r.to_string())
+    }
 }
 
 impl Cache {
     /// Drops everything (after a checkout changed many files).
     pub fn clear(&self) {
         self.files.lock().unwrap().clear();
+        self.refs.lock().unwrap().clear();
+        self.cells.lock().unwrap().clear();
     }
 
     /// Drops a file after ted itself wrote it.
     pub fn forget(&self, path: &Path) {
         self.files.lock().unwrap().remove(path);
+    }
+
+    /// Cell of the overview, recomputed only when a file or the exclusions changed.
+    pub fn cell(
+        &self,
+        key: (String, String),
+        left: &Option<Arc<ConfigFile>>,
+        right: &Option<Arc<ConfigFile>>,
+        sig: &str,
+        compute: impl FnOnce() -> api::Cell,
+    ) -> api::Cell {
+        if let Some(e) = self.cells.lock().unwrap().get(&key)
+            && e.sig == sig
+            && same_file(&e.left, left)
+            && same_file(&e.right, right)
+        {
+            return e.cell.clone();
+        }
+        let cell = compute();
+        self.cells.lock().unwrap().insert(
+            key,
+            CellEntry {
+                left: left.clone(),
+                right: right.clone(),
+                sig: sig.into(),
+                cell: cell.clone(),
+            },
+        );
+        cell
+    }
+
+    /// Loads one side of a comparison: the working-tree file, or the file at the
+    /// environment's git ref. Returns the file and the commit it was read at.
+    pub fn load_side(
+        &self,
+        service: &Service,
+        env: &Environment,
+        path: &Path,
+    ) -> Result<(Option<Arc<ConfigFile>>, Option<RefInfo>)> {
+        let Some(name) = env.ref_for(service) else {
+            return Ok((self.load(path)?, None));
+        };
+        if name.is_empty() {
+            return Ok((None, Some(RefInfo::default())));
+        }
+        let Some((root, gitdir)) = git::find_repo(path) else {
+            bail!("{} bir git deposunda değil", path.display());
+        };
+        let Some(sha) = git::resolve_ref(&root, &gitdir, &name) else {
+            bail!("{name} bu depoda bulunamadı ({})", root.display());
+        };
+        let info = RefInfo {
+            name: name.clone(),
+            commit: sha.chars().take(10).collect(),
+        };
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let mut candidates = vec![rel.clone()];
+        if let Some((stem, ext)) = rel.rsplit_once('.')
+            && matches!(ext, "yml" | "yaml" | "properties")
+        {
+            candidates.extend(
+                ["yml", "yaml", "properties"]
+                    .iter()
+                    .filter(|e| **e != ext)
+                    .map(|e| format!("{stem}.{e}")),
+            );
+        }
+        for rel in candidates {
+            let key = (sha.clone(), rel.clone());
+            if let Some(hit) = self.refs.lock().unwrap().get(&key) {
+                if hit.is_some() {
+                    return Ok((hit.clone(), Some(info)));
+                }
+                continue;
+            }
+            let file = git::show(&root, &sha, &rel)
+                .map(|text| Arc::new(ConfigFile::parse(Format::of(Path::new(&rel)), &text)));
+            let mut refs = self.refs.lock().unwrap();
+            if refs.len() > 2000 {
+                refs.clear();
+            }
+            refs.insert(key, file.clone());
+            if file.is_some() {
+                return Ok((file, Some(info)));
+            }
+        }
+        Ok((None, Some(info)))
     }
 
     pub fn load(&self, path: &Path) -> Result<Option<Arc<ConfigFile>>> {
@@ -347,6 +529,13 @@ impl Cache {
         files.insert(path.to_path_buf(), (stamp.0, stamp.1, Arc::clone(&file)));
         Ok(Some(file))
     }
+}
+
+/// The ref and commit a side was read at.
+#[derive(Debug, Serialize, Clone, Default)]
+pub struct RefInfo {
+    pub name: String,
+    pub commit: String,
 }
 
 #[derive(Debug, Serialize, Clone, Copy, PartialEq, Eq)]
