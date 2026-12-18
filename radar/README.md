@@ -2,7 +2,8 @@
 
 [Türkçe](README.md) · [English](README.en.md)
 
-[![radar](https://github.com/IsaEs/rocket-science/actions/workflows/radar.yml/badge.svg)](https://github.com/IsaEs/rocket-science/actions/workflows/radar.yml)
+[![CI](https://github.com/IsaEs/radar/actions/workflows/ci.yml/badge.svg)](https://github.com/IsaEs/radar/actions/workflows/ci.yml)
+[![Release](https://github.com/IsaEs/radar/actions/workflows/release.yml/badge.svg)](https://github.com/IsaEs/radar/actions/workflows/release.yml)
 
 Kurumsal Data Center ortamları (**Jira, Tempo, Confluence, Bitbucket, OpenShift, Graylog, SonarQube, Fortify, Jenkins**) için tek binary olarak çalışan **Rust CLI ve MCP (Model Context Protocol) Sunucusu**.
 
@@ -20,7 +21,7 @@ cargo build --release
 ./target/release/radar --help
 ```
 
-> Windows'ta derlendiğinde veya GitHub Actions `radar` workflow'u çalıştırıldığında çıktı tek dosya (`radar.exe`) olarak üretilir.
+> Windows'ta derlendiğinde veya GitHub Actions `Release` workflow'u çalıştırıldığında çıktı tek dosya (`radar.exe`) olarak üretilir.
 
 Linux ve Windows derlemeleri varsayılan olarak `mimalloc` kullanır. Sistem
 allocator'ına dönmek için `cargo build --release --no-default-features`
@@ -73,6 +74,7 @@ radar jira create -p PROJ -s "Yeni görev" --issue-type Story --fields '{"custom
 radar jira update PROJ-123 --fields-file alanlar.json --dry-run
 radar jira worklogs PROJ-123 --from 2026-12-15 --to 2026-12-15
 radar jira commits PROJ-123 --from 2026-12-15 --to 2026-12-15   # Jira development panelindeki Bitbucket commit'leri
+radar jira prs PROJ-123   # Jira development panelindeki PR'lar (açık, merge edilmiş, reddedilmiş)
 radar jira worklog-add PROJ-123 --date 2026-12-15 --start 09:30 --utc-offset +03:00 --time 1h30m --comment "Analiz" --dry-run
 
 # Tempo Timesheets (Jira bağlantısı ve token'ı kullanılır)
@@ -90,11 +92,24 @@ radar confluence create-page --space OPS --title "Runbook" --content '<p>İçeri
 radar confluence update-page 4242 --content '<p>Güncel içerik</p>'
 radar confluence update-page 4242 --storage-file page.xml
 
+# Confluence yerel aynası (markdown; ajanlar dosyayla çalışır)
+radar confluence pull 4242 --mirror ~/confluence-mirror      # sayfa + alt ağaç
+radar confluence status --mirror ~/confluence-mirror --remote
+radar confluence find "timeout" --mirror ~/confluence-mirror
+radar confluence push 4242 --mirror ~/confluence-mirror --dry-run
+radar confluence push 4242 --mirror ~/confluence-mirror      # sürüm kontrollü gönderim
+radar confluence migrate --mirror ~/confluence-mirror        # eski biçimdeki aynayı taşı (--apply ile uygula)
+radar confluence graph build --mirror ~/confluence-mirror
+radar confluence graph neighbors 4242 --depth 2 --mirror ~/confluence-mirror
+radar confluence wiki init --mirror ~/confluence-mirror      # _wiki iskeleti + ajan kuralları
+radar confluence wiki lint --mirror ~/confluence-mirror      # kaynak/sürüm/bağlantı denetimi
+
 # Bitbucket Data Center
 radar bb prs --project CORE --repo payment-service --state OPEN
 radar bb dashboard-prs --role reviewer
 radar bb commits --project CORE --repo payment-service --ref main --limit 25
 radar bb branches --project CORE --repo payment-service --filter feature
+radar bb branches --project CORE --repo payment-service --filter release --order-by modification   # en son değişen önce
 radar bb diff --project CORE --repo payment-service --pr 7 --path src/main.rs --context-lines 15 --format compact
 radar bb view-pr --project CORE --repo payment-service --pr 7
 radar bb pr-comments --project CORE --repo payment-service --pr 7
@@ -281,6 +296,10 @@ MCP'de `graylog_search` / `graylog_streams` için `graylog_environment`, `oc_*` 
 sunucusu bu seçimlerle başlatılırsa (`radar mcp --cluster test
 --graylog-environment test`) bunlar varsayılan olur; araç parametreleri onları geçersiz
 kılar.
+
+## Hata günlüğü
+
+Başarısız komutlar ve panikler radar, ted ve pist için ortak bir klasöre yazılır: `~/.ted-tools/logs/<araç>-YYYY-MM-DD.jsonl` (`TED_TOOLS_LOG_DIR` ile değişir). Her satır bir JSON nesnesidir: `time`, `tool`, `version`, `kind`, `command`, `error` (hata zinciri). Token, parola, Authorization/Cookie değerleri ve URL içindeki kullanıcı:parola yazılmadan önce `***` ile maskelenir. 7 günden eski dosyalar silinir. Paylaşmak için `ted support bundle` hepsini tek zip yapar (ted Ayarlar ekranındaki "Destek paketi oluştur" düğmesi de aynısını yapar).
 
 ## Güncelleme (`radar update`)
 

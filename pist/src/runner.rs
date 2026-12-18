@@ -225,6 +225,9 @@ pub struct Status {
     pub branch: Option<String>,
     pub state: Phase,
     pub detail: String,
+    /// Port doluysa onu tutan süreçler; arayüz "boşalt ve başlat" önerir.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub blocked_by: Vec<crate::ports::Owner>,
 }
 
 struct Slot {
@@ -335,6 +338,7 @@ impl Runner {
                 branch: None,
                 state: Phase::Preparing,
                 detail: String::new(),
+                blocked_by: Vec::new(),
             };
             let slot = slots.entry(service.to_string()).or_insert(Slot {
                 generation: 0,
@@ -373,6 +377,7 @@ impl Runner {
             slot.generation += 1;
             slot.status.state = Phase::Stopped;
             slot.status.detail.clear();
+            slot.status.blocked_by.clear();
             slot.pid
         };
         if let Some(pid) = pid {
@@ -583,7 +588,17 @@ impl Runner {
         let mut command = command;
         command.envs(&env);
         if port_open(service.port) {
-            return Err(err(format!("{port} portu dolu")));
+            let owners = crate::ports::owners(service.port);
+            let who: Vec<String> = owners
+                .iter()
+                .map(|o| format!("{} ({})", o.name, o.pid))
+                .collect();
+            if let Some(slot) = lock(&self.slots).get_mut(&job.service) {
+                if slot.generation == job.generation {
+                    slot.status.blocked_by = owners;
+                }
+            }
+            return Err(err(format!("{port} portu dolu: {}", who.join(", "))));
         }
         self.supervise(job, sink, command, Phase::Starting)
     }

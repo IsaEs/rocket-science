@@ -70,6 +70,105 @@ impl<'a> ConfluenceClient<'a> {
         Ok(data)
     }
 
+    /// Ayna için tam sayfa: storage gövdesi, sürüm, space ve üst sayfa zinciri.
+    pub async fn fetch_page_full(&self, page_id: &str) -> Result<Value> {
+        let endpoint = format!("{}/{}", self.api_base, path_segment(page_id.trim()));
+        let req = self
+            .http
+            .get(&endpoint)
+            .bearer_auth(&*self.token)
+            .query(&[("expand", "body.storage,version,space,ancestors")]);
+        self.http.send_json(req, "Confluence").await
+    }
+
+    /// Doğrudan alt sayfaların tamamı (sayfalı), gövdeleriyle birlikte.
+    pub async fn all_child_pages(&self, page_id: &str) -> Result<Vec<Value>> {
+        let endpoint = format!(
+            "{}/{}/child/page",
+            self.api_base,
+            path_segment(page_id.trim())
+        );
+        let limit = 50u32;
+        let mut start = 0u32;
+        let mut all = Vec::new();
+        loop {
+            let req = self.http.get(&endpoint).bearer_auth(&*self.token).query(&[
+                ("expand", "body.storage,version,space,ancestors"),
+                ("limit", &limit.to_string()),
+                ("start", &start.to_string()),
+            ]);
+            let data = self.http.send_json(req, "Confluence").await?;
+            let results = data["results"].as_array().cloned().unwrap_or_default();
+            let count = results.len() as u32;
+            all.extend(results);
+            if count < limit {
+                break;
+            }
+            start += count;
+        }
+        Ok(all)
+    }
+
+    pub async fn page_version(&self, page_id: &str) -> Result<u64> {
+        let endpoint = format!("{}/{}", self.api_base, path_segment(page_id.trim()));
+        let req = self
+            .http
+            .get(&endpoint)
+            .bearer_auth(&*self.token)
+            .query(&[("expand", "version")]);
+        let data = self.http.send_json(req, "Confluence").await?;
+        data["version"]["number"]
+            .as_u64()
+            .ok_or_else(|| anyhow!("Confluence sayfa versiyonu okunamadı ({page_id})"))
+    }
+
+    /// Uzak sürüm beklenenden farklıysa yazmadan durur (`expected` verilmişse).
+    pub async fn update_page_checked(
+        &self,
+        page_id: &str,
+        title: &str,
+        storage: &str,
+        expected_version: Option<u64>,
+    ) -> Result<Value> {
+        let endpoint = format!("{}/{}", self.api_base, path_segment(page_id.trim()));
+        let req = self
+            .http
+            .get(&endpoint)
+            .bearer_auth(&*self.token)
+            .query(&[("expand", "version,space")]);
+        let current = self.http.send_json(req, "Confluence").await?;
+        let remote = current["version"]["number"]
+            .as_u64()
+            .ok_or_else(|| anyhow!("Confluence sayfa versiyonu okunamadı ({page_id})"))?;
+        if let Some(expected) = expected_version {
+            if remote != expected {
+                return Err(anyhow!(
+                    "Sürüm çakışması: aynada v{expected}, Confluence'ta v{remote}. Önce değişikliklerinizi saklayıp `radar confluence pull --overwrite-dirty` ile yeni sürümü alın, ya da bilerek ezmek için --force kullanın."
+                ));
+            }
+        }
+        let space_key = current["space"]["key"]
+            .as_str()
+            .ok_or_else(|| anyhow!("Confluence space anahtarı okunamadı ({page_id})"))?;
+        let body = json!({
+            "id": page_id,
+            "type": "page",
+            "title": title,
+            "space": { "key": space_key },
+            "body": { "storage": { "value": storage, "representation": "storage" } },
+            "version": { "number": remote + 1 }
+        });
+        self.http
+            .send_json(
+                self.http
+                    .put(&endpoint)
+                    .bearer_auth(&*self.token)
+                    .json(&body),
+                "Confluence",
+            )
+            .await
+    }
+
     pub async fn list_spaces(&self, limit: u32) -> Result<Value> {
         let endpoint = format!("{}/space", self.api_root);
         self.http

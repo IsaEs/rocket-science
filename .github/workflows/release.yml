@@ -1,6 +1,6 @@
 name: release
 
-# Builds radar, ted and pist for Windows and publishes them as one GitHub release.
+# Builds radar, ted and pist for Windows (macOS Apple Silicon job is currently disabled, see macos jobs) and publishes them as one GitHub release.
 on:
   workflow_dispatch:
     inputs:
@@ -41,5 +41,5 @@ jobs:
         run: |
           ls -l dist
           # Self-update verifies downloads against this file.
-          (cd dist && sha256sum *.exe > SHA256SUMS && cat SHA256SUMS)
-          gh release create "$TAG" dist/*.exe dist/SHA256SUMS --target "$GITHUB_SHA" --title "$TAG" --generate-notes
+          (cd dist && sha256sum $(ls | grep -v '^SHA256SUMS$') > SHA256SUMS && cat SHA256SUMS)
+          gh release create "$TAG" dist/* --target "$GITHUB_SHA" --title "$TAG" --generate-notes

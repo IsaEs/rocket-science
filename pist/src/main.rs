@@ -4,11 +4,14 @@ mod config;
 mod control;
 #[cfg(all(test, unix))]
 mod e2e;
+mod errlog;
 mod form;
 mod git;
+mod jira;
 mod live;
 mod logs;
 mod mcp;
+mod ports;
 mod runner;
 mod scan;
 mod selfupdate;
@@ -644,6 +647,7 @@ fn detach_own_console() {
 }
 
 fn main() -> ExitCode {
+    errlog::install_panic_hook();
     let result = match Cli::parse().command {
         Some(command) => execute(command),
         None => {
@@ -656,6 +660,7 @@ fn main() -> ExitCode {
         // `pist logs ... | head` gibi erken kapanan boru hata değildir.
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(e) => {
+            errlog::record_error(&errlog::chain_of(&e));
             eprintln!("pist: {e}");
             ExitCode::FAILURE
         }

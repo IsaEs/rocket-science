@@ -71,6 +71,15 @@ fn start(runner: Shared, profile: String, service: String) -> Result<()> {
         .map_err(text)
 }
 
+/// Servisin portunu tutan yabancı süreçleri kapatıp servisi yeniden başlatır.
+#[tauri::command(async)]
+fn free_port_and_start(runner: Shared, profile: String, service: String) -> Result<()> {
+    let config = Config::load().map_err(text)?;
+    let port = config.service(&service).map_err(text)?.port;
+    crate::ports::free(port);
+    start(runner, profile, service)
+}
+
 #[tauri::command(async)]
 fn stop(runner: Shared, service: String) {
     runner.inner().stop(&service);
@@ -103,6 +112,12 @@ async fn versions(service: String) -> Result<Vec<String>> {
         git::versions(&config.repo(&service), &config.versions)
     })
     .await
+}
+
+/// Profil adı bir Jira anahtarıysa task özeti (radar üzerinden, önbellekli).
+#[tauri::command]
+async fn jira_issue(key: String) -> Result<Value> {
+    blocking(move || crate::jira::issue(&key)).await
 }
 
 /// Tüm repolarda `git fetch --tags`; başarısız olanları döner.
@@ -291,8 +306,10 @@ pub fn run() -> io::Result<()> {
             lines,
             start,
             stop,
+            free_port_and_start,
             versions,
             fetch,
+            jira_issue,
             worktrees,
             prepare_worktree,
             scan_repos,

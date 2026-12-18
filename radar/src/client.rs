@@ -12,6 +12,8 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 
 const MAX_CONCURRENT_REQUESTS: usize = 16;
+const MAX_RATE_LIMIT_RETRIES: u32 = 3;
+const MAX_RETRY_WAIT_SECS: u64 = 30;
 
 #[cfg(test)]
 pub type MockHandler = Arc<dyn Fn(&reqwest::Request) -> (u16, String) + Send + Sync>;
@@ -319,34 +321,118 @@ impl RadarHttp {
             .await
             .context("HTTP eşzamanlılık izni alınamadı")?;
 
+        // Rate limits (429) mean the server did nothing, so a read can simply wait and retry.
+        let retryable = matches!(request.method().as_str(), "GET" | "HEAD");
+        let mut attempt = 0;
+        loop {
+            let current = match request.try_clone() {
+                Some(copy) if retryable && attempt < MAX_RATE_LIMIT_RETRIES => copy,
+                // Writes and streamed bodies are sent once; passing the limit disables retry.
+                _ => {
+                    return self
+                        .execute_once(request, service, MAX_RATE_LIMIT_RETRIES)
+                        .await
+                        .map(|(body, _)| body);
+                }
+            };
+            match self.execute_once(current, service, attempt).await? {
+                (body, None) => return Ok(body),
+                (_, Some(wait)) => {
+                    attempt += 1;
+                    eprintln!(
+                        "Radar: {service} istek sınırına takıldı (429); {} sn sonra yeniden denenecek ({attempt}/{MAX_RATE_LIMIT_RETRIES})",
+                        wait.as_secs().max(1)
+                    );
+                    tokio::time::sleep(wait).await;
+                }
+            }
+        }
+    }
+
+    /// Sends one request. A retryable 429 returns `Ok((_, Some(wait)))` instead of failing.
+    async fn execute_once(
+        &self,
+        request: Request,
+        service: &str,
+        attempt: u32,
+    ) -> Result<(String, Option<Duration>)> {
         #[cfg(test)]
         if let Some(handler) = &self.mock {
             let (status_code, body) = handler(&request);
-            if !(200..300).contains(&status_code) {
-                let preview: String = body.chars().take(400).collect();
-                return Err(anyhow!("{service} HTTP {status_code}: {preview}"));
+            if status_code == 429 && attempt < MAX_RATE_LIMIT_RETRIES && is_read(&request) {
+                return Ok((String::new(), Some(backoff(attempt, None))));
             }
-            return Ok(body);
+            if !(200..300).contains(&status_code) {
+                return Err(anyhow!(
+                    "{service} HTTP {status_code}: {}",
+                    short_error_body(&body)
+                ));
+            }
+            return Ok((body, None));
         }
 
+        let reads = is_read(&request);
         let resp = self
             .client
             .execute(request)
             .await
             .with_context(|| format!("{service} isteği gönderilemedi"))?;
         let status = resp.status();
+        let retry_after = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        if status.as_u16() == 429 && reads && attempt < MAX_RATE_LIMIT_RETRIES {
+            return Ok((String::new(), Some(backoff(attempt, retry_after))));
+        }
         let body = resp
             .text()
             .await
             .with_context(|| format!("{service} yanıtı okunamadı"))?;
 
         if !status.is_success() {
-            let preview: String = body.chars().take(400).collect();
-            return Err(anyhow!("{service} HTTP {status}: {preview}"));
+            return Err(anyhow!(
+                "{service} HTTP {status}: {}",
+                short_error_body(&body)
+            ));
         }
 
-        Ok(body)
+        Ok((body, None))
     }
+}
+
+fn is_read(request: &Request) -> bool {
+    matches!(request.method().as_str(), "GET" | "HEAD")
+}
+
+/// Waits for `Retry-After` seconds when the server sent it, else 1 s, 2 s, 4 s…, at most 30 s.
+fn backoff(attempt: u32, retry_after: Option<u64>) -> Duration {
+    if cfg!(test) {
+        return Duration::from_millis(1);
+    }
+    let secs = retry_after.unwrap_or(1u64 << attempt.min(5));
+    Duration::from_secs(secs.clamp(1, MAX_RETRY_WAIT_SECS))
+}
+
+/// Error text for a failed response: HTML error pages (proxies, Jira's 429 page)
+/// shrink to their title instead of dumping markup; anything else is cut short.
+fn short_error_body(body: &str) -> String {
+    let trimmed = body.trim_start();
+    let lower = trimmed.get(..15).unwrap_or(trimmed).to_ascii_lowercase();
+    if lower.starts_with("<!doctype") || lower.starts_with("<html") {
+        let title = trimmed
+            .to_ascii_lowercase()
+            .find("<title>")
+            .and_then(|start| {
+                let rest = &trimmed[start + 7..];
+                rest.to_ascii_lowercase()
+                    .find("</title>")
+                    .map(|end| rest[..end].trim().to_string())
+            });
+        return title.unwrap_or_else(|| "HTML yanıtı".to_string());
+    }
+    trimmed.chars().take(400).collect()
 }
 
 #[derive(Default)]
@@ -591,5 +677,63 @@ mod tests {
             normalize_api_base("https://fortify.local/ssc/api/v1", "/api/v1"),
             "https://fortify.local/ssc/api/v1"
         );
+    }
+
+    #[test]
+    fn html_error_pages_shrink_to_their_title() {
+        let page = "<!doctype html><html><head><title>HTTP Status 429 – Too Many Requests</title><style>body{}</style></head><body>x</body></html>";
+        assert_eq!(
+            super::short_error_body(page),
+            "HTTP Status 429 – Too Many Requests"
+        );
+        assert_eq!(super::short_error_body("plain text"), "plain text");
+        assert_eq!(
+            super::short_error_body("<html>no title</html>"),
+            "HTML yanıtı"
+        );
+    }
+
+    #[tokio::test]
+    async fn reads_retry_on_429_and_then_succeed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let http = super::RadarHttp::with_mock(std::sync::Arc::new(move |_| {
+            if seen.fetch_add(1, Ordering::SeqCst) < 2 {
+                (429, "<html><title>Too Many Requests</title></html>".into())
+            } else {
+                (200, "{\"ok\":true}".into())
+            }
+        }));
+        let value = http
+            .send_json(http.get("http://jira.local/x"), "Jira")
+            .await
+            .unwrap();
+        assert_eq!(value["ok"], true);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn persistent_429_gives_a_short_error_and_writes_are_not_retried() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let http = super::RadarHttp::with_mock(std::sync::Arc::new(move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            (429, "<html><title>Too Many Requests</title></html>".into())
+        }));
+        let error = http
+            .send_json(http.get("http://jira.local/x"), "Jira")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "Jira HTTP 429: Too Many Requests");
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        calls.store(0, Ordering::SeqCst);
+        assert!(http
+            .send_json(http.post("http://jira.local/x"), "Jira")
+            .await
+            .is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
