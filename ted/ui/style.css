@@ -247,3 +247,10 @@ tr.clickable { cursor: pointer; } tr.clickable:hover { background: var(--soft); 
 button.small-btn.on { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 15%, transparent); }
 .mg-fold { cursor: pointer; }
 .mg-fold:hover { color: var(--fg); }
+
+button.linkish { background: none; border: 0; padding: 0; color: var(--accent); cursor: pointer; font: inherit; text-decoration: underline; }
+.files .row { grid-template-columns: 28px minmax(0, 1fr) auto; }
+.fileview .filetext { max-height: 70vh; }
+.md { max-width: 90ch; line-height: 1.5; }
+.md h2, .md h3, .md h4 { margin: 14px 0 6px; }
+.md table.md-table td, .md table.md-table th { border: 1px solid var(--line); padding: 4px 8px; text-align: left; }

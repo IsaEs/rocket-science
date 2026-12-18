@@ -477,6 +477,9 @@ pub fn router(app: Arc<App>) -> Router {
             get(last_release_check).post(check_releases),
         )
         .route("/triage", get(triage_state))
+        .route("/files", get(files_list))
+        .route("/files/read", get(files_read))
+        .route("/files/open", post(files_open))
         .route("/agent", get(agent_state))
         .route("/agent/runs", post(agent_start))
         .route("/agent/runs/{id}/log", get(agent_log))
@@ -1154,6 +1157,33 @@ async fn agent_start(State(app): State<Arc<App>>, Json(body): Json<AgentStart>) 
     }
     match app.launcher.start(&app.config.agent, &body.dir, body.mode) {
         Ok(run) => Json(run).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct FileQuery {
+    #[serde(default)]
+    path: String,
+}
+
+async fn files_list(State(app): State<Arc<App>>, Query(q): Query<FileQuery>) -> Response {
+    match blocking(&app, move |app| crate::files::list(&app.state_dir, &q.path)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
+async fn files_read(State(app): State<Arc<App>>, Query(q): Query<FileQuery>) -> Response {
+    match blocking(&app, move |app| crate::files::read(&app.state_dir, &q.path)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
+async fn files_open(State(app): State<Arc<App>>, Json(q): Json<FileQuery>) -> Response {
+    match crate::files::open_folder(&app.state_dir, &q.path) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
     }
 }

@@ -324,7 +324,7 @@ async function drawWork(key, box) {
                 addNote.disabled = false;
             }
         });
-        box.replaceChildren(h("h3", { textContent: "Çalışma" }), ...(plan ? [h("details", {}, h("summary", { textContent: `Plan${work.plan_updated_at ? ` (${work.plan_updated_at.slice(0, 16).replace("T", " ")})` : ""}` }), h("pre", { class: "mono", textContent: plan }))] : []), ...(work.packages.length
+        box.replaceChildren(h("h3", { textContent: "Çalışma" }), h("p", { class: "small" }, filesLink(`work/${key}`)), ...(plan ? [h("details", {}, h("summary", { textContent: `Plan${work.plan_updated_at ? ` (${work.plan_updated_at.slice(0, 16).replace("T", " ")})` : ""}` }), h("pre", { class: "mono", textContent: plan }))] : []), ...(work.packages.length
             ? [
                 h("table", {}, ...work.packages.map((p) => {
                     const sel = h("select", { ariaLabel: "Durum" }, ...PACKAGE_STATUSES.map(([v, l]) => h("option", { value: v, textContent: l, selected: v === p.status })));
@@ -2578,7 +2578,7 @@ async function renderAgents() {
                         if (filled || !d.open)
                             return;
                         filled = true;
-                        d.append(h("p", { class: "mono small", textContent: r.dir }), agentRunView(r));
+                        d.append(h("p", { class: "mono small", textContent: r.dir }), filesLink(r.dir), agentRunView(r));
                     };
                     d.addEventListener("toggle", fill);
                     fill();
@@ -2857,7 +2857,7 @@ async function renderJenkins() {
 }
 function show(name) {
     document.querySelectorAll("button.tab").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
-    const views = { deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, trace: renderTrace, analyzer: renderAnalyzer, compare: renderCompare, prs: renderPrs, agents: renderAgents, config: renderConfig };
+    const views = { deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, trace: renderTrace, analyzer: renderAnalyzer, files: renderFiles, compare: renderCompare, prs: renderPrs, agents: renderAgents, config: renderConfig };
     void (views[name] ?? renderIssues)();
 }
 document.querySelectorAll("button.tab").forEach((b) => b.addEventListener("click", () => show(b.dataset.view ?? "issues")));
@@ -3646,4 +3646,205 @@ async function renderConfig() {
     });
     editor.addEventListener("input", () => say(editor.value === saved ? "" : "Kaydedilmemiş değişiklik var."));
     view.replaceChildren(h("div", { class: "bar" }, h("strong", { textContent: "ted.toml" }), h("span", { class: "muted small", textContent: file.path }), h("span", { class: "grow" }), jump, check, save, saveRestart, reload, support), msg, editor, h("p", { class: "muted small", textContent: "Yorumlar korunur. Kaydetmeden önce dosya doğrulanır; geçersizse yazılmaz. Önceki hâl config-backups/ klasörüne yedeklenir (son 10)." }));
+}
+let filesPath = "";
+let filesOpen = "";
+/// A task folder path (absolute or relative) -> path relative to the state folder.
+function stateRelative(path) {
+    const parts = path.split(/[\\/]/).filter(Boolean);
+    const at = parts.findIndex((p) => ["review-tasks", "work", "agent-runs"].includes(p));
+    return at < 0 ? "" : parts.slice(at).join("/");
+}
+/// Link that opens the Dosyalar tab at a task folder.
+function filesLink(path) {
+    const link = h("button", { type: "button", class: "linkish", textContent: "Dosyaları gör" });
+    link.addEventListener("click", () => {
+        filesPath = stateRelative(path);
+        filesOpen = "";
+        show("files");
+    });
+    return link;
+}
+function fileSize(bytes) {
+    return bytes < 1024 ? `${bytes} B` : bytes < 1048576 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1048576).toFixed(1)} MB`;
+}
+function fileTime(seconds) {
+    return seconds ? new Date(seconds * 1000).toLocaleString("tr-TR", { dateStyle: "short", timeStyle: "short" }) : "-";
+}
+function inlineMd(text) {
+    const out = [];
+    const re = /`([^`]+)`|\*\*([^*]+)\*\*/g;
+    let last = 0;
+    for (let m = re.exec(text); m; m = re.exec(text)) {
+        if (m.index > last)
+            out.push(text.slice(last, m.index));
+        out.push(m[1] !== undefined ? h("code", { textContent: m[1] }) : h("strong", { textContent: m[2] }));
+        last = m.index + m[0].length;
+    }
+    if (last < text.length)
+        out.push(text.slice(last));
+    return out;
+}
+/// Small Markdown renderer (headings, lists, code fences, tables, paragraphs); text only, no HTML.
+function renderMarkdown(src) {
+    const root = h("div", { class: "md" });
+    const lines = src.replace(/\r\n/g, "\n").split("\n");
+    let i = 0;
+    const startsBlock = (l) => /^(#{1,6}\s|```|\s*[-*]\s|\s*\d+[.)]\s|\|)/.test(l);
+    while (i < lines.length) {
+        const line = lines[i];
+        if (!line.trim()) {
+            i++;
+        }
+        else if (line.startsWith("```")) {
+            const code = [];
+            for (i++; i < lines.length && !lines[i].startsWith("```"); i++)
+                code.push(lines[i]);
+            i++;
+            root.append(h("pre", { class: "code", textContent: code.join("\n") }));
+        }
+        else if (/^#{1,6}\s/.test(line)) {
+            const level = Math.min(line.match(/^#+/)[0].length + 1, 6);
+            root.append(h(`h${level}`, {}, ...inlineMd(line.replace(/^#+\s+/, ""))));
+            i++;
+        }
+        else if (/^\s*([-*]|\d+[.)])\s/.test(line)) {
+            const ordered = /^\s*\d/.test(line);
+            const list = h(ordered ? "ol" : "ul");
+            for (; i < lines.length && /^\s*([-*]|\d+[.)])\s/.test(lines[i]); i++)
+                list.append(h("li", {}, ...inlineMd(lines[i].replace(/^\s*([-*]|\d+[.)])\s+/, ""))));
+            root.append(list);
+        }
+        else if (line.startsWith("|")) {
+            const rows = [];
+            for (; i < lines.length && lines[i].startsWith("|"); i++) {
+                if (/^\|[\s:|-]+\|?\s*$/.test(lines[i]))
+                    continue;
+                rows.push(lines[i].replace(/^\||\|\s*$/g, "").split("|").map((c) => c.trim()));
+            }
+            const table = h("table", { class: "md-table" });
+            rows.forEach((r, n) => table.append(h("tr", {}, ...r.map((c) => h(n === 0 ? "th" : "td", {}, ...inlineMd(c))))));
+            root.append(table);
+        }
+        else {
+            const para = [];
+            for (; i < lines.length && lines[i].trim() && !startsBlock(lines[i]); i++)
+                para.push(lines[i]);
+            root.append(h("p", {}, ...inlineMd(para.join(" "))));
+        }
+    }
+    return root;
+}
+function fileViewer(file) {
+    const name = file.path.split("/").pop() ?? "";
+    const lower = name.toLowerCase();
+    const raw = () => h("pre", { class: "code filetext", textContent: file.text });
+    if (file.binary)
+        return h("p", { class: "muted", textContent: "İkili dosya; gösterilemiyor." });
+    if (lower.endsWith(".md"))
+        return renderMarkdown(file.text);
+    if (lower.endsWith(".json")) {
+        try {
+            return h("pre", { class: "code filetext", textContent: JSON.stringify(JSON.parse(file.text), null, 2) });
+        }
+        catch {
+            return raw();
+        }
+    }
+    if (lower.endsWith(".jsonl")) {
+        const pretty = file.text
+            .split("\n")
+            .filter((l) => l.trim())
+            .map((l) => {
+            try {
+                return JSON.stringify(JSON.parse(l));
+            }
+            catch {
+                return l;
+            }
+        })
+            .join("\n");
+        return h("pre", { class: "code filetext", textContent: pretty });
+    }
+    return raw();
+}
+async function renderFiles() {
+    const crumbs = h("div", { class: "bar" });
+    const list = h("div", { class: "list" });
+    const viewer = h("div", { class: "fileview" });
+    let timer;
+    view.replaceChildren(h("div", { class: "files" }, crumbs, list, viewer));
+    const go = (path) => {
+        filesPath = path;
+        filesOpen = "";
+        void loadDir();
+    };
+    const paintCrumbs = () => {
+        const parts = filesPath.split("/").filter(Boolean);
+        const root = h("button", { type: "button", class: "linkish", textContent: "Dosyalar" });
+        root.addEventListener("click", () => go(""));
+        const items = [root];
+        parts.forEach((p, n) => {
+            const b = h("button", { type: "button", class: "linkish", textContent: p });
+            b.addEventListener("click", () => go(parts.slice(0, n + 1).join("/")));
+            items.push(" / ", b);
+        });
+        const open = h("button", { type: "button", textContent: "Klasörü aç" });
+        open.title = "İşletim sisteminin dosya yöneticisinde aç";
+        open.addEventListener("click", () => api("/files/open", { method: "POST", body: JSON.stringify({ path: filesOpen || filesPath }) }).catch((e) => showError(viewer, e)));
+        crumbs.replaceChildren(...items, h("span", { class: "grow" }), open);
+    };
+    async function loadFile(path) {
+        window.clearTimeout(timer);
+        filesOpen = path;
+        paintCrumbs();
+        const draw = async () => {
+            if (!document.contains(viewer) || filesOpen !== path)
+                return;
+            try {
+                const file = await api(`/files/read?path=${encodeURIComponent(path)}`);
+                const live = path.endsWith(".log") || path.endsWith(".jsonl");
+                const content = fileViewer(file);
+                const box = viewer.querySelector(".filetext");
+                const atEnd = !box || box.scrollTop + box.clientHeight >= box.scrollHeight - 20;
+                viewer.replaceChildren(h("p", { class: "muted small" }, `${path} · ${fileSize(file.size)} · ${fileTime(file.modified)}${file.truncated ? " · yalnızca son 512 KB" : ""}${live ? " · 3 sn'de bir yenilenir" : ""}`), content);
+                const fresh = viewer.querySelector(".filetext");
+                if (fresh && live && atEnd)
+                    fresh.scrollTop = fresh.scrollHeight;
+                if (live)
+                    timer = window.setTimeout(() => void draw(), 3000);
+            }
+            catch (e) {
+                showError(viewer, e);
+            }
+        };
+        await draw();
+    }
+    async function loadDir() {
+        window.clearTimeout(timer);
+        viewer.replaceChildren();
+        paintCrumbs();
+        try {
+            const r = await api(`/files?path=${encodeURIComponent(filesPath)}`);
+            list.replaceChildren(...(r.entries.length
+                ? r.entries.map((e) => {
+                    const row = h("div", { class: "row" }, h("span", { class: "key", textContent: e.dir ? "📁" : "📄" }), h("span", { textContent: e.name }), h("span", { class: "muted small", textContent: `${e.dir ? "" : fileSize(e.size) + " · "}${fileTime(e.modified)}` }));
+                    row.addEventListener("click", () => {
+                        const next = filesPath ? `${filesPath}/${e.name}` : e.name;
+                        if (e.dir)
+                            go(next);
+                        else
+                            void loadFile(next);
+                    });
+                    return row;
+                })
+                : [h("p", { class: "muted pad", textContent: "Burada henüz dosya yok." })]));
+        }
+        catch (e) {
+            showError(list, e);
+        }
+    }
+    await loadDir();
+    if (filesOpen)
+        await loadFile(filesOpen);
 }

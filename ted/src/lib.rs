@@ -7,6 +7,7 @@ pub mod daemon;
 pub mod deploy;
 pub mod deployment;
 pub mod errlog;
+pub mod files;
 pub mod git_diff;
 pub mod issues;
 pub mod jenkins;
