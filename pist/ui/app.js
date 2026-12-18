@@ -239,10 +239,59 @@ async function loadTrees() {
   render();
 }
 
+// Profil adı Jira anahtarına benziyorsa (PROJ-123) üzerine gelince task özeti açılır.
+const issues = new Map(); // anahtar -> söz (oturum içi önbellek; asıl önbellek pist tarafında)
+const JIRA_KEY = /^[A-Z][A-Z0-9_]+-\d+$/;
+let tip = null;
+let tipTimer = 0;
+
+function hideTip() {
+  clearTimeout(tipTimer);
+  tip?.remove();
+  tip = null;
+}
+
+function tipBody(issue) {
+  const meta = [issue.type, issue.status, issue.priority, issue.assignee].filter(Boolean).join(" · ");
+  return [
+    el("strong", { textContent: issue.summary || issue.key }),
+    el("div", { className: "muted", textContent: meta || "—" }),
+    ...(issue.subtasks || []).map((s) => el("div", { className: "sub", textContent: `${s.key} · ${s.status || "?"} · ${s.summary || ""}` })),
+    ...(issue.stale ? [el("div", { className: "muted", textContent: "Eski kayıt: Jira'ya ulaşılamadı." })] : []),
+  ];
+}
+
+function hoverIssue(button, key) {
+  if (!JIRA_KEY.test(key)) return;
+  button.onmouseenter = () => {
+    clearTimeout(tipTimer);
+    tipTimer = setTimeout(async () => {
+      if (!issues.has(key)) issues.set(key, invoke("jira_issue", { key }));
+      const pending = issues.get(key);
+      hideTip();
+      const box = el("div", { className: "tip", role: "tooltip" }, el("span", { className: "muted", textContent: "Yükleniyor…" }));
+      const rect = button.getBoundingClientRect();
+      box.style.left = `${rect.right + 8}px`;
+      box.style.top = `${rect.top}px`;
+      document.body.append(box);
+      tip = box;
+      try {
+        box.replaceChildren(...tipBody(await pending));
+      } catch (e) {
+        issues.delete(key); // hata önbelleğe alınmaz, sonraki hover tekrar dener
+        box.replaceChildren(el("span", { className: "muted", textContent: String(e) }));
+      }
+    }, 300);
+  };
+  button.onmouseleave = hideTip;
+}
+
 function render() {
+  hideTip();
   const names = [...new Set([LIVE, ...Object.keys(data.profiles), profile])];
   $("profiles").replaceChildren(...names.map((name) => {
     const button = el("button", { className: `ghost ${name === profile ? "active" : ""}`, textContent: name === LIVE ? "Canlı" : name });
+    if (name !== LIVE) hoverIssue(button, name);
     button.onclick = () => { profile = name; trees = {}; render(); loadTrees(); };
     return button;
   }));
