@@ -200,6 +200,32 @@ enum Command {
         range: Option<u32>,
         value: String,
     },
+    /// Scan Graylog over several days and group errors by exception (see `[analyzer]`); prints JSON.
+    Analyze {
+        #[arg(long)]
+        config: PathBuf,
+        /// Directory from which radar resolves its settings.
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        /// A configured query id; omit to use the first one.
+        #[arg(long, default_value = "")]
+        query: String,
+        /// A configured environment name.
+        #[arg(long, default_value = "")]
+        env: String,
+        /// Stream id to scan; repeat for several. Omit for all streams.
+        #[arg(long = "stream")]
+        streams: Vec<String>,
+        /// Span in days (default from config).
+        #[arg(long)]
+        days: Option<u32>,
+        /// Keep only the N most frequent groups.
+        #[arg(long)]
+        top: Option<usize>,
+        /// Write the JSON to this file instead of stdout.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Return a local JSON fixture; does not launch radar.
     MockRadar {
         #[arg(long)]
@@ -1061,6 +1087,59 @@ async fn run() -> Result<()> {
             )
             .await?;
             println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        Command::Analyze {
+            config,
+            cwd,
+            query,
+            env,
+            streams,
+            days,
+            top,
+            out,
+        } => {
+            let (settings, _) = load_config(&config)?;
+            let query_id = match query.as_str() {
+                "" => settings
+                    .analyzer
+                    .queries
+                    .first()
+                    .map(|q| q.id.clone())
+                    .context("[analyzer] has no queries")?,
+                id => id.to_string(),
+            };
+            let request = ted::analyzer::RunRequest {
+                query_id,
+                environment: env,
+                streams,
+                days,
+                ..Default::default()
+            };
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let progress = |p: ted::analyzer::Progress| {
+                eprintln!("{}: {} istek, {} mesaj", p.phase, p.requests, p.messages)
+            };
+            let mut result = ted::analyzer::run(
+                &RadarBridge::new(&settings.radar, &cwd),
+                &settings.analyzer,
+                &settings.trace.environments,
+                &request,
+                &cancel,
+                &progress,
+            )
+            .await?;
+            if let Some(top) = top {
+                result.groups.truncate(top);
+            }
+            let json = serde_json::to_string_pretty(&result)?;
+            match out {
+                Some(path) => {
+                    std::fs::write(&path, json)
+                        .with_context(|| format!("Cannot write {}", path.display()))?;
+                    println!("{}", path.display());
+                }
+                None => println!("{json}"),
+            }
         }
         Command::MockRadar { fixture, args } => {
             let output = MockRadar::from_json(&read(&fixture)?)?.execute(&args)?;

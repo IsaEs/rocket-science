@@ -17,6 +17,8 @@ pub struct TedConfig {
     #[serde(default)]
     pub trace: TraceConfig,
     #[serde(default)]
+    pub analyzer: crate::analyzer::AnalyzerConfig,
+    #[serde(default)]
     pub compare: crate::compare::CompareConfig,
     #[serde(default)]
     pub prs: crate::prs::PrConfig,
@@ -409,6 +411,7 @@ impl TedConfig {
         }
         self.worklog.validate()?;
         self.trace.validate()?;
+        self.analyzer.validate()?;
         self.compare.validate()?;
         self.prs.validate()?;
         self.pr_gate.validate()?;

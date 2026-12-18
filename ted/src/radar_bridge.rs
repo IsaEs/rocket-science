@@ -100,6 +100,16 @@ pub enum ReadRequest<'a> {
         /// Empty searches every stream the token can read.
         stream_id: &'a str,
     },
+    /// Graylog absolute search (radar `graylog search --from --to`).
+    GraylogSearchAbsolute {
+        environment: &'a str,
+        query: &'a str,
+        /// ISO 8601 UTC timestamps.
+        from: &'a str,
+        to: &'a str,
+        limit: u32,
+        stream_id: &'a str,
+    },
     /// Jenkins job or folder with its last builds (read-only; empty job = root).
     JenkinsJob {
         job: &'a str,
@@ -594,6 +604,48 @@ impl ReadRequest<'_> {
                 }
                 Ok(args)
             }
+            Self::GraylogSearchAbsolute {
+                environment,
+                query,
+                from,
+                to,
+                limit,
+                stream_id,
+            } => {
+                if query.trim().is_empty() || query.len() > 4000 || query.contains(['\n', '\r']) {
+                    bail!("Graylog query must be a non-empty single line");
+                }
+                if !(1..=300).contains(limit) || !valid_timestamp(from) || !valid_timestamp(to) {
+                    bail!("Invalid Graylog range or limit");
+                }
+                let mut args = Vec::new();
+                if !environment.is_empty() {
+                    if !crate::trace::valid_token(environment) {
+                        bail!("Invalid Graylog environment");
+                    }
+                    args.push("--graylog-environment".into());
+                    args.push((*environment).into());
+                }
+                args.extend([
+                    "graylog".into(),
+                    "search".into(),
+                    format!("--query={query}"),
+                    "--from".into(),
+                    (*from).into(),
+                    "--to".into(),
+                    (*to).into(),
+                    "--limit".into(),
+                    limit.to_string(),
+                ]);
+                if !stream_id.is_empty() {
+                    if !crate::trace::valid_token(stream_id) {
+                        bail!("Invalid Graylog stream id");
+                    }
+                    args.push("--stream-id".into());
+                    args.push((*stream_id).into());
+                }
+                Ok(args)
+            }
             Self::TempoWorklogs { from, to } => {
                 if !valid_date(from) || !valid_date(to) {
                     bail!("Dates must use YYYY-MM-DD");
@@ -705,7 +757,7 @@ impl ReadRequest<'_> {
                     bail!("Radar returned an invalid SonarQube status");
                 }
             }
-            Self::GraylogSearch { .. } => {
+            Self::GraylogSearch { .. } | Self::GraylogSearchAbsolute { .. } => {
                 if !data["messages"].is_array() {
                     bail!("Radar returned an invalid Graylog search result");
                 }
@@ -990,6 +1042,17 @@ fn validate_worklog(
         bail!("Worklog comment is too long");
     }
     Ok(())
+}
+
+/// `YYYY-MM-DDTHH:MM:SS(.fff)Z`, the form ted sends for absolute Graylog ranges.
+pub(crate) fn valid_timestamp(value: &str) -> bool {
+    value.len() >= 20
+        && value.len() <= 30
+        && value.ends_with('Z')
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_digit() || matches!(c, b'-' | b':' | b'T' | b'.' | b'Z'))
+        && value.contains('T')
 }
 
 pub(crate) fn valid_date(value: &str) -> bool {

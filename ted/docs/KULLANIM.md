@@ -622,3 +622,36 @@ ve bir sonraki kontrolde tekrar denenir. TED yorum yazmaz, decline yapmaz.
 ted pr gate --config ted.toml --cwd /path/to/radar-settings --dry-run
 ted pr gate --config ted.toml --cwd /path/to/radar-settings
 ```
+
+## 18. Graylog analizi
+
+**Analiz** sekmesi, birkaç günlük Graylog logunu radar üzerinden tarar ve hataları
+Java istisna (exception) sınıfına göre gruplar. ted yapay zeka çağırmaz; sonuç
+düz JSON'dur, harici bir ajan okuyabilir. Ayarlar `[analyzer]` bölümündedir;
+sorgular, alan adları ve yok sayma listesi koda gömülü değildir:
+
+- `[[analyzer.queries]]`: `id`, `label`, `query` (Graylog sorgusu) ve `kind`.
+  `exception` log metnindeki stack trace'ten istisna sınıfını çıkarır; `field`
+  `group_field` alanının değerine göre gruplar.
+- `message_fields`, `url_fields`: stack trace ve istek URL'i alanları.
+- `ignore`: sınıfı veya mesajı bunlardan birini içeren (büyük/küçük harf farksız)
+  gruplar atılır.
+- `days`, `limit`, `max_messages`, `max_requests`, `window_seconds`,
+  `min_window_seconds`: aralık günlük pencerelere bölünür, paralel taranır;
+  sayfası dolan pencere yarıya bölünür. Sınıra gelinirse tarama yarım kalır ve
+  ekran bunu söyler.
+- Ortam ve stream'ler `[[trace.environments]]`'dan gelir.
+
+Ekran: sorgu, ortam, stream ve aralık (son N gün ya da tarih aralığı) seçilir;
+tarama arka planda çalışır, ilerleme görünür ve iptal edilebilir. Her grup için
+sayı, ilk/son zaman, günlük eğilim, stack, `Caused by` ve ayrı oluşumlar
+(sayılar ve kimlikler normalleştirilir: "Duplicate key 7" ile "Duplicate key 9"
+tek oluşumdur) gösterilir. **Raporu kaydet** sonucu dondurur; kayıtlı raporda
+grup "incelendi" işaretlenir, not eklenir, durum (Yeni / Üzerinde çalışılıyor /
+Bitti) değiştirilir. Raporlar `state_dir/analyzer-reports.json` içindedir
+(en fazla 50).
+
+```sh
+ted analyze --config ted.toml --cwd /path/to/radar-settings --query errors --env test --days 5 --top 20 --out hatalar.json
+```
+

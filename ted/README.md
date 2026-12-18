@@ -107,6 +107,8 @@ cargo run -- live --config ted.toml --cwd /path/to/radar-settings set order orig
 cargo run -- compare --config ted.toml overview
 cargo run -- compare --config ted.toml diff --service order --comparison dev-prod
 cargo run -- trace --config ted.toml --cwd /path/to/radar-settings --field correlationId abc-123
+# Graylog analyzer ([analyzer]): scan days of logs, group errors by exception class.
+cargo run -- analyze --config ted.toml --cwd /path/to/radar-settings --days 3 --top 20
 # File-based PR review for an outside agent (TED calls no model):
 cargo run -- review --config ted.toml prepare PROJ repo-name 42
 cargo run -- review --config ted.toml submit latest

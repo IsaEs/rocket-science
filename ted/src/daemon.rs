@@ -5,7 +5,7 @@
 use crate::config::TedConfig;
 use crate::radar_bridge::{RadarBridge, ReadRequest, WriteRequest};
 use crate::{
-    compare, deploy, issues, jenkins, pr_gate, prs, review_task, sessions, trace, worklog,
+    analyzer, compare, deploy, issues, jenkins, pr_gate, prs, review_task, sessions, trace, worklog,
 };
 use anyhow::{Context, Result};
 use axum::{
@@ -65,6 +65,26 @@ pub struct App {
     jenkins_lock: Mutex<()>,
     /// Signalled after a self-update replaced ted.exe; the server stops and restarts.
     restart: tokio::sync::Notify,
+    analyzer_reports: analyzer::ReportStore,
+    analyzer_jobs: std::sync::Mutex<AnalyzerJobs>,
+}
+
+/// Running and finished Graylog analyzer scans; only the newest few are kept.
+#[derive(Default)]
+struct AnalyzerJobs {
+    next: u64,
+    jobs: Vec<(String, Arc<AnalyzerJob>)>,
+}
+
+struct AnalyzerJob {
+    cancel: std::sync::atomic::AtomicBool,
+    state: std::sync::Mutex<AnalyzerJobState>,
+}
+
+#[derive(Default)]
+struct AnalyzerJobState {
+    progress: analyzer::Progress,
+    result: Option<std::result::Result<Arc<analyzer::RunResult>, String>>,
 }
 
 /// Switches the user can flip in the UI; defaults come from `[worklog]` and `[pr_gate]`.
@@ -195,6 +215,8 @@ pub async fn run(options: Options) -> Result<Exit> {
         worklog_lock: Mutex::new(()),
         scheduler: Mutex::new(SchedulerState::default()),
         restart: tokio::sync::Notify::new(),
+        analyzer_reports: analyzer::ReportStore::new(&options.state_dir),
+        analyzer_jobs: std::sync::Mutex::new(AnalyzerJobs::default()),
     });
     let listener = bind(port).await?;
     let url = format!("http://127.0.0.1:{port}/#token={}", app.token);
@@ -351,6 +373,20 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/live/{service}", put(set_live))
         .route("/trace/config", get(trace_config))
         .route("/trace/search", post(trace_search))
+        .route("/analyzer/config", get(analyzer_config))
+        .route("/analyzer/run", post(analyzer_run))
+        .route("/analyzer/jobs/{id}", get(analyzer_job))
+        .route("/analyzer/jobs/{id}/cancel", post(analyzer_cancel))
+        .route(
+            "/analyzer/reports",
+            get(analyzer_reports).post(analyzer_save_report),
+        )
+        .route(
+            "/analyzer/reports/{id}",
+            get(analyzer_report)
+                .patch(analyzer_patch_report)
+                .delete(analyzer_delete_report),
+        )
         .route("/prs", get(list_prs))
         .route("/prs/{project}/{repo}/{id}", get(pr_detail))
         .route("/prs/{project}/{repo}/{id}/diff", get(pr_diff))
@@ -577,6 +613,152 @@ async fn trace_search(
     match trace::search(&app.bridge(), &app.config.trace, &request).await {
         Ok(result) => Json(result).into_response(),
         Err(err) => failure(err),
+    }
+}
+
+async fn analyzer_config(State(app): State<Arc<App>>) -> Response {
+    Json(analyzer::config_view(
+        &app.config.analyzer,
+        &app.config.trace,
+    ))
+    .into_response()
+}
+
+async fn analyzer_run(
+    State(app): State<Arc<App>>,
+    Json(request): Json<analyzer::RunRequest>,
+) -> Response {
+    let job = Arc::new(AnalyzerJob {
+        cancel: std::sync::atomic::AtomicBool::new(false),
+        state: std::sync::Mutex::new(AnalyzerJobState::default()),
+    });
+    let id = {
+        let mut jobs = app.analyzer_jobs.lock().unwrap();
+        if jobs
+            .jobs
+            .iter()
+            .any(|(_, j)| j.state.lock().unwrap().result.is_none())
+        {
+            return error(StatusCode::CONFLICT, "Bir analiz zaten çalışıyor");
+        }
+        jobs.next += 1;
+        let id = jobs.next.to_string();
+        jobs.jobs.push((id.clone(), job.clone()));
+        let excess = jobs.jobs.len().saturating_sub(5);
+        jobs.jobs.drain(..excess);
+        id
+    };
+    let worker = app.clone();
+    tokio::spawn(async move {
+        let progress = |p: analyzer::Progress| job.state.lock().unwrap().progress = p;
+        let outcome = analyzer::run(
+            &worker.bridge(),
+            &worker.config.analyzer,
+            &worker.config.trace.environments,
+            &request,
+            &job.cancel,
+            &progress,
+        )
+        .await;
+        job.state.lock().unwrap().result = Some(match outcome {
+            Ok(result) => Ok(Arc::new(result)),
+            Err(err) => Err(format!("{err:#}")),
+        });
+    });
+    Json(serde_json::json!({ "id": id })).into_response()
+}
+
+fn find_job(app: &App, id: &str) -> Option<Arc<AnalyzerJob>> {
+    app.analyzer_jobs
+        .lock()
+        .unwrap()
+        .jobs
+        .iter()
+        .find(|(i, _)| i == id)
+        .map(|(_, j)| j.clone())
+}
+
+async fn analyzer_job(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+    let Some(job) = find_job(&app, &id) else {
+        return error(StatusCode::NOT_FOUND, "Analiz bulunamadı");
+    };
+    let state = job.state.lock().unwrap();
+    match &state.result {
+        None => {
+            Json(serde_json::json!({ "done": false, "progress": state.progress })).into_response()
+        }
+        Some(Ok(result)) => {
+            Json(serde_json::json!({ "done": true, "result": &**result })).into_response()
+        }
+        Some(Err(message)) => {
+            Json(serde_json::json!({ "done": true, "error": message })).into_response()
+        }
+    }
+}
+
+async fn analyzer_cancel(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+    match find_job(&app, &id) {
+        Some(job) => {
+            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            Json(serde_json::json!({ "ok": true })).into_response()
+        }
+        None => error(StatusCode::NOT_FOUND, "Analiz bulunamadı"),
+    }
+}
+
+#[derive(Deserialize)]
+struct SaveReport {
+    job: String,
+    #[serde(default)]
+    name: String,
+}
+
+async fn analyzer_save_report(
+    State(app): State<Arc<App>>,
+    Json(body): Json<SaveReport>,
+) -> Response {
+    let Some(job) = find_job(&app, &body.job) else {
+        return error(StatusCode::NOT_FOUND, "Analiz bulunamadı");
+    };
+    let result = match &job.state.lock().unwrap().result {
+        Some(Ok(result)) => result.clone(),
+        _ => return error(StatusCode::CONFLICT, "Analiz tamamlanmadı"),
+    };
+    match app.analyzer_reports.add(&result, &body.name) {
+        Ok(report) => Json(report).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+async fn analyzer_reports(State(app): State<Arc<App>>) -> Response {
+    Json(app.analyzer_reports.list()).into_response()
+}
+
+async fn analyzer_report(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+    match app.analyzer_reports.get(&id) {
+        Some(report) => Json(report).into_response(),
+        None => error(StatusCode::NOT_FOUND, "Rapor bulunamadı"),
+    }
+}
+
+async fn analyzer_patch_report(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Json(patch): Json<analyzer::ReportPatch>,
+) -> Response {
+    match app.analyzer_reports.patch(&id, &patch) {
+        Ok(report) => Json(report).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
+async fn analyzer_delete_report(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+) -> Response {
+    match app.analyzer_reports.delete(&id) {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(err) => error(StatusCode::NOT_FOUND, &format!("{err:#}")),
     }
 }
 

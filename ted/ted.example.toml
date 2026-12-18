@@ -79,6 +79,32 @@ name = "test"
 graylog_environment = "test"     # radar --graylog-environment; empty = radar default
 streams = [{ id = "000000000000000000000001", label = "Uygulama" }]
 
+# Optional: Graylog analyzer (Analiz screen, `ted analyze`). Scans several days through radar and
+# groups errors by Java exception class. Environments and streams come from [[trace.environments]].
+[analyzer]
+days = 3                   # default span (1..31)
+limit = 300                # messages per radar request
+max_messages = 6000        # a scan stops here and says so
+max_requests = 80
+window_seconds = 86400     # first windows; a full page is split in half down to min_window_seconds
+min_window_seconds = 60
+message_fields = ["full_message", "message"]   # field with the stack trace
+url_fields = ["fullUrl", "url"]
+ignore = []                # drop groups whose class or message contains one of these (case-insensitive)
+
+[[analyzer.queries]]
+id = "errors"
+label = "Hatalar"
+query = "level:[0 TO 3]"
+kind = "exception"         # group by the exception class found in the log text
+
+# [[analyzer.queries]]
+# id = "client-crashes"
+# label = "Client crashes"
+# query = "logType:clientCrash"
+# kind = "field"           # group by the value of a field instead
+# group_field = "crashMethod"
+
 # Optional: config comparison between environments.
 [compare]
 mask_secrets = true
