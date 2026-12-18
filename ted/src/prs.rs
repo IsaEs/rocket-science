@@ -32,6 +32,8 @@ pub struct PrConfig {
     pub user_slug: String,
     /// Extra instructions copied into the review task file (`ted review prepare`).
     pub review_instructions: String,
+    /// Changed files hidden from the diff views (test files by default); a toggle shows them.
+    pub diff_hide_pattern: String,
 }
 
 impl Default for PrConfig {
@@ -47,6 +49,8 @@ impl Default for PrConfig {
             key_pattern: r"[A-Z][A-Z0-9]+-\d+".into(),
             user_slug: String::new(),
             review_instructions: String::new(),
+            diff_hide_pattern: r"(^|/)(src/test|tests?|__tests__)/|(Test|Tests|IT|Spec)\.[A-Za-z]+$|\.(test|spec)\.[jt]sx?$"
+                .into(),
         }
     }
 }
@@ -57,6 +61,7 @@ impl PrConfig {
             ("release_branch_pattern", &self.release_branch_pattern),
             ("config_file_pattern", &self.config_file_pattern),
             ("key_pattern", &self.key_pattern),
+            ("diff_hide_pattern", &self.diff_hide_pattern),
         ] {
             Regex::new(re).with_context(|| format!("prs.{name} is not a valid regex"))?;
         }

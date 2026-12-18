@@ -254,3 +254,19 @@ button.linkish { background: none; border: 0; padding: 0; color: var(--accent); 
 .md { max-width: 90ch; line-height: 1.5; }
 .md h2, .md h3, .md h4 { margin: 14px 0 6px; }
 .md table.md-table td, .md table.md-table th { border: 1px solid var(--line); padding: 4px 8px; text-align: left; }
+
+.split.narrow { grid-template-columns: 150px minmax(0, 1fr); }
+.split.narrow .row { grid-template-columns: minmax(0, 1fr); }
+.split.narrow .row > :not(.key) { display: none; }
+.pill.sprint-pill { background: color-mix(in srgb, var(--accent) 15%, transparent); }
+.sprint { margin-left: 8px; }
+button.icon-btn { padding: 2px 8px; font-size: 16px; line-height: 1; color: var(--muted); }
+
+.cfgform fieldset { border: 1px solid var(--line); border-radius: 8px; margin: 0 0 12px; padding: 8px 12px; }
+.cfgform legend { font-family: ui-monospace, monospace; color: var(--accent); padding: 0 6px; }
+.cfgrow { display: grid; grid-template-columns: 200px minmax(0, 1fr) minmax(0, 1fr); gap: 8px; align-items: start; padding: 3px 0; }
+.cfgrow .k { font-family: ui-monospace, monospace; padding-top: 4px; }
+.cfgrow textarea { width: 100%; font-family: ui-monospace, monospace; }
+.cfgrow.isdefault .k { color: var(--muted); }
+.cfgrow .c { padding-top: 4px; }
+[hidden] { display: none !important; }

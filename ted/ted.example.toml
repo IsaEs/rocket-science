@@ -13,6 +13,7 @@ directory = "workflows"
 [jira]
 jql = "assignee = currentUser() AND resolution = Unresolved ORDER BY updated DESC"
 limit = 50
+sprint_field = "customfield_10020"   # Jira field holding the sprint; "" hides sprint info
 
 # Optional: daily worklog. At run_at on workdays the daemon pulls your open
 # worklog-able issues (issue_types) from Jira, matches them to the day's
@@ -198,6 +199,7 @@ release_branch_pattern = "^release/"   # Sonar runs only on these targets in the
 sonar_project = "{repo}"               # {project}, {repo}; empty hides Sonar
 sonar_branch = false                   # true asks Sonar for the target branch (Developer Edition+)
 user_slug = ""                         # your Bitbucket user slug; enables "Onayla"
+diff_hide_pattern = "(^|/)(src/test|tests?|__tests__)/|(Test|Tests|IT|Spec)\\.[A-Za-z]+$"  # files hidden in diffs (toggle shows them); "" hides nothing
 review_instructions = ""               # copied into the review task file for the outside agent
 
 # Optional: automatic PR approval (see docs/KULLANIM.md §17). Rules are tried in

@@ -11,6 +11,7 @@ type MainTask = {
   priority: string;
   updated: string;
   children: Child[];
+  sprint?: { name: string; state: string; end: string } | null;
 };
 type Detail = {
   key: string;
@@ -147,7 +148,9 @@ function localDay(): string {
   return dayOf(new Date());
 }
 
-const view = document.getElementById("view") as HTMLElement;
+const root = document.getElementById("view") as HTMLElement;
+// Screens draw into `view`; the combined "Hata Takibi" screen points it at a sub-area.
+let view: HTMLElement = root;
 const statusLine = document.getElementById("status") as HTMLElement;
 const badge = document.getElementById("badge") as HTMLElement;
 
@@ -157,6 +160,28 @@ function showError(target: HTMLElement, error: unknown): void {
 }
 
 // ---------- Issues ----------
+
+/// "5 gün kaldı (3 iş günü)" for a sprint end; negative when it already ended.
+function sprintLeft(end: string): { text: string; days: number } | null {
+  const t = Date.parse(end);
+  if (Number.isNaN(t)) return null;
+  const now = new Date();
+  const days = Math.ceil((t - now.getTime()) / 86_400_000);
+  let work = 0;
+  for (let d = new Date(now); d.getTime() < t; d = new Date(d.getTime() + 86_400_000)) {
+    const wd = d.getDay();
+    if (wd !== 0 && wd !== 6) work++;
+  }
+  if (days < 0) return { text: "sprint bitti", days };
+  if (days === 0) return { text: "sprint bugün bitiyor", days };
+  return { text: `${days} gün kaldı (${work} iş günü)`, days };
+}
+
+function sprintLine(sprint: MainTask["sprint"]): string {
+  if (!sprint) return "";
+  const left = sprint.state === "ACTIVE" || !sprint.state ? sprintLeft(sprint.end) : null;
+  return `${sprint.name}${left ? ` · ${left.text}` : ""}${sprint.end ? ` (bitiş ${sprint.end.slice(0, 10)})` : ""}`;
+}
 
 let tasks: MainTask[] = [];
 let triage: TriageScores | null = null;
@@ -180,7 +205,23 @@ async function renderIssues(): Promise<void> {
   const list = h("div", { class: "list" }, h("p", { class: "muted", textContent: "Yükleniyor…" }));
   const panel = h("div", { class: "panel" }, h("p", { class: "muted", textContent: "Detay için bir işe tıklayın." }));
   const note = h("span", { class: "muted" });
-  view.replaceChildren(h("div", { class: "bar" }, filter, sort, refresh, note), h("div", { class: "split" }, list, panel));
+  const sprintNote = h("span", { class: "sprint" });
+  const closeDetail = h("button", { type: "button", class: "ghost", textContent: "Detayı kapat", hidden: true });
+  const split = h("div", { class: "split" }, list, panel);
+  selectedKey = "";
+  view.replaceChildren(h("div", { class: "bar" }, filter, sort, refresh, closeDetail, note, sprintNote), split);
+  closeDetail.addEventListener("click", () => {
+    selectedKey = "";
+    split.classList.remove("narrow");
+    closeDetail.hidden = true;
+    panel.replaceChildren(h("p", { class: "muted", textContent: "Detay için bir işe tıklayın." }));
+    draw();
+  });
+  const drawSprint = () => {
+    const seen = new Map<string, NonNullable<MainTask["sprint"]>>();
+    for (const t of tasks) if (t.sprint && (t.sprint.state === "ACTIVE" || !t.sprint.state)) seen.set(t.sprint.name, t.sprint);
+    sprintNote.replaceChildren(...[...seen.values()].map((sp) => h("span", { class: "pill sprint-pill", textContent: sprintLine(sp), title: "Jira sprint bitiş zamanı" })));
+  };
 
   const draw = () => {
     const q = filter.value.trim().toLowerCase();
@@ -188,6 +229,7 @@ async function renderIssues(): Promise<void> {
       tasks.filter((t) => !q || [t.key, t.summary, t.status, t.issue_type].some((v) => v.toLowerCase().includes(q))),
       sort.value,
     );
+    drawSprint();
     if (shown.length === 0) {
       list.replaceChildren(h("p", { class: "muted", textContent: "Gösterilecek iş yok." }));
       return;
@@ -210,6 +252,8 @@ async function renderIssues(): Promise<void> {
         );
         const open = () => {
           selectedKey = t.key;
+          split.classList.add("narrow");
+          closeDetail.hidden = false;
           draw();
           void showDetail(panel, t);
         };
@@ -367,7 +411,7 @@ async function showDetail(panel: HTMLElement, task: MainTask, back?: MainTask): 
   backLink?.addEventListener("click", () => void showDetail(panel, back as MainTask));
   const head = [
     ...(backLink ? [backLink] : []),
-    h("div", { class: "meta" }, h("span", { textContent: task.key }), h("span", { textContent: task.issue_type })),
+    h("div", { class: "meta" }, h("span", { textContent: task.key }), h("span", { textContent: task.issue_type }), task.sprint && h("span", { class: "pill sprint-pill", textContent: sprintLine(task.sprint) })),
     h("h2", { textContent: task.summary }),
     h("div", { class: "meta" }, pill(task.status, task.status_category), task.priority && h("span", { textContent: `Öncelik: ${task.priority}` })),
   ];
@@ -3085,13 +3129,27 @@ async function showPr(panel: HTMLElement, p: PrItem): Promise<void> {
   void drawDrafts(base, d, draftBox);
 }
 
+let diffHide: Promise<RegExp | null> | null = null;
+function diffHidePattern(): Promise<RegExp | null> {
+  diffHide ??= api<{ pattern: string }>("/prs-diff-filter")
+    .then((r) => (r.pattern ? new RegExp(r.pattern) : null))
+    .catch(() => null);
+  return diffHide;
+}
+
 async function loadDiff(base: string, box: HTMLElement): Promise<void> {
   try {
-    const files = await api<FileDiff[]>(`${base}/diff`);
-    if (files.length === 0) {
+    const all = await api<FileDiff[]>(`${base}/diff`);
+    if (all.length === 0) {
       box.replaceChildren(h("p", { class: "muted", textContent: "Diff boş." }));
       return;
     }
+    // Test files (configurable `[prs] diff_hide_pattern`) are hidden until asked for.
+    const hide = await diffHidePattern();
+    const hidden = hide ? all.filter((f) => hide.test(f.path)).length : 0;
+    const showAll = h("input", { type: "checkbox", id: `all-${Math.random().toString(36).slice(2)}` });
+    const toggle = h("label", { class: "muted small" }, showAll, ` Test dosyalarını da göster (${hidden} gizli)`);
+    let files = hide && hidden < all.length ? all.filter((f) => !hide.test(f.path)) : all;
     let sel = 0;
     const listEl = h("div", { class: "flist" });
     const code = h("div", { class: "lines" });
@@ -3114,8 +3172,13 @@ async function loadDiff(base: string, box: HTMLElement): Promise<void> {
         ]),
       );
     };
+    showAll.addEventListener("change", () => {
+      files = hide && !showAll.checked && hidden < all.length ? all.filter((f) => !hide.test(f.path)) : all;
+      sel = 0;
+      draw();
+    });
     draw();
-    box.replaceChildren(h("div", { class: "difflayout" }, listEl, code));
+    box.replaceChildren(...compact([hidden > 0 && toggle, h("div", { class: "difflayout" }, listEl, code)]));
   } catch (error) {
     showError(box, error);
   }
@@ -3696,8 +3759,23 @@ async function renderJenkins(): Promise<void> {
 
 function show(name: string): void {
   document.querySelectorAll<HTMLButtonElement>("button.tab").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
-  const views: Record<string, () => Promise<void>> = { deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, trace: renderTrace, analyzer: renderAnalyzer, files: renderFiles, compare: renderCompare, prs: renderPrs, agents: renderAgents, config: renderConfig };
+  const views: Record<string, () => Promise<void>> = { deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, errors: renderErrors, files: renderFiles, compare: renderCompare, prs: renderPrs, agents: renderAgents, config: renderConfig };
+  view = root;
   void (views[name] ?? renderIssues)();
+}
+
+/// Trace (look up one request) and Analiz (scan for error groups) share one "Hata Takibi" tab.
+let errorsTab = localStorage.getItem("ted.errors.tab") === "analyzer" ? "analyzer" : "trace";
+async function renderErrors(): Promise<void> {
+  const area = h("div");
+  const bar = subTabs([["trace", "Trace"], ["analyzer", "Analiz"]], errorsTab, (id) => {
+    errorsTab = id;
+    localStorage.setItem("ted.errors.tab", id);
+    void renderErrors();
+  });
+  root.replaceChildren(bar, area);
+  view = area;
+  await (errorsTab === "analyzer" ? renderAnalyzer() : renderTrace());
 }
 
 document.querySelectorAll<HTMLButtonElement>("button.tab").forEach((b) =>
@@ -3821,6 +3899,8 @@ async function renderAnalyzer(): Promise<void> {
   if (!cfg.queries.some((q) => q.id === st.query)) st.query = cfg.queries[0]?.id ?? "";
   const query = h("select", { ariaLabel: "Sorgu" }, ...cfg.queries.map((q) => h("option", { value: q.id, textContent: q.user ? `${q.label} (benim)` : q.label, title: q.description })));
   query.value = st.query;
+  const addQuery = h("button", { type: "button", class: "ghost icon-btn", textContent: "+", title: "Yeni sorgu ekle", ariaLabel: "Yeni sorgu ekle" });
+  addQuery.addEventListener("click", () => openQueryForm(null));
   const queryInfo = h("div", { class: "qinfo" });
   const queryForm = h("div", { class: "qform", hidden: true });
   const current = () => cfg.queries.find((q) => q.id === st.query);
@@ -3830,8 +3910,6 @@ async function renderAnalyzer(): Promise<void> {
   };
   const drawQueryInfo = () => {
     const q = current();
-    const add = h("button", { type: "button", class: "small-btn", textContent: "Yeni sorgu" });
-    add.addEventListener("click", () => openQueryForm(null));
     const parts: Child_[] = [];
     if (q) {
       parts.push(
@@ -3847,12 +3925,10 @@ async function renderAnalyzer(): Promise<void> {
           await api(`/analyzer/queries/${q.id}`, { method: "DELETE" }).catch((e) => showError(body, e));
           await reloadQueries();
         });
-        parts.push(h("div", { class: "bar" }, edit, del, add));
+        parts.push(h("div", { class: "bar" }, edit, del));
       } else {
-        parts.push(h("div", { class: "bar" }, add, h("span", { class: "muted small", textContent: "Ayar dosyasındaki sorgu burada değiştirilemez." })));
+        parts.push(h("div", { class: "muted small", textContent: "Ayar dosyasındaki sorgu burada değiştirilemez." }));
       }
-    } else {
-      parts.push(h("div", { class: "bar" }, add));
     }
     queryInfo.replaceChildren(...compact(parts));
   };
@@ -4168,7 +4244,7 @@ async function renderAnalyzer(): Promise<void> {
   };
 
   run.disabled = run.disabled || !st.query;
-  view.replaceChildren(h("div", { class: "bar" }, query, env, streams, days, from, "–", to, run, cancel, progress, reports), queryInfo, queryForm, body);
+  view.replaceChildren(h("div", { class: "bar" }, query, addQuery, env, streams, days, from, "–", to, run, cancel, progress, reports), queryInfo, queryForm, body);
   drawQueryInfo();
   drawBody();
   void loadReports();
@@ -4514,6 +4590,103 @@ async function renderConfig(): Promise<void> {
   const fail = (error: unknown) => say(error instanceof Error ? error.message : String(error), "error");
   const body = (restart: boolean) => JSON.stringify({ text: editor.value, restart });
 
+  // Form view: the same text as typed fields. Each edit is applied to the text on the daemon
+  // (comments and layout stay), so the form and the file view always show one document.
+  type CfgField = { path: string[]; section: string; key: string; kind: "string" | "int" | "float" | "bool" | "list"; value: unknown; default: boolean; comment: string };
+  const formBox = h("div", { class: "cfgform" });
+  const formFind = h("input", { type: "search", class: "grow", placeholder: "Ayarlarda ara (bölüm, anahtar, açıklama)", ariaLabel: "Ayarlarda ara" });
+  const formBar = h("div", { class: "bar" }, formFind);
+  let formFields: CfgField[] = [];
+  const edit = async (field: CfgField, value: unknown) => {
+    try {
+      const r = await api<{ text: string }>("/config/apply", { method: "POST", body: JSON.stringify({ text: editor.value, changes: [{ path: field.path, value }] }) });
+      editor.value = r.text;
+      field.value = value;
+      field.default = false;
+      say("Kaydedilmemiş değişiklik var.");
+    } catch (error) {
+      fail(error);
+      drawForm();
+    }
+  };
+  const control = (f: CfgField): HTMLElement => {
+    if (f.kind === "bool") {
+      const box = h("input", { type: "checkbox", checked: f.value === true });
+      box.addEventListener("change", () => void edit(f, box.checked));
+      return box;
+    }
+    if (f.kind === "list") {
+      const area = h("textarea", { rows: Math.max(2, (f.value as string[]).length + 1), spellcheck: false });
+      area.value = (f.value as string[]).join("\n");
+      area.addEventListener("change", () => void edit(f, area.value.split("\n").map((x) => x.trim()).filter(Boolean)));
+      return area;
+    }
+    const input = h("input", { type: f.kind === "string" ? "text" : "number", class: "grow", spellcheck: false });
+    if (f.kind === "float") input.step = "any";
+    input.value = String(f.value ?? "");
+    input.addEventListener("change", () => {
+      if (f.kind === "string") return void edit(f, input.value);
+      const n = Number(input.value);
+      if (input.value.trim() === "" || Number.isNaN(n)) return say("Sayı girin.", "error");
+      void edit(f, n);
+    });
+    return input;
+  };
+  const drawForm = () => {
+    const q = formFind.value.trim().toLowerCase();
+    const shown = formFields.filter((f) => !q || `${f.section} ${f.key} ${f.comment}`.toLowerCase().includes(q));
+    const sections = [...new Set(shown.map((f) => f.section))];
+    formBox.replaceChildren(
+      ...(shown.length === 0 ? [h("p", { class: "muted", textContent: "Eşleşen ayar yok." })] : []),
+      ...sections.map((sec) =>
+        h(
+          "fieldset",
+          {},
+          h("legend", { textContent: sec || "genel" }),
+          ...shown
+            .filter((f) => f.section === sec)
+            .map((f) => h("label", { class: `cfgrow${f.default ? " isdefault" : ""}` }, h("span", { class: "k", textContent: f.key, title: f.path.join(".") }), control(f), h("span", { class: "muted small c", textContent: f.default ? `varsayılan${f.comment ? ` · ${f.comment}` : ""}` : f.comment }))),
+        ),
+      ),
+    );
+  };
+  formFind.addEventListener("input", drawForm);
+  const loadForm = async () => {
+    try {
+      formFields = (await api<{ fields: CfgField[] }>("/config/fields", { method: "POST", body: JSON.stringify({ text: editor.value, restart: false }) })).fields;
+      say(editor.value === saved ? "" : "Kaydedilmemiş değişiklik var.");
+      drawForm();
+    } catch (error) {
+      fail(error);
+      setMode("file");
+    }
+  };
+  const modeBar = h("span", { class: "subtabs" });
+  const setMode = (mode: string) => {
+    localStorage.setItem("ted.config.mode", mode);
+    modeBar.replaceChildren(
+      ...[["form", "Form"], ["file", "Dosya"]].map(([id, label]) => {
+        const b = h("button", { type: "button", class: `chip${id === mode ? " on" : ""}`, textContent: label });
+        b.addEventListener("click", () => setMode(id));
+        return b;
+      }),
+    );
+    const isForm = mode === "form";
+    formBar.hidden = formBox.hidden = !isForm;
+    editor.hidden = jump.hidden = hint.hidden = isForm;
+    if (isForm) void loadForm();
+  };
+  editor.addEventListener("keydown", (e) => {
+    if (e.key === "Tab" && !e.shiftKey) {
+      e.preventDefault();
+      editor.setRangeText("  ", editor.selectionStart, editor.selectionEnd, "end");
+      editor.dispatchEvent(new Event("input"));
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+      e.preventDefault();
+      void doSave(false);
+    }
+  });
+
   check.addEventListener("click", async () => {
     busy(true);
     try {
@@ -4548,12 +4721,16 @@ async function renderConfig(): Promise<void> {
   });
   editor.addEventListener("input", () => say(editor.value === saved ? "" : "Kaydedilmemiş değişiklik var."));
 
+  const hint = h("p", { class: "muted small", textContent: "Yorumlar korunur. Kaydetmeden önce dosya doğrulanır; geçersizse yazılmaz. Önceki hâl config-backups/ klasörüne yedeklenir (son 10). Ctrl+S kaydeder." });
   view.replaceChildren(
-    h("div", { class: "bar" }, h("strong", { textContent: "ted.toml" }), h("span", { class: "muted small", textContent: file.path }), h("span", { class: "grow" }), jump, check, save, saveRestart, reload, support),
+    h("div", { class: "bar" }, h("strong", { textContent: "ted.toml" }), modeBar, h("span", { class: "muted small", textContent: file.path }), h("span", { class: "grow" }), jump, check, save, saveRestart, reload, support),
     msg,
+    formBar,
+    formBox,
     editor,
-    h("p", { class: "muted small", textContent: "Yorumlar korunur. Kaydetmeden önce dosya doğrulanır; geçersizse yazılmaz. Önceki hâl config-backups/ klasörüne yedeklenir (son 10)." }),
+    hint,
   );
+  setMode(localStorage.getItem("ted.config.mode") === "file" ? "file" : "form");
 }
 
 

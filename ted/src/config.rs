@@ -73,6 +73,8 @@ pub struct JiraListConfig {
     /// Issues to load; sub-tasks are folded into their parent (main) task.
     pub jql: String,
     pub limit: u32,
+    /// Jira field that holds the sprint (usually customfield_10020 or similar); empty hides sprint info.
+    pub sprint_field: String,
 }
 
 impl Default for JiraListConfig {
@@ -81,6 +83,7 @@ impl Default for JiraListConfig {
             jql: "assignee = currentUser() AND resolution = Unresolved ORDER BY updated DESC"
                 .into(),
             limit: 50,
+            sprint_field: "customfield_10020".into(),
         }
     }
 }
