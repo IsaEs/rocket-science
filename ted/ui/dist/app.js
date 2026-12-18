@@ -1629,21 +1629,37 @@ async function drawDrafts(base, d, box) {
         return;
     }
     const msg = h("div");
-    const gen = h("button", { type: "button", textContent: drafts.drafts.length ? "Yeniden üret" : "Taslak üret", disabled: !d.can_draft });
-    gen.title = d.can_draft ? "Diff ve açıklama ayarlı review aracına (prs.review_command) gönderilir" : "ted.toml [prs] review_command ayarlı değil";
+    const taskBox = h("div", { class: "small" });
+    const showTask = (t) => {
+        if (!t)
+            return taskBox.replaceChildren();
+        const waiting = t.status === "waiting";
+        taskBox.replaceChildren(h("p", { class: waiting ? "warn" : "muted", textContent: waiting ? "Ajan sonucu bekleniyor. Harici ajan TASK.md'yi okuyup result.json yazar ve `ted review submit` çalıştırır." : `Son istek tamamlandı (${t.drafts} taslak).` }), h("p", { class: "mono", textContent: t.dir }), ...(waiting ? [h("p", { class: "mono", textContent: `ted review submit ${t.id}` })] : []), ...t.last_errors.map((e) => h("p", { class: "error", textContent: e })));
+    };
+    const gen = h("button", { type: "button", textContent: "Taslak iste" });
+    gen.title = "ted yapay zekayı çağırmaz; ajan için görev dosyaları yazar. Sonucu harici ajan gönderir.";
     gen.addEventListener("click", async () => {
         gen.disabled = true;
-        gen.textContent = "Üretiliyor…";
         try {
-            drafts = await api(`${base}/drafts/generate`, { method: "POST" });
-            draw();
+            showTask(await api(`${base}/drafts/task`, { method: "POST" }));
         }
         catch (error) {
             showError(msg, error);
         }
         gen.disabled = false;
-        gen.textContent = "Yeniden üret";
     });
+    const refresh = h("button", { type: "button", textContent: "Yenile" });
+    refresh.addEventListener("click", async () => {
+        try {
+            drafts = await api(`${base}/drafts`);
+            showTask(await api(`${base}/drafts/task`));
+            draw();
+        }
+        catch (error) {
+            showError(msg, error);
+        }
+    });
+    void api(`${base}/drafts/task`).then(showTask, () => undefined);
     const checks = [];
     const list = h("div");
     const publish = h("button", { type: "button", class: "primary" });
@@ -1668,7 +1684,7 @@ async function drawDrafts(base, d, box) {
                 });
                 return h("div", { class: "draft" }, c, h("div", {}, h("div", { class: "meta" }, h("span", { class: x.severity === "Önemli" ? "error" : x.severity === "Öneri" ? "warn" : "muted", textContent: x.severity }), h("span", { class: "mono", textContent: `${x.path}${x.line ? `:${x.line}` : ""}` }), x.published ? pill("yayınlandı", "done") : null), t));
             })
-            : [h("p", { class: "muted", textContent: d.can_draft ? "Henüz taslak yok." : "Taslak üretmek için ted.toml [prs] review_command ayarlayın (ör. [\"claude\", \"-p\"])." })]));
+            : [h("p", { class: "muted", textContent: "Henüz taslak yok. \"Taslak iste\" ajan için görev dosyaları yazar." })]));
         if (drafts.head && drafts.head !== d.head && drafts.drafts.length)
             list.prepend(h("p", { class: "warn small", textContent: "Taslaklar PR'ın eski bir commit'ine göre üretildi." }));
         updatePublish();
@@ -1690,7 +1706,7 @@ async function drawDrafts(base, d, box) {
         }
     });
     draw();
-    box.replaceChildren(h("div", { class: "bar" }, gen, h("span", { class: "muted small", textContent: "Yalnız seçtiklerin yayınlanır; düzenlemeler kaydedilir." })), list, h("div", { class: "bar" }, h("span", { class: "grow" }), publish), msg);
+    box.replaceChildren(h("div", { class: "bar" }, gen, refresh, h("span", { class: "muted small", textContent: "Yalnız seçtiklerin yayınlanır; düzenlemeler kaydedilir." })), taskBox, list, h("div", { class: "bar" }, h("span", { class: "grow" }), publish), msg);
 }
 const PHASES = {
     failed: ["Başarısız", "failed", 0],

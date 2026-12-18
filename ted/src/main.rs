@@ -1,8 +1,7 @@
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand, ValueEnum};
-use std::{fs, io::IsTerminal, path::PathBuf};
+use clap::{Parser, Subcommand};
+use std::{fs, path::PathBuf};
 use ted::{
-    agent::{self, Provider},
     config::TedConfig,
     deployment::Comparison,
     git_diff, pr_gate,
@@ -80,10 +79,20 @@ enum Command {
         #[command(subcommand)]
         command: RadarCommand,
     },
-    /// Hand off to an interactive Copilot or Claude session.
+    /// File-based tasks for an outside agent (TED never calls a model).
     Agent {
         #[command(subcommand)]
         command: AgentCommand,
+    },
+    /// PR review drafts as a file-based task for an outside agent.
+    Review {
+        #[arg(long)]
+        config: PathBuf,
+        /// Directory from which radar resolves its settings.
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        #[command(subcommand)]
+        command: ReviewCommand,
     },
     /// Run the local UI and the daily worklog draft scheduler (loopback only).
     Daemon {
@@ -393,32 +402,30 @@ enum RadarCommand {
     },
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-enum AgentProvider {
-    Copilot,
-    Claude,
+#[derive(Subcommand)]
+enum AgentCommand {
+    /// List the tasks that wait for an agent, with the folder and submit command of each.
+    Tasks {
+        #[arg(long)]
+        config: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
-enum AgentCommand {
-    /// Start an interactive provider session; TED sends no workflow data.
-    Start {
-        #[arg(long, value_enum)]
-        provider: AgentProvider,
-        /// Explicitly acknowledge that the provider may access and transmit workspace data.
-        #[arg(long)]
-        approve_data: bool,
-        #[arg(long, default_value = ".")]
-        cwd: PathBuf,
-        /// Override the provider executable path.
-        #[arg(long)]
-        executable: Option<PathBuf>,
-        #[arg(long)]
-        model: Option<String>,
-        /// Name of an existing provider-native agent.
-        #[arg(long)]
-        agent: Option<String>,
+enum ReviewCommand {
+    /// Write input.json and TASK.md for a PR; prints the run folder.
+    Prepare {
+        project: String,
+        repo: String,
+        pr: u64,
     },
+    /// Validate the run's result.json and store the drafts for the PR screen.
+    Submit {
+        /// Run id, or `latest`.
+        run: String,
+    },
+    /// Show runs (one run with an id, or `latest`).
+    Status { run: Option<String> },
 }
 
 /// The command dispatcher is one large future; Windows gives the main thread only
@@ -824,37 +831,64 @@ async fn run() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
         Command::Agent {
-            command:
-                AgentCommand::Start {
-                    provider,
-                    approve_data,
-                    cwd,
-                    executable,
-                    model,
-                    agent,
-                },
+            command: AgentCommand::Tasks { config },
         } => {
-            if !approve_data {
-                bail!("Starting an agent requires --approve-data for this run");
+            let (_, state_dir) = load_config(&config)?;
+            let store = ted::review_task::Store::new(&state_dir);
+            let waiting: Vec<_> = store
+                .list()?
+                .into_iter()
+                .filter(|r| r.status == ted::review_task::RunStatus::Waiting)
+                .map(|r| {
+                    serde_json::json!({
+                        "kind": "review",
+                        "run": r.id,
+                        "pr": format!("{}/{}#{}", r.project, r.repo, r.pr),
+                        "dir": r.dir,
+                        "task": r.dir.join("TASK.md"),
+                        "submit": format!("ted review submit {}", r.id),
+                    })
+                })
+                .collect();
+            println!("{}", serde_json::to_string_pretty(&waiting)?);
+        }
+        Command::Review {
+            config,
+            cwd,
+            command,
+        } => {
+            let (settings, state_dir) = load_config(&config)?;
+            let store = ted::review_task::Store::new(&state_dir);
+            match command {
+                ReviewCommand::Prepare { project, repo, pr } => {
+                    let run = store
+                        .prepare(
+                            &RadarBridge::new(&settings.radar, &cwd),
+                            &settings.prs,
+                            &project,
+                            &repo,
+                            pr,
+                        )
+                        .await?;
+                    println!("Run {} ({:?})", run.id, run.status);
+                    println!("Folder: {}", run.dir.display());
+                    println!("Task:   {}", run.dir.join("TASK.md").display());
+                }
+                ReviewCommand::Submit { run } => {
+                    let run = store.submit(&ted::prs::DraftStore::new(&state_dir), &run)?;
+                    println!(
+                        "Run {} done: {} draft(s) stored for the PR screen.",
+                        run.id, run.drafts
+                    );
+                }
+                ReviewCommand::Status { run } => {
+                    let out = match run {
+                        Some(id) => serde_json::to_value(store.load(&id)?)?,
+                        None => serde_json::to_value(store.list()?)?,
+                    };
+                    println!("{}", serde_json::to_string_pretty(&out)?);
+                }
             }
-            if !std::io::stdin().is_terminal()
-                || !std::io::stdout().is_terminal()
-                || !std::io::stderr().is_terminal()
-            {
-                bail!("Interactive agent sessions require a terminal for stdin, stdout and stderr");
-            }
-            let provider = match provider {
-                AgentProvider::Copilot => Provider::Copilot,
-                AgentProvider::Claude => Provider::Claude,
-            };
-            let executable = executable.unwrap_or_else(|| PathBuf::from(provider.executable()));
-            agent::start(
-                provider,
-                &executable,
-                &cwd,
-                model.as_deref(),
-                agent.as_deref(),
-            )?;
         }
         Command::Compare {
             config,

@@ -4,7 +4,7 @@
 
 use crate::config::TedConfig;
 use crate::radar_bridge::{RadarBridge, ReadRequest, WriteRequest};
-use crate::{compare, deploy, issues, pr_gate, prs, trace, worklog};
+use crate::{compare, deploy, issues, pr_gate, prs, review_task, trace, worklog};
 use anyhow::{Context, Result};
 use axum::{
     Json, Router,
@@ -49,6 +49,7 @@ pub struct App {
     /// Serializes git actions and config writes.
     git_lock: Mutex<()>,
     drafts: prs::DraftStore,
+    review_tasks: review_task::Store,
     gate_store: pr_gate::Store,
     /// Serializes PR gate runs (timer and "run now").
     gate_lock: Mutex<()>,
@@ -179,6 +180,7 @@ pub async fn run(options: Options) -> Result<Exit> {
         compare_store: compare::store::Store::new(&options.state_dir),
         git_lock: Mutex::new(()),
         drafts: prs::DraftStore::new(&options.state_dir),
+        review_tasks: review_task::Store::new(&options.state_dir),
         gate_store: pr_gate::Store::new(&options.state_dir),
         gate_lock: Mutex::new(()),
         gate_error: Mutex::new(None),
@@ -347,8 +349,8 @@ pub fn router(app: Arc<App>) -> Router {
             get(pr_drafts).put(save_pr_drafts),
         )
         .route(
-            "/prs/{project}/{repo}/{id}/drafts/generate",
-            post(generate_pr_drafts),
+            "/prs/{project}/{repo}/{id}/drafts/task",
+            get(pr_draft_task).post(request_pr_drafts),
         )
         .route(
             "/prs/{project}/{repo}/{id}/drafts/publish",
@@ -618,22 +620,22 @@ async fn save_pr_drafts(
     }
 }
 
-async fn generate_pr_drafts(State(app): State<Arc<App>>, UrlPath((p, r, id)): PrPath) -> Response {
-    let bridge = app.bridge();
-    let result = async {
-        let detail = prs::detail(&bridge, &app.config.prs, &p, &r, id).await?;
-        let files = prs::diff(&bridge, &p, &r, id).await?;
-        let drafts = prs::generate(&app.config.prs, &detail, &files).await?;
-        let saved = prs::Drafts {
-            head: detail.head,
-            drafts,
-        };
-        app.drafts.save(&p, &r, id, &saved)?;
-        Ok::<_, anyhow::Error>(saved)
+/// The newest review task for this PR (waiting for an outside agent, or done).
+async fn pr_draft_task(State(app): State<Arc<App>>, UrlPath((p, r, id)): PrPath) -> Response {
+    match blocking(&app, move |app| app.review_tasks.for_pr(&p, &r, id)).await {
+        Ok(run) => Json(run).into_response(),
+        Err(err) => failure(err),
     }
-    .await;
-    match result {
-        Ok(d) => Json(d).into_response(),
+}
+
+/// Writes the review task files; TED calls no model. An agent submits the result.
+async fn request_pr_drafts(State(app): State<Arc<App>>, UrlPath((p, r, id)): PrPath) -> Response {
+    match app
+        .review_tasks
+        .prepare(&app.bridge(), &app.config.prs, &p, &r, id)
+        .await
+    {
+        Ok(run) => Json(run).into_response(),
         Err(err) => failure(err),
     }
 }

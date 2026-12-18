@@ -1,4 +1,3 @@
-pub mod agent;
 pub mod compare;
 pub mod config;
 pub mod daemon;
@@ -12,6 +11,7 @@ pub mod pr_policy;
 pub mod prs;
 pub mod radar_bridge;
 pub mod release_inventory;
+pub mod review_task;
 pub mod selfupdate;
 pub mod story;
 pub mod trace;
