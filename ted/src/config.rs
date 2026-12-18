@@ -17,11 +17,23 @@ pub struct TedConfig {
     #[serde(default)]
     pub trace: TraceConfig,
     #[serde(default)]
+    pub analyzer: crate::analyzer::AnalyzerConfig,
+    #[serde(default)]
     pub compare: crate::compare::CompareConfig,
     #[serde(default)]
     pub prs: crate::prs::PrConfig,
     #[serde(default)]
+    pub pr_gate: crate::pr_gate::PrGateConfig,
+    #[serde(default)]
     pub update: UpdateConfig,
+    #[serde(default)]
+    pub deploy: crate::deploy::DeployConfig,
+    #[serde(default)]
+    pub releases: crate::releases::ReleasesConfig,
+    #[serde(default)]
+    pub triage: crate::triage::TriageConfig,
+    #[serde(default)]
+    pub jenkins: crate::jenkins::JenkinsConfig,
 }
 
 /// Self-update of ted and the radar/pist next to it from published releases.
@@ -347,6 +359,9 @@ pub struct DaemonConfig {
     pub port: u16,
     /// Directory for drafts and daemon state; relative paths resolve from the config file.
     pub state_dir: PathBuf,
+    /// How long lists and details read through radar are reused before they are
+    /// fetched again; the refresh buttons always fetch.
+    pub cache_seconds: u64,
 }
 
 impl Default for DaemonConfig {
@@ -354,6 +369,7 @@ impl Default for DaemonConfig {
         Self {
             port: 7878,
             state_dir: PathBuf::from(".ted"),
+            cache_seconds: 300,
         }
     }
 }
@@ -384,9 +400,25 @@ pub struct WorkflowConfig {
     pub directory: PathBuf,
 }
 
+/// Settings removed in earlier versions: still accepted (and ignored) so an old `ted.toml` keeps loading.
+const LEGACY_KEYS: &[(&str, &str)] =
+    &[("prs", "review_command"), ("prs", "review_timeout_seconds")];
+
 impl TedConfig {
     pub fn parse(text: &str) -> Result<Self> {
-        toml::from_str(text).context("Invalid TED configuration")
+        let mut value: toml::Value = toml::from_str(text).context("Invalid TED configuration")?;
+        for (table, key) in LEGACY_KEYS {
+            let removed = value
+                .get_mut(*table)
+                .and_then(toml::Value::as_table_mut)
+                .and_then(|t| t.remove(*key));
+            if removed.is_some() {
+                eprintln!(
+                    "ted: ignoring removed setting `{table}.{key}` in the configuration (delete the line)."
+                );
+            }
+        }
+        value.try_into().context("Invalid TED configuration")
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -394,6 +426,7 @@ impl TedConfig {
             bail!("Unsupported TED configuration version: {}", self.version);
         }
         self.radar.validate()?;
+        self.jenkins.validate()?;
         if self.workflows.directory.as_os_str().is_empty() {
             bail!("workflows.directory must not be empty");
         }
@@ -402,8 +435,13 @@ impl TedConfig {
         }
         self.worklog.validate()?;
         self.trace.validate()?;
+        self.analyzer.validate()?;
         self.compare.validate()?;
         self.prs.validate()?;
+        self.pr_gate.validate()?;
+        self.deploy.validate()?;
+        self.releases.validate()?;
+        self.triage.validate()?;
         if self.daemon.port == 0 {
             bail!("daemon.port must not be 0");
         }
@@ -494,5 +532,34 @@ impl WorklogConfig {
             bail!("worklog.attributes must be non-empty key = value pairs");
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod legacy_tests {
+    use super::*;
+
+    #[test]
+    fn removed_review_settings_are_ignored() {
+        let text = include_str!("../ted.example.toml")
+            .replace("\r\n", "\n")
+            .replacen(
+                "\n[prs]\n",
+                "\n[prs]\nreview_command = []\nreview_timeout_seconds = 120\n",
+                1,
+            );
+        TedConfig::parse(&text).expect("old keys must not fail parsing");
+    }
+
+    #[test]
+    fn unknown_settings_still_fail() {
+        assert!(
+            TedConfig::parse(
+                &include_str!("../ted.example.toml")
+                    .replace("\r\n", "\n")
+                    .replacen("\n[prs]\n", "\n[prs]\nbogus = 1\n", 1)
+            )
+            .is_err()
+        );
     }
 }

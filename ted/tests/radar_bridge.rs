@@ -749,7 +749,11 @@ async fn worklog_prepare_and_send_use_radar_and_never_duplicate_sent_entries() {
         },
         ..WorklogConfig::default()
     };
-    let mut draft = worklog::prepare(&bridge, &wl, "2026-12-15").await.unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let cache = worklog::Store::new(state.path()).commit_cache();
+    let mut draft = worklog::prepare(&bridge, &wl, &cache, "2026-12-15")
+        .await
+        .unwrap();
     assert_eq!(draft.already_logged_minutes, 60);
     assert_eq!(
         draft.total_minutes(),
@@ -879,6 +883,61 @@ async fn trace_search_merges_streams_dedupes_and_reports_failed_stream() {
         ..SearchRequest::default()
     };
     assert!(trace::search(&bridge, &trace_cfg, &only_bad).await.is_err());
+}
+
+#[tokio::test]
+async fn analyzer_scans_daily_windows_and_groups_exceptions() {
+    use std::sync::atomic::AtomicBool;
+    use ted::analyzer::{self, AnalyzerConfig, RunRequest};
+    use ted::config::TraceConfig;
+    let cwd = tempfile::tempdir().unwrap();
+    let cfg = config();
+    let bridge = RadarBridge::new(&cfg, cwd.path());
+    let acfg = AnalyzerConfig::default();
+    let request = RunRequest {
+        query_id: "errors".into(),
+        days: Some(2),
+        ..Default::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let result = analyzer::run(
+        &bridge,
+        &acfg,
+        &TraceConfig::default().environments,
+        &request,
+        &cancel,
+        &|_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.stats.requests, 2, "two daily windows");
+    assert_eq!(result.scanned, 2);
+    assert_eq!(result.groups.len(), 1);
+    assert_eq!(result.groups[0].key, "java.lang.IllegalStateException");
+    assert_eq!(result.groups[0].count, 2);
+    assert_eq!(
+        result.groups[0].occurrences.len(),
+        1,
+        "Duplicate key 7 is one occurrence"
+    );
+    assert!(!result.stats.partial);
+    let args = std::fs::read_to_string(cwd.path().join("graylog-args")).unwrap();
+    assert!(args.contains("--from ") && args.contains("--to ") && args.contains("--limit 300"));
+
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    let stopped = analyzer::run(&bridge, &acfg, &[], &request, &cancel, &|_| {})
+        .await
+        .unwrap();
+    assert!(stopped.stats.partial && stopped.scanned == 0);
+    let unknown = RunRequest {
+        query_id: "nope".into(),
+        ..Default::default()
+    };
+    assert!(
+        analyzer::run(&bridge, &acfg, &[], &unknown, &cancel, &|_| {})
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]

@@ -1,0 +1,611 @@
+//! PR gate: approves PRs waiting for your review when a configured rule says
+//! `auto_approve` (e.g. every PR into `epic/*`).
+//!
+//! Rules are `[[pr_gate.rules]]` in ted.toml (same format as `ted pr evaluate`
+//! policies, first match wins). Approval itself goes through radar's checked
+//! `bb approve`, which refuses closed, draft or own PRs, merge conflicts and
+//! failed or running builds; such PRs are retried on the next run. Nothing is
+//! declined and no comment is posted.
+
+use crate::pr_policy::{
+    ChangeStats, Comment, Decision, PrPolicy, PrSnapshot, RuleDecision, RuleSpec,
+};
+use crate::radar_bridge::{RadarBridge, ReadRequest, WriteRequest};
+use anyhow::{Context, Result, bail};
+use chrono::Local;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+const HISTORY: usize = 100;
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(deny_unknown_fields, default)]
+pub struct PrGateConfig {
+    /// Default of the UI switch; the daemon runs the gate only while it is on.
+    pub enabled: bool,
+    /// How often the daemon checks PRs waiting for your review.
+    pub interval_minutes: u32,
+    /// Desktop notification after an automatic approval (or a new failure).
+    pub notify: bool,
+    /// PRs read per run (Bitbucket dashboard, role reviewer).
+    pub limit: u32,
+    /// Evaluated in order; the first matching rule decides.
+    pub rules: Vec<RuleSpec>,
+}
+
+impl Default for PrGateConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_minutes: 5,
+            notify: true,
+            limit: 50,
+            rules: Vec::new(),
+        }
+    }
+}
+
+impl PrGateConfig {
+    pub fn validate(&self) -> Result<()> {
+        if !(1..=240).contains(&self.interval_minutes) || !(1..=100).contains(&self.limit) {
+            bail!("pr_gate.interval_minutes must be 1..240 and pr_gate.limit 1..100");
+        }
+        PrPolicy::from_rules(self.rules.clone()).context("Invalid [[pr_gate.rules]]")?;
+        if self.enabled
+            && !self
+                .rules
+                .iter()
+                .any(|r| r.decision == RuleDecision::AutoApprove)
+        {
+            bail!("pr_gate.enabled needs at least one auto_approve rule");
+        }
+        Ok(())
+    }
+
+    pub fn has_auto_rules(&self) -> bool {
+        self.rules
+            .iter()
+            .any(|r| r.decision == RuleDecision::AutoApprove)
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemStatus {
+    /// Approved by you (by TED now or earlier, or by hand).
+    Approved,
+    /// Matches an auto_approve rule, but radar's checks did not pass yet.
+    Waiting,
+    /// Dry run: would be approved.
+    WouldApprove,
+    /// Matches a review rule: left for you.
+    Review,
+    /// Matches a rule but is skipped (draft, own PR, ...) or blocked by limits.
+    Skipped,
+    /// radar could not be run for this PR.
+    Failed,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct GateItem {
+    pub project: String,
+    pub repo: String,
+    pub id: u64,
+    pub title: String,
+    pub author: String,
+    pub from: String,
+    pub to: String,
+    pub url: String,
+    pub commit: String,
+    pub rule: Option<String>,
+    pub status: ItemStatus,
+    pub message: String,
+    /// When TED approved this PR.
+    #[serde(default)]
+    pub approved_at: Option<String>,
+}
+
+impl GateItem {
+    fn key(&self) -> String {
+        format!("{}/{}/{}", self.project, self.repo, self.id)
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct HistoryEntry {
+    pub at: String,
+    pub project: String,
+    pub repo: String,
+    pub id: u64,
+    pub title: String,
+    pub to: String,
+    pub approved: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+pub struct GateState {
+    pub checked_at: Option<String>,
+    pub dry_run: bool,
+    pub items: Vec<GateItem>,
+    pub history: Vec<HistoryEntry>,
+}
+
+pub struct Store {
+    path: PathBuf,
+}
+
+impl Store {
+    pub fn new(state_dir: &Path) -> Self {
+        Self {
+            path: state_dir.join("pr-gate.json"),
+        }
+    }
+
+    pub fn load(&self) -> GateState {
+        std::fs::read_to_string(&self.path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, state: &GateState) -> Result<()> {
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("Cannot create {}", dir.display()))?;
+        }
+        let tmp = self.path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(state)?)
+            .with_context(|| format!("Cannot write {}", tmp.display()))?;
+        std::fs::rename(&tmp, &self.path)
+            .with_context(|| format!("Cannot write {}", self.path.display()))
+    }
+}
+
+/// What a run changed, for notifications.
+#[derive(Debug, Default)]
+pub struct Outcome {
+    pub approved: Vec<String>,
+    pub failed: Vec<String>,
+}
+
+fn text(v: &Value) -> String {
+    v.as_str().unwrap_or_default().to_string()
+}
+
+/// Failed radar checks as one line, e.g. "Build: 1 çalışıyor; Conflict var".
+fn failed_checks(report: &Value) -> String {
+    let fails: Vec<String> = report["validation"]["checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["status"] == "fail")
+        .map(|c| text(&c["detail"]))
+        .filter(|d| !d.is_empty())
+        .collect();
+    if fails.is_empty() {
+        report["message"]
+            .as_str()
+            .unwrap_or("Onaylanmadı")
+            .to_string()
+    } else {
+        fails.join("; ")
+    }
+}
+
+/// PR comments (and replies) written after the last push to the source
+/// branch, oldest first, from Bitbucket activities (newest first).
+pub fn comments_since_last_push(data: &Value) -> Vec<Comment> {
+    let activities = data["activities"].as_array().cloned().unwrap_or_default();
+    let last_push = activities
+        .iter()
+        .filter(|a| {
+            a["action"] == "RESCOPED"
+                && a["fromHash"].is_string()
+                && a["fromHash"] != a["previousFromHash"]
+        })
+        .filter_map(|a| a["createdDate"].as_i64())
+        .max()
+        .unwrap_or(i64::MIN);
+    fn walk(c: &Value, after: i64, out: &mut Vec<(i64, Comment)>) {
+        let at = c["createdDate"].as_i64().unwrap_or(0);
+        if at > after {
+            let user = &c["author"];
+            out.push((
+                at,
+                Comment {
+                    authors: [&user["slug"], &user["name"], &user["displayName"]]
+                        .iter()
+                        .filter_map(|v| v.as_str())
+                        .map(str::to_string)
+                        .collect(),
+                    text: c["text"].as_str().unwrap_or_default().to_string(),
+                },
+            ));
+        }
+        for reply in c["comments"].as_array().into_iter().flatten() {
+            walk(reply, after, out);
+        }
+    }
+    let mut out = Vec::new();
+    for a in &activities {
+        if a["action"] == "COMMENTED" {
+            walk(&a["comment"], last_push, &mut out);
+        }
+    }
+    out.sort_by_key(|(at, _)| *at);
+    out.into_iter().map(|(_, c)| c).collect()
+}
+
+/// File and line counts of a Bitbucket PR diff.
+pub fn change_stats(data: &Value) -> ChangeStats {
+    let diffs = data["diffs"].as_array().cloned().unwrap_or_default();
+    let mut stats = ChangeStats {
+        complete: data["diffs"].is_array() && data["truncated"] != true,
+        has_binary: false,
+        files: diffs.len() as u64,
+        added: 0,
+        deleted: 0,
+    };
+    for d in &diffs {
+        if d["truncated"] == true {
+            stats.complete = false;
+        }
+        if d["binary"] == true {
+            stats.has_binary = true;
+        }
+        for hunk in d["hunks"].as_array().into_iter().flatten() {
+            if hunk["truncated"] == true {
+                stats.complete = false;
+            }
+            for seg in hunk["segments"].as_array().into_iter().flatten() {
+                let n = seg["lines"].as_array().map_or(0, Vec::len) as u64;
+                match seg["type"].as_str() {
+                    Some("ADDED") => stats.added += n,
+                    Some("REMOVED") => stats.deleted += n,
+                    _ => {}
+                }
+                if seg["truncated"] == true {
+                    stats.complete = false;
+                }
+            }
+        }
+    }
+    stats
+}
+
+fn approved_by(pr: &Value, me: &str) -> bool {
+    !me.is_empty()
+        && pr["reviewers"].as_array().into_iter().flatten().any(|r| {
+            (r["status"] == "APPROVED" || r["approved"] == true)
+                && [&r["user"]["slug"], &r["user"]["name"]]
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .any(|v| v.eq_ignore_ascii_case(me))
+        })
+}
+
+/// One pass over the PRs waiting for your review. `me` is your Bitbucket user
+/// slug (`prs.user_slug`); empty lets radar use the token owner.
+pub async fn run(
+    bridge: &RadarBridge<'_>,
+    cfg: &PrGateConfig,
+    me: &str,
+    store: &Store,
+    dry_run: bool,
+) -> Result<(GateState, Outcome)> {
+    let policy = PrPolicy::from_rules(cfg.rules.clone())?;
+    let data = bridge
+        .read(ReadRequest::BitbucketDashboardPrs {
+            role: "reviewer",
+            limit: cfg.limit,
+        })
+        .await?;
+    let before = store.load();
+    let mut history = before.history.clone();
+    let mut outcome = Outcome::default();
+    let mut items = Vec::new();
+    let now = || Local::now().to_rfc3339();
+
+    for pr in data["values"].as_array().into_iter().flatten() {
+        let mut snapshot = PrSnapshot::from_bitbucket(pr, me);
+        let mut item = GateItem {
+            project: text(&pr["toRef"]["repository"]["project"]["key"]),
+            repo: text(&pr["toRef"]["repository"]["slug"]),
+            id: pr["id"].as_u64().unwrap_or(0),
+            title: text(&pr["title"]),
+            author: pr["author"]["user"]["displayName"]
+                .as_str()
+                .or(pr["author"]["user"]["name"].as_str())
+                .unwrap_or_default()
+                .to_string(),
+            from: text(&pr["fromRef"]["displayId"]),
+            to: text(&pr["toRef"]["displayId"]),
+            url: text(&pr["links"]["self"][0]["href"]),
+            commit: snapshot.source_commit().to_string(),
+            rule: policy
+                .matching_rule(
+                    &text(&pr["fromRef"]["displayId"]),
+                    &text(&pr["toRef"]["displayId"]),
+                )
+                .map(str::to_string),
+            status: ItemStatus::Skipped,
+            message: String::new(),
+            approved_at: None,
+        };
+        if item.rule.is_none() {
+            continue; // not a PR the gate cares about
+        }
+        let key = item.key();
+        let old = before.items.iter().find(|o| o.key() == key);
+        item.approved_at = old.and_then(|o| o.approved_at.clone());
+        // Comments and diff are read only when a rule for these branches needs them.
+        let (needs_comments, needs_stats) = policy.needs(&item.from, &item.to);
+        let open = pr["state"].as_str().unwrap_or("OPEN") == "OPEN";
+        let extra = async {
+            if open && needs_comments {
+                let data = bridge
+                    .read(ReadRequest::BitbucketActivities {
+                        project: &item.project,
+                        repo: &item.repo,
+                        pr: item.id,
+                    })
+                    .await?;
+                snapshot.set_comments(comments_since_last_push(&data));
+            }
+            if open && needs_stats {
+                let data = bridge
+                    .read(ReadRequest::BitbucketDiff {
+                        project: &item.project,
+                        repo: &item.repo,
+                        pr: item.id,
+                    })
+                    .await?;
+                snapshot.set_change_stats(change_stats(&data));
+            }
+            anyhow::Ok(())
+        };
+        if let Err(err) = extra.await {
+            item.status = ItemStatus::Failed;
+            item.message = format!("{err:#}");
+            items.push(item);
+            continue;
+        }
+        let evaluation = match policy.evaluate(&snapshot) {
+            Ok(e) => e,
+            Err(err) => {
+                item.status = ItemStatus::Failed;
+                item.message = format!("{err:#}");
+                items.push(item);
+                continue;
+            }
+        };
+        item.rule = evaluation.rule.map(str::to_string).or(item.rule);
+        item.message = evaluation.reason.to_string();
+        match evaluation.decision {
+            Decision::Skip | Decision::Blocked => item.status = ItemStatus::Skipped,
+            Decision::Review => item.status = ItemStatus::Review,
+            Decision::AutoApprove => {
+                let done_before = old
+                    .is_some_and(|o| o.status == ItemStatus::Approved && o.commit == item.commit);
+                if approved_by(pr, me) || done_before {
+                    item.status = ItemStatus::Approved;
+                    item.message = "Onaylı".into();
+                } else if dry_run {
+                    item.status = ItemStatus::WouldApprove;
+                    item.message = "Kurala uyuyor; onaylanacak (deneme)".into();
+                } else {
+                    let report = bridge
+                        .approve_checked(WriteRequest::BitbucketApproveChecked {
+                            project: &item.project,
+                            repo: &item.repo,
+                            pr: item.id,
+                            user_slug: me,
+                        })
+                        .await;
+                    let label = format!("{} #{}: {}", item.repo, item.id, item.title);
+                    match report {
+                        Ok(report) if report["approved"] == true => {
+                            item.status = ItemStatus::Approved;
+                            item.message = report["message"]
+                                .as_str()
+                                .unwrap_or("Otomatik onaylandı")
+                                .to_string();
+                            item.approved_at = Some(now());
+                            outcome.approved.push(label.clone());
+                        }
+                        Ok(report) => {
+                            item.status = ItemStatus::Waiting;
+                            item.message = failed_checks(&report);
+                        }
+                        Err(err) => {
+                            item.status = ItemStatus::Failed;
+                            item.message = format!("{err:#}");
+                        }
+                    }
+                    let changed =
+                        old.is_none_or(|o| o.message != item.message || o.commit != item.commit);
+                    if item.status == ItemStatus::Approved || changed {
+                        if item.status == ItemStatus::Failed && changed {
+                            outcome.failed.push(format!("{label}: {}", item.message));
+                        }
+                        history.insert(
+                            0,
+                            HistoryEntry {
+                                at: now(),
+                                project: item.project.clone(),
+                                repo: item.repo.clone(),
+                                id: item.id,
+                                title: item.title.clone(),
+                                to: item.to.clone(),
+                                approved: item.status == ItemStatus::Approved,
+                                message: item.message.clone(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        items.push(item);
+    }
+    history.truncate(HISTORY);
+    let state = GateState {
+        checked_at: Some(now()),
+        dry_run,
+        items,
+        history,
+    };
+    if !dry_run {
+        store.save(&state)?;
+    }
+    Ok((state, outcome))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn cfg() -> PrGateConfig {
+        toml::from_str(
+            r#"
+enabled = true
+[[rules]]
+id = "epic"
+target_pattern = '^epic/'
+decision = "auto_approve"
+[[rules]]
+id = "release"
+target_pattern = '^release/'
+decision = "review"
+"#,
+        )
+        .unwrap()
+    }
+
+    fn pr(target: &str, reviewer_status: &str) -> Value {
+        json!({
+            "id": 7, "title": "T", "state": "OPEN", "draft": false,
+            "author": {"user": {"slug": "ada", "displayName": "Ada"}},
+            "reviewers": [{"user": {"slug": "me"}, "status": reviewer_status}],
+            "fromRef": {"displayId": "feature/X-1", "latestCommit": "a".repeat(40)},
+            "toRef": {"displayId": target, "latestCommit": "b".repeat(40),
+                       "repository": {"slug": "svc", "project": {"key": "P"}}},
+        })
+    }
+
+    #[test]
+    fn config_validates_rules() {
+        cfg().validate().unwrap();
+        let mut bad = cfg();
+        bad.rules
+            .retain(|r| r.decision != RuleDecision::AutoApprove);
+        assert!(bad.validate().is_err());
+        bad.enabled = false;
+        bad.validate().unwrap();
+        assert!(PrGateConfig::default().validate().is_ok());
+    }
+
+    #[test]
+    fn snapshot_from_bitbucket_matches_rules() {
+        let policy = PrPolicy::from_rules(cfg().rules).unwrap();
+        let epic = PrSnapshot::from_bitbucket(&pr("epic/ABC-1_dev", "UNAPPROVED"), "me");
+        let e = policy.evaluate(&epic).unwrap();
+        assert_eq!(e.decision, Decision::AutoApprove);
+        assert_eq!(e.rule, Some("epic"));
+        let release = PrSnapshot::from_bitbucket(&pr("release/1.0", "UNAPPROVED"), "me");
+        assert_eq!(
+            policy.evaluate(&release).unwrap().decision,
+            Decision::Review
+        );
+        let other = PrSnapshot::from_bitbucket(&pr("main", "UNAPPROVED"), "me");
+        assert_eq!(policy.evaluate(&other).unwrap().decision, Decision::Skip);
+        assert_eq!(policy.matching_rule("x", "main"), None);
+        // Own PRs are never auto-approved.
+        let own = PrSnapshot::from_bitbucket(&pr("epic/ABC-1_dev", "UNAPPROVED"), "ada");
+        assert_eq!(policy.evaluate(&own).unwrap().decision, Decision::Skip);
+    }
+
+    #[test]
+    fn rules_with_comment_source_and_file_conditions_first_match_wins() {
+        let cfg: PrGateConfig = toml::from_str(
+            r#"
+enabled = true
+[[rules]]
+id = "ai-bugfix"
+source_pattern = '^bugfix/'
+target_pattern = '.'
+decision = "auto_approve"
+comment = { author_pattern = '(?i)^ai-reviewer$', text_pattern = '(?i)\bapprove\b' }
+[[rules]]
+id = "small"
+target_pattern = '^develop$'
+decision = "auto_approve"
+limits = { max_files = 3 }
+[[rules]]
+id = "rest"
+target_pattern = '.'
+decision = "review"
+"#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        let policy = PrPolicy::from_rules(cfg.rules).unwrap();
+        let mut raw = pr("develop", "UNAPPROVED");
+        raw["fromRef"]["displayId"] = json!("bugfix/X-2");
+        assert_eq!(policy.needs("bugfix/X-2", "develop"), (true, true));
+        let activities = |text: &str| {
+            json!({"activities": [
+                {"action": "COMMENTED", "createdDate": 30, "comment": {
+                    "author": {"slug": "ai-reviewer", "name": "ai-reviewer", "displayName": "AI"},
+                    "text": text, "createdDate": 30, "comments": []}},
+                {"action": "RESCOPED", "createdDate": 20, "fromHash": "b", "previousFromHash": "a"},
+                {"action": "COMMENTED", "createdDate": 10, "comment": {
+                    "author": {"slug": "ai-reviewer"}, "text": "APPROVE", "createdDate": 10}},
+            ]})
+        };
+        let diff = |files: usize| {
+            json!({"diffs": (0..files).map(|_| json!({"hunks": [{"segments": [
+                {"type": "ADDED", "lines": [{}, {}]}, {"type": "REMOVED", "lines": [{}]}]}]})).collect::<Vec<_>>()})
+        };
+        let eval = |comment: &str, files: usize| {
+            let mut s = PrSnapshot::from_bitbucket(&raw, "me");
+            s.set_comments(comments_since_last_push(&activities(comment)));
+            s.set_change_stats(change_stats(&diff(files)));
+            let e = policy.evaluate(&s).unwrap();
+            (e.decision, e.rule.map(str::to_string))
+        };
+        // AI said approve after the last push: first rule.
+        assert_eq!(
+            eval("Karar: APPROVE", 9),
+            (Decision::AutoApprove, Some("ai-bugfix".into()))
+        );
+        // AI asked for changes (the older APPROVE was before the push): next rule by file count.
+        assert_eq!(
+            eval("needs work", 2),
+            (Decision::AutoApprove, Some("small".into()))
+        );
+        assert_eq!(
+            eval("needs work", 4),
+            (Decision::Review, Some("rest".into()))
+        );
+        let stats = change_stats(&diff(2));
+        assert_eq!(
+            (stats.files, stats.added, stats.deleted, stats.complete),
+            (2, 4, 2, true)
+        );
+    }
+
+    #[test]
+    fn detects_my_approval_and_failed_checks() {
+        assert!(approved_by(&pr("epic/x", "APPROVED"), "ME"));
+        assert!(!approved_by(&pr("epic/x", "UNAPPROVED"), "me"));
+        assert!(!approved_by(&pr("epic/x", "APPROVED"), ""));
+        let report = json!({"approved": false, "validation": {"checks": [
+            {"name": "state", "status": "pass", "detail": "PR açık"},
+            {"name": "builds", "status": "fail", "detail": "Build çalışıyor: ci"},
+        ]}});
+        assert_eq!(failed_checks(&report), "Build çalışıyor: ci");
+    }
+}

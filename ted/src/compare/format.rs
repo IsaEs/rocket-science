@@ -61,8 +61,8 @@ pub struct ConfigFile {
     keys: HashMap<(usize, Vec<String>), KeyNode>,
     /// YAML: 1-based first line of each document's content.
     doc_starts: Vec<usize>,
-    crlf: bool,
-    trailing_newline: bool,
+    pub crlf: bool,
+    pub trailing_newline: bool,
 }
 
 pub fn display_path(doc: usize, path: &[Seg]) -> String {

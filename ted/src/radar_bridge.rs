@@ -54,6 +54,10 @@ pub enum ReadRequest<'a> {
         from: &'a str,
         to: &'a str,
     },
+    /// Pull requests linked to an issue (Jira development panel), any state.
+    JiraPrs {
+        key: &'a str,
+    },
     /// Live versions (service -> tag/branch) from the file shared with pist.
     LiveVersions,
     /// The user's PRs across repositories (radar `bb dashboard-prs`).
@@ -73,6 +77,29 @@ pub enum ReadRequest<'a> {
     Raw {
         argv: &'a [String],
     },
+    /// Branches of a repository whose name contains `filter`.
+    BitbucketBranches {
+        project: &'a str,
+        repo: &'a str,
+        filter: &'a str,
+    },
+    /// Branches matching `filter`, most recently changed first (radar >= 0.9 `--order-by`).
+    BitbucketBranchesByChange {
+        project: &'a str,
+        repo: &'a str,
+        filter: &'a str,
+    },
+    /// Newest commits reachable from a branch.
+    BitbucketCommits {
+        project: &'a str,
+        repo: &'a str,
+        reference: &'a str,
+        limit: u32,
+    },
+    /// Transitions available on an issue now.
+    JiraTransitions {
+        key: &'a str,
+    },
     /// Graylog relative search (radar `graylog search`).
     GraylogSearch {
         /// radar Graylog environment; empty uses radar's default.
@@ -82,6 +109,27 @@ pub enum ReadRequest<'a> {
         limit: u32,
         /// Empty searches every stream the token can read.
         stream_id: &'a str,
+    },
+    /// Graylog absolute search (radar `graylog search --from --to`).
+    GraylogSearchAbsolute {
+        environment: &'a str,
+        query: &'a str,
+        /// ISO 8601 UTC timestamps.
+        from: &'a str,
+        to: &'a str,
+        limit: u32,
+        stream_id: &'a str,
+    },
+    /// Jenkins job or folder with its last builds (read-only; empty job = root).
+    JenkinsJob {
+        job: &'a str,
+    },
+    /// Last lines of a Jenkins build's console output.
+    JenkinsLog {
+        job: &'a str,
+        /// Build number.
+        build: u64,
+        lines: u32,
     },
 }
 
@@ -123,6 +171,23 @@ pub enum WriteRequest<'a> {
         pr: u64,
         user_slug: &'a str,
     },
+    /// Approve a PR through radar's checked approve (`bb approve`): radar first
+    /// verifies state, draft, author, merge conflicts and builds and only then
+    /// approves. Use [`RadarBridge::approve_checked`], which also reads the
+    /// "not approved" report radar returns with exit code 2.
+    BitbucketApproveChecked {
+        project: &'a str,
+        repo: &'a str,
+        pr: u64,
+        /// Empty = the token owner.
+        user_slug: &'a str,
+    },
+    /// Moves an issue through a workflow transition, optionally setting fields.
+    JiraTransition {
+        key: &'a str,
+        transition_id: &'a str,
+        fields: Option<&'a Value>,
+    },
     /// Writes one entry of the local live-versions file shared with pist;
     /// an empty reference removes the service.
     LiveSet {
@@ -130,6 +195,9 @@ pub enum WriteRequest<'a> {
         reference: &'a str,
     },
 }
+
+/// Exit code radar uses for "checks failed, report on stdout" (approve, release-check).
+const NO_GO_EXIT_CODE: i32 = 2;
 
 /// Flags ted passes itself; a workflow may not override them.
 const GLOBAL_FLAGS: &[&str] = &["--json", "--fresh", "--no-daemon", "--profile"];
@@ -236,7 +304,27 @@ impl<'a> RadarBridge<'a> {
         Ok(data)
     }
 
+    /// Radar's checked approve. Returns its report whether or not the PR was
+    /// approved (`approved` = true/false); errors only when radar could not run
+    /// the checks at all.
+    pub async fn approve_checked(&self, request: WriteRequest<'_>) -> Result<Value> {
+        if !matches!(request, WriteRequest::BitbucketApproveChecked { .. }) {
+            bail!("approve_checked only runs a checked approve");
+        }
+        let args = request.args()?;
+        let data = self.exec_allowing(args, &[NO_GO_EXIT_CODE]).await?;
+        if !data.is_object() || !data["approved"].is_boolean() {
+            bail!("Radar returned an invalid approve report");
+        }
+        Ok(data)
+    }
+
     async fn exec(&self, args: Vec<String>) -> Result<Value> {
+        self.exec_allowing(args, &[]).await
+    }
+
+    /// Like `exec`, but a listed non-zero exit code with JSON on stdout is a result.
+    async fn exec_allowing(&self, args: Vec<String>, ok_codes: &[i32]) -> Result<Value> {
         self.config.validate()?;
         let mut command = Command::new(self.config.resolved_executable());
         command.arg("--json").arg("--fresh");
@@ -281,7 +369,7 @@ impl<'a> RadarBridge<'a> {
                 );
             }
         };
-        if !status.success() {
+        if !status.success() && !status.code().is_some_and(|code| ok_codes.contains(&code)) {
             let message = String::from_utf8_lossy(&stderr);
             bail!("Radar exited with {status}: {}", message.trim());
         }
@@ -373,7 +461,115 @@ impl ReadRequest<'_> {
                 args.push((*key).into());
                 Ok(args)
             }
+            Self::JiraPrs { key } => {
+                if !valid_issue_key(key) {
+                    bail!("Invalid issue key");
+                }
+                Ok(vec!["jira".into(), "prs".into(), (*key).into()])
+            }
             Self::LiveVersions => Ok(vec!["live".into()]),
+            Self::JenkinsJob { job } => {
+                if !valid_jenkins_job(job, true) {
+                    bail!("Invalid Jenkins job name");
+                }
+                let mut args = vec!["jenkins".into(), "job".into()];
+                if !job.is_empty() {
+                    args.push("--job".into());
+                    args.push((*job).into());
+                }
+                Ok(args)
+            }
+            Self::JenkinsLog { job, build, lines } => {
+                if !valid_jenkins_job(job, false) || !(1..=2000).contains(lines) {
+                    bail!("Invalid Jenkins job name or line count");
+                }
+                Ok(vec![
+                    "jenkins".into(),
+                    "log".into(),
+                    "--job".into(),
+                    (*job).into(),
+                    "--build".into(),
+                    build.to_string(),
+                    "--lines".into(),
+                    lines.to_string(),
+                ])
+            }
+            Self::BitbucketBranches {
+                project,
+                repo,
+                filter,
+            } => {
+                if !valid_identifier(project) || !valid_identifier(repo) || !valid_ref(filter) {
+                    bail!("Invalid Bitbucket project, repository or branch filter");
+                }
+                Ok(vec![
+                    "bb".into(),
+                    "branches".into(),
+                    "--project".into(),
+                    (*project).into(),
+                    "--repo".into(),
+                    (*repo).into(),
+                    "--filter".into(),
+                    (*filter).into(),
+                    "--limit".into(),
+                    "100".into(),
+                ])
+            }
+            Self::BitbucketBranchesByChange {
+                project,
+                repo,
+                filter,
+            } => {
+                if !valid_identifier(project) || !valid_identifier(repo) || !valid_ref(filter) {
+                    bail!("Invalid Bitbucket project, repository or branch filter");
+                }
+                Ok(vec![
+                    "bb".into(),
+                    "branches".into(),
+                    "--project".into(),
+                    (*project).into(),
+                    "--repo".into(),
+                    (*repo).into(),
+                    "--filter".into(),
+                    (*filter).into(),
+                    "--order-by".into(),
+                    "modification".into(),
+                    "--limit".into(),
+                    "100".into(),
+                ])
+            }
+            Self::BitbucketCommits {
+                project,
+                repo,
+                reference,
+                limit,
+            } => {
+                if !valid_identifier(project)
+                    || !valid_identifier(repo)
+                    || !valid_ref(reference)
+                    || !(1..=100).contains(limit)
+                {
+                    bail!("Invalid Bitbucket project, repository, branch or limit");
+                }
+                Ok(vec![
+                    "bb".into(),
+                    "commits".into(),
+                    "--project".into(),
+                    (*project).into(),
+                    "--repo".into(),
+                    (*repo).into(),
+                    "--ref".into(),
+                    (*reference).into(),
+                    "--limit".into(),
+                    limit.to_string(),
+                ])
+            }
+            Self::JiraTransitions { key } => {
+                if !valid_issue_key(key) {
+                    bail!("Invalid Jira issue key");
+                }
+                Ok(vec!["jira".into(), "transitions".into(), (*key).into()])
+            }
             Self::BitbucketDashboardPrs { role, limit } => {
                 if !matches!(*role, "author" | "reviewer" | "participant")
                     || !(1..=100).contains(limit)
@@ -435,6 +631,48 @@ impl ReadRequest<'_> {
                     format!("--query={query}"),
                     "--range".into(),
                     range_seconds.to_string(),
+                    "--limit".into(),
+                    limit.to_string(),
+                ]);
+                if !stream_id.is_empty() {
+                    if !crate::trace::valid_token(stream_id) {
+                        bail!("Invalid Graylog stream id");
+                    }
+                    args.push("--stream-id".into());
+                    args.push((*stream_id).into());
+                }
+                Ok(args)
+            }
+            Self::GraylogSearchAbsolute {
+                environment,
+                query,
+                from,
+                to,
+                limit,
+                stream_id,
+            } => {
+                if query.trim().is_empty() || query.len() > 4000 || query.contains(['\n', '\r']) {
+                    bail!("Graylog query must be a non-empty single line");
+                }
+                if !(1..=300).contains(limit) || !valid_timestamp(from) || !valid_timestamp(to) {
+                    bail!("Invalid Graylog range or limit");
+                }
+                let mut args = Vec::new();
+                if !environment.is_empty() {
+                    if !crate::trace::valid_token(environment) {
+                        bail!("Invalid Graylog environment");
+                    }
+                    args.push("--graylog-environment".into());
+                    args.push((*environment).into());
+                }
+                args.extend([
+                    "graylog".into(),
+                    "search".into(),
+                    format!("--query={query}"),
+                    "--from".into(),
+                    (*from).into(),
+                    "--to".into(),
+                    (*to).into(),
                     "--limit".into(),
                     limit.to_string(),
                 ]);
@@ -548,6 +786,11 @@ impl ReadRequest<'_> {
                     bail!("Radar returned invalid Jira commits");
                 }
             }
+            Self::JiraPrs { key } => {
+                if data["issue"] != *key || !data["pull_requests"].is_array() {
+                    bail!("Radar returned invalid Jira pull requests");
+                }
+            }
             Self::BitbucketDashboardPrs { .. } => {
                 if !data["values"].is_array() {
                     bail!("Radar returned an invalid PR list");
@@ -558,9 +801,31 @@ impl ReadRequest<'_> {
                     bail!("Radar returned an invalid SonarQube status");
                 }
             }
-            Self::GraylogSearch { .. } => {
+            Self::GraylogSearch { .. } | Self::GraylogSearchAbsolute { .. } => {
                 if !data["messages"].is_array() {
                     bail!("Radar returned an invalid Graylog search result");
+                }
+            }
+            Self::BitbucketBranches { .. }
+            | Self::BitbucketBranchesByChange { .. }
+            | Self::BitbucketCommits { .. } => {
+                if !data["values"].is_array() {
+                    bail!("Radar returned an invalid Bitbucket list");
+                }
+            }
+            Self::JiraTransitions { .. } => {
+                if !data["transitions"].is_array() {
+                    bail!("Radar returned invalid Jira transitions");
+                }
+            }
+            Self::JenkinsJob { .. } => {
+                if !data.is_object() {
+                    bail!("Radar returned an invalid Jenkins job");
+                }
+            }
+            Self::JenkinsLog { .. } => {
+                if !data["log"].is_string() {
+                    bail!("Radar returned an invalid Jenkins log");
                 }
             }
             Self::LiveVersions => {
@@ -648,6 +913,60 @@ impl WriteRequest<'_> {
                     "--status".into(),
                     "APPROVED".into(),
                 ])
+            }
+            Self::BitbucketApproveChecked {
+                project,
+                repo,
+                pr,
+                user_slug,
+            } => {
+                if !valid_identifier(project)
+                    || !valid_identifier(repo)
+                    || *pr == 0
+                    || (!user_slug.is_empty() && !valid_identifier(user_slug))
+                {
+                    bail!("Invalid Bitbucket project, repository, PR number or user");
+                }
+                let mut args = vec![
+                    "bb".into(),
+                    "approve".into(),
+                    "--project".into(),
+                    (*project).into(),
+                    "--repo".into(),
+                    (*repo).into(),
+                    "--pr".into(),
+                    pr.to_string(),
+                ];
+                if !user_slug.is_empty() {
+                    args.extend(["--user-slug".into(), (*user_slug).into()]);
+                }
+                Ok(args)
+            }
+            Self::JiraTransition {
+                key,
+                transition_id,
+                fields,
+            } => {
+                if !valid_issue_key(key)
+                    || transition_id.is_empty()
+                    || !transition_id.bytes().all(|b| b.is_ascii_digit())
+                {
+                    bail!("Invalid Jira issue key or transition id");
+                }
+                let mut args = vec![
+                    "jira".into(),
+                    "transition".into(),
+                    "--transition-id".into(),
+                    (*transition_id).into(),
+                ];
+                if let Some(fields) = fields {
+                    if !fields.is_object() {
+                        bail!("Transition fields must be a JSON object");
+                    }
+                    args.push(format!("--fields={fields}"));
+                }
+                args.push((*key).into());
+                Ok(args)
             }
             Self::LiveSet { service, reference } => {
                 if !valid_identifier(service) {
@@ -771,6 +1090,17 @@ fn validate_worklog(
     Ok(())
 }
 
+/// `YYYY-MM-DDTHH:MM:SS(.fff)Z`, the form ted sends for absolute Graylog ranges.
+pub(crate) fn valid_timestamp(value: &str) -> bool {
+    value.len() >= 20
+        && value.len() <= 30
+        && value.ends_with('Z')
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_digit() || matches!(c, b'-' | b':' | b'T' | b'.' | b'Z'))
+        && value.contains('T')
+}
+
 pub(crate) fn valid_date(value: &str) -> bool {
     let b = value.as_bytes();
     b.len() == 10
@@ -787,6 +1117,18 @@ pub(crate) fn valid_clock(value: &str) -> bool {
         && b[2] == b':'
         && value[0..2].parse::<u8>().is_ok_and(|h| h < 24)
         && value[3..5].parse::<u8>().is_ok_and(|m| m < 60)
+}
+
+/// `folder/job`; control characters, `..` and leading `-` are rejected.
+fn valid_jenkins_job(job: &str, allow_empty: bool) -> bool {
+    if job.is_empty() {
+        return allow_empty;
+    }
+    !job.starts_with('-')
+        && !job.chars().any(char::is_control)
+        && job
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
 pub(crate) fn valid_issue_key(key: &str) -> bool {
@@ -824,7 +1166,7 @@ fn valid_sonar_key(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
 
-fn valid_identifier(value: &str) -> bool {
+pub(crate) fn valid_identifier(value: &str) -> bool {
     value
         .bytes()
         .next()

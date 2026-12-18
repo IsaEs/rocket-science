@@ -92,10 +92,58 @@ pub struct Store {
     dir: PathBuf,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedLookup {
+    fetched_at: i64,
+    data: serde_json::Value,
+}
+
+/// Per-day cache of Jira commit lookups (`<state>/worklog/commits-<date>.json`).
+pub struct CommitCache {
+    dir: PathBuf,
+}
+
+impl CommitCache {
+    fn path(&self, date: &str) -> PathBuf {
+        self.dir.join(format!("commits-{date}.json"))
+    }
+
+    /// A missing or damaged file is just an empty cache.
+    fn load(&self, date: &str) -> std::collections::HashMap<String, CachedLookup> {
+        std::fs::read_to_string(self.path(date))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(
+        &self,
+        date: &str,
+        lookups: &std::collections::HashMap<String, CachedLookup>,
+    ) -> Result<()> {
+        if !valid_date(date) {
+            bail!("Date must be a valid YYYY-MM-DD day");
+        }
+        std::fs::create_dir_all(&self.dir)
+            .with_context(|| format!("Cannot create {}", self.dir.display()))?;
+        let path = self.path(date);
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec(lookups)?)
+            .with_context(|| format!("Cannot write {}", tmp.display()))?;
+        std::fs::rename(&tmp, &path).with_context(|| format!("Cannot write {}", path.display()))
+    }
+}
+
 impl Store {
     pub fn new(state_dir: &Path) -> Self {
         Self {
             dir: state_dir.join("worklog"),
+        }
+    }
+
+    pub fn commit_cache(&self) -> CommitCache {
+        CommitCache {
+            dir: self.dir.clone(),
         }
     }
 
@@ -231,12 +279,23 @@ pub fn allocate(
 
 /// Fetches worklog-able issues (configured types) from Jira, matches them to the
 /// day's commits, and fills the workday: meeting first, then the related issues.
-pub async fn prepare(bridge: &RadarBridge<'_>, cfg: &WorklogConfig, date: &str) -> Result<Draft> {
+pub async fn prepare(
+    bridge: &RadarBridge<'_>,
+    cfg: &WorklogConfig,
+    cache: &CommitCache,
+    date: &str,
+) -> Result<Draft> {
     let day = NaiveDate::parse_from_str(date, "%Y-%m-%d").context("Date must use YYYY-MM-DD")?;
     let mut warnings = Vec::new();
 
     let mut candidates = jira_candidates(bridge, cfg, date, &mut warnings).await?;
     let meeting = pick_meeting(cfg, &mut candidates, &mut warnings);
+    // Other issues of the meeting type only joined the search for the meeting entry.
+    candidates.retain(|c| {
+        cfg.issue_types
+            .iter()
+            .any(|t| t.trim().eq_ignore_ascii_case(c.issue_type.trim()))
+    });
 
     if cfg.bitbucket_commits {
         let mut keys: Vec<String> = candidates.iter().map(|c| c.key.clone()).collect();
@@ -249,42 +308,96 @@ pub async fn prepare(bridge: &RadarBridge<'_>, cfg: &WorklogConfig, date: &str) 
             ));
             keys.truncate(MAX_COMMIT_LOOKUPS);
         }
-        let lookups = futures_util::stream::iter(keys.into_iter().map(|key| async move {
-            let result = bridge
-                .read(ReadRequest::JiraCommits {
-                    key: &key,
-                    from: date,
-                    to: date,
-                })
-                .await;
-            (key, result)
+        // Lookups are cached per issue and day: a finished day never changes, today's
+        // lookups stay valid for a few minutes. Only the misses reach Jira.
+        let mut stored = cache.load(date);
+        let now = chrono::Utc::now().timestamp();
+        let past_day = day < Local::now().date_naive();
+        let mut results = Vec::new();
+        let mut missing = Vec::new();
+        for key in keys {
+            match stored.get(&key) {
+                Some(hit) if past_day || now - hit.fetched_at < TODAY_CACHE_SECONDS => {
+                    results.push((key, hit.data.clone()));
+                }
+                _ => missing.push(key),
+            }
+        }
+        let rate_limited = std::sync::atomic::AtomicBool::new(false);
+        let lookups = futures_util::stream::iter(missing.into_iter().map(|key| {
+            let rate_limited = &rate_limited;
+            async move {
+                // After a rate limit, hammering on only makes it worse; skip the rest.
+                if rate_limited.load(std::sync::atomic::Ordering::Relaxed) {
+                    return (key, None);
+                }
+                let result = bridge
+                    .read(ReadRequest::JiraCommits {
+                        key: &key,
+                        from: date,
+                        to: date,
+                    })
+                    .await;
+                if let Err(error) = &result
+                    && format!("{error:#}").contains("429")
+                {
+                    rate_limited.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                (key, Some(result))
+            }
         }))
         .buffer_unordered(COMMIT_LOOKUP_PARALLELISM)
         .collect::<Vec<_>>()
         .await;
         let mut failed = 0;
+        let mut skipped = 0;
+        let mut first_error = None;
         for (key, result) in lookups {
             match result {
-                Ok(data) => {
-                    let commits: Vec<(String, String)> = data["commits"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter(|c| authored_by(c, &cfg.commit_authors))
-                        .map(|c| {
-                            (
-                                c["id"].as_str().unwrap_or("").to_string(),
-                                c["message"].as_str().unwrap_or("").to_string(),
-                            )
-                        })
-                        .collect();
-                    credit(&mut candidates, &key, &commits);
+                Some(Ok(data)) => {
+                    stored.insert(
+                        key.clone(),
+                        CachedLookup {
+                            fetched_at: now,
+                            data: data.clone(),
+                        },
+                    );
+                    results.push((key, data));
                 }
-                Err(_) => failed += 1,
+                Some(Err(error)) => {
+                    failed += 1;
+                    first_error.get_or_insert_with(|| format!("{key}: {error:#}"));
+                }
+                None => skipped += 1,
             }
         }
-        if failed > 0 {
-            warnings.push(format!("Commits could not be read for {failed} issue(s)"));
+        if let Err(error) = cache.save(date, &stored) {
+            warnings.push(format!("Commit cache could not be saved: {error:#}"));
+        }
+        if let Some(error) = first_error {
+            warnings.push(format!(
+                "Commits could not be read for {failed} issue(s); first error: {error}"
+            ));
+        }
+        if skipped > 0 {
+            warnings.push(format!(
+                "Jira rate limit hit; {skipped} issue(s) were not checked for commits. Prepare again in a minute: the ones already read are cached"
+            ));
+        }
+        for (key, data) in results {
+            let commits: Vec<(String, String)> = data["commits"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|c| authored_by(c, &cfg.commit_authors))
+                .map(|c| {
+                    (
+                        c["id"].as_str().unwrap_or("").to_string(),
+                        c["message"].as_str().unwrap_or("").to_string(),
+                    )
+                })
+                .collect();
+            credit(&mut candidates, &key, &commits);
         }
     }
 
@@ -378,7 +491,10 @@ pub async fn prepare(bridge: &RadarBridge<'_>, cfg: &WorklogConfig, date: &str) 
 }
 
 const MAX_COMMIT_LOOKUPS: usize = 60;
-const COMMIT_LOOKUP_PARALLELISM: usize = 6;
+/// Jira rate-limits bursts, so look commits up two at a time.
+const COMMIT_LOOKUP_PARALLELISM: usize = 2;
+/// How long today's commit lookups are reused.
+const TODAY_CACHE_SECONDS: i64 = 600;
 
 fn entry(c: Candidate, minutes: u32, comment: String, meeting: bool) -> Entry {
     Entry {
@@ -398,10 +514,25 @@ fn entry(c: Candidate, minutes: u32, comment: String, meeting: bool) -> Entry {
     }
 }
 
+/// Types to fetch: the worklog types plus the meeting issue type, so the meeting
+/// issue is found even when its type is not an ordinary worklog type.
+fn fetched_types(cfg: &WorklogConfig) -> Vec<String> {
+    let mut types = cfg.issue_types.clone();
+    if cfg.meeting.minutes > 0
+        && cfg.meeting.issue.is_none()
+        && let Some(meeting) = cfg.meeting.issue_type.as_deref()
+        && !types
+            .iter()
+            .any(|t| t.trim().eq_ignore_ascii_case(meeting.trim()))
+    {
+        types.push(meeting.trim().to_string());
+    }
+    types
+}
+
 /// Builds the candidate JQL from the template.
 pub fn candidate_jql(cfg: &WorklogConfig, date: &str) -> String {
-    let types = cfg
-        .issue_types
+    let types = fetched_types(cfg)
         .iter()
         .map(|t| format!("\"{}\"", t.trim()))
         .collect::<Vec<_>>()
@@ -429,7 +560,7 @@ async fn jira_candidates(
     if let Some(note) = crate::radar_bridge::incomplete_search(&data) {
         warnings.push(note);
     }
-    Ok(parse_candidates(&data, &cfg.issue_types))
+    Ok(parse_candidates(&data, &fetched_types(cfg)))
 }
 
 /// Keeps issues whose type is one of `issue_types` (case-insensitive).
@@ -725,6 +856,74 @@ fn local_offset(day: NaiveDate, start: &str) -> String {
     format!("{sign}{:02}:{:02}", seconds / 3600, (seconds % 3600) / 60)
 }
 
+/// A worklog already entered in Tempo, shown on the day timeline.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Logged {
+    pub key: String,
+    pub summary: String,
+    /// Minutes since midnight when the entry starts, when Tempo reports a time.
+    pub start_minute: Option<u32>,
+    pub minutes: u32,
+    pub comment: String,
+}
+
+/// Reads the worklogs already entered for `date`. Only Tempo can list them.
+pub async fn logged(
+    bridge: &RadarBridge<'_>,
+    cfg: &WorklogConfig,
+    date: &str,
+) -> Result<Vec<Logged>> {
+    if cfg.backend != WorklogBackend::Tempo {
+        return Ok(Vec::new());
+    }
+    let data = bridge
+        .read(ReadRequest::TempoWorklogs {
+            from: date,
+            to: date,
+        })
+        .await?;
+    Ok(parse_logged(&data))
+}
+
+pub fn parse_logged(data: &serde_json::Value) -> Vec<Logged> {
+    let mut list: Vec<Logged> = data["worklogs"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|log| {
+            let key = log["issue"]["key"]
+                .as_str()
+                .or_else(|| log["key"].as_str())?;
+            let seconds = log["timeSpentSeconds"].as_u64()?;
+            let started = ["started", "dateStarted", "timeStarted"]
+                .iter()
+                .find_map(|field| log[*field].as_str());
+            Some(Logged {
+                key: key.to_string(),
+                summary: log["issue"]["summary"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+                start_minute: started.and_then(start_minute),
+                minutes: seconds.div_ceil(60).min(u64::from(u32::MAX)) as u32,
+                comment: log["comment"].as_str().unwrap_or_default().to_string(),
+            })
+        })
+        .collect();
+    list.sort_by_key(|l| l.start_minute.unwrap_or(u32::MAX));
+    list
+}
+
+/// `2026-12-15T09:30:00.000` / `2026-12-15 09:30:00` / bare `09:30:00` → minutes.
+fn start_minute(text: &str) -> Option<u32> {
+    let time = text.split(['T', ' ']).next_back()?;
+    let mut parts = time.split(':');
+    let hour: u32 = parts.next()?.parse().ok()?;
+    let minute: u32 = parts.next()?.get(..2)?.parse().ok()?;
+    (hour < 24 && minute < 60).then_some(hour * 60 + minute)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -863,6 +1062,24 @@ mod tests {
     }
 
     #[test]
+    fn jql_also_fetches_the_meeting_issue_type() {
+        let mut cfg = WorklogConfig {
+            issue_types: vec!["Dev Task".into()],
+            ..WorklogConfig::default()
+        };
+        cfg.meeting.issue_type = Some("Ops Task".into());
+        let jql = candidate_jql(&cfg, "2026-12-15");
+        assert!(jql.contains(r#"issuetype in ("Dev Task", "Ops Task")"#));
+        // Already a worklog type: not added twice (case-insensitive).
+        cfg.meeting.issue_type = Some("dev task".into());
+        assert!(candidate_jql(&cfg, "2026-12-15").contains(r#"issuetype in ("Dev Task")"#));
+        // A fixed meeting issue needs no extra type.
+        cfg.meeting.issue_type = Some("Ops Task".into());
+        cfg.meeting.issue = Some("OPS-1".into());
+        assert!(candidate_jql(&cfg, "2026-12-15").contains(r#"issuetype in ("Dev Task")"#));
+    }
+
+    #[test]
     fn commits_credit_sub_tasks_once_and_parents_spread_to_children() {
         let mut list = vec![
             Candidate {
@@ -898,5 +1115,50 @@ mod tests {
         assert_eq!(fallback(&list, "2026-12-15").len(), 2);
         assert_eq!(format_minutes(90), "1s 30dk");
         assert_eq!(format_minutes(480), "8s");
+    }
+
+    #[test]
+    fn parses_tempo_worklogs_for_the_timeline() {
+        let data = serde_json::json!({"worklogs":[
+            {"issue":{"key":"A-2","summary":"Later"},"timeSpentSeconds":1800,"started":"2026-12-15 13:00:00.000","comment":"x"},
+            {"issue":{"key":"A-1"},"timeSpentSeconds":90,"started":"2026-12-15T09:30:00.000+0300"},
+            {"issue":{"key":"A-3"},"timeSpentSeconds":600},
+            {"timeSpentSeconds":60}
+        ]});
+        let list = parse_logged(&data);
+        let got: Vec<_> = list
+            .iter()
+            .map(|l| (l.key.as_str(), l.start_minute, l.minutes))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("A-1", Some(570), 2),
+                ("A-2", Some(780), 30),
+                ("A-3", None, 10)
+            ]
+        );
+        assert_eq!(list[1].summary, "Later");
+    }
+
+    #[test]
+    fn commit_cache_roundtrips_and_ignores_damaged_files() {
+        let dir = std::env::temp_dir().join(format!("ted-commit-cache-{}", std::process::id()));
+        let cache = Store::new(&dir).commit_cache();
+        assert!(cache.load("2026-12-15").is_empty());
+        let mut lookups = std::collections::HashMap::new();
+        lookups.insert(
+            "A-1".to_string(),
+            CachedLookup {
+                fetched_at: 7,
+                data: serde_json::json!({"commits": []}),
+            },
+        );
+        cache.save("2026-12-15", &lookups).unwrap();
+        assert_eq!(cache.load("2026-12-15")["A-1"].fetched_at, 7);
+        std::fs::write(cache.path("2026-12-16"), "not json").unwrap();
+        assert!(cache.load("2026-12-16").is_empty());
+        assert!(cache.save("nope", &lookups).is_err());
+        std::fs::remove_dir_all(dir).ok();
     }
 }

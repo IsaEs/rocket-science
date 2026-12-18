@@ -21,7 +21,7 @@ pub struct GitInfo {
 }
 
 /// Repository root and git directory of `path`.
-fn find_repo(path: &Path) -> Option<(PathBuf, PathBuf)> {
+pub(crate) fn find_repo(path: &Path) -> Option<(PathBuf, PathBuf)> {
     let mut dir = if path.is_dir() { path } else { path.parent()? };
     loop {
         let dot = dir.join(".git");
@@ -96,35 +96,115 @@ async fn git(root: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 /// Branch, commit, ahead/behind of upstream and whether `file` is modified.
+/// The two git calls run side by side and `status` only looks at the one file.
 pub async fn detail(file: &Path) -> GitInfo {
     let mut info = fast(file);
     let Some(root) = info.root.clone() else {
         return info;
     };
-    if let Ok(counts) = git(
-        &root,
-        &["rev-list", "--left-right", "--count", "HEAD...@{u}"],
-    )
-    .await
-    {
+    let rel = file
+        .strip_prefix(&root)
+        .unwrap_or(file)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let status_args = [
+        "--no-optional-locks",
+        "status",
+        "--porcelain",
+        "--",
+        rel.as_str(),
+    ];
+    let (counts, status) = tokio::join!(
+        git(
+            &root,
+            &["rev-list", "--left-right", "--count", "HEAD...@{u}"]
+        ),
+        git(&root, &status_args)
+    );
+    if let Ok(counts) = counts {
         let mut parts = counts.split_whitespace().map(|n| n.parse().ok());
         info.ahead = parts.next().flatten();
         info.behind = parts.next().flatten();
     }
-    match git(&root, &["status", "--porcelain", "--"]).await {
-        Ok(status) => {
-            let rel = file
-                .strip_prefix(&root)
-                .unwrap_or(file)
-                .to_string_lossy()
-                .replace('\\', "/");
-            info.dirty = status
-                .lines()
-                .any(|l| l.get(3..).is_some_and(|p| p.trim_matches('"') == rel));
-        }
+    match status {
+        Ok(status) => info.dirty = !status.trim().is_empty(),
         Err(e) => info.error = Some(e),
     }
     info
+}
+
+/// Commit a ref (branch, tag, `origin/x`, hash) points to, read from `.git`
+/// without a process; falls back to `git rev-parse`.
+pub fn resolve_ref(root: &Path, gitdir: &Path, name: &str) -> Option<String> {
+    let common = std::fs::read_to_string(gitdir.join("commondir"))
+        .map(|c| gitdir.join(c.trim()))
+        .unwrap_or_else(|_| gitdir.to_path_buf());
+    let candidates = [
+        name.to_string(),
+        format!("refs/{name}"),
+        format!("refs/heads/{name}"),
+        format!("refs/tags/{name}"),
+        format!("refs/remotes/{name}"),
+    ];
+    let packed = std::fs::read_to_string(common.join("packed-refs")).unwrap_or_default();
+    for c in &candidates {
+        if !c.starts_with("refs/") {
+            continue;
+        }
+        if let Ok(text) = std::fs::read_to_string(common.join(c)) {
+            let t = text.trim();
+            if t.len() >= 40 && t.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Some(t.to_string());
+            }
+        }
+        let mut found = None;
+        for line in packed.lines() {
+            if let Some((hash, n)) = line.split_once(' ')
+                && n == c
+            {
+                found = Some(hash.to_string());
+            } else if let Some(peeled) = line.strip_prefix('^')
+                && found.is_some()
+            {
+                found = Some(peeled.to_string());
+                break;
+            } else if found.is_some() {
+                break;
+            }
+        }
+        if found.is_some() {
+            return found;
+        }
+    }
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{name}^{{commit}}"),
+        ])
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .filter(|h| !h.is_empty())
+}
+
+/// Content of `rel` at commit `sha`; `None` when the file is not there.
+pub fn show(root: &Path, sha: &str, rel: &str) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .arg("show")
+        .arg(format!("{sha}:{rel}"))
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 #[cfg(test)]

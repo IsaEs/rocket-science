@@ -48,6 +48,28 @@ comment = "Meeting"
 [daemon]
 port = 7878
 state_dir = ".ted"
+cache_seconds = 300         # lists/details read through radar are reused this long; "Yenile" always fetches
+
+# Optional: manual freshness check of the live versions list (`ted releases`, button
+# under "Canlı sürümler"). Never runs on its own. Needs radar with `bb branches --order-by`.
+[releases]
+# default_project = "PROJ"                     # service "order" -> PROJ/order
+# repos = { order = "PROJ/order-service" }     # explicit Bitbucket repo per service
+filter = "release"                              # Bitbucket text filter
+branch_pattern = '^release/'
+skip_pattern = '(?i)(^|[/_-])(test|snapshot|hotfix)([/_-]|\d|$)'   # never count as newer
+show_newer = 3
+
+# Optional: Jira scoring as a file job for an outside agent (`ted triage`). TED calls
+# no model: it writes input.json + TASK.md, the agent writes result.json and runs
+# `ted triage submit`; the Jira list then shows the scores.
+[triage]
+# jql = ""                  # empty: [jira] jql
+limit = 50
+description_chars = 2500
+comments = 3
+# rubric = "triage-rules.md"  # your own scoring rules, copied into TASK.md
+readiness = ["ready", "needs_edit", "waiting", "blocked"]
 
 # Optional: Trace screen (Graylog through radar). Field names are your log schema's.
 [trace]
@@ -78,6 +100,41 @@ types = [
 name = "test"
 graylog_environment = "test"     # radar --graylog-environment; empty = radar default
 streams = [{ id = "000000000000000000000001", label = "Uygulama" }]
+
+# Optional: Graylog analyzer (Analiz screen, `ted analyze`). Scans several days through radar and
+# groups errors by Java exception class. Environments and streams come from [[trace.environments]].
+[analyzer]
+days = 3                   # default span (1..31)
+limit = 300                # messages per radar request
+max_messages = 6000        # a scan stops here and says so
+max_requests = 80
+window_seconds = 86400     # first windows; a full page is split in half down to min_window_seconds
+min_window_seconds = 60
+message_fields = ["full_message", "message"]   # field with the stack trace
+url_fields = ["fullUrl", "url"]
+ignore = []                # drop groups whose class or message contains one of these (case-insensitive)
+
+[[analyzer.queries]]
+id = "errors"
+label = "Hatalar"
+query = "level:[0 TO 3]"
+kind = "exception"         # group by the exception class found in the log text
+
+[[analyzer.queries]]
+id = "system-errors"
+label = "System errors (exceptions)"
+description = "Backend system errors grouped by exception class"
+query = "logType:error AND errorType:SYSTEM_ERR"
+kind = "exception"
+
+[[analyzer.queries]]
+id = "client-crashes"
+label = "Client crashes"
+description = "Front-end crash reports grouped by crash method"
+query = "logType:clientCrash"
+kind = "field"             # group by a field instead; if the log has no such field,
+group_field = "method"     # the log text is read as JSON and this (dotted) path is used
+# Queries can also be added in the Analiz screen; they are kept in state_dir/analyzer-queries.json.
 
 # Optional: config comparison between environments.
 [compare]
@@ -110,6 +167,9 @@ id = "prod"
 label = "PROD"
 kind = "config"
 live = true
+# Read PROD's files from a git ref instead of the working tree, so the result does not depend on
+# which branch is checked out (read-only side). "{live}" = the service's entry in ~/.live-versions.toml.
+# ref = "origin/master"
 application = "{deploy}/prod/{chart}/application.{ext}"
 values = "{deploy}/prod/{chart}/values.{ext}"
 
@@ -138,8 +198,33 @@ release_branch_pattern = "^release/"   # Sonar runs only on these targets in the
 sonar_project = "{repo}"               # {project}, {repo}; empty hides Sonar
 sonar_branch = false                   # true asks Sonar for the target branch (Developer Edition+)
 user_slug = ""                         # your Bitbucket user slug; enables "Onayla"
-review_command = []                    # e.g. ["claude", "-p"]; the diff goes to that tool's provider
-review_instructions = ""
+review_instructions = ""               # copied into the review task file for the outside agent
+
+# Optional: automatic PR approval (see docs/KULLANIM.md §17). Rules are tried in
+# order; the first rule whose conditions all hold decides. radar's `bb approve`
+# still refuses closed/draft/own PRs, conflicts and failed or running builds.
+[pr_gate]
+enabled = false            # default of the UI switch
+interval_minutes = 5
+notify = true
+
+# [[pr_gate.rules]]
+# id = "epic"
+# target_pattern = '^epic/'
+# decision = "auto_approve"
+#
+# [[pr_gate.rules]]
+# id = "ai-bugfix"
+# source_pattern = '^bugfix/'
+# target_pattern = '.'
+# decision = "auto_approve"
+# comment = { author_pattern = '(?i)^ai-reviewer$', text_pattern = '(?i)\bapprove\b' }
+# limits = { max_files = 5 }   # optional; also max_changed_lines
+#
+# [[pr_gate.rules]]
+# id = "release"
+# target_pattern = '^release/'
+# decision = "review"      # never auto-approve these
 
 # Optional: self-update. Release builds check the release they came from at start and
 # every interval_hours, install new ted/radar/pist binaries next to ted.exe and restart
@@ -150,3 +235,56 @@ interval_hours = 6
 # repo = "owner/repo"          # default: the repository that published this build
 # base = "https://github.com"  # or a mirror with the same paths
 # proxy = "http://proxy:8080"  # otherwise HTTPS_PROXY applies
+
+# Optional: deploy tracking and automatic deploy (needs radar with `bb branches`,
+# `bb commits`, `jira transitions`, `jira transition`). Every rule is here, nothing is
+# company specific in code. A task needs a deploy when its branch head differs from
+# the commit inside the Jira deployed version. Automatic deploy runs once per branch
+# head, after the head was stable for settle_seconds, never while a build runs, and
+# never on first sight of a task whose deployed commit is unknown.
+[deploy]
+enabled = false
+auto = true                       # default; the switch in the Deploy tab overrides it
+interval_seconds = 300
+settle_seconds = 120              # several quick pushes become one deploy
+attempt_timeout_minutes = 60      # a deploy Jira has not confirmed by then counts as failed
+repos = ["PROJ/service-a", "PROJ/service-b"]   # where the task branches live
+branch_pattern = "^epic/{key}([_-].*)?$"       # {key} = deploy task key
+service_pattern = '^(.*?)\s*-?\s*\[[^\]]*\]\s*$'  # first group of the summary = service name
+version_field = "customfield_10001"        # deployed version, e.g. app-1.2.3-<commit>
+build_status_field = "customfield_10002"   # last build result
+build_url_field = "customfield_10003"      # optional
+version_commit_pattern = '(?:^|[-_.+])([0-9a-fA-F]{7,40})$'
+success_values = ["success"]
+running_values = ["ongoing", "in progress", "building", "running", "pending"]
+failure_values = ["failure", "failed", "error"]
+deploy_transition = "(?i)^deploy$"   # Jira transition that starts a deploy
+reset_transition = "(?i)^back$"      # applied first when deploy is not available; "" = none
+max_commits = 50
+
+[[deploy.environments]]
+name = "dev"
+label = "DEV"
+jql = 'project = PROJ AND issuetype = Deployment AND summary ~ "APP_DEV"'
+auto = true
+transition_fields = { customfield_10004 = { value = "app-dev" } }   # sent with the deploy transition
+
+[[deploy.environments]]
+name = "test"
+label = "TEST"
+jql = 'project = PROJ AND issuetype = Deployment AND summary ~ "APP_TEST"'
+auto = false
+transition_fields = { customfield_10004 = { value = "app-test" } }
+
+# Optional: read-only Jenkins watcher (needs radar with `jenkins job` and `jenkins log`).
+# ted never triggers, stops or parameterizes a build. The first check only records the
+# current state, so starting ted does not flood you with notifications.
+[jenkins]
+enabled = false
+interval_seconds = 120
+jobs = ["team/service-a", "team/service-b"]   # full job names; a folder watches the jobs directly in it
+notify_failure = true     # build failed or became unstable
+notify_recovery = true    # a failing job is green again
+notify_success = false    # every successful build
+log_lines = 60            # console lines kept for a failed build
+keep_builds = 10

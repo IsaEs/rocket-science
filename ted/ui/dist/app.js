@@ -55,10 +55,12 @@ function duration(minutes) {
         return `${rest}dk`;
     return rest === 0 ? `${hours}s` : `${hours}s ${rest}dk`;
 }
-function localDay() {
-    const now = new Date();
+function dayOf(date) {
     const pad = (n) => String(n).padStart(2, "0");
-    return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+function localDay() {
+    return dayOf(new Date());
 }
 const view = document.getElementById("view");
 const statusLine = document.getElementById("status");
@@ -69,7 +71,9 @@ function showError(target, error) {
 }
 // ---------- Issues ----------
 let tasks = [];
+let triage = null;
 let selectedKey = "";
+const ISSUES_CACHE = "ted.issues.cache";
 async function renderIssues() {
     const filter = h("input", { class: "grow", type: "search", placeholder: "Filtrele (anahtar, başlık, durum)" });
     const refresh = h("button", { type: "button", textContent: "Yenile" });
@@ -82,7 +86,8 @@ async function renderIssues() {
     sort.value = localStorage.getItem("ted.issues.sort") ?? "status";
     const list = h("div", { class: "list" }, h("p", { class: "muted", textContent: "Yükleniyor…" }));
     const panel = h("div", { class: "panel" }, h("p", { class: "muted", textContent: "Detay için bir işe tıklayın." }));
-    view.replaceChildren(h("div", { class: "bar" }, filter, sort, refresh), h("div", { class: "split" }, list, panel));
+    const note = h("span", { class: "muted" });
+    view.replaceChildren(h("div", { class: "bar" }, filter, sort, refresh, note), h("div", { class: "split" }, list, panel));
     const draw = () => {
         const q = filter.value.trim().toLowerCase();
         const shown = sortTasks(tasks.filter((t) => !q || [t.key, t.summary, t.status, t.issue_type].some((v) => v.toLowerCase().includes(q))), sort.value);
@@ -91,7 +96,7 @@ async function renderIssues() {
             return;
         }
         list.replaceChildren(...shown.map((t) => {
-            const row = h("div", { class: `row${t.key === selectedKey ? " selected" : ""}`, tabIndex: 0 }, h("span", { class: "key", textContent: t.key }), h("span", { class: `type ${typeClass(t.issue_type)}`, textContent: t.issue_type || "-", title: t.issue_type }), h("span", { class: "summary", textContent: t.summary || "(başlık yok)" }), pill(t.status, t.status_category), t.children.length > 0 &&
+            const row = h("div", { class: `row${t.key === selectedKey ? " selected" : ""}`, tabIndex: 0 }, h("span", { class: "key", textContent: t.key }), h("span", { class: `type ${typeClass(t.issue_type)}`, textContent: t.issue_type || "-", title: t.issue_type }), h("span", { class: "summary", textContent: t.summary || "(başlık yok)" }), pill(t.status, t.status_category), scoreBadge(t.key), t.children.length > 0 &&
                 h("span", {
                     class: "sub",
                     textContent: t.children.map((c) => `${c.key} · ${c.status}`).join("   "),
@@ -109,26 +114,54 @@ async function renderIssues() {
             return row;
         }));
     };
-    const load = async () => {
+    // The last list is shown at once (memory, then this browser's copy); the daemon's cached
+    // or live lookup follows and replaces it.
+    const load = async (fresh = false) => {
         refresh.disabled = true;
+        note.textContent = tasks.length > 0 ? "Güncelleniyor…" : "";
         try {
-            tasks = (await api("/issues")).tasks;
+            const got = await api(fresh ? "/issues?refresh=1" : "/issues");
+            tasks = got.tasks;
+            triage = got.triage ?? null;
+            localStorage.setItem(ISSUES_CACHE, JSON.stringify({ tasks }));
             draw();
+            note.textContent = `Güncellendi ${new Date().toTimeString().slice(0, 5)}`;
         }
         catch (error) {
-            showError(list, error);
+            if (tasks.length === 0)
+                showError(list, error);
+            else
+                note.textContent = `Güncellenemedi: ${error instanceof Error ? error.message : String(error)}`;
         }
         finally {
             refresh.disabled = false;
         }
     };
+    if (tasks.length === 0) {
+        try {
+            tasks = JSON.parse(localStorage.getItem(ISSUES_CACHE) ?? "{}").tasks ?? [];
+        }
+        catch {
+            tasks = [];
+        }
+    }
+    if (tasks.length > 0)
+        draw();
     filter.addEventListener("input", draw);
     sort.addEventListener("change", () => {
         localStorage.setItem("ted.issues.sort", sort.value);
         draw();
     });
-    refresh.addEventListener("click", () => void load());
+    refresh.addEventListener("click", () => void load(true));
     await load();
+}
+// Score from the last agent triage run (`ted triage submit`), if any.
+function scoreBadge(key) {
+    const s = triage?.items[key];
+    if (!s)
+        return false;
+    const level = s.score >= 85 ? "ok" : s.score >= 70 ? "mid" : s.score >= 50 ? "warn" : "bad";
+    return h("span", { class: `score ${level}`, textContent: `${s.score} · ${s.readiness}`, title: s.missing.join("\n") || s.note });
 }
 function typeClass(issueType) {
     const t = issueType.toLowerCase();
@@ -158,20 +191,108 @@ function sortTasks(items, by) {
     };
     return [...items].sort(compare[by] ?? compare.status);
 }
-async function showDetail(panel, task) {
-    panel.replaceChildren(h("p", { class: "muted", textContent: `${task.key} yükleniyor…` }));
+function devStatusKind(status) {
+    return status === "MERGED" ? "done" : status === "DECLINED" ? "failed" : "indeterminate";
+}
+// Development done for a task (and its sub-tasks): the linked pull requests in any state,
+// each opening the same file diff as the PR screen.
+async function loadDev(box, task) {
+    box.replaceChildren(h("p", { class: "muted", textContent: "Geliştirme yükleniyor…" }));
+    try {
+        const keys = task.children.map((c) => c.key).join(",");
+        const report = await api(`/issues/${encodeURIComponent(task.key)}/dev${keys ? `?with=${encodeURIComponent(keys)}` : ""}`);
+        if (report.prs.length === 0) {
+            box.replaceChildren(h("p", { class: "muted", textContent: "Bu işe bağlı PR yok; geliştirme yapılmamış olabilir." }), ...report.warnings.map((w) => h("p", { class: "warn", textContent: w })));
+            return;
+        }
+        box.replaceChildren(...report.prs.map((p) => {
+            const diffBox = h("div", { class: "prdiff" });
+            diffBox.hidden = true;
+            const open = h("button", { type: "button", textContent: "Farkı göster", disabled: !p.can_diff });
+            if (!p.can_diff)
+                open.title = "Bitbucket adresi çözülemedi";
+            let loaded = false;
+            open.addEventListener("click", () => {
+                diffBox.hidden = !diffBox.hidden;
+                open.textContent = diffBox.hidden ? "Farkı göster" : "Farkı gizle";
+                if (!diffBox.hidden && !loaded) {
+                    loaded = true;
+                    diffBox.replaceChildren(h("p", { class: "muted", textContent: "Diff yükleniyor…" }));
+                    void loadDiff(`/prs/${encodeURIComponent(p.project)}/${encodeURIComponent(p.repo)}/${p.id}`, diffBox);
+                }
+            });
+            return h("div", { class: "devpr" }, h("div", { class: "bar" }, pill(p.status, devStatusKind(p.status)), h("span", { class: "key", textContent: `${p.repo || "-"} #${p.id}` }), h("span", { class: "grow", textContent: p.title }), open), h("div", { class: "meta" }, h("span", { class: "mono", textContent: `${p.from || "?"} → ${p.to || "?"}` }), p.author && h("span", { textContent: p.author }), p.updated && h("span", { textContent: p.updated.slice(0, 16).replace("T", " ") }), h("span", { textContent: p.issues.join(", ") }), p.url && h("a", { href: p.url, target: "_blank", rel: "noreferrer", textContent: "Bitbucket'ta aç" })), diffBox);
+        }), ...report.warnings.map((w) => h("p", { class: "warn", textContent: w })));
+    }
+    catch (error) {
+        showError(box, error);
+    }
+}
+function triageBlock(key) {
+    const s = triage?.items[key];
+    if (!s)
+        return [];
+    const when = (triage?.submitted_at ?? "").slice(0, 16).replace("T", " ");
+    return [
+        h("h3", { textContent: "Puanlama" }),
+        h("div", { class: "meta" }, scoreBadge(key), h("span", { class: "muted", textContent: `run ${triage?.run} · ${when}` })),
+        s.note && h("p", { textContent: s.note }),
+        s.missing.length > 0 && h("ul", {}, ...s.missing.map((m) => h("li", { textContent: m }))),
+        s.escapes.length > 0 && h("p", { class: "muted", textContent: "Analizden kaçanlar:" }),
+        s.escapes.length > 0 && h("ul", {}, ...s.escapes.map((m) => h("li", { textContent: m }))),
+    ];
+}
+async function showDetail(panel, task, back) {
+    // What the list already knows is shown immediately; Jira's full detail fills in below.
+    const backLink = back ? h("button", { type: "button", textContent: `← ${back.key}` }) : null;
+    backLink?.addEventListener("click", () => void showDetail(panel, back));
+    const head = [
+        ...(backLink ? [backLink] : []),
+        h("div", { class: "meta" }, h("span", { textContent: task.key }), h("span", { textContent: task.issue_type })),
+        h("h2", { textContent: task.summary }),
+        h("div", { class: "meta" }, pill(task.status, task.status_category), task.priority && h("span", { textContent: `Öncelik: ${task.priority}` })),
+    ];
+    const devBox = h("div");
+    const body = h("div", {}, h("p", { class: "muted", textContent: `${task.key} ayrıntıları yükleniyor…` }));
+    panel.replaceChildren(...head, h("h3", { textContent: "Geliştirme" }), devBox, body);
+    void loadDev(devBox, task);
     try {
         const d = await api(`/issues/${encodeURIComponent(task.key)}`);
+        if (selectedKey !== (back ?? task).key)
+            return;
         const mine = new Set(task.children.map((c) => c.key));
-        panel.replaceChildren(...compact([
-            h("div", { class: "meta" }, h("span", { textContent: d.key }), h("span", { textContent: task.issue_type })),
-            h("h2", { textContent: d.summary ?? "" }),
-            h("div", { class: "meta" }, pill(d.status, d.status_category ?? ""), d.priority && h("span", { textContent: `Öncelik: ${d.priority}` }), d.assignee && h("span", { textContent: `Atanan: ${d.assignee}` }), d.updated && h("span", { textContent: `Güncellendi: ${d.updated.slice(0, 16).replace("T", " ")}` })),
+        const workBox = h("div");
+        void drawWork(task.key, workBox);
+        body.replaceChildren(...compact([
+            h("div", { class: "meta" }, d.assignee && h("span", { textContent: `Atanan: ${d.assignee}` }), d.updated && h("span", { textContent: `Güncellendi: ${d.updated.slice(0, 16).replace("T", " ")}` })),
             d.parent &&
                 h("p", { class: "muted", textContent: `Üst iş: ${d.parent.key} ${d.parent.summary ?? ""} (${d.parent.status ?? "-"})` }),
+            ...triageBlock(task.key),
             d.subtasks.length > 0 && h("h3", { textContent: "Alt görevler" }),
             d.subtasks.length > 0 &&
-                h("table", {}, ...d.subtasks.map((s) => h("tr", {}, h("td", { class: "key", textContent: s.key + (mine.has(s.key) ? " ★" : "") }), h("td", { textContent: s.summary ?? "" }), h("td", {}, pill(s.status))))),
+                h("table", {}, ...d.subtasks.map((s) => {
+                    const row = h("tr", { class: "clickable", tabIndex: 0, title: "Ayrıntıyı ve PR'ları aç" }, h("td", { class: "key", textContent: s.key + (mine.has(s.key) ? " ★" : "") }), h("td", { textContent: s.summary ?? "" }), h("td", {}, pill(s.status)));
+                    const open = () => {
+                        const sub = {
+                            key: s.key,
+                            summary: s.summary ?? "",
+                            status: s.status ?? "",
+                            status_category: "",
+                            issue_type: "Alt görev",
+                            priority: "",
+                            updated: "",
+                            children: [],
+                        };
+                        void showDetail(panel, sub, task);
+                    };
+                    row.addEventListener("click", open);
+                    row.addEventListener("keydown", (e) => {
+                        if (e.key === "Enter")
+                            open();
+                    });
+                    return row;
+                })),
+            workBox,
             h("h3", { textContent: "Açıklama" }),
             wikiBlock(d.description, "Açıklama yok."),
             d.comments.length > 0 && h("h3", { textContent: "Son yorumlar" }),
@@ -179,19 +300,306 @@ async function showDetail(panel, task) {
         ]));
     }
     catch (error) {
-        showError(panel, error);
+        showError(body, error);
+    }
+}
+const PACKAGE_STATUSES = [["todo", "Yapılacak"], ["doing", "Sürüyor"], ["done", "Bitti"], ["blocked", "Engelli"]];
+/// Plan, work packages and agent sessions of a story (recorded with `ted work ...`).
+async function drawWork(key, box) {
+    try {
+        const { work, plan, events } = await api(`/work/${encodeURIComponent(key)}`);
+        const msg = h("div");
+        const note = h("input", { type: "text", placeholder: "Not ekle…", ariaLabel: "Not" });
+        const addNote = h("button", { type: "button", textContent: "Ekle" });
+        addNote.addEventListener("click", async () => {
+            if (!note.value.trim())
+                return;
+            addNote.disabled = true;
+            try {
+                await api(`/work/${encodeURIComponent(key)}/notes`, { method: "POST", body: JSON.stringify({ text: note.value }) });
+                await drawWork(key, box);
+            }
+            catch (e) {
+                showError(msg, e);
+                addNote.disabled = false;
+            }
+        });
+        box.replaceChildren(h("h3", { textContent: "Çalışma" }), ...(plan ? [h("details", {}, h("summary", { textContent: `Plan${work.plan_updated_at ? ` (${work.plan_updated_at.slice(0, 16).replace("T", " ")})` : ""}` }), h("pre", { class: "mono", textContent: plan }))] : []), ...(work.packages.length
+            ? [
+                h("table", {}, ...work.packages.map((p) => {
+                    const sel = h("select", { ariaLabel: "Durum" }, ...PACKAGE_STATUSES.map(([v, l]) => h("option", { value: v, textContent: l, selected: v === p.status })));
+                    sel.addEventListener("change", () => {
+                        api(`/work/${encodeURIComponent(key)}/packages/${encodeURIComponent(p.id)}`, { method: "POST", body: JSON.stringify({ status: sel.value }) }).catch((e) => showError(msg, e));
+                    });
+                    return h("tr", {}, h("td", { class: "key", textContent: p.id }), h("td", { textContent: p.title + (p.repo ? ` (${p.repo}${p.branch ? `:${p.branch}` : ""})` : "") }), h("td", {}, sel), h("td", {}, p.pr_url ? h("a", { href: p.pr_url, target: "_blank", rel: "noreferrer", textContent: "PR" }) : null));
+                })),
+            ]
+            : []), ...(work.sessions.length
+            ? [
+                h("h4", { textContent: "Ajan oturumları" }),
+                h("table", {}, ...work.sessions.map((s) => h("tr", {}, h("td", { textContent: s.agent }), h("td", {}, s.url ? h("a", { href: s.url, target: "_blank", rel: "noreferrer", textContent: s.external_id || "oturum" }) : h("span", { textContent: s.external_id })), h("td", { textContent: s.package }), h("td", { class: "muted", textContent: `${s.started_at.slice(0, 16).replace("T", " ")}${s.ended_at ? ` → ${s.ended_at.slice(11, 16)}` : " (sürüyor)"}` }), h("td", { textContent: s.note })))),
+            ]
+            : []), h("h4", { textContent: "Zaman çizelgesi" }), h("div", { class: "bar" }, note, addNote), ...(events.length
+            ? [h("table", {}, ...[...events].reverse().map((e) => h("tr", {}, h("td", { class: "muted", textContent: e.at.slice(0, 16).replace("T", " ") }), h("td", { textContent: e.kind }), h("td", { textContent: e.text }))))]
+            : []), msg);
+    }
+    catch (error) {
+        showError(box, error);
     }
 }
 // ---------- Worklog ----------
 let worklogDay = localDay();
+const TIMER_KEY = "ted.timer";
+const POMODORO_CHOICES = [15, 20, 25, 30, 45];
+const WORK_START_HOUR = 8;
+const WORK_END_HOUR = 17;
+function loadTimer() {
+    const fresh = { key: "", mode: "pomodoro", minutes: 25, clock: { start: null, acc: 0, began: null } };
+    try {
+        const saved = JSON.parse(localStorage.getItem(TIMER_KEY) ?? "null");
+        return saved ? { ...fresh, ...saved, clock: { ...fresh.clock, ...saved.clock } } : fresh;
+    }
+    catch {
+        return fresh;
+    }
+}
+let timer = loadTimer();
+let timerMessage = null;
+let timerClock = null;
+let timerRedraw = null;
+let sessionsRefresh = null;
+let knownKeys = [];
+let draftApi = null;
+const saveTimer = () => localStorage.setItem(TIMER_KEY, JSON.stringify(timer));
+const elapsedSec = (c) => c.acc + (c.start === null ? 0 : Math.max(0, (Date.now() - c.start) / 1000));
+const clockText = (sec) => {
+    const whole = Math.max(0, Math.floor(sec));
+    const pad = (n) => String(n).padStart(2, "0");
+    return whole >= 3600 ? `${Math.floor(whole / 3600)}:${pad(Math.floor(whole / 60) % 60)}:${pad(whole % 60)}` : `${pad(Math.floor(whole / 60))}:${pad(whole % 60)}`;
+};
+const shownSec = () => (timer.mode === "pomodoro" ? timer.minutes * 60 - elapsedSec(timer.clock) : elapsedSec(timer.clock));
+const timerIdle = () => timer.clock.start === null && timer.clock.acc === 0;
+function resetClock() {
+    timer.clock = { start: null, acc: 0, began: null };
+    saveTimer();
+}
+async function recordTimer(sec) {
+    const began = timer.clock.began ?? Date.now() - sec * 1000;
+    const key = timer.key;
+    const kind = timer.mode;
+    const date = dayOf(new Date(began));
+    resetClock();
+    try {
+        await api(`/sessions/${date}`, {
+            method: "POST",
+            body: JSON.stringify({ key, kind, started_at: new Date(began).toISOString(), duration_sec: Math.max(1, Math.round(sec)) }),
+        });
+        timerMessage = { text: `${key}: ${duration(Math.max(1, Math.round(sec / 60)))} kaydedildi.`, kind: "ok" };
+    }
+    catch (error) {
+        timerMessage = { text: `Oturum kaydedilemedi: ${error.message}`, kind: "error" };
+    }
+    timerRedraw?.();
+    sessionsRefresh?.();
+}
+// One ticker for the whole page: the timer keeps running while other tabs are open.
+setInterval(() => {
+    const c = timer.clock;
+    if (c.start === null)
+        return;
+    if (timer.mode === "pomodoro" && elapsedSec(c) >= timer.minutes * 60) {
+        c.acc = timer.minutes * 60;
+        c.start = null;
+        saveTimer();
+        document.title = "✔ TED";
+        void recordTimer(timer.minutes * 60);
+        return;
+    }
+    if (timerClock && document.contains(timerClock))
+        timerClock.textContent = clockText(shownSec());
+}, 1000);
+function drawTimer(host) {
+    const keyInput = h("input", { class: "key-input", placeholder: "PROJ-123", value: timer.key, size: 14 });
+    keyInput.setAttribute("list", "wl-keys");
+    keyInput.addEventListener("change", () => {
+        timer.key = keyInput.value.trim().toUpperCase();
+        saveTimer();
+    });
+    const keys = h("datalist", { id: "wl-keys" }, ...knownKeys.map((k) => h("option", { value: k, label: titled(k) })));
+    const picked = h("div", { class: "muted small", textContent: summaries.get(timer.key) ?? "" });
+    keyInput.addEventListener("input", () => {
+        picked.textContent = summaries.get(keyInput.value.trim().toUpperCase()) ?? "";
+    });
+    const clock = h("div", { class: "clock", textContent: clockText(shownSec()) });
+    timerClock = clock;
+    const running = timer.clock.start !== null;
+    const modeButton = (mode, label) => {
+        const b = h("button", { type: "button", class: `chip ${timer.mode === mode ? "on" : ""}`, textContent: label, disabled: !timerIdle() && timer.mode !== mode });
+        b.addEventListener("click", () => {
+            timer.mode = mode;
+            saveTimer();
+            drawTimer(host);
+        });
+        return b;
+    };
+    const start = h("button", { type: "button", class: "primary", textContent: running ? "Duraklat" : timerIdle() ? "Başlat" : "Devam" });
+    start.addEventListener("click", () => {
+        const c = timer.clock;
+        if (running) {
+            c.acc = elapsedSec(c);
+            c.start = null;
+        }
+        else {
+            timer.key = keyInput.value.trim().toUpperCase();
+            if (!/^[A-Z][A-Z0-9]*-\d+$/.test(timer.key)) {
+                timerMessage = { text: "Önce geçerli bir Jira anahtarı girin.", kind: "error" };
+                drawTimer(host);
+                return;
+            }
+            c.start = Date.now();
+            c.began ?? (c.began = c.start);
+            timerMessage = null;
+            document.title = "TED";
+        }
+        saveTimer();
+        drawTimer(host);
+    });
+    const record = h("button", { type: "button", textContent: "Bitir ve kaydet", disabled: elapsedSec(timer.clock) < 1 });
+    record.addEventListener("click", () => {
+        const sec = elapsedSec(timer.clock);
+        timer.clock.acc = sec;
+        timer.clock.start = null;
+        void recordTimer(sec);
+    });
+    const reset = h("button", { type: "button", textContent: "Sıfırla", disabled: timerIdle() });
+    reset.addEventListener("click", () => {
+        resetClock();
+        drawTimer(host);
+    });
+    const durations = timer.mode === "pomodoro"
+        ? h("div", { class: "bar" }, ...POMODORO_CHOICES.map((m) => {
+            const b = h("button", { type: "button", class: `chip ${timer.minutes === m ? "on" : ""}`, textContent: `${m}dk`, disabled: !timerIdle() });
+            b.addEventListener("click", () => {
+                timer.minutes = m;
+                saveTimer();
+                drawTimer(host);
+            });
+            return b;
+        }))
+        : null;
+    host.replaceChildren(h("h3", { textContent: "Zamanlayıcı" }), h("div", { class: "bar" }, keyInput, keys), picked, h("div", { class: "bar" }, modeButton("pomodoro", "Pomodoro"), modeButton("stopwatch", "Kronometre")), clock, ...compact([durations]), h("div", { class: "bar" }, start, record, reset), ...compact([timerMessage ? h("p", { class: timerMessage.kind, textContent: timerMessage.text }) : null]));
+}
+function css(el, text) {
+    el.style.cssText = text;
+    return el;
+}
+const summaries = new Map();
+const titled = (key) => (summaries.get(key) ? `${key} · ${summaries.get(key)}` : key);
+function drawTimeline(host, sessions, logged) {
+    const spans = sessions.map((s) => {
+        const from = new Date(s.started_at);
+        const startMin = from.getHours() * 60 + from.getMinutes();
+        return { s, startMin, endMin: Math.min(1440, startMin + Math.max(s.duration_sec / 60, 4)) };
+    });
+    const jira = logged.flatMap((l) => (l.start_minute === null ? [] : [{ l, startMin: l.start_minute, endMin: Math.min(1440, l.start_minute + Math.max(l.minutes, 4)) }]));
+    const all = [...spans, ...jira];
+    const lo = Math.floor(Math.min(WORK_START_HOUR * 60, ...all.map((x) => x.startMin)) / 60) * 60;
+    const hi = Math.ceil(Math.max(WORK_END_HOUR * 60, ...all.map((x) => x.endMin)) / 60) * 60;
+    const pct = (min) => `${((min - lo) / (hi - lo)) * 100}%`;
+    const width = (from, to) => `${(((to - from) / (hi - lo)) * 100).toFixed(2)}%`;
+    const track = h("div", { class: "track" });
+    for (let m = lo; m <= hi; m += 60) {
+        track.append(css(h("span", { class: "tick", textContent: String(m / 60).padStart(2, "0") }), `left:${pct(m)}`));
+    }
+    const jiraLane = h("div", { class: "lane" });
+    for (const { l, startMin, endMin } of jira) {
+        jiraLane.append(css(h("div", { class: "blk jira", title: `${l.key}${l.summary ? ` · ${l.summary}` : ""} · ${duration(l.minutes)}${l.comment ? `\n${l.comment}` : ""}` }), `left:${pct(startMin)};width:${width(startMin, endMin)}`));
+    }
+    const lane = h("div", { class: "lane" });
+    for (const { s, startMin, endMin } of spans) {
+        lane.append(css(h("div", {
+            class: `blk ${s.kind}${s.applied ? " applied" : ""}`,
+            title: `${titled(s.key)} · ${new Date(s.started_at).toTimeString().slice(0, 5)} · ${duration(Math.round(s.duration_sec / 60))}`,
+        }), `left:${pct(startMin)};width:${width(startMin, endMin)}`));
+    }
+    const total = sessions.reduce((n, s) => n + s.duration_sec, 0);
+    host.replaceChildren(h("h3", { textContent: "Gün çizelgesi" }), h("div", { class: "muted small", textContent: "Jira'da girilmiş" }), jiraLane, h("div", { class: "muted small", textContent: "Zamanlayıcı" }), lane, track, h("p", { class: "muted small", textContent: sessions.length === 0 ? "Bu gün kayıtlı oturum yok." : `${sessions.length} oturum · ${duration(Math.round(total / 60))}` }));
+}
+function drawLogged(host, logged, error) {
+    const total = (logged ?? []).reduce((n, l) => n + l.minutes, 0);
+    host.replaceChildren(h("h3", { textContent: logged ? `Jira'da girilmiş · ${duration(total)}` : "Jira'da girilmiş" }), ...(error ? [h("p", { class: "warn small", textContent: error })] : []), ...(logged && logged.length === 0 && !error ? [h("p", { class: "muted small", textContent: "Bu gün için kayıt yok." })] : []), ...(logged ?? []).map((l) => h("div", { class: "srow" }, h("span", { class: "key", textContent: l.key }), h("span", { class: "grow small", textContent: l.summary || summaries.get(l.key) || l.comment }), h("span", { class: "muted small nowrap", textContent: `${l.start_minute === null ? "" : `${String(Math.floor(l.start_minute / 60)).padStart(2, "0")}:${String(l.start_minute % 60).padStart(2, "0")} · `}${duration(l.minutes)}` }))));
+}
+function drawSessions(host, sessions, reload) {
+    const message = h("p", { class: "small" });
+    const rows = sessions.map((s) => {
+        const from = new Date(s.started_at);
+        const to = new Date(from.getTime() + s.duration_sec * 1000);
+        const hhmm = (d) => d.toTimeString().slice(0, 5);
+        const add = h("button", { type: "button", class: "small-btn", textContent: s.applied ? "Eklendi" : "Taslağa ekle", disabled: s.applied });
+        add.addEventListener("click", async () => {
+            if (!draftApi || draftApi.date !== worklogDay) {
+                message.className = "error small";
+                message.textContent = "Önce bu gün için taslak hazırlayın.";
+                return;
+            }
+            add.disabled = true;
+            try {
+                await draftApi.add(s.key, Math.max(1, Math.round(s.duration_sec / 60)));
+                await api(`/sessions/${worklogDay}/${s.id}/apply`, { method: "POST" });
+                reload();
+            }
+            catch (error) {
+                message.className = "error small";
+                message.textContent = String(error.message);
+                add.disabled = false;
+            }
+        });
+        const del = h("button", { type: "button", class: "ghost", textContent: "×", title: "Oturumu sil" });
+        del.addEventListener("click", async () => {
+            del.disabled = true;
+            try {
+                await api(`/sessions/${worklogDay}/${s.id}`, { method: "DELETE" });
+                reload();
+            }
+            catch (error) {
+                message.className = "error small";
+                message.textContent = String(error.message);
+                del.disabled = false;
+            }
+        });
+        return h("div", { class: "srow" }, h("span", { class: `dot ${s.kind}` }), h("span", { class: "key", textContent: s.key, title: titled(s.key) }), h("span", { class: "muted small", textContent: `${summaries.get(s.key) ? `${summaries.get(s.key)} · ` : ""}${hhmm(from)}–${hhmm(to)} · ${duration(Math.max(1, Math.round(s.duration_sec / 60)))}` }), add, del);
+    });
+    host.replaceChildren(h("h3", { textContent: "Oturumlar" }), ...(rows.length ? rows : [h("p", { class: "muted small", textContent: "Henüz oturum yok." })]), message);
+}
 async function renderWorklog() {
+    draftApi = null;
+    const goto = (date) => {
+        worklogDay = date || localDay();
+        void renderWorklog();
+    };
+    const shift = (days) => {
+        const d = new Date(`${worklogDay}T12:00:00`);
+        d.setDate(d.getDate() + days);
+        goto(dayOf(d));
+    };
     const day = h("input", { type: "date", value: worklogDay });
-    const body = h("div", {}, h("p", { class: "muted", textContent: "Yükleniyor…" }));
+    day.addEventListener("change", () => goto(day.value));
+    const prev = h("button", { type: "button", textContent: "‹", title: "Önceki gün" });
+    prev.addEventListener("click", () => shift(-1));
+    const next = h("button", { type: "button", textContent: "›", title: "Sonraki gün" });
+    next.addEventListener("click", () => shift(1));
+    const today = h("button", { type: "button", textContent: "Bugün", disabled: worklogDay === localDay() });
+    today.addEventListener("click", () => goto(localDay()));
+    const body = h("div", { class: "wl-main" }, h("p", { class: "muted", textContent: "Yükleniyor…" }));
+    const timerHost = h("section", { class: "card" });
+    const timelineHost = h("section", { class: "card" });
+    const loggedHost = h("section", { class: "card" });
+    const sessionsHost = h("section", { class: "card" });
     const settings = await api("/settings").catch(() => null);
     const toggles = [];
     if (settings) {
         const toggle = (name, label) => {
-            const box = h("input", { type: "checkbox", checked: settings[name] });
+            const box = h("input", { type: "checkbox", checked: Boolean(settings[name]) });
             box.addEventListener("change", async () => {
                 box.disabled = true;
                 try {
@@ -199,7 +607,7 @@ async function renderWorklog() {
                     void refreshStatus();
                 }
                 catch (error) {
-                    box.checked = settings[name];
+                    box.checked = Boolean(settings[name]);
                     showError(body, error);
                 }
                 box.disabled = false;
@@ -209,11 +617,52 @@ async function renderWorklog() {
         toggle("auto_send", `${statusCache?.run_at ?? ""}'da otomatik gönder`);
         toggle("notify", "Bildirim göster");
     }
-    view.replaceChildren(h("div", { class: "bar" }, h("label", { textContent: "Gün " }, day), h("span", { class: "grow" }), ...toggles), body);
-    day.addEventListener("change", () => {
-        worklogDay = day.value || localDay();
-        void loadDraft(body);
-    });
+    view.replaceChildren(h("div", { class: "bar" }, prev, day, next, today, h("span", { class: "grow" }), ...toggles), h("div", { class: "wl" }, h("aside", { class: "wl-side" }, timerHost, timelineHost, loggedHost, sessionsHost), body));
+    let logged = [];
+    let sessions = [];
+    const redrawDay = () => {
+        drawTimeline(timelineHost, sessions, logged);
+        drawSessions(sessionsHost, sessions, () => void reload());
+    };
+    const reload = async () => {
+        try {
+            sessions = (await api(`/sessions/${worklogDay}`)).sessions;
+            redrawDay();
+        }
+        catch (error) {
+            showError(sessionsHost, error);
+        }
+    };
+    drawLogged(loggedHost, null, null);
+    void api(`/worklog/${worklogDay}/logged`)
+        .then((data) => {
+        logged = data.logged;
+        for (const l of logged)
+            if (l.summary)
+                summaries.set(l.key, l.summary);
+        drawLogged(loggedHost, logged, null);
+        redrawDay();
+    })
+        .catch((error) => drawLogged(loggedHost, [], `Jira kayıtları okunamadı: ${error.message}`));
+    timerRedraw = () => drawTimer(timerHost);
+    sessionsRefresh = () => void reload();
+    drawTimer(timerHost);
+    void reload();
+    if (knownKeys.length === 0) {
+        void api("/issues")
+            .then(({ tasks }) => {
+            for (const t of tasks) {
+                summaries.set(t.key, t.summary);
+                for (const c of t.children)
+                    summaries.set(c.key, c.summary);
+            }
+            knownKeys = [...summaries.keys()];
+            redrawDay();
+            if (document.contains(timerHost) && timerIdle())
+                drawTimer(timerHost);
+        })
+            .catch(() => undefined);
+    }
     await loadDraft(body);
 }
 async function loadDraft(body) {
@@ -222,6 +671,7 @@ async function loadDraft(body) {
     }
     catch (error) {
         if (error instanceof ApiError && error.status === 404) {
+            draftApi = null;
             const prepare = h("button", { type: "button", class: "primary", textContent: "Taslak hazırla" });
             prepare.addEventListener("click", () => void prepareDraft(body, prepare));
             body.replaceChildren(h("p", { class: "muted", textContent: "Bu gün için taslak yok." }), prepare);
@@ -274,6 +724,9 @@ function drawDraft(body, draft) {
         minutes.addEventListener("input", updateTotal);
         tbody.append(tr);
     };
+    for (const e of draft.entries)
+        if (e.summary)
+            summaries.set(e.key, e.summary);
     draft.entries.forEach(addRow);
     const newKey = h("input", { placeholder: "PROJ-123", size: 12 });
     const add = h("button", { type: "button", textContent: "Satır ekle" });
@@ -335,6 +788,23 @@ function drawDraft(body, draft) {
         }
     });
     rebuild.addEventListener("click", () => void prepareDraft(body, rebuild));
+    // Lets a tracked timer session add its minutes to this draft.
+    draftApi = {
+        date: draft.date,
+        add: async (key, minutes) => {
+            const existing = rows.find((r) => !r.removed && r.entry.key === key);
+            if (existing) {
+                if (existing.entry.status === "sent")
+                    throw new Error(`${key} zaten gönderilmiş, satır kilitli.`);
+                existing.minutes.value = String((Number(existing.minutes.value) || 0) + minutes);
+            }
+            else {
+                addRow({ key, summary: "", minutes, comment: "", commits: 0, from_jira: false, status: "draft" });
+            }
+            updateTotal();
+            drawDraft(body, await persist());
+        },
+    };
     body.replaceChildren(h("p", { class: "muted", textContent: `Hazırlandı: ${draft.prepared_at.slice(0, 16).replace("T", " ")} · daha önce girilmiş: ${duration(draft.already_logged_minutes)}` }), ...draft.warnings.map((w) => h("p", { class: "warn", textContent: w })), h("table", {}, h("thead", {}, h("tr", {}, ...["İş", "Başlık", "Dakika", "Açıklama", "Durum", ""].map((t) => h("th", { textContent: t })))), tbody), h("div", { class: "bar" }, newKey, add), h("div", { class: "bar" }, total, h("span", { class: "grow" }), rebuild, save, send), message);
     updateTotal();
 }
@@ -361,22 +831,61 @@ async function renderLive() {
             button.disabled = false;
         }
     };
+    let check = await api("/releases/check").catch(() => null);
+    let current = null;
+    const checkButton = h("button", { type: "button", textContent: "Güncelliği kontrol et" });
+    checkButton.addEventListener("click", async () => {
+        checkButton.disabled = true;
+        checkButton.textContent = "Kontrol ediliyor…";
+        message.className = "";
+        message.textContent = "";
+        try {
+            check = await api("/releases/check", { method: "POST" });
+        }
+        catch (error) {
+            message.className = "error";
+            message.textContent = String(error.message);
+        }
+        checkButton.disabled = false;
+        checkButton.textContent = "Güncelliği kontrol et";
+        if (current)
+            draw(current);
+    });
+    const STATUS = {
+        current: ["güncel", "ok"],
+        outdated: ["yeni release var", "warn"],
+        not_found: ["branch bulunamadı", "bad"],
+        not_branch: ["branch değil, atlandı", "muted"],
+        no_repo: ["repo tanımsız", "muted"],
+        error: ["hata", "bad"],
+    };
+    const freshness = (service, reference) => {
+        const c = check?.services.find((s) => s.service === service);
+        if (!c)
+            return h("span", { class: "muted", textContent: "-" });
+        if (c.live !== reference)
+            return h("span", { class: "muted", textContent: "değişti, tekrar kontrol et" });
+        const [label, cls] = STATUS[c.status] ?? [c.status, "muted"];
+        const extra = c.status === "outdated" ? `: ${c.newer.join(", ")}${c.newer_count > c.newer.length ? ` (+${c.newer_count - c.newer.length})` : ""}` : "";
+        return h("span", { class: cls, textContent: label + extra, title: c.error ?? c.repo ?? "" });
+    };
     const draw = (live) => {
+        current = live;
         const rows = Object.entries(live.services).map(([service, reference]) => {
             const input = h("input", { class: "ref", value: reference, title: reference, ariaLabel: `${service} canlı sürümü` });
             const set = h("button", { type: "button", textContent: "Kaydet" });
             const remove = h("button", { type: "button", class: "ghost", textContent: "Sil" });
             set.addEventListener("click", () => void save(service, input.value.trim(), set));
             remove.addEventListener("click", () => void save(service, "", remove));
-            return h("tr", {}, h("td", { class: "key", textContent: service }), h("td", { class: "ref" }, input), h("td", { class: "actions" }, set, remove));
+            return h("tr", {}, h("td", { class: "key", textContent: service }), h("td", { class: "ref" }, input), h("td", {}, freshness(service, reference)), h("td", { class: "actions" }, set, remove));
         });
         const newService = h("input", { placeholder: "servis" });
         const newRef = h("input", { class: "grow ref", placeholder: "origin/release/…" });
         const add = h("button", { type: "button", textContent: "Ekle" });
         add.addEventListener("click", () => void save(newService.value.trim(), newRef.value.trim(), add));
-        body.replaceChildren(h("p", { class: "muted", textContent: `pist ve radar ile ortak liste: ${live.path}` }), rows.length === 0
+        body.replaceChildren(h("div", { class: "bar" }, h("span", { class: "muted grow", textContent: `pist ve radar ile ortak liste: ${live.path}` }), check && h("span", { class: "muted", textContent: `Son kontrol: ${check.checked_at.slice(0, 16).replace("T", " ")}` }), checkButton), rows.length === 0
             ? h("p", { class: "muted", textContent: "Liste boş." })
-            : h("table", { class: "live" }, h("thead", {}, h("tr", {}, ...["Servis", "Tag / branch", ""].map((t) => h("th", { textContent: t })))), h("tbody", {}, ...rows)), h("div", { class: "bar" }, newService, newRef, add), message);
+            : h("table", { class: "live" }, h("thead", {}, h("tr", {}, ...["Servis", "Tag / branch", "Güncellik", ""].map((t) => h("th", { textContent: t })))), h("tbody", {}, ...rows)), h("div", { class: "bar" }, newService, newRef, add), message);
     };
     try {
         draw(await api("/live"));
@@ -818,6 +1327,7 @@ async function drawDashboard(body) {
 }
 function fileBox(f, side, d, panel) {
     const g = f.git;
+    const readOnly = !!f.reference;
     const base = `/compare/git/${encodeURIComponent(d.service)}/${encodeURIComponent(d.comparison)}/${side}`;
     const act = async (body, button) => {
         button.disabled = true;
@@ -888,7 +1398,7 @@ function fileBox(f, side, d, panel) {
         }
         panel.replaceChildren(box);
     };
-    const buttons = g.root
+    const buttons = g.root && !readOnly
         ? h("div", { class: "bar inline" }, ...[
             ["Fetch", (b) => void act({ action: "fetch" }, b)],
             ["Branch değiştir", () => void dialog("checkout")],
@@ -900,11 +1410,25 @@ function fileBox(f, side, d, panel) {
             return b;
         }))
         : null;
-    return h("div", { class: "filebox" }, h("div", {}, h("b", { textContent: envLabel(cmp.overview, f.env) }), " ", f.format ? pill(f.format) : null, f.exists ? null : pill("dosya yok", "failed")), h("div", { class: "mono small path", textContent: f.path ?? "(yol tanımlı değil)", title: f.path ?? "" }), h("div", { class: "small" }, g.branch || g.commit ? `⎇ ${g.branch ?? "(detached)"}@${g.commit ?? "?"}` : "git deposu değil", g.ahead ? ` ↑${g.ahead}` : "", g.behind ? ` ↓${g.behind}` : "", g.dirty ? h("span", { class: "warn", textContent: " · commitlenmemiş değişiklik" }) : null), ...f.errors.map((e) => h("div", { class: "error small", textContent: e })), buttons);
+    const gitLine = h("div", { class: "small" });
+    const drawGit = (g) => {
+        gitLine.replaceChildren(g.branch || g.commit ? `⎇ ${g.branch ?? "(detached)"}@${g.commit ?? "?"}` : "git deposu değil", readOnly ? h("span", { class: "muted", textContent: " · git ref'inden okunur (salt okunur)" }) : "", g.ahead ? ` ↑${g.ahead}` : "", g.behind ? ` ↓${g.behind}` : "", g.dirty ? h("span", { class: "warn", textContent: " · commitlenmemiş değişiklik" }) : "");
+    };
+    drawGit(g);
+    // ahead/behind and "dirty" need git processes: fetch them after the diff is on screen.
+    if (g.root)
+        void api(`/compare/gitdetail/${encodeURIComponent(d.service)}/${encodeURIComponent(d.comparison)}/${side}`)
+            .then((full) => {
+            if (gitLine.isConnected)
+                drawGit(full);
+        })
+            .catch(() => { });
+    return h("div", { class: "filebox" }, h("div", {}, h("b", { textContent: envLabel(cmp.overview, f.env) }), " ", f.format ? pill(f.format) : null, f.exists ? null : pill("dosya yok", "failed")), h("div", { class: "mono small path", textContent: f.path ?? "(yol tanımlı değil)", title: f.path ?? "" }), gitLine, ...f.errors.map((e) => h("div", { class: "error small", textContent: e })), buttons);
 }
 async function drawDiff(body) {
+    // Only the pickers are needed here: the cheap index, not the whole overview.
     if (!cmp.overview)
-        cmp.overview = await api("/compare/overview");
+        cmp.overview = await api("/compare/index");
     const o = cmp.overview;
     if (!cmp.service)
         cmp.service = o.services[0]?.id ?? "";
@@ -995,7 +1519,7 @@ async function drawDiff(body) {
     };
     const drawRows = () => {
         if (cmp.mode === "line") {
-            table.replaceChildren(lineView(d));
+            table.replaceChildren(lineView(d, message, o));
             return;
         }
         const rows = d.rows.filter(matches);
@@ -1075,18 +1599,319 @@ async function drawDiff(body) {
     drawRows();
     content.replaceChildren(h("div", { class: "files" }, fileBox(d.left, "left", d, message), h("div", { class: "vs", textContent: "↔" }), fileBox(d.right, "right", d, message)), h("div", { class: "bar" }, filterChips, find, h("span", { class: "grow" }), modes), h("div", { class: "bar" }, bulk), message, table);
 }
-function lineView(d) {
-    const mark = (side) => {
-        const m = new Map();
-        for (const r of d.rows) {
-            const s = r[side];
-            if (s && r.status !== "same")
-                m.set(s.line, r.excluded_by ? "excluded" : r.status);
+const mergeDrafts = new Map();
+const items = (lines) => lines.map((x) => (x.src ? { s: x.src.s, i: x.src.i } : { t: x.t }));
+const sideDirty = (m, side) => JSON.stringify(items(m[side])) !== m.base[side];
+/** Aligned line diff: common prefix/suffix are trimmed, the middle uses an LCS table. Paired delete+add runs become "mod". */
+function alignLines(a, b) {
+    let p = 0;
+    while (p < a.length && p < b.length && a[p].k === b[p].k)
+        p++;
+    let q = 0;
+    while (q < a.length - p && q < b.length - p && a[a.length - 1 - q].k === b[b.length - 1 - q].k)
+        q++;
+    const n = a.length - p - q;
+    const m = b.length - p - q;
+    if (n * m > 6000000)
+        return null;
+    const w = m + 1;
+    const t = new Uint32Array((n + 1) * w);
+    for (let i = n - 1; i >= 0; i--)
+        for (let j = m - 1; j >= 0; j--)
+            t[i * w + j] = a[p + i].k === b[p + j].k ? t[(i + 1) * w + j + 1] + 1 : Math.max(t[(i + 1) * w + j], t[i * w + j + 1]);
+    const rows = [];
+    for (let i = 0; i < p; i++)
+        rows.push({ l: i, r: i, cls: "", h: -1 });
+    let i = 0;
+    let j = 0;
+    while (i < n || j < m) {
+        if (i < n && j < m && a[p + i].k === b[p + j].k) {
+            rows.push({ l: p + i, r: p + j, cls: "", h: -1 });
+            i++;
+            j++;
+            continue;
         }
-        return m;
+        const dels = [];
+        const adds = [];
+        while ((i < n || j < m) && !(i < n && j < m && a[p + i].k === b[p + j].k)) {
+            if (j >= m || (i < n && t[(i + 1) * w + j] >= t[i * w + j + 1]))
+                dels.push(p + i++);
+            else
+                adds.push(p + j++);
+        }
+        for (let k = 0; k < Math.max(dels.length, adds.length); k++)
+            rows.push({ l: dels[k] ?? null, r: adds[k] ?? null, cls: dels[k] != null && adds[k] != null ? "mod" : dels[k] != null ? "del" : "add", h: -1 });
+    }
+    for (let k = 0; k < q; k++)
+        rows.push({ l: a.length - q + k, r: b.length - q + k, cls: "", h: -1 });
+    return rows;
+}
+function lineView(d, message, o) {
+    const key = `${d.service}|${d.comparison}`;
+    const toLines = (f, side) => (f.exists ? f.lines : []).map((t, i) => {
+        const hash = f.secret_lines[i];
+        return { t, k: hash ? `${t}\0${hash}` : t, src: { s: side, i }, secret: !!hash };
+    });
+    let m = mergeDrafts.get(key);
+    if (!m || m.hashes.left !== d.left.hash || m.hashes.right !== d.right.hash) {
+        const left = toLines(d.left, "left");
+        const right = toLines(d.right, "right");
+        m = { left, right, base: { left: JSON.stringify(items(left)), right: JSON.stringify(items(right)) }, hashes: { left: d.left.hash, right: d.right.hash }, undo: [], redo: [], cur: -1, edit: false, onlyDiffs: false };
+        mergeDrafts.set(key, m);
+    }
+    const state = m;
+    const writable = { left: d.left.exists && !d.left.reference, right: d.right.exists && !d.right.reference };
+    const root = h("div", { class: "mg", tabIndex: 0 });
+    const bar = h("div", { class: "bar mg-bar" });
+    const grid = h("div", { class: "mg-grid" });
+    const scroll = h("div", { class: "mg-scroll" }, grid);
+    const map = h("div", { class: "mg-map" });
+    const status = h("div", { class: "muted small" });
+    let rows = [];
+    let hunks = [];
+    const snap = () => ({ left: state.left.slice(), right: state.right.slice() });
+    const checkpoint = () => {
+        state.undo.push(snap());
+        if (state.undo.length > 300)
+            state.undo.shift();
+        state.redo = [];
     };
-    const col = (f, marks) => h("div", { class: "lines" }, ...(f.exists ? f.lines : ["(dosya yok)"]).map((text, i) => h("div", { class: `ln ${marks.get(i + 1) ? `st-${marks.get(i + 1)}` : ""}` }, h("span", { class: "no", textContent: String(i + 1) }), h("span", { textContent: text || " " }))));
-    return h("div", { class: "split" }, col(d.left, mark("left")), col(d.right, mark("right")));
+    const insertAt = (side, row) => {
+        const key2 = side === "left" ? "l" : "r";
+        for (let i = row - 1; i >= 0; i--)
+            if (rows[i][key2] != null)
+                return rows[i][key2] + 1;
+        return 0;
+    };
+    const span = (hk, side) => {
+        const key2 = side === "left" ? "l" : "r";
+        let start = null;
+        let count = 0;
+        for (let i = hk.s; i <= hk.e; i++)
+            if (rows[i][key2] != null) {
+                if (start == null)
+                    start = rows[i][key2];
+                count++;
+            }
+        return { start: start ?? insertAt(side, hk.s), count };
+    };
+    const copyHunk = (hi, dir) => {
+        const from = dir === "right" ? "left" : "right";
+        const a = span(hunks[hi], from);
+        const b = span(hunks[hi], dir);
+        checkpoint();
+        state[dir].splice(b.start, b.count, ...state[from].slice(a.start, a.start + a.count));
+        paint();
+    };
+    const copyLine = (ri, dir) => {
+        const from = dir === "right" ? "left" : "right";
+        const row = rows[ri];
+        const f = from === "left" ? row.l : row.r;
+        const t = dir === "left" ? row.l : row.r;
+        checkpoint();
+        if (f != null && t != null)
+            state[dir][t] = state[from][f];
+        else if (f != null)
+            state[dir].splice(insertAt(dir, ri), 0, state[from][f]);
+        else if (t != null)
+            state[dir].splice(t, 1);
+        paint();
+    };
+    const copyAll = (dir) => {
+        const from = dir === "right" ? "left" : "right";
+        checkpoint();
+        state[dir] = state[from].map((x) => ({ ...x }));
+        paint();
+    };
+    const goto = (i) => {
+        if (!hunks.length)
+            return;
+        state.cur = (i + hunks.length) % hunks.length;
+        paint(true);
+    };
+    const save = async () => {
+        const body = { service: d.service, comparison: d.comparison, left_hash: d.left.hash, right_hash: d.right.hash, left: sideDirty(state, "left") ? items(state.left) : undefined, right: sideDirty(state, "right") ? items(state.right) : undefined };
+        try {
+            await api("/compare/save-lines", { method: "POST", body: JSON.stringify(body) });
+            mergeDrafts.delete(key);
+            cmp.overview = null;
+            await renderCompare();
+            view.firstElementChild?.after(h("p", { class: "ok", textContent: "Satırlar kaydedildi. Geçmiş'ten geri alabilirsiniz." }));
+        }
+        catch (error) {
+            showError(message, error);
+        }
+    };
+    const undo = () => {
+        const s = state.undo.pop();
+        if (!s)
+            return;
+        state.redo.push(snap());
+        state.left = s.left;
+        state.right = s.right;
+        paint();
+    };
+    const redo = () => {
+        const s = state.redo.pop();
+        if (!s)
+            return;
+        state.undo.push(snap());
+        state.left = s.left;
+        state.right = s.right;
+        paint();
+    };
+    const btn = (text, title, fn, extra = "", disabled = false) => {
+        const b = h("button", { type: "button", class: `small-btn ${extra}`, textContent: text, title, disabled });
+        b.addEventListener("click", fn);
+        return b;
+    };
+    const inline = (a, b) => {
+        const n = Math.min(a.length, b.length);
+        let p = 0;
+        while (p < n && a[p] === b[p])
+            p++;
+        let q = 0;
+        while (q < n - p && a[a.length - 1 - q] === b[b.length - 1 - q])
+            q++;
+        return [p, q];
+    };
+    const textCell = (side, idx, other, cls) => {
+        if (idx == null)
+            return [h("span", { class: "no" }), h("div", { class: "tx pad" })];
+        const ln = state[side][idx];
+        const cell = h("div", { class: "tx" });
+        if (cls === "mod" && other && !ln.secret && !other.secret) {
+            const [p, q] = inline(ln.t, other.t);
+            const mid = ln.t.slice(p, ln.t.length - q);
+            cell.append(ln.t.slice(0, p), mid ? h("mark", { textContent: mid }) : "", ln.t.slice(ln.t.length - q));
+        }
+        else
+            cell.textContent = ln.t || " ";
+        if (state.edit && writable[side] && !ln.secret) {
+            cell.contentEditable = "plaintext-only";
+            cell.spellcheck = false;
+            cell.addEventListener("focus", () => (cell.dataset.before = ln.t));
+            cell.addEventListener("blur", () => {
+                const text = (cell.textContent ?? "").replace(/[\r\n]+/g, " ");
+                if (text === (cell.dataset.before ?? ln.t) || text === ln.t)
+                    return;
+                checkpoint();
+                state[side][idx] = { t: text, k: text, src: null, secret: false };
+                paint();
+            });
+        }
+        return [h("span", { class: "no", textContent: String(idx + 1) }), cell];
+    };
+    const paint = (reveal = false) => {
+        const aligned = alignLines(state.left, state.right);
+        if (!aligned) {
+            grid.replaceChildren(h("p", { class: "muted", textContent: "Dosyalar satır görünümü için çok büyük; anahtar görünümünü kullanın." }));
+            return;
+        }
+        rows = aligned;
+        hunks = [];
+        for (let i = 0; i < rows.length; i++) {
+            if (!rows[i].cls)
+                continue;
+            const start = i;
+            while (i + 1 < rows.length && rows[i + 1].cls)
+                i++;
+            hunks.push({ s: start, e: i });
+            for (let k = start; k <= i; k++)
+                rows[k].h = hunks.length - 1;
+        }
+        if (state.cur >= hunks.length)
+            state.cur = hunks.length - 1;
+        const keep = new Uint8Array(rows.length);
+        rows.forEach((r, i) => {
+            if (r.cls)
+                for (let k = Math.max(0, i - 3); k <= Math.min(rows.length - 1, i + 3); k++)
+                    keep[k] = 1;
+        });
+        const out = [];
+        for (let i = 0; i < rows.length; i++) {
+            if (state.onlyDiffs && !keep[i]) {
+                let j = i;
+                while (j < rows.length && !keep[j])
+                    j++;
+                out.push(h("div", { class: "mg-fold", textContent: `⋯ ${j - i} değişmemiş satır` }));
+                i = j - 1;
+                continue;
+            }
+            const r = rows[i];
+            const first = !!r.cls && hunks[r.h].s === i;
+            const multi = !!r.cls && hunks[r.h].e > hunks[r.h].s;
+            const lt = r.l != null ? state.left[r.l] : null;
+            const rt = r.r != null ? state.right[r.r] : null;
+            const gut = h("div", { class: "gut" });
+            if (r.cls) {
+                const add = (text, title, fn, on) => gut.append(on ? btn(text, title, fn, "mg-b") : h("i"));
+                add("⇐", "Bloğu sola kopyala", () => copyHunk(r.h, "left"), writable.left && first);
+                add("‹", "Yalnız bu satırı sola kopyala", () => copyLine(i, "left"), writable.left && multi);
+                add("›", "Yalnız bu satırı sağa kopyala", () => copyLine(i, "right"), writable.right && multi);
+                add("⇒", "Bloğu sağa kopyala", () => copyHunk(r.h, "right"), writable.right && first);
+            }
+            const row = h("div", { class: `mg-row ${r.cls}${r.cls && r.h === state.cur ? " cur" : ""}` }, ...textCell("left", r.l, rt, r.cls), gut, ...textCell("right", r.r, lt, r.cls));
+            if (first)
+                row.dataset.hunk = String(r.h);
+            out.push(row);
+        }
+        const head = (f, side) => h("div", { class: "mg-h" }, h("b", { textContent: envLabel(o, f.env) }), f.reference ? h("span", { class: "muted small", textContent: ` ⎇ ${f.reference.name}` }) : null, !writable[side] ? h("span", { class: "pill", textContent: "salt okunur" }) : null, sideDirty(state, side) ? h("span", { class: "warn", textContent: " ● kaydedilmedi" }) : null);
+        grid.replaceChildren(h("div", { class: "mg-row mg-head" }, head(d.left, "left"), h("div", { class: "gut" }), head(d.right, "right")), ...out);
+        const total = rows.length || 1;
+        map.replaceChildren(...hunks.map((hk, i) => {
+            const s = h("span", { class: `${i === state.cur ? "cur" : ""}` });
+            s.style.top = `${(hk.s / total) * 100}%`;
+            s.style.height = `max(3px, ${((hk.e - hk.s + 1) / total) * 100}%)`;
+            s.addEventListener("click", () => goto(i));
+            return s;
+        }));
+        const dirty = ["left", "right"].filter((s) => sideDirty(state, s));
+        bar.replaceChildren(btn("▲", "Önceki fark (Alt+↑)", () => goto(state.cur - 1), "", !hunks.length), btn("▼", "Sonraki fark (Alt+↓)", () => goto(state.cur + 1), "", !hunks.length), h("span", { class: "muted small", textContent: hunks.length ? `${state.cur >= 0 ? state.cur + 1 : "–"} / ${hunks.length} fark` : "✓ Fark yok" }), btn("Tümü ⇒", "Soldaki dosyanın tamamını sağa kopyala", () => copyAll("right"), "", !writable.right || !hunks.length), btn("⇐ Tümü", "Sağdaki dosyanın tamamını sola kopyala", () => copyAll("left"), "", !writable.left || !hunks.length), btn("✎ Düzenle", "Satırları yerinde düzenle", () => {
+            state.edit = !state.edit;
+            paint();
+        }, state.edit ? "on" : "", !writable.left && !writable.right), btn("≡ Yalnız farklar", "Değişmemiş satırları katla", () => {
+            state.onlyDiffs = !state.onlyDiffs;
+            paint();
+        }, state.onlyDiffs ? "on" : ""), btn("↶", "Geri al (Ctrl+Z)", undo, "", !state.undo.length), btn("↷", "Yinele (Ctrl+Y)", redo, "", !state.redo.length), h("span", { class: "grow" }), ...(dirty.length
+            ? [
+                btn("Taslağı at", "Kaydedilmemiş değişiklikleri at", () => {
+                    mergeDrafts.delete(key);
+                    void renderCompare();
+                }),
+                btn(`Kaydet${dirty.length > 1 ? " (2 dosya)" : ""}`, "Ctrl+S — önce yedek alınır, Geçmiş'ten geri alınır", () => void save(), "primary"),
+            ]
+            : []));
+        const cnt = (c) => rows.filter((r) => r.cls === c).length;
+        status.textContent = `${state.left.length} / ${state.right.length} satır · − ${cnt("del")} yalnız solda · + ${cnt("add")} yalnız sağda · ~ ${cnt("mod")} farklı · Alt+↑↓ fark · Ctrl+Z/Y · Ctrl+S`;
+        if (reveal)
+            grid.querySelector(`[data-hunk="${state.cur}"]`)?.scrollIntoView({ block: "center" });
+    };
+    root.addEventListener("keydown", (e) => {
+        if (e.target instanceof HTMLElement && e.target.isContentEditable)
+            return;
+        if (e.altKey && e.key === "ArrowDown")
+            goto(state.cur + 1);
+        else if (e.altKey && e.key === "ArrowUp")
+            goto(state.cur - 1);
+        else if (e.altKey && e.key === "ArrowRight" && state.cur >= 0 && writable.right)
+            copyHunk(state.cur, "right");
+        else if (e.altKey && e.key === "ArrowLeft" && state.cur >= 0 && writable.left)
+            copyHunk(state.cur, "left");
+        else if (e.ctrlKey && e.key.toLowerCase() === "z")
+            undo();
+        else if (e.ctrlKey && e.key.toLowerCase() === "y")
+            redo();
+        else if (e.ctrlKey && e.key.toLowerCase() === "s" && (sideDirty(state, "left") || sideDirty(state, "right")))
+            void save();
+        else
+            return;
+        e.preventDefault();
+    });
+    // Both files live in one scrolling grid, so they always scroll together.
+    root.append(bar, h("div", { class: "mg-wrap" }, scroll, map), status);
+    paint();
+    return root;
 }
 async function drawHistory(body) {
     const list = await api("/compare/history");
@@ -1302,6 +2127,67 @@ async function drawStory(body) {
     if (storyState.key && !storyState.report)
         void go();
 }
+const GATE_STATUS = {
+    approved: ["Onaylandı", "done"],
+    waiting: ["Bekliyor", ""],
+    would_approve: ["Onaylanacak", ""],
+    review: ["Review", ""],
+    skipped: ["Atlandı", ""],
+    failed: ["Hata", "failed"],
+};
+/// Auto-approve panel on the PR screen: switch, rules, last run and history.
+async function drawGate(box) {
+    const gate = await api("/pr-gate").catch(() => null);
+    if (!gate || !gate.available) {
+        box.replaceChildren();
+        return;
+    }
+    const box_ = h("input", { type: "checkbox", checked: gate.on });
+    box_.addEventListener("change", async () => {
+        box_.disabled = true;
+        try {
+            const s = await api("/settings");
+            await api("/settings", { method: "PUT", body: JSON.stringify({ ...s, pr_gate: box_.checked }) });
+        }
+        catch (error) {
+            box_.checked = !box_.checked;
+            showError(box, error);
+        }
+        box_.disabled = false;
+    });
+    const run = h("button", { type: "button", textContent: "Şimdi kontrol et" });
+    run.addEventListener("click", async () => {
+        run.disabled = true;
+        run.textContent = "Kontrol ediliyor…";
+        try {
+            await api("/pr-gate/run", { method: "POST" });
+            await drawGate(box);
+        }
+        catch (error) {
+            showError(box, error);
+            run.disabled = false;
+            run.textContent = "Şimdi kontrol et";
+        }
+    });
+    const ruleText = (r) => [
+        `hedef ${r.target_pattern}`,
+        r.source_pattern ? `kaynak ${r.source_pattern}` : "",
+        r.comment ? `${r.comment.author_pattern} yorumu ${r.comment.text_pattern}` : "",
+        r.limits?.max_files != null ? `≤${r.limits.max_files} dosya` : "",
+        r.limits?.max_changed_lines != null ? `≤${r.limits.max_changed_lines} satır` : "",
+    ]
+        .filter(Boolean)
+        .join(", ");
+    const rules = gate.rules.filter((r) => r.decision === "auto_approve").map((r) => r.id).join(", ");
+    const ruleList = h("ol", { class: "small" }, ...gate.rules.map((r) => h("li", {}, h("b", { textContent: r.id }), ` → ${r.decision === "auto_approve" ? "otomatik onay" : "review"}: ${ruleText(r)}`)));
+    const checked = gate.state.checked_at ? `son kontrol ${ago(Date.parse(gate.state.checked_at))} önce` : "henüz kontrol edilmedi";
+    const items = gate.state.items.filter((i) => i.status !== "approved" || i.approved_at);
+    const today = new Date().toDateString();
+    const approvedToday = gate.state.history.filter((x) => x.approved && new Date(x.at).toDateString() === today).length;
+    const rows = items.map((i) => h("div", { class: "row" }, h("span", { class: "key", textContent: `#${i.id}` }), h("span", { textContent: i.title }), pill(GATE_STATUS[i.status][0], GATE_STATUS[i.status][1]), h("span", { class: "sub", textContent: `${i.repo} · ${i.author} · ${i.from} → ${i.to}${i.message ? ` · ${i.message}` : ""}` })));
+    const history = gate.state.history.slice(0, 30).map((x) => h("div", { class: "row" }, h("span", { class: "key", textContent: `#${x.id}` }), h("span", { textContent: `${x.repo}: ${x.title}` }), pill(x.approved ? "Onaylandı" : "Onaylanmadı", x.approved ? "done" : "failed"), h("span", { class: "sub", textContent: `${ago(Date.parse(x.at))} önce · → ${x.to}${x.approved ? "" : ` · ${x.message}`}` })));
+    box.replaceChildren(h("details", { class: "gate" }, h("summary", {}, h("b", { textContent: "Otomatik onay " }), h("span", { class: "muted small", textContent: `${gate.on ? "açık" : "kapalı"} · ${rules} · ${checked} · bugün ${approvedToday} onay` })), h("div", { class: "bar" }, h("label", { class: "toggle" }, box_, ` Her ${gate.interval_minutes} dk'da kurala uyan PR'ları onayla`), h("span", { class: "grow" }), run), gate.error ? h("p", { class: "error", textContent: gate.error }) : null, h("details", {}, h("summary", { class: "small", textContent: "Kurallar (ilk eşleşen kazanır)" }), ruleList), h("p", { class: "muted small", textContent: "radar onaydan önce PR'ın açık, taslak olmadığını, sizin açmadığınızı, conflict olmadığını ve build'lerin geçtiğini kontrol eder; geçmeyenler sonraki kontrolde tekrar denenir. Yorum yazılmaz, decline yapılmaz." }), h("div", { class: "list" }, ...(rows.length ? rows : [h("p", { class: "muted pad", textContent: "Kurala uyan açık PR yok." })])), history.length ? h("details", {}, h("summary", { textContent: "Onay geçmişi" }), h("div", { class: "list" }, ...history)) : null));
+}
 const prState = { list: [], group: "", find: "", selected: "" };
 function ago(ms) {
     if (!ms)
@@ -1315,7 +2201,9 @@ async function renderPrs() {
     const chips = h("span", { class: "bar inline" });
     const find = h("input", { class: "grow", type: "search", value: prState.find, placeholder: "Repo, başlık veya PROJ-123 ara", ariaLabel: "PR ara" });
     const refresh = h("button", { type: "button", textContent: "Yenile" });
-    view.replaceChildren(h("p", { class: "muted small", textContent: "Sonar pipeline'da yalnız release branch'lerinde çalışır: PR için \"geçti\" denmez, hedef release branch'in son analizi bilgi olarak gösterilir." }), h("div", { class: "bar" }, chips, find, refresh), h("div", { class: "split" }, list, panel));
+    const gateBox = h("div", {});
+    void drawGate(gateBox);
+    view.replaceChildren(gateBox, h("p", { class: "muted small", textContent: "Sonar pipeline'da yalnız release branch'lerinde çalışır: PR için \"geçti\" denmez, hedef release branch'in son analizi bilgi olarak gösterilir." }), h("div", { class: "bar" }, chips, find, refresh), h("div", { class: "split" }, list, panel));
     const key = (p) => `${p.project}/${p.repo}/${p.id}`;
     const draw = () => {
         const groups = [...new Set(prState.list.map((p) => p.group))];
@@ -1356,10 +2244,10 @@ async function renderPrs() {
         prState.find = find.value;
         draw();
     });
-    const load = async () => {
+    const load = async (fresh = false) => {
         refresh.disabled = true;
         try {
-            prState.list = await api("/prs");
+            prState.list = await api(fresh ? "/prs?refresh=1" : "/prs");
             draw();
             const sel = prState.list.find((p) => key(p) === prState.selected);
             if (sel)
@@ -1370,7 +2258,7 @@ async function renderPrs() {
         }
         refresh.disabled = false;
     };
-    refresh.addEventListener("click", () => void load());
+    refresh.addEventListener("click", () => void load(true));
     await load();
 }
 function buildPill(builds) {
@@ -1490,21 +2378,37 @@ async function drawDrafts(base, d, box) {
         return;
     }
     const msg = h("div");
-    const gen = h("button", { type: "button", textContent: drafts.drafts.length ? "Yeniden üret" : "Taslak üret", disabled: !d.can_draft });
-    gen.title = d.can_draft ? "Diff ve açıklama ayarlı review aracına (prs.review_command) gönderilir" : "ted.toml [prs] review_command ayarlı değil";
+    const taskBox = h("div", { class: "small" });
+    const showTask = (t) => {
+        if (!t)
+            return taskBox.replaceChildren();
+        const waiting = t.status === "waiting";
+        taskBox.replaceChildren(h("p", { class: waiting ? "warn" : "muted", textContent: waiting ? "Ajan sonucu bekleniyor. Harici ajan TASK.md'yi okuyup result.json yazar ve `ted review submit` çalıştırır." : `Son istek tamamlandı (${t.drafts} taslak).` }), h("p", { class: "mono", textContent: t.dir }), ...(waiting ? [h("p", { class: "mono", textContent: `ted review submit ${t.id}` })] : []), ...t.last_errors.map((e) => h("p", { class: "error", textContent: e })));
+    };
+    const gen = h("button", { type: "button", textContent: "Taslak iste" });
+    gen.title = "ted yapay zekayı çağırmaz; ajan için görev dosyaları yazar. Sonucu harici ajan gönderir.";
     gen.addEventListener("click", async () => {
         gen.disabled = true;
-        gen.textContent = "Üretiliyor…";
         try {
-            drafts = await api(`${base}/drafts/generate`, { method: "POST" });
-            draw();
+            showTask(await api(`${base}/drafts/task`, { method: "POST" }));
         }
         catch (error) {
             showError(msg, error);
         }
         gen.disabled = false;
-        gen.textContent = "Yeniden üret";
     });
+    const refresh = h("button", { type: "button", textContent: "Yenile" });
+    refresh.addEventListener("click", async () => {
+        try {
+            drafts = await api(`${base}/drafts`);
+            showTask(await api(`${base}/drafts/task`));
+            draw();
+        }
+        catch (error) {
+            showError(msg, error);
+        }
+    });
+    void api(`${base}/drafts/task`).then(showTask, () => undefined);
     const checks = [];
     const list = h("div");
     const publish = h("button", { type: "button", class: "primary" });
@@ -1529,7 +2433,7 @@ async function drawDrafts(base, d, box) {
                 });
                 return h("div", { class: "draft" }, c, h("div", {}, h("div", { class: "meta" }, h("span", { class: x.severity === "Önemli" ? "error" : x.severity === "Öneri" ? "warn" : "muted", textContent: x.severity }), h("span", { class: "mono", textContent: `${x.path}${x.line ? `:${x.line}` : ""}` }), x.published ? pill("yayınlandı", "done") : null), t));
             })
-            : [h("p", { class: "muted", textContent: d.can_draft ? "Henüz taslak yok." : "Taslak üretmek için ted.toml [prs] review_command ayarlayın (ör. [\"claude\", \"-p\"])." })]));
+            : [h("p", { class: "muted", textContent: "Henüz taslak yok. \"Taslak iste\" ajan için görev dosyaları yazar." })]));
         if (drafts.head && drafts.head !== d.head && drafts.drafts.length)
             list.prepend(h("p", { class: "warn small", textContent: "Taslaklar PR'ın eski bir commit'ine göre üretildi." }));
         updatePublish();
@@ -1551,7 +2455,142 @@ async function drawDrafts(base, d, box) {
         }
     });
     draw();
-    box.replaceChildren(h("div", { class: "bar" }, gen, h("span", { class: "muted small", textContent: "Yalnız seçtiklerin yayınlanır; düzenlemeler kaydedilir." })), list, h("div", { class: "bar" }, h("span", { class: "grow" }), publish), msg);
+    box.replaceChildren(h("div", { class: "bar" }, gen, refresh, h("span", { class: "muted small", textContent: "Yalnız seçtiklerin yayınlanır; düzenlemeler kaydedilir." })), taskBox, list, h("div", { class: "bar" }, h("span", { class: "grow" }), publish), msg);
+}
+const PHASES = {
+    failed: ["Başarısız", "failed", 0],
+    error: ["Hata", "failed", 1],
+    pending: ["Deploy bekliyor", "indeterminate", 2],
+    deploying: ["Deploy ediliyor", "indeterminate", 3],
+    building: ["Build sürüyor", "indeterminate", 4],
+    unknown: ["Doğrulanamadı", "", 5],
+    up_to_date: ["Güncel", "done", 6],
+};
+const deployOpen = new Set();
+let deployOnlyAction = false;
+async function renderDeploy() {
+    const body = h("div", {}, h("p", { class: "muted", textContent: "Yükleniyor…" }));
+    const info = h("span", { class: "muted small" });
+    const refresh = h("button", { type: "button", textContent: "Şimdi kontrol et" });
+    const auto = h("input", { type: "checkbox" });
+    const only = h("input", { type: "checkbox", checked: deployOnlyAction });
+    view.replaceChildren(h("div", { class: "bar" }, h("label", { class: "toggle" }, auto, " Otomatik deploy"), h("label", { class: "toggle" }, only, " Yalnız aksiyon gerekenler"), h("span", { class: "grow" }), info, refresh), body);
+    let data = null;
+    const short = (c) => (c ? c.slice(0, 8) : "-");
+    const secAgo = (t) => (t ? ago(t * 1000) : "");
+    const draw = () => {
+        if (!data)
+            return;
+        auto.checked = data.auto;
+        info.textContent = data.state.checked_at ? `son kontrol ${secAgo(data.state.checked_at)} önce · ${Math.round(data.interval_seconds / 60)} dk'da bir` : "henüz kontrol edilmedi";
+        if (!data.enabled) {
+            body.replaceChildren(h("p", { class: "muted", textContent: "Deploy takibi kapalı. ted.toml içinde [deploy] enabled = true yapın (ted.example.toml'a bakın)." }));
+            return;
+        }
+        const out = data.state.errors.map((e) => h("p", { class: "error", textContent: e }));
+        for (const env of data.environments) {
+            const items = data.state.items
+                .filter((i) => i.env === env.name && (!deployOnlyAction || i.phase !== "up_to_date"))
+                .sort((a, b) => PHASES[a.phase][2] - PHASES[b.phase][2] || b.pending_count - a.pending_count || a.service.localeCompare(b.service));
+            out.push(h("div", { class: "grp", textContent: `${env.label} · ${items.length}${env.auto ? "" : " · otomatik deploy kapalı"}` }));
+            out.push(h("div", { class: "list" }, ...(items.length ? items.map(card) : [h("p", { class: "muted pad", textContent: "Görev yok." })])));
+        }
+        body.replaceChildren(...out);
+    };
+    const card = (i) => {
+        const id = `${i.env}/${i.key}`;
+        const [label, kind] = PHASES[i.phase];
+        const open = deployOpen.has(id);
+        const lines = [];
+        lines.push(h("div", { class: "sub" }, `${i.key} · ${i.status}${i.repo ? ` · ${i.repo}` : ""}${i.branch ? ` · ⎇ ${i.branch}` : ""}`));
+        if (i.head)
+            lines.push(h("div", { class: "sub" }, `deploy: ${short(i.deployed)} → branch: ${short(i.head)}${i.pending_count ? ` · ${i.pending_count}${i.pending_more ? "+" : ""} commit bekliyor` : ""}`));
+        lines.push(h("div", { class: "sub" }, `Deployed version: ${i.version ?? "—"} · Build: ${i.build_status ?? "—"} `, i.build_url && safeHref(i.build_url) ? h("a", { href: safeHref(i.build_url) ?? "", target: "_blank", rel: "noopener noreferrer", textContent: "build" }) : null));
+        if (i.error)
+            lines.push(h("div", { class: "sub error", textContent: i.error }));
+        if (i.attempt)
+            lines.push(h("div", { class: "sub warn", textContent: `${i.attempt.auto ? "Otomatik deploy" : "Deploy"} ${secAgo(i.attempt.at)} önce başlatıldı (${short(i.attempt.target)}); Jira bekleniyor` }));
+        if (i.last)
+            lines.push(h("div", { class: `sub ${i.last.ok ? "" : "error"}`, textContent: `Son ${i.last.auto ? "otomatik " : ""}deploy ${secAgo(i.last.at)} önce · ${short(i.last.target)} · ${i.last.message}` }));
+        if (open && i.pending.length) {
+            lines.push(h("ul", { class: "sub" }, ...i.pending.map((c) => h("li", {}, h("code", { textContent: short(c.id) }), ` ${c.message} `, h("span", { class: "muted", textContent: `${c.author}${c.time ? ` · ${ago(c.time)} önce` : ""}` })))));
+        }
+        const actions = [];
+        if (i.pending.length) {
+            const b = h("button", { type: "button", class: "ghost", textContent: open ? "Commitleri gizle" : "Commitler" });
+            b.addEventListener("click", () => {
+                if (open)
+                    deployOpen.delete(id);
+                else
+                    deployOpen.add(id);
+                draw();
+            });
+            actions.push(b);
+        }
+        if (i.head && !i.attempt) {
+            const needs = i.phase === "pending" || i.phase === "failed" || i.phase === "unknown";
+            const b = h("button", { type: "button", class: needs ? "" : "ghost", textContent: i.pending_count ? `Deploy (${i.pending_count})` : needs ? "Deploy" : "Yeniden deploy" });
+            b.addEventListener("click", () => void deployNow(i, b));
+            actions.push(b);
+        }
+        return h("div", { class: "row deploy" }, h("span", { class: "key", textContent: i.service }), pill(label, kind), h("span", { class: "actions" }, ...actions), ...lines);
+    };
+    const deployNow = async (i, button) => {
+        const list = i.pending.slice(0, 8).map((c) => `• ${c.message}`).join("\n");
+        if (!confirm(`${i.service} · ${i.env} deploy edilsin mi?\n\nJira ${i.key} üzerinden deploy geçişi tetiklenecek.\n${i.branch ?? ""} @ ${short(i.head)}${list ? `\n\n${list}` : ""}`))
+            return;
+        button.disabled = true;
+        try {
+            data = await api(`/deploy/${encodeURIComponent(i.env)}/${encodeURIComponent(i.key)}`, { method: "POST" });
+            draw();
+        }
+        catch (error) {
+            button.disabled = false;
+            alertError(error);
+        }
+    };
+    const alertError = (error) => {
+        body.prepend(h("p", { class: "error", textContent: error instanceof Error ? error.message : String(error) }));
+    };
+    auto.addEventListener("change", async () => {
+        auto.disabled = true;
+        try {
+            const settings = await api("/settings");
+            const saved = await api("/settings", { method: "PUT", body: JSON.stringify({ ...settings, auto_deploy: auto.checked }) });
+            if (data)
+                data.auto = Boolean(saved.auto_deploy);
+            draw();
+        }
+        catch (error) {
+            auto.checked = !auto.checked;
+            alertError(error);
+        }
+        auto.disabled = false;
+    });
+    only.addEventListener("change", () => {
+        deployOnlyAction = only.checked;
+        draw();
+    });
+    refresh.addEventListener("click", async () => {
+        refresh.disabled = true;
+        info.textContent = "kontrol ediliyor…";
+        try {
+            data = await api("/deploy/refresh", { method: "POST" });
+            draw();
+        }
+        catch (error) {
+            draw();
+            alertError(error);
+        }
+        refresh.disabled = false;
+    });
+    try {
+        data = await api("/deploy");
+        draw();
+    }
+    catch (error) {
+        showError(body, error);
+    }
 }
 // ---------- Shell ----------
 let statusCache = null;
@@ -1574,15 +2613,518 @@ async function refreshStatus() {
         statusLine.className = "error";
     }
 }
+const JENKINS_OUTCOMES = {
+    failure: ["Başarısız", "failed", 0],
+    unstable: ["Kararsız", "failed", 1],
+    building: ["Çalışıyor", "indeterminate", 2],
+    aborted: ["İptal", "", 3],
+    not_built: ["Çalışmadı", "", 4],
+    unknown: ["Bilinmiyor", "", 5],
+    success: ["Başarılı", "done", 6],
+};
+const jenkinsOpen = new Set();
+let jenkinsOnlyProblems = false;
+async function renderJenkins() {
+    const body = h("div", {}, h("p", { class: "muted", textContent: "Yükleniyor…" }));
+    const info = h("span", { class: "muted small" });
+    const refresh = h("button", { type: "button", textContent: "Şimdi kontrol et" });
+    const only = h("input", { type: "checkbox", checked: jenkinsOnlyProblems });
+    view.replaceChildren(h("div", { class: "bar" }, h("label", { class: "toggle" }, only, " Yalnız sorunlular"), h("span", { class: "grow" }), info, refresh), body);
+    let data = null;
+    const logs = new Map();
+    const minutes = (s) => (s >= 60 ? `${Math.floor(s / 60)} dk ${s % 60} sn` : `${s} sn`);
+    const rank = (j) => JENKINS_OUTCOMES[j.builds[0]?.outcome ?? "unknown"][2];
+    const draw = () => {
+        if (!data)
+            return;
+        info.textContent = data.state.checked_at ? `son kontrol ${ago(data.state.checked_at * 1000)} önce · ${Math.round(data.interval_seconds / 60)} dk'da bir` : "henüz kontrol edilmedi";
+        if (!data.enabled) {
+            body.replaceChildren(h("p", { class: "muted", textContent: "Jenkins izleme kapalı. ted.toml içinde [jenkins] enabled = true yapın (ted.example.toml'a bakın). Jenkins yalnız okunur; build tetiklenmez." }));
+            return;
+        }
+        const jobs = data.state.jobs
+            .filter((j) => !jenkinsOnlyProblems || rank(j) < 2 || j.error)
+            .sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
+        const out = data.state.errors.map((e) => h("p", { class: "error", textContent: e }));
+        out.push(h("div", { class: "list" }, ...(jobs.length ? jobs.map(card) : [h("p", { class: "muted pad", textContent: "Job yok." })])));
+        body.replaceChildren(...out);
+    };
+    const card = (job) => {
+        const last = job.builds[0];
+        const [label, kind] = JENKINS_OUTCOMES[last?.outcome ?? "unknown"];
+        const open = jenkinsOpen.has(job.name);
+        const lines = [];
+        if (last) {
+            lines.push(h("div", { class: "sub" }, `#${last.number} · ${last.started ? `${ago(last.started * 1000)} önce` : ""}${last.outcome === "building" ? "" : ` · ${minutes(last.duration_seconds)}`} `, last.url && safeHref(last.url) ? h("a", { href: safeHref(last.url) ?? "", target: "_blank", rel: "noopener noreferrer", textContent: "aç" }) : null));
+        }
+        if (job.error)
+            lines.push(h("div", { class: "sub error", textContent: job.error }));
+        if (open) {
+            lines.push(h("ul", { class: "sub" }, ...job.builds.map((b) => h("li", {}, `#${b.number} · ${JENKINS_OUTCOMES[b.outcome][0]}${b.outcome === "building" ? "" : ` · ${minutes(b.duration_seconds)}`}`))));
+            const text = logs.get(job.name);
+            if (text !== undefined)
+                lines.push(h("pre", { class: "sub", textContent: text }));
+        }
+        const actions = [];
+        const details = h("button", { type: "button", class: "ghost", textContent: open ? "Gizle" : "Ayrıntı" });
+        details.addEventListener("click", () => {
+            if (open)
+                jenkinsOpen.delete(job.name);
+            else {
+                jenkinsOpen.add(job.name);
+                const failed = job.builds.find((b) => b.outcome === "failure" || b.outcome === "unstable");
+                if (failed && job.failure_log?.build === failed.number)
+                    logs.set(job.name, job.failure_log.lines);
+                else if (failed)
+                    void loadLog(job, failed.number);
+            }
+            draw();
+        });
+        actions.push(details);
+        return h("div", { class: "row deploy" }, h("span", { class: "key", textContent: job.name }), pill(label, kind), h("span", { class: "actions" }, ...actions), ...lines);
+    };
+    const loadLog = async (job, build) => {
+        try {
+            const r = await api(`/jenkins/log?job=${encodeURIComponent(job.name)}&build=${build}`);
+            logs.set(job.name, r.log);
+        }
+        catch (error) {
+            logs.set(job.name, error instanceof Error ? error.message : String(error));
+        }
+        draw();
+    };
+    only.addEventListener("change", () => {
+        jenkinsOnlyProblems = only.checked;
+        draw();
+    });
+    refresh.addEventListener("click", async () => {
+        refresh.disabled = true;
+        try {
+            data = await api("/jenkins/refresh", { method: "POST" });
+            draw();
+        }
+        catch (error) {
+            body.replaceChildren(h("p", { class: "error", textContent: error instanceof Error ? error.message : String(error) }));
+        }
+        refresh.disabled = false;
+    });
+    try {
+        data = await api("/jenkins");
+        draw();
+    }
+    catch (error) {
+        body.replaceChildren(h("p", { class: "error", textContent: error instanceof Error ? error.message : String(error) }));
+    }
+}
 function show(name) {
     document.querySelectorAll("button.tab").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
-    const views = { worklog: renderWorklog, live: renderLive, trace: renderTrace, compare: renderCompare, prs: renderPrs };
+    const views = { deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, trace: renderTrace, analyzer: renderAnalyzer, compare: renderCompare, prs: renderPrs, config: renderConfig };
     void (views[name] ?? renderIssues)();
 }
 document.querySelectorAll("button.tab").forEach((b) => b.addEventListener("click", () => show(b.dataset.view ?? "issues")));
 void refreshStatus();
 setInterval(() => void refreshStatus(), 60000);
 show("issues");
+const analyzerState = {
+    config: null,
+    query: "",
+    env: "",
+    days: 0,
+    from: "",
+    to: "",
+    streams: new Set(),
+    job: "",
+    result: null,
+    report: null,
+    selected: "",
+    find: "",
+    hideExamined: false,
+    poll: 0,
+};
+const AN_DAYS = [1, 3, 7, 14, 31];
+const AN_STATUS = { new: "Yeni", "in-progress": "Üzerinde çalışılıyor", done: "Bitti" };
+function anSpark(daily) {
+    const days = Object.keys(daily).sort();
+    const max = Math.max(1, ...Object.values(daily));
+    const box = h("span", { class: "spark", title: days.map((d) => `${d}: ${daily[d]}`).join("\n") });
+    for (const d of days.slice(-14)) {
+        const bar = h("i");
+        bar.style.height = `${Math.max(2, Math.round((daily[d] / max) * 16))}px`;
+        box.append(bar);
+    }
+    return box;
+}
+function fill(percent) {
+    const el = h("i");
+    el.style.width = `${percent}%`;
+    return el;
+}
+function anDate(ts) {
+    const d = new Date(ts);
+    if (Number.isNaN(d.getTime()))
+        return ts;
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${pad(d.getDate())}.${pad(d.getMonth() + 1)} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+async function renderAnalyzer() {
+    const st = analyzerState;
+    if (!st.config) {
+        try {
+            st.config = await api("/analyzer/config");
+            st.query = st.config.queries[0]?.id ?? "";
+            st.days = st.config.days;
+            st.env = st.config.environments[0]?.name ?? "";
+        }
+        catch (error) {
+            showError(view, error);
+            return;
+        }
+    }
+    const cfg = st.config;
+    if (!cfg.queries.some((q) => q.id === st.query))
+        st.query = cfg.queries[0]?.id ?? "";
+    const query = h("select", { ariaLabel: "Sorgu" }, ...cfg.queries.map((q) => h("option", { value: q.id, textContent: q.user ? `${q.label} (benim)` : q.label, title: q.description })));
+    query.value = st.query;
+    const queryInfo = h("div", { class: "qinfo" });
+    const queryForm = h("div", { class: "qform", hidden: true });
+    const current = () => cfg.queries.find((q) => q.id === st.query);
+    const reloadQueries = async () => {
+        cfg.queries = (await api("/analyzer/config")).queries;
+        void renderAnalyzer();
+    };
+    const drawQueryInfo = () => {
+        const q = current();
+        const add = h("button", { type: "button", class: "small-btn", textContent: "Yeni sorgu" });
+        add.addEventListener("click", () => openQueryForm(null));
+        const parts = [];
+        if (q) {
+            parts.push(h("div", {}, h("span", { class: "muted small", textContent: q.kind === "exception" ? "İstisna sınıfına göre" : `${q.group_field} alanına göre` }), " ", h("code", { textContent: q.query })), q.description ? h("div", { class: "muted small", textContent: q.description }) : null);
+            if (q.user) {
+                const edit = h("button", { type: "button", class: "small-btn", textContent: "Düzenle" });
+                edit.addEventListener("click", () => openQueryForm(q));
+                const del = h("button", { type: "button", class: "small-btn", textContent: "Sil" });
+                del.addEventListener("click", async () => {
+                    if (!confirm(`"${q.label}" sorgusu silinsin mi?`))
+                        return;
+                    await api(`/analyzer/queries/${q.id}`, { method: "DELETE" }).catch((e) => showError(body, e));
+                    await reloadQueries();
+                });
+                parts.push(h("div", { class: "bar" }, edit, del, add));
+            }
+            else {
+                parts.push(h("div", { class: "bar" }, add, h("span", { class: "muted small", textContent: "Ayar dosyasındaki sorgu burada değiştirilemez." })));
+            }
+        }
+        else {
+            parts.push(h("div", { class: "bar" }, add));
+        }
+        queryInfo.replaceChildren(...compact(parts));
+    };
+    const openQueryForm = (editing) => {
+        const label = h("input", { value: editing?.label ?? "", placeholder: "Ad (örn. Sistem hataları)", ariaLabel: "Sorgu adı" });
+        const text = h("input", { class: "grow", value: editing?.query ?? "", placeholder: "Graylog sorgusu (örn. logType:error AND errorType:SYSTEM_ERR)", ariaLabel: "Graylog sorgusu" });
+        const description = h("input", { class: "grow", value: editing?.description ?? "", placeholder: "Açıklama (isteğe bağlı)", ariaLabel: "Açıklama" });
+        const kind = h("select", { ariaLabel: "Gruplama" }, h("option", { value: "exception", textContent: "İstisna sınıfına göre" }), h("option", { value: "field", textContent: "Alan değerine göre" }));
+        kind.value = editing?.kind ?? "exception";
+        const field = h("input", { value: editing?.group_field ?? "", placeholder: "Alan (log alanı veya JSON yolu, örn. method)", ariaLabel: "Gruplama alanı" });
+        const syncField = () => (field.hidden = kind.value !== "field");
+        kind.addEventListener("change", syncField);
+        syncField();
+        const save = h("button", { type: "button", class: "primary", textContent: "Kaydet" });
+        const cancelForm = h("button", { type: "button", textContent: "Vazgeç" });
+        const message = h("span", { class: "error small" });
+        cancelForm.addEventListener("click", () => (queryForm.hidden = true));
+        save.addEventListener("click", async () => {
+            try {
+                const saved = await api("/analyzer/queries", {
+                    method: "POST",
+                    body: JSON.stringify({ id: editing?.id ?? "", label: label.value, query: text.value, description: description.value, kind: kind.value, group_field: kind.value === "field" ? field.value : "" }),
+                });
+                st.query = saved.id;
+                await reloadQueries();
+            }
+            catch (error) {
+                message.textContent = error instanceof Error ? error.message : String(error);
+            }
+        });
+        queryForm.replaceChildren(h("div", { class: "bar" }, label, text), h("div", { class: "bar" }, description), h("div", { class: "bar" }, kind, field, save, cancelForm, message));
+        queryForm.hidden = false;
+    };
+    query.addEventListener("change", () => {
+        st.query = query.value;
+        queryForm.hidden = true;
+        drawQueryInfo();
+    });
+    const env = h("select", { ariaLabel: "Ortam" }, ...(cfg.environments.length ? cfg.environments.map((e) => h("option", { value: e.name, textContent: e.name })) : [h("option", { value: "", textContent: "varsayılan" })]));
+    env.value = st.env;
+    const days = h("select", { ariaLabel: "Aralık" }, ...AN_DAYS.map((d) => h("option", { value: String(d), textContent: `Son ${d} gün` })));
+    if (!AN_DAYS.includes(st.days))
+        days.prepend(h("option", { value: String(st.days), textContent: `Son ${st.days} gün` }));
+    days.value = String(st.days);
+    days.addEventListener("change", () => (st.days = Number(days.value)));
+    const from = h("input", { type: "date", value: st.from, ariaLabel: "Başlangıç tarihi", title: "İsteğe bağlı: belirli bir tarih aralığı (UTC)" });
+    const to = h("input", { type: "date", value: st.to, ariaLabel: "Bitiş tarihi" });
+    from.addEventListener("change", () => (st.from = from.value));
+    to.addEventListener("change", () => (st.to = to.value));
+    const streams = h("details", { class: "streams" });
+    const drawStreams = () => {
+        const current = cfg.environments.find((e) => e.name === env.value)?.streams ?? [];
+        for (const id of [...st.streams])
+            if (!current.some((s) => s.id === id))
+                st.streams.delete(id);
+        const label = () => (st.streams.size ? `Stream (${st.streams.size})` : "Stream (hepsi)");
+        const summary = h("summary", { textContent: label() });
+        streams.replaceChildren(summary, h("div", { class: "menu" }, current.length === 0 ? h("p", { class: "muted", textContent: "Ayarlarda stream yok; tümünde taranır." }) : null, ...current.map((s) => {
+            const box = h("input", { type: "checkbox", checked: st.streams.has(s.id) });
+            box.addEventListener("change", () => {
+                if (box.checked)
+                    st.streams.add(s.id);
+                else
+                    st.streams.delete(s.id);
+                summary.textContent = label();
+            });
+            return h("label", {}, box, ` ${s.label || s.id}`);
+        })));
+    };
+    drawStreams();
+    env.addEventListener("change", () => {
+        st.env = env.value;
+        drawStreams();
+    });
+    const run = h("button", { type: "button", class: "primary", textContent: "Analiz et" });
+    const cancel = h("button", { type: "button", textContent: "İptal", hidden: true });
+    const progress = h("span", { class: "muted small" });
+    const body = h("div");
+    const reports = h("details", { class: "streams" });
+    const stopPolling = () => {
+        window.clearTimeout(st.poll);
+        st.poll = 0;
+    };
+    const finish = (job) => {
+        run.disabled = false;
+        cancel.hidden = true;
+        if (job.error) {
+            progress.textContent = "";
+            body.replaceChildren(h("p", { class: "error", textContent: job.error }));
+            return;
+        }
+        st.result = job.result ?? null;
+        st.report = null;
+        st.selected = "";
+        progress.textContent = "";
+        drawBody();
+    };
+    const pollJob = async () => {
+        try {
+            const job = await api(`/analyzer/jobs/${st.job}`);
+            if (job.done)
+                return finish(job);
+            const p = job.progress;
+            if (p)
+                progress.textContent = p.phase === "analyzing" ? "Gruplanıyor…" : `${p.windows_done}/${p.windows_estimate} pencere · ${p.messages} mesaj`;
+        }
+        catch (error) {
+            run.disabled = false;
+            cancel.hidden = true;
+            return showError(body, error);
+        }
+        st.poll = window.setTimeout(() => void pollJob(), 700);
+    };
+    run.addEventListener("click", async () => {
+        stopPolling();
+        const request = { query_id: st.query, environment: st.env, streams: [...st.streams] };
+        if (st.from && st.to) {
+            request.from = `${st.from}T00:00:00Z`;
+            request.to = `${st.to}T23:59:59Z`;
+        }
+        else {
+            request.days = st.days;
+        }
+        run.disabled = true;
+        cancel.hidden = false;
+        progress.textContent = "Başlıyor…";
+        try {
+            st.job = (await api("/analyzer/run", { method: "POST", body: JSON.stringify(request) })).id;
+            void pollJob();
+        }
+        catch (error) {
+            run.disabled = false;
+            cancel.hidden = true;
+            progress.textContent = "";
+            showError(body, error);
+        }
+    });
+    cancel.addEventListener("click", () => void api(`/analyzer/jobs/${st.job}/cancel`, { method: "POST" }).catch(() => undefined));
+    const loadReports = async () => {
+        try {
+            const list = await api("/analyzer/reports");
+            reports.replaceChildren(h("summary", { textContent: `Kayıtlı raporlar (${list.length})` }), h("div", { class: "menu wide" }, list.length === 0 ? h("p", { class: "muted", textContent: "Henüz rapor yok." }) : null, ...list.map((r) => {
+                const open = h("button", { type: "button", class: "linklike", textContent: r.name });
+                open.addEventListener("click", async () => {
+                    try {
+                        st.report = await api(`/analyzer/reports/${r.id}`);
+                        st.result = null;
+                        st.selected = "";
+                        reports.open = false;
+                        drawBody();
+                    }
+                    catch (error) {
+                        showError(body, error);
+                    }
+                });
+                const del = h("button", { type: "button", class: "small-btn", textContent: "Sil", title: "Raporu sil" });
+                del.addEventListener("click", async () => {
+                    if (!confirm(`"${r.name}" silinsin mi?`))
+                        return;
+                    await api(`/analyzer/reports/${r.id}`, { method: "DELETE" }).catch((e) => showError(body, e));
+                    if (st.report?.id === r.id) {
+                        st.report = null;
+                        drawBody();
+                    }
+                    void loadReports();
+                });
+                return h("div", { class: "rrow" }, open, pill(AN_STATUS[r.status], r.status === "done" ? "done" : ""), h("span", { class: "muted small", textContent: `${r.examined}/${r.groups}` }), del);
+            })));
+        }
+        catch (error) {
+            reports.replaceChildren(h("summary", { textContent: "Kayıtlı raporlar" }), h("p", { class: "error", textContent: String(error) }));
+        }
+    };
+    const drawBody = () => {
+        const data = st.report ?? st.result;
+        if (!data) {
+            body.replaceChildren(h("p", { class: "muted", textContent: "Sorguyu ve aralığı seçip Analiz et'e basın. Sonuç, istisna sınıfına göre gruplanır." }));
+            return;
+        }
+        const report = st.report;
+        const groups = data.groups;
+        const isExamined = (g) => !!report?.examined[g.key];
+        const info = h("p", { class: "muted small" });
+        const stats = "stats" in data ? data.stats : null;
+        info.textContent = `${data.query_label} · ${anDate(data.from)} – ${anDate(data.to)} · ${data.scanned} mesaj tarandı, ${groups.length} grup` + ("ignored" in data && data.ignored ? `, ${data.ignored} yok sayıldı` : "") + (stats ? ` · ${stats.requests} istek, ${(stats.took_ms / 1000).toFixed(1)} sn` : "");
+        const notes = [];
+        if (stats?.partial)
+            notes.push(h("p", { class: "warn small", textContent: `Tarama yarım kaldı: ${stats.reason}. Aralığı daraltın.` }));
+        if ("warnings" in data)
+            for (const w of data.warnings)
+                notes.push(h("p", { class: "warn small", textContent: w }));
+        const find = h("input", { type: "search", class: "grow", value: st.find, placeholder: "Sınıf, mesaj veya URL ara", ariaLabel: "Gruplarda ara" });
+        const list = h("div", { class: "list" });
+        const detail = h("div", { class: "panel tdet" });
+        const bar = h("div", { class: "bar" }, find);
+        if (report) {
+            const hide = h("button", { type: "button", class: `chip${st.hideExamined ? " on" : ""}`, textContent: "Bakılanları gizle" });
+            hide.addEventListener("click", () => {
+                st.hideExamined = !st.hideExamined;
+                hide.classList.toggle("on", st.hideExamined);
+                drawList();
+            });
+            const status = h("select", { ariaLabel: "Durum" }, ...Object.keys(AN_STATUS).map((s) => h("option", { value: s, textContent: AN_STATUS[s] })));
+            status.value = report.status;
+            status.addEventListener("change", async () => {
+                report.status = (await api(`/analyzer/reports/${report.id}`, { method: "PATCH", body: JSON.stringify({ status: status.value }) })).status;
+                void loadReports();
+            });
+            bar.append(hide, status);
+        }
+        else if (st.result) {
+            const name = h("input", { placeholder: "Rapor adı (isteğe bağlı)", ariaLabel: "Rapor adı" });
+            const save = h("button", { type: "button", textContent: "Raporu kaydet" });
+            save.addEventListener("click", async () => {
+                try {
+                    st.report = await api("/analyzer/reports", { method: "POST", body: JSON.stringify({ job: st.job, name: name.value }) });
+                    st.result = null;
+                    void loadReports();
+                    drawBody();
+                }
+                catch (error) {
+                    showError(detail, error);
+                }
+            });
+            bar.append(name, save);
+        }
+        const match = (g) => {
+            const q = st.find.trim().toLowerCase();
+            if (st.hideExamined && isExamined(g))
+                return false;
+            return !q || g.key.toLowerCase().includes(q) || g.messages.some((m) => m.toLowerCase().includes(q)) || g.urls.some((u) => u.toLowerCase().includes(q));
+        };
+        const drawDetail = () => {
+            const g = groups.find((x) => x.key === st.selected);
+            if (!g) {
+                detail.replaceChildren(h("p", { class: "muted", textContent: "Soldan bir grup seçin." }));
+                return;
+            }
+            const copy = h("button", { type: "button", class: "small-btn", textContent: "Kopyala" });
+            copy.addEventListener("click", () => void copyText(g.occurrences[0]?.samples[0]?.full_message ?? g.key, copy));
+            const parts = [
+                h("h2", { textContent: g.key.split(".").pop() ?? g.key, title: g.key }),
+                h("div", { class: "meta" }, h("span", { textContent: g.key }), h("span", { textContent: `${g.count} kez` }), h("span", { textContent: `${anDate(g.first)} → ${anDate(g.last)}` }), anSpark(g.daily), copy),
+            ];
+            if (report) {
+                const box = h("input", { type: "checkbox", checked: isExamined(g) });
+                box.addEventListener("change", async () => {
+                    const updated = await api(`/analyzer/reports/${report.id}`, { method: "PATCH", body: JSON.stringify({ key: g.key, examined: box.checked }) });
+                    report.examined = updated.examined;
+                    drawList();
+                });
+                const note = h("textarea", { rows: 3, value: report.notes[g.key] ?? "", placeholder: "Not (kök neden, bilet, karar…)", ariaLabel: "Not" });
+                note.addEventListener("change", async () => {
+                    const updated = await api(`/analyzer/reports/${report.id}`, { method: "PATCH", body: JSON.stringify({ key: g.key, note: note.value }) });
+                    report.notes = updated.notes;
+                });
+                parts.push(h("label", { class: "small" }, box, " İncelendi"), note);
+            }
+            if (g.frames.length) {
+                parts.push(h("h3", { textContent: "Stack (ilk kareler)" }), h("pre", { class: "code", textContent: g.frames.slice(0, 12).map((f) => `at ${f.method}${f.file ? ` (${f.file}${f.line ? `:${f.line}` : ""})` : ""}`).join("\n") }));
+            }
+            if (g.caused_by.length)
+                parts.push(h("h3", { textContent: "Caused by" }), h("pre", { class: "code", textContent: g.caused_by.join("\n") }));
+            parts.push(h("h3", { textContent: `Ayrı oluşumlar (${g.occurrences.length})` }));
+            for (const o of g.occurrences) {
+                const sample = o.samples[0];
+                parts.push(h("details", { class: "occ" }, h("summary", {}, pill(String(o.count)), ` ${o.message ?? "(mesaj yok)"}`, o.url ? h("span", { class: "muted small", textContent: `  ${o.url}` }) : null), h("p", { class: "muted small", textContent: `${anDate(o.first)} → ${anDate(o.last)}${sample?.source ? ` · ${sample.source}` : ""}` }), sample ? h("pre", { class: "code", textContent: sample.full_message }) : null));
+            }
+            detail.replaceChildren(...compact(parts));
+        };
+        const drawList = () => {
+            const shown = groups.filter(match);
+            const max = Math.max(1, ...groups.map((g) => g.count));
+            list.replaceChildren(...(shown.length === 0 ? [h("p", { class: "muted", textContent: groups.length ? "Eşleşen grup yok." : "Bu aralıkta eşleşen hata yok." })] : []), ...shown.map((g) => {
+                const row = h("div", { class: `agrp${g.key === st.selected ? " selected" : ""}${isExamined(g) ? " examined" : ""}`, tabIndex: 0 }, h("div", { class: "top" }, h("strong", { textContent: g.key.split(".").pop() ?? g.key, title: g.key }), pill(String(g.count))), h("div", { class: "muted small", textContent: g.messages[0] ?? g.key }), h("div", { class: "bottom" }, h("span", { class: "bar1" }, fill(Math.round((g.count / max) * 100))), anSpark(g.daily), h("span", { class: "muted small", textContent: anDate(g.last) })));
+                const select = () => {
+                    st.selected = g.key;
+                    drawList();
+                    drawDetail();
+                };
+                row.addEventListener("click", select);
+                row.addEventListener("keydown", (e) => {
+                    if (e.key === "Enter")
+                        select();
+                });
+                return row;
+            }));
+        };
+        find.addEventListener("input", () => {
+            st.find = find.value;
+            drawList();
+        });
+        drawList();
+        drawDetail();
+        body.replaceChildren(info, ...notes, bar, h("div", { class: "split" }, list, detail));
+    };
+    run.disabled = run.disabled || !st.query;
+    view.replaceChildren(h("div", { class: "bar" }, query, env, streams, days, from, "–", to, run, cancel, progress, reports), queryInfo, queryForm, body);
+    drawQueryInfo();
+    drawBody();
+    void loadReports();
+    if (st.job && !st.result && !st.report) {
+        // Come back to a scan that was still running when the tab was left.
+        run.disabled = true;
+        cancel.hidden = false;
+        void pollJob();
+    }
+}
 // ---------- Jira wiki markup ----------
 // Jira Data Center returns descriptions and comments as wiki markup. This renders the
 // common subset with DOM nodes only (no innerHTML), so issue text can never inject markup.
@@ -1871,4 +3413,98 @@ function wikiInline(text) {
     if (last < source.length)
         out.push(plain(source.slice(last)));
     return out;
+}
+async function renderConfig() {
+    view.replaceChildren(h("p", { class: "muted", textContent: "Yükleniyor…" }));
+    let file;
+    try {
+        file = await api("/config");
+    }
+    catch (error) {
+        showError(view, error);
+        return;
+    }
+    let saved = file.text;
+    const editor = h("textarea", { spellcheck: false });
+    editor.value = file.text;
+    editor.rows = 32;
+    editor.style.fontFamily = "ui-monospace, monospace";
+    editor.style.whiteSpace = "pre";
+    const msg = h("p", { class: "muted small" });
+    const jump = h("select", {});
+    const fillSections = (sections) => {
+        jump.replaceChildren(h("option", { value: "", textContent: "Bölüme git…" }), ...sections.map((s) => h("option", { value: s, textContent: s })));
+    };
+    fillSections(file.sections);
+    jump.addEventListener("change", () => {
+        const name = jump.value;
+        if (!name)
+            return;
+        const match = new RegExp(`^\\[\\[?${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[\\].]`, "m").exec(editor.value);
+        if (match) {
+            editor.focus();
+            editor.setSelectionRange(match.index, match.index);
+            const line = editor.value.slice(0, match.index).split("\n").length - 1;
+            editor.scrollTop = Math.max(0, line * 19 - 40);
+        }
+        jump.value = "";
+    });
+    const say = (text, cls = "muted small") => {
+        msg.className = cls;
+        msg.textContent = text;
+    };
+    const check = h("button", { type: "button", textContent: "Doğrula" });
+    const save = h("button", { type: "button", class: "primary", textContent: "Kaydet" });
+    const saveRestart = h("button", { type: "button", textContent: "Kaydet ve yeniden başlat" });
+    const reload = h("button", { type: "button", class: "ghost", textContent: "Diskten yeniden yükle" });
+    const support = h("button", { type: "button", class: "ghost", textContent: "Destek paketi oluştur" });
+    support.addEventListener("click", async () => {
+        support.disabled = true;
+        try {
+            const r = await api("/support/bundle", { method: "POST" });
+            say(`Destek paketi hazır: ${r.path} (radar, ted, pist hata logları + sürümler + gizli bilgisi maskelenmiş ayarlar; hiçbir yere gönderilmedi).`, "ok small");
+        }
+        catch (error) {
+            fail(error);
+        }
+        support.disabled = false;
+    });
+    const buttons = [check, save, saveRestart, reload];
+    const busy = (on) => buttons.forEach((b) => (b.disabled = on));
+    const fail = (error) => say(error instanceof Error ? error.message : String(error), "error");
+    const body = (restart) => JSON.stringify({ text: editor.value, restart });
+    check.addEventListener("click", async () => {
+        busy(true);
+        try {
+            const r = await api("/config/validate", { method: "POST", body: body(false) });
+            fillSections(r.sections);
+            say("Geçerli.", "ok small");
+        }
+        catch (error) {
+            fail(error);
+        }
+        busy(false);
+    });
+    const doSave = async (restart) => {
+        busy(true);
+        try {
+            const r = await api("/config", { method: "PUT", body: body(restart) });
+            saved = editor.value;
+            fillSections(r.sections);
+            say(`Kaydedildi${r.backup ? ` (yedek: ${r.backup})` : ""}. ${r.restarting ? "Daemon yeniden başlıyor; sayfayı birkaç saniye sonra yenileyin." : "Değişiklikler daemon yeniden başlatılınca geçerli olur."}`, "ok small");
+        }
+        catch (error) {
+            fail(error);
+        }
+        busy(false);
+    };
+    save.addEventListener("click", () => void doSave(false));
+    saveRestart.addEventListener("click", () => void doSave(true));
+    reload.addEventListener("click", () => {
+        if (editor.value !== saved && !confirm("Kaydedilmemiş değişiklikler silinsin mi?"))
+            return;
+        void renderConfig();
+    });
+    editor.addEventListener("input", () => say(editor.value === saved ? "" : "Kaydedilmemiş değişiklik var."));
+    view.replaceChildren(h("div", { class: "bar" }, h("strong", { textContent: "ted.toml" }), h("span", { class: "muted small", textContent: file.path }), h("span", { class: "grow" }), jump, check, save, saveRestart, reload, support), msg, editor, h("p", { class: "muted small", textContent: "Yorumlar korunur. Kaydetmeden önce dosya doğrulanır; geçersizse yazılmaz. Önceki hâl config-backups/ klasörüne yedeklenir (son 10)." }));
 }

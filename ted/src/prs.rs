@@ -11,8 +11,7 @@ use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{path::PathBuf, process::Stdio, time::Duration};
-use tokio::{io::AsyncWriteExt, process::Command};
+use std::path::PathBuf;
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields, default)]
@@ -31,12 +30,8 @@ pub struct PrConfig {
     pub key_pattern: String,
     /// Your Bitbucket user slug; enables "Onayla". Empty hides it.
     pub user_slug: String,
-    /// Command that writes review drafts, prompt on stdin (e.g. ["claude", "-p"]).
-    /// The diff is sent to that tool's provider. Empty disables drafts.
-    pub review_command: Vec<String>,
-    /// Extra instructions appended to the review prompt.
+    /// Extra instructions copied into the review task file (`ted review prepare`).
     pub review_instructions: String,
-    pub review_timeout_seconds: u64,
 }
 
 impl Default for PrConfig {
@@ -51,9 +46,7 @@ impl Default for PrConfig {
                     .into(),
             key_pattern: r"[A-Z][A-Z0-9]+-\d+".into(),
             user_slug: String::new(),
-            review_command: Vec::new(),
             review_instructions: String::new(),
-            review_timeout_seconds: 300,
         }
     }
 }
@@ -67,8 +60,8 @@ impl PrConfig {
         ] {
             Regex::new(re).with_context(|| format!("prs.{name} is not a valid regex"))?;
         }
-        if !(1..=100).contains(&self.limit) || !(10..=1800).contains(&self.review_timeout_seconds) {
-            bail!("prs.limit must be 1..100 and prs.review_timeout_seconds 10..1800");
+        if !(1..=100).contains(&self.limit) {
+            bail!("prs.limit must be 1..100");
         }
         Ok(())
     }
@@ -276,7 +269,7 @@ pub async fn detail(
         builds,
         sonar,
         can_approve: !cfg.user_slug.is_empty(),
-        can_draft: !cfg.review_command.is_empty(),
+        can_draft: true,
         item: it,
     })
 }
@@ -422,99 +415,6 @@ impl DraftStore {
     }
 }
 
-fn prompt(cfg: &PrConfig, detail: &Detail, files: &[FileDiff]) -> String {
-    let mut p = String::from(
-        "Bir kod inceleyicisin. Aşağıdaki pull request diff'ini incele ve yalnız gerçek sorunlar için kısa Türkçe yorumlar yaz.\n\
-         Çıktı olarak YALNIZ bir JSON dizisi ver, başka metin yazma:\n\
-         [{\"severity\": \"Önemli|Öneri|Not\", \"path\": \"dosya yolu\", \"line\": yeni dosyadaki satır no (bilinmiyorsa 0), \"text\": \"yorum\"}]\n\
-         Sorun yoksa [] ver.\n",
-    );
-    if !cfg.review_instructions.is_empty() {
-        p.push_str(&cfg.review_instructions);
-        p.push('\n');
-    }
-    p.push_str(&format!(
-        "\nPR: {}\nHedef: {} <- {}\nAçıklama:\n{}\n\nDiff:\n",
-        detail.item.title, detail.item.to, detail.item.from, detail.description
-    ));
-    let mut size = p.len();
-    for f in files {
-        let mut block = format!("--- {}\n", f.path);
-        for h in &f.hunks {
-            block.push_str("@@\n");
-            for l in h {
-                block.push_str(&format!("{}{:>5} {}\n", l.kind, l.line, l.text));
-            }
-        }
-        if size + block.len() > 200_000 {
-            p.push_str("\n(diff kısaltıldı)\n");
-            break;
-        }
-        size += block.len();
-        p.push_str(&block);
-    }
-    p
-}
-
-/// Extracts the JSON array of drafts from the tool's output.
-pub fn parse_drafts(output: &str) -> Result<Vec<Draft>> {
-    let start = output.find('[').context("Çıktıda JSON dizisi yok")?;
-    let end = output.rfind(']').context("Çıktıda JSON dizisi yok")?;
-    let items: Vec<Value> =
-        serde_json::from_str(&output[start..=end]).context("Taslak JSON'u okunamadı")?;
-    Ok(items
-        .into_iter()
-        .filter_map(|v| {
-            let text = v["text"].as_str()?.trim().to_string();
-            (!text.is_empty()).then(|| Draft {
-                severity: v["severity"].as_str().unwrap_or("Not").into(),
-                path: v["path"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .trim_start_matches('/')
-                    .into(),
-                line: v["line"].as_u64().unwrap_or(0) as u32,
-                text,
-                published: false,
-            })
-        })
-        .collect())
-}
-
-/// Runs the configured review command with the diff and returns drafts.
-pub async fn generate(cfg: &PrConfig, detail: &Detail, files: &[FileDiff]) -> Result<Vec<Draft>> {
-    let (program, args) = cfg
-        .review_command
-        .split_first()
-        .context("prs.review_command ayarlı değil")?;
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .with_context(|| format!("{program} başlatılamadı"))?;
-    let mut stdin = child.stdin.take().context("stdin yok")?;
-    stdin
-        .write_all(prompt(cfg, detail, files).as_bytes())
-        .await?;
-    drop(stdin);
-    let out = tokio::time::timeout(
-        Duration::from_secs(cfg.review_timeout_seconds),
-        child.wait_with_output(),
-    )
-    .await
-    .context("Taslak üretimi zaman aşımına uğradı")??;
-    if !out.status.success() {
-        bail!(
-            "{program} hata verdi: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    parse_drafts(&String::from_utf8_lossy(&out.stdout))
-}
-
 /// Publishes the drafts at `indexes` as PR comments; marks them published.
 pub async fn publish(
     bridge: &RadarBridge<'_>,
@@ -606,11 +506,6 @@ mod tests {
             .map(|l| (l.kind.as_str(), l.line))
             .collect();
         assert_eq!(kinds, [(" ", 1), ("-", 2), ("+", 2)]);
-
-        let drafts = parse_drafts("Tamam:\n```json\n[{\"severity\":\"Önemli\",\"path\":\"/src/a.yml\",\"line\":2,\"text\":\"x\"},{\"text\":\"\"}]\n```").unwrap();
-        assert_eq!(drafts.len(), 1);
-        assert_eq!(drafts[0].path, "src/a.yml");
-        assert!(parse_drafts("yok").is_err());
     }
 
     #[test]
