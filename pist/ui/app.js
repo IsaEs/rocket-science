@@ -73,12 +73,17 @@ function row(service) {
     save(next);
   };
 
+  const feature = included && source === "feature";
+  const tree = feature ? trees[name] : undefined;
+  const runsFeature = busy(status) && status.source === "feature";
+  const branch = runsFeature ? status.branch : tree?.found ? tree.branch : undefined;
+
   // Canlı profilde düğme sürümü seçtirir, feature profilinde Canlı/Feature değiştirir.
   const live = version || "repodaki hal";
   const pick = el("button", {
     className: `pick ${source === "feature" ? "feature" : ""}`,
-    textContent: profile === LIVE ? live : source === "feature" ? "Feature" : `Canlı · ${live}`,
-    title: profile === LIVE ? `${live} (sürüm seçmek için tıkla)` : `${source === "feature" ? "Feature" : live} (Canlı / Feature değiştir)`,
+    textContent: profile === LIVE ? live : source === "feature" ? branch || "Feature" : `Canlı · ${live}`,
+    title: profile === LIVE ? `${live} (sürüm seçmek için tıkla)` : `${source === "feature" ? branch || "Feature" : live} (Canlı / Feature değiştir)`,
   });
   pick.onclick = async () => {
     if (profile === LIVE) return openVersions(name);
@@ -87,20 +92,15 @@ function row(service) {
     if (busy(status)) await call("start", { profile, service: name });
   };
 
-  const feature = included && source === "feature";
-  const tree = feature ? trees[name] : undefined;
   const missing = tree && !tree.found && !busy(status);
 
   // Çalışan kaynak, bu profilin istediğinden farklıysa (ör. Canlı'da başka bir feature) açıkça yazılır.
-  const runsFeature = busy(status) && status.source === "feature";
   const wanted = feature ? `feature:${profile}` : `live:${version || ""}`;
   const actual = runsFeature ? `feature:${status.profile}` : `live:${status?.version || ""}`;
   const other = busy(status) && actual !== wanted;
 
   let detail = status ? STATE[status.state] : "kapalı";
   if (busy(status) && !runsFeature) detail += ` · ${status.version || "repodaki hal"}`;
-  const branch = runsFeature ? status.branch : tree?.found ? tree.branch : undefined;
-  if (branch) detail += ` · ⎇ ${branch}`;
   if (status?.detail) detail += ` · ${status.detail}`;
   if (other) detail += " · seçimden farklı (↻ seçimle başlatır)";
   if (missing) detail = `worktree yok: ${tree.dir}`;

@@ -218,3 +218,32 @@ tr.clickable { cursor: pointer; } tr.clickable:hover { background: var(--soft); 
 .agentlog { max-height: 360px; overflow: auto; background: var(--panel, #0001); border: 1px solid var(--line); border-radius: 6px; padding: 8px; white-space: pre-wrap; word-break: break-word; font-size: 12px; margin: 6px 0; }
 .agentrun { margin: 6px 0; }
 .agents details { padding: 6px 8px; border-bottom: 1px solid var(--line); }
+
+.mg { outline: none; }
+.mg-bar { flex-wrap: wrap; }
+.mg-wrap { display: flex; gap: 6px; }
+.mg-scroll { flex: 1; min-width: 0; border: 1px solid var(--line); border-radius: 8px; overflow: auto; max-height: calc(100vh - 300px); font-family: ui-monospace, monospace; font-size: 12px; }
+.mg-grid { min-width: max-content; }
+.mg-row { display: grid; grid-template-columns: 44px minmax(260px, 1fr) 76px 44px minmax(260px, 1fr); white-space: pre; }
+.mg-row .no { color: var(--muted); text-align: right; padding-right: 8px; user-select: none; }
+.mg-row .tx { padding: 0 6px; min-height: 18px; outline: none; }
+.mg-row .tx[contenteditable] { cursor: text; }
+.mg-row .tx[contenteditable]:focus { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.mg-row .tx.pad { background: var(--soft); }
+.mg-row .gut { display: flex; justify-content: center; align-items: center; gap: 1px; background: var(--soft); }
+.mg-row .gut i { width: 16px; }
+.mg-b { padding: 0 4px; line-height: 16px; font-size: 11px; }
+.mg-row.add .tx { background: color-mix(in srgb, var(--ok) 14%, transparent); }
+.mg-row.del .tx { background: color-mix(in srgb, var(--bad) 14%, transparent); }
+.mg-row.mod .tx { background: color-mix(in srgb, var(--warn) 14%, transparent); }
+.mg-row.cur { box-shadow: inset 3px 0 0 var(--accent); }
+.mg-row mark { background: color-mix(in srgb, var(--warn) 45%, transparent); color: inherit; }
+.mg-head { position: sticky; top: 0; background: var(--bg); z-index: 1; border-bottom: 1px solid var(--line); font-family: system-ui, sans-serif; }
+.mg-head .mg-h { grid-column: span 2; padding: 2px 8px; }
+.mg-fold { color: var(--muted); background: var(--soft); text-align: center; padding: 2px; }
+.mg-map { position: relative; width: 14px; border: 1px solid var(--line); border-radius: 4px; background: var(--soft); }
+.mg-map span { position: absolute; left: 1px; right: 1px; background: var(--warn); border-radius: 2px; cursor: pointer; }
+.mg-map span.cur { background: var(--accent); }
+button.small-btn.on { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 15%, transparent); }
+.mg-fold { cursor: pointer; }
+.mg-fold:hover { color: var(--fg); }

@@ -167,6 +167,9 @@ id = "prod"
 label = "PROD"
 kind = "config"
 live = true
+# Read PROD's files from a git ref instead of the working tree, so the result does not depend on
+# which branch is checked out (read-only side). "{live}" = the service's entry in ~/.live-versions.toml.
+# ref = "origin/master"
 application = "{deploy}/prod/{chart}/application.{ext}"
 values = "{deploy}/prod/{chart}/values.{ext}"
 
