@@ -9,6 +9,7 @@ mod git;
 mod live;
 mod logs;
 mod mcp;
+mod ports;
 mod runner;
 mod scan;
 mod selfupdate;

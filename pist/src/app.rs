@@ -71,6 +71,15 @@ fn start(runner: Shared, profile: String, service: String) -> Result<()> {
         .map_err(text)
 }
 
+/// Servisin portunu tutan yabancı süreçleri kapatıp servisi yeniden başlatır.
+#[tauri::command(async)]
+fn free_port_and_start(runner: Shared, profile: String, service: String) -> Result<()> {
+    let config = Config::load().map_err(text)?;
+    let port = config.service(&service).map_err(text)?.port;
+    crate::ports::free(port);
+    start(runner, profile, service)
+}
+
 #[tauri::command(async)]
 fn stop(runner: Shared, service: String) {
     runner.inner().stop(&service);
@@ -291,6 +300,7 @@ pub fn run() -> io::Result<()> {
             lines,
             start,
             stop,
+            free_port_and_start,
             versions,
             fetch,
             worktrees,

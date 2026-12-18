@@ -43,7 +43,7 @@ header { border-bottom: 1px solid var(--line); }
 #banner { padding: 8px 16px; background: var(--accent-soft); color: var(--bad); white-space: pre-wrap; }
 
 #services { padding: 8px 16px; overflow: auto; height: 48%; flex: none; }
-.row { display: grid; grid-template-columns: 18px 9px minmax(100px, 240px) minmax(90px, 1fr) 48px minmax(50px, 1.4fr) 132px; align-items: center; gap: 10px; padding: 3px 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; margin-bottom: 3px; }
+.row { display: grid; grid-template-columns: 18px 9px minmax(100px, 240px) minmax(90px, 1fr) 48px minmax(50px, 1.4fr) minmax(132px, auto); align-items: center; gap: 10px; padding: 3px 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; margin-bottom: 3px; }
 .row button { padding: 1px 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .row.off { opacity: .65; }
 .row .name { font-weight: 600; min-width: 0; }
