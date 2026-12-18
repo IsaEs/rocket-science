@@ -1168,7 +1168,9 @@ async fn run() -> Result<()> {
                             bail!("A draft for {date} already exists; use --force to replace it");
                         }
                     }
-                    let draft = worklog::prepare(&bridge, &settings.worklog, &date).await?;
+                    let draft =
+                        worklog::prepare(&bridge, &settings.worklog, &store.commit_cache(), &date)
+                            .await?;
                     store.save(&draft)?;
                     print_draft(&draft);
                 }

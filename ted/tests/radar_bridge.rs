@@ -749,7 +749,11 @@ async fn worklog_prepare_and_send_use_radar_and_never_duplicate_sent_entries() {
         },
         ..WorklogConfig::default()
     };
-    let mut draft = worklog::prepare(&bridge, &wl, "2026-12-15").await.unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let cache = worklog::Store::new(state.path()).commit_cache();
+    let mut draft = worklog::prepare(&bridge, &wl, &cache, "2026-12-15")
+        .await
+        .unwrap();
     assert_eq!(draft.already_logged_minutes, 60);
     assert_eq!(
         draft.total_minutes(),
