@@ -755,6 +755,76 @@ pub fn save_lines(
     Ok(entries)
 }
 
+/// One conflicted file for the screen / CLI: blocks with a few lines of context, secrets masked.
+#[derive(Debug, Serialize)]
+pub struct ConflictView {
+    pub file: String,
+    pub blocks: usize,
+    pub segments: Vec<git::Segment>,
+}
+
+fn mask_line(line: &str, secrets: &Secrets) -> String {
+    let Some(at) = line.find([':', '=']) else {
+        return line.to_string();
+    };
+    let (key, value) = (
+        line[..at].trim().trim_start_matches("- "),
+        line[at + 1..].trim(),
+    );
+    if value.is_empty() || !secrets.is_secret(key, value) {
+        return line.to_string();
+    }
+    format!("{} {}", &line[..=at], super::MASK)
+}
+
+pub fn conflict_view(
+    cfg: &CompareConfig,
+    file: &str,
+    text: &str,
+    context: usize,
+) -> Result<ConflictView> {
+    let secrets = Secrets::new(cfg)?;
+    let mask = |lines: Vec<String>| -> Vec<String> {
+        lines.into_iter().map(|l| mask_line(&l, &secrets)).collect()
+    };
+    let parsed = git::parse_conflicts(text)?;
+    let last = parsed.len().saturating_sub(1);
+    let mut segments = Vec::new();
+    let mut blocks = 0;
+    for (i, segment) in parsed.into_iter().enumerate() {
+        segments.push(match segment {
+            git::Segment::Text { lines } => {
+                // Only the lines next to a conflict are interesting.
+                let keep_head = if i == 0 { 0 } else { context };
+                let keep_tail = if i == last { 0 } else { context };
+                let n = lines.len();
+                if n > keep_head + keep_tail {
+                    let skipped = n - keep_head - keep_tail;
+                    let mut out: Vec<String> = lines[..keep_head].to_vec();
+                    out.push(format!("⋯ {skipped} satır"));
+                    out.extend_from_slice(&lines[n - keep_tail..]);
+                    git::Segment::Text { lines: mask(out) }
+                } else {
+                    git::Segment::Text { lines: mask(lines) }
+                }
+            }
+            git::Segment::Conflict { ours, theirs, base } => {
+                blocks += 1;
+                git::Segment::Conflict {
+                    ours: mask(ours),
+                    theirs: mask(theirs),
+                    base: mask(base),
+                }
+            }
+        });
+    }
+    Ok(ConflictView {
+        file: file.to_string(),
+        blocks,
+        segments,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
