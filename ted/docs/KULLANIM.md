@@ -24,8 +24,8 @@ Komut örneklerinde `ted` PATH'te varsayılır; Windows PowerShell'de aynı klas
 Rust toolchain kurulu olmalıdır:
 
 ```sh
-git clone https://github.com/IsaEs/rocket-science.git
-cd rocket-science/ted
+git clone https://github.com/IsaEs/ted.git
+cd ted
 cargo build --release --locked
 ```
 

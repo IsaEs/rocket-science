@@ -13,6 +13,7 @@ pub mod radar_bridge;
 pub mod release_inventory;
 pub mod review_task;
 pub mod selfupdate;
+pub mod sessions;
 pub mod story;
 pub mod trace;
 pub mod update;
