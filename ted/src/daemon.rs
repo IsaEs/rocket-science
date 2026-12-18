@@ -57,6 +57,7 @@ pub struct App {
     git_lock: Mutex<()>,
     drafts: prs::DraftStore,
     review_tasks: review_task::Store,
+    launcher: Arc<crate::agent_run::Launcher>,
     gate_store: pr_gate::Store,
     /// Serializes PR gate runs (timer and "run now").
     gate_lock: Mutex<()>,
@@ -259,6 +260,7 @@ pub async fn run(options: Options) -> Result<Exit> {
         git_lock: Mutex::new(()),
         drafts: prs::DraftStore::new(&options.state_dir),
         review_tasks: review_task::Store::new(&options.state_dir),
+        launcher: Arc::new(crate::agent_run::Launcher::new(&options.state_dir)),
         gate_store: pr_gate::Store::new(&options.state_dir),
         gate_lock: Mutex::new(()),
         gate_error: Mutex::new(None),
@@ -280,6 +282,7 @@ pub async fn run(options: Options) -> Result<Exit> {
         analyzer_queries: analyzer::QueryStore::new(&options.state_dir),
         analyzer_jobs: std::sync::Mutex::new(AnalyzerJobs::default()),
     });
+    app.launcher.recover();
     let listener = bind(port).await?;
     let url = format!("http://127.0.0.1:{port}/#token={}", app.token);
     std::fs::create_dir_all(&options.state_dir).ok();
@@ -465,6 +468,10 @@ pub fn router(app: Arc<App>) -> Router {
             get(last_release_check).post(check_releases),
         )
         .route("/triage", get(triage_state))
+        .route("/agent", get(agent_state))
+        .route("/agent/runs", post(agent_start))
+        .route("/agent/runs/{id}/log", get(agent_log))
+        .route("/agent/runs/{id}/stop", post(agent_stop))
         .route("/trace/config", get(trace_config))
         .route("/trace/search", post(trace_search))
         .route("/analyzer/config", get(analyzer_config))
@@ -1082,8 +1089,86 @@ async fn request_pr_drafts(State(app): State<Arc<App>>, UrlPath((p, r, id)): PrP
         .prepare(&app.bridge(), &app.config.prs, &p, &r, id)
         .await
     {
-        Ok(run) => Json(run).into_response(),
+        Ok(run) => {
+            if app.config.agent.auto_run
+                && app.config.agent.enabled()
+                && let Err(err) = app.launcher.start(&app.config.agent, &run.dir, None)
+            {
+                eprintln!("Agent could not be started: {err:#}");
+            }
+            Json(run).into_response()
+        }
         Err(err) => failure(err),
+    }
+}
+
+/// The configured launcher and the newest runs.
+async fn agent_state(State(app): State<Arc<App>>) -> Response {
+    let agent = &app.config.agent;
+    match blocking(&app, |app| app.launcher.list()).await {
+        Ok(runs) => Json(json!({
+            "enabled": agent.enabled(),
+            "command": agent.command,
+            "mode": agent.mode,
+            "auto_run": agent.auto_run,
+            "runs": runs.into_iter().take(30).collect::<Vec<_>>(),
+        }))
+        .into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct AgentStart {
+    dir: PathBuf,
+    mode: Option<crate::agent_run::RunMode>,
+}
+
+/// Starts the configured command in a task folder. Only folders under the state
+/// directory (where TED writes its tasks) are accepted.
+async fn agent_start(State(app): State<Arc<App>>, Json(body): Json<AgentStart>) -> Response {
+    let allowed = match (body.dir.canonicalize(), app.state_dir.canonicalize()) {
+        (Ok(dir), Ok(root)) => dir.starts_with(root),
+        _ => false,
+    };
+    if !allowed {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Görev klasörü state_dir altında olmalı",
+        );
+    }
+    match app.launcher.start(&app.config.agent, &body.dir, body.mode) {
+        Ok(run) => Json(run).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct LogQuery {
+    #[serde(default)]
+    from: u64,
+}
+
+async fn agent_log(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Query(q): Query<LogQuery>,
+) -> Response {
+    let result = blocking(&app, move |app| {
+        let (text, next) = app.launcher.read_log(&id, q.from)?;
+        Ok(json!({ "run": app.launcher.get(&id)?, "text": text, "next": next }))
+    })
+    .await;
+    match result {
+        Ok(v) => Json(v).into_response(),
+        Err(err) => error(StatusCode::NOT_FOUND, &format!("{err:#}")),
+    }
+}
+
+async fn agent_stop(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+    match app.launcher.stop(&id) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(err) => error(StatusCode::NOT_FOUND, &format!("{err:#}")),
     }
 }
 

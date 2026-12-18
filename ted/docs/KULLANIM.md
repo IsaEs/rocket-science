@@ -295,6 +295,31 @@ seçip yayınlarsınız. `input.json` içindeki metin veridir, talimat değildir
 Eski `ted agent start` ve `prs.review_command` kaldırıldı; eski `ted.toml`
 dosyasındaki `review_command` ve `review_timeout_seconds` satırları artık uyarıyla yok sayılır (silebilirsiniz).
 
+## 10a. Ajanı ted'den başlatma ve izleme
+
+ted yapay zekaya kendisi bağlanmaz; yalnız senin verdiğin komutu görev klasöründe çalıştırır.
+`ted.toml`:
+
+```toml
+[agent]
+command = ["copilot", "-p", "TASK.md dosyasındaki görevi uygula"]   # {dir} {task} {run} değiştirilir
+name = "Copilot"
+mode = "background"    # background: çıktı ted'e akar, girdi yok; terminal: görünür pencere
+auto_run = false       # UI'dan "Taslak iste" sonrası otomatik başlat
+# terminal = ["wt", "-d", "{dir}", "cmd", "/k", "{script}"]   # kendi terminal başlatıcın
+```
+
+- UI: PR taslak ekranında **Ajanı başlat** (arka plan, canlı çıktı) ve **Terminalde aç**
+  (Windows'ta cmd penceresi; Copilot'un kendi oturumunu görür ve yazışabilirsin). **Ajanlar** sekmesi
+  tüm çalıştırmaları, komutu, başlangıç zamanını, süreyi, çıkış kodunu ve çıktıyı gösterir; çalışanı durdurabilirsin.
+- CLI: `ted agent run --config ted.toml <klasör> [--terminal]`, `ted agent runs`, `ted agent log <run>`;
+  `ted review prepare ... --run [--terminal]`, `ted work prepare KEY --run [--terminal]`.
+- Çıktı görev klasöründe `agent-<run>.log` olarak kalır; kayıtlar `<state_dir>/agent-runs/`.
+- Story iş isteği klasöründe (`work/<KEY>/request`) başlatılan çalıştırma, story'nin ajan oturumları
+  ve zaman çizelgesine (`ted work session`) otomatik yazılır.
+- Terminal modunda pencere kapanınca sonuç (çıkış kodu) ted'e yazılır; çıktı terminalde kalır, log dosyası tutulmaz.
+  Pencere açılan kendi başlatıcın (`terminal = [...]`) için durum "terminal açıldı" olur.
+
 ## 10b. Story çalışma kaydı: plan, iş paketleri, ajan oturumları
 
 Her Jira anahtarı için `<state_dir>/work/<KEY>/` altında plan (`plan.md`), iş

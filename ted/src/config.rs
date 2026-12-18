@@ -34,6 +34,8 @@ pub struct TedConfig {
     pub triage: crate::triage::TriageConfig,
     #[serde(default)]
     pub jenkins: crate::jenkins::JenkinsConfig,
+    #[serde(default)]
+    pub agent: crate::agent_run::AgentConfig,
 }
 
 /// Self-update of ted and the radar/pist next to it from published releases.

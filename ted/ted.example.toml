@@ -285,3 +285,19 @@ notify_recovery = true    # a failing job is green again
 notify_success = false    # every successful build
 log_lines = 60            # console lines kept for a failed build
 keep_builds = 10
+
+# Optional: start your own agent command in a task folder (the folder `ted review prepare`,
+# `ted work prepare` ... write, with TASK.md). ted never calls a model itself; it only runs
+# the command you give here, shows when it started, streams its output and keeps the log
+# in the folder (agent-<run>.log). Runs on a story's work request are also added to that
+# story's agent session log (`ted work session`). Placeholders: {dir} {task} {run}.
+# Use it from the UI ("Ajanı başlat" / "Terminalde aç", Ajanlar tab) or the CLI:
+#   ted agent run --config ted.toml <folder> [--terminal]
+#   ted review prepare ... --run     ted work prepare KEY --run [--terminal]
+# [agent]
+# command = ["copilot", "-p", "TASK.md dosyasındaki görevi uygula"]
+# name = "Copilot"           # label; default is the program name
+# mode = "background"        # "background": streamed output, no input (use a non-interactive command)
+#                            # "terminal":   visible window (cmd on Windows) you can type into
+# auto_run = false           # start right after a PR review task is written from the UI
+# terminal = []              # custom launcher, e.g. ["wt", "-d", "{dir}", "cmd", "/k", "{script}"]
