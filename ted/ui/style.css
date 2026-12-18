@@ -207,3 +207,4 @@ textarea { width: 100%; border: 1px solid var(--line); background: var(--bg); bo
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; }
 .dot.pomodoro { background: var(--warn); }
 .dot.manual { background: var(--muted); }
+tr.clickable { cursor: pointer; } tr.clickable:hover { background: var(--soft); }

@@ -242,9 +242,12 @@ function triageBlock(key) {
         s.escapes.length > 0 && h("ul", {}, ...s.escapes.map((m) => h("li", { textContent: m }))),
     ];
 }
-async function showDetail(panel, task) {
+async function showDetail(panel, task, back) {
     // What the list already knows is shown immediately; Jira's full detail fills in below.
+    const backLink = back ? h("button", { type: "button", textContent: `← ${back.key}` }) : null;
+    backLink?.addEventListener("click", () => void showDetail(panel, back));
     const head = [
+        ...(backLink ? [backLink] : []),
         h("div", { class: "meta" }, h("span", { textContent: task.key }), h("span", { textContent: task.issue_type })),
         h("h2", { textContent: task.summary }),
         h("div", { class: "meta" }, pill(task.status, task.status_category), task.priority && h("span", { textContent: `Öncelik: ${task.priority}` })),
@@ -255,7 +258,7 @@ async function showDetail(panel, task) {
     void loadDev(devBox, task);
     try {
         const d = await api(`/issues/${encodeURIComponent(task.key)}`);
-        if (selectedKey !== task.key)
+        if (selectedKey !== (back ?? task).key)
             return;
         const mine = new Set(task.children.map((c) => c.key));
         const workBox = h("div");
@@ -267,7 +270,28 @@ async function showDetail(panel, task) {
             ...triageBlock(task.key),
             d.subtasks.length > 0 && h("h3", { textContent: "Alt görevler" }),
             d.subtasks.length > 0 &&
-                h("table", {}, ...d.subtasks.map((s) => h("tr", {}, h("td", { class: "key", textContent: s.key + (mine.has(s.key) ? " ★" : "") }), h("td", { textContent: s.summary ?? "" }), h("td", {}, pill(s.status))))),
+                h("table", {}, ...d.subtasks.map((s) => {
+                    const row = h("tr", { class: "clickable", tabIndex: 0, title: "Ayrıntıyı ve PR'ları aç" }, h("td", { class: "key", textContent: s.key + (mine.has(s.key) ? " ★" : "") }), h("td", { textContent: s.summary ?? "" }), h("td", {}, pill(s.status)));
+                    const open = () => {
+                        const sub = {
+                            key: s.key,
+                            summary: s.summary ?? "",
+                            status: s.status ?? "",
+                            status_category: "",
+                            issue_type: "Alt görev",
+                            priority: "",
+                            updated: "",
+                            children: [],
+                        };
+                        void showDetail(panel, sub, task);
+                    };
+                    row.addEventListener("click", open);
+                    row.addEventListener("keydown", (e) => {
+                        if (e.key === "Enter")
+                            open();
+                    });
+                    return row;
+                })),
             workBox,
             h("h3", { textContent: "Açıklama" }),
             wikiBlock(d.description, "Açıklama yok."),
