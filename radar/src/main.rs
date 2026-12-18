@@ -5,6 +5,7 @@ mod config;
 mod correlation;
 #[cfg(test)]
 mod e2e_tests;
+mod errlog;
 mod ipc;
 mod live;
 mod mcp;
@@ -1210,7 +1211,8 @@ fn summarize_section(key: &str, data: &Value) -> String {
 /// The command dispatcher is one large future; Windows gives the main thread only
 /// 1 MiB of stack (debug builds overflow it), so run it on a thread with a larger stack.
 fn main() -> Result<std::process::ExitCode> {
-    std::thread::Builder::new()
+    errlog::install_panic_hook();
+    let result = std::thread::Builder::new()
         .name("radar-main".into())
         .stack_size(16 * 1024 * 1024)
         .spawn(|| {
@@ -1220,7 +1222,11 @@ fn main() -> Result<std::process::ExitCode> {
                 .block_on(run())
         })?
         .join()
-        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    if let Err(error) = &result {
+        errlog::record_error(&error.chain().map(|e| e.to_string()).collect::<Vec<_>>());
+    }
+    result
 }
 
 async fn run() -> Result<std::process::ExitCode> {
