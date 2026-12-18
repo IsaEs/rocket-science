@@ -38,6 +38,10 @@ release veya test kanıtını doğrulamaz ve işlem yapmaz.
 kontrolü ile kullanıcı tarafından tanımlanmış soruları gösterir.
 `ted deployment compare`, seçilen commit için Jira, PR ve build kanıtlarını
 karşılaştırır; deployment başarısını veya verilerin güncelliğini belirlemez.
+`ted deploy` ve daemon'daki Deploy sekmesi deploy görevlerini izler (deploy edilen
+commit ↔ branch head, bekleyen commitler, build) ve isterseniz yeni push'ları
+otomatik deploy eder; tüm kurallar `[deploy]` ile ayarlanır. Ayrıntı:
+[docs/KULLANIM.md](docs/KULLANIM.md#16-deploy-takibi-ve-otomatik-deploy).
 Arayüzü açmanın en kısa yolu `ted.exe`'yi komutsuz çalıştırmaktır (çift tıklama
 dahil): `ted daemon` başlar, token'lı adres tarayıcıda açılır (`--no-open` ile
 kapatılır). `--config` verilmezse önce `./ted.toml`, sonra exe'nin yanındaki
@@ -57,8 +61,9 @@ repodur; `[update]` ile kapatılabilir, repo/ayna/proxy değiştirilebilir. İnd
 Windows ile gelen `curl.exe` ile yapılır.
 
 `ted daemon`, yalnız `127.0.0.1` üzerinde çalışan yerel bir arayüz açar: basit
-Jira listesi (yalnız ana task'lar, tıklayınca detay ve ana task durumu) ve günlük
-worklog. Her iş günü `run_at` (varsayılan 16:50) saatinde ayarlı task
+Jira listesi (yalnız ana task'lar; son liste önbellekten anında açılır, durumlar
+arkadan güncellenir; tıklayınca detay, ana task durumu ve işe bağlı PR'lar ile her
+PR'ın dosya farkı, `radar >= 0.9` gerekir: `radar jira prs`) ve günlük worklog. Her iş günü `run_at` (varsayılan 16:50) saatinde ayarlı task
 tiplerindeki sub-task'lar Jira'dan çekilir, o günün Bitbucket commit'leriyle
 eşleştirilir, toplantı kaydı eklenir ve gün (varsayılan 8 saat) tam doldurulur.
 Otomatik gönderim ve bildirim arayüzden açılıp kapanabilir; her kayıt
@@ -94,6 +99,8 @@ cargo run -- update --check
 cargo run -- issues --config ted.toml --cwd /path/to/radar-settings
 cargo run -- worklog --config ted.toml --cwd /path/to/radar-settings prepare --date 2026-12-15
 cargo run -- worklog --config ted.toml --cwd /path/to/radar-settings send --date 2026-12-15
+# Automatic PR approval by [[pr_gate.rules]] (needs radar with `bb approve`):
+cargo run -- pr gate --config ted.toml --cwd /path/to/radar-settings --dry-run
 # Live versions (service -> tag/branch), shared with pist via radar `live` (needs radar with `radar live`):
 cargo run -- live --config ted.toml --cwd /path/to/radar-settings
 cargo run -- live --config ted.toml --cwd /path/to/radar-settings set order origin/release/DEMO-1
@@ -101,8 +108,17 @@ cargo run -- live --config ted.toml --cwd /path/to/radar-settings set order orig
 cargo run -- compare --config ted.toml overview
 cargo run -- compare --config ted.toml diff --service order --comparison dev-prod
 cargo run -- trace --config ted.toml --cwd /path/to/radar-settings --field correlationId abc-123
+# Manual live-versions freshness check and file-based Jira triage for an outside agent:
+cargo run -- releases check
+cargo run -- triage prepare     # then the agent writes result.json; `ted triage submit`
 # Interactive terminal only; consent is required on each start:
 cargo run -- agent start --provider copilot --cwd /path/to/workspace --approve-data
+# Graylog analyzer ([analyzer]): scan days of logs, group errors by exception class.
+cargo run -- analyze --config ted.toml --cwd /path/to/radar-settings --days 3 --top 20
+# File-based PR review for an outside agent (TED calls no model):
+cargo run -- review --config ted.toml prepare PROJ repo-name 42
+cargo run -- review --config ted.toml submit latest
+cargo run -- agent tasks --config ted.toml
 ```
 
 İsteğe bağlı gerçek radar sözleşme testi, yalnızca yerel sahte HTTP sunucusu ve
@@ -144,15 +160,12 @@ dönebilir; sonuç bir review veya otomatik onay değildir.
 Radar sayfalama sınırı ve eksik sayfa yanıtları nedeniyle PR değişikliklerinin
 ve aktivitelerin eksiksizliği bu aşamada doğrulanmaz.
 
-`agent start` doğrudan sağlayıcının interaktif CLI'ını açar; TED prompt veya
-workflow çıktısı göndermez ve sohbeti kaydetmez. `--approve-data` o çalışmada
-sağlayıcının çalışma alanı verilerine erişip bunları gönderebileceğini kabul eder;
-her başlatmada gereklidir. Model ve sağlayıcının kendi ajanı `--model` ve
-`--agent` ile seçilebilir. Claude manuel izin modunda başlatılır; Copilot için
-`COPILOT_ALLOW_ALL` aktarılmaz. Sağlayıcı yapılandırması, önceden verilmiş
-izinler, hook'lar ve kendi oturum kayıtları yine geçerli olabilir: bunları
-sağlayıcı tarafında inceleyin. TED bu geçişte araç izinlerini bağımsız olarak
-zorlamaz, resume veya tek kontrolcü garantisi vermez.
+TED yapay zekayı çağırmaz ve bir ajan oturumu açmaz. Yapay zeka gerektiren işler
+dosya tabanlıdır: `ted review prepare <proje> <repo> <pr>` bir çalıştırma klasörüne
+`input.json` (PR ve satır numaralı diff) ile `TASK.md` yazar; harici ajan (Claude,
+Copilot, başka) `result.json` yazıp `ted review submit <run>` çalıştırır; TED sonucu
+diff'e karşı doğrular ve taslakları PR ekranına koyar. Bekleyen görevler:
+`ted agent tasks`.
 
 `radar` komutu radar'ı shell kullanmadan `--json --fresh` ile başlatır;
 `--cwd` radar'ın kendi `settings.json` aramasını belirler. TED konfigürasyonu

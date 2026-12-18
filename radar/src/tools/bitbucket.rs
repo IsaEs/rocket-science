@@ -152,6 +152,31 @@ impl<'a> BitbucketClient<'a> {
         start: u32,
         limit: u32,
     ) -> Result<Value> {
+        self.list_repository_items_ordered(project, repo, kind, filter, None, start, limit)
+            .await
+    }
+
+    /// Like `list_repository_items`; `order_by` (branches only) is `modification`
+    /// (most recently changed first) or `alphabetical`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn list_repository_items_ordered(
+        &self,
+        project: &str,
+        repo: &str,
+        kind: &str,
+        filter: Option<&str>,
+        order_by: Option<&str>,
+        start: u32,
+        limit: u32,
+    ) -> Result<Value> {
+        let order = match (kind, order_by) {
+            (_, None) => None,
+            ("branches", Some(o)) if o.eq_ignore_ascii_case("modification") => Some("MODIFICATION"),
+            ("branches", Some(o)) if o.eq_ignore_ascii_case("alphabetical") => Some("ALPHABETICAL"),
+            _ => anyhow::bail!(
+                "order_by must be \"modification\" or \"alphabetical\" (branches only)"
+            ),
+        };
         let endpoint = format!(
             "{}/projects/{}/repos/{}/{}",
             self.api_base,
@@ -173,6 +198,9 @@ impl<'a> BitbucketClient<'a> {
                 },
                 filter,
             )]);
+        }
+        if let Some(order) = order {
+            req = req.query(&[("orderBy", order)]);
         }
         let mut page = self.http.send_json(req, "Bitbucket").await?;
         if let Some(values) = page["values"].as_array_mut() {
@@ -780,6 +808,7 @@ impl<'a> ServiceTool for BitbucketClient<'a> {
                     "properties": {
                         "project": { "type": "string" }, "repo": { "type": "string" },
                         "filter": { "type": "string" }, "start": { "type": "integer", "minimum": 0 },
+                        "order_by": { "type": "string", "enum": ["modification", "alphabetical"], "description": "modification: en son değişen branch önce" },
                         "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 25 }
                     }, "required": ["project", "repo"]
                 }),
@@ -979,11 +1008,16 @@ impl<'a> ServiceTool for BitbucketClient<'a> {
         match tool_name {
             "bitbucket_commits" | "bitbucket_branches" => {
                 let commits = tool_name == "bitbucket_commits";
-                self.list_repository_items(
+                self.list_repository_items_ordered(
                     req_str(args, "project")?,
                     req_str(args, "repo")?,
                     if commits { "commits" } else { "branches" },
                     opt_str(args, if commits { "ref" } else { "filter" }),
+                    if commits {
+                        None
+                    } else {
+                        opt_str(args, "order_by")
+                    },
                     opt_u32(args, "start", 0),
                     opt_u32(args, "limit", 25),
                 )

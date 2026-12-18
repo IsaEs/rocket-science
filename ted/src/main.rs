@@ -1,11 +1,10 @@
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand, ValueEnum};
-use std::{fs, io::IsTerminal, path::PathBuf};
+use clap::{Parser, Subcommand};
+use std::{fs, path::PathBuf};
 use ted::{
-    agent::{self, Provider},
     config::TedConfig,
     deployment::Comparison,
-    git_diff,
+    git_diff, pr_gate,
     pr_policy::{PrPolicy, PrSnapshot},
     radar_bridge::{MockRadar, RadarBridge, ReadRequest, WriteRequest},
     release_inventory::Inventory,
@@ -80,10 +79,30 @@ enum Command {
         #[command(subcommand)]
         command: RadarCommand,
     },
-    /// Hand off to an interactive Copilot or Claude session.
+    /// File-based tasks for an outside agent (TED never calls a model).
     Agent {
         #[command(subcommand)]
         command: AgentCommand,
+    },
+    /// Per-story plan, work packages and agent session log.
+    Work {
+        #[arg(long)]
+        config: PathBuf,
+        /// Directory from which radar resolves its settings.
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        #[command(subcommand)]
+        command: WorkCommand,
+    },
+    /// PR review drafts as a file-based task for an outside agent.
+    Review {
+        #[arg(long)]
+        config: PathBuf,
+        /// Directory from which radar resolves its settings.
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        #[command(subcommand)]
+        command: ReviewCommand,
     },
     /// Run the local UI and the daily worklog draft scheduler (loopback only).
     Daemon {
@@ -130,6 +149,26 @@ enum Command {
         #[arg(long, default_value = ".")]
         cwd: PathBuf,
     },
+    /// Deploy tasks: what is deployed, what waits, and start a deploy (see `[deploy]`).
+    Deploy {
+        #[arg(long)]
+        config: PathBuf,
+        /// Directory from which radar resolves its settings.
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        #[command(subcommand)]
+        command: Option<DeployCommand>,
+    },
+    /// Watched Jenkins jobs, read-only (see `[jenkins]`).
+    Jenkins {
+        #[arg(long)]
+        config: PathBuf,
+        /// Directory from which radar resolves its settings.
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        #[command(subcommand)]
+        command: Option<JenkinsCommand>,
+    },
     /// Live versions (service -> tag/branch), shared with pist through radar.
     Live {
         #[arg(long)]
@@ -170,6 +209,54 @@ enum Command {
         #[arg(long)]
         range: Option<u32>,
         value: String,
+    },
+    /// Manual check: are the live versions still the newest release branches? (see `[releases]`)
+    Releases {
+        /// Defaults like `ted daemon`: ./ted.toml, then ted.toml next to the executable.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Directory from which radar resolves its settings.
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        #[command(subcommand)]
+        command: Option<ReleasesCommand>,
+    },
+    /// Jira list scoring as a file job for an outside agent; TED calls no model (see `[triage]`).
+    Triage {
+        /// Defaults like `ted daemon`: ./ted.toml, then ted.toml next to the executable.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Directory from which radar resolves its settings.
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        #[command(subcommand)]
+        command: TriageCommand,
+    },
+    /// Scan Graylog over several days and group errors by exception (see `[analyzer]`); prints JSON.
+    Analyze {
+        #[arg(long)]
+        config: PathBuf,
+        /// Directory from which radar resolves its settings.
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        /// A configured query id; omit to use the first one.
+        #[arg(long, default_value = "")]
+        query: String,
+        /// A configured environment name.
+        #[arg(long, default_value = "")]
+        env: String,
+        /// Stream id to scan; repeat for several. Omit for all streams.
+        #[arg(long = "stream")]
+        streams: Vec<String>,
+        /// Span in days (default from config).
+        #[arg(long)]
+        days: Option<u32>,
+        /// Keep only the N most frequent groups.
+        #[arg(long)]
+        top: Option<usize>,
+        /// Write the JSON to this file instead of stdout.
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Return a local JSON fixture; does not launch radar.
     MockRadar {
@@ -228,6 +315,43 @@ enum CompareCommand {
 }
 
 #[derive(Subcommand)]
+enum ReleasesCommand {
+    /// Check now (default) and keep the report for the UI.
+    Check {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the last report without asking Bitbucket.
+    Last {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum TriageCommand {
+    /// Read the Jira list and write a run folder (input.json, TASK.md) for an agent.
+    Prepare,
+    /// Validate the agent's result.json and mark the run done.
+    Submit {
+        /// Run id, or `latest`.
+        #[arg(default_value = "latest")]
+        run: String,
+        /// Result file; default `<run folder>/result.json`.
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
+    /// Runs and their states (JSON), or one run.
+    Status { run: Option<String> },
+    /// The scores of a finished run.
+    Show {
+        #[arg(default_value = "latest")]
+        run: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum LiveCommand {
     /// Show the list (default).
     List,
@@ -235,6 +359,42 @@ enum LiveCommand {
     Set { service: String, reference: String },
     /// Remove a service from the list.
     Unset { service: String },
+}
+
+#[derive(Subcommand)]
+enum JenkinsCommand {
+    /// Read the watched jobs and list their last builds (default).
+    Status {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Console tail of a build.
+    Log {
+        job: String,
+        build: u64,
+        #[arg(long, default_value_t = 100)]
+        lines: u32,
+    },
+}
+
+#[derive(Subcommand)]
+enum DeployCommand {
+    /// Check Jira and Bitbucket and list deploy tasks (default; changes nothing).
+    Status {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start a deploy of a task now through the configured Jira transitions.
+    Run {
+        /// Environment name from `[[deploy.environments]]`.
+        env: String,
+        key: String,
+        /// Required: this changes Jira and starts a deploy.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -291,6 +451,18 @@ enum PrCommand {
         policy: PathBuf,
         #[arg(long)]
         snapshot: PathBuf,
+    },
+    /// Approve PRs waiting for your review that match an auto_approve rule in
+    /// `[[pr_gate.rules]]` (one pass; the daemon repeats it on a timer).
+    Gate {
+        #[arg(long)]
+        config: PathBuf,
+        /// Directory from which radar resolves its settings.
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        /// Only show what would be approved.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -352,32 +524,106 @@ enum RadarCommand {
     },
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-enum AgentProvider {
-    Copilot,
-    Claude,
+#[derive(Subcommand)]
+enum AgentCommand {
+    /// List the tasks that wait for an agent, with the folder and submit command of each.
+    Tasks {
+        #[arg(long)]
+        config: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
-enum AgentCommand {
-    /// Start an interactive provider session; TED sends no workflow data.
-    Start {
-        #[arg(long, value_enum)]
-        provider: AgentProvider,
-        /// Explicitly acknowledge that the provider may access and transmit workspace data.
-        #[arg(long)]
-        approve_data: bool,
-        #[arg(long, default_value = ".")]
-        cwd: PathBuf,
-        /// Override the provider executable path.
-        #[arg(long)]
-        executable: Option<PathBuf>,
-        #[arg(long)]
-        model: Option<String>,
-        /// Name of an existing provider-native agent.
-        #[arg(long)]
-        agent: Option<String>,
+enum WorkCommand {
+    /// Stories that have work records.
+    List,
+    /// Plan, packages and agent sessions of one story (JSON).
+    Show { key: String },
+    /// Write the story and TASK.md for an agent to plan it; prints the folder.
+    Prepare { key: String },
+    /// Validate request/result.json; stores the plan and adds new packages.
+    Submit { key: String },
+    /// Add a note to the story's timeline.
+    Note { key: String, text: String },
+    /// The story's timeline (notes, plan, package and session changes), oldest first.
+    Timeline { key: String },
+    /// Work packages.
+    Package {
+        #[command(subcommand)]
+        command: PackageCommand,
     },
+    /// Agent sessions that worked on the story.
+    Session {
+        #[command(subcommand)]
+        command: SessionCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum PackageCommand {
+    Add {
+        key: String,
+        title: String,
+        #[arg(long, default_value = "")]
+        repo: String,
+        #[arg(long, default_value = "")]
+        branch: String,
+    },
+    Set {
+        key: String,
+        id: String,
+        /// todo, doing, done or blocked.
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        pr_url: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum SessionCommand {
+    /// Record that an agent session started on the story; prints the session id.
+    Start {
+        key: String,
+        #[arg(long)]
+        agent: String,
+        /// The agent's own session id or name.
+        #[arg(long, default_value = "")]
+        external_id: String,
+        /// Link to the session.
+        #[arg(long, default_value = "")]
+        url: String,
+        /// Package id (p1, p2, ...) the session works on.
+        #[arg(long, default_value = "")]
+        package: String,
+        #[arg(long, default_value = "")]
+        note: String,
+    },
+    End {
+        key: String,
+        id: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ReviewCommand {
+    /// Write input.json and TASK.md for a PR; prints the run folder.
+    Prepare {
+        project: String,
+        repo: String,
+        pr: u64,
+    },
+    /// Validate the run's result.json and store the drafts for the PR screen.
+    Submit {
+        /// Run id, or `latest`.
+        run: String,
+    },
+    /// Show runs (one run with an id, or `latest`).
+    Status { run: Option<String> },
 }
 
 /// The command dispatcher is one large future; Windows gives the main thread only
@@ -447,6 +693,37 @@ async fn run() -> Result<()> {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&policy.evaluate(&snapshot)?)?
+            );
+        }
+        Command::Pr {
+            command:
+                PrCommand::Gate {
+                    config,
+                    cwd,
+                    dry_run,
+                },
+        } => {
+            let (settings, state_dir) = load_config(&config)?;
+            if !settings.pr_gate.has_auto_rules() {
+                bail!("No auto_approve rule in [[pr_gate.rules]]");
+            }
+            let (state, outcome) = pr_gate::run(
+                &RadarBridge::new(&settings.radar, &cwd),
+                &settings.pr_gate,
+                &settings.prs.user_slug,
+                &pr_gate::Store::new(&state_dir),
+                dry_run,
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&state.items)?);
+            eprintln!(
+                "{} PR approved{}",
+                outcome.approved.len(),
+                if dry_run {
+                    " (dry run: nothing sent)"
+                } else {
+                    ""
+                }
             );
         }
         Command::Diff { repo, base, head } => {
@@ -577,6 +854,129 @@ async fn run() -> Result<()> {
                 }
             }
         }
+        Command::Deploy {
+            config,
+            cwd,
+            command,
+        } => {
+            let (settings, state_dir) = load_config(&config)?;
+            let cfg = &settings.deploy;
+            if !cfg.enabled {
+                bail!(
+                    "Deploy tracking is off: set [deploy] enabled = true in {}",
+                    config.display()
+                );
+            }
+            let bridge = RadarBridge::new(&settings.radar, &cwd);
+            let store = ted::deploy::Store::new(&state_dir);
+            let previous = store.load();
+            let (mut state, _) =
+                ted::deploy::refresh(&bridge, cfg, &previous, ted::deploy::now()).await;
+            match command.unwrap_or(DeployCommand::Status { json: false }) {
+                DeployCommand::Status { json } => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&state)?);
+                    } else {
+                        for e in &state.errors {
+                            eprintln!("{e}");
+                        }
+                        for i in &state.items {
+                            let short = |c: &Option<String>| {
+                                c.as_deref()
+                                    .map_or("-".to_string(), |c| c.chars().take(10).collect())
+                            };
+                            println!(
+                                "{:<6} {:<12} {:<28} {:<10} {} -> {} {}{}",
+                                i.env,
+                                i.key,
+                                i.service,
+                                format!("{:?}", i.phase).to_lowercase(),
+                                short(&i.deployed),
+                                short(&i.head),
+                                if i.pending_count > 0 {
+                                    format!("{} commit bekliyor", i.pending_count)
+                                } else {
+                                    String::new()
+                                },
+                                i.error
+                                    .as_deref()
+                                    .map(|e| format!(" ({e})"))
+                                    .unwrap_or_default()
+                            );
+                        }
+                    }
+                }
+                DeployCommand::Run { env, key, yes } => {
+                    if !yes {
+                        bail!("Starting a deploy changes Jira; repeat with --yes");
+                    }
+                    let item = state
+                        .items
+                        .iter_mut()
+                        .find(|i| i.env == env && i.key == key)
+                        .with_context(|| format!("{key} is not a deploy task of {env}"))?;
+                    let result =
+                        ted::deploy::trigger(&bridge, cfg, item, false, ted::deploy::now()).await;
+                    store.save(&state)?;
+                    println!("{}", result?);
+                }
+            }
+        }
+        Command::Jenkins {
+            config,
+            cwd,
+            command,
+        } => {
+            let (settings, state_dir) = load_config(&config)?;
+            let cfg = &settings.jenkins;
+            if !cfg.enabled {
+                bail!(
+                    "Jenkins watching is off: set [jenkins] enabled = true in {}",
+                    config.display()
+                );
+            }
+            let bridge = RadarBridge::new(&settings.radar, &cwd);
+            match command.unwrap_or(JenkinsCommand::Status { json: false }) {
+                JenkinsCommand::Status { json } => {
+                    let store = ted::jenkins::Store::new(&state_dir);
+                    let previous = store.load();
+                    let (state, events) =
+                        ted::jenkins::refresh(&bridge, cfg, &previous, ted::jenkins::now()).await;
+                    // The daemon owns the saved state; the CLI only reads fresh data.
+                    drop(events);
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&state)?);
+                    } else {
+                        for e in &state.errors {
+                            eprintln!("{e}");
+                        }
+                        for job in &state.jobs {
+                            let last = job.builds.first();
+                            println!(
+                                "{:<40} {:<10} {}{}",
+                                job.name,
+                                last.map_or("-".to_string(), |b| format!("#{}", b.number)),
+                                last.map_or("-".to_string(), |b| format!("{:?}", b.outcome)
+                                    .to_lowercase()),
+                                job.error
+                                    .as_deref()
+                                    .map_or(String::new(), |e| format!("  ({e})")),
+                            );
+                        }
+                    }
+                }
+                JenkinsCommand::Log { job, build, lines } => {
+                    let log = bridge
+                        .read(ReadRequest::JenkinsLog {
+                            job: &job,
+                            build,
+                            lines,
+                        })
+                        .await?;
+                    println!("{}", log["log"].as_str().unwrap_or_default());
+                }
+            }
+        }
         Command::Live {
             config,
             cwd,
@@ -598,6 +998,103 @@ async fn run() -> Result<()> {
             if let Some(services) = live["services"].as_object() {
                 for (service, reference) in services {
                     println!("{service:<32} {}", reference.as_str().unwrap_or("-"));
+                }
+            }
+        }
+        Command::Releases {
+            config,
+            cwd,
+            command,
+        } => {
+            let path = config.map_or_else(default_config_path, Ok)?;
+            let (settings, state_dir) = load_config(&path)?;
+            let store = ted::releases::Store::new(&state_dir);
+            let (report, json) = match command.unwrap_or(ReleasesCommand::Check { json: false }) {
+                ReleasesCommand::Check { json } => {
+                    let bridge = RadarBridge::new(&settings.radar, &cwd);
+                    let live = bridge.read(ReadRequest::LiveVersions).await?;
+                    let report = ted::releases::check(&bridge, &settings.releases, &live).await?;
+                    store.save(&report)?;
+                    (report, json)
+                }
+                ReleasesCommand::Last { json } => (
+                    store
+                        .load()?
+                        .context("No release check yet; run `ted releases check`")?,
+                    json,
+                ),
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_release_report(&report);
+            }
+        }
+        Command::Triage {
+            config,
+            cwd,
+            command,
+        } => {
+            let path = config.map_or_else(default_config_path, Ok)?;
+            let (settings, state_dir) = load_config(&path)?;
+            let store = ted::triage::Store::new(&state_dir);
+            let cfg = &settings.triage;
+            match command {
+                TriageCommand::Prepare => {
+                    let rubric = if cfg.rubric.as_os_str().is_empty() {
+                        None
+                    } else {
+                        let file = path
+                            .parent()
+                            .unwrap_or_else(|| std::path::Path::new("."))
+                            .join(&cfg.rubric);
+                        Some(read(&file)?)
+                    };
+                    let bridge = RadarBridge::new(&settings.radar, &cwd);
+                    let run = ted::triage::prepare(
+                        &bridge,
+                        cfg,
+                        &settings.jira.jql,
+                        &store,
+                        rubric.as_deref(),
+                    )
+                    .await?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "run": run.id,
+                            "status": run.status,
+                            "issues": run.issues,
+                            "task": run.dir.join("TASK.md"),
+                            "input": run.dir.join("input.json"),
+                            "result": run.dir.join("result.json"),
+                            "submit": format!("ted triage submit {}", run.id),
+                        }))?
+                    );
+                }
+                TriageCommand::Submit { run, file } => {
+                    let state = store.submit(cfg, &run, file.as_deref())?;
+                    println!("Run {} done: {} issues scored.", state.id, state.issues);
+                }
+                TriageCommand::Status { run } => {
+                    let value = match run {
+                        Some(id) => serde_json::to_value(store.load(&id)?)?,
+                        None => serde_json::to_value(store.list()?)?,
+                    };
+                    println!("{}", serde_json::to_string_pretty(&value)?);
+                }
+                TriageCommand::Show { run } => {
+                    let state = store.load(&run)?;
+                    let result = store.result(&state)?;
+                    for item in &result.items {
+                        println!(
+                            "{:<14} {:>3}  {:<12} {}",
+                            item.key, item.score, item.readiness, item.note
+                        );
+                        for m in &item.missing {
+                            println!("                    - {m}");
+                        }
+                    }
                 }
             }
         }
@@ -684,37 +1181,154 @@ async fn run() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
         Command::Agent {
-            command:
-                AgentCommand::Start {
-                    provider,
-                    approve_data,
-                    cwd,
-                    executable,
-                    model,
-                    agent,
-                },
+            command: AgentCommand::Tasks { config },
         } => {
-            if !approve_data {
-                bail!("Starting an agent requires --approve-data for this run");
-            }
-            if !std::io::stdin().is_terminal()
-                || !std::io::stdout().is_terminal()
-                || !std::io::stderr().is_terminal()
-            {
-                bail!("Interactive agent sessions require a terminal for stdin, stdout and stderr");
-            }
-            let provider = match provider {
-                AgentProvider::Copilot => Provider::Copilot,
-                AgentProvider::Claude => Provider::Claude,
+            let (_, state_dir) = load_config(&config)?;
+            let store = ted::review_task::Store::new(&state_dir);
+            let waiting: Vec<_> = store
+                .list()?
+                .into_iter()
+                .filter(|r| r.status == ted::review_task::RunStatus::Waiting)
+                .map(|r| {
+                    serde_json::json!({
+                        "kind": "review",
+                        "run": r.id,
+                        "pr": format!("{}/{}#{}", r.project, r.repo, r.pr),
+                        "dir": r.dir,
+                        "task": r.dir.join("TASK.md"),
+                        "submit": format!("ted review submit {}", r.id),
+                    })
+                })
+                .collect();
+            println!("{}", serde_json::to_string_pretty(&waiting)?);
+        }
+        Command::Work {
+            config,
+            cwd,
+            command,
+        } => {
+            let (settings, state_dir) = load_config(&config)?;
+            let store = ted::work::Store::new(&state_dir);
+            let print = |work: &ted::work::Work| -> Result<()> {
+                println!("{}", serde_json::to_string_pretty(work)?);
+                Ok(())
             };
-            let executable = executable.unwrap_or_else(|| PathBuf::from(provider.executable()));
-            agent::start(
-                provider,
-                &executable,
-                &cwd,
-                model.as_deref(),
-                agent.as_deref(),
-            )?;
+            match command {
+                WorkCommand::List => println!("{}", serde_json::to_string_pretty(&store.keys()?)?),
+                WorkCommand::Show { key } => {
+                    let mut value = serde_json::to_value(store.load(&key)?)?;
+                    value["plan_file"] = store
+                        .dir(&key)?
+                        .join("plan.md")
+                        .display()
+                        .to_string()
+                        .into();
+                    println!("{}", serde_json::to_string_pretty(&value)?);
+                }
+                WorkCommand::Note { key, text } => store.add_note(&key, &text)?,
+                WorkCommand::Timeline { key } => {
+                    for e in store.timeline(&key)? {
+                        println!(
+                            "{}  {:<8} {}",
+                            e.at.chars().take(16).collect::<String>().replace('T', " "),
+                            e.kind,
+                            e.text
+                        );
+                    }
+                }
+                WorkCommand::Prepare { key } => {
+                    let dir = store
+                        .prepare(&RadarBridge::new(&settings.radar, &cwd), &key)
+                        .await?;
+                    println!("Folder: {}", dir.display());
+                    println!("Task:   {}", dir.join("TASK.md").display());
+                }
+                WorkCommand::Submit { key } => {
+                    let work = store.submit(&key)?;
+                    println!("Plan stored; {} package(s).", work.packages.len());
+                }
+                WorkCommand::Package {
+                    command:
+                        PackageCommand::Add {
+                            key,
+                            title,
+                            repo,
+                            branch,
+                        },
+                } => print(&store.add_package(&key, &title, &repo, &branch)?)?,
+                WorkCommand::Package {
+                    command:
+                        PackageCommand::Set {
+                            key,
+                            id,
+                            status,
+                            pr_url,
+                            note,
+                        },
+                } => print(&store.set_package(
+                    &key,
+                    &id,
+                    status.as_deref(),
+                    pr_url.as_deref(),
+                    note.as_deref(),
+                )?)?,
+                WorkCommand::Session {
+                    command:
+                        SessionCommand::Start {
+                            key,
+                            agent,
+                            external_id,
+                            url,
+                            package,
+                            note,
+                        },
+                } => {
+                    let (_, id) =
+                        store.start_session(&key, &agent, &external_id, &url, &package, &note)?;
+                    println!("{id}");
+                }
+                WorkCommand::Session {
+                    command: SessionCommand::End { key, id, note },
+                } => print(&store.end_session(&key, &id, note.as_deref())?)?,
+            }
+        }
+        Command::Review {
+            config,
+            cwd,
+            command,
+        } => {
+            let (settings, state_dir) = load_config(&config)?;
+            let store = ted::review_task::Store::new(&state_dir);
+            match command {
+                ReviewCommand::Prepare { project, repo, pr } => {
+                    let run = store
+                        .prepare(
+                            &RadarBridge::new(&settings.radar, &cwd),
+                            &settings.prs,
+                            &project,
+                            &repo,
+                            pr,
+                        )
+                        .await?;
+                    println!("Run {} ({:?})", run.id, run.status);
+                    println!("Folder: {}", run.dir.display());
+                    println!("Task:   {}", run.dir.join("TASK.md").display());
+                }
+                ReviewCommand::Submit { run } => {
+                    let run = store.submit(&ted::prs::DraftStore::new(&state_dir), &run)?;
+                    println!(
+                        "Run {} done: {} draft(s) stored for the PR screen.",
+                        run.id, run.drafts
+                    );
+                }
+                ReviewCommand::Status { run } => {
+                    let out = match run {
+                        Some(id) => serde_json::to_value(store.load(&id)?)?,
+                        None => serde_json::to_value(store.list()?)?,
+                    };
+                    println!("{}", serde_json::to_string_pretty(&out)?);
+                }
+            }
         }
         Command::Compare {
             config,
@@ -806,6 +1420,59 @@ async fn run() -> Result<()> {
             .await?;
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
+        Command::Analyze {
+            config,
+            cwd,
+            query,
+            env,
+            streams,
+            days,
+            top,
+            out,
+        } => {
+            let (settings, _) = load_config(&config)?;
+            let query_id = match query.as_str() {
+                "" => settings
+                    .analyzer
+                    .queries
+                    .first()
+                    .map(|q| q.id.clone())
+                    .context("[analyzer] has no queries")?,
+                id => id.to_string(),
+            };
+            let request = ted::analyzer::RunRequest {
+                query_id,
+                environment: env,
+                streams,
+                days,
+                ..Default::default()
+            };
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let progress = |p: ted::analyzer::Progress| {
+                eprintln!("{}: {} istek, {} mesaj", p.phase, p.requests, p.messages)
+            };
+            let mut result = ted::analyzer::run(
+                &RadarBridge::new(&settings.radar, &cwd),
+                &settings.analyzer,
+                &settings.trace.environments,
+                &request,
+                &cancel,
+                &progress,
+            )
+            .await?;
+            if let Some(top) = top {
+                result.groups.truncate(top);
+            }
+            let json = serde_json::to_string_pretty(&result)?;
+            match out {
+                Some(path) => {
+                    std::fs::write(&path, json)
+                        .with_context(|| format!("Cannot write {}", path.display()))?;
+                    println!("{}", path.display());
+                }
+                None => println!("{json}"),
+            }
+        }
         Command::MockRadar { fixture, args } => {
             let output = MockRadar::from_json(&read(&fixture)?)?.execute(&args)?;
             println!("{}", serde_json::to_string_pretty(&output)?);
@@ -866,6 +1533,33 @@ fn load_config(path: &PathBuf) -> Result<(TedConfig, PathBuf)> {
             .join(&config.daemon.state_dir)
     };
     Ok((config, state_dir))
+}
+
+fn print_release_report(report: &ted::releases::Report) {
+    use ted::releases::Status;
+    println!("checked {}", report.checked_at);
+    for s in &report.services {
+        let status = match s.status {
+            Status::Current => "current",
+            Status::Outdated => "OUTDATED",
+            Status::NotFound => "not found",
+            Status::NotBranch => "not a branch (skipped)",
+            Status::NoRepo => "no repo configured",
+            Status::Error => "ERROR",
+        };
+        println!("{:<28} {:<40} {status}", s.service, s.live);
+        if s.status == Status::Outdated {
+            println!(
+                "{:<28} newer ({}): {}",
+                "",
+                s.newer_count,
+                s.newer.join(", ")
+            );
+        }
+        if let Some(e) = &s.error {
+            println!("{:<28} {e}", "");
+        }
+    }
 }
 
 fn print_draft(draft: &worklog::Draft) {

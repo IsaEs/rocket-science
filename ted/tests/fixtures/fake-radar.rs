@@ -15,6 +15,28 @@ fn main() {
         return;
     }
     fs::write("executed", "yes").unwrap();
+    if deploy(&args) {
+        return;
+    }
+    if args.iter().any(|arg| arg == "jenkins") {
+        let read = |name: &str, default: &str| {
+            fs::read_to_string(name).map(|t| t.trim().to_string()).unwrap_or_else(|_| default.to_string())
+        };
+        if args.iter().any(|arg| arg == "log") {
+            println!(r#"{{"job":"x","build":"x","log":"compile error line\nBUILD FAILED"}}"#);
+        } else if args.windows(2).any(|p| p == ["--job", "team"]) {
+            println!(r#"{{"fullName":"team","jobs":[{{"name":"api","color":"blue"}},{{"name":"old","color":"disabled"}}]}}"#);
+        } else {
+            let number: u64 = read("jenkins-number", "5").parse().unwrap();
+            let result = read("jenkins-result", "SUCCESS");
+            let (res, building) = if result == "BUILDING" { ("null".to_string(), true) } else { (format!("\"{result}\""), false) };
+            println!(
+                r#"{{"fullName":"x","url":"https://ci.local/job/x/","lastBuild":{{"number":{number},"result":{res},"building":{building}}},"builds":[{{"number":{number},"result":{res},"building":{building},"timestamp":1000000,"duration":61000,"url":"https://ci.local/job/x/{number}/"}},{{"number":{prev},"result":"SUCCESS","building":false,"timestamp":900000,"duration":60000}}]}}"#,
+                prev = number - 1
+            );
+        }
+        return;
+    }
     let key = args.last().unwrap().as_str();
     if args.iter().any(|arg| arg == "live") {
         let rest: Vec<_> = args.iter().skip_while(|arg| *arg != "live").skip(1).cloned().collect();
@@ -27,6 +49,11 @@ fn main() {
     if args.iter().any(|arg| arg == "graylog") {
         assert!(args.iter().any(|arg| arg.starts_with("--query=")));
         fs::write("graylog-args", args.join(" ")).unwrap();
+        if let Some(from) = args.windows(2).find(|p| p[0] == "--from").map(|p| p[1].clone()) {
+            // Absolute search: one Java exception per window, id derived from the window start.
+            println!(r#"{{"messages":[{{"message":{{"_id":"{from}","timestamp":"{from}","source":"pod-1","fullUrl":"/orders/12","full_message":"java.lang.IllegalStateException: Duplicate key 7\n\tat org.example.Helper.run(Helper.java:3)"}}}}]}}"#);
+            return;
+        }
         if args.windows(2).any(|p| p == ["--stream-id", "bad"]) {
             eprintln!("stream not found");
             process::exit(1);
@@ -145,4 +172,52 @@ fn main() {
         "MISSING-1" => println!(r#"{{"key":"MISSING-1","fields":{{}}}}"#),
         _ => println!(r#"{{"key":"{key}","fields":{{"summary":"Example","parent":{{"key":"DEMO-2"}},"customfield_12345":"0123456789abcdef0123456789abcdef01234567"}}}}"#),
     }
+}
+
+/// Deploy tracking scenario; files in the working directory drive it.
+fn deploy(args: &[String]) -> bool {
+    let has = |w: &str| args.iter().any(|a| a == w);
+    let read = |f: &str, d: &str| fs::read_to_string(f).unwrap_or_else(|_| d.to_string());
+    let base = "aaaaaaa000000000000000000000000000000000";
+    if args.windows(2).any(|p| p == ["--jql", "type = Deployment"]) {
+        let version = read("deploy-version", "app-1.0-aaaaaaa");
+        let build = read("deploy-build", "SUCCESS");
+        println!(
+            r#"{{"issues":[{{"key":"DEMO-5","fields":{{"summary":"Payments - [APP_DEV]","status":{{"name":"Open"}},"customfield_1":"{version}","customfield_2":{{"value":"{build}"}}}}}}]}}"#
+        );
+        return true;
+    }
+    if has("bb") && has("branches") {
+        let head = read("deploy-head", base);
+        println!(r#"{{"values":[{{"displayId":"epic/DEMO-5_dev","latestCommit":"{head}"}}],"isLastPage":true}}"#);
+        return true;
+    }
+    if has("bb") && has("commits") {
+        let head = read("deploy-head", base);
+        println!(
+            r#"{{"values":[{{"id":"{head}","message":"fix payment\nbody","author":{{"name":"dev"}},"authorTimestamp":1}},{{"id":"{base}","message":"old","author":{{"name":"dev"}},"authorTimestamp":0}}],"isLastPage":false}}"#
+        );
+        return true;
+    }
+    if has("transitions") {
+        if fs::metadata("deploy-reset-needed").is_ok() {
+            println!(r#"{{"transitions":[{{"id":"31","name":"Back"}}]}}"#);
+        } else {
+            println!(r#"{{"transitions":[{{"id":"21","name":"Deploy"}}]}}"#);
+        }
+        return true;
+    }
+    if has("transition") {
+        let mut log = read("deploy-writes", "");
+        let rest: Vec<_> = args.iter().skip_while(|a| *a != "transition").skip(1).cloned().collect();
+        log.push_str(&rest.join(" "));
+        log.push('\n');
+        fs::write("deploy-writes", log).unwrap();
+        if args.windows(2).any(|p| p == ["--transition-id", "31"]) {
+            fs::remove_file("deploy-reset-needed").unwrap();
+        }
+        println!(r#"{{"key":"DEMO-5","transition_id":"21"}}"#);
+        return true;
+    }
+    false
 }
