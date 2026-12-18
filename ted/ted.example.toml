@@ -138,8 +138,7 @@ release_branch_pattern = "^release/"   # Sonar runs only on these targets in the
 sonar_project = "{repo}"               # {project}, {repo}; empty hides Sonar
 sonar_branch = false                   # true asks Sonar for the target branch (Developer Edition+)
 user_slug = ""                         # your Bitbucket user slug; enables "Onayla"
-review_command = []                    # e.g. ["claude", "-p"]; the diff goes to that tool's provider
-review_instructions = ""
+review_instructions = ""               # copied into the review task file for the outside agent
 
 # Optional: automatic PR approval (see docs/KULLANIM.md §17). Rules are tried in
 # order; the first rule whose conditions all hold decides. radar's `bb approve`
@@ -216,3 +215,16 @@ label = "TEST"
 jql = 'project = PROJ AND issuetype = Deployment AND summary ~ "APP_TEST"'
 auto = false
 transition_fields = { customfield_10004 = { value = "app-test" } }
+
+# Optional: read-only Jenkins watcher (needs radar with `jenkins job` and `jenkins log`).
+# ted never triggers, stops or parameterizes a build. The first check only records the
+# current state, so starting ted does not flood you with notifications.
+[jenkins]
+enabled = false
+interval_seconds = 120
+jobs = ["team/service-a", "team/service-b"]   # full job names; a folder watches the jobs directly in it
+notify_failure = true     # build failed or became unstable
+notify_recovery = true    # a failing job is green again
+notify_success = false    # every successful build
+log_lines = 60            # console lines kept for a failed build
+keep_builds = 10

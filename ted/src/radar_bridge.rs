@@ -54,10 +54,6 @@ pub enum ReadRequest<'a> {
         from: &'a str,
         to: &'a str,
     },
-    /// Pull requests linked to an issue (Jira development panel), any state.
-    JiraPrs {
-        key: &'a str,
-    },
     /// Live versions (service -> tag/branch) from the file shared with pist.
     LiveVersions,
     /// The user's PRs across repositories (radar `bb dashboard-prs`).
@@ -103,6 +99,17 @@ pub enum ReadRequest<'a> {
         limit: u32,
         /// Empty searches every stream the token can read.
         stream_id: &'a str,
+    },
+    /// Jenkins job or folder with its last builds (read-only; empty job = root).
+    JenkinsJob {
+        job: &'a str,
+    },
+    /// Last lines of a Jenkins build's console output.
+    JenkinsLog {
+        job: &'a str,
+        /// Build number.
+        build: u64,
+        lines: u32,
     },
 }
 
@@ -434,13 +441,33 @@ impl ReadRequest<'_> {
                 args.push((*key).into());
                 Ok(args)
             }
-            Self::JiraPrs { key } => {
-                if !valid_issue_key(key) {
-                    bail!("Invalid issue key");
-                }
-                Ok(vec!["jira".into(), "prs".into(), (*key).into()])
-            }
             Self::LiveVersions => Ok(vec!["live".into()]),
+            Self::JenkinsJob { job } => {
+                if !valid_jenkins_job(job, true) {
+                    bail!("Invalid Jenkins job name");
+                }
+                let mut args = vec!["jenkins".into(), "job".into()];
+                if !job.is_empty() {
+                    args.push("--job".into());
+                    args.push((*job).into());
+                }
+                Ok(args)
+            }
+            Self::JenkinsLog { job, build, lines } => {
+                if !valid_jenkins_job(job, false) || !(1..=2000).contains(lines) {
+                    bail!("Invalid Jenkins job name or line count");
+                }
+                Ok(vec![
+                    "jenkins".into(),
+                    "log".into(),
+                    "--job".into(),
+                    (*job).into(),
+                    "--build".into(),
+                    build.to_string(),
+                    "--lines".into(),
+                    lines.to_string(),
+                ])
+            }
             Self::BitbucketBranches {
                 project,
                 repo,
@@ -668,11 +695,6 @@ impl ReadRequest<'_> {
                     bail!("Radar returned invalid Jira commits");
                 }
             }
-            Self::JiraPrs { key } => {
-                if data["issue"] != *key || !data["pull_requests"].is_array() {
-                    bail!("Radar returned invalid Jira pull requests");
-                }
-            }
             Self::BitbucketDashboardPrs { .. } => {
                 if !data["values"].is_array() {
                     bail!("Radar returned an invalid PR list");
@@ -696,6 +718,16 @@ impl ReadRequest<'_> {
             Self::JiraTransitions { .. } => {
                 if !data["transitions"].is_array() {
                     bail!("Radar returned invalid Jira transitions");
+                }
+            }
+            Self::JenkinsJob { .. } => {
+                if !data.is_object() {
+                    bail!("Radar returned an invalid Jenkins job");
+                }
+            }
+            Self::JenkinsLog { .. } => {
+                if !data["log"].is_string() {
+                    bail!("Radar returned an invalid Jenkins log");
                 }
             }
             Self::LiveVersions => {
@@ -978,6 +1010,18 @@ pub(crate) fn valid_clock(value: &str) -> bool {
         && value[3..5].parse::<u8>().is_ok_and(|m| m < 60)
 }
 
+/// `folder/job`; control characters, `..` and leading `-` are rejected.
+fn valid_jenkins_job(job: &str, allow_empty: bool) -> bool {
+    if job.is_empty() {
+        return allow_empty;
+    }
+    !job.starts_with('-')
+        && !job.chars().any(char::is_control)
+        && job
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
 pub(crate) fn valid_issue_key(key: &str) -> bool {
     let Some((project, number)) = key.split_once('-') else {
         return false;
@@ -1013,7 +1057,7 @@ fn valid_sonar_key(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
 
-pub(crate) fn valid_identifier(value: &str) -> bool {
+fn valid_identifier(value: &str) -> bool {
     value
         .bytes()
         .next()

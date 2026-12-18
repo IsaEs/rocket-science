@@ -4,7 +4,9 @@
 
 use crate::config::TedConfig;
 use crate::radar_bridge::{RadarBridge, ReadRequest, WriteRequest};
-use crate::{compare, deploy, issues, pr_gate, prs, trace, worklog};
+use crate::{
+    compare, deploy, issues, jenkins, pr_gate, prs, review_task, sessions, trace, worklog,
+};
 use anyhow::{Context, Result};
 use axum::{
     Json, Router,
@@ -37,6 +39,7 @@ pub struct App {
     /// Directory from which radar resolves its settings.
     radar_cwd: PathBuf,
     store: worklog::Store,
+    session_store: sessions::Store,
     token: String,
     port: u16,
     /// Serializes prepare/edit/send so two requests never race on one draft.
@@ -49,6 +52,7 @@ pub struct App {
     /// Serializes git actions and config writes.
     git_lock: Mutex<()>,
     drafts: prs::DraftStore,
+    review_tasks: review_task::Store,
     gate_store: pr_gate::Store,
     /// Serializes PR gate runs (timer and "run now").
     gate_lock: Mutex<()>,
@@ -56,15 +60,11 @@ pub struct App {
     deploy_store: deploy::Store,
     /// Serializes deploy checks and deploys, so one task is never deployed twice.
     deploy_lock: Mutex<()>,
+    jenkins_store: jenkins::Store,
+    /// Serializes Jenkins checks so events are never reported twice.
+    jenkins_lock: Mutex<()>,
     /// Signalled after a self-update replaced ted.exe; the server stops and restarts.
     restart: tokio::sync::Notify,
-    /// Last Jira task list, so the Jobs screen can show it before the live lookup returns.
-    issues_cache: Mutex<Option<CachedIssues>>,
-}
-
-struct CachedIssues {
-    tasks: Vec<issues::MainTask>,
-    at: Instant,
 }
 
 /// Switches the user can flip in the UI; defaults come from `[worklog]` and `[pr_gate]`.
@@ -175,15 +175,19 @@ pub async fn run(options: Options) -> Result<Exit> {
         settings: Mutex::new(settings),
         settings_path,
         store: worklog::Store::new(&options.state_dir),
+        session_store: sessions::Store::new(&options.state_dir),
         compare_cache: compare::Cache::default(),
         compare_store: compare::store::Store::new(&options.state_dir),
         git_lock: Mutex::new(()),
         drafts: prs::DraftStore::new(&options.state_dir),
+        review_tasks: review_task::Store::new(&options.state_dir),
         gate_store: pr_gate::Store::new(&options.state_dir),
         gate_lock: Mutex::new(()),
         gate_error: Mutex::new(None),
         deploy_store: deploy::Store::new(&options.state_dir),
         deploy_lock: Mutex::new(()),
+        jenkins_store: jenkins::Store::new(&options.state_dir),
+        jenkins_lock: Mutex::new(()),
         config: options.config,
         radar_cwd: options.radar_cwd,
         token,
@@ -191,7 +195,6 @@ pub async fn run(options: Options) -> Result<Exit> {
         worklog_lock: Mutex::new(()),
         scheduler: Mutex::new(SchedulerState::default()),
         restart: tokio::sync::Notify::new(),
-        issues_cache: Mutex::new(None),
     });
     let listener = bind(port).await?;
     let url = format!("http://127.0.0.1:{port}/#token={}", app.token);
@@ -216,13 +219,6 @@ pub async fn run(options: Options) -> Result<Exit> {
     }
 
     tokio::spawn(scheduler(Arc::clone(&app)));
-    // Warm the Jobs list so the first open of the screen has something to show.
-    tokio::spawn({
-        let app = Arc::clone(&app);
-        async move {
-            let _ = app.refresh_issues().await;
-        }
-    });
     if app.config.pr_gate.has_auto_rules() {
         println!(
             "PR auto-approve checks every {} min while it is on in the UI (now {}).",
@@ -233,6 +229,14 @@ pub async fn run(options: Options) -> Result<Exit> {
     }
     if app.config.deploy.enabled {
         tokio::spawn(deployer(Arc::clone(&app)));
+    }
+    if app.config.jenkins.enabled {
+        println!(
+            "Jenkins is watched read-only every {} s ({} job entries).",
+            app.config.jenkins.interval_seconds,
+            app.config.jenkins.jobs.len()
+        );
+        tokio::spawn(jenkins_watcher(Arc::clone(&app)));
     }
     if app.config.update.enabled && crate::selfupdate::current_tag().is_some() {
         tokio::spawn(updater(Arc::clone(&app)));
@@ -327,14 +331,22 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/status", get(status))
         .route("/issues", get(list_issues))
         .route("/issues/{key}", get(issue_detail))
-        .route("/issues/{key}/dev", get(issue_dev))
         .route("/worklog/{date}", get(get_draft).put(save_draft))
         .route("/worklog/{date}/prepare", post(prepare_draft))
         .route("/worklog/{date}/send", post(send_draft))
+        .route("/sessions/{date}", get(list_sessions).post(add_session))
+        .route(
+            "/sessions/{date}/{id}",
+            axum::routing::delete(remove_session),
+        )
+        .route("/sessions/{date}/{id}/apply", post(apply_session))
         .route("/settings", get(get_settings).put(put_settings))
         .route("/deploy", get(deploy_state))
         .route("/deploy/refresh", post(deploy_refresh))
         .route("/deploy/{env}/{key}", post(deploy_now))
+        .route("/jenkins", get(jenkins_state))
+        .route("/jenkins/refresh", post(jenkins_refresh))
+        .route("/jenkins/log", get(jenkins_log))
         .route("/live", get(list_live))
         .route("/live/{service}", put(set_live))
         .route("/trace/config", get(trace_config))
@@ -347,8 +359,8 @@ pub fn router(app: Arc<App>) -> Router {
             get(pr_drafts).put(save_pr_drafts),
         )
         .route(
-            "/prs/{project}/{repo}/{id}/drafts/generate",
-            post(generate_pr_drafts),
+            "/prs/{project}/{repo}/{id}/drafts/task",
+            get(pr_draft_task).post(request_pr_drafts),
         )
         .route(
             "/prs/{project}/{repo}/{id}/drafts/publish",
@@ -468,15 +480,6 @@ fn failure(err: anyhow::Error) -> Response {
 impl App {
     fn bridge(&self) -> RadarBridge<'_> {
         RadarBridge::new(&self.config.radar, &self.radar_cwd)
-    }
-
-    async fn refresh_issues(&self) -> Result<Vec<issues::MainTask>> {
-        let tasks = issues::list(&self.bridge(), &self.config.jira).await?;
-        *self.issues_cache.lock().await = Some(CachedIssues {
-            tasks: tasks.clone(),
-            at: Instant::now(),
-        });
-        Ok(tasks)
     }
 }
 
@@ -618,22 +621,22 @@ async fn save_pr_drafts(
     }
 }
 
-async fn generate_pr_drafts(State(app): State<Arc<App>>, UrlPath((p, r, id)): PrPath) -> Response {
-    let bridge = app.bridge();
-    let result = async {
-        let detail = prs::detail(&bridge, &app.config.prs, &p, &r, id).await?;
-        let files = prs::diff(&bridge, &p, &r, id).await?;
-        let drafts = prs::generate(&app.config.prs, &detail, &files).await?;
-        let saved = prs::Drafts {
-            head: detail.head,
-            drafts,
-        };
-        app.drafts.save(&p, &r, id, &saved)?;
-        Ok::<_, anyhow::Error>(saved)
+/// The newest review task for this PR (waiting for an outside agent, or done).
+async fn pr_draft_task(State(app): State<Arc<App>>, UrlPath((p, r, id)): PrPath) -> Response {
+    match blocking(&app, move |app| app.review_tasks.for_pr(&p, &r, id)).await {
+        Ok(run) => Json(run).into_response(),
+        Err(err) => failure(err),
     }
-    .await;
-    match result {
-        Ok(d) => Json(d).into_response(),
+}
+
+/// Writes the review task files; TED calls no model. An agent submits the result.
+async fn request_pr_drafts(State(app): State<Arc<App>>, UrlPath((p, r, id)): PrPath) -> Response {
+    match app
+        .review_tasks
+        .prepare(&app.bridge(), &app.config.prs, &p, &r, id)
+        .await
+    {
+        Ok(run) => Json(run).into_response(),
         Err(err) => failure(err),
     }
 }
@@ -827,48 +830,9 @@ async fn save_compare_exclusions(
     }
 }
 
-/// `?cached=1` answers at once from the last list (`tasks` is null before the first one);
-/// without it the list is fetched live and the cache is refreshed.
-async fn list_issues(
-    State(app): State<Arc<App>>,
-    Query(query): Query<std::collections::HashMap<String, String>>,
-) -> Response {
-    if query.get("cached").is_some_and(|v| v == "1") {
-        return match &*app.issues_cache.lock().await {
-            Some(cached) => Json(json!({
-                "tasks": cached.tasks,
-                "age_seconds": cached.at.elapsed().as_secs(),
-            }))
-            .into_response(),
-            None => Json(json!({ "tasks": null })).into_response(),
-        };
-    }
-    match app.refresh_issues().await {
+async fn list_issues(State(app): State<Arc<App>>) -> Response {
+    match issues::list(&app.bridge(), &app.config.jira).await {
         Ok(tasks) => Json(json!({ "tasks": tasks })).into_response(),
-        Err(err) => failure(err),
-    }
-}
-
-/// Pull requests of a task and of the sub-tasks listed in `with` (comma separated).
-async fn issue_dev(
-    State(app): State<Arc<App>>,
-    UrlPath(key): UrlPath<String>,
-    Query(query): Query<std::collections::HashMap<String, String>>,
-) -> Response {
-    let mut keys = vec![key];
-    keys.extend(
-        query
-            .get("with")
-            .map(|with| {
-                with.split(',')
-                    .filter(|k| !k.is_empty())
-                    .map(str::to_string)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default(),
-    );
-    match issues::dev(&app.bridge(), &keys).await {
-        Ok(report) => Json(report).into_response(),
         Err(err) => failure(err),
     }
 }
@@ -949,6 +913,39 @@ async fn send_draft(State(app): State<Arc<App>>, UrlPath(date): UrlPath<String>)
     }
     notify_sent(&app, &draft, &before).await;
     Json(draft).into_response()
+}
+
+fn sessions_reply(result: anyhow::Result<Vec<sessions::Session>>) -> Response {
+    match result {
+        Ok(list) => Json(json!({ "sessions": list })).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
+async fn list_sessions(State(app): State<Arc<App>>, UrlPath(date): UrlPath<String>) -> Response {
+    sessions_reply(app.session_store.load(&date))
+}
+
+async fn add_session(
+    State(app): State<Arc<App>>,
+    UrlPath(date): UrlPath<String>,
+    Json(body): Json<sessions::NewSession>,
+) -> Response {
+    sessions_reply(app.session_store.add(&date, body))
+}
+
+async fn apply_session(
+    State(app): State<Arc<App>>,
+    UrlPath((date, id)): UrlPath<(String, String)>,
+) -> Response {
+    sessions_reply(app.session_store.mark_applied(&date, &id))
+}
+
+async fn remove_session(
+    State(app): State<Arc<App>>,
+    UrlPath((date, id)): UrlPath<(String, String)>,
+) -> Response {
+    sessions_reply(app.session_store.remove(&date, &id))
 }
 
 fn sent_keys(draft: &worklog::Draft) -> Vec<String> {
@@ -1343,5 +1340,87 @@ mod tests {
         assert!(constant_time_eq(b"abc", b"abc"));
         assert!(!constant_time_eq(b"abc", b"abd"));
         assert!(!constant_time_eq(b"abc", b"ab"));
+    }
+}
+
+fn jenkins_view(app: &App, state: &jenkins::State) -> Value {
+    json!({
+        "enabled": app.config.jenkins.enabled,
+        "interval_seconds": app.config.jenkins.interval_seconds,
+        "state": state,
+    })
+}
+
+async fn jenkins_state(State(app): State<Arc<App>>) -> Response {
+    Json(jenkins_view(&app, &app.jenkins_store.load())).into_response()
+}
+
+async fn jenkins_refresh(State(app): State<Arc<App>>) -> Response {
+    if !app.config.jenkins.enabled {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Jenkins izleme kapalı: ted.toml [jenkins] enabled = true",
+        );
+    }
+    match jenkins_cycle(&app).await {
+        Ok(state) => Json(jenkins_view(&app, &state)).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct JenkinsLogQuery {
+    job: String,
+    build: u64,
+}
+
+/// Console tail of a watched job's build, read on demand.
+async fn jenkins_log(
+    State(app): State<Arc<App>>,
+    Query(query): Query<JenkinsLogQuery>,
+) -> Response {
+    let watched = app
+        .jenkins_store
+        .load()
+        .jobs
+        .iter()
+        .any(|j| j.name == query.job);
+    if !watched {
+        return error(StatusCode::NOT_FOUND, "Bu job izlenmiyor.");
+    }
+    let request = ReadRequest::JenkinsLog {
+        job: &query.job,
+        build: query.build,
+        lines: app.config.jenkins.log_lines.max(200),
+    };
+    match app.bridge().read(request).await {
+        Ok(log) => Json(json!({ "log": log["log"] })).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+/// One read-only check: refresh the state and notify about finished builds.
+async fn jenkins_cycle(app: &App) -> Result<jenkins::State> {
+    let _guard = app.jenkins_lock.lock().await;
+    let cfg = &app.config.jenkins;
+    let previous = app.jenkins_store.load();
+    let (state, events) = jenkins::refresh(&app.bridge(), cfg, &previous, jenkins::now()).await;
+    app.jenkins_store.save(&state)?;
+    for event in &events {
+        if let Some((summary, body)) = jenkins::notification(cfg, event) {
+            app.notify(summary, body).await;
+        }
+    }
+    Ok(state)
+}
+
+async fn jenkins_watcher(app: Arc<App>) {
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let every = Duration::from_secs(app.config.jenkins.interval_seconds);
+    loop {
+        if let Err(err) = jenkins_cycle(&app).await {
+            eprintln!("Jenkins check failed: {err:#}");
+        }
+        tokio::time::sleep(every).await;
     }
 }

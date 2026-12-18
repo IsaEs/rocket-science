@@ -26,11 +26,6 @@ type Detail = {
   subtasks: { key: string; summary: string | null; status: string | null }[];
   comments: { author: string | null; created: string | null; body: string | null }[];
 };
-type DevPr = {
-  project: string; repo: string; id: number; title: string; status: string; author: string;
-  from: string; to: string; updated: string; url: string; issues: string[]; can_diff: boolean;
-};
-type DevReport = { prs: DevPr[]; warnings: string[] };
 type EntryStatus = "draft" | "sent" | "failed";
 type Entry = {
   key: string;
@@ -132,10 +127,13 @@ function duration(minutes: number): string {
   return rest === 0 ? `${hours}s` : `${hours}s ${rest}dk`;
 }
 
-function localDay(): string {
-  const now = new Date();
+function dayOf(date: Date): string {
   const pad = (n: number) => String(n).padStart(2, "0");
-  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+function localDay(): string {
+  return dayOf(new Date());
 }
 
 const view = document.getElementById("view") as HTMLElement;
@@ -151,7 +149,6 @@ function showError(target: HTMLElement, error: unknown): void {
 
 let tasks: MainTask[] = [];
 let selectedKey = "";
-const ISSUES_CACHE = "ted.issues.cache";
 
 async function renderIssues(): Promise<void> {
   const filter = h("input", { class: "grow", type: "search", placeholder: "Filtrele (anahtar, başlık, durum)" });
@@ -169,8 +166,7 @@ async function renderIssues(): Promise<void> {
   sort.value = localStorage.getItem("ted.issues.sort") ?? "status";
   const list = h("div", { class: "list" }, h("p", { class: "muted", textContent: "Yükleniyor…" }));
   const panel = h("div", { class: "panel" }, h("p", { class: "muted", textContent: "Detay için bir işe tıklayın." }));
-  const note = h("span", { class: "muted" });
-  view.replaceChildren(h("div", { class: "bar" }, filter, sort, refresh, note), h("div", { class: "split" }, list, panel));
+  view.replaceChildren(h("div", { class: "bar" }, filter, sort, refresh), h("div", { class: "split" }, list, panel));
 
   const draw = () => {
     const q = filter.value.trim().toLowerCase();
@@ -211,41 +207,17 @@ async function renderIssues(): Promise<void> {
     );
   };
 
-  // The last list is shown at once (memory, then this browser's copy, then the daemon's);
-  // the live Jira lookup follows and replaces it, so status changes arrive afterwards.
   const load = async () => {
     refresh.disabled = true;
-    note.textContent = tasks.length > 0 ? "Güncelleniyor…" : "";
     try {
       tasks = (await api<{ tasks: MainTask[] }>("/issues")).tasks;
-      localStorage.setItem(ISSUES_CACHE, JSON.stringify({ tasks }));
       draw();
-      note.textContent = `Güncellendi ${new Date().toTimeString().slice(0, 5)}`;
     } catch (error) {
-      if (tasks.length === 0) showError(list, error);
-      else note.textContent = `Güncellenemedi: ${error instanceof Error ? error.message : String(error)}`;
+      showError(list, error);
     } finally {
       refresh.disabled = false;
     }
   };
-  if (tasks.length === 0) {
-    try {
-      tasks = (JSON.parse(localStorage.getItem(ISSUES_CACHE) ?? "{}") as { tasks?: MainTask[] }).tasks ?? [];
-    } catch {
-      tasks = [];
-    }
-  }
-  if (tasks.length > 0) draw();
-  else {
-    void api<{ tasks: MainTask[] | null }>("/issues?cached=1")
-      .then((r) => {
-        if (tasks.length === 0 && r.tasks) {
-          tasks = r.tasks;
-          draw();
-        }
-      })
-      .catch(() => undefined);
-  }
   filter.addEventListener("input", draw);
   sort.addEventListener("change", () => {
     localStorage.setItem("ted.issues.sort", sort.value);
@@ -283,78 +255,19 @@ function sortTasks(items: MainTask[], by: string): MainTask[] {
   return [...items].sort(compare[by] ?? compare.status);
 }
 
-function devStatusKind(status: string): string {
-  return status === "MERGED" ? "done" : status === "DECLINED" ? "failed" : "indeterminate";
-}
-
-// Development done for a task (and its sub-tasks): the linked pull requests in any state,
-// each opening the same file diff as the PR screen.
-async function loadDev(box: HTMLElement, task: MainTask): Promise<void> {
-  box.replaceChildren(h("p", { class: "muted", textContent: "Geliştirme yükleniyor…" }));
-  try {
-    const keys = task.children.map((c) => c.key).join(",");
-    const report = await api<DevReport>(`/issues/${encodeURIComponent(task.key)}/dev${keys ? `?with=${encodeURIComponent(keys)}` : ""}`);
-    if (report.prs.length === 0) {
-      box.replaceChildren(h("p", { class: "muted", textContent: "Bu işe bağlı PR yok; geliştirme yapılmamış olabilir." }), ...report.warnings.map((w) => h("p", { class: "warn", textContent: w })));
-      return;
-    }
-    box.replaceChildren(
-      ...report.prs.map((p) => {
-        const diffBox = h("div", { class: "prdiff" });
-        diffBox.hidden = true;
-        const open = h("button", { type: "button", textContent: "Farkı göster", disabled: !p.can_diff });
-        if (!p.can_diff) open.title = "Bitbucket adresi çözülemedi";
-        let loaded = false;
-        open.addEventListener("click", () => {
-          diffBox.hidden = !diffBox.hidden;
-          open.textContent = diffBox.hidden ? "Farkı göster" : "Farkı gizle";
-          if (!diffBox.hidden && !loaded) {
-            loaded = true;
-            diffBox.replaceChildren(h("p", { class: "muted", textContent: "Diff yükleniyor…" }));
-            void loadDiff(`/prs/${encodeURIComponent(p.project)}/${encodeURIComponent(p.repo)}/${p.id}`, diffBox);
-          }
-        });
-        return h(
-          "div",
-          { class: "devpr" },
-          h(
-            "div",
-            { class: "bar" },
-            pill(p.status, devStatusKind(p.status)),
-            h("span", { class: "key", textContent: `${p.repo || "-"} #${p.id}` }),
-            h("span", { class: "grow", textContent: p.title }),
-            open,
-          ),
-          h("div", { class: "meta" }, h("span", { class: "mono", textContent: `${p.from || "?"} → ${p.to || "?"}` }), p.author && h("span", { textContent: p.author }), p.updated && h("span", { textContent: p.updated.slice(0, 16).replace("T", " ") }), h("span", { textContent: p.issues.join(", ") }), p.url && h("a", { href: p.url, target: "_blank", rel: "noreferrer", textContent: "Bitbucket'ta aç" })),
-          diffBox,
-        );
-      }),
-      ...report.warnings.map((w) => h("p", { class: "warn", textContent: w })),
-    );
-  } catch (error) {
-    showError(box, error);
-  }
-}
-
 async function showDetail(panel: HTMLElement, task: MainTask): Promise<void> {
-  // What the list already knows is shown immediately; Jira's full detail fills in below.
-  const head = [
-    h("div", { class: "meta" }, h("span", { textContent: task.key }), h("span", { textContent: task.issue_type })),
-    h("h2", { textContent: task.summary }),
-    h("div", { class: "meta" }, pill(task.status, task.status_category), task.priority && h("span", { textContent: `Öncelik: ${task.priority}` })),
-  ];
-  const devBox = h("div");
-  const body = h("div", {}, h("p", { class: "muted", textContent: `${task.key} ayrıntıları yükleniyor…` }));
-  panel.replaceChildren(...head, h("h3", { textContent: "Geliştirme" }), devBox, body);
-  void loadDev(devBox, task);
+  panel.replaceChildren(h("p", { class: "muted", textContent: `${task.key} yükleniyor…` }));
   try {
     const d = await api<Detail>(`/issues/${encodeURIComponent(task.key)}`);
-    if (selectedKey !== task.key) return;
     const mine = new Set(task.children.map((c) => c.key));
-    body.replaceChildren(...compact([
+    panel.replaceChildren(...compact([
+      h("div", { class: "meta" }, h("span", { textContent: d.key }), h("span", { textContent: task.issue_type })),
+      h("h2", { textContent: d.summary ?? "" }),
       h(
         "div",
         { class: "meta" },
+        pill(d.status, d.status_category ?? ""),
+        d.priority && h("span", { textContent: `Öncelik: ${d.priority}` }),
         d.assignee && h("span", { textContent: `Atanan: ${d.assignee}` }),
         d.updated && h("span", { textContent: `Güncellendi: ${d.updated.slice(0, 16).replace("T", " ")}` }),
       ),
@@ -388,7 +301,7 @@ async function showDetail(panel: HTMLElement, task: MainTask): Promise<void> {
       ),
     ]));
   } catch (error) {
-    showError(body, error);
+    showError(panel, error);
   }
 }
 
@@ -396,9 +309,280 @@ async function showDetail(panel: HTMLElement, task: MainTask): Promise<void> {
 
 let worklogDay = localDay();
 
+// ----- Timer sessions (pomodoro / stopwatch) -----
+
+type SessionKind = "pomodoro" | "stopwatch" | "manual";
+type Session = { id: string; key: string; kind: SessionKind; started_at: string; duration_sec: number; applied: boolean };
+type Clock = { start: number | null; acc: number; began: number | null };
+type TimerState = { key: string; mode: "pomodoro" | "stopwatch"; minutes: number; clock: Clock };
+
+const TIMER_KEY = "ted.timer";
+const POMODORO_CHOICES = [15, 20, 25, 30, 45];
+const WORK_START_HOUR = 8;
+const WORK_END_HOUR = 17;
+
+function loadTimer(): TimerState {
+  const fresh: TimerState = { key: "", mode: "pomodoro", minutes: 25, clock: { start: null, acc: 0, began: null } };
+  try {
+    const saved = JSON.parse(localStorage.getItem(TIMER_KEY) ?? "null") as Partial<TimerState> | null;
+    return saved ? { ...fresh, ...saved, clock: { ...fresh.clock, ...saved.clock } } : fresh;
+  } catch {
+    return fresh;
+  }
+}
+
+let timer = loadTimer();
+let timerMessage: { text: string; kind: string } | null = null;
+let timerClock: HTMLElement | null = null;
+let timerRedraw: (() => void) | null = null;
+let sessionsRefresh: (() => void) | null = null;
+let knownKeys: string[] = [];
+let draftApi: { date: string; add: (key: string, minutes: number) => Promise<void> } | null = null;
+
+const saveTimer = () => localStorage.setItem(TIMER_KEY, JSON.stringify(timer));
+const elapsedSec = (c: Clock) => c.acc + (c.start === null ? 0 : Math.max(0, (Date.now() - c.start) / 1000));
+const clockText = (sec: number) => {
+  const whole = Math.max(0, Math.floor(sec));
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return whole >= 3600 ? `${Math.floor(whole / 3600)}:${pad(Math.floor(whole / 60) % 60)}:${pad(whole % 60)}` : `${pad(Math.floor(whole / 60))}:${pad(whole % 60)}`;
+};
+const shownSec = () => (timer.mode === "pomodoro" ? timer.minutes * 60 - elapsedSec(timer.clock) : elapsedSec(timer.clock));
+const timerIdle = () => timer.clock.start === null && timer.clock.acc === 0;
+
+function resetClock(): void {
+  timer.clock = { start: null, acc: 0, began: null };
+  saveTimer();
+}
+
+async function recordTimer(sec: number): Promise<void> {
+  const began = timer.clock.began ?? Date.now() - sec * 1000;
+  const key = timer.key;
+  const kind = timer.mode;
+  const date = dayOf(new Date(began));
+  resetClock();
+  try {
+    await api(`/sessions/${date}`, {
+      method: "POST",
+      body: JSON.stringify({ key, kind, started_at: new Date(began).toISOString(), duration_sec: Math.max(1, Math.round(sec)) }),
+    });
+    timerMessage = { text: `${key}: ${duration(Math.max(1, Math.round(sec / 60)))} kaydedildi.`, kind: "ok" };
+  } catch (error) {
+    timerMessage = { text: `Oturum kaydedilemedi: ${(error as Error).message}`, kind: "error" };
+  }
+  timerRedraw?.();
+  sessionsRefresh?.();
+}
+
+// One ticker for the whole page: the timer keeps running while other tabs are open.
+setInterval(() => {
+  const c = timer.clock;
+  if (c.start === null) return;
+  if (timer.mode === "pomodoro" && elapsedSec(c) >= timer.minutes * 60) {
+    c.acc = timer.minutes * 60;
+    c.start = null;
+    saveTimer();
+    document.title = "✔ TED";
+    void recordTimer(timer.minutes * 60);
+    return;
+  }
+  if (timerClock && document.contains(timerClock)) timerClock.textContent = clockText(shownSec());
+}, 1000);
+
+function drawTimer(host: HTMLElement): void {
+  const keyInput = h("input", { class: "key-input", placeholder: "PROJ-123", value: timer.key, size: 14 });
+  keyInput.setAttribute("list", "wl-keys");
+  keyInput.addEventListener("change", () => {
+    timer.key = keyInput.value.trim().toUpperCase();
+    saveTimer();
+  });
+  const keys = h("datalist", { id: "wl-keys" }, ...knownKeys.map((k) => h("option", { value: k })));
+
+  const clock = h("div", { class: "clock", textContent: clockText(shownSec()) });
+  timerClock = clock;
+  const running = timer.clock.start !== null;
+  const modeButton = (mode: TimerState["mode"], label: string) => {
+    const b = h("button", { type: "button", class: `chip ${timer.mode === mode ? "on" : ""}`, textContent: label, disabled: !timerIdle() && timer.mode !== mode });
+    b.addEventListener("click", () => {
+      timer.mode = mode;
+      saveTimer();
+      drawTimer(host);
+    });
+    return b;
+  };
+
+  const start = h("button", { type: "button", class: "primary", textContent: running ? "Duraklat" : timerIdle() ? "Başlat" : "Devam" });
+  start.addEventListener("click", () => {
+    const c = timer.clock;
+    if (running) {
+      c.acc = elapsedSec(c);
+      c.start = null;
+    } else {
+      timer.key = keyInput.value.trim().toUpperCase();
+      if (!/^[A-Z][A-Z0-9]*-\d+$/.test(timer.key)) {
+        timerMessage = { text: "Önce geçerli bir Jira anahtarı girin.", kind: "error" };
+        drawTimer(host);
+        return;
+      }
+      c.start = Date.now();
+      c.began ??= c.start;
+      timerMessage = null;
+      document.title = "TED";
+    }
+    saveTimer();
+    drawTimer(host);
+  });
+  const record = h("button", { type: "button", textContent: "Bitir ve kaydet", disabled: elapsedSec(timer.clock) < 1 });
+  record.addEventListener("click", () => {
+    const sec = elapsedSec(timer.clock);
+    timer.clock.acc = sec;
+    timer.clock.start = null;
+    void recordTimer(sec);
+  });
+  const reset = h("button", { type: "button", textContent: "Sıfırla", disabled: timerIdle() });
+  reset.addEventListener("click", () => {
+    resetClock();
+    drawTimer(host);
+  });
+
+  const durations = timer.mode === "pomodoro"
+    ? h(
+        "div",
+        { class: "bar" },
+        ...POMODORO_CHOICES.map((m) => {
+          const b = h("button", { type: "button", class: `chip ${timer.minutes === m ? "on" : ""}`, textContent: `${m}dk`, disabled: !timerIdle() });
+          b.addEventListener("click", () => {
+            timer.minutes = m;
+            saveTimer();
+            drawTimer(host);
+          });
+          return b;
+        }),
+      )
+    : null;
+
+  host.replaceChildren(
+    h("h3", { textContent: "Zamanlayıcı" }),
+    h("div", { class: "bar" }, keyInput, keys),
+    h("div", { class: "bar" }, modeButton("pomodoro", "Pomodoro"), modeButton("stopwatch", "Kronometre")),
+    clock,
+    ...compact([durations]),
+    h("div", { class: "bar" }, start, record, reset),
+    ...compact([timerMessage ? h("p", { class: timerMessage.kind, textContent: timerMessage.text }) : null]),
+  );
+}
+
+function css<T extends HTMLElement>(el: T, text: string): T {
+  el.style.cssText = text;
+  return el;
+}
+
+function drawTimeline(host: HTMLElement, sessions: Session[]): void {
+  const spans = sessions.map((s) => {
+    const from = new Date(s.started_at);
+    const startMin = from.getHours() * 60 + from.getMinutes();
+    return { s, startMin, endMin: Math.min(1440, startMin + Math.max(s.duration_sec / 60, 4)) };
+  });
+  const lo = Math.floor(Math.min(WORK_START_HOUR * 60, ...spans.map((x) => x.startMin)) / 60) * 60;
+  const hi = Math.ceil(Math.max(WORK_END_HOUR * 60, ...spans.map((x) => x.endMin)) / 60) * 60;
+  const pct = (min: number) => `${((min - lo) / (hi - lo)) * 100}%`;
+  const track = h("div", { class: "track" });
+  for (let m = lo; m <= hi; m += 60) {
+    track.append(css(h("span", { class: "tick", textContent: String(m / 60).padStart(2, "0") }), `left:${pct(m)}`));
+  }
+  const lane = h("div", { class: "lane" });
+  for (const { s, startMin, endMin } of spans) {
+    lane.append(
+      css(
+        h("div", {
+          class: `blk ${s.kind}${s.applied ? " applied" : ""}`,
+          title: `${s.key} · ${new Date(s.started_at).toTimeString().slice(0, 5)} · ${duration(Math.round(s.duration_sec / 60))}`,
+        }),
+        `left:${pct(startMin)};width:${(((endMin - startMin) / (hi - lo)) * 100).toFixed(2)}%`,
+      ),
+    );
+  }
+  const total = sessions.reduce((n, s) => n + s.duration_sec, 0);
+  host.replaceChildren(
+    h("h3", { textContent: "Gün çizelgesi" }),
+    lane,
+    track,
+    h("p", { class: "muted small", textContent: sessions.length === 0 ? "Bu gün kayıtlı oturum yok." : `${sessions.length} oturum · ${duration(Math.round(total / 60))}` }),
+  );
+}
+
+function drawSessions(host: HTMLElement, sessions: Session[], reload: () => void): void {
+  const message = h("p", { class: "small" });
+  const rows = sessions.map((s) => {
+    const from = new Date(s.started_at);
+    const to = new Date(from.getTime() + s.duration_sec * 1000);
+    const hhmm = (d: Date) => d.toTimeString().slice(0, 5);
+    const add = h("button", { type: "button", class: "small-btn", textContent: s.applied ? "Eklendi" : "Taslağa ekle", disabled: s.applied });
+    add.addEventListener("click", async () => {
+      if (!draftApi || draftApi.date !== worklogDay) {
+        message.className = "error small";
+        message.textContent = "Önce bu gün için taslak hazırlayın.";
+        return;
+      }
+      add.disabled = true;
+      try {
+        await draftApi.add(s.key, Math.max(1, Math.round(s.duration_sec / 60)));
+        await api(`/sessions/${worklogDay}/${s.id}/apply`, { method: "POST" });
+        reload();
+      } catch (error) {
+        message.className = "error small";
+        message.textContent = String((error as Error).message);
+        add.disabled = false;
+      }
+    });
+    const del = h("button", { type: "button", class: "ghost", textContent: "×", title: "Oturumu sil" });
+    del.addEventListener("click", async () => {
+      del.disabled = true;
+      try {
+        await api(`/sessions/${worklogDay}/${s.id}`, { method: "DELETE" });
+        reload();
+      } catch (error) {
+        message.className = "error small";
+        message.textContent = String((error as Error).message);
+        del.disabled = false;
+      }
+    });
+    return h(
+      "div",
+      { class: "srow" },
+      h("span", { class: `dot ${s.kind}` }),
+      h("span", { class: "key", textContent: s.key }),
+      h("span", { class: "muted small", textContent: `${hhmm(from)}–${hhmm(to)} · ${duration(Math.max(1, Math.round(s.duration_sec / 60)))}` }),
+      add,
+      del,
+    );
+  });
+  host.replaceChildren(h("h3", { textContent: "Oturumlar" }), ...(rows.length ? rows : [h("p", { class: "muted small", textContent: "Henüz oturum yok." })]), message);
+}
+
 async function renderWorklog(): Promise<void> {
+  draftApi = null;
+  const goto = (date: string) => {
+    worklogDay = date || localDay();
+    void renderWorklog();
+  };
+  const shift = (days: number) => {
+    const d = new Date(`${worklogDay}T12:00:00`);
+    d.setDate(d.getDate() + days);
+    goto(dayOf(d));
+  };
   const day = h("input", { type: "date", value: worklogDay });
-  const body = h("div", {}, h("p", { class: "muted", textContent: "Yükleniyor…" }));
+  day.addEventListener("change", () => goto(day.value));
+  const prev = h("button", { type: "button", textContent: "‹", title: "Önceki gün" });
+  prev.addEventListener("click", () => shift(-1));
+  const next = h("button", { type: "button", textContent: "›", title: "Sonraki gün" });
+  next.addEventListener("click", () => shift(1));
+  const today = h("button", { type: "button", textContent: "Bugün", disabled: worklogDay === localDay() });
+  today.addEventListener("click", () => goto(localDay()));
+
+  const body = h("div", { class: "wl-main" }, h("p", { class: "muted", textContent: "Yükleniyor…" }));
+  const timerHost = h("section", { class: "card" });
+  const timelineHost = h("section", { class: "card" });
+  const sessionsHost = h("section", { class: "card" });
   const settings = await api<Settings>("/settings").catch(() => null);
   const toggles: HTMLElement[] = [];
   if (settings) {
@@ -420,11 +604,32 @@ async function renderWorklog(): Promise<void> {
     toggle("auto_send", `${statusCache?.run_at ?? ""}'da otomatik gönder`);
     toggle("notify", "Bildirim göster");
   }
-  view.replaceChildren(h("div", { class: "bar" }, h("label", { textContent: "Gün " }, day), h("span", { class: "grow" }), ...toggles), body);
-  day.addEventListener("change", () => {
-    worklogDay = day.value || localDay();
-    void loadDraft(body);
-  });
+  view.replaceChildren(
+    h("div", { class: "bar" }, prev, day, next, today, h("span", { class: "grow" }), ...toggles),
+    h("div", { class: "wl" }, h("aside", { class: "wl-side" }, timerHost, timelineHost, sessionsHost), body),
+  );
+
+  const reload = async () => {
+    try {
+      const { sessions } = await api<{ sessions: Session[] }>(`/sessions/${worklogDay}`);
+      drawTimeline(timelineHost, sessions);
+      drawSessions(sessionsHost, sessions, () => void reload());
+    } catch (error) {
+      showError(sessionsHost, error);
+    }
+  };
+  timerRedraw = () => drawTimer(timerHost);
+  sessionsRefresh = () => void reload();
+  drawTimer(timerHost);
+  void reload();
+  if (knownKeys.length === 0) {
+    void api<{ tasks: MainTask[] }>("/issues")
+      .then(({ tasks }) => {
+        knownKeys = tasks.flatMap((t) => [t.key, ...t.children.map((c) => c.key)]);
+        if (document.contains(timerHost) && timerIdle()) drawTimer(timerHost);
+      })
+      .catch(() => undefined);
+  }
   await loadDraft(body);
 }
 
@@ -433,6 +638,7 @@ async function loadDraft(body: HTMLElement): Promise<void> {
     drawDraft(body, await api<Draft>(`/worklog/${worklogDay}`));
   } catch (error) {
     if (error instanceof ApiError && error.status === 404) {
+      draftApi = null;
       const prepare = h("button", { type: "button", class: "primary", textContent: "Taslak hazırla" });
       prepare.addEventListener("click", () => void prepareDraft(body, prepare));
       body.replaceChildren(h("p", { class: "muted", textContent: "Bu gün için taslak yok." }), prepare);
@@ -566,6 +772,22 @@ function drawDraft(body: HTMLElement, draft: Draft): void {
     }
   });
   rebuild.addEventListener("click", () => void prepareDraft(body, rebuild));
+
+  // Lets a tracked timer session add its minutes to this draft.
+  draftApi = {
+    date: draft.date,
+    add: async (key, minutes) => {
+      const existing = rows.find((r) => !r.removed && r.entry.key === key);
+      if (existing) {
+        if (existing.entry.status === "sent") throw new Error(`${key} zaten gönderilmiş, satır kilitli.`);
+        existing.minutes.value = String((Number(existing.minutes.value) || 0) + minutes);
+      } else {
+        addRow({ key, summary: "", minutes, comment: "", commits: 0, from_jira: false, status: "draft" });
+      }
+      updateTotal();
+      drawDraft(body, await persist());
+    },
+  };
 
   body.replaceChildren(
     h("p", { class: "muted", textContent: `Hazırlandı: ${draft.prepared_at.slice(0, 16).replace("T", " ")} · daha önce girilmiş: ${duration(draft.already_logged_minutes)}` }),
@@ -1860,6 +2082,7 @@ type DiffLine = { kind: string; text: string; line: number };
 type FileDiff = { path: string; hunks: DiffLine[][] };
 type ReviewDraft = { severity: string; path: string; line: number; text: string; published: boolean };
 type Drafts = { head: string; drafts: ReviewDraft[] };
+type ReviewTask = { id: string; status: "waiting" | "done"; drafts: number; dir: string; last_errors: string[] };
 
 type GateItem = {
   project: string; repo: string; id: number; title: string; author: string; from: string; to: string; url: string;
@@ -2182,20 +2405,39 @@ async function drawDrafts(base: string, d: PrDetail, box: HTMLElement): Promise<
     return;
   }
   const msg = h("div");
-  const gen = h("button", { type: "button", textContent: drafts.drafts.length ? "Yeniden üret" : "Taslak üret", disabled: !d.can_draft });
-  gen.title = d.can_draft ? "Diff ve açıklama ayarlı review aracına (prs.review_command) gönderilir" : "ted.toml [prs] review_command ayarlı değil";
+  const taskBox = h("div", { class: "small" });
+  const showTask = (t: ReviewTask | null) => {
+    if (!t) return taskBox.replaceChildren();
+    const waiting = t.status === "waiting";
+    taskBox.replaceChildren(
+      h("p", { class: waiting ? "warn" : "muted", textContent: waiting ? "Ajan sonucu bekleniyor. Harici ajan TASK.md'yi okuyup result.json yazar ve `ted review submit` çalıştırır." : `Son istek tamamlandı (${t.drafts} taslak).` }),
+      h("p", { class: "mono", textContent: t.dir }),
+      ...(waiting ? [h("p", { class: "mono", textContent: `ted review submit ${t.id}` })] : []),
+      ...t.last_errors.map((e) => h("p", { class: "error", textContent: e })),
+    );
+  };
+  const gen = h("button", { type: "button", textContent: "Taslak iste" });
+  gen.title = "ted yapay zekayı çağırmaz; ajan için görev dosyaları yazar. Sonucu harici ajan gönderir.";
   gen.addEventListener("click", async () => {
     gen.disabled = true;
-    gen.textContent = "Üretiliyor…";
     try {
-      drafts = await api<Drafts>(`${base}/drafts/generate`, { method: "POST" });
-      draw();
+      showTask(await api<ReviewTask>(`${base}/drafts/task`, { method: "POST" }));
     } catch (error) {
       showError(msg, error);
     }
     gen.disabled = false;
-    gen.textContent = "Yeniden üret";
   });
+  const refresh = h("button", { type: "button", textContent: "Yenile" });
+  refresh.addEventListener("click", async () => {
+    try {
+      drafts = await api<Drafts>(`${base}/drafts`);
+      showTask(await api<ReviewTask | null>(`${base}/drafts/task`));
+      draw();
+    } catch (error) {
+      showError(msg, error);
+    }
+  });
+  void api<ReviewTask | null>(`${base}/drafts/task`).then(showTask, () => undefined);
   const checks: HTMLInputElement[] = [];
   const list = h("div");
   const publish = h("button", { type: "button", class: "primary" });
@@ -2226,7 +2468,7 @@ async function drawDrafts(base: string, d: PrDetail, box: HTMLElement): Promise<
               h("div", {}, h("div", { class: "meta" }, h("span", { class: x.severity === "Önemli" ? "error" : x.severity === "Öneri" ? "warn" : "muted", textContent: x.severity }), h("span", { class: "mono", textContent: `${x.path}${x.line ? `:${x.line}` : ""}` }), x.published ? pill("yayınlandı", "done") : null), t),
             );
           })
-        : [h("p", { class: "muted", textContent: d.can_draft ? "Henüz taslak yok." : "Taslak üretmek için ted.toml [prs] review_command ayarlayın (ör. [\"claude\", \"-p\"])." })]),
+        : [h("p", { class: "muted", textContent: "Henüz taslak yok. \"Taslak iste\" ajan için görev dosyaları yazar." })]),
     );
     if (drafts.head && drafts.head !== d.head && drafts.drafts.length) list.prepend(h("p", { class: "warn small", textContent: "Taslaklar PR'ın eski bir commit'ine göre üretildi." }));
     updatePublish();
@@ -2246,7 +2488,7 @@ async function drawDrafts(base: string, d: PrDetail, box: HTMLElement): Promise<
     }
   });
   draw();
-  box.replaceChildren(h("div", { class: "bar" }, gen, h("span", { class: "muted small", textContent: "Yalnız seçtiklerin yayınlanır; düzenlemeler kaydedilir." })), list, h("div", { class: "bar" }, h("span", { class: "grow" }), publish), msg);
+  box.replaceChildren(h("div", { class: "bar" }, gen, refresh, h("span", { class: "muted small", textContent: "Yalnız seçtiklerin yayınlanır; düzenlemeler kaydedilir." })), taskBox, list, h("div", { class: "bar" }, h("span", { class: "grow" }), publish), msg);
 }
 
 // ---------- Deploy ----------
@@ -2459,9 +2701,134 @@ async function refreshStatus(): Promise<void> {
   }
 }
 
+// ---------- Jenkins ----------
+
+type JenkinsOutcome = "building" | "success" | "unstable" | "failure" | "aborted" | "not_built" | "unknown";
+type JenkinsBuild = { number: number; outcome: JenkinsOutcome; started: number; duration_seconds: number; url: string | null };
+type JenkinsJob = {
+  name: string;
+  url: string | null;
+  builds: JenkinsBuild[];
+  failure_log: { build: number; lines: string } | null;
+  error: string | null;
+};
+type JenkinsView = {
+  enabled: boolean;
+  interval_seconds: number;
+  state: { checked_at: number | null; jobs: JenkinsJob[]; errors: string[] };
+};
+
+const JENKINS_OUTCOMES: Record<JenkinsOutcome, [string, string, number]> = {
+  failure: ["Başarısız", "failed", 0],
+  unstable: ["Kararsız", "failed", 1],
+  building: ["Çalışıyor", "indeterminate", 2],
+  aborted: ["İptal", "", 3],
+  not_built: ["Çalışmadı", "", 4],
+  unknown: ["Bilinmiyor", "", 5],
+  success: ["Başarılı", "done", 6],
+};
+const jenkinsOpen = new Set<string>();
+let jenkinsOnlyProblems = false;
+
+async function renderJenkins(): Promise<void> {
+  const body = h("div", {}, h("p", { class: "muted", textContent: "Yükleniyor…" }));
+  const info = h("span", { class: "muted small" });
+  const refresh = h("button", { type: "button", textContent: "Şimdi kontrol et" });
+  const only = h("input", { type: "checkbox", checked: jenkinsOnlyProblems });
+  view.replaceChildren(h("div", { class: "bar" }, h("label", { class: "toggle" }, only, " Yalnız sorunlular"), h("span", { class: "grow" }), info, refresh), body);
+  let data: JenkinsView | null = null;
+  const logs = new Map<string, string>();
+  const minutes = (s: number) => (s >= 60 ? `${Math.floor(s / 60)} dk ${s % 60} sn` : `${s} sn`);
+
+  const rank = (j: JenkinsJob) => JENKINS_OUTCOMES[j.builds[0]?.outcome ?? "unknown"][2];
+
+  const draw = () => {
+    if (!data) return;
+    info.textContent = data.state.checked_at ? `son kontrol ${ago(data.state.checked_at * 1000)} önce · ${Math.round(data.interval_seconds / 60)} dk'da bir` : "henüz kontrol edilmedi";
+    if (!data.enabled) {
+      body.replaceChildren(h("p", { class: "muted", textContent: "Jenkins izleme kapalı. ted.toml içinde [jenkins] enabled = true yapın (ted.example.toml'a bakın). Jenkins yalnız okunur; build tetiklenmez." }));
+      return;
+    }
+    const jobs = data.state.jobs
+      .filter((j) => !jenkinsOnlyProblems || rank(j) < 2 || j.error)
+      .sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
+    const out: (Node | string)[] = data.state.errors.map((e) => h("p", { class: "error", textContent: e }));
+    out.push(h("div", { class: "list" }, ...(jobs.length ? jobs.map(card) : [h("p", { class: "muted pad", textContent: "Job yok." })])));
+    body.replaceChildren(...out);
+  };
+
+  const card = (job: JenkinsJob): HTMLElement => {
+    const last = job.builds[0];
+    const [label, kind] = JENKINS_OUTCOMES[last?.outcome ?? "unknown"];
+    const open = jenkinsOpen.has(job.name);
+    const lines: (Node | string)[] = [];
+    if (last) {
+      lines.push(
+        h(
+          "div",
+          { class: "sub" },
+          `#${last.number} · ${last.started ? `${ago(last.started * 1000)} önce` : ""}${last.outcome === "building" ? "" : ` · ${minutes(last.duration_seconds)}`} `,
+          last.url && safeHref(last.url) ? h("a", { href: safeHref(last.url) ?? "", target: "_blank", rel: "noopener noreferrer", textContent: "aç" }) : null,
+        ),
+      );
+    }
+    if (job.error) lines.push(h("div", { class: "sub error", textContent: job.error }));
+    if (open) {
+      lines.push(h("ul", { class: "sub" }, ...job.builds.map((b) => h("li", {}, `#${b.number} · ${JENKINS_OUTCOMES[b.outcome][0]}${b.outcome === "building" ? "" : ` · ${minutes(b.duration_seconds)}`}`))));
+      const text = logs.get(job.name);
+      if (text !== undefined) lines.push(h("pre", { class: "sub", textContent: text }));
+    }
+    const actions: HTMLElement[] = [];
+    const details = h("button", { type: "button", class: "ghost", textContent: open ? "Gizle" : "Ayrıntı" });
+    details.addEventListener("click", () => {
+      if (open) jenkinsOpen.delete(job.name);
+      else {
+        jenkinsOpen.add(job.name);
+        const failed = job.builds.find((b) => b.outcome === "failure" || b.outcome === "unstable");
+        if (failed && job.failure_log?.build === failed.number) logs.set(job.name, job.failure_log.lines);
+        else if (failed) void loadLog(job, failed.number);
+      }
+      draw();
+    });
+    actions.push(details);
+    return h("div", { class: "row deploy" }, h("span", { class: "key", textContent: job.name }), pill(label, kind), h("span", { class: "actions" }, ...actions), ...lines);
+  };
+
+  const loadLog = async (job: JenkinsJob, build: number) => {
+    try {
+      const r = await api<{ log: string }>(`/jenkins/log?job=${encodeURIComponent(job.name)}&build=${build}`);
+      logs.set(job.name, r.log);
+    } catch (error) {
+      logs.set(job.name, error instanceof Error ? error.message : String(error));
+    }
+    draw();
+  };
+
+  only.addEventListener("change", () => {
+    jenkinsOnlyProblems = only.checked;
+    draw();
+  });
+  refresh.addEventListener("click", async () => {
+    refresh.disabled = true;
+    try {
+      data = await api<JenkinsView>("/jenkins/refresh", { method: "POST" });
+      draw();
+    } catch (error) {
+      body.replaceChildren(h("p", { class: "error", textContent: error instanceof Error ? error.message : String(error) }));
+    }
+    refresh.disabled = false;
+  });
+  try {
+    data = await api<JenkinsView>("/jenkins");
+    draw();
+  } catch (error) {
+    body.replaceChildren(h("p", { class: "error", textContent: error instanceof Error ? error.message : String(error) }));
+  }
+}
+
 function show(name: string): void {
   document.querySelectorAll<HTMLButtonElement>("button.tab").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
-  const views: Record<string, () => Promise<void>> = { deploy: renderDeploy, worklog: renderWorklog, live: renderLive, trace: renderTrace, compare: renderCompare, prs: renderPrs };
+  const views: Record<string, () => Promise<void>> = { deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, trace: renderTrace, compare: renderCompare, prs: renderPrs };
   void (views[name] ?? renderIssues)();
 }
 

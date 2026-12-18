@@ -2,15 +2,14 @@
 //! into their parent so the parent's status is what the user sees.
 
 use crate::config::JiraListConfig;
-use crate::radar_bridge::{RadarBridge, ReadRequest, valid_identifier, valid_issue_key};
+use crate::radar_bridge::{RadarBridge, ReadRequest, valid_issue_key};
 use anyhow::{Result, bail};
-use futures_util::StreamExt;
 use serde::Serialize;
 use serde_json::{Value, json};
 
 pub const LIST_FIELDS: &str = "summary,status,issuetype,parent,priority,updated";
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Serialize, PartialEq)]
 pub struct MainTask {
     pub key: String,
     pub summary: String,
@@ -24,7 +23,7 @@ pub struct MainTask {
     pub children: Vec<Child>,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Serialize, PartialEq)]
 pub struct Child {
     pub key: String,
     pub summary: String,
@@ -127,127 +126,6 @@ pub async fn detail(bridge: &RadarBridge<'_>, key: &str) -> Result<Value> {
     }
     let data = bridge.read(ReadRequest::JiraIssue { key }).await?;
     Ok(trim_detail(&data))
-}
-
-/// At most this many issues (a main task and its sub-tasks) are looked up per request.
-pub const MAX_DEV_KEYS: usize = 20;
-const DEV_PARALLELISM: usize = 4;
-
-/// A pull request linked to a task or one of its sub-tasks.
-#[derive(Debug, Serialize, PartialEq)]
-pub struct DevPr {
-    pub project: String,
-    pub repo: String,
-    pub id: u64,
-    pub title: String,
-    /// OPEN, MERGED or DECLINED.
-    pub status: String,
-    pub author: String,
-    pub from: String,
-    pub to: String,
-    pub updated: String,
-    pub url: String,
-    /// Which of the looked-up issues this PR is linked to.
-    pub issues: Vec<String>,
-    /// False when the Bitbucket address could not be resolved to a project and repository
-    /// ted can ask radar for; the PR is then only listed.
-    pub can_diff: bool,
-}
-
-#[derive(Debug, Serialize, Default)]
-pub struct DevReport {
-    pub prs: Vec<DevPr>,
-    pub warnings: Vec<String>,
-}
-
-/// Merges per-issue radar results into one list: a PR linked to several issues appears
-/// once, newest first (Jira timestamps share one format, so string order is time order).
-pub fn merge_dev_prs(results: &[(String, Value)]) -> Vec<DevPr> {
-    let mut prs: Vec<DevPr> = Vec::new();
-    for (issue, data) in results {
-        for pr in data["pull_requests"].as_array().into_iter().flatten() {
-            let (Some(id), url) = (pr["id"].as_u64(), text(&pr["url"])) else {
-                continue;
-            };
-            let (project, repo) = (text(&pr["project"]), text(&pr["repo"]));
-            let same = |p: &DevPr| {
-                if project.is_empty() || repo.is_empty() {
-                    !url.is_empty() && p.url == url
-                } else {
-                    p.project == project && p.repo == repo && p.id == id
-                }
-            };
-            if let Some(existing) = prs.iter_mut().find(|p| same(p)) {
-                if !existing.issues.contains(issue) {
-                    existing.issues.push(issue.clone());
-                }
-                continue;
-            }
-            let can_diff = valid_identifier(&project) && valid_identifier(&repo);
-            prs.push(DevPr {
-                project,
-                repo,
-                id,
-                title: text(&pr["title"]),
-                status: text(&pr["status"]),
-                author: text(&pr["author"]),
-                from: text(&pr["from"]),
-                to: text(&pr["to"]),
-                updated: text(&pr["updated"]),
-                url,
-                issues: vec![issue.clone()],
-                can_diff,
-            });
-        }
-    }
-    prs.sort_by(|a, b| b.updated.cmp(&a.updated));
-    prs
-}
-
-/// Pull requests of the given issues (a main task and its sub-tasks). One failing
-/// lookup becomes a warning; when every lookup fails the error is returned.
-pub async fn dev(bridge: &RadarBridge<'_>, keys: &[String]) -> Result<DevReport> {
-    let mut unique: Vec<&String> = Vec::new();
-    for key in keys {
-        if !valid_issue_key(key) {
-            bail!("Invalid Jira issue key");
-        }
-        if !unique.contains(&key) {
-            unique.push(key);
-        }
-    }
-    if unique.is_empty() || unique.len() > MAX_DEV_KEYS {
-        bail!("Between 1 and {MAX_DEV_KEYS} issue keys are expected");
-    }
-    let unique: Vec<String> = unique.into_iter().cloned().collect();
-    let lookups = futures_util::stream::iter(unique.into_iter().map(|key| async move {
-        let result = bridge.read(ReadRequest::JiraPrs { key: &key }).await;
-        (key, result)
-    }))
-    .buffer_unordered(DEV_PARALLELISM)
-    .collect::<Vec<_>>()
-    .await;
-    let mut results = Vec::new();
-    let mut warnings = Vec::new();
-    let mut first_error = None;
-    for (key, result) in lookups {
-        match result {
-            Ok(data) => results.push((key, data)),
-            Err(err) => {
-                warnings.push(format!("{key}: {err:#}"));
-                first_error.get_or_insert(err);
-            }
-        }
-    }
-    if results.is_empty()
-        && let Some(err) = first_error
-    {
-        return Err(err);
-    }
-    Ok(DevReport {
-        prs: merge_dev_prs(&results),
-        warnings,
-    })
 }
 
 pub fn trim_detail(data: &Value) -> Value {
@@ -355,30 +233,6 @@ mod tests {
         assert_eq!(tasks[0].issue_type, "Bug");
         assert_eq!(tasks[0].status_category, "new");
         assert_eq!(tasks[0].updated, "2026-12-15T10:00:00.000+0300");
-    }
-
-    #[test]
-    fn dev_prs_are_deduplicated_across_issues_and_sorted_newest_first() {
-        let pr = |id: u64, updated: &str| {
-            json!({ "id": id, "project": "CORE", "repo": "pay", "title": "t", "status": "MERGED",
-                    "updated": updated, "url": format!("https://h/projects/CORE/repos/pay/pull-requests/{id}") })
-        };
-        let results = vec![
-            (
-                "P-10".to_string(),
-                json!({ "pull_requests": [pr(1, "2026-12-01"), pr(2, "2026-12-10")] }),
-            ),
-            (
-                "P-11".to_string(),
-                json!({ "pull_requests": [pr(1, "2026-12-01"),
-                { "id": 5, "title": "odd", "url": "https://h/odd", "updated": "2026-12-12" }] }),
-            ),
-        ];
-        let prs = merge_dev_prs(&results);
-        assert_eq!(prs.iter().map(|p| p.id).collect::<Vec<_>>(), [5, 2, 1]);
-        assert!(!prs[0].can_diff);
-        assert!(prs[2].can_diff);
-        assert_eq!(prs[2].issues, ["P-10", "P-11"]);
     }
 
     #[test]
