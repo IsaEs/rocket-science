@@ -127,6 +127,17 @@ function row(service) {
     refresh();
   };
 
+  let free = "";
+  if (status?.blocked_by?.length && status.state === "failed") {
+    const who = status.blocked_by.map((o) => `${o.name} (${o.pid})`).join(", ");
+    free = el("button", { className: "danger", textContent: "Portu boşalt", title: `Kapatılacak: ${who}` });
+    free.onclick = async () => {
+      if (!confirm(`${service.port} portunu tutan süreç kapatılsın mı?\n${who}`)) return;
+      await call("free_port_and_start", { profile, service: name });
+      refresh();
+    };
+  }
+
   const title = el("button", { className: "ghost name", textContent: name, title: `${name}: yalnız bunun loglarını göster` });
   title.onclick = () => filterLogs($("serviceFilter").value === name ? "" : name);
 
@@ -140,7 +151,7 @@ function row(service) {
     pick,
     el("span", { className: "muted", textContent: service.port }),
     el("span", { className: "state" }, badge, el("span", { textContent: detail, title: tree?.found ? `${detail}\n${tree.dir}` : detail })),
-    el("span", { className: "acts" }, restart, action));
+    el("span", { className: "acts" }, free, restart, action));
 }
 
 async function startMany(names) {
