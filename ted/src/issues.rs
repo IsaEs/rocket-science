@@ -31,7 +31,9 @@ pub fn sprint_from(value: &Value) -> Option<Sprint> {
             });
         }
         let raw = v.as_str()?;
-        let inner = raw.split_once('[').map_or(raw, |(_, rest)| rest.trim_end_matches(']'));
+        let inner = raw
+            .split_once('[')
+            .map_or(raw, |(_, rest)| rest.trim_end_matches(']'));
         let pick = |name: &str| {
             inner
                 .split(',')
@@ -40,10 +42,17 @@ pub fn sprint_from(value: &Value) -> Option<Sprint> {
                 .unwrap_or_default()
                 .to_string()
         };
-        Some(Sprint { name: pick("name"), state: pick("state").to_uppercase(), end: pick("endDate") })
+        Some(Sprint {
+            name: pick("name"),
+            state: pick("state").to_uppercase(),
+            end: pick("endDate"),
+        })
     };
     let all: Vec<Sprint> = value.as_array()?.iter().filter_map(parse).collect();
-    all.iter().find(|s| s.state == "ACTIVE").or(all.last()).cloned()
+    all.iter()
+        .find(|s| s.state == "ACTIVE")
+        .or(all.last())
+        .cloned()
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -83,7 +92,11 @@ fn task_from(key: &str, fields: &Value, sprint_field: &str) -> MainTask {
         priority: text(&fields["priority"]["name"]),
         updated: text(&fields["updated"]),
         children: Vec::new(),
-        sprint: if sprint_field.is_empty() { None } else { sprint_from(&fields[sprint_field]) },
+        sprint: if sprint_field.is_empty() {
+            None
+        } else {
+            sprint_from(&fields[sprint_field])
+        },
     }
 }
 
@@ -450,8 +463,13 @@ mod tests {
         let cloud = json!([{"name": "S1", "state": "closed", "endDate": "2026-12-01"}, {"name": "S2", "state": "active", "endDate": "2026-12-20T10:00:00.000Z"}]);
         let got = sprint_from(&cloud).unwrap();
         assert_eq!((got.name.as_str(), got.state.as_str()), ("S2", "ACTIVE"));
-        let server = json!(["com.atlassian.greenhopper.service.sprint.Sprint@1[id=3,state=ACTIVE,name=Sprint 9,startDate=a,endDate=2026-12-20T10:00:00.000Z,completeDate=<null>]"]);
+        let server = json!([
+            "com.atlassian.greenhopper.service.sprint.Sprint@1[id=3,state=ACTIVE,name=Sprint 9,startDate=a,endDate=2026-12-20T10:00:00.000Z,completeDate=<null>]"
+        ]);
         let got = sprint_from(&server).unwrap();
-        assert_eq!((got.name.as_str(), got.end.as_str()), ("Sprint 9", "2026-12-20T10:00:00.000Z"));
+        assert_eq!(
+            (got.name.as_str(), got.end.as_str()),
+            ("Sprint 9", "2026-12-20T10:00:00.000Z")
+        );
     }
 }

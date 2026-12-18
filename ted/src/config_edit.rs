@@ -119,7 +119,12 @@ pub struct Change {
 
 const EXAMPLE: &str = include_str!("../ted.example.toml");
 
-fn field_of(path: &[String], section: &str, item: &toml_edit::Item, default: bool) -> Option<Field> {
+fn field_of(
+    path: &[String],
+    section: &str,
+    item: &toml_edit::Item,
+    default: bool,
+) -> Option<Field> {
     use toml_edit::Value;
     let value = item.as_value()?;
     let (kind, json) = match value {
@@ -153,7 +158,11 @@ fn field_of(path: &[String], section: &str, item: &toml_edit::Item, default: boo
 fn walk(table: &toml_edit::Table, path: &mut Vec<String>, section: &str, out: &mut Vec<Field>) {
     for (key, item) in table.iter() {
         path.push(key.to_string());
-        let name = if section.is_empty() { key.to_string() } else { format!("{section}.{key}") };
+        let name = if section.is_empty() {
+            key.to_string()
+        } else {
+            format!("{section}.{key}")
+        };
         match item {
             toml_edit::Item::Table(t) => walk(t, path, &name, out),
             toml_edit::Item::ArrayOfTables(arr) => {
@@ -237,7 +246,9 @@ fn set_in(table: &mut toml_edit::Table, path: &[String], value: &serde_json::Val
         return set_in(entry, &rest[1..], value);
     }
     let child = table.entry(first).or_insert(Item::Table(Table::new()));
-    let child = child.as_table_mut().with_context(|| format!("{first} is not a table"))?;
+    let child = child
+        .as_table_mut()
+        .with_context(|| format!("{first} is not a table"))?;
     set_in(child, rest, value)
 }
 
@@ -271,7 +282,10 @@ mod tests {
         let f = fields("version = 1\n[radar]\nexecutable = \"radar\"\n[workflows]\ndirectory = \"workflows\"\n[jira]\njql = \"a\"  # my query\nlimit = 5\n").unwrap();
         let jql = f.iter().find(|x| x.path == ["jira", "jql"]).unwrap();
         assert_eq!(jql.comment, "my query");
-        assert!(f.iter().any(|x| x.path == ["jira", "sprint_field"] && x.default));
+        assert!(
+            f.iter()
+                .any(|x| x.path == ["jira", "sprint_field"] && x.default)
+        );
         let out = apply(
             "version = 1\n[radar]\nexecutable = \"radar\"\n[workflows]\ndirectory = \"workflows\"\n[jira]\njql = \"a\"  # my query\nlimit = 5\n",
             &[
@@ -280,7 +294,9 @@ mod tests {
             ],
         )
         .unwrap();
-        assert!(out.contains("# my query") && out.contains("limit = 7") && out.contains("sprint_field"));
+        assert!(
+            out.contains("# my query") && out.contains("limit = 7") && out.contains("sprint_field")
+        );
         assert!(apply("version = 1\n[radar]\nexecutable = \"radar\"\n[workflows]\ndirectory = \"workflows\"\n", &[Change { path: vec!["jira".into(), "limit".into()], value: serde_json::json!("x") }]).is_err());
     }
 
