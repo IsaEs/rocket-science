@@ -69,6 +69,8 @@ jobs:
           if-no-files-found: error
 
   macos:
+    # Disabled for now (Ted, 2026-12-18). To re-enable: delete the next line.
+    if: ${{ false }}
     name: ted (macos-aarch64)
     runs-on: macos-latest
     defaults:
