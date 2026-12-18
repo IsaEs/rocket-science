@@ -260,6 +260,8 @@ async function showDetail(panel: HTMLElement, task: MainTask): Promise<void> {
   try {
     const d = await api<Detail>(`/issues/${encodeURIComponent(task.key)}`);
     const mine = new Set(task.children.map((c) => c.key));
+    const workBox = h("div");
+    void drawWork(task.key, workBox);
     panel.replaceChildren(...compact([
       h("div", { class: "meta" }, h("span", { textContent: d.key }), h("span", { textContent: task.issue_type })),
       h("h2", { textContent: d.summary ?? "" }),
@@ -288,6 +290,7 @@ async function showDetail(panel: HTMLElement, task: MainTask): Promise<void> {
             ),
           ),
         ),
+      workBox,
       h("h3", { textContent: "Açıklama" }),
       wikiBlock(d.description, "Açıklama yok."),
       d.comments.length > 0 && h("h3", { textContent: "Son yorumlar" }),
@@ -302,6 +305,69 @@ async function showDetail(panel: HTMLElement, task: MainTask): Promise<void> {
     ]));
   } catch (error) {
     showError(panel, error);
+  }
+}
+
+type WorkPackage = { id: string; title: string; repo: string; branch: string; status: string; pr_url: string; note: string };
+type AgentSession = { id: string; agent: string; external_id: string; url: string; package: string; started_at: string; ended_at: string | null; note: string };
+type WorkState = { work: { packages: WorkPackage[]; sessions: AgentSession[]; plan_updated_at: string | null }; plan: string };
+const PACKAGE_STATUSES: [string, string][] = [["todo", "Yapılacak"], ["doing", "Sürüyor"], ["done", "Bitti"], ["blocked", "Engelli"]];
+
+/// Plan, work packages and agent sessions of a story (recorded with `ted work ...`).
+async function drawWork(key: string, box: HTMLElement): Promise<void> {
+  try {
+    const { work, plan } = await api<WorkState>(`/work/${encodeURIComponent(key)}`);
+    if (!plan && !work.packages.length && !work.sessions.length) return;
+    const msg = h("div");
+    box.replaceChildren(
+      h("h3", { textContent: "Çalışma" }),
+      ...(plan ? [h("details", {}, h("summary", { textContent: `Plan${work.plan_updated_at ? ` (${work.plan_updated_at.slice(0, 16).replace("T", " ")})` : ""}` }), h("pre", { class: "mono", textContent: plan }))] : []),
+      ...(work.packages.length
+        ? [
+            h(
+              "table",
+              {},
+              ...work.packages.map((p) => {
+                const sel = h("select", { ariaLabel: "Durum" }, ...PACKAGE_STATUSES.map(([v, l]) => h("option", { value: v, textContent: l, selected: v === p.status })));
+                sel.addEventListener("change", () => {
+                  api(`/work/${encodeURIComponent(key)}/packages/${encodeURIComponent(p.id)}`, { method: "POST", body: JSON.stringify({ status: sel.value }) }).catch((e) => showError(msg, e));
+                });
+                return h(
+                  "tr",
+                  {},
+                  h("td", { class: "key", textContent: p.id }),
+                  h("td", { textContent: p.title + (p.repo ? ` (${p.repo}${p.branch ? `:${p.branch}` : ""})` : "") }),
+                  h("td", {}, sel),
+                  h("td", {}, p.pr_url ? h("a", { href: p.pr_url, target: "_blank", rel: "noreferrer", textContent: "PR" }) : null),
+                );
+              }),
+            ),
+          ]
+        : []),
+      ...(work.sessions.length
+        ? [
+            h("h4", { textContent: "Ajan oturumları" }),
+            h(
+              "table",
+              {},
+              ...work.sessions.map((s) =>
+                h(
+                  "tr",
+                  {},
+                  h("td", { textContent: s.agent }),
+                  h("td", {}, s.url ? h("a", { href: s.url, target: "_blank", rel: "noreferrer", textContent: s.external_id || "oturum" }) : h("span", { textContent: s.external_id })),
+                  h("td", { textContent: s.package }),
+                  h("td", { class: "muted", textContent: `${s.started_at.slice(0, 16).replace("T", " ")}${s.ended_at ? ` → ${s.ended_at.slice(11, 16)}` : " (sürüyor)"}` }),
+                  h("td", { textContent: s.note }),
+                ),
+              ),
+            ),
+          ]
+        : []),
+      msg,
+    );
+  } catch (error) {
+    showError(box, error);
   }
 }
 

@@ -5,7 +5,8 @@
 use crate::config::TedConfig;
 use crate::radar_bridge::{RadarBridge, ReadRequest, WriteRequest};
 use crate::{
-    analyzer, compare, deploy, issues, jenkins, pr_gate, prs, review_task, sessions, trace, worklog,
+    analyzer, compare, deploy, issues, jenkins, pr_gate, prs, review_task, sessions, trace, work,
+    worklog,
 };
 use anyhow::{Context, Result};
 use axum::{
@@ -40,6 +41,7 @@ pub struct App {
     radar_cwd: PathBuf,
     store: worklog::Store,
     session_store: sessions::Store,
+    work_store: work::Store,
     token: String,
     port: u16,
     /// Serializes prepare/edit/send so two requests never race on one draft.
@@ -196,6 +198,7 @@ pub async fn run(options: Options) -> Result<Exit> {
         settings_path,
         store: worklog::Store::new(&options.state_dir),
         session_store: sessions::Store::new(&options.state_dir),
+        work_store: work::Store::new(&options.state_dir),
         compare_cache: compare::Cache::default(),
         compare_store: compare::store::Store::new(&options.state_dir),
         git_lock: Mutex::new(()),
@@ -353,6 +356,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/status", get(status))
         .route("/issues", get(list_issues))
         .route("/issues/{key}", get(issue_detail))
+        .route("/work/{key}", get(get_work))
+        .route("/work/{key}/packages/{id}", post(set_work_package))
         .route("/worklog/{date}", get(get_draft).put(save_draft))
         .route("/worklog/{date}/prepare", post(prepare_draft))
         .route("/worklog/{date}/send", post(send_draft))
@@ -1022,6 +1027,45 @@ async fn list_issues(State(app): State<Arc<App>>) -> Response {
 async fn issue_detail(State(app): State<Arc<App>>, UrlPath(key): UrlPath<String>) -> Response {
     match issues::detail(&app.bridge(), &key).await {
         Ok(detail) => Json(detail).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+async fn get_work(State(app): State<Arc<App>>, UrlPath(key): UrlPath<String>) -> Response {
+    let result = blocking(&app, move |app| {
+        let work = app.work_store.load(&key)?;
+        Ok(json!({ "work": work, "plan": app.work_store.plan(&key)? }))
+    })
+    .await;
+    match result {
+        Ok(v) => Json(v).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct PackagePatch {
+    status: Option<String>,
+    note: Option<String>,
+}
+
+async fn set_work_package(
+    State(app): State<Arc<App>>,
+    UrlPath((key, id)): UrlPath<(String, String)>,
+    Json(body): Json<PackagePatch>,
+) -> Response {
+    let result = blocking(&app, move |app| {
+        app.work_store.set_package(
+            &key,
+            &id,
+            body.status.as_deref(),
+            None,
+            body.note.as_deref(),
+        )
+    })
+    .await;
+    match result {
+        Ok(w) => Json(w).into_response(),
         Err(err) => failure(err),
     }
 }
