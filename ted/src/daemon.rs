@@ -38,6 +38,7 @@ const RETRY_AFTER: Duration = Duration::from_secs(600);
 
 pub struct App {
     config: TedConfig,
+    config_path: PathBuf,
     /// Directory from which radar resolves its settings.
     radar_cwd: PathBuf,
     store: worklog::Store,
@@ -72,6 +73,7 @@ pub struct App {
     cache: ReadCache,
     state_dir: PathBuf,
     analyzer_reports: analyzer::ReportStore,
+    analyzer_queries: analyzer::QueryStore,
     analyzer_jobs: std::sync::Mutex<AnalyzerJobs>,
 }
 
@@ -134,6 +136,8 @@ struct SchedulerState {
 
 pub struct Options {
     pub config: TedConfig,
+    /// The ted.toml this daemon was started from (edited by the settings screen).
+    pub config_path: PathBuf,
     pub radar_cwd: PathBuf,
     pub state_dir: PathBuf,
     /// Open the tokenised UI address in the default browser after start.
@@ -184,10 +188,56 @@ fn random_token() -> Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// The address of a TED daemon already serving on `port`, if the port is taken by one:
+/// the saved daemon.url must point at it and the UI page must answer.
+async fn running_daemon(url_file: &std::path::Path, port: u16) -> Option<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let url = std::fs::read_to_string(url_file).ok()?.trim().to_string();
+    previous_token(url_file)?;
+    if !url.starts_with(&format!("http://127.0.0.1:{port}/")) {
+        return None;
+    }
+    let probe = async {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .ok()?;
+        stream
+            .write_all(
+                format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .ok()?;
+        let mut head = [0u8; 12];
+        stream.read_exact(&mut head).await.ok()?;
+        head.starts_with(b"HTTP/1.1 200").then_some(())
+    };
+    tokio::time::timeout(Duration::from_secs(2), probe)
+        .await
+        .ok()
+        .flatten()?;
+    Some(url)
+}
+
 pub async fn run(options: Options) -> Result<Exit> {
     let port = options.config.daemon.port;
     let settings_path = options.state_dir.join("settings.json");
     let url_file = options.state_dir.join("daemon.url");
+    // A second `ted` opens the running daemon's UI instead of failing on the busy port.
+    // (After a self-update restart the old process is still shutting down: wait for it.)
+    if !options.keep_session
+        && tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .is_err()
+        && let Some(url) = running_daemon(&url_file, port).await
+    {
+        println!("TED daemon is already running: {url}");
+        if options.open_browser {
+            open_in_browser(&url);
+        }
+        println!("To restart it (e.g. after an update), stop that ted process first.");
+        return Ok(Exit::Stopped);
+    }
     let token = match options
         .keep_session
         .then(|| previous_token(&url_file))
@@ -217,6 +267,7 @@ pub async fn run(options: Options) -> Result<Exit> {
         jenkins_store: jenkins::Store::new(&options.state_dir),
         jenkins_lock: Mutex::new(()),
         config: options.config,
+        config_path: options.config_path,
         radar_cwd: options.radar_cwd,
         token,
         port,
@@ -226,6 +277,7 @@ pub async fn run(options: Options) -> Result<Exit> {
         cache: ReadCache::new(cache_ttl),
         state_dir: options.state_dir.clone(),
         analyzer_reports: analyzer::ReportStore::new(&options.state_dir),
+        analyzer_queries: analyzer::QueryStore::new(&options.state_dir),
         analyzer_jobs: std::sync::Mutex::new(AnalyzerJobs::default()),
     });
     let listener = bind(port).await?;
@@ -396,6 +448,8 @@ pub fn router(app: Arc<App>) -> Router {
         )
         .route("/sessions/{date}/{id}/apply", post(apply_session))
         .route("/settings", get(get_settings).put(put_settings))
+        .route("/config", get(get_config).put(put_config))
+        .route("/config/validate", post(validate_config))
         .route("/deploy", get(deploy_state))
         .route("/deploy/refresh", post(deploy_refresh))
         .route("/deploy/{env}/{key}", post(deploy_now))
@@ -412,6 +466,11 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/trace/config", get(trace_config))
         .route("/trace/search", post(trace_search))
         .route("/analyzer/config", get(analyzer_config))
+        .route("/analyzer/queries", post(analyzer_save_query))
+        .route(
+            "/analyzer/queries/{id}",
+            axum::routing::delete(analyzer_delete_query),
+        )
         .route("/analyzer/run", post(analyzer_run))
         .route("/analyzer/jobs/{id}", get(analyzer_job))
         .route("/analyzer/jobs/{id}/cancel", post(analyzer_cancel))
@@ -554,6 +613,50 @@ fn failure(err: anyhow::Error) -> Response {
 impl App {
     fn bridge(&self) -> RadarBridge<'_> {
         RadarBridge::new(&self.config.radar, &self.radar_cwd)
+    }
+}
+
+async fn get_config(State(app): State<Arc<App>>) -> Response {
+    match crate::config_edit::load(&app.config_path) {
+        Ok(loaded) => Json(loaded).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct ConfigBody {
+    text: String,
+    #[serde(default)]
+    restart: bool,
+}
+
+async fn validate_config(Json(body): Json<ConfigBody>) -> Response {
+    match crate::config_edit::validate_text(&body.text) {
+        Ok(()) => Json(json!({ "ok": true, "sections": crate::config_edit::sections(&body.text) }))
+            .into_response(),
+        Err(err) => error(StatusCode::UNPROCESSABLE_ENTITY, &format!("{err:#}")),
+    }
+}
+
+async fn put_config(State(app): State<Arc<App>>, Json(body): Json<ConfigBody>) -> Response {
+    let _guard = app.git_lock.lock().await;
+    if let Err(err) = crate::config_edit::validate_text(&body.text) {
+        return error(StatusCode::UNPROCESSABLE_ENTITY, &format!("{err:#}"));
+    }
+    match crate::config_edit::save(&app.config_path, &body.text) {
+        Ok(backup) => {
+            if body.restart {
+                app.restart.notify_one();
+            }
+            Json(json!({
+                "saved": true,
+                "restarting": body.restart,
+                "backup": backup.map(|b| b.display().to_string()),
+                "sections": crate::config_edit::sections(&body.text),
+            }))
+            .into_response()
+        }
+        Err(err) => failure(err),
     }
 }
 
@@ -706,9 +809,30 @@ async fn trace_search(
 async fn analyzer_config(State(app): State<Arc<App>>) -> Response {
     Json(analyzer::config_view(
         &app.config.analyzer,
+        &app.analyzer_queries,
         &app.config.trace,
     ))
     .into_response()
+}
+
+async fn analyzer_save_query(
+    State(app): State<Arc<App>>,
+    Json(query): Json<analyzer::AnalyzerQuery>,
+) -> Response {
+    match app.analyzer_queries.upsert(&app.config.analyzer, query) {
+        Ok(saved) => Json(saved).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
+async fn analyzer_delete_query(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+) -> Response {
+    match app.analyzer_queries.delete(&id) {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(err) => error(StatusCode::NOT_FOUND, &format!("{err:#}")),
+    }
 }
 
 async fn analyzer_run(
@@ -736,11 +860,12 @@ async fn analyzer_run(
         id
     };
     let worker = app.clone();
+    let analyzer_config = app.analyzer_queries.effective(&app.config.analyzer);
     tokio::spawn(async move {
         let progress = |p: analyzer::Progress| job.state.lock().unwrap().progress = p;
         let outcome = analyzer::run(
             &worker.bridge(),
-            &worker.config.analyzer,
+            &analyzer_config,
             &worker.config.trace.environments,
             &request,
             &job.cancel,

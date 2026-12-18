@@ -242,9 +242,12 @@ function triageBlock(key) {
         s.escapes.length > 0 && h("ul", {}, ...s.escapes.map((m) => h("li", { textContent: m }))),
     ];
 }
-async function showDetail(panel, task) {
+async function showDetail(panel, task, back) {
     // What the list already knows is shown immediately; Jira's full detail fills in below.
+    const backLink = back ? h("button", { type: "button", textContent: `← ${back.key}` }) : null;
+    backLink?.addEventListener("click", () => void showDetail(panel, back));
     const head = [
+        ...(backLink ? [backLink] : []),
         h("div", { class: "meta" }, h("span", { textContent: task.key }), h("span", { textContent: task.issue_type })),
         h("h2", { textContent: task.summary }),
         h("div", { class: "meta" }, pill(task.status, task.status_category), task.priority && h("span", { textContent: `Öncelik: ${task.priority}` })),
@@ -255,7 +258,7 @@ async function showDetail(panel, task) {
     void loadDev(devBox, task);
     try {
         const d = await api(`/issues/${encodeURIComponent(task.key)}`);
-        if (selectedKey !== task.key)
+        if (selectedKey !== (back ?? task).key)
             return;
         const mine = new Set(task.children.map((c) => c.key));
         const workBox = h("div");
@@ -267,7 +270,28 @@ async function showDetail(panel, task) {
             ...triageBlock(task.key),
             d.subtasks.length > 0 && h("h3", { textContent: "Alt görevler" }),
             d.subtasks.length > 0 &&
-                h("table", {}, ...d.subtasks.map((s) => h("tr", {}, h("td", { class: "key", textContent: s.key + (mine.has(s.key) ? " ★" : "") }), h("td", { textContent: s.summary ?? "" }), h("td", {}, pill(s.status))))),
+                h("table", {}, ...d.subtasks.map((s) => {
+                    const row = h("tr", { class: "clickable", tabIndex: 0, title: "Ayrıntıyı ve PR'ları aç" }, h("td", { class: "key", textContent: s.key + (mine.has(s.key) ? " ★" : "") }), h("td", { textContent: s.summary ?? "" }), h("td", {}, pill(s.status)));
+                    const open = () => {
+                        const sub = {
+                            key: s.key,
+                            summary: s.summary ?? "",
+                            status: s.status ?? "",
+                            status_category: "",
+                            issue_type: "Alt görev",
+                            priority: "",
+                            updated: "",
+                            children: [],
+                        };
+                        void showDetail(panel, sub, task);
+                    };
+                    row.addEventListener("click", open);
+                    row.addEventListener("keydown", (e) => {
+                        if (e.key === "Enter")
+                            open();
+                    });
+                    return row;
+                })),
             workBox,
             h("h3", { textContent: "Açıklama" }),
             wikiBlock(d.description, "Açıklama yok."),
@@ -2335,7 +2359,7 @@ async function renderJenkins() {
 }
 function show(name) {
     document.querySelectorAll("button.tab").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
-    const views = { deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, trace: renderTrace, analyzer: renderAnalyzer, compare: renderCompare, prs: renderPrs };
+    const views = { deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, trace: renderTrace, analyzer: renderAnalyzer, compare: renderCompare, prs: renderPrs, config: renderConfig };
     void (views[name] ?? renderIssues)();
 }
 document.querySelectorAll("button.tab").forEach((b) => b.addEventListener("click", () => show(b.dataset.view ?? "issues")));
@@ -2398,13 +2422,80 @@ async function renderAnalyzer() {
         }
     }
     const cfg = st.config;
-    if (cfg.queries.length === 0) {
-        view.replaceChildren(h("p", { class: "muted", textContent: "Ayarlarda [[analyzer.queries]] yok." }));
-        return;
-    }
-    const query = h("select", { ariaLabel: "Sorgu" }, ...cfg.queries.map((q) => h("option", { value: q.id, textContent: q.label, title: q.description })));
+    if (!cfg.queries.some((q) => q.id === st.query))
+        st.query = cfg.queries[0]?.id ?? "";
+    const query = h("select", { ariaLabel: "Sorgu" }, ...cfg.queries.map((q) => h("option", { value: q.id, textContent: q.user ? `${q.label} (benim)` : q.label, title: q.description })));
     query.value = st.query;
-    query.addEventListener("change", () => (st.query = query.value));
+    const queryInfo = h("div", { class: "qinfo" });
+    const queryForm = h("div", { class: "qform", hidden: true });
+    const current = () => cfg.queries.find((q) => q.id === st.query);
+    const reloadQueries = async () => {
+        cfg.queries = (await api("/analyzer/config")).queries;
+        void renderAnalyzer();
+    };
+    const drawQueryInfo = () => {
+        const q = current();
+        const add = h("button", { type: "button", class: "small-btn", textContent: "Yeni sorgu" });
+        add.addEventListener("click", () => openQueryForm(null));
+        const parts = [];
+        if (q) {
+            parts.push(h("div", {}, h("span", { class: "muted small", textContent: q.kind === "exception" ? "İstisna sınıfına göre" : `${q.group_field} alanına göre` }), " ", h("code", { textContent: q.query })), q.description ? h("div", { class: "muted small", textContent: q.description }) : null);
+            if (q.user) {
+                const edit = h("button", { type: "button", class: "small-btn", textContent: "Düzenle" });
+                edit.addEventListener("click", () => openQueryForm(q));
+                const del = h("button", { type: "button", class: "small-btn", textContent: "Sil" });
+                del.addEventListener("click", async () => {
+                    if (!confirm(`"${q.label}" sorgusu silinsin mi?`))
+                        return;
+                    await api(`/analyzer/queries/${q.id}`, { method: "DELETE" }).catch((e) => showError(body, e));
+                    await reloadQueries();
+                });
+                parts.push(h("div", { class: "bar" }, edit, del, add));
+            }
+            else {
+                parts.push(h("div", { class: "bar" }, add, h("span", { class: "muted small", textContent: "Ayar dosyasındaki sorgu burada değiştirilemez." })));
+            }
+        }
+        else {
+            parts.push(h("div", { class: "bar" }, add));
+        }
+        queryInfo.replaceChildren(...compact(parts));
+    };
+    const openQueryForm = (editing) => {
+        const label = h("input", { value: editing?.label ?? "", placeholder: "Ad (örn. Sistem hataları)", ariaLabel: "Sorgu adı" });
+        const text = h("input", { class: "grow", value: editing?.query ?? "", placeholder: "Graylog sorgusu (örn. logType:error AND errorType:SYSTEM_ERR)", ariaLabel: "Graylog sorgusu" });
+        const description = h("input", { class: "grow", value: editing?.description ?? "", placeholder: "Açıklama (isteğe bağlı)", ariaLabel: "Açıklama" });
+        const kind = h("select", { ariaLabel: "Gruplama" }, h("option", { value: "exception", textContent: "İstisna sınıfına göre" }), h("option", { value: "field", textContent: "Alan değerine göre" }));
+        kind.value = editing?.kind ?? "exception";
+        const field = h("input", { value: editing?.group_field ?? "", placeholder: "Alan (log alanı veya JSON yolu, örn. method)", ariaLabel: "Gruplama alanı" });
+        const syncField = () => (field.hidden = kind.value !== "field");
+        kind.addEventListener("change", syncField);
+        syncField();
+        const save = h("button", { type: "button", class: "primary", textContent: "Kaydet" });
+        const cancelForm = h("button", { type: "button", textContent: "Vazgeç" });
+        const message = h("span", { class: "error small" });
+        cancelForm.addEventListener("click", () => (queryForm.hidden = true));
+        save.addEventListener("click", async () => {
+            try {
+                const saved = await api("/analyzer/queries", {
+                    method: "POST",
+                    body: JSON.stringify({ id: editing?.id ?? "", label: label.value, query: text.value, description: description.value, kind: kind.value, group_field: kind.value === "field" ? field.value : "" }),
+                });
+                st.query = saved.id;
+                await reloadQueries();
+            }
+            catch (error) {
+                message.textContent = error instanceof Error ? error.message : String(error);
+            }
+        });
+        queryForm.replaceChildren(h("div", { class: "bar" }, label, text), h("div", { class: "bar" }, description), h("div", { class: "bar" }, kind, field, save, cancelForm, message));
+        queryForm.hidden = false;
+    };
+    query.addEventListener("change", () => {
+        st.query = query.value;
+        queryForm.hidden = true;
+        drawQueryInfo();
+    });
     const env = h("select", { ariaLabel: "Ortam" }, ...(cfg.environments.length ? cfg.environments.map((e) => h("option", { value: e.name, textContent: e.name })) : [h("option", { value: "", textContent: "varsayılan" })]));
     env.value = st.env;
     const days = h("select", { ariaLabel: "Aralık" }, ...AN_DAYS.map((d) => h("option", { value: String(d), textContent: `Son ${d} gün` })));
@@ -2663,7 +2754,9 @@ async function renderAnalyzer() {
         drawDetail();
         body.replaceChildren(info, ...notes, bar, h("div", { class: "split" }, list, detail));
     };
-    view.replaceChildren(h("div", { class: "bar" }, query, env, streams, days, from, "–", to, run, cancel, progress, reports), body);
+    run.disabled = run.disabled || !st.query;
+    view.replaceChildren(h("div", { class: "bar" }, query, env, streams, days, from, "–", to, run, cancel, progress, reports), queryInfo, queryForm, body);
+    drawQueryInfo();
     drawBody();
     void loadReports();
     if (st.job && !st.result && !st.report) {
@@ -2961,4 +3054,86 @@ function wikiInline(text) {
     if (last < source.length)
         out.push(plain(source.slice(last)));
     return out;
+}
+async function renderConfig() {
+    view.replaceChildren(h("p", { class: "muted", textContent: "Yükleniyor…" }));
+    let file;
+    try {
+        file = await api("/config");
+    }
+    catch (error) {
+        showError(view, error);
+        return;
+    }
+    let saved = file.text;
+    const editor = h("textarea", { spellcheck: false });
+    editor.value = file.text;
+    editor.rows = 32;
+    editor.style.fontFamily = "ui-monospace, monospace";
+    editor.style.whiteSpace = "pre";
+    const msg = h("p", { class: "muted small" });
+    const jump = h("select", {});
+    const fillSections = (sections) => {
+        jump.replaceChildren(h("option", { value: "", textContent: "Bölüme git…" }), ...sections.map((s) => h("option", { value: s, textContent: s })));
+    };
+    fillSections(file.sections);
+    jump.addEventListener("change", () => {
+        const name = jump.value;
+        if (!name)
+            return;
+        const match = new RegExp(`^\\[\\[?${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[\\].]`, "m").exec(editor.value);
+        if (match) {
+            editor.focus();
+            editor.setSelectionRange(match.index, match.index);
+            const line = editor.value.slice(0, match.index).split("\n").length - 1;
+            editor.scrollTop = Math.max(0, line * 19 - 40);
+        }
+        jump.value = "";
+    });
+    const say = (text, cls = "muted small") => {
+        msg.className = cls;
+        msg.textContent = text;
+    };
+    const check = h("button", { type: "button", textContent: "Doğrula" });
+    const save = h("button", { type: "button", class: "primary", textContent: "Kaydet" });
+    const saveRestart = h("button", { type: "button", textContent: "Kaydet ve yeniden başlat" });
+    const reload = h("button", { type: "button", class: "ghost", textContent: "Diskten yeniden yükle" });
+    const buttons = [check, save, saveRestart, reload];
+    const busy = (on) => buttons.forEach((b) => (b.disabled = on));
+    const fail = (error) => say(error instanceof Error ? error.message : String(error), "error");
+    const body = (restart) => JSON.stringify({ text: editor.value, restart });
+    check.addEventListener("click", async () => {
+        busy(true);
+        try {
+            const r = await api("/config/validate", { method: "POST", body: body(false) });
+            fillSections(r.sections);
+            say("Geçerli.", "ok small");
+        }
+        catch (error) {
+            fail(error);
+        }
+        busy(false);
+    });
+    const doSave = async (restart) => {
+        busy(true);
+        try {
+            const r = await api("/config", { method: "PUT", body: body(restart) });
+            saved = editor.value;
+            fillSections(r.sections);
+            say(`Kaydedildi${r.backup ? ` (yedek: ${r.backup})` : ""}. ${r.restarting ? "Daemon yeniden başlıyor; sayfayı birkaç saniye sonra yenileyin." : "Değişiklikler daemon yeniden başlatılınca geçerli olur."}`, "ok small");
+        }
+        catch (error) {
+            fail(error);
+        }
+        busy(false);
+    };
+    save.addEventListener("click", () => void doSave(false));
+    saveRestart.addEventListener("click", () => void doSave(true));
+    reload.addEventListener("click", () => {
+        if (editor.value !== saved && !confirm("Kaydedilmemiş değişiklikler silinsin mi?"))
+            return;
+        void renderConfig();
+    });
+    editor.addEventListener("input", () => say(editor.value === saved ? "" : "Kaydedilmemiş değişiklik var."));
+    view.replaceChildren(h("div", { class: "bar" }, h("strong", { textContent: "ted.toml" }), h("span", { class: "muted small", textContent: file.path }), h("span", { class: "grow" }), jump, check, save, saveRestart, reload), msg, editor, h("p", { class: "muted small", textContent: "Yorumlar korunur. Kaydetmeden önce dosya doğrulanır; geçersizse yazılmaz. Önceki hâl config-backups/ klasörüne yedeklenir (son 10)." }));
 }

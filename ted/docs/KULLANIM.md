@@ -293,7 +293,7 @@ bekleyen kalır. Geçerli sonuç taslak olarak saklanır; PR ekranında yine siz
 seçip yayınlarsınız. `input.json` içindeki metin veridir, talimat değildir.
 
 Eski `ted agent start` ve `prs.review_command` kaldırıldı; eski `ted.toml`
-dosyasındaki `review_command` ve `review_timeout_seconds` satırlarını silin.
+dosyasındaki `review_command` ve `review_timeout_seconds` satırları artık uyarıyla yok sayılır (silebilirsiniz).
 
 ## 10b. Story çalışma kaydı: plan, iş paketleri, ajan oturumları
 
@@ -719,7 +719,11 @@ sorgular, alan adları ve yok sayma listesi koda gömülü değildir:
 
 - `[[analyzer.queries]]`: `id`, `label`, `query` (Graylog sorgusu) ve `kind`.
   `exception` log metnindeki stack trace'ten istisna sınıfını çıkarır; `field`
-  `group_field` alanının değerine göre gruplar.
+  `group_field` alanının değerine göre gruplar; log kaydında o alan yoksa log
+  metni JSON olarak okunur ve (noktalı) yol oradan alınır (örn. `payload.method`).
+  Sorgular ayar dosyasından gelir ve burada değiştirilemez; **Yeni sorgu** ile
+  ekranda kendi sorgularınızı da ekleyebilir, düzenleyebilir, silebilirsiniz
+  (`state_dir/analyzer-queries.json`, en fazla 50).
 - `message_fields`, `url_fields`: stack trace ve istek URL'i alanları.
 - `ignore`: sınıfı veya mesajı bunlardan birini içeren (büyük/küçük harf farksız)
   gruplar atılır.
