@@ -114,6 +114,12 @@ async fn versions(service: String) -> Result<Vec<String>> {
     .await
 }
 
+/// Profil adı bir Jira anahtarıysa task özeti (radar üzerinden, önbellekli).
+#[tauri::command]
+async fn jira_issue(key: String) -> Result<Value> {
+    blocking(move || crate::jira::issue(&key)).await
+}
+
 /// Tüm repolarda `git fetch --tags`; başarısız olanları döner.
 #[tauri::command]
 async fn fetch() -> Result<Vec<String>> {
@@ -303,6 +309,7 @@ pub fn run() -> io::Result<()> {
             free_port_and_start,
             versions,
             fetch,
+            jira_issue,
             worktrees,
             prepare_worktree,
             scan_repos,

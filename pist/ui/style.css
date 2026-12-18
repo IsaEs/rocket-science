@@ -107,3 +107,6 @@ dialog .actions { display: flex; gap: 8px; justify-content: flex-end; align-item
 #settings .bar { padding: 4px 0; }
 #form summary::before { content: "▸"; color: var(--muted); }
 #form details[open] summary::before { content: "▾"; }
+
+.tip { position: fixed; z-index: 10; max-width: 380px; display: flex; flex-direction: column; gap: 3px; padding: 8px 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 6px 20px rgb(0 0 0 / 18%); pointer-events: none; }
+.tip .sub { font-size: 12px; }

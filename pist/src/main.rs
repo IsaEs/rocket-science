@@ -7,6 +7,7 @@ mod e2e;
 mod errlog;
 mod form;
 mod git;
+mod jira;
 mod live;
 mod logs;
 mod mcp;
