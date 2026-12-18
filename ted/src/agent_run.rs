@@ -588,10 +588,13 @@ mod tests {
     #[test]
     fn placeholders_are_replaced() {
         let dir = Path::new("/s/review-tasks/r1");
-        assert_eq!(expand("{task}", dir, "r1"), "/s/review-tasks/r1/TASK.md");
+        assert_eq!(
+            expand("{task}", dir, "r1"),
+            dir.join("TASK.md").to_string_lossy()
+        );
         assert_eq!(
             expand("run {run} in {dir}", dir, "r1"),
-            "run r1 in /s/review-tasks/r1"
+            format!("run r1 in {}", dir.display())
         );
     }
 
