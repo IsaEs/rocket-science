@@ -4,7 +4,7 @@
 //! folders, agent run logs, analyzer reports). Settings and the daemon token are never exposed.
 //! Paths are relative to the state folder, use `/`, and may not contain `..`.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use std::path::{Component, Path, PathBuf};
 
