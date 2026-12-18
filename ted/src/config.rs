@@ -400,9 +400,25 @@ pub struct WorkflowConfig {
     pub directory: PathBuf,
 }
 
+/// Settings removed in earlier versions: still accepted (and ignored) so an old `ted.toml` keeps loading.
+const LEGACY_KEYS: &[(&str, &str)] =
+    &[("prs", "review_command"), ("prs", "review_timeout_seconds")];
+
 impl TedConfig {
     pub fn parse(text: &str) -> Result<Self> {
-        toml::from_str(text).context("Invalid TED configuration")
+        let mut value: toml::Value = toml::from_str(text).context("Invalid TED configuration")?;
+        for (table, key) in LEGACY_KEYS {
+            let removed = value
+                .get_mut(*table)
+                .and_then(toml::Value::as_table_mut)
+                .and_then(|t| t.remove(*key));
+            if removed.is_some() {
+                eprintln!(
+                    "ted: ignoring removed setting `{table}.{key}` in the configuration (delete the line)."
+                );
+            }
+        }
+        value.try_into().context("Invalid TED configuration")
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -516,5 +532,34 @@ impl WorklogConfig {
             bail!("worklog.attributes must be non-empty key = value pairs");
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod legacy_tests {
+    use super::*;
+
+    #[test]
+    fn removed_review_settings_are_ignored() {
+        let text = include_str!("../ted.example.toml")
+            .replace("\r\n", "\n")
+            .replacen(
+                "\n[prs]\n",
+                "\n[prs]\nreview_command = []\nreview_timeout_seconds = 120\n",
+                1,
+            );
+        TedConfig::parse(&text).expect("old keys must not fail parsing");
+    }
+
+    #[test]
+    fn unknown_settings_still_fail() {
+        assert!(
+            TedConfig::parse(
+                &include_str!("../ted.example.toml")
+                    .replace("\r\n", "\n")
+                    .replacen("\n[prs]\n", "\n[prs]\nbogus = 1\n", 1)
+            )
+            .is_err()
+        );
     }
 }

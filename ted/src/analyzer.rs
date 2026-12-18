@@ -62,8 +62,41 @@ pub struct AnalyzerQuery {
     /// "field" groups by the value of `group_field`.
     #[serde(default = "default_kind")]
     pub kind: String,
+    /// Field to group by. If a log has no such field, the log text is read as JSON
+    /// and the (dotted) path is looked up there, e.g. `method` or `payload.method`.
     #[serde(default)]
     pub group_field: String,
+    /// Added in the UI (editable, kept in the state dir) rather than in the settings file.
+    #[serde(default)]
+    pub user: bool,
+}
+
+impl AnalyzerQuery {
+    pub fn validate(&self) -> Result<()> {
+        if !valid_token(&self.id) {
+            bail!("analyzer: query ids use letters, digits, - _ . only");
+        }
+        if self.label.trim().is_empty() || self.label.len() > 120 || self.description.len() > 500 {
+            bail!(
+                "analyzer: query {} needs a label (max 120 characters)",
+                self.id
+            );
+        }
+        if self.query.trim().is_empty()
+            || self.query.len() > 4000
+            || self.query.contains(['\n', '\r'])
+        {
+            bail!("analyzer: query {} must be one non-empty line", self.id);
+        }
+        match self.kind.as_str() {
+            "exception" => Ok(()),
+            "field" if valid_field(&self.group_field) => Ok(()),
+            _ => bail!(
+                "analyzer: query {} needs kind \"exception\" or kind \"field\" with a valid group_field",
+                self.id
+            ),
+        }
+    }
 }
 
 fn default_kind() -> String {
@@ -90,6 +123,7 @@ impl Default for AnalyzerConfig {
                 description: "Error seviyesi ve üstü loglar".into(),
                 kind: default_kind(),
                 group_field: String::new(),
+                user: false,
             }],
         }
     }
@@ -120,20 +154,10 @@ impl AnalyzerConfig {
         }
         let mut ids = HashSet::new();
         for q in &self.queries {
-            if !valid_token(&q.id) || !ids.insert(q.id.as_str()) {
-                bail!("analyzer.queries need unique ids (letters, digits, - _ .)");
+            if !ids.insert(q.id.as_str()) {
+                bail!("analyzer.queries need unique ids");
             }
-            if q.query.trim().is_empty() || q.query.len() > 4000 || q.query.contains(['\n', '\r']) {
-                bail!("analyzer: query {} must be one non-empty line", q.id);
-            }
-            match q.kind.as_str() {
-                "exception" => {}
-                "field" if valid_field(&q.group_field) => {}
-                _ => bail!(
-                    "analyzer: query {} needs kind \"exception\" or kind \"field\" with a valid group_field",
-                    q.id
-                ),
-            }
+            q.validate()?;
         }
         Ok(())
     }
@@ -327,6 +351,22 @@ fn push_distinct(list: &mut Vec<String>, value: Option<&String>) {
     }
 }
 
+/// Reads `path` (dotted) from the JSON object inside `text` (from the first `{`).
+fn json_value(text: &str, path: &str) -> Option<String> {
+    let start = text.find('{')?;
+    let mut de = serde_json::Deserializer::from_str(&text[start..]).into_iter::<Value>();
+    let mut value = de.next()?.ok()?;
+    for part in path.split('.') {
+        value = value.get_mut(part)?.take();
+    }
+    match value {
+        Value::String(s) if !s.is_empty() => Some(s),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
 /// Groups radar's Graylog messages for one query.
 pub fn analyze(cfg: &AnalyzerConfig, query: &AnalyzerQuery, messages: &[Value]) -> Analysis {
     let ignore: Vec<String> = cfg.ignore.iter().map(|s| s.to_lowercase()).collect();
@@ -340,7 +380,9 @@ pub fn analyze(cfg: &AnalyzerConfig, query: &AnalyzerQuery, messages: &[Value]) 
         analysis.scanned += 1;
         let full = first_text(fields, &cfg.message_fields).unwrap_or_default();
         let (key, message, frames, caused_by) = if query.kind == "field" {
-            let Some(key) = text(fields, &query.group_field) else {
+            let Some(key) =
+                text(fields, &query.group_field).or_else(|| json_value(&full, &query.group_field))
+            else {
                 continue;
             };
             let message = full.lines().next().map(|l| cap(l.trim(), 300));
@@ -892,18 +934,109 @@ impl ReportStore {
     }
 }
 
+/// Queries added in the UI, kept in `analyzer-queries.json`.
+pub struct QueryStore {
+    path: PathBuf,
+}
+
+const MAX_USER_QUERIES: usize = 50;
+
+impl QueryStore {
+    pub fn new(state_dir: &Path) -> Self {
+        Self {
+            path: state_dir.join("analyzer-queries.json"),
+        }
+    }
+
+    pub fn load(&self) -> Vec<AnalyzerQuery> {
+        let mut list: Vec<AnalyzerQuery> = std::fs::read_to_string(&self.path)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        list.retain(|q| q.validate().is_ok());
+        for q in &mut list {
+            q.user = true;
+        }
+        list
+    }
+
+    fn save(&self, list: &[AnalyzerQuery]) -> Result<()> {
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir).ok();
+        }
+        let tmp = self.path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(list)?)
+            .with_context(|| format!("Cannot write {}", tmp.display()))?;
+        std::fs::rename(&tmp, &self.path)
+            .with_context(|| format!("Cannot write {}", self.path.display()))
+    }
+
+    /// Adds a query (empty id) or replaces one of the user's own. Settings-file queries
+    /// are read-only here.
+    pub fn upsert(&self, cfg: &AnalyzerConfig, mut query: AnalyzerQuery) -> Result<AnalyzerQuery> {
+        query.user = true;
+        query.label = query.label.trim().to_string();
+        let mut list = self.load();
+        if query.id.is_empty() {
+            query.id = format!("u-{}", Utc::now().timestamp_millis());
+        } else if cfg.queries.iter().any(|q| q.id == query.id) {
+            bail!("Ayar dosyasındaki sorgu arayüzden değiştirilemez");
+        } else if !list.iter().any(|q| q.id == query.id) {
+            bail!("Sorgu bulunamadı");
+        }
+        query.validate()?;
+        if let Some(i) = list.iter().position(|q| q.id == query.id) {
+            list[i] = query.clone();
+        } else if list.len() >= MAX_USER_QUERIES {
+            bail!("En fazla {MAX_USER_QUERIES} sorgu eklenebilir");
+        } else {
+            list.push(query.clone());
+        }
+        self.save(&list)?;
+        Ok(query)
+    }
+
+    pub fn delete(&self, id: &str) -> Result<()> {
+        let mut list = self.load();
+        let before = list.len();
+        list.retain(|q| q.id != id);
+        if list.len() == before {
+            bail!("Sorgu bulunamadı");
+        }
+        self.save(&list)
+    }
+
+    /// The settings with the user's queries appended (settings-file ids win).
+    pub fn effective(&self, cfg: &AnalyzerConfig) -> AnalyzerConfig {
+        let mut merged = cfg.clone();
+        for q in &mut merged.queries {
+            q.user = false;
+        }
+        for q in self.load() {
+            if !merged.queries.iter().any(|c| c.id == q.id) {
+                merged.queries.push(q);
+            }
+        }
+        merged
+    }
+}
+
 /// What the screen needs before a scan: queries, environments with streams, defaults.
 #[derive(Debug, Serialize)]
 pub struct ConfigView<'a> {
     pub days: u32,
-    pub queries: &'a [AnalyzerQuery],
+    pub queries: Vec<AnalyzerQuery>,
     pub environments: &'a [TraceEnvironment],
 }
 
-pub fn config_view<'a>(cfg: &'a AnalyzerConfig, trace: &'a TraceConfig) -> ConfigView<'a> {
+pub fn config_view<'a>(
+    cfg: &AnalyzerConfig,
+    store: &QueryStore,
+    trace: &'a TraceConfig,
+) -> ConfigView<'a> {
     ConfigView {
         days: cfg.days,
-        queries: &cfg.queries,
+        queries: store.effective(cfg).queries,
         environments: &trace.environments,
     }
 }
@@ -1020,6 +1153,65 @@ mod tests {
         );
         assert_eq!(a.groups.len(), 1);
         assert_eq!((a.groups[0].key.as_str(), a.groups[0].count), ("E1", 2));
+    }
+
+    #[test]
+    fn field_queries_read_json_in_the_log_text() {
+        let cfg = AnalyzerConfig::default();
+        let q = AnalyzerQuery {
+            kind: "field".into(),
+            group_field: "payload.method".into(),
+            ..query()
+        };
+        let text = r#"Crash: {"payload":{"method":"render","n":1},"x":2} trailing"#;
+        let a = analyze(
+            &cfg,
+            &q,
+            &[
+                log("1", "2026-12-18T10:00:00.000Z", text, ""),
+                log("2", "2026-12-18T10:00:01.000Z", "no json", ""),
+            ],
+        );
+        assert_eq!(a.groups.len(), 1);
+        assert_eq!(a.groups[0].key, "render");
+    }
+
+    #[test]
+    fn user_queries_are_stored_merged_and_protected() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = QueryStore::new(dir.path());
+        let cfg = AnalyzerConfig::default();
+        let mut q = AnalyzerQuery {
+            id: String::new(),
+            label: "Crashes".into(),
+            query: "logType:crash".into(),
+            kind: "field".into(),
+            group_field: "method".into(),
+            ..query()
+        };
+        let saved = store.upsert(&cfg, q.clone()).unwrap();
+        assert!(saved.user && saved.id.starts_with("u-"));
+        assert_eq!(store.effective(&cfg).queries.len(), 2);
+        q.id = saved.id.clone();
+        q.label = "Crashes 2".into();
+        store.upsert(&cfg, q.clone()).unwrap();
+        assert_eq!(store.load()[0].label, "Crashes 2");
+        q.id = "errors".into();
+        assert!(
+            store.upsert(&cfg, q.clone()).is_err(),
+            "settings queries are read-only"
+        );
+        q.id = "u-missing".into();
+        assert!(store.upsert(&cfg, q).is_err());
+        let bad = AnalyzerQuery {
+            id: String::new(),
+            query: "a\nb".into(),
+            ..query()
+        };
+        assert!(store.upsert(&cfg, bad).is_err());
+        store.delete(&saved.id).unwrap();
+        assert!(store.delete(&saved.id).is_err());
+        assert_eq!(store.effective(&cfg).queries.len(), 1);
     }
 
     #[test]

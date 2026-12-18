@@ -120,12 +120,21 @@ label = "Hatalar"
 query = "level:[0 TO 3]"
 kind = "exception"         # group by the exception class found in the log text
 
-# [[analyzer.queries]]
-# id = "client-crashes"
-# label = "Client crashes"
-# query = "logType:clientCrash"
-# kind = "field"           # group by the value of a field instead
-# group_field = "crashMethod"
+[[analyzer.queries]]
+id = "system-errors"
+label = "System errors (exceptions)"
+description = "Backend system errors grouped by exception class"
+query = "logType:error AND errorType:SYSTEM_ERR"
+kind = "exception"
+
+[[analyzer.queries]]
+id = "client-crashes"
+label = "Client crashes"
+description = "Front-end crash reports grouped by crash method"
+query = "logType:clientCrash"
+kind = "field"             # group by a field instead; if the log has no such field,
+group_field = "method"     # the log text is read as JSON and this (dotted) path is used
+# Queries can also be added in the Analiz screen; they are kept in state_dir/analyzer-queries.json.
 
 # Optional: config comparison between environments.
 [compare]

@@ -799,6 +799,7 @@ async fn run() -> Result<()> {
             let (settings, state_dir) = load_config(&config)?;
             let exit = ted::daemon::run(ted::daemon::Options {
                 config: settings,
+                config_path: config.clone(),
                 radar_cwd: cwd.clone(),
                 state_dir,
                 open_browser: !no_open,
@@ -1430,10 +1431,11 @@ async fn run() -> Result<()> {
             top,
             out,
         } => {
-            let (settings, _) = load_config(&config)?;
+            let (settings, state_dir) = load_config(&config)?;
+            let analyzer_config =
+                ted::analyzer::QueryStore::new(&state_dir).effective(&settings.analyzer);
             let query_id = match query.as_str() {
-                "" => settings
-                    .analyzer
+                "" => analyzer_config
                     .queries
                     .first()
                     .map(|q| q.id.clone())
@@ -1453,7 +1455,7 @@ async fn run() -> Result<()> {
             };
             let mut result = ted::analyzer::run(
                 &RadarBridge::new(&settings.radar, &cwd),
-                &settings.analyzer,
+                &analyzer_config,
                 &settings.trace.environments,
                 &request,
                 &cancel,
