@@ -2410,7 +2410,9 @@ async function drawHistory(body: HTMLElement): Promise<void> {
         "tbody",
         {},
         ...list.map((e) => {
-          const undo = h("button", { type: "button", textContent: e.undone ? "Geri alındı" : "Geri al", disabled: e.undone });
+          // Writes to one file are undone newest first.
+          const newer = list.some((x) => x.file === e.file && !x.undone && x.id !== e.id && x.at > e.at);
+          const undo = h("button", { type: "button", textContent: e.undone ? "Geri alındı" : "Geri al", disabled: e.undone || newer, title: newer ? "Bu dosyada daha yeni bir işlem var; önce onu geri alın" : "" });
           undo.addEventListener("click", async () => {
             undo.disabled = true;
             try {
@@ -2419,6 +2421,7 @@ async function drawHistory(body: HTMLElement): Promise<void> {
               void renderCompare();
             } catch (error) {
               showError(message, error);
+              message.scrollIntoView({ block: "center" });
               undo.disabled = false;
             }
           });
@@ -2428,7 +2431,7 @@ async function drawHistory(body: HTMLElement): Promise<void> {
             h("td", { class: "nowrap", textContent: e.at.slice(0, 19).replace("T", " ") }),
             h("td", { textContent: e.service }),
             h("td", { class: "nowrap", textContent: `${envLabel(cmp.overview, e.from)} → ${envLabel(cmp.overview, e.to)}` }),
-            h("td", {}, ...e.keys.map((k) => h("div", { class: "mono small", textContent: `${k.action === "deleted" ? "− " : ""}${k.key}${k.edited ? " (düzenlendi)" : ""}` }))),
+            h("td", {}, ...(e.keys.length ? e.keys.map((k) => h("div", { class: "mono small", textContent: `${k.action === "deleted" ? "− " : ""}${k.key}${k.edited ? " (düzenlendi)" : ""}` })) : [h("div", { class: "muted small", textContent: "satır görünümünden kayıt" })])),
             h("td", { class: "mono small path", textContent: e.file, title: e.file }),
             h("td", {}, undo),
           );
