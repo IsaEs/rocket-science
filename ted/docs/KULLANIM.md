@@ -448,6 +448,14 @@ bölümüdür (örnek: `ted.example.toml`). Yol şablonlarında `{kök}` adları
   CLI'da `--allow-delete`), boş kalan üst anahtarlar da kaldırılır. Yorumlar ve
   dokunulmayan satırlar olduğu gibi kalır. Liste içindeki öğeler (`list[0].x`)
   gösterilir ama taşınmaz.
+- **Git paneli** (dosya kutusundaki düğmeler): **Stash** değişiklikleri (takipsiz
+  dosyalar dahil, istenen dosyalarla sınırlı) stash'ler; listeden **Uygula**,
+  **Uygula ve sil** (temiz uygulanırsa siler) ve **Sil** yapılır. Uygulama
+  conflict çıkarırsa stash silinmez. **Conflict** çözülmemiş dosyaları listeler:
+  dosyanın tamamı için "bizim / gelen" ya da blok blok (bizim, gelen, ikisi,
+  ters sıra, hiçbiri) seçilip kaydedilir; dosya git'e eklenir, commitlemek size
+  kalır. Gizli değerler maskeli gösterilir, dosyadan olduğu gibi alınır. Push ve
+  pull yoktur; çözülmemiş conflict varken stash/commit reddedilir.
 - **Geçmiş**: her yazmadan önce hedef dosya `<state_dir>/compare/backups/`
   altına yedeklenir ve yedek geri okunup doğrulanmadan hedefe yazılmaz
   (`backup = false` artık yok sayılır). **Geri al**, dosya o işlemden sonra
@@ -471,6 +479,24 @@ ted compare --config ted.toml apply --service order --comparison dev-prod --to r
 ted compare --config ted.toml history
 ted compare --config ted.toml undo <id>
 ```
+
+Git işlemleri arayüzden bağımsız, hep JSON çıktılı; yazan komutlar `--dry-run`
+ile önce ne yapacağını gösterir (ajanlar için):
+
+```sh
+ted compare --config ted.toml git-state --service order --comparison dev-prod --side right
+ted compare --config ted.toml git --service order --comparison dev-prod --side right stash --dry-run --message wip
+ted compare --config ted.toml git --service order --comparison dev-prod --side right stash --message wip
+ted compare --config ted.toml git --service order --comparison dev-prod --side right stash-apply 0 --pop --dry-run
+ted compare --config ted.toml git --service order --comparison dev-prod --side right stash-apply 0 --pop
+ted compare --config ted.toml git --service order --comparison dev-prod --side right stash-drop 0
+ted compare --config ted.toml git --service order --comparison dev-prod --side right conflicts
+ted compare --config ted.toml git --service order --comparison dev-prod --side right resolve application.yml --choices ours,both
+ted compare --config ted.toml git --service order --comparison dev-prod --side right resolve application.yml --take theirs
+```
+
+`conflicts` blokları sırayla verir (ours = mevcut branch, theirs = gelen);
+`--choices` her blok için `ours|theirs|both|bothreversed|neither` ister.
 
 ### Eski istisna kurallarını içe aktarma
 

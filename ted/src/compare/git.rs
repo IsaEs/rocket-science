@@ -239,6 +239,37 @@ pub struct RepoState {
     /// `git status --porcelain` lines: (code, path).
     pub changes: Vec<(String, String)>,
     pub conflicts: bool,
+    /// Paths with unresolved conflicts.
+    pub conflict_files: Vec<String>,
+    /// `git stash list`, newest first.
+    pub stashes: Vec<Stash>,
+    /// A merge, rebase, cherry-pick or revert is in progress.
+    pub operation: Option<String>,
+}
+
+#[derive(Debug, serde::Serialize, Clone)]
+pub struct Stash {
+    pub index: usize,
+    pub message: String,
+}
+
+fn is_conflict_code(code: &str) -> bool {
+    matches!(code, "UU" | "AA" | "DD" | "AU" | "UA" | "DU" | "UD")
+}
+
+/// What git is in the middle of, from the marker files in the git directory.
+fn operation(root: &Path) -> Option<String> {
+    let (_, gitdir) = find_repo(root)?;
+    [
+        ("MERGE_HEAD", "merge"),
+        ("rebase-merge", "rebase"),
+        ("rebase-apply", "rebase"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
+    ]
+    .iter()
+    .find(|(f, _)| gitdir.join(f).exists())
+    .map(|(_, n)| n.to_string())
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -258,6 +289,168 @@ pub enum GitAction {
         files: Vec<String>,
         message: String,
     },
+    /// Stash tracked and untracked changes (all, or only `files`).
+    Stash {
+        #[serde(default)]
+        message: String,
+        #[serde(default)]
+        files: Vec<String>,
+    },
+    /// Apply a stash (`pop` also drops it when it applied cleanly).
+    StashApply {
+        index: usize,
+        pop: bool,
+    },
+    StashDrop {
+        index: usize,
+    },
+    /// Take one side of a conflicted file as a whole and mark it resolved.
+    ResolveFile {
+        file: String,
+        take: Side,
+    },
+    /// Resolve the conflict blocks of a file, one choice per block, and mark it resolved.
+    ResolveBlocks {
+        file: String,
+        choices: Vec<Choice>,
+    },
+}
+
+#[derive(Debug, serde::Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Side {
+    /// The current branch.
+    Ours,
+    /// The branch or stash being merged or applied.
+    Theirs,
+}
+
+#[derive(Debug, serde::Deserialize, serde::Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Choice {
+    Ours,
+    Theirs,
+    /// Ours, then theirs.
+    Both,
+    /// Theirs, then ours.
+    BothReversed,
+    /// Drop the block.
+    Neither,
+}
+
+/// A conflicted file split into plain text and conflict blocks.
+#[derive(Debug, serde::Serialize, PartialEq, Eq, Clone)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Segment {
+    Text {
+        lines: Vec<String>,
+    },
+    Conflict {
+        ours: Vec<String>,
+        theirs: Vec<String>,
+        base: Vec<String>,
+    },
+}
+
+pub fn parse_conflicts(text: &str) -> anyhow::Result<Vec<Segment>> {
+    #[derive(PartialEq)]
+    enum Part {
+        Plain,
+        Ours,
+        Base,
+        Theirs,
+    }
+    let mut out: Vec<Segment> = Vec::new();
+    let mut plain = Vec::new();
+    let (mut ours, mut theirs, mut base) = (Vec::new(), Vec::new(), Vec::new());
+    let mut part = Part::Plain;
+    for line in text.lines() {
+        match part {
+            Part::Plain if line.starts_with("<<<<<<< ") || line == "<<<<<<<" => {
+                if !plain.is_empty() {
+                    out.push(Segment::Text {
+                        lines: std::mem::take(&mut plain),
+                    });
+                }
+                part = Part::Ours;
+            }
+            Part::Plain => plain.push(line.to_string()),
+            Part::Ours if line.starts_with("|||||||") => part = Part::Base,
+            Part::Ours | Part::Base if line == "=======" => part = Part::Theirs,
+            Part::Ours => ours.push(line.to_string()),
+            Part::Base => base.push(line.to_string()),
+            Part::Theirs if line.starts_with(">>>>>>>") => {
+                out.push(Segment::Conflict {
+                    ours: std::mem::take(&mut ours),
+                    theirs: std::mem::take(&mut theirs),
+                    base: std::mem::take(&mut base),
+                });
+                part = Part::Plain;
+            }
+            Part::Theirs => theirs.push(line.to_string()),
+        }
+    }
+    if part != Part::Plain {
+        anyhow::bail!("Conflict işaretleri bozuk (kapanmamış blok)");
+    }
+    if !plain.is_empty() {
+        out.push(Segment::Text { lines: plain });
+    }
+    Ok(out)
+}
+
+/// The file text with every conflict block replaced by its choice.
+pub fn resolve_blocks(text: &str, choices: &[Choice]) -> anyhow::Result<String> {
+    let segments = parse_conflicts(text)?;
+    let blocks = segments
+        .iter()
+        .filter(|s| matches!(s, Segment::Conflict { .. }))
+        .count();
+    if blocks != choices.len() {
+        anyhow::bail!("{blocks} conflict bloğu var, {} seçim geldi", choices.len());
+    }
+    let mut lines: Vec<&str> = Vec::new();
+    let mut next = 0;
+    for segment in &segments {
+        match segment {
+            Segment::Text { lines: l } => lines.extend(l.iter().map(String::as_str)),
+            Segment::Conflict { ours, theirs, .. } => {
+                let (o, t) = (
+                    ours.iter().map(String::as_str),
+                    theirs.iter().map(String::as_str),
+                );
+                match choices[next] {
+                    Choice::Ours => lines.extend(o),
+                    Choice::Theirs => lines.extend(t),
+                    Choice::Both => lines.extend(o.chain(t)),
+                    Choice::BothReversed => lines.extend(t.chain(o)),
+                    Choice::Neither => {}
+                }
+                next += 1;
+            }
+        }
+    }
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut out = lines.join(eol);
+    if text.ends_with('\n') && !lines.is_empty() {
+        out.push_str(eol);
+    }
+    Ok(out)
+}
+
+/// A conflicted path that exists inside the repository (no `..`, no absolute paths).
+fn conflict_path(root: &Path, current: &RepoState, file: &str) -> anyhow::Result<PathBuf> {
+    if !current.conflict_files.iter().any(|f| f == file) || file.contains("..") {
+        anyhow::bail!("{file} çözülmemiş conflict dosyaları arasında yok");
+    }
+    Ok(root.join(file))
+}
+
+/// Raw text of a conflicted file.
+pub async fn conflict_text(root: &Path, file: &str) -> anyhow::Result<String> {
+    let current = state(root).await?;
+    let path = conflict_path(root, &current, file)?;
+    std::fs::read_to_string(&path).map_err(|e| anyhow::anyhow!("{file} okunamadı: {e}"))
 }
 
 fn err(e: String) -> anyhow::Error {
@@ -309,10 +502,24 @@ pub async fn state(root: &Path) -> anyhow::Result<RepoState> {
             .await
             .map_err(err)?,
     );
-    s.conflicts = s
+    s.conflict_files = s
         .changes
         .iter()
-        .any(|(c, _)| matches!(c.as_str(), "UU" | "AA" | "DD" | "AU" | "UA" | "DU" | "UD"));
+        .filter(|(c, _)| is_conflict_code(c))
+        .map(|(_, p)| p.clone())
+        .collect();
+    s.conflicts = !s.conflict_files.is_empty();
+    s.operation = operation(root);
+    if let Ok(list) = git(root, &["stash", "list", "--format=%gs"]).await {
+        s.stashes = list
+            .lines()
+            .enumerate()
+            .map(|(index, message)| Stash {
+                index,
+                message: message.to_string(),
+            })
+            .collect();
+    }
     Ok(s)
 }
 
@@ -326,7 +533,7 @@ async fn valid_branch_name(root: &Path, name: &str) -> anyhow::Result<()> {
         .map_err(|_| anyhow::anyhow!("Geçersiz branch adı: {name}"))
 }
 
-/// Runs one git action. Never pushes, pulls, stashes or discards changes.
+/// Runs one git action. Never pushes or pulls; stashes, applies and resolves only on request.
 pub async fn run(root: &Path, action: &GitAction) -> anyhow::Result<String> {
     match action {
         GitAction::Fetch => {
@@ -339,7 +546,7 @@ pub async fn run(root: &Path, action: &GitAction) -> anyhow::Result<String> {
             let current = state(root).await?;
             if !current.changes.is_empty() {
                 anyhow::bail!(
-                    "Repoda commitlenmemiş veya takipsiz dosya var; önce commitleyin (otomatik stash yapılmaz)"
+                    "Repoda commitlenmemiş veya takipsiz dosya var; önce commitleyin veya Stash'leyin (otomatik stash yapılmaz)"
                 );
             }
             if let Some(name) = branch.strip_prefix("origin/") {
@@ -400,5 +607,191 @@ pub async fn run(root: &Path, action: &GitAction) -> anyhow::Result<String> {
                 files.len()
             ))
         }
+        GitAction::Stash { message, files } => {
+            let current = state(root).await?;
+            if current.conflicts {
+                anyhow::bail!("Çözülmemiş conflict varken stash yapılamaz; önce çözün");
+            }
+            if current.changes.is_empty() {
+                anyhow::bail!("Stash'lenecek değişiklik yok");
+            }
+            if message.len() > 500 {
+                anyhow::bail!("Stash mesajı çok uzun");
+            }
+            let changed: Vec<&String> = current.changes.iter().map(|(_, p)| p).collect();
+            if let Some(f) = files.iter().find(|f| !changed.contains(f)) {
+                anyhow::bail!("{f} değişmiş dosyalar arasında yok");
+            }
+            let mut args = vec!["stash", "push", "--include-untracked"];
+            if !message.trim().is_empty() {
+                args.extend(["-m", message.as_str()]);
+            }
+            if !files.is_empty() {
+                args.push("--");
+                args.extend(files.iter().map(String::as_str));
+            }
+            git(root, &args).await.map_err(err)?;
+            Ok("Değişiklikler stash'lendi".into())
+        }
+        GitAction::StashApply { index, pop } => {
+            let current = state(root).await?;
+            if !current.stashes.iter().any(|s| s.index == *index) {
+                anyhow::bail!("stash@{{{index}}} yok");
+            }
+            let name = format!("stash@{{{index}}}");
+            let verb = if *pop { "pop" } else { "apply" };
+            match git(root, &["stash", verb, &name]).await {
+                Ok(_) => Ok(if *pop {
+                    format!("{name} uygulandı ve silindi")
+                } else {
+                    format!("{name} uygulandı (stash saklandı)")
+                }),
+                Err(e) => {
+                    // A conflicting apply leaves markers in the files; the stash is kept.
+                    let after = state(root).await?;
+                    if after.conflicts {
+                        Ok(format!(
+                            "{name} conflict ile uygulandı ({} dosya); stash silinmedi. Conflict'leri çözün.",
+                            after.conflict_files.len()
+                        ))
+                    } else {
+                        Err(err(e))
+                    }
+                }
+            }
+        }
+        GitAction::StashDrop { index } => {
+            let current = state(root).await?;
+            if !current.stashes.iter().any(|s| s.index == *index) {
+                anyhow::bail!("stash@{{{index}}} yok");
+            }
+            git(root, &["stash", "drop", &format!("stash@{{{index}}}")])
+                .await
+                .map_err(err)?;
+            Ok(format!("stash@{{{index}}} silindi"))
+        }
+        GitAction::ResolveFile { file, take } => {
+            let current = state(root).await?;
+            conflict_path(root, &current, file)?;
+            let flag = if *take == Side::Ours {
+                "--ours"
+            } else {
+                "--theirs"
+            };
+            if git(root, &["checkout", flag, "--", file]).await.is_ok() {
+                git(root, &["add", "--", file]).await.map_err(err)?;
+            } else {
+                // The chosen side deleted the file.
+                git(root, &["rm", "-f", "--", file]).await.map_err(err)?;
+            }
+            Ok(format!(
+                "{file}: {} tarafı alındı",
+                if *take == Side::Ours {
+                    "bizim"
+                } else {
+                    "gelen"
+                }
+            ))
+        }
+        GitAction::ResolveBlocks { file, choices } => {
+            let current = state(root).await?;
+            let path = conflict_path(root, &current, file)?;
+            let text = std::fs::read_to_string(&path)
+                .map_err(|e| anyhow::anyhow!("{file} okunamadı: {e}"))?;
+            let resolved = resolve_blocks(&text, choices)?;
+            std::fs::write(&path, resolved)
+                .map_err(|e| anyhow::anyhow!("{file} yazılamadı: {e}"))?;
+            git(root, &["add", "--", file]).await.map_err(err)?;
+            Ok(format!("{file} çözüldü ve işaretlendi (commitlenmedi)"))
+        }
+    }
+}
+
+/// What an action would do, without changing anything (for `--dry-run` and the confirm step).
+pub async fn preview(root: &Path, action: &GitAction) -> anyhow::Result<serde_json::Value> {
+    use serde_json::json;
+    let current = state(root).await?;
+    Ok(match action {
+        GitAction::Stash { files, .. } => {
+            if current.conflicts {
+                anyhow::bail!("Çözülmemiş conflict varken stash yapılamaz; önce çözün");
+            }
+            let all: Vec<&String> = current.changes.iter().map(|(_, p)| p).collect();
+            let chosen: Vec<&String> = if files.is_empty() {
+                all.clone()
+            } else {
+                files.iter().collect()
+            };
+            if let Some(f) = chosen.iter().find(|f| !all.contains(f)) {
+                anyhow::bail!("{f} değişmiş dosyalar arasında yok");
+            }
+            json!({ "action": "stash", "files": chosen, "untracked_included": true })
+        }
+        GitAction::StashApply { index, pop } => {
+            if !current.stashes.iter().any(|s| s.index == *index) {
+                anyhow::bail!("stash@{{{index}}} yok");
+            }
+            let name = format!("stash@{{{index}}}");
+            let mut files: Vec<String> = git(root, &["stash", "show", "--name-only", &name])
+                .await
+                .map_err(err)?
+                .lines()
+                .map(str::to_string)
+                .collect();
+            if let Ok(untracked) = git(
+                root,
+                &["show", "--name-only", "--format=", &format!("{name}^3")],
+            )
+            .await
+            {
+                files.extend(untracked.lines().map(str::to_string));
+            }
+            // Files the stash touches that also have changes now can conflict.
+            let dirty: Vec<&String> = current.changes.iter().map(|(_, p)| p).collect();
+            let overlap: Vec<&String> = files.iter().filter(|f| dirty.contains(f)).collect();
+            json!({ "action": if *pop { "pop" } else { "apply" }, "stash": name, "files": files, "may_conflict": overlap })
+        }
+        GitAction::StashDrop { index } => {
+            let Some(stash) = current.stashes.iter().find(|s| s.index == *index) else {
+                anyhow::bail!("stash@{{{index}}} yok");
+            };
+            json!({ "action": "drop", "stash": format!("stash@{{{index}}}"), "message": stash.message })
+        }
+        GitAction::ResolveFile { file, take } => {
+            conflict_path(root, &current, file)?;
+            json!({ "action": "resolve_file", "file": file, "take": if *take == Side::Ours { "ours" } else { "theirs" } })
+        }
+        GitAction::ResolveBlocks { file, choices } => {
+            let path = conflict_path(root, &current, file)?;
+            let text = std::fs::read_to_string(&path)
+                .map_err(|e| anyhow::anyhow!("{file} okunamadı: {e}"))?;
+            let resolved = resolve_blocks(&text, choices)?;
+            json!({ "action": "resolve_blocks", "file": file, "choices": choices.len(), "lines_after": resolved.lines().count() })
+        }
+        _ => anyhow::bail!("Bu eylem için önizleme yok"),
+    })
+}
+
+#[cfg(test)]
+mod conflict_tests {
+    use super::*;
+
+    const TEXT: &str = "a: 1\n<<<<<<< HEAD\nb: 2\n=======\nb: 3\n>>>>>>> stash\nc: 4\n<<<<<<< HEAD\nd: 5\n||||||| base\nd: 0\n=======\nd: 6\n>>>>>>> stash\n";
+
+    #[test]
+    fn parses_blocks_with_and_without_base() {
+        let s = parse_conflicts(TEXT).unwrap();
+        assert_eq!(s.len(), 4);
+        assert!(matches!(&s[3], Segment::Conflict { base, .. } if base == &["d: 0"]));
+        assert!(parse_conflicts("<<<<<<< x\na\n").is_err());
+    }
+
+    #[test]
+    fn resolves_each_block_by_choice() {
+        let out = resolve_blocks(TEXT, &[Choice::Theirs, Choice::Both]).unwrap();
+        assert_eq!(out, "a: 1\nb: 3\nc: 4\nd: 5\nd: 6\n");
+        let out = resolve_blocks(TEXT, &[Choice::Neither, Choice::BothReversed]).unwrap();
+        assert_eq!(out, "a: 1\nc: 4\nd: 6\nd: 5\n");
+        assert!(resolve_blocks(TEXT, &[Choice::Ours]).is_err());
     }
 }
