@@ -297,6 +297,10 @@ sunucusu bu seçimlerle başlatılırsa (`radar mcp --cluster test
 --graylog-environment test`) bunlar varsayılan olur; araç parametreleri onları geçersiz
 kılar.
 
+## Hata günlüğü
+
+Başarısız komutlar ve panikler radar, ted ve pist için ortak bir klasöre yazılır: `~/.ted-tools/logs/<araç>-YYYY-MM-DD.jsonl` (`TED_TOOLS_LOG_DIR` ile değişir). Her satır bir JSON nesnesidir: `time`, `tool`, `version`, `kind`, `command`, `error` (hata zinciri). Token, parola, Authorization/Cookie değerleri ve URL içindeki kullanıcı:parola yazılmadan önce `***` ile maskelenir. 7 günden eski dosyalar silinir. Paylaşmak için `ted support bundle` hepsini tek zip yapar (ted Ayarlar ekranındaki "Destek paketi oluştur" düğmesi de aynısını yapar).
+
 ## Güncelleme (`radar update`)
 
 Yayın etiketiyle derlenmiş radar (`radar --version` çıktısında `(v...)` görünür) en son
