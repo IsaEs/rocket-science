@@ -451,6 +451,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/settings", get(get_settings).put(put_settings))
         .route("/config", get(get_config).put(put_config))
         .route("/config/validate", post(validate_config))
+        .route("/support/bundle", post(support_bundle))
         .route("/deploy", get(deploy_state))
         .route("/deploy/refresh", post(deploy_refresh))
         .route("/deploy/{env}/{key}", post(deploy_now))
@@ -658,6 +659,25 @@ async fn put_config(State(app): State<Arc<App>>, Json(body): Json<ConfigBody>) -
             .into_response()
         }
         Err(err) => failure(err),
+    }
+}
+
+/// Writes the support zip (shared error logs, versions, masked ted.toml) and returns its path.
+async fn support_bundle(State(app): State<Arc<App>>) -> Response {
+    let app = app.clone();
+    let built = tokio::task::spawn_blocking(move || {
+        crate::support::bundle(
+            None,
+            crate::support::DEFAULT_DAYS,
+            Some(&app.config_path),
+            Some(&app.config),
+        )
+    })
+    .await;
+    match built {
+        Ok(Ok(path)) => Json(json!({ "path": path.display().to_string() })).into_response(),
+        Ok(Err(err)) => failure(err),
+        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
     }
 }
 

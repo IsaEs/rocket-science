@@ -3961,6 +3961,17 @@ async function renderConfig(): Promise<void> {
   const save = h("button", { type: "button", class: "primary", textContent: "Kaydet" });
   const saveRestart = h("button", { type: "button", textContent: "Kaydet ve yeniden başlat" });
   const reload = h("button", { type: "button", class: "ghost", textContent: "Diskten yeniden yükle" });
+  const support = h("button", { type: "button", class: "ghost", textContent: "Destek paketi oluştur" });
+  support.addEventListener("click", async () => {
+    support.disabled = true;
+    try {
+      const r = await api<{ path: string }>("/support/bundle", { method: "POST" });
+      say(`Destek paketi hazır: ${r.path} (radar, ted, pist hata logları + sürümler + gizli bilgisi maskelenmiş ayarlar; hiçbir yere gönderilmedi).`, "ok small");
+    } catch (error) {
+      fail(error);
+    }
+    support.disabled = false;
+  });
   const buttons = [check, save, saveRestart, reload];
   const busy = (on: boolean) => buttons.forEach((b) => (b.disabled = on));
   const fail = (error: unknown) => say(error instanceof Error ? error.message : String(error), "error");
@@ -4001,7 +4012,7 @@ async function renderConfig(): Promise<void> {
   editor.addEventListener("input", () => say(editor.value === saved ? "" : "Kaydedilmemiş değişiklik var."));
 
   view.replaceChildren(
-    h("div", { class: "bar" }, h("strong", { textContent: "ted.toml" }), h("span", { class: "muted small", textContent: file.path }), h("span", { class: "grow" }), jump, check, save, saveRestart, reload),
+    h("div", { class: "bar" }, h("strong", { textContent: "ted.toml" }), h("span", { class: "muted small", textContent: file.path }), h("span", { class: "grow" }), jump, check, save, saveRestart, reload, support),
     msg,
     editor,
     h("p", { class: "muted small", textContent: "Yorumlar korunur. Kaydetmeden önce dosya doğrulanır; geçersizse yazılmaz. Önceki hâl config-backups/ klasörüne yedeklenir (son 10)." }),

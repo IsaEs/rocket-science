@@ -22,6 +22,23 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum SupportCommand {
+    /// Write a zip with the last days of error logs (radar, ted, pist), tool versions and
+    /// ted.toml with secrets masked. Nothing is uploaded.
+    Bundle {
+        /// Zip file or folder; default ~/.ted-tools/support/.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Days of logs to include.
+        #[arg(long, default_value_t = ted::support::DEFAULT_DAYS)]
+        days: i64,
+        /// Defaults like `ted daemon`: ./ted.toml, then ted.toml next to the executable.
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
 enum Command {
     /// Validate a TED configuration file without starting a daemon.
     Config {
@@ -118,6 +135,11 @@ enum Command {
         /// Reuse the previous session token (used when restarting after an update).
         #[arg(long, hide = true)]
         keep_session: bool,
+    },
+    /// Collect the shared error logs, versions and masked settings into one zip to share.
+    Support {
+        #[command(subcommand)]
+        command: SupportCommand,
     },
     /// Update ted and the radar/pist next to it from the latest release.
     Update {
@@ -629,7 +651,8 @@ enum ReviewCommand {
 /// The command dispatcher is one large future; Windows gives the main thread only
 /// 1 MiB of stack, so run it on a thread with a larger stack.
 fn main() -> Result<()> {
-    std::thread::Builder::new()
+    ted::errlog::install_panic_hook();
+    let result = std::thread::Builder::new()
         .name("ted-main".into())
         .stack_size(16 * 1024 * 1024)
         .spawn(|| {
@@ -639,7 +662,11 @@ fn main() -> Result<()> {
                 .block_on(run())
         })?
         .join()
-        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    if let Err(error) = &result {
+        ted::errlog::record_error(&error.chain().map(|e| e.to_string()).collect::<Vec<_>>());
+    }
+    result
 }
 
 async fn run() -> Result<()> {
@@ -650,6 +677,27 @@ async fn run() -> Result<()> {
         keep_session: false,
     });
     match command {
+        Command::Support {
+            command: SupportCommand::Bundle { out, days, config },
+        } => {
+            let path = config
+                .or_else(|| {
+                    let local = PathBuf::from("ted.toml");
+                    local.is_file().then_some(local)
+                })
+                .or_else(|| {
+                    let exe = std::env::current_exe().ok()?;
+                    let beside = exe.parent()?.join("ted.toml");
+                    beside.is_file().then_some(beside)
+                });
+            let parsed = path
+                .as_ref()
+                .and_then(|p| fs::read_to_string(p).ok())
+                .and_then(|text| TedConfig::parse(&text).ok());
+            let bundle =
+                ted::support::bundle(out.as_deref(), days, path.as_deref(), parsed.as_ref())?;
+            println!("{}", bundle.display());
+        }
         Command::Config {
             command: ValidateCommand::Validate { path },
         } => {
