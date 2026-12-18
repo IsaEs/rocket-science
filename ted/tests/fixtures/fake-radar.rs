@@ -18,6 +18,25 @@ fn main() {
     if deploy(&args) {
         return;
     }
+    if args.iter().any(|arg| arg == "jenkins") {
+        let read = |name: &str, default: &str| {
+            fs::read_to_string(name).map(|t| t.trim().to_string()).unwrap_or_else(|_| default.to_string())
+        };
+        if args.iter().any(|arg| arg == "log") {
+            println!(r#"{{"job":"x","build":"x","log":"compile error line\nBUILD FAILED"}}"#);
+        } else if args.windows(2).any(|p| p == ["--job", "team"]) {
+            println!(r#"{{"fullName":"team","jobs":[{{"name":"api","color":"blue"}},{{"name":"old","color":"disabled"}}]}}"#);
+        } else {
+            let number: u64 = read("jenkins-number", "5").parse().unwrap();
+            let result = read("jenkins-result", "SUCCESS");
+            let (res, building) = if result == "BUILDING" { ("null".to_string(), true) } else { (format!("\"{result}\""), false) };
+            println!(
+                r#"{{"fullName":"x","url":"https://ci.local/job/x/","lastBuild":{{"number":{number},"result":{res},"building":{building}}},"builds":[{{"number":{number},"result":{res},"building":{building},"timestamp":1000000,"duration":61000,"url":"https://ci.local/job/x/{number}/"}},{{"number":{prev},"result":"SUCCESS","building":false,"timestamp":900000,"duration":60000}}]}}"#,
+                prev = number - 1
+            );
+        }
+        return;
+    }
     let key = args.last().unwrap().as_str();
     if args.iter().any(|arg| arg == "live") {
         let rest: Vec<_> = args.iter().skip_while(|arg| *arg != "live").skip(1).cloned().collect();
@@ -30,6 +49,11 @@ fn main() {
     if args.iter().any(|arg| arg == "graylog") {
         assert!(args.iter().any(|arg| arg.starts_with("--query=")));
         fs::write("graylog-args", args.join(" ")).unwrap();
+        if let Some(from) = args.windows(2).find(|p| p[0] == "--from").map(|p| p[1].clone()) {
+            // Absolute search: one Java exception per window, id derived from the window start.
+            println!(r#"{{"messages":[{{"message":{{"_id":"{from}","timestamp":"{from}","source":"pod-1","fullUrl":"/orders/12","full_message":"java.lang.IllegalStateException: Duplicate key 7\n\tat org.example.Helper.run(Helper.java:3)"}}}}]}}"#);
+            return;
+        }
         if args.windows(2).any(|p| p == ["--stream-id", "bad"]) {
             eprintln!("stream not found");
             process::exit(1);

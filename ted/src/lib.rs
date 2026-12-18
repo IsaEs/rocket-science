@@ -1,3 +1,4 @@
+pub mod analyzer;
 pub mod compare;
 pub mod config;
 pub mod daemon;
@@ -5,6 +6,7 @@ pub mod deploy;
 pub mod deployment;
 pub mod git_diff;
 pub mod issues;
+pub mod jenkins;
 pub mod notify;
 pub mod pr_gate;
 pub mod pr_policy;
