@@ -215,6 +215,10 @@ textarea { width: 100%; border: 1px solid var(--line); background: var(--bg); bo
 .qform .bar { margin-bottom: 6px; }
 tr.clickable { cursor: pointer; } tr.clickable:hover { background: var(--soft); }
 
+.agentlog { max-height: 360px; overflow: auto; background: var(--panel, #0001); border: 1px solid var(--line); border-radius: 6px; padding: 8px; white-space: pre-wrap; word-break: break-word; font-size: 12px; margin: 6px 0; }
+.agentrun { margin: 6px 0; }
+.agents details { padding: 6px 8px; border-bottom: 1px solid var(--line); }
+
 .mg { outline: none; }
 .mg-bar { flex-wrap: wrap; }
 .mg-wrap { display: flex; gap: 6px; }

@@ -553,6 +553,28 @@ enum AgentCommand {
         #[arg(long)]
         config: PathBuf,
     },
+    /// Run the `[agent] command` from ted.toml in a task folder (one with a TASK.md).
+    /// Streams the output, saves it as agent-<run>.log in the folder and records the run.
+    Run {
+        #[arg(long)]
+        config: PathBuf,
+        /// Task folder, e.g. the one `ted review prepare` printed.
+        dir: PathBuf,
+        /// Open a visible terminal window instead of streaming (for interactive agents).
+        #[arg(long)]
+        terminal: bool,
+    },
+    /// Agent runs, newest first (JSON).
+    Runs {
+        #[arg(long)]
+        config: PathBuf,
+    },
+    /// Output of a run.
+    Log {
+        #[arg(long)]
+        config: PathBuf,
+        run: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -562,7 +584,15 @@ enum WorkCommand {
     /// Plan, packages and agent sessions of one story (JSON).
     Show { key: String },
     /// Write the story and TASK.md for an agent to plan it; prints the folder.
-    Prepare { key: String },
+    Prepare {
+        key: String,
+        /// Also start the `[agent] command` in the folder.
+        #[arg(long)]
+        run: bool,
+        /// With --run: open a visible terminal window.
+        #[arg(long)]
+        terminal: bool,
+    },
     /// Validate request/result.json; stores the plan and adds new packages.
     Submit { key: String },
     /// Add a note to the story's timeline.
@@ -638,6 +668,12 @@ enum ReviewCommand {
         project: String,
         repo: String,
         pr: u64,
+        /// Also start the `[agent] command` in the folder.
+        #[arg(long)]
+        run: bool,
+        /// With --run: open a visible terminal window.
+        #[arg(long)]
+        terminal: bool,
     },
     /// Validate the run's result.json and store the drafts for the PR screen.
     Submit {
@@ -1253,6 +1289,36 @@ async fn run() -> Result<()> {
                 .collect();
             println!("{}", serde_json::to_string_pretty(&waiting)?);
         }
+        Command::Agent {
+            command:
+                AgentCommand::Run {
+                    config,
+                    dir,
+                    terminal,
+                },
+        } => {
+            let (settings, state_dir) = load_config(&config)?;
+            run_agent(&settings.agent, &state_dir, &dir, terminal).await?;
+        }
+        Command::Agent {
+            command: AgentCommand::Runs { config },
+        } => {
+            let (_, state_dir) = load_config(&config)?;
+            let runs = ted::agent_run::Launcher::new(&state_dir).list()?;
+            println!("{}", serde_json::to_string_pretty(&runs)?);
+        }
+        Command::Agent {
+            command: AgentCommand::Log { config, run },
+        } => {
+            let (_, state_dir) = load_config(&config)?;
+            let launcher = ted::agent_run::Launcher::new(&state_dir);
+            let record = launcher.get(&run)?;
+            if record.log.as_os_str().is_empty() {
+                println!("This run used a terminal window; its output is not saved.");
+            } else {
+                print!("{}", launcher.read_log(&run, 0)?.0);
+            }
+        }
         Command::Work {
             config,
             cwd,
@@ -1287,12 +1353,15 @@ async fn run() -> Result<()> {
                         );
                     }
                 }
-                WorkCommand::Prepare { key } => {
+                WorkCommand::Prepare { key, run, terminal } => {
                     let dir = store
                         .prepare(&RadarBridge::new(&settings.radar, &cwd), &key)
                         .await?;
                     println!("Folder: {}", dir.display());
                     println!("Task:   {}", dir.join("TASK.md").display());
+                    if run {
+                        run_agent(&settings.agent, &state_dir, &dir, terminal).await?;
+                    }
                 }
                 WorkCommand::Submit { key } => {
                     let work = store.submit(&key)?;
@@ -1351,7 +1420,13 @@ async fn run() -> Result<()> {
             let (settings, state_dir) = load_config(&config)?;
             let store = ted::review_task::Store::new(&state_dir);
             match command {
-                ReviewCommand::Prepare { project, repo, pr } => {
+                ReviewCommand::Prepare {
+                    project,
+                    repo,
+                    pr,
+                    run: start,
+                    terminal,
+                } => {
                     let run = store
                         .prepare(
                             &RadarBridge::new(&settings.radar, &cwd),
@@ -1364,6 +1439,9 @@ async fn run() -> Result<()> {
                     println!("Run {} ({:?})", run.id, run.status);
                     println!("Folder: {}", run.dir.display());
                     println!("Task:   {}", run.dir.join("TASK.md").display());
+                    if start {
+                        run_agent(&settings.agent, &state_dir, &run.dir, terminal).await?;
+                    }
                 }
                 ReviewCommand::Submit { run } => {
                     let run = store.submit(&ted::prs::DraftStore::new(&state_dir), &run)?;
@@ -1643,4 +1721,50 @@ fn print_draft(draft: &worklog::Draft) {
 
 fn read(path: &PathBuf) -> Result<String> {
     fs::read_to_string(path).with_context(|| format!("Cannot read {}", path.display()))
+}
+
+/// Starts the configured agent command in a task folder and follows it until it ends.
+async fn run_agent(
+    config: &ted::agent_run::AgentConfig,
+    state_dir: &std::path::Path,
+    dir: &std::path::Path,
+    terminal: bool,
+) -> Result<()> {
+    use ted::agent_run::{RunMode, RunStatus};
+    let launcher = std::sync::Arc::new(ted::agent_run::Launcher::new(state_dir));
+    let mode = terminal.then_some(RunMode::Terminal);
+    let run = launcher.start(config, dir, mode)?;
+    println!("Agent run {} started: {}", run.id, run.command.join(" "));
+    if run.mode == RunMode::Terminal {
+        println!(
+            "A terminal window opened in {}; waiting until it closes.",
+            run.dir.display()
+        );
+    }
+    let mut offset = 0;
+    loop {
+        let (text, next) = launcher.read_log(&run.id, offset)?;
+        print!("{text}");
+        offset = next;
+        let now = launcher.get(&run.id)?;
+        if now.status != RunStatus::Running {
+            let (rest, _) = launcher.read_log(&run.id, offset)?;
+            print!("{rest}");
+            println!(
+                "Agent run {}: {:?}, exit code {}, {} s.",
+                now.id,
+                now.status,
+                now.exit_code.map_or("-".into(), |c| c.to_string()),
+                now.duration_secs.unwrap_or(0)
+            );
+            return Ok(());
+        }
+        tokio::select! {
+            () = tokio::time::sleep(std::time::Duration::from_millis(300)) => {}
+            _ = tokio::signal::ctrl_c() => {
+                let _ = launcher.stop(&run.id);
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+        }
+    }
 }

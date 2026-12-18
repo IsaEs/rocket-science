@@ -1,0 +1,682 @@
+//! Launches the person's own agent command in a task folder and records the run.
+//!
+//! TED still never talks to a model. `[agent] command` is whatever the person
+//! configured (for example a Copilot CLI or Claude command); TED only runs it in
+//! the folder of a task it wrote (`TASK.md`, `input.json`), so the agent can read
+//! the task and run `ted ... submit`.
+//!
+//! Two modes:
+//!
+//! * `background` – output is streamed into `<task folder>/agent-<run>.log` and the UI;
+//!   stdin is closed, so the command must work non-interactively (e.g. `copilot -p ...`).
+//! * `terminal` – opens a visible terminal window (cmd on Windows) in the task folder, so
+//!   the person can watch and talk to an interactive agent. TED tracks the window until it
+//!   closes and reads the exit code from `agent-<run>.exit`.
+//!
+//! Every run is a record in `<state_dir>/agent-runs/<run>.json`. A run on a story's work
+//! request folder (`<state_dir>/work/<KEY>/request`) is also logged as an agent session of
+//! that story.
+
+use crate::work;
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    io::Write,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::Command,
+    sync::Notify,
+};
+
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RunMode {
+    #[default]
+    Background,
+    Terminal,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct AgentConfig {
+    /// Program and arguments, run in the task folder. `{dir}` (task folder), `{task}`
+    /// (path of TASK.md) and `{run}` (folder name) are replaced. Empty switches the
+    /// launcher off. Example: `["copilot", "-p", "TASK.md dosyasındaki görevi uygula"]`.
+    pub command: Vec<String>,
+    /// Name shown in the UI and in the story's session log; defaults to the program name.
+    pub name: String,
+    /// `background` (streamed output) or `terminal` (visible window).
+    pub mode: RunMode,
+    /// Start the command right after TED writes a review task from the UI.
+    pub auto_run: bool,
+    /// Terminal launcher that replaces the built-in one, e.g.
+    /// `["wt", "-d", "{dir}", "cmd", "/k", "{script}"]`. `{dir}` and `{script}` are replaced.
+    /// TED cannot see when such a window closes, so the run is marked `launched`.
+    pub terminal: Vec<String>,
+}
+
+impl AgentConfig {
+    pub fn enabled(&self) -> bool {
+        !self.command.is_empty()
+    }
+
+    fn label(&self) -> String {
+        if !self.name.trim().is_empty() {
+            return self.name.trim().into();
+        }
+        self.command
+            .first()
+            .map(|c| {
+                Path::new(c)
+                    .file_stem()
+                    .map_or_else(|| c.clone(), |s| s.to_string_lossy().into_owned())
+            })
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    Running,
+    Done,
+    Failed,
+    Stopped,
+    /// Started in a custom terminal TED cannot follow.
+    Launched,
+}
+
+/// One run of the agent command (`<state_dir>/agent-runs/<id>.json`).
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct Run {
+    pub id: String,
+    pub name: String,
+    pub mode: RunMode,
+    pub dir: PathBuf,
+    pub command: Vec<String>,
+    pub status: RunStatus,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    pub started_at: String,
+    #[serde(default)]
+    pub finished_at: Option<String>,
+    #[serde(default)]
+    pub duration_secs: Option<u64>,
+    /// Background output; empty in terminal mode.
+    #[serde(default)]
+    pub log: PathBuf,
+    /// Story whose work request this run belongs to.
+    #[serde(default)]
+    pub story: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+fn now() -> String {
+    chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
+}
+
+/// `<state_dir>/work/<KEY>/request` -> `KEY`.
+pub fn story_of(dir: &Path) -> Option<String> {
+    if dir.file_name()? != "request" {
+        return None;
+    }
+    let key_dir = dir.parent()?;
+    if key_dir.parent()?.file_name()? != "work" {
+        return None;
+    }
+    Some(key_dir.file_name()?.to_string_lossy().into_owned())
+}
+
+fn expand(arg: &str, dir: &Path, run: &str) -> String {
+    arg.replace("{dir}", &dir.to_string_lossy())
+        .replace("{task}", &dir.join("TASK.md").to_string_lossy())
+        .replace("{run}", run)
+}
+
+/// Finds `program` on PATH the way a shell would on Windows (`.exe`, `.cmd`, `.bat`);
+/// elsewhere the name is used as is.
+fn resolve_program(program: &str) -> PathBuf {
+    if !cfg!(windows) || Path::new(program).extension().is_some() || program.contains(['\\', '/']) {
+        return PathBuf::from(program);
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&path) {
+        for ext in ["exe", "cmd", "bat"] {
+            let candidate = dir.join(format!("{program}.{ext}"));
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from(program)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn cmd_quote(arg: &str) -> String {
+    format!("\"{}\"", arg.replace('%', "%%").replace('"', "\\\""))
+}
+
+fn sh_quote(arg: &str) -> String {
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
+/// Script a terminal window runs: the command, then the exit code into `exit_file`.
+fn terminal_script(windows: bool, dir: &Path, command: &[String], exit_file: &Path) -> String {
+    if windows {
+        let call = command
+            .iter()
+            .map(|a| cmd_quote(a))
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!(
+            "@echo off\r\ncd /d \"{}\"\r\ncall {call}\r\nset TED_EXIT=%errorlevel%\r\n>\"{}\" echo %TED_EXIT%\r\necho.\r\necho [ted] Ajan bitti (cikis kodu %TED_EXIT%). Pencereyi kapatabilirsin.\r\n",
+            dir.display(),
+            exit_file.display()
+        )
+    } else {
+        let call = command
+            .iter()
+            .map(|a| sh_quote(a))
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!(
+            "#!/bin/sh\ncd {} || exit 1\n{call}\ncode=$?\necho $code > {}\necho\necho \"[ted] Ajan bitti (cikis kodu $code).\"\nexec \"${{SHELL:-sh}}\"\n",
+            sh_quote(&dir.to_string_lossy()),
+            sh_quote(&exit_file.to_string_lossy())
+        )
+    }
+}
+
+/// Run records plus the handles of runs this process started.
+pub struct Launcher {
+    runs_dir: PathBuf,
+    work: work::Store,
+    live: Mutex<HashMap<String, Arc<Notify>>>,
+}
+
+impl Launcher {
+    pub fn new(state_dir: &Path) -> Self {
+        Self {
+            runs_dir: state_dir.join("agent-runs"),
+            work: work::Store::new(state_dir),
+            live: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn record_path(&self, id: &str) -> PathBuf {
+        self.runs_dir.join(format!("{id}.json"))
+    }
+
+    fn save(&self, run: &Run) -> Result<()> {
+        std::fs::create_dir_all(&self.runs_dir)?;
+        work::write_atomic(&self.record_path(&run.id), &serde_json::to_vec_pretty(run)?)
+    }
+
+    pub fn get(&self, id: &str) -> Result<Run> {
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            bail!("Invalid run id");
+        }
+        let text = std::fs::read_to_string(self.record_path(id))
+            .with_context(|| format!("No agent run {id}"))?;
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    /// Newest first.
+    pub fn list(&self) -> Result<Vec<Run>> {
+        let mut runs: Vec<Run> = match std::fs::read_dir(&self.runs_dir) {
+            Ok(rd) => rd
+                .filter_map(|e| e.ok())
+                .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+                .filter_map(|t| serde_json::from_str(&t).ok())
+                .collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e.into()),
+        };
+        runs.sort_by(|a, b| b.id.cmp(&a.id));
+        Ok(runs)
+    }
+
+    /// Runs of one task folder, newest first.
+    pub fn for_dir(&self, dir: &Path) -> Result<Vec<Run>> {
+        Ok(self.list()?.into_iter().filter(|r| r.dir == dir).collect())
+    }
+
+    /// Runs left "running" by a process that is gone (restart, crash) are marked stopped.
+    pub fn recover(&self) {
+        for mut run in self.list().unwrap_or_default() {
+            if run.status == RunStatus::Running && !self.live.lock().unwrap().contains_key(&run.id)
+            {
+                run.status = RunStatus::Stopped;
+                run.error = Some("TED yeniden başladı; çalışma takip edilemiyor.".into());
+                run.finished_at = Some(now());
+                let _ = self.save(&run);
+                self.end_story_session(&run);
+            }
+        }
+    }
+
+    /// Output from byte `from` on, cut at a character boundary; returns the next offset.
+    pub fn read_log(&self, id: &str, from: u64) -> Result<(String, u64)> {
+        use std::io::{Read, Seek, SeekFrom};
+        let run = self.get(id)?;
+        if run.log.as_os_str().is_empty() {
+            return Ok((String::new(), 0));
+        }
+        let mut file = match std::fs::File::open(&run.log) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((String::new(), 0)),
+            Err(e) => return Err(e.into()),
+        };
+        file.seek(SeekFrom::Start(from))?;
+        let mut bytes = Vec::new();
+        file.take(1_000_000).read_to_end(&mut bytes)?;
+        let valid = match std::str::from_utf8(&bytes) {
+            Ok(_) => bytes.len(),
+            Err(e) if e.error_len().is_none() => e.valid_up_to(),
+            Err(_) => bytes.len(),
+        };
+        let text = String::from_utf8_lossy(&bytes[..valid]).into_owned();
+        Ok((text, from + valid as u64))
+    }
+
+    pub fn stop(&self, id: &str) -> Result<()> {
+        match self.live.lock().unwrap().get(id) {
+            Some(stop) => {
+                stop.notify_one();
+                Ok(())
+            }
+            None => bail!("Run {id} is not running here"),
+        }
+    }
+
+    fn end_story_session(&self, run: &Run) {
+        let Some(story) = &run.story else { return };
+        let note = match (run.status, run.exit_code) {
+            (RunStatus::Done, _) => "tamamlandı".to_string(),
+            (RunStatus::Failed, Some(c)) => format!("hata (çıkış kodu {c})"),
+            (RunStatus::Stopped, _) => "durduruldu".to_string(),
+            _ => "bitti".to_string(),
+        };
+        let note = format!(
+            "{note}, {} sn · log: {}",
+            run.duration_secs.unwrap_or(0),
+            run.log.display()
+        );
+        let sessions = self
+            .work
+            .load(story)
+            .map(|w| w.sessions)
+            .unwrap_or_default();
+        if let Some(s) = sessions.iter().find(|s| s.external_id == run.id) {
+            let _ = self.work.end_session(story, &s.id.clone(), Some(&note));
+        }
+    }
+
+    /// Starts the configured command in `dir` and returns the run (status `running`).
+    /// Output is followed by a background task; poll `get`/`read_log`.
+    pub fn start(
+        self: &Arc<Self>,
+        config: &AgentConfig,
+        dir: &Path,
+        mode: Option<RunMode>,
+    ) -> Result<Run> {
+        if !config.enabled() {
+            bail!("[agent] command is not set in ted.toml");
+        }
+        if !dir.join("TASK.md").is_file() {
+            bail!("{} has no TASK.md", dir.display());
+        }
+        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let mode = mode.unwrap_or(config.mode);
+        let id = {
+            let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+            let mut n = 1;
+            loop {
+                let id = format!("{stamp}-{n}");
+                if !self.record_path(&id).exists() {
+                    break id;
+                }
+                n += 1;
+            }
+        };
+        let folder_name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let command: Vec<String> = config
+            .command
+            .iter()
+            .map(|a| expand(a, &dir, &folder_name))
+            .collect();
+        let log = dir.join(format!("agent-{id}.log"));
+        let mut run = Run {
+            id: id.clone(),
+            name: config.label(),
+            mode,
+            dir: dir.clone(),
+            command: command.clone(),
+            status: RunStatus::Running,
+            exit_code: None,
+            started_at: now(),
+            finished_at: None,
+            duration_secs: None,
+            log: if mode == RunMode::Background {
+                log.clone()
+            } else {
+                PathBuf::new()
+            },
+            story: story_of(&dir),
+            error: None,
+        };
+        let child = match mode {
+            RunMode::Background => spawn_background(&command, &dir, &log)?,
+            RunMode::Terminal => spawn_terminal(config, &command, &dir, &id)?,
+        };
+        if let Some(story) = &run.story {
+            let note = format!("TED başlattı ({:?}): {}", mode, command.join(" "));
+            if let Err(e) = self
+                .work
+                .start_session(story, &run.name, &id, "", "", &note)
+            {
+                run.error = Some(format!("Oturum kaydı yazılamadı: {e:#}"));
+            }
+        }
+        self.save(&run)?;
+        let stop = Arc::new(Notify::new());
+        self.live.lock().unwrap().insert(id.clone(), stop.clone());
+        let launcher = Arc::clone(self);
+        let tracked = !(mode == RunMode::Terminal && !config.terminal.is_empty());
+        tokio::spawn(async move {
+            launcher.finish(id, child, stop, tracked).await;
+        });
+        Ok(run)
+    }
+
+    async fn finish(
+        self: Arc<Self>,
+        id: String,
+        mut child: Spawned,
+        stop: Arc<Notify>,
+        tracked: bool,
+    ) {
+        let began = Instant::now();
+        let outcome: Result<Option<i32>, String> = if !tracked {
+            // A custom terminal launcher returns at once; nothing to wait for.
+            child
+                .process
+                .wait()
+                .await
+                .map(|_| None)
+                .map_err(|e| e.to_string())
+        } else {
+            tokio::select! {
+                status = child.process.wait() => status.map(|s| s.code()).map_err(|e| e.to_string()),
+                () = stop.notified() => {
+                    let _ = child.process.kill().await;
+                    Err("stopped".to_string())
+                }
+            }
+        };
+        for task in child.readers.drain(..) {
+            let _ = task.await;
+        }
+        self.live.lock().unwrap().remove(&id);
+        let Ok(mut run) = self.get(&id) else { return };
+        run.finished_at = Some(now());
+        run.duration_secs = Some(began.elapsed().as_secs());
+        let exit_file = run.dir.join(format!("agent-{id}.exit"));
+        match outcome {
+            Err(e) if e == "stopped" => run.status = RunStatus::Stopped,
+            Err(e) => {
+                run.status = RunStatus::Failed;
+                run.error = Some(e);
+            }
+            Ok(_) if !tracked => run.status = RunStatus::Launched,
+            Ok(code) => {
+                let code = if run.mode == RunMode::Terminal {
+                    std::fs::read_to_string(&exit_file)
+                        .ok()
+                        .and_then(|t| t.trim().parse::<i32>().ok())
+                } else {
+                    code
+                };
+                run.exit_code = code;
+                run.status = match (run.mode, code) {
+                    (_, Some(0)) => RunStatus::Done,
+                    (RunMode::Terminal, None) => RunStatus::Stopped,
+                    _ => RunStatus::Failed,
+                };
+            }
+        }
+        let _ = self.save(&run);
+        self.end_story_session(&run);
+    }
+}
+
+struct Spawned {
+    process: tokio::process::Child,
+    readers: Vec<tokio::task::JoinHandle<()>>,
+}
+
+fn spawn_background(command: &[String], dir: &Path, log: &Path) -> Result<Spawned> {
+    let program = resolve_program(&command[0]);
+    let mut cmd = Command::new(&program);
+    cmd.args(&command[1..])
+        .current_dir(dir)
+        .env("TED_TASK_DIR", dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let mut file = std::fs::File::create(log)?;
+    writeln!(file, "$ {}", command.join(" "))?;
+    let file = Arc::new(Mutex::new(file));
+    let mut process = cmd
+        .spawn()
+        .with_context(|| format!("Cannot start {}", program.display()))?;
+    let mut readers = Vec::new();
+    if let Some(out) = process.stdout.take() {
+        readers.push(pump(out, file.clone()));
+    }
+    if let Some(err) = process.stderr.take() {
+        readers.push(pump(err, file));
+    }
+    Ok(Spawned { process, readers })
+}
+
+fn pump<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
+    reader: R,
+    file: Arc<Mutex<std::fs::File>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(reader).split(b'\n');
+        while let Ok(Some(mut line)) = lines.next_segment().await {
+            line.push(b'\n');
+            let mut f = file.lock().unwrap();
+            let _ = f.write_all(&line);
+            let _ = f.flush();
+        }
+    })
+}
+
+fn spawn_terminal(
+    config: &AgentConfig,
+    command: &[String],
+    dir: &Path,
+    id: &str,
+) -> Result<Spawned> {
+    let windows = cfg!(windows);
+    let script = dir.join(format!("agent-{id}.{}", if windows { "cmd" } else { "sh" }));
+    let exit_file = dir.join(format!("agent-{id}.exit"));
+    let mut resolved = command.to_vec();
+    resolved[0] = resolve_program(&command[0]).to_string_lossy().into_owned();
+    std::fs::write(
+        &script,
+        terminal_script(windows, dir, &resolved, &exit_file),
+    )?;
+    let mut cmd;
+    if !config.terminal.is_empty() {
+        let args: Vec<String> = config
+            .terminal
+            .iter()
+            .map(|a| {
+                a.replace("{dir}", &dir.to_string_lossy())
+                    .replace("{script}", &script.to_string_lossy())
+            })
+            .collect();
+        cmd = Command::new(resolve_program(&args[0]));
+        cmd.args(&args[1..]);
+    } else if windows {
+        cmd = Command::new("cmd");
+        #[cfg(windows)]
+        cmd.raw_arg(format!(
+            "/c start \"ted agent\" /wait cmd /k \"\"{}\"\"",
+            script.display()
+        ));
+    } else if cfg!(target_os = "macos") {
+        make_executable(&script);
+        cmd = Command::new("open");
+        cmd.arg("-W").arg("-a").arg("Terminal").arg(&script);
+    } else {
+        cmd = Command::new("x-terminal-emulator");
+        cmd.arg("-e").arg("sh").arg(&script);
+    }
+    cmd.current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(false);
+    let process = cmd
+        .spawn()
+        .context("Cannot open a terminal window (set [agent] terminal in ted.toml)")?;
+    Ok(Spawned {
+        process,
+        readers: Vec::new(),
+    })
+}
+
+#[cfg(unix)]
+fn make_executable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+}
+
+#[cfg(not(unix))]
+fn make_executable(_: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn story_is_found_from_the_work_request_folder() {
+        let dir = Path::new("/s/work/ABC-12/request");
+        assert_eq!(story_of(dir).as_deref(), Some("ABC-12"));
+        assert_eq!(story_of(Path::new("/s/review-tasks/x")), None);
+        assert_eq!(story_of(Path::new("/s/other/ABC-12/request")), None);
+    }
+
+    #[test]
+    fn placeholders_are_replaced() {
+        let dir = Path::new("/s/review-tasks/r1");
+        assert_eq!(
+            expand("{task}", dir, "r1"),
+            dir.join("TASK.md").to_string_lossy()
+        );
+        assert_eq!(
+            expand("run {run} in {dir}", dir, "r1"),
+            format!("run r1 in {}", dir.display())
+        );
+    }
+
+    #[test]
+    fn label_defaults_to_program_name() {
+        let c = AgentConfig {
+            command: vec!["/usr/bin/copilot".into(), "-p".into()],
+            ..Default::default()
+        };
+        assert_eq!(c.label(), "copilot");
+    }
+
+    #[test]
+    fn scripts_quote_arguments() {
+        let cmd = vec!["copilot".to_string(), "-p".into(), "say \"hi\" 50%".into()];
+        let win = terminal_script(true, Path::new("C:\\t"), &cmd, Path::new("C:\\t\\x.exit"));
+        assert!(
+            win.contains("call \"copilot\" \"-p\" \"say \\\"hi\\\" 50%%\""),
+            "{win}"
+        );
+        assert!(win.contains("\r\n"));
+        let sh = terminal_script(false, Path::new("/t"), &cmd, Path::new("/t/x.exit"));
+        assert!(sh.contains("'copilot' '-p' 'say \"hi\" 50%'"), "{sh}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_run_streams_log_and_records_exit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("work/ABC-1/request");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("TASK.md"), "x").unwrap();
+        let launcher = Arc::new(Launcher::new(tmp.path()));
+        let config = AgentConfig {
+            command: vec![
+                "sh".into(),
+                "-c".into(),
+                "echo merhaba; echo err >&2; exit 3".into(),
+            ],
+            ..Default::default()
+        };
+        let run = launcher.start(&config, &dir, None).unwrap();
+        assert_eq!(run.story.as_deref(), Some("ABC-1"));
+        let mut done = launcher.get(&run.id).unwrap();
+        for _ in 0..100 {
+            if done.status != RunStatus::Running {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            done = launcher.get(&run.id).unwrap();
+        }
+        assert_eq!(done.status, RunStatus::Failed);
+        assert_eq!(done.exit_code, Some(3));
+        let (log, next) = launcher.read_log(&run.id, 0).unwrap();
+        assert!(log.contains("merhaba") && log.contains("err"), "{log}");
+        assert_eq!(launcher.read_log(&run.id, next).unwrap().0, "");
+        let work = work::Store::new(tmp.path()).load("ABC-1").unwrap();
+        assert_eq!(work.sessions.len(), 1);
+        assert!(work.sessions[0].ended_at.is_some());
+        assert_eq!(launcher.list().unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_kills_the_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("t");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("TASK.md"), "x").unwrap();
+        let launcher = Arc::new(Launcher::new(tmp.path()));
+        let config = AgentConfig {
+            command: vec!["sleep".into(), "30".into()],
+            ..Default::default()
+        };
+        let run = launcher.start(&config, &dir, None).unwrap();
+        launcher.stop(&run.id).unwrap();
+        for _ in 0..100 {
+            if launcher.get(&run.id).unwrap().status != RunStatus::Running {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(launcher.get(&run.id).unwrap().status, RunStatus::Stopped);
+    }
+}

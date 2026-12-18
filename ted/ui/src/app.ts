@@ -3032,14 +3032,31 @@ async function drawDrafts(base: string, d: PrDetail, box: HTMLElement): Promise<
   const taskBox = h("div", { class: "small" });
   const showTask = (t: ReviewTask | null) => {
     if (!t) return taskBox.replaceChildren();
+    taskDir = t.dir;
+    drawAgentButtons();
     const waiting = t.status === "waiting";
     taskBox.replaceChildren(
       h("p", { class: waiting ? "warn" : "muted", textContent: waiting ? "Ajan sonucu bekleniyor. Harici ajan TASK.md'yi okuyup result.json yazar ve `ted review submit` çalıştırır." : `Son istek tamamlandı (${t.drafts} taslak).` }),
       h("p", { class: "mono", textContent: t.dir }),
       ...(waiting ? [h("p", { class: "mono", textContent: `ted review submit ${t.id}` })] : []),
+      taskButtons,
+      agentBox,
       ...t.last_errors.map((e) => h("p", { class: "error", textContent: e })),
     );
   };
+  const agentBox = h("div");
+  let agentOn = false;
+  const showRun = (run: AgentRun) => agentBox.replaceChildren(agentRunView(run));
+  const agentBtns = (dir: string) => agentButtons(dir, agentOn, showRun, (e) => showError(msg, e));
+  const taskButtons = h("span", { class: "bar" });
+  let taskDir = "";
+  const drawAgentButtons = () => taskButtons.replaceChildren(...(taskDir ? agentBtns(taskDir) : []));
+  void api<AgentState>("/agent").then((a) => {
+    agentOn = a.enabled;
+    drawAgentButtons();
+    const last = a.runs.find((r) => r.dir === taskDir);
+    if (last) showRun(last);
+  }, () => undefined);
   const gen = h("button", { type: "button", textContent: "Taslak iste" });
   gen.title = "ted yapay zekayı çağırmaz; ajan için görev dosyaları yazar. Sonucu harici ajan gönderir.";
   gen.addEventListener("click", async () => {
@@ -3113,6 +3130,132 @@ async function drawDrafts(base: string, d: PrDetail, box: HTMLElement): Promise<
   });
   draw();
   box.replaceChildren(h("div", { class: "bar" }, gen, refresh, h("span", { class: "muted small", textContent: "Yalnız seçtiklerin yayınlanır; düzenlemeler kaydedilir." })), taskBox, list, h("div", { class: "bar" }, h("span", { class: "grow" }), publish), msg);
+}
+
+// ---------- Agent launcher ----------
+// Runs the person's own `[agent] command` in a task folder (ted never calls a model itself) and
+// shows what started when, with live output. "Terminalde aç" opens a visible window instead.
+
+type AgentRun = {
+  id: string; name: string; mode: "background" | "terminal"; dir: string; command: string[];
+  status: "running" | "done" | "failed" | "stopped" | "launched";
+  exit_code: number | null; started_at: string; finished_at: string | null; duration_secs: number | null;
+  log: string; story: string | null; error: string | null;
+};
+type AgentState = { enabled: boolean; command: string[]; mode: string; auto_run: boolean; runs: AgentRun[] };
+
+const RUN_STATUS: Record<AgentRun["status"], [string, string]> = {
+  running: ["çalışıyor", "indeterminate"], done: ["bitti", "done"], failed: ["hata", "failed"], stopped: ["durduruldu", ""], launched: ["terminal açıldı", ""],
+};
+
+function runSummary(r: AgentRun): string {
+  const secs = r.duration_secs ?? (r.status === "running" ? Math.max(0, Math.round((Date.now() - new Date(r.started_at).getTime()) / 1000)) : null);
+  const dur = secs === null ? "" : secs >= 60 ? ` · ${Math.floor(secs / 60)} dk ${secs % 60} sn` : ` · ${secs} sn`;
+  const code = r.exit_code === null ? "" : ` · çıkış ${r.exit_code}`;
+  return `${r.started_at.slice(0, 16).replace("T", " ")}${dur}${code} · ${r.mode === "terminal" ? "terminal" : "arka plan"}`;
+}
+
+/// Starts the configured command in a task folder; `onStarted` gets the new run.
+function agentButtons(dir: string, enabled: boolean, onStarted: (run: AgentRun) => void, onError: (e: unknown) => void): HTMLElement[] {
+  const start = async (mode?: "terminal") => {
+    try {
+      onStarted(await api<AgentRun>("/agent/runs", { method: "POST", body: JSON.stringify({ dir, mode }) }));
+    } catch (e) {
+      onError(e);
+    }
+  };
+  const run = h("button", { type: "button", textContent: "Ajanı başlat", disabled: !enabled });
+  const term = h("button", { type: "button", textContent: "Terminalde aç", disabled: !enabled });
+  const hint = enabled ? "ted.toml [agent] command komutunu görev klasöründe çalıştırır." : "ted.toml içinde [agent] command ayarlanmamış.";
+  run.title = hint;
+  term.title = `${hint} Görünür bir terminal penceresi açar; ajanla etkileşebilirsin.`;
+  run.addEventListener("click", () => void start());
+  term.addEventListener("click", () => void start("terminal"));
+  return [run, term];
+}
+
+/// One run: status line, stop button and the output, refreshed while it runs.
+function agentRunView(initial: AgentRun, onChange?: () => void): HTMLElement {
+  const box = h("div", { class: "agentrun" });
+  const head = h("div", { class: "meta" });
+  const cmd = h("p", { class: "mono small", textContent: initial.command.join(" ") });
+  const out = h("pre", { class: "mono agentlog" });
+  const stop = h("button", { type: "button", textContent: "Durdur" });
+  const note = h("p", { class: "muted small" });
+  let run = initial;
+  let offset = 0;
+  let timer: number | undefined;
+  const paint = () => {
+    const [label, kind] = RUN_STATUS[run.status];
+    head.replaceChildren(h("strong", { textContent: run.name }), pill(label, kind), h("span", { class: "muted", textContent: runSummary(run) }), ...(run.story ? [h("span", { class: "muted", textContent: run.story })] : []), ...(run.status === "running" ? [stop] : []));
+    note.textContent = run.error ?? (run.mode === "terminal" ? "Çıktı terminal penceresinde; pencere kapanınca sonuç buraya yazılır." : "");
+  };
+  const poll = async () => {
+    if (!document.contains(box)) return;
+    try {
+      const r = await api<{ run: AgentRun; text: string; next: number }>(`/agent/runs/${encodeURIComponent(run.id)}/log?from=${offset}`);
+      const wasRunning = run.status === "running";
+      run = r.run;
+      if (r.text) {
+        const atEnd = out.scrollTop + out.clientHeight >= out.scrollHeight - 20;
+        out.textContent += r.text;
+        if (atEnd) out.scrollTop = out.scrollHeight;
+      }
+      offset = r.next;
+      paint();
+      if (wasRunning && run.status !== "running") onChange?.();
+    } catch (e) {
+      note.textContent = e instanceof Error ? e.message : String(e);
+    }
+    if (run.status === "running") timer = window.setTimeout(() => void poll(), 1000);
+  };
+  stop.addEventListener("click", () => {
+    stop.disabled = true;
+    api(`/agent/runs/${encodeURIComponent(run.id)}/stop`, { method: "POST" }).catch((e) => (note.textContent = String(e)));
+  });
+  paint();
+  box.replaceChildren(head, cmd, note, ...(initial.mode === "background" ? [out] : []));
+  void poll();
+  box.addEventListener("remove", () => window.clearTimeout(timer));
+  return box;
+}
+
+async function renderAgents(): Promise<void> {
+  const body = h("div", { class: "agents" }, h("p", { class: "muted", textContent: "Yükleniyor…" }));
+  view.replaceChildren(body);
+  try {
+    const st = await api<AgentState>("/agent");
+    const list = h("div", { class: "list" });
+    const draw = (runs: AgentRun[], open?: string) => {
+      list.replaceChildren(
+        ...(runs.length
+          ? runs.map((r, i) => {
+              const d = h("details", {}, h("summary", {}, `${r.name} · ${r.dir.split(/[\\/]/).slice(-2).join("/")} · `, pill(RUN_STATUS[r.status][0], RUN_STATUS[r.status][1]), ` ${runSummary(r)}`));
+              d.open = r.id === open || (!open && i === 0 && r.status === "running");
+              let filled = false;
+              const fill = () => {
+                if (filled || !d.open) return;
+                filled = true;
+                d.append(h("p", { class: "mono small", textContent: r.dir }), agentRunView(r));
+              };
+              d.addEventListener("toggle", fill);
+              fill();
+              return d;
+            })
+          : [h("p", { class: "muted pad", textContent: "Henüz ajan çalıştırılmadı. Görev klasörü yazılınca (Taslak iste, ted work prepare) buradan veya `ted agent run <klasör>` ile başlatılır." })]),
+      );
+    };
+    const reload = async (open?: string) => draw((await api<AgentState>("/agent")).runs, open);
+    const refresh = h("button", { type: "button", textContent: "Yenile" });
+    refresh.addEventListener("click", () => void reload());
+    body.replaceChildren(
+      h("div", { class: "bar" }, h("span", { class: "muted small", textContent: st.enabled ? `Komut: ${st.command.join(" ")} · mod: ${st.mode === "terminal" ? "terminal" : "arka plan"}${st.auto_run ? " · otomatik başlat" : ""}` : "Ajan başlatıcı kapalı. ted.toml içinde [agent] command = [\"copilot\", \"-p\", \"...\"] ayarla (ted.example.toml'a bakın)." }), h("span", { class: "grow" }), refresh),
+      list,
+    );
+    draw(st.runs);
+  } catch (error) {
+    showError(body, error);
+  }
 }
 
 // ---------- Deploy ----------
@@ -3452,7 +3595,7 @@ async function renderJenkins(): Promise<void> {
 
 function show(name: string): void {
   document.querySelectorAll<HTMLButtonElement>("button.tab").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
-  const views: Record<string, () => Promise<void>> = { deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, trace: renderTrace, analyzer: renderAnalyzer, compare: renderCompare, prs: renderPrs, config: renderConfig };
+  const views: Record<string, () => Promise<void>> = { deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, trace: renderTrace, analyzer: renderAnalyzer, compare: renderCompare, prs: renderPrs, agents: renderAgents, config: renderConfig };
   void (views[name] ?? renderIssues)();
 }
 

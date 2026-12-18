@@ -1,3 +1,4 @@
+pub mod agent_run;
 pub mod analyzer;
 pub mod compare;
 pub mod config;
