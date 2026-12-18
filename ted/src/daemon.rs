@@ -463,6 +463,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/settings", get(get_settings).put(put_settings))
         .route("/config", get(get_config).put(put_config))
         .route("/config/validate", post(validate_config))
+        .route("/config/fields", post(config_fields))
+        .route("/config/apply", post(config_apply))
         .route("/support/bundle", post(support_bundle))
         .route("/deploy", get(deploy_state))
         .route("/deploy/refresh", post(deploy_refresh))
@@ -508,6 +510,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/prs", get(list_prs))
         .route("/prs/{project}/{repo}/{id}", get(pr_detail))
         .route("/prs/{project}/{repo}/{id}/diff", get(pr_diff))
+        .route("/prs-diff-filter", get(pr_diff_filter))
         .route(
             "/prs/{project}/{repo}/{id}/drafts",
             get(pr_drafts).put(save_pr_drafts),
@@ -663,6 +666,26 @@ struct ConfigBody {
     text: String,
     #[serde(default)]
     restart: bool,
+}
+
+async fn config_fields(Json(body): Json<ConfigBody>) -> Response {
+    match crate::config_edit::fields(&body.text) {
+        Ok(fields) => Json(json!({ "fields": fields })).into_response(),
+        Err(err) => error(StatusCode::UNPROCESSABLE_ENTITY, &format!("{err:#}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct ConfigChanges {
+    text: String,
+    changes: Vec<crate::config_edit::Change>,
+}
+
+async fn config_apply(Json(body): Json<ConfigChanges>) -> Response {
+    match crate::config_edit::apply(&body.text, &body.changes) {
+        Ok(text) => Json(json!({ "text": text })).into_response(),
+        Err(err) => error(StatusCode::UNPROCESSABLE_ENTITY, &format!("{err:#}")),
+    }
 }
 
 async fn validate_config(Json(body): Json<ConfigBody>) -> Response {
@@ -1061,6 +1084,10 @@ async fn pr_detail(
         Ok(d) => Json(d).into_response(),
         Err(err) => failure(err),
     }
+}
+
+async fn pr_diff_filter(State(app): State<Arc<App>>) -> Response {
+    Json(json!({ "pattern": app.config.prs.diff_hide_pattern })).into_response()
 }
 
 async fn pr_diff(

@@ -10,6 +10,42 @@ use serde_json::{Value, json};
 
 pub const LIST_FIELDS: &str = "summary,status,issuetype,parent,priority,updated";
 
+/// The sprint a task is in, with its end time (`end` is Jira's timestamp, empty if unknown).
+#[derive(Debug, Clone, Serialize, PartialEq, Default)]
+pub struct Sprint {
+    pub name: String,
+    pub state: String,
+    pub end: String,
+}
+
+/// Reads the sprint field: Jira Cloud gives objects, Jira Server gives
+/// `...Sprint@1[id=1,state=ACTIVE,name=S1,endDate=2026-12-20T10:00:00.000Z,...]` strings.
+/// The active sprint wins; otherwise the last one listed.
+pub fn sprint_from(value: &Value) -> Option<Sprint> {
+    let parse = |v: &Value| -> Option<Sprint> {
+        if v.is_object() {
+            return Some(Sprint {
+                name: text(&v["name"]),
+                state: text(&v["state"]).to_uppercase(),
+                end: text(&v["endDate"]),
+            });
+        }
+        let raw = v.as_str()?;
+        let inner = raw.split_once('[').map_or(raw, |(_, rest)| rest.trim_end_matches(']'));
+        let pick = |name: &str| {
+            inner
+                .split(',')
+                .find_map(|kv| kv.trim().strip_prefix(&format!("{name}=")))
+                .filter(|v| *v != "<null>")
+                .unwrap_or_default()
+                .to_string()
+        };
+        Some(Sprint { name: pick("name"), state: pick("state").to_uppercase(), end: pick("endDate") })
+    };
+    let all: Vec<Sprint> = value.as_array()?.iter().filter_map(parse).collect();
+    all.iter().find(|s| s.state == "ACTIVE").or(all.last()).cloned()
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct MainTask {
     pub key: String,
@@ -22,6 +58,8 @@ pub struct MainTask {
     pub updated: String,
     /// The user's own sub-tasks under this main task, in Jira's order.
     pub children: Vec<Child>,
+    /// Current sprint (configurable Jira field, see `[jira] sprint_field`).
+    pub sprint: Option<Sprint>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -35,7 +73,7 @@ fn text(value: &Value) -> String {
     value.as_str().unwrap_or_default().to_string()
 }
 
-fn task_from(key: &str, fields: &Value) -> MainTask {
+fn task_from(key: &str, fields: &Value, sprint_field: &str) -> MainTask {
     MainTask {
         key: key.to_string(),
         summary: text(&fields["summary"]),
@@ -45,6 +83,7 @@ fn task_from(key: &str, fields: &Value) -> MainTask {
         priority: text(&fields["priority"]["name"]),
         updated: text(&fields["updated"]),
         children: Vec::new(),
+        sprint: if sprint_field.is_empty() { None } else { sprint_from(&fields[sprint_field]) },
     }
 }
 
@@ -68,11 +107,14 @@ fn merge(task: &mut MainTask, full: MainTask) {
             *slot = value;
         }
     }
+    if task.sprint.is_none() {
+        task.sprint = full.sprint;
+    }
     touch(task, &full.updated);
 }
 
 /// Folds a Jira search result into main tasks, keeping the search order.
-pub fn main_tasks(search: &Value) -> Vec<MainTask> {
+pub fn main_tasks(search: &Value, sprint_field: &str) -> Vec<MainTask> {
     let mut tasks: Vec<MainTask> = Vec::new();
     for issue in search["issues"].as_array().into_iter().flatten() {
         let Some(key) = issue["key"].as_str() else {
@@ -86,7 +128,7 @@ pub fn main_tasks(search: &Value) -> Vec<MainTask> {
                 let index = match tasks.iter().position(|t| t.key == parent_key) {
                     Some(index) => index,
                     None => {
-                        tasks.push(task_from(parent_key, &parent["fields"]));
+                        tasks.push(task_from(parent_key, &parent["fields"], sprint_field));
                         tasks.len() - 1
                     }
                 };
@@ -94,6 +136,9 @@ pub fn main_tasks(search: &Value) -> Vec<MainTask> {
                     &mut tasks[index],
                     fields["updated"].as_str().unwrap_or_default(),
                 );
+                if tasks[index].sprint.is_none() && !sprint_field.is_empty() {
+                    tasks[index].sprint = sprint_from(&fields[sprint_field]);
+                }
                 tasks[index].children.push(Child {
                     key: key.to_string(),
                     summary: text(&fields["summary"]),
@@ -101,8 +146,8 @@ pub fn main_tasks(search: &Value) -> Vec<MainTask> {
                 });
             }
             None => match tasks.iter_mut().find(|t| t.key == key) {
-                Some(existing) => merge(existing, task_from(key, fields)),
-                None => tasks.push(task_from(key, fields)),
+                Some(existing) => merge(existing, task_from(key, fields, sprint_field)),
+                None => tasks.push(task_from(key, fields, sprint_field)),
             },
         }
     }
@@ -110,14 +155,19 @@ pub fn main_tasks(search: &Value) -> Vec<MainTask> {
 }
 
 pub async fn list(bridge: &RadarBridge<'_>, cfg: &JiraListConfig) -> Result<Vec<MainTask>> {
+    let fields = if cfg.sprint_field.is_empty() {
+        LIST_FIELDS.to_string()
+    } else {
+        format!("{LIST_FIELDS},{}", cfg.sprint_field)
+    };
     let data = bridge
         .read(ReadRequest::JiraSearch {
             jql: &cfg.jql,
-            fields: LIST_FIELDS,
+            fields: &fields,
             limit: cfg.limit,
         })
         .await?;
-    Ok(main_tasks(&data))
+    Ok(main_tasks(&data, &cfg.sprint_field))
 }
 
 /// Details of one issue, trimmed to what the UI shows.
@@ -327,7 +377,7 @@ mod tests {
             { "key": "P-10", "fields": { "summary": "Checkout", "issuetype": { "name": "Story" },
                 "updated": "2026-12-14T09:00:00.000+0300" } }
         ]});
-        let tasks = main_tasks(&search);
+        let tasks = main_tasks(&search, "customfield_10020");
         assert_eq!(tasks.len(), 2);
         assert_eq!(tasks[0].key, "P-10");
         assert_eq!(tasks[0].status, "Development");
@@ -350,7 +400,7 @@ mod tests {
                 "status": { "name": "Open", "statusCategory": { "key": "new" } },
                 "updated": "2026-12-01T10:00:00.000+0300" } }
         ]});
-        let tasks = main_tasks(&search);
+        let tasks = main_tasks(&search, "customfield_10020");
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].issue_type, "Bug");
         assert_eq!(tasks[0].status_category, "new");
@@ -393,5 +443,15 @@ mod tests {
         assert_eq!(out["parent"]["status"], "Development");
         assert_eq!(out["subtasks"][0]["status"], "Done");
         assert_eq!(out["comments"][0]["body"], "new");
+    }
+
+    #[test]
+    fn sprint_is_read_from_cloud_objects_and_server_strings() {
+        let cloud = json!([{"name": "S1", "state": "closed", "endDate": "2026-12-01"}, {"name": "S2", "state": "active", "endDate": "2026-12-20T10:00:00.000Z"}]);
+        let got = sprint_from(&cloud).unwrap();
+        assert_eq!((got.name.as_str(), got.state.as_str()), ("S2", "ACTIVE"));
+        let server = json!(["com.atlassian.greenhopper.service.sprint.Sprint@1[id=3,state=ACTIVE,name=Sprint 9,startDate=a,endDate=2026-12-20T10:00:00.000Z,completeDate=<null>]"]);
+        let got = sprint_from(&server).unwrap();
+        assert_eq!((got.name.as_str(), got.end.as_str()), ("Sprint 9", "2026-12-20T10:00:00.000Z"));
     }
 }
