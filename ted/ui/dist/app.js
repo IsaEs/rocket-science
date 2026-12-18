@@ -1371,6 +1371,90 @@ function fileBox(f, side, d, panel) {
             ok.addEventListener("click", () => void act({ action: "branch", branch: name.value.trim() }, ok));
             box.append(h("p", { class: "muted small", textContent: `Şu anki commit'ten (${st.branch ?? "detached"}) yeni branch açılır; değişiklikler yeni branch'e taşınır.` }), h("div", { class: "bar" }, name, cancel, ok));
         }
+        else if (kind === "stash") {
+            const checks = st.changes.map(([code, path]) => {
+                const c = h("input", { type: "checkbox", checked: true });
+                c.dataset.path = path;
+                return h("label", { class: "mono small" }, c, ` ${code} ${path}`);
+            });
+            const msg = h("input", { class: "grow", placeholder: "Stash mesajı (isteğe bağlı)" });
+            ok.textContent = "Stash'le";
+            ok.disabled = st.changes.length === 0 || st.conflicts;
+            ok.addEventListener("click", () => {
+                const picked = checks.map((l) => l.querySelector("input")).filter((c) => c.checked).map((c) => c.dataset.path ?? "");
+                void act({ action: "stash", message: msg.value, files: picked.length === checks.length ? [] : picked }, ok);
+            });
+            const list = st.stashes.map((x) => {
+                const apply = h("button", { type: "button", class: "small-btn", textContent: "Uygula", title: "Stash'i uygular, stash saklanır" });
+                const pop = h("button", { type: "button", class: "small-btn", textContent: "Uygula ve sil", title: "Temiz uygulanırsa stash silinir; conflict olursa saklanır" });
+                const drop = h("button", { type: "button", class: "small-btn", textContent: "Sil" });
+                apply.addEventListener("click", () => void act({ action: "stashapply", index: x.index, pop: false }, apply));
+                pop.addEventListener("click", () => void act({ action: "stashapply", index: x.index, pop: true }, pop));
+                let armed = false;
+                drop.addEventListener("click", () => {
+                    if (!armed) {
+                        armed = true;
+                        drop.textContent = "Emin misin?";
+                        return;
+                    }
+                    void act({ action: "stashdrop", index: x.index }, drop);
+                });
+                return h("div", { class: "bar" }, h("span", { class: "mono small grow", textContent: `stash@{${x.index}} ${x.message}` }), apply, pop, drop);
+            });
+            box.append(...compact([
+                st.conflicts && h("p", { class: "error", textContent: "Çözülmemiş conflict var; önce çözün." }),
+                st.changes.length === 0 && h("p", { class: "muted", textContent: "Stash'lenecek değişiklik yok." }),
+                h("div", { class: "checks" }, ...checks),
+                h("div", { class: "bar" }, msg, cancel, ok),
+                h("h4", { textContent: `Stash'ler (${st.stashes.length})` }),
+                st.stashes.length === 0 && h("p", { class: "muted", textContent: "Stash yok." }),
+                h("p", { class: "muted small", textContent: "Takipsiz dosyalar da stash'lenir. Uygulama conflict çıkarırsa stash silinmez; Conflict düğmesinden çözün." }),
+            ]), ...list);
+        }
+        else if (kind === "conflicts") {
+            const area = h("div");
+            const label = "Gelen";
+            const openFile = async (file) => {
+                area.replaceChildren(h("p", { class: "muted", textContent: "Okunuyor…" }));
+                let v;
+                try {
+                    v = await api(`${base}/conflict?file=${encodeURIComponent(file)}`);
+                }
+                catch (error) {
+                    showError(area, error);
+                    return;
+                }
+                const picks = [];
+                const parts = v.segments.map((seg) => {
+                    if (seg.kind === "text")
+                        return h("pre", { class: "mono small muted", textContent: seg.lines.join("\n") });
+                    const idx = picks.length;
+                    picks.push("ours");
+                    const radios = [["ours", "Bizim"], ["theirs", label], ["both", "İkisi (bizim, gelen)"], ["bothreversed", "İkisi (gelen, bizim)"], ["neither", "Hiçbiri"]].map(([val, text]) => {
+                        const r = h("input", { type: "radio", name: `blk-${file}-${idx}`, checked: val === "ours" });
+                        r.addEventListener("change", () => (picks[idx] = val));
+                        return h("label", { class: "small" }, r, ` ${text} `);
+                    });
+                    return h("div", { class: "panel" }, h("div", { class: "split" }, h("div", {}, h("b", { textContent: "Bizim (mevcut)" }), h("pre", { class: "mono small d-removed", textContent: seg.ours.join("\n") || "(boş)" })), h("div", {}, h("b", { textContent: label }), h("pre", { class: "mono small d-added", textContent: seg.theirs.join("\n") || "(boş)" }))), h("div", { class: "bar" }, ...radios));
+                });
+                const save = h("button", { type: "button", class: "primary", textContent: "Çözümü kaydet" });
+                save.addEventListener("click", () => void act({ action: "resolveblocks", file, choices: picks }, save));
+                area.replaceChildren(h("h4", { class: "mono", textContent: file }), ...parts, h("div", { class: "bar" }, h("span", { class: "grow" }), save));
+            };
+            const rows = st.conflict_files.map((file) => {
+                const mine = h("button", { type: "button", class: "small-btn", textContent: "Hepsi bizim" });
+                const theirs = h("button", { type: "button", class: "small-btn", textContent: `Hepsi ${label.toLowerCase()}` });
+                const blocks = h("button", { type: "button", class: "small-btn", textContent: "Blokları çöz" });
+                mine.addEventListener("click", () => void act({ action: "resolvefile", file, take: "ours" }, mine));
+                theirs.addEventListener("click", () => void act({ action: "resolvefile", file, take: "theirs" }, theirs));
+                blocks.addEventListener("click", () => void openFile(file));
+                return h("div", { class: "bar" }, h("span", { class: "mono small grow", textContent: file }), blocks, mine, theirs);
+            });
+            box.append(...compact([
+                st.operation && h("p", { class: "warn", textContent: `Devam eden işlem: ${st.operation}` }),
+                rows.length === 0 && h("p", { class: "muted", textContent: "Çözülmemiş conflict yok." }),
+            ]), ...rows, area, h("p", { class: "muted small", textContent: "Çözülen dosya git'e eklenir ama commitlenmez; Commit düğmesiyle commitleyin. Gizli değerler maskeli gösterilir ve dosyadan olduğu gibi alınır." }), h("div", { class: "bar" }, cancel));
+        }
         else {
             const rel = (f.path ?? "").replace(/\\/g, "/");
             const checks = st.changes.map(([code, path]) => {
@@ -1403,6 +1487,8 @@ function fileBox(f, side, d, panel) {
             ["Fetch", (b) => void act({ action: "fetch" }, b)],
             ["Branch değiştir", () => void dialog("checkout")],
             ["Branch aç", () => void dialog("branch")],
+            ["Stash", () => void dialog("stash")],
+            ["Conflict", () => void dialog("conflicts")],
             ["Commit", () => void dialog("commit")],
         ].map(([label, fn]) => {
             const b = h("button", { type: "button", class: "small-btn", textContent: label });
@@ -1932,7 +2018,9 @@ async function drawHistory(body) {
     }
     const message = h("div");
     body.replaceChildren(message, h("table", {}, h("thead", {}, h("tr", {}, ...["Zaman", "Servis", "Yön", "Anahtarlar", "Dosya", ""].map((t) => h("th", { textContent: t })))), h("tbody", {}, ...list.map((e) => {
-        const undo = h("button", { type: "button", textContent: e.undone ? "Geri alındı" : "Geri al", disabled: e.undone });
+        // Writes to one file are undone newest first.
+        const newer = list.some((x) => x.file === e.file && !x.undone && x.id !== e.id && x.at > e.at);
+        const undo = h("button", { type: "button", textContent: e.undone ? "Geri alındı" : "Geri al", disabled: e.undone || newer, title: newer ? "Bu dosyada daha yeni bir işlem var; önce onu geri alın" : "" });
         undo.addEventListener("click", async () => {
             undo.disabled = true;
             try {
@@ -1942,10 +2030,11 @@ async function drawHistory(body) {
             }
             catch (error) {
                 showError(message, error);
+                message.scrollIntoView({ block: "center" });
                 undo.disabled = false;
             }
         });
-        return h("tr", { class: e.undone ? "muted" : "" }, h("td", { class: "nowrap", textContent: e.at.slice(0, 19).replace("T", " ") }), h("td", { textContent: e.service }), h("td", { class: "nowrap", textContent: `${envLabel(cmp.overview, e.from)} → ${envLabel(cmp.overview, e.to)}` }), h("td", {}, ...e.keys.map((k) => h("div", { class: "mono small", textContent: `${k.action === "deleted" ? "− " : ""}${k.key}${k.edited ? " (düzenlendi)" : ""}` }))), h("td", { class: "mono small path", textContent: e.file, title: e.file }), h("td", {}, undo));
+        return h("tr", { class: e.undone ? "muted" : "" }, h("td", { class: "nowrap", textContent: e.at.slice(0, 19).replace("T", " ") }), h("td", { textContent: e.service }), h("td", { class: "nowrap", textContent: `${envLabel(cmp.overview, e.from)} → ${envLabel(cmp.overview, e.to)}` }), h("td", {}, ...(e.keys.length ? e.keys.map((k) => h("div", { class: "mono small", textContent: `${k.action === "deleted" ? "− " : ""}${k.key}${k.edited ? " (düzenlendi)" : ""}` })) : [h("div", { class: "muted small", textContent: "satır görünümünden kayıt" })])), h("td", { class: "mono small path", textContent: e.file, title: e.file }), h("td", {}, undo));
     }))));
 }
 async function drawExclusions(body) {

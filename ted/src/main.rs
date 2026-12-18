@@ -328,12 +328,76 @@ enum CompareCommand {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Git state of one side's repository: branch, changes, stashes, conflicts.
+    GitState {
+        #[arg(long)]
+        service: String,
+        #[arg(long)]
+        comparison: String,
+        /// `left` or `right`.
+        #[arg(long)]
+        side: String,
+    },
+    /// Stash changes, apply/pop/drop a stash, list and resolve conflicts (no push, no pull).
+    /// Write actions accept --dry-run; output is always JSON.
+    Git {
+        #[arg(long)]
+        service: String,
+        #[arg(long)]
+        comparison: String,
+        #[arg(long)]
+        side: String,
+        #[command(subcommand)]
+        action: CompareGitCommand,
+    },
     /// What a Jira story changed and whether its config keys exist in every environment.
     Story { key: String },
     /// Recent writes.
     History,
     /// Restore the file of a history entry from its backup.
     Undo { id: String },
+}
+
+#[derive(Subcommand)]
+enum CompareGitCommand {
+    /// Stash tracked and untracked changes (all, or only the given files).
+    Stash {
+        #[arg(long, default_value = "")]
+        message: String,
+        #[arg(long)]
+        dry_run: bool,
+        files: Vec<String>,
+    },
+    /// Apply stash@{INDEX}; with --pop it is dropped when it applied cleanly.
+    StashApply {
+        index: usize,
+        #[arg(long)]
+        pop: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Delete stash@{INDEX}.
+    StashDrop {
+        index: usize,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Conflicted files with their blocks (ours = current branch, theirs = incoming; secrets masked).
+    Conflicts {
+        /// Only this file; default: all conflicted files.
+        file: Option<String>,
+    },
+    /// Resolve a conflicted file: --take ours|theirs for the whole file, or --choices with one of
+    /// ours|theirs|both|bothreversed|neither per block (comma separated, in file order).
+    Resolve {
+        file: String,
+        #[arg(long, conflicts_with = "choices")]
+        take: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        choices: Vec<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1514,6 +1578,93 @@ async fn run() -> Result<()> {
                         store.save_exclusions(list)?;
                     }
                     serde_json::json!({ "dry_run": dry_run, "report": report })
+                }
+                CompareCommand::GitState {
+                    service,
+                    comparison,
+                    side,
+                } => {
+                    let file = api::side_path(cfg, &service, &comparison, &side)?;
+                    let root = ted::compare::git::repo_root(&file)?;
+                    serde_json::to_value(ted::compare::git::state(&root).await?)?
+                }
+                CompareCommand::Git {
+                    service,
+                    comparison,
+                    side,
+                    action,
+                } => {
+                    use ted::compare::git::{self, Choice, GitAction, Side};
+                    let file = api::side_path(cfg, &service, &comparison, &side)?;
+                    let root = git::repo_root(&file)?;
+                    let parse_choice = |c: &str| -> Result<Choice> {
+                        serde_json::from_value(serde_json::Value::String(c.to_lowercase()))
+                            .with_context(|| format!("Geçersiz seçim: {c}"))
+                    };
+                    let (request, dry_run) = match action {
+                        CompareGitCommand::Conflicts { file } => {
+                            let current = git::state(&root).await?;
+                            let files = match file {
+                                Some(f) => vec![f],
+                                None => current.conflict_files,
+                            };
+                            let mut views = Vec::new();
+                            for f in files {
+                                let text = git::conflict_text(&root, &f).await?;
+                                views.push(api::conflict_view(cfg, &f, &text, 3)?);
+                            }
+                            println!("{}", serde_json::to_string_pretty(&views)?);
+                            return Ok(());
+                        }
+                        CompareGitCommand::Stash {
+                            message,
+                            dry_run,
+                            files,
+                        } => (GitAction::Stash { message, files }, dry_run),
+                        CompareGitCommand::StashApply {
+                            index,
+                            pop,
+                            dry_run,
+                        } => (GitAction::StashApply { index, pop }, dry_run),
+                        CompareGitCommand::StashDrop { index, dry_run } => {
+                            (GitAction::StashDrop { index }, dry_run)
+                        }
+                        CompareGitCommand::Resolve {
+                            file,
+                            take,
+                            choices,
+                            dry_run,
+                        } => {
+                            let action = match (take.as_deref(), choices.is_empty()) {
+                                (Some("ours"), true) => GitAction::ResolveFile {
+                                    file,
+                                    take: Side::Ours,
+                                },
+                                (Some("theirs"), true) => GitAction::ResolveFile {
+                                    file,
+                                    take: Side::Theirs,
+                                },
+                                (None, false) => GitAction::ResolveBlocks {
+                                    file,
+                                    choices: choices
+                                        .iter()
+                                        .map(|c| parse_choice(c))
+                                        .collect::<Result<_>>()?,
+                                },
+                                _ => bail!(
+                                    "--take ours|theirs veya --choices gerekli (ikisi birden olmaz)"
+                                ),
+                            };
+                            (action, dry_run)
+                        }
+                    };
+                    if dry_run {
+                        git::preview(&root, &request).await?
+                    } else {
+                        let message = git::run(&root, &request).await?;
+                        cache.clear();
+                        serde_json::json!({ "message": message, "state": git::state(&root).await? })
+                    }
                 }
                 CompareCommand::Story { key } => serde_json::to_value(
                     ted::compare::story::check(&RadarBridge::new(&settings.radar, &cwd), cfg, &key)

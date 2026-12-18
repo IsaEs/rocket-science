@@ -255,10 +255,14 @@ impl Store {
     ) -> Result<HistoryEntry> {
         let _guard = self.lock.lock().unwrap();
         let now = chrono::Local::now();
+        // Two writes in the same millisecond (e.g. saving both sides) must not share an id:
+        // the id names the backup file and picks the entry to undo.
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let id = format!(
-            "{}-{:04x}",
+            "{}-{:04x}{:03x}",
             now.format("%Y%m%d-%H%M%S%3f"),
-            std::process::id() & 0xffff
+            std::process::id() & 0xffff,
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0xfff
         );
         let previous = match std::fs::read_to_string(file) {
             Ok(t) => Some(t),
@@ -313,7 +317,21 @@ impl Store {
         }
         let current = std::fs::read_to_string(&entry.file).unwrap_or_default();
         if content_hash(&current) != entry.written_hash {
-            bail!("Dosya bu işlemden sonra değişmiş; geri alma güvenli değil");
+            let file = entry.file.clone();
+            let at = entry.at.clone();
+            let id = entry.id.clone();
+            // Writes to the same file must be undone newest first.
+            let later = history
+                .iter()
+                .filter(|e| e.file == file && !e.undone && e.id != id && e.at > at)
+                .max_by(|a, b| a.at.cmp(&b.at));
+            match later {
+                Some(l) => bail!(
+                    "Bu dosyada daha yeni bir işlem var ({}); önce onu geri alın",
+                    l.at.get(..19).unwrap_or(&l.at).replace('T', " ")
+                ),
+                None => bail!("Dosya ted dışında değişmiş; geri alma güvenli değil"),
+            }
         }
         if entry.created {
             std::fs::remove_file(&entry.file).context("Oluşturulan dosya silinemedi")?;

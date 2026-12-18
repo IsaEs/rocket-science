@@ -537,6 +537,14 @@ pub fn router(app: Arc<App>) -> Router {
             "/compare/git/{service}/{comparison}/{side}",
             get(compare_git_state).post(compare_git_action),
         )
+        .route(
+            "/compare/git/{service}/{comparison}/{side}/conflict",
+            get(compare_git_conflict),
+        )
+        .route(
+            "/compare/git/{service}/{comparison}/{side}/preview",
+            post(compare_git_preview),
+        )
         .route("/compare/story/{key}", get(compare_story))
         .route("/compare/history", get(compare_history))
         .route("/compare/history/{id}/undo", post(compare_undo))
@@ -1378,6 +1386,46 @@ async fn compare_git_state(
     match compare::git::state(&root).await {
         Ok(state) => Json(state).into_response(),
         Err(err) => failure(err),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ConflictQuery {
+    file: String,
+}
+
+async fn compare_git_conflict(
+    State(app): State<Arc<App>>,
+    UrlPath((service, comparison, side)): UrlPath<(String, String, String)>,
+    Query(q): Query<ConflictQuery>,
+) -> Response {
+    let root = match git_root(&app, &service, &comparison, &side) {
+        Ok(root) => root,
+        Err(err) => return error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    };
+    let result = async {
+        let text = compare::git::conflict_text(&root, &q.file).await?;
+        compare::api::conflict_view(&app.config.compare, &q.file, &text, 3)
+    }
+    .await;
+    match result {
+        Ok(view) => Json(view).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
+async fn compare_git_preview(
+    State(app): State<Arc<App>>,
+    UrlPath((service, comparison, side)): UrlPath<(String, String, String)>,
+    Json(action): Json<compare::git::GitAction>,
+) -> Response {
+    let root = match git_root(&app, &service, &comparison, &side) {
+        Ok(root) => root,
+        Err(err) => return error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    };
+    match compare::git::preview(&root, &action).await {
+        Ok(v) => Json(v).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
     }
 }
 
