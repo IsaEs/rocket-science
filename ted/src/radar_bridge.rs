@@ -73,6 +73,23 @@ pub enum ReadRequest<'a> {
     Raw {
         argv: &'a [String],
     },
+    /// Branches of a repository whose name contains `filter`.
+    BitbucketBranches {
+        project: &'a str,
+        repo: &'a str,
+        filter: &'a str,
+    },
+    /// Newest commits reachable from a branch.
+    BitbucketCommits {
+        project: &'a str,
+        repo: &'a str,
+        reference: &'a str,
+        limit: u32,
+    },
+    /// Transitions available on an issue now.
+    JiraTransitions {
+        key: &'a str,
+    },
     /// Graylog relative search (radar `graylog search`).
     GraylogSearch {
         /// radar Graylog environment; empty uses radar's default.
@@ -123,6 +140,23 @@ pub enum WriteRequest<'a> {
         pr: u64,
         user_slug: &'a str,
     },
+    /// Approve a PR through radar's checked approve (`bb approve`): radar first
+    /// verifies state, draft, author, merge conflicts and builds and only then
+    /// approves. Use [`RadarBridge::approve_checked`], which also reads the
+    /// "not approved" report radar returns with exit code 2.
+    BitbucketApproveChecked {
+        project: &'a str,
+        repo: &'a str,
+        pr: u64,
+        /// Empty = the token owner.
+        user_slug: &'a str,
+    },
+    /// Moves an issue through a workflow transition, optionally setting fields.
+    JiraTransition {
+        key: &'a str,
+        transition_id: &'a str,
+        fields: Option<&'a Value>,
+    },
     /// Writes one entry of the local live-versions file shared with pist;
     /// an empty reference removes the service.
     LiveSet {
@@ -130,6 +164,9 @@ pub enum WriteRequest<'a> {
         reference: &'a str,
     },
 }
+
+/// Exit code radar uses for "checks failed, report on stdout" (approve, release-check).
+const NO_GO_EXIT_CODE: i32 = 2;
 
 /// Flags ted passes itself; a workflow may not override them.
 const GLOBAL_FLAGS: &[&str] = &["--json", "--fresh", "--no-daemon", "--profile"];
@@ -236,7 +273,27 @@ impl<'a> RadarBridge<'a> {
         Ok(data)
     }
 
+    /// Radar's checked approve. Returns its report whether or not the PR was
+    /// approved (`approved` = true/false); errors only when radar could not run
+    /// the checks at all.
+    pub async fn approve_checked(&self, request: WriteRequest<'_>) -> Result<Value> {
+        if !matches!(request, WriteRequest::BitbucketApproveChecked { .. }) {
+            bail!("approve_checked only runs a checked approve");
+        }
+        let args = request.args()?;
+        let data = self.exec_allowing(args, &[NO_GO_EXIT_CODE]).await?;
+        if !data.is_object() || !data["approved"].is_boolean() {
+            bail!("Radar returned an invalid approve report");
+        }
+        Ok(data)
+    }
+
     async fn exec(&self, args: Vec<String>) -> Result<Value> {
+        self.exec_allowing(args, &[]).await
+    }
+
+    /// Like `exec`, but a listed non-zero exit code with JSON on stdout is a result.
+    async fn exec_allowing(&self, args: Vec<String>, ok_codes: &[i32]) -> Result<Value> {
         self.config.validate()?;
         let mut command = Command::new(self.config.resolved_executable());
         command.arg("--json").arg("--fresh");
@@ -281,7 +338,7 @@ impl<'a> RadarBridge<'a> {
                 );
             }
         };
-        if !status.success() {
+        if !status.success() && !status.code().is_some_and(|code| ok_codes.contains(&code)) {
             let message = String::from_utf8_lossy(&stderr);
             bail!("Radar exited with {status}: {}", message.trim());
         }
@@ -374,6 +431,59 @@ impl ReadRequest<'_> {
                 Ok(args)
             }
             Self::LiveVersions => Ok(vec!["live".into()]),
+            Self::BitbucketBranches {
+                project,
+                repo,
+                filter,
+            } => {
+                if !valid_identifier(project) || !valid_identifier(repo) || !valid_ref(filter) {
+                    bail!("Invalid Bitbucket project, repository or branch filter");
+                }
+                Ok(vec![
+                    "bb".into(),
+                    "branches".into(),
+                    "--project".into(),
+                    (*project).into(),
+                    "--repo".into(),
+                    (*repo).into(),
+                    "--filter".into(),
+                    (*filter).into(),
+                    "--limit".into(),
+                    "100".into(),
+                ])
+            }
+            Self::BitbucketCommits {
+                project,
+                repo,
+                reference,
+                limit,
+            } => {
+                if !valid_identifier(project)
+                    || !valid_identifier(repo)
+                    || !valid_ref(reference)
+                    || !(1..=100).contains(limit)
+                {
+                    bail!("Invalid Bitbucket project, repository, branch or limit");
+                }
+                Ok(vec![
+                    "bb".into(),
+                    "commits".into(),
+                    "--project".into(),
+                    (*project).into(),
+                    "--repo".into(),
+                    (*repo).into(),
+                    "--ref".into(),
+                    (*reference).into(),
+                    "--limit".into(),
+                    limit.to_string(),
+                ])
+            }
+            Self::JiraTransitions { key } => {
+                if !valid_issue_key(key) {
+                    bail!("Invalid Jira issue key");
+                }
+                Ok(vec!["jira".into(), "transitions".into(), (*key).into()])
+            }
             Self::BitbucketDashboardPrs { role, limit } => {
                 if !matches!(*role, "author" | "reviewer" | "participant")
                     || !(1..=100).contains(limit)
@@ -563,6 +673,16 @@ impl ReadRequest<'_> {
                     bail!("Radar returned an invalid Graylog search result");
                 }
             }
+            Self::BitbucketBranches { .. } | Self::BitbucketCommits { .. } => {
+                if !data["values"].is_array() {
+                    bail!("Radar returned an invalid Bitbucket list");
+                }
+            }
+            Self::JiraTransitions { .. } => {
+                if !data["transitions"].is_array() {
+                    bail!("Radar returned invalid Jira transitions");
+                }
+            }
             Self::LiveVersions => {
                 if !data["services"].is_object() {
                     bail!("Radar returned invalid live versions");
@@ -648,6 +768,60 @@ impl WriteRequest<'_> {
                     "--status".into(),
                     "APPROVED".into(),
                 ])
+            }
+            Self::BitbucketApproveChecked {
+                project,
+                repo,
+                pr,
+                user_slug,
+            } => {
+                if !valid_identifier(project)
+                    || !valid_identifier(repo)
+                    || *pr == 0
+                    || (!user_slug.is_empty() && !valid_identifier(user_slug))
+                {
+                    bail!("Invalid Bitbucket project, repository, PR number or user");
+                }
+                let mut args = vec![
+                    "bb".into(),
+                    "approve".into(),
+                    "--project".into(),
+                    (*project).into(),
+                    "--repo".into(),
+                    (*repo).into(),
+                    "--pr".into(),
+                    pr.to_string(),
+                ];
+                if !user_slug.is_empty() {
+                    args.extend(["--user-slug".into(), (*user_slug).into()]);
+                }
+                Ok(args)
+            }
+            Self::JiraTransition {
+                key,
+                transition_id,
+                fields,
+            } => {
+                if !valid_issue_key(key)
+                    || transition_id.is_empty()
+                    || !transition_id.bytes().all(|b| b.is_ascii_digit())
+                {
+                    bail!("Invalid Jira issue key or transition id");
+                }
+                let mut args = vec![
+                    "jira".into(),
+                    "transition".into(),
+                    "--transition-id".into(),
+                    (*transition_id).into(),
+                ];
+                if let Some(fields) = fields {
+                    if !fields.is_object() {
+                        bail!("Transition fields must be a JSON object");
+                    }
+                    args.push(format!("--fields={fields}"));
+                }
+                args.push((*key).into());
+                Ok(args)
             }
             Self::LiveSet { service, reference } => {
                 if !valid_identifier(service) {

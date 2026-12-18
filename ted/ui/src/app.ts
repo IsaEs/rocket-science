@@ -51,7 +51,7 @@ type Draft = {
   entries: Entry[];
 };
 type Live = { path: string; services: Record<string, string> };
-type Settings = { auto_send: boolean; notify: boolean };
+type Settings = { auto_send: boolean; notify: boolean; pr_gate?: boolean | null; auto_deploy?: boolean };
 type Status = {
   today: string;
   backend: string;
@@ -313,14 +313,14 @@ async function renderWorklog(): Promise<void> {
   const toggles: HTMLElement[] = [];
   if (settings) {
     const toggle = (name: keyof Settings, label: string) => {
-      const box = h("input", { type: "checkbox", checked: settings[name] });
+      const box = h("input", { type: "checkbox", checked: Boolean(settings[name]) });
       box.addEventListener("change", async () => {
         box.disabled = true;
         try {
           Object.assign(settings, await api<Settings>("/settings", { method: "PUT", body: JSON.stringify({ ...settings, [name]: box.checked }) }));
           void refreshStatus();
         } catch (error) {
-          box.checked = settings[name];
+          box.checked = Boolean(settings[name]);
           showError(body, error);
         }
         box.disabled = false;
@@ -1770,6 +1770,123 @@ type DiffLine = { kind: string; text: string; line: number };
 type FileDiff = { path: string; hunks: DiffLine[][] };
 type ReviewDraft = { severity: string; path: string; line: number; text: string; published: boolean };
 type Drafts = { head: string; drafts: ReviewDraft[] };
+type ReviewTask = { id: string; status: "waiting" | "done"; drafts: number; dir: string; last_errors: string[] };
+
+type GateItem = {
+  project: string; repo: string; id: number; title: string; author: string; from: string; to: string; url: string;
+  rule: string | null; status: "approved" | "waiting" | "would_approve" | "review" | "skipped" | "failed"; message: string; approved_at: string | null;
+};
+type GateHistory = { at: string; repo: string; id: number; title: string; to: string; approved: boolean; message: string };
+type Gate = {
+  available: boolean; on: boolean; interval_minutes: number; error: string | null;
+  rules: {
+    id: string; target_pattern: string; source_pattern?: string | null; decision: string;
+    limits?: { max_files?: number | null; max_changed_lines?: number | null } | null;
+    comment?: { author_pattern: string; text_pattern: string } | null;
+  }[];
+  state: { checked_at: string | null; items: GateItem[]; history: GateHistory[] };
+};
+
+const GATE_STATUS: Record<GateItem["status"], [string, string]> = {
+  approved: ["Onaylandı", "done"],
+  waiting: ["Bekliyor", ""],
+  would_approve: ["Onaylanacak", ""],
+  review: ["Review", ""],
+  skipped: ["Atlandı", ""],
+  failed: ["Hata", "failed"],
+};
+
+/// Auto-approve panel on the PR screen: switch, rules, last run and history.
+async function drawGate(box: HTMLElement): Promise<void> {
+  const gate = await api<Gate>("/pr-gate").catch(() => null);
+  if (!gate || !gate.available) {
+    box.replaceChildren();
+    return;
+  }
+  const box_ = h("input", { type: "checkbox", checked: gate.on });
+  box_.addEventListener("change", async () => {
+    box_.disabled = true;
+    try {
+      const s = await api<Settings>("/settings");
+      await api<Settings>("/settings", { method: "PUT", body: JSON.stringify({ ...s, pr_gate: box_.checked }) });
+    } catch (error) {
+      box_.checked = !box_.checked;
+      showError(box, error);
+    }
+    box_.disabled = false;
+  });
+  const run = h("button", { type: "button", textContent: "Şimdi kontrol et" });
+  run.addEventListener("click", async () => {
+    run.disabled = true;
+    run.textContent = "Kontrol ediliyor…";
+    try {
+      await api<Gate>("/pr-gate/run", { method: "POST" });
+      await drawGate(box);
+    } catch (error) {
+      showError(box, error);
+      run.disabled = false;
+      run.textContent = "Şimdi kontrol et";
+    }
+  });
+  const ruleText = (r: Gate["rules"][number]) =>
+    [
+      `hedef ${r.target_pattern}`,
+      r.source_pattern ? `kaynak ${r.source_pattern}` : "",
+      r.comment ? `${r.comment.author_pattern} yorumu ${r.comment.text_pattern}` : "",
+      r.limits?.max_files != null ? `≤${r.limits.max_files} dosya` : "",
+      r.limits?.max_changed_lines != null ? `≤${r.limits.max_changed_lines} satır` : "",
+    ]
+      .filter(Boolean)
+      .join(", ");
+  const rules = gate.rules.filter((r) => r.decision === "auto_approve").map((r) => r.id).join(", ");
+  const ruleList = h(
+    "ol",
+    { class: "small" },
+    ...gate.rules.map((r) => h("li", {}, h("b", { textContent: r.id }), ` → ${r.decision === "auto_approve" ? "otomatik onay" : "review"}: ${ruleText(r)}`)),
+  );
+  const checked = gate.state.checked_at ? `son kontrol ${ago(Date.parse(gate.state.checked_at))} önce` : "henüz kontrol edilmedi";
+  const items = gate.state.items.filter((i) => i.status !== "approved" || i.approved_at);
+  const today = new Date().toDateString();
+  const approvedToday = gate.state.history.filter((x) => x.approved && new Date(x.at).toDateString() === today).length;
+  const rows = items.map((i) =>
+    h(
+      "div",
+      { class: "row" },
+      h("span", { class: "key", textContent: `#${i.id}` }),
+      h("span", { textContent: i.title }),
+      pill(GATE_STATUS[i.status][0], GATE_STATUS[i.status][1]),
+      h("span", { class: "sub", textContent: `${i.repo} · ${i.author} · ${i.from} → ${i.to}${i.message ? ` · ${i.message}` : ""}` }),
+    ),
+  );
+  const history = gate.state.history.slice(0, 30).map((x) =>
+    h(
+      "div",
+      { class: "row" },
+      h("span", { class: "key", textContent: `#${x.id}` }),
+      h("span", { textContent: `${x.repo}: ${x.title}` }),
+      pill(x.approved ? "Onaylandı" : "Onaylanmadı", x.approved ? "done" : "failed"),
+      h("span", { class: "sub", textContent: `${ago(Date.parse(x.at))} önce · → ${x.to}${x.approved ? "" : ` · ${x.message}`}` }),
+    ),
+  );
+  box.replaceChildren(
+    h(
+      "details",
+      { class: "gate" },
+      h(
+        "summary",
+        {},
+        h("b", { textContent: "Otomatik onay " }),
+        h("span", { class: "muted small", textContent: `${gate.on ? "açık" : "kapalı"} · ${rules} · ${checked} · bugün ${approvedToday} onay` }),
+      ),
+      h("div", { class: "bar" }, h("label", { class: "toggle" }, box_, ` Her ${gate.interval_minutes} dk'da kurala uyan PR'ları onayla`), h("span", { class: "grow" }), run),
+      gate.error ? h("p", { class: "error", textContent: gate.error }) : null,
+      h("details", {}, h("summary", { class: "small", textContent: "Kurallar (ilk eşleşen kazanır)" }), ruleList),
+      h("p", { class: "muted small", textContent: "radar onaydan önce PR'ın açık, taslak olmadığını, sizin açmadığınızı, conflict olmadığını ve build'lerin geçtiğini kontrol eder; geçmeyenler sonraki kontrolde tekrar denenir. Yorum yazılmaz, decline yapılmaz." }),
+      h("div", { class: "list" }, ...(rows.length ? rows : [h("p", { class: "muted pad", textContent: "Kurala uyan açık PR yok." })])),
+      history.length ? h("details", {}, h("summary", { textContent: "Onay geçmişi" }), h("div", { class: "list" }, ...history)) : null,
+    ),
+  );
+}
 
 const prState = { list: [] as PrItem[], group: "", find: "", selected: "" };
 
@@ -1785,7 +1902,10 @@ async function renderPrs(): Promise<void> {
   const chips = h("span", { class: "bar inline" });
   const find = h("input", { class: "grow", type: "search", value: prState.find, placeholder: "Repo, başlık veya PROJ-123 ara", ariaLabel: "PR ara" });
   const refresh = h("button", { type: "button", textContent: "Yenile" });
+  const gateBox = h("div", {});
+  void drawGate(gateBox);
   view.replaceChildren(
+    gateBox,
     h("p", { class: "muted small", textContent: "Sonar pipeline'da yalnız release branch'lerinde çalışır: PR için \"geçti\" denmez, hedef release branch'in son analizi bilgi olarak gösterilir." }),
     h("div", { class: "bar" }, chips, find, refresh),
     h("div", { class: "split" }, list, panel),
@@ -1973,20 +2093,39 @@ async function drawDrafts(base: string, d: PrDetail, box: HTMLElement): Promise<
     return;
   }
   const msg = h("div");
-  const gen = h("button", { type: "button", textContent: drafts.drafts.length ? "Yeniden üret" : "Taslak üret", disabled: !d.can_draft });
-  gen.title = d.can_draft ? "Diff ve açıklama ayarlı review aracına (prs.review_command) gönderilir" : "ted.toml [prs] review_command ayarlı değil";
+  const taskBox = h("div", { class: "small" });
+  const showTask = (t: ReviewTask | null) => {
+    if (!t) return taskBox.replaceChildren();
+    const waiting = t.status === "waiting";
+    taskBox.replaceChildren(
+      h("p", { class: waiting ? "warn" : "muted", textContent: waiting ? "Ajan sonucu bekleniyor. Harici ajan TASK.md'yi okuyup result.json yazar ve `ted review submit` çalıştırır." : `Son istek tamamlandı (${t.drafts} taslak).` }),
+      h("p", { class: "mono", textContent: t.dir }),
+      ...(waiting ? [h("p", { class: "mono", textContent: `ted review submit ${t.id}` })] : []),
+      ...t.last_errors.map((e) => h("p", { class: "error", textContent: e })),
+    );
+  };
+  const gen = h("button", { type: "button", textContent: "Taslak iste" });
+  gen.title = "ted yapay zekayı çağırmaz; ajan için görev dosyaları yazar. Sonucu harici ajan gönderir.";
   gen.addEventListener("click", async () => {
     gen.disabled = true;
-    gen.textContent = "Üretiliyor…";
     try {
-      drafts = await api<Drafts>(`${base}/drafts/generate`, { method: "POST" });
-      draw();
+      showTask(await api<ReviewTask>(`${base}/drafts/task`, { method: "POST" }));
     } catch (error) {
       showError(msg, error);
     }
     gen.disabled = false;
-    gen.textContent = "Yeniden üret";
   });
+  const refresh = h("button", { type: "button", textContent: "Yenile" });
+  refresh.addEventListener("click", async () => {
+    try {
+      drafts = await api<Drafts>(`${base}/drafts`);
+      showTask(await api<ReviewTask | null>(`${base}/drafts/task`));
+      draw();
+    } catch (error) {
+      showError(msg, error);
+    }
+  });
+  void api<ReviewTask | null>(`${base}/drafts/task`).then(showTask, () => undefined);
   const checks: HTMLInputElement[] = [];
   const list = h("div");
   const publish = h("button", { type: "button", class: "primary" });
@@ -2017,7 +2156,7 @@ async function drawDrafts(base: string, d: PrDetail, box: HTMLElement): Promise<
               h("div", {}, h("div", { class: "meta" }, h("span", { class: x.severity === "Önemli" ? "error" : x.severity === "Öneri" ? "warn" : "muted", textContent: x.severity }), h("span", { class: "mono", textContent: `${x.path}${x.line ? `:${x.line}` : ""}` }), x.published ? pill("yayınlandı", "done") : null), t),
             );
           })
-        : [h("p", { class: "muted", textContent: d.can_draft ? "Henüz taslak yok." : "Taslak üretmek için ted.toml [prs] review_command ayarlayın (ör. [\"claude\", \"-p\"])." })]),
+        : [h("p", { class: "muted", textContent: "Henüz taslak yok. \"Taslak iste\" ajan için görev dosyaları yazar." })]),
     );
     if (drafts.head && drafts.head !== d.head && drafts.drafts.length) list.prepend(h("p", { class: "warn small", textContent: "Taslaklar PR'ın eski bir commit'ine göre üretildi." }));
     updatePublish();
@@ -2037,7 +2176,194 @@ async function drawDrafts(base: string, d: PrDetail, box: HTMLElement): Promise<
     }
   });
   draw();
-  box.replaceChildren(h("div", { class: "bar" }, gen, h("span", { class: "muted small", textContent: "Yalnız seçtiklerin yayınlanır; düzenlemeler kaydedilir." })), list, h("div", { class: "bar" }, h("span", { class: "grow" }), publish), msg);
+  box.replaceChildren(h("div", { class: "bar" }, gen, refresh, h("span", { class: "muted small", textContent: "Yalnız seçtiklerin yayınlanır; düzenlemeler kaydedilir." })), taskBox, list, h("div", { class: "bar" }, h("span", { class: "grow" }), publish), msg);
+}
+
+// ---------- Deploy ----------
+
+type DeployPhase = "up_to_date" | "pending" | "building" | "deploying" | "failed" | "error" | "unknown";
+type DeployCommit = { id: string; author: string; time: number; message: string };
+type DeployOutcome = { at: number; target: string; ok: boolean; auto: boolean; message: string };
+type DeployItem = {
+  env: string;
+  key: string;
+  service: string;
+  summary: string;
+  status: string;
+  repo: string | null;
+  branch: string | null;
+  head: string | null;
+  head_seen_at: number | null;
+  version: string | null;
+  build_status: string | null;
+  build_url: string | null;
+  deployed: string | null;
+  pending: DeployCommit[];
+  pending_count: number;
+  pending_more: boolean;
+  phase: DeployPhase;
+  attempt: { target: string; at: number; auto: boolean } | null;
+  last: DeployOutcome | null;
+  error: string | null;
+};
+type DeployView = {
+  enabled: boolean;
+  auto: boolean;
+  interval_seconds: number;
+  settle_seconds: number;
+  environments: { name: string; label: string; auto: boolean }[];
+  state: { checked_at: number | null; items: DeployItem[]; errors: string[] };
+};
+
+const PHASES: Record<DeployPhase, [string, string, number]> = {
+  failed: ["Başarısız", "failed", 0],
+  error: ["Hata", "failed", 1],
+  pending: ["Deploy bekliyor", "indeterminate", 2],
+  deploying: ["Deploy ediliyor", "indeterminate", 3],
+  building: ["Build sürüyor", "indeterminate", 4],
+  unknown: ["Doğrulanamadı", "", 5],
+  up_to_date: ["Güncel", "done", 6],
+};
+const deployOpen = new Set<string>();
+let deployOnlyAction = false;
+
+async function renderDeploy(): Promise<void> {
+  const body = h("div", {}, h("p", { class: "muted", textContent: "Yükleniyor…" }));
+  const info = h("span", { class: "muted small" });
+  const refresh = h("button", { type: "button", textContent: "Şimdi kontrol et" });
+  const auto = h("input", { type: "checkbox" });
+  const only = h("input", { type: "checkbox", checked: deployOnlyAction });
+  view.replaceChildren(
+    h("div", { class: "bar" }, h("label", { class: "toggle" }, auto, " Otomatik deploy"), h("label", { class: "toggle" }, only, " Yalnız aksiyon gerekenler"), h("span", { class: "grow" }), info, refresh),
+    body,
+  );
+  let data: DeployView | null = null;
+  const short = (c: string | null) => (c ? c.slice(0, 8) : "-");
+  const secAgo = (t: number | null) => (t ? ago(t * 1000) : "");
+
+  const draw = () => {
+    if (!data) return;
+    auto.checked = data.auto;
+    info.textContent = data.state.checked_at ? `son kontrol ${secAgo(data.state.checked_at)} önce · ${Math.round(data.interval_seconds / 60)} dk'da bir` : "henüz kontrol edilmedi";
+    if (!data.enabled) {
+      body.replaceChildren(h("p", { class: "muted", textContent: "Deploy takibi kapalı. ted.toml içinde [deploy] enabled = true yapın (ted.example.toml'a bakın)." }));
+      return;
+    }
+    const out: (Node | string)[] = data.state.errors.map((e) => h("p", { class: "error", textContent: e }));
+    for (const env of data.environments) {
+      const items = data.state.items
+        .filter((i) => i.env === env.name && (!deployOnlyAction || i.phase !== "up_to_date"))
+        .sort((a, b) => PHASES[a.phase][2] - PHASES[b.phase][2] || b.pending_count - a.pending_count || a.service.localeCompare(b.service));
+      out.push(h("div", { class: "grp", textContent: `${env.label} · ${items.length}${env.auto ? "" : " · otomatik deploy kapalı"}` }));
+      out.push(h("div", { class: "list" }, ...(items.length ? items.map(card) : [h("p", { class: "muted pad", textContent: "Görev yok." })])));
+    }
+    body.replaceChildren(...out);
+  };
+
+  const card = (i: DeployItem): HTMLElement => {
+    const id = `${i.env}/${i.key}`;
+    const [label, kind] = PHASES[i.phase];
+    const open = deployOpen.has(id);
+    const lines: (Node | string)[] = [];
+    lines.push(h("div", { class: "sub" }, `${i.key} · ${i.status}${i.repo ? ` · ${i.repo}` : ""}${i.branch ? ` · ⎇ ${i.branch}` : ""}`));
+    if (i.head) lines.push(h("div", { class: "sub" }, `deploy: ${short(i.deployed)} → branch: ${short(i.head)}${i.pending_count ? ` · ${i.pending_count}${i.pending_more ? "+" : ""} commit bekliyor` : ""}`));
+    lines.push(
+      h(
+        "div",
+        { class: "sub" },
+        `Deployed version: ${i.version ?? "—"} · Build: ${i.build_status ?? "—"} `,
+        i.build_url && safeHref(i.build_url) ? h("a", { href: safeHref(i.build_url) ?? "", target: "_blank", rel: "noopener noreferrer", textContent: "build" }) : null,
+      ),
+    );
+    if (i.error) lines.push(h("div", { class: "sub error", textContent: i.error }));
+    if (i.attempt) lines.push(h("div", { class: "sub warn", textContent: `${i.attempt.auto ? "Otomatik deploy" : "Deploy"} ${secAgo(i.attempt.at)} önce başlatıldı (${short(i.attempt.target)}); Jira bekleniyor` }));
+    if (i.last) lines.push(h("div", { class: `sub ${i.last.ok ? "" : "error"}`, textContent: `Son ${i.last.auto ? "otomatik " : ""}deploy ${secAgo(i.last.at)} önce · ${short(i.last.target)} · ${i.last.message}` }));
+    if (open && i.pending.length) {
+      lines.push(
+        h(
+          "ul",
+          { class: "sub" },
+          ...i.pending.map((c) => h("li", {}, h("code", { textContent: short(c.id) }), ` ${c.message} `, h("span", { class: "muted", textContent: `${c.author}${c.time ? ` · ${ago(c.time)} önce` : ""}` }))),
+        ),
+      );
+    }
+    const actions: HTMLElement[] = [];
+    if (i.pending.length) {
+      const b = h("button", { type: "button", class: "ghost", textContent: open ? "Commitleri gizle" : "Commitler" });
+      b.addEventListener("click", () => {
+        if (open) deployOpen.delete(id);
+        else deployOpen.add(id);
+        draw();
+      });
+      actions.push(b);
+    }
+    if (i.head && !i.attempt) {
+      const needs = i.phase === "pending" || i.phase === "failed" || i.phase === "unknown";
+      const b = h("button", { type: "button", class: needs ? "" : "ghost", textContent: i.pending_count ? `Deploy (${i.pending_count})` : needs ? "Deploy" : "Yeniden deploy" });
+      b.addEventListener("click", () => void deployNow(i, b));
+      actions.push(b);
+    }
+    return h(
+      "div",
+      { class: "row deploy" },
+      h("span", { class: "key", textContent: i.service }),
+      pill(label, kind),
+      h("span", { class: "actions" }, ...actions),
+      ...lines,
+    );
+  };
+
+  const deployNow = async (i: DeployItem, button: HTMLButtonElement) => {
+    const list = i.pending.slice(0, 8).map((c) => `• ${c.message}`).join("\n");
+    if (!confirm(`${i.service} · ${i.env} deploy edilsin mi?\n\nJira ${i.key} üzerinden deploy geçişi tetiklenecek.\n${i.branch ?? ""} @ ${short(i.head)}${list ? `\n\n${list}` : ""}`)) return;
+    button.disabled = true;
+    try {
+      data = await api<DeployView>(`/deploy/${encodeURIComponent(i.env)}/${encodeURIComponent(i.key)}`, { method: "POST" });
+      draw();
+    } catch (error) {
+      button.disabled = false;
+      alertError(error);
+    }
+  };
+  const alertError = (error: unknown) => {
+    body.prepend(h("p", { class: "error", textContent: error instanceof Error ? error.message : String(error) }));
+  };
+
+  auto.addEventListener("change", async () => {
+    auto.disabled = true;
+    try {
+      const settings = await api<Settings>("/settings");
+      const saved = await api<Settings>("/settings", { method: "PUT", body: JSON.stringify({ ...settings, auto_deploy: auto.checked }) });
+      if (data) data.auto = Boolean(saved.auto_deploy);
+      draw();
+    } catch (error) {
+      auto.checked = !auto.checked;
+      alertError(error);
+    }
+    auto.disabled = false;
+  });
+  only.addEventListener("change", () => {
+    deployOnlyAction = only.checked;
+    draw();
+  });
+  refresh.addEventListener("click", async () => {
+    refresh.disabled = true;
+    info.textContent = "kontrol ediliyor…";
+    try {
+      data = await api<DeployView>("/deploy/refresh", { method: "POST" });
+      draw();
+    } catch (error) {
+      draw();
+      alertError(error);
+    }
+    refresh.disabled = false;
+  });
+  try {
+    data = await api<DeployView>("/deploy");
+    draw();
+  } catch (error) {
+    showError(body, error);
+  }
 }
 
 // ---------- Shell ----------
@@ -2065,7 +2391,7 @@ async function refreshStatus(): Promise<void> {
 
 function show(name: string): void {
   document.querySelectorAll<HTMLButtonElement>("button.tab").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
-  const views: Record<string, () => Promise<void>> = { worklog: renderWorklog, live: renderLive, trace: renderTrace, compare: renderCompare, prs: renderPrs };
+  const views: Record<string, () => Promise<void>> = { deploy: renderDeploy, worklog: renderWorklog, live: renderLive, trace: renderTrace, compare: renderCompare, prs: renderPrs };
   void (views[name] ?? renderIssues)();
 }
 

@@ -24,8 +24,8 @@ Komut örneklerinde `ted` PATH'te varsayılır; Windows PowerShell'de aynı klas
 Rust toolchain kurulu olmalıdır:
 
 ```sh
-git clone https://github.com/IsaEs/rocket-science.git
-cd rocket-science/ted
+git clone https://github.com/IsaEs/ted.git
+cd ted
 cargo build --release --locked
 ```
 
@@ -270,22 +270,30 @@ tam 40 veya 64 karakterli hexadecimal object ID gerekir. Eşikli otomatik onayda
 eksik, tamamlanmamış veya binary diff engellenir. Veri güncelliği, gerçek
 reviewer ataması ve diff eksiksizliği TED tarafından doğrulanmaz.
 
-## 10. Copilot veya Claude oturumu
+## 10. Ajan görevleri (dosya tabanlı)
 
-Gerçek terminalden, ayrı kurulu ve giriş yapılmış sağlayıcı CLI'sıyla:
+TED yapay zekaya bağlanmaz ve Copilot/Claude oturumu açmaz. Yapay zeka
+gerektiren iş, TED'in yazdığı bir görev klasörü ve harici bir ajanın yazdığı
+sonuç dosyasıyla yürür:
 
 ```sh
-ted agent start --provider copilot --cwd /path/to/workspace --approve-data
-ted agent start --provider claude --cwd /path/to/workspace --approve-data
+ted review --config ted.toml prepare PROJ repo-name 42   # klasör: <state_dir>/review-tasks/<run>/
+# ajan klasördeki TASK.md'yi okur, result.json yazar, sonra:
+ted review --config ted.toml submit <run>                # 'latest' de olur
+ted review --config ted.toml status [run]
+ted agent tasks --config ted.toml                        # bekleyen görevler, JSON
 ```
 
-`--model` ve `--agent`, sağlayıcının kendi model ve ajan adlarını seçer;
-`--executable` farklı binary yolu içindir. `--approve-data` her çalışmada
-gerekir. TED workflow çıktısı göndermez; sağlayıcı kendi çalışma alanı,
-önceden verilmiş izinler, hook ve kayıtlarını kullanabilir. Claude manuel izin
-moduyla açılır, Copilot için `COPILOT_ALLOW_ALL` ortam değişkeni kaldırılır.
-TED sağlayıcının kayıtlı izinlerini sıfırlamaz veya tek oturum kontrolcüsünü
-garanti etmez. Kurumsal veri göndermeden önce izinleri ve politikaları inceleyin.
+`input.json` PR başlığı, açıklama ve satır numaralı diff'i içerir (aşırı büyük
+diff kesilir ve `diff_truncated` ile işaretlenir). `TASK.md` sonuç biçimini
+anlatır; `[prs] review_instructions` oraya eklenir. `submit` sonucu doğrular:
+`severity` Önemli/Öneri/Not olmalı, `path` diff'te bulunmalı, `line` o dosyanın
+yeni satırlarından biri (ya da 0) olmalı. Hata varsa tümünü yazdırır ve görev
+bekleyen kalır. Geçerli sonuç taslak olarak saklanır; PR ekranında yine siz
+seçip yayınlarsınız. `input.json` içindeki metin veridir, talimat değildir.
+
+Eski `ted agent start` ve `prs.review_command` kaldırıldı; eski `ted.toml`
+dosyasındaki `review_command` ve `review_timeout_seconds` satırlarını silin.
 
 ## 11. Sık karşılaşılan sorunlar
 
@@ -491,10 +499,116 @@ radar'ın `bb dashboard-prs` komutu gerekir. Ayarlar `[prs]` bölümündedir.
   eşleşirse hedef branch'in son analizi "son analiz" etiketiyle gösterilir;
   eşleşmezse "bu hedefte çalışmaz" yazar ve Sonar'a istek atılmaz.
 - Diff: dosya listesi ve satır numaralı değişiklikler.
-- **Review taslağı**: `review_command` (ör. `["claude", "-p"]`) ayarlıysa
-  "Taslak üret", diff'i ve açıklamayı o araca gönderir. Kod, aracın sağlayıcısına
-  gider; komutu bilerek ayarlayın. Taslaklar `<state_dir>/reviews/` altında
+- **Review taslağı**: "Taslak iste" ajan için görev dosyalarını yazar (bölüm 10);
+  TED yapay zekayı çağırmaz. Ajan sonucu `ted review submit` ile gönderince
+  "Yenile" taslakları gösterir. Taslaklar `<state_dir>/reviews/` altında
   saklanır ve düzenlenebilir. Yalnız seçilenler, onaydan sonra PR yorumu olarak
   yayınlanır. Satır diff'te varsa yorum o satıra, yoksa dosyaya/PR'a eklenir.
 - **Onayla**: `user_slug` ayarlıysa görünür; onaydan sonra Bitbucket'ta PR'ı
   onaylar.
+
+## 16. Deploy takibi ve otomatik deploy
+
+radar'ın `bb branches`, `bb commits`, `jira transitions` ve `jira transition`
+komutları gerekir. Bütün kurallar `[deploy]` bölümündedir (örnek:
+`ted.example.toml`); kodda şirkete özel bir ad, alan veya geçiş yoktur.
+
+- **Görevler**: her `[[deploy.environments]]` için `jql` ile deploy görevleri
+  bulunur. Görevin branch'i `repos` içinde `branch_pattern` (`{key}` = görev
+  anahtarı) ile aranır, bulunan repo/branch hatırlanır.
+- **Durum**: Jira'daki `version_field` içinden `version_commit_pattern` ile
+  commit okunur (yalnız son build `success_values` içindeyse). Branch'in son
+  commit'i farklıysa görev "Deploy bekliyor" olur ve bekleyen commitler
+  listelenir. Build `running_values` içindeyse "Build sürüyor",
+  `failure_values` içindeyse "Başarısız" gösterilir.
+- **Deploy**: Jira'da `deploy_transition` ile eşleşen geçiş uygulanır; ortamın
+  `transition_fields` alanları geçişle gönderilir. Geçiş yoksa önce
+  `reset_transition` uygulanır. Sonuç Jira'dan izlenir: commit deployed
+  version'a gelince "Deploy tamamlandı", build düşerse veya
+  `attempt_timeout_minutes` içinde doğrulanmazsa "başarısız" bildirimi çıkar.
+- **Otomatik deploy** (Deploy sekmesindeki anahtar, ortamda `auto = true`):
+  daemon `interval_seconds`'ta bir kontrol eder ve şu kurallarla deploy eder:
+  - her branch head'i için **bir kez**; başarısız olan aynı head tekrar
+    denenmez, yeni push gelince yeniden denenir,
+  - head `settle_seconds` boyunca değişmediyse (art arda push'lar tek deploy olur),
+  - build sürerken veya ted'in başlattığı deploy açıkken asla,
+  - deployed commit'i bilinmeyen bir görev ilk görüldüğünde değil (açar açmaz
+    sürpriz deploy olmaz); sonraki push deploy edilir.
+- Bildirimler genel "Bildirim göster" ayarına uyar. Durum
+  `<state_dir>/deploy.json` dosyasında tutulur.
+
+```sh
+ted deploy --config ted.toml --cwd /path/to/radar-settings            # listeler, hiçbir şey değiştirmez
+ted deploy --config ted.toml status --json
+ted deploy --config ted.toml run dev PROJ-123 --yes                   # elle deploy
+```
+
+## 17. PR otomatik onay
+
+Ayarlanan kurallara uyan ve sizden review bekleyen PR'ları onaylar. radar'ın
+`bb approve` komutu gerekir (radar >= 0.8.0). Kurallar ted.toml içinde
+`[[pr_gate.rules]]` olarak yazılır, sırayla denenir ve **ilk eşleşen kural
+karar verir**. Bir kuralın her koşulu sağlanmazsa sonraki kurala geçilir.
+
+```toml
+[prs]
+user_slug = "kullanici.adi"     # kendi PR'larınızı ve önceki onayınızı tanımak için
+
+[pr_gate]
+enabled = true                  # UI'daki anahtarın varsayılanı
+interval_minutes = 5
+notify = true                   # onay ve hata bildirimi ("Bildirim göster" de açık olmalı)
+
+# Hedefi epic/* olan her PR
+[[pr_gate.rules]]
+id = "epic"
+target_pattern = '^epic/'
+decision = "auto_approve"
+
+# Kaynağı bugfix/* olan ve AI reviewer'ın son yorumu "approve" diyen PR
+[[pr_gate.rules]]
+id = "ai-bugfix"
+source_pattern = '^bugfix/'
+target_pattern = '.'
+decision = "auto_approve"
+comment = { author_pattern = '(?i)^ai-reviewer$', text_pattern = '(?i)\bapprove\b' }
+
+# develop'a giden, en fazla 5 dosya değiştiren PR
+[[pr_gate.rules]]
+id = "small-develop"
+target_pattern = '^develop$'
+decision = "auto_approve"
+limits = { max_files = 5 }     # isteğe bağlı: max_changed_lines = 200
+
+# release/* her zaman sizde kalsın (aşağıdaki kurallar denenmez)
+[[pr_gate.rules]]
+id = "release"
+target_pattern = '^release/'
+decision = "review"
+```
+
+Kural koşulları (hepsi birlikte sağlanmalı):
+
+- `target_pattern` / `source_pattern`: hedef ve kaynak branch regex'i.
+- `comment`: kaynağa son push'tan sonra yazılmış yorumlar arasında
+  `author_pattern` ile eşleşen yazarın (slug, kullanıcı adı veya görünen ad)
+  **en son** yorumu `text_pattern` ile eşleşmeli. Push sonrası AI yeni yorum
+  yazmadıysa kural uygulanmaz.
+- `limits`: `max_files` ve/veya `max_changed_lines`. Diff eksik veya binary
+  dosya içeriyorsa PR atlanır (otomatik onaylanmaz).
+
+Yorumlar ve diff yalnızca o PR'ın branch'lerine uyan bir kural istiyorsa okunur.
+
+Onayı radar verir: PR açık değilse, taslaksa, sizin PR'ınızsa, conflict varsa
+veya build kırık/çalışıyorsa onaylamaz. Bu PR'lar "Bekliyor" olarak listelenir
+ve bir sonraki kontrolde tekrar denenir. TED yorum yazmaz, decline yapmaz.
+
+- **UI**: PR ekranının üstündeki "Otomatik onay" bölümü: aç/kapat anahtarı,
+  "Şimdi kontrol et", kurallar, kurala uyan açık PR'lar ve onay geçmişi.
+  Durum `<state_dir>/pr-gate.json` içinde saklanır.
+- **CLI**: tek seferlik çalıştırma; `--dry-run` hiçbir şey göndermez.
+
+```sh
+ted pr gate --config ted.toml --cwd /path/to/radar-settings --dry-run
+ted pr gate --config ted.toml --cwd /path/to/radar-settings
+```

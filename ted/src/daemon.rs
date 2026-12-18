@@ -4,7 +4,7 @@
 
 use crate::config::TedConfig;
 use crate::radar_bridge::{RadarBridge, ReadRequest, WriteRequest};
-use crate::{compare, issues, prs, trace, worklog};
+use crate::{compare, deploy, issues, pr_gate, prs, review_task, trace, worklog};
 use anyhow::{Context, Result};
 use axum::{
     Json, Router,
@@ -49,26 +49,48 @@ pub struct App {
     /// Serializes git actions and config writes.
     git_lock: Mutex<()>,
     drafts: prs::DraftStore,
+    review_tasks: review_task::Store,
+    gate_store: pr_gate::Store,
+    /// Serializes PR gate runs (timer and "run now").
+    gate_lock: Mutex<()>,
+    gate_error: Mutex<Option<String>>,
+    deploy_store: deploy::Store,
+    /// Serializes deploy checks and deploys, so one task is never deployed twice.
+    deploy_lock: Mutex<()>,
     /// Signalled after a self-update replaced ted.exe; the server stops and restarts.
     restart: tokio::sync::Notify,
 }
 
-/// Switches the user can flip in the UI; defaults come from `[worklog]`.
+/// Switches the user can flip in the UI; defaults come from `[worklog]` and `[pr_gate]`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Settings {
     pub auto_send: bool,
     pub notify: bool,
+    /// Automatic PR approval; missing in older settings files.
+    #[serde(default)]
+    pub pr_gate: Option<bool>,
+    /// Automatic deploy; unset follows `[deploy] auto`.
+    #[serde(default)]
+    pub auto_deploy: Option<bool>,
 }
 
 impl Settings {
-    fn load(path: &std::path::Path, cfg: &crate::config::WorklogConfig) -> Self {
-        std::fs::read_to_string(path)
+    fn load(path: &std::path::Path, cfg: &TedConfig) -> Self {
+        let mut settings = std::fs::read_to_string(path)
             .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
+            .and_then(|text| serde_json::from_str::<Self>(&text).ok())
             .unwrap_or(Self {
-                auto_send: cfg.auto_send,
-                notify: cfg.notify,
-            })
+                auto_send: cfg.worklog.auto_send,
+                notify: cfg.worklog.notify,
+                pr_gate: None,
+                auto_deploy: None,
+            });
+        settings.pr_gate.get_or_insert(cfg.pr_gate.enabled);
+        settings
+    }
+
+    fn pr_gate(&self) -> bool {
+        self.pr_gate.unwrap_or(false)
     }
 }
 
@@ -142,7 +164,7 @@ pub async fn run(options: Options) -> Result<Exit> {
         Some(token) => token,
         None => random_token()?,
     };
-    let settings = Settings::load(&settings_path, &options.config.worklog);
+    let settings = Settings::load(&settings_path, &options.config);
     let app = Arc::new(App {
         settings: Mutex::new(settings),
         settings_path,
@@ -151,6 +173,12 @@ pub async fn run(options: Options) -> Result<Exit> {
         compare_store: compare::store::Store::new(&options.state_dir),
         git_lock: Mutex::new(()),
         drafts: prs::DraftStore::new(&options.state_dir),
+        review_tasks: review_task::Store::new(&options.state_dir),
+        gate_store: pr_gate::Store::new(&options.state_dir),
+        gate_lock: Mutex::new(()),
+        gate_error: Mutex::new(None),
+        deploy_store: deploy::Store::new(&options.state_dir),
+        deploy_lock: Mutex::new(()),
         config: options.config,
         radar_cwd: options.radar_cwd,
         token,
@@ -182,6 +210,17 @@ pub async fn run(options: Options) -> Result<Exit> {
     }
 
     tokio::spawn(scheduler(Arc::clone(&app)));
+    if app.config.pr_gate.has_auto_rules() {
+        println!(
+            "PR auto-approve checks every {} min while it is on in the UI (now {}).",
+            app.config.pr_gate.interval_minutes,
+            if settings.pr_gate() { "on" } else { "off" }
+        );
+        tokio::spawn(gate_loop(Arc::clone(&app)));
+    }
+    if app.config.deploy.enabled {
+        tokio::spawn(deployer(Arc::clone(&app)));
+    }
     if app.config.update.enabled && crate::selfupdate::current_tag().is_some() {
         tokio::spawn(updater(Arc::clone(&app)));
     }
@@ -279,6 +318,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/worklog/{date}/prepare", post(prepare_draft))
         .route("/worklog/{date}/send", post(send_draft))
         .route("/settings", get(get_settings).put(put_settings))
+        .route("/deploy", get(deploy_state))
+        .route("/deploy/refresh", post(deploy_refresh))
+        .route("/deploy/{env}/{key}", post(deploy_now))
         .route("/live", get(list_live))
         .route("/live/{service}", put(set_live))
         .route("/trace/config", get(trace_config))
@@ -291,14 +333,16 @@ pub fn router(app: Arc<App>) -> Router {
             get(pr_drafts).put(save_pr_drafts),
         )
         .route(
-            "/prs/{project}/{repo}/{id}/drafts/generate",
-            post(generate_pr_drafts),
+            "/prs/{project}/{repo}/{id}/drafts/task",
+            get(pr_draft_task).post(request_pr_drafts),
         )
         .route(
             "/prs/{project}/{repo}/{id}/drafts/publish",
             post(publish_pr_drafts),
         )
         .route("/prs/{project}/{repo}/{id}/approve", post(approve_pr))
+        .route("/pr-gate", get(gate_state))
+        .route("/pr-gate/run", post(gate_run))
         .route("/compare/config", get(compare_config))
         .route("/compare/overview", get(compare_overview))
         .route("/compare/diff/{service}/{comparison}", get(compare_diff))
@@ -414,11 +458,17 @@ impl App {
 }
 
 async fn get_settings(State(app): State<Arc<App>>) -> Response {
-    Json(*app.settings.lock().await).into_response()
+    let mut settings = *app.settings.lock().await;
+    settings.auto_deploy = Some(settings.auto_deploy.unwrap_or(app.config.deploy.auto));
+    Json(settings).into_response()
 }
 
 async fn put_settings(State(app): State<Arc<App>>, Json(body): Json<Settings>) -> Response {
     let mut settings = app.settings.lock().await;
+    let mut body = body;
+    if body.pr_gate.is_none() {
+        body.pr_gate = settings.pr_gate;
+    }
     if let Some(dir) = app.settings_path.parent() {
         std::fs::create_dir_all(dir).ok();
     }
@@ -433,7 +483,9 @@ async fn put_settings(State(app): State<Arc<App>>, Json(body): Json<Settings>) -
         );
     }
     *settings = body;
-    Json(*settings).into_response()
+    let mut shown = *settings;
+    shown.auto_deploy = Some(shown.auto_deploy.unwrap_or(app.config.deploy.auto));
+    Json(shown).into_response()
 }
 
 async fn status(State(app): State<Arc<App>>) -> Response {
@@ -543,22 +595,22 @@ async fn save_pr_drafts(
     }
 }
 
-async fn generate_pr_drafts(State(app): State<Arc<App>>, UrlPath((p, r, id)): PrPath) -> Response {
-    let bridge = app.bridge();
-    let result = async {
-        let detail = prs::detail(&bridge, &app.config.prs, &p, &r, id).await?;
-        let files = prs::diff(&bridge, &p, &r, id).await?;
-        let drafts = prs::generate(&app.config.prs, &detail, &files).await?;
-        let saved = prs::Drafts {
-            head: detail.head,
-            drafts,
-        };
-        app.drafts.save(&p, &r, id, &saved)?;
-        Ok::<_, anyhow::Error>(saved)
+/// The newest review task for this PR (waiting for an outside agent, or done).
+async fn pr_draft_task(State(app): State<Arc<App>>, UrlPath((p, r, id)): PrPath) -> Response {
+    match blocking(&app, move |app| app.review_tasks.for_pr(&p, &r, id)).await {
+        Ok(run) => Json(run).into_response(),
+        Err(err) => failure(err),
     }
-    .await;
-    match result {
-        Ok(d) => Json(d).into_response(),
+}
+
+/// Writes the review task files; TED calls no model. An agent submits the result.
+async fn request_pr_drafts(State(app): State<Arc<App>>, UrlPath((p, r, id)): PrPath) -> Response {
+    match app
+        .review_tasks
+        .prepare(&app.bridge(), &app.config.prs, &p, &r, id)
+        .await
+    {
+        Ok(run) => Json(run).into_response(),
         Err(err) => failure(err),
     }
 }
@@ -881,6 +933,85 @@ async fn notify_sent(app: &App, draft: &worklog::Draft, before: &[String]) {
     crate::notify::show(summary, body).await;
 }
 
+async fn gate_state(State(app): State<Arc<App>>) -> Response {
+    let cfg = &app.config.pr_gate;
+    Json(json!({
+        "available": cfg.has_auto_rules(),
+        "on": app.settings.lock().await.pr_gate(),
+        "interval_minutes": cfg.interval_minutes,
+        "rules": cfg.rules,
+        "error": *app.gate_error.lock().await,
+        "state": app.gate_store.load(),
+    }))
+    .into_response()
+}
+
+async fn gate_run(State(app): State<Arc<App>>) -> Response {
+    if !app.config.pr_gate.has_auto_rules() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "ted.toml içinde [[pr_gate.rules]] auto_approve kuralı yok",
+        );
+    }
+    match run_gate(&app).await {
+        Ok(()) => gate_state(State(app)).await,
+        Err(err) => failure(err),
+    }
+}
+
+/// One gate pass; notifies about approvals and new failures.
+async fn run_gate(app: &App) -> Result<()> {
+    let _guard = app.gate_lock.lock().await;
+    let result = pr_gate::run(
+        &app.bridge(),
+        &app.config.pr_gate,
+        &app.config.prs.user_slug,
+        &app.gate_store,
+        false,
+    )
+    .await;
+    let outcome = match result {
+        Ok((_, outcome)) => {
+            *app.gate_error.lock().await = None;
+            outcome
+        }
+        Err(err) => {
+            *app.gate_error.lock().await = Some(format!("{err:#}"));
+            return Err(err);
+        }
+    };
+    for label in &outcome.approved {
+        println!("PR auto-approved: {label}");
+    }
+    if app.config.pr_gate.notify && app.settings.lock().await.notify {
+        if !outcome.approved.is_empty() {
+            crate::notify::show(
+                format!("{} PR otomatik onaylandı", outcome.approved.len()),
+                outcome.approved.join("\n"),
+            )
+            .await;
+        }
+        if !outcome.failed.is_empty() {
+            crate::notify::show("PR otomatik onaylanamadı".into(), outcome.failed.join("\n")).await;
+        }
+    }
+    Ok(())
+}
+
+async fn gate_loop(app: Arc<App>) {
+    let every = Duration::from_secs(u64::from(app.config.pr_gate.interval_minutes) * 60);
+    let mut interval = tokio::time::interval(every);
+    loop {
+        interval.tick().await;
+        if !app.settings.lock().await.pr_gate() {
+            continue;
+        }
+        if let Err(err) = run_gate(&app).await {
+            eprintln!("PR gate failed: {err:#}");
+        }
+    }
+}
+
 async fn scheduler(app: Arc<App>) {
     let mut interval = tokio::time::interval(TICK);
     loop {
@@ -967,6 +1098,178 @@ async fn run_day(app: &App, today: &str, auto_send: bool) -> Result<String> {
                 .sum()
         )
     ))
+}
+
+// ---------- Deploy ----------
+
+impl App {
+    async fn auto_deploy(&self) -> bool {
+        self.settings
+            .lock()
+            .await
+            .auto_deploy
+            .unwrap_or(self.config.deploy.auto)
+    }
+
+    async fn notify(&self, summary: String, body: String) {
+        if self.settings.lock().await.notify {
+            crate::notify::show(summary, body).await;
+        }
+    }
+}
+
+async fn deploy_view(app: &App, state: &deploy::State) -> Value {
+    let cfg = &app.config.deploy;
+    json!({
+        "enabled": cfg.enabled,
+        "auto": app.auto_deploy().await,
+        "interval_seconds": cfg.interval_seconds,
+        "settle_seconds": cfg.settle_seconds,
+        "environments": cfg.environments.iter().map(|e| json!({
+            "name": e.name,
+            "label": if e.label.is_empty() { e.name.to_uppercase() } else { e.label.clone() },
+            "auto": e.auto,
+        })).collect::<Vec<_>>(),
+        "state": state,
+    })
+}
+
+async fn deploy_state(State(app): State<Arc<App>>) -> Response {
+    let state = app.deploy_store.load();
+    Json(deploy_view(&app, &state).await).into_response()
+}
+
+async fn deploy_refresh(State(app): State<Arc<App>>) -> Response {
+    if !app.config.deploy.enabled {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Deploy takibi kapalı: ted.toml [deploy] enabled = true",
+        );
+    }
+    match deploy_cycle(&app).await {
+        Ok(state) => Json(deploy_view(&app, &state).await).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+/// A deploy the user asked for in the UI (after confirming it there).
+async fn deploy_now(
+    State(app): State<Arc<App>>,
+    UrlPath((env, key)): UrlPath<(String, String)>,
+) -> Response {
+    let _guard = app.deploy_lock.lock().await;
+    let mut state = app.deploy_store.load();
+    let Some(item) = state
+        .items
+        .iter_mut()
+        .find(|i| i.env == env && i.key == key)
+    else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "Görev deploy listesinde yok; listeyi yenileyin.",
+        );
+    };
+    if item.attempt.is_some() {
+        return error(StatusCode::CONFLICT, "Bu görev için deploy zaten sürüyor.");
+    }
+    let result = deploy::trigger(
+        &app.bridge(),
+        &app.config.deploy,
+        item,
+        false,
+        deploy::now(),
+    )
+    .await;
+    if let Err(err) = app.deploy_store.save(&state) {
+        return failure(err);
+    }
+    match result {
+        Ok(message) => {
+            println!("{message}");
+            Json(deploy_view(&app, &state).await).into_response()
+        }
+        Err(err) => failure(err),
+    }
+}
+
+/// Checks deploy tasks every `deploy.interval_seconds`.
+async fn deployer(app: Arc<App>) {
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let every = Duration::from_secs(app.config.deploy.interval_seconds);
+    loop {
+        if let Err(err) = deploy_cycle(&app).await {
+            eprintln!("Deploy check failed: {err:#}");
+        }
+        tokio::time::sleep(every).await;
+    }
+}
+
+/// One check: read Jira/Bitbucket, report finished deploys, then start the
+/// automatic deploys that are due (one at a time, each saved before the next).
+async fn deploy_cycle(app: &App) -> Result<deploy::State> {
+    let _guard = app.deploy_lock.lock().await;
+    let cfg = &app.config.deploy;
+    let previous = app.deploy_store.load();
+    let bridge = app.bridge();
+    let (mut state, events) = deploy::refresh(&bridge, cfg, &previous, deploy::now()).await;
+    app.deploy_store.save(&state)?;
+    for event in events {
+        match event {
+            deploy::Event::Deployed { env, key, service } => {
+                app.notify(
+                    format!("Deploy tamamlandı: {service}"),
+                    format!("{env} · {key}"),
+                )
+                .await;
+            }
+            deploy::Event::Failed {
+                env,
+                key,
+                service,
+                message,
+            } => {
+                app.notify(
+                    format!("Deploy başarısız: {service}"),
+                    format!("{env} · {key}\n{message}"),
+                )
+                .await;
+            }
+        }
+    }
+    if !app.auto_deploy().await {
+        return Ok(state);
+    }
+    for index in 0..state.items.len() {
+        let item = &state.items[index];
+        let env_auto = cfg.environment(&item.env).is_some_and(|e| e.auto);
+        if !env_auto || !item.auto_deploy_due(deploy::now(), cfg.settle_seconds) {
+            continue;
+        }
+        let item = &mut state.items[index];
+        let commits = item.pending_count;
+        match deploy::trigger(&bridge, cfg, item, true, deploy::now()).await {
+            Ok(message) => {
+                println!("Otomatik deploy: {message}");
+                let body = if commits > 0 {
+                    format!("{} · {} · {commits} yeni commit", item.env, item.key)
+                } else {
+                    format!("{} · {}", item.env, item.key)
+                };
+                app.notify(format!("Otomatik deploy başladı: {}", item.service), body)
+                    .await;
+            }
+            Err(err) => {
+                eprintln!("Otomatik deploy {} {}: {err:#}", item.env, item.key);
+                app.notify(
+                    format!("Otomatik deploy başlatılamadı: {}", item.service),
+                    format!("{} · {}\n{err:#}", item.env, item.key),
+                )
+                .await;
+            }
+        }
+        app.deploy_store.save(&state)?;
+    }
+    Ok(state)
 }
 
 #[cfg(test)]
