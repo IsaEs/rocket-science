@@ -2096,7 +2096,7 @@ async function drawDiff(body: HTMLElement): Promise<void> {
 type Ln = { t: string; k: string; src: { s: "left" | "right"; i: number } | null; secret: boolean };
 type Row2 = { l: number | null; r: number | null; cls: "" | "add" | "del" | "mod"; h: number };
 type Hunk = { s: number; e: number };
-type Merge = { left: Ln[]; right: Ln[]; base: { left: string; right: string }; hashes: { left: string; right: string }; undo: { left: Ln[]; right: Ln[] }[]; redo: { left: Ln[]; right: Ln[] }[]; cur: number; edit: boolean; onlyDiffs: boolean };
+type Merge = { left: Ln[]; right: Ln[]; base: { left: string; right: string }; hashes: { left: string; right: string }; undo: { left: Ln[]; right: Ln[] }[]; redo: { left: Ln[]; right: Ln[] }[]; cur: number; edit: boolean; onlyDiffs: boolean; open: Set<number> };
 const mergeDrafts = new Map<string, Merge>();
 const items = (lines: Ln[]) => lines.map((x) => (x.src ? { s: x.src.s, i: x.src.i } : { t: x.t }));
 const sideDirty = (m: Merge, side: "left" | "right") => JSON.stringify(items(m[side])) !== m.base[side];
@@ -2149,7 +2149,7 @@ function lineView(d: DiffView, message: HTMLElement, o: Overview | null): HTMLEl
   if (!m || m.hashes.left !== d.left.hash || m.hashes.right !== d.right.hash) {
     const left = toLines(d.left, "left");
     const right = toLines(d.right, "right");
-    m = { left, right, base: { left: JSON.stringify(items(left)), right: JSON.stringify(items(right)) }, hashes: { left: d.left.hash, right: d.right.hash }, undo: [], redo: [], cur: -1, edit: false, onlyDiffs: false };
+    m = { left, right, base: { left: JSON.stringify(items(left)), right: JSON.stringify(items(right)) }, hashes: { left: d.left.hash, right: d.right.hash }, undo: [], redo: [], cur: -1, edit: false, onlyDiffs: localStorage.getItem("ted.compare.hideSame") !== "0", open: new Set() };
     mergeDrafts.set(key, m);
   }
   const state = m;
@@ -2167,6 +2167,7 @@ function lineView(d: DiffView, message: HTMLElement, o: Overview | null): HTMLEl
     state.undo.push(snap());
     if (state.undo.length > 300) state.undo.shift();
     state.redo = [];
+    state.open.clear();
   };
   const insertAt = (side: "left" | "right", row: number) => {
     const key2 = side === "left" ? "l" : "r";
@@ -2299,10 +2300,17 @@ function lineView(d: DiffView, message: HTMLElement, o: Overview | null): HTMLEl
     });
     const out: HTMLElement[] = [];
     for (let i = 0; i < rows.length; i++) {
-      if (state.onlyDiffs && !keep[i]) {
+      if (state.onlyDiffs && !keep[i] && !state.open.has(i)) {
         let j = i;
         while (j < rows.length && !keep[j]) j++;
-        out.push(h("div", { class: "mg-fold", textContent: `⋯ ${j - i} değişmemiş satır` }));
+        const start = i;
+        const fold = h("div", { class: "mg-fold", textContent: `⋯ ${j - i} aynı satır gizlendi, göster`, title: "Bu bloğu aç" });
+        fold.addEventListener("click", () => {
+          // opening a block shows exactly its rows: remember them by index
+          for (let k = start; k < j; k++) state.open.add(k);
+          paint();
+        });
+        out.push(fold);
         i = j - 1;
         continue;
       }
@@ -2344,8 +2352,10 @@ function lineView(d: DiffView, message: HTMLElement, o: Overview | null): HTMLEl
         state.edit = !state.edit;
         paint();
       }, state.edit ? "on" : "", !writable.left && !writable.right),
-      btn("≡ Yalnız farklar", "Değişmemiş satırları katla", () => {
+      btn("≡ Aynı satırları gizle", "Değişmemiş satırları katla / hepsini göster (seçim hatırlanır)", () => {
         state.onlyDiffs = !state.onlyDiffs;
+        state.open.clear();
+        localStorage.setItem("ted.compare.hideSame", state.onlyDiffs ? "1" : "0");
         paint();
       }, state.onlyDiffs ? "on" : ""),
       btn("↶", "Geri al (Ctrl+Z)", undo, "", !state.undo.length),

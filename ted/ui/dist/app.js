@@ -1656,7 +1656,7 @@ function lineView(d, message, o) {
     if (!m || m.hashes.left !== d.left.hash || m.hashes.right !== d.right.hash) {
         const left = toLines(d.left, "left");
         const right = toLines(d.right, "right");
-        m = { left, right, base: { left: JSON.stringify(items(left)), right: JSON.stringify(items(right)) }, hashes: { left: d.left.hash, right: d.right.hash }, undo: [], redo: [], cur: -1, edit: false, onlyDiffs: false };
+        m = { left, right, base: { left: JSON.stringify(items(left)), right: JSON.stringify(items(right)) }, hashes: { left: d.left.hash, right: d.right.hash }, undo: [], redo: [], cur: -1, edit: false, onlyDiffs: localStorage.getItem("ted.compare.hideSame") !== "0", open: new Set() };
         mergeDrafts.set(key, m);
     }
     const state = m;
@@ -1675,6 +1675,7 @@ function lineView(d, message, o) {
         if (state.undo.length > 300)
             state.undo.shift();
         state.redo = [];
+        state.open.clear();
     };
     const insertAt = (side, row) => {
         const key2 = side === "left" ? "l" : "r";
@@ -1830,11 +1831,19 @@ function lineView(d, message, o) {
         });
         const out = [];
         for (let i = 0; i < rows.length; i++) {
-            if (state.onlyDiffs && !keep[i]) {
+            if (state.onlyDiffs && !keep[i] && !state.open.has(i)) {
                 let j = i;
                 while (j < rows.length && !keep[j])
                     j++;
-                out.push(h("div", { class: "mg-fold", textContent: `⋯ ${j - i} değişmemiş satır` }));
+                const start = i;
+                const fold = h("div", { class: "mg-fold", textContent: `⋯ ${j - i} aynı satır gizlendi, göster`, title: "Bu bloğu aç" });
+                fold.addEventListener("click", () => {
+                    // opening a block shows exactly its rows: remember them by index
+                    for (let k = start; k < j; k++)
+                        state.open.add(k);
+                    paint();
+                });
+                out.push(fold);
                 i = j - 1;
                 continue;
             }
@@ -1870,8 +1879,10 @@ function lineView(d, message, o) {
         bar.replaceChildren(btn("▲", "Önceki fark (Alt+↑)", () => goto(state.cur - 1), "", !hunks.length), btn("▼", "Sonraki fark (Alt+↓)", () => goto(state.cur + 1), "", !hunks.length), h("span", { class: "muted small", textContent: hunks.length ? `${state.cur >= 0 ? state.cur + 1 : "–"} / ${hunks.length} fark` : "✓ Fark yok" }), btn("Tümü ⇒", "Soldaki dosyanın tamamını sağa kopyala", () => copyAll("right"), "", !writable.right || !hunks.length), btn("⇐ Tümü", "Sağdaki dosyanın tamamını sola kopyala", () => copyAll("left"), "", !writable.left || !hunks.length), btn("✎ Düzenle", "Satırları yerinde düzenle", () => {
             state.edit = !state.edit;
             paint();
-        }, state.edit ? "on" : "", !writable.left && !writable.right), btn("≡ Yalnız farklar", "Değişmemiş satırları katla", () => {
+        }, state.edit ? "on" : "", !writable.left && !writable.right), btn("≡ Aynı satırları gizle", "Değişmemiş satırları katla / hepsini göster (seçim hatırlanır)", () => {
             state.onlyDiffs = !state.onlyDiffs;
+            state.open.clear();
+            localStorage.setItem("ted.compare.hideSame", state.onlyDiffs ? "1" : "0");
             paint();
         }, state.onlyDiffs ? "on" : ""), btn("↶", "Geri al (Ctrl+Z)", undo, "", !state.undo.length), btn("↷", "Yinele (Ctrl+Y)", redo, "", !state.redo.length), h("span", { class: "grow" }), ...(dirty.length
             ? [

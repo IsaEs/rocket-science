@@ -241,3 +241,5 @@ tr.clickable { cursor: pointer; } tr.clickable:hover { background: var(--soft); 
 .mg-map span { position: absolute; left: 1px; right: 1px; background: var(--warn); border-radius: 2px; cursor: pointer; }
 .mg-map span.cur { background: var(--accent); }
 button.small-btn.on { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 15%, transparent); }
+.mg-fold { cursor: pointer; }
+.mg-fold:hover { color: var(--fg); }
