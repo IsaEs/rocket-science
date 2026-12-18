@@ -55,10 +55,12 @@ function duration(minutes) {
         return `${rest}dk`;
     return rest === 0 ? `${hours}s` : `${hours}s ${rest}dk`;
 }
-function localDay() {
-    const now = new Date();
+function dayOf(date) {
     const pad = (n) => String(n).padStart(2, "0");
-    return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+function localDay() {
+    return dayOf(new Date());
 }
 const view = document.getElementById("view");
 const statusLine = document.getElementById("status");
@@ -184,9 +186,234 @@ async function showDetail(panel, task) {
 }
 // ---------- Worklog ----------
 let worklogDay = localDay();
+const TIMER_KEY = "ted.timer";
+const POMODORO_CHOICES = [15, 20, 25, 30, 45];
+const WORK_START_HOUR = 8;
+const WORK_END_HOUR = 17;
+function loadTimer() {
+    const fresh = { key: "", mode: "pomodoro", minutes: 25, clock: { start: null, acc: 0, began: null } };
+    try {
+        const saved = JSON.parse(localStorage.getItem(TIMER_KEY) ?? "null");
+        return saved ? { ...fresh, ...saved, clock: { ...fresh.clock, ...saved.clock } } : fresh;
+    }
+    catch {
+        return fresh;
+    }
+}
+let timer = loadTimer();
+let timerMessage = null;
+let timerClock = null;
+let timerRedraw = null;
+let sessionsRefresh = null;
+let knownKeys = [];
+let draftApi = null;
+const saveTimer = () => localStorage.setItem(TIMER_KEY, JSON.stringify(timer));
+const elapsedSec = (c) => c.acc + (c.start === null ? 0 : Math.max(0, (Date.now() - c.start) / 1000));
+const clockText = (sec) => {
+    const whole = Math.max(0, Math.floor(sec));
+    const pad = (n) => String(n).padStart(2, "0");
+    return whole >= 3600 ? `${Math.floor(whole / 3600)}:${pad(Math.floor(whole / 60) % 60)}:${pad(whole % 60)}` : `${pad(Math.floor(whole / 60))}:${pad(whole % 60)}`;
+};
+const shownSec = () => (timer.mode === "pomodoro" ? timer.minutes * 60 - elapsedSec(timer.clock) : elapsedSec(timer.clock));
+const timerIdle = () => timer.clock.start === null && timer.clock.acc === 0;
+function resetClock() {
+    timer.clock = { start: null, acc: 0, began: null };
+    saveTimer();
+}
+async function recordTimer(sec) {
+    const began = timer.clock.began ?? Date.now() - sec * 1000;
+    const key = timer.key;
+    const kind = timer.mode;
+    const date = dayOf(new Date(began));
+    resetClock();
+    try {
+        await api(`/sessions/${date}`, {
+            method: "POST",
+            body: JSON.stringify({ key, kind, started_at: new Date(began).toISOString(), duration_sec: Math.max(1, Math.round(sec)) }),
+        });
+        timerMessage = { text: `${key}: ${duration(Math.max(1, Math.round(sec / 60)))} kaydedildi.`, kind: "ok" };
+    }
+    catch (error) {
+        timerMessage = { text: `Oturum kaydedilemedi: ${error.message}`, kind: "error" };
+    }
+    timerRedraw?.();
+    sessionsRefresh?.();
+}
+// One ticker for the whole page: the timer keeps running while other tabs are open.
+setInterval(() => {
+    const c = timer.clock;
+    if (c.start === null)
+        return;
+    if (timer.mode === "pomodoro" && elapsedSec(c) >= timer.minutes * 60) {
+        c.acc = timer.minutes * 60;
+        c.start = null;
+        saveTimer();
+        document.title = "✔ TED";
+        void recordTimer(timer.minutes * 60);
+        return;
+    }
+    if (timerClock && document.contains(timerClock))
+        timerClock.textContent = clockText(shownSec());
+}, 1000);
+function drawTimer(host) {
+    const keyInput = h("input", { class: "key-input", placeholder: "PROJ-123", value: timer.key, size: 14 });
+    keyInput.setAttribute("list", "wl-keys");
+    keyInput.addEventListener("change", () => {
+        timer.key = keyInput.value.trim().toUpperCase();
+        saveTimer();
+    });
+    const keys = h("datalist", { id: "wl-keys" }, ...knownKeys.map((k) => h("option", { value: k })));
+    const clock = h("div", { class: "clock", textContent: clockText(shownSec()) });
+    timerClock = clock;
+    const running = timer.clock.start !== null;
+    const modeButton = (mode, label) => {
+        const b = h("button", { type: "button", class: `chip ${timer.mode === mode ? "on" : ""}`, textContent: label, disabled: !timerIdle() && timer.mode !== mode });
+        b.addEventListener("click", () => {
+            timer.mode = mode;
+            saveTimer();
+            drawTimer(host);
+        });
+        return b;
+    };
+    const start = h("button", { type: "button", class: "primary", textContent: running ? "Duraklat" : timerIdle() ? "Başlat" : "Devam" });
+    start.addEventListener("click", () => {
+        const c = timer.clock;
+        if (running) {
+            c.acc = elapsedSec(c);
+            c.start = null;
+        }
+        else {
+            timer.key = keyInput.value.trim().toUpperCase();
+            if (!/^[A-Z][A-Z0-9]*-\d+$/.test(timer.key)) {
+                timerMessage = { text: "Önce geçerli bir Jira anahtarı girin.", kind: "error" };
+                drawTimer(host);
+                return;
+            }
+            c.start = Date.now();
+            c.began ?? (c.began = c.start);
+            timerMessage = null;
+            document.title = "TED";
+        }
+        saveTimer();
+        drawTimer(host);
+    });
+    const record = h("button", { type: "button", textContent: "Bitir ve kaydet", disabled: elapsedSec(timer.clock) < 1 });
+    record.addEventListener("click", () => {
+        const sec = elapsedSec(timer.clock);
+        timer.clock.acc = sec;
+        timer.clock.start = null;
+        void recordTimer(sec);
+    });
+    const reset = h("button", { type: "button", textContent: "Sıfırla", disabled: timerIdle() });
+    reset.addEventListener("click", () => {
+        resetClock();
+        drawTimer(host);
+    });
+    const durations = timer.mode === "pomodoro"
+        ? h("div", { class: "bar" }, ...POMODORO_CHOICES.map((m) => {
+            const b = h("button", { type: "button", class: `chip ${timer.minutes === m ? "on" : ""}`, textContent: `${m}dk`, disabled: !timerIdle() });
+            b.addEventListener("click", () => {
+                timer.minutes = m;
+                saveTimer();
+                drawTimer(host);
+            });
+            return b;
+        }))
+        : null;
+    host.replaceChildren(h("h3", { textContent: "Zamanlayıcı" }), h("div", { class: "bar" }, keyInput, keys), h("div", { class: "bar" }, modeButton("pomodoro", "Pomodoro"), modeButton("stopwatch", "Kronometre")), clock, ...compact([durations]), h("div", { class: "bar" }, start, record, reset), ...compact([timerMessage ? h("p", { class: timerMessage.kind, textContent: timerMessage.text }) : null]));
+}
+function css(el, text) {
+    el.style.cssText = text;
+    return el;
+}
+function drawTimeline(host, sessions) {
+    const spans = sessions.map((s) => {
+        const from = new Date(s.started_at);
+        const startMin = from.getHours() * 60 + from.getMinutes();
+        return { s, startMin, endMin: Math.min(1440, startMin + Math.max(s.duration_sec / 60, 4)) };
+    });
+    const lo = Math.floor(Math.min(WORK_START_HOUR * 60, ...spans.map((x) => x.startMin)) / 60) * 60;
+    const hi = Math.ceil(Math.max(WORK_END_HOUR * 60, ...spans.map((x) => x.endMin)) / 60) * 60;
+    const pct = (min) => `${((min - lo) / (hi - lo)) * 100}%`;
+    const track = h("div", { class: "track" });
+    for (let m = lo; m <= hi; m += 60) {
+        track.append(css(h("span", { class: "tick", textContent: String(m / 60).padStart(2, "0") }), `left:${pct(m)}`));
+    }
+    const lane = h("div", { class: "lane" });
+    for (const { s, startMin, endMin } of spans) {
+        lane.append(css(h("div", {
+            class: `blk ${s.kind}${s.applied ? " applied" : ""}`,
+            title: `${s.key} · ${new Date(s.started_at).toTimeString().slice(0, 5)} · ${duration(Math.round(s.duration_sec / 60))}`,
+        }), `left:${pct(startMin)};width:${(((endMin - startMin) / (hi - lo)) * 100).toFixed(2)}%`));
+    }
+    const total = sessions.reduce((n, s) => n + s.duration_sec, 0);
+    host.replaceChildren(h("h3", { textContent: "Gün çizelgesi" }), lane, track, h("p", { class: "muted small", textContent: sessions.length === 0 ? "Bu gün kayıtlı oturum yok." : `${sessions.length} oturum · ${duration(Math.round(total / 60))}` }));
+}
+function drawSessions(host, sessions, reload) {
+    const message = h("p", { class: "small" });
+    const rows = sessions.map((s) => {
+        const from = new Date(s.started_at);
+        const to = new Date(from.getTime() + s.duration_sec * 1000);
+        const hhmm = (d) => d.toTimeString().slice(0, 5);
+        const add = h("button", { type: "button", class: "small-btn", textContent: s.applied ? "Eklendi" : "Taslağa ekle", disabled: s.applied });
+        add.addEventListener("click", async () => {
+            if (!draftApi || draftApi.date !== worklogDay) {
+                message.className = "error small";
+                message.textContent = "Önce bu gün için taslak hazırlayın.";
+                return;
+            }
+            add.disabled = true;
+            try {
+                await draftApi.add(s.key, Math.max(1, Math.round(s.duration_sec / 60)));
+                await api(`/sessions/${worklogDay}/${s.id}/apply`, { method: "POST" });
+                reload();
+            }
+            catch (error) {
+                message.className = "error small";
+                message.textContent = String(error.message);
+                add.disabled = false;
+            }
+        });
+        const del = h("button", { type: "button", class: "ghost", textContent: "×", title: "Oturumu sil" });
+        del.addEventListener("click", async () => {
+            del.disabled = true;
+            try {
+                await api(`/sessions/${worklogDay}/${s.id}`, { method: "DELETE" });
+                reload();
+            }
+            catch (error) {
+                message.className = "error small";
+                message.textContent = String(error.message);
+                del.disabled = false;
+            }
+        });
+        return h("div", { class: "srow" }, h("span", { class: `dot ${s.kind}` }), h("span", { class: "key", textContent: s.key }), h("span", { class: "muted small", textContent: `${hhmm(from)}–${hhmm(to)} · ${duration(Math.max(1, Math.round(s.duration_sec / 60)))}` }), add, del);
+    });
+    host.replaceChildren(h("h3", { textContent: "Oturumlar" }), ...(rows.length ? rows : [h("p", { class: "muted small", textContent: "Henüz oturum yok." })]), message);
+}
 async function renderWorklog() {
+    draftApi = null;
+    const goto = (date) => {
+        worklogDay = date || localDay();
+        void renderWorklog();
+    };
+    const shift = (days) => {
+        const d = new Date(`${worklogDay}T12:00:00`);
+        d.setDate(d.getDate() + days);
+        goto(dayOf(d));
+    };
     const day = h("input", { type: "date", value: worklogDay });
-    const body = h("div", {}, h("p", { class: "muted", textContent: "Yükleniyor…" }));
+    day.addEventListener("change", () => goto(day.value));
+    const prev = h("button", { type: "button", textContent: "‹", title: "Önceki gün" });
+    prev.addEventListener("click", () => shift(-1));
+    const next = h("button", { type: "button", textContent: "›", title: "Sonraki gün" });
+    next.addEventListener("click", () => shift(1));
+    const today = h("button", { type: "button", textContent: "Bugün", disabled: worklogDay === localDay() });
+    today.addEventListener("click", () => goto(localDay()));
+    const body = h("div", { class: "wl-main" }, h("p", { class: "muted", textContent: "Yükleniyor…" }));
+    const timerHost = h("section", { class: "card" });
+    const timelineHost = h("section", { class: "card" });
+    const sessionsHost = h("section", { class: "card" });
     const settings = await api("/settings").catch(() => null);
     const toggles = [];
     if (settings) {
@@ -209,11 +436,30 @@ async function renderWorklog() {
         toggle("auto_send", `${statusCache?.run_at ?? ""}'da otomatik gönder`);
         toggle("notify", "Bildirim göster");
     }
-    view.replaceChildren(h("div", { class: "bar" }, h("label", { textContent: "Gün " }, day), h("span", { class: "grow" }), ...toggles), body);
-    day.addEventListener("change", () => {
-        worklogDay = day.value || localDay();
-        void loadDraft(body);
-    });
+    view.replaceChildren(h("div", { class: "bar" }, prev, day, next, today, h("span", { class: "grow" }), ...toggles), h("div", { class: "wl" }, h("aside", { class: "wl-side" }, timerHost, timelineHost, sessionsHost), body));
+    const reload = async () => {
+        try {
+            const { sessions } = await api(`/sessions/${worklogDay}`);
+            drawTimeline(timelineHost, sessions);
+            drawSessions(sessionsHost, sessions, () => void reload());
+        }
+        catch (error) {
+            showError(sessionsHost, error);
+        }
+    };
+    timerRedraw = () => drawTimer(timerHost);
+    sessionsRefresh = () => void reload();
+    drawTimer(timerHost);
+    void reload();
+    if (knownKeys.length === 0) {
+        void api("/issues")
+            .then(({ tasks }) => {
+            knownKeys = tasks.flatMap((t) => [t.key, ...t.children.map((c) => c.key)]);
+            if (document.contains(timerHost) && timerIdle())
+                drawTimer(timerHost);
+        })
+            .catch(() => undefined);
+    }
     await loadDraft(body);
 }
 async function loadDraft(body) {
@@ -222,6 +468,7 @@ async function loadDraft(body) {
     }
     catch (error) {
         if (error instanceof ApiError && error.status === 404) {
+            draftApi = null;
             const prepare = h("button", { type: "button", class: "primary", textContent: "Taslak hazırla" });
             prepare.addEventListener("click", () => void prepareDraft(body, prepare));
             body.replaceChildren(h("p", { class: "muted", textContent: "Bu gün için taslak yok." }), prepare);
@@ -335,6 +582,23 @@ function drawDraft(body, draft) {
         }
     });
     rebuild.addEventListener("click", () => void prepareDraft(body, rebuild));
+    // Lets a tracked timer session add its minutes to this draft.
+    draftApi = {
+        date: draft.date,
+        add: async (key, minutes) => {
+            const existing = rows.find((r) => !r.removed && r.entry.key === key);
+            if (existing) {
+                if (existing.entry.status === "sent")
+                    throw new Error(`${key} zaten gönderilmiş, satır kilitli.`);
+                existing.minutes.value = String((Number(existing.minutes.value) || 0) + minutes);
+            }
+            else {
+                addRow({ key, summary: "", minutes, comment: "", commits: 0, from_jira: false, status: "draft" });
+            }
+            updateTotal();
+            drawDraft(body, await persist());
+        },
+    };
     body.replaceChildren(h("p", { class: "muted", textContent: `Hazırlandı: ${draft.prepared_at.slice(0, 16).replace("T", " ")} · daha önce girilmiş: ${duration(draft.already_logged_minutes)}` }), ...draft.warnings.map((w) => h("p", { class: "warn", textContent: w })), h("table", {}, h("thead", {}, h("tr", {}, ...["İş", "Başlık", "Dakika", "Açıklama", "Durum", ""].map((t) => h("th", { textContent: t })))), tbody), h("div", { class: "bar" }, newKey, add), h("div", { class: "bar" }, total, h("span", { class: "grow" }), rebuild, save, send), message);
     updateTotal();
 }

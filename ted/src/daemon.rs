@@ -4,7 +4,7 @@
 
 use crate::config::TedConfig;
 use crate::radar_bridge::{RadarBridge, ReadRequest, WriteRequest};
-use crate::{compare, deploy, issues, pr_gate, prs, review_task, trace, worklog};
+use crate::{compare, deploy, issues, pr_gate, prs, review_task, sessions, trace, worklog};
 use anyhow::{Context, Result};
 use axum::{
     Json, Router,
@@ -37,6 +37,7 @@ pub struct App {
     /// Directory from which radar resolves its settings.
     radar_cwd: PathBuf,
     store: worklog::Store,
+    session_store: sessions::Store,
     token: String,
     port: u16,
     /// Serializes prepare/edit/send so two requests never race on one draft.
@@ -169,6 +170,7 @@ pub async fn run(options: Options) -> Result<Exit> {
         settings: Mutex::new(settings),
         settings_path,
         store: worklog::Store::new(&options.state_dir),
+        session_store: sessions::Store::new(&options.state_dir),
         compare_cache: compare::Cache::default(),
         compare_store: compare::store::Store::new(&options.state_dir),
         git_lock: Mutex::new(()),
@@ -317,6 +319,12 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/worklog/{date}", get(get_draft).put(save_draft))
         .route("/worklog/{date}/prepare", post(prepare_draft))
         .route("/worklog/{date}/send", post(send_draft))
+        .route("/sessions/{date}", get(list_sessions).post(add_session))
+        .route(
+            "/sessions/{date}/{id}",
+            axum::routing::delete(remove_session),
+        )
+        .route("/sessions/{date}/{id}/apply", post(apply_session))
         .route("/settings", get(get_settings).put(put_settings))
         .route("/deploy", get(deploy_state))
         .route("/deploy/refresh", post(deploy_refresh))
@@ -887,6 +895,39 @@ async fn send_draft(State(app): State<Arc<App>>, UrlPath(date): UrlPath<String>)
     }
     notify_sent(&app, &draft, &before).await;
     Json(draft).into_response()
+}
+
+fn sessions_reply(result: anyhow::Result<Vec<sessions::Session>>) -> Response {
+    match result {
+        Ok(list) => Json(json!({ "sessions": list })).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
+async fn list_sessions(State(app): State<Arc<App>>, UrlPath(date): UrlPath<String>) -> Response {
+    sessions_reply(app.session_store.load(&date))
+}
+
+async fn add_session(
+    State(app): State<Arc<App>>,
+    UrlPath(date): UrlPath<String>,
+    Json(body): Json<sessions::NewSession>,
+) -> Response {
+    sessions_reply(app.session_store.add(&date, body))
+}
+
+async fn apply_session(
+    State(app): State<Arc<App>>,
+    UrlPath((date, id)): UrlPath<(String, String)>,
+) -> Response {
+    sessions_reply(app.session_store.mark_applied(&date, &id))
+}
+
+async fn remove_session(
+    State(app): State<Arc<App>>,
+    UrlPath((date, id)): UrlPath<(String, String)>,
+) -> Response {
+    sessions_reply(app.session_store.remove(&date, &id))
 }
 
 fn sent_keys(draft: &worklog::Draft) -> Vec<String> {

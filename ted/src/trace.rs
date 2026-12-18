@@ -298,10 +298,26 @@ pub async fn search(
     if request.streams.len() > 20 || request.streams.iter().any(|s| !valid_token(s)) {
         bail!("Geçersiz stream seçimi");
     }
-    let streams: Vec<String> = if request.streams.is_empty() {
-        vec![String::new()]
-    } else {
+    // No stream picked: search every stream configured for the environment.
+    // An unfiltered Graylog search needs permission on all streams, which a
+    // personal token often lacks, so it is only the fallback when none is set.
+    let streams: Vec<String> = if !request.streams.is_empty() {
         request.streams.clone()
+    } else {
+        let configured: Vec<String> = cfg
+            .environments
+            .iter()
+            .find(|e| e.name == request.environment)
+            .map(|e| e.streams.iter().map(|s| s.id.clone()).collect())
+            .unwrap_or_default();
+        if configured.is_empty()
+            || configured.len() > 20
+            || configured.iter().any(|s| !valid_token(s))
+        {
+            vec![String::new()]
+        } else {
+            configured
+        }
     };
     let stream_count = streams.len();
     let results = stream::iter(streams.into_iter().map(|stream_id| {
