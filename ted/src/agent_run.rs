@@ -59,6 +59,90 @@ pub struct AgentConfig {
     /// `["wt", "-d", "{dir}", "cmd", "/k", "{script}"]`. `{dir}` and `{script}` are replaced.
     /// TED cannot see when such a window closes, so the run is marked `launched`.
     pub terminal: Vec<String>,
+    /// OpenAI-compatible gateway for agents that use it (`{model}` is replaced in `command`).
+    pub ai: AiConfig,
+}
+
+/// One model of the OpenAI-compatible gateway. The gateway has no model discovery, so
+/// models are listed by hand; each has its own token, read from an environment variable.
+#[derive(Debug, Deserialize, Clone, Default)]
+#[serde(deny_unknown_fields)]
+pub struct AiModel {
+    pub name: String,
+    /// Name of the environment variable that holds this model's token (never the token).
+    pub token_env: String,
+}
+
+/// OpenAI-compatible gateway handed to the launched agent as environment variables.
+/// Claude needs no config here: the user's own `claude` setup already knows its gateway.
+#[derive(Debug, Deserialize, Clone, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct AiConfig {
+    /// Gateway URL, e.g. `https://ai.example.com/v1`. Empty switches the integration off.
+    pub base_url: String,
+    /// Model used when none is chosen; defaults to the first of `models`.
+    pub model: String,
+    pub models: Vec<AiModel>,
+}
+
+impl AiConfig {
+    pub fn enabled(&self) -> bool {
+        !self.base_url.trim().is_empty()
+    }
+
+    fn pick(&self, choice: Option<&str>) -> Result<&AiModel> {
+        let wanted = choice
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .or_else(|| Some(self.model.trim()).filter(|m| !m.is_empty()));
+        match wanted {
+            Some(name) => self
+                .models
+                .iter()
+                .find(|m| m.name == name)
+                .with_context(|| format!("model '{name}' is not listed in [[agent.ai.models]]")),
+            None => self
+                .models
+                .first()
+                .context("[agent.ai] has a base_url but no [[agent.ai.models]]"),
+        }
+    }
+
+    /// Environment for the agent process. Empty when the integration is off.
+    pub fn env(&self, choice: Option<&str>) -> Result<Vec<(String, String)>> {
+        if !self.enabled() {
+            return Ok(Vec::new());
+        }
+        let model = self.pick(choice)?;
+        let token = std::env::var(&model.token_env)
+            .ok()
+            .filter(|t| !t.trim().is_empty())
+            .with_context(|| {
+                format!(
+                    "environment variable {} (token of model '{}') is not set",
+                    model.token_env, model.name
+                )
+            })?;
+        let url = self.base_url.trim().trim_end_matches('/').to_string();
+        Ok(vec![
+            ("OPENAI_BASE_URL".into(), url.clone()),
+            ("OPENAI_API_BASE".into(), url),
+            ("OPENAI_API_KEY".into(), token),
+            ("OPENAI_MODEL".into(), model.name.clone()),
+            ("TED_AI_MODEL".into(), model.name.clone()),
+        ])
+    }
+
+    /// Model list with token status, for `ted ai models`. Never exposes tokens.
+    pub fn describe(&self) -> Vec<(String, String, bool)> {
+        self.models
+            .iter()
+            .map(|m| {
+                let set = std::env::var(&m.token_env).is_ok_and(|t| !t.trim().is_empty());
+                (m.name.clone(), m.token_env.clone(), set)
+            })
+            .collect()
+    }
 }
 
 impl AgentConfig {
@@ -138,6 +222,22 @@ fn expand(arg: &str, dir: &Path, run: &str) -> String {
     arg.replace("{dir}", &dir.to_string_lossy())
         .replace("{task}", &dir.join("TASK.md").to_string_lossy())
         .replace("{run}", run)
+}
+
+fn new_uuid() -> String {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).expect("system randomness");
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..]
+    )
 }
 
 /// Finds `program` on PATH the way a shell would on Windows (`.exe`, `.cmd`, `.bat`);
@@ -326,6 +426,7 @@ impl Launcher {
         config: &AgentConfig,
         dir: &Path,
         mode: Option<RunMode>,
+        model: Option<&str>,
     ) -> Result<Run> {
         if !config.enabled() {
             bail!("[agent] command is not set in ted.toml");
@@ -350,11 +451,29 @@ impl Launcher {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let ai_env = config.ai.env(model)?;
+        let model_name = ai_env
+            .iter()
+            .find(|(k, _)| k == "TED_AI_MODEL")
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        // `{session}`: a fresh UUID, e.g. `claude --session-id {session}`; it is recorded as
+        // the story's session id so `claude --resume <id>` (and VS Code history) finds it.
+        let session = new_uuid();
         let command: Vec<String> = config
             .command
             .iter()
-            .map(|a| expand(a, &dir, &folder_name))
+            .map(|a| {
+                expand(a, &dir, &folder_name)
+                    .replace("{model}", &model_name)
+                    .replace("{session}", &session)
+            })
             .collect();
+        let external_id = if config.command.iter().any(|a| a.contains("{session}")) {
+            session
+        } else {
+            id.clone()
+        };
         let log = dir.join(format!("agent-{id}.log"));
         let mut run = Run {
             id: id.clone(),
@@ -376,14 +495,14 @@ impl Launcher {
             error: None,
         };
         let child = match mode {
-            RunMode::Background => spawn_background(&command, &dir, &log)?,
-            RunMode::Terminal => spawn_terminal(config, &command, &dir, &id)?,
+            RunMode::Background => spawn_background(&command, &dir, &log, &ai_env)?,
+            RunMode::Terminal => spawn_terminal(config, &command, &dir, &id, &ai_env)?,
         };
         if let Some(story) = &run.story {
             let note = format!("TED başlattı ({:?}): {}", mode, command.join(" "));
             if let Err(e) = self
                 .work
-                .start_session(story, &run.name, &id, "", "", &note)
+                .start_session(story, &run.name, &external_id, "", "", &note)
             {
                 run.error = Some(format!("Oturum kaydı yazılamadı: {e:#}"));
             }
@@ -465,12 +584,18 @@ struct Spawned {
     readers: Vec<tokio::task::JoinHandle<()>>,
 }
 
-fn spawn_background(command: &[String], dir: &Path, log: &Path) -> Result<Spawned> {
+fn spawn_background(
+    command: &[String],
+    dir: &Path,
+    log: &Path,
+    env: &[(String, String)],
+) -> Result<Spawned> {
     let program = resolve_program(&command[0]);
     let mut cmd = Command::new(&program);
     cmd.args(&command[1..])
         .current_dir(dir)
         .env("TED_TASK_DIR", dir)
+        .envs(env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -513,6 +638,7 @@ fn spawn_terminal(
     command: &[String],
     dir: &Path,
     id: &str,
+    env: &[(String, String)],
 ) -> Result<Spawned> {
     let windows = cfg!(windows);
     let script = dir.join(format!("agent-{id}.{}", if windows { "cmd" } else { "sh" }));
@@ -550,7 +676,10 @@ fn spawn_terminal(
         cmd = Command::new("x-terminal-emulator");
         cmd.arg("-e").arg("sh").arg(&script);
     }
+    // The terminal inherits this environment (not on macOS `open`, which starts Terminal
+    // through launchd); tokens are never written into the script file.
     cmd.current_dir(dir)
+        .envs(env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -576,6 +705,40 @@ fn make_executable(_: &Path) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ai_env_picks_model_and_reads_token_from_env() {
+        let ai = AiConfig {
+            base_url: "https://gw.example/v1/".into(),
+            model: String::new(),
+            models: vec![
+                AiModel {
+                    name: "m1".into(),
+                    token_env: "TED_TEST_TOKEN_M1".into(),
+                },
+                AiModel {
+                    name: "m2".into(),
+                    token_env: "TED_TEST_TOKEN_M2".into(),
+                },
+            ],
+        };
+        assert!(ai.env(None).is_err(), "token missing");
+        unsafe { std::env::set_var("TED_TEST_TOKEN_M2", "secret") };
+        let env = ai.env(Some("m2")).unwrap();
+        assert!(env.contains(&("OPENAI_BASE_URL".into(), "https://gw.example/v1".into())));
+        assert!(env.contains(&("OPENAI_API_KEY".into(), "secret".into())));
+        assert!(env.contains(&("TED_AI_MODEL".into(), "m2".into())));
+        assert!(ai.env(Some("nope")).is_err());
+        assert!(AiConfig::default().env(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn uuid_has_v4_shape() {
+        let u = new_uuid();
+        assert_eq!(u.len(), 36);
+        assert_eq!(&u[14..15], "4");
+        assert_ne!(u, new_uuid());
+    }
 
     #[test]
     fn story_is_found_from_the_work_request_folder() {
@@ -636,7 +799,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let run = launcher.start(&config, &dir, None).unwrap();
+        let run = launcher.start(&config, &dir, None, None).unwrap();
         assert_eq!(run.story.as_deref(), Some("ABC-1"));
         let mut done = launcher.get(&run.id).unwrap();
         for _ in 0..100 {
@@ -669,7 +832,7 @@ mod tests {
             command: vec!["sleep".into(), "30".into()],
             ..Default::default()
         };
-        let run = launcher.start(&config, &dir, None).unwrap();
+        let run = launcher.start(&config, &dir, None, None).unwrap();
         launcher.stop(&run.id).unwrap();
         for _ in 0..100 {
             if launcher.get(&run.id).unwrap().status != RunStatus::Running {

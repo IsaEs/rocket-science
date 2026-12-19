@@ -188,6 +188,14 @@ pub enum WriteRequest<'a> {
         transition_id: &'a str,
         fields: Option<&'a Value>,
     },
+    /// Creates a sub-task under `parent` (radar `jira create --parent`).
+    JiraCreateSubtask {
+        project: &'a str,
+        parent: &'a str,
+        summary: &'a str,
+        description: &'a str,
+        issue_type: &'a str,
+    },
     /// Writes one entry of the local live-versions file shared with pist;
     /// an empty reference removes the service.
     LiveSet {
@@ -967,6 +975,34 @@ impl WriteRequest<'_> {
                 }
                 args.push((*key).into());
                 Ok(args)
+            }
+            Self::JiraCreateSubtask {
+                project,
+                parent,
+                summary,
+                description,
+                issue_type,
+            } => {
+                if !valid_issue_key(parent)
+                    || !parent.starts_with(&format!("{project}-"))
+                    || summary.trim().is_empty()
+                    || issue_type.trim().is_empty()
+                {
+                    bail!("Invalid sub-task request");
+                }
+                Ok(vec![
+                    "jira".into(),
+                    "create".into(),
+                    "--project".into(),
+                    (*project).into(),
+                    "--summary".into(),
+                    summary.trim().into(),
+                    format!("--description={description}"),
+                    "--issue-type".into(),
+                    (*issue_type).into(),
+                    "--parent".into(),
+                    (*parent).into(),
+                ])
             }
             Self::LiveSet { service, reference } => {
                 if !valid_identifier(service) {

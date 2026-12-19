@@ -773,6 +773,95 @@ impl<'a> BitbucketClient<'a> {
         Ok(values)
     }
 
+    fn file_endpoint(&self, project: &str, repo: &str, kind: &str, path: &str) -> String {
+        let encoded = path
+            .split('/')
+            .filter(|p| !p.is_empty())
+            .map(path_segment)
+            .collect::<Vec<_>>()
+            .join("/");
+        format!(
+            "{}/projects/{}/repos/{}/{kind}/{encoded}",
+            self.api_base,
+            path_segment(project),
+            path_segment(repo),
+        )
+    }
+
+    /// Klasör içeriği (alt öğeler) veya dosya satırları; `at` branch/tag/commit.
+    pub async fn browse(
+        &self,
+        project: &str,
+        repo: &str,
+        path: &str,
+        at: Option<&str>,
+        start: u32,
+        limit: u32,
+    ) -> Result<Value> {
+        let mut req = self
+            .http
+            .get(&self.file_endpoint(project, repo, "browse", path))
+            .bearer_auth(&*self.token)
+            .query(&[("start", start), ("limit", limit.clamp(1, 1000))]);
+        if let Some(at) = at {
+            req = req.query(&[("at", at)]);
+        }
+        self.http.send_json(req, "Bitbucket").await
+    }
+
+    /// Dosyanın ham içeriği.
+    pub async fn raw(
+        &self,
+        project: &str,
+        repo: &str,
+        path: &str,
+        at: Option<&str>,
+    ) -> Result<String> {
+        if path.trim_matches('/').is_empty() {
+            anyhow::bail!("raw için dosya yolu gerekli");
+        }
+        let mut req = self
+            .http
+            .get(&self.file_endpoint(project, repo, "raw", path))
+            .bearer_auth(&*self.token);
+        if let Some(at) = at {
+            req = req.query(&[("at", at)]);
+        }
+        self.http.send_text(req, "Bitbucket Raw").await
+    }
+
+    /// Bitbucket Data Center kod araması (7.x+ arama servisi gerekir).
+    pub async fn search_code(
+        &self,
+        query: &str,
+        project: Option<&str>,
+        repo: Option<&str>,
+        limit: u32,
+    ) -> Result<Value> {
+        if query.trim().is_empty() {
+            anyhow::bail!("Arama sorgusu boş");
+        }
+        let mut body = json!({
+            "query": query,
+            "entities": { "code": {} },
+            "limits": { "primary": limit.clamp(1, 100) },
+        });
+        if let Some(project) = project {
+            body["filters"] = json!({ "projectkey": [project] });
+            if let Some(repo) = repo {
+                body["filters"]["repository"] = json!([repo]);
+            }
+        } else if repo.is_some() {
+            anyhow::bail!("--repo için --project de verilmeli");
+        }
+        let req = self
+            .http
+            .post(&format!("{}/rest/search/latest/search", self.root_url))
+            .bearer_auth(&*self.token)
+            .json(&body);
+        self.http.send_json(req, "Bitbucket Search").await
+    }
+
     pub async fn build_status(&self, commit_hash: &str) -> Result<Value> {
         let endpoint = format!(
             "{}/rest/build-status/1.0/commits/{}",

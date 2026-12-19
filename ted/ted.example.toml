@@ -301,8 +301,31 @@ keep_builds = 10
 #   ted review prepare ... --run     ted work prepare KEY --run [--terminal]
 # [agent]
 # command = ["copilot", "-p", "TASK.md dosyasındaki görevi uygula"]
+# Claude Code (uses your own gateway setup; sessions show in VS Code / `claude --resume`):
+# command = ["claude", "--session-id", "{session}", "-p", "TASK.md dosyasındaki görevi uygula"]
+# `{session}` is a fresh UUID and is saved as the story session id.
 # name = "Copilot"           # label; default is the program name
 # mode = "background"        # "background": streamed output, no input (use a non-interactive command)
 #                            # "terminal":   visible window (cmd on Windows) you can type into
 # auto_run = false           # start right after a PR review task is written from the UI
 # terminal = []              # custom launcher, e.g. ["wt", "-d", "{dir}", "cmd", "/k", "{script}"]
+
+# OpenAI-compatible gateway for agents (Claude needs no config: your own `claude` setup is used).
+# ted never stores tokens: each model names the environment variable that holds its token.
+# The agent gets OPENAI_BASE_URL, OPENAI_API_KEY, OPENAI_MODEL; `{model}` works in [agent] command.
+# Check with `ted agent models --config ted.toml`; choose per run with `ted agent run --model NAME`.
+# [agent.ai]
+# base_url = "https://ai-gateway.example.com/v1"
+# model = "model-a"                       # default; otherwise the first listed
+# [[agent.ai.models]]                     # no model discovery on the gateway: list them by hand
+# name = "model-a"
+# token_env = "TED_AI_TOKEN_MODEL_A"
+# [[agent.ai.models]]
+# name = "model-b"
+# token_env = "TED_AI_TOKEN_MODEL_B"
+
+# Release notes (file job for an outside agent; ted calls no model):
+#   ted release-notes prepare PROJ/repo:release/1.0..release/1.1 PROJ/other:v1..v2
+#   (agent writes result.json)  ted release-notes submit
+# [release_notes]
+# key_pattern = '\b[A-Z][A-Z0-9]+-\d+\b'   # Jira key inside commit messages

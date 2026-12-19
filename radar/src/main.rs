@@ -6,6 +6,7 @@ mod correlation;
 #[cfg(test)]
 mod e2e_tests;
 mod errlog;
+mod exceptions;
 mod ipc;
 mod live;
 mod mcp;
@@ -767,6 +768,43 @@ enum BitbucketAction {
         #[arg(short, long, default_value_t = 25)]
         limit: u32,
     },
+    /// Repository içinde klasörü listeler veya dosyayı satır satır getirir
+    Browse {
+        #[arg(short, long)]
+        project: String,
+        #[arg(short, long)]
+        repo: String,
+        /// Klasör veya dosya yolu (boş = kök)
+        #[arg(default_value = "")]
+        path: String,
+        /// Branch, tag veya commit
+        #[arg(long = "ref")]
+        reference: Option<String>,
+        #[arg(long, default_value_t = 0)]
+        start: u32,
+        #[arg(short, long, default_value_t = 100)]
+        limit: u32,
+    },
+    /// Dosyanın ham içeriğini yazdırır
+    Raw {
+        #[arg(short, long)]
+        project: String,
+        #[arg(short, long)]
+        repo: String,
+        path: String,
+        #[arg(long = "ref")]
+        reference: Option<String>,
+    },
+    /// Kod araması (Bitbucket Data Center arama servisi)
+    Search {
+        query: String,
+        #[arg(short, long)]
+        project: Option<String>,
+        #[arg(short, long)]
+        repo: Option<String>,
+        #[arg(short, long, default_value_t = 25)]
+        limit: u32,
+    },
     /// Repository branch listesini getirir
     Branches {
         #[arg(short, long)]
@@ -989,6 +1027,20 @@ enum OpenShiftAction {
         #[arg(short, long)]
         container: Option<String>,
     },
+    /// Pod loglarındaki exception'ları gruplar (ad öneki verilen birden çok servis)
+    Exceptions {
+        /// Pod ad önekleri (servis adları)
+        #[arg(required = true)]
+        services: Vec<String>,
+        #[arg(short = 'n', long)]
+        namespace: Option<String>,
+        #[arg(long, default_value_t = 500)]
+        tail: u32,
+        #[arg(long)]
+        grep: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        top: usize,
+    },
     /// Deployment üzerinde sıfır kesintili rollout restart tetikler
     RolloutRestart {
         /// Deployment adı
@@ -1025,6 +1077,35 @@ enum GraylogAction {
     Streams {
         #[arg(short, long, default_value_t = 25)]
         limit: u32,
+    },
+    /// Hata kayıtlarını exception sınıfı ve normalleştirilmiş mesaja göre gruplar
+    Exceptions {
+        /// Ek Lucene sorgusu (varsayılan: tümü)
+        #[arg(short, long)]
+        query: Option<String>,
+        /// En düşük önem: error, warn, ... veya syslog 0-7
+        #[arg(long, default_value = "error")]
+        min_level: String,
+        /// Düzey alanının adı
+        #[arg(long, default_value = "level")]
+        level_field: String,
+        /// Geriye dönük süre: 15m, 2h, 1d
+        #[arg(long, default_value = "1h")]
+        since: String,
+        /// Yalnız bu metni içeren kayıtlar
+        #[arg(long)]
+        grep: Option<String>,
+        /// Gösterilecek en sık grup sayısı
+        #[arg(long, default_value_t = 20)]
+        top: usize,
+        /// Çekilecek en fazla kayıt (üst sınır 300)
+        #[arg(short, long, default_value_t = 300)]
+        limit: u32,
+        /// Servis adı alanı (kaynak olarak kullanılır)
+        #[arg(long, default_value = "source")]
+        source_field: String,
+        #[arg(long)]
+        stream_id: Option<String>,
     },
 }
 
@@ -2236,6 +2317,57 @@ async fn execute_cli(
                         .await?,
                     )?;
                 }
+                BitbucketAction::Browse {
+                    project,
+                    repo,
+                    path,
+                    reference,
+                    start,
+                    limit,
+                } => {
+                    let data = bb
+                        .browse(&project, &repo, &path, reference.as_deref(), start, limit)
+                        .await?;
+                    if cli.json {
+                        print_json(&data)?;
+                    } else if let Some(children) = data["children"]["values"].as_array() {
+                        for child in children {
+                            let name = child["path"]["name"].as_str().unwrap_or("-");
+                            let kind = child["type"].as_str().unwrap_or("");
+                            println!("{}{name}", if kind == "DIRECTORY" { "d " } else { "  " });
+                        }
+                    } else if let Some(lines) = data["lines"].as_array() {
+                        for line in lines {
+                            println!("{}", line["text"].as_str().unwrap_or(""));
+                        }
+                    } else {
+                        print_json(&data)?;
+                    }
+                }
+                BitbucketAction::Raw {
+                    project,
+                    repo,
+                    path,
+                    reference,
+                } => {
+                    let text = bb.raw(&project, &repo, &path, reference.as_deref()).await?;
+                    if cli.json {
+                        print_json(&serde_json::json!({ "path": path, "content": text }))?;
+                    } else {
+                        print!("{text}");
+                    }
+                }
+                BitbucketAction::Search {
+                    query,
+                    project,
+                    repo,
+                    limit,
+                } => {
+                    let data = bb
+                        .search_code(&query, project.as_deref(), repo.as_deref(), limit)
+                        .await?;
+                    print_json(&data)?;
+                }
                 BitbucketAction::Branches {
                     project,
                     repo,
@@ -2550,6 +2682,40 @@ async fn execute_cli(
                         print!("{logs}");
                     }
                 }
+                OpenShiftAction::Exceptions {
+                    services,
+                    namespace,
+                    tail,
+                    grep,
+                    top,
+                } => {
+                    let pods = oc.list_pods(namespace.as_deref()).await?;
+                    let mut grouper = exceptions::Grouper::new(grep.as_deref());
+                    let mut scanned = 0usize;
+                    for pod in pods["items"].as_array().into_iter().flatten() {
+                        let name = pod["metadata"]["name"].as_str().unwrap_or("");
+                        let Some(svc) = services.iter().find(|s| name.starts_with(s.as_str()))
+                        else {
+                            continue;
+                        };
+                        scanned += 1;
+                        match oc
+                            .pod_logs_timestamped(name, namespace.as_deref(), tail)
+                            .await
+                        {
+                            Ok(logs) => grouper.add_log_text(svc, &logs),
+                            Err(e) => eprintln!("{name}: log alınamadı: {e}"),
+                        }
+                    }
+                    if cli.json {
+                        let mut v = grouper.to_json(top);
+                        v["pods_scanned"] = serde_json::json!(scanned);
+                        print_json(&v)?;
+                    } else {
+                        println!("{scanned} pod tarandı");
+                        grouper.print_text(top);
+                    }
+                }
                 OpenShiftAction::RolloutRestart {
                     deployment,
                     namespace,
@@ -2627,6 +2793,49 @@ async fn execute_cli(
                 GraylogAction::Streams { limit } => {
                     let data = graylog.list_streams(limit).await?;
                     print_json(&data)?;
+                }
+                GraylogAction::Exceptions {
+                    query,
+                    min_level,
+                    level_field,
+                    since,
+                    grep,
+                    top,
+                    limit,
+                    source_field,
+                    stream_id,
+                } => {
+                    let level = exceptions::parse_min_level(&min_level)
+                        .context("--min-level geçersiz (error, warn veya 0-7)")?;
+                    let range = exceptions::parse_since(&since)
+                        .context("--since geçersiz (örn. 15m, 2h, 1d)")?;
+                    let level_q = format!("{level_field}:<={level}");
+                    let q = match query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(q) => format!("({q}) AND {level_q}"),
+                        None => level_q,
+                    };
+                    let data = graylog
+                        .search_relative_fields(&q, range, limit, None, stream_id.as_deref())
+                        .await?;
+                    let mut grouper = exceptions::Grouper::new(grep.as_deref());
+                    for entry in data["messages"].as_array().into_iter().flatten() {
+                        let msg = &entry["message"];
+                        let source = msg[source_field.as_str()]
+                            .as_str()
+                            .or_else(|| msg["source"].as_str())
+                            .unwrap_or("-");
+                        grouper.add(
+                            source,
+                            msg["timestamp"].as_str(),
+                            msg["message"].as_str().unwrap_or(""),
+                            true,
+                        );
+                    }
+                    if cli.json {
+                        print_json(&grouper.to_json(top))?;
+                    } else {
+                        grouper.print_text(top);
+                    }
                 }
             }
         }

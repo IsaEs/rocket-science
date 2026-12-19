@@ -1,6 +1,6 @@
 [package]
 name = "radar"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2021"
 description = "Unified Enterprise CLI & MCP Server for Data Center Environments"
 

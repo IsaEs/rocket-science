@@ -133,6 +133,11 @@ radar graylog search --query "level:ERROR" --from 2026-12-08T00:00:00.000Z --to 
 radar graylog search --query "level:ERROR" --stream-id stream-id
 radar graylog search --graylog-environment test --query "level:ERROR"
 radar graylog streams
+radar bb browse -p PROJ -r repo src/main --ref release/1.0
+radar bb raw -p PROJ -r repo pom.xml --ref release/1.0
+radar bb search "FooService" -p PROJ
+radar graylog exceptions --since 1h --min-level error --top 20 --grep timeout
+radar oc exceptions orders-api billing-api -n my-ns --tail 500 --top 10
 radar sonar status --project payment-service
 radar sonar status --project payment-service --branch release/2027-01
 radar fortify issues --project 88 --severity critical_high
