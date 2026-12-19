@@ -479,6 +479,9 @@ pub fn router(app: Arc<App>) -> Router {
             get(last_release_check).post(check_releases),
         )
         .route("/triage", get(triage_state))
+        .route("/pods", get(pods_list))
+        .route("/pods/logs", get(pods_logs))
+        .route("/pods/exceptions", get(pods_exceptions))
         .route("/files", get(files_list))
         .route("/files/read", get(files_read))
         .route("/files/open", post(files_open))
@@ -1145,7 +1148,7 @@ async fn request_pr_drafts(State(app): State<Arc<App>>, UrlPath((p, r, id)): PrP
         Ok(run) => {
             if app.config.agent.auto_run
                 && app.config.agent.enabled()
-                && let Err(err) = app.launcher.start(&app.config.agent, &run.dir, None)
+                && let Err(err) = app.launcher.start(&app.config.agent, &run.dir, None, None)
             {
                 eprintln!("Agent could not be started: {err:#}");
             }
@@ -1190,8 +1193,56 @@ async fn agent_start(State(app): State<Arc<App>>, Json(body): Json<AgentStart>) 
             "Görev klasörü state_dir altında olmalı",
         );
     }
-    match app.launcher.start(&app.config.agent, &body.dir, body.mode) {
+    match app
+        .launcher
+        .start(&app.config.agent, &body.dir, body.mode, None)
+    {
         Ok(run) => Json(run).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct PodQuery {
+    #[serde(default)]
+    namespace: String,
+    #[serde(default)]
+    pod: String,
+    /// Comma separated pod name prefixes.
+    #[serde(default)]
+    services: String,
+    #[serde(default = "pod_tail")]
+    tail: u32,
+}
+
+fn pod_tail() -> u32 {
+    300
+}
+
+async fn pods_list(State(app): State<Arc<App>>, Query(q): Query<PodQuery>) -> Response {
+    match crate::pods::list(&app.bridge(), &q.namespace).await {
+        Ok(v) => Json(v).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
+async fn pods_logs(State(app): State<Arc<App>>, Query(q): Query<PodQuery>) -> Response {
+    match crate::pods::logs(&app.bridge(), &q.pod, &q.namespace, q.tail).await {
+        Ok(v) => Json(v).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
+async fn pods_exceptions(State(app): State<Arc<App>>, Query(q): Query<PodQuery>) -> Response {
+    let services: Vec<String> = q
+        .services
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    match crate::pods::exceptions(&app.bridge(), &services, &q.namespace, q.tail).await {
+        Ok(v) => Json(v).into_response(),
         Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
     }
 }

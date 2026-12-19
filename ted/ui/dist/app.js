@@ -3012,7 +3012,7 @@ async function renderJenkins() {
 }
 function show(name) {
     document.querySelectorAll("button.tab").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
-    const views = { deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, errors: renderErrors, files: renderFiles, compare: renderCompare, prs: renderPrs, agents: renderAgents, config: renderConfig };
+    const views = { deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, errors: renderErrors, files: renderFiles, pods: renderPods, compare: renderCompare, prs: renderPrs, agents: renderAgents, config: renderConfig };
     view = root;
     void (views[name] ?? renderIssues)();
 }
@@ -4023,6 +4023,87 @@ function fileViewer(file) {
         return h("pre", { class: "code filetext", textContent: pretty });
     }
     return raw();
+}
+let podsNamespace = "";
+let podsSelected = "";
+async function renderPods() {
+    const ns = h("input", { type: "text", placeholder: "namespace (boş: radar varsayılanı)", value: podsNamespace });
+    const reload = h("button", { type: "button", textContent: "Pod'ları yükle" });
+    const list = h("div", { class: "list" }, h("p", { class: "muted pad", textContent: "Pod'ları yükleyin." }));
+    const follow = h("input", { type: "checkbox", checked: true });
+    const tail = h("select", {}, ...["100", "300", "1000"].map((n) => h("option", { value: n, textContent: `son ${n} satır` })));
+    tail.value = "300";
+    const logBox = h("pre", { class: "filetext", textContent: "Soldan bir pod seçin." });
+    const groups = h("div", {}, h("p", { class: "muted small", textContent: "Exception grupları seçili pod'un servisi için gösterilir." }));
+    view.replaceChildren(h("div", { class: "bar" }, ns, reload, h("span", { class: "grow" }), h("label", { class: "toggle" }, follow, " Canlı takip (3 sn)"), tail), h("div", { class: "files" }, list, h("div", { class: "fileview" }, logBox, h("h3", { textContent: "Exception grupları" }), groups)));
+    let timer;
+    const q = (extra) => new URLSearchParams({ namespace: ns.value.trim(), ...extra }).toString();
+    // Pod names end in <replicaset hash>-<id>; the service is the rest.
+    const serviceOf = (pod) => pod.replace(/-[a-z0-9]{6,10}-[a-z0-9]{4,6}$/, "");
+    async function loadLogs() {
+        window.clearTimeout(timer);
+        const pod = podsSelected;
+        if (!pod || !document.contains(logBox))
+            return;
+        try {
+            const r = await api(`/pods/logs?${q({ pod, tail: tail.value })}`);
+            if (pod !== podsSelected)
+                return;
+            const atEnd = logBox.scrollTop + logBox.clientHeight >= logBox.scrollHeight - 20;
+            logBox.textContent = r.logs || "(boş)";
+            if (atEnd)
+                logBox.scrollTop = logBox.scrollHeight;
+        }
+        catch (e) {
+            logBox.textContent = String(e);
+        }
+        if (follow.checked)
+            timer = window.setTimeout(() => void loadLogs(), 3000);
+    }
+    async function loadGroups() {
+        const pod = podsSelected;
+        if (!pod)
+            return;
+        groups.replaceChildren(h("p", { class: "muted small", textContent: "Taranıyor…" }));
+        try {
+            const r = await api(`/pods/exceptions?${q({ services: serviceOf(pod), tail: "1000" })}`);
+            groups.replaceChildren(h("p", { class: "muted small", textContent: `${serviceOf(pod)}: ${r.total} kayıt, ${r.groups.length} grup` }), ...r.groups.map((g) => h("div", { class: "card" }, h("strong", { textContent: `${g.count}× ${g.class}` }), h("div", { class: "mono small", textContent: g.signature }), h("div", { class: "muted small", textContent: g.last ? `son: ${g.last}` : "" }))));
+        }
+        catch (e) {
+            showError(groups, e);
+        }
+    }
+    function select(pod) {
+        podsSelected = pod;
+        drawList(rows);
+        logBox.textContent = "Yükleniyor…";
+        void loadLogs();
+        void loadGroups();
+    }
+    let rows = [];
+    function drawList(items) {
+        rows = items;
+        list.replaceChildren(...(items.length
+            ? items.map((p) => {
+                const b = h("button", { type: "button", class: `linkish${p.name === podsSelected ? " active" : ""}`, textContent: `${p.name} · ${p.phase}${p.restarts ? ` · ${p.restarts} restart` : ""}` });
+                b.addEventListener("click", () => select(p.name));
+                return b;
+            })
+            : [h("p", { class: "muted pad", textContent: "Pod yok." })]));
+    }
+    reload.addEventListener("click", async () => {
+        podsNamespace = ns.value.trim();
+        try {
+            drawList((await api(`/pods?${q({})}`)).pods);
+        }
+        catch (e) {
+            showError(list, e);
+        }
+    });
+    follow.addEventListener("change", () => void loadLogs());
+    tail.addEventListener("change", () => void loadLogs());
+    if (podsSelected)
+        reload.click();
 }
 async function renderFiles() {
     const crumbs = h("div", { class: "bar" });

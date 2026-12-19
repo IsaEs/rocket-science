@@ -38,6 +38,9 @@ pub struct Package {
     pub pr_url: String,
     #[serde(default)]
     pub note: String,
+    /// Jira sub-task created for this package (empty until approved and created).
+    #[serde(default)]
+    pub subtask: String,
 }
 
 /// One agent working session on the story (which agent, where to find it, when).
@@ -124,6 +127,21 @@ pub fn check_result(key: &str, result: &PlanResult) -> Vec<String> {
         }
     }
     problems
+}
+
+/// Cuts every string longer than `max` characters (0 = no limit).
+pub fn trim_strings(value: &mut serde_json::Value, max: usize) {
+    use serde_json::Value;
+    match value {
+        Value::String(text) if max > 0 && text.chars().count() > max => {
+            let total = text.chars().count();
+            let kept: String = text.chars().take(max).collect();
+            *text = format!("{kept}\n[... {} characters left out]", total - max);
+        }
+        Value::Array(items) => items.iter_mut().for_each(|v| trim_strings(v, max)),
+        Value::Object(map) => map.values_mut().for_each(|v| trim_strings(v, max)),
+        _ => {}
+    }
 }
 
 fn task_text(key: &str) -> String {
@@ -290,8 +308,16 @@ impl Store {
     }
 
     /// Writes the plan request (story + TASK.md); returns the request folder.
-    pub async fn prepare(&self, bridge: &RadarBridge<'_>, key: &str) -> Result<PathBuf> {
-        let story = issues::detail(bridge, key).await?;
+    /// Text longer than `max_chars` (long analysis pages, comment threads) is cut so the
+    /// agent's context stays small; the marker says how much was left out.
+    pub async fn prepare(
+        &self,
+        bridge: &RadarBridge<'_>,
+        key: &str,
+        max_chars: usize,
+    ) -> Result<PathBuf> {
+        let mut story = issues::detail(bridge, key).await?;
+        trim_strings(&mut story, max_chars);
         let dir = self.dir(key)?.join("request");
         let _ = std::fs::remove_file(dir.join("result.json"));
         write_atomic(
@@ -337,6 +363,7 @@ impl Store {
                 status: "todo".into(),
                 pr_url: String::new(),
                 note: p.note,
+                subtask: String::new(),
             });
         }
         write_atomic(
@@ -353,6 +380,77 @@ impl Store {
         Ok(work)
     }
 
+    /// Packages that still need a Jira sub-task (the proposal shown before approval).
+    pub fn subtask_proposal(&self, key: &str, only: &[String]) -> Result<Vec<Package>> {
+        let work = self.load(key)?;
+        for id in only {
+            if !work.packages.iter().any(|p| &p.id == id) {
+                bail!("No package {id} on {key}");
+            }
+        }
+        Ok(work
+            .packages
+            .into_iter()
+            .filter(|p| p.subtask.is_empty() && (only.is_empty() || only.contains(&p.id)))
+            .collect())
+    }
+
+    /// Creates the Jira sub-tasks of `proposal` through radar and records their keys.
+    /// Callers must have the user's approval (the CLI requires `--approve`).
+    pub async fn create_subtasks(
+        &self,
+        bridge: &RadarBridge<'_>,
+        key: &str,
+        issue_type: &str,
+        proposal: &[Package],
+    ) -> Result<Vec<(String, String)>> {
+        let project = key.split_once('-').map_or("", |(p, _)| p);
+        let mut created = Vec::new();
+        for pkg in proposal {
+            let description = format!(
+                "Work package {} of {key}.{}{}",
+                pkg.id,
+                if pkg.repo.is_empty() {
+                    String::new()
+                } else {
+                    format!("\nRepository: {}", pkg.repo)
+                },
+                if pkg.note.is_empty() {
+                    String::new()
+                } else {
+                    format!("\n{}", pkg.note)
+                },
+            );
+            let data = bridge
+                .write(crate::radar_bridge::WriteRequest::JiraCreateSubtask {
+                    project,
+                    parent: key,
+                    summary: &pkg.title,
+                    description: &description,
+                    issue_type,
+                })
+                .await?;
+            let sub = data["key"]
+                .as_str()
+                .filter(|k| valid_issue_key(k))
+                .context("radar did not return the new issue key")?
+                .to_string();
+            // Save after every sub-task so a later failure never loses a created key.
+            let mut work = self.load(key)?;
+            if let Some(p) = work.packages.iter_mut().find(|p| p.id == pkg.id) {
+                p.subtask = sub.clone();
+            }
+            self.save(&work)?;
+            self.log(
+                key,
+                "package",
+                &format!("Created sub-task {sub}: {}", pkg.title),
+            );
+            created.push((pkg.id.clone(), sub));
+        }
+        Ok(created)
+    }
+
     pub fn add_package(&self, key: &str, title: &str, repo: &str, branch: &str) -> Result<Work> {
         if title.trim().is_empty() {
             bail!("Package title is empty");
@@ -367,6 +465,7 @@ impl Store {
             status: "todo".into(),
             pr_url: String::new(),
             note: String::new(),
+            subtask: String::new(),
         });
         self.save(&work)?;
         self.log(key, "package", &format!("Added package: {title}"));
@@ -549,5 +648,37 @@ mod tests {
             store.timeline("DEMO-1").unwrap().last().unwrap().text,
             "api sözleşmesi netleşti"
         );
+    }
+}
+
+#[cfg(test)]
+mod refine_tests {
+    use super::*;
+
+    #[test]
+    fn trims_long_strings_anywhere() {
+        let mut v = json!({ "a": "x".repeat(20), "b": ["short", "y".repeat(30)] });
+        trim_strings(&mut v, 10);
+        assert!(v["a"].as_str().unwrap().contains("10 characters left out"));
+        assert_eq!(v["b"][0], "short");
+        assert!(v["b"][1].as_str().unwrap().starts_with("yyyyyyyyyy\n[..."));
+        let mut same = json!("x".repeat(20));
+        trim_strings(&mut same, 0);
+        assert_eq!(same.as_str().unwrap().len(), 20);
+    }
+
+    #[test]
+    fn proposal_skips_packages_with_a_subtask() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        store.add_package("ABC-1", "One", "", "").unwrap();
+        store.add_package("ABC-1", "Two", "", "").unwrap();
+        let mut work = store.load("ABC-1").unwrap();
+        work.packages[0].subtask = "ABC-9".into();
+        store.save(&work).unwrap();
+        let proposal = store.subtask_proposal("ABC-1", &[]).unwrap();
+        assert_eq!(proposal.len(), 1);
+        assert_eq!(proposal[0].title, "Two");
+        assert!(store.subtask_proposal("ABC-1", &["p9".into()]).is_err());
     }
 }

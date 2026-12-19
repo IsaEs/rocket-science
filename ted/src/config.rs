@@ -35,6 +35,8 @@ pub struct TedConfig {
     #[serde(default)]
     pub jenkins: crate::jenkins::JenkinsConfig,
     #[serde(default)]
+    pub release_notes: crate::release_notes::ReleaseNotesConfig,
+    #[serde(default)]
     pub agent: crate::agent_run::AgentConfig,
 }
 
