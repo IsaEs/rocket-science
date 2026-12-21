@@ -32,6 +32,8 @@ struct Tool {
 pub(crate) struct Service {
     name: &'static str,
     status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instance: Option<String>,
 }
 
 fn user_home() -> Option<PathBuf> {
@@ -142,6 +144,24 @@ async fn version(name: &'static str, path: Option<&Path>, cwd: &Path) -> Tool {
     }
 }
 
+// Same identifier character set as Radar's setup wizard. Hand-edited values that
+// resemble URLs, environment references, or multiline output are not shown.
+fn instance_name(name: &str, row: &Value) -> Option<String> {
+    if !matches!(name, "graylog" | "openshift") {
+        return None;
+    }
+    row["instance"]
+        .as_str()
+        .filter(|id| {
+            !id.is_empty()
+                && id.len() <= 128
+                && id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        })
+        .map(str::to_owned)
+}
+
 /// Never expose Radar's settings URLs, token source, credentials, or error text.
 fn radar_settings(output: &[u8]) -> (&'static str, Vec<Service>) {
     let Ok(report) = serde_json::from_slice::<Value>(output) else {
@@ -179,7 +199,11 @@ fn radar_settings(output: &[u8]) -> (&'static str, Vec<Service>) {
                     .into_iter()
                     .find(|status| Some(*status) == row["status"].as_str())
                     .unwrap_or("unavailable");
-                    Some(Service { name, status })
+                    Some(Service {
+                        name,
+                        status,
+                        instance: instance_name(name, row),
+                    })
                 })
                 .collect();
             ("ready", services)
@@ -264,7 +288,11 @@ async fn probe(bridge: &RadarBridge<'_>, name: &'static str, request: ReadReques
     } else {
         "unavailable"
     };
-    Service { name, status }
+    Service {
+        name,
+        status,
+        instance: None,
+    }
 }
 
 /// Only the explicit POST calls this; the inspected data is discarded.
@@ -290,6 +318,7 @@ pub(crate) async fn connections(config: &TedConfig, cwd: &Path) -> Vec<Service> 
                 Service {
                     name: "jenkins",
                     status: "not_configured",
+                    instance: None,
                 }
             }
         }
@@ -324,5 +353,23 @@ mod tests {
             "missing"
         );
         assert_eq!(radar_settings(b"{}").0, "unavailable");
+    }
+    #[test]
+    fn radar_report_preserves_only_supported_instance_aliases() {
+        let (_, rows) = radar_settings(br#"{"status":"ok","services":[
+            {"service":"graylog","instance":"uat-eu.1","status":"missing_token","token":"not_exported","url":"https://not_exported.invalid", "error":"not_exported"},
+            {"service":"graylog","instance":"prod","status":"ready"},
+            {"service":"graylog","instance":"https://not_exported.invalid/","status":"invalid_url"},
+            {"service":"openshift","instance":"ocp_01","status":"ready"},
+            {"service":"jira","instance":"not_exported","status":"ready"}
+        ]}"#);
+        let value = serde_json::to_value(rows).unwrap();
+        assert_eq!(value[0]["instance"], "uat-eu.1");
+        assert_eq!(value[0]["status"], "missing_token");
+        assert_eq!(value[1]["instance"], "prod");
+        assert!(value[2].get("instance").is_none());
+        assert_eq!(value[3]["instance"], "ocp_01");
+        assert!(value[4].get("instance").is_none());
+        assert!(!value.to_string().contains("not_exported"));
     }
 }
