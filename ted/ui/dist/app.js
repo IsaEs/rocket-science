@@ -101,6 +101,43 @@ let tasks = [];
 let triage = null;
 let selectedKey = "";
 const ISSUES_CACHE = "ted.issues.cache";
+function morningPanel() {
+    const refresh = h("button", { type: "button", textContent: "Sabah işini yenile" });
+    const body = h("div", { class: "list" });
+    const note = h("p", { class: "muted", role: "status" });
+    const panel = h("details", { class: "morning-panel" }, h("summary", { textContent: "Sabah işi" }), h("div", { class: "bar" }, refresh, note), body);
+    const states = { clear: "Doğrulandı", action: "Takip et", stale: "Veri güncel değil", unavailable: "Veri yok" };
+    let loaded = false;
+    const load = async () => {
+        if (refresh.disabled)
+            return;
+        refresh.disabled = true;
+        note.textContent = "Kaynaklar okunuyor…";
+        body.replaceChildren();
+        try {
+            const data = await api("/morning");
+            body.replaceChildren(...data.decision_rows.map((r) => {
+                const seen = r.verified_at == null ? "Doğrulanmadı" : new Date(r.verified_at * 1000).toLocaleString();
+                const title = r.url && /^https?:\/\//i.test(r.url)
+                    ? h("a", { href: r.url, target: "_blank", rel: "noopener noreferrer", textContent: r.title })
+                    : h("strong", { textContent: r.title });
+                return h("article", { class: "morning-row" }, title, " ", pill(states[r.state], r.state === "clear" ? "done" : ""), h("p", { class: "muted", textContent: `Kaynak: ${r.source} · Son doğrulama: ${seen}` }), h("p", { textContent: `Engel / durum: ${r.blocker}` }), h("p", { textContent: `Sıradaki adım: ${r.next_action}` }));
+            }));
+            note.textContent = "Salt okunur özet";
+            loaded = true;
+        }
+        catch {
+            note.textContent = "Sabah işi alınamadı; kaynakların güncel durumu bilinmiyor.";
+        }
+        finally {
+            refresh.disabled = false;
+        }
+    };
+    panel.addEventListener("toggle", () => { if (panel.open && !loaded)
+        void load(); });
+    refresh.addEventListener("click", () => { void load(); });
+    return panel;
+}
 async function renderIssues() {
     const filter = h("input", { class: "grow", type: "search", placeholder: "Filtrele (anahtar, başlık, durum)" });
     const refresh = h("button", { type: "button", textContent: "Yenile" });
@@ -118,7 +155,7 @@ async function renderIssues() {
     const closeDetail = h("button", { type: "button", class: "ghost", textContent: "Detayı kapat", hidden: true });
     const split = h("div", { class: "split" }, list, panel);
     selectedKey = "";
-    view.replaceChildren(h("div", { class: "bar" }, filter, sort, refresh, closeDetail, note, sprintNote), split);
+    view.replaceChildren(morningPanel(), h("div", { class: "bar" }, filter, sort, refresh, closeDetail, note, sprintNote), split);
     closeDetail.addEventListener("click", () => {
         selectedKey = "";
         split.classList.remove("narrow");
@@ -3719,6 +3756,61 @@ function wikiInline(text) {
         out.push(plain(source.slice(last)));
     return out;
 }
+const DOCTOR_STATUS = {
+    ready: "Hazır (yerel kontrol)",
+    present: "Bulundu",
+    missing: "Bulunamadı",
+    invalid: "Geçersiz",
+    unavailable: "Doğrulanamadı",
+    timeout: "Zaman aşımı",
+    not_checked: "Kontrol edilmedi",
+    not_configured: "Yapılandırılmamış",
+    missing_username: "Kullanıcı adı eksik",
+    missing_token: "Kimlik bilgisi eksik",
+    invalid_url: "Adres geçersiz",
+    invalid_selection: "Ortam seçimi geçersiz",
+    reachable: "Erişilebildi",
+};
+function doctorPanel() {
+    const local = h("div", { ariaLive: "polite" });
+    const remote = h("div", { ariaLive: "polite" });
+    const checkLocal = h("button", { type: "button", textContent: "Yerel kontrolü yenile" });
+    const checkRemote = h("button", { type: "button", textContent: "Jira ve Jenkins bağlantısını dene" });
+    const row = (label, result) => h("li", {}, h("strong", { textContent: label }), ": ", result);
+    const status = (value) => DOCTOR_STATUS[value] ?? "Bilinmiyor";
+    const refresh = async () => {
+        checkLocal.disabled = true;
+        local.replaceChildren(h("p", { class: "muted", textContent: "Yerel kurulum kontrol ediliyor…" }));
+        try {
+            const data = await api("/doctor");
+            local.replaceChildren(h("ul", {}, ...data.tools.map((tool) => row(tool.name.toUpperCase(), tool.version ?? status(tool.status))), row("TED ayarları", status(data.ted_config)), row("İş akışı dizini", status(data.workflows)), row("Pist ayar dosyası", status(data.pist_config)), row("Radar ayarları", status(data.radar_config)), ...data.radar_services.map((service) => row(service.name, status(service.status)))));
+        }
+        catch (error) {
+            showError(local, error);
+        }
+        finally {
+            checkLocal.disabled = false;
+        }
+    };
+    checkLocal.addEventListener("click", () => void refresh());
+    checkRemote.addEventListener("click", async () => {
+        checkRemote.disabled = true;
+        remote.replaceChildren(h("p", { class: "muted", textContent: "Salt okunur bağlantı kontrolü yapılıyor…" }));
+        try {
+            const rows = await api("/doctor/connections", { method: "POST" });
+            remote.replaceChildren(h("ul", {}, ...rows.map((service) => row(service.name, status(service.status)))));
+        }
+        catch (error) {
+            showError(remote, error);
+        }
+        finally {
+            checkRemote.disabled = false;
+        }
+    });
+    const section = h("section", {}, h("h2", { textContent: "Kurulum teşhisi" }), h("p", { class: "muted small", textContent: "Yerel kontrol şirket sistemlerine bağlanmaz. Ayrı bağlantı kontrolü Jira ve yapılandırılmış ilk Jenkins işi için salt okunurdur." }), h("div", { class: "bar" }, checkLocal, checkRemote), local, remote);
+    void refresh();
+    return section;
+}
 async function renderConfig() {
     view.replaceChildren(h("p", { class: "muted", textContent: "Yükleniyor…" }));
     let file;
@@ -3900,7 +3992,7 @@ async function renderConfig() {
     });
     editor.addEventListener("input", () => say(editor.value === saved ? "" : "Kaydedilmemiş değişiklik var."));
     const hint = h("p", { class: "muted small", textContent: "Yorumlar korunur. Kaydetmeden önce dosya doğrulanır; geçersizse yazılmaz. Önceki hâl config-backups/ klasörüne yedeklenir (son 10). Ctrl+S kaydeder." });
-    view.replaceChildren(h("div", { class: "bar" }, h("strong", { textContent: "ted.toml" }), modeBar, h("span", { class: "muted small", textContent: file.path }), h("span", { class: "grow" }), jump, check, save, saveRestart, reload, support), msg, formBar, formBox, editor, hint);
+    view.replaceChildren(h("div", { class: "bar" }, h("strong", { textContent: "ted.toml" }), modeBar, h("span", { class: "muted small", textContent: file.path }), h("span", { class: "grow" }), jump, check, save, saveRestart, reload, support), msg, formBar, formBox, editor, hint, doctorPanel());
     setMode(localStorage.getItem("ted.config.mode") === "file" ? "file" : "form");
 }
 let filesPath = "";

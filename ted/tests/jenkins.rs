@@ -116,3 +116,21 @@ async fn invalid_job_names_are_rejected_before_radar_runs() {
     }
     assert!(!cwd.path().join("executed").exists());
 }
+
+#[tokio::test]
+async fn failed_folder_discovery_preserves_last_verified_child_without_an_event() {
+    let cwd = tempfile::tempdir().unwrap();
+    let radar = radar();
+    let bridge = RadarBridge::new(&radar, cwd.path());
+    let cfg = config(&["team"]);
+    let (first, _) = jenkins::refresh(&bridge, &cfg, &Default::default(), 10).await;
+    assert_eq!(first.jobs[0].verified_at, Some(10));
+
+    std::fs::write(cwd.path().join("jenkins-offline"), "").unwrap();
+    let (offline, events) = jenkins::refresh(&bridge, &cfg, &first, 50).await;
+    assert!(events.is_empty());
+    assert!(!offline.errors.is_empty());
+    assert_eq!(offline.jobs[0].name, "team/api");
+    assert_eq!(offline.jobs[0].verified_at, Some(10));
+    assert!(offline.jobs[0].error.is_some());
+}

@@ -445,6 +445,7 @@ pub fn router(app: Arc<App>) -> Router {
     let api = Router::new()
         .route("/status", get(status))
         .route("/issues", get(list_issues))
+        .route("/morning", get(morning_status))
         .route("/issues/{key}", get(issue_detail))
         .route("/issues/{key}/dev", get(issue_dev))
         .route("/work/{key}", get(get_work))
@@ -462,6 +463,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/sessions/{date}/{id}/apply", post(apply_session))
         .route("/settings", get(get_settings).put(put_settings))
         .route("/config", get(get_config).put(put_config))
+        .route("/doctor", get(local_doctor))
+        .route("/doctor/connections", post(doctor_connections))
         .route("/config/validate", post(validate_config))
         .route("/config/fields", post(config_fields))
         .route("/config/apply", post(config_apply))
@@ -655,6 +658,14 @@ impl App {
     fn bridge(&self) -> RadarBridge<'_> {
         RadarBridge::new(&self.config.radar, &self.radar_cwd)
     }
+}
+
+async fn local_doctor(State(app): State<Arc<App>>) -> Response {
+    Json(crate::doctor::local(&app.config, &app.config_path, &app.radar_cwd).await).into_response()
+}
+
+async fn doctor_connections(State(app): State<Arc<App>>) -> Response {
+    Json(crate::doctor::connections(&app.config, &app.radar_cwd).await).into_response()
 }
 
 async fn get_config(State(app): State<Arc<App>>) -> Response {
@@ -1567,6 +1578,10 @@ async fn save_compare_exclusions(
         Ok(list) => Json(list).into_response(),
         Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
     }
+}
+
+async fn morning_status(State(app): State<Arc<App>>) -> Response {
+    Json(crate::morning::collect(&app.bridge(), &app.config, &app.state_dir).await).into_response()
 }
 
 async fn list_issues(State(app): State<Arc<App>>, Query(q): Query<Fresh>) -> Response {
