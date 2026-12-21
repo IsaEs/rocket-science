@@ -49,6 +49,19 @@ kapatılır). `--config` verilmezse önce `./ted.toml`, sonra exe'nin yanındaki
 gibi yalın bir ad önce ted.exe ile aynı klasörde (`radar.exe` veya
 `radar-windows-x86_64.exe`) aranır, sonra PATH'te.
 
+**Sabah işi.** İşler ekranındaki **Sabah işi** bölümünü açınca Jira ve Bitbucket
+salt okunur olarak sorgulanır, Jenkins için daemon önbelleği kullanılır. Her
+satır son doğrulamayı, engeli, sonraki adımı ve kaynağı gösterir. Güncel olmayan
+ya da okunamayan kaynak, boş sonuç olarak gösterilmez. `ted morning` aynı
+özeti JSON ve Markdown dosyası olarak kaydetmeye devam eder.
+
+**Kurulum teşhisi.** TED arayüzünde **Ayarlar → Kurulum teşhisi**, TED, Radar ve
+Pist sürümlerini, yerel ayar dosyalarını ve Radar profili için eksik alanları
+gösterir. Yerel kontrol uzak sistemlere bağlanmaz. **Jira ve Jenkins bağlantısını
+dene** düğmesi açıkça istendiğinde Jira'yı ve (yapılandırıldıysa) ilk izlenen
+Jenkins işini salt okunur olarak kontrol eder. Yanıt içeriği, adres ve token
+değerleri ekranda gösterilmez.
+
 **Otomatik güncelleme.** Yayından gelen `ted.exe` (`ted --version` çıktısında
 `(v...)` görünür) daemon açıldıktan kısa süre sonra ve `[update] interval_hours`
 (varsayılan 6) saatte bir en son GitHub yayınına bakar. Yeni sürüm varsa

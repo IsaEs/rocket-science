@@ -270,3 +270,11 @@ button.icon-btn { padding: 2px 8px; font-size: 16px; line-height: 1; color: var(
 .cfgrow.isdefault .k { color: var(--muted); }
 .cfgrow .c { padding-top: 4px; }
 [hidden] { display: none !important; }
+
+.morning-panel { border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; margin-bottom: 12px; }
+.morning-panel summary { cursor: pointer; font-weight: 600; }
+.morning-panel[open] summary { margin-bottom: 8px; }
+.morning-panel .list:empty { display: none; }
+.morning-row { padding: 8px 12px; overflow-wrap: anywhere; }
+.morning-row + .morning-row { border-top: 1px solid var(--line); }
+.morning-row p { margin: 4px 0; }

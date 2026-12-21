@@ -6,6 +6,7 @@ pub mod config_edit;
 pub mod daemon;
 pub mod deploy;
 pub mod deployment;
+mod doctor;
 pub mod errlog;
 pub mod files;
 pub mod git_diff;

@@ -113,6 +113,9 @@ pub struct JobState {
     /// Console tail of the newest failed build.
     pub failure_log: Option<FailureLog>,
     pub error: Option<String>,
+    /// Last successful build-state read, not the last polling attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_at: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -262,7 +265,7 @@ pub fn apply(previous: Option<&JobState>, mut next: JobState) -> (JobState, Opti
 }
 
 /// Job names to watch: configured jobs, folders expanded one level.
-async fn expand(bridge: &RadarBridge<'_>, jobs: &[String]) -> (Vec<String>, Vec<String>) {
+async fn expand(bridge: &RadarBridge<'_>, jobs: &[String]) -> (Vec<String>, Vec<(String, String)>) {
     let mut names = Vec::new();
     let mut errors = Vec::new();
     for result in join_all(
@@ -287,7 +290,7 @@ async fn expand(bridge: &RadarBridge<'_>, jobs: &[String]) -> (Vec<String>, Vec<
                     names.push(job.clone());
                 }
             }
-            (job, Err(err)) => errors.push(format!("{job}: {err:#}")),
+            (job, Err(err)) => errors.push((job.clone(), format!("{err:#}"))),
         }
     }
     names.sort();
@@ -303,7 +306,8 @@ pub async fn refresh(
     previous: &State,
     at: i64,
 ) -> (State, Vec<Event>) {
-    let (names, mut errors) = expand(bridge, &cfg.jobs).await;
+    let (names, discovery_errors) = expand(bridge, &cfg.jobs).await;
+    let mut errors = Vec::new();
     let fetched = join_all(
         names
             .iter()
@@ -320,6 +324,7 @@ pub async fn refresh(
                     name: name.clone(),
                     url: doc["url"].as_str().map(str::to_string),
                     builds: parse_builds(&doc, cfg.keep_builds),
+                    verified_at: Some(at),
                     ..JobState::default()
                 };
                 let (mut state, event) = apply(old, std::mem::take(&mut next));
@@ -354,6 +359,29 @@ pub async fn refresh(
             }
         }
     }
+    // If a configured job/folder cannot even be discovered, keep its last known
+    // rows without reporting new events or assigning this poll's timestamp.
+    for (source, error) in discovery_errors {
+        errors.push(format!("{source}: {error}"));
+        for old in previous.jobs.iter().filter(|job| {
+            job.name == source
+                || job
+                    .name
+                    .strip_prefix(&source)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        }) {
+            if jobs.iter().any(|job| job.name == old.name) {
+                continue;
+            }
+            let mut kept = old.clone();
+            if kept.verified_at.is_none() && kept.error.is_none() && previous.errors.is_empty() {
+                kept.verified_at = previous.checked_at;
+            }
+            kept.error = Some(error.clone());
+            jobs.push(kept);
+        }
+    }
+    jobs.sort_by(|a, b| a.name.cmp(&b.name));
     errors.sort();
     (
         State {

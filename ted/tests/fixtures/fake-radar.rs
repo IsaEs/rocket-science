@@ -19,6 +19,10 @@ fn main() {
         return;
     }
     if args.iter().any(|arg| arg == "jenkins") {
+        if std::path::Path::new("jenkins-offline").exists() {
+            eprintln!("fixture: Jenkins unreachable");
+            std::process::exit(1);
+        }
         let read = |name: &str, default: &str| {
             fs::read_to_string(name).map(|t| t.trim().to_string()).unwrap_or_else(|_| default.to_string())
         };

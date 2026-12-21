@@ -28,6 +28,41 @@ fn fake_radar() -> PathBuf {
         .clone()
 }
 
+#[test]
+fn morning_cli_shows_fresh_prs_and_unavailable_jenkins_separately() {
+    let cwd = tempfile::tempdir().unwrap();
+    let cfg = cwd.path().join("ted.toml");
+    let executable = toml::Value::String(fake_radar().to_string_lossy().into_owned());
+    std::fs::write(
+        &cfg,
+        format!("version = 1\n[radar]\nexecutable = {executable}\n[workflows]\ndirectory = \"workflows\"\n"),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_ted"))
+        .args(["morning", "--json", "--config"])
+        .arg(&cfg)
+        .arg("--cwd")
+        .arg(cwd.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["prs"]["review"][0]["title"], "DEMO-1 add coupon");
+    assert_eq!(report["prs"]["mine"][0]["title"], "DEMO-7 timeout");
+    let rows = report["decision_rows"].as_array().unwrap();
+    assert!(
+        rows.iter()
+            .any(|r| r["source"] == "Jira" && r["verified_at"].is_i64())
+    );
+    assert!(rows.iter().any(|r| r["source"] == "Jenkins (daemon cache)"
+        && r["state"] == "unavailable"
+        && r["verified_at"].is_null()));
+}
+
 #[tokio::test]
 async fn deployment_comparison_reports_matches_and_failed_build_without_declaring_readiness() {
     let cwd = tempfile::tempdir().unwrap();
