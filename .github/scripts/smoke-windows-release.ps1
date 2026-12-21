@@ -80,7 +80,9 @@ try {
         $expectedVersion = "$name $($packageVersion.Groups[1].Value) ($Tag)"
         if ($version -cne $expectedVersion) { throw "Expected '$expectedVersion' for $file, got '$version'." }
         $help = Invoke-SmokeCommand $exe '--help' $root
-        $usagePattern = '(?im)^Usage:\s+' + [Regex]::Escape($name) + '(?:\s|$)'
+        # Clap can use argv[0] for Usage (e.g. pist.exe or ted.exe on Windows),
+        # even though its version string uses the canonical tool name.
+        $usagePattern = '(?im)^Usage:\s+' + [Regex]::Escape($name) + '(?:\.exe)?(?:\s|$)'
         if ($help -notmatch $usagePattern) {
             throw "Missing usage output for $file."
         }
