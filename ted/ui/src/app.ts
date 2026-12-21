@@ -4585,7 +4585,7 @@ function wikiInline(text: string): Node[] {
 type ConfigFile = { path: string; text: string; sections: string[] };
 type ConfigSaved = { saved: boolean; restarting: boolean; backup: string | null; sections: string[] };
 
-type DoctorService = { name: string; status: string };
+type DoctorService = { name: string; status: string; instance?: string };
 type DoctorReport = {
   tools: { name: string; status: string; version: string | null }[];
   ted_config: string;
@@ -4596,7 +4596,7 @@ type DoctorReport = {
 };
 
 const DOCTOR_STATUS: Record<string, string> = {
-  ready: "Hazır (yerel kontrol)",
+  ready: "Hazır",
   present: "Bulundu",
   missing: "Bulunamadı",
   invalid: "Geçersiz",
@@ -4605,35 +4605,65 @@ const DOCTOR_STATUS: Record<string, string> = {
   not_checked: "Kontrol edilmedi",
   not_configured: "Yapılandırılmamış",
   missing_username: "Kullanıcı adı eksik",
-  missing_token: "Kimlik bilgisi eksik",
+  missing_token: "Token eksik",
   invalid_url: "Adres geçersiz",
-  invalid_selection: "Ortam seçimi geçersiz",
+  invalid_selection: "Varsayılan seçim geçersiz",
   reachable: "Erişilebildi",
+};
+
+const DOCTOR_SERVICES: Record<string, string> = {
+  jira: "Jira", confluence: "Confluence", bitbucket: "Bitbucket", sonarqube: "SonarQube",
+  fortify: "Fortify", jenkins: "Jenkins", openshift: "OpenShift", graylog: "Graylog",
 };
 
 function doctorPanel(): HTMLElement {
   const local = h("div", { ariaLive: "polite" });
   const remote = h("div", { ariaLive: "polite" });
   const checkLocal = h("button", { type: "button", textContent: "Yerel kontrolü yenile" });
-  const checkRemote = h("button", { type: "button", textContent: "Jira ve Jenkins bağlantısını dene" });
-  const row = (label: string, result: string) =>
-    h("li", {}, h("strong", { textContent: label }), ": ", result);
-  const status = (value: string) => DOCTOR_STATUS[value] ?? "Bilinmiyor";
+  const checkRemote = h("button", { type: "button", class: "ghost", textContent: "Jira / Jenkins bağlantısını dene" });
+  const ready = (state: string) => ["ready", "present", "reachable"].includes(state);
+  const attention = (state: string) => !ready(state) && state !== "not_configured";
+  const row = (label: string, state: string, detail?: string) =>
+    h("div", { class: "srow" },
+      h("div", { class: "grow" },
+        h("strong", { textContent: label }),
+        detail ? h("div", { class: "muted small", textContent: detail }) : null,
+      ),
+      pill(DOCTOR_STATUS[state] ?? "Bilinmiyor", ready(state) ? "done" : attention(state) ? "failed" : ""),
+    );
+  const serviceRow = (service: DoctorService) => {
+    const name = DOCTOR_SERVICES[service.name] ?? service.name;
+    const target = service.instance
+      ? `${name} · ${service.instance}`
+      : service.status === "invalid_selection" ? `${name} · Varsayılan seçim` : name;
+    return row(target, service.status,
+      service.status === "missing_token" ? "Radar’da bu bağlantının kimlik bilgisini kontrol edin." : undefined);
+  };
   const refresh = async () => {
     checkLocal.disabled = true;
     local.replaceChildren(h("p", { class: "muted", textContent: "Yerel kurulum kontrol ediliyor…" }));
     try {
       const data = await api<DoctorReport>("/doctor");
-      local.replaceChildren(
-        h("ul", {},
-          ...data.tools.map((tool) => row(tool.name.toUpperCase(), tool.version ?? status(tool.status))),
-          row("TED ayarları", status(data.ted_config)),
-          row("İş akışı dizini", status(data.workflows)),
-          row("Pist ayar dosyası", status(data.pist_config)),
-          row("Radar ayarları", status(data.radar_config)),
-          ...data.radar_services.map((service) => row(service.name, status(service.status))),
+      const issues = data.radar_services.filter((service) => attention(service.status));
+      const others = data.radar_services.filter((service) => !attention(service.status));
+      local.replaceChildren(h("div", { class: "split" },
+        h("div", { class: "card" },
+          h("h3", { textContent: "Sürümler ve yerel ayarlar" }),
+          ...data.tools.map((tool) => row(tool.name.toUpperCase(), tool.status, tool.version ?? undefined)),
+          row("TED ayarları", data.ted_config), row("İş akışı dizini", data.workflows),
+          row("Pist ayar dosyası", data.pist_config), row("Radar ayarları", data.radar_config),
         ),
-      );
+        h("div", { class: "card" },
+          h("h3", { textContent: issues.length ? `Dikkat gereken bağlantılar (${issues.length})` : "Radar bağlantıları" }),
+          ...issues.map(serviceRow),
+          ...(issues.length && others.length
+            ? [h("details", {},
+                h("summary", { textContent: `Diğer bağlantılar (${others.length})` }),
+                ...others.map(serviceRow))]
+            : others.map(serviceRow)),
+          data.radar_services.length ? null : h("p", { class: "muted", textContent: "Gösterilecek Radar bağlantısı yok." }),
+        ),
+      ));
     } catch (error) {
       showError(local, error);
     } finally {
@@ -4646,16 +4676,17 @@ function doctorPanel(): HTMLElement {
     remote.replaceChildren(h("p", { class: "muted", textContent: "Salt okunur bağlantı kontrolü yapılıyor…" }));
     try {
       const rows = await api<DoctorService[]>("/doctor/connections", { method: "POST" });
-      remote.replaceChildren(h("ul", {}, ...rows.map((service) => row(service.name, status(service.status)))));
+      remote.replaceChildren(h("div", { class: "card" },
+        h("h3", { textContent: "Canlı bağlantı kontrolü" }), ...rows.map(serviceRow)));
     } catch (error) {
       showError(remote, error);
     } finally {
       checkRemote.disabled = false;
     }
   });
-  const section = h("section", {},
+  const section = h("section", { class: "card" },
     h("h2", { textContent: "Kurulum teşhisi" }),
-    h("p", { class: "muted small", textContent: "Yerel kontrol şirket sistemlerine bağlanmaz. Ayrı bağlantı kontrolü Jira ve yapılandırılmış ilk Jenkins işi için salt okunurdur." }),
+    h("p", { class: "muted small", textContent: "Yerel kontrol şirket sistemlerine bağlanmaz. Canlı kontrol yalnızca Jira ve yapılandırılmış ilk Jenkins işini okur." }),
     h("div", { class: "bar" }, checkLocal, checkRemote),
     local, remote,
   );
@@ -5075,83 +5106,196 @@ async function renderPods(): Promise<void> {
 }
 
 async function renderFiles(): Promise<void> {
-  const crumbs = h("div", { class: "bar" });
-  const list = h("div", { class: "list" });
-  const viewer = h("div", { class: "fileview" });
+  const crumbs = h("nav", { class: "filedesk-crumbs", ariaLabel: "Klasör yolu" });
+  const filter = h("input", { type: "search", placeholder: "Bu klasörde filtrele…", ariaLabel: "Dosya adına göre filtrele" });
+  const list = h("div", { class: "filedesk-list" });
+  const count = h("span", { class: "muted small", role: "status" });
+  const current = h("h2", { class: "filedesk-heading" });
+  const locationInfo = h("p", { class: "muted small", role: "status" });
+  const viewer = h("section", { class: "filedesk-card filedesk-viewer", ariaLabel: "Dosya önizlemesi", tabIndex: -1 });
+  const up = h("button", { type: "button", textContent: "↑ Üst klasör" });
+  const refresh = h("button", { type: "button", textContent: "Yenile" });
+  const open = h("button", { type: "button", textContent: "Klasörü aç", title: "İşletim sisteminin dosya yöneticisinde aç" });
+  const desk = h("div", { class: "filedesk" },
+    h("section", { class: "filedesk-banner" },
+      h("div", {},
+        h("p", { class: "filedesk-kicker", textContent: "TED çalışma alanı" }),
+        h("h1", { textContent: "Dosyalar" }),
+        h("p", { class: "muted", textContent: "TED’in oluşturduğu çalışma dosyalarını, inceleme notlarını ve analiz çıktılarını tek yerden aç." }),
+      ),
+      h("div", { class: "filedesk-actions" }, up, refresh, open),
+    ),
+    crumbs, locationInfo,
+    h("div", { class: "filedesk-grid" },
+      h("section", { class: "filedesk-card", ariaLabel: "Klasör içeriği" },
+        h("div", { class: "filedesk-cardhead" }, current, count),
+        h("div", { class: "filedesk-search" }, filter),
+        list,
+      ),
+      viewer,
+    ),
+  );
+  view.replaceChildren(desk);
+  let entries: FileEntry[] = [];
   let timer: number | undefined;
-  view.replaceChildren(h("div", { class: "files" }, crumbs, list, viewer));
+  let dirEpoch = 0;
+  let fileEpoch = 0;
+  const idle = () => viewer.replaceChildren(
+    h("div", { class: "filedesk-cardhead" }, h("h2", { class: "filedesk-heading", textContent: "Önizleme" }), pill("Salt okunur")),
+    h("div", { class: "filedesk-empty" },
+      h("span", { class: "filedesk-icon", ariaHidden: "true", textContent: "▤" }),
+      h("strong", { textContent: "İncelemek için bir dosya seç" }),
+      h("p", { class: "muted", textContent: "Markdown, JSON ve log dosyaları burada açılır." }),
+    ),
+  );
+  up.addEventListener("click", () => go(filesPath.split("/").slice(0, -1).join("/")));
+  refresh.addEventListener("click", () => void loadDir());
+  open.addEventListener("click", async () => {
+    open.disabled = true;
+    try {
+      await api("/files/open", { method: "POST", body: JSON.stringify({ path: filesPath }) });
+      locationInfo.textContent = "Klasör dosya yöneticisinde açıldı.";
+    } catch (err) {
+      locationInfo.textContent = err instanceof Error ? err.message : "Klasör açılamadı.";
+    } finally {
+      open.disabled = false;
+    }
+  });
+  filter.addEventListener("input", paintList);
 
-  const go = (path: string) => {
+  function go(path: string): void {
     filesPath = path;
     filesOpen = "";
+    filter.value = "";
+    locationInfo.textContent = "";
     void loadDir();
-  };
-  const paintCrumbs = () => {
-    const parts = filesPath.split("/").filter(Boolean);
-    const root = h("button", { type: "button", class: "linkish", textContent: "Dosyalar" });
-    root.addEventListener("click", () => go(""));
-    const items: (Node | string)[] = [root];
-    parts.forEach((p, n) => {
-      const b = h("button", { type: "button", class: "linkish", textContent: p });
-      b.addEventListener("click", () => go(parts.slice(0, n + 1).join("/")));
-      items.push(" / ", b);
-    });
-    const open = h("button", { type: "button", textContent: "Klasörü aç" });
-    open.title = "İşletim sisteminin dosya yöneticisinde aç";
-    open.addEventListener("click", () => api("/files/open", { method: "POST", body: JSON.stringify({ path: filesOpen || filesPath }) }).catch((e) => showError(viewer, e)));
-    crumbs.replaceChildren(...items, h("span", { class: "grow" }), open);
-  };
+  }
 
-  async function loadFile(path: string): Promise<void> {
+  function paintPath(): void {
+    const parts = filesPath.split("/").filter(Boolean);
+    up.disabled = parts.length === 0;
+    current.textContent = parts[parts.length - 1] ?? "Çalışma dizini";
+    const items: (Node | string)[] = [h(parts.length ? "button" : "span", { class: parts.length ? "linkish" : "filedesk-current", textContent: "Çalışma dizini" })];
+    if (parts.length) (items[0] as HTMLElement).addEventListener("click", () => go(""));
+    parts.forEach((part, i) => {
+      items.push(h("span", { class: "muted", ariaHidden: "true", textContent: "/" }));
+      if (i === parts.length - 1) {
+        items.push(h("span", { class: "filedesk-current", ariaCurrent: "page", textContent: part }));
+      } else {
+        const crumb = h("button", { type: "button", class: "linkish", textContent: part });
+        crumb.addEventListener("click", () => go(parts.slice(0, i + 1).join("/")));
+        items.push(crumb);
+      }
+    });
+    crumbs.replaceChildren(...items);
+  }
+
+  function paintList(): void {
+    const term = filter.value.trim().toLocaleLowerCase("tr");
+    const shown = entries.filter((e) => e.name.toLocaleLowerCase("tr").includes(term));
+    count.textContent = term ? `${shown.length} / ${entries.length} öğe` : `${entries.length} öğe`;
+    if (!shown.length) {
+      list.replaceChildren(h("p", { class: "muted filedesk-listmessage", textContent: term ? "Aramana uyan öğe yok." : "Bu klasör henüz boş." }));
+      return;
+    }
+    list.replaceChildren(...shown.map((entry) => {
+      const path = filesPath ? `${filesPath}/${entry.name}` : entry.name;
+      const ext = /\.([a-z0-9]{1,8})$/i.exec(entry.name)?.[1].toUpperCase();
+      const row = h("button", { type: "button", class: "filedesk-row", ariaPressed: entry.dir ? null : String(path === filesOpen), title: entry.name },
+        h("span", { class: `filedesk-icon${entry.dir ? " folder" : ""}`, ariaHidden: "true", textContent: entry.dir ? "▰" : "▤" }),
+        h("span", { class: "filedesk-name" },
+          h("strong", { textContent: entry.name }),
+          h("span", { class: "muted small", textContent: entry.dir ? "Klasör" : `${ext ?? "Dosya"} · ${fileSize(entry.size)}` }),
+        ),
+        h("span", { class: "muted small filedesk-date", textContent: fileTime(entry.modified) }),
+      );
+      row.dataset.filePath = path;
+      row.addEventListener("click", () => entry.dir ? go(path) : void loadFile(path, true));
+      return row;
+    }));
+  }
+
+  async function loadFile(path: string, focus = false): Promise<void> {
     window.clearTimeout(timer);
+    const request = ++fileEpoch;
     filesOpen = path;
-    paintCrumbs();
+    for (const button of Array.from(list.querySelectorAll<HTMLButtonElement>("button[aria-pressed]"))) {
+      button.setAttribute("aria-pressed", String(button.dataset.filePath === path));
+    }
+    const live = /\.(log|jsonl)$/i.test(path);
+    const title = h("h2", { class: "filedesk-heading", textContent: path.split("/").pop() ?? path });
+    const meta = h("div", { class: "meta filedesk-filemeta", role: "status" });
+    const content = h("div", { class: "filedesk-content" }, h("p", { class: "muted", textContent: "Dosya okunuyor…" }));
+    const close = h("button", { type: "button", textContent: "Kapat", ariaLabel: "Önizlemeyi kapat" });
+    close.addEventListener("click", () => {
+      window.clearTimeout(timer);
+      ++fileEpoch;
+      filesOpen = "";
+      paintList();
+      idle();
+      Array.from(list.querySelectorAll<HTMLButtonElement>("button")).find((b) => b.dataset.filePath === path)?.focus();
+    });
+    viewer.replaceChildren(h("div", { class: "filedesk-cardhead" }, title, close), meta, content);
+    if (focus && window.matchMedia("(max-width: 780px)").matches) {
+      viewer.focus({ preventScroll: true });
+      viewer.scrollIntoView({ block: "nearest" });
+    }
+    const valid = () => document.contains(viewer) && request === fileEpoch;
     const draw = async () => {
-      if (!document.contains(viewer) || filesOpen !== path) return;
+      if (!valid()) return;
       try {
         const file = await api<FileContent>(`/files/read?path=${encodeURIComponent(path)}`);
-        const live = path.endsWith(".log") || path.endsWith(".jsonl");
-        const content = fileViewer(file);
-        const box = viewer.querySelector(".filetext");
+        if (!valid()) return;
+        const box = content.querySelector(".filetext");
         const atEnd = !box || box.scrollTop + box.clientHeight >= box.scrollHeight - 20;
-        viewer.replaceChildren(
-          h("p", { class: "muted small" }, `${path} · ${fileSize(file.size)} · ${fileTime(file.modified)}${file.truncated ? " · yalnızca son 512 KB" : ""}${live ? " · 3 sn'de bir yenilenir" : ""}`),
-          content,
+        const previousTop = box?.scrollTop ?? 0;
+        const previousLeft = box?.scrollLeft ?? 0;
+        content.replaceChildren(fileViewer(file));
+        meta.replaceChildren(
+          h("span", { textContent: fileSize(file.size) }),
+          h("span", { textContent: fileTime(file.modified) }),
+          ...(file.truncated ? [pill("Son 512 KB", "indeterminate")] : []),
+          ...(live ? [pill("Canlı · 3 sn")] : []),
         );
-        const fresh = viewer.querySelector(".filetext");
-        if (fresh && live && atEnd) fresh.scrollTop = fresh.scrollHeight;
-        if (live) timer = window.setTimeout(() => void draw(), 3000);
-      } catch (e) {
-        showError(viewer, e);
+        const fresh = content.querySelector(".filetext");
+        if (fresh && live) {
+          fresh.scrollTop = atEnd ? fresh.scrollHeight : previousTop;
+          fresh.scrollLeft = previousLeft;
+        }
+      } catch (err) {
+        if (valid()) showError(content, err);
       }
+      if (live && valid()) timer = window.setTimeout(() => void draw(), 3000);
     };
     await draw();
   }
 
   async function loadDir(): Promise<void> {
     window.clearTimeout(timer);
-    viewer.replaceChildren();
-    paintCrumbs();
+    ++fileEpoch;
+    const request = ++dirEpoch;
+    const path = filesPath;
+    const selected = filesOpen;
+    entries = [];
+    filter.disabled = refresh.disabled = true;
+    paintPath();
+    idle();
+    count.textContent = "";
+    list.replaceChildren(h("p", { class: "muted filedesk-listmessage", textContent: "Klasör okunuyor…" }));
+    const valid = () => document.contains(desk) && request === dirEpoch;
     try {
-      const r = await api<{ entries: FileEntry[] }>(`/files?path=${encodeURIComponent(filesPath)}`);
-      list.replaceChildren(
-        ...(r.entries.length
-          ? r.entries.map((e) => {
-              const row = h("div", { class: "row" }, h("span", { class: "key", textContent: e.dir ? "📁" : "📄" }), h("span", { textContent: e.name }), h("span", { class: "muted small", textContent: `${e.dir ? "" : fileSize(e.size) + " · "}${fileTime(e.modified)}` }));
-              row.addEventListener("click", () => {
-                const next = filesPath ? `${filesPath}/${e.name}` : e.name;
-                if (e.dir) go(next);
-                else void loadFile(next);
-              });
-              return row;
-            })
-          : [h("p", { class: "muted pad", textContent: "Burada henüz dosya yok." })]),
-      );
-    } catch (e) {
-      showError(list, e);
+      const result = await api<{ entries: FileEntry[] }>(`/files?path=${encodeURIComponent(path)}`);
+      if (!valid()) return;
+      entries = result.entries;
+      if (selected && !entries.some((e) => !e.dir && selected === (path ? `${path}/${e.name}` : e.name))) filesOpen = "";
+      paintList();
+      if (filesOpen) void loadFile(filesOpen);
+    } catch (err) {
+      if (valid()) showError(list, err);
+    } finally {
+      if (valid()) filter.disabled = refresh.disabled = false;
     }
   }
 
   await loadDir();
-  if (filesOpen) await loadFile(filesOpen);
 }

@@ -278,3 +278,48 @@ button.icon-btn { padding: 2px 8px; font-size: 16px; line-height: 1; color: var(
 .morning-row { padding: 8px 12px; overflow-wrap: anywhere; }
 .morning-row + .morning-row { border-top: 1px solid var(--line); }
 .morning-row p { margin: 4px 0; }
+
+/* TED Files workspace. Use the same palettes, borders and focus affordances as other tabs. */
+.filedesk { max-width: 1500px; margin-inline: auto; }
+.filedesk-banner { display: flex; justify-content: space-between; align-items: end; gap: 14px; flex-wrap: wrap; margin-bottom: 14px; padding: clamp(16px, 3vw, 27px); border: 1px solid var(--line); border-radius: 12px; background: linear-gradient(120deg, color-mix(in srgb, var(--accent) 8%, var(--soft)), var(--soft)); }
+.filedesk-banner h1 { margin: 0; font-size: clamp(24px, 4vw, 32px); line-height: 1.2; letter-spacing: -.025em; }
+.filedesk-banner p { margin: 5px 0 0; }
+.filedesk-banner .filedesk-kicker { margin: 0 0 6px; color: var(--accent); font-size: 12px; font-weight: 650; letter-spacing: .07em; text-transform: uppercase; }
+.filedesk-actions, .filedesk-crumbs { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.filedesk-crumbs { min-height: 32px; margin-bottom: 10px; overflow-wrap: anywhere; }
+.filedesk-current { font-weight: 650; }
+.filedesk > p[role="status"] { margin: 0 0 10px; }
+.filedesk > p[role="status"]:empty { display: none; }
+.filedesk-grid { display: grid; grid-template-columns: minmax(260px, 4fr) minmax(0, 7fr); gap: 14px; align-items: stretch; }
+.filedesk-card { min-width: 0; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: var(--bg); }
+.filedesk-cardhead { min-height: 51px; display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--line); background: var(--soft); }
+.filedesk-heading { margin: 0; font-size: 15px; overflow-wrap: anywhere; }
+.filedesk-search { padding: 10px 12px; border-bottom: 1px solid var(--line); }
+.filedesk-search input { width: 100%; padding: 7px 10px; }
+.filedesk-list { max-height: 65vh; overflow-y: auto; }
+.filedesk-listmessage { padding: 8px 14px; }
+.filedesk-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 10px; align-items: center; width: 100%; min-height: 58px; text-align: left; padding: 7px 12px; background: var(--bg); border: 0; border-top: 1px solid var(--line); border-radius: 0; }
+.filedesk-row:first-child { border-top: 0; }
+.filedesk-row:hover, .filedesk-row:focus-visible { background: var(--soft); }
+.filedesk-row[aria-pressed="true"] { box-shadow: inset 3px 0 var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--bg)); }
+.filedesk-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.filedesk-name { display: grid; min-width: 0; }
+.filedesk-name > strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.filedesk-date { white-space: nowrap; }
+.filedesk-icon { display: inline-grid; place-items: center; width: 32px; height: 32px; border: 1px solid var(--line); border-radius: 7px; background: var(--soft); color: var(--accent); font-size: 20px; line-height: 1; }
+.filedesk-icon.folder { color: var(--warn); }
+.filedesk-empty { display: grid; justify-items: center; align-content: center; gap: 8px; min-height: 245px; padding: 30px 16px; text-align: center; }
+.filedesk-empty .filedesk-icon { width: 48px; height: 48px; font-size: 28px; }
+.filedesk-empty p { margin: 0; }
+.filedesk-filemeta { justify-content: flex-start; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+.filedesk-filemeta:empty { display: none; }
+.filedesk-content { min-width: 0; min-height: 180px; max-height: 67vh; overflow: auto; padding: 12px 14px; }
+.filedesk-content .filetext { max-height: 60vh; margin: 0; }
+@media (max-width: 780px) {
+  .filedesk-grid { grid-template-columns: minmax(0, 1fr); }
+  .filedesk-list { max-height: 38vh; }
+}
+@media (max-width: 420px) {
+  .filedesk-date { display: none; }
+  .filedesk-row { grid-template-columns: auto minmax(0, 1fr); }
+}
