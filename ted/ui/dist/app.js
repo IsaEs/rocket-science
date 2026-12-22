@@ -2876,14 +2876,18 @@ async function renderDeploy() {
         const lines = [];
         lines.push(h("div", { class: "sub" }, `${i.key} · ${i.status}${i.repo ? ` · ${i.repo}` : ""}${i.branch ? ` · ⎇ ${i.branch}` : ""}`));
         if (i.head)
-            lines.push(h("div", { class: "sub" }, `deploy: ${short(i.deployed)} → branch: ${short(i.head)}${i.pending_count ? ` · ${i.pending_count}${i.pending_more ? "+" : ""} commit bekliyor` : ""}`));
+            lines.push(h("div", { class: "sub" }, `${i.verification_required ? "Doğrulanan commit" : "deploy"}: ${short(i.deployed)} → branch: ${short(i.head)}${i.pending_count ? ` · ${i.pending_count}${i.pending_more ? "+" : ""} commit bekliyor` : ""}`));
+        if (i.deploy_tag)
+            lines.push(h("div", { class: "sub" }, "Jenkins → Git tag: ", h("code", { textContent: i.deploy_tag })));
+        if (i.verification_required && i.verification_error)
+            lines.push(h("div", { class: "sub warn", textContent: `Doğrulanamadı: ${i.verification_error}. Otomatik deploy kapalı.` }));
         lines.push(h("div", { class: "sub" }, `Deployed version: ${i.version ?? "—"} · Build: ${i.build_status ?? "—"} `, i.build_url && safeHref(i.build_url) ? h("a", { href: safeHref(i.build_url) ?? "", target: "_blank", rel: "noopener noreferrer", textContent: "build" }) : null));
         if (i.error)
             lines.push(h("div", { class: "sub error", textContent: i.error }));
         if (i.attempt)
             lines.push(h("div", { class: "sub warn", textContent: `${i.attempt.auto ? "Otomatik deploy" : "Deploy"} ${secAgo(i.attempt.at)} önce başlatıldı (${short(i.attempt.target)}); Jira bekleniyor` }));
         if (i.last)
-            lines.push(h("div", { class: `sub ${i.last.ok ? "" : "error"}`, textContent: `Son ${i.last.auto ? "otomatik " : ""}deploy ${secAgo(i.last.at)} önce · ${short(i.last.target)} · ${i.last.message}` }));
+            lines.push(h("div", { class: `sub ${i.last.ok || i.phase === "up_to_date" ? "" : "error"}`, textContent: `${i.phase === "up_to_date" && !i.last.ok ? "Önceki deneme" : "Son deploy"}${i.last.auto ? " (otomatik)" : ""} ${secAgo(i.last.at)} önce · ${short(i.last.target)} · ${i.last.message}` }));
         if (open && i.pending.length) {
             lines.push(h("ul", { class: "sub" }, ...i.pending.map((c) => h("li", {}, h("code", { textContent: short(c.id) }), ` ${c.message} `, h("span", { class: "muted", textContent: `${c.author}${c.time ? ` · ${ago(c.time)} önce` : ""}` })))));
         }
@@ -2899,7 +2903,7 @@ async function renderDeploy() {
             });
             actions.push(b);
         }
-        if (i.head && !i.attempt) {
+        if (i.head && !i.attempt && i.phase !== "building" && !i.error) {
             const needs = i.phase === "pending" || i.phase === "failed" || i.phase === "unknown";
             const b = h("button", { type: "button", class: needs ? "" : "ghost", textContent: i.pending_count ? `Deploy (${i.pending_count})` : needs ? "Deploy" : "Yeniden deploy" });
             b.addEventListener("click", () => void deployNow(i, b));
@@ -2909,7 +2913,7 @@ async function renderDeploy() {
     };
     const deployNow = async (i, button) => {
         const list = i.pending.slice(0, 8).map((c) => `• ${c.message}`).join("\n");
-        if (!confirm(`${i.service} · ${i.env} deploy edilsin mi?\n\nJira ${i.key} üzerinden deploy geçişi tetiklenecek.\n${i.branch ?? ""} @ ${short(i.head)}${list ? `\n\n${list}` : ""}`))
+        if (!confirm(`${i.service} · ${i.env} deploy edilsin mi?\n\nJira ${i.key} üzerinden deploy geçişi tetiklenecek.${i.verification_required && (!i.deployed || i.verification_error) ? "\nUyarı: Mevcut deploy doğrulanamadı; bu elle tetiklenen bir deploy olacak." : ""}\n${i.branch ?? ""} @ ${short(i.head)}${list ? `\n\n${list}` : ""}`))
             return;
         button.disabled = true;
         try {

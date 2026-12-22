@@ -6,8 +6,8 @@
 //! build result, how a commit is read from the version, and which Jira
 //! transitions start a deploy. All external calls go through radar.
 //!
-//! A task needs a deploy when its branch head differs from the commit in the
-//! Jira deployed version. Automatic deploy is deliberately conservative:
+//! A task needs a deploy when its branch head differs from the verified deployed
+//! source commit. Automatic deploy is deliberately conservative:
 //! - only once per branch head (a failed deploy is never retried for the same head),
 //! - only after the head has been stable for `settle_seconds` (several pushes = one deploy),
 //! - never while a build is running or a deploy we started is still open,
@@ -46,8 +46,12 @@ pub struct DeployConfig {
     pub build_status_field: String,
     /// Jira field with the last build URL; empty = none.
     pub build_url_field: String,
-    /// Regex whose first group is the commit inside the deployed version.
+    /// Legacy regex whose first group is the commit inside the deployed version.
     pub version_commit_pattern: String,
+    /// How the deployed source commit is established.
+    pub commit_source: CommitSource,
+    /// Jenkins base URL as used by radar; only exact numbered builds under it are accepted.
+    pub jenkins_base_url: String,
     /// Build results (case-insensitive) meaning success / running / failure.
     pub success_values: Vec<String>,
     pub running_values: Vec<String>,
@@ -77,6 +81,8 @@ impl Default for DeployConfig {
             build_status_field: String::new(),
             build_url_field: String::new(),
             version_commit_pattern: r"(?:^|[-_.+])([0-9a-fA-F]{7,40})$".into(),
+            commit_source: CommitSource::VersionHash,
+            jenkins_base_url: String::new(),
             success_values: vec!["success".into()],
             running_values: vec![
                 "ongoing".into(),
@@ -94,6 +100,14 @@ impl Default for DeployConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CommitSource {
+    #[default]
+    VersionHash,
+    JenkinsTag,
+}
+
 #[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct DeployEnvironment {
@@ -109,6 +123,9 @@ pub struct DeployEnvironment {
     /// Jira fields sent with the deploy transition (e.g. the target environment).
     #[serde(default)]
     pub transition_fields: Map<String, Value>,
+    /// Exact target in Jenkins deploy logs (defaults to the environment id).
+    #[serde(default)]
+    pub jenkins_target: String,
 }
 
 fn yes() -> bool {
@@ -168,6 +185,13 @@ impl DeployConfig {
         if !self.build_url_field.is_empty() && !valid_field(&self.build_url_field) {
             bail!("deploy.build_url_field must be a Jira field id");
         }
+        if self.commit_source == CommitSource::JenkinsTag {
+            if self.build_url_field.is_empty() || !valid_jenkins_base(&self.jenkins_base_url) {
+                bail!(
+                    "deploy jenkins_tag requires build_url_field and a valid jenkins_base_url (http[s] URL)"
+                );
+            }
+        }
         if self.environments.is_empty() {
             bail!("deploy.environments must not be empty");
         }
@@ -181,6 +205,9 @@ impl DeployConfig {
                 || !names.insert(env.name.as_str())
             {
                 bail!("deploy.environments need unique names (letters, digits, - and _)");
+            }
+            if !env.jenkins_target.is_empty() && !valid_tag_part(&env.jenkins_target) {
+                bail!("deploy environment {}: invalid jenkins_target", env.name);
             }
             if env.jql.trim().is_empty() || env.jql.contains('\n') {
                 bail!("deploy environment {}: jql must be one line", env.name);
@@ -337,6 +364,12 @@ pub struct Item {
     pub build: Build,
     /// Commit of the deployed version, when the last build succeeded.
     pub deployed: Option<String>,
+    #[serde(default)]
+    pub verification_required: bool,
+    #[serde(default)]
+    pub deploy_tag: Option<String>,
+    #[serde(default)]
+    pub verification_error: Option<String>,
     pub pending: Vec<Commit>,
     pub pending_count: u32,
     /// More commits are pending than were fetched.
@@ -369,6 +402,14 @@ impl Item {
             Phase::Deploying
         } else if self.build == Build::Running {
             Phase::Building
+        } else if self.build == Build::Success && self.deployed.is_some() && !self.needs_deploy() {
+            // A verified successful deployment supersedes an older failed trigger.
+            Phase::UpToDate
+        } else if self.verification_required
+            && self.build == Build::Success
+            && (self.deployed.is_none() || self.verification_error.is_some())
+        {
+            Phase::Unknown
         } else if self.build == Build::Failure
             || self.last.as_ref().is_some_and(|l| {
                 !l.ok
@@ -398,6 +439,9 @@ impl Item {
             return false;
         };
         self.error.is_none()
+            && self.verification_error.is_none()
+            && (!self.verification_required
+                || (self.deployed.is_some() && self.build == Build::Success && !self.pending_more))
             && self.attempt.is_none()
             && self.build != Build::Running
             && self.needs_deploy()
@@ -539,6 +583,160 @@ async fn find_branch(
     Ok(None)
 }
 
+// Restrict URL handling to a configured base, no arbitrary HTTP requests.
+fn valid_jenkins_base(base: &str) -> bool {
+    let rest = base
+        .strip_prefix("https://")
+        .or_else(|| base.strip_prefix("http://"));
+    rest.is_some_and(|v| {
+        !v.is_empty()
+            && v.as_bytes()[0].is_ascii_alphanumeric()
+            && !v.contains("..")
+            && v.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-_:/".contains(&b))
+    })
+}
+
+fn valid_tag_part(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 240
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+fn exact_build(base: &str, url: &str) -> Result<(String, u64)> {
+    if !valid_jenkins_base(base) {
+        bail!("Jenkins adresi ayarlı değil");
+    }
+    let rest = url
+        .trim_end_matches('/')
+        .strip_prefix(base.trim_end_matches('/'))
+        .and_then(|s| s.strip_prefix("/job/"))
+        .context("Build URL ayarlı Jenkins adresinin altında değil")?;
+    let (path, number) = rest.rsplit_once('/').context("Build numarası bulunamadı")?;
+    let build = number
+        .parse::<u64>()
+        .ok()
+        .filter(|n| *n > 0)
+        .context("Build URL kesin bir numara içermiyor")?;
+    let parts: Vec<_> = path.split("/job/").collect();
+    if parts.iter().any(|p| !valid_tag_part(p)) {
+        bail!("Jenkins job yolu desteklenmiyor");
+    }
+    Ok((parts.join("/"), build))
+}
+
+fn deploy_tag_from_log(log: &str, key: &str, target: &str, repo: &str) -> Result<String> {
+    let fields = Regex::new(r"<(branch|repourl|target)>:\s*([^,\s]+)")?;
+    let key_prefix = format!("deployto-{}-", key.to_ascii_lowercase());
+    let suffix = format!("_{target}");
+    let repo = repo.to_ascii_lowercase();
+    let mut tags = std::collections::BTreeSet::new();
+    for line in log
+        .lines()
+        .filter(|l| l.contains("DeployMethods.deploy -->"))
+    {
+        let values: std::collections::HashMap<_, _> = fields
+            .captures_iter(line)
+            .map(|c| (c.get(1).unwrap().as_str(), c.get(2).unwrap().as_str()))
+            .collect();
+        let (Some(tag), Some(actual_target), Some(remote)) = (
+            values.get("branch"),
+            values.get("target"),
+            values.get("repourl"),
+        ) else {
+            continue;
+        };
+        let remote = remote
+            .trim_end_matches('/')
+            .trim_end_matches(".git")
+            .to_ascii_lowercase();
+        let repo_matches =
+            remote.ends_with(&format!("/{repo}")) || remote.ends_with(&format!(":{repo}"));
+        if *actual_target == target
+            && repo_matches
+            && valid_tag_part(tag)
+            && tag.to_ascii_lowercase().starts_with(&key_prefix)
+            && tag.ends_with(&suffix)
+        {
+            tags.insert((*tag).to_string());
+        }
+    }
+    if tags.len() != 1 {
+        bail!("Jenkins logunda görev, repo ve ortamla eşleşen tek deploy tag’i bulunamadı");
+    }
+    Ok(tags.into_iter().next().unwrap())
+}
+
+async fn verify_jenkins_tag(
+    radar: &RadarBridge<'_>,
+    cfg: &DeployConfig,
+    item: &Item,
+) -> Result<(String, String)> {
+    let full_hash = |v: &str| v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit());
+    if !item.head.as_deref().is_some_and(full_hash) {
+        bail!("Branch HEAD tam Git commit’i değil");
+    }
+    let url = item
+        .build_url
+        .as_deref()
+        .context("Jira build URL bilgisi yok")?;
+    let repo = item.repo.as_deref().context("Servis repo bilgisi yok")?;
+    let env = cfg
+        .environment(&item.env)
+        .context("Deploy ortamı bulunamadı")?;
+    let target = if env.jenkins_target.is_empty() {
+        &env.name
+    } else {
+        &env.jenkins_target
+    };
+    let (job, number) = exact_build(&cfg.jenkins_base_url, url)?;
+    let build = radar
+        .read(ReadRequest::JenkinsBuild {
+            job: &job,
+            build: number,
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("Jenkins build bilgisi okunamadı"))?;
+    if build["result"] != "SUCCESS"
+        || build["building"] != false
+        || build["url"].as_str().map(|s| s.trim_end_matches('/')) != Some(url.trim_end_matches('/'))
+    {
+        bail!("Jira linkindeki build başarılı ve tamamlanmış olarak doğrulanmadı");
+    }
+    let log = radar
+        .read(ReadRequest::JenkinsLog {
+            job: &job,
+            build: number,
+            lines: 2000,
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("Jenkins build logu okunamadı"))?;
+    let tag = deploy_tag_from_log(
+        log["log"].as_str().unwrap_or_default(),
+        &item.key,
+        target,
+        repo,
+    )?;
+    let (project, slug) = split_repo(repo).context("Geçersiz repo")?;
+    let reference = format!("refs/tags/{tag}");
+    let data = radar
+        .read(ReadRequest::BitbucketCommits {
+            project,
+            repo: slug,
+            reference: &reference,
+            limit: 1,
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("Deploy tag’i Bitbucket’ta commit’e çözülemedi"))?;
+    let id = data["values"][0]["id"]
+        .as_str()
+        .filter(|v| v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+        .context("Deploy tag’inin tam Git commit’i bulunamadı")?;
+    Ok((tag, id.to_ascii_lowercase()))
+}
+
 async fn pending_commits(
     radar: &RadarBridge<'_>,
     cfg: &DeployConfig,
@@ -587,6 +785,13 @@ async fn pending_commits(
     }
     item.pending_count = item.pending.len() as u32;
     item.pending_more = !found;
+    if item.verification_required && !found {
+        // A tag can point to a rewritten/diverged history, or be older than
+        // our page limit. Do not display an invented pending-commit count.
+        item.pending.clear();
+        item.pending_count = 0;
+        item.verification_error = Some("Deploy commit’i okunan branch geçmişinde bulunamadı; commit farkı ve otomatik deploy doğrulanmadı".into());
+    }
     Ok(())
 }
 
@@ -618,9 +823,27 @@ pub async fn refresh(
                 state
                     .errors
                     .push(format!("{}: Jira araması başarısız: {err:#}", env.name));
-                state
-                    .items
-                    .extend(previous.items.iter().filter(|i| i.env == env.name).cloned());
+                state.items.extend(
+                    previous
+                        .items
+                        .iter()
+                        .filter(|i| i.env == env.name)
+                        .cloned()
+                        .map(|mut i| {
+                            // Stale rows must never trigger a deployment.
+                            i.error = Some("Jira yenilenemedi; durum eski".into());
+                            if cfg.commit_source == CommitSource::JenkinsTag {
+                                i.verification_required = true;
+                                i.deploy_tag = None;
+                                i.deployed = None;
+                                i.pending.clear();
+                                i.pending_count = 0;
+                                i.pending_more = false;
+                            }
+                            i.phase = Phase::Error;
+                            i
+                        }),
+                );
                 continue;
             }
         };
@@ -675,10 +898,11 @@ async fn observe(
         attempt: old.and_then(|o| o.attempt.clone()),
         last: old.and_then(|o| o.last.clone()),
         baseline_head: old.and_then(|o| o.baseline_head.clone()),
+        verification_required: cfg.commit_source == CommitSource::JenkinsTag,
         ..Item::default()
     };
     item.build = cfg.build_state(item.build_status.as_deref());
-    if item.build == Build::Success {
+    if item.build == Build::Success && !item.verification_required {
         item.deployed = item.version.as_deref().and_then(|v| cfg.version_commit(v));
     }
     let known = old.and_then(|o| Some((o.repo.as_deref()?, o.branch.as_deref()?)));
@@ -703,6 +927,15 @@ async fn observe(
         }
         Err(err) => item.error = Some(format!("Branch okunamadı: {err:#}")),
     }
+    if item.error.is_none() && item.verification_required && item.build == Build::Success {
+        match verify_jenkins_tag(radar, cfg, &item).await {
+            Ok((tag, commit)) => {
+                item.deploy_tag = Some(tag);
+                item.deployed = Some(commit);
+            }
+            Err(err) => item.verification_error = Some(format!("{err}")),
+        }
+    }
     if item.error.is_none()
         && let Err(err) = pending_commits(radar, cfg, &mut item).await
     {
@@ -726,6 +959,7 @@ fn settle_attempt(cfg: &DeployConfig, item: &mut Item, now: i64, events: &mut Ve
         || item.build != attempt.previous_build
         || item.build_url != attempt.previous_build_url;
     let outcome = if item.build == Build::Success
+        && (!item.verification_required || item.build_url != attempt.previous_build_url)
         && item
             .deployed
             .as_deref()
@@ -791,6 +1025,22 @@ pub async fn trigger(
         .environment(&item.env)
         .with_context(|| format!("Unknown deploy environment {}", item.env))?;
     let head = item.head.clone().context("Branch head is unknown")?;
+    if cfg.commit_source == CommitSource::JenkinsTag
+        && (!item.verification_required || item.error.is_some() || item.build == Build::Running)
+    {
+        bail!("Deploy durumu güncel değil veya build sürüyor; önce listeyi yenileyin");
+    }
+    if auto
+        && cfg.commit_source == CommitSource::JenkinsTag
+        && (item.deployed.is_none()
+            || item.verification_error.is_some()
+            || item.build != Build::Success
+            || item.error.is_some()
+            || item.pending_more
+            || !item.needs_deploy())
+    {
+        bail!("Deploy kaynağı doğrulanmadı veya branch zaten güncel; otomatik deploy engellendi");
+    }
     let result = run_transitions(radar, cfg, env, &item.key).await;
     match result {
         Ok(name) => {
@@ -909,6 +1159,7 @@ mod tests {
                 jql: "type = Deployment".into(),
                 auto: true,
                 transition_fields: Map::new(),
+                jenkins_target: String::new(),
             }],
             ..DeployConfig::default()
         }
@@ -1031,5 +1282,69 @@ mod tests {
         });
         settle_attempt(&c, &mut k, 61 * 60, &mut events);
         assert!(!k.last.unwrap().ok);
+    }
+    #[test]
+    fn exact_jenkins_build_and_deploy_tag_matching() {
+        assert_eq!(
+            exact_build(
+                "https://ci.example/jenkins",
+                "https://ci.example/jenkins/job/team/job/deploy/42/"
+            )
+            .unwrap(),
+            ("team/deploy".into(), 42)
+        );
+        for url in [
+            "https://ci.example.evil/jenkins/job/deploy/42/",
+            "https://ci.example/jenkins/job/deploy/lastBuild/",
+            "https://ci.example/jenkins/job/deploy/42/?x=y",
+            "https://ci.example/jenkins/job/../42/",
+        ] {
+            assert!(
+                exact_build("https://ci.example/jenkins", url).is_err(),
+                "{url}"
+            );
+        }
+        let line = |tag: &str, target: &str, repo: &str| {
+            format!(
+                "DeployMethods.deploy --> <branch>: {tag}, <repourl>: {repo}, <commitId>: not-a-git-sha, <target>: {target}, <deployIndex>: 0"
+            )
+        };
+        let good = line(
+            "deployto-abc-123-run1_app-dev",
+            "app-dev",
+            "https://git.example/scm/PROJ/app.git",
+        );
+        let other = line(
+            "deployto-abc-123-run2_app-test",
+            "app-test",
+            "https://git.example/scm/PROJ/app.git",
+        );
+        assert_eq!(
+            deploy_tag_from_log(
+                &format!("{other}\n{good}\n{good}"),
+                "ABC-123",
+                "app-dev",
+                "PROJ/app"
+            )
+            .unwrap(),
+            "deployto-abc-123-run1_app-dev"
+        );
+        let different = line(
+            "deployto-abc-123-run3_app-dev",
+            "app-dev",
+            "https://git.example/scm/PROJ/app.git",
+        );
+        assert!(
+            deploy_tag_from_log(
+                &format!("{good}\n{different}"),
+                "ABC-123",
+                "app-dev",
+                "PROJ/app"
+            )
+            .is_err()
+        );
+        assert!(deploy_tag_from_log(&good, "ABC-12", "app-dev", "PROJ/app").is_err());
+        assert!(deploy_tag_from_log(&good, "ABC-123", "app-dev", "PROJ/other").is_err());
+        assert!(deploy_tag_from_log(&good, "ABC-123", "app-test", "PROJ/app").is_err());
     }
 }

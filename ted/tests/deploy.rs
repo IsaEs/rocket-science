@@ -44,6 +44,7 @@ fn deploy_config() -> DeployConfig {
             jql: "type = Deployment".into(),
             auto: true,
             transition_fields: fields,
+            jenkins_target: String::new(),
         }],
         ..DeployConfig::default()
     }
@@ -139,4 +140,95 @@ async fn failed_deploy_is_not_retried_for_the_same_head() {
     file("deploy-head", "ddddddd111111111111111111111111111111111");
     let (state, _) = deploy::refresh(&bridge, &cfg, &state, 400).await;
     assert!(state.items[0].auto_deploy_due(400, 0));
+}
+
+#[tokio::test]
+async fn jenkins_tag_resolves_real_commit_and_fails_closed() {
+    let cwd = tempfile::tempdir().unwrap();
+    let file = |name: &str, value: &str| std::fs::write(cwd.path().join(name), value).unwrap();
+    let radar = RadarConfig {
+        executable: fake_radar(),
+        timeout_seconds: 5,
+        max_output_bytes: 64 * 1024,
+        no_daemon: true,
+    };
+    let bridge = RadarBridge::new(&radar, cwd.path());
+    let mut cfg = deploy_config();
+    cfg.commit_source = deploy::CommitSource::JenkinsTag;
+    cfg.jenkins_base_url = "https://ci.example".into();
+    cfg.build_url_field = "customfield_3".into();
+    cfg.environments[0].jenkins_target = "app-dev".into();
+    cfg.validate().unwrap();
+
+    let head = format!("bbbbbbb{}", "1".repeat(33));
+    file("deploy-head", &head);
+    file("deploy-version", "app-1.2-deadbee");
+    file("deploy-build-url", "https://ci.example/job/deploy/123/");
+    file("deploy-tag-commit", &head);
+    let (mut previous, _) = deploy::refresh(&bridge, &cfg, &deploy::State::default(), 100).await;
+    let item = &previous.items[0];
+    assert_eq!(item.deployed.as_deref(), Some(head.as_str()), "{item:?}");
+    assert_eq!(item.phase, Phase::UpToDate);
+    assert_eq!(item.pending_count, 0);
+    assert_eq!(
+        item.deploy_tag.as_deref(),
+        Some("deployto-demo-5-run1_app-dev")
+    );
+    assert!(
+        std::fs::read_to_string(cwd.path().join("deploy-tag-read"))
+            .unwrap()
+            .contains("--ref refs/tags/deployto-demo-5-run1_app-dev --limit 1")
+    );
+    assert!(!item.auto_deploy_due(10000, 0));
+    previous.items[0].last = Some(deploy::Outcome {
+        at: 101,
+        target: head.clone(),
+        ok: false,
+        auto: false,
+        message: "old transition failure".into(),
+    });
+    let (state, _) = deploy::refresh(&bridge, &cfg, &previous, 102).await;
+    assert_eq!(
+        state.items[0].phase,
+        Phase::UpToDate,
+        "verified success wins over old trigger error"
+    );
+
+    for (scenario, value) in [
+        ("deploy-target", "app-test"),
+        ("deploy-repo-url", "https://git.example/scm/DEMO/other.git"),
+        ("jenkins-build-result", "FAILURE"),
+        ("deploy-build-url", "https://other.example/job/deploy/123/"),
+        ("deploy-tag-missing", "yes"),
+    ] {
+        file(scenario, value);
+        let (mut result, _) = deploy::refresh(&bridge, &cfg, &state, 200).await;
+        let p = &mut result.items[0];
+        assert!(p.deployed.is_none(), "{scenario}: {p:?}");
+        assert_eq!(p.pending_count, 0);
+        assert!(p.verification_error.is_some());
+        assert_eq!(p.phase, Phase::Unknown);
+        assert!(!p.auto_deploy_due(10000, 0));
+        assert!(deploy::trigger(&bridge, &cfg, p, true, 300).await.is_err());
+        assert!(!cwd.path().join("deploy-writes").exists());
+        if scenario == "deploy-build-url" {
+            file(scenario, "https://ci.example/job/deploy/123/");
+        } else {
+            std::fs::remove_file(cwd.path().join(scenario)).unwrap();
+        }
+    }
+
+    // A real earlier tag is an ancestor; only the newer commit is pending.
+    let old = format!("aaaaaaa{}", "0".repeat(33));
+    file("deploy-tag-commit", &old);
+    let (result, _) = deploy::refresh(&bridge, &cfg, &deploy::State::default(), 400).await;
+    assert_eq!(result.items[0].phase, Phase::Pending);
+    assert_eq!(result.items[0].pending_count, 1);
+    assert!(result.items[0].auto_deploy_due(500, 0));
+    // A tag outside the read branch history must not invent a commit count.
+    file("deploy-tag-commit", &"c".repeat(40));
+    let (result, _) = deploy::refresh(&bridge, &cfg, &result, 500).await;
+    assert_eq!(result.items[0].phase, Phase::Unknown);
+    assert_eq!(result.items[0].pending_count, 0);
+    assert!(!result.items[0].auto_deploy_due(600, 0));
 }

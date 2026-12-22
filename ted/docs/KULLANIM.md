@@ -604,8 +604,21 @@ komutları gerekir. Bütün kurallar `[deploy]` bölümündedir (örnek:
 - **Durum**: Jira'daki `version_field` içinden `version_commit_pattern` ile
   commit okunur (yalnız son build `success_values` içindeyse). Branch'in son
   commit'i farklıysa görev "Deploy bekliyor" olur ve bekleyen commitler
-  listelenir. Build `running_values` içindeyse "Build sürüyor",
+  listelenir. Versiyon son eki Git commit'i değilse aşağıdaki Jenkins tag
+  doğrulamasını kullanın. Build `running_values` içindeyse "Build sürüyor",
   `failure_values` içindeyse "Başarısız" gösterilir.
+- **Jenkins tag doğrulaması** (versiyon hash'i Git commit'i olmayan ortamlar):
+  `[deploy].commit_source = "jenkins_tag"`, `jenkins_base_url` ve mevcut
+  `build_url_field` ayarlanır. Her ortamda `jenkins_target`, logdaki gerçek
+  hedef adıdır (varsayılan: ortam `name`). TED yalnız Jira'nın link verdiği
+  **numaralı ve SUCCESS** build'i okur; son 2.000 log satırındaki
+  `DeployMethods.deploy --> <branch>: deployto-..._<target>` kaydını görev,
+  repo ve hedefle eşleştirir. Tek tag'i Bitbucket'ta `refs/tags/...` ile tam
+  commit'e çözer. Tag'in değişmez bir Git tag'i olması gerekir. Repo veya
+  hedef tutmazsa, log yoksa, birden fazla tag bulunursa ya da branch geçmişi
+  belirsizse yanlış commit sayısı üretmez ve otomatik deploy yapmaz.
+  Jenkins URL'si radar'ın ayarlı Jenkins sunucusuyla aynı olmalıdır.
+  Versiyon alanı ekranda yalnız bilgi amaçlı gösterilir.
 - **Deploy**: Jira'da `deploy_transition` ile eşleşen geçiş uygulanır; ortamın
   `transition_fields` alanları geçişle gönderilir. Geçiş yoksa önce
   `reset_transition` uygulanır. Sonuç Jira'dan izlenir: commit deployed

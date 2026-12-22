@@ -257,6 +257,11 @@ version_field = "customfield_10001"        # deployed version, e.g. app-1.2.3-<c
 build_status_field = "customfield_10002"   # last build result
 build_url_field = "customfield_10003"      # optional
 version_commit_pattern = '(?:^|[-_.+])([0-9a-fA-F]{7,40})$'
+# Use "jenkins_tag" when the version suffix is NOT a source Git commit.
+# Reads the exact successful build linked from Jira, extracts the deploy tag
+# and resolves refs/tags/<tag> in the service repo. Ambiguous/missing evidence blocks auto deploy.
+commit_source = "version_hash" # or "jenkins_tag"
+# jenkins_base_url = "https://jenkins.example" # required in jenkins_tag mode
 success_values = ["success"]
 running_values = ["ongoing", "in progress", "building", "running", "pending"]
 failure_values = ["failure", "failed", "error"]
@@ -267,6 +272,7 @@ max_commits = 50
 [[deploy.environments]]
 name = "dev"
 label = "DEV"
+# jenkins_target = "app-dev" # exact <target> value in Jenkins log; defaults to name
 jql = 'project = PROJ AND issuetype = Deployment AND summary ~ "APP_DEV"'
 auto = true
 transition_fields = { customfield_10004 = { value = "app-dev" } }   # sent with the deploy transition
@@ -274,6 +280,7 @@ transition_fields = { customfield_10004 = { value = "app-dev" } }   # sent with 
 [[deploy.environments]]
 name = "test"
 label = "TEST"
+# jenkins_target = "app-test"
 jql = 'project = PROJ AND issuetype = Deployment AND summary ~ "APP_TEST"'
 auto = false
 transition_fields = { customfield_10004 = { value = "app-test" } }

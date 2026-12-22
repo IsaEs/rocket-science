@@ -191,8 +191,9 @@ fn deploy(args: &[String]) -> bool {
     if args.windows(2).any(|p| p == ["--jql", "type = Deployment"]) {
         let version = read("deploy-version", "app-1.0-aaaaaaa");
         let build = read("deploy-build", "SUCCESS");
+        let build_url = read("deploy-build-url", "");
         println!(
-            r#"{{"issues":[{{"key":"DEMO-5","fields":{{"summary":"Payments - [APP_DEV]","status":{{"name":"Open"}},"customfield_1":"{version}","customfield_2":{{"value":"{build}"}}}}}}]}}"#
+            r#"{{"issues":[{{"key":"DEMO-5","fields":{{"summary":"Payments - [APP_DEV]","status":{{"name":"Open"}},"customfield_1":"{version}","customfield_2":{{"value":"{build}"}},"customfield_3":"{build_url}"}}}}]}}"#
         );
         return true;
     }
@@ -201,7 +202,30 @@ fn deploy(args: &[String]) -> bool {
         println!(r#"{{"values":[{{"displayId":"epic/DEMO-5_dev","latestCommit":"{head}"}}],"isLastPage":true}}"#);
         return true;
     }
+    if has("jenkins") && (has("build") || has("log")) && std::path::Path::new("deploy-build-url").exists() {
+        let url = read("deploy-build-url", "");
+        let number = args.windows(2).find(|p| p[0] == "--build").unwrap()[1].parse::<u64>().unwrap();
+        if has("log") {
+            let tag = read("deploy-tag", "deployto-demo-5-run1_app-dev");
+            let target = read("deploy-target", "app-dev");
+            let repo = read("deploy-repo-url", "https://git.example/scm/DEMO/payments.git");
+            println!(r#"{{"job":"deploy","build":"{number}","log":"DeployMethods.deploy --> <branch>: {tag}, <repourl>: {repo}, <commitId>: unrelated, <target>: {target}, <deployIndex>: 0"}}"#);
+        } else {
+            let result = read("jenkins-build-result", "SUCCESS");
+            println!(r#"{{"number":{number},"result":"{result}","building":false,"url":"{url}"}}"#);
+        }
+        return true;
+    }
     if has("bb") && has("commits") {
+        if args.windows(2).any(|p| p[0] == "--ref" && p[1].starts_with("refs/tags/")) {
+            fs::write("deploy-tag-read", args.join(" ")).unwrap();
+            if std::path::Path::new("deploy-tag-missing").exists() { println!(r#"{{"values":[]}}"#); }
+            else {
+                let commit = read("deploy-tag-commit", base);
+                println!(r#"{{"values":[{{"id":"{commit}"}}]}}"#);
+            }
+            return true;
+        }
         let head = read("deploy-head", base);
         println!(
             r#"{{"values":[{{"id":"{head}","message":"fix payment\nbody","author":{{"name":"dev"}},"authorTimestamp":1}},{{"id":"{base}","message":"old","author":{{"name":"dev"}},"authorTimestamp":0}}],"isLastPage":false}}"#

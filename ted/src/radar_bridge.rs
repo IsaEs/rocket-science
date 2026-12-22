@@ -124,6 +124,11 @@ pub enum ReadRequest<'a> {
     JenkinsJob {
         job: &'a str,
     },
+    /// Exact numbered build (never a symbolic "lastBuild").
+    JenkinsBuild {
+        job: &'a str,
+        build: u64,
+    },
     /// Last lines of a Jenkins build's console output.
     JenkinsLog {
         job: &'a str,
@@ -487,6 +492,19 @@ impl ReadRequest<'_> {
                 }
                 Ok(args)
             }
+            Self::JenkinsBuild { job, build } => {
+                if !valid_jenkins_job(job, false) || *build == 0 {
+                    bail!("Invalid Jenkins job or build number");
+                }
+                Ok(vec![
+                    "jenkins".into(),
+                    "build".into(),
+                    "--job".into(),
+                    (*job).into(),
+                    "--build".into(),
+                    build.to_string(),
+                ])
+            }
             Self::JenkinsLog { job, build, lines } => {
                 if !valid_jenkins_job(job, false) || !(1..=2000).contains(lines) {
                     bail!("Invalid Jenkins job name or line count");
@@ -829,6 +847,11 @@ impl ReadRequest<'_> {
             Self::JenkinsJob { .. } => {
                 if !data.is_object() {
                     bail!("Radar returned an invalid Jenkins job");
+                }
+            }
+            Self::JenkinsBuild { build, .. } => {
+                if data["number"].as_u64() != Some(*build) || !data["building"].is_boolean() {
+                    bail!("Radar returned an invalid Jenkins build");
                 }
             }
             Self::JenkinsLog { .. } => {
