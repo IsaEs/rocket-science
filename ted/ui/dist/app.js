@@ -2,7 +2,7 @@
 const CONFIG_GUIDE = [
     {
         id: "genel", title: "Genel · ilk kurulum",
-        description: "TED, Radar üzerinden kaynak sistemleri okur; erişim bilgileri Radar'ın kendi config dosyasındadır. TED config'i iş kurallarını ve yerel çalışma biçimini belirler.",
+        description: "TED, Radar üzerinden kaynak sistemleri okur; erişim bilgileri Radar'ın kendi config dosyasındadır. OpenShift token yenileme: Radar settings.json içinde username ve openshift_oauth.authorize_url / password_ref; statik tokenı kaldırın. ENV veya KEYRING referansı kullanın, TED’i yeniden başlatın. Örnek: radar manual ayarlar. TED config'i iş kurallarını ve yerel çalışma biçimini belirler.",
         fields: { version: "Config şema sürümü. Zorunlu: 1. Uygulama sürümüyle karıştırmayın." },
         example: `version = 1\n[radar]\nexecutable = "radar"\n[workflows]\ndirectory = "workflows"`,
         note: "Önce Radar ve TED aynı sürümden mi, Kurulum teşhisi'nden kontrol edin. Token ve parolayı örneklere veya destek metnine eklemeyin.",
@@ -4490,6 +4490,7 @@ const DOCTOR_STATUS = {
     missing_token: "Token eksik",
     invalid_url: "Adres geçersiz",
     invalid_selection: "Varsayılan seçim geçersiz",
+    invalid_oauth: "OAuth ayarı eksik veya geçersiz",
     reachable: "Erişilebildi",
 };
 const DOCTOR_SERVICES = {
@@ -4509,7 +4510,7 @@ function doctorPanel() {
         const target = service.instance
             ? `${name} · ${service.instance}`
             : service.status === "invalid_selection" ? `${name} · Varsayılan seçim` : name;
-        return row(target, service.status, service.status === "missing_token" ? "Radar’da bu bağlantının kimlik bilgisini kontrol edin." : undefined);
+        return row(target, service.status, service.status === "missing_token" || service.status === "invalid_oauth" ? "Radar’da bu bağlantının kimlik bilgisini kontrol edin." : undefined);
     };
     const refresh = async () => {
         checkLocal.disabled = true;

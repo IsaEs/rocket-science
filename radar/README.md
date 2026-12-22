@@ -296,6 +296,47 @@ Birden fazla bağlantı için varsayılan veya açık seçim gereklidir; bilinme
 üretir. `--graylog-environment` ve `--cluster` seçimi varsayılanları geçersiz kılar;
 `doctor` tüm bağlantıları ayrı ayrı denetler.
 
+### OpenShift kullanıcı adı / parola (otomatik token yenileme)
+
+Statik token seçeneği değişmedi. OpenShift OAuth sunucusunun HTTP Basic challenge
+desteklediği cluster'larda `radar setup` içinde OpenShift için `password` seçilerek
+kullanıcı adı ve parola girilebilir. Parola gizli terminal girdisiyle işletim sisteminin
+kimlik bilgisi kasasında tutulur. Mevcut ayarı manuel düzenlerken örnek:
+
+```json
+{
+  "api_url": "https://api.example.invalid:6443",
+  "username": "my.user",
+  "default_namespace": "team",
+  "openshift_oauth": {
+    "authorize_url": "https://oauth.example.invalid/oauth/authorize",
+    "password_ref": "ENV:RADAR_OCP_PASSWORD"
+  }
+}
+```
+
+`openshift_oauth` kullanılırsa eski `token` alanı kaldırılmalı. Parola yalnızca
+`ENV:` veya sihirbazın ürettiği `KEYRING:` referansından alınır; doğrudan
+settings.json'a, komut satırına veya hata çıktısına yazılmaz. OAuth URL'sini
+cluster yöneticisinden doğrulayın: API ve OAuth bağlantılarında HTTPS sertifika
+kontrolü zorunludur; `accept_invalid_certs` bu modda uygulanmaz. Yönlendirmeler
+izlenmez. Etkileşimli SSO/MFA gerektiren kimlik sağlayıcıları bu modla çalışmaz;
+bu durumlarda statik token seçeneği kullanılmalıdır.
+
+İlk girişte OpenShift OAuth sunucusundan token alınır; token, profil/cluster API
+adresi/OAuth adresi/kullanıcı/parola referansına göre işletim sistemi kimlik
+bilgisi kasasında saklanır (Windows dahil). Aynı token sonraki CLI çağrılarında,
+TED ekranında ve eşzamanlı isteklerde tekrar kullanılır. API 401 döndürürse
+okuma isteği için yeni token alınıp bir kez tekrar denenir; 403 için parola
+yenilemesi yoktur. Yazma istekleri otomatik tekrar gönderilmez. Başarısız
+kimlik doğrulama sonrasında 90 saniye bekleme uygulanır; keyring erişilemezse
+işlem güvenli biçimde hata verir. Yerel doctor bağlantı ayarını kontrol eder,
+gerçek OAuth girişini veya rol yetkilerini doğrulamaz. Kurumun parola/SSO ve
+otomasyon politikalarına uyulmalıdır.
+
+Resmi OpenShift referansı:
+[Understanding authentication](https://docs.redhat.com/en/documentation/openshift_container_platform/4.15/html/authentication_and_authorization/understanding-authentication).
+
 MCP'de `graylog_search` / `graylog_streams` için `graylog_environment`, `oc_*` araçları için `cluster`,
 `radar_diagnose` ve `radar_service_health` için her iki alan kullanılabilir. MCP
 sunucusu bu seçimlerle başlatılırsa (`radar mcp --cluster test

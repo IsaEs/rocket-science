@@ -63,8 +63,9 @@ radar manual ayarlar. Yalnız kullandığınız servisleri tanımlayabilirsiniz.
   token, default_namespace tutar. openshift_default_cluster ile varsayılanı,
   --cluster test ile komut başına ortamı seçin. Namespace -n ile ezilebilir.
   Tek legacy graylog/openshift kaydı da desteklenir; çoklu kayıtta
-  belirsiz seçim hata verir. OpenShift token süresi dolduğunda mevcut
-  sürümde yeni geçerli token sağlayın; token alanı parola değildir.
+  belirsiz seçim hata verir. OpenShift statik token süresi dolduğunda
+  yeni token sağlayın; token alanı parola değildir. Otomatik yenileme için
+  HTTPS OAuth password modu ayrı alanlarla kullanılabilir.
 - bitbucket_default_reviewers: PR oluşturma varsayılan reviewer listesi.
   release_gate.min_pr_approvals (2), jira_statuses, require_sonar_pass,
   max_fortify_critical (0) ve max_fortify_high (null = kontrol yok).
@@ -76,6 +77,26 @@ radar manual ayarlar. Yalnız kullandığınız servisleri tanımlayabilirsiniz.
       "token": "ENV:RADAR_OCP_TEST_TOKEN",
       "default_namespace": "app-test"
     }
+
+Otomatik token yenileme örneği (aynı cluster kaydında token alanını kaldırın):
+    "test": {
+      "api_url": "https://api.example.invalid:6443",
+      "username": "my.user",
+      "default_namespace": "app-test",
+      "openshift_oauth": {
+        "authorize_url": "https://oauth.example.invalid/oauth/authorize",
+        "password_ref": "ENV:RADAR_OCP_TEST_PASSWORD"
+      }
+    }
+- authorize_url cluster yöneticisinden doğrulanmış HTTPS OAuth adresidir;
+  parola yalnız ENV: veya KEYRING: referansından alınır. TED'i bu ortam
+  değişkenini görecek şekilde yeniden başlatın. Alternatif radar setup ile
+  password modunu ve gizli parola girdisini seçin.
+- HTTPS sertifika doğrulaması zorunlu, redirect takip edilmez; Basic
+  challenge desteklenmelidir. Etkileşimli SSO/MFA için statik token seçin.
+- Token OS keyring'de cluster bazlı saklanır. 401 alan okuma bir kez
+  yenilenir, 403 veya yazma çağrısı otomatik tekrar edilmez. Başarısız
+  giriş 90 saniye bekletilir. radar doctor kimlik girişini canlı test etmez.
 
 ## komutlar
 

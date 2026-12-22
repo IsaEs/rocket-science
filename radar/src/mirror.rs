@@ -1008,6 +1008,7 @@ mod tests {
             username: None,
             token: zeroize::Zeroizing::new("t".into()),
             default_namespace: None,
+            openshift_oauth: None,
             allow_process_environment: None,
         };
         let client = ConfluenceClient::new(&http, &cfg).unwrap();

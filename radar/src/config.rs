@@ -39,12 +39,36 @@ pub struct NetworkConfig {
 pub struct ServiceEndpoint {
     pub url: Option<String>,
     pub api_url: Option<String>,
-    /// Only Jenkins needs it (HTTP Basic auth).
+    /// Jenkins HTTP Basic auth; also OpenShift OAuth login username.
     pub username: Option<String>,
+    #[serde(default)]
     pub token: Zeroizing<String>,
+    pub openshift_oauth: Option<OpenShiftOAuth>,
     pub default_namespace: Option<String>,
     #[serde(skip)]
     pub(crate) allow_process_environment: Option<bool>,
+}
+
+#[derive(Deserialize, Clone)]
+pub struct OpenShiftOAuth {
+    pub authorize_url: String,
+    pub password_ref: String,
+    #[serde(skip)]
+    resolved_password: Option<Zeroizing<String>>,
+}
+
+impl OpenShiftOAuth {
+    pub fn password(&self, allow_env: bool) -> Result<Zeroizing<String>> {
+        if let Some(password) = &self.resolved_password {
+            return Ok(password.clone());
+        }
+        if self.password_ref.starts_with("KEYRING:")
+            || (allow_env && self.password_ref.starts_with("ENV:"))
+        {
+            return resolve_secret(&self.password_ref);
+        }
+        bail!("OpenShift parola için ENV: veya KEYRING: referansı gerekli")
+    }
 }
 
 impl std::fmt::Debug for ServiceEndpoint {
@@ -55,6 +79,7 @@ impl std::fmt::Debug for ServiceEndpoint {
             .field("api_url", &self.api_url)
             .field("username", &self.username)
             .field("token", &"<redacted>")
+            .field("openshift_oauth", &self.openshift_oauth.is_some())
             .field("default_namespace", &self.default_namespace)
             .finish()
     }
@@ -127,6 +152,11 @@ impl ProfileConfig {
         .chain(self.openshift_clusters.values_mut())
         {
             endpoint.allow_process_environment = Some(allow_process_environment);
+            if let Some(oauth) = endpoint.openshift_oauth.as_mut() {
+                if let Some(name) = oauth.password_ref.strip_prefix("ENV:") {
+                    oauth.resolved_password = env_overrides.get(name).cloned();
+                }
+            }
             if let Some(name) = endpoint.token.strip_prefix("ENV:") {
                 let value = env_overrides
                     .get(name)
@@ -205,7 +235,11 @@ impl ServiceEndpoint {
             let name = self.token.strip_prefix("ENV:").unwrap_or_default();
             bail!("Ortam değişkeni tanımlı değil: {name}");
         }
-        resolve_secret(&self.token)
+        let token = resolve_secret(&self.token)?;
+        if token.trim().is_empty() {
+            bail!("Token boş olamaz");
+        }
+        Ok(token)
     }
 }
 
@@ -324,6 +358,7 @@ mod tests {
                 username: None,
                 token: Zeroizing::new("ENV:RADAR_TEST_TOKEN".into()),
                 default_namespace: None,
+                openshift_oauth: None,
                 allow_process_environment: None,
             }),
             confluence: None,
@@ -335,6 +370,7 @@ mod tests {
                 username: None,
                 token: Zeroizing::new(format!("ENV:{stale_env_name}")),
                 default_namespace: None,
+                openshift_oauth: None,
                 allow_process_environment: None,
             }),
             fortify: None,
@@ -377,6 +413,7 @@ mod tests {
             username: None,
             token: Zeroizing::new("t".to_string()),
             default_namespace: None,
+            openshift_oauth: None,
             allow_process_environment: None,
         };
         assert_eq!(ep.base_url("Jira").unwrap(), "https://jira.company.local");
@@ -387,6 +424,7 @@ mod tests {
             username: None,
             token: Zeroizing::new("t".to_string()),
             default_namespace: Some("prod".to_string()),
+            openshift_oauth: None,
             allow_process_environment: None,
         };
         assert_eq!(

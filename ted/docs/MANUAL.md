@@ -46,6 +46,11 @@ TED ayar dosyası TOML, version = 1. Windows yollarında C:/tools/radar.exe
 veya tek tırnaklı TOML dizeleri kullanın. Canlı token/parola TED config'ine
 yazılmaz; Radar settings.json içinde ENV: veya KEYRING: referansları tanımlanır.
 Mevcut [blok] içine alanları ekleyin, aynı tabloyu tekrar açmayın.
+OpenShift otomatik token yenileme için Radar settings.json'da her cluster'ın
+username ve openshift_oauth.authorize_url / password_ref alanlarını tanımlayın;
+statik token alanını kaldırın. Örnek ve kısıtlar: radar manual ayarlar.
+TED'i ENV değişkenini görecek şekilde yeniden başlatın; TED config'e parola yazmayın.
+Windows'ta OS keyring ve kurumun OAuth Basic challenge desteği gereklidir.
 
 - [radar] executable (Radar yolu), timeout_seconds, max_output_bytes,
   no_daemon (IPC atlama); [workflows] directory (workflow dosyaları).

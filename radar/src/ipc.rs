@@ -395,6 +395,15 @@ mod unix {
                             names.push(name.to_owned());
                         }
                     }
+                    if let Some(oauth) = object.get("openshift_oauth") {
+                        if let Some(name) = oauth
+                            .get("password_ref")
+                            .and_then(|v| v.as_str())
+                            .and_then(|v| v.strip_prefix("ENV:"))
+                        {
+                            names.push(name.to_owned());
+                        }
+                    }
                     for child in object.values() {
                         collect_token_names(child, names);
                     }

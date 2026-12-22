@@ -4803,6 +4803,7 @@ const DOCTOR_STATUS: Record<string, string> = {
   missing_token: "Token eksik",
   invalid_url: "Adres geçersiz",
   invalid_selection: "Varsayılan seçim geçersiz",
+  invalid_oauth: "OAuth ayarı eksik veya geçersiz",
   reachable: "Erişilebildi",
 };
 
@@ -4832,7 +4833,7 @@ function doctorPanel(): HTMLElement {
       ? `${name} · ${service.instance}`
       : service.status === "invalid_selection" ? `${name} · Varsayılan seçim` : name;
     return row(target, service.status,
-      service.status === "missing_token" ? "Radar’da bu bağlantının kimlik bilgisini kontrol edin." : undefined);
+      service.status === "missing_token" || service.status === "invalid_oauth" ? "Radar’da bu bağlantının kimlik bilgisini kontrol edin." : undefined);
   };
   const refresh = async () => {
     checkLocal.disabled = true;

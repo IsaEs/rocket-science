@@ -195,6 +195,7 @@ fn radar_settings(output: &[u8]) -> (&'static str, Vec<Service>) {
                         "missing_token",
                         "invalid_url",
                         "invalid_selection",
+                        "invalid_oauth",
                     ]
                     .into_iter()
                     .find(|status| Some(*status) == row["status"].as_str())
