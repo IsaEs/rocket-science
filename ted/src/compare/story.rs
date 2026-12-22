@@ -180,7 +180,7 @@ pub async fn check(
             .filter_map(|s| s["key"].as_str().map(str::to_string)),
     );
     let mut warnings = Vec::new();
-    let lookups = stream::iter(keys.iter().cloned().map(|k| async move {
+    let lookups = stream::iter(keys.clone().into_iter().map(|k| async move {
         let r = bridge
             .read(ReadRequest::JiraCommits {
                 key: &k,

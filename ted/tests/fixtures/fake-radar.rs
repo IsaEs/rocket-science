@@ -134,6 +134,17 @@ fn main() {
             assert!(args.iter().any(|arg| arg == "worklog-add"));
             assert!(args.windows(2).any(|p| p[0] == "--idempotency-key" && p[1].starts_with("[ted:")));
             fs::write("worklog-add", args.join(" ")).unwrap();
+            let mut out = fs::OpenOptions::new().create(true).append(true).open("worklog-attempts").unwrap();
+            writeln!(out, "{}", args.join(" ")).unwrap();
+            if fs::read_to_string("worklog-429-once").ok().as_deref() == Some(key) {
+                fs::remove_file("worklog-429-once").unwrap();
+                eprintln!("Error: Tempo HTTP 429 Too Many Requests [Retry-After: 1]");
+                process::exit(1);
+            }
+            if fs::read_to_string("worklog-429-long").ok().as_deref() == Some(key) {
+                eprintln!("Error: Tempo HTTP 429 Too Many Requests [Retry-After: 120]");
+                process::exit(1);
+            }
             println!(r#"{{"tempoWorklogId":1,"issue":{{"key":"{key}"}}}}"#);
         }
         return;

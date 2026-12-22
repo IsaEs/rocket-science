@@ -114,7 +114,10 @@ impl<'a> TempoClient<'a> {
         let data = self
             .post("/rest/tempo-timesheets/4/worklogs/search", &body)
             .await?;
-        let worklogs = data.as_array().cloned().unwrap_or_default();
+        let worklogs = data
+            .as_array()
+            .cloned()
+            .ok_or_else(|| anyhow!("Tempo worklog araması geçerli bir liste döndürmedi"))?;
         let total_seconds: u64 = worklogs
             .iter()
             .filter_map(|log| log["timeSpentSeconds"].as_u64())

@@ -1961,7 +1961,10 @@ async fn scheduler(app: Arc<App>) {
         let auto_send = app.settings.lock().await.auto_send;
         let needs_send = auto_send
             && match &existing {
-                Ok(Some(draft)) => !draft.auto_send_attempted,
+                Ok(Some(draft)) => {
+                    !draft.auto_send_attempted
+                        || draft.auto_rate_retry_due(chrono::Utc::now().timestamp())
+                }
                 Ok(None) => true,
                 Err(_) => false,
             };
@@ -2017,12 +2020,16 @@ async fn run_day(app: &App, today: &str, auto_send: bool) -> Result<String> {
             draft
         }
     };
-    if !auto_send || draft.auto_send_attempted {
+    let deferred_retry = draft.auto_rate_retry_due(chrono::Utc::now().timestamp());
+    if !auto_send || (draft.auto_send_attempted && !deferred_retry) {
         return Ok(format!(
             "{today} worklog draft ready: {} entries, {}. Review and send it in the TED UI.",
             draft.entries.len(),
             worklog::format_minutes(draft.total_minutes())
         ));
+    }
+    if deferred_retry {
+        draft.auto_rate_retries = draft.auto_rate_retries.saturating_add(1);
     }
     draft.auto_send_attempted = true;
     app.store.save(&draft)?;

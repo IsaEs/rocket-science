@@ -511,7 +511,7 @@ impl Launcher {
         let stop = Arc::new(Notify::new());
         self.live.lock().unwrap().insert(id.clone(), stop.clone());
         let launcher = Arc::clone(self);
-        let tracked = !(mode == RunMode::Terminal && !config.terminal.is_empty());
+        let tracked = mode != RunMode::Terminal || config.terminal.is_empty();
         tokio::spawn(async move {
             launcher.finish(id, child, stop, tracked).await;
         });

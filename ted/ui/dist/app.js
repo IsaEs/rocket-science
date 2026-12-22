@@ -835,9 +835,33 @@ function drawDraft(body, draft) {
         .filter((r) => !r.removed)
         .map((r) => ({ key: r.entry.key, minutes: Number(r.minutes.value) || 0, comment: r.comment.value }));
     const save = h("button", { type: "button", textContent: "Kaydet" });
-    const send = h("button", { type: "button", class: "primary", textContent: "Gönder" });
-    const rebuild = h("button", { type: "button", textContent: "Yeniden hazırla", disabled: draft.entries.some((e) => e.status === "sent") });
-    const busy = (on) => [save, send, rebuild, add].forEach((b) => (b.disabled = on));
+    const send = h("button", { type: "button", class: "primary", textContent: draft.entries.some(e => e.status === "failed") ? "Kalanları gönder" : "Gönder" });
+    const hasSent = draft.entries.some((e) => e.status === "sent");
+    const rebuild = h("button", { type: "button", textContent: "Yeniden hazırla", disabled: hasSent });
+    const cooldown = () => Math.max(0, (draft.retry_not_before ?? 0) * 1000 - Date.now());
+    let isBusy = false;
+    const busy = (on) => {
+        isBusy = on;
+        save.disabled = add.disabled = on;
+        send.disabled = on || cooldown() > 0;
+        rebuild.disabled = on || hasSent || cooldown() > 0;
+    };
+    const remaining = draft.entries.filter(e => e.status !== "sent" && e.minutes > 0).length;
+    const cooldownNote = h("p", { class: "wl-cooldown warn", hidden: !cooldown() });
+    const updateCooldown = () => {
+        const ms = cooldown();
+        cooldownNote.hidden = ms === 0;
+        if (ms > 0) {
+            const dt = new Date((draft.retry_not_before ?? 0) * 1000);
+            cooldownNote.textContent = `Tempo istek sınırı (429). ${remaining} kayıt gönderilmeyi bekliyor. Yeniden deneme: ${Number.isFinite(dt.getTime()) ? dt.toLocaleString("tr-TR") : "sunucunun bekleme süresi sonunda"}. Gönderilen kayıtlar tekrarlanmayacak.`;
+            setTimeout(() => { if (body.contains(send)) {
+                updateCooldown();
+                busy(isBusy);
+            } }, Math.min(ms + 100, 60000));
+        }
+    };
+    updateCooldown();
+    busy(false);
     const persist = () => api(`/worklog/${draft.date}`, { method: "PUT", body: JSON.stringify({ entries: edits() }) });
     save.addEventListener("click", async () => {
         busy(true);
@@ -851,6 +875,8 @@ function drawDraft(body, draft) {
         }
     });
     send.addEventListener("click", async () => {
+        if (cooldown() > 0)
+            return;
         const pending = edits().filter((e) => e.minutes > 0 && rows.find((r) => r.entry.key === e.key)?.entry.status !== "sent");
         if (pending.length === 0) {
             message.className = "muted";
@@ -890,7 +916,7 @@ function drawDraft(body, draft) {
             drawDraft(body, await persist());
         },
     };
-    body.replaceChildren(h("p", { class: "muted", textContent: `Hazırlandı: ${draft.prepared_at.slice(0, 16).replace("T", " ")} · daha önce girilmiş: ${duration(draft.already_logged_minutes)}` }), ...draft.warnings.map((w) => h("p", { class: "warn", textContent: w })), h("table", {}, h("thead", {}, h("tr", {}, ...["İş", "Başlık", "Dakika", "Açıklama", "Durum", ""].map((t) => h("th", { textContent: t })))), tbody), h("div", { class: "bar" }, newKey, add), h("div", { class: "bar" }, total, h("span", { class: "grow" }), rebuild, save, send), message);
+    body.replaceChildren(h("div", { class: "wl-draft-header" }, h("div", {}, h("h2", { textContent: "Worklog taslağı" }), h("p", { class: "muted small", textContent: `Hazırlandı: ${draft.prepared_at.slice(0, 16).replace("T", " ")} · daha önce girilmiş: ${duration(draft.already_logged_minutes)}` })), h("div", { class: "bar inline" }, pill(`${draft.entries.filter(e => e.status === "sent").length} gönderildi`, "done"), pill(`${remaining} bekliyor`, remaining ? "indeterminate" : ""))), cooldownNote, ...draft.warnings.map((w) => h("p", { class: "warn", textContent: w })), h("div", { class: "wl-table-scroll", tabIndex: 0, ariaLabel: "Worklog kayıtları" }, h("table", { class: "wl-table" }, h("colgroup", {}, ...["wl-key", "wl-summary", "wl-mins", "wl-comment", "wl-status", "wl-remove"].map(c => h("col", { class: c }))), h("thead", {}, h("tr", {}, ...["İş", "Başlık", "Dakika", "Açıklama", "Durum", ""].map(t => h("th", { textContent: t })))), tbody)), h("div", { class: "bar wl-add" }, newKey, add), h("div", { class: "bar wl-actions" }, total, h("span", { class: "grow" }), rebuild, save, send), message);
     updateTotal();
 }
 // ---------- Live versions ----------

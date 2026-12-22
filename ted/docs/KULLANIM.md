@@ -403,6 +403,13 @@ açın; adres `<state_dir>/daemon.url` dosyasına da yazılır.
   sırayla yerleştirilir.
 - **Bildirim**: `notify` açıksa gönderim (otomatik veya "Gönder" ile) sonrası
   masaüstü bildirimi gösterilir; hata olursa o da bildirilir.
+- **Tempo 429:** TED worklog kayıtlarını aralıklı gönderir. Yalnız açık HTTP
+  429 yanıtında aynı idempotency işaretiyle en fazla iki kısa tekrar dener;
+  Radar her seferinde Tempo'da işareti kontrol eder. Sunucunun Retry-After süresi
+  uzun veya sınır sürüyorsa kalan satırlar durur, bekleme zamanı taslakta saklanır.
+  Gönderilmiş satırlar ve sıra korunur. Otomatik gönderim açıksa aynı gün
+  yalnız bir gecikmeli ek deneme yapılır; başka tür hatalar otomatik tekrar edilmez.
+  Önceki günler için Worklog'da ilgili günü açıp kalanları elle gönderin.
 - **Ayarlar**: "Otomatik gönder" ve "Bildirim göster" arayüzdeki Worklog
   sekmesinden açılıp kapanır; seçim `<state_dir>/settings.json` dosyasında
   saklanır ve `ted.toml` varsayılanlarının önüne geçer.

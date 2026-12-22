@@ -1002,8 +1002,8 @@ fn field_check(meta: &[(String, String, bool)], fields: &Value, create: bool) ->
         .map(|g| {
             g.keys()
                 .filter(|k| {
-                    !meta.iter().any(|(id, _, _)| id == *k)
-                        && !(create && matches!(k.as_str(), "project" | "issuetype"))
+                    !(meta.iter().any(|(id, _, _)| id == *k)
+                        || create && matches!(k.as_str(), "project" | "issuetype"))
                 })
                 .collect()
         })

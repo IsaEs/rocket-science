@@ -67,6 +67,12 @@ pub struct Draft {
     /// Set once the daemon has tried the automatic send for this day.
     #[serde(default)]
     pub auto_send_attempted: bool,
+    /// Server-imposed cooldown after an exhausted Tempo 429; unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_not_before: Option<i64>,
+    /// At most one deferred automatic retry on the same day.
+    #[serde(default)]
+    pub auto_rate_retries: u8,
 }
 
 impl Draft {
@@ -76,6 +82,20 @@ impl Draft {
 
     pub fn has_sent_entries(&self) -> bool {
         self.entries.iter().any(|e| e.status == EntryStatus::Sent)
+    }
+
+    pub fn auto_rate_retry_due(&self, now: i64) -> bool {
+        self.auto_send_attempted
+            && self.auto_rate_retries == 0
+            && self.retry_not_before.is_some_and(|t| now >= t)
+            && self
+                .entries
+                .iter()
+                .any(|e| e.status != EntryStatus::Sent && e.minutes > 0)
+            && self.entries.iter().all(|e| {
+                e.status != EntryStatus::Failed
+                    || e.error.as_deref().is_some_and(|s| s.contains("HTTP 429"))
+            })
     }
 }
 
@@ -487,6 +507,8 @@ pub async fn prepare(
         warnings,
         entries,
         auto_send_attempted: false,
+        retry_not_before: None,
+        auto_rate_retries: 0,
     })
 }
 
@@ -742,7 +764,7 @@ pub fn apply_edits(draft: &mut Draft, edits: Vec<EntryEdit>) -> Result<()> {
         .filter(|e| e.status == EntryStatus::Sent)
         .cloned()
         .collect();
-    let mut entries = sent.clone();
+    let mut entries = Vec::new();
     for edit in edits {
         let key = edit.key.trim().to_string();
         if !valid_issue_key(&key) {
@@ -751,7 +773,10 @@ pub fn apply_edits(draft: &mut Draft, edits: Vec<EntryEdit>) -> Result<()> {
         if edit.minutes > 24 * 60 || edit.comment.len() > 4000 {
             bail!("Entry for {key} is too long");
         }
-        if sent.iter().any(|e| e.key == key) {
+        if let Some(entry) = sent.iter().find(|e| e.key == key) {
+            if !entries.iter().any(|e: &Entry| e.key == key) {
+                entries.push(entry.clone());
+            }
             continue;
         }
         if entries.iter().any(|e| e.key == key) {
@@ -769,13 +794,53 @@ pub fn apply_edits(draft: &mut Draft, edits: Vec<EntryEdit>) -> Result<()> {
             parent: previous.and_then(|p| p.parent.clone()),
             parent_summary: previous.and_then(|p| p.parent_summary.clone()),
             meeting: previous.is_some_and(|p| p.meeting),
-            status: EntryStatus::Draft,
-            error: None,
-            note: None,
+            status: previous
+                .filter(|p| p.minutes == edit.minutes && p.comment == edit.comment.trim())
+                .map_or(EntryStatus::Draft, |p| p.status),
+            error: previous
+                .filter(|p| p.minutes == edit.minutes && p.comment == edit.comment.trim())
+                .and_then(|p| p.error.clone()),
+            note: previous
+                .filter(|p| p.minutes == edit.minutes && p.comment == edit.comment.trim())
+                .and_then(|p| p.note.clone()),
         });
     }
-    draft.entries = entries;
+    // Keep sent rows even if the client omitted them. Preserve original positions
+    // for retries, and append genuinely new rows in the supplied order.
+    let mut ordered = Vec::new();
+    for old in &draft.entries {
+        if let Some(index) = entries.iter().position(|e| e.key == old.key) {
+            ordered.push(entries.remove(index));
+        } else if old.status == EntryStatus::Sent {
+            ordered.push(old.clone());
+        }
+    }
+    ordered.extend(entries);
+    draft.entries = ordered;
     Ok(())
+}
+
+const WORKLOG_RATE_RETRIES: u32 = 2;
+const MAX_INLINE_WAIT_SECONDS: u64 = 30;
+const DEFAULT_COOLDOWN_SECONDS: u64 = 60;
+
+/// Only explicit HTTP 429 is retryable, never a timeout or ambiguous 5xx.
+fn rate_wait(error: &str, attempt: u32, now: i64) -> Option<u64> {
+    if !error.contains("HTTP 429") {
+        return None;
+    }
+    if let Some((_, tail)) = error.rsplit_once("[Retry-After: ") {
+        let raw = tail.split(']').next().unwrap_or_default().trim();
+        if let Ok(seconds) = raw.parse::<u64>() {
+            return Some(seconds.max(1));
+        }
+        if let Ok(date) = chrono::DateTime::parse_from_rfc2822(raw) {
+            return Some(date.timestamp().saturating_sub(now).max(1) as u64);
+        }
+        // An unrecognized Retry-After is not permission to retry immediately.
+        return Some(DEFAULT_COOLDOWN_SECONDS);
+    }
+    Some(5 * (1u64 << attempt.min(2)))
 }
 
 /// Sends every unsent entry with minutes, in order, saving after each one.
@@ -785,10 +850,16 @@ pub async fn send(
     store: &Store,
     draft: &mut Draft,
 ) -> Result<()> {
+    let now = chrono::Utc::now().timestamp();
+    if draft.retry_not_before.is_some_and(|t| t > now) {
+        return Ok(());
+    }
+    draft.retry_not_before = None;
     let day = NaiveDate::parse_from_str(&draft.date, "%Y-%m-%d").context("Invalid draft date")?;
     let mut cursor =
         NaiveTime::parse_from_str(&cfg.start, "%H:%M").context("Invalid worklog.start")?;
     let attributes: Vec<(String, String)> = cfg.attributes.clone().into_iter().collect();
+    let mut attempted_previous = false;
     for index in 0..draft.entries.len() {
         let entry = draft.entries[index].clone();
         let start = cursor.format("%H:%M").to_string();
@@ -798,34 +869,60 @@ pub async fn send(
         if entry.status == EntryStatus::Sent || entry.minutes == 0 {
             continue;
         }
-        let result = match cfg.backend {
-            WorklogBackend::Tempo => {
-                let key = format!("[ted:{}:{}]", draft.date, entry.key);
-                bridge
-                    .write(WriteRequest::TempoWorklogAdd {
-                        issue: &entry.key,
-                        date: &draft.date,
-                        start: &start,
-                        minutes: entry.minutes,
-                        comment: &entry.comment,
-                        attributes: &attributes,
-                        idempotency_key: &key,
-                    })
-                    .await
+        if attempted_previous && cfg.backend == WorklogBackend::Tempo {
+            // Each radar invocation includes a read-before-write preflight.
+            // Space submissions instead of bursting multiple requests.
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+        attempted_previous = true;
+        let mut attempt = 0;
+        let mut cooldown = None;
+        let result = loop {
+            let sent = match cfg.backend {
+                WorklogBackend::Tempo => {
+                    let key = format!("[ted:{}:{}]", draft.date, entry.key);
+                    bridge
+                        .write(WriteRequest::TempoWorklogAdd {
+                            issue: &entry.key,
+                            date: &draft.date,
+                            start: &start,
+                            minutes: entry.minutes,
+                            comment: &entry.comment,
+                            attributes: &attributes,
+                            idempotency_key: &key,
+                        })
+                        .await
+                }
+                WorklogBackend::Jira => {
+                    let offset = local_offset(day, &start);
+                    bridge
+                        .write(WriteRequest::JiraWorklogAdd {
+                            issue: &entry.key,
+                            date: &draft.date,
+                            start: &start,
+                            utc_offset: &offset,
+                            minutes: entry.minutes,
+                            comment: &entry.comment,
+                        })
+                        .await
+                }
+            };
+            if cfg.backend == WorklogBackend::Tempo
+                && let Err(error) = &sent
+            {
+                let detail = format!("{error:#}");
+                if let Some(wait) = rate_wait(&detail, attempt, chrono::Utc::now().timestamp()) {
+                    if attempt < WORKLOG_RATE_RETRIES && wait <= MAX_INLINE_WAIT_SECONDS {
+                        // Re-run the full Tempo command with the identical idempotency marker.
+                        // Its fresh search verifies existing worklogs before doing another POST.
+                        attempt += 1;
+                        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                        continue;
+                    }
+                    cooldown = Some(wait.max(DEFAULT_COOLDOWN_SECONDS));
+                }
             }
-            WorklogBackend::Jira => {
-                let offset = local_offset(day, &start);
-                bridge
-                    .write(WriteRequest::JiraWorklogAdd {
-                        issue: &entry.key,
-                        date: &draft.date,
-                        start: &start,
-                        utc_offset: &offset,
-                        minutes: entry.minutes,
-                        comment: &entry.comment,
-                    })
-                    .await
-            }
+            break sent;
         };
         let target = &mut draft.entries[index];
         match result {
@@ -840,8 +937,17 @@ pub async fn send(
                 target.error = Some(format!("{error:#}"));
             }
         }
+        if let Some(wait) = cooldown {
+            let now = chrono::Utc::now().timestamp();
+            draft.retry_not_before =
+                Some(now.saturating_add(i64::try_from(wait).unwrap_or(i64::MAX)));
+            store.save(draft)?;
+            // Stop the entire batch on exhaustion; leave later rows untouched.
+            return Ok(());
+        }
         store.save(draft)?;
     }
+    store.save(draft)?;
     Ok(())
 }
 
@@ -971,6 +1077,8 @@ mod tests {
             already_logged_minutes: 0,
             warnings: Vec::new(),
             auto_send_attempted: false,
+            retry_not_before: None,
+            auto_rate_retries: 0,
             entries: vec![
                 Entry {
                     key: "A-1".into(),
@@ -1160,5 +1268,23 @@ mod tests {
         assert!(cache.load("2026-12-16").is_empty());
         assert!(cache.save("nope", &lookups).is_err());
         std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
+    fn retry_after_respects_seconds_and_http_date_and_never_retries_other_errors() {
+        assert_eq!(
+            rate_wait("Tempo HTTP 429 [Retry-After: 120]", 0, 0),
+            Some(120)
+        );
+        assert_eq!(
+            rate_wait(
+                "Tempo HTTP 429 [Retry-After: Thu, 01 Jan 1970 00:02:00 GMT]",
+                0,
+                0
+            ),
+            Some(120)
+        );
+        assert_eq!(rate_wait("Tempo HTTP 429", 1, 0), Some(10));
+        assert_eq!(rate_wait("Tempo HTTP 500", 0, 0), None);
+        assert_eq!(rate_wait("timeout", 0, 0), None);
     }
 }

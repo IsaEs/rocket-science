@@ -160,10 +160,10 @@ fn review_people(pr: &Value, me: &str) -> Vec<ReviewPerson> {
                     .find(|v| !v.is_empty())
                     .map(|v| format!("slug:{}", v.to_ascii_lowercase()))
             });
-            if let Some(id) = identity {
-                if !seen.insert(id) {
-                    continue;
-                }
+            if let Some(id) = identity
+                && !seen.insert(id)
+            {
+                continue;
             }
             let name = [
                 u["displayName"].as_str(),

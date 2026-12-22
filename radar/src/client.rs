@@ -378,12 +378,29 @@ impl RadarHttp {
             .await
             .with_context(|| format!("{service} isteği gönderilemedi"))?;
         let status = resp.status();
-        let retry_after = resp
+        let has_retry_header = resp.headers().contains_key(reqwest::header::RETRY_AFTER);
+        let retry_header = resp
             .headers()
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse::<u64>().ok());
-        if status.as_u16() == 429 && reads && attempt < MAX_RATE_LIMIT_RETRIES {
+            .map(str::trim)
+            .filter(|v| {
+                !v.is_empty()
+                    && v.len() <= 80
+                    && v.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b" ,:-".contains(&b))
+            })
+            .map(str::to_string)
+            .or_else(|| has_retry_header.then(|| "unrecognized".to_string()));
+        let retry_after = retry_header.as_deref().and_then(|v| v.parse::<u64>().ok());
+        // Never truncate a server's longer cooldown or guess an HTTP-date.
+        // Propagate the header to the caller when it cannot fit the read retry budget.
+        if status.as_u16() == 429
+            && reads
+            && attempt < MAX_RATE_LIMIT_RETRIES
+            && (retry_header.is_none()
+                || retry_after.is_some_and(|secs| secs <= MAX_RETRY_WAIT_SECS))
+        {
             return Ok((String::new(), Some(backoff(attempt, retry_after))));
         }
         let body = resp
@@ -392,8 +409,15 @@ impl RadarHttp {
             .with_context(|| format!("{service} yanıtı okunamadı"))?;
 
         if !status.is_success() {
+            let wait = if status.as_u16() == 429 {
+                retry_header
+                    .map(|v| format!(" [Retry-After: {v}]"))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             return Err(anyhow!(
-                "{service} HTTP {status}: {}",
+                "{service} HTTP {status}: {}{wait}",
                 short_error_body(&body)
             ));
         }
