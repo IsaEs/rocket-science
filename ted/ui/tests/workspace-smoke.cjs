@@ -42,12 +42,14 @@ const fs = require("node:fs"), path = require("node:path");
   await page.getByRole("textbox",{name:"Odak Jira anahtarı"}).fill("DEMO-1");
   await page.getByRole("button",{name:"Sabitle",exact:true}).click();
   await page.getByText("1/3",{exact:true}).waitFor();
+  if(process.env.TED_SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.TED_SCREENSHOT_DIR,"TED-Gunum.png"),fullPage:true});
   await page.getByRole("button",{name:"İşi aç",exact:true}).click();
   await page.getByRole("heading",{name:"Claude oturumları",exact:true}).waitFor();
   // Even though remote Jira detail fails, the local session is usable.
   await page.getByText("Jira unavailable",{exact:false}).waitFor();
   await page.getByRole("button",{name:"Devam et",exact:true}).click();
   await page.getByText("claude --resume "+uuid,{exact:true}).waitFor();
+  if(process.env.TED_SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.TED_SCREENSHOT_DIR,"TED-Claude-Oturumlari.png"),fullPage:true});
   await page.getByText("Mevcut Claude oturumu bağla / eski dizini tamamla",{exact:true}).click();
   await page.getByRole("textbox",{name:"Claude session UUID"}).fill(uuid);
   await page.getByRole("textbox",{name:"Orijinal çalışma dizini"}).fill("C:/fixture/repo");
