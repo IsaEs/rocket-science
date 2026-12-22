@@ -242,26 +242,32 @@ async fn run_inner(
     let port = options.config.daemon.port;
     let settings_path = options.state_dir.join("settings.json");
     let url_file = options.state_dir.join("daemon.url");
-    // A second `ted` opens the running daemon's UI instead of failing on the busy port.
-    // (After a self-update restart the old process is still shutting down: wait for it.)
-    if !options.keep_session
-        && tokio::net::TcpListener::bind(("127.0.0.1", port))
-            .await
-            .is_err()
-        && let Some(url) = running_daemon(&url_file, port).await
-    {
-        if ready.is_some() {
-            anyhow::bail!(
-                "TED daemon is already running. Stop the separately started daemon before launching the desktop."
-            );
+    // Keep the first successful bind. A throwaway async listener followed
+    // by a second bind can leave the Windows networking driver with lingering
+    // socket registrations and needlessly races another process for the port.
+    let initial_listener = if !options.keep_session {
+        match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(listener) => Some(listener),
+            Err(_) => {
+                if let Some(url) = running_daemon(&url_file, port).await {
+                    if ready.is_some() {
+                        anyhow::bail!(
+                            "TED daemon is already running. Stop the separately started daemon before launching the desktop."
+                        );
+                    }
+                    println!("TED daemon is already running: {url}");
+                    if options.open_browser {
+                        open_in_browser(&url);
+                    }
+                    println!("To restart it (e.g. after an update), stop that ted process first.");
+                    return Ok(Exit::Stopped);
+                }
+                None
+            }
         }
-        println!("TED daemon is already running: {url}");
-        if options.open_browser {
-            open_in_browser(&url);
-        }
-        println!("To restart it (e.g. after an update), stop that ted process first.");
-        return Ok(Exit::Stopped);
-    }
+    } else {
+        None
+    };
     let token = match options
         .keep_session
         .then(|| previous_token(&url_file))
@@ -306,7 +312,10 @@ async fn run_inner(
         analyzer_jobs: std::sync::Mutex::new(AnalyzerJobs::default()),
     });
     app.launcher.recover();
-    let listener = bind(port).await?;
+    let listener = match initial_listener {
+        Some(listener) => listener,
+        None => bind(port).await?,
+    };
     let url = format!("http://127.0.0.1:{port}/#token={}", app.token);
     std::fs::create_dir_all(&options.state_dir).ok();
     if let Err(error) = std::fs::write(&url_file, &url) {
@@ -336,7 +345,7 @@ async fn run_inner(
         );
     }
 
-    tokio::spawn(scheduler(Arc::clone(&app)));
+    let mut background = vec![tokio::spawn(scheduler(Arc::clone(&app)))];
     // Günüm is local-first. Avoid speculative Jira/PR/live/git reads at startup;
     // explicitly enabled scheduler/PR/deploy/Jenkins tasks retain their behavior.
     if app.config.pr_gate.has_auto_rules() {
@@ -345,10 +354,10 @@ async fn run_inner(
             app.config.pr_gate.interval_minutes,
             if settings.pr_gate() { "on" } else { "off" }
         );
-        tokio::spawn(gate_loop(Arc::clone(&app)));
+        background.push(tokio::spawn(gate_loop(Arc::clone(&app))));
     }
     if app.config.deploy.enabled {
-        tokio::spawn(deployer(Arc::clone(&app)));
+        background.push(tokio::spawn(deployer(Arc::clone(&app))));
     }
     if app.config.jenkins.enabled && app.config.jenkins.auto_poll {
         println!(
@@ -356,10 +365,10 @@ async fn run_inner(
             app.config.jenkins.interval_seconds,
             app.config.jenkins.jobs.len()
         );
-        tokio::spawn(jenkins_watcher(Arc::clone(&app)));
+        background.push(tokio::spawn(jenkins_watcher(Arc::clone(&app))));
     }
     if app.config.update.enabled && crate::selfupdate::current_tag().is_some() {
-        tokio::spawn(updater(Arc::clone(&app)));
+        background.push(tokio::spawn(updater(Arc::clone(&app))));
     }
     let restart = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let shutdown = {
@@ -380,10 +389,16 @@ async fn run_inner(
             }
         }
     };
-    axum::serve(listener, router(Arc::clone(&app)))
+    let served = axum::serve(listener, router(Arc::clone(&app)))
         .with_graceful_shutdown(shutdown)
-        .await
-        .context("Daemon server failed")?;
+        .await;
+    for task in &background {
+        task.abort();
+    }
+    for task in background {
+        let _ = task.await;
+    }
+    served.context("Daemon server failed")?;
     Ok(if restart.load(std::sync::atomic::Ordering::SeqCst) {
         Exit::Restart
     } else {
@@ -2286,7 +2301,7 @@ mod tests {
         use super::*;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let state = tempfile::tempdir().unwrap();
-        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = probe.local_addr().unwrap().port();
         drop(probe);
         let options = || {
@@ -2342,24 +2357,28 @@ mod tests {
                 .unwrap(),
             Exit::Stopped
         );
-        // Graceful shutdown can leave a transient connect/backlog race on macOS.
-        // Require the listener to stop accepting within a bounded interval, rather
-        // than failing on the first possible handshake.
-        let stopped = tokio::time::timeout(Duration::from_secs(2), async {
+        // Verify ownership release via a fresh OS bind, not Tokio's async
+        // connect readiness (which may report a stale handshake on Windows).
+        // An authenticated HTTP response already proved the port was ours.
+        // The new exclusive std listener must actually obtain the same port.
+        let stopped = tokio::task::spawn_blocking(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
             loop {
-                if tokio::net::TcpStream::connect(("127.0.0.1", port))
-                    .await
-                    .is_err()
-                {
-                    break;
+                match std::net::TcpListener::bind(("127.0.0.1", port)) {
+                    Ok(listener) => {
+                        assert_eq!(listener.local_addr().unwrap().port(), port);
+                        return Ok(());
+                    }
+                    Err(error) if std::time::Instant::now() >= deadline => return Err(error),
+                    Err(_) => std::thread::sleep(Duration::from_millis(50)),
                 }
-                tokio::time::sleep(Duration::from_millis(25)).await;
             }
         })
-        .await;
+        .await
+        .unwrap();
         assert!(
             stopped.is_ok(),
-            "desktop listener still accepting after shutdown"
+            "desktop listener port still owned after shutdown: {stopped:?}"
         );
     }
 }
