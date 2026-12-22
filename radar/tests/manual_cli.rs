@@ -2,15 +2,37 @@
 use std::process::Command;
 
 fn invoke(args: &[&str]) -> String {
-    // No configured project or settings, and no inherited HOME/USERPROFILE.
-    let temp = std::env::temp_dir();
-    let output = Command::new(env!("CARGO_BIN_EXE_radar"))
-        .args(args)
-        .current_dir(temp)
-        .env_remove("HOME")
-        .env_remove("USERPROFILE")
-        .output()
-        .unwrap();
+    // Isolate cwd and every profile location, even on Windows. Invalid
+    // local configs are intentional: help must not parse or create them.
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let temp = std::env::temp_dir().join(format!("rocket-manual-{}-{unique}", std::process::id()));
+    std::fs::create_dir(&temp).unwrap();
+    std::fs::write(temp.join("ted.toml"), "not valid TOML").unwrap();
+    std::fs::write(temp.join("settings.json"), "not valid JSON").unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_radar"));
+    command.args(args).current_dir(&temp).env_clear();
+    for name in [
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "XDG_CONFIG_HOME",
+        "TMP",
+        "TEMP",
+    ] {
+        command.env(name, &temp);
+    }
+    for name in ["SystemRoot", "WINDIR", "COMSPEC"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    let output = command.output();
+    std::fs::remove_dir_all(temp).unwrap();
+    let output = output.unwrap();
     assert!(
         output.status.success(),
         "{}",
