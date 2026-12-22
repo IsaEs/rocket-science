@@ -895,7 +895,11 @@ function sessionCard(key, s, reload) {
         try {
             const spec = await workspaceRequest({ action: "resume_info", key, id: s.id });
             msg.replaceChildren(h("div", { class: "mono", textContent: spec.cwd || "Çalışma dizini bilinmiyor. Aynı ID'yi aşağıdan orijinal klasörle bağlayın." }), h("pre", { class: "code", textContent: [spec.program, ...spec.args].join(" ") }));
-            if (spec.can_launch && confirm("Bu Claude oturumu aynı çalışma dizininde bir terminalde açılsın mı? Yeni session oluşturulmaz.")) {
+            if (window.__TED_DESKTOP__ && spec.cwd) {
+                msg.append(h("p", { textContent: "TED terminal panelinden oturumu açın." }));
+                window.location.href = "/__ted_terminal?key=" + encodeURIComponent(key) + "&id=" + encodeURIComponent(s.id);
+            }
+            else if (spec.can_launch && confirm("Bu Claude oturumu aynı çalışma dizininde bir terminalde açılsın mı? Yeni session oluşturulmaz.")) {
                 const r = await workspaceRequest({ action: "resume", key, id: s.id, confirmed: true });
                 if (r.launched)
                     msg.append(h("p", { textContent: "Claude terminali açıldı." }));
@@ -3779,6 +3783,11 @@ async function renderErrors() {
     await (errorsTab === "analyzer" ? renderAnalyzer() : renderTrace());
 }
 document.querySelectorAll("button.tab").forEach((b) => b.addEventListener("click", () => show(b.dataset.view ?? "issues")));
+const desktopTerminal = document.getElementById("desktop-terminal");
+if (desktopTerminal && window.__TED_DESKTOP__) {
+    desktopTerminal.hidden = false;
+    desktopTerminal.addEventListener("click", () => { window.location.href = "/__ted_terminal"; });
+}
 void refreshStatus();
 setInterval(() => void refreshStatus(), 60000);
 show("today");

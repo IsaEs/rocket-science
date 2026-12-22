@@ -52,8 +52,16 @@ $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
 $listener.Start()
 $port = $listener.LocalEndpoint.Port
 $listener.Stop()
+$debugListener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+$debugListener.Start()
+$debugPort = $debugListener.LocalEndpoint.Port
+$debugListener.Stop()
 $homeDir = Join-Path $root 'home'
 New-Item -ItemType Directory -Path $homeDir | Out-Null
+$claudeDir = Join-Path $homeDir '.local/bin'
+New-Item -ItemType Directory -Path $claudeDir -Force | Out-Null
+& rustc --edition=2021 (Join-Path $PSScriptRoot '../../ted/tests/fixtures/fake-claude.rs') -o (Join-Path $claudeDir 'claude.exe')
+if ($LASTEXITCODE -ne 0) { throw 'Claude fixture failed to build.' }
 # Compile a console-subsystem Radar fixture. Its marker enables Win32
 # GetConsoleCP verification, not merely absence of a visible window when sampled.
 $fakeBinary = Join-Path $root 'fake-radar.exe'
@@ -105,6 +113,8 @@ function Start-Ted([string[]] $Flags) {
         $start.Environment[$key] = $homeDir
     }
     $start.Environment['WEBVIEW2_USER_DATA_FOLDER'] = Join-Path $root 'webview'
+    # Isolated smoke only, localhost, no corporate data or account credentials.
+    $start.Environment['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'] = "--remote-debugging-port=$debugPort --remote-debugging-address=127.0.0.1"
     return [Diagnostics.Process]::Start($start)
 }
 
@@ -167,6 +177,8 @@ try {
     if (-not (Test-Path -LiteralPath $proof) -or -not ((Get-Content -LiteralPath $proof -Raw).Contains('jira search'))) {
         throw 'No successful console-less Radar process was observed at desktop entry point.'
     }
+    & node (Join-Path $PSScriptRoot 'smoke-ted-terminal.cjs') $root $port $debugPort $match.Groups[1].Value
+    if ($LASTEXITCODE -ne 0) { throw 'Native Claude terminal smoke failed.' }
     $hwnd = [TedWindow]::VisibleTedWindow($desktop.Id)
     if (-not [TedWindow]::PostMessage($hwnd, 0x0010, [UIntPtr]::Zero, [IntPtr]::Zero)) {
         throw 'Could not close the real TED window.'

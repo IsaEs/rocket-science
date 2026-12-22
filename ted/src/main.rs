@@ -1,4 +1,5 @@
 mod desktop;
+mod desktop_terminal;
 mod manual;
 
 use anyhow::{Context, Result, bail};

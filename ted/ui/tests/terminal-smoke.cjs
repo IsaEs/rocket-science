@@ -1,0 +1,56 @@
+// Bundled terminal UI, fake native IPC only. No real model, network or credentials.
+const {chromium}=require(process.env.TED_PLAYWRIGHT_MODULE||"playwright");
+const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("node:path");
+(async()=>{
+ const browser=await chromium.launch({headless:true,...(process.env.TED_CHROMIUM_PATH?{executablePath:process.env.TED_CHROMIUM_PATH}:{})});
+ try{
+  const page=await browser.newPage({viewport:{width:1120,height:720}});
+  const errors=[];page.on("pageerror",e=>errors.push(e.message));
+  const assets=path.join(__dirname,"../../desktop-assets");
+  await page.route("**/*",async route=>{
+    const u=new URL(route.request().url());
+    if(u.hostname!=="terminal.test")return route.abort();
+    const file=path.join(assets,u.pathname);
+    if(!file.startsWith(assets)||!fs.existsSync(file)||!fs.statSync(file).isFile())return route.abort();
+    const mime=file.endsWith(".js")?"text/javascript":file.endsWith(".css")?"text/css":"text/html";
+    return route.fulfill({contentType:mime,body:fs.readFileSync(file)});
+  });
+  await page.addInitScript(()=>{
+    const make=(n)=>({key:"DEMO-"+n,id:"s"+n,session_id:"fixture-"+n,cwd:"C:/fixture/repo-"+n});
+    const data={pending:make(1),tabs:[],calls:[],make};
+    window.fixture=data;
+    window.__TAURI__={core:{invoke:async(name,args={})=>{
+      data.calls.push({name,args});
+      if(name==="terminal_snapshot")return {pending:data.pending,tabs:data.tabs.map(selection=>({selection,running:true}))};
+      if(name==="terminal_start"){
+        if(!data.tabs.some(t=>t.session_id===args.sessionId))data.tabs.push(data.pending);
+        data.pending=null;
+      }
+      if(name==="terminal_read")return {bytes:[],exit_code:null};
+      if(name==="terminal_close")data.tabs=data.tabs.filter(t=>t.session_id!==args.sessionId);
+    }}};
+  });
+  await page.goto("http://terminal.test/terminal.html");
+  await page.getByRole("button",{name:"Oturumu devam ettir"}).click();
+  await page.getByRole("button",{name:"DEMO-1 · Claude"}).waitFor();
+  await page.locator(".xterm-helper-textarea").first().focus();
+  await page.keyboard.type("merhaba");
+  await page.waitForFunction(()=>window.fixture.calls.some(c=>c.name==="terminal_write"&&c.args.sessionId==="fixture-1"));
+  await page.evaluate(()=>window.fixture.pending=window.fixture.make(2));
+  await page.getByRole("button",{name:"Oturumu devam ettir"}).click();
+  await page.getByRole("button",{name:"DEMO-2 · Claude"}).waitFor();
+  assert.equal(await page.locator(".pane").count(),2);
+  await page.getByRole("button",{name:"DEMO-1 · Claude"}).click();
+  assert.equal(await page.getByRole("button",{name:"DEMO-1 · Claude"}).getAttribute("aria-selected"),"true");
+  await page.setViewportSize({width:840,height:540});
+  await page.waitForFunction(()=>window.fixture.calls.some(c=>c.name==="terminal_resize"));
+  await page.evaluate(()=>window.fixture.pending=window.fixture.make(1));
+  await page.getByRole("button",{name:"Açık terminale geç"}).click();
+  assert.equal(await page.locator(".pane").count(),2);
+  page.on("dialog",d=>d.accept());
+  await page.getByRole("button",{name:"Aktif terminali kapat"}).click();
+  await page.waitForFunction(()=>window.fixture.tabs.length===1);
+  assert.deepEqual(errors,[]);
+  console.log("Packaged Claude UI: two tabs, select, stdin, resize, resume dedup, close PASS");
+ }finally{await browser.close();}
+})().catch(e=>{console.error(e);process.exitCode=1;});

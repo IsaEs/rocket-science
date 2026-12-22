@@ -211,7 +211,7 @@ pub fn run(
         config: settings,
         config_path: config.clone(),
         radar_cwd: cwd.clone(),
-        state_dir,
+        state_dir: state_dir.clone(),
         open_browser: false,
         keep_session,
     };
@@ -235,8 +235,7 @@ pub fn run(
             Ok(url) if local_window_url(&url, port) => run_gui(
                 url,
                 port,
-                &activate,
-                &quit_file,
+                &state_dir,
                 Arc::clone(&hidden),
                 Arc::clone(&done),
                 Arc::clone(&explicit_quit),
@@ -268,19 +267,41 @@ pub fn run(
 fn run_gui(
     url: Url,
     port: u16,
-    activate: &Path,
-    quit_file: &Path,
+    state_dir: &Path,
     hidden: Arc<AtomicBool>,
     worker_done: Arc<AtomicBool>,
     explicit_quit: Arc<AtomicBool>,
 ) -> Result<()> {
-    let app = tauri::Builder::default().build(tauri::generate_context!())?;
+    let terminal_host = crate::desktop_terminal::TerminalHost::new(state_dir.to_path_buf());
+    let app = tauri::Builder::default()
+        .manage(terminal_host.clone())
+        .invoke_handler(tauri::generate_handler![
+            crate::desktop_terminal::terminal_snapshot,
+            crate::desktop_terminal::terminal_start,
+            crate::desktop_terminal::terminal_read,
+            crate::desktop_terminal::terminal_write,
+            crate::desktop_terminal::terminal_resize,
+            crate::desktop_terminal::terminal_close,
+        ])
+        .build(tauri::generate_context!())?;
+    let terminal_app = app.handle().clone();
     let window = WebviewWindowBuilder::new(&app, WINDOW, WebviewUrl::External(url))
         .title("TED · Rocket Science")
         .inner_size(1420.0, 880.0)
         .min_inner_size(840.0, 560.0)
         .visible(!hidden.load(Ordering::SeqCst))
+        .initialization_script("window.__TED_DESKTOP__ = true;")
         .on_navigation(move |url| {
+            if let Some(selection) = crate::desktop_terminal::selection_url(url, port) {
+                let app = terminal_app.clone();
+                let host = terminal_host.clone();
+                let _ = terminal_app.run_on_main_thread(move || {
+                    if let Err(e) = crate::desktop_terminal::open(&app, &host, selection) {
+                        eprintln!("TED terminal: {e}");
+                    }
+                });
+                return false;
+            }
             if local_window_url(url, port) {
                 return true;
             }
@@ -348,8 +369,8 @@ fn run_gui(
     let handle = app.handle().clone();
     let watch_stop = Arc::new(AtomicBool::new(false));
     let stop = Arc::clone(&watch_stop);
-    let activate = activate.to_path_buf();
-    let quit_file = quit_file.to_path_buf();
+    let activate = state_dir.join("desktop.activate");
+    let quit_file = state_dir.join("desktop.quit");
     let watch_hidden = Arc::clone(&hidden);
     let watch_quit = Arc::clone(&explicit_quit);
     let watch_done = Arc::clone(&worker_done);

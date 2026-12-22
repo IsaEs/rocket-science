@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TED · Claude terminali</title>
+<link rel="stylesheet" href="vendor/xterm.css"><link rel="stylesheet" href="terminal.css">
+</head>
+<body>
+<header><div><strong>TED</strong><span class="badge">CLAUDE CODE</span></div><span class="muted">Yerel çalışma terminali · Oturum geçmişi Claude'da kalır</span></header>
+<section id="pending" hidden><div><b id="issue"></b><div id="cwd" class="muted"></div><div id="uuid" class="mono"></div><div class="muted">Aynı oturum başka bir Claude terminalinde açıksa önce oradan çıkın.</div></div><button id="start">Oturumu devam ettir</button></section>
+<nav id="tabs" aria-label="Açık terminaller"></nav>
+<div id="empty">Bir Jira işindeki <b>Devam et</b> düğmesiyle oturum seçin.</div>
+<main id="panes"></main>
+<footer><span id="message" role="status">Terminal yalnızca TED masaüstünde çalışır.</span><button id="close" disabled>Aktif terminali kapat</button></footer>
+<script src="vendor/xterm.js"></script><script src="vendor/addon-fit.js"></script><script src="terminal.js"></script>
+</body></html>

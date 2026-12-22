@@ -71,14 +71,14 @@ fn focus_edit(state_dir: &Path, key: &str, add: bool) -> Result<Value> {
 }
 
 #[derive(Debug, Serialize)]
-struct Resume {
-    session_id: String,
-    cwd: Option<PathBuf>,
-    program: &'static str,
-    args: Vec<String>,
-    can_launch: bool,
+pub struct Resume {
+    pub session_id: String,
+    pub cwd: Option<PathBuf>,
+    pub program: &'static str,
+    pub args: Vec<String>,
+    pub can_launch: bool,
 }
-fn resume_spec(state_dir: &Path, key: &str, id: &str) -> Result<Resume> {
+pub fn resume_spec(state_dir: &Path, key: &str, id: &str) -> Result<Resume> {
     let w = Store::new(state_dir).load(key)?;
     let s = w
         .sessions
