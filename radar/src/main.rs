@@ -1136,7 +1136,7 @@ enum FortifyAction {
 
 #[derive(Subcommand)]
 enum JenkinsAction {
-    /// Job/klasör bilgisi ve son build'ler (job verilmezse kök liste)
+    /// Job/klasör bilgisi ve yalnız son build (job verilmezse kök liste)
     Job {
         #[arg(short, long)]
         job: Option<String>,
@@ -1147,6 +1147,9 @@ enum JenkinsAction {
         job: String,
         #[arg(short, long, default_value = "lastBuild")]
         build: String,
+        /// Lightweight result only; do not request change sets or causes.
+        #[arg(long)]
+        summary: bool,
     },
     /// Konsol çıktısının son satırları
     Log {
@@ -3027,8 +3030,17 @@ async fn execute_cli(
             let jenkins = JenkinsClient::new(&http, cfg)?;
             match action {
                 JenkinsAction::Job { job } => print_json(&jenkins.job(job.as_deref()).await?)?,
-                JenkinsAction::Build { job, build } => {
-                    print_json(&jenkins.build(&job, &build).await?)?
+                JenkinsAction::Build {
+                    job,
+                    build,
+                    summary,
+                } => {
+                    let result = if summary {
+                        jenkins.build_summary(&job, &build).await?
+                    } else {
+                        jenkins.build(&job, &build).await?
+                    };
+                    print_json(&result)?
                 }
                 JenkinsAction::Log { job, build, lines } => {
                     let log = jenkins.log(&job, &build, lines).await?;

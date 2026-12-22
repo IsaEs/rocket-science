@@ -989,10 +989,15 @@ async fn pr_screen_lists_details_and_publishes_only_selected_drafts() {
     assert_eq!(list.len(), 2);
     assert_eq!(list[0].group, "Benden review bekleyen");
     assert_eq!(list[0].issue.as_deref(), Some("DEMO-1"));
+    assert_eq!(list[0].approvals, 1);
+    assert_eq!(list[0].review_people[0].name, "Reviewer Other");
+    assert_eq!(list[0].my_review, Some(prs::ReviewStatus::Waiting));
 
     let d = prs::detail(&bridge, &pc, "DEMO", "coupon-svc", 42)
         .await
         .unwrap();
+    assert_eq!(d.item.my_review, Some(prs::ReviewStatus::Waiting));
+    assert!(d.can_approve);
     let sonar = d.sonar.as_ref().unwrap();
     assert!(sonar.applies, "release target");
     assert_eq!(sonar.status.as_deref(), Some("OK"));
@@ -1054,6 +1059,14 @@ async fn pr_screen_lists_details_and_publishes_only_selected_drafts() {
             .unwrap()
             .contains("--user-slug me --status APPROVED")
     );
+    let refreshed = prs::list(&bridge, &pc).await.unwrap();
+    assert_eq!(refreshed[0].group, prs::APPROVED);
+    assert_eq!(refreshed[0].approvals, 2);
+    let detail = prs::detail(&bridge, &pc, "DEMO", "coupon-svc", 42)
+        .await
+        .unwrap();
+    assert_eq!(detail.item.my_review, Some(prs::ReviewStatus::Approved));
+    assert!(!detail.can_approve);
 }
 
 #[tokio::test]
@@ -1105,4 +1118,82 @@ fn incomplete_search_is_reported() {
         incomplete_search(&serde_json::json!({"complete": false, "total": 250, "issues": [1, 2]}))
             .unwrap();
     assert!(note.contains("2 of 250"), "{note}");
+}
+
+#[tokio::test]
+async fn worklog_429_retries_same_marker_then_pauses_batch_and_preserves_sent_rows() {
+    use ted::{
+        config::WorklogConfig,
+        worklog::{self, Draft, Entry, EntryEdit, EntryStatus, Store},
+    };
+    let cwd = tempfile::tempdir().unwrap();
+    let cfg = config();
+    let bridge = RadarBridge::new(&cfg, cwd.path());
+    let store = Store::new(cwd.path());
+    let mut draft: Draft = serde_json::from_value(serde_json::json!({
+        "date":"2026-12-15","prepared_at":"","target_minutes":180,"already_logged_minutes":0,
+        "entries":[{"key":"DEMO-1","minutes":60,"comment":"first","status":"draft"},
+            {"key":"DEMO-2","minutes":60,"comment":"middle","status":"draft"},
+            {"key":"DEMO-3","minutes":60,"comment":"last","status":"draft"}]
+    }))
+    .unwrap();
+    // Ensure the type is the normal persisted Worklog entry, not a test shim.
+    let _: &Entry = &draft.entries[0];
+    std::fs::write(cwd.path().join("worklog-429-once"), "DEMO-1").unwrap();
+    std::fs::write(cwd.path().join("worklog-429-long"), "DEMO-2").unwrap();
+    let wl = WorklogConfig::default();
+    worklog::send(&bridge, &wl, &store, &mut draft)
+        .await
+        .unwrap();
+    assert_eq!(draft.entries[0].status, EntryStatus::Sent);
+    assert_eq!(draft.entries[1].status, EntryStatus::Failed);
+    assert_eq!(draft.entries[2].status, EntryStatus::Draft);
+    assert!(draft.retry_not_before.unwrap() >= chrono::Utc::now().timestamp() + 115);
+    let attempts = std::fs::read_to_string(cwd.path().join("worklog-attempts")).unwrap();
+    let entries: Vec<_> = attempts.lines().collect();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(
+        entries[0], entries[1],
+        "same idempotency key/start on the only retry"
+    );
+    assert!(entries[0].contains("[ted:2026-12-15:DEMO-1]"));
+    worklog::send(&bridge, &wl, &store, &mut draft)
+        .await
+        .unwrap();
+    assert_eq!(
+        attempts,
+        std::fs::read_to_string(cwd.path().join("worklog-attempts")).unwrap(),
+        "no requests during server cooldown"
+    );
+    // Simulate a historic draft with a failed middle row and a later row already sent.
+    draft.entries[2].status = EntryStatus::Sent;
+    let edits = draft
+        .entries
+        .iter()
+        .map(|e| EntryEdit {
+            key: e.key.clone(),
+            minutes: e.minutes,
+            comment: e.comment.clone(),
+        })
+        .collect();
+    worklog::apply_edits(&mut draft, edits).unwrap();
+    assert_eq!(
+        draft
+            .entries
+            .iter()
+            .map(|e| e.key.as_str())
+            .collect::<Vec<_>>(),
+        ["DEMO-1", "DEMO-2", "DEMO-3"]
+    );
+    assert_eq!(draft.entries[1].status, EntryStatus::Failed);
+    std::fs::remove_file(cwd.path().join("worklog-429-long")).unwrap();
+    draft.retry_not_before = Some(0);
+    worklog::send(&bridge, &wl, &store, &mut draft)
+        .await
+        .unwrap();
+    let attempts = std::fs::read_to_string(cwd.path().join("worklog-attempts")).unwrap();
+    assert_eq!(attempts.lines().count(), 4);
+    assert!(attempts.lines().last().unwrap().contains("--start 09:00"));
+    assert!(draft.entries.iter().all(|e| e.status == EntryStatus::Sent));
+    assert!(draft.retry_not_before.is_none());
 }

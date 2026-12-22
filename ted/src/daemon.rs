@@ -318,7 +318,7 @@ pub async fn run(options: Options) -> Result<Exit> {
     if app.config.deploy.enabled {
         tokio::spawn(deployer(Arc::clone(&app)));
     }
-    if app.config.jenkins.enabled {
+    if app.config.jenkins.enabled && app.config.jenkins.auto_poll {
         println!(
             "Jenkins is watched read-only every {} s ({} job entries).",
             app.config.jenkins.interval_seconds,
@@ -1342,6 +1342,7 @@ async fn publish_pr_drafts(
 
 async fn approve_pr(State(app): State<Arc<App>>, UrlPath((p, r, id)): PrPath) -> Response {
     let approved = prs::approve(&app.bridge(), &app.config.prs, &p, &r, id).await;
+    // Prefix invalidation refreshes both the PR list and all cached details.
     app.cache.invalidate("prs");
     match approved {
         Ok(v) => Json(v).into_response(),
@@ -1960,7 +1961,10 @@ async fn scheduler(app: Arc<App>) {
         let auto_send = app.settings.lock().await.auto_send;
         let needs_send = auto_send
             && match &existing {
-                Ok(Some(draft)) => !draft.auto_send_attempted,
+                Ok(Some(draft)) => {
+                    !draft.auto_send_attempted
+                        || draft.auto_rate_retry_due(chrono::Utc::now().timestamp())
+                }
                 Ok(None) => true,
                 Err(_) => false,
             };
@@ -2016,12 +2020,16 @@ async fn run_day(app: &App, today: &str, auto_send: bool) -> Result<String> {
             draft
         }
     };
-    if !auto_send || draft.auto_send_attempted {
+    let deferred_retry = draft.auto_rate_retry_due(chrono::Utc::now().timestamp());
+    if !auto_send || (draft.auto_send_attempted && !deferred_retry) {
         return Ok(format!(
             "{today} worklog draft ready: {} entries, {}. Review and send it in the TED UI.",
             draft.entries.len(),
             worklog::format_minutes(draft.total_minutes())
         ));
+    }
+    if deferred_retry {
+        draft.auto_rate_retries = draft.auto_rate_retries.saturating_add(1);
     }
     draft.auto_send_attempted = true;
     app.store.save(&draft)?;
@@ -2229,6 +2237,7 @@ fn jenkins_view(app: &App, state: &jenkins::State) -> Value {
     json!({
         "enabled": app.config.jenkins.enabled,
         "interval_seconds": app.config.jenkins.interval_seconds,
+        "auto_poll": app.config.jenkins.auto_poll,
         "state": state,
     })
 }

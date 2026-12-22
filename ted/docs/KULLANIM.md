@@ -403,6 +403,13 @@ açın; adres `<state_dir>/daemon.url` dosyasına da yazılır.
   sırayla yerleştirilir.
 - **Bildirim**: `notify` açıksa gönderim (otomatik veya "Gönder" ile) sonrası
   masaüstü bildirimi gösterilir; hata olursa o da bildirilir.
+- **Tempo 429:** TED worklog kayıtlarını aralıklı gönderir. Yalnız açık HTTP
+  429 yanıtında aynı idempotency işaretiyle en fazla iki kısa tekrar dener;
+  Radar her seferinde Tempo'da işareti kontrol eder. Sunucunun Retry-After süresi
+  uzun veya sınır sürüyorsa kalan satırlar durur, bekleme zamanı taslakta saklanır.
+  Gönderilmiş satırlar ve sıra korunur. Otomatik gönderim açıksa aynı gün
+  yalnız bir gecikmeli ek deneme yapılır; başka tür hatalar otomatik tekrar edilmez.
+  Önceki günler için Worklog'da ilgili günü açıp kalanları elle gönderin.
 - **Ayarlar**: "Otomatik gönder" ve "Bildirim göster" arayüzdeki Worklog
   sekmesinden açılıp kapanır; seçim `<state_dir>/settings.json` dosyasında
   saklanır ve `ted.toml` varsayılanlarının önüne geçer.
@@ -569,9 +576,14 @@ ted compare --config ted.toml --cwd /path/to/radar-settings story PROJ-123
 
 radar'ın `bb dashboard-prs` komutu gerekir. Ayarlar `[prs]` bölümündedir.
 
-- Liste: "Benden review bekleyen" ve "Benim açtıklarım" (tüm repolar). Repo,
-  başlık, yazar veya Jira anahtarıyla aranır.
-- Detay: build durumu (PR'ın son commit'i), onay sayısı ve config kuralı.
+- Açık PR listesi: "Benden review bekleyen", "Onayladıklarım" ve "Benim açtıklarım"
+  (tüm repolar, `[prs].limit` ile sınırlı). Kendi review durumunu ayırmak için
+  `[prs].user_slug` Bitbucket kullanıcı adınız olmalı. Repo, başlık, yazar,
+  reviewer veya Jira anahtarıyla aranır.
+- Detay: build durumu (PR'ın son commit'i), onay sayısı, reviewer isimleri ve
+  durumları (onayladı, değişiklik istedi, bekliyor veya bilinmiyor), config kuralı.
+  Onay sayısı atanmış reviewer'ları kapsar; diğer onaylayan katılımcılar ayrıca gösterilir.
+  Onay sonrası liste ve detay yenilenir.
   `config_file_pattern` ile eşleşen dosya değiştiyse uyarı gösterilir; buradan
   Story kontrolüne geçilir.
 - **Sonar**: pipeline Sonar'ı yalnız release branch'lerinde çalıştırır. Bu
@@ -599,8 +611,26 @@ komutları gerekir. Bütün kurallar `[deploy]` bölümündedir (örnek:
 - **Durum**: Jira'daki `version_field` içinden `version_commit_pattern` ile
   commit okunur (yalnız son build `success_values` içindeyse). Branch'in son
   commit'i farklıysa görev "Deploy bekliyor" olur ve bekleyen commitler
-  listelenir. Build `running_values` içindeyse "Build sürüyor",
+  listelenir. Versiyon son eki Git commit'i değilse aşağıdaki Jenkins tag
+  doğrulamasını kullanın. Build `running_values` içindeyse "Build sürüyor",
   `failure_values` içindeyse "Başarısız" gösterilir.
+- **Jenkins tag doğrulaması** (versiyon hash'i Git commit'i olmayan ortamlar):
+  `[deploy].commit_source = "jenkins_tag"`, `jenkins_base_url` ve mevcut
+  `build_url_field` ayarlanır. Her ortamda `jenkins_target`, logdaki gerçek
+  hedef adıdır (varsayılan: ortam `name`). TED yalnız Jira'nın link verdiği
+  **numaralı ve SUCCESS** build'i okur; son 2.000 log satırındaki
+  `DeployMethods.deploy --> <branch>: deployto-..._<target>` kaydını görev,
+  repo ve hedefle eşleştirir. Tek tag'i Bitbucket'ta `refs/tags/...` ile tam
+  commit'e çözer. Tag'in değişmez bir Git tag'i olması gerekir. Repo veya
+  hedef tutmazsa, log yoksa, birden fazla tag bulunursa ya da branch geçmişi
+  belirsizse yanlış commit sayısı üretmez ve otomatik deploy yapmaz.
+  Jenkins URL'si radar'ın ayarlı Jenkins sunucusuyla aynı olmalıdır.
+  Tamamlanmış numaralı build'in kanıtı repo, hedef ve görev bazında yerel
+  olarak saklanır. Aynı URL farklı ortamların görevlerinde kullanılıyorsa ilk
+  kontrolde Jenkins özeti ve logu paylaşılır; sonraki kontroller yalnız Bitbucket
+  tag'ini tekrar çözer. Tag değişirse doğrulama geçersiz olur. Okuma hatasında
+  `jenkins_retry_seconds` (varsayılan 1800) kadar beklenir; yeni build URL'si
+  hemen okunur. Tam konsol saklanmaz. Versiyon alanı yalnız bilgi amaçlıdır.
 - **Deploy**: Jira'da `deploy_transition` ile eşleşen geçiş uygulanır; ortamın
   `transition_fields` alanları geçişle gönderilir. Geçiş yoksa önce
   `reset_transition` uygulanır. Sonuç Jira'dan izlenir: commit deployed
@@ -625,12 +655,20 @@ ted deploy --config ted.toml run dev PROJ-123 --yes                   # elle dep
 
 ## 18. Jenkins izleme (salt okunur)
 
-`ted.toml` içinde `[jenkins] enabled = true` ve `jobs = ["klasor/job"]` verin (örnek: `ted.example.toml`). Daemon radar üzerinden `jenkins job` ve `jenkins log` okur; build tetiklemez, durdurmaz, parametre göndermez. Klasör verirseniz içindeki joblar izlenir.
+`ted.toml` içinde `[jenkins] enabled = true` ve `jobs = ["klasor/job"]` verin.
+Varsayılan **manuel kontrol**: Jenkins sekmesindeki "Şimdi kontrol et" düğmesi
+dışında periyodik sorgu yapılmaz. Düzenli izleme istenirse `auto_poll = true`
+açılabilir (varsayılan aralık 300 saniye; en az 60 saniye).
+Radar yalnız job/klasör metadatasını ve son build'i okur; build koleksiyonu
+ve workflow stage'leri sorgulanmaz. Klasörlerin ilk seviye etkin jobları
+sırayla, doğrudan belirtilen joblar yalnız bir kez okunur. Build tetiklenmez.
 
 - İlk kontrol yalnız mevcut durumu kaydeder, bildirim göndermez.
 - Yeni biten build başarısızsa veya kararsızsa bildirim gelir; başarısız job yeşile dönerse "düzeldi" bildirimi gelir. Her başarılı build için bildirim `notify_success = true` ile açılır. Bildirimler ayarlardaki bildirim anahtarına da uyar.
-- Başarısız build'in konsol sonu (`log_lines`) `<state_dir>/jenkins.json` içinde saklanır; dış ajanlar bu dosyayı okuyabilir.
-- UI'da Jenkins sekmesi: durum, son build'ler, ayrıntıda konsol sonu.
+- Başarısız build konsolu varsayılan olarak yalnız ayrıntı açıldığında okunur.
+  `auto_failure_log = true` ile otomatik okuma ve yerel saklama açılabilir.
+- UI'da Jenkins sekmesi: son durum ve yerelde gözlemlenmiş build geçmişi; ayrıntıda
+  konsol sonu. Jenkins'ten toplu build geçmişi çekilmez.
 - CLI: `ted jenkins --config ted.toml [status --json | log JOB BUILD]`.
 
 ## 17. PR otomatik onay

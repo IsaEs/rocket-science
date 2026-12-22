@@ -3,16 +3,22 @@
 
 use crate::radar_bridge::{RadarBridge, ReadRequest};
 use anyhow::{Context, Result};
-use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields, default)]
 pub struct JenkinsConfig {
     /// Watch Jenkins in the daemon.
     pub enabled: bool,
+    /// Opt-in background monitoring. Manual refresh is the default.
+    pub auto_poll: bool,
+    /// Opt-in automatic console downloads on failure. Otherwise read on demand.
+    pub auto_failure_log: bool,
     pub interval_seconds: u64,
     /// Full job names (`folder/job`). A folder expands to the jobs directly inside it.
     pub jobs: Vec<String>,
@@ -32,7 +38,9 @@ impl Default for JenkinsConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            interval_seconds: 120,
+            auto_poll: false,
+            auto_failure_log: false,
+            interval_seconds: 300,
             jobs: Vec::new(),
             notify_failure: true,
             notify_recovery: true,
@@ -48,8 +56,8 @@ impl JenkinsConfig {
         if self.enabled && self.jobs.is_empty() {
             anyhow::bail!("[jenkins] enabled needs at least one entry in jobs");
         }
-        if self.interval_seconds < 10 {
-            anyhow::bail!("[jenkins] interval_seconds must be at least 10");
+        if self.interval_seconds < 10 || (self.auto_poll && self.interval_seconds < 60) {
+            anyhow::bail!("[jenkins] interval_seconds must be at least 10 (60 for auto_poll)");
         }
         if !(1..=2000).contains(&self.log_lines) || self.keep_builds == 0 {
             anyhow::bail!("[jenkins] log_lines must be 1-2000 and keep_builds at least 1");
@@ -264,38 +272,51 @@ pub fn apply(previous: Option<&JobState>, mut next: JobState) -> (JobState, Opti
     (next, event)
 }
 
-/// Job names to watch: configured jobs, folders expanded one level.
-async fn expand(bridge: &RadarBridge<'_>, jobs: &[String]) -> (Vec<String>, Vec<(String, String)>) {
-    let mut names = Vec::new();
+/// Read each explicitly configured job only once. Folders expand one level;
+/// never ask a folder for build history, and never fan out parallel requests.
+async fn fetch_jobs(
+    bridge: &RadarBridge<'_>,
+    configured: &[String],
+) -> (Vec<(String, Result<Value>)>, Vec<(String, String)>) {
+    let mut docs = BTreeMap::new();
+    let mut children = BTreeSet::new();
     let mut errors = Vec::new();
-    for result in join_all(
-        jobs.iter()
-            .map(|job| async move { (job, bridge.read(ReadRequest::JenkinsJob { job }).await) }),
-    )
-    .await
-    {
-        match result {
-            (job, Ok(doc)) => {
-                let children = doc["jobs"].as_array();
-                if doc["lastBuild"].is_null() && children.is_some_and(|c| !c.is_empty()) {
-                    for child in children.into_iter().flatten() {
-                        let disabled = child["color"]
+    let sources: BTreeSet<_> = configured.iter().cloned().collect();
+    for job in &sources {
+        match bridge.read(ReadRequest::JenkinsJob { job }).await {
+            Ok(doc) => {
+                if doc["lastBuild"].is_null()
+                    && let Some(list) = doc["jobs"].as_array()
+                {
+                    for child in list {
+                        if child["color"]
                             .as_str()
-                            .is_some_and(|c| c.starts_with("disabled"));
-                        if let (Some(name), false) = (child["name"].as_str(), disabled) {
-                            names.push(format!("{job}/{name}"));
+                            .is_some_and(|c| c.starts_with("disabled"))
+                        {
+                            continue;
+                        }
+                        if let Some(name) = child["name"].as_str() {
+                            children.insert(format!("{job}/{name}"));
                         }
                     }
                 } else {
-                    names.push(job.clone());
+                    docs.insert(job.clone(), Ok(doc));
                 }
             }
-            (job, Err(err)) => errors.push((job.clone(), format!("{err:#}"))),
+            Err(err) => errors.push((job.clone(), format!("{err:#}"))),
         }
     }
-    names.sort();
-    names.dedup();
-    (names, errors)
+    for job in children.difference(&sources) {
+        match bridge.read(ReadRequest::JenkinsJob { job }).await {
+            Ok(doc) if doc["lastBuild"].is_null() && doc["jobs"].is_array() => {
+                // Nested folders are not build jobs and are not recursed into.
+            }
+            result => {
+                docs.insert(job.clone(), result);
+            }
+        }
+    }
+    (docs.into_iter().collect(), errors)
 }
 
 /// Reads every watched job and returns the new state plus finished-build events.
@@ -306,18 +327,12 @@ pub async fn refresh(
     previous: &State,
     at: i64,
 ) -> (State, Vec<Event>) {
-    let (names, discovery_errors) = expand(bridge, &cfg.jobs).await;
+    let (fetched, discovery_errors) = fetch_jobs(bridge, &cfg.jobs).await;
     let mut errors = Vec::new();
-    let fetched = join_all(
-        names
-            .iter()
-            .map(|job| async move { (job, bridge.read(ReadRequest::JenkinsJob { job }).await) }),
-    )
-    .await;
     let mut jobs = Vec::new();
     let mut events = Vec::new();
     for (name, result) in fetched {
-        let old = previous.jobs.iter().find(|j| &j.name == name);
+        let old = previous.jobs.iter().find(|j| j.name == name);
         match result {
             Ok(doc) => {
                 let mut next = JobState {
@@ -327,11 +342,22 @@ pub async fn refresh(
                     verified_at: Some(at),
                     ..JobState::default()
                 };
+                // History is accumulated locally from observed builds instead of
+                // pulling the Jenkins builds collection repeatedly.
+                if let Some(old) = old.filter(|_| !next.builds.is_empty()) {
+                    let mut seen: BTreeSet<_> = next.builds.iter().map(|b| b.number).collect();
+                    next.builds
+                        .extend(old.builds.iter().filter(|b| seen.insert(b.number)).cloned());
+                    next.builds.sort_by_key(|b| std::cmp::Reverse(b.number));
+                    next.builds.truncate(cfg.keep_builds);
+                }
                 let (mut state, event) = apply(old, std::mem::take(&mut next));
-                if let Some(Event::Failed { build, .. }) = &event {
+                if cfg.auto_failure_log
+                    && let Some(Event::Failed { build, .. }) = &event
+                {
                     match bridge
                         .read(ReadRequest::JenkinsLog {
-                            job: name,
+                            job: &name,
                             build: *build,
                             lines: cfg.log_lines,
                         })

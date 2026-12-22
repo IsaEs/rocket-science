@@ -257,6 +257,12 @@ version_field = "customfield_10001"        # deployed version, e.g. app-1.2.3-<c
 build_status_field = "customfield_10002"   # last build result
 build_url_field = "customfield_10003"      # optional
 version_commit_pattern = '(?:^|[-_.+])([0-9a-fA-F]{7,40})$'
+# Use "jenkins_tag" when the version suffix is NOT a source Git commit.
+# Reads the exact successful build linked from Jira, extracts the deploy tag
+# and resolves refs/tags/<tag> in the service repo. Ambiguous/missing evidence blocks auto deploy.
+commit_source = "version_hash" # or "jenkins_tag"
+# jenkins_base_url = "https://jenkins.example" # required in jenkins_tag mode
+jenkins_retry_seconds = 1800 # retry failed evidence no sooner than this; successful build evidence is retained
 success_values = ["success"]
 running_values = ["ongoing", "in progress", "building", "running", "pending"]
 failure_values = ["failure", "failed", "error"]
@@ -267,6 +273,7 @@ max_commits = 50
 [[deploy.environments]]
 name = "dev"
 label = "DEV"
+# jenkins_target = "app-dev" # exact <target> value in Jenkins log; defaults to name
 jql = 'project = PROJ AND issuetype = Deployment AND summary ~ "APP_DEV"'
 auto = true
 transition_fields = { customfield_10004 = { value = "app-dev" } }   # sent with the deploy transition
@@ -274,6 +281,7 @@ transition_fields = { customfield_10004 = { value = "app-dev" } }   # sent with 
 [[deploy.environments]]
 name = "test"
 label = "TEST"
+# jenkins_target = "app-test"
 jql = 'project = PROJ AND issuetype = Deployment AND summary ~ "APP_TEST"'
 auto = false
 transition_fields = { customfield_10004 = { value = "app-test" } }
@@ -283,13 +291,15 @@ transition_fields = { customfield_10004 = { value = "app-test" } }
 # current state, so starting ted does not flood you with notifications.
 [jenkins]
 enabled = false
-interval_seconds = 120
+auto_poll = false         # opt-in only; otherwise manual "Şimdi kontrol et"
+auto_failure_log = false  # opt-in only; console is fetched on demand by default
+interval_seconds = 300
 jobs = ["team/service-a", "team/service-b"]   # full job names; a folder watches the jobs directly in it
 notify_failure = true     # build failed or became unstable
 notify_recovery = true    # a failing job is green again
 notify_success = false    # every successful build
-log_lines = 60            # console lines kept for a failed build
-keep_builds = 10
+log_lines = 60            # console tail size if requested
+keep_builds = 10          # locally observed builds, not remote history
 
 # Optional: start your own agent command in a task folder (the folder `ted review prepare`,
 # `ted work prepare` ... write, with TASK.md). ted never calls a model itself; it only runs

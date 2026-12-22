@@ -55,6 +55,7 @@ type Draft = {
   already_logged_minutes: number;
   warnings: string[];
   entries: Entry[];
+  retry_not_before?: number | null;
 };
 type Live = { path: string; services: Record<string, string> };
 type Scored = { key: string; score: number; readiness: string; missing: string[]; escapes: string[]; note: string };
@@ -1114,9 +1115,30 @@ function drawDraft(body: HTMLElement, draft: Draft): void {
       .map((r) => ({ key: r.entry.key, minutes: Number(r.minutes.value) || 0, comment: r.comment.value }));
 
   const save = h("button", { type: "button", textContent: "Kaydet" });
-  const send = h("button", { type: "button", class: "primary", textContent: "Gönder" });
-  const rebuild = h("button", { type: "button", textContent: "Yeniden hazırla", disabled: draft.entries.some((e) => e.status === "sent") });
-  const busy = (on: boolean) => [save, send, rebuild, add].forEach((b) => (b.disabled = on));
+  const send = h("button", { type: "button", class: "primary", textContent: draft.entries.some(e => e.status === "failed") ? "Kalanları gönder" : "Gönder" });
+  const hasSent = draft.entries.some((e) => e.status === "sent");
+  const rebuild = h("button", { type: "button", textContent: "Yeniden hazırla", disabled: hasSent });
+  const cooldown = () => Math.max(0, (draft.retry_not_before ?? 0) * 1000 - Date.now());
+  let isBusy = false;
+  const busy = (on: boolean) => {
+    isBusy = on;
+    save.disabled = add.disabled = on;
+    send.disabled = on || cooldown() > 0;
+    rebuild.disabled = on || hasSent || cooldown() > 0;
+  };
+  const remaining = draft.entries.filter(e => e.status !== "sent" && e.minutes > 0).length;
+  const cooldownNote = h("p", { class: "wl-cooldown warn", hidden: !cooldown() });
+  const updateCooldown = () => {
+    const ms = cooldown();
+    cooldownNote.hidden = ms === 0;
+    if (ms > 0) {
+      const dt = new Date((draft.retry_not_before ?? 0) * 1000);
+      cooldownNote.textContent = `Tempo istek sınırı (429). ${remaining} kayıt gönderilmeyi bekliyor. Yeniden deneme: ${Number.isFinite(dt.getTime()) ? dt.toLocaleString("tr-TR") : "sunucunun bekleme süresi sonunda"}. Gönderilen kayıtlar tekrarlanmayacak.`;
+      setTimeout(() => { if (body.contains(send)) { updateCooldown(); busy(isBusy); } }, Math.min(ms + 100, 60_000));
+    }
+  };
+  updateCooldown();
+  busy(false);
 
   const persist = () => api<Draft>(`/worklog/${draft.date}`, { method: "PUT", body: JSON.stringify({ entries: edits() }) });
 
@@ -1131,6 +1153,7 @@ function drawDraft(body: HTMLElement, draft: Draft): void {
     }
   });
   send.addEventListener("click", async () => {
+    if (cooldown() > 0) return;
     const pending = edits().filter((e) => e.minutes > 0 && rows.find((r) => r.entry.key === e.key)?.entry.status !== "sent");
     if (pending.length === 0) {
       message.className = "muted";
@@ -1169,20 +1192,19 @@ function drawDraft(body: HTMLElement, draft: Draft): void {
   };
 
   body.replaceChildren(
-    h("p", { class: "muted", textContent: `Hazırlandı: ${draft.prepared_at.slice(0, 16).replace("T", " ")} · daha önce girilmiş: ${duration(draft.already_logged_minutes)}` }),
+    h("div", { class: "wl-draft-header" },
+      h("div", {}, h("h2", { textContent: "Worklog taslağı" }),
+        h("p", { class: "muted small", textContent: `Hazırlandı: ${draft.prepared_at.slice(0, 16).replace("T", " ")} · daha önce girilmiş: ${duration(draft.already_logged_minutes)}` })),
+      h("div", { class: "bar inline" }, pill(`${draft.entries.filter(e => e.status === "sent").length} gönderildi`, "done"), pill(`${remaining} bekliyor`, remaining ? "indeterminate" : ""))),
+    cooldownNote,
     ...draft.warnings.map((w) => h("p", { class: "warn", textContent: w })),
-    h(
-      "table",
-      {},
-      h(
-        "thead",
-        {},
-        h("tr", {}, ...["İş", "Başlık", "Dakika", "Açıklama", "Durum", ""].map((t) => h("th", { textContent: t }))),
-      ),
-      tbody,
-    ),
-    h("div", { class: "bar" }, newKey, add),
-    h("div", { class: "bar" }, total, h("span", { class: "grow" }), rebuild, save, send),
+    h("div", { class: "wl-table-scroll", tabIndex: 0, ariaLabel: "Worklog kayıtları" },
+      h("table", { class: "wl-table" },
+        h("colgroup", {}, ...["wl-key", "wl-summary", "wl-mins", "wl-comment", "wl-status", "wl-remove"].map(c => h("col", { class: c }))),
+        h("thead", {}, h("tr", {}, ...["İş", "Başlık", "Dakika", "Açıklama", "Durum", ""].map(t => h("th", { textContent: t })))),
+        tbody)),
+    h("div", { class: "bar wl-add" }, newKey, add),
+    h("div", { class: "bar wl-actions" }, total, h("span", { class: "grow" }), rebuild, save, send),
     message,
   );
   updateTotal();
@@ -2886,7 +2908,9 @@ async function drawStory(body: HTMLElement): Promise<void> {
 
 // ---------- PRs ----------
 
-type PrItem = { group: string; project: string; repo: string; id: number; title: string; from: string; to: string; author: string; updated: number; issue: string | null; approvals: number; reviewers: number; url: string };
+type ReviewStatus = "approved" | "needs_work" | "waiting" | "unknown";
+type ReviewPerson = { name: string; status: ReviewStatus; is_me: boolean; assigned: boolean };
+type PrItem = { group: string; project: string; repo: string; id: number; title: string; from: string; to: string; author: string; updated: number; issue: string | null; approvals: number; reviewers: number; reviewers_known: boolean; review_people: ReviewPerson[]; my_review: ReviewStatus | null; url: string };
 type PrDetail = {
   item: PrItem;
   description: string;
@@ -3021,6 +3045,46 @@ async function drawGate(box: HTMLElement): Promise<void> {
   );
 }
 
+const REVIEW_GROUPS = ["Benden review bekleyen", "Onayladıklarım", "Benim açtıklarım"];
+const REVIEW_LABEL: Record<ReviewStatus, [string, string]> = {
+  approved: ["Onayladı", "done"],
+  needs_work: ["Değişiklik istedi", "failed"],
+  waiting: ["Bekliyor", ""],
+  unknown: ["Durum bilinmiyor", ""],
+};
+
+function approvalPill(p: PrItem): HTMLElement {
+  return p.reviewers_known
+    ? pill(`Onay ${p.approvals}/${p.reviewers}`, p.reviewers > 0 && p.approvals === p.reviewers ? "done" : "")
+    : pill("Onay bilgisi yok");
+}
+
+function reviewerNames(p: PrItem): string {
+  const approved = (p.review_people ?? []).filter(r => r.status === "approved");
+  return approved.map(r => r.is_me ? `${r.name} (Sen)` : r.name).join(", ");
+}
+
+function reviewSummary(p: PrItem): HTMLElement {
+  const people = p.review_people ?? [];
+  const ordered = [...people].sort((a, b) => Number(b.is_me) - Number(a.is_me) || Number(b.status === "approved") - Number(a.status === "approved"));
+  const entries = ordered.map(r => {
+    const [label, kind] = REVIEW_LABEL[r.status];
+    return h("li", { class: "pr-person" },
+      h("span", { class: "pr-person-name", textContent: r.name }),
+      r.is_me ? pill("Sen", "indeterminate") : null,
+      !r.assigned ? h("span", { class: "muted small", textContent: "Katılımcı" }) : null,
+      pill(label, kind));
+  });
+  return h("section", { class: "pr-reviewers", ariaLabel: "Review durumu" },
+    h("div", { class: "pr-reviewers-header" },
+      h("h3", { textContent: "Reviewer’lar" }), approvalPill(p)),
+    p.my_review === "approved" ? h("p", { class: "pr-self-approved", textContent: "✓ Bu PR’ı onayladın." }) : null,
+    entries.length ? h("ul", { class: "pr-people" }, ...entries) :
+      h("p", { class: "muted small", textContent: p.reviewers_known ? "Atanmış reviewer yok." : "Bitbucket reviewer bilgisi göndermedi." }),
+    p.my_review == null && p.group !== "Benim açtıklarım"
+      ? h("p", { class: "muted small", textContent: "Kendi durumun belirlenemediğinde Ayarlar’daki Bitbucket kullanıcı adını kontrol et." }) : null);
+}
+
 const prState = { list: [] as PrItem[], group: "", find: "", selected: "" };
 
 function ago(ms: number): string {
@@ -3033,7 +3097,7 @@ async function renderPrs(): Promise<void> {
   const list = h("div", { class: "list" }, h("p", { class: "muted pad", textContent: "Yükleniyor…" }));
   const panel = h("div", { class: "panel" }, h("p", { class: "muted", textContent: "Detay için bir PR seçin." }));
   const chips = h("span", { class: "bar inline" });
-  const find = h("input", { class: "grow", type: "search", value: prState.find, placeholder: "Repo, başlık veya PROJ-123 ara", ariaLabel: "PR ara" });
+  const find = h("input", { class: "grow", type: "search", value: prState.find, placeholder: "Repo, başlık, Jira veya reviewer ara", ariaLabel: "PR ara" });
   const refresh = h("button", { type: "button", textContent: "Yenile" });
   const gateBox = h("div", {});
   void drawGate(gateBox);
@@ -3045,7 +3109,7 @@ async function renderPrs(): Promise<void> {
   );
   const key = (p: PrItem) => `${p.project}/${p.repo}/${p.id}`;
   const draw = () => {
-    const groups = [...new Set(prState.list.map((p) => p.group))];
+    const groups = REVIEW_GROUPS;
     chips.replaceChildren(
       ...["", ...groups].map((g) => {
         const n = prState.list.filter((p) => !g || p.group === g).length;
@@ -3058,7 +3122,7 @@ async function renderPrs(): Promise<void> {
       }),
     );
     const q = prState.find.trim().toLowerCase();
-    const shown = prState.list.filter((p) => (!prState.group || p.group === prState.group) && (!q || [p.repo, p.title, p.issue ?? "", p.author].some((v) => v.toLowerCase().includes(q))));
+    const shown = prState.list.filter((p) => (!prState.group || p.group === prState.group) && (!q || [p.repo, p.title, p.issue ?? "", p.author, ...(p.review_people ?? []).map(r => r.name)].some((v) => v.toLowerCase().includes(q))));
     let last = "";
     const rows: HTMLElement[] = [];
     for (const p of shown) {
@@ -3068,16 +3132,20 @@ async function renderPrs(): Promise<void> {
       }
       const row = h(
         "div",
-        { class: `row${key(p) === prState.selected ? " selected" : ""}`, tabIndex: 0 },
+        { class: `row pr-row${key(p) === prState.selected ? " selected" : ""}`, tabIndex: 0 },
         h("span", { class: "key", textContent: `#${p.id}` }),
-        h("span", { textContent: p.title }),
-        pill(`✓ ${p.approvals}/${p.reviewers}`, p.approvals > 0 ? "done" : ""),
+        h("span", { class: "pr-title", textContent: p.title }),
+        approvalPill(p),
         h("span", { class: "sub", textContent: `${p.repo} · ${p.author} · ${ago(p.updated)} önce · ${p.from} → ${p.to}` }),
+        h("div", { class: "pr-list-review" },
+          p.my_review === "approved" ? pill("✓ Sen onayladın", "done") : null,
+          p.my_review === "needs_work" ? pill("Değişiklik istedin", "failed") : null,
+          h("span", { class: "muted small", textContent: reviewerNames(p) ? `Onaylayan: ${reviewerNames(p)}` : p.reviewers_known ? "Henüz onaylayan yok" : "Review bilgisi yok" })),
       );
       const open = () => {
         prState.selected = key(p);
         draw();
-        void showPr(panel, p);
+        void showPr(panel, p, () => load(true));
       };
       row.addEventListener("click", open);
       row.addEventListener("keydown", (e) => {
@@ -3097,7 +3165,12 @@ async function renderPrs(): Promise<void> {
       prState.list = await api<PrItem[]>(fresh ? "/prs?refresh=1" : "/prs");
       draw();
       const sel = prState.list.find((p) => key(p) === prState.selected);
-      if (sel) void showPr(panel, sel);
+      if (sel) void showPr(panel, sel, () => load(true), fresh);
+      else {
+        prState.selected = "";
+        panel.dataset.prRequest = "";
+        panel.replaceChildren(h("p", { class: "muted", textContent: "Detay için bir PR seçin." }));
+      }
     } catch (error) {
       showError(list, error);
     }
@@ -3128,16 +3201,20 @@ function sonarPill(s: PrDetail["sonar"]): HTMLElement | null {
   return p;
 }
 
-async function showPr(panel: HTMLElement, p: PrItem): Promise<void> {
+let prRequest = 0;
+async function showPr(panel: HTMLElement, p: PrItem, refreshList: () => Promise<void>, fresh = false): Promise<void> {
+  const request = String(++prRequest);
+  panel.dataset.prRequest = request;
   const base = `/prs/${encodeURIComponent(p.project)}/${encodeURIComponent(p.repo)}/${p.id}`;
   panel.replaceChildren(h("p", { class: "muted", textContent: `#${p.id} yükleniyor…` }));
   let d: PrDetail;
   try {
-    d = await api<PrDetail>(base);
+    d = await api<PrDetail>(fresh ? `${base}?refresh=1` : base);
   } catch (error) {
-    showError(panel, error);
+    if (panel.dataset.prRequest === request) showError(panel, error);
     return;
   }
+  if (panel.dataset.prRequest !== request) return;
   const diffBox = h("div", { class: "prdiff" }, h("p", { class: "muted", textContent: "Diff yükleniyor…" }));
   const draftBox = h("div");
   const note = h("div");
@@ -3157,6 +3234,8 @@ async function showPr(panel: HTMLElement, p: PrItem): Promise<void> {
     try {
       await api(`${base}/approve`, { method: "POST" });
       approve.textContent = "Onaylandı";
+      // The server invalidates both cached list and detail on approval.
+      await refreshList();
     } catch (error) {
       showError(note, error);
       approve.disabled = false;
@@ -3166,7 +3245,8 @@ async function showPr(panel: HTMLElement, p: PrItem): Promise<void> {
     ...compact([
       h("h2", { textContent: d.item.title || p.title }),
       h("div", { class: "meta" }, h("span", { textContent: `${p.repo} #${p.id}` }), h("span", { class: "mono", textContent: `${p.from} → ${p.to}` }), (d.item.issue ?? p.issue) ? h("span", { textContent: `Story ${d.item.issue ?? p.issue}` }) : null, p.url ? h("a", { href: p.url, target: "_blank", rel: "noreferrer", textContent: "Bitbucket'ta aç" }) : null),
-      h("div", { class: "bar checks-row" }, buildPill(d.builds), sonarPill(d.sonar), d.config_files.length ? pill("Kural: config değişikliği", "indeterminate") : pill("Kurallar: tamam", "done"), pill(`Onay ${p.approvals}/${p.reviewers}`)),
+      h("div", { class: "bar checks-row" }, buildPill(d.builds), sonarPill(d.sonar), d.config_files.length ? pill("Kural: config değişikliği", "indeterminate") : pill("Kurallar: tamam", "done"), approvalPill(d.item)),
+      reviewSummary({ ...d.item, group: p.group }),
       d.config_files.length > 0 && h("p", { class: "warn" }, `Config dosyası değişti (${d.config_files.join(", ")}); ortam config'lerini kontrol edin. `, (d.item.issue ?? p.issue) ? story : null),
       d.description && h("details", {}, h("summary", { textContent: "Açıklama" }), h("div", { class: "desc", textContent: d.description })),
       h("h3", { textContent: `Değişen dosyalar (${d.files.length})` }),
@@ -3493,6 +3573,9 @@ type DeployItem = {
   build_status: string | null;
   build_url: string | null;
   deployed: string | null;
+  deploy_tag?: string | null;
+  verification_required?: boolean;
+  verification_error?: string | null;
   pending: DeployCommit[];
   pending_count: number;
   pending_more: boolean;
@@ -3561,7 +3644,9 @@ async function renderDeploy(): Promise<void> {
     const open = deployOpen.has(id);
     const lines: (Node | string)[] = [];
     lines.push(h("div", { class: "sub" }, `${i.key} · ${i.status}${i.repo ? ` · ${i.repo}` : ""}${i.branch ? ` · ⎇ ${i.branch}` : ""}`));
-    if (i.head) lines.push(h("div", { class: "sub" }, `deploy: ${short(i.deployed)} → branch: ${short(i.head)}${i.pending_count ? ` · ${i.pending_count}${i.pending_more ? "+" : ""} commit bekliyor` : ""}`));
+    if (i.head) lines.push(h("div", { class: "sub" }, `${i.verification_required ? "Doğrulanan commit" : "deploy"}: ${short(i.deployed)} → branch: ${short(i.head)}${i.pending_count ? ` · ${i.pending_count}${i.pending_more ? "+" : ""} commit bekliyor` : ""}`));
+    if (i.deploy_tag) lines.push(h("div", { class: "sub" }, "Jenkins → Git tag: ", h("code", { textContent: i.deploy_tag })));
+    if (i.verification_required && i.verification_error) lines.push(h("div", { class: "sub warn", textContent: `Doğrulanamadı: ${i.verification_error}. Otomatik deploy kapalı.` }));
     lines.push(
       h(
         "div",
@@ -3572,7 +3657,7 @@ async function renderDeploy(): Promise<void> {
     );
     if (i.error) lines.push(h("div", { class: "sub error", textContent: i.error }));
     if (i.attempt) lines.push(h("div", { class: "sub warn", textContent: `${i.attempt.auto ? "Otomatik deploy" : "Deploy"} ${secAgo(i.attempt.at)} önce başlatıldı (${short(i.attempt.target)}); Jira bekleniyor` }));
-    if (i.last) lines.push(h("div", { class: `sub ${i.last.ok ? "" : "error"}`, textContent: `Son ${i.last.auto ? "otomatik " : ""}deploy ${secAgo(i.last.at)} önce · ${short(i.last.target)} · ${i.last.message}` }));
+    if (i.last) lines.push(h("div", { class: `sub ${i.last.ok || i.phase === "up_to_date" ? "" : "error"}`, textContent: `${i.phase === "up_to_date" && !i.last.ok ? "Önceki deneme" : "Son deploy"}${i.last.auto ? " (otomatik)" : ""} ${secAgo(i.last.at)} önce · ${short(i.last.target)} · ${i.last.message}` }));
     if (open && i.pending.length) {
       lines.push(
         h(
@@ -3592,7 +3677,7 @@ async function renderDeploy(): Promise<void> {
       });
       actions.push(b);
     }
-    if (i.head && !i.attempt) {
+    if (i.head && !i.attempt && i.phase !== "building" && !i.error) {
       const needs = i.phase === "pending" || i.phase === "failed" || i.phase === "unknown";
       const b = h("button", { type: "button", class: needs ? "" : "ghost", textContent: i.pending_count ? `Deploy (${i.pending_count})` : needs ? "Deploy" : "Yeniden deploy" });
       b.addEventListener("click", () => void deployNow(i, b));
@@ -3610,7 +3695,7 @@ async function renderDeploy(): Promise<void> {
 
   const deployNow = async (i: DeployItem, button: HTMLButtonElement) => {
     const list = i.pending.slice(0, 8).map((c) => `• ${c.message}`).join("\n");
-    if (!confirm(`${i.service} · ${i.env} deploy edilsin mi?\n\nJira ${i.key} üzerinden deploy geçişi tetiklenecek.\n${i.branch ?? ""} @ ${short(i.head)}${list ? `\n\n${list}` : ""}`)) return;
+    if (!confirm(`${i.service} · ${i.env} deploy edilsin mi?\n\nJira ${i.key} üzerinden deploy geçişi tetiklenecek.${i.verification_required && (!i.deployed || i.verification_error) ? "\nUyarı: Mevcut deploy doğrulanamadı; bu elle tetiklenen bir deploy olacak." : ""}\n${i.branch ?? ""} @ ${short(i.head)}${list ? `\n\n${list}` : ""}`)) return;
     button.disabled = true;
     try {
       data = await api<DeployView>(`/deploy/${encodeURIComponent(i.env)}/${encodeURIComponent(i.key)}`, { method: "POST" });
@@ -3698,6 +3783,7 @@ type JenkinsJob = {
 type JenkinsView = {
   enabled: boolean;
   interval_seconds: number;
+  auto_poll: boolean;
   state: { checked_at: number | null; jobs: JenkinsJob[]; errors: string[] };
 };
 
@@ -3727,7 +3813,7 @@ async function renderJenkins(): Promise<void> {
 
   const draw = () => {
     if (!data) return;
-    info.textContent = data.state.checked_at ? `son kontrol ${ago(data.state.checked_at * 1000)} önce · ${Math.round(data.interval_seconds / 60)} dk'da bir` : "henüz kontrol edilmedi";
+    info.textContent = `${data.state.checked_at ? `son kontrol ${ago(data.state.checked_at * 1000)} önce` : "henüz kontrol edilmedi"} · ${data.auto_poll ? `${Math.round(data.interval_seconds / 60)} dk'da bir` : "manuel kontrol"}`;
     if (!data.enabled) {
       body.replaceChildren(h("p", { class: "muted", textContent: "Jenkins izleme kapalı. ted.toml içinde [jenkins] enabled = true yapın (ted.example.toml'a bakın). Jenkins yalnız okunur; build tetiklenmez." }));
       return;
@@ -3758,7 +3844,8 @@ async function renderJenkins(): Promise<void> {
     if (job.error) lines.push(h("div", { class: "sub error", textContent: job.error }));
     if (open) {
       lines.push(h("ul", { class: "sub" }, ...job.builds.map((b) => h("li", {}, `#${b.number} · ${JENKINS_OUTCOMES[b.outcome][0]}${b.outcome === "building" ? "" : ` · ${minutes(b.duration_seconds)}`}`))));
-      const text = logs.get(job.name);
+      const failed = job.builds.find((b) => b.outcome === "failure" || b.outcome === "unstable");
+      const text = failed ? logs.get(`${job.name}/${failed.number}`) : undefined;
       if (text !== undefined) lines.push(h("pre", { class: "sub", textContent: text }));
     }
     const actions: HTMLElement[] = [];
@@ -3768,8 +3855,8 @@ async function renderJenkins(): Promise<void> {
       else {
         jenkinsOpen.add(job.name);
         const failed = job.builds.find((b) => b.outcome === "failure" || b.outcome === "unstable");
-        if (failed && job.failure_log?.build === failed.number) logs.set(job.name, job.failure_log.lines);
-        else if (failed) void loadLog(job, failed.number);
+        if (failed && job.failure_log?.build === failed.number) logs.set(`${job.name}/${failed.number}`, job.failure_log.lines);
+        else if (failed && !logs.has(`${job.name}/${failed.number}`)) void loadLog(job, failed.number);
       }
       draw();
     });
@@ -3778,11 +3865,13 @@ async function renderJenkins(): Promise<void> {
   };
 
   const loadLog = async (job: JenkinsJob, build: number) => {
+    const key = `${job.name}/${build}`;
+    logs.set(key, "Log yükleniyor…");
     try {
       const r = await api<{ log: string }>(`/jenkins/log?job=${encodeURIComponent(job.name)}&build=${build}`);
-      logs.set(job.name, r.log);
+      logs.set(key, r.log);
     } catch (error) {
-      logs.set(job.name, error instanceof Error ? error.message : String(error));
+      logs.set(key, error instanceof Error ? error.message : String(error));
     }
     draw();
   };

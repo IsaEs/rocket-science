@@ -835,9 +835,33 @@ function drawDraft(body, draft) {
         .filter((r) => !r.removed)
         .map((r) => ({ key: r.entry.key, minutes: Number(r.minutes.value) || 0, comment: r.comment.value }));
     const save = h("button", { type: "button", textContent: "Kaydet" });
-    const send = h("button", { type: "button", class: "primary", textContent: "Gönder" });
-    const rebuild = h("button", { type: "button", textContent: "Yeniden hazırla", disabled: draft.entries.some((e) => e.status === "sent") });
-    const busy = (on) => [save, send, rebuild, add].forEach((b) => (b.disabled = on));
+    const send = h("button", { type: "button", class: "primary", textContent: draft.entries.some(e => e.status === "failed") ? "Kalanları gönder" : "Gönder" });
+    const hasSent = draft.entries.some((e) => e.status === "sent");
+    const rebuild = h("button", { type: "button", textContent: "Yeniden hazırla", disabled: hasSent });
+    const cooldown = () => Math.max(0, (draft.retry_not_before ?? 0) * 1000 - Date.now());
+    let isBusy = false;
+    const busy = (on) => {
+        isBusy = on;
+        save.disabled = add.disabled = on;
+        send.disabled = on || cooldown() > 0;
+        rebuild.disabled = on || hasSent || cooldown() > 0;
+    };
+    const remaining = draft.entries.filter(e => e.status !== "sent" && e.minutes > 0).length;
+    const cooldownNote = h("p", { class: "wl-cooldown warn", hidden: !cooldown() });
+    const updateCooldown = () => {
+        const ms = cooldown();
+        cooldownNote.hidden = ms === 0;
+        if (ms > 0) {
+            const dt = new Date((draft.retry_not_before ?? 0) * 1000);
+            cooldownNote.textContent = `Tempo istek sınırı (429). ${remaining} kayıt gönderilmeyi bekliyor. Yeniden deneme: ${Number.isFinite(dt.getTime()) ? dt.toLocaleString("tr-TR") : "sunucunun bekleme süresi sonunda"}. Gönderilen kayıtlar tekrarlanmayacak.`;
+            setTimeout(() => { if (body.contains(send)) {
+                updateCooldown();
+                busy(isBusy);
+            } }, Math.min(ms + 100, 60000));
+        }
+    };
+    updateCooldown();
+    busy(false);
     const persist = () => api(`/worklog/${draft.date}`, { method: "PUT", body: JSON.stringify({ entries: edits() }) });
     save.addEventListener("click", async () => {
         busy(true);
@@ -851,6 +875,8 @@ function drawDraft(body, draft) {
         }
     });
     send.addEventListener("click", async () => {
+        if (cooldown() > 0)
+            return;
         const pending = edits().filter((e) => e.minutes > 0 && rows.find((r) => r.entry.key === e.key)?.entry.status !== "sent");
         if (pending.length === 0) {
             message.className = "muted";
@@ -890,7 +916,7 @@ function drawDraft(body, draft) {
             drawDraft(body, await persist());
         },
     };
-    body.replaceChildren(h("p", { class: "muted", textContent: `Hazırlandı: ${draft.prepared_at.slice(0, 16).replace("T", " ")} · daha önce girilmiş: ${duration(draft.already_logged_minutes)}` }), ...draft.warnings.map((w) => h("p", { class: "warn", textContent: w })), h("table", {}, h("thead", {}, h("tr", {}, ...["İş", "Başlık", "Dakika", "Açıklama", "Durum", ""].map((t) => h("th", { textContent: t })))), tbody), h("div", { class: "bar" }, newKey, add), h("div", { class: "bar" }, total, h("span", { class: "grow" }), rebuild, save, send), message);
+    body.replaceChildren(h("div", { class: "wl-draft-header" }, h("div", {}, h("h2", { textContent: "Worklog taslağı" }), h("p", { class: "muted small", textContent: `Hazırlandı: ${draft.prepared_at.slice(0, 16).replace("T", " ")} · daha önce girilmiş: ${duration(draft.already_logged_minutes)}` })), h("div", { class: "bar inline" }, pill(`${draft.entries.filter(e => e.status === "sent").length} gönderildi`, "done"), pill(`${remaining} bekliyor`, remaining ? "indeterminate" : ""))), cooldownNote, ...draft.warnings.map((w) => h("p", { class: "warn", textContent: w })), h("div", { class: "wl-table-scroll", tabIndex: 0, ariaLabel: "Worklog kayıtları" }, h("table", { class: "wl-table" }, h("colgroup", {}, ...["wl-key", "wl-summary", "wl-mins", "wl-comment", "wl-status", "wl-remove"].map(c => h("col", { class: c }))), h("thead", {}, h("tr", {}, ...["İş", "Başlık", "Dakika", "Açıklama", "Durum", ""].map(t => h("th", { textContent: t })))), tbody)), h("div", { class: "bar wl-add" }, newKey, add), h("div", { class: "bar wl-actions" }, total, h("span", { class: "grow" }), rebuild, save, send), message);
     updateTotal();
 }
 // ---------- Live versions ----------
@@ -2373,6 +2399,33 @@ async function drawGate(box) {
     const history = gate.state.history.slice(0, 30).map((x) => h("div", { class: "row" }, h("span", { class: "key", textContent: `#${x.id}` }), h("span", { textContent: `${x.repo}: ${x.title}` }), pill(x.approved ? "Onaylandı" : "Onaylanmadı", x.approved ? "done" : "failed"), h("span", { class: "sub", textContent: `${ago(Date.parse(x.at))} önce · → ${x.to}${x.approved ? "" : ` · ${x.message}`}` })));
     box.replaceChildren(h("details", { class: "gate" }, h("summary", {}, h("b", { textContent: "Otomatik onay " }), h("span", { class: "muted small", textContent: `${gate.on ? "açık" : "kapalı"} · ${rules} · ${checked} · bugün ${approvedToday} onay` })), h("div", { class: "bar" }, h("label", { class: "toggle" }, box_, ` Her ${gate.interval_minutes} dk'da kurala uyan PR'ları onayla`), h("span", { class: "grow" }), run), gate.error ? h("p", { class: "error", textContent: gate.error }) : null, h("details", {}, h("summary", { class: "small", textContent: "Kurallar (ilk eşleşen kazanır)" }), ruleList), h("p", { class: "muted small", textContent: "radar onaydan önce PR'ın açık, taslak olmadığını, sizin açmadığınızı, conflict olmadığını ve build'lerin geçtiğini kontrol eder; geçmeyenler sonraki kontrolde tekrar denenir. Yorum yazılmaz, decline yapılmaz." }), h("div", { class: "list" }, ...(rows.length ? rows : [h("p", { class: "muted pad", textContent: "Kurala uyan açık PR yok." })])), history.length ? h("details", {}, h("summary", { textContent: "Onay geçmişi" }), h("div", { class: "list" }, ...history)) : null));
 }
+const REVIEW_GROUPS = ["Benden review bekleyen", "Onayladıklarım", "Benim açtıklarım"];
+const REVIEW_LABEL = {
+    approved: ["Onayladı", "done"],
+    needs_work: ["Değişiklik istedi", "failed"],
+    waiting: ["Bekliyor", ""],
+    unknown: ["Durum bilinmiyor", ""],
+};
+function approvalPill(p) {
+    return p.reviewers_known
+        ? pill(`Onay ${p.approvals}/${p.reviewers}`, p.reviewers > 0 && p.approvals === p.reviewers ? "done" : "")
+        : pill("Onay bilgisi yok");
+}
+function reviewerNames(p) {
+    const approved = (p.review_people ?? []).filter(r => r.status === "approved");
+    return approved.map(r => r.is_me ? `${r.name} (Sen)` : r.name).join(", ");
+}
+function reviewSummary(p) {
+    const people = p.review_people ?? [];
+    const ordered = [...people].sort((a, b) => Number(b.is_me) - Number(a.is_me) || Number(b.status === "approved") - Number(a.status === "approved"));
+    const entries = ordered.map(r => {
+        const [label, kind] = REVIEW_LABEL[r.status];
+        return h("li", { class: "pr-person" }, h("span", { class: "pr-person-name", textContent: r.name }), r.is_me ? pill("Sen", "indeterminate") : null, !r.assigned ? h("span", { class: "muted small", textContent: "Katılımcı" }) : null, pill(label, kind));
+    });
+    return h("section", { class: "pr-reviewers", ariaLabel: "Review durumu" }, h("div", { class: "pr-reviewers-header" }, h("h3", { textContent: "Reviewer’lar" }), approvalPill(p)), p.my_review === "approved" ? h("p", { class: "pr-self-approved", textContent: "✓ Bu PR’ı onayladın." }) : null, entries.length ? h("ul", { class: "pr-people" }, ...entries) :
+        h("p", { class: "muted small", textContent: p.reviewers_known ? "Atanmış reviewer yok." : "Bitbucket reviewer bilgisi göndermedi." }), p.my_review == null && p.group !== "Benim açtıklarım"
+        ? h("p", { class: "muted small", textContent: "Kendi durumun belirlenemediğinde Ayarlar’daki Bitbucket kullanıcı adını kontrol et." }) : null);
+}
 const prState = { list: [], group: "", find: "", selected: "" };
 function ago(ms) {
     if (!ms)
@@ -2384,14 +2437,14 @@ async function renderPrs() {
     const list = h("div", { class: "list" }, h("p", { class: "muted pad", textContent: "Yükleniyor…" }));
     const panel = h("div", { class: "panel" }, h("p", { class: "muted", textContent: "Detay için bir PR seçin." }));
     const chips = h("span", { class: "bar inline" });
-    const find = h("input", { class: "grow", type: "search", value: prState.find, placeholder: "Repo, başlık veya PROJ-123 ara", ariaLabel: "PR ara" });
+    const find = h("input", { class: "grow", type: "search", value: prState.find, placeholder: "Repo, başlık, Jira veya reviewer ara", ariaLabel: "PR ara" });
     const refresh = h("button", { type: "button", textContent: "Yenile" });
     const gateBox = h("div", {});
     void drawGate(gateBox);
     view.replaceChildren(gateBox, h("p", { class: "muted small", textContent: "Sonar pipeline'da yalnız release branch'lerinde çalışır: PR için \"geçti\" denmez, hedef release branch'in son analizi bilgi olarak gösterilir." }), h("div", { class: "bar" }, chips, find, refresh), h("div", { class: "split" }, list, panel));
     const key = (p) => `${p.project}/${p.repo}/${p.id}`;
     const draw = () => {
-        const groups = [...new Set(prState.list.map((p) => p.group))];
+        const groups = REVIEW_GROUPS;
         chips.replaceChildren(...["", ...groups].map((g) => {
             const n = prState.list.filter((p) => !g || p.group === g).length;
             const b = h("button", { type: "button", class: `chip${prState.group === g ? " on" : ""}` }, `${g || "Hepsi"} `, h("span", { class: "muted", textContent: String(n) }));
@@ -2402,7 +2455,7 @@ async function renderPrs() {
             return b;
         }));
         const q = prState.find.trim().toLowerCase();
-        const shown = prState.list.filter((p) => (!prState.group || p.group === prState.group) && (!q || [p.repo, p.title, p.issue ?? "", p.author].some((v) => v.toLowerCase().includes(q))));
+        const shown = prState.list.filter((p) => (!prState.group || p.group === prState.group) && (!q || [p.repo, p.title, p.issue ?? "", p.author, ...(p.review_people ?? []).map(r => r.name)].some((v) => v.toLowerCase().includes(q))));
         let last = "";
         const rows = [];
         for (const p of shown) {
@@ -2410,11 +2463,11 @@ async function renderPrs() {
                 rows.push(h("div", { class: "grp", textContent: p.group }));
                 last = p.group;
             }
-            const row = h("div", { class: `row${key(p) === prState.selected ? " selected" : ""}`, tabIndex: 0 }, h("span", { class: "key", textContent: `#${p.id}` }), h("span", { textContent: p.title }), pill(`✓ ${p.approvals}/${p.reviewers}`, p.approvals > 0 ? "done" : ""), h("span", { class: "sub", textContent: `${p.repo} · ${p.author} · ${ago(p.updated)} önce · ${p.from} → ${p.to}` }));
+            const row = h("div", { class: `row pr-row${key(p) === prState.selected ? " selected" : ""}`, tabIndex: 0 }, h("span", { class: "key", textContent: `#${p.id}` }), h("span", { class: "pr-title", textContent: p.title }), approvalPill(p), h("span", { class: "sub", textContent: `${p.repo} · ${p.author} · ${ago(p.updated)} önce · ${p.from} → ${p.to}` }), h("div", { class: "pr-list-review" }, p.my_review === "approved" ? pill("✓ Sen onayladın", "done") : null, p.my_review === "needs_work" ? pill("Değişiklik istedin", "failed") : null, h("span", { class: "muted small", textContent: reviewerNames(p) ? `Onaylayan: ${reviewerNames(p)}` : p.reviewers_known ? "Henüz onaylayan yok" : "Review bilgisi yok" })));
             const open = () => {
                 prState.selected = key(p);
                 draw();
-                void showPr(panel, p);
+                void showPr(panel, p, () => load(true));
             };
             row.addEventListener("click", open);
             row.addEventListener("keydown", (e) => {
@@ -2436,7 +2489,12 @@ async function renderPrs() {
             draw();
             const sel = prState.list.find((p) => key(p) === prState.selected);
             if (sel)
-                void showPr(panel, sel);
+                void showPr(panel, sel, () => load(true), fresh);
+            else {
+                prState.selected = "";
+                panel.dataset.prRequest = "";
+                panel.replaceChildren(h("p", { class: "muted", textContent: "Detay için bir PR seçin." }));
+            }
         }
         catch (error) {
             showError(list, error);
@@ -2469,17 +2527,23 @@ function sonarPill(s) {
     p.title = `PR'ın değil, hedef release branch'in son analizi (${s.project})${s.error ? ` · ${s.error}` : ""}`;
     return p;
 }
-async function showPr(panel, p) {
+let prRequest = 0;
+async function showPr(panel, p, refreshList, fresh = false) {
+    const request = String(++prRequest);
+    panel.dataset.prRequest = request;
     const base = `/prs/${encodeURIComponent(p.project)}/${encodeURIComponent(p.repo)}/${p.id}`;
     panel.replaceChildren(h("p", { class: "muted", textContent: `#${p.id} yükleniyor…` }));
     let d;
     try {
-        d = await api(base);
+        d = await api(fresh ? `${base}?refresh=1` : base);
     }
     catch (error) {
-        showError(panel, error);
+        if (panel.dataset.prRequest === request)
+            showError(panel, error);
         return;
     }
+    if (panel.dataset.prRequest !== request)
+        return;
     const diffBox = h("div", { class: "prdiff" }, h("p", { class: "muted", textContent: "Diff yükleniyor…" }));
     const draftBox = h("div");
     const note = h("div");
@@ -2500,6 +2564,8 @@ async function showPr(panel, p) {
         try {
             await api(`${base}/approve`, { method: "POST" });
             approve.textContent = "Onaylandı";
+            // The server invalidates both cached list and detail on approval.
+            await refreshList();
         }
         catch (error) {
             showError(note, error);
@@ -2509,7 +2575,8 @@ async function showPr(panel, p) {
     panel.replaceChildren(...compact([
         h("h2", { textContent: d.item.title || p.title }),
         h("div", { class: "meta" }, h("span", { textContent: `${p.repo} #${p.id}` }), h("span", { class: "mono", textContent: `${p.from} → ${p.to}` }), (d.item.issue ?? p.issue) ? h("span", { textContent: `Story ${d.item.issue ?? p.issue}` }) : null, p.url ? h("a", { href: p.url, target: "_blank", rel: "noreferrer", textContent: "Bitbucket'ta aç" }) : null),
-        h("div", { class: "bar checks-row" }, buildPill(d.builds), sonarPill(d.sonar), d.config_files.length ? pill("Kural: config değişikliği", "indeterminate") : pill("Kurallar: tamam", "done"), pill(`Onay ${p.approvals}/${p.reviewers}`)),
+        h("div", { class: "bar checks-row" }, buildPill(d.builds), sonarPill(d.sonar), d.config_files.length ? pill("Kural: config değişikliği", "indeterminate") : pill("Kurallar: tamam", "done"), approvalPill(d.item)),
+        reviewSummary({ ...d.item, group: p.group }),
         d.config_files.length > 0 && h("p", { class: "warn" }, `Config dosyası değişti (${d.config_files.join(", ")}); ortam config'lerini kontrol edin. `, (d.item.issue ?? p.issue) ? story : null),
         d.description && h("details", {}, h("summary", { textContent: "Açıklama" }), h("div", { class: "desc", textContent: d.description })),
         h("h3", { textContent: `Değişen dosyalar (${d.files.length})` }),
@@ -2835,14 +2902,18 @@ async function renderDeploy() {
         const lines = [];
         lines.push(h("div", { class: "sub" }, `${i.key} · ${i.status}${i.repo ? ` · ${i.repo}` : ""}${i.branch ? ` · ⎇ ${i.branch}` : ""}`));
         if (i.head)
-            lines.push(h("div", { class: "sub" }, `deploy: ${short(i.deployed)} → branch: ${short(i.head)}${i.pending_count ? ` · ${i.pending_count}${i.pending_more ? "+" : ""} commit bekliyor` : ""}`));
+            lines.push(h("div", { class: "sub" }, `${i.verification_required ? "Doğrulanan commit" : "deploy"}: ${short(i.deployed)} → branch: ${short(i.head)}${i.pending_count ? ` · ${i.pending_count}${i.pending_more ? "+" : ""} commit bekliyor` : ""}`));
+        if (i.deploy_tag)
+            lines.push(h("div", { class: "sub" }, "Jenkins → Git tag: ", h("code", { textContent: i.deploy_tag })));
+        if (i.verification_required && i.verification_error)
+            lines.push(h("div", { class: "sub warn", textContent: `Doğrulanamadı: ${i.verification_error}. Otomatik deploy kapalı.` }));
         lines.push(h("div", { class: "sub" }, `Deployed version: ${i.version ?? "—"} · Build: ${i.build_status ?? "—"} `, i.build_url && safeHref(i.build_url) ? h("a", { href: safeHref(i.build_url) ?? "", target: "_blank", rel: "noopener noreferrer", textContent: "build" }) : null));
         if (i.error)
             lines.push(h("div", { class: "sub error", textContent: i.error }));
         if (i.attempt)
             lines.push(h("div", { class: "sub warn", textContent: `${i.attempt.auto ? "Otomatik deploy" : "Deploy"} ${secAgo(i.attempt.at)} önce başlatıldı (${short(i.attempt.target)}); Jira bekleniyor` }));
         if (i.last)
-            lines.push(h("div", { class: `sub ${i.last.ok ? "" : "error"}`, textContent: `Son ${i.last.auto ? "otomatik " : ""}deploy ${secAgo(i.last.at)} önce · ${short(i.last.target)} · ${i.last.message}` }));
+            lines.push(h("div", { class: `sub ${i.last.ok || i.phase === "up_to_date" ? "" : "error"}`, textContent: `${i.phase === "up_to_date" && !i.last.ok ? "Önceki deneme" : "Son deploy"}${i.last.auto ? " (otomatik)" : ""} ${secAgo(i.last.at)} önce · ${short(i.last.target)} · ${i.last.message}` }));
         if (open && i.pending.length) {
             lines.push(h("ul", { class: "sub" }, ...i.pending.map((c) => h("li", {}, h("code", { textContent: short(c.id) }), ` ${c.message} `, h("span", { class: "muted", textContent: `${c.author}${c.time ? ` · ${ago(c.time)} önce` : ""}` })))));
         }
@@ -2858,7 +2929,7 @@ async function renderDeploy() {
             });
             actions.push(b);
         }
-        if (i.head && !i.attempt) {
+        if (i.head && !i.attempt && i.phase !== "building" && !i.error) {
             const needs = i.phase === "pending" || i.phase === "failed" || i.phase === "unknown";
             const b = h("button", { type: "button", class: needs ? "" : "ghost", textContent: i.pending_count ? `Deploy (${i.pending_count})` : needs ? "Deploy" : "Yeniden deploy" });
             b.addEventListener("click", () => void deployNow(i, b));
@@ -2868,7 +2939,7 @@ async function renderDeploy() {
     };
     const deployNow = async (i, button) => {
         const list = i.pending.slice(0, 8).map((c) => `• ${c.message}`).join("\n");
-        if (!confirm(`${i.service} · ${i.env} deploy edilsin mi?\n\nJira ${i.key} üzerinden deploy geçişi tetiklenecek.\n${i.branch ?? ""} @ ${short(i.head)}${list ? `\n\n${list}` : ""}`))
+        if (!confirm(`${i.service} · ${i.env} deploy edilsin mi?\n\nJira ${i.key} üzerinden deploy geçişi tetiklenecek.${i.verification_required && (!i.deployed || i.verification_error) ? "\nUyarı: Mevcut deploy doğrulanamadı; bu elle tetiklenen bir deploy olacak." : ""}\n${i.branch ?? ""} @ ${short(i.head)}${list ? `\n\n${list}` : ""}`))
             return;
         button.disabled = true;
         try {
@@ -2968,7 +3039,7 @@ async function renderJenkins() {
     const draw = () => {
         if (!data)
             return;
-        info.textContent = data.state.checked_at ? `son kontrol ${ago(data.state.checked_at * 1000)} önce · ${Math.round(data.interval_seconds / 60)} dk'da bir` : "henüz kontrol edilmedi";
+        info.textContent = `${data.state.checked_at ? `son kontrol ${ago(data.state.checked_at * 1000)} önce` : "henüz kontrol edilmedi"} · ${data.auto_poll ? `${Math.round(data.interval_seconds / 60)} dk'da bir` : "manuel kontrol"}`;
         if (!data.enabled) {
             body.replaceChildren(h("p", { class: "muted", textContent: "Jenkins izleme kapalı. ted.toml içinde [jenkins] enabled = true yapın (ted.example.toml'a bakın). Jenkins yalnız okunur; build tetiklenmez." }));
             return;
@@ -2992,7 +3063,8 @@ async function renderJenkins() {
             lines.push(h("div", { class: "sub error", textContent: job.error }));
         if (open) {
             lines.push(h("ul", { class: "sub" }, ...job.builds.map((b) => h("li", {}, `#${b.number} · ${JENKINS_OUTCOMES[b.outcome][0]}${b.outcome === "building" ? "" : ` · ${minutes(b.duration_seconds)}`}`))));
-            const text = logs.get(job.name);
+            const failed = job.builds.find((b) => b.outcome === "failure" || b.outcome === "unstable");
+            const text = failed ? logs.get(`${job.name}/${failed.number}`) : undefined;
             if (text !== undefined)
                 lines.push(h("pre", { class: "sub", textContent: text }));
         }
@@ -3005,8 +3077,8 @@ async function renderJenkins() {
                 jenkinsOpen.add(job.name);
                 const failed = job.builds.find((b) => b.outcome === "failure" || b.outcome === "unstable");
                 if (failed && job.failure_log?.build === failed.number)
-                    logs.set(job.name, job.failure_log.lines);
-                else if (failed)
+                    logs.set(`${job.name}/${failed.number}`, job.failure_log.lines);
+                else if (failed && !logs.has(`${job.name}/${failed.number}`))
                     void loadLog(job, failed.number);
             }
             draw();
@@ -3015,12 +3087,14 @@ async function renderJenkins() {
         return h("div", { class: "row deploy" }, h("span", { class: "key", textContent: job.name }), pill(label, kind), h("span", { class: "actions" }, ...actions), ...lines);
     };
     const loadLog = async (job, build) => {
+        const key = `${job.name}/${build}`;
+        logs.set(key, "Log yükleniyor…");
         try {
             const r = await api(`/jenkins/log?job=${encodeURIComponent(job.name)}&build=${build}`);
-            logs.set(job.name, r.log);
+            logs.set(key, r.log);
         }
         catch (error) {
-            logs.set(job.name, error instanceof Error ? error.message : String(error));
+            logs.set(key, error instanceof Error ? error.message : String(error));
         }
         draw();
     };

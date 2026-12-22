@@ -1,4 +1,4 @@
-use std::{env, fs, process, thread, time::Duration};
+use std::{env, fs, io::Write, process, thread, time::Duration};
 
 fn main() {
     let args: Vec<_> = env::args().skip(1).collect();
@@ -15,6 +15,10 @@ fn main() {
         return;
     }
     fs::write("executed", "yes").unwrap();
+    if args.iter().any(|a| a == "jenkins") {
+        let mut out = fs::OpenOptions::new().create(true).append(true).open("jenkins-requests").unwrap();
+        writeln!(out, "{}", args.join(" ")).unwrap();
+    }
     if deploy(&args) {
         return;
     }
@@ -35,8 +39,7 @@ fn main() {
             let result = read("jenkins-result", "SUCCESS");
             let (res, building) = if result == "BUILDING" { ("null".to_string(), true) } else { (format!("\"{result}\""), false) };
             println!(
-                r#"{{"fullName":"x","url":"https://ci.local/job/x/","lastBuild":{{"number":{number},"result":{res},"building":{building}}},"builds":[{{"number":{number},"result":{res},"building":{building},"timestamp":1000000,"duration":61000,"url":"https://ci.local/job/x/{number}/"}},{{"number":{prev},"result":"SUCCESS","building":false,"timestamp":900000,"duration":60000}}]}}"#,
-                prev = number - 1
+                r#"{{"fullName":"x","url":"https://ci.local/job/x/","lastBuild":{{"number":{number},"result":{res},"building":{building},"timestamp":1000000,"duration":61000,"url":"https://ci.local/job/x/{number}/"}}}}"#
             );
         }
         return;
@@ -72,8 +75,9 @@ fn main() {
     }
     if args.iter().any(|arg| arg == "dashboard-prs") {
         let role = args.windows(2).find(|p| p[0] == "--role").map(|p| p[1].clone()).unwrap();
-        let title = if role == "reviewer" { "DEMO-1 add coupon" } else { "DEMO-7 timeout" };
-        println!(r#"{{"values":[{{"id":42,"title":"{title}","updatedDate":1765800000000,"fromRef":{{"displayId":"feature/DEMO-1-coupon","latestCommit":"0123456789abcdef0123456789abcdef01234567"}},"toRef":{{"displayId":"release/r1","repository":{{"slug":"coupon-svc","project":{{"key":"DEMO"}}}}}},"author":{{"user":{{"displayName":"Dev"}}}},"reviewers":[{{"approved":true}},{{"approved":false}}],"links":{{"self":[{{"href":"https://bitbucket.example/pr/42"}}]}}}}]}}"#);
+        let (id, title) = if role == "reviewer" { (42, "DEMO-1 add coupon") } else { (43, "DEMO-7 timeout") };
+        let reviewers = fixture_reviewers(id);
+        println!(r#"{{"values":[{{"id":{id},"title":"{title}","updatedDate":1765800000000,"fromRef":{{"displayId":"feature/DEMO-1-coupon","latestCommit":"0123456789abcdef0123456789abcdef01234567"}},"toRef":{{"displayId":"release/r1","repository":{{"slug":"coupon-svc","project":{{"key":"DEMO"}}}}}},"author":{{"user":{{"displayName":"Dev"}}}},"reviewers":{reviewers},"links":{{"self":[{{"href":"https://bitbucket.example/pr/42"}}]}}}}]}}"#);
         return;
     }
     if args.iter().any(|arg| arg == "sonar") {
@@ -82,12 +86,16 @@ fn main() {
         return;
     }
     if args.iter().any(|arg| arg == "comment-pr" || arg == "review-status") {
+        if args.iter().any(|arg| arg == "review-status") && args.windows(2).any(|p| p == ["--status","APPROVED"]) {
+            fs::write("review-approved", "yes").unwrap();
+        }
         fs::write("bb-write", args.join(" ")).unwrap();
         println!(r#"{{"id":1}}"#);
         return;
     }
     if args.iter().any(|arg| arg == "view-pr") && args.windows(2).any(|p| p == ["--repo", "coupon-svc"]) {
-        println!(r#"{{"pull_request":{{"id":42,"state":"OPEN","title":"DEMO-1 add coupon","description":"Adds coupon limit","fromRef":{{"displayId":"feature/DEMO-1-coupon","latestCommit":"0123456789abcdef0123456789abcdef01234567"}},"toRef":{{"displayId":"release/r1","repository":{{"slug":"coupon-svc","project":{{"key":"DEMO"}}}}}},"reviewers":[]}},"changes":[{{"type":"MODIFY","path":{{"toString":"src/main/resources/application.yml"}}}}]}}"#);
+        let reviewers = fixture_reviewers(42);
+        println!(r#"{{"pull_request":{{"id":42,"state":"OPEN","title":"DEMO-1 add coupon","description":"Adds coupon limit","fromRef":{{"displayId":"feature/DEMO-1-coupon","latestCommit":"0123456789abcdef0123456789abcdef01234567"}},"toRef":{{"displayId":"release/r1","repository":{{"slug":"coupon-svc","project":{{"key":"DEMO"}}}}}},"reviewers":{reviewers}}},"changes":[{{"type":"MODIFY","path":{{"toString":"src/main/resources/application.yml"}}}}]}}"#);
         return;
     }
     if args.iter().any(|arg| arg == "diff") && args.windows(2).any(|p| p == ["--repo", "coupon-svc"]) {
@@ -126,6 +134,17 @@ fn main() {
             assert!(args.iter().any(|arg| arg == "worklog-add"));
             assert!(args.windows(2).any(|p| p[0] == "--idempotency-key" && p[1].starts_with("[ted:")));
             fs::write("worklog-add", args.join(" ")).unwrap();
+            let mut out = fs::OpenOptions::new().create(true).append(true).open("worklog-attempts").unwrap();
+            writeln!(out, "{}", args.join(" ")).unwrap();
+            if fs::read_to_string("worklog-429-once").ok().as_deref() == Some(key) {
+                fs::remove_file("worklog-429-once").unwrap();
+                eprintln!("Error: Tempo HTTP 429 Too Many Requests [Retry-After: 1]");
+                process::exit(1);
+            }
+            if fs::read_to_string("worklog-429-long").ok().as_deref() == Some(key) {
+                eprintln!("Error: Tempo HTTP 429 Too Many Requests [Retry-After: 120]");
+                process::exit(1);
+            }
             println!(r#"{{"tempoWorklogId":1,"issue":{{"key":"{key}"}}}}"#);
         }
         return;
@@ -186,8 +205,9 @@ fn deploy(args: &[String]) -> bool {
     if args.windows(2).any(|p| p == ["--jql", "type = Deployment"]) {
         let version = read("deploy-version", "app-1.0-aaaaaaa");
         let build = read("deploy-build", "SUCCESS");
+        let build_url = read("deploy-build-url", "");
         println!(
-            r#"{{"issues":[{{"key":"DEMO-5","fields":{{"summary":"Payments - [APP_DEV]","status":{{"name":"Open"}},"customfield_1":"{version}","customfield_2":{{"value":"{build}"}}}}}}]}}"#
+            r#"{{"issues":[{{"key":"DEMO-5","fields":{{"summary":"Payments - [APP_DEV]","status":{{"name":"Open"}},"customfield_1":"{version}","customfield_2":{{"value":"{build}"}},"customfield_3":"{build_url}"}}}}]}}"#
         );
         return true;
     }
@@ -196,7 +216,32 @@ fn deploy(args: &[String]) -> bool {
         println!(r#"{{"values":[{{"displayId":"epic/DEMO-5_dev","latestCommit":"{head}"}}],"isLastPage":true}}"#);
         return true;
     }
+    if has("jenkins") && (has("build") || has("log")) && std::path::Path::new("deploy-build-url").exists() {
+        let url = read("deploy-build-url", "");
+        let number = args.windows(2).find(|p| p[0] == "--build").unwrap()[1].parse::<u64>().unwrap();
+        if has("log") {
+            let tag = read("deploy-tag", "deployto-demo-5-run1_app-dev");
+            let target = read("deploy-target", "app-dev");
+            let repo = read("deploy-repo-url", "https://git.example/scm/DEMO/payments.git");
+            let second_target = read("deploy-second-target", "");
+            let second = if second_target.is_empty() { String::new() } else { format!(r#"\nDeployMethods.deploy --> <branch>: deployto-demo-5-run2_{second_target}, <repourl>: {repo}, <target>: {second_target}"#) };
+            println!(r#"{{"job":"deploy","build":"{number}","log":"DeployMethods.deploy --> <branch>: {tag}, <repourl>: {repo}, <commitId>: unrelated, <target>: {target}, <deployIndex>: 0{second}"}}"#);
+        } else {
+            let result = read("jenkins-build-result", "SUCCESS");
+            println!(r#"{{"number":{number},"result":"{result}","building":false,"url":"{url}"}}"#);
+        }
+        return true;
+    }
     if has("bb") && has("commits") {
+        if args.windows(2).any(|p| p[0] == "--ref" && p[1].starts_with("refs/tags/")) {
+            fs::write("deploy-tag-read", args.join(" ")).unwrap();
+            if std::path::Path::new("deploy-tag-missing").exists() { println!(r#"{{"values":[]}}"#); }
+            else {
+                let commit = read("deploy-tag-commit", base);
+                println!(r#"{{"values":[{{"id":"{commit}"}}]}}"#);
+            }
+            return true;
+        }
         let head = read("deploy-head", base);
         println!(
             r#"{{"values":[{{"id":"{head}","message":"fix payment\nbody","author":{{"name":"dev"}},"authorTimestamp":1}},{{"id":"{base}","message":"old","author":{{"name":"dev"}},"authorTimestamp":0}}],"isLastPage":false}}"#
@@ -224,4 +269,9 @@ fn deploy(args: &[String]) -> bool {
         return true;
     }
     false
+}
+
+fn fixture_reviewers(id: u64) -> String {
+    let status = if id == 42 && std::path::Path::new("review-approved").exists() { "APPROVED" } else { "UNAPPROVED" };
+    format!(r#"[{{"user":{{"slug":"other","displayName":"Reviewer Other"}},"status":"APPROVED"}},{{"user":{{"name":"me","displayName":"Reviewer Me"}},"status":"{status}"}}]"#)
 }
