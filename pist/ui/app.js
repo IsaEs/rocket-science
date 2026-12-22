@@ -341,18 +341,100 @@ function visible(line) {
   return !text || line.text.toLowerCase().includes(text);
 }
 
-// Framework satırları soluk kalır ki kendi kodun ve "Caused by" göze çarpsın.
+// Framework satırları aynı servisin kesintisiz blokları olarak katlanır;
+// kendi kodumuz, hata başlığı ve "Caused by" daima ayrı satır kalır.
 const FRAME = /^\s+(at (java\.|javax\.|jakarta\.|jdk\.|sun\.|org\.springframework|org\.apache|org\.hibernate)|\.\.\. \d+ )/;
+const LOG_RENDER_LIMIT = 3000;
+let displayedLogCount = 0;
+const expandedFrames = new Set(); // seq: filtre değişince açılmış satırları hatırla
 const logLine = (line) =>
-  el("div", { className: `${line.level} ${FRAME.test(line.text) ? "frame" : ""} ${line.text.startsWith("Caused by") ? "cause" : ""}` },
+  el("div", { className: `log-line ${line.level} ${FRAME.test(line.text) ? "frame" : ""} ${line.text.startsWith("Caused by") ? "cause" : ""}` },
     el("b", { textContent: `${line.service} ` }), line.text);
+
+function frameLabel(group) {
+  const body = group.lastElementChild;
+  group.firstElementChild.textContent = `⋯ ${body.childElementCount} framework satırı · ${group.dataset.service}`;
+}
+
+function frameGroup(line) {
+  const group = el("details", { className: "frame-group", open: expandedFrames.has(line.seq) },
+    el("summary", { title: "Framework satırlarını göster / gizle" }),
+    el("div", { className: "frame-lines" }));
+  group.dataset.service = line.service;
+  group.addEventListener("toggle", () => {
+    if (!group.isConnected) return;
+    for (const row of group.lastElementChild.children) {
+      const seq = Number(row.dataset.seq);
+      if (group.open) expandedFrames.add(seq);
+      else expandedFrames.delete(seq);
+    }
+  });
+  return group;
+}
+
+function appendLogRows(log, added) {
+  // Arama eşleşmeleri her zaman doğrudan görünür: kullanıcı bir eşleşmeyi
+  // incelemek için gizli grubun nerede olduğunu tahmin etmek zorunda kalmaz.
+  const searching = Boolean($("search").value);
+  const fragment = document.createDocumentFragment();
+  let tail = log.lastElementChild;
+  for (const line of added) {
+    const row = logLine(line);
+    row.dataset.seq = line.seq;
+    if (FRAME.test(line.text) && !searching) {
+      if (!tail?.matches(".frame-group") || tail.dataset.service !== line.service || Number(tail.dataset.lastSeq) + 1 !== line.seq) {
+        tail = frameGroup(line);
+        fragment.append(tail);
+      }
+      const alreadyExpanded = expandedFrames.has(line.seq);
+      tail.lastElementChild.append(row);
+      tail.dataset.lastSeq = line.seq;
+      if (alreadyExpanded) tail.open = true;
+      if (tail.open) expandedFrames.add(line.seq);
+      frameLabel(tail);
+    } else {
+      fragment.append(row);
+      tail = row;
+    }
+    displayedLogCount++;
+  }
+  log.append(fragment);
+}
 
 function draw(added, reset) {
   const log = $("log");
   const atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
-  if (reset) log.replaceChildren();
-  log.append(...added.filter(visible).map(logLine));
-  while (log.childElementCount > 3000) log.firstChild.remove();
+  if (reset) {
+    // Capture even a just-clicked group whose native toggle event hasn't fired yet.
+    for (const group of log.querySelectorAll(".frame-group")) {
+      for (const row of group.lastElementChild.children) {
+        const seq = Number(row.dataset.seq);
+        if (group.open) expandedFrames.add(seq);
+        else expandedFrames.delete(seq);
+      }
+    }
+    log.replaceChildren();
+    displayedLogCount = 0;
+  }
+  // A large polling batch need not allocate thousands of soon-to-be-trimmed rows.
+  appendLogRows(log, added.filter(visible).slice(-LOG_RENDER_LIMIT));
+
+  // Limit RAW rows, not folded DOM groups. If the oldest group straddles the
+  // limit, trim its oldest rows and update its count rather than losing the group.
+  const oldestSeq = lines[0]?.seq ?? Infinity;
+  while (log.firstElementChild) {
+    const first = log.firstElementChild;
+    const group = first.matches(".frame-group");
+    const row = group ? first.lastElementChild.firstElementChild : first;
+    if (displayedLogCount <= LOG_RENDER_LIMIT && Number(row.dataset.seq) >= oldestSeq) break;
+    row.remove();
+    displayedLogCount--;
+    if (group) {
+      if (first.lastElementChild.childElementCount) frameLabel(first);
+      else first.remove();
+    }
+  }
+  for (const seq of expandedFrames) if (seq < oldestSeq) expandedFrames.delete(seq);
   if (atEnd || reset) log.scrollTop = log.scrollHeight;
 }
 
@@ -407,6 +489,29 @@ $("errorsOnly").onclick = () => {
   draw(lines, true);
 };
 $("clear").onclick = () => { lines = []; draw(lines, true); };
+$("copyLogs").onclick = async () => {
+  // The DOM contains all rendered raw rows, even when folded; exclude labels.
+  const text = Array.from($("log").querySelectorAll(".log-line"), (row) => row.textContent).join("\n");
+  if (!text) return;
+  const button = $("copyLogs");
+  try {
+    if (!navigator.clipboard) throw new Error("Clipboard unavailable");
+    await navigator.clipboard.writeText(text);
+  } catch {
+    // Some embedded WebViews do not expose Clipboard API; keep the fallback
+    // scoped to this user click and restore focus after selecting the copy buffer.
+    const buffer = el("textarea", { value: text, readOnly: true, className: "copy-buffer", ariaLabel: "Kopyalanacak loglar" });
+    document.body.append(buffer);
+    buffer.select();
+    let copied = false;
+    try { copied = document.execCommand("copy"); }
+    catch { /* show a normal failure message below */ }
+    finally { buffer.remove(); button.focus(); }
+    if (!copied) return banner("Loglar kopyalanamadı. Satırları açıp seçerek kopyalayabilirsiniz.");
+  }
+  button.textContent = "Kopyalandı";
+  setTimeout(() => { button.textContent = "Kopyala"; }, 1500);
+};
 
 $("newProfile").onsubmit = async (event) => {
   event.preventDefault();

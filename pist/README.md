@@ -27,6 +27,14 @@ Bütün ayarlar, örnekleriyle: **[docs/AYARLAR.md](docs/AYARLAR.md)**.
    Worktree yoksa satırdaki **Worktree aç** (veya `pist worktree PROJ-123 <servis>`) açar;
    elle açtıklarını da bulur.
 
+## Loglar
+
+Framework stack trace satırları aynı servisin kesintisiz bloklarında `⋯ N framework satırı`
+olarak katlanır; hata başlığı, uygulama kodu ve kök neden görünür kalır. Bloğa tıklayarak
+veya klavyeyle açıp kapatabilirsin. Arama eşleşen satırları doğrudan gösterir. **Kopyala**,
+katlanmış blokların içeriği dahil son 3000 görüntülenen (filtreye uyan) satırı panoya alır;
+diskteki log dosyasını değiştirmez.
+
 ## Canlı ve feature
 
 - **Canlı, sürüm seçilmemiş:** ana klon diskte nasılsa (commit'lenmemiş değişiklikler ve yerel
@@ -120,7 +128,7 @@ içinde çalışır ve istemci kapanınca durdurulur.
   sonraki başlatmada "port dolu" görürsün.
 - Test ortamına bağlı servisler, Kafka testi yapmasan da oradaki mesajları tüketebilir.
 - `errors`, `show`, `logs` çıktısında şifre ve token kalıpları maskelenir; her sırrı yakalayamaz.
-  Diskteki loglar ve penceredeki log akışı maskesizdir.
+  Diskteki loglar, penceredeki log akışı ve **Kopyala** ile panoya alınan loglar maskesizdir.
 - JSON biçimli loglar ayrıştırılmaz. Tarayıcı konsolundaki frontend hataları yakalanmaz.
 - Windows'ta `npm` yerine `npm.cmd` yaz.
 

@@ -68,7 +68,14 @@ header { border-bottom: 1px solid var(--line); }
 #toBottom { position: absolute; right: 28px; bottom: 14px; }
 #log { flex: 1; overflow: auto; padding: 4px 16px 12px; font: 12px/1.6 ui-monospace, "Cascadia Mono", Consolas, monospace; white-space: pre-wrap; word-break: break-word; }
 #log b { color: var(--accent); font-weight: 500; cursor: pointer; }
-#log .frame { opacity: .45; }
+#log .frame-group { margin: 1px 0; }
+#log .frame-group summary { width: fit-content; max-width: 100%; padding: 1px 8px; color: var(--muted); background: var(--bg); border: 1px solid transparent; border-radius: 5px; cursor: pointer; }
+#log .frame-group summary:hover, #log .frame-group summary:focus-visible { border-color: var(--accent); color: var(--accent); }
+#log .frame-group[open] summary { background: var(--accent-soft); color: var(--accent); }
+#log .frame-lines { border-left: 2px solid var(--line); padding-left: 7px; }
+#logs .bar { flex-wrap: wrap; }
+.copy-buffer { position: fixed; left: -9999px; top: 0; }
+
 #log .cause { font-weight: 700; }
 #log .ERROR, #log .FATAL { color: var(--bad); }
 #log .WARN { color: var(--warn); }
