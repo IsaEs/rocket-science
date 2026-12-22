@@ -156,7 +156,9 @@ pub fn open_folder(state_dir: &Path, rel: &str) -> Result<()> {
         bail!("{rel}: klasör bulunamadı");
     }
     #[cfg(windows)]
-    let result = std::process::Command::new("explorer").arg(&path).spawn();
+    let result = crate::background_process::command("explorer")
+        .arg(&path)
+        .spawn();
     #[cfg(target_os = "macos")]
     let result = std::process::Command::new("open").arg(&path).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]

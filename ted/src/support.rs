@@ -10,7 +10,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
 };
 use zip::{ZipWriter, write::SimpleFileOptions};
 
@@ -108,16 +108,11 @@ fn info(now: i64, days: i64, config: Option<&TedConfig>) -> String {
 }
 
 fn tool_version(path: &Path) -> Option<String> {
-    let mut command = Command::new(path);
+    let mut command = crate::background_process::command(path);
     command
         .arg("--version")
         .stdin(Stdio::null())
         .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
     let output = command.output().ok()?;
     output
         .status

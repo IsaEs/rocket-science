@@ -13,7 +13,6 @@ use futures_util::{StreamExt, stream};
 use serde::Serialize;
 use serde_json::Value;
 use std::{collections::BTreeMap, path::Path, time::Duration};
-use tokio::process::Command;
 
 #[derive(Debug, Serialize, Clone)]
 pub struct Commit {
@@ -67,7 +66,7 @@ pub struct StoryReport {
 }
 
 async fn git(root: &Path, args: &[&str]) -> Result<String> {
-    let run = Command::new("git")
+    let run = crate::background_process::async_command("git")
         .arg("-C")
         .arg(root)
         .args(args)

@@ -67,7 +67,7 @@ fn open_external(url: &Url) {
         return;
     }
     #[cfg(windows)]
-    let result = std::process::Command::new("rundll32")
+    let result = ted::background_process::command("rundll32")
         .args(["url.dll,FileProtocolHandler", url.as_str()])
         .spawn();
     #[cfg(target_os = "macos")]
@@ -254,7 +254,7 @@ pub fn run(
     drop(lock);
     gui_result?;
     if server_result? == Exit::Restart && !explicit_quit.load(Ordering::SeqCst) {
-        let mut process = std::process::Command::new(std::env::current_exe()?);
+        let mut process = ted::background_process::command(std::env::current_exe()?);
         process.args(["desktop", "--config"]).arg(config);
         process.arg("--cwd").arg(cwd).arg("--keep-session");
         if hidden.load(Ordering::SeqCst) {

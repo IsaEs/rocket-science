@@ -2051,7 +2051,7 @@ async fn run(command: Command) -> Result<()> {
 fn restart_daemon(config: &std::path::Path, cwd: &std::path::Path) -> Result<()> {
     let exe = std::env::current_exe()?;
     println!("Restarting TED after the update...");
-    std::process::Command::new(&exe)
+    ted::background_process::command(&exe)
         .arg("daemon")
         .arg("--config")
         .arg(std::path::absolute(config).unwrap_or_else(|_| config.to_path_buf()))

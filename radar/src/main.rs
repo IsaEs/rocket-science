@@ -1434,7 +1434,7 @@ fn run_update(
     };
     if installed {
         // Arka plandaki daemon eski sürümle çalışıyor; bir sonraki komut yenisini başlatır.
-        let _ = std::process::Command::new(&exe)
+        let _ = selfupdate::hidden(std::process::Command::new(&exe))
             .args(["daemon", "stop"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())

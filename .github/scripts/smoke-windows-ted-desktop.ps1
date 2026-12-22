@@ -54,7 +54,13 @@ $port = $listener.LocalEndpoint.Port
 $listener.Stop()
 $homeDir = Join-Path $root 'home'
 New-Item -ItemType Directory -Path $homeDir | Out-Null
-$fake = (Join-Path $root 'nonexistent-radar.exe').Replace('\', '/')
+# Compile a console-subsystem Radar fixture. Its marker enables Win32
+# GetConsoleCP verification, not merely absence of a visible window when sampled.
+$fakeBinary = Join-Path $root 'fake-radar.exe'
+& rustc --edition=2021 (Join-Path $PSScriptRoot '../../ted/tests/fixtures/fake-radar.rs') -o $fakeBinary
+if ($LASTEXITCODE -ne 0) { throw 'Console probe fixture failed to build.' }
+$fake = $fakeBinary.Replace('\', '/')
+New-Item -ItemType File -Path (Join-Path $root 'assert-console-less') | Out-Null
 @"
 version = 1
 [radar]
@@ -153,6 +159,14 @@ try {
         if ($desktop.HasExited) { throw 'Desktop exited before becoming visible.' }
         [TedWindow]::VisibleTedWindow($desktop.Id) -ne [IntPtr]::Zero
     } 'desktop window after second launch'
+    # Exercise the actual packaged desktop's background service. Force fresh
+    # Radar subprocess work and assert its stdout still supplies the issue list.
+    $issues = Invoke-RestMethod -Uri "http://127.0.0.1:$port/api/issues?refresh=true" -Headers $headers -TimeoutSec 20 -NoProxy
+    if (-not $issues.tasks -or $issues.tasks.Count -eq 0) { throw 'TED background issue query returned no fixture tasks.' }
+    $proof = Join-Path $root 'windowless-probe'
+    if (-not (Test-Path -LiteralPath $proof) -or -not ((Get-Content -LiteralPath $proof -Raw).Contains('jira search'))) {
+        throw 'No successful console-less Radar process was observed at desktop entry point.'
+    }
     $hwnd = [TedWindow]::VisibleTedWindow($desktop.Id)
     if (-not [TedWindow]::PostMessage($hwnd, 0x0010, [UIntPtr]::Zero, [IntPtr]::Zero)) {
         throw 'Could not close the real TED window.'
@@ -171,7 +185,7 @@ try {
         throw 'Desktop did not quit cleanly.'
     }
     if (Backend-Ready) { throw 'Background daemon was orphaned after explicit quit.' }
-    Write-Host 'Verified Windows TED WebView2, single instance, hide/reopen, and clean daemon shutdown.'
+    Write-Host 'Verified Windows TED WebView2, single instance, hide/reopen, console-less Radar background reads, and clean daemon shutdown.'
 }
 finally {
     if ($null -ne $desktop) {

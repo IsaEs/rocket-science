@@ -1,6 +1,24 @@
 use std::{env, fs, io::Write, process, thread, time::Duration};
 
+// Windows CREATE_NO_WINDOW must leave the child without an attached console,
+// even when the desktop has detached and output is redirected to pipes.
+#[cfg(windows)]
+fn assert_consoleless() {
+    if !std::path::Path::new("assert-console-less").exists() {
+        return;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleCP() -> u32;
+    }
+    assert_eq!(unsafe { GetConsoleCP() }, 0, "background process has a console");
+    let mut proof = fs::OpenOptions::new().create(true).append(true).open("windowless-probe").unwrap();
+    writeln!(proof, "{}", env::args().skip(1).collect::<Vec<_>>().join(" ")).unwrap();
+}
+
 fn main() {
+    #[cfg(windows)]
+    assert_consoleless();
     let args: Vec<_> = env::args().skip(1).collect();
     assert_eq!(&args[..2], &["--json", "--fresh"]);
     // Metadata only: not counted as executing a command.

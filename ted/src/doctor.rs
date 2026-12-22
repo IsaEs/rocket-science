@@ -9,7 +9,7 @@ use std::{
     process::Stdio,
     time::Duration,
 };
-use tokio::{process::Command, time::timeout};
+use tokio::time::timeout;
 
 #[derive(Debug, Serialize)]
 pub(crate) struct LocalReport {
@@ -81,7 +81,7 @@ async fn command(
     seconds: u64,
     limit: usize,
 ) -> Result<Vec<u8>, &'static str> {
-    let mut child = Command::new(path)
+    let mut child = crate::background_process::async_command(path)
         .args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())

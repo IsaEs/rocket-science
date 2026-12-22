@@ -4,7 +4,6 @@ use serde_json::Value;
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
-    process::Command,
     time::timeout,
 };
 
@@ -352,7 +351,8 @@ impl<'a> RadarBridge<'a> {
     /// Like `exec`, but a listed non-zero exit code with JSON on stdout is a result.
     async fn exec_allowing(&self, args: Vec<String>, ok_codes: &[i32]) -> Result<Value> {
         self.config.validate()?;
-        let mut command = Command::new(self.config.resolved_executable());
+        let mut command =
+            crate::background_process::async_command(self.config.resolved_executable());
         command.arg("--json").arg("--fresh");
         if self.config.no_daemon {
             command.arg("--no-daemon");

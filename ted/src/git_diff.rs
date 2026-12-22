@@ -2,7 +2,7 @@ use crate::radar_bridge::read_limited;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use std::{path::Path, process::Stdio, time::Duration};
-use tokio::{process::Command, time::timeout};
+use tokio::time::timeout;
 
 const OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
 const STDERR_LIMIT: usize = 64 * 1024;
@@ -170,7 +170,7 @@ pub(crate) fn validate_object_id(id: &str) -> Result<()> {
 }
 
 pub(crate) async fn git(repo: &Path, args: &[&str], output_limit: usize) -> Result<String> {
-    let mut command = Command::new("git");
+    let mut command = crate::background_process::async_command("git");
     command
         .arg("--no-pager")
         .args(args)

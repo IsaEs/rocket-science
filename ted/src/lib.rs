@@ -1,5 +1,6 @@
 pub mod agent_run;
 pub mod analyzer;
+pub mod background_process;
 pub mod compare;
 pub mod config;
 pub mod config_edit;

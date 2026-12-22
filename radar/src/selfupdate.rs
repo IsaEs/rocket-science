@@ -339,7 +339,7 @@ fn curl_missing(error: std::io::Error) -> String {
 
 /// Pencereli uygulamalardan çağrıldığında konsol penceresi açılmasın.
 #[cfg_attr(not(windows), allow(unused_mut))]
-fn hidden(mut command: Command) -> Command {
+pub(crate) fn hidden(mut command: Command) -> Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

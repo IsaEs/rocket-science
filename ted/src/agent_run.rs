@@ -617,7 +617,7 @@ fn spawn_background(
     env: &[(String, String)],
 ) -> Result<Spawned> {
     let program = resolve_program(&command[0]);
-    let mut cmd = Command::new(&program);
+    let mut cmd = crate::background_process::async_command(&program);
     cmd.args(&command[1..])
         .current_dir(dir)
         .env("TED_TASK_DIR", dir)
@@ -626,8 +626,6 @@ fn spawn_background(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let mut file = std::fs::File::create(log)?;
     writeln!(file, "$ {}", command.join(" "))?;
     let file = Arc::new(Mutex::new(file));

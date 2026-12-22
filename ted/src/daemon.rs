@@ -166,7 +166,7 @@ fn previous_token(url_file: &std::path::Path) -> Option<String> {
 /// Best effort; the address is printed and written to daemon.url anyway.
 fn open_in_browser(url: &str) {
     #[cfg(windows)]
-    let result = std::process::Command::new("rundll32")
+    let result = crate::background_process::command("rundll32")
         .args(["url.dll,FileProtocolHandler", url])
         .spawn();
     #[cfg(target_os = "macos")]
