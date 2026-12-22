@@ -40,13 +40,19 @@ function members() {
   return profile === LIVE ? Object.fromEntries(data.services.map((s) => [s.name, "live"])) : {};
 }
 
-async function save(services) {
-  await call("save_profile", { name: profile, services });
+async function save(services, targetProfile = profile) {
+  await call("save_profile", { name: targetProfile, services });
   await refresh();
   await loadTrees();
 }
 
 const busy = (status) => status && ["preparing", "starting", "running"].includes(status.state);
+// status.profile is the immutable launch source, not the current log destination.
+function matchesSelection(status, source, targetProfile, version, branch) {
+  if (!busy(status) || status.source !== source) return false;
+  if (source === "live") return (status.version || "") === (version || "");
+  return status.profile === targetProfile && (!branch || !status.branch || status.branch === branch);
+}
 const isHidden = (name) => data.hidden.includes(name);
 // "off": feature profilinde işareti elle kaldırılmış.
 const inProfile = (set, name) => name in set && set[name] !== "off";
@@ -58,6 +64,7 @@ const selected = () => data.services.map((s) => s.name).filter((name) => inProfi
 
 function row(service) {
   const { name } = service;
+  const targetProfile = profile;
   const set = members();
   const included = inProfile(set, name);
   const source = included ? set[name] : "live";
@@ -70,13 +77,13 @@ function row(service) {
     if (check.checked) next[name] = profile !== LIVE && trees[name]?.found ? "feature" : "live";
     else if (profile === LIVE) delete next[name];
     else next[name] = "off";
-    save(next);
+    save(next, targetProfile);
   };
 
   const feature = included && source === "feature";
   const tree = feature ? trees[name] : undefined;
   const runsFeature = busy(status) && status.source === "feature";
-  const branch = runsFeature ? status.branch : tree?.found ? tree.branch : undefined;
+  const branch = tree?.found ? tree.branch : undefined;
 
   // Canlı profilde düğme sürümü seçtirir, feature profilinde Canlı/Feature değiştirir.
   const live = version || "repodaki hal";
@@ -86,44 +93,44 @@ function row(service) {
     title: profile === LIVE ? `${live} (sürüm seçmek için tıkla)` : `${source === "feature" ? branch || "Feature" : live} (Canlı / Feature değiştir)`,
   });
   pick.onclick = async () => {
-    if (profile === LIVE) return openVersions(name);
-    await save({ ...members(), [name]: source === "feature" ? "live" : "feature" });
-    // Çalışıyorsa yeni kaynaktan aynı portta yeniden başlat.
-    if (busy(status)) await call("start", { profile, service: name });
+    if (targetProfile === LIVE) return openVersions(name);
+    await save({ ...members(), [name]: source === "feature" ? "live" : "feature" }, targetProfile);
+    // Çalışıyorsa yeni kaynaktan aynı portta yeniden başlat. Profil değişse bile
+    // tıklamanın ait olduğu işi kullan.
+    if (busy(status)) await call("start", { profile: targetProfile, service: name });
   };
 
   const missing = tree && !tree.found && !busy(status);
 
   // Çalışan kaynak, bu profilin istediğinden farklıysa (ör. Canlı'da başka bir feature) açıkça yazılır.
-  const wanted = feature ? `feature:${profile}` : `live:${version || ""}`;
-  const actual = runsFeature ? `feature:${status.profile}` : `live:${status?.version || ""}`;
-  const other = busy(status) && actual !== wanted;
+  const other = busy(status) && !matchesSelection(status, feature ? "feature" : "live", targetProfile, version, branch);
 
   let detail = status ? STATE[status.state] : "kapalı";
-  if (busy(status) && !runsFeature) detail += ` · ${status.version || "repodaki hal"}`;
+  if (busy(status)) detail += ` · ${runsFeature ? status.branch || "feature" : status.version || "repodaki hal"}`;
   if (status?.detail) detail += ` · ${status.detail}`;
   if (other) detail += " · seçimden farklı (↻ seçimle başlatır)";
   if (missing) detail = `worktree yok: ${tree.dir}`;
   // Hangi feature'ın çalıştığı ayrı etiketle gösterilir.
+  const logContext = status?.log_profile && status.log_profile !== status.profile ? ` · Log bağlamı: ${status.log_profile}` : "";
   const badge = runsFeature
-    ? el("span", { className: "badge", textContent: status.profile, title: `${status.profile} feature'ı çalışıyor` })
-    : "";
+    ? el("span", { className: "badge", textContent: status.profile, title: `${status.profile} feature'ı çalışıyor${logContext}` })
+    : busy(status) ? el("span", { className: "badge", textContent: "Canlı", title: `Canlı kaynak çalışıyor${logContext}` }) : "";
 
   const action = el("button", { textContent: missing ? "Worktree aç" : busy(status) ? "Durdur" : "Başlat" });
   action.onclick = async () => {
     if (missing) {
       action.disabled = true;
       action.textContent = "açılıyor…";
-      await call("prepare_worktree", { profile, service: name }).catch(() => {});
+      await call("prepare_worktree", { profile: targetProfile, service: name }).catch(() => {});
       render(); // başarısızsa düğme geri gelsin
       return loadTrees();
     }
-    await call(busy(status) ? "stop" : "start", busy(status) ? { service: name } : { profile, service: name });
+    await call(busy(status) ? "stop" : "start", busy(status) ? { service: name } : { profile: targetProfile, service: name });
     refresh();
   };
   const restart = el("button", { textContent: "↻", title: other ? "Bu profilin seçimiyle yeniden başlat" : "Yeniden başlat", ariaLabel: `${name} yeniden başlat`, hidden: !busy(status) });
   restart.onclick = async () => {
-    await call("start", { profile, service: name });
+    await call("start", { profile: targetProfile, service: name });
     refresh();
   };
 
@@ -133,7 +140,7 @@ function row(service) {
     free = el("button", { className: "danger", textContent: "Portu boşalt", title: `Kapatılacak: ${who}` });
     free.onclick = async () => {
       if (!confirm(`${service.port} portunu tutan süreç kapatılsın mı?\n${who}`)) return;
-      await call("free_port_and_start", { profile, service: name });
+      await call("free_port_and_start", { profile: targetProfile, service: name });
       refresh();
     };
   }
@@ -155,11 +162,15 @@ function row(service) {
 }
 
 async function startMany(names) {
+  const targetProfile = profile;
+  const selection = {...members()};
+  const branches = {...trees};
+  const versions = {...data.live};
   for (const name of names) {
     const status = data.status[name];
-    const source = members()[name] === "feature" ? "feature" : "live";
-    if (busy(status) && status.source === source && (source === "live" || status.profile === profile)) continue;
-    await call("start", { profile, service: name }).catch(() => {});
+    const source = selection[name] === "feature" ? "feature" : "live";
+    if (matchesSelection(status, source, targetProfile, versions[name], branches[name]?.branch)) continue;
+    await call("start", { profile: targetProfile, service: name }).catch(() => {});
   }
   refresh();
 }

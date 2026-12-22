@@ -82,7 +82,8 @@ profil, grup veya log klasörlerinde geçen servisler (eski ya da yanlış ad; b
 varsa adı yazılır). Aynı porta iki servis zaten pist.toml okunurken reddedilir.
 
 Canlı profilin adı `canli`: `pist errors canli`.
-Bir feature profilinde servis başlatınca, o an çalışan diğer servislerin logları da o profile yazılır.
+Bir profilde servis başlatınca, o an çalışan diğer servislerin logları da o profile yazılır.
+Bu yalnızca log bağlamını (`log_profile`) değiştirir; `pist status --json` içindeki `profile`, `source`, `branch` ve `version` çalışan sürecin başlatıldığı kaynağı göstermeye devam eder.
 
 ## Yapay zekaya
 
