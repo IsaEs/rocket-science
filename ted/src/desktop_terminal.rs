@@ -527,9 +527,25 @@ mod tests {
         let mut t = Terminal::spawn(selection, cmd, 80, 24).unwrap();
         let mut bytes = Vec::new();
         let mut sent = false;
-        for _ in 0..300 {
+        let mut cursor_reports = 0;
+        let mut private_cursor_reports = 0;
+        for _ in 0..500 {
             let o = t.poll().unwrap();
             bytes.extend(o.bytes);
+            // ConPTY asks the attached terminal for its cursor position before
+            // releasing console output. xterm.js answers these in production;
+            // this raw PTY fixture must emulate that part of a terminal host.
+            let screen = String::from_utf8_lossy(&bytes);
+            let reports = screen.matches("\x1b[6n").count();
+            while cursor_reports < reports {
+                t.input.send(b"\x1b[1;1R".to_vec()).unwrap();
+                cursor_reports += 1;
+            }
+            let private_reports = screen.matches("\x1b[?6n").count();
+            while private_cursor_reports < private_reports {
+                t.input.send(b"\x1b[?1;1R".to_vec()).unwrap();
+                private_cursor_reports += 1;
+            }
             if !sent && String::from_utf8_lossy(&bytes).contains("TED_INPUT") {
                 t.master.resize(size(100, 30)).unwrap();
                 t.input.send(b"ping\r".to_vec()).unwrap();

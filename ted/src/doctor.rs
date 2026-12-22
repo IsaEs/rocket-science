@@ -361,7 +361,7 @@ mod tests {
             {"service":"graylog","instance":"uat-eu.1","status":"missing_token","token":"not_exported","url":"https://not_exported.invalid", "error":"not_exported"},
             {"service":"graylog","instance":"prod","status":"ready"},
             {"service":"graylog","instance":"https://not_exported.invalid/","status":"invalid_url"},
-            {"service":"openshift","instance":"ocp_01","status":"ready"},
+            {"service":"openshift","instance":"ocp_01","status":"invalid_oauth","auth_mode":"password_oauth","password_ref":"ENV:not_exported","error":"not_exported"},
             {"service":"jira","instance":"not_exported","status":"ready"}
         ]}"#);
         let value = serde_json::to_value(rows).unwrap();
@@ -370,6 +370,7 @@ mod tests {
         assert_eq!(value[1]["instance"], "prod");
         assert!(value[2].get("instance").is_none());
         assert_eq!(value[3]["instance"], "ocp_01");
+        assert_eq!(value[3]["status"], "invalid_oauth");
         assert!(value[4].get("instance").is_none());
         assert!(!value.to_string().contains("not_exported"));
     }
