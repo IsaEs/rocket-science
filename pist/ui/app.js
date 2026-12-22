@@ -677,7 +677,35 @@ const FIELDS = {
   ],
 };
 let formValues = null; // form açıkken pist.toml'un değerleri
-const isForm = () => !$("target").value && localStorage.getItem("settingsView") !== "file";
+let vmModel = null;
+let settingsDocument = null;
+let settingsTarget = "";
+let fileText = ""; // Raw bytes decoded by backend; textarea itself normalizes CRLF.
+let settingsDirty = false;
+let settingsBusy = false;
+const settingsViewKey = () => $("target").value ? "vmoptionsView" : "settingsView";
+const isForm = () => localStorage.getItem(settingsViewKey()) !== "file";
+const markSettingsDirty = () => { settingsDirty = true; $("saveResult").textContent = "Kaydedilmemiş değişiklikler"; };
+function setFile(text) { fileText = text; $("content").value = text; }
+function currentFile() { return PistVmOptions.rawEdit(fileText, $("content").value); }
+function showFileInfo() {
+  $("settingsFileInfo").replaceChildren(...(settingsDocument ? [el("code", { textContent: settingsDocument.path }),
+    settingsDocument.exists ? " · Yerel dosya" : " · Dosya yok; Kaydet oluşturur"] : []));
+}
+function setSettingsBusy(on) {
+  settingsBusy = on;
+  for (const id of ["target", "reloadSettings", "viewForm", "viewFile"]) $(id).disabled = on;
+  $("save").disabled = on || !settingsDocument;
+  $("scan").hidden = Boolean($("target").value);
+  $("scan").disabled = on || !settingsDocument;
+  $("form").inert = on;
+  $("content").disabled = on || !settingsDocument;
+}
+$("content").addEventListener("input", markSettingsDirty);
+$("form").addEventListener("input", markSettingsDirty);
+$("form").addEventListener("change", markSettingsDirty);
+$("form").addEventListener("click", (e) => { if (e.target.closest("button")) markSettingsDirty(); });
+const discardSettings = () => !settingsDirty || confirm("Kaydedilmemiş ayar değişiklikleri var. Kaydetmeden devam edilsin mi?");
 
 /** Boş alan anahtarı siler. */
 function setValue(object, key, value) {
@@ -753,85 +781,119 @@ function drawForm(opened = []) {
 
 /** Formdaki değerleri dosya metnine işler. Boş bölümler ([worktree] gibi) yazılmaz. */
 async function formToFile() {
-  if (!formValues) return;
+  if (vmModel) { setFile(PistVmOptions.render(vmModel)); return; }
+  if (!formValues) { setFile(currentFile()); return; }
   for (const key of ["worktree", "versions", "services", "libs"]) setValue(formValues, key, formValues[key]);
-  $("content").value = await invoke("settings_apply", { content: $("content").value, values: formValues });
+  setFile(await invoke("settings_apply", { content: currentFile(), values: formValues }));
 }
 
 async function showView() {
-  const form = isForm();
-  $("views").hidden = Boolean($("target").value);
+  const form = !!settingsDocument && isForm();
+  $("views").hidden = !settingsDocument;
   $("viewForm").ariaPressed = String(form);
   $("viewFile").ariaPressed = String(!form);
+  vmModel = null;
+  formValues = null;
   if (form) {
     try {
-      formValues = await invoke("settings_values", { content: $("content").value });
-      drawForm();
+      if (settingsTarget) {
+        vmModel = PistVmOptions.parse(currentFile());
+        PistVmOptions.draw($("form"), vmModel, el, markSettingsDirty);
+      } else {
+        formValues = await invoke("settings_values", { content: currentFile() });
+        drawForm();
+      }
     } catch (e) {
       // Dosya bozuksa önce dosyada düzeltilsin.
       formValues = null;
-      localStorage.setItem("settingsView", "file");
+      vmModel = null;
+      localStorage.setItem(settingsViewKey(), "file");
       $("saveResult").textContent = `${e} · Dosya görünümünde düzelt.`;
       return showView();
     }
-  } else {
-    formValues = null;
   }
   $("form").hidden = !form;
   $("content").hidden = form;
 }
 
 async function switchView(view) {
+  if (settingsBusy || !settingsDocument || (view === "form") === isForm()) return;
+  setSettingsBusy(true);
   try {
-    if (view === "file") await formToFile();
-    localStorage.setItem("settingsView", view);
-    $("saveResult").textContent = "";
+    await formToFile();
+    localStorage.setItem(settingsViewKey(), view);
     await showView();
   } catch (e) {
     $("saveResult").textContent = String(e);
+  } finally {
+    setSettingsBusy(false);
   }
 }
 $("viewForm").onclick = () => switchView("form");
 $("viewFile").onclick = () => switchView("file");
 
 async function loadFile() {
+  settingsTarget = $("target").value;
+  settingsDocument = null;
+  settingsDirty = false;
+  vmModel = null;
+  formValues = null;
   $("saveResult").textContent = "";
+  setSettingsBusy(true);
   try {
-    $("content").value = await invoke("read_settings", { target: $("target").value });
+    settingsDocument = await invoke("read_settings", { target: settingsTarget });
+    setFile(settingsDocument.content);
   } catch (e) {
-    $("content").value = "";
+    setFile("");
     $("saveResult").textContent = String(e);
   }
-  await showView();
+  showFileInfo();
+  try { await showView(); } finally { setSettingsBusy(false); }
 }
 $("openSettings").onclick = () => {
   $("target").replaceChildren(el("option", { value: "", textContent: "pist.toml (servisler ve env)" }),
-    ...data.services.filter((s) => s.jar && !isHidden(s.name)).map((s) =>
+    ...data.services.filter((s) => s.jar).map((s) =>
       el("option", { value: s.name, textContent: `${s.name}.vmoptions` })));
   $("settings").showModal();
   loadFile();
 };
-$("target").onchange = loadFile;
+$("target").onchange = () => {
+  if (!discardSettings()) { $("target").value = settingsTarget; return; }
+  loadFile();
+};
+$("reloadSettings").onclick = () => { if (!settingsBusy && discardSettings()) loadFile(); };
+$("settings").addEventListener("cancel", (e) => { if (settingsBusy || !discardSettings()) e.preventDefault(); });
+$("settings").querySelector('form[method="dialog"]').addEventListener("submit", (e) => { if (settingsBusy || !discardSettings()) e.preventDefault(); });
 $("save").onclick = async () => {
+  if (settingsBusy || !settingsDocument) return;
+  setSettingsBusy(true);
   try {
     await formToFile();
-    await invoke("save_settings", { target: $("target").value, content: $("content").value });
-    $("saveResult").textContent = "Kaydedildi";
+    settingsDocument = await invoke("save_settings", { target: settingsTarget, revision: settingsDocument.revision, content: currentFile() });
+    setFile(settingsDocument.content);
+    settingsDirty = false;
+    showFileInfo();
+    $("saveResult").textContent = settingsTarget ? "Kaydedildi · Sonraki başlatmada etkin" : "Kaydedildi";
     refresh();
   } catch (e) {
     $("saveResult").textContent = String(e);
+  } finally {
+    setSettingsBusy(false);
   }
 };
 $("scan").onclick = async () => {
-  if ($("target").value) return ($("saveResult").textContent = "Tarama pist.toml için.");
+  if (settingsBusy || !settingsDocument || settingsTarget) return;
+  setSettingsBusy(true);
   try {
     await formToFile();
-    const next = await invoke("scan_repos", { content: $("content").value });
-    if (next) $("content").value = next;
+    const next = await invoke("scan_repos", { content: currentFile() });
+    if (next) { setFile(next); settingsDirty = true; }
     if (formValues) await showView();
     $("saveResult").textContent = next ? "Eklendi. Portları kontrol edip Kaydet'e bas." : "Yeni repo bulunamadı.";
   } catch (e) {
     $("saveResult").textContent = String(e);
+  } finally {
+    setSettingsBusy(false);
   }
 };
 

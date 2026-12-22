@@ -1,0 +1,23 @@
+// Run: node pist/ui/tests/vmoptions.cjs (pure form model regression tests).
+const assert = require('node:assert/strict');
+const vm = require('../vmoptions.js');
+const original = '# header\r\n\r\n  -Xmx1g  \r\n-Dsample="a b"\r\n-Dsample=duplicate\n-XX:+UseG1GC\r\n-XX:MaxRAMPercentage=70\r\n--add-opens=java.base/java.lang=ALL-UNNAMED\r\n-javaagent:C:\\Program Files\\sample.jar\r\n@extra';
+const model = vm.parse(original);
+assert.equal(vm.render(model), original, 'round-trip exact original including mixed line endings');
+assert.deepEqual(model.rows.map(r => r.kind), ['comment','blank','memory','property','property','toggle','xx','raw','raw','raw']);
+model.rows[2].value = '2g'; model.rows[2].changed = true;
+model.rows[3].value = '"c d"'; model.rows[3].changed = true;
+assert.equal(vm.render(model), original.replace('-Xmx1g','-Xmx2g').replace('"a b"','"c d"'));
+model.rows[5].value = '-'; model.rows[5].changed = true;
+assert.ok(vm.render(model).includes('-XX:-UseG1GC'));
+const added = vm.add(model, 'property');
+assert.throws(() => vm.render(model), /geçerli/i);
+added.key = 'demo'; added.value = 'value with spaces=unchanged';
+assert.ok(vm.render(model).endsWith('@extra\r\n-Ddemo=value with spaces=unchanged\r\n'));
+added.value = 'injected\n-extra';
+assert.throws(() => vm.render(model), /bir satıra/i);
+assert.equal(vm.rawEdit(original, vm.normalize(original)), original);
+assert.equal(vm.rawEdit('# head\r\n-Xmx1g\r\n', '# head\n-Xmx2g\n'), '# head\r\n-Xmx2g\r\n');
+assert.equal(vm.render(vm.parse('')), '');
+assert.equal(vm.render(vm.parse('\r\n\n')), '\r\n\n');
+console.log('Pist vmoptions: lossless parse/render, form edits, duplicates, CRLF, invalid lines PASS');

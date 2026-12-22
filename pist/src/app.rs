@@ -253,27 +253,61 @@ fn save_layout(groups: BTreeMap<String, BTreeSet<String>>, hidden: BTreeSet<Stri
     state.save().map_err(text)
 }
 
-/// Arayüz yol veremez: yalnız pist.toml ("") veya bir servisin vmoptions dosyası.
+/// Arayüz yol veremez: yalnız pist.toml ("") veya bir jar servisinin vmoptions dosyası.
 fn settings_path(target: &str) -> io::Result<PathBuf> {
     if target.is_empty() {
         Ok(config::home()?.join("pist.toml"))
     } else {
-        Config::load()?.vmoptions_path(target)
+        let config = Config::load()?;
+        if config.service(target)?.run.is_some() {
+            return Err(err("Bu servis JVM ile çalışmıyor"));
+        }
+        config.vmoptions_path(target)
+    }
+}
+
+#[derive(serde::Serialize)]
+struct SettingsDocument {
+    path: String,
+    content: String,
+    exists: bool,
+    revision: String,
+}
+
+/// Revision includes the actual resolved path and the file's presence/content.
+/// Do not accept a path from the UI or overwrite an externally changed file.
+fn read_document(path: &std::path::Path, fallback: &str) -> Result<SettingsDocument> {
+    use sha2::{Digest, Sha256};
+    let (content, exists) = match fs::read_to_string(path) {
+        Ok(content) => (content, true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (fallback.to_owned(), false),
+        Err(e) => return Err(format!("{} okunamadı: {e}", path.display())),
+    };
+    let mut hash = Sha256::new();
+    let display = path.to_string_lossy().into_owned();
+    hash.update(display.as_bytes());
+    hash.update([0, u8::from(exists)]);
+    hash.update(content.as_bytes());
+    Ok(SettingsDocument {
+        path: display,
+        content,
+        exists,
+        revision: format!("{:x}", hash.finalize()),
+    })
+}
+
+fn settings_fallback(target: &str) -> &'static str {
+    if target.is_empty() {
+        config::TEMPLATE
+    } else {
+        ""
     }
 }
 
 #[tauri::command]
-fn read_settings(target: String) -> Result<String> {
+fn read_settings(target: String) -> Result<SettingsDocument> {
     let path = settings_path(&target).map_err(text)?;
-    match fs::read_to_string(&path) {
-        Ok(content) => Ok(content),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(if target.is_empty() {
-            config::TEMPLATE.to_string()
-        } else {
-            String::new()
-        }),
-        Err(e) => Err(format!("{} okunamadı: {e}", path.display())),
-    }
+    read_document(&path, settings_fallback(&target))
 }
 
 /// Form görünümü için dosyadaki değerler.
@@ -288,13 +322,69 @@ fn settings_apply(content: String, values: Value) -> Result<String> {
     crate::form::apply(&content, &values).map_err(text)
 }
 
+// Keep the temporary settings copy private and never overwrite another file
+// just because its extension happens to be .tmp. The UI can only save a
+// resolved, configured settings path; no caller-provided destination.
+fn write_settings(path: &std::path::Path, content: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .ok_or_else(|| err("Ayar klasörü bulunamadı"))?;
+    fs::create_dir_all(parent)?;
+    let (temp, mut file) = loop {
+        let temp = parent.join(format!(
+            ".pist-settings-{}-{}.tmp",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut options = fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&temp) {
+            Ok(file) => break (temp, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let prepared = file.write_all(content).and_then(|()| file.sync_all());
+    drop(file);
+    let result = prepared.and_then(|()| fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
+fn save_document(
+    path: &std::path::Path,
+    fallback: &str,
+    revision: &str,
+    content: &str,
+) -> Result<SettingsDocument> {
+    let before = read_document(path, fallback)?;
+    if before.revision != revision {
+        return Err("Dosya veya yolu dışarıda değişti. Yeniden yükleyip düzenleyin; değişiklikler yazılmadı.".into());
+    }
+    if !before.exists || before.content != content {
+        write_settings(path, content.as_bytes())
+            .map_err(|e| format!("{} yazılamadı: {e}", path.display()))?;
+    }
+    read_document(path, fallback)
+}
+
 #[tauri::command]
-fn save_settings(target: String, content: String) -> Result<()> {
+fn save_settings(target: String, content: String, revision: String) -> Result<SettingsDocument> {
     if target.is_empty() {
         Config::parse(&content).map_err(text)?;
     }
     let path = settings_path(&target).map_err(text)?;
-    config::write_atomic(&path, content.as_bytes()).map_err(text)
+    save_document(&path, settings_fallback(&target), &revision, &content)
 }
 
 pub fn run() -> io::Result<()> {
@@ -336,4 +426,42 @@ pub fn run() -> io::Result<()> {
         }
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    #[test]
+    fn vmoptions_document_preserves_text_and_guards_external_changes() {
+        let root = std::env::temp_dir().join(format!("pist-settings-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("app.vmoptions");
+        let neighbor = root.join("app.tmp");
+        fs::write(&neighbor, "do not overwrite").unwrap();
+        let _ = fs::remove_file(&path);
+        let missing = read_document(&path, "").unwrap();
+        assert!(!missing.exists);
+        assert_eq!(missing.path, path.to_string_lossy());
+        let contents = "# JVM\r\n-Xmx1g\r\n-Dp=\"a b\"\r\n@unknown";
+        let saved = save_document(&path, "", &missing.revision, contents).unwrap();
+        assert!(saved.exists);
+        assert_eq!(saved.content, contents);
+        assert_eq!(fs::read(&path).unwrap(), contents.as_bytes());
+        assert_eq!(fs::read_to_string(neighbor).unwrap(), "do not overwrite");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let other_path = root.join("other.vmoptions");
+        assert!(save_document(&other_path, "", &saved.revision, "anything").is_err());
+        fs::write(&path, "# external edit").unwrap();
+        assert!(save_document(&path, "", &saved.revision, contents).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "# external edit");
+        fs::remove_dir_all(root).unwrap();
+    }
 }

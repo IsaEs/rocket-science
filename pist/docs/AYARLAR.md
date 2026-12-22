@@ -158,7 +158,14 @@ Bunlar `pist.toml`'a yazılmaz; penceredeki **Grupla / gizle** ile ayarlanır ve
 
 ## vmoptions dosyaları
 
-`~/.pist/vm/<servis>.vmoptions`; **Ayarlar** penceresinde dosya listesinden seçilip düzenlenir.
+`~/.pist/vm/<servis>.vmoptions`; **Ayarlar** penceresinde JVM servisinin dosyasını seç.
+`[services.<ad>] vmoptions` ile verilen yol kullanılır; boşsa varsayılan yol geçerlidir
+(`PIST_HOME` ayarlanmışsa onun altında). Dosyanın gerçek yolu ekranda gösterilir.
+**Form**: bellek (`-Xms`, `-Xmx`, `-Xss`), sistem özelliği (`-D`), `-XX` parametresi/bayrağı
+ve diğer JVM seçeneklerini satır satır değiştir, ekle veya kaldır.
+**Dosya**: yorumlar dahil tüm metni düzenle. Form sıralamayı ve dokunmadığın satırları korur.
+**Kaydet** sonrası çalışan süreç değişmez; seçenekler servisin sonraki başlatmasında kullanılır.
+Dosya dışarıdan değişmişse **Yeniden yükle** ile kontrol et; Pist eski metinle üzerine yazmaz.
 Satır başına bir seçenek, `#` ile başlayan satırlar yorumdur:
 
 ```text
