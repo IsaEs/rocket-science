@@ -11,6 +11,8 @@ pub struct TedConfig {
     #[serde(default)]
     pub jira: JiraListConfig,
     #[serde(default)]
+    pub confluence: crate::confluence::ConfluenceConfig,
+    #[serde(default)]
     pub worklog: WorklogConfig,
     #[serde(default)]
     pub daemon: DaemonConfig,
@@ -433,6 +435,7 @@ impl TedConfig {
             bail!("Unsupported TED configuration version: {}", self.version);
         }
         self.radar.validate()?;
+        self.confluence.validate()?;
         self.jenkins.validate()?;
         if self.workflows.directory.as_os_str().is_empty() {
             bail!("workflows.directory must not be empty");

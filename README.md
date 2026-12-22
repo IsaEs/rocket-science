@@ -6,7 +6,7 @@ Her araç kendi klasöründe, ayrı bir Rust projesi olarak durur.
 | Klasör | Ne yapar |
 | --- | --- |
 | [`radar/`](radar/) | Jira, Tempo, Confluence, Bitbucket, OpenShift, Graylog, SonarQube, Fortify ve Jenkins için tek binary CLI + MCP sunucusu. |
-| [`ted/`](ted/) | radar üzerinden çalışan orkestratör: worklog, PR'lar, karşılaştırma, trace ekranları ve iş akışları. |
+| [`ted/`](ted/) | radar üzerinden çalışan orkestratör: worklog, PR'lar, Confluence, karşılaştırma, trace ekranları ve iş akışları; TED MCP girişi. |
 | [`pist/`](pist/) | Java mikroservislerini Docker olmadan yerelde çalıştırır, logları ve hataları toplar. |
 
 Şirkete özgü hiçbir değer (host, proje anahtarı, servis adı, alan id'si) koda gömülü değildir;
@@ -32,6 +32,16 @@ okumak için örneğin `ted manual ayarlar`. Diğer bölümler: `kurulum`,
 **Ayarlar** bölümünde config alanlarının açıklamalarını, örneklerini ve kullanım
 notlarını bulabilirsiniz. Şirket ayarlarını, token'ları veya parolaları örnek
 dosyalara ya da destek mesajlarına kopyalamayın.
+
+## TED ve MCP sözleşmesi
+
+Windows önceliklidir. TED ekranlarındaki yeni işlevler yalnız arayüzde kalmamalı:
+iş mantığı tipli ortak çekirdekte, hem kullanıcı arayüzü hem MCP için erişilebilir olmalıdır.
+Okuma/yazma ayrımı, açık onay, yapılandırma, sınırlar, hata davranışı ve testler iki
+giriş noktasında aynı kalır. Radar'ın mevcut MCP araçlarını yeniden icat etmeyin.
+`ted mcp --config ted.toml --cwd .` ile başlayan TED MCP adaptörü bu sürümde
+Confluence ekranının tüm işlemlerini sunar; diğer TED ekranları için MCP kapsamı
+aşamalı genişletilecektir.
 
 ## Build
 

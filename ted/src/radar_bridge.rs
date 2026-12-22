@@ -332,6 +332,19 @@ impl<'a> RadarBridge<'a> {
         Ok(data)
     }
 
+    pub(crate) async fn confluence(
+        &self,
+        request: &crate::confluence::ConfluenceRequest,
+        cfg: &crate::confluence::ConfluenceConfig,
+    ) -> Result<Value> {
+        let args = request.args(cfg)?;
+        let data = self
+            .exec_allowing(args, request.allowed_exit_codes())
+            .await?;
+        request.validate_response(&data)?;
+        Ok(data)
+    }
+
     async fn exec(&self, args: Vec<String>) -> Result<Value> {
         self.exec_allowing(args, &[]).await
     }

@@ -1197,3 +1197,79 @@ async fn worklog_429_retries_same_marker_then_pauses_batch_and_preserves_sent_ro
     assert!(draft.entries.iter().all(|e| e.status == EntryStatus::Sent));
     assert!(draft.retry_not_before.is_none());
 }
+
+#[test]
+fn ted_mcp_confluence_uses_typed_bridge_and_denies_unapproved_operations() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let cwd = tempfile::tempdir().unwrap();
+    let cfg = cwd.path().join("ted.toml");
+    let executable = toml::Value::String(fake_radar().to_string_lossy().into_owned());
+    let mirror = toml::Value::String(
+        cwd.path()
+            .join("mirror with space")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    std::fs::write(&cfg, format!("version = 1\n[radar]\nexecutable = {executable}\n[workflows]\ndirectory = \"workflows\"\n[confluence]\nmirror_dir = {mirror}\n")).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ted"))
+        .args(["mcp", "--config"])
+        .arg(&cfg)
+        .arg("--cwd")
+        .arg(cwd.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let inputs = [
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+        serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+        serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ted_confluence_search","arguments":{"cql":"type = page","limit":10}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ted_confluence_read","arguments":{"id":"42"}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ted_confluence_wiki_lint","arguments":{}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"ted_confluence_push","arguments":{"id":"42","preview_sha256":"a".repeat(64),"confirmed":true}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"ted_confluence_pull","arguments":{"id":"42","depth":1,"children":true,"overwrite_dirty":true}}}),
+    ];
+    {
+        let mut pipe = child.stdin.take().unwrap();
+        for input in inputs {
+            writeln!(pipe, "{input}").unwrap();
+        }
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let replies: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 7);
+    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 19);
+    for r in &replies[2..5] {
+        assert_eq!(r["result"]["isError"], false, "{r}");
+    }
+    assert!(
+        replies[3]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Example Doc")
+    );
+    assert!(
+        replies[4]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Missing source")
+    );
+    assert_eq!(replies[5]["result"]["isError"], true);
+    assert_eq!(replies[6]["result"]["isError"], true);
+    let args = std::fs::read_to_string(cwd.path().join("confluence-args")).unwrap();
+    assert!(args.contains("wiki\nlint\n--mirror="));
+    assert!(args.contains("mirror with space"));
+    assert!(!args.contains("push"));
+}

@@ -57,6 +57,17 @@ runtime'ı gerekir. `--config` verilmezse önce `./ted.toml`, sonra exe'nin yan�
 gibi yalın bir ad önce ted.exe ile aynı klasörde (`radar.exe` veya
 `radar-windows-x86_64.exe`) aranır, sonra PATH'te.
 
+**Confluence.** Doküman araması, CQL, space, ID ile Markdown/ham storage okuma;
+yerel ayna çekme, durum, arama, taşıma önizlemesi, graf ve wiki denetimleri.
+Varsayılan yalnız istek üzerine çalışır. Ayna yolu `[confluence].mirror_dir`
+(veya `RADAR_MIRROR_DIR`); uzak yazma varsayılan kapalıdır. Push için
+`allow_push = true`, birebir önizleme SHA-256 doğrulaması, sürüm kontrolü ve
+açık onay zorunludur. Yerel kirli dosyalar çekme sırasında ezilmez.
+Windows aynı config ile MCP: `ted.exe mcp --config ted.toml --cwd .`.
+19 `ted_confluence_*` aracı UI ile ortak kod kullanır. Radar'ın kendi MCP
+servisi mevcut diğer servis araçlarını korur. Eski TED ekranlarının ayrı MCP
+adaptasyonu bu özellik kapsamında yapılmadı.
+
 **Sabah işi.** İşler ekranındaki **Sabah işi** bölümünü açınca Jira ve Bitbucket
 salt okunur olarak sorgulanır, Jenkins için daemon önbelleği kullanılır. Her
 satır son doğrulamayı, engeli, sonraki adımı ve kaynağı gösterir. Güncel olmayan

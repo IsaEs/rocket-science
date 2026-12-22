@@ -522,6 +522,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/pods", get(pods_list))
         .route("/pods/logs", get(pods_logs))
         .route("/pods/exceptions", get(pods_exceptions))
+        .route("/confluence/config", get(confluence_config))
+        .route("/confluence", post(confluence_action))
         .route("/files", get(files_list))
         .route("/files/read", get(files_read))
         .route("/files/open", post(files_open))
@@ -1292,6 +1294,42 @@ async fn pods_exceptions(State(app): State<Arc<App>>, Query(q): Query<PodQuery>)
     match crate::pods::exceptions(&app.bridge(), &services, &q.namespace, q.tail).await {
         Ok(v) => Json(v).into_response(),
         Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
+async fn confluence_config(State(app): State<Arc<App>>) -> Response {
+    let cfg = &app.config.confluence;
+    let mirror = cfg.mirror_dir.clone().or_else(|| {
+        std::env::var_os("RADAR_MIRROR_DIR")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+    });
+    Json(json!({"mirror_configured":mirror.is_some(), "mirror_dir":mirror, "allow_push":cfg.allow_push})).into_response()
+}
+
+async fn confluence_action(
+    State(app): State<Arc<App>>,
+    Json(request): Json<crate::confluence::ConfluenceRequest>,
+) -> Response {
+    let _lock = match crate::confluence::operation_lock(&app.state_dir) {
+        Ok(lock) => lock,
+        Err(_) => {
+            return error(
+                StatusCode::CONFLICT,
+                "Bir Confluence işlemi zaten çalışıyor",
+            );
+        }
+    };
+    if let Err(err) = request.args(&app.config.confluence) {
+        return error(StatusCode::BAD_REQUEST, &format!("{err:#}"));
+    }
+    match app
+        .bridge()
+        .confluence(&request, &app.config.confluence)
+        .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(err) => failure(err),
     }
 }
 

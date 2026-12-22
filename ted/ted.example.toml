@@ -9,6 +9,11 @@ no_daemon = false
 [workflows]
 directory = "workflows"
 
+# Confluence UI/MCP: uses Radar's own Confluence credentials. No background polling.
+[confluence]
+# mirror_dir = "C:/work/confluence-mirror"  # or RADAR_MIRROR_DIR; no default directory
+allow_push = false  # explicitly enable only if you intend to write reviewed mirror changes
+
 # Optional: Jira list in `ted daemon` UI and `ted issues`. Sub-tasks are shown under their main task.
 [jira]
 jql = "assignee = currentUser() AND resolution = Unresolved ORDER BY updated DESC"

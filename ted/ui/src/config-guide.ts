@@ -30,6 +30,16 @@ const CONFIG_GUIDE: ConfigGuideSection[] = [
     example: `[radar]\nexecutable = "radar"\ntimeout_seconds = 60\nno_daemon = false`,
   },
   {
+    id: "confluence", title: "Confluence · doküman, ayna, graf ve wiki",
+    description: "Radar config'indeki Confluence token'ı kullanılır. Arama ve sayfa okuma talep üzerine; ayna, graf ve wiki işlemleri yereldir.",
+    fields: {
+      mirror_dir: "İsteğe bağlı ayna klasörü; tam Windows yolu (C:/work/confluence-mirror) veya Radar çalışma dizinine göre göreli yol. Yoksa RADAR_MIRROR_DIR; ikisi de yoksa ayna işlemleri kapalı.",
+      allow_push: "Varsayılan false. true yalnız önizleme özetiyle birebir eşleşen, açıkça onaylanmış, sürüm kontrollü push'a izin verir. Force ve ham blok silme yok.",
+    },
+    example: `[confluence]\nmirror_dir = "C:/work/confluence-mirror"\nallow_push = false`,
+    note: "TED MCP: ted mcp --config ted.toml --cwd .; aynı ayarlar ve Confluence işlemleri. Ayar değişikliği sonrası TED ve MCP'yi yeniden başlatın.",
+  },
+  {
     id: "workflows", title: "İş akışları · yerel dosyalar",
     description: "TED CLI'ın tanımlı iş akışı dosyalarını yükleyeceği klasör.",
     fields: { directory: "Zorunlu, boş olamaz. Örn. workflows; iş akışı YAML dosyalarının dizini." },

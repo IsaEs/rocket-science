@@ -3901,7 +3901,7 @@ async function renderJenkins(): Promise<void> {
 
 function show(name: string): void {
   document.querySelectorAll<HTMLButtonElement>("button.tab").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
-  const views: Record<string, () => Promise<void>> = { deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, errors: renderErrors, files: renderFiles, pods: renderPods, compare: renderCompare, prs: renderPrs, agents: renderAgents, config: renderConfig };
+  const views: Record<string, () => Promise<void>> = { deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, errors: renderErrors, files: renderFiles, confluence: renderConfluence, pods: renderPods, compare: renderCompare, prs: renderPrs, agents: renderAgents, config: renderConfig };
   view = root;
   void (views[name] ?? renderIssues)();
 }
@@ -5466,4 +5466,139 @@ async function renderFiles(): Promise<void> {
   }
 
   await loadDir();
+}
+
+// ---------- Confluence (Radar; all operations are typed and manual) ----------
+type CfRecord = Record<string, unknown>;
+function cfObj(v: unknown): CfRecord { return v !== null && typeof v === "object" && !Array.isArray(v) ? v as CfRecord : {}; }
+function cfRows(v: unknown): CfRecord[] { return Array.isArray(v) ? v.map(cfObj) : []; }
+function cfText(v: unknown): string { return typeof v === "string" || typeof v === "number" || typeof v === "boolean" ? String(v) : ""; }
+let cfTab = "search";
+
+async function renderConfluence(): Promise<void> {
+  const area = h("div", { class: "cf-desk" });
+  const tabs = subTabs([["search", "Dokümanlar"], ["mirror", "Yerel ayna"], ["graph", "Graf & Wiki"]], cfTab, id => { cfTab = id; void renderConfluence(); });
+  root.replaceChildren(h("section", { class: "cf-head" }, h("div", {}, h("h2", { textContent: "Confluence" }), h("p", { class: "muted", textContent: "Dokümanları bul, Markdown aynanı yönet, Jira ve sayfa bağlantılarını keşfet." })), pill("Radar · Manuel", "indeterminate")), tabs, area);
+  let busy = false;
+  let latest = 0;
+  let config = { mirror_configured: false, mirror_dir: "", allow_push: false };
+  const info = h("p", { class: "muted", textContent: "Ayna ayarları denetleniyor…" });
+  const controls = h("div", { class: "cf-controls" });
+  const results = h("section", { class: "cf-results", ariaLabel: "Sonuçlar", ariaLive: "polite" }, h("p", { class: "muted", textContent: "Bir işlem seçin. Arka planda Confluence sorgusu yapılmaz." }));
+  const detail = h("section", { class: "cf-detail", ariaLabel: "Sayfa ayrıntısı" }, h("p", { class: "muted", textContent: "Bir sayfayı seçerek içeriğini okuyun." }));
+  area.append(info, controls, h("div", { class: "cf-split" }, results, detail));
+  function input(placeholder: string, value = "", type = "text"): HTMLInputElement {
+    return h("input", { type, placeholder, value, ariaLabel: placeholder, class: "cf-input" });
+  }
+  function button(label: string, handler: () => void, primary = false): HTMLButtonElement {
+    const b = h("button", { type: "button", textContent: label, class: primary ? "primary" : "" });
+    b.addEventListener("click", handler); return b;
+  }
+  function row(...nodes: Node[]): HTMLElement { return h("div", { class: "bar cf-bar" }, ...nodes); }
+  function heading(title: string, subtitle?: string): HTMLElement {
+    return h("div", { class: "cf-result-head" }, h("h3", { textContent: title }), subtitle ? h("span", { class: "muted small", textContent: subtitle }) : null);
+  }
+  function kpis(pairs: [string, unknown][]): HTMLElement {
+    return h("div", { class: "kpis" }, ...pairs.map(([label, value]) => h("div", { class: "kpi" }, h("b", { textContent: cfText(value) || "—" }), h("span", { textContent: label }))));
+  }
+  function items(list: CfRecord[], render: (r: CfRecord) => HTMLElement, empty = "Sonuç yok."): HTMLElement {
+    return h("div", { class: "cf-list" }, ...(list.length ? list.map(render) : [h("p", { class: "muted", textContent: empty })]));
+  }
+  function raw(res: CfRecord): HTMLElement {
+    return h("details", { class: "cf-raw" }, h("summary", { textContent: "Radar JSON ayrıntısı" }), h("pre", { class: "code", textContent: JSON.stringify(res, null, 2) }));
+  }
+  function card(title: string, line: string, ...extra: Child_[]): HTMLElement {
+    return h("div", { class: "cf-row" }, h("div", { class: "cf-row-main" }, h("strong", { textContent: title || "—" }), h("div", { class: "muted small", textContent: line })), ...extra);
+  }
+  function openPage(id: string): void {
+    void run({ action: "read", id }, detail, data => {
+      detail.replaceChildren(heading(cfText(data.title) || "Sayfa", "ID " + id + " · " + cfText(cfObj(data.space).key) + " · v" + cfText(cfObj(data.version).number)), h("pre", { class: "cf-document", textContent: cfText(data.body_markdown) || "(İçerik boş)" }));
+      const storage = cfText(cfObj(cfObj(data.body).storage).value);
+      if (storage) detail.append(h("details", { class: "cf-raw" }, h("summary", { textContent: "Ham storage (metin)" }), h("pre", { class: "code", textContent: storage })));
+    });
+  }
+  function pageButton(id: string): HTMLButtonElement | null { return /^\d+$/.test(id) ? button("Oku", () => openPage(id)) : null; }
+  async function run(body: CfRecord, target: HTMLElement, draw: (data: CfRecord) => void): Promise<void> {
+    if (busy) return;
+    busy = true; const request = ++latest;
+    const active = () => document.contains(area) && latest === request;
+    const buttons = Array.from(area.querySelectorAll<HTMLButtonElement>("button"));
+    buttons.forEach(b => b.disabled = true);
+    target.replaceChildren(h("p", { class: "muted", role: "status", textContent: "Radar çalışıyor…" }));
+    try {
+      const data = await api<CfRecord>("/confluence", { method: "POST", body: JSON.stringify(body) });
+      if (active()) { draw(data); target.append(h("p", { class: "muted small", textContent: "Son işlem: " + new Date().toLocaleTimeString("tr-TR") })); }
+    } catch (err) { if (active()) showError(target, err); }
+    finally { busy = false; if (active()) buttons.forEach(b => b.disabled = false); }
+  }
+  function listResult(title: string, list: CfRecord[], render: (r: CfRecord) => HTMLElement, data: CfRecord): void {
+    results.replaceChildren(heading(title, list.length + " kayıt"), items(list, render), raw(data));
+  }
+  function search(query: string, limit = 50): void {
+    void run({ action: "search", cql: query, limit }, results, data => listResult("Arama sonuçları", cfRows(data.results), r => {
+      const id = cfText(r.id);
+      return card(cfText(r.title), "ID " + id + " · " + cfText(cfObj(r.space).key) + " · v" + cfText(cfObj(r.version).number), pageButton(id));
+    }, data));
+  }
+  config = await api<typeof config>("/confluence/config").catch(() => config);
+  if (!document.contains(area)) return;
+  info.textContent = config.mirror_configured ? "Ayna: " + config.mirror_dir + " · " + (config.allow_push ? "Onaylı gönderim açık" : "Uzak yazma kapalı") : "Ayna yolu yok. Ayarlar → Kılavuz → Confluence: mirror_dir veya RADAR_MIRROR_DIR. Doküman arama bağımsız çalışır.";
+  if (cfTab === "search") {
+    const term = input("Doküman adı / kelime");
+    const cql = input("Gelişmiş CQL", 'type = page AND text ~ "payment"');
+    const pageId = input("Sayfa ID");
+    const space = input("Space anahtarı");
+    const doSearch = () => { const value = term.value.trim(); if (value) search('type = page AND text ~ "' + value.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"'); };
+    term.addEventListener("keydown", e => { if (e.key === "Enter") doSearch(); });
+    controls.append(row(term, button("Ara", doSearch, true), pageId, button("Sayfa oku", () => openPage(pageId.value.trim()))),
+      row(cql, button("CQL çalıştır", () => search(cql.value.trim()))),
+      row(space, button("Space sayfaları", () => { const key = space.value.trim(); if (/^[A-Za-z0-9~_-]+$/.test(key)) search('type = page AND space = "' + key + '"'); else showError(results, "Geçerli space anahtarı girin."); }),
+        button("Space ayrıntısı", () => void run({ action: "space", key: space.value.trim() }, detail, data => detail.replaceChildren(heading(cfText(data.name) || cfText(data.key), cfText(data.type)), raw(data)))),
+        button("Space listesi", () => void run({ action: "spaces", limit: 100 }, results, data => listResult("Space listesi", cfRows(data.results), r => card(cfText(r.name), cfText(r.key), button("Sayfalar", () => { const key = cfText(r.key); if (/^[A-Za-z0-9~_-]+$/.test(key)) search('type = page AND space = "' + key + '"'); })), data)))));
+  } else if (cfTab === "mirror") {
+    const pid = input("Sayfa ID");
+    const term = input("Aynada metin ara");
+    const depth = input("Derinlik 1–3", "1", "number"); depth.min = "1"; depth.max = "3";
+    const children = h("input", { type: "checkbox" });
+    const state = (remote: boolean) => void run({ action: "status", remote }, results, data => {
+      const pages = cfRows(data.pages);
+      results.replaceChildren(heading(remote ? "Ayna ve uzak sürümler" : "Yerel ayna"), kpis([["Sayfa", data.total], ["Yerel değişiklik", data.dirty], ["Uzakta ileride", remote ? data.remote_ahead : "Kontrol edilmedi"]]), items(pages, r => {
+        const id = cfText(r.id);
+        const marks = [r.dirty === true ? pill("Yerel değişiklik", "indeterminate") : pill("Temiz", "done"), r.remote_error ? pill("Uzak sürüm okunamadı", "failed") : r.remote_ahead === true ? pill("Uzakta yeni sürüm", "indeterminate") : null];
+        return card(cfText(r.title), "ID " + id + " · v" + cfText(r.version) + " · " + cfText(r.path), ...marks, pageButton(id), button("ID seç", () => { pid.value = id; }));
+      }), raw(data));
+    });
+    controls.append(row(button("Yerel durum", () => state(false), true), button("Uzak sürümleri kontrol et", () => { if (confirm("Aynadaki her sayfa için Confluence sürümü okunacak. Devam?")) state(true); })),
+      row(term, button("Yerelde ara", () => void run({ action: "find", term: term.value.trim(), limit: 100 }, results, data => listResult("Yerel eşleşmeler", cfRows(data.hits), r => card(cfText(r.title), cfText(r.file) + ":" + cfText(r.line), h("pre", { class: "cf-snippet", textContent: cfText(r.text) }), pageButton(cfText(r.id))), data)))),
+      row(pid, h("label", { class: "toggle" }, children, "Alt sayfaları da çek"), depth,
+        button("Aynaya çek", () => { if (children.checked && !confirm("Alt sayfalar dahil ağdan çekilecek; yerel değişiklikler korunur. Devam?")) return; void run({ action: "pull", id: pid.value.trim(), children: children.checked, depth: children.checked ? Number(depth.value) : 0 }, results, data => {
+          const pulled = cfRows(data.pulled), skipped = cfRows(data.skipped), failed = cfRows(data.failed);
+          results.replaceChildren(heading("Aynaya çekme raporu"), kpis([["Çekildi", pulled.length], ["Yerel değişiklik korundu", skipped.length], ["Hata", failed.length]]), ...[["Çekildi", pulled], ["Atlandı", skipped], ["Hata", failed]].map(([label, rows]) => h("section", {}, h("h4", { textContent: String(label) }), items(rows as CfRecord[], r => card(cfText(r.title) || cfText(r.id), cfText(r.reason) || cfText(r.path), pageButton(cfText(r.id)))))), raw(data));
+        }); }, true),
+        button("Push önizleme", () => void run({ action: "push_preview", id: pid.value.trim() }, results, data => {
+          const id = cfText(data.id), fingerprint = cfText(data.preview_sha256);
+          results.replaceChildren(heading("Gönderim önizlemesi", cfText(data.status)), h("p", { textContent: cfText(data.title) || cfText(data.message) }), kpis([["Temel sürüm", data.base_version], ["Blok", data.blocks], ["Korunan ham blok", data.raw_kept]]), h("pre", { class: "cf-document", textContent: cfText(data.preview_markdown) || cfText(data.message) }), h("details", { class: "cf-raw" }, h("summary", { textContent: "Gönderilecek XHTML (metin)" }), h("pre", { class: "code", textContent: cfText(data.preview_storage) })), raw(data));
+          if (data.status === "dry-run" && /^[0-9a-f]{64}$/.test(fingerprint)) {
+            if (config.allow_push) results.append(button("Onayla ve Confluence'a gönder", () => { if (confirm("ID " + id + " sayfasına bu önizlemenin içeriği gönderilsin mi? Yereldeki page.md'yi incelemiş olmalısınız. Değişmiş içerik/sürüm reddedilir.")) void run({ action: "push", id, preview_sha256: fingerprint, confirmed: true }, results, d => results.replaceChildren(heading("Gönderildi", "Yeni sürüm " + cfText(d.new_version)), raw(d))); }, true));
+            else results.append(h("p", { class: "muted", textContent: "Gerçek gönderim kapalı: [confluence].allow_push = true yapıp TED'i yeniden başlatın. Önizleme hiçbir şeyi göndermez." }));
+          }
+        }))),
+      row(button("Eski ayna taşıma önizlemesi", () => void run({ action: "migrate_preview" }, results, data => {
+        results.replaceChildren(heading("Taşıma önizlemesi"), h("p", { textContent: cfText(data.note) }), items(cfRows(data.pages), r => card(cfText(r.path), cfText(r.status))), raw(data),
+          button("Yerel taşımayı uygula", () => { if (confirm("Eski ayna yerel olarak dönüştürülsün mü? page.legacy.md yedekleri oluşturulur.")) void run({ action: "migrate_apply", confirmed: true }, results, d => results.replaceChildren(heading("Taşıma sonucu"), raw(d))); }));
+      }))));
+  } else {
+    const from = input("Düğüm / sayfa ID");
+    const to = input("Hedef düğüm / sayfa ID");
+    const depth = input("Derinlik 1–3", "1", "number"); depth.min = "1"; depth.max = "3";
+    const graphNode = (r: CfRecord) => card(cfText(r.title) || cfText(r.key) || cfText(r.id), cfText(r.type) + " · " + cfText(r.id), pageButton(cfText(r.id).replace(/^page:/, "")));
+    const projects = input("Jira proje anahtarları (isteğe bağlı)");
+    controls.append(row(projects, button("Grafı oluştur", () => void run({ action: "graph_build", jira_projects: projects.value.split(",").map(x => x.trim().toUpperCase()).filter(Boolean) }, results, data => results.replaceChildren(heading("Graf oluşturuldu"), kpis([["Düğüm", data.nodes], ["Bağlantı", data.edges], ["Aynada olmayan bağlantı", data.broken_links]]), raw(data))), true),
+      button("Yetim sayfalar", () => void run({ action: "graph_orphans" }, results, data => listResult("Yetim sayfalar", cfRows(data.pages), graphNode, data))),
+      button("Kırık / eksik bağlantılar", () => void run({ action: "graph_broken_links" }, results, data => listResult("Aynada olmayan bağlantılar", cfRows(data.links), r => card(cfText(r.from_title), cfText(r.target_title) || cfText(r.target_id), pageButton(cfText(r.from))), data)))),
+      row(from, depth, button("Komşuları bul", () => void run({ action: "graph_neighbors", id: from.value.trim(), depth: Number(depth.value) }, results, data => results.replaceChildren(heading("Komşular"), kpis([["Düğüm", cfRows(data.nodes).length], ["Bağlantı", cfRows(data.edges).length]]), items(cfRows(data.nodes), graphNode), h("h4", { textContent: "Bağlantılar" }), items(cfRows(data.edges), r => card(cfText(r.type), cfText(r.from) + " → " + cfText(r.to))), raw(data)))), to,
+        button("En kısa yol", () => void run({ action: "graph_path", from: from.value.trim(), to: to.value.trim() }, results, data => listResult(data.found ? "En kısa yol" : "Bağlantı yolu yok", cfRows(data.path), graphNode, data)))),
+      row(button("Wiki iskeleti", () => void run({ action: "wiki_init" }, results, data => results.replaceChildren(heading("Wiki iskeleti"), h("p", { textContent: cfText(data.wiki) }), raw(data)))),
+        ...[["wiki_lint", "Wiki denetle"], ["wiki_stale", "Bayat notlar"]].map(([action, label]) => button(label, () => void run({ action }, results, data => results.replaceChildren(heading(label), kpis([["Hata", data.errors], ["Uyarı", data.warnings], ["Bayat", data.stale]]), items(cfRows(data.issues), r => card(cfText(r.note), cfText(r.message), pill(cfText(r.severity), r.severity === "error" ? "failed" : "indeterminate"))), raw(data)))))));
+  }
 }

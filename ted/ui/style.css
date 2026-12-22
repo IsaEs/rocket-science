@@ -393,3 +393,29 @@ button.icon-btn { padding: 2px 8px; font-size: 16px; line-height: 1; color: var(
   .cfg-guide-fields { grid-template-columns: minmax(0, 1fr); }
   .cfg-guide-fields > dt { border: 0; padding-bottom: 0; }
 }
+
+/* Confluence workspace */
+.cf-head {display:flex;align-items:center;justify-content:space-between;gap:14px;margin-bottom:12px;}
+.cf-head h2 {font-size:22px;margin:0}.cf-head p {margin:4px 0}
+.cf-desk,.cf-controls,.cf-results,.cf-detail,.cf-row-main {min-width:0}
+.cf-controls {border:1px solid var(--line);border-radius:8px;padding:10px;margin-bottom:12px;background:var(--soft)}
+.cf-bar {display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:5px 0}
+.cf-input {min-width:140px;max-width:100%;flex:1}
+.cf-input[type=number]{flex:0 1 100px;min-width:90px}
+.cf-split {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px;align-items:start}
+.cf-results,.cf-detail {padding:12px;border:1px solid var(--line);border-radius:8px;overflow-wrap:anywhere}
+.cf-result-head {display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:12px}
+.cf-result-head h3 {margin:0;font-size:16px}
+.cf-list {max-height:62vh;overflow:auto;border:1px solid var(--line);border-radius:6px}
+.cf-list>p {padding:8px}
+.cf-row {display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px;border-bottom:1px solid var(--line)}
+.cf-row:last-child{border-bottom:0}.cf-row-main {flex:1 1 180px}
+.cf-document,.cf-snippet {white-space:pre-wrap;overflow-wrap:anywhere;max-width:100%;font:inherit;line-height:1.55;padding:12px;background:var(--soft);border-radius:6px}
+.cf-document {max-height:66vh;overflow:auto}.cf-snippet {flex:1 0 100%;margin:0}
+.cf-raw {margin:12px 0}.cf-raw summary {cursor:pointer;color:var(--muted)}
+@media(max-width:900px){.cf-split{grid-template-columns:minmax(0,1fr)}.cf-list{max-height:50vh}}
+/* The extra top-level tab must not widen the entire window on compact Windows sizes. */
+header nav {min-width:0;overflow-x:auto;scrollbar-width:thin;}
+header nav .tab {flex-shrink:0;white-space:nowrap;}
+#status {flex-shrink:0;}
+@media(max-width:1500px){header{flex-wrap:wrap;gap:4px 12px}header nav{order:3;flex:1 1 100%;max-width:100%}#status{max-width:75%;overflow-wrap:anywhere;flex-shrink:1}.cf-head{flex-wrap:wrap}.cf-input{width:100%}}

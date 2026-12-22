@@ -103,10 +103,24 @@ fn main() {
         return;
     }
     if args.iter().any(|arg| arg == "confluence") {
-        if key == "999" {
+        fs::write("confluence-args", args.join("\n")).unwrap();
+        if args.iter().any(|arg| arg == "search") {
+            println!(r#"{{"results":[{{"id":"42","title":"Example Doc","space":{{"key":"DOC"}},"version":{{"number":7}}}}]}}"#);
+        } else if args.iter().any(|arg| arg == "build") {
+            println!(r#"{{"nodes":3,"edges":2,"broken_links":1}}"#);
+        } else if args.iter().any(|arg| arg == "neighbors") {
+            println!(r#"{{"nodes":[{{"id":"page:42","title":"Example Doc","type":"page"}}],"edges":[{{"from":"page:42","to":"jira:DEMO-1","type":"mentions"}}]}}"#);
+        } else if args.iter().any(|arg| arg == "push") && args.iter().any(|arg| arg == "--dry-run") {
+            println!(r##"{{"id":"42","status":"dry-run","title":"Example Doc","base_version":7,"preview_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","preview_markdown":"# Draft","preview_storage":"<h1>Draft</h1>","raw_kept":1,"blocks":2}}"##);
+        } else if args.iter().any(|arg| arg == "lint") {
+            println!(r#"{{"issues":[{{"severity":"error","note":"Example","message":"Missing source"}}],"errors":1}}"#);
+            process::exit(1);
+        } else if args.iter().any(|arg| arg == "status") {
+            println!(r#"{{"pages":[{{"id":"42","title":"Example Doc","dirty":true,"version":7,"path":"example"}}],"total":1,"dirty":1,"remote_ahead":0}}"#);
+        } else if key == "999" {
             println!(r#"{{"id":"999","body":{{}}}}"#);
         } else {
-            println!(r#"{{"id":"{key}","body":{{"storage":{{"value":"Example"}}}}}}"#);
+            println!(r##"{{"id":"{key}","title":"Example Doc","body_markdown":"# Example","body":{{"storage":{{"value":"Example"}}}}}}"##);
         }
         return;
     }

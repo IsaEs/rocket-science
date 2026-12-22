@@ -134,6 +134,11 @@ Geniş geçmiş listesi istenmez. DİKKAT: [deploy] etkin ve jenkins_tag modunda
 deploy izleyicisi ayrı çalışır; Jenkins ekranının auto_poll=false olması
 deploy'un yeni build kanıtı okumalarını kapatmaz.
 
+### Confluence
+TED → Confluence: anahtar/kelime veya CQL ile arama, alanlar, Markdown sayfa içeriği ve ham storage (metin); yerel ayna durum/arama/çekme, graf ve wiki denetimi. Hiçbir otomatik sorgu yoktur. Radar settings.json'daki Confluence profili ve token kullanılır. Ayna yolu için `[confluence] mirror_dir = "C:/work/confluence-mirror"` veya RADAR_MIRROR_DIR; varsayılan yol yok. Alt ağaç çekme isteğe bağlı ve derinlik 1–3; kirli sayfalar korunur. Uzak sürüm kontrolü her ayna sayfası için ayrı çağrı yapar. Push önizlemesi yazmaz; gerçek gönderim için allow_push = true ve açık onay gerekir; önizlenen içerik değişirse veya uzak sürüm ilerlemişse durur. Force/ham blok silme yok. Eski biçim taşıması önizleme ve onayla yerelde yapılır.
+
+MCP (STDIO): `ted mcp --config ted.toml --cwd .` aynı TED config ve typed Confluence işlemlerini sunar. MCP istemcisinde command: ted.exe, args: ["mcp","--config","C:/work/ted.toml","--cwd","C:/work"]. tools/list ile `ted_confluence_*` araçları keşfedilir. UI ve MCP aynı Radar köprüsünü, ayna yolu ve push güvenlik kurallarını kullanır. Diğer Radar araçları `radar mcp` ile erişilebilir. Bu sürümde TED MCP'nin kapsamı Confluence'dır.
+
 ## komutlar
 
 Aşağıdaki komutlar örnektir; --config ted.toml parent alt komutundan önce

@@ -68,6 +68,13 @@ enum Command {
         #[arg(value_enum)]
         topic: Option<manual::Topic>,
     },
+    /// STDIO MCP server for TED Confluence tools (same config and operations as UI).
+    Mcp {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+    },
     /// Validate a TED configuration file without starting a daemon.
     Config {
         #[command(subcommand)]
@@ -934,6 +941,14 @@ async fn run(command: Command) -> Result<()> {
     match command {
         Command::Desktop { .. } => bail!("Desktop must run on the main thread"),
         Command::Manual { topic } => print!("{}", manual::render(topic)),
+        Command::Mcp { config, cwd } => {
+            let path = match config {
+                Some(p) => p,
+                None => default_config_path()?,
+            };
+            let (settings, state_dir) = load_config(&path)?;
+            ted::mcp::run(&settings, &cwd, &state_dir).await?;
+        }
         Command::Support {
             command: SupportCommand::Bundle { out, days, config },
         } => {
