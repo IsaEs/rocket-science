@@ -677,6 +677,10 @@ async function renderIssues() {
             triage = got.triage ?? null;
             localStorage.setItem(ISSUES_CACHE, JSON.stringify({ tasks }));
             draw();
+            const selected = tasks.find(t => t.key === selectedKey);
+            const title = panel.querySelector("h2");
+            if (selected && title?.textContent === selectedKey)
+                title.textContent = selected.summary;
             note.textContent = `Güncellendi ${new Date().toTimeString().slice(0, 5)}`;
         }
         catch (error) {
@@ -3689,7 +3693,7 @@ async function renderDay() {
             cached = [];
         }
     }
-    const title = (key) => cached.find(t => t.key === key)?.summary || key;
+    const title = (key) => cached.find(t => t.key === key)?.summary || "Jira başlığı henüz okunmadı";
     const open = (key, label = "İşi aç") => { const b = h("button", { type: "button", class: "linkish", textContent: label }); b.addEventListener("click", () => openWorkspaceIssue(key)); return b; };
     let refreshing = false;
     const draw = async () => {

@@ -418,7 +418,7 @@ button.icon-btn { padding: 2px 8px; font-size: 16px; line-height: 1; color: var(
 header nav {min-width:0;overflow-x:auto;scrollbar-width:thin;}
 header nav .tab {flex-shrink:0;white-space:nowrap;}
 #status {flex-shrink:0;}
-@media(max-width:1500px){header{flex-wrap:wrap;gap:4px 12px}header nav{order:3;flex:1 1 100%;max-width:100%}#status{max-width:75%;overflow-wrap:anywhere;flex-shrink:1}.cf-head{flex-wrap:wrap}.cf-input{width:100%}}
+@media(max-width:900px){header{flex-wrap:wrap;gap:4px 12px}header nav{order:3;flex:1 1 100%;max-width:100%}#status{max-width:75%;overflow-wrap:anywhere;flex-shrink:1}.cf-head{flex-wrap:wrap}.cf-input{width:100%}}
 /* Jira-centered workspace */
 #workspace-nav{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:8px 16px;border-bottom:1px solid var(--line);background:var(--bg)}
 #workspace-nav[hidden]{display:none}

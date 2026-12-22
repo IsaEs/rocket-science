@@ -86,6 +86,7 @@ const path = require("node:path");
     if(process.env.TED_SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.TED_SCREENSHOT_DIR,"TED-PR-Genis-Detay.png"),fullPage:true});
     await tools("pr-diff").getByRole("button", { name: /Detayı genişlet/ }).click();
     assert.equal(await list("pr-diff").isVisible(), false);
+    if(process.env.TED_SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.TED_SCREENSHOT_DIR,"TED-PR-Genis-Diff.png"),fullPage:true});
     await tools("pr-diff").getByRole("button", { name: /Listeyi göster/ }).click();
     await list("pr-diff").getByRole("button", { name: "b.txt" }).focus();
     await page.keyboard.press("Enter");
