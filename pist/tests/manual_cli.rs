@@ -8,8 +8,19 @@ fn invoke(args: &[&str]) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let temp = std::env::temp_dir().join(format!("rocket-manual-{}-{unique}", std::process::id()));
-    std::fs::create_dir(&temp).unwrap();
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let temp = loop {
+        let next = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "rocket-manual-{}-{unique}-{next}",
+            std::process::id()
+        ));
+        match std::fs::create_dir(&path) {
+            Ok(()) => break path,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("create isolated profile: {e}"),
+        }
+    };
     std::fs::write(temp.join("ted.toml"), "not valid TOML").unwrap();
     std::fs::write(temp.join("settings.json"), "not valid JSON").unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_pist"));
