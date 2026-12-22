@@ -64,7 +64,7 @@ Varsayılan yalnız istek üzerine çalışır. Ayna yolu `[confluence].mirror_d
 `allow_push = true`, birebir önizleme SHA-256 doğrulaması, sürüm kontrolü ve
 açık onay zorunludur. Yerel kirli dosyalar çekme sırasında ezilmez.
 Windows aynı config ile MCP: `ted.exe mcp --config ted.toml --cwd .`.
-19 `ted_confluence_*` + 14 `ted_workspace_*` aracı UI ile ortak kod kullanır.
+19 `ted_confluence_*` + 15 `ted_workspace_*` aracı UI ile ortak kod kullanır.
 Radar'ın diğer MCP araçları korunur; kalan eski TED ekranlarının MCP adaptasyonu
 aşamalı genişletilir.
 

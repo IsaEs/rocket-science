@@ -156,12 +156,19 @@ fn workspace_tools() -> Vec<Value> {
         entries.push(json!({
         "name":format!("ted_workspace_{name}"),"description":desc,
         "inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false},
-        "annotations":{"readOnlyHint":read_only,"destructiveHint":false,"openWorldHint":matches!(name,"work_context"|"morning"|"resume")}
+        "annotations":{"readOnlyHint":read_only,"destructiveHint":false,"openWorldHint":matches!(name,"issues"|"work_context"|"morning"|"resume")}
     }))
     };
     tool(
         "overview",
         "Günüm: local focus (max three), recent Jira-linked sessions and cached deploy evidence.",
+        json!({}),
+        &[],
+        true,
+    );
+    tool(
+        "issues",
+        "List Jira issues configured for TED, using Radar.",
         json!({}),
         &[],
         true,
@@ -365,7 +372,7 @@ mod tests {
     use super::*;
     #[test]
     fn tools_are_typed_and_not_overridable() {
-        assert_eq!(tools().len(), 33);
+        assert_eq!(tools().len(), 34);
         assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());
         assert!(
             decode_workspace(

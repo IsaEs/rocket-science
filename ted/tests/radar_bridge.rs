@@ -1250,7 +1250,7 @@ fn ted_mcp_confluence_uses_typed_bridge_and_denies_unapproved_operations() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(replies.len(), 7);
-    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 33);
+    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 34);
     for r in &replies[2..5] {
         assert_eq!(r["result"]["isError"], false, "{r}");
     }
@@ -1272,4 +1272,100 @@ fn ted_mcp_confluence_uses_typed_bridge_and_denies_unapproved_operations() {
     assert!(args.contains("wiki\nlint\n--mirror="));
     assert!(args.contains("mirror with space"));
     assert!(!args.contains("push"));
+}
+
+#[test]
+fn ted_workspace_mcp_preserves_existing_claude_session_and_focus() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let cwd = tempfile::tempdir().unwrap();
+    let cfg = cwd.path().join("ted.toml");
+    let executable = toml::Value::String(fake_radar().to_string_lossy().into_owned());
+    std::fs::write(&cfg,format!("version = 1\n[radar]\nexecutable = {executable}\n[workflows]\ndirectory = \"workflows\"\n")).unwrap();
+    let state = cwd.path().join(".ted/work/DEMO-1");
+    std::fs::create_dir_all(&state).unwrap();
+    let uuid = "8bafb3ab-7ab1-4cd6-b0f4-ff10ff231234";
+    let original=serde_json::to_vec_pretty(&serde_json::json!({"key":"DEMO-1","packages":[],"sessions":[{"id":"s7","agent":"Claude","external_id":uuid,"url":"","package":"","started_at":"2026-12-20T10:00:00+03:00","note":"old note"}]})).unwrap();
+    std::fs::write(state.join("work.json"), &original).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ted"))
+        .args(["mcp", "--config"])
+        .arg(&cfg)
+        .arg("--cwd")
+        .arg(cwd.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let call = |id: u32, name: &str, arguments: serde_json::Value| serde_json::json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+    let inputs = [
+        call(
+            1,
+            "ted_workspace_focus_add",
+            serde_json::json!({"key":"DEMO-1"}),
+        ),
+        call(
+            2,
+            "ted_workspace_session_attach",
+            serde_json::json!({"key":"DEMO-1","external_id":uuid,"cwd":cwd.path(),"repo":"example","branch":"feature/DEMO-1"}),
+        ),
+        call(
+            3,
+            "ted_workspace_session_checkpoint",
+            serde_json::json!({"key":"DEMO-1","external_id":uuid,"summary":"Review ready","next_action":"Run tests"}),
+        ),
+        call(4, "ted_workspace_overview", serde_json::json!({})),
+        call(
+            5,
+            "ted_workspace_resume_info",
+            serde_json::json!({"key":"DEMO-1","id":"s7"}),
+        ),
+        call(
+            6,
+            "ted_workspace_resume",
+            serde_json::json!({"key":"DEMO-1","id":"s7","confirmed":false}),
+        ),
+        call(
+            7,
+            "ted_workspace_work_get",
+            serde_json::json!({"key":"DEMO-1"}),
+        ),
+    ];
+    {
+        let mut pipe = child.stdin.take().unwrap();
+        for i in inputs {
+            writeln!(pipe, "{i}").unwrap();
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let replies: Vec<serde_json::Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 7);
+    for (idx, r) in replies.iter().enumerate() {
+        assert_eq!(r["result"]["isError"], idx == 5, "{r}");
+    }
+    let val = |i: usize| {
+        serde_json::from_str::<serde_json::Value>(
+            replies[i]["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(val(1)["id"], "s7");
+    assert_eq!(val(3)["focus"][0], "DEMO-1");
+    assert_eq!(val(3)["focus_sessions"][0]["next_action"], "Run tests");
+    assert_eq!(val(4)["args"], serde_json::json!(["--resume", uuid]));
+    assert_eq!(val(6)["work"]["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(val(6)["work"]["sessions"][0]["note"], "old note");
+    assert_eq!(
+        std::fs::read(state.join("work.pre-workspace.json")).unwrap(),
+        original
+    );
 }

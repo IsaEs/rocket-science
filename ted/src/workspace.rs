@@ -193,6 +193,7 @@ fn overview(config: &TedConfig, state_dir: &Path) -> Result<Value> {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Overview,
+    Issues,
     Morning,
     FocusAdd {
         key: String,
@@ -279,6 +280,9 @@ pub async fn execute(
     let store = Store::new(state_dir);
     match req {
         Overview => overview(config, state_dir),
+        Issues => Ok(
+            json!({"tasks":issues::list(&RadarBridge::new(&config.radar,cwd),&config.jira).await?}),
+        ),
         Morning => {
             Ok(
                 crate::morning::collect(&RadarBridge::new(&config.radar, cwd), config, state_dir)
