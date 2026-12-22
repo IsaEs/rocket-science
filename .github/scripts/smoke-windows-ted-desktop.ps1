@@ -44,7 +44,9 @@ public static class TedWindow {
 
 $root = Join-Path ([IO.Path]::GetTempPath()) ("ted-desktop-smoke-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $root | Out-Null
-$binary = Join-Path $root 'ted.exe'
+# Unique executable name confines the hosted-runner WebView2 policy to this exact copy.
+$binaryName = 'ted-smoke-' + [Guid]::NewGuid().ToString('N') + '.exe'
+$binary = Join-Path $root $binaryName
 Copy-Item -LiteralPath $Exe -Destination $binary
 $config = Join-Path $root 'ted.toml'
 $state = Join-Path $root 'state'
@@ -146,7 +148,23 @@ function Request-Desktop([string[]] $Flags) {
 $desktop = $null
 $desktopOut = $null
 $desktopErr = $null
+$ciPolicy = $null
+$ciProfile = $null
 try {
+    # Runtime 150+ ignores WEBVIEW2_* overrides on elevated Windows runners.
+    # Use Microsoft's supported machine policy ONLY inside the disposable
+    # GitHub-hosted VM, scoped to our randomly named fixture executable.
+    # The shipped binary/config never enables a debug port. No wildcard policy.
+    # https://github.com/MicrosoftEdge/WebView2Feedback/issues/5645
+    if ($env:GITHUB_ACTIONS -eq 'true' -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted') {
+        $hklm = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+        try {
+            $ciPolicy = $hklm.CreateSubKey('SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments')
+            $ciProfile = $hklm.CreateSubKey('SOFTWARE\Policies\Microsoft\Edge\WebView2\UserDataFolder')
+            $ciPolicy.SetValue($binaryName, "--remote-debugging-port=$debugPort --remote-debugging-address=127.0.0.1", [Microsoft.Win32.RegistryValueKind]::String)
+            $ciProfile.SetValue($binaryName, (Join-Path $root 'webview'), [Microsoft.Win32.RegistryValueKind]::String)
+        } finally { $hklm.Dispose() }
+    }
     $desktop = Start-Ted @('--hidden')
     $desktopOut = $desktop.StandardOutput.ReadToEndAsync()
     $desktopErr = $desktop.StandardError.ReadToEndAsync()
@@ -212,6 +230,12 @@ finally {
             Write-Host ("TED stderr: " + $desktopErr.GetAwaiter().GetResult())
         }
         $desktop.Dispose()
+    }
+    foreach ($policy in @($ciPolicy, $ciProfile)) {
+        if ($null -ne $policy) {
+            try { $policy.DeleteValue($binaryName, $false) }
+            finally { $policy.Dispose() }
+        }
     }
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
 }

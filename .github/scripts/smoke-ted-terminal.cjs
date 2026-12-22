@@ -15,7 +15,7 @@ async function wait(fn, label) {
     try {const r=await fn();if(r)return r;}catch(e){last=e;}
     await sleep(200);
   }
-  throw new Error("Timed out: "+label+(last?" ("+last.message+")":""));
+  throw new Error("Timed out: "+label+(last?" ("+last.message+(last.cause?.code?": "+last.cause.code:"")+")":""));
 }
 async function targets() {
   return (await fetch(debug+"/json/list",{signal:AbortSignal.timeout(1500)})).json();
