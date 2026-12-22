@@ -860,38 +860,69 @@ enum ReviewCommand {
     Status { run: Option<String> },
 }
 
-/// The command dispatcher is one large future; Windows gives the main thread only
-/// 1 MiB of stack, so run it on a thread with a larger stack.
+/// The Clap tree and async dispatcher are large in debug builds. Keep BOTH
+/// off the default 1 MiB Windows main thread stack. Only the native shell
+/// itself needs to execute on the initial thread (Tauri/Wry requirement).
+fn large_stack<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    std::thread::Builder::new()
+        .name("ted-cli".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(work)?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+struct DesktopInvocation {
+    config: Option<PathBuf>,
+    cwd: PathBuf,
+    hidden: bool,
+    quit: bool,
+    keep_session: bool,
+}
+
 fn main() -> Result<()> {
     ted::errlog::install_panic_hook();
-    let command = Cli::parse().command.unwrap_or(Command::Desktop {
-        config: None,
-        cwd: PathBuf::from("."),
-        hidden: false,
-        quit: false,
-        keep_session: false,
-    });
-    // Tauri owns the main thread. Explicit CLI commands still run using the
-    // larger stack and Tokio dispatcher; help/version exit before creating any window.
-    let result = match command {
-        Command::Desktop {
-            config,
-            cwd,
-            hidden,
-            quit,
-            keep_session,
-        } => desktop::run(config, cwd, hidden, quit, keep_session),
-        command => std::thread::Builder::new()
-            .name("ted-main".into())
-            .stack_size(16 * 1024 * 1024)
-            .spawn(|| {
-                tokio::runtime::Builder::new_multi_thread()
-                    .enable_all()
-                    .build()?
-                    .block_on(run(command))
-            })?
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+    let result = match std::env::args_os().nth(1) {
+        // Double-click: do not even build the full Clap command tree.
+        None => desktop::run(None, PathBuf::from("."), false, false, false),
+        Some(first) if first == "desktop" => {
+            // Parse explicit desktop flags on the large stack, then hand only
+            // compact configuration back to the actual main thread.
+            large_stack(|| match Cli::parse().command {
+                Some(Command::Desktop {
+                    config,
+                    cwd,
+                    hidden,
+                    quit,
+                    keep_session,
+                }) => Ok(DesktopInvocation {
+                    config,
+                    cwd,
+                    hidden,
+                    quit,
+                    keep_session,
+                }),
+                _ => bail!("Expected desktop command"),
+            })
+            .and_then(|options| {
+                desktop::run(
+                    options.config,
+                    options.cwd,
+                    options.hidden,
+                    options.quit,
+                    options.keep_session,
+                )
+            })
+        }
+        // All the historical CLI paths, including --help/--version, still
+        // parse and dispatch entirely on a larger worker stack.
+        Some(_) => large_stack(|| {
+            let command = Cli::parse().command.context("Missing CLI command")?;
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?
+                .block_on(run(command))
+        }),
     };
     if let Err(error) = &result {
         ted::errlog::record_error(&error.chain().map(|e| e.to_string()).collect::<Vec<_>>());
