@@ -1,6 +1,6 @@
 // Run: node pist/ui/tests/vmoptions.cjs (pure form model regression tests).
 const assert = require('node:assert/strict');
-const vm = require('../vmoptions.js');
+const vm = require('../../ui/vmoptions.js');
 const original = '# header\r\n\r\n  -Xmx1g  \r\n-Dsample="a b"\r\n-Dsample=duplicate\n-XX:+UseG1GC\r\n-XX:MaxRAMPercentage=70\r\n--add-opens=java.base/java.lang=ALL-UNNAMED\r\n-javaagent:C:\\Program Files\\sample.jar\r\n@extra';
 const model = vm.parse(original);
 assert.equal(vm.render(model), original, 'round-trip exact original including mixed line endings');

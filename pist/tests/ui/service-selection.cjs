@@ -1,16 +1,7 @@
-// Run with CHROME_BIN=<Chromium or Chrome headless shell> node ui/tests/service-selection.cjs.
-// Real DOM, mock native commands only; no company repos/processes or network.
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
-const assert = require('node:assert/strict');
-const {spawnSync} = require('node:child_process');
-const chromium = process.env.CHROME_BIN;
-if (!chromium) throw new Error('CHROME_BIN must identify a local Chromium executable');
-const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pist-selection-ui-'));
-const ui = path.join(__dirname, '..');
-try {
-  const fixture = `
+// Actual bundled Pist UI with mocked native commands and synthetic data.
+// PIST_PLAYWRIGHT_MODULE and PIST_CHROMIUM_PATH may point to local installations.
+const runFixture = require("./browser-fixture.cjs");
+const fixture = `
 const key='DEMO-29514';
 const fixtureServices=['order','gateway','shopping'].map((name,i)=>({name,port:8010+i,jar:true}));
 const featureStatus=n=>({state:'running',profile:key,source:'feature',log_profile:'canli',branch:'feature/'+key+'-'+n,detail:''});
@@ -44,12 +35,4 @@ window.__TAURI__={core:{invoke:async(command,args)=>{
  assert(!matchesSelection(featureStatus('order'),'feature',key,null,'different-branch'),'feature branch mismatch not skipped');
  document.body.dataset.testResult='PASS';
 })().catch(e=>{document.body.dataset.testResult='FAIL';document.body.dataset.testError=e.message;});`;
-  fs.copyFileSync(path.join(ui,'app.js'),path.join(root,'app.js'));
-  fs.copyFileSync(path.join(ui,'style.css'),path.join(root,'style.css'));
-  const index=fs.readFileSync(path.join(ui,'index.html'),'utf8').replace('<script src="app.js"></script>',`<script>${fixture}</script><script src="app.js"></script><script>${test}</script>`);
-  const f=path.join(root,'index.html');fs.writeFileSync(f,index);
-  const res=spawnSync(chromium,['--headless','--disable-gpu','--disable-background-networking','--no-first-run','--no-default-browser-check',`--user-data-dir=${path.join(root,'profile')}`,'--virtual-time-budget=8000','--dump-dom',require('node:url').pathToFileURL(f).href],{encoding:'utf8',timeout:20000,maxBuffer:2*1024*1024});
-  assert.equal(res.status,0,res.stderr||String(res.error));
-  assert.ok(res.stdout.includes('data-test-result="PASS"'),res.stdout.match(/data-test-error="[^"]*"/)?.[0]||res.stdout.slice(0,1000));
-  console.log('Pist selection UI: original launch sources, genuine mismatch, version and selective batch restart PASS');
-} finally { fs.rmSync(root,{recursive:true,force:true}); }
+runFixture(fixture,test).then(()=>console.log('Pist selection UI: original launch sources, genuine mismatch, version and selective batch restart PASS')).catch(error=>{console.error(error);process.exitCode=1;});

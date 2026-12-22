@@ -148,3 +148,7 @@ kaynağı değiştirmek için `[update]` ayarı: [docs/AYARLAR.md](docs/AYARLAR.
 ## Windows exe'si
 
 `.github/workflows/build.yml` GitHub'a gönderilince `pist.exe` üretir. Pencere için WebView2 gerekir.
+
+### Arayüz regresyon testleri
+
+`pist/` klasöründen `npm ci --prefix tests/ui`, `npm exec --prefix tests/ui -- playwright install chromium --only-shell`, ardından `npm test --prefix tests/ui` çalıştırılabilir. Testler gerçek tarayıcıda yerel arayüzü sentetik Tauri cevaplarıyla sınar; şirket servislerine veya kullanıcı dosyalarına erişmez. Test bağımlılıkları uygulama paketine girmez.

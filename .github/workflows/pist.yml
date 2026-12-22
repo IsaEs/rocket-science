@@ -46,6 +46,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: pist
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci --prefix tests/ui
+      - run: npm exec --prefix tests/ui -- playwright install chromium --only-shell
+      - run: npm test --prefix tests/ui
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked

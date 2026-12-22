@@ -1,6 +1,6 @@
 // Actual bundled Pist UI, synthetic Tauri responses only: no services or user data.
 // PIST_PLAYWRIGHT_MODULE=/path/to/playwright PIST_CHROMIUM_PATH=/path/to/chromium node pist/tests/log-fold-smoke.cjs
-const { chromium } = require(process.env.PIST_PLAYWRIGHT_MODULE || "playwright");
+const { chromium } = require(process.env.PIST_PLAYWRIGHT_MODULE || "./ui/node_modules/playwright");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");

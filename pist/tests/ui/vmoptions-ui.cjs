@@ -1,16 +1,7 @@
-// Run with CHROME_BIN=<local Chromium or Chrome headless shell> node pist/ui/tests/vmoptions-ui.cjs.
-// Real UI (mock native file commands, synthetic text only); no external services.
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
-const assert = require('node:assert/strict');
-const { spawnSync } = require('node:child_process');
-const chromium = process.env.CHROME_BIN;
-if (!chromium) throw new Error('CHROME_BIN must identify a local Chromium executable');
-const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pist-vm-ui-'));
-const ui = path.join(__dirname, '..');
-try {
-  const fixture = `
+// Actual bundled Pist UI with mocked native commands and synthetic data.
+// PIST_PLAYWRIGHT_MODULE and PIST_CHROMIUM_PATH may point to local installations.
+const runFixture = require("./browser-fixture.cjs");
+const fixture = `
 const raw = '# sample\\r\\n-Xmx1g\\r\\n-Dsample="a b"\\r\\n-XX:+UseG1GC\\r\\n--add-opens=example\\r\\n-Dsample=second';
 const catalog = {services:[{name:'app',port:8080,jar:true},{name:'hidden',port:8081,jar:true},{name:'web',port:80,jar:false}],live:{},profiles:{},groups:{},hidden:['hidden'],status:{}};
 const docs = {'':{path:'C:/test/pist.toml',content:'workspace = "C:/test"',exists:true,revision:'1'},app:{path:'C:/test/custom/app.options',content:raw,exists:true,revision:'2'},hidden:{path:'C:/test/vm/hidden.vmoptions',content:'',exists:false,revision:'3'}};
@@ -61,11 +52,4 @@ window.__TAURI__={core:{invoke:async(command,args)=>{
  assert($('save').disabled&&$('saveResult').textContent.includes('unreadable fixture'),'failed read cannot overwrite');
  document.body.dataset.testResult='PASS';
 })().catch(e=>{document.body.dataset.testResult='FAIL';document.body.dataset.testError=e.message;});`;
-  for (const name of ['app.js', 'style.css', 'vmoptions.js']) fs.copyFileSync(path.join(ui,name),path.join(root,name));
-  const index=fs.readFileSync(path.join(ui,'index.html'),'utf8').replace('<script src="app.js"></script>',`<script>${fixture}</script><script src="app.js"></script><script>${test}</script>`);
-  const f=path.join(root,'index.html');fs.writeFileSync(f,index);
-  const res=spawnSync(chromium,['--headless','--disable-gpu','--disable-background-networking','--no-first-run','--no-default-browser-check',`--user-data-dir=${path.join(root,'profile')}`,'--virtual-time-budget=8000','--dump-dom',require('node:url').pathToFileURL(f).href],{encoding:'utf8',timeout:20000,maxBuffer:2*1024*1024});
-  assert.equal(res.status,0,res.stderr||String(res.error));
-  assert.ok(res.stdout.includes('data-test-result="PASS"'),res.stdout.match(/data-test-error="[^"]*"/)?.[0]||res.stdout.slice(0,1200));
-  console.log('Pist settings UI: path, VM form/raw, preservation, save/reload/validation PASS');
-} finally { fs.rmSync(root,{recursive:true,force:true}); }
+runFixture(fixture,test).then(()=>console.log('Pist settings UI: path, VM form/raw, preservation, save/reload/validation PASS')).catch(error=>{console.error(error);process.exitCode=1;});
