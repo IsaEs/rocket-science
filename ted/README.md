@@ -70,7 +70,8 @@ aşamalı genişletilir.
 
 **Çalışma kokpiti.** Günüm, İşler, Servisler ve Ayarlar üst gezinmesi;
 bütün eski ekranlar alt gezinmede kalır. Günüm'de üç manuel odak işi, son sekiz
-Jira oturumu ve deploy önbelleği, isteğe bağlı review/build kontrolü vardır.
+Jira oturumu ve deploy önbelleği, isteğe bağlı review/build kontrolü vardır. Açılışta spekülatif Jira/PR/canlı sürüm ve
+git sorguları yapılmaz; açıkça yapılandırılmış zamanlayıcılar korunur.
 TED artık PR taslağı isteyince otomatik ajan başlatmaz; eski açıkça çağrılan
 CLI ve geçmiş kayıtlar Ayarlar → Eski çalışma kayıtları altında korunur.
 

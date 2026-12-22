@@ -337,7 +337,8 @@ async fn run_inner(
     }
 
     tokio::spawn(scheduler(Arc::clone(&app)));
-    tokio::spawn(warm_up(Arc::clone(&app)));
+    // Günüm is local-first. Avoid speculative Jira/PR/live/git reads at startup;
+    // explicitly enabled scheduler/PR/deploy/Jenkins tasks retain their behavior.
     if app.config.pr_gate.has_auto_rules() {
         println!(
             "PR auto-approve checks every {} min while it is on in the UI (now {}).",
@@ -388,33 +389,6 @@ async fn run_inner(
     } else {
         Exit::Stopped
     })
-}
-
-/// Fills the read cache once at start, so the first look at a tab does not wait for radar.
-async fn warm_up(app: Arc<App>) {
-    let issues = app.cache.get("issues", false, || async {
-        let tasks = issues::list(&app.bridge(), &app.config.jira).await?;
-        Ok(json!({ "tasks": tasks }))
-    });
-    let prs = app.cache.get("prs", false, || async {
-        Ok(serde_json::to_value(
-            prs::list(&app.bridge(), &app.config.prs).await?,
-        )?)
-    });
-    let live = app.cache.get("live", false, || async {
-        app.bridge().read(ReadRequest::LiveVersions).await
-    });
-    // Failures (an unconfigured section, radar down) show up when the tab opens.
-    let compare = tokio::task::spawn_blocking({
-        let app = Arc::clone(&app);
-        move || {
-            // Parse every configured file once so the first Karşılaştır screen is instant.
-            if let Ok(excl) = app.compare_store.exclusions() {
-                let _ = compare::api::overview(&app.config.compare, &app.compare_cache, &excl);
-            }
-        }
-    });
-    let _ = tokio::join!(issues, prs, live, compare);
 }
 
 /// After a self-update restart the old process may still hold the port for a moment.
@@ -2368,11 +2342,24 @@ mod tests {
                 .unwrap(),
             Exit::Stopped
         );
-        // Immediate rebinding is not portable while old connections remain in TIME_WAIT.
+        // Graceful shutdown can leave a transient connect/backlog race on macOS.
+        // Require the listener to stop accepting within a bounded interval, rather
+        // than failing on the first possible handshake.
+        let stopped = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await;
         assert!(
-            tokio::net::TcpStream::connect(("127.0.0.1", port))
-                .await
-                .is_err()
+            stopped.is_ok(),
+            "desktop listener still accepting after shutdown"
         );
     }
 }
