@@ -68,7 +68,14 @@ header { border-bottom: 1px solid var(--line); }
 #toBottom { position: absolute; right: 28px; bottom: 14px; }
 #log { flex: 1; overflow: auto; padding: 4px 16px 12px; font: 12px/1.6 ui-monospace, "Cascadia Mono", Consolas, monospace; white-space: pre-wrap; word-break: break-word; }
 #log b { color: var(--accent); font-weight: 500; cursor: pointer; }
-#log .frame { opacity: .45; }
+#log .frame-group { margin: 1px 0; }
+#log .frame-group summary { width: fit-content; max-width: 100%; padding: 1px 8px; color: var(--muted); background: var(--bg); border: 1px solid transparent; border-radius: 5px; cursor: pointer; }
+#log .frame-group summary:hover, #log .frame-group summary:focus-visible { border-color: var(--accent); color: var(--accent); }
+#log .frame-group[open] summary { background: var(--accent-soft); color: var(--accent); }
+#log .frame-lines { border-left: 2px solid var(--line); padding-left: 7px; }
+#logs .bar { flex-wrap: wrap; }
+.copy-buffer { position: fixed; left: -9999px; top: 0; }
+
 #log .cause { font-weight: 700; }
 #log .ERROR, #log .FATAL { color: var(--bad); }
 #log .WARN { color: var(--warn); }
@@ -110,3 +117,13 @@ dialog .actions { display: flex; gap: 8px; justify-content: flex-end; align-item
 
 .tip { position: fixed; z-index: 10; max-width: 380px; display: flex; flex-direction: column; gap: 3px; padding: 8px 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 6px 20px rgb(0 0 0 / 18%); pointer-events: none; }
 .tip .sub { font-size: 12px; }
+
+#settingsFileInfo { overflow-wrap: anywhere; margin: 4px 0 0; }
+#settingsFileInfo code { color: var(--text); font-size: 11px; }
+#form .vm-option { display: grid; grid-template-columns: 2.5em minmax(0, 1fr) auto; gap: 8px; align-items: center; padding: 7px 8px; margin: 4px 0; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+#form .vm-index, #form .vm-note > span { color: var(--muted); text-align: right; font: 12px ui-monospace, Consolas, monospace; }
+#form .vm-note { display: grid; grid-template-columns: 2.5em minmax(0, 1fr); gap: 10px; padding: 3px 8px; color: var(--muted); overflow-wrap: anywhere; }
+#form .vm-note code { white-space: pre-wrap; }
+#form .vm-inputs { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 4px; }
+#form .vm-inputs input, #form .vm-inputs select { flex: 1 1 12em; min-width: 0; font: 12px/1.5 ui-monospace, Consolas, monospace; }
+#form .vm-inputs > :only-child { flex-basis: 100%; }

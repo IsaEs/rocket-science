@@ -124,8 +124,15 @@ fn tag_is_live_and_worktree_is_feature() {
     std::env::set_var("PIST_HOME", root.join("home"));
     std::env::set_var("LIVE_VERSIONS_FILE", root.join("home/live.toml"));
     let port = free_port();
+    let shopping_port = free_port();
+    assert_ne!(port, shopping_port);
+    let shopping_repo = root.join("work/repos/shopping");
+    fs::create_dir_all(&shopping_repo).unwrap();
+    git_in(&shopping_repo, &["init", "-q", "-b", "main"]);
+    commit(&shopping_repo, "ShoppingLive");
+    git_in(&shopping_repo, &["tag", "v1"]);
     let config = Config::parse(&format!(
-        "workspace = '{}'\n[services.app]\nport = {port}\nbuild = '{BUILD}'\n",
+        "workspace = '{}'\n[services.app]\nport = {port}\nbuild = '{BUILD}'\n[services.shopping]\nport = {shopping_port}\nbuild = '{BUILD}'\n",
         root.join("work").display(),
     ))
     .unwrap();
@@ -140,6 +147,7 @@ fn tag_is_live_and_worktree_is_feature() {
 
     let mut state = State::default();
     state.live.insert("app".into(), "v1".into());
+    state.live.insert("shopping".into(), "v1".into());
     state
         .profiles
         .entry("PROJ-1".into())
@@ -219,6 +227,28 @@ fn tag_is_live_and_worktree_is_feature() {
     wait_output(&runner, "Feature from-vmoptions");
     wait_for(&runner, Phase::Running);
     wait_output(&runner, "com.acme.FeatureException: broken");
+    // Actual reproduction: leave the feature process running while starting a
+    // second service from Canlı. Redirect its logs without relabeling/restarting it.
+    runner
+        .start(config.clone(), &state, config::LIVE_PROFILE, "shopping")
+        .unwrap();
+    wait_output(&runner, "ShoppingLive");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while runner.statuses()["shopping"].state != Phase::Running {
+        assert!(runner.statuses()["shopping"].state != Phase::Failed && Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(50));
+    }
+    let mixed = runner.statuses();
+    assert_eq!(mixed["app"].state, Phase::Running);
+    assert_eq!(mixed["app"].source, Source::Feature);
+    assert_eq!(mixed["app"].profile, "PROJ-1");
+    assert_eq!(mixed["app"].branch.as_deref(), Some("feature/PROJ-1-cart"));
+    assert_eq!(mixed["app"].log_profile, config::LIVE_PROFILE);
+    assert_eq!(mixed["shopping"].source, Source::Live);
+    assert_eq!(mixed["shopping"].version.as_deref(), Some("v1"));
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
+    runner.stop("shopping");
+    wait_closed(shopping_port);
     runner.stop("app");
     wait_closed(port);
     assert_eq!(runner.statuses()["app"].state, Phase::Stopped);

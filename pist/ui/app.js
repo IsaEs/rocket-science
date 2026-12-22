@@ -40,13 +40,19 @@ function members() {
   return profile === LIVE ? Object.fromEntries(data.services.map((s) => [s.name, "live"])) : {};
 }
 
-async function save(services) {
-  await call("save_profile", { name: profile, services });
+async function save(services, targetProfile = profile) {
+  await call("save_profile", { name: targetProfile, services });
   await refresh();
   await loadTrees();
 }
 
 const busy = (status) => status && ["preparing", "starting", "running"].includes(status.state);
+// status.profile is the immutable launch source, not the current log destination.
+function matchesSelection(status, source, targetProfile, version, branch) {
+  if (!busy(status) || status.source !== source) return false;
+  if (source === "live") return (status.version || "") === (version || "");
+  return status.profile === targetProfile && (!branch || !status.branch || status.branch === branch);
+}
 const isHidden = (name) => data.hidden.includes(name);
 // "off": feature profilinde işareti elle kaldırılmış.
 const inProfile = (set, name) => name in set && set[name] !== "off";
@@ -58,6 +64,7 @@ const selected = () => data.services.map((s) => s.name).filter((name) => inProfi
 
 function row(service) {
   const { name } = service;
+  const targetProfile = profile;
   const set = members();
   const included = inProfile(set, name);
   const source = included ? set[name] : "live";
@@ -70,13 +77,13 @@ function row(service) {
     if (check.checked) next[name] = profile !== LIVE && trees[name]?.found ? "feature" : "live";
     else if (profile === LIVE) delete next[name];
     else next[name] = "off";
-    save(next);
+    save(next, targetProfile);
   };
 
   const feature = included && source === "feature";
   const tree = feature ? trees[name] : undefined;
   const runsFeature = busy(status) && status.source === "feature";
-  const branch = runsFeature ? status.branch : tree?.found ? tree.branch : undefined;
+  const branch = tree?.found ? tree.branch : undefined;
 
   // Canlı profilde düğme sürümü seçtirir, feature profilinde Canlı/Feature değiştirir.
   const live = version || "repodaki hal";
@@ -86,44 +93,44 @@ function row(service) {
     title: profile === LIVE ? `${live} (sürüm seçmek için tıkla)` : `${source === "feature" ? branch || "Feature" : live} (Canlı / Feature değiştir)`,
   });
   pick.onclick = async () => {
-    if (profile === LIVE) return openVersions(name);
-    await save({ ...members(), [name]: source === "feature" ? "live" : "feature" });
-    // Çalışıyorsa yeni kaynaktan aynı portta yeniden başlat.
-    if (busy(status)) await call("start", { profile, service: name });
+    if (targetProfile === LIVE) return openVersions(name);
+    await save({ ...members(), [name]: source === "feature" ? "live" : "feature" }, targetProfile);
+    // Çalışıyorsa yeni kaynaktan aynı portta yeniden başlat. Profil değişse bile
+    // tıklamanın ait olduğu işi kullan.
+    if (busy(status)) await call("start", { profile: targetProfile, service: name });
   };
 
   const missing = tree && !tree.found && !busy(status);
 
   // Çalışan kaynak, bu profilin istediğinden farklıysa (ör. Canlı'da başka bir feature) açıkça yazılır.
-  const wanted = feature ? `feature:${profile}` : `live:${version || ""}`;
-  const actual = runsFeature ? `feature:${status.profile}` : `live:${status?.version || ""}`;
-  const other = busy(status) && actual !== wanted;
+  const other = busy(status) && !matchesSelection(status, feature ? "feature" : "live", targetProfile, version, branch);
 
   let detail = status ? STATE[status.state] : "kapalı";
-  if (busy(status) && !runsFeature) detail += ` · ${status.version || "repodaki hal"}`;
+  if (busy(status)) detail += ` · ${runsFeature ? status.branch || "feature" : status.version || "repodaki hal"}`;
   if (status?.detail) detail += ` · ${status.detail}`;
   if (other) detail += " · seçimden farklı (↻ seçimle başlatır)";
   if (missing) detail = `worktree yok: ${tree.dir}`;
   // Hangi feature'ın çalıştığı ayrı etiketle gösterilir.
+  const logContext = status?.log_profile && status.log_profile !== status.profile ? ` · Log bağlamı: ${status.log_profile}` : "";
   const badge = runsFeature
-    ? el("span", { className: "badge", textContent: status.profile, title: `${status.profile} feature'ı çalışıyor` })
-    : "";
+    ? el("span", { className: "badge", textContent: status.profile, title: `${status.profile} feature'ı çalışıyor${logContext}` })
+    : busy(status) ? el("span", { className: "badge", textContent: "Canlı", title: `Canlı kaynak çalışıyor${logContext}` }) : "";
 
   const action = el("button", { textContent: missing ? "Worktree aç" : busy(status) ? "Durdur" : "Başlat" });
   action.onclick = async () => {
     if (missing) {
       action.disabled = true;
       action.textContent = "açılıyor…";
-      await call("prepare_worktree", { profile, service: name }).catch(() => {});
+      await call("prepare_worktree", { profile: targetProfile, service: name }).catch(() => {});
       render(); // başarısızsa düğme geri gelsin
       return loadTrees();
     }
-    await call(busy(status) ? "stop" : "start", busy(status) ? { service: name } : { profile, service: name });
+    await call(busy(status) ? "stop" : "start", busy(status) ? { service: name } : { profile: targetProfile, service: name });
     refresh();
   };
   const restart = el("button", { textContent: "↻", title: other ? "Bu profilin seçimiyle yeniden başlat" : "Yeniden başlat", ariaLabel: `${name} yeniden başlat`, hidden: !busy(status) });
   restart.onclick = async () => {
-    await call("start", { profile, service: name });
+    await call("start", { profile: targetProfile, service: name });
     refresh();
   };
 
@@ -133,7 +140,7 @@ function row(service) {
     free = el("button", { className: "danger", textContent: "Portu boşalt", title: `Kapatılacak: ${who}` });
     free.onclick = async () => {
       if (!confirm(`${service.port} portunu tutan süreç kapatılsın mı?\n${who}`)) return;
-      await call("free_port_and_start", { profile, service: name });
+      await call("free_port_and_start", { profile: targetProfile, service: name });
       refresh();
     };
   }
@@ -155,11 +162,15 @@ function row(service) {
 }
 
 async function startMany(names) {
+  const targetProfile = profile;
+  const selection = {...members()};
+  const branches = {...trees};
+  const versions = {...data.live};
   for (const name of names) {
     const status = data.status[name];
-    const source = members()[name] === "feature" ? "feature" : "live";
-    if (busy(status) && status.source === source && (source === "live" || status.profile === profile)) continue;
-    await call("start", { profile, service: name }).catch(() => {});
+    const source = selection[name] === "feature" ? "feature" : "live";
+    if (matchesSelection(status, source, targetProfile, versions[name], branches[name]?.branch)) continue;
+    await call("start", { profile: targetProfile, service: name }).catch(() => {});
   }
   refresh();
 }
@@ -330,18 +341,100 @@ function visible(line) {
   return !text || line.text.toLowerCase().includes(text);
 }
 
-// Framework satırları soluk kalır ki kendi kodun ve "Caused by" göze çarpsın.
+// Framework satırları aynı servisin kesintisiz blokları olarak katlanır;
+// kendi kodumuz, hata başlığı ve "Caused by" daima ayrı satır kalır.
 const FRAME = /^\s+(at (java\.|javax\.|jakarta\.|jdk\.|sun\.|org\.springframework|org\.apache|org\.hibernate)|\.\.\. \d+ )/;
+const LOG_RENDER_LIMIT = 3000;
+let displayedLogCount = 0;
+const expandedFrames = new Set(); // seq: filtre değişince açılmış satırları hatırla
 const logLine = (line) =>
-  el("div", { className: `${line.level} ${FRAME.test(line.text) ? "frame" : ""} ${line.text.startsWith("Caused by") ? "cause" : ""}` },
+  el("div", { className: `log-line ${line.level} ${FRAME.test(line.text) ? "frame" : ""} ${line.text.startsWith("Caused by") ? "cause" : ""}` },
     el("b", { textContent: `${line.service} ` }), line.text);
+
+function frameLabel(group) {
+  const body = group.lastElementChild;
+  group.firstElementChild.textContent = `⋯ ${body.childElementCount} framework satırı · ${group.dataset.service}`;
+}
+
+function frameGroup(line) {
+  const group = el("details", { className: "frame-group", open: expandedFrames.has(line.seq) },
+    el("summary", { title: "Framework satırlarını göster / gizle" }),
+    el("div", { className: "frame-lines" }));
+  group.dataset.service = line.service;
+  group.addEventListener("toggle", () => {
+    if (!group.isConnected) return;
+    for (const row of group.lastElementChild.children) {
+      const seq = Number(row.dataset.seq);
+      if (group.open) expandedFrames.add(seq);
+      else expandedFrames.delete(seq);
+    }
+  });
+  return group;
+}
+
+function appendLogRows(log, added) {
+  // Arama eşleşmeleri her zaman doğrudan görünür: kullanıcı bir eşleşmeyi
+  // incelemek için gizli grubun nerede olduğunu tahmin etmek zorunda kalmaz.
+  const searching = Boolean($("search").value);
+  const fragment = document.createDocumentFragment();
+  let tail = log.lastElementChild;
+  for (const line of added) {
+    const row = logLine(line);
+    row.dataset.seq = line.seq;
+    if (FRAME.test(line.text) && !searching) {
+      if (!tail?.matches(".frame-group") || tail.dataset.service !== line.service || Number(tail.dataset.lastSeq) + 1 !== line.seq) {
+        tail = frameGroup(line);
+        fragment.append(tail);
+      }
+      const alreadyExpanded = expandedFrames.has(line.seq);
+      tail.lastElementChild.append(row);
+      tail.dataset.lastSeq = line.seq;
+      if (alreadyExpanded) tail.open = true;
+      if (tail.open) expandedFrames.add(line.seq);
+      frameLabel(tail);
+    } else {
+      fragment.append(row);
+      tail = row;
+    }
+    displayedLogCount++;
+  }
+  log.append(fragment);
+}
 
 function draw(added, reset) {
   const log = $("log");
   const atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
-  if (reset) log.replaceChildren();
-  log.append(...added.filter(visible).map(logLine));
-  while (log.childElementCount > 3000) log.firstChild.remove();
+  if (reset) {
+    // Capture even a just-clicked group whose native toggle event hasn't fired yet.
+    for (const group of log.querySelectorAll(".frame-group")) {
+      for (const row of group.lastElementChild.children) {
+        const seq = Number(row.dataset.seq);
+        if (group.open) expandedFrames.add(seq);
+        else expandedFrames.delete(seq);
+      }
+    }
+    log.replaceChildren();
+    displayedLogCount = 0;
+  }
+  // A large polling batch need not allocate thousands of soon-to-be-trimmed rows.
+  appendLogRows(log, added.filter(visible).slice(-LOG_RENDER_LIMIT));
+
+  // Limit RAW rows, not folded DOM groups. If the oldest group straddles the
+  // limit, trim its oldest rows and update its count rather than losing the group.
+  const oldestSeq = lines[0]?.seq ?? Infinity;
+  while (log.firstElementChild) {
+    const first = log.firstElementChild;
+    const group = first.matches(".frame-group");
+    const row = group ? first.lastElementChild.firstElementChild : first;
+    if (displayedLogCount <= LOG_RENDER_LIMIT && Number(row.dataset.seq) >= oldestSeq) break;
+    row.remove();
+    displayedLogCount--;
+    if (group) {
+      if (first.lastElementChild.childElementCount) frameLabel(first);
+      else first.remove();
+    }
+  }
+  for (const seq of expandedFrames) if (seq < oldestSeq) expandedFrames.delete(seq);
   if (atEnd || reset) log.scrollTop = log.scrollHeight;
 }
 
@@ -396,6 +489,29 @@ $("errorsOnly").onclick = () => {
   draw(lines, true);
 };
 $("clear").onclick = () => { lines = []; draw(lines, true); };
+$("copyLogs").onclick = async () => {
+  // The DOM contains all rendered raw rows, even when folded; exclude labels.
+  const text = Array.from($("log").querySelectorAll(".log-line"), (row) => row.textContent).join("\n");
+  if (!text) return;
+  const button = $("copyLogs");
+  try {
+    if (!navigator.clipboard) throw new Error("Clipboard unavailable");
+    await navigator.clipboard.writeText(text);
+  } catch {
+    // Some embedded WebViews do not expose Clipboard API; keep the fallback
+    // scoped to this user click and restore focus after selecting the copy buffer.
+    const buffer = el("textarea", { value: text, readOnly: true, className: "copy-buffer", ariaLabel: "Kopyalanacak loglar" });
+    document.body.append(buffer);
+    buffer.select();
+    let copied = false;
+    try { copied = document.execCommand("copy"); }
+    catch { /* show a normal failure message below */ }
+    finally { buffer.remove(); button.focus(); }
+    if (!copied) return banner("Loglar kopyalanamadı. Satırları açıp seçerek kopyalayabilirsiniz.");
+  }
+  button.textContent = "Kopyalandı";
+  setTimeout(() => { button.textContent = "Kopyala"; }, 1500);
+};
 
 $("newProfile").onsubmit = async (event) => {
   event.preventDefault();
@@ -561,7 +677,35 @@ const FIELDS = {
   ],
 };
 let formValues = null; // form açıkken pist.toml'un değerleri
-const isForm = () => !$("target").value && localStorage.getItem("settingsView") !== "file";
+let vmModel = null;
+let settingsDocument = null;
+let settingsTarget = "";
+let fileText = ""; // Raw bytes decoded by backend; textarea itself normalizes CRLF.
+let settingsDirty = false;
+let settingsBusy = false;
+const settingsViewKey = () => $("target").value ? "vmoptionsView" : "settingsView";
+const isForm = () => localStorage.getItem(settingsViewKey()) !== "file";
+const markSettingsDirty = () => { settingsDirty = true; $("saveResult").textContent = "Kaydedilmemiş değişiklikler"; };
+function setFile(text) { fileText = text; $("content").value = text; }
+function currentFile() { return PistVmOptions.rawEdit(fileText, $("content").value); }
+function showFileInfo() {
+  $("settingsFileInfo").replaceChildren(...(settingsDocument ? [el("code", { textContent: settingsDocument.path }),
+    settingsDocument.exists ? " · Yerel dosya" : " · Dosya yok; Kaydet oluşturur"] : []));
+}
+function setSettingsBusy(on) {
+  settingsBusy = on;
+  for (const id of ["target", "reloadSettings", "viewForm", "viewFile"]) $(id).disabled = on;
+  $("save").disabled = on || !settingsDocument;
+  $("scan").hidden = Boolean($("target").value);
+  $("scan").disabled = on || !settingsDocument;
+  $("form").inert = on;
+  $("content").disabled = on || !settingsDocument;
+}
+$("content").addEventListener("input", markSettingsDirty);
+$("form").addEventListener("input", markSettingsDirty);
+$("form").addEventListener("change", markSettingsDirty);
+$("form").addEventListener("click", (e) => { if (e.target.closest("button")) markSettingsDirty(); });
+const discardSettings = () => !settingsDirty || confirm("Kaydedilmemiş ayar değişiklikleri var. Kaydetmeden devam edilsin mi?");
 
 /** Boş alan anahtarı siler. */
 function setValue(object, key, value) {
@@ -637,85 +781,119 @@ function drawForm(opened = []) {
 
 /** Formdaki değerleri dosya metnine işler. Boş bölümler ([worktree] gibi) yazılmaz. */
 async function formToFile() {
-  if (!formValues) return;
+  if (vmModel) { setFile(PistVmOptions.render(vmModel)); return; }
+  if (!formValues) { setFile(currentFile()); return; }
   for (const key of ["worktree", "versions", "services", "libs"]) setValue(formValues, key, formValues[key]);
-  $("content").value = await invoke("settings_apply", { content: $("content").value, values: formValues });
+  setFile(await invoke("settings_apply", { content: currentFile(), values: formValues }));
 }
 
 async function showView() {
-  const form = isForm();
-  $("views").hidden = Boolean($("target").value);
+  const form = !!settingsDocument && isForm();
+  $("views").hidden = !settingsDocument;
   $("viewForm").ariaPressed = String(form);
   $("viewFile").ariaPressed = String(!form);
+  vmModel = null;
+  formValues = null;
   if (form) {
     try {
-      formValues = await invoke("settings_values", { content: $("content").value });
-      drawForm();
+      if (settingsTarget) {
+        vmModel = PistVmOptions.parse(currentFile());
+        PistVmOptions.draw($("form"), vmModel, el, markSettingsDirty);
+      } else {
+        formValues = await invoke("settings_values", { content: currentFile() });
+        drawForm();
+      }
     } catch (e) {
       // Dosya bozuksa önce dosyada düzeltilsin.
       formValues = null;
-      localStorage.setItem("settingsView", "file");
+      vmModel = null;
+      localStorage.setItem(settingsViewKey(), "file");
       $("saveResult").textContent = `${e} · Dosya görünümünde düzelt.`;
       return showView();
     }
-  } else {
-    formValues = null;
   }
   $("form").hidden = !form;
   $("content").hidden = form;
 }
 
 async function switchView(view) {
+  if (settingsBusy || !settingsDocument || (view === "form") === isForm()) return;
+  setSettingsBusy(true);
   try {
-    if (view === "file") await formToFile();
-    localStorage.setItem("settingsView", view);
-    $("saveResult").textContent = "";
+    await formToFile();
+    localStorage.setItem(settingsViewKey(), view);
     await showView();
   } catch (e) {
     $("saveResult").textContent = String(e);
+  } finally {
+    setSettingsBusy(false);
   }
 }
 $("viewForm").onclick = () => switchView("form");
 $("viewFile").onclick = () => switchView("file");
 
 async function loadFile() {
+  settingsTarget = $("target").value;
+  settingsDocument = null;
+  settingsDirty = false;
+  vmModel = null;
+  formValues = null;
   $("saveResult").textContent = "";
+  setSettingsBusy(true);
   try {
-    $("content").value = await invoke("read_settings", { target: $("target").value });
+    settingsDocument = await invoke("read_settings", { target: settingsTarget });
+    setFile(settingsDocument.content);
   } catch (e) {
-    $("content").value = "";
+    setFile("");
     $("saveResult").textContent = String(e);
   }
-  await showView();
+  showFileInfo();
+  try { await showView(); } finally { setSettingsBusy(false); }
 }
 $("openSettings").onclick = () => {
   $("target").replaceChildren(el("option", { value: "", textContent: "pist.toml (servisler ve env)" }),
-    ...data.services.filter((s) => s.jar && !isHidden(s.name)).map((s) =>
+    ...data.services.filter((s) => s.jar).map((s) =>
       el("option", { value: s.name, textContent: `${s.name}.vmoptions` })));
   $("settings").showModal();
   loadFile();
 };
-$("target").onchange = loadFile;
+$("target").onchange = () => {
+  if (!discardSettings()) { $("target").value = settingsTarget; return; }
+  loadFile();
+};
+$("reloadSettings").onclick = () => { if (!settingsBusy && discardSettings()) loadFile(); };
+$("settings").addEventListener("cancel", (e) => { if (settingsBusy || !discardSettings()) e.preventDefault(); });
+$("settings").querySelector('form[method="dialog"]').addEventListener("submit", (e) => { if (settingsBusy || !discardSettings()) e.preventDefault(); });
 $("save").onclick = async () => {
+  if (settingsBusy || !settingsDocument) return;
+  setSettingsBusy(true);
   try {
     await formToFile();
-    await invoke("save_settings", { target: $("target").value, content: $("content").value });
-    $("saveResult").textContent = "Kaydedildi";
+    settingsDocument = await invoke("save_settings", { target: settingsTarget, revision: settingsDocument.revision, content: currentFile() });
+    setFile(settingsDocument.content);
+    settingsDirty = false;
+    showFileInfo();
+    $("saveResult").textContent = settingsTarget ? "Kaydedildi · Sonraki başlatmada etkin" : "Kaydedildi";
     refresh();
   } catch (e) {
     $("saveResult").textContent = String(e);
+  } finally {
+    setSettingsBusy(false);
   }
 };
 $("scan").onclick = async () => {
-  if ($("target").value) return ($("saveResult").textContent = "Tarama pist.toml için.");
+  if (settingsBusy || !settingsDocument || settingsTarget) return;
+  setSettingsBusy(true);
   try {
     await formToFile();
-    const next = await invoke("scan_repos", { content: $("content").value });
-    if (next) $("content").value = next;
+    const next = await invoke("scan_repos", { content: currentFile() });
+    if (next) { setFile(next); settingsDirty = true; }
     if (formValues) await showView();
     $("saveResult").textContent = next ? "Eklendi. Portları kontrol edip Kaydet'e bas." : "Yeni repo bulunamadı.";
   } catch (e) {
     $("saveResult").textContent = String(e);
+  } finally {
+    setSettingsBusy(false);
   }
 };
 

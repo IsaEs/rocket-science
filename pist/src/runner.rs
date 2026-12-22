@@ -217,7 +217,10 @@ pub enum Phase {
 
 #[derive(Clone, Serialize)]
 pub struct Status {
+    /// Başlatma anındaki profil: çalışan sürecin kaynağıdır, değiştirilemez.
     pub profile: String,
+    /// Logların yönlendirildiği test bağlamı; çalışan kaynakla aynı olmak zorunda değil.
+    pub log_profile: String,
     pub source: Source,
     pub version: Option<String>,
     pub port: u16,
@@ -298,13 +301,22 @@ impl Runner {
     /// Aktif profil değişince çalışan servislerin logları da o profile yazılır;
     /// böylece `pist errors <profil>` test sırasındaki tüm servisleri görür.
     fn activate(&self, profile: &str) -> io::Result<()> {
+        self.activate_with(profile, create_log)
+    }
+
+    fn activate_with(
+        &self,
+        profile: &str,
+        mut open_log: impl FnMut(&str, &str) -> io::Result<File>,
+    ) -> io::Result<()> {
         for (id, slot) in lock(&self.slots).iter_mut() {
-            if slot.pid.is_none() || slot.status.profile == profile {
+            if slot.pid.is_none() || slot.status.log_profile == profile {
                 continue;
             }
             if let Some(sink) = &slot.sink {
-                lock(sink).file = create_log(profile, id)?;
-                slot.status.profile = profile.to_string();
+                lock(sink).file = open_log(profile, id)?;
+                // Log bağlamı değişse de başlatılan feature/canlı kaynak değişmez.
+                slot.status.log_profile = profile.to_string();
             }
         }
         Ok(())
@@ -332,6 +344,7 @@ impl Runner {
             let mut slots = lock(&self.slots);
             let status = Status {
                 profile: profile.to_string(),
+                log_profile: profile.to_string(),
                 source,
                 version: version.clone(),
                 port,
@@ -350,6 +363,9 @@ impl Runner {
             slot.generation += 1;
             slot.port = port;
             slot.status = status;
+            // Eski süreç kendi Arc<Sink>'ini tutuyor. Yeni generation'a ait olmayan
+            // bir log sink'i başka profil başlarken yanlışlıkla yönlendirilmesin.
+            slot.sink = None;
             if let Some(pid) = slot.pid {
                 kill_tree(pid, false);
             }
@@ -456,7 +472,14 @@ impl Runner {
             ))),
             Err(e) => return self.set(&job, Phase::Failed, &e.to_string()),
         };
-        if let Some(slot) = lock(&self.slots).get_mut(&job.service) {
+        {
+            let mut slots = lock(&self.slots);
+            let Some(slot) = slots
+                .get_mut(&job.service)
+                .filter(|s| s.generation == job.generation)
+            else {
+                return;
+            };
             slot.sink = Some(sink.clone());
         }
         match self.launch(&job, &sink) {
@@ -825,6 +848,93 @@ mod tests {
             .unwrap()
             .ends_with("new.jar"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn changing_log_context_does_not_relabel_running_feature_sources() {
+        use super::*;
+        let root = std::env::temp_dir().join(format!("pist-log-context-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let runner = Runner::default();
+        // Two services from the Jira feature and shopping from live. Use only
+        // dummy PIDs and isolated log files; no real processes are touched.
+        for (id, launch, source, version, branch) in [
+            (
+                "order",
+                "DEMO-29514",
+                Source::Feature,
+                None,
+                Some("feature/DEMO-29514-order"),
+            ),
+            (
+                "gateway",
+                "DEMO-29514",
+                Source::Feature,
+                None,
+                Some("feature/DEMO-29514-gateway"),
+            ),
+            ("shopping", "canli", Source::Live, Some("v1"), None),
+        ] {
+            let initial = File::create(root.join(format!("{id}-initial.log"))).unwrap();
+            lock(&runner.slots).insert(
+                id.into(),
+                Slot {
+                    generation: 1,
+                    pid: Some(1),
+                    port: 0,
+                    status: Status {
+                        profile: launch.into(),
+                        log_profile: launch.into(),
+                        source,
+                        version: version.map(str::to_string),
+                        port: 0,
+                        branch: branch.map(str::to_string),
+                        state: Phase::Running,
+                        detail: String::new(),
+                        blocked_by: vec![],
+                    },
+                    sink: Some(Arc::new(Mutex::new(Sink::new(
+                        initial,
+                        id,
+                        runner.buffer.clone(),
+                        false,
+                    )))),
+                },
+            );
+        }
+        let mut rotations = 0;
+        let mut open_log = |profile: &str, service: &str| {
+            rotations += 1;
+            File::create(root.join(format!("{profile}-{service}.log")))
+        };
+        // Starting shopping from Canlı moves the log context, not the other processes.
+        runner.activate_with("canli", &mut open_log).unwrap();
+        let status = runner.statuses();
+        assert_eq!(status["order"].profile, "DEMO-29514");
+        assert_eq!(status["gateway"].profile, "DEMO-29514");
+        assert_eq!(status["order"].source, Source::Feature);
+        assert_eq!(
+            status["order"].branch.as_deref(),
+            Some("feature/DEMO-29514-order")
+        );
+        assert_eq!(status["order"].log_profile, "canli");
+        assert_eq!(status["shopping"].profile, "canli");
+        assert_eq!(status["shopping"].version.as_deref(), Some("v1"));
+        lock(lock(&runner.slots)["order"].sink.as_ref().unwrap()).write(b"synthetic order log\n");
+        assert_eq!(
+            fs::read_to_string(root.join("canli-order.log")).unwrap(),
+            "synthetic order log\n"
+        );
+        // Repeating a context is idempotent. Switching again keeps real sources.
+        runner.activate_with("canli", &mut open_log).unwrap();
+        runner.activate_with("DEMO-29514", &mut open_log).unwrap();
+        assert_eq!(rotations, 5);
+        let status = runner.statuses();
+        assert_eq!(status["shopping"].profile, "canli");
+        assert_eq!(status["shopping"].log_profile, "DEMO-29514");
+        assert_eq!(status["order"].profile, "DEMO-29514");
+        drop(runner); // release open files before Windows removes the fixture directory
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

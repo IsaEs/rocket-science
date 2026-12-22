@@ -27,6 +27,14 @@ Bütün ayarlar, örnekleriyle: **[docs/AYARLAR.md](docs/AYARLAR.md)**.
    Worktree yoksa satırdaki **Worktree aç** (veya `pist worktree PROJ-123 <servis>`) açar;
    elle açtıklarını da bulur.
 
+## Loglar
+
+Framework stack trace satırları aynı servisin kesintisiz bloklarında `⋯ N framework satırı`
+olarak katlanır; hata başlığı, uygulama kodu ve kök neden görünür kalır. Bloğa tıklayarak
+veya klavyeyle açıp kapatabilirsin. Arama eşleşen satırları doğrudan gösterir. **Kopyala**,
+katlanmış blokların içeriği dahil son 3000 görüntülenen (filtreye uyan) satırı panoya alır;
+diskteki log dosyasını değiştirmez.
+
 ## Canlı ve feature
 
 - **Canlı, sürüm seçilmemiş:** ana klon diskte nasılsa (commit'lenmemiş değişiklikler ve yerel
@@ -82,7 +90,8 @@ profil, grup veya log klasörlerinde geçen servisler (eski ya da yanlış ad; b
 varsa adı yazılır). Aynı porta iki servis zaten pist.toml okunurken reddedilir.
 
 Canlı profilin adı `canli`: `pist errors canli`.
-Bir feature profilinde servis başlatınca, o an çalışan diğer servislerin logları da o profile yazılır.
+Bir profilde servis başlatınca, o an çalışan diğer servislerin logları da o profile yazılır.
+Bu yalnızca log bağlamını (`log_profile`) değiştirir; `pist status --json` içindeki `profile`, `source`, `branch` ve `version` çalışan sürecin başlatıldığı kaynağı göstermeye devam eder.
 
 ## Yapay zekaya
 
@@ -119,7 +128,7 @@ içinde çalışır ve istemci kapanınca durdurulur.
   sonraki başlatmada "port dolu" görürsün.
 - Test ortamına bağlı servisler, Kafka testi yapmasan da oradaki mesajları tüketebilir.
 - `errors`, `show`, `logs` çıktısında şifre ve token kalıpları maskelenir; her sırrı yakalayamaz.
-  Diskteki loglar ve penceredeki log akışı maskesizdir.
+  Diskteki loglar, penceredeki log akışı ve **Kopyala** ile panoya alınan loglar maskesizdir.
 - JSON biçimli loglar ayrıştırılmaz. Tarayıcı konsolundaki frontend hataları yakalanmaz.
 - Windows'ta `npm` yerine `npm.cmd` yaz.
 
@@ -139,3 +148,7 @@ kaynağı değiştirmek için `[update]` ayarı: [docs/AYARLAR.md](docs/AYARLAR.
 ## Windows exe'si
 
 `.github/workflows/build.yml` GitHub'a gönderilince `pist.exe` üretir. Pencere için WebView2 gerekir.
+
+### Arayüz regresyon testleri
+
+`pist/` klasöründen `npm ci --prefix tests/ui`, `npm exec --prefix tests/ui -- playwright install chromium --only-shell`, ardından `npm test --prefix tests/ui` çalıştırılabilir. Testler gerçek tarayıcıda yerel arayüzü sentetik Tauri cevaplarıyla sınar; şirket servislerine veya kullanıcı dosyalarına erişmez. Test bağımlılıkları uygulama paketine girmez.
