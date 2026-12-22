@@ -284,12 +284,17 @@ mod tests {
         use std::collections::{BTreeMap, BTreeSet};
         // The compiler checks the catalog's shape; these checks check its actual
         // TOML examples and keys against Rust's parser and checked-in template.
-        let guide = include_str!("../ui/src/config-guide.ts");
+        // Git's Windows checkout may use CRLF. Parse syntax, not the
+        // checkout's line ending convention. Exercise CRLF even on macOS.
+        let guide = include_str!("../ui/src/config-guide.ts")
+            .replace("\r\n", "\n")
+            .replace('\n', "\r\n")
+            .replace("\r\n", "\n");
         let header = regex::Regex::new(r#"(?m)^    id: "([a-z_]+)", title:"#).unwrap();
         let field_key =
             regex::Regex::new(r#"(?m)(?:^\s*|\{\s*)(?:"([a-z_.]+)"|([a-z_]+)):\s*"#).unwrap();
         let example = regex::Regex::new(r"example: `([^`]+)`").unwrap();
-        let starts: Vec<_> = header.captures_iter(guide).collect();
+        let starts: Vec<_> = header.captures_iter(&guide).collect();
         let mut documented = BTreeMap::<String, BTreeSet<String>>::new();
         const MINIMAL: &str = "version = 1\n[radar]\nexecutable = \"radar\"\n[workflows]\ndirectory = \"workflows\"\n";
         for (index, start) in starts.iter().enumerate() {
@@ -341,7 +346,8 @@ mod tests {
             validate_text(&toml::to_string(&base).unwrap())
                 .unwrap_or_else(|e| panic!("invalid TED guide example [{id}]: {e}"));
         }
-        let schema = include_str!("config.rs")
+        let schema_source = include_str!("config.rs").replace("\r\n", "\n");
+        let schema = schema_source
             .split_once("pub struct TedConfig {")
             .unwrap()
             .1
@@ -474,6 +480,7 @@ mod tests {
                 "",
             ),
         ] {
+            let source = source.replace("\r\n", "\n");
             let body = source
                 .split_once(&format!("pub struct {structure} {{"))
                 .unwrap()
