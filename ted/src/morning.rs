@@ -366,7 +366,10 @@ pub async fn collect(bridge: &RadarBridge<'_>, cfg: &TedConfig, state_dir: &Path
     let pr_list = match pr_list {
         (Ok(pr_list), at) => {
             for pr in &pr_list {
-                let review = pr.group == "Benden review bekleyen";
+                if pr.group == prs::APPROVED {
+                    continue;
+                }
+                let review = pr.group == prs::WAITING;
                 decision_rows.push(row(
                     format!("{}/{}#{} · {}", pr.project, pr.repo, pr.id, pr.title),
                     "Bitbucket",

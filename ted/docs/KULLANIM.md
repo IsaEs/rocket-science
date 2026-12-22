@@ -569,9 +569,14 @@ ted compare --config ted.toml --cwd /path/to/radar-settings story PROJ-123
 
 radar'ın `bb dashboard-prs` komutu gerekir. Ayarlar `[prs]` bölümündedir.
 
-- Liste: "Benden review bekleyen" ve "Benim açtıklarım" (tüm repolar). Repo,
-  başlık, yazar veya Jira anahtarıyla aranır.
-- Detay: build durumu (PR'ın son commit'i), onay sayısı ve config kuralı.
+- Açık PR listesi: "Benden review bekleyen", "Onayladıklarım" ve "Benim açtıklarım"
+  (tüm repolar, `[prs].limit` ile sınırlı). Kendi review durumunu ayırmak için
+  `[prs].user_slug` Bitbucket kullanıcı adınız olmalı. Repo, başlık, yazar,
+  reviewer veya Jira anahtarıyla aranır.
+- Detay: build durumu (PR'ın son commit'i), onay sayısı, reviewer isimleri ve
+  durumları (onayladı, değişiklik istedi, bekliyor veya bilinmiyor), config kuralı.
+  Onay sayısı atanmış reviewer'ları kapsar; diğer onaylayan katılımcılar ayrıca gösterilir.
+  Onay sonrası liste ve detay yenilenir.
   `config_file_pattern` ile eşleşen dosya değiştiyse uyarı gösterilir; buradan
   Story kontrolüne geçilir.
 - **Sonar**: pipeline Sonar'ı yalnız release branch'lerinde çalıştırır. Bu

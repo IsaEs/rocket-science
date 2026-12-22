@@ -1342,6 +1342,7 @@ async fn publish_pr_drafts(
 
 async fn approve_pr(State(app): State<Arc<App>>, UrlPath((p, r, id)): PrPath) -> Response {
     let approved = prs::approve(&app.bridge(), &app.config.prs, &p, &r, id).await;
+    // Prefix invalidation refreshes both the PR list and all cached details.
     app.cache.invalidate("prs");
     match approved {
         Ok(v) => Json(v).into_response(),

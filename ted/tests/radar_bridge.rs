@@ -989,10 +989,15 @@ async fn pr_screen_lists_details_and_publishes_only_selected_drafts() {
     assert_eq!(list.len(), 2);
     assert_eq!(list[0].group, "Benden review bekleyen");
     assert_eq!(list[0].issue.as_deref(), Some("DEMO-1"));
+    assert_eq!(list[0].approvals, 1);
+    assert_eq!(list[0].review_people[0].name, "Reviewer Other");
+    assert_eq!(list[0].my_review, Some(prs::ReviewStatus::Waiting));
 
     let d = prs::detail(&bridge, &pc, "DEMO", "coupon-svc", 42)
         .await
         .unwrap();
+    assert_eq!(d.item.my_review, Some(prs::ReviewStatus::Waiting));
+    assert!(d.can_approve);
     let sonar = d.sonar.as_ref().unwrap();
     assert!(sonar.applies, "release target");
     assert_eq!(sonar.status.as_deref(), Some("OK"));
@@ -1054,6 +1059,14 @@ async fn pr_screen_lists_details_and_publishes_only_selected_drafts() {
             .unwrap()
             .contains("--user-slug me --status APPROVED")
     );
+    let refreshed = prs::list(&bridge, &pc).await.unwrap();
+    assert_eq!(refreshed[0].group, prs::APPROVED);
+    assert_eq!(refreshed[0].approvals, 2);
+    let detail = prs::detail(&bridge, &pc, "DEMO", "coupon-svc", 42)
+        .await
+        .unwrap();
+    assert_eq!(detail.item.my_review, Some(prs::ReviewStatus::Approved));
+    assert!(!detail.can_approve);
 }
 
 #[tokio::test]

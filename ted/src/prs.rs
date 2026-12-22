@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::{collections::HashSet, path::PathBuf};
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields, default)]
@@ -86,6 +86,10 @@ pub struct PrItem {
     pub issue: Option<String>,
     pub approvals: usize,
     pub reviewers: usize,
+    pub reviewers_known: bool,
+    pub review_people: Vec<ReviewPerson>,
+    /// None when the configured identity or its review status cannot be determined.
+    pub my_review: Option<ReviewStatus>,
     pub url: String,
 }
 
@@ -93,8 +97,103 @@ fn s(v: &Value) -> String {
     v.as_str().unwrap_or_default().to_string()
 }
 
-pub fn item(group: &str, pr: &Value, key: &Regex) -> PrItem {
-    let reviewers = pr["reviewers"].as_array().cloned().unwrap_or_default();
+pub const WAITING: &str = "Benden review bekleyen";
+pub const APPROVED: &str = "Onayladıklarım";
+pub const AUTHORED: &str = "Benim açtıklarım";
+
+#[derive(Debug, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewStatus {
+    Approved,
+    NeedsWork,
+    Waiting,
+    Unknown,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct ReviewPerson {
+    pub name: String,
+    pub status: ReviewStatus,
+    pub is_me: bool,
+    pub assigned: bool,
+}
+
+fn review_status(r: &Value) -> ReviewStatus {
+    match r["status"].as_str() {
+        Some("APPROVED") => ReviewStatus::Approved,
+        Some("NEEDS_WORK") => ReviewStatus::NeedsWork,
+        Some("UNAPPROVED") => ReviewStatus::Waiting,
+        _ => match r["approved"].as_bool() {
+            Some(true) => ReviewStatus::Approved,
+            Some(false) => ReviewStatus::Waiting,
+            None => ReviewStatus::Unknown,
+        },
+    }
+}
+
+fn is_me(user: &Value, me: &str) -> bool {
+    !me.trim().is_empty()
+        && [user["slug"].as_str(), user["name"].as_str()]
+            .into_iter()
+            .flatten()
+            .any(|v| v.eq_ignore_ascii_case(me.trim()))
+}
+
+fn review_people(pr: &Value, me: &str) -> Vec<ReviewPerson> {
+    let mut people = Vec::new();
+    let mut seen = HashSet::new();
+    for (assigned, source) in [(true, "reviewers"), (false, "participants")] {
+        for r in pr[source].as_array().into_iter().flatten() {
+            if !assigned && r["role"] == "AUTHOR" {
+                continue;
+            }
+            // Only assigned reviewers or actual reviews by other participants.
+            let status = review_status(r);
+            if !assigned && !matches!(status, ReviewStatus::Approved | ReviewStatus::NeedsWork) {
+                continue;
+            }
+            let u = &r["user"];
+            let identity = u["id"].as_u64().map(|id| format!("id:{id}")).or_else(|| {
+                [u["slug"].as_str(), u["name"].as_str()]
+                    .into_iter()
+                    .flatten()
+                    .find(|v| !v.is_empty())
+                    .map(|v| format!("slug:{}", v.to_ascii_lowercase()))
+            });
+            if let Some(id) = identity {
+                if !seen.insert(id) {
+                    continue;
+                }
+            }
+            let name = [
+                u["displayName"].as_str(),
+                u["slug"].as_str(),
+                u["name"].as_str(),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|v| !v.trim().is_empty())
+            .unwrap_or("Kimliği belirsiz")
+            .to_string();
+            people.push(ReviewPerson {
+                name,
+                status,
+                is_me: is_me(u, me),
+                assigned,
+            });
+        }
+    }
+    people
+}
+
+pub fn item(group: &str, pr: &Value, key: &Regex, me: &str) -> PrItem {
+    let people = review_people(pr, me);
+    let my_review = people.iter().find(|r| r.is_me).map(|r| r.status);
+    let reviewers = people.iter().filter(|r| r.assigned).count();
+    let approvals = people
+        .iter()
+        .filter(|r| r.assigned && r.status == ReviewStatus::Approved)
+        .count();
     let title = s(&pr["title"]);
     let from = s(&pr["fromRef"]["displayId"]);
     PrItem {
@@ -114,19 +213,19 @@ pub fn item(group: &str, pr: &Value, key: &Regex) -> PrItem {
         to: s(&pr["toRef"]["displayId"]),
         author: s(&pr["author"]["user"]["displayName"]),
         updated: pr["updatedDate"].as_i64().unwrap_or(0),
-        approvals: reviewers
-            .iter()
-            .filter(|r| r["approved"].as_bool() == Some(true))
-            .count(),
-        reviewers: reviewers.len(),
+        approvals,
+        reviewers,
+        reviewers_known: pr["reviewers"].is_array(),
+        review_people: people,
+        my_review,
         url: s(&pr["links"]["self"][0]["href"]),
     }
 }
 
-/// PRs waiting for my review, then the ones I opened.
+/// Open PRs: assigned reviews, reviews already approved by me, and authored PRs.
 pub async fn list(bridge: &RadarBridge<'_>, cfg: &PrConfig) -> Result<Vec<PrItem>> {
     let key = Regex::new(&cfg.key_pattern)?;
-    let (review, mine) = tokio::join!(
+    let (review, mine, participant) = tokio::join!(
         bridge.read(ReadRequest::BitbucketDashboardPrs {
             role: "reviewer",
             limit: cfg.limit
@@ -135,21 +234,64 @@ pub async fn list(bridge: &RadarBridge<'_>, cfg: &PrConfig) -> Result<Vec<PrItem
             role: "author",
             limit: cfg.limit
         }),
+        async {
+            if cfg.user_slug.trim().is_empty() {
+                Ok(json!({"values": []}))
+            } else {
+                bridge
+                    .read(ReadRequest::BitbucketDashboardPrs {
+                        role: "participant",
+                        limit: cfg.limit,
+                    })
+                    .await
+            }
+        },
     );
+    Ok(group_items(
+        &review?,
+        &mine?,
+        &participant?,
+        &key,
+        &cfg.user_slug,
+    ))
+}
+
+fn group_items(
+    review: &Value,
+    mine: &Value,
+    participant: &Value,
+    key: &Regex,
+    me: &str,
+) -> Vec<PrItem> {
+    let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for (group, data) in [
-        ("Benden review bekleyen", review?),
-        ("Benim açtıklarım", mine?),
-    ] {
-        out.extend(
-            data["values"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|pr| item(group, pr, &key)),
-        );
+    // Authored PRs have priority; reviewer dashboard entries keep data from
+    // participant search only if not already present, avoiding duplicate PR IDs.
+    for (group, data) in [(AUTHORED, mine), (WAITING, review), (APPROVED, participant)] {
+        for pr in data["values"].as_array().into_iter().flatten() {
+            let mut p = item(group, pr, key, me);
+            if group != AUTHORED && p.my_review == Some(ReviewStatus::Approved) {
+                p.group = APPROVED.into();
+            }
+            if group == APPROVED && p.my_review != Some(ReviewStatus::Approved) {
+                continue;
+            }
+            if seen.insert((p.project.clone(), p.repo.clone(), p.id)) {
+                out.push(p);
+            }
+        }
     }
-    Ok(out)
+    out.sort_by_key(|p| {
+        (
+            match p.group.as_str() {
+                WAITING => 0,
+                APPROVED => 1,
+                _ => 2,
+            },
+            std::cmp::Reverse(p.updated),
+        )
+    });
+    out
 }
 
 #[derive(Debug, Serialize)]
@@ -193,7 +335,7 @@ pub async fn detail(
         .await?;
     let pr = &data["pull_request"];
     let key = Regex::new(&cfg.key_pattern)?;
-    let mut it = item("", pr, &key);
+    let mut it = item("", pr, &key, &cfg.user_slug);
     if it.project.is_empty() {
         it.project = project.into();
         it.repo = repo.into();
@@ -273,7 +415,10 @@ pub async fn detail(
         files,
         builds,
         sonar,
-        can_approve: !cfg.user_slug.is_empty(),
+        can_approve: !cfg.user_slug.trim().is_empty()
+            && pr["state"] == "OPEN"
+            && !is_me(&pr["author"]["user"], &cfg.user_slug)
+            && it.my_review != Some(ReviewStatus::Approved),
         can_draft: true,
         item: it,
     })
@@ -517,8 +662,70 @@ mod tests {
     fn items_take_issue_from_title_or_branch() {
         let key = Regex::new(r"[A-Z][A-Z0-9]+-\d+").unwrap();
         let pr = json!({"id": 4, "title": "Fix", "fromRef": {"displayId": "feature/proj-12-x"}, "toRef": {"displayId": "release/r1", "repository": {"slug": "svc", "project": {"key": "P"}}}, "reviewers": [{"approved": true}, {"approved": false}]});
-        let it = item("g", &pr, &key);
+        let it = item("g", &pr, &key, "");
         assert_eq!(it.issue.as_deref(), Some("PROJ-12"));
         assert_eq!((it.approvals, it.reviewers), (1, 2));
+    }
+    #[test]
+    fn review_status_names_identity_and_open_groups() {
+        let key = Regex::new(r"[A-Z]+-\d+").unwrap();
+        let pr = |id: u64, reviewers: Value, participants: Value| {
+            json!({
+                "id":id, "title":"Synthetic change", "state":"OPEN",
+                "toRef":{"repository":{"slug":"demo","project":{"key":"P"}}},
+                "reviewers":reviewers,"participants":participants,
+            })
+        };
+        let me =
+            json!({"user":{"id":1,"name":"Me","displayName":"Reviewer One"},"status":"APPROVED"});
+        let other =
+            json!({"user":{"id":2,"slug":"other","displayName":"Reviewer Two"},"approved":true});
+        let waiting = json!({"user":{"id":1,"slug":"ME","displayName":"Reviewer One"},"status":"NEEDS_WORK","approved":false});
+        let approved = pr(1, json!([me.clone(), other.clone()]), json!([me.clone()]));
+        let assigned = pr(2, json!([waiting.clone(), other.clone()]), json!([]));
+        let participated = pr(3, json!([other.clone()]), json!([me.clone()]));
+        let authored = pr(4, json!([]), json!([]));
+        let irrelevant = pr(5, json!([other.clone()]), json!([]));
+        let rows = group_items(
+            &json!({"values":[approved.clone(),assigned]}),
+            &json!({"values":[authored]}),
+            &json!({"values":[approved,participated,irrelevant]}),
+            &key,
+            "me",
+        );
+        assert_eq!(
+            rows.iter()
+                .map(|p| (p.id, p.group.as_str()))
+                .collect::<Vec<_>>(),
+            [(2, WAITING), (1, APPROVED), (3, APPROVED), (4, AUTHORED)]
+        );
+        assert_eq!(rows[0].my_review, Some(ReviewStatus::NeedsWork));
+        assert_eq!(rows[1].approvals, 2);
+        assert_eq!(rows[1].review_people.len(), 2);
+        assert_eq!(rows[1].review_people[0].name, "Reviewer One");
+        assert!(rows[1].review_people[0].is_me);
+        assert_eq!(rows[2].approvals, 1);
+        assert!(
+            !rows[2]
+                .review_people
+                .iter()
+                .find(|r| r.is_me)
+                .unwrap()
+                .assigned
+        );
+        let missing = item("", &json!({"id":9}), &key, "");
+        assert!(!missing.reviewers_known);
+        assert_eq!(missing.my_review, None);
+        let unknown = item(
+            "",
+            &pr(10, json!([{"user":{"slug":"me"}}]), json!([])),
+            &key,
+            "me",
+        );
+        assert_eq!(unknown.my_review, Some(ReviewStatus::Unknown));
+        assert_eq!(
+            item("", &pr(11, json!([me]), json!([])), &key, "").my_review,
+            None
+        );
     }
 }

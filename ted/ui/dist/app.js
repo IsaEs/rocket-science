@@ -2373,6 +2373,33 @@ async function drawGate(box) {
     const history = gate.state.history.slice(0, 30).map((x) => h("div", { class: "row" }, h("span", { class: "key", textContent: `#${x.id}` }), h("span", { textContent: `${x.repo}: ${x.title}` }), pill(x.approved ? "Onaylandı" : "Onaylanmadı", x.approved ? "done" : "failed"), h("span", { class: "sub", textContent: `${ago(Date.parse(x.at))} önce · → ${x.to}${x.approved ? "" : ` · ${x.message}`}` })));
     box.replaceChildren(h("details", { class: "gate" }, h("summary", {}, h("b", { textContent: "Otomatik onay " }), h("span", { class: "muted small", textContent: `${gate.on ? "açık" : "kapalı"} · ${rules} · ${checked} · bugün ${approvedToday} onay` })), h("div", { class: "bar" }, h("label", { class: "toggle" }, box_, ` Her ${gate.interval_minutes} dk'da kurala uyan PR'ları onayla`), h("span", { class: "grow" }), run), gate.error ? h("p", { class: "error", textContent: gate.error }) : null, h("details", {}, h("summary", { class: "small", textContent: "Kurallar (ilk eşleşen kazanır)" }), ruleList), h("p", { class: "muted small", textContent: "radar onaydan önce PR'ın açık, taslak olmadığını, sizin açmadığınızı, conflict olmadığını ve build'lerin geçtiğini kontrol eder; geçmeyenler sonraki kontrolde tekrar denenir. Yorum yazılmaz, decline yapılmaz." }), h("div", { class: "list" }, ...(rows.length ? rows : [h("p", { class: "muted pad", textContent: "Kurala uyan açık PR yok." })])), history.length ? h("details", {}, h("summary", { textContent: "Onay geçmişi" }), h("div", { class: "list" }, ...history)) : null));
 }
+const REVIEW_GROUPS = ["Benden review bekleyen", "Onayladıklarım", "Benim açtıklarım"];
+const REVIEW_LABEL = {
+    approved: ["Onayladı", "done"],
+    needs_work: ["Değişiklik istedi", "failed"],
+    waiting: ["Bekliyor", ""],
+    unknown: ["Durum bilinmiyor", ""],
+};
+function approvalPill(p) {
+    return p.reviewers_known
+        ? pill(`Onay ${p.approvals}/${p.reviewers}`, p.reviewers > 0 && p.approvals === p.reviewers ? "done" : "")
+        : pill("Onay bilgisi yok");
+}
+function reviewerNames(p) {
+    const approved = (p.review_people ?? []).filter(r => r.status === "approved");
+    return approved.map(r => r.is_me ? `${r.name} (Sen)` : r.name).join(", ");
+}
+function reviewSummary(p) {
+    const people = p.review_people ?? [];
+    const ordered = [...people].sort((a, b) => Number(b.is_me) - Number(a.is_me) || Number(b.status === "approved") - Number(a.status === "approved"));
+    const entries = ordered.map(r => {
+        const [label, kind] = REVIEW_LABEL[r.status];
+        return h("li", { class: "pr-person" }, h("span", { class: "pr-person-name", textContent: r.name }), r.is_me ? pill("Sen", "indeterminate") : null, !r.assigned ? h("span", { class: "muted small", textContent: "Katılımcı" }) : null, pill(label, kind));
+    });
+    return h("section", { class: "pr-reviewers", ariaLabel: "Review durumu" }, h("div", { class: "pr-reviewers-header" }, h("h3", { textContent: "Reviewer’lar" }), approvalPill(p)), p.my_review === "approved" ? h("p", { class: "pr-self-approved", textContent: "✓ Bu PR’ı onayladın." }) : null, entries.length ? h("ul", { class: "pr-people" }, ...entries) :
+        h("p", { class: "muted small", textContent: p.reviewers_known ? "Atanmış reviewer yok." : "Bitbucket reviewer bilgisi göndermedi." }), p.my_review == null && p.group !== "Benim açtıklarım"
+        ? h("p", { class: "muted small", textContent: "Kendi durumun belirlenemediğinde Ayarlar’daki Bitbucket kullanıcı adını kontrol et." }) : null);
+}
 const prState = { list: [], group: "", find: "", selected: "" };
 function ago(ms) {
     if (!ms)
@@ -2384,14 +2411,14 @@ async function renderPrs() {
     const list = h("div", { class: "list" }, h("p", { class: "muted pad", textContent: "Yükleniyor…" }));
     const panel = h("div", { class: "panel" }, h("p", { class: "muted", textContent: "Detay için bir PR seçin." }));
     const chips = h("span", { class: "bar inline" });
-    const find = h("input", { class: "grow", type: "search", value: prState.find, placeholder: "Repo, başlık veya PROJ-123 ara", ariaLabel: "PR ara" });
+    const find = h("input", { class: "grow", type: "search", value: prState.find, placeholder: "Repo, başlık, Jira veya reviewer ara", ariaLabel: "PR ara" });
     const refresh = h("button", { type: "button", textContent: "Yenile" });
     const gateBox = h("div", {});
     void drawGate(gateBox);
     view.replaceChildren(gateBox, h("p", { class: "muted small", textContent: "Sonar pipeline'da yalnız release branch'lerinde çalışır: PR için \"geçti\" denmez, hedef release branch'in son analizi bilgi olarak gösterilir." }), h("div", { class: "bar" }, chips, find, refresh), h("div", { class: "split" }, list, panel));
     const key = (p) => `${p.project}/${p.repo}/${p.id}`;
     const draw = () => {
-        const groups = [...new Set(prState.list.map((p) => p.group))];
+        const groups = REVIEW_GROUPS;
         chips.replaceChildren(...["", ...groups].map((g) => {
             const n = prState.list.filter((p) => !g || p.group === g).length;
             const b = h("button", { type: "button", class: `chip${prState.group === g ? " on" : ""}` }, `${g || "Hepsi"} `, h("span", { class: "muted", textContent: String(n) }));
@@ -2402,7 +2429,7 @@ async function renderPrs() {
             return b;
         }));
         const q = prState.find.trim().toLowerCase();
-        const shown = prState.list.filter((p) => (!prState.group || p.group === prState.group) && (!q || [p.repo, p.title, p.issue ?? "", p.author].some((v) => v.toLowerCase().includes(q))));
+        const shown = prState.list.filter((p) => (!prState.group || p.group === prState.group) && (!q || [p.repo, p.title, p.issue ?? "", p.author, ...(p.review_people ?? []).map(r => r.name)].some((v) => v.toLowerCase().includes(q))));
         let last = "";
         const rows = [];
         for (const p of shown) {
@@ -2410,11 +2437,11 @@ async function renderPrs() {
                 rows.push(h("div", { class: "grp", textContent: p.group }));
                 last = p.group;
             }
-            const row = h("div", { class: `row${key(p) === prState.selected ? " selected" : ""}`, tabIndex: 0 }, h("span", { class: "key", textContent: `#${p.id}` }), h("span", { textContent: p.title }), pill(`✓ ${p.approvals}/${p.reviewers}`, p.approvals > 0 ? "done" : ""), h("span", { class: "sub", textContent: `${p.repo} · ${p.author} · ${ago(p.updated)} önce · ${p.from} → ${p.to}` }));
+            const row = h("div", { class: `row pr-row${key(p) === prState.selected ? " selected" : ""}`, tabIndex: 0 }, h("span", { class: "key", textContent: `#${p.id}` }), h("span", { class: "pr-title", textContent: p.title }), approvalPill(p), h("span", { class: "sub", textContent: `${p.repo} · ${p.author} · ${ago(p.updated)} önce · ${p.from} → ${p.to}` }), h("div", { class: "pr-list-review" }, p.my_review === "approved" ? pill("✓ Sen onayladın", "done") : null, p.my_review === "needs_work" ? pill("Değişiklik istedin", "failed") : null, h("span", { class: "muted small", textContent: reviewerNames(p) ? `Onaylayan: ${reviewerNames(p)}` : p.reviewers_known ? "Henüz onaylayan yok" : "Review bilgisi yok" })));
             const open = () => {
                 prState.selected = key(p);
                 draw();
-                void showPr(panel, p);
+                void showPr(panel, p, () => load(true));
             };
             row.addEventListener("click", open);
             row.addEventListener("keydown", (e) => {
@@ -2436,7 +2463,12 @@ async function renderPrs() {
             draw();
             const sel = prState.list.find((p) => key(p) === prState.selected);
             if (sel)
-                void showPr(panel, sel);
+                void showPr(panel, sel, () => load(true), fresh);
+            else {
+                prState.selected = "";
+                panel.dataset.prRequest = "";
+                panel.replaceChildren(h("p", { class: "muted", textContent: "Detay için bir PR seçin." }));
+            }
         }
         catch (error) {
             showError(list, error);
@@ -2469,17 +2501,23 @@ function sonarPill(s) {
     p.title = `PR'ın değil, hedef release branch'in son analizi (${s.project})${s.error ? ` · ${s.error}` : ""}`;
     return p;
 }
-async function showPr(panel, p) {
+let prRequest = 0;
+async function showPr(panel, p, refreshList, fresh = false) {
+    const request = String(++prRequest);
+    panel.dataset.prRequest = request;
     const base = `/prs/${encodeURIComponent(p.project)}/${encodeURIComponent(p.repo)}/${p.id}`;
     panel.replaceChildren(h("p", { class: "muted", textContent: `#${p.id} yükleniyor…` }));
     let d;
     try {
-        d = await api(base);
+        d = await api(fresh ? `${base}?refresh=1` : base);
     }
     catch (error) {
-        showError(panel, error);
+        if (panel.dataset.prRequest === request)
+            showError(panel, error);
         return;
     }
+    if (panel.dataset.prRequest !== request)
+        return;
     const diffBox = h("div", { class: "prdiff" }, h("p", { class: "muted", textContent: "Diff yükleniyor…" }));
     const draftBox = h("div");
     const note = h("div");
@@ -2500,6 +2538,8 @@ async function showPr(panel, p) {
         try {
             await api(`${base}/approve`, { method: "POST" });
             approve.textContent = "Onaylandı";
+            // The server invalidates both cached list and detail on approval.
+            await refreshList();
         }
         catch (error) {
             showError(note, error);
@@ -2509,7 +2549,8 @@ async function showPr(panel, p) {
     panel.replaceChildren(...compact([
         h("h2", { textContent: d.item.title || p.title }),
         h("div", { class: "meta" }, h("span", { textContent: `${p.repo} #${p.id}` }), h("span", { class: "mono", textContent: `${p.from} → ${p.to}` }), (d.item.issue ?? p.issue) ? h("span", { textContent: `Story ${d.item.issue ?? p.issue}` }) : null, p.url ? h("a", { href: p.url, target: "_blank", rel: "noreferrer", textContent: "Bitbucket'ta aç" }) : null),
-        h("div", { class: "bar checks-row" }, buildPill(d.builds), sonarPill(d.sonar), d.config_files.length ? pill("Kural: config değişikliği", "indeterminate") : pill("Kurallar: tamam", "done"), pill(`Onay ${p.approvals}/${p.reviewers}`)),
+        h("div", { class: "bar checks-row" }, buildPill(d.builds), sonarPill(d.sonar), d.config_files.length ? pill("Kural: config değişikliği", "indeterminate") : pill("Kurallar: tamam", "done"), approvalPill(d.item)),
+        reviewSummary({ ...d.item, group: p.group }),
         d.config_files.length > 0 && h("p", { class: "warn" }, `Config dosyası değişti (${d.config_files.join(", ")}); ortam config'lerini kontrol edin. `, (d.item.issue ?? p.issue) ? story : null),
         d.description && h("details", {}, h("summary", { textContent: "Açıklama" }), h("div", { class: "desc", textContent: d.description })),
         h("h3", { textContent: `Değişen dosyalar (${d.files.length})` }),

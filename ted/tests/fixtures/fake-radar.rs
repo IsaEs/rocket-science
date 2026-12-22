@@ -72,8 +72,9 @@ fn main() {
     }
     if args.iter().any(|arg| arg == "dashboard-prs") {
         let role = args.windows(2).find(|p| p[0] == "--role").map(|p| p[1].clone()).unwrap();
-        let title = if role == "reviewer" { "DEMO-1 add coupon" } else { "DEMO-7 timeout" };
-        println!(r#"{{"values":[{{"id":42,"title":"{title}","updatedDate":1765800000000,"fromRef":{{"displayId":"feature/DEMO-1-coupon","latestCommit":"0123456789abcdef0123456789abcdef01234567"}},"toRef":{{"displayId":"release/r1","repository":{{"slug":"coupon-svc","project":{{"key":"DEMO"}}}}}},"author":{{"user":{{"displayName":"Dev"}}}},"reviewers":[{{"approved":true}},{{"approved":false}}],"links":{{"self":[{{"href":"https://bitbucket.example/pr/42"}}]}}}}]}}"#);
+        let (id, title) = if role == "reviewer" { (42, "DEMO-1 add coupon") } else { (43, "DEMO-7 timeout") };
+        let reviewers = fixture_reviewers(id);
+        println!(r#"{{"values":[{{"id":{id},"title":"{title}","updatedDate":1765800000000,"fromRef":{{"displayId":"feature/DEMO-1-coupon","latestCommit":"0123456789abcdef0123456789abcdef01234567"}},"toRef":{{"displayId":"release/r1","repository":{{"slug":"coupon-svc","project":{{"key":"DEMO"}}}}}},"author":{{"user":{{"displayName":"Dev"}}}},"reviewers":{reviewers},"links":{{"self":[{{"href":"https://bitbucket.example/pr/42"}}]}}}}]}}"#);
         return;
     }
     if args.iter().any(|arg| arg == "sonar") {
@@ -82,12 +83,16 @@ fn main() {
         return;
     }
     if args.iter().any(|arg| arg == "comment-pr" || arg == "review-status") {
+        if args.iter().any(|arg| arg == "review-status") && args.windows(2).any(|p| p == ["--status","APPROVED"]) {
+            fs::write("review-approved", "yes").unwrap();
+        }
         fs::write("bb-write", args.join(" ")).unwrap();
         println!(r#"{{"id":1}}"#);
         return;
     }
     if args.iter().any(|arg| arg == "view-pr") && args.windows(2).any(|p| p == ["--repo", "coupon-svc"]) {
-        println!(r#"{{"pull_request":{{"id":42,"state":"OPEN","title":"DEMO-1 add coupon","description":"Adds coupon limit","fromRef":{{"displayId":"feature/DEMO-1-coupon","latestCommit":"0123456789abcdef0123456789abcdef01234567"}},"toRef":{{"displayId":"release/r1","repository":{{"slug":"coupon-svc","project":{{"key":"DEMO"}}}}}},"reviewers":[]}},"changes":[{{"type":"MODIFY","path":{{"toString":"src/main/resources/application.yml"}}}}]}}"#);
+        let reviewers = fixture_reviewers(42);
+        println!(r#"{{"pull_request":{{"id":42,"state":"OPEN","title":"DEMO-1 add coupon","description":"Adds coupon limit","fromRef":{{"displayId":"feature/DEMO-1-coupon","latestCommit":"0123456789abcdef0123456789abcdef01234567"}},"toRef":{{"displayId":"release/r1","repository":{{"slug":"coupon-svc","project":{{"key":"DEMO"}}}}}},"reviewers":{reviewers}}},"changes":[{{"type":"MODIFY","path":{{"toString":"src/main/resources/application.yml"}}}}]}}"#);
         return;
     }
     if args.iter().any(|arg| arg == "diff") && args.windows(2).any(|p| p == ["--repo", "coupon-svc"]) {
@@ -224,4 +229,9 @@ fn deploy(args: &[String]) -> bool {
         return true;
     }
     false
+}
+
+fn fixture_reviewers(id: u64) -> String {
+    let status = if id == 42 && std::path::Path::new("review-approved").exists() { "APPROVED" } else { "UNAPPROVED" };
+    format!(r#"[{{"user":{{"slug":"other","displayName":"Reviewer Other"}},"status":"APPROVED"}},{{"user":{{"name":"me","displayName":"Reviewer Me"}},"status":"{status}"}}]"#)
 }
