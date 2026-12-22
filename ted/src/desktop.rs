@@ -1,0 +1,411 @@
+//! Native desktop shell for the existing loopback TED backend.
+//! The scheduler has exactly one owner. Closing the window only hides it;
+//! explicit tray exit signals the owned server and joins its worker.
+use anyhow::{Context, Result, bail};
+use fs2::FileExt;
+use std::{
+    fs::{self, File, OpenOptions},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::Duration,
+};
+use tauri::{
+    AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    webview::NewWindowResponse,
+};
+use ted::daemon::{self, Exit, Options};
+
+const WINDOW: &str = "ted-main";
+const SHOW: &str = "show";
+const QUIT: &str = "quit";
+
+/// The lock is held for the entire lifetime of the native shell; a second
+/// launch requests activation rather than starting another scheduler.
+fn desktop_lock(state: &Path, request: &str) -> Result<Option<File>> {
+    fs::create_dir_all(state).context("Cannot create TED state directory")?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(state.join("desktop.lock"))?;
+    match FileExt::try_lock_exclusive(&file) {
+        Ok(()) => Ok(Some(file)),
+        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+            fs::write(state.join(request), b"")?;
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn local_window_url(url: &Url, port: u16) -> bool {
+    url.scheme() == "http"
+        && url.host_str() == Some("127.0.0.1")
+        && url.port_or_known_default() == Some(port)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path() == "/"
+}
+
+fn external_link(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
+fn open_external(url: &Url) {
+    if !external_link(url) {
+        return;
+    }
+    #[cfg(windows)]
+    let result = std::process::Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url.as_str()])
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let result = std::process::Command::new("open").arg(url.as_str()).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let result = std::process::Command::new("xdg-open")
+        .arg(url.as_str())
+        .spawn();
+    if let Err(error) = result {
+        eprintln!("Cannot open external link: {error}");
+    }
+}
+
+fn show(app: &AppHandle, hidden: &AtomicBool) {
+    if let Some(window) = app.get_webview_window(WINDOW) {
+        let _ = window.unminimize();
+        if window.show().is_ok() {
+            hidden.store(false, Ordering::SeqCst);
+        }
+        let _ = window.set_focus();
+    }
+}
+
+/// Match Pist: detach only a console created for the desktop itself, never
+/// a caller's terminal or the CLI paths used by scripts.
+fn detach_own_console() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+            fn FreeConsole() -> i32;
+        }
+        let mut list = [0u32; 2];
+        // The buffer is valid for the two process IDs requested.
+        unsafe {
+            if GetConsoleProcessList(list.as_mut_ptr(), 2) == 1 {
+                FreeConsole();
+            }
+        }
+    }
+}
+
+struct WorkerDone(Arc<AtomicBool>);
+impl Drop for WorkerDone {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+pub fn run(
+    config: Option<PathBuf>,
+    cwd: PathBuf,
+    hidden: bool,
+    quit: bool,
+    keep_session: bool,
+) -> Result<()> {
+    let config = match config {
+        Some(path) => path,
+        None if quit => {
+            let local = PathBuf::from("ted.toml");
+            if local.is_file() {
+                local
+            } else {
+                let exe = std::env::current_exe()?;
+                let path = exe
+                    .parent()
+                    .context("Missing executable directory")?
+                    .join("ted.toml");
+                if !path.is_file() {
+                    bail!("No existing TED configuration for desktop --quit");
+                }
+                path
+            }
+        }
+        None => crate::default_config_path()?,
+    };
+    let config = std::path::absolute(config)?;
+    let cwd = std::path::absolute(cwd)?;
+    let (settings, state_dir) = crate::load_config(&config)?;
+    let port = settings.daemon.port;
+    let request = if quit {
+        "desktop.quit"
+    } else {
+        "desktop.activate"
+    };
+    let started = std::time::SystemTime::now();
+    let Some(lock) = desktop_lock(&state_dir, request)? else {
+        return Ok(());
+    };
+    if quit {
+        bail!("No running TED desktop for this configuration");
+    }
+    let activate = state_dir.join("desktop.activate");
+    let quit_file = state_dir.join("desktop.quit");
+    // Stale requests from a crashed instance do not affect a subsequent launch.
+    for path in [&activate, &quit_file] {
+        if fs::metadata(path)
+            .and_then(|m| m.modified())
+            .is_ok_and(|at| at < started)
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let done = Arc::new(AtomicBool::new(false));
+    let worker_done = WorkerDone(Arc::clone(&done));
+    let options = Options {
+        config: settings,
+        config_path: config.clone(),
+        radar_cwd: cwd.clone(),
+        state_dir,
+        open_browser: false,
+        keep_session,
+    };
+    let worker = thread::Builder::new()
+        .name("ted-desktop-daemon".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            let _guard = worker_done;
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?
+                .block_on(daemon::run_desktop(options, ready_tx, stop_rx))
+        })?;
+    let hidden = Arc::new(AtomicBool::new(hidden));
+    let explicit_quit = Arc::new(AtomicBool::new(false));
+    // No UI navigation until the owned daemon has bound its exact loopback listener.
+    // On startup failure or timeout we signal and join the worker rather than
+    // starting a second instance against an unrelated port.
+    let gui_result = match ready_rx.recv_timeout(Duration::from_secs(15)) {
+        Ok(url) => match Url::parse(&url) {
+            Ok(url) if local_window_url(&url, port) => run_gui(
+                url,
+                port,
+                &activate,
+                &quit_file,
+                Arc::clone(&hidden),
+                Arc::clone(&done),
+                Arc::clone(&explicit_quit),
+            ),
+            _ => Err(anyhow::anyhow!("Invalid desktop daemon address")),
+        },
+        Err(mpsc::RecvTimeoutError::Disconnected) => Ok(()),
+        Err(error) => Err(error.into()),
+    };
+    let _ = stop_tx.send(());
+    let server_result = worker
+        .join()
+        .map_err(|_| anyhow::anyhow!("TED desktop daemon panicked"))?;
+    // Release the process lock before restarting the freshly installed executable.
+    drop(lock);
+    gui_result?;
+    if server_result? == Exit::Restart && !explicit_quit.load(Ordering::SeqCst) {
+        let mut process = std::process::Command::new(std::env::current_exe()?);
+        process.args(["desktop", "--config"]).arg(config);
+        process.arg("--cwd").arg(cwd).arg("--keep-session");
+        if hidden.load(Ordering::SeqCst) {
+            process.arg("--hidden");
+        }
+        process.spawn().context("Cannot restart TED desktop")?;
+    }
+    Ok(())
+}
+
+fn run_gui(
+    url: Url,
+    port: u16,
+    activate: &Path,
+    quit_file: &Path,
+    hidden: Arc<AtomicBool>,
+    worker_done: Arc<AtomicBool>,
+    explicit_quit: Arc<AtomicBool>,
+) -> Result<()> {
+    let app = tauri::Builder::default().build(tauri::generate_context!())?;
+    let window = WebviewWindowBuilder::new(&app, WINDOW, WebviewUrl::External(url))
+        .title("TED · Rocket Science")
+        .inner_size(1420.0, 880.0)
+        .min_inner_size(840.0, 560.0)
+        .visible(!hidden.load(Ordering::SeqCst))
+        .on_navigation(move |url| {
+            if local_window_url(url, port) {
+                return true;
+            }
+            open_external(url);
+            false
+        })
+        .on_new_window(move |url, _| {
+            // Never grant a corporate website a privileged TED webview.
+            // In particular don't forward TED's session fragment to an outside app.
+            if !local_window_url(&url, port) {
+                open_external(&url);
+            }
+            NewWindowResponse::Deny
+        })
+        .build()?;
+
+    let close_window = window.clone();
+    let close_hidden = Arc::clone(&hidden);
+    window.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            if close_window.hide().is_ok() {
+                close_hidden.store(true, Ordering::SeqCst);
+            }
+        }
+    });
+    let show_item = MenuItem::with_id(&app, SHOW, "TED'i aç", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(&app, QUIT, "TED'den tamamen çık", true, None::<&str>)?;
+    let menu = Menu::with_items(&app, &[&show_item, &quit_item])?;
+    let icon = app
+        .default_window_icon()
+        .cloned()
+        .context("TED tray icon not found")?;
+    let hidden_menu = Arc::clone(&hidden);
+    let hidden_click = Arc::clone(&hidden);
+    let menu_quit = Arc::clone(&explicit_quit);
+    let _tray = TrayIconBuilder::with_id("ted-tray")
+        .icon(icon)
+        .tooltip("TED · Arka plan izleme")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(move |app, event| match event.id.as_ref() {
+            SHOW => show(app, &hidden_menu),
+            QUIT => {
+                menu_quit.store(true, Ordering::SeqCst);
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(move |tray, event| {
+            if matches!(
+                event,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                }
+            ) {
+                show(tray.app_handle(), &hidden_click);
+            }
+        })
+        .build(&app)?;
+
+    let handle = app.handle().clone();
+    let watch_stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::clone(&watch_stop);
+    let activate = activate.to_path_buf();
+    let quit_file = quit_file.to_path_buf();
+    let watch_hidden = Arc::clone(&hidden);
+    let watch_quit = Arc::clone(&explicit_quit);
+    let watch_done = Arc::clone(&worker_done);
+    let watch = thread::spawn(move || {
+        while !stop.load(Ordering::SeqCst) {
+            if fs::remove_file(&quit_file).is_ok() {
+                watch_quit.store(true, Ordering::SeqCst);
+            }
+            if watch_done.load(Ordering::SeqCst) || watch_quit.load(Ordering::SeqCst) {
+                let app = handle.clone();
+                let _ = handle.run_on_main_thread(move || app.exit(0));
+                break;
+            }
+            if fs::remove_file(&activate).is_ok() {
+                let app = handle.clone();
+                let hidden = Arc::clone(&watch_hidden);
+                let _ = handle.run_on_main_thread(move || show(&app, &hidden));
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+    });
+    detach_own_console();
+    let exit = app.run_return(move |_, event| {
+        if matches!(event, RunEvent::ExitRequested { .. }) && !worker_done.load(Ordering::SeqCst) {
+            explicit_quit.store(true, Ordering::SeqCst);
+        }
+    });
+    watch_stop.store(true, Ordering::SeqCst);
+    // The watcher only schedules event-loop actions, so joining cannot wait
+    // on the closed UI thread.
+    let _ = watch.join();
+    if exit != 0 {
+        bail!("TED desktop exited with code {exit}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_navigation_stays_on_exact_loopback_origin() {
+        let parse = |s: &str| Url::parse(s).unwrap();
+        assert!(local_window_url(
+            &parse("http://127.0.0.1:7878/#token=abc"),
+            7878
+        ));
+        for url in [
+            "https://127.0.0.1:7878/",
+            "http://localhost:7878/",
+            "http://127.0.0.1:7879/",
+            "http://127.0.0.1:7878/api/settings",
+            "http://127.0.0.1:7878@external.invalid/",
+        ] {
+            assert!(!local_window_url(&parse(url), 7878));
+        }
+        assert!(external_link(&parse("https://example.invalid/build")));
+        assert!(!external_link(&parse("file:///etc/passwd")));
+        assert!(!external_link(&parse("javascript:alert(1)")));
+        assert!(!external_link(&parse(
+            "https://user:secret@example.invalid/"
+        )));
+    }
+
+    #[test]
+    fn duplicate_desktop_only_requests_activation() {
+        let state = tempfile::tempdir().unwrap();
+        let lock = desktop_lock(state.path(), "desktop.activate")
+            .unwrap()
+            .unwrap();
+        assert!(
+            desktop_lock(state.path(), "desktop.activate")
+                .unwrap()
+                .is_none()
+        );
+        assert!(state.path().join("desktop.activate").is_file());
+        assert!(
+            desktop_lock(state.path(), "desktop.quit")
+                .unwrap()
+                .is_none()
+        );
+        assert!(state.path().join("desktop.quit").is_file());
+        drop(lock);
+        assert!(
+            desktop_lock(state.path(), "desktop.activate")
+                .unwrap()
+                .is_some()
+        );
+    }
+}

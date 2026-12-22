@@ -19,7 +19,7 @@ Config dosyasının tamamı: ted manual ayarlar.
   ardından radar doctor. Bu teşhis config ve token varlığını kontrol eder,
   bağlantının gerçekten başarılı olduğunu garanti etmez.
 - ted.toml çalışılan dizinde, yoksa ted executable yanında aranır.
-  ted daemon --config PATH ile açık yol verilebilir. İlk başlatmada
+  ted desktop --config PATH veya ted daemon --config PATH ile açık yol verilebilir. İlk başlatmada
   bulunmazsa gömülü örnek oluşturulur. Var olan dosyada değişiklik
   yapmadan önce kopyasını alın. Bu örnek opt-in bölümler içerse de bazı
   otomatik davranışların varsayılanı açıktır.
@@ -28,8 +28,15 @@ Config dosyasının tamamı: ted manual ayarlar.
   Test ederken [worklog].auto_send, [deploy].auto, her ortamın auto,
   [pr_gate].enabled ve [update].enabled ayarlarını false yapın;
   saklanan UI tercihlerini de kontrol edin. Kullanıma hazır olduğunda
-  ted daemon --config ted.toml --cwd "." yerel paneli açar (loopback).
-  --no-open tarayıcı açmaz. Sadece ted yazmak da daemon başlatır.
+  ted desktop --config ted.toml --cwd "." kendi masaüstü penceresini açar.
+  Sadece ted yazmak veya ted.exe'ye çift tıklamak da aynı modu açar.
+  X düğmesi pencereyi gizler, Worklog/deploy/PR izleme arkada devam eder.
+  Tepsiden TED'i aç veya TED'den tamamen çık seçilebilir; --hidden yalnız
+  tepside başlatır, ted desktop --quit ise tamamen kapatır. Aynı state_dir ile ikinci açılış pencereyi geri getirir.
+  Windows'ta Pist gibi WebView2 runtime gerekir.
+  ted daemon --config ted.toml --cwd "." eski tarayıcı modunu korur;
+  --no-open sadece sunucuyu çalıştırır. Bu mod açıkken desktop'a
+  geçmeden önce eski daemon'u durdurun.
 - ted update --check yeni release'i kontrol eder; ted update aynı
   klasördeki araçları güncelleyebilir ve daemon yeniden başlatılabilir.
 

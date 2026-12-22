@@ -1,3 +1,4 @@
+mod desktop;
 mod manual;
 
 use anyhow::{Context, Result, bail};
@@ -19,10 +20,10 @@ use ted::{
 #[command(
     version = ted::selfupdate::version(),
     about = "TED: Jira iş akışı, PR, deploy, worklog ve yerel geliştirici paneli",
-    after_long_help = "BAŞLANGIÇ:\n  ted manual                 çevrimdışı tam kılavuz\n  ted manual ayarlar         tüm config bölümleri ve örnek\n  ted config validate ted.toml\n  radar doctor               bağlantı ayarlarının yerel teşhisi\n  ted daemon --config ted.toml\n\nKOMUT YARDIMI: ted deploy --help, ted deploy run --help\nYazma etkisi olan komutları çalıştırmadan önce kılavuzdaki güvenlik bölümünü okuyun."
+    after_long_help = "BAŞLANGIÇ:\n  ted manual                 çevrimdışı tam kılavuz\n  ted manual ayarlar         tüm config bölümleri ve örnek\n  ted config validate ted.toml\n  radar doctor               bağlantı ayarlarının yerel teşhisi\n  ted desktop --config ted.toml\n  ted daemon --config ted.toml (tarayıcı)\n\nKOMUT YARDIMI: ted deploy --help, ted deploy run --help\nYazma etkisi olan komutları çalıştırmadan önce kılavuzdaki güvenlik bölümünü okuyun."
 )]
 struct Cli {
-    /// Without a command, TED starts the local UI (same as `ted daemon`).
+    /// Without a command, TED opens its desktop window and tray.
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -46,6 +47,21 @@ enum SupportCommand {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Launch TED's desktop window and keep monitoring in the system tray.
+    Desktop {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        /// Start in the tray without opening a window.
+        #[arg(long)]
+        hidden: bool,
+        /// Request that the running desktop exits, including its owned background server.
+        #[arg(long, conflicts_with = "hidden")]
+        quit: bool,
+        #[arg(long, hide = true)]
+        keep_session: bool,
+    },
     /// Çevrimdışı kullanım kılavuzu; config, örnekler ve güvenlik.
     Manual {
         /// Bölüm seçin; boş bırakılırsa tüm kullanım kılavuzu.
@@ -848,31 +864,44 @@ enum ReviewCommand {
 /// 1 MiB of stack, so run it on a thread with a larger stack.
 fn main() -> Result<()> {
     ted::errlog::install_panic_hook();
-    let result = std::thread::Builder::new()
-        .name("ted-main".into())
-        .stack_size(16 * 1024 * 1024)
-        .spawn(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?
-                .block_on(run())
-        })?
-        .join()
-        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    let command = Cli::parse().command.unwrap_or(Command::Desktop {
+        config: None,
+        cwd: PathBuf::from("."),
+        hidden: false,
+        quit: false,
+        keep_session: false,
+    });
+    // Tauri owns the main thread. Explicit CLI commands still run using the
+    // larger stack and Tokio dispatcher; help/version exit before creating any window.
+    let result = match command {
+        Command::Desktop {
+            config,
+            cwd,
+            hidden,
+            quit,
+            keep_session,
+        } => desktop::run(config, cwd, hidden, quit, keep_session),
+        command => std::thread::Builder::new()
+            .name("ted-main".into())
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(run(command))
+            })?
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+    };
     if let Err(error) = &result {
         ted::errlog::record_error(&error.chain().map(|e| e.to_string()).collect::<Vec<_>>());
     }
     result
 }
 
-async fn run() -> Result<()> {
-    let command = Cli::parse().command.unwrap_or(Command::Daemon {
-        config: None,
-        cwd: PathBuf::from("."),
-        no_open: false,
-        keep_session: false,
-    });
+async fn run(command: Command) -> Result<()> {
     match command {
+        Command::Desktop { .. } => bail!("Desktop must run on the main thread"),
         Command::Manual { topic } => print!("{}", manual::render(topic)),
         Command::Support {
             command: SupportCommand::Bundle { out, days, config },
