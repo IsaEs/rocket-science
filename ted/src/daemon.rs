@@ -221,6 +221,24 @@ async fn running_daemon(url_file: &std::path::Path, port: u16) -> Option<String>
 }
 
 pub async fn run(options: Options) -> Result<Exit> {
+    run_inner(options, None, None).await
+}
+
+/// Owned desktop server: report readiness only after the listener has bound,
+/// and stop when the desktop explicitly exits. Closing its window does not send stop.
+pub async fn run_desktop(
+    options: Options,
+    ready: std::sync::mpsc::Sender<String>,
+    stop: tokio::sync::oneshot::Receiver<()>,
+) -> Result<Exit> {
+    run_inner(options, Some(ready), Some(stop)).await
+}
+
+async fn run_inner(
+    options: Options,
+    ready: Option<std::sync::mpsc::Sender<String>>,
+    stop: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> Result<Exit> {
     let port = options.config.daemon.port;
     let settings_path = options.state_dir.join("settings.json");
     let url_file = options.state_dir.join("daemon.url");
@@ -232,6 +250,11 @@ pub async fn run(options: Options) -> Result<Exit> {
             .is_err()
         && let Some(url) = running_daemon(&url_file, port).await
     {
+        if ready.is_some() {
+            anyhow::bail!(
+                "TED daemon is already running. Stop the separately started daemon before launching the desktop."
+            );
+        }
         println!("TED daemon is already running: {url}");
         if options.open_browser {
             open_in_browser(&url);
@@ -289,7 +312,15 @@ pub async fn run(options: Options) -> Result<Exit> {
     if let Err(error) = std::fs::write(&url_file, &url) {
         eprintln!("Cannot write {}: {error}", url_file.display());
     }
-    println!("TED daemon: {url}");
+    if let Some(ready) = ready {
+        // A failed send means the desktop could not start; never leave an orphan server.
+        ready
+            .send(url.clone())
+            .map_err(|_| anyhow::anyhow!("Desktop startup cancelled"))?;
+        println!("TED desktop daemon ready on 127.0.0.1:{port}");
+    } else {
+        println!("TED daemon: {url}");
+    }
     if options.open_browser {
         open_in_browser(&url);
     }
@@ -336,6 +367,12 @@ pub async fn run(options: Options) -> Result<Exit> {
         async move {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {}
+                _ = async {
+                    match stop {
+                        Some(rx) => { let _ = rx.await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {}
                 () = app.restart.notified() => {
                     restart.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
@@ -2230,6 +2267,75 @@ mod tests {
         assert!(constant_time_eq(b"abc", b"abc"));
         assert!(!constant_time_eq(b"abc", b"abd"));
         assert!(!constant_time_eq(b"abc", b"ab"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn desktop_server_is_owned_and_stops_only_on_exit_signal() {
+        use super::*;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let state = tempfile::tempdir().unwrap();
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let options = || {
+            let config_path = state.path().join("ted.toml");
+            let text = format!(
+                "version = 1\n[radar]\nexecutable = 'nonexistent-ted-desktop-fixture'\n[workflows]\ndirectory = 'workflows'\n[daemon]\nport = {port}\n[worklog]\nauto_send = false\nnotify = false\n[update]\nenabled = false\n[pr_gate]\nenabled = false\n[deploy]\nenabled = false\n[jenkins]\nenabled = false\n"
+            );
+            std::fs::write(&config_path, &text).unwrap();
+            Options {
+                config: TedConfig::parse(&text).unwrap(),
+                config_path,
+                radar_cwd: state.path().to_path_buf(),
+                state_dir: state.path().to_path_buf(),
+                open_browser: false,
+                keep_session: false,
+            }
+        };
+        let (ready, ready_rx) = std::sync::mpsc::channel();
+        let (stop, stop_rx) = tokio::sync::oneshot::channel();
+        let worker = tokio::spawn(run_desktop(options(), ready, stop_rx));
+        let url = tokio::task::spawn_blocking(move || {
+            ready_rx.recv_timeout(Duration::from_secs(10)).unwrap()
+        })
+        .await
+        .unwrap();
+        let (_, token) = url.split_once("#token=").unwrap();
+        let request = |token: String| async move {
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            stream.write_all(format!("GET /api/settings HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Ted-Token: {token}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            response
+        };
+        assert!(request(String::new()).await.starts_with("HTTP/1.1 401"));
+        assert!(request(token.to_owned()).await.starts_with("HTTP/1.1 200"));
+        let (duplicate_ready, _) = std::sync::mpsc::channel();
+        let (_duplicate_stop, duplicate_rx) = tokio::sync::oneshot::channel();
+        assert!(
+            run_desktop(options(), duplicate_ready, duplicate_rx)
+                .await
+                .is_err()
+        );
+        assert!(!worker.is_finished());
+        assert!(request(token.to_owned()).await.starts_with("HTTP/1.1 200"));
+        stop.send(()).unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(10), worker)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            Exit::Stopped
+        );
+        // Immediate rebinding is not portable while old connections remain in TIME_WAIT.
+        assert!(
+            tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_err()
+        );
     }
 }
 

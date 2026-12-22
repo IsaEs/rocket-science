@@ -43,8 +43,16 @@ commit ↔ branch head, bekleyen commitler, build) ve isterseniz yeni push'ları
 otomatik deploy eder; tüm kurallar `[deploy]` ile ayarlanır. Ayrıntı:
 [docs/KULLANIM.md](docs/KULLANIM.md#16-deploy-takibi-ve-otomatik-deploy).
 Arayüzü açmanın en kısa yolu `ted.exe`'yi komutsuz çalıştırmaktır (çift tıklama
-dahil): `ted daemon` başlar, token'lı adres tarayıcıda açılır (`--no-open` ile
-kapatılır). `--config` verilmezse önce `./ted.toml`, sonra exe'nin yanındaki
+dahil): Pist gibi kendi Tauri masaüstü penceresi ve sistem tepsisi açılır.
+Pencerenin X düğmesi yalnızca pencereyi gizler; mevcut Worklog, deploy ve PR
+izleme ayarları arka planda işlemeye devam eder. Tepsi simgesine tıklamak
+pencereyi geri getirir; **TED'den tamamen çık** sunucuyu da durdurur.
+Aynı state diziniyle ikinci başlatma mevcut pencereyi açar; ikinci scheduler
+başlatılmaz. Komutla: `ted desktop --config ted.toml`,
+`ted desktop --hidden` (yalnız tepside), `ted desktop --quit` (tam çıkış). Tarayıcı modu eskisi gibi
+`ted daemon` (`--no-open` ile yalnız yerel sunucu). Eski tarayıcı daemon'u
+çalışıyorsa masaüstüne geçmeden önce onu durdurun. Windows'ta Pist gibi WebView2
+runtime'ı gerekir. `--config` verilmezse önce `./ted.toml`, sonra exe'nin yanındaki
 `ted.toml` kullanılır; yoksa örnekten oluşturulur. `radar.executable = "radar"`
 gibi yalın bir ad önce ted.exe ile aynı klasörde (`radar.exe` veya
 `radar-windows-x86_64.exe`) aranır, sonra PATH'te.
@@ -67,8 +75,8 @@ değerleri ekranda gösterilmez.
 (varsayılan 6) saatte bir en son GitHub yayınına bakar. Yeni sürüm varsa
 `ted.exe`'yi ve yanındaki `radar.exe` / `pist.exe`'yi indirir, yayında
 `SHA256SUMS` varsa özetleri doğrular, dosyaları değiştirir, bildirim gösterir ve
-sürmekte olan worklog/git işlemi bitince daemon'u yeniden başlatır; açık sekme
-aynı token'la çalışmaya devam eder. Elle: `ted update` (`--check` yalnız bakar,
+sürmekte olan worklog/git işlemi bitince aynı modda yeniden başlatır; masaüstü
+penceresinin görünür/gizli durumu korunur, tarayıcı sekmesi aynı token'la devam eder. Elle: `ted update` (`--check` yalnız bakar,
 `--force` yerel derlemeyi de değiştirir). Varsayılan kaynak bu sürümü yayınlayan
 repodur; `[update]` ile kapatılabilir, repo/ayna/proxy değiştirilebilir. İndirme
 Windows ile gelen `curl.exe` ile yapılır.

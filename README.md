@@ -12,6 +12,27 @@ Her araç kendi klasöründe, ayrı bir Rust projesi olarak durur.
 Şirkete özgü hiçbir değer (host, proje anahtarı, servis adı, alan id'si) koda gömülü değildir;
 hepsi her aracın kendi ayar dosyasından okunur. Ayrıntılar her klasörün README'sinde.
 
+## Kullanım kılavuzları (çevrimdışı)
+
+Her binary kendi yardım ve kullanım kılavuzunu içerir; ayrıca bir dosya indirmek
+veya ağa bağlanmak gerekmez.
+
+```sh
+ted --help
+ted manual
+radar --help
+radar manual
+pist --help
+pist manual
+```
+
+Alt komutların seçenekleri için `<araç> <komut> --help` kullanın; yalnız ayarları
+okumak için örneğin `ted manual ayarlar`. Diğer bölümler: `kurulum`,
+`komutlar` ve `guvenlik`. TED web arayüzünde
+**Ayarlar** bölümünde config alanlarının açıklamalarını, örneklerini ve kullanım
+notlarını bulabilirsiniz. Şirket ayarlarını, token'ları veya parolaları örnek
+dosyalara ya da destek mesajlarına kopyalamayın.
+
 ## Build
 
 Her araç için ayrı bir GitHub Actions workflow'u vardır (`.github/workflows/radar.yml`,

@@ -1,3 +1,6 @@
+mod desktop;
+mod manual;
+
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use std::{fs, path::PathBuf};
@@ -14,9 +17,13 @@ use ted::{
 };
 
 #[derive(Parser)]
-#[command(version = ted::selfupdate::version(), about)]
+#[command(
+    version = ted::selfupdate::version(),
+    about = "TED: Jira iş akışı, PR, deploy, worklog ve yerel geliştirici paneli",
+    after_long_help = "BAŞLANGIÇ:\n  ted manual                 çevrimdışı tam kılavuz\n  ted manual ayarlar         tüm config bölümleri ve örnek\n  ted config validate ted.toml\n  radar doctor               bağlantı ayarlarının yerel teşhisi\n  ted desktop --config ted.toml\n  ted daemon --config ted.toml (tarayıcı)\n\nKOMUT YARDIMI: ted deploy --help, ted deploy run --help\nYazma etkisi olan komutları çalıştırmadan önce kılavuzdaki güvenlik bölümünü okuyun."
+)]
 struct Cli {
-    /// Without a command, TED starts the local UI (same as `ted daemon`).
+    /// Without a command, TED opens its desktop window and tray.
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -40,6 +47,27 @@ enum SupportCommand {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Launch TED's desktop window and keep monitoring in the system tray.
+    Desktop {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        /// Start in the tray without opening a window.
+        #[arg(long)]
+        hidden: bool,
+        /// Request that the running desktop exits, including its owned background server.
+        #[arg(long, conflicts_with = "hidden")]
+        quit: bool,
+        #[arg(long, hide = true)]
+        keep_session: bool,
+    },
+    /// Çevrimdışı kullanım kılavuzu; config, örnekler ve güvenlik.
+    Manual {
+        /// Bölüm seçin; boş bırakılırsa tüm kullanım kılavuzu.
+        #[arg(value_enum)]
+        topic: Option<manual::Topic>,
+    },
     /// Validate a TED configuration file without starting a daemon.
     Config {
         #[command(subcommand)]
@@ -51,6 +79,9 @@ enum Command {
         command: WorkflowCommand,
     },
     /// Evaluate a local PR snapshot without taking any external action.
+    #[command(
+        after_long_help = "Yerel politika: ted pr evaluate --policy policy.toml --snapshot snapshot.json\nOtomatik onay önizleme: ted pr gate --config ted.toml --dry-run"
+    )]
     Pr {
         #[command(subcommand)]
         command: PrCommand,
@@ -122,6 +153,9 @@ enum Command {
         command: ReviewCommand,
     },
     /// Run the local UI and the daily worklog draft scheduler (loopback only).
+    #[command(
+        after_long_help = "Yerel panel: ted daemon --config ted.toml --cwd .\nİlk açılış varsayılan configi oluşturabilir. Otomatik yazma ayarlarını başlatmadan önce kontrol edin."
+    )]
     Daemon {
         /// Defaults to ./ted.toml, then ted.toml next to the executable (created from the example if missing).
         #[arg(long)]
@@ -154,6 +188,9 @@ enum Command {
         force: bool,
     },
     /// Prepare, review and send the day's worklog.
+    #[command(
+        after_long_help = "Akış: ted worklog --config ted.toml prepare, sonra show, yalnız kontrol ettikten sonra send.\nSend Jira/Tempo kaydı yazar. 429 durumunda bekleyin; gönderilen satırlar tekrar yazılmaz."
+    )]
     Worklog {
         #[arg(long)]
         config: PathBuf,
@@ -172,6 +209,9 @@ enum Command {
         cwd: PathBuf,
     },
     /// Deploy tasks: what is deployed, what waits, and start a deploy (see `[deploy]`).
+    #[command(
+        after_long_help = "Örnek: ted deploy --config ted.toml status --json\njenkins_tag modunda [deploy] build_url_field, jenkins_base_url ve doğru ortam hedefi gerekir (jenkins_target veya name).\nAyrıntılar: ted manual ayarlar."
+    )]
     Deploy {
         #[arg(long)]
         config: PathBuf,
@@ -182,6 +222,9 @@ enum Command {
         command: Option<DeployCommand>,
     },
     /// Watched Jenkins jobs, read-only (see `[jenkins]`).
+    #[command(
+        after_long_help = "Örnek: ted jenkins --config ted.toml status\nLog: ted jenkins --config ted.toml log team/app 42 --lines 100\nOtomatik sorgu varsayılan olarak kapalıdır; deploy doğrulaması bağımsızdır."
+    )]
     Jenkins {
         #[arg(long)]
         config: PathBuf,
@@ -817,35 +860,80 @@ enum ReviewCommand {
     Status { run: Option<String> },
 }
 
-/// The command dispatcher is one large future; Windows gives the main thread only
-/// 1 MiB of stack, so run it on a thread with a larger stack.
+/// The Clap tree and async dispatcher are large in debug builds. Keep BOTH
+/// off the default 1 MiB Windows main thread stack. Only the native shell
+/// itself needs to execute on the initial thread (Tauri/Wry requirement).
+fn large_stack<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    std::thread::Builder::new()
+        .name("ted-cli".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(work)?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+struct DesktopInvocation {
+    config: Option<PathBuf>,
+    cwd: PathBuf,
+    hidden: bool,
+    quit: bool,
+    keep_session: bool,
+}
+
 fn main() -> Result<()> {
     ted::errlog::install_panic_hook();
-    let result = std::thread::Builder::new()
-        .name("ted-main".into())
-        .stack_size(16 * 1024 * 1024)
-        .spawn(|| {
+    let result = match std::env::args_os().nth(1) {
+        // Double-click: do not even build the full Clap command tree.
+        None => desktop::run(None, PathBuf::from("."), false, false, false),
+        Some(first) if first == "desktop" => {
+            // Parse explicit desktop flags on the large stack, then hand only
+            // compact configuration back to the actual main thread.
+            large_stack(|| match Cli::parse().command {
+                Some(Command::Desktop {
+                    config,
+                    cwd,
+                    hidden,
+                    quit,
+                    keep_session,
+                }) => Ok(DesktopInvocation {
+                    config,
+                    cwd,
+                    hidden,
+                    quit,
+                    keep_session,
+                }),
+                _ => bail!("Expected desktop command"),
+            })
+            .and_then(|options| {
+                desktop::run(
+                    options.config,
+                    options.cwd,
+                    options.hidden,
+                    options.quit,
+                    options.keep_session,
+                )
+            })
+        }
+        // All the historical CLI paths, including --help/--version, still
+        // parse and dispatch entirely on a larger worker stack.
+        Some(_) => large_stack(|| {
+            let command = Cli::parse().command.context("Missing CLI command")?;
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?
-                .block_on(run())
-        })?
-        .join()
-        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                .block_on(run(command))
+        }),
+    };
     if let Err(error) = &result {
         ted::errlog::record_error(&error.chain().map(|e| e.to_string()).collect::<Vec<_>>());
     }
     result
 }
 
-async fn run() -> Result<()> {
-    let command = Cli::parse().command.unwrap_or(Command::Daemon {
-        config: None,
-        cwd: PathBuf::from("."),
-        no_open: false,
-        keep_session: false,
-    });
+async fn run(command: Command) -> Result<()> {
     match command {
+        Command::Desktop { .. } => bail!("Desktop must run on the main thread"),
+        Command::Manual { topic } => print!("{}", manual::render(topic)),
         Command::Support {
             command: SupportCommand::Bundle { out, days, config },
         } => {

@@ -6,10 +6,12 @@ on:
     paths:
       - "ted/**"
       - ".github/workflows/ted.yml"
+      - ".github/scripts/smoke-windows-ted-desktop.ps1"
   pull_request:
     paths:
       - "ted/**"
       - ".github/workflows/ted.yml"
+      - ".github/scripts/smoke-windows-ted-desktop.ps1"
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -46,6 +48,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ted
+          cache-on-failure: true
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -57,6 +60,9 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
       - run: cargo build --release --locked
+      - name: Windows desktop lifecycle smoke (isolated profile)
+        shell: pwsh
+        run: ../.github/scripts/smoke-windows-ted-desktop.ps1 -Exe ./target/release/ted.exe
       - name: Stage binary
         shell: bash
         run: |

@@ -277,6 +277,298 @@ mod tests {
         assert!(s.contains(&"workflows".to_string()));
     }
 
+    /// The guide is built into the same JS asset as the settings editor. Keep
+    /// every example parseable and the documented field paths synchronized.
+    #[test]
+    fn settings_guide_examples_validate_and_cover_config() {
+        use std::collections::{BTreeMap, BTreeSet};
+        // The compiler checks the catalog's shape; these checks check its actual
+        // TOML examples and keys against Rust's parser and checked-in template.
+        // Git's Windows checkout may use CRLF. Parse syntax, not the
+        // checkout's line ending convention. Exercise CRLF even on macOS.
+        let guide = include_str!("../ui/src/config-guide.ts")
+            .replace("\r\n", "\n")
+            .replace('\n', "\r\n")
+            .replace("\r\n", "\n");
+        let header = regex::Regex::new(r#"(?m)^    id: "([a-z_]+)", title:"#).unwrap();
+        let field_key =
+            regex::Regex::new(r#"(?m)(?:^\s*|\{\s*)(?:"([a-z_.]+)"|([a-z_]+)):\s*"#).unwrap();
+        let example = regex::Regex::new(r"example: `([^`]+)`").unwrap();
+        let starts: Vec<_> = header.captures_iter(&guide).collect();
+        let mut documented = BTreeMap::<String, BTreeSet<String>>::new();
+        const MINIMAL: &str = "version = 1\n[radar]\nexecutable = \"radar\"\n[workflows]\ndirectory = \"workflows\"\n";
+        for (index, start) in starts.iter().enumerate() {
+            let id = &start[1];
+            let block = &guide[start.get(0).unwrap().start()
+                ..starts
+                    .get(index + 1)
+                    .map_or(guide.len(), |next| next.get(0).unwrap().start())];
+            let fields = block
+                .split_once("fields: {")
+                .unwrap()
+                .1
+                .split_once("},\n    example:")
+                .unwrap()
+                .0;
+            let keys: BTreeSet<String> = field_key
+                .captures_iter(fields)
+                .map(|c| c.get(1).or_else(|| c.get(2)).unwrap().as_str().to_owned())
+                .collect();
+            assert!(!keys.is_empty(), "missing fields for {id}");
+            assert!(
+                documented.insert(id.to_owned(), keys).is_none(),
+                "duplicate section {id}"
+            );
+            let raw = &example
+                .captures(block)
+                .expect("each section has a TOML example")[1];
+            // Our examples use template literals with only newline and backslash escapes.
+            let mut chars = raw.chars();
+            let mut decoded = String::new();
+            while let Some(c) = chars.next() {
+                decoded.push(if c != '\\' {
+                    c
+                } else {
+                    match chars.next() {
+                        Some('n') => '\n',
+                        Some('\\') => '\\',
+                        other => panic!("unexpected example escape {other:?}"),
+                    }
+                });
+            }
+            // Overlay the fragment at the table level rather than appending duplicate
+            // required [radar]/[workflows] sections. No production config/services used.
+            let mut base: toml::Table = toml::from_str(MINIMAL).unwrap();
+            base.extend(
+                toml::from_str::<toml::Table>(&decoded)
+                    .unwrap_or_else(|e| panic!("invalid TOML guide example [{id}]: {e}")),
+            );
+            validate_text(&toml::to_string(&base).unwrap())
+                .unwrap_or_else(|e| panic!("invalid TED guide example [{id}]: {e}"));
+        }
+        let schema_source = include_str!("config.rs").replace("\r\n", "\n");
+        let schema = schema_source
+            .split_once("pub struct TedConfig {")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        let schema_field = regex::Regex::new(r"(?m)^    pub ([a-z_]+):").unwrap();
+        for cap in schema_field.captures_iter(schema) {
+            let section = if &cap[1] == "version" {
+                "genel"
+            } else {
+                &cap[1]
+            };
+            assert!(
+                documented.contains_key(section),
+                "undocumented config section {section}"
+            );
+        }
+        // Check optional fields too, even if they do not appear in the example.
+        // A compound field can be described as a group or via its individual children.
+        for (source, structure, section, prefix) in [
+            (include_str!("config.rs"), "RadarConfig", "radar", ""),
+            (include_str!("config.rs"), "WorkflowConfig", "workflows", ""),
+            (include_str!("config.rs"), "JiraListConfig", "jira", ""),
+            (include_str!("config.rs"), "DaemonConfig", "daemon", ""),
+            (include_str!("config.rs"), "UpdateConfig", "update", ""),
+            (include_str!("config.rs"), "WorklogConfig", "worklog", ""),
+            (
+                include_str!("config.rs"),
+                "MeetingConfig",
+                "worklog",
+                "meeting.",
+            ),
+            (include_str!("config.rs"), "TraceConfig", "trace", ""),
+            (
+                include_str!("config.rs"),
+                "TraceEnvironment",
+                "trace",
+                "environments.",
+            ),
+            (
+                include_str!("config.rs"),
+                "TraceStream",
+                "trace",
+                "environments.streams.",
+            ),
+            (include_str!("deploy.rs"), "DeployConfig", "deploy", ""),
+            (
+                include_str!("deploy.rs"),
+                "DeployEnvironment",
+                "deploy",
+                "environments.",
+            ),
+            (include_str!("jenkins.rs"), "JenkinsConfig", "jenkins", ""),
+            (include_str!("prs.rs"), "PrConfig", "prs", ""),
+            (include_str!("pr_gate.rs"), "PrGateConfig", "pr_gate", ""),
+            (
+                include_str!("pr_policy.rs"),
+                "RuleSpec",
+                "pr_gate",
+                "rules.",
+            ),
+            (
+                include_str!("pr_policy.rs"),
+                "Limits",
+                "pr_gate",
+                "rules.limits.",
+            ),
+            (
+                include_str!("pr_policy.rs"),
+                "CommentCondition",
+                "pr_gate",
+                "rules.comment.",
+            ),
+            (
+                include_str!("analyzer.rs"),
+                "AnalyzerConfig",
+                "analyzer",
+                "",
+            ),
+            (
+                include_str!("analyzer.rs"),
+                "AnalyzerQuery",
+                "analyzer",
+                "queries.",
+            ),
+            (
+                include_str!("compare/mod.rs"),
+                "CompareConfig",
+                "compare",
+                "",
+            ),
+            (
+                include_str!("compare/mod.rs"),
+                "Environment",
+                "compare",
+                "environments.",
+            ),
+            (
+                include_str!("compare/mod.rs"),
+                "Comparison",
+                "compare",
+                "comparisons.",
+            ),
+            (
+                include_str!("compare/mod.rs"),
+                "Service",
+                "compare",
+                "services.",
+            ),
+            (
+                include_str!("releases.rs"),
+                "ReleasesConfig",
+                "releases",
+                "",
+            ),
+            (include_str!("triage.rs"), "TriageConfig", "triage", ""),
+            (include_str!("agent_run.rs"), "AgentConfig", "agent", ""),
+            (include_str!("agent_run.rs"), "AiConfig", "agent", "ai."),
+            (
+                include_str!("agent_run.rs"),
+                "AiModel",
+                "agent",
+                "ai.models.",
+            ),
+            (
+                include_str!("release_notes.rs"),
+                "ReleaseNotesConfig",
+                "release_notes",
+                "",
+            ),
+        ] {
+            let source = source.replace("\r\n", "\n");
+            let body = source
+                .split_once(&format!("pub struct {structure} {{"))
+                .unwrap()
+                .1
+                .split_once("\n}")
+                .unwrap()
+                .0;
+            for cap in schema_field.captures_iter(body) {
+                // serde rename: compare::Environment.git_ref becomes TOML `ref`.
+                let field = if structure == "Environment" && &cap[1] == "git_ref" {
+                    "ref"
+                } else {
+                    &cap[1]
+                };
+                let key = format!("{prefix}{field}");
+                let fields = &documented[section];
+                assert!(
+                    fields.contains(&key)
+                        || fields.iter().any(|doc| doc.starts_with(&format!("{key}."))),
+                    "undocumented [{section}] {key}"
+                );
+            }
+        }
+        fn visit(value: &toml::Value, path: &str, keys: &BTreeSet<String>) {
+            if !path.is_empty() && keys.contains(path) {
+                return;
+            }
+            match value {
+                toml::Value::Table(t) => {
+                    for (k, v) in t {
+                        let path = if path.is_empty() {
+                            k.to_owned()
+                        } else {
+                            format!("{path}.{k}")
+                        };
+                        visit(v, &path, keys);
+                    }
+                }
+                toml::Value::Array(a) if a.iter().all(toml::Value::is_table) => {
+                    for v in a {
+                        visit(v, path, keys);
+                    }
+                }
+                _ => panic!("undocumented sample config field {path}"),
+            }
+        }
+        let sample: toml::Table = toml::from_str(GOOD).unwrap();
+        for (section, value) in sample {
+            let (section, path) = if section == "version" {
+                ("genel", "version")
+            } else {
+                (section.as_str(), "")
+            };
+            visit(&value, path, &documented[section]);
+        }
+        for (section, keys) in [
+            (
+                "deploy",
+                &[
+                    "commit_source",
+                    "jenkins_base_url",
+                    "jenkins_retry_seconds",
+                    "environments.jenkins_target",
+                ][..],
+            ),
+            ("jenkins", &["auto_poll", "auto_failure_log"][..]),
+            (
+                "prs",
+                &["user_slug", "config_file_pattern", "key_pattern"][..],
+            ),
+            (
+                "agent",
+                &["command", "ai.base_url", "ai.models.token_env"][..],
+            ),
+            (
+                "worklog",
+                &["meeting.issue", "meeting.issue_type", "attributes"][..],
+            ),
+        ] {
+            for key in keys {
+                assert!(
+                    documented[section].contains(*key),
+                    "missing [{section}] {key}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn form_fields_and_edits_keep_comments() {
         let f = fields("version = 1\n[radar]\nexecutable = \"radar\"\n[workflows]\ndirectory = \"workflows\"\n[jira]\njql = \"a\"  # my query\nlimit = 5\n").unwrap();

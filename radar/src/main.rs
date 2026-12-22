@@ -9,6 +9,7 @@ mod errlog;
 mod exceptions;
 mod ipc;
 mod live;
+mod manual;
 mod mcp;
 mod mirror;
 mod mirror_graph;
@@ -66,7 +67,8 @@ macro_rules! println {
 #[command(
     name = "radar",
     version = selfupdate::version(),
-    about = "Kurumsal Data Center CLI & MCP Sunucusu"
+    about = "Kurumsal Data Center CLI & MCP Sunucusu",
+    after_long_help = "BAŞLANGIÇ:\n  radar manual                çevrimdışı tam kılavuz\n  radar manual ayarlar        tüm config seçenekleri ve örnek\n  radar init                  örnek settings.json\n  radar setup                 etkileşimli kurulum\n  radar doctor                profil ve token teşhisi\n  radar jira search --help    komutun ayrıntıları\n  radar --json capabilities   araçların makine-okunur read/write/local sınıfları\n\n--fresh: cache okumalarını atlar; sürekli kullanmak istek yükünü artırır.\nYazma işlemleri için radar manual guvenlik bölümünü okuyun."
 )]
 struct Cli {
     /// Çıktıyı ajan/otomasyon tüketimi için ham JSON olarak basar
@@ -99,7 +101,18 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Çevrimdışı kullanım kılavuzu; config, örnekler ve güvenlik.
+    Manual {
+        /// Bölüm seçin; boş bırakılırsa tüm kullanım kılavuzu.
+        #[arg(value_enum)]
+        topic: Option<manual::Topic>,
+    },
     /// Jira Data Center işlemleri
+    #[command(
+        after_long_help = r#"Örnek: radar jira search --jql "assignee = currentUser()" --limit 20
+Issue için: radar jira view PROJ-123
+comment, transition, create ve update gibi eylemler dış sistemde yazma yapar."#
+    )]
     Jira {
         #[command(subcommand)]
         action: JiraAction,
@@ -117,11 +130,18 @@ enum Commands {
     },
     /// OpenShift / Kubernetes REST API işlemleri
     #[command(visible_alias = "openshift")]
+    #[command(after_long_help = r#"Örnek: radar --cluster test oc pods -n app-test
+radar --cluster test oc logs app-pod -n app-test --tail 100
+rollout-restart gerçek Deployment değişikliğidir."#)]
     Oc {
         #[command(subcommand)]
         action: OpenShiftAction,
     },
     /// Graylog log arama işlemleri
+    #[command(
+        after_long_help = r#"Örnek: radar --graylog-environment test graylog search --query "level:3" --range 3600 --limit 50
+Aralık saniyedir; ortam adı settings.json içindeki bir anahtar olmalı."#
+    )]
     Graylog {
         #[command(subcommand)]
         action: GraylogAction,
@@ -137,11 +157,19 @@ enum Commands {
         action: FortifyAction,
     },
     /// Jenkins job, build ve konsol logu işlemleri
+    #[command(after_long_help = r#"Örnek: radar jenkins job --job team/app
+radar jenkins build --job team/app --build 42 --summary
+radar jenkins log --job team/app --build 42 --lines 100
+Job klasörünü veya tüm build geçmişini sürekli sorgulamayın."#)]
     Jenkins {
         #[command(subcommand)]
         action: JenkinsAction,
     },
     /// Tempo Timesheets worklog işlemleri (Jira bağlantısını kullanır)
+    #[command(
+        after_long_help = r#"Örnek: radar tempo worklogs --from 2026-01-01 --to 2026-01-01
+worklog-add yazma işlemidir. --dry-run ve --idempotency-key seçeneklerini inceleyin."#
+    )]
     Tempo {
         #[command(subcommand)]
         action: TempoAction,
@@ -1444,6 +1472,7 @@ fn should_forward_to_daemon(cli: &Cli) -> bool {
         Commands::Daemon { .. }
             | Commands::Update { .. }
             | Commands::Mcp
+            | Commands::Manual { .. }
             | Commands::Init { .. }
             | Commands::Setup { .. }
             | Commands::Doctor
@@ -1601,6 +1630,15 @@ async fn execute_cli(
     env_overrides: HashMap<String, Zeroizing<String>>,
 ) -> Result<()> {
     match cli.command {
+        Commands::Manual { topic } => {
+            let text = manual::render(topic);
+            if cli.json {
+                print_json(&serde_json::json!({ "manual": text }))?;
+            } else {
+                print!("{}", text);
+            }
+            return Ok(());
+        }
         Commands::Mcp => anyhow::bail!("MCP server komutu doğrudan çalıştırılmalıdır"),
         Commands::Init { global, force } => {
             let target = setup::default_init_path(global)?;
@@ -3188,6 +3226,7 @@ async fn execute_cli(
             }
         }
         Commands::Mcp
+        | Commands::Manual { .. }
         | Commands::Init { .. }
         | Commands::Setup { .. }
         | Commands::Doctor

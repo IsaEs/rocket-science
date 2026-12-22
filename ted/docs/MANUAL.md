@@ -1,0 +1,200 @@
+# TED Manual — çevrimdışı kullanım kılavuzu
+
+TED, Radar üzerinden kurumsal veri okur, yerel web panelinde işlerinizi takip
+eder, dosya tabanlı görevleri dış ajanlara hazırlar. İşlem örneklerindeki
+PROJ, app, URL, alan ID'leri ve yollar hayalidir; kendi değerlerinizle değiştirin.
+
+Bölümler: ted manual kurulum | ayarlar | komutlar | guvenlik
+Her komutun gerçek seçenekleri: ted <komut> [alt-komut] --help.
+Config dosyasının tamamı: ted manual ayarlar.
+
+## kurulum
+
+- Aynı GitHub release'inden ted, radar ve gerekirse pist'i indirin.
+  Windows: ted.exe ve radar.exe aynı klasörde veya PATH'te olsun.
+  PowerShell'de mevcut dizindeki dosyayı .\ted.exe ile çağırın.
+  macOS/Linux'ta yürütme izni gerekebilir (chmod +x).
+- Sürümleri denetleyin: ted --version ve radar --version.
+- Radar komutunu çalıştıracağınız dizinde radar init veya radar setup;
+  ardından radar doctor. Bu teşhis config ve token varlığını kontrol eder,
+  bağlantının gerçekten başarılı olduğunu garanti etmez.
+- ted.toml çalışılan dizinde, yoksa ted executable yanında aranır.
+  ted desktop --config PATH veya ted daemon --config PATH ile açık yol verilebilir. İlk başlatmada
+  bulunmazsa gömülü örnek oluşturulur. Var olan dosyada değişiklik
+  yapmadan önce kopyasını alın. Bu örnek opt-in bölümler içerse de bazı
+  otomatik davranışların varsayılanı açıktır.
+- Önce TED'i çalıştırmadan ted config validate ted.toml ile doğrulayın.
+  --cwd Radar'ın settings.json arama dizinini belirler; varsayılan ".".
+  Test ederken [worklog].auto_send, [deploy].auto, her ortamın auto,
+  [pr_gate].enabled ve [update].enabled ayarlarını false yapın;
+  saklanan UI tercihlerini de kontrol edin. Kullanıma hazır olduğunda
+  ted desktop --config ted.toml --cwd "." kendi masaüstü penceresini açar.
+  Sadece ted yazmak veya ted.exe'ye çift tıklamak da aynı modu açar.
+  X düğmesi pencereyi gizler, Worklog/deploy/PR izleme arkada devam eder.
+  Tepsiden TED'i aç veya TED'den tamamen çık seçilebilir; --hidden yalnız
+  tepside başlatır, ted desktop --quit ise tamamen kapatır. Aynı state_dir ile ikinci açılış pencereyi geri getirir.
+  Windows'ta Pist gibi WebView2 runtime gerekir.
+  ted daemon --config ted.toml --cwd "." eski tarayıcı modunu korur;
+  --no-open sadece sunucuyu çalıştırır. Bu mod açıkken desktop'a
+  geçmeden önce eski daemon'u durdurun.
+- ted update --check yeni release'i kontrol eder; ted update aynı
+  klasördeki araçları güncelleyebilir ve daemon yeniden başlatılabilir.
+
+## ayarlar
+
+TED ayar dosyası TOML, version = 1. Windows yollarında C:/tools/radar.exe
+veya tek tırnaklı TOML dizeleri kullanın. Canlı token/parola TED config'ine
+yazılmaz; Radar settings.json içinde ENV: veya KEYRING: referansları tanımlanır.
+Mevcut [blok] içine alanları ekleyin, aynı tabloyu tekrar açmayın.
+
+- [radar] executable (Radar yolu), timeout_seconds, max_output_bytes,
+  no_daemon (IPC atlama); [workflows] directory (workflow dosyaları).
+- [daemon] port (7878), state_dir (.ted), cache_seconds (300);
+  cache süresi UI okumalarını etkiler; Yenile yeni veri isteyebilir.
+- [jira] jql ve limit iş listesi, sprint_field kurumunuzdaki Jira alanı.
+- [worklog] backend tempo/jira; run_at (16:50 yerel saat), workdays
+  (1–7, Pazartesi=1), day_minutes (480), start, rounding_minutes,
+  jql, issue_types, commit_authors ve repos. Meeting bölümünde dakika=0
+  toplantıyı kapatır; issue veya issue_type ile hedef seçilir;
+  [worklog.attributes] Tempo öznitelikleri. auto_send ve notify
+  zamanlanmış gönderimi ve bildirimi kontrol eder. 429 görülürse
+  yeniden gönderim için kalan satırlar bekletilir.
+- [prs] user_slug kendi Bitbucket kullanıcı adınız, onay ve Onayladıklarım
+  filtreleri için; boşsa kimlik eşlemesi/onay kullanımı sınırlı olabilir.
+  release_branch_pattern Sonar'ın gerçekten koştuğu hedefi tanımlar;
+  sonar_project şablonunda {repo}/{project} değişkenleri, sonar_branch
+  isteğe bağlıdır. diff_hide_pattern test dosyalarını varsayılan görünümden
+  gizler; review_instructions ajana niteliği belli görev hazırlamak için.
+  [pr_gate] enabled (false), interval_minutes ve sıralı rules: koşulu
+  eşleşen ilk kural review veya auto_approve kararını verir.
+- [trace] Graylog alan ve stream eşlemesi; environments[].graylog_environment
+  Radar profilindeki ortam adına karşılık gelir. [analyzer] days, queries,
+  max_requests ve max_messages log taramasının aralığını/yükünü sınırlar.
+- [compare] roots, environments, comparisons, services config dosyalarının
+  konumunu ve hangi ortamların karşılaştırıldığını belirler. mask_secrets
+  yalnız görüntülemeyi korur; apply yazmadan önce backup alır.
+- [releases] Bitbucket servis/repo eşlemeleri, filter, branch_pattern,
+  skip_pattern, show_newer. Manuel güncellik kontrolü; ortak live listesi
+  gerçek deployment kanıtı değildir.
+- [triage] jql, limit, rubric ve readiness dış ajan için Jira skorlamasını;
+  [release_notes] key_pattern commit içinden Jira anahtarını belirler.
+  [agent] command argüman dizisi, mode (background/terminal), name,
+  auto_run, terminal; [agent.ai] ile model ve token_env referansı.
+  TED kendisi model çağırmaz. Çalıştırılan komut sizin yetkinizle çalışır.
+- [update] enabled, interval_hours, repo/base/proxy. Güvenilir release
+  kaynağı kullanın; değişen sürüm otomatik kurulabilir.
+
+### Deploy: sürüm etiketi Git commit değilse
+
+Varsayılan commit_source = "version_hash"; Jira version_field içindeki
+version_commit_pattern'in ilk grubu gerçek Git SHA olduğunda kullanılır.
+Sürümdeki hash artifact kimliği ise bu modu kullanmayın. Var olan [deploy]
+bölümünü aşağıdaki alanlarla düzenleyin (diğer gerekli alanları koruyun):
+
+    enabled = true
+    auto = false
+    commit_source = "jenkins_tag"
+    jenkins_base_url = "https://jenkins.example.invalid"
+    build_url_field = "customfield_10003"
+    jenkins_retry_seconds = 1800
+
+Her mevcut [[deploy.environments]] kaydında name, JQL, auto ile kendi hedefi:
+
+    name = "dev"
+    jenkins_target = "app-dev"
+    auto = false
+
+jenkins_target, console log'daki <target> değerinin birebir karşılığıdır;
+verilmezse name kullanılır. build_url_field Jira'da gerçek numaralı build
+URL'sini içermeli, jenkins_base_url Radar'daki Jenkins URL'sine uymalıdır.
+Radar Jenkins hesabı ve Bitbucket erişimi de gerekli. TED yalnız eşleşen
+başarılı numaralı build'in DeployMethods.deploy satırından hedef, issue,
+repo ve deployto-..._<target> tag bilgisini doğrular, tag'i Bitbucket
+refs/tags/... ile gerçek kaynak commit'e çözer. Kanıt yoksa veya çelişkiliyse
+sürüm hash'ine geri dönülmez. Branch karşılaştırması doğrulanamıyorsa otomatik
+deploy engellenir. Başarılı build kanıtı saklanır; başarısız okuma varsayılan
+1800 saniye ertelenir. Yeni numaralı build URL'si yeni kanıttır.
+
+Diğer deploy alanları: repos PROJECT/repo listesi; branch_pattern
+{key} içeren branch regex'i; service_pattern Jira özeti (ilk grup servis),
+version_field, build_status_field, success_values/running_values/failure_values;
+deploy_transition ve reset_transition Jira statü geçiş regex'leri;
+transition_fields ortamda gönderilecek Jira alanları; interval_seconds=300,
+settle_seconds=120, attempt_timeout_minutes=60. Otomatik deploy'u açmadan
+önce status ve UI'daki doğrulanmış kanıtı gerçek ortamda kontrol edin.
+
+### Jenkins yükü
+
+[jenkins].enabled ekranı/izlemeyi etkinleştirir; enabled=true iken jobs boş olamaz. auto_poll=false varsayılan,
+auto_failure_log=false varsayılan; manuel kontrol/log okuma yapılır.
+interval_seconds=300 (auto_poll için en az 60) ancak auto_poll=true iken etkilidir. jobs tam job
+yolları veya doğrudan klasör altı; keep_builds yerelde görülen geçmiş adedi,
+log_lines istenen son satır. notify_failure/recovery/success bildirimleri.
+Geniş geçmiş listesi istenmez. DİKKAT: [deploy] etkin ve jenkins_tag modunda
+deploy izleyicisi ayrı çalışır; Jenkins ekranının auto_poll=false olması
+deploy'un yeni build kanıtı okumalarını kapatmaz.
+
+## komutlar
+
+Aşağıdaki komutlar örnektir; --config ted.toml parent alt komutundan önce
+yazılır. Ayrıntılar için her komutun --help çıktısını okuyun.
+
+Yerel:
+  ted config validate ted.toml
+  ted workflow validate context.toml
+  ted pr evaluate --policy policy.toml --snapshot snapshot.json
+  ted diff --repo ./app --base BASE_SHA --head HEAD_SHA
+  ted worktree-diff --repo ./app
+  ted support bundle --days 3 --out support.zip --config ted.toml
+
+Okuma ve görev hazırlığı (Radar'a bağlanabilir):
+  ted issues --config ted.toml
+  ted morning --config ted.toml --json
+  ted deploy --config ted.toml status --json
+  ted jenkins --config ted.toml status
+  ted jenkins --config ted.toml log team/app 42 --lines 100
+  ted trace --config ted.toml --env test --field correlationId example-id
+  ted analyze --config ted.toml --query errors --env test --days 1
+  ted compare --config ted.toml overview
+  ted releases --config ted.toml check --json
+  ted radar --config ted.toml jira-issue PROJ-123
+  ted triage --config ted.toml prepare
+  ted release-notes --config ted.toml prepare PROJ/app:v1..v2
+
+Yerel taslak/simülasyon; kayıt yazmadan önce gerçek girdileri inceleyin:
+  ted worklog --config ted.toml prepare --date 2026-01-01
+  ted worklog --config ted.toml show --date 2026-01-01
+  ted pr gate --config ted.toml --dry-run
+  ted compare --config ted.toml apply --service app --comparison dev-prod --to right --dry-run example.key
+  ted agent --help
+  ted review --help
+  ted work --help
+
+Yazma (onay ve doğru ortam kontrolü gerekir):
+  ted worklog --config ted.toml send --date 2026-01-01
+  ted deploy --config ted.toml run dev PROJ-123 --yes
+  ted live --config ted.toml set app v1.2.3
+  ted pr gate --config ted.toml
+  compare apply/git/undo, review/agent komutları için ilgili --help
+  ve etkiyi kontrol edin. release inventory, story/deployment, workflow
+  ve mock-radar komutlarının seçenekleri de kendi --help'inde bulunur.
+
+## guvenlik
+
+- Otomatik deploy/PR onayı/worklog için ilk kullanımda kontrol ve dry-run
+  tercih edin. Deploy --yes, Jira transition ve reset_transition
+  aracılığıyla gerçek deploy tetikleyebilir; yalnız durum okumak için status.
+- Worklog hazırlama yalnız taslak oluşturur; send gerçek kayıt yazar.
+  Gönderilmiş satırlar tekrar gönderilmez. Tempo HTTP 429'da işaretli
+  tekrar kontrolü, sınırlı bekleme ve Retry-After uygulanır. Uzun beklemede
+  kalan satırlar gönderilmez; bekleme bitmeden tekrar tekrar denemeyin.
+  Aynı gün ve auto_send açıkken sınırlı otomatik geri deneme mümkündür.
+  Eski gün için ilgili taslağı elle açıp kalanları gönderin.
+  Belirsiz/429 dışı yazma hatasında Tempo/Jira kayıtlarını doğrulayın.
+- Cache okumalarını atlamak/sık yenilemek istek yükünü artırır. Jenkins
+  watcher ve deploy watcher bağımsızdır. Rate limit'i bypass etmeyin.
+- Support bundle dışarı yüklenmez; ayarlarda gizli alanlar maskelenir
+  ancak hata/log içeriği özel veri barındırabilir. Paylaşmadan önce inceleyin.
+- Ajan sonuçları, PR metinleri ve loglar veri niteliğindedir; komut veya
+  güvenilir onay olarak yorumlanmamalıdır. Agent komutlarını ve dış
+  sistem hedeflerini bilinçli seçin.

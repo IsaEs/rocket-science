@@ -1,0 +1,340 @@
+// Offline Turkish reference for TedConfig (config.rs and each feature's Config).
+// Examples are illustrative TOML fragments, never live configuration or secrets.
+// Keep field paths in sync with the Rust serde names (numeric indexes are omitted).
+type ConfigGuideSection = {
+  id: string;
+  title: string;
+  description: string;
+  fields: Record<string, string>;
+  example?: string;
+  note?: string;
+};
+
+const CONFIG_GUIDE: ConfigGuideSection[] = [
+  {
+    id: "genel", title: "Genel · ilk kurulum",
+    description: "TED, Radar üzerinden kaynak sistemleri okur; erişim bilgileri Radar'ın kendi config dosyasındadır. TED config'i iş kurallarını ve yerel çalışma biçimini belirler.",
+    fields: { version: "Config şema sürümü. Zorunlu: 1. Uygulama sürümüyle karıştırmayın." },
+    example: `version = 1\n[radar]\nexecutable = "radar"\n[workflows]\ndirectory = "workflows"`,
+    note: "Önce Radar ve TED aynı sürümden mi, Kurulum teşhisi'nden kontrol edin. Token ve parolayı örneklere veya destek metnine eklemeyin.",
+  },
+  {
+    id: "radar", title: "Radar · bağlantı köprüsü",
+    description: "TED'in Jira, Bitbucket, Graylog, Jenkins ve diğer servis komutlarını hangi Radar çalıştırılabilir dosyasıyla çağırdığını belirler.",
+    fields: {
+      executable: "Zorunlu. 'radar' ise önce TED'in yanındaki radar.exe/binary, sonra PATH denenir; farklı konum için tam yol yazın.",
+      timeout_seconds: "Bir Radar işleminin zaman aşımı; 1–600 saniye, varsayılan 60.",
+      max_output_bytes: "Radar yanıtındaki azami bayt; 1–67108864, varsayılan 16777216 (16 MiB). Büyük çıktılarda sınırı artırmadan önce filtreleyin.",
+      no_daemon: "Varsayılan false; true ise Radar'a --no-daemon ile doğrudan komut yolu kullanılır.",
+    },
+    example: `[radar]\nexecutable = "radar"\ntimeout_seconds = 60\nno_daemon = false`,
+  },
+  {
+    id: "workflows", title: "İş akışları · yerel dosyalar",
+    description: "TED CLI'ın tanımlı iş akışı dosyalarını yükleyeceği klasör.",
+    fields: { directory: "Zorunlu, boş olamaz. Örn. workflows; iş akışı YAML dosyalarının dizini." },
+    example: `[workflows]\ndirectory = "workflows"`,
+  },
+  {
+    id: "jira", title: "Jira · İşler ekranı",
+    description: "Kişisel iş listesini ve sprint bilgisini belirler. Jira alan adları kurum şemasına göre değişebilir.",
+    fields: {
+      jql: "İşler ekranı ve ted issues için Jira sorgusu. Varsayılan atanan, çözümlenmemiş işler (güncellenme sırası). Boş olamaz.",
+      limit: "Jira'dan çekilecek iş sınırı; 1–100, varsayılan 50.",
+      sprint_field: "Sprint değerini taşıyan custom field ID; varsayılan customfield_10020. Boş bırakırsanız sprint gizlenir.",
+    },
+    example: `[jira]\njql = "assignee = currentUser() AND resolution = Unresolved ORDER BY updated DESC"\nlimit = 50`,
+  },
+  {
+    id: "deploy", title: "Deploy · doğru commit doğrulaması",
+    description: "Jira deploy görevlerini Bitbucket dal başıyla karşılaştırır. Jenkins tag modu sürüm sonundaki kod gerçek Git commit'i değilse doğru kaynak commit'i bulmak için kullanılır.",
+    fields: {
+      enabled: "Deploy izlemeyi etkinleştirir (varsayılan false). Aktifken belirtilen aralıkla kontrol yapılabilir.",
+      auto: "Otomatik deploy varsayılanı true. Deploy ekranındaki anahtar bunu geçersiz kılar. Yeni kurulumda false önerilir.",
+      interval_seconds: "Deploy kontrol aralığı, 30–86400 saniye; varsayılan 300.",
+      settle_seconds: "Yeni dal başının sabit kalması gereken süre; 0–3600 saniye, varsayılan 120.",
+      attempt_timeout_minutes: "Başlatılan deploy Jira tarafından doğrulanmazsa başarısız sayılma süresi; 1–1440 dakika, varsayılan 60.",
+      repos: "Dalın aranacağı Bitbucket PROJECT/repo listesi. İzleme açıksa en az bir kayıt gerekir; kurumunuza uygun isimleri girin.",
+      branch_pattern: "Dal adı regex'i; {key} Jira anahtarı ile değiştirilir ve zorunludur. Örn. ^epic/{key}([_-].*)?$.",
+      service_pattern: "Jira özetinden servis adını alan regex; ilk grup servis, boş değer tüm özet.",
+      version_field: "Jira deploy edilmiş sürüm alanının ID'si (customfield_…). İzleme açıkken zorunlu; örnekteki ID'yi kendinize uyarlayın.",
+      build_status_field: "Son build sonucunun Jira alan ID'si. İzleme açıksa zorunlu.",
+      build_url_field: "Jira'daki job/build numarası içeren Jenkins linkinin alan ID'si. jenkins_tag modunda zorunlu.",
+      version_commit_pattern: "Yalnızca version_hash modunda sürüm içindeki 7–40 haneli Git hash'ini yakalayan regex. Jenkins tag modunda kaynak kanıtı değildir.",
+      commit_source: "Varsayılan version_hash: sürümdeki hash gerçek Git commit'i olmalı. jenkins_tag: Jira'nın işaret ettiği başarılı Jenkins build'inden deploy tag alır ve Bitbucket refs/tags/<tag> ile gerçek commit'i doğrular.",
+      jenkins_base_url: "jenkins_tag için Radar'daki Jenkins ana adresi (örn. https://jenkins.example.invalid); tam numaralı build URL'si değil. build_url_field ile birlikte zorunlu.",
+      jenkins_retry_seconds: "Başarısız Jenkins kanıt okumasını yeniden deneme aralığı, 600–86400 saniye; varsayılan 1800. Başarılı build kanıtı saklanır.",
+      success_values: "Başarılı kabul edilen Jira build durumları; varsayılan [\"success\"]. Harf büyüklüğü önemsiz.",
+      running_values: "Devam eden build değerleri (running, pending vb.); bunlarda otomatik deploy bekler.",
+      failure_values: "Başarısız build değerleri (failure, failed, error vb.).",
+      deploy_transition: "Deploy başlatan Jira geçiş adının regex'i, varsayılan (?i)^deploy$.",
+      reset_transition: "Deploy geçişi yoksa önce uygulanacak Jira geçiş regex'i, varsayılan (?i)^back$. Boş değer geçişi kapatır.",
+      max_commits: "Bekleyen commit listesi sınırı, 1–100; varsayılan 50.",
+      "environments.name": "Benzersiz ortam kısa adı; harf, rakam, - ve _ kullanın. Örn. dev.",
+      "environments.label": "Ortama ekranda verilen görünen isim; örn. DEV.",
+      "environments.jenkins_target": "Jenkins DeployMethods.deploy satırındaki tam <target> değeri (örn. app-dev); boşsa name kullanılır. Her ortam için ayrı doğrulayın.",
+      "environments.jql": "Bu ortamın deploy Jira görevlerini bulan tek satırlık sorgu; zorunlu.",
+      "environments.auto": "Bu ortamda otomatik deploy izni; varsayılan true, ayrıca ana otomatik deploy düğmesi de açık olmalıdır.",
+      "environments.transition_fields": "Deploy geçişine gönderilecek Jira alanları; örn. { customfield_10004 = { value = \"app-dev\" } }. Dosya görünümünden düzenleyin.",
+    },
+    example: `[deploy]\nenabled = true\nauto = false\nrepos = ["PROJ/service-a"]\nversion_field = "customfield_10001"\nbuild_status_field = "customfield_10002"\nbuild_url_field = "customfield_10003"\ncommit_source = "jenkins_tag"\njenkins_base_url = "https://jenkins.example.invalid"\njenkins_retry_seconds = 1800\n\n[[deploy.environments]]\nname = "dev"\nlabel = "DEV"\njenkins_target = "app-dev"\njql = 'project = PROJ AND issuetype = Deployment'\nauto = false`,
+    note: "Geçiş için Dosya görünümünde commit_source, jenkins_base_url ve build_url_field birlikte düzenleyin; mevcut ortam bloklarına kendi jenkins_target değerlerini ekleyin. Otomatik deploy kapalıyken doğrulayın. Kanıt eksik/çelişkili veya tag taşınmışsa otomatik deploy yapılmaz. Jenkins ekranının auto_poll ayarı ayrı bir izleyicidir; deploy tag doğrulaması kendi aralığında yeni build kanıtı okur.",
+  },
+  {
+    id: "jenkins", title: "Jenkins · düşük sorgu yükü",
+    description: "Salt okunur build izleyici. Job başlatmaz, durdurmaz veya parametrelemez. Varsayılan manuel kontrol ve talep üzerine log okumasıdır.",
+    fields: {
+      enabled: "Jenkins ekranını izlemeye açar; varsayılan false. Açmak için en az bir jobs girdisi gerekir.",
+      auto_poll: "Varsayılan false: yalnız Şimdi kontrol et. true olursa arka plan sorguları yapılır. Deploy tag kontrolünü kapatmaz.",
+      auto_failure_log: "Varsayılan false: konsol yalnız istenince alınır. true başarısız build konsolunu otomatik okur.",
+      interval_seconds: "Otomatik izleme aralığı; varsayılan 300, en az 60 (manuel modda en az 10).",
+      jobs: "Tam job yolları: [\"team/service-a\"]. Bir klasör verilirse yalnız doğrudan altındaki işler izlenir.",
+      notify_failure: "Başarısız/unstable build bildirimi; varsayılan true.",
+      notify_recovery: "Hatalı bir iş tekrar başarılı olduğunda bildirim; varsayılan true.",
+      notify_success: "Her başarılı build için bildirim; varsayılan false.",
+      log_lines: "Konsol kuyruğunda alınan satır sayısı; 1–2000, varsayılan 60.",
+      keep_builds: "Yerelde gözlemlenen build geçmişi sayısı; en az 1, varsayılan 10. Uzak geçmişi topluca indirmez.",
+    },
+    example: `[jenkins]\nenabled = true\nauto_poll = false\nauto_failure_log = false\ninterval_seconds = 300\njobs = ["team/service-a"]`,
+    note: "İlk kontrol başlangıç durumunu kaydeder. Her iki otomatik ayarı false bırakmak Jenkins ekranının yükünü azaltır; deploy.enabled=true + jenkins_tag seçiliyse yeni build kanıtı sorguları bundan bağımsızdır.",
+  },
+  {
+    id: "prs", title: "PR’lar · kendi onaylarım ve review",
+    description: "Bitbucket PR listesi, onaylayanlar, Sonar durumu ve diff görünümü. Kimliğinizi gerçek Bitbucket kullanıcı slug’ı ile eşleştirin.",
+    fields: {
+      limit: "PR grubu başına sonuç sınırı; 1–100, varsayılan 50.",
+      release_branch_pattern: "Sonar çalışan hedef dal regex'i; varsayılan ^release/. Diğer dallarda Sonar sonucu gösterilmez.",
+      sonar_project: "Sonar proje anahtarı şablonu; {project} ve {repo} destekli, varsayılan {repo}. Boş değer Sonar'ı gizler.",
+      sonar_branch: "Varsayılan false. true ise hedef dalın Sonar analizi istenir (Developer Edition ve üstü).",
+      config_file_pattern: "Config değişikliği sayılan dosya yollarının regex'i (application/bootstrap/values vb.).",
+      key_pattern: "PR başlığı veya dalındaki Jira anahtarını bulan regex.",
+      user_slug: "Kendi Bitbucket kullanıcı slug’ınız; boş bırakırsanız Onayla gizlenir ve kimliğe bağlı Onayladıklarım filtresi doğru çalışmayabilir. Örn. jane.doe; görünen etiket değil gerçek kullanıcı kimliğini kullanın.",
+      review_instructions: "Dış ajana hazırlanan review görevine kopyalanacak ek talimat; token/parola yazmayın.",
+      diff_hide_pattern: "Diff'te başlangıçta gizlenecek yolların regex'i (testler). UI anahtarı ile görünür; boş değer hiçbirini gizlemez.",
+      review_command: "Kaldırılmış eski anahtar; TED artık yok sayar. [agent] command kullanın.",
+      review_timeout_seconds: "Kaldırılmış eski anahtar; TED yok sayar, dosyadan kaldırılabilir.",
+    },
+    example: `[prs]\nuser_slug = "jane.doe"\nlimit = 50\nsonar_project = "{repo}"\nsonar_branch = false`,
+    note: "Onayladıklarım açık PR'lar içindir; birleştirilmiş PR geçmişi değildir. Reviewer durumu tespit edilemediyse 'bilinmiyor' görünür, onay sayılmaz.",
+  },
+  {
+    id: "pr_gate", title: "PR kuralları · otomatik onay",
+    description: "Sadece size atanmış açık PR’lara önceden belirlediğiniz kuralları sırayla uygular. İlk eşleşme karar verir.",
+    fields: {
+      enabled: "Varsayılan false. true ise en az bir auto_approve kuralı gerekir; PR ekranındaki çalışma anahtarı etkili olabilir.",
+      interval_minutes: "PR kontrol aralığı, 1–240 dakika; varsayılan 5.",
+      notify: "Otomatik onay veya yeni hata bildirimi, varsayılan true.",
+      limit: "Her kontrolde okunacak PR'lar, 1–100; varsayılan 50.",
+      "rules.id": "Kuralın benzersiz ve boş olmayan adı.",
+      "rules.target_pattern": "Hedef dal regex'i, boş olamaz.",
+      "rules.source_pattern": "İsteğe bağlı kaynak dal regex’i, yazılırsa boş olamaz.",
+      "rules.decision": "review: elle incele; auto_approve: koşullar ve Radar güvenlik kontrolleri sağlanırsa otomatik onay.",
+      "rules.limits": "Yalnız auto_approve için en çok dosya/satır koşulları. Dosyada inline tablo ile tanımlayın.",
+      "rules.limits.max_files": "Değişen dosya sayısı üst sınırı; yoksa dosya sınırı uygulanmaz.",
+      "rules.limits.max_changed_lines": "Eklenen + silinen satır üst sınırı; yoksa satır sınırı uygulanmaz.",
+      "rules.comment": "En son push sonrası belirli yorumcunun son yorumunu eşleştiren isteğe bağlı koşul.",
+      "rules.comment.author_pattern": "Yorum sahibinin slug, kullanıcı veya görünen adına karşı regex.",
+      "rules.comment.text_pattern": "Yorum metninin karşılaması gereken regex.",
+    },
+    example: `[pr_gate]\nenabled = false\ninterval_minutes = 5\n\n[[pr_gate.rules]]\nid = "release-manual"\ntarget_pattern = '^release/'\ndecision = "review"\n\n[[pr_gate.rules]]\nid = "small-change"\nsource_pattern = '^bugfix/'\ntarget_pattern = '^epic/'\ndecision = "auto_approve"\nlimits = { max_files = 3, max_changed_lines = 20 }`,
+    note: "Önce kapalı ve elle inceleme moduyla deneyin. Radar kapalı/taslak/kendi PR'ınız, çatışma veya başarısız/devam eden build gibi güvenlik kontrollerini ayrıca uygular.",
+  },
+  {
+    id: "worklog", title: "Worklog · günlük süre ve Tempo 429",
+    description: "Jira/Tempo iş kayıtlarını hazırlayan günlük zamanlayıcı. Otomatik gönderim gerçek kayıt yazar; önce taslağı inceleyin.",
+    fields: {
+      backend: "tempo (varsayılan) veya jira; kayıt göndereceğiniz sistem.",
+      run_at: "Yerel hazırlama/gönderim saati HH:MM; varsayılan 16:50.",
+      auto_send: "Varsayılan true; günün taslağını saatte gönderir. Worklog düğmesi ile kapatılabilir.",
+      notify: "Gönderim sonucu masaüstü bildirimi; varsayılan true.",
+      workdays: "ISO gün numaraları (1=Pazartesi, 7=Pazar), varsayılan [1, 2, 3, 4, 5]; Dosya görünümünde sayı dizisi düzenlenir.",
+      day_minutes: "Günlük hedef toplam dakika; 15–960, varsayılan 480.",
+      start: "İlk kaydın yerel başlangıç saati HH:MM; varsayılan 08:00.",
+      rounding_minutes: "Dağıtılan iş sürelerinin yuvarlama adımı, 1–60 dakika; varsayılan 15.",
+      issue_types: "Worklog kabul eden Jira issue tipleri; varsayılan [\"Sub-task\"]. Kendi şemanızdaki adları yazın.",
+      jql: "Worklog adaylarını bulan JQL; {issue_types} ve {date} (YYYY-MM-DD) otomatik doldurulur.",
+      bitbucket_commits: "Jira geliştirme panelinden iş ve üst iş ile ilişkili Bitbucket commit'lerini sayar; varsayılan true.",
+      commit_authors: "Sayılacak commit'lerin yazar adı/e-posta listesi (büyük/küçük harf duyarsız). Boşsa tüm bağlı commit'ler sayılır.",
+      repos: "İsteğe bağlı yerel repo yolları; yapılandırılmış git kullanıcısının commit'leri sayılır.",
+      key_pattern: "Yerel commit mesajından Jira iş anahtarını çıkaran regex.",
+      default_comment: "İş kaydına varsayılan açıklama; Development.",
+      "meeting.issue": "Her gün toplantı yazılacak sabit Jira anahtarı (örn. PROJ-123); issue_type yerine kullanılabilir.",
+      "meeting.issue_type": "Sabit anahtar yerine bu tipteki ilk uygun aday işe toplantı kaydı ekler.",
+      "meeting.minutes": "Toplantı süresi, varsayılan 30; 0 kapatır ve günlük hedefi aşamaz.",
+      "meeting.comment": "Toplantı kaydı açıklaması; varsayılan Meeting.",
+      attributes: "Tempo'ya her kayıtta gönderilecek iş nitelikleri; örn. [worklog.attributes] altında _Account_ = \"EXAMPLE\". Dosya görünümünü kullanın.",
+    },
+    example: `[worklog]\nbackend = "tempo"\nrun_at = "16:50"\nauto_send = false\nworkdays = [1, 2, 3, 4, 5]\nday_minutes = 480\nissue_types = ["Sub-task"]\n\n[worklog.meeting]\nminutes = 30\nissue = "PROJ-123"`,
+    note: "Tempo 429'da TED Retry-After bekleme süresine uyar; önce gönderilmiş satırları yeniden göndermez. Gecikmiş önceki gün için tarihi seçip bekleme bittikten sonra Kalanları gönder'i kullanın. Bunun için ayrı bir config anahtarı yoktur.",
+  },
+  {
+    id: "daemon", title: "Daemon · yerel UI ve önbellek",
+    description: "Yerel TED arayüzünün bağlantı noktası, çalışma durumu ve önbellek süresi.",
+    fields: {
+      port: "Yerel loopback UI/API portu, 1–65535; varsayılan 7878. Farklı portta UI adresi de değişir.",
+      state_dir: "Taslaklar, raporlar ve yerel çalışma durumu dizini; varsayılan .ted. Göreli yol config klasörüne göredir. Değiştirirseniz önceki kayıtlar yeni dizine taşınmaz.",
+      cache_seconds: "Radar üzerinden okunan listelerin/detayların yeniden kullanılma süresi; varsayılan 300 saniye. Yenile düğmesi yeniden okur.",
+    },
+    example: `[daemon]\nport = 7878\nstate_dir = ".ted"\ncache_seconds = 300`,
+  },
+  {
+    id: "trace", title: "Trace · Graylog log şeması",
+    description: "Log araması, transaction gruplama ve detay alanları için Graylog şema eşlemesi. Kimlik bilgileri Radar ayarlarından gelir.",
+    fields: {
+      range_seconds: "Göreli varsayılan log aralığı; 60–2592000 saniye, varsayılan 3600.",
+      limit: "Stream başına mesaj sayısı, 1–300; varsayılan 300.",
+      group_by: "Transaction grubu için sırayla denenecek alan adları; en az bir alan gerekir.",
+      type_field: "Request/response/error türünü taşıyan Graylog alanı; varsayılan logType.",
+      message_fields: "Mesaj gövdesi için sırayla denenecek alan adları; boş olamaz.",
+      summary_fields: "Tek satırlık log özetini oluşturan aday alanlar.",
+      chunk_field: "Bölünmüş logların parça sıra alanı; boş = birleştirme kapalı.",
+      chunk_key: "Aynı bölünmüş logu tanımlayan ortak alanlar.",
+      complete_types: "Transaction tamamlandı sayılan log türleri (feResponse, apiResponse, restResponse).",
+      error_types: "Transaction hatalı sayılan log türleri; Graylog seviyesi 0–3 de hatadır.",
+      search_fields: "Arama alanı seçenekleri: [{ label = \"Correlation ID\", field = \"correlationId\" }]. Dosya görünümünden düzenlenir.",
+      detail_fields: "Detay panelinde gösterilecek label/field eşleme listesi; Dosya görünümünü kullanın.",
+      types: "Bilinen log türlerinin value, label, color, direction (in/out/boş) eşleme listesi; Dosyada düzenlenir.",
+      "environments.name": "UI'de benzersiz ortam adı.",
+      "environments.graylog_environment": "Radar'daki Graylog ortam adı (--graylog-environment). Boşsa Radar varsayılan ortamı kullanır.",
+      "environments.streams": "Stream ID ve etiket listesi; örn. [{ id = \"000000000000000000000001\", label = \"Uygulama\" }].",
+      "environments.streams.id": "Graylog stream kimliği.",
+      "environments.streams.label": "Stream için görünen isim.",
+    },
+    example: `[trace]\nrange_seconds = 3600\nlimit = 300\ngroup_by = ["correlationId"]\n\n[[trace.environments]]\nname = "test"\ngraylog_environment = "test"\nstreams = [{ id = "000000000000000000000001", label = "Uygulama" }]`,
+  },
+  {
+    id: "analyzer", title: "Analiz · hata örüntüleri",
+    description: "Graylog'daki kayıtları hata sınıfı veya istenen alan değerine göre gruplar. Geniş aralıkları kontrollü isteklerle tarar.",
+    fields: {
+      days: "Varsayılan tarama süresi 3 gün, 1–31.",
+      limit: "Radar isteği başına kayıt sayısı, 1–300; varsayılan 300.",
+      max_messages: "Tarama boyunca azami mesaj; pozitif, varsayılan 6000. Sınırda kısmi sonuç oluşabilir.",
+      max_requests: "Tarama boyunca azami Radar çağrısı; pozitif, varsayılan 80.",
+      window_seconds: "İlk tarama zaman penceresi, varsayılan 86400 saniye. Sayfa doluysa pencere küçültülür.",
+      min_window_seconds: "En küçük tarama penceresi, >0 ve window_seconds'dan büyük olamaz; varsayılan 60.",
+      message_fields: "Stack trace metni aday alanları, boş olamaz.",
+      url_fields: "İsteğin URL bilgisi için aday Graylog alanları.",
+      ignore: "Sınıf veya mesajında bu metinler bulunan grupları (büyük/küçük harf duyarsız) atlar.",
+      "queries.id": "Benzersiz sorgu ID'si; harf, rakam, -, _, . kullanılabilir.",
+      "queries.label": "Sorgunun görünür adı (en çok 120 karakter).",
+      "queries.query": "Tek satır boş olmayan Graylog sorgusu; en çok 4000 karakter.",
+      "queries.description": "Sorgunun açıklaması; en çok 500 karakter.",
+      "queries.kind": "exception (varsayılan Java exception sınıfı) veya field (alan değerine göre grup).",
+      "queries.group_field": "kind=field için gerekli alan adı; Graylog alanı yoksa mesaj JSON'unda noktalı yol denenir (payload.method).",
+      "queries.user": "UI'de eklenen sorgu işareti; kullanıcı sorguları state_dir altında ayrıca tutulur.",
+    },
+    example: `[analyzer]\ndays = 3\nmax_requests = 40\n\n[[analyzer.queries]]\nid = "errors"\nlabel = "Hatalar"\nquery = "level:[0 TO 3]"\nkind = "exception"`,
+  },
+  {
+    id: "compare", title: "Karşılaştır · konfigürasyon dosyaları",
+    description: "Yerel kaynak ve deploy config repolarını karşılaştırır, şablonlarla servis ve ortam yollarını çözer. Gizli değerler varsayılan olarak maskelenir.",
+    fields: {
+      mask_secrets: "Gizli anahtar/değerleri UI ve CLI'da maskele; varsayılan true, kapatmayın.",
+      secret_pattern: "Gizli kabul edilen anahtarların regex'i (password, token gibi).",
+      secret_value_pattern: "Anahtarı farklı olsa bile değerdeki kimlik bilgilerini (URL içi user:pass gibi) yakalayan regex.",
+      backup: "Eski config uyumu için kabul edilir ancak artık yok sayılır; yazmadan önce doğrulanmış yedek her zaman alınır.",
+      story_base: "Story karşılaştırmasında taban Git ref'i; boşsa origin/HEAD, origin/main, origin/master sırayla denenir.",
+      roots: "[compare.roots] altında ad = dizin eşlemeleri. {ad} path şablonunda çözümlenir.",
+      "environments.id": "Benzersiz ortam ID'si; karşılaştırmalar bunu kullanır.",
+      "environments.label": "Ortam görünen ismi.",
+      "environments.color": "Ortamın UI rengi (örn. #0969da).",
+      "environments.kind": "code (varsayılan, yalnız application) veya config (application ve values).",
+      "environments.live": "Canlı taraf etiketi; karşılaştırmalar ayrı grupta gösterilir. Tek başına salt okunur kilit değildir.",
+      "environments.ref": "İş ağacı yerine okunacak Git ref'i; örn. origin/main. {live} servis canlı sürüm değeri. Ref kullanılan taraf salt okunurdur.",
+      "environments.application": "Application dosya yolu şablonu; {ext} yml, yaml, properties dener.",
+      "environments.values": "Config ortamının values yol şablonu; {ext} yml, yaml dener.",
+      "comparisons.left": "Sol ortam ID; zorunlu.",
+      "comparisons.right": "Sağ ortam ID; zorunlu.",
+      "comparisons.file": "application (varsayılan) veya values.",
+      "services.id": "Benzersiz servis ID'si.",
+      "services.label": "Servis görünen adı.",
+      "services.vars": "Yol şablonuna eklenecek değişkenler; örn. { repo = \"order-service\", chart = \"order\" }.",
+      "services.enabled": "Servisi karşılaştırmaya dahil et; varsayılan true.",
+      "services.repository": "Story kontrolünde Bitbucket repo adı; boşsa vars.repo, sonra servis ID'si.",
+      "services.paths": "Servise özel ortam bazlı application/values yol geçersiz kılmaları; Dosya görünümünde düzenlenir.",
+    },
+    example: `[compare]\nmask_secrets = true\n[compare.roots]\nworkspace = "/path/to/workspace"\ndeploy = "/path/to/deploy-configs"\n\n[[compare.environments]]\nid = "repo"\nkind = "code"\napplication = "{workspace}/{repo}/src/main/resources/application.{ext}"\n\n[[compare.environments]]\nid = "dev"\nkind = "config"\napplication = "{deploy}/dev/{chart}/application.{ext}"\n\n[[compare.comparisons]]\nleft = "repo"\nright = "dev"\n\n[[compare.services]]\nid = "order"\nvars = { repo = "order-service", chart = "order" }`,
+  },
+  {
+    id: "releases", title: "Canlı sürümler · release dalları",
+    description: "Canlı sürüm listesini Bitbucket release dallarıyla karşılaştırır. Yalnız elle kontrol yapar, deploy başlatmaz.",
+    fields: {
+      repos: "Servis adı → Bitbucket PROJECT/repo özel eşlemeleri. Örn. { order = \"PROJ/order-service\" }.",
+      default_project: "Özel eşlemesi yoksa PROJECT/servis olarak aranacak proje; varsayılan boş.",
+      filter: "Bitbucket dal listeleme metin filtresi, boş olamaz; varsayılan release.",
+      branch_pattern: "Release sayılan dal regex'i; varsayılan ^release/.",
+      skip_pattern: "Daha yeni release olarak sayılmayacak dal regex'i (test/snapshot/hotfix); boş değer hariç tutmayı kapatır.",
+      show_newer: "Servis başına görünür yeni dal sayısı; varsayılan 3.",
+    },
+    example: `[releases]\ndefault_project = "PROJ"\nrepos = { order = "PROJ/order-service" }\nfilter = "release"\nbranch_pattern = '^release/'\nshow_newer = 3`,
+  },
+  {
+    id: "triage", title: "Triage · Jira iş olgunluğu",
+    description: "Dış ajana puanlama işi hazırlayan dosya tabanlı mekanizma. TED kendisi model çağırmaz; ted triage submit ile sonuç alınır.",
+    fields: {
+      jql: "Puanlanacak iş sorgusu; boşsa [jira] jql kullanılır.",
+      limit: "İş sayısı sınırı 1–100; varsayılan 50.",
+      description_chars: "Her iş için saklanacak açıklama karakter sayısı; varsayılan 2500.",
+      comments: "Her iş için alınacak son yorum sayısı, varsayılan 3.",
+      rubric: "TASK.md'ye eklenecek isteğe bağlı Markdown değerlendirme kılavuzu; çalışma config dizinine göre göreli yol.",
+      readiness: "İzin verilen olgunluk etiketleri (en az bir boş olmayan değer); ready, needs_edit, waiting, blocked varsayılan.",
+      acceptance_pattern: "Kabul kriteri veya beklenen davranışı belirten açıklama regex'i.",
+    },
+    example: `[triage]\nlimit = 30\ndescription_chars = 2500\ncomments = 3\nreadiness = ["ready", "needs_edit", "waiting", "blocked"]`,
+  },
+  {
+    id: "agent", title: "Ajanlar · görev çalıştırıcı ve AI gateway",
+    description: "TED'in oluşturduğu görev klasöründe sizin seçtiğiniz komutu çalıştırır; model/kimlik bilgisi yönetimi sizdedir.",
+    fields: {
+      command: "Program + argüman dizisi. Boşsa çalıştırıcı kapalı. {dir}, {task}, {run}, {session}, {model} şablonları kullanılabilir. Çalıştırılabilir komut gerçek işlemler yapabilir.",
+      name: "UI ve oturum günlüğü etiketi; boşsa program adı.",
+      mode: "background (varsayılan, etkileşimsiz çıktı) veya terminal (etkileşimli pencere).",
+      auto_run: "UI'dan review görevi yazıldıktan sonra ajanı otomatik çalıştırır; varsayılan false.",
+      terminal: "Özel terminal başlatıcı argümanları; {dir} ve {script} çözülür. TED böyle bir pencerenin kapanışını izleyemez.",
+      "ai.base_url": "OpenAI uyumlu gateway URL'si, boşsa entegrasyon kapalı. Mevcut Claude kurulumu bunu gerektirmez.",
+      "ai.model": "Varsayılan model; boşsa ilk [[agent.ai.models]] kaydı.",
+      "ai.models.name": "Gateway'in gerçek model adı; elle listelenir.",
+      "ai.models.token_env": "Model token'ını tutan ortam değişkeninin ADI (örn. TED_AI_TOKEN_MODEL_A); tokenın kendisi değil. TED süreci bu değişkeni görmelidir.",
+    },
+    example: `[agent]\ncommand = ["copilot", "-p", "TASK.md dosyasındaki görevi uygula"]\nname = "Copilot"\nmode = "background"\nauto_run = false\n\n[agent.ai]\nbase_url = "https://ai.example.invalid/v1"\nmodel = "model-a"\n[[agent.ai.models]]\nname = "model-a"\ntoken_env = "TED_AI_TOKEN_MODEL_A"`,
+    note: "Önce güvendiğiniz komutu auto_run=false ile deneyin. Gerçek token değerlerini config, örnek veya ekran görüntüsüne yazmayın.",
+  },
+  {
+    id: "release_notes", title: "Release notes · değişiklik notları",
+    description: "Commit aralıklarından Jira anahtarı çıkararak dış ajan için release notes görevi hazırlar. TED model çağırmaz.",
+    fields: { key_pattern: "Commit mesajında Jira anahtarlarını bulan regex; eşleşen benzersiz iş anahtarlarını çıkarır. Örn. \\b[A-Z][A-Z0-9]+-\\d+\\b." },
+    example: `[release_notes]\nkey_pattern = '\\b[A-Z][A-Z0-9]+-\\d+\\b'`,
+  },
+  {
+    id: "update", title: "Güncelleme · sürüm kontrolü",
+    description: "Sürüm etiketiyle derlenmiş TED'in yayınlanmış aynı paket içindeki TED, Radar ve Pist binary'lerini güncellemesi.",
+    fields: {
+      enabled: "Varsayılan true: resmi release build'i açılışta ve aralıklı kontrol eder, günceller ve daemon yeniden başlar. false otomatik kontrolü kapatır.",
+      interval_hours: "Kontrol aralığı, 1–168 saat; varsayılan 6.",
+      repo: "Yayın kaynağı owner/repo; belirtilmezse çalışan binary'nin yayın kaynağı.",
+      base: "GitHub veya aynı URL şemasına sahip güvenilir mirror; varsayılan https://github.com.",
+      proxy: "Güncelleme curl proxy adresi; belirtilmezse HTTPS_PROXY kullanılır. Kimlik bilgisi yazmayın.",
+    },
+    example: `[update]\nenabled = true\ninterval_hours = 6`,
+  },
+];
+
+function configGuideField(path: string[]): string | undefined {
+  if (path.length === 1) return CONFIG_GUIDE.find((s) => s.id === "genel")?.fields[path[0]];
+  const section = CONFIG_GUIDE.find((s) => s.id === path[0]);
+  if (!section) return undefined;
+  let key = path.slice(1).filter((part) => !/^\d+$/.test(part)).join(".");
+  // Dictionary keys are user-defined; use the description of their enclosing map.
+  while (key) {
+    if (Object.prototype.hasOwnProperty.call(section.fields, key)) return section.fields[key];
+    const dot = key.lastIndexOf(".");
+    if (dot < 0) break;
+    key = key.slice(0, dot);
+  }
+  return undefined;
+}
+
+function cfgSearchText(value: string): string {
+  // Both ordinary ASCII key names and Turkish descriptions should be findable.
+  return value.toLocaleLowerCase("tr").normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/ı/g, "i");
+}
