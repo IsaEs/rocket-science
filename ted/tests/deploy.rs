@@ -180,6 +180,21 @@ async fn jenkins_tag_resolves_real_commit_and_fails_closed() {
             .contains("--ref refs/tags/deployto-demo-5-run1_app-dev --limit 1")
     );
     assert!(!item.auto_deploy_due(10000, 0));
+    let request_count = || {
+        std::fs::read_to_string(cwd.path().join("jenkins-requests"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    assert_eq!(request_count(), 2);
+    assert!(
+        std::fs::read_to_string(cwd.path().join("jenkins-requests"))
+            .unwrap()
+            .contains("--build 123 --summary")
+    );
+    // Restart/load persisted evidence: no Jenkins calls for the same build.
+    let encoded = serde_json::to_string(&previous).unwrap();
+    previous = serde_json::from_str(&encoded).unwrap();
     previous.items[0].last = Some(deploy::Outcome {
         at: 101,
         target: head.clone(),
@@ -193,14 +208,22 @@ async fn jenkins_tag_resolves_real_commit_and_fails_closed() {
         Phase::UpToDate,
         "verified success wins over old trigger error"
     );
+    assert_eq!(request_count(), 2);
 
-    for (scenario, value) in [
+    for (index, (scenario, value)) in [
         ("deploy-target", "app-test"),
         ("deploy-repo-url", "https://git.example/scm/DEMO/other.git"),
         ("jenkins-build-result", "FAILURE"),
         ("deploy-build-url", "https://other.example/job/deploy/123/"),
         ("deploy-tag-missing", "yes"),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        file(
+            "deploy-build-url",
+            &format!("https://ci.example/job/deploy/{}/", 200 + index),
+        );
         file(scenario, value);
         let (mut result, _) = deploy::refresh(&bridge, &cfg, &state, 200).await;
         let p = &mut result.items[0];
@@ -220,6 +243,7 @@ async fn jenkins_tag_resolves_real_commit_and_fails_closed() {
 
     // A real earlier tag is an ancestor; only the newer commit is pending.
     let old = format!("aaaaaaa{}", "0".repeat(33));
+    file("deploy-build-url", "https://ci.example/job/deploy/300/");
     file("deploy-tag-commit", &old);
     let (result, _) = deploy::refresh(&bridge, &cfg, &deploy::State::default(), 400).await;
     assert_eq!(result.items[0].phase, Phase::Pending);
@@ -227,8 +251,71 @@ async fn jenkins_tag_resolves_real_commit_and_fails_closed() {
     assert!(result.items[0].auto_deploy_due(500, 0));
     // A tag outside the read branch history must not invent a commit count.
     file("deploy-tag-commit", &"c".repeat(40));
+    file("deploy-build-url", "https://ci.example/job/deploy/301/");
     let (result, _) = deploy::refresh(&bridge, &cfg, &result, 500).await;
     assert_eq!(result.items[0].phase, Phase::Unknown);
     assert_eq!(result.items[0].pending_count, 0);
     assert!(!result.items[0].auto_deploy_due(600, 0));
+}
+
+#[tokio::test]
+async fn shared_build_read_once_for_multiple_targets_and_retries_are_throttled() {
+    let cwd = tempfile::tempdir().unwrap();
+    let file = |name: &str, value: &str| std::fs::write(cwd.path().join(name), value).unwrap();
+    let radar = RadarConfig {
+        executable: fake_radar(),
+        timeout_seconds: 5,
+        max_output_bytes: 64 * 1024,
+        no_daemon: true,
+    };
+    let bridge = RadarBridge::new(&radar, cwd.path());
+    let mut cfg = deploy_config();
+    cfg.commit_source = deploy::CommitSource::JenkinsTag;
+    cfg.jenkins_base_url = "https://ci.example".into();
+    cfg.build_url_field = "customfield_3".into();
+    cfg.environments[0].jenkins_target = "app-dev".into();
+    let mut test_env = cfg.environments[0].clone();
+    test_env.name = "test".into();
+    test_env.jenkins_target = "app-test".into();
+    cfg.environments.push(test_env);
+    file("deploy-second-target", "app-test");
+    file("deploy-build-url", "https://ci.example/job/deploy/10/");
+    file("jenkins-build-result", "FAILURE");
+    let count = || {
+        std::fs::read_to_string(cwd.path().join("jenkins-requests"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    let (state, _) = deploy::refresh(&bridge, &cfg, &Default::default(), 100).await;
+    assert!(state.items.iter().all(|i| i.verification_error.is_some()));
+    assert_eq!(count(), 1);
+    file("jenkins-build-result", "SUCCESS");
+    let (state, _) = deploy::refresh(&bridge, &cfg, &state, 200).await;
+    assert_eq!(count(), 1, "failed proof must not hammer Jenkins");
+    let (state, _) = deploy::refresh(&bridge, &cfg, &state, 1900).await;
+    assert_eq!(count(), 3);
+    assert_eq!(
+        state.items[0].deploy_tag.as_deref(),
+        Some("deployto-demo-5-run1_app-dev")
+    );
+    assert_eq!(
+        state.items[1].deploy_tag.as_deref(),
+        Some("deployto-demo-5-run2_app-test")
+    );
+    assert!(state.items.iter().all(|i| i.phase == Phase::UpToDate));
+    let (state, _) = deploy::refresh(&bridge, &cfg, &state, 2000).await;
+    assert_eq!(count(), 3);
+    file("deploy-tag-commit", &"b".repeat(40));
+    let (state, _) = deploy::refresh(&bridge, &cfg, &state, 2100).await;
+    assert_eq!(count(), 3);
+    assert!(state.items.iter().all(|i| {
+        i.verification_error
+            .as_deref()
+            .is_some_and(|e| e.contains("değişti"))
+            && !i.auto_deploy_due(9999, 0)
+    }));
+    file("deploy-build-url", "https://ci.example/job/deploy/11/");
+    let (_, _) = deploy::refresh(&bridge, &cfg, &state, 2200).await;
+    assert_eq!(count(), 5, "new build gets a single summary and console");
 }

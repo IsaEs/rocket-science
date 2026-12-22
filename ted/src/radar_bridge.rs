@@ -503,6 +503,7 @@ impl ReadRequest<'_> {
                     (*job).into(),
                     "--build".into(),
                     build.to_string(),
+                    "--summary".into(),
                 ])
             }
             Self::JenkinsLog { job, build, lines } => {

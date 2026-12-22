@@ -318,7 +318,7 @@ pub async fn run(options: Options) -> Result<Exit> {
     if app.config.deploy.enabled {
         tokio::spawn(deployer(Arc::clone(&app)));
     }
-    if app.config.jenkins.enabled {
+    if app.config.jenkins.enabled && app.config.jenkins.auto_poll {
         println!(
             "Jenkins is watched read-only every {} s ({} job entries).",
             app.config.jenkins.interval_seconds,
@@ -2230,6 +2230,7 @@ fn jenkins_view(app: &App, state: &jenkins::State) -> Value {
     json!({
         "enabled": app.config.jenkins.enabled,
         "interval_seconds": app.config.jenkins.interval_seconds,
+        "auto_poll": app.config.jenkins.auto_poll,
         "state": state,
     })
 }

@@ -49,11 +49,19 @@ async fn first_sight_is_silent_then_failure_and_recovery_are_reported() {
     let write = |name: &str, text: &str| std::fs::write(cwd.path().join(name), text).unwrap();
     let radar = radar();
     let bridge = RadarBridge::new(&radar, cwd.path());
-    let cfg = config(&["team/app"]);
+    let mut cfg = config(&["team/app"]);
+    cfg.auto_failure_log = true;
 
     write("jenkins-number", "5");
     let (state, events) = jenkins::refresh(&bridge, &cfg, &Default::default(), 10).await;
     assert!(events.is_empty(), "first sight only sets the baseline");
+    assert_eq!(
+        std::fs::read_to_string(cwd.path().join("jenkins-requests"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
     assert_eq!(state.jobs[0].builds[0].number, 5);
     assert_eq!(state.jobs[0].builds[0].duration_seconds, 61);
 
@@ -82,8 +90,16 @@ async fn first_sight_is_silent_then_failure_and_recovery_are_reported() {
 
     write("jenkins-number", "7");
     write("jenkins-result", "SUCCESS");
-    let (_, events) = jenkins::refresh(&bridge, &cfg, &state, 50).await;
+    let (state, events) = jenkins::refresh(&bridge, &cfg, &state, 50).await;
     assert!(matches!(&events[..], [Event::Recovered { build: 7, .. }]));
+    assert_eq!(
+        state.jobs[0]
+            .builds
+            .iter()
+            .map(|b| b.number)
+            .collect::<Vec<_>>(),
+        [7, 6, 5]
+    );
 }
 
 #[tokio::test]
@@ -95,6 +111,9 @@ async fn folder_expands_to_enabled_jobs_and_success_is_quiet_by_default() {
     let (state, _) = jenkins::refresh(&bridge, &cfg, &Default::default(), 1).await;
     let names: Vec<_> = state.jobs.iter().map(|j| j.name.as_str()).collect();
     assert_eq!(names, ["team/api"]);
+    let requests = std::fs::read_to_string(cwd.path().join("jenkins-requests")).unwrap();
+    assert_eq!(requests.lines().count(), 2);
+    assert!(requests.lines().all(|l| l.contains("jenkins job")));
     let event = Event::Succeeded {
         job: "a".into(),
         build: 1,
@@ -133,4 +152,27 @@ async fn failed_folder_discovery_preserves_last_verified_child_without_an_event(
     assert_eq!(offline.jobs[0].name, "team/api");
     assert_eq!(offline.jobs[0].verified_at, Some(10));
     assert!(offline.jobs[0].error.is_some());
+}
+
+#[tokio::test]
+async fn manual_default_does_not_download_failure_log() {
+    let cwd = tempfile::tempdir().unwrap();
+    let radar = radar();
+    let bridge = RadarBridge::new(&radar, cwd.path());
+    let cfg = config(&["team/app"]);
+    assert!(!cfg.auto_poll);
+    assert!(!cfg.auto_failure_log);
+    let (state, _) = jenkins::refresh(&bridge, &cfg, &Default::default(), 10).await;
+    std::fs::write(cwd.path().join("jenkins-number"), "6").unwrap();
+    std::fs::write(cwd.path().join("jenkins-result"), "FAILURE").unwrap();
+    let (state, events) = jenkins::refresh(&bridge, &cfg, &state, 20).await;
+    assert!(matches!(&events[..], [Event::Failed { build: 6, .. }]));
+    assert!(state.jobs[0].failure_log.is_none());
+    assert_eq!(
+        std::fs::read_to_string(cwd.path().join("jenkins-requests"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
 }

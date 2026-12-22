@@ -1,4 +1,4 @@
-use std::{env, fs, process, thread, time::Duration};
+use std::{env, fs, io::Write, process, thread, time::Duration};
 
 fn main() {
     let args: Vec<_> = env::args().skip(1).collect();
@@ -15,6 +15,10 @@ fn main() {
         return;
     }
     fs::write("executed", "yes").unwrap();
+    if args.iter().any(|a| a == "jenkins") {
+        let mut out = fs::OpenOptions::new().create(true).append(true).open("jenkins-requests").unwrap();
+        writeln!(out, "{}", args.join(" ")).unwrap();
+    }
     if deploy(&args) {
         return;
     }
@@ -35,8 +39,7 @@ fn main() {
             let result = read("jenkins-result", "SUCCESS");
             let (res, building) = if result == "BUILDING" { ("null".to_string(), true) } else { (format!("\"{result}\""), false) };
             println!(
-                r#"{{"fullName":"x","url":"https://ci.local/job/x/","lastBuild":{{"number":{number},"result":{res},"building":{building}}},"builds":[{{"number":{number},"result":{res},"building":{building},"timestamp":1000000,"duration":61000,"url":"https://ci.local/job/x/{number}/"}},{{"number":{prev},"result":"SUCCESS","building":false,"timestamp":900000,"duration":60000}}]}}"#,
-                prev = number - 1
+                r#"{{"fullName":"x","url":"https://ci.local/job/x/","lastBuild":{{"number":{number},"result":{res},"building":{building},"timestamp":1000000,"duration":61000,"url":"https://ci.local/job/x/{number}/"}}}}"#
             );
         }
         return;
@@ -209,7 +212,9 @@ fn deploy(args: &[String]) -> bool {
             let tag = read("deploy-tag", "deployto-demo-5-run1_app-dev");
             let target = read("deploy-target", "app-dev");
             let repo = read("deploy-repo-url", "https://git.example/scm/DEMO/payments.git");
-            println!(r#"{{"job":"deploy","build":"{number}","log":"DeployMethods.deploy --> <branch>: {tag}, <repourl>: {repo}, <commitId>: unrelated, <target>: {target}, <deployIndex>: 0"}}"#);
+            let second_target = read("deploy-second-target", "");
+            let second = if second_target.is_empty() { String::new() } else { format!(r#"\nDeployMethods.deploy --> <branch>: deployto-demo-5-run2_{second_target}, <repourl>: {repo}, <target>: {second_target}"#) };
+            println!(r#"{{"job":"deploy","build":"{number}","log":"DeployMethods.deploy --> <branch>: {tag}, <repourl>: {repo}, <commitId>: unrelated, <target>: {target}, <deployIndex>: 0{second}"}}"#);
         } else {
             let result = read("jenkins-build-result", "SUCCESS");
             println!(r#"{{"number":{number},"result":"{result}","building":false,"url":"{url}"}}"#);

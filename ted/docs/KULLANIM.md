@@ -618,7 +618,12 @@ komutları gerekir. Bütün kurallar `[deploy]` bölümündedir (örnek:
   hedef tutmazsa, log yoksa, birden fazla tag bulunursa ya da branch geçmişi
   belirsizse yanlış commit sayısı üretmez ve otomatik deploy yapmaz.
   Jenkins URL'si radar'ın ayarlı Jenkins sunucusuyla aynı olmalıdır.
-  Versiyon alanı ekranda yalnız bilgi amaçlı gösterilir.
+  Tamamlanmış numaralı build'in kanıtı repo, hedef ve görev bazında yerel
+  olarak saklanır. Aynı URL farklı ortamların görevlerinde kullanılıyorsa ilk
+  kontrolde Jenkins özeti ve logu paylaşılır; sonraki kontroller yalnız Bitbucket
+  tag'ini tekrar çözer. Tag değişirse doğrulama geçersiz olur. Okuma hatasında
+  `jenkins_retry_seconds` (varsayılan 1800) kadar beklenir; yeni build URL'si
+  hemen okunur. Tam konsol saklanmaz. Versiyon alanı yalnız bilgi amaçlıdır.
 - **Deploy**: Jira'da `deploy_transition` ile eşleşen geçiş uygulanır; ortamın
   `transition_fields` alanları geçişle gönderilir. Geçiş yoksa önce
   `reset_transition` uygulanır. Sonuç Jira'dan izlenir: commit deployed
@@ -643,12 +648,20 @@ ted deploy --config ted.toml run dev PROJ-123 --yes                   # elle dep
 
 ## 18. Jenkins izleme (salt okunur)
 
-`ted.toml` içinde `[jenkins] enabled = true` ve `jobs = ["klasor/job"]` verin (örnek: `ted.example.toml`). Daemon radar üzerinden `jenkins job` ve `jenkins log` okur; build tetiklemez, durdurmaz, parametre göndermez. Klasör verirseniz içindeki joblar izlenir.
+`ted.toml` içinde `[jenkins] enabled = true` ve `jobs = ["klasor/job"]` verin.
+Varsayılan **manuel kontrol**: Jenkins sekmesindeki "Şimdi kontrol et" düğmesi
+dışında periyodik sorgu yapılmaz. Düzenli izleme istenirse `auto_poll = true`
+açılabilir (varsayılan aralık 300 saniye; en az 60 saniye).
+Radar yalnız job/klasör metadatasını ve son build'i okur; build koleksiyonu
+ve workflow stage'leri sorgulanmaz. Klasörlerin ilk seviye etkin jobları
+sırayla, doğrudan belirtilen joblar yalnız bir kez okunur. Build tetiklenmez.
 
 - İlk kontrol yalnız mevcut durumu kaydeder, bildirim göndermez.
 - Yeni biten build başarısızsa veya kararsızsa bildirim gelir; başarısız job yeşile dönerse "düzeldi" bildirimi gelir. Her başarılı build için bildirim `notify_success = true` ile açılır. Bildirimler ayarlardaki bildirim anahtarına da uyar.
-- Başarısız build'in konsol sonu (`log_lines`) `<state_dir>/jenkins.json` içinde saklanır; dış ajanlar bu dosyayı okuyabilir.
-- UI'da Jenkins sekmesi: durum, son build'ler, ayrıntıda konsol sonu.
+- Başarısız build konsolu varsayılan olarak yalnız ayrıntı açıldığında okunur.
+  `auto_failure_log = true` ile otomatik okuma ve yerel saklama açılabilir.
+- UI'da Jenkins sekmesi: son durum ve yerelde gözlemlenmiş build geçmişi; ayrıntıda
+  konsol sonu. Jenkins'ten toplu build geçmişi çekilmez.
 - CLI: `ted jenkins --config ted.toml [status --json | log JOB BUILD]`.
 
 ## 17. PR otomatik onay

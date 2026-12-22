@@ -19,7 +19,10 @@ use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields, default)]
@@ -52,6 +55,8 @@ pub struct DeployConfig {
     pub commit_source: CommitSource,
     /// Jenkins base URL as used by radar; only exact numbered builds under it are accepted.
     pub jenkins_base_url: String,
+    /// Backoff for unsuccessful Jenkins evidence reads, per exact build.
+    pub jenkins_retry_seconds: u64,
     /// Build results (case-insensitive) meaning success / running / failure.
     pub success_values: Vec<String>,
     pub running_values: Vec<String>,
@@ -83,6 +88,7 @@ impl Default for DeployConfig {
             version_commit_pattern: r"(?:^|[-_.+])([0-9a-fA-F]{7,40})$".into(),
             commit_source: CommitSource::VersionHash,
             jenkins_base_url: String::new(),
+            jenkins_retry_seconds: 1800,
             success_values: vec!["success".into()],
             running_values: vec![
                 "ongoing".into(),
@@ -186,6 +192,9 @@ impl DeployConfig {
             bail!("deploy.build_url_field must be a Jira field id");
         }
         if self.commit_source == CommitSource::JenkinsTag {
+            if !(600..=86400).contains(&self.jenkins_retry_seconds) {
+                bail!("deploy.jenkins_retry_seconds must be 600..86400");
+            }
             if self.build_url_field.is_empty() || !valid_jenkins_base(&self.jenkins_base_url) {
                 bail!(
                     "deploy jenkins_tag requires build_url_field and a valid jenkins_base_url (http[s] URL)"
@@ -344,6 +353,20 @@ pub struct Outcome {
     pub message: String,
 }
 
+/// Persist only compact evidence, never the Jenkins console. A finished numbered
+/// build is immutable; the tag is re-resolved in Bitbucket to detect tag movement.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JenkinsEvidence {
+    base: String,
+    url: String,
+    repo: String,
+    target: String,
+    checked_at: i64,
+    tag: Option<String>,
+    commit: Option<String>,
+    error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Item {
     pub env: String,
@@ -370,6 +393,8 @@ pub struct Item {
     pub deploy_tag: Option<String>,
     #[serde(default)]
     pub verification_error: Option<String>,
+    #[serde(default)]
+    pub jenkins_evidence: Option<JenkinsEvidence>,
     pub pending: Vec<Commit>,
     pub pending_count: u32,
     /// More commits are pending than were fetched.
@@ -669,28 +694,11 @@ fn deploy_tag_from_log(log: &str, key: &str, target: &str, repo: &str) -> Result
     Ok(tags.into_iter().next().unwrap())
 }
 
-async fn verify_jenkins_tag(
+async fn read_jenkins_log(
     radar: &RadarBridge<'_>,
     cfg: &DeployConfig,
-    item: &Item,
-) -> Result<(String, String)> {
-    let full_hash = |v: &str| v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit());
-    if !item.head.as_deref().is_some_and(full_hash) {
-        bail!("Branch HEAD tam Git commit’i değil");
-    }
-    let url = item
-        .build_url
-        .as_deref()
-        .context("Jira build URL bilgisi yok")?;
-    let repo = item.repo.as_deref().context("Servis repo bilgisi yok")?;
-    let env = cfg
-        .environment(&item.env)
-        .context("Deploy ortamı bulunamadı")?;
-    let target = if env.jenkins_target.is_empty() {
-        &env.name
-    } else {
-        &env.jenkins_target
-    };
+    url: &str,
+) -> Result<String> {
     let (job, number) = exact_build(&cfg.jenkins_base_url, url)?;
     let build = radar
         .read(ReadRequest::JenkinsBuild {
@@ -713,12 +721,10 @@ async fn verify_jenkins_tag(
         })
         .await
         .map_err(|_| anyhow::anyhow!("Jenkins build logu okunamadı"))?;
-    let tag = deploy_tag_from_log(
-        log["log"].as_str().unwrap_or_default(),
-        &item.key,
-        target,
-        repo,
-    )?;
+    Ok(log["log"].as_str().unwrap_or_default().to_string())
+}
+
+async fn resolve_tag(radar: &RadarBridge<'_>, repo: &str, tag: &str) -> Result<String> {
     let (project, slug) = split_repo(repo).context("Geçersiz repo")?;
     let reference = format!("refs/tags/{tag}");
     let data = radar
@@ -734,7 +740,101 @@ async fn verify_jenkins_tag(
         .as_str()
         .filter(|v| v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit()))
         .context("Deploy tag’inin tam Git commit’i bulunamadı")?;
-    Ok((tag, id.to_ascii_lowercase()))
+    Ok(id.to_ascii_lowercase())
+}
+
+async fn verify_jenkins_tag(
+    radar: &RadarBridge<'_>,
+    cfg: &DeployConfig,
+    item: &mut Item,
+    now: i64,
+    jenkins_reads: &mut HashMap<String, Result<String, String>>,
+) -> Result<(String, String)> {
+    let full_hash = |v: &str| v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit());
+    if !item.head.as_deref().is_some_and(full_hash) {
+        bail!("Branch HEAD tam Git commit’i değil");
+    }
+    let url = item
+        .build_url
+        .as_deref()
+        .context("Jira build URL bilgisi yok")?
+        .trim_end_matches('/')
+        .to_string();
+    let repo = item.repo.clone().context("Servis repo bilgisi yok")?;
+    let env = cfg
+        .environment(&item.env)
+        .context("Deploy ortamı bulunamadı")?;
+    let target = if env.jenkins_target.is_empty() {
+        &env.name
+    } else {
+        &env.jenkins_target
+    }
+    .clone();
+    let base = cfg.jenkins_base_url.trim_end_matches('/').to_string();
+    // Validate even cached evidence against the current settings.
+    exact_build(&base, &url)?;
+    let mut evidence = item
+        .jenkins_evidence
+        .take()
+        .filter(|e| e.base == base && e.url == url && e.repo == repo && e.target == target)
+        .unwrap_or(JenkinsEvidence {
+            base,
+            url: url.clone(),
+            repo: repo.clone(),
+            target: target.clone(),
+            checked_at: 0,
+            tag: None,
+            commit: None,
+            error: None,
+        });
+    if evidence.tag.is_none() {
+        if evidence.error.is_some()
+            && now.saturating_sub(evidence.checked_at) < cfg.jenkins_retry_seconds as i64
+        {
+            let message = evidence.error.clone().unwrap_or_default();
+            item.jenkins_evidence = Some(evidence);
+            bail!("{message} (Jenkins tekrar kontrolü beklemede)");
+        }
+        evidence.checked_at = now;
+        if !jenkins_reads.contains_key(&url) {
+            let result = read_jenkins_log(radar, cfg, &url)
+                .await
+                .map_err(|err| err.to_string());
+            jenkins_reads.insert(url.clone(), result);
+        }
+        let tag_result = match &jenkins_reads[&url] {
+            Ok(log) => deploy_tag_from_log(log, &item.key, &target, &repo),
+            Err(error) => Err(anyhow::anyhow!("{error}")),
+        };
+        match tag_result {
+            Ok(tag) => {
+                evidence.tag = Some(tag);
+                evidence.error = None;
+            }
+            Err(err) => {
+                evidence.error = Some(err.to_string());
+                item.jenkins_evidence = Some(evidence);
+                return Err(err);
+            }
+        }
+    }
+    let tag = evidence.tag.clone().context("Jenkins tag bilgisi yok")?;
+    let resolved = resolve_tag(radar, &repo, &tag).await;
+    match resolved {
+        Ok(commit) => {
+            if evidence.commit.as_ref().is_some_and(|old| old != &commit) {
+                item.jenkins_evidence = Some(evidence);
+                bail!("Deploy tag’i önceki doğrulamadan sonra değişti; otomatik deploy engellendi");
+            }
+            evidence.commit = Some(commit.clone());
+            item.jenkins_evidence = Some(evidence);
+            Ok((tag, commit))
+        }
+        Err(err) => {
+            item.jenkins_evidence = Some(evidence);
+            Err(err)
+        }
+    }
 }
 
 async fn pending_commits(
@@ -809,6 +909,9 @@ pub async fn refresh(
     };
     let mut events = Vec::new();
     let fields = cfg.fields();
+    // Temporary per-refresh cache: a shared successful build's console is read
+    // once even when multiple tasks/environments refer to it. Never persisted.
+    let mut jenkins_reads = HashMap::new();
     for env in &cfg.environments {
         let found = radar
             .read(ReadRequest::JiraSearch {
@@ -864,6 +967,7 @@ pub async fn refresh(
                 old,
                 now,
                 &mut events,
+                &mut jenkins_reads,
             )
             .await;
             state.items.push(item);
@@ -882,6 +986,7 @@ async fn observe(
     old: Option<&Item>,
     now: i64,
     events: &mut Vec<Event>,
+    jenkins_reads: &mut HashMap<String, Result<String, String>>,
 ) -> Item {
     let summary = text(&f["summary"]).unwrap_or_default();
     let mut item = Item {
@@ -899,6 +1004,7 @@ async fn observe(
         last: old.and_then(|o| o.last.clone()),
         baseline_head: old.and_then(|o| o.baseline_head.clone()),
         verification_required: cfg.commit_source == CommitSource::JenkinsTag,
+        jenkins_evidence: old.and_then(|o| o.jenkins_evidence.clone()),
         ..Item::default()
     };
     item.build = cfg.build_state(item.build_status.as_deref());
@@ -928,7 +1034,7 @@ async fn observe(
         Err(err) => item.error = Some(format!("Branch okunamadı: {err:#}")),
     }
     if item.error.is_none() && item.verification_required && item.build == Build::Success {
-        match verify_jenkins_tag(radar, cfg, &item).await {
+        match verify_jenkins_tag(radar, cfg, &mut item, now, jenkins_reads).await {
             Ok((tag, commit)) => {
                 item.deploy_tag = Some(tag);
                 item.deployed = Some(commit);

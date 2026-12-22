@@ -3013,7 +3013,7 @@ async function renderJenkins() {
     const draw = () => {
         if (!data)
             return;
-        info.textContent = data.state.checked_at ? `son kontrol ${ago(data.state.checked_at * 1000)} önce · ${Math.round(data.interval_seconds / 60)} dk'da bir` : "henüz kontrol edilmedi";
+        info.textContent = `${data.state.checked_at ? `son kontrol ${ago(data.state.checked_at * 1000)} önce` : "henüz kontrol edilmedi"} · ${data.auto_poll ? `${Math.round(data.interval_seconds / 60)} dk'da bir` : "manuel kontrol"}`;
         if (!data.enabled) {
             body.replaceChildren(h("p", { class: "muted", textContent: "Jenkins izleme kapalı. ted.toml içinde [jenkins] enabled = true yapın (ted.example.toml'a bakın). Jenkins yalnız okunur; build tetiklenmez." }));
             return;
@@ -3037,7 +3037,8 @@ async function renderJenkins() {
             lines.push(h("div", { class: "sub error", textContent: job.error }));
         if (open) {
             lines.push(h("ul", { class: "sub" }, ...job.builds.map((b) => h("li", {}, `#${b.number} · ${JENKINS_OUTCOMES[b.outcome][0]}${b.outcome === "building" ? "" : ` · ${minutes(b.duration_seconds)}`}`))));
-            const text = logs.get(job.name);
+            const failed = job.builds.find((b) => b.outcome === "failure" || b.outcome === "unstable");
+            const text = failed ? logs.get(`${job.name}/${failed.number}`) : undefined;
             if (text !== undefined)
                 lines.push(h("pre", { class: "sub", textContent: text }));
         }
@@ -3050,8 +3051,8 @@ async function renderJenkins() {
                 jenkinsOpen.add(job.name);
                 const failed = job.builds.find((b) => b.outcome === "failure" || b.outcome === "unstable");
                 if (failed && job.failure_log?.build === failed.number)
-                    logs.set(job.name, job.failure_log.lines);
-                else if (failed)
+                    logs.set(`${job.name}/${failed.number}`, job.failure_log.lines);
+                else if (failed && !logs.has(`${job.name}/${failed.number}`))
                     void loadLog(job, failed.number);
             }
             draw();
@@ -3060,12 +3061,14 @@ async function renderJenkins() {
         return h("div", { class: "row deploy" }, h("span", { class: "key", textContent: job.name }), pill(label, kind), h("span", { class: "actions" }, ...actions), ...lines);
     };
     const loadLog = async (job, build) => {
+        const key = `${job.name}/${build}`;
+        logs.set(key, "Log yükleniyor…");
         try {
             const r = await api(`/jenkins/log?job=${encodeURIComponent(job.name)}&build=${build}`);
-            logs.set(job.name, r.log);
+            logs.set(key, r.log);
         }
         catch (error) {
-            logs.set(job.name, error instanceof Error ? error.message : String(error));
+            logs.set(key, error instanceof Error ? error.message : String(error));
         }
         draw();
     };
