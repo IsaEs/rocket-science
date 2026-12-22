@@ -1,3 +1,4 @@
+/// <reference path="config-guide.ts" />
 // TED local UI. Talks only to the loopback daemon; every API call carries the
 // session token the daemon printed at start-up.
 
@@ -4804,8 +4805,7 @@ async function renderConfig(): Promise<void> {
     jump.replaceChildren(h("option", { value: "", textContent: "Bölüme git…" }), ...sections.map((s) => h("option", { value: s, textContent: s })));
   };
   fillSections(file.sections);
-  jump.addEventListener("change", () => {
-    const name = jump.value;
+  const jumpTo = (name: string) => {
     if (!name) return;
     const match = new RegExp(`^\\[\\[?${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[\\].]`, "m").exec(editor.value);
     if (match) {
@@ -4813,9 +4813,15 @@ async function renderConfig(): Promise<void> {
       editor.setSelectionRange(match.index, match.index);
       const line = editor.value.slice(0, match.index).split("\n").length - 1;
       editor.scrollTop = Math.max(0, line * 19 - 40);
+    } else {
+      editor.focus();
+      editor.setSelectionRange(editor.value.length, editor.value.length);
+      editor.scrollTop = editor.scrollHeight;
+      say(`[${name}] bölümü dosyada yok. Kılavuzdaki örneği mevcut ayarlara ekleyebilirsiniz; otomatik eklenmedi.`);
     }
     jump.value = "";
-  });
+  };
+  jump.addEventListener("change", () => jumpTo(jump.value));
   const say = (text: string, cls = "muted small") => {
     msg.className = cls;
     msg.textContent = text;
@@ -4845,7 +4851,67 @@ async function renderConfig(): Promise<void> {
   type CfgField = { path: string[]; section: string; key: string; kind: "string" | "int" | "float" | "bool" | "list"; value: unknown; default: boolean; comment: string };
   const formBox = h("div", { class: "cfgform" });
   const formFind = h("input", { type: "search", class: "grow", placeholder: "Ayarlarda ara (bölüm, anahtar, açıklama)", ariaLabel: "Ayarlarda ara" });
-  const formBar = h("div", { class: "bar" }, formFind);
+  const guideSearch = h("input", { type: "search", class: "grow", placeholder: "Kılavuzda ara (örn. jenkins_tag, 429, user_slug)", ariaLabel: "Config kılavuzunda ara" });
+  const guideBox = h("div", { class: "cfg-guide" });
+  const guideCount = h("span", { class: "muted small", ariaLive: "polite" });
+  const guideBar = h("div", { class: "bar" }, guideSearch, guideCount);
+  const guideIntro = h("section", { class: "card cfg-intro" },
+    h("h2", { textContent: "Config kullanım kılavuzu" }),
+    h("p", { textContent: "Her ayarın amacı, geçerli değerleri ve örnekleri. Bu sayfa çevrimdışı çalışır; mevcut config’i değiştirmez." }),
+    h("p", { class: "small muted", textContent: "Örnekler tam config değil, TOML parçalarıdır. Mevcut bölümle birleştirin; aynı başlığı ikinci defa yazmayın. Gerçek alan ID, repo, URL ve ortam isimlerinizi kullanın. Bağlı alanları ve tablo/dizi yapılarını Dosya görünümünde birlikte düzenleyin, Doğrula ve sonra Kaydet ve yeniden başlat ile uygulayın." }),
+  );
+  const guide = h("div", {}, guideIntro, guideBar, guideBox);
+  const formBar = h("div", { class: "bar" }, formFind,
+    h("button", { type: "button", class: "ghost", textContent: "Config kullanım kılavuzu", onclick: () => setMode("guide") }));
+  const formIntro = h("p", { class: "muted small", textContent: "Form basit değerleri gösterir. Dosyada olmayan örnek değerler uygulanmış ayar sayılmaz. Sayı dizileri, iç içe tablolar, yeni ortamlar ve birbirine bağlı değerleri Dosya görünümünde düzenleyin. Kılavuzda tüm alanlar ve örnekler var." });
+  const openGuideSection = (section: string) => {
+    guideSearch.value = section;
+    setMode("guide");
+    guideIntro.scrollIntoView({ block: "start" });
+  };
+  const drawGuide = () => {
+    const q = cfgSearchText(guideSearch.value.trim());
+    const sections = CONFIG_GUIDE.filter((s) => !q || cfgSearchText([s.id, s.title, s.description, s.note ?? "", s.example ?? "", ...Object.entries(s.fields).flat()].join(" ")).includes(q));
+    guideCount.textContent = `${sections.length} / ${CONFIG_GUIDE.length} bölüm`;
+    guideBox.replaceChildren(...sections.map((s) => {
+      const entries = Object.entries(s.fields);
+      const parentMatch = !q || cfgSearchText(`${s.id} ${s.title} ${s.description} ${s.note ?? ""}`).includes(q);
+      const matches = parentMatch ? entries : entries.filter(([key, desc]) => cfgSearchText(`${s.id}.${key} ${desc}`).includes(q));
+      const fields = matches.length ? matches : entries;
+      const copy = h("button", { type: "button", textContent: "Örneği kopyala" });
+      const copied = h("span", { class: "muted small", ariaLive: "polite" });
+      copy.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(s.example ?? "");
+          copied.textContent = "Örnek kopyalandı; config değişmedi.";
+        } catch {
+          copied.textContent = "Kopyalama izni yok; örnek metnini seçerek kopyalayın.";
+        }
+      });
+      const editSection = h("button", { type: "button", class: "ghost", textContent: "Dosyada aç" });
+      editSection.addEventListener("click", () => {
+        setMode("file");
+        if (s.id === "genel") { editor.focus(); editor.setSelectionRange(0, 0); editor.scrollTop = 0; }
+        else jumpTo(s.id);
+        editor.scrollIntoView({ block: "nearest" });
+      });
+      return h("details", { class: "cfg-guide-section", open: Boolean(q) || s.id === "deploy" },
+        h("summary", {}, h("strong", { textContent: s.title }), h("code", { textContent: s.id === "genel" ? "version" : `[${s.id}]` }), h("span", { class: "muted small", textContent: `${fields.length} ayar` })),
+        h("div", { class: "cfg-guide-content" },
+          h("p", { textContent: s.description }),
+          s.note ? h("p", { class: "cfg-guide-note", textContent: s.note }) : null,
+          h("dl", { class: "cfg-guide-fields" }, ...fields.flatMap(([key, desc]) => [
+            h("dt", { textContent: s.id === "genel" ? key : `${s.id}.${key}` }), h("dd", { textContent: desc }),
+          ])),
+          s.example ? h("div", { class: "cfg-example" },
+            h("div", { class: "bar" }, h("strong", { textContent: "Örnek TOML · değişiklik yapmaz" }), h("span", { class: "grow" }), copy, editSection, copied),
+            h("pre", { textContent: s.example }),
+          ) : null,
+        ),
+      );
+    }), ...(sections.length ? [] : [h("p", { class: "muted", textContent: "Kılavuzda eşleşen ayar yok." })]));
+  };
+  guideSearch.addEventListener("input", drawGuide);
   let formFields: CfgField[] = [];
   const edit = async (field: CfgField, value: unknown) => {
     try {
@@ -4883,8 +4949,8 @@ async function renderConfig(): Promise<void> {
     return input;
   };
   const drawForm = () => {
-    const q = formFind.value.trim().toLowerCase();
-    const shown = formFields.filter((f) => !q || `${f.section} ${f.key} ${f.comment}`.toLowerCase().includes(q));
+    const q = cfgSearchText(formFind.value.trim());
+    const shown = formFields.filter((f) => !q || cfgSearchText(`${f.section} ${f.key} ${f.comment} ${configGuideField(f.path) ?? ""}`).includes(q));
     const sections = [...new Set(shown.map((f) => f.section))];
     formBox.replaceChildren(
       ...(shown.length === 0 ? [h("p", { class: "muted", textContent: "Eşleşen ayar yok." })] : []),
@@ -4893,9 +4959,15 @@ async function renderConfig(): Promise<void> {
           "fieldset",
           {},
           h("legend", { textContent: sec || "genel" }),
+          h("button", { type: "button", class: "ghost small cfg-section-help", textContent: "Bölüm kılavuzu", onclick: () => openGuideSection(sec.split(/[.[]/)[0] || "genel") }),
           ...shown
             .filter((f) => f.section === sec)
-            .map((f) => h("label", { class: `cfgrow${f.default ? " isdefault" : ""}` }, h("span", { class: "k", textContent: f.key, title: f.path.join(".") }), control(f), h("span", { class: "muted small c", textContent: f.default ? `varsayılan${f.comment ? ` · ${f.comment}` : ""}` : f.comment }))),
+            .map((f) => h("label", { class: `cfgrow${f.default ? " isdefault" : ""}` }, h("span", { class: "k", textContent: f.key, title: f.path.join(".") }), control(f),
+              h("span", { class: "small c" },
+                f.default ? h("span", { class: "cfg-example-label", textContent: "Örnek · dosyada yok" }) : null,
+                h("span", { textContent: configGuideField(f.path) ?? (f.comment || "Bu anahtar için kılavuzda açıklama yok.") }),
+                f.comment && configGuideField(f.path) ? h("span", { class: "muted cfg-file-comment", textContent: f.comment }) : null,
+              ))),
         ),
       ),
     );
@@ -4915,16 +4987,20 @@ async function renderConfig(): Promise<void> {
   const setMode = (mode: string) => {
     localStorage.setItem("ted.config.mode", mode);
     modeBar.replaceChildren(
-      ...[["form", "Form"], ["file", "Dosya"]].map(([id, label]) => {
+      ...[["form", "Form"], ["file", "Dosya"], ["guide", "Kılavuz"]].map(([id, label]) => {
         const b = h("button", { type: "button", class: `chip${id === mode ? " on" : ""}`, textContent: label });
+        b.setAttribute("aria-pressed", String(id === mode));
         b.addEventListener("click", () => setMode(id));
         return b;
       }),
     );
     const isForm = mode === "form";
-    formBar.hidden = formBox.hidden = !isForm;
-    editor.hidden = jump.hidden = hint.hidden = isForm;
+    formIntro.hidden = formBar.hidden = formBox.hidden = !isForm;
+    editor.hidden = jump.hidden = hint.hidden = mode !== "file";
+    guide.hidden = mode !== "guide";
+    for (const button of [check, save, saveRestart, reload, support]) button.hidden = mode === "guide";
     if (isForm) void loadForm();
+    if (mode === "guide") drawGuide();
   };
   editor.addEventListener("keydown", (e) => {
     if (e.key === "Tab" && !e.shiftKey) {
@@ -4975,13 +5051,16 @@ async function renderConfig(): Promise<void> {
   view.replaceChildren(
     h("div", { class: "bar" }, h("strong", { textContent: "ted.toml" }), modeBar, h("span", { class: "muted small", textContent: file.path }), h("span", { class: "grow" }), jump, check, save, saveRestart, reload, support),
     msg,
+    formIntro,
     formBar,
     formBox,
+    guide,
     editor,
     hint,
     doctorPanel(),
   );
-  setMode(localStorage.getItem("ted.config.mode") === "file" ? "file" : "form");
+  const lastMode = localStorage.getItem("ted.config.mode");
+  setMode(lastMode === "file" || lastMode === "guide" ? lastMode : "form");
 }
 
 
