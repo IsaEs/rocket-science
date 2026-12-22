@@ -7,10 +7,38 @@ $ErrorActionPreference = 'Stop'
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 public static class TedWindow {
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool IsWindowVisible(IntPtr hWnd);
+    private delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
+    [DllImport("user32.dll")]
+    private static extern bool EnumWindows(EnumProc callback, IntPtr lParam);
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowText(IntPtr hWnd, StringBuilder caption, int count);
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool PostMessage(IntPtr hWnd, uint msg, UIntPtr wParam, IntPtr lParam);
+
+    // Process.MainWindowHandle may be a transient or different top-level
+    // window. Test the actual titled TED window belonging to the exact PID.
+    public static IntPtr VisibleTedWindow(uint pid) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((hwnd, _) => {
+            uint owner;
+            GetWindowThreadProcessId(hwnd, out owner);
+            if (owner != pid || !IsWindowVisible(hwnd)) return true;
+            var caption = new StringBuilder(256);
+            GetWindowText(hwnd, caption, caption.Capacity);
+            if (!caption.ToString().StartsWith("TED · Rocket Science", StringComparison.Ordinal))
+                return true;
+            found = hwnd;
+            return false;
+        }, IntPtr.Zero);
+        return found;
+    }
 }
 '@
 
@@ -55,6 +83,8 @@ function Start-Ted([string[]] $Flags) {
     $start.WorkingDirectory = $root
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
     foreach ($arg in @('desktop', '--config', $config, '--cwd', $root)) {
         $start.ArgumentList.Add($arg)
     }
@@ -82,19 +112,28 @@ function Wait-Until([scriptblock] $Condition, [string] $What) {
 }
 function Request-Desktop([string[]] $Flags) {
     $request = Start-Ted $Flags
+    $out = $request.StandardOutput.ReadToEndAsync()
+    $err = $request.StandardError.ReadToEndAsync()
     try {
         if (-not $request.WaitForExit(15000)) {
             $request.Kill($true)
             throw 'Duplicate desktop request failed to exit.'
         }
-        if ($request.ExitCode -ne 0) { throw 'Desktop control request failed.' }
+        if ($request.ExitCode -ne 0) {
+            throw ("Desktop control request failed: " + $err.GetAwaiter().GetResult())
+        }
+        $null = $out.GetAwaiter().GetResult()
     }
     finally { $request.Dispose() }
 }
 
 $desktop = $null
+$desktopOut = $null
+$desktopErr = $null
 try {
     $desktop = Start-Ted @('--hidden')
+    $desktopOut = $desktop.StandardOutput.ReadToEndAsync()
+    $desktopErr = $desktop.StandardError.ReadToEndAsync()
     $urlFile = Join-Path $state 'daemon.url'
     Wait-Until { Test-Path -LiteralPath $urlFile } 'daemon readiness'
     $url = (Get-Content -LiteralPath $urlFile -Raw).Trim()
@@ -111,19 +150,22 @@ try {
     Wait-Until { Backend-Ready } 'authenticated backend'
     Request-Desktop @()
     Wait-Until {
-        $desktop.Refresh()
         if ($desktop.HasExited) { throw 'Desktop exited before becoming visible.' }
-        $desktop.MainWindowHandle -ne [IntPtr]::Zero
+        [TedWindow]::VisibleTedWindow($desktop.Id) -ne [IntPtr]::Zero
     } 'desktop window after second launch'
-    $hwnd = $desktop.MainWindowHandle
-    if (-not [TedWindow]::IsWindowVisible($hwnd)) { throw 'Desktop window not visible.' }
-    if (-not $desktop.CloseMainWindow()) { throw 'Could not close TED window.' }
-    Wait-Until { -not [TedWindow]::IsWindowVisible($hwnd) } 'window hiding into tray'
+    $hwnd = [TedWindow]::VisibleTedWindow($desktop.Id)
+    if (-not [TedWindow]::PostMessage($hwnd, 0x0010, [UIntPtr]::Zero, [IntPtr]::Zero)) {
+        throw 'Could not close the real TED window.'
+    }
+    Wait-Until { [TedWindow]::VisibleTedWindow($desktop.Id) -eq [IntPtr]::Zero } 'window hiding into tray'
     if ($desktop.HasExited -or -not (Backend-Ready)) {
         throw 'Closing the window unexpectedly stopped background monitoring.'
     }
     Request-Desktop @()
-    Wait-Until { [TedWindow]::IsWindowVisible($hwnd) } 'same window reopening'
+    Wait-Until {
+        if ($desktop.HasExited) { throw 'Existing desktop exited on reopen.' }
+        [TedWindow]::VisibleTedWindow($desktop.Id) -ne [IntPtr]::Zero
+    } 'same desktop process reopening its TED window'
     Request-Desktop @('--quit')
     if (-not $desktop.WaitForExit(30000) -or $desktop.ExitCode -ne 0) {
         throw 'Desktop did not quit cleanly.'
@@ -136,6 +178,12 @@ finally {
         if (-not $desktop.HasExited) {
             $desktop.Kill($true)
             $desktop.WaitForExit()
+        }
+        if ($null -ne $desktopOut -and $desktopOut.IsCompleted) {
+            Write-Host ("TED stdout: " + $desktopOut.GetAwaiter().GetResult())
+        }
+        if ($null -ne $desktopErr -and $desktopErr.IsCompleted) {
+            Write-Host ("TED stderr: " + $desktopErr.GetAwaiter().GetResult())
         }
         $desktop.Dispose()
     }

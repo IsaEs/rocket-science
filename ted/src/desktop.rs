@@ -82,13 +82,44 @@ fn open_external(url: &Url) {
 }
 
 fn show(app: &AppHandle, hidden: &AtomicBool) {
-    if let Some(window) = app.get_webview_window(WINDOW) {
-        let _ = window.unminimize();
-        if window.show().is_ok() {
-            hidden.store(false, Ordering::SeqCst);
-        }
-        let _ = window.set_focus();
+    let Some(window) = app.get_webview_window(WINDOW) else {
+        eprintln!("TED desktop: main window missing on reopen");
+        return;
+    };
+    if let Err(error) = window.show() {
+        eprintln!("TED desktop: show failed: {error}");
     }
+    if window.is_minimized().unwrap_or(false) {
+        let _ = window.unminimize();
+    }
+    // On Windows, WM_CLOSE may leave the HWND hidden although the webview
+    // layer still thinks it is visible. Explicitly show/restore the owned
+    // native window on the UI thread, rather than relying on cached flags.
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn IsWindowVisible(hwnd: *mut std::ffi::c_void) -> i32;
+            fn ShowWindow(hwnd: *mut std::ffi::c_void, command: i32) -> i32;
+        }
+        if let Ok(hwnd) = window.hwnd() {
+            // SAFETY: this HWND belongs to our own existing Tauri window;
+            // this callback always runs on its UI thread.
+            unsafe {
+                if IsWindowVisible(hwnd.0) == 0 {
+                    ShowWindow(hwnd.0, 9); // SW_RESTORE
+                    ShowWindow(hwnd.0, 5); // SW_SHOW
+                }
+            }
+        }
+    }
+    match window.is_visible() {
+        Ok(true) => hidden.store(false, Ordering::SeqCst),
+        Ok(false) => eprintln!("TED desktop: window remains hidden after reopen"),
+        Err(error) => eprintln!("TED desktop: cannot verify window visibility: {error}"),
+    }
+    let _ = window.set_focus();
+    println!("TED desktop: activation handled");
 }
 
 /// Match Pist: detach only a console created for the desktop itself, never
@@ -273,6 +304,7 @@ fn run_gui(
             api.prevent_close();
             if close_window.hide().is_ok() {
                 close_hidden.store(true, Ordering::SeqCst);
+                println!("TED desktop: window hidden; background running");
             }
         }
     });
@@ -334,7 +366,9 @@ fn run_gui(
             if fs::remove_file(&activate).is_ok() {
                 let app = handle.clone();
                 let hidden = Arc::clone(&watch_hidden);
-                let _ = handle.run_on_main_thread(move || show(&app, &hidden));
+                if let Err(error) = handle.run_on_main_thread(move || show(&app, &hidden)) {
+                    eprintln!("TED desktop: activation dispatch failed: {error}");
+                }
             }
             thread::sleep(Duration::from_millis(250));
         }
