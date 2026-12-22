@@ -48,8 +48,8 @@ async function connect(target) {
   };
 }
 (async()=>{
-  const reply=await fetch(origin+"/api/workspace",{method:"POST",headers:{"Content-Type":"application/json","X-Ted-Token":token},body:JSON.stringify({action:"session_attach",key:"DEMO-1",external_id:uuid,cwd:root})});
-  if(!reply.ok)throw new Error("fixture attach failed "+reply.status);
+  const reply=await fetch(origin+"/api/workspace",{method:"POST",headers:{"Content-Type":"application/json","X-Ted-Token":token,"Origin":origin},body:JSON.stringify({action:"session_attach",key:"DEMO-1",external_id:uuid,cwd:root})});
+  if(!reply.ok)throw new Error("fixture attach failed "+reply.status+": "+(await reply.text()).slice(0,300));
   const {id}=await reply.json();assert.ok(id);
   const main=await wait(async()=>{const t=(await targets()).find(x=>x.url.startsWith(origin+"/"));return t&&connect(t);},"main WebView2");
   let terminal;
