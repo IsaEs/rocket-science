@@ -437,3 +437,44 @@ header nav .tab {flex-shrink:0;white-space:nowrap;}
 .session-section{margin-bottom:18px}.session-section h3{margin:0}
 @media(max-width:1100px){.day-grid{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}}
 @media(max-width:750px){.day-grid{grid-template-columns:minmax(0,1fr)}.day-hero h1{font-size:24px}}
+/* Resizable workspace panes. Container queries also handle nested PR diff
+   layouts: a narrow pane stacks safely even inside a wide desktop window. */
+.adjustable-shell { min-width: 0; max-width: 100%; container: ted-split / inline-size; }
+.adjustable-shell > .adjustable-split {
+  display: grid; grid-template-columns: minmax(0, var(--split-left, .4fr)) 14px minmax(0, var(--split-right, .6fr));
+  gap: 0; align-items: start; min-width: 0;
+}
+.adjustable-split > .split-list-pane, .adjustable-split > .split-detail-pane { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.adjustable-split > .split-list-pane { container: ted-split-list / inline-size; }
+.adjustable-split > .split-detail-pane.panel { position: static; overflow-x: auto; }
+.adjustable-split > .split-detail-pane pre { max-width: 100%; overflow-x: auto; }
+.split-tools { display: flex; justify-content: flex-end; gap: 5px; flex-wrap: wrap; margin: 0 0 6px; }
+.split-tool { padding: 3px 9px; font-size: 12px; color: var(--muted); background: var(--bg); }
+.split-tool[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 7%, var(--soft)); }
+.split-tool:focus-visible, .split-handle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.split-handle { position: relative; min-height: 100px; height: 100%; align-self: stretch; cursor: col-resize; touch-action: none; border-radius: 6px; outline-offset: -2px; }
+.split-handle::before { content: ""; display: block; width: 2px; height: 100%; margin: 0 auto; background: var(--line); }
+.split-handle::after { content: ""; position: absolute; top: 28px; left: 3px; right: 3px; height: 32px; border-radius: 5px; background: var(--soft); border: 1px solid var(--line); }
+.split-handle:hover::before, .split-handle:focus-visible::before, .split-dragging > .split-handle::before,
+.split-handle:hover::after, .split-dragging > .split-handle::after { background: var(--accent); }
+.split-dragging { cursor: col-resize; user-select: none; }
+.adjustable-shell.detail-focused > .adjustable-split { grid-template-columns: minmax(0, 1fr); }
+.adjustable-shell.detail-focused > .adjustable-split > .split-list-pane,
+.adjustable-shell.detail-focused > .adjustable-split > .split-handle { display: none; }
+@container ted-split-list (max-width: 440px) {
+  .adjustable-split > .split-list-pane .row { display: flex; flex-wrap: wrap; gap: 5px 8px; }
+  .adjustable-split > .split-list-pane .row > .summary, .adjustable-split > .split-list-pane .row > .pr-title,
+  .adjustable-split > .split-list-pane .row > .sub, .adjustable-split > .split-list-pane .row > .pr-list-review { flex: 1 0 100%; min-width: 0; max-width: 100%; }
+  .adjustable-split > .split-list-pane .row .pill { max-width: 100%; white-space: normal; }
+}
+@container ted-split (max-width: 670px) {
+  .adjustable-shell > .adjustable-split:not(.difflayout) { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .adjustable-shell > .adjustable-split:not(.difflayout) > .split-handle { display: none; }
+}
+@container ted-split (max-width: 420px) {
+  .adjustable-shell > .adjustable-split.difflayout { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .adjustable-shell > .adjustable-split.difflayout > .split-handle { display: none; }
+  .adjustable-split.difflayout > .flist { max-height: 150px; }
+}
+.adjustable-split.difflayout > .lines, .adjustable-split.difflayout > .flist { min-width: 0; max-width: 100%; }
+.adjustable-split.difflayout > .flist [role="button"]:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }

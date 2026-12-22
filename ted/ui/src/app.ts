@@ -1,4 +1,5 @@
 /// <reference path="config-guide.ts" />
+/// <reference path="split-layout.ts" />
 // TED local UI. Talks only to the loopback daemon; every API call carries the
 // session token the daemon printed at start-up.
 
@@ -262,12 +263,11 @@ async function renderIssues(): Promise<void> {
   const note = h("span", { class: "muted" });
   const sprintNote = h("span", { class: "sprint" });
   const closeDetail = h("button", { type: "button", class: "ghost", textContent: "Detayı kapat", hidden: true });
-  const split = h("div", { class: "split" }, list, panel);
+  const split = adjustableSplit("issues","split",list,panel,0.40);
   selectedKey = "";
   view.replaceChildren(morningPanel(), h("div", { class: "bar" }, filter, sort, refresh, closeDetail, note, sprintNote), split);
   closeDetail.addEventListener("click", () => {
     selectedKey = "";
-    split.classList.remove("narrow");
     closeDetail.hidden = true;
     panel.replaceChildren(h("p", { class: "muted", textContent: "Detay için bir işe tıklayın." }));
     draw();
@@ -280,7 +280,6 @@ async function renderIssues(): Promise<void> {
 
   const openIssue = (t: MainTask) => {
     selectedKey = t.key;
-    split.classList.add("narrow");
     closeDetail.hidden = false;
     draw();
     void showDetail(panel, t);
@@ -2909,7 +2908,7 @@ async function drawStory(body: HTMLElement): Promise<void> {
     out.replaceChildren(
       ...r.warnings.map((w) => h("p", { class: "warn", textContent: w })),
       h("div", { class: "kpis" }, card(r.repos.length, "repo değişti"), card(commits, "commit"), card(keyRows, "config anahtarı eklendi/değişti"), card(missing, "ortamda eksik", missing > 0)),
-      h("div", { class: "split" }, list, panel),
+      adjustableSplit("prs","split",list,panel,0.40),
     );
     const preferred = items.findIndex((it) => it.title.startsWith("Config:"));
     select(Math.min(storyState.selected || Math.max(preferred, 0), items.length - 1));
@@ -3326,10 +3325,11 @@ async function loadDiff(base: string, box: HTMLElement): Promise<void> {
       listEl.replaceChildren(
         ...files.map((f, i) => {
           const el = h("div", { class: i === sel ? "sel" : "", textContent: f.path.split("/").pop() ?? f.path, title: f.path, tabIndex: 0 });
-          el.addEventListener("click", () => {
-            sel = i;
-            draw();
-          });
+          const select = () => { sel = i; draw(); (listEl.children[i] as HTMLElement | undefined)?.focus(); };
+          el.setAttribute("role", "button");
+          el.setAttribute("aria-pressed", String(i === sel));
+          el.addEventListener("click", select);
+          el.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); select(); } });
           return el;
         }),
       );
@@ -3347,7 +3347,7 @@ async function loadDiff(base: string, box: HTMLElement): Promise<void> {
       draw();
     });
     draw();
-    box.replaceChildren(...compact([hidden > 0 && toggle, h("div", { class: "difflayout" }, listEl, code)]));
+    box.replaceChildren(...compact([hidden > 0 && toggle, adjustableSplit("pr-diff","difflayout",listEl,code,0.27)]));
   } catch (error) {
     showError(box, error);
   }
@@ -5388,13 +5388,13 @@ async function renderFiles(): Promise<void> {
       h("div", { class: "filedesk-actions" }, up, refresh, open),
     ),
     crumbs, locationInfo,
-    h("div", { class: "filedesk-grid" },
+    adjustableSplit("files","filedesk-grid",
       h("section", { class: "filedesk-card", ariaLabel: "Klasör içeriği" },
         h("div", { class: "filedesk-cardhead" }, current, count),
         h("div", { class: "filedesk-search" }, filter),
         list,
       ),
-      viewer,
+      viewer,0.36,
     ),
   );
   view.replaceChildren(desk);
@@ -5580,7 +5580,7 @@ async function renderConfluence(): Promise<void> {
   const controls = h("div", { class: "cf-controls" });
   const results = h("section", { class: "cf-results", ariaLabel: "Sonuçlar", ariaLive: "polite" }, h("p", { class: "muted", textContent: "Bir işlem seçin. Arka planda Confluence sorgusu yapılmaz." }));
   const detail = h("section", { class: "cf-detail", ariaLabel: "Sayfa ayrıntısı" }, h("p", { class: "muted", textContent: "Bir sayfayı seçerek içeriğini okuyun." }));
-  area.append(info, controls, h("div", { class: "cf-split" }, results, detail));
+  area.append(info, controls, adjustableSplit("confluence","cf-split",results,detail,0.40));
   function input(placeholder: string, value = "", type = "text"): HTMLInputElement {
     return h("input", { type, placeholder, value, ariaLabel: placeholder, class: "cf-input" });
   }

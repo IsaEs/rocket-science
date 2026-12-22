@@ -339,7 +339,133 @@ function cfgSearchText(value) {
     // Both ordinary ASCII key names and Turkish descriptions should be findable.
     return value.toLocaleLowerCase("tr").normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/ı/g, "i");
 }
+// Shared two-pane workspace layout. Ratios belong to each screen (not each
+// record) and are stored locally; focus mode is transient and never reloads data.
+let splitSequence = 0;
+function adjustableSplit(scope, className, left, right, defaultRatio = 0.40) {
+    const storageKey = `ted.split.${scope}.ratio`;
+    const min = 0.20;
+    const max = 0.75;
+    const clamp = (value) => Math.max(min, Math.min(max, value));
+    let ratio = defaultRatio;
+    try {
+        const saved = localStorage.getItem(storageKey);
+        if (saved !== null && Number.isFinite(Number(saved)))
+            ratio = clamp(Number(saved));
+    }
+    catch { /* Browser storage may be unavailable; layout remains usable. */ }
+    const shell = h("div", { class: "adjustable-shell" });
+    shell.dataset.splitScope = scope;
+    const group = h("div", { class: `${className} adjustable-split` });
+    left.classList.add("split-list-pane");
+    right.classList.add("split-detail-pane");
+    const id = ++splitSequence;
+    if (!left.id)
+        left.id = `ted-split-left-${id}`;
+    if (!right.id)
+        right.id = `ted-split-right-${id}`;
+    const handle = h("div", { class: "split-handle", tabIndex: 0, role: "separator",
+        ariaLabel: "Bölme genişliği", ariaOrientation: "vertical",
+        ariaValueMin: String(min * 100), ariaValueMax: String(max * 100),
+        title: "Genişliği sürükle veya ok tuşlarını kullan" });
+    const focus = h("button", { class: "split-tool", type: "button", ariaPressed: "false",
+        title: "Listeyi gizle ve ayrıntıya odaklan", textContent: "⛶ Detayı genişlet" });
+    const reset = h("button", { class: "split-tool", type: "button", textContent: "↺ Düzeni sıfırla",
+        title: "İki bölmeyi varsayılan genişliklerine döndür" });
+    handle.setAttribute("aria-controls", `${left.id} ${right.id}`);
+    focus.setAttribute("aria-controls", right.id);
+    const tools = h("div", { class: "split-tools", role: "group", ariaLabel: "Bölme düzeni" }, focus, reset);
+    group.append(left, handle, right);
+    shell.append(tools, group);
+    let focused = false;
+    function apply() {
+        group.style.setProperty("--split-left", `${ratio}fr`);
+        group.style.setProperty("--split-right", `${1 - ratio}fr`);
+        const pct = Math.round(ratio * 100);
+        handle.setAttribute("aria-valuenow", String(pct));
+        handle.setAttribute("aria-valuetext", `Liste %${pct}, detay %${100 - pct}`);
+        shell.classList.toggle("detail-focused", focused);
+        focus.setAttribute("aria-pressed", String(focused));
+        focus.textContent = focused ? "▥ Listeyi göster" : "⛶ Detayı genişlet";
+        focus.title = focused ? "İki bölmeyi geri getir" : "Listeyi gizle ve ayrıntıya odaklan";
+    }
+    function persist() {
+        try {
+            localStorage.setItem(storageKey, String(ratio));
+        }
+        catch { /* Optional storage. */ }
+    }
+    function resetLayout() {
+        focused = false;
+        ratio = defaultRatio;
+        try {
+            localStorage.removeItem(storageKey);
+        }
+        catch { /* Optional storage. */ }
+        apply();
+    }
+    focus.addEventListener("click", () => { focused = !focused; apply(); });
+    reset.addEventListener("click", resetLayout);
+    handle.addEventListener("dblclick", resetLayout);
+    handle.addEventListener("keydown", event => {
+        let next = ratio;
+        switch (event.key) {
+            case "ArrowLeft":
+                next -= event.shiftKey ? 0.10 : 0.025;
+                break;
+            case "ArrowRight":
+                next += event.shiftKey ? 0.10 : 0.025;
+                break;
+            case "Home":
+                next = min;
+                break;
+            case "End":
+                next = max;
+                break;
+            default: return;
+        }
+        event.preventDefault();
+        ratio = clamp(next);
+        apply();
+        persist();
+    });
+    let activePointer = null;
+    handle.addEventListener("pointerdown", event => {
+        if (activePointer !== null || event.button !== 0)
+            return;
+        event.preventDefault();
+        activePointer = event.pointerId;
+        handle.focus();
+        handle.setPointerCapture(event.pointerId);
+        group.classList.add("split-dragging");
+    });
+    handle.addEventListener("pointermove", event => {
+        if (activePointer !== event.pointerId)
+            return;
+        const rect = group.getBoundingClientRect();
+        const available = rect.width - handle.offsetWidth;
+        if (available <= 0)
+            return;
+        ratio = clamp((event.clientX - rect.left - handle.offsetWidth / 2) / available);
+        apply();
+    });
+    function stopDrag(event) {
+        if (activePointer !== event.pointerId)
+            return;
+        activePointer = null;
+        group.classList.remove("split-dragging");
+        if (handle.hasPointerCapture(event.pointerId))
+            handle.releasePointerCapture(event.pointerId);
+        persist();
+    }
+    handle.addEventListener("pointerup", stopDrag);
+    handle.addEventListener("pointercancel", stopDrag);
+    handle.addEventListener("lostpointercapture", stopDrag);
+    apply();
+    return shell;
+}
 /// <reference path="config-guide.ts" />
+/// <reference path="split-layout.ts" />
 // TED local UI. Talks only to the loopback daemon; every API call carries the
 // session token the daemon printed at start-up.
 class ApiError extends Error {
@@ -495,12 +621,11 @@ async function renderIssues() {
     const note = h("span", { class: "muted" });
     const sprintNote = h("span", { class: "sprint" });
     const closeDetail = h("button", { type: "button", class: "ghost", textContent: "Detayı kapat", hidden: true });
-    const split = h("div", { class: "split" }, list, panel);
+    const split = adjustableSplit("issues", "split", list, panel, 0.40);
     selectedKey = "";
     view.replaceChildren(morningPanel(), h("div", { class: "bar" }, filter, sort, refresh, closeDetail, note, sprintNote), split);
     closeDetail.addEventListener("click", () => {
         selectedKey = "";
-        split.classList.remove("narrow");
         closeDetail.hidden = true;
         panel.replaceChildren(h("p", { class: "muted", textContent: "Detay için bir işe tıklayın." }));
         draw();
@@ -514,7 +639,6 @@ async function renderIssues() {
     };
     const openIssue = (t) => {
         selectedKey = t.key;
-        split.classList.add("narrow");
         closeDetail.hidden = false;
         draw();
         void showDetail(panel, t);
@@ -2723,7 +2847,7 @@ async function drawStory(body) {
             return row;
         }));
         const card = (n, label, bad = false) => h("div", { class: `kpi${bad ? " bad" : ""}` }, h("b", { textContent: String(n) }), h("span", { textContent: label }));
-        out.replaceChildren(...r.warnings.map((w) => h("p", { class: "warn", textContent: w })), h("div", { class: "kpis" }, card(r.repos.length, "repo değişti"), card(commits, "commit"), card(keyRows, "config anahtarı eklendi/değişti"), card(missing, "ortamda eksik", missing > 0)), h("div", { class: "split" }, list, panel));
+        out.replaceChildren(...r.warnings.map((w) => h("p", { class: "warn", textContent: w })), h("div", { class: "kpis" }, card(r.repos.length, "repo değişti"), card(commits, "commit"), card(keyRows, "config anahtarı eklendi/değişti"), card(missing, "ortamda eksik", missing > 0)), adjustableSplit("prs", "split", list, panel, 0.40));
         const preferred = items.findIndex((it) => it.title.startsWith("Config:"));
         select(Math.min(storyState.selected || Math.max(preferred, 0), items.length - 1));
     };
@@ -3035,10 +3159,14 @@ async function loadDiff(base, box) {
         const draw = () => {
             listEl.replaceChildren(...files.map((f, i) => {
                 const el = h("div", { class: i === sel ? "sel" : "", textContent: f.path.split("/").pop() ?? f.path, title: f.path, tabIndex: 0 });
-                el.addEventListener("click", () => {
-                    sel = i;
-                    draw();
-                });
+                const select = () => { sel = i; draw(); listEl.children[i]?.focus(); };
+                el.setAttribute("role", "button");
+                el.setAttribute("aria-pressed", String(i === sel));
+                el.addEventListener("click", select);
+                el.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    select();
+                } });
                 return el;
             }));
             code.replaceChildren(h("div", { class: "ln hunk" }, h("span", { class: "no" }), h("span", { textContent: files[sel].path })), ...files[sel].hunks.flatMap((hunk) => [
@@ -3052,7 +3180,7 @@ async function loadDiff(base, box) {
             draw();
         });
         draw();
-        box.replaceChildren(...compact([hidden > 0 && toggle, h("div", { class: "difflayout" }, listEl, code)]));
+        box.replaceChildren(...compact([hidden > 0 && toggle, adjustableSplit("pr-diff", "difflayout", listEl, code, 0.27)]));
     }
     catch (error) {
         showError(box, error);
@@ -4867,7 +4995,7 @@ async function renderFiles() {
     const up = h("button", { type: "button", textContent: "↑ Üst klasör" });
     const refresh = h("button", { type: "button", textContent: "Yenile" });
     const open = h("button", { type: "button", textContent: "Klasörü aç", title: "İşletim sisteminin dosya yöneticisinde aç" });
-    const desk = h("div", { class: "filedesk" }, h("section", { class: "filedesk-banner" }, h("div", {}, h("p", { class: "filedesk-kicker", textContent: "TED çalışma alanı" }), h("h1", { textContent: "Dosyalar" }), h("p", { class: "muted", textContent: "TED’in oluşturduğu çalışma dosyalarını, inceleme notlarını ve analiz çıktılarını tek yerden aç." })), h("div", { class: "filedesk-actions" }, up, refresh, open)), crumbs, locationInfo, h("div", { class: "filedesk-grid" }, h("section", { class: "filedesk-card", ariaLabel: "Klasör içeriği" }, h("div", { class: "filedesk-cardhead" }, current, count), h("div", { class: "filedesk-search" }, filter), list), viewer));
+    const desk = h("div", { class: "filedesk" }, h("section", { class: "filedesk-banner" }, h("div", {}, h("p", { class: "filedesk-kicker", textContent: "TED çalışma alanı" }), h("h1", { textContent: "Dosyalar" }), h("p", { class: "muted", textContent: "TED’in oluşturduğu çalışma dosyalarını, inceleme notlarını ve analiz çıktılarını tek yerden aç." })), h("div", { class: "filedesk-actions" }, up, refresh, open)), crumbs, locationInfo, adjustableSplit("files", "filedesk-grid", h("section", { class: "filedesk-card", ariaLabel: "Klasör içeriği" }, h("div", { class: "filedesk-cardhead" }, current, count), h("div", { class: "filedesk-search" }, filter), list), viewer, 0.36));
     view.replaceChildren(desk);
     let entries = [];
     let timer;
@@ -5038,7 +5166,7 @@ async function renderConfluence() {
     const controls = h("div", { class: "cf-controls" });
     const results = h("section", { class: "cf-results", ariaLabel: "Sonuçlar", ariaLive: "polite" }, h("p", { class: "muted", textContent: "Bir işlem seçin. Arka planda Confluence sorgusu yapılmaz." }));
     const detail = h("section", { class: "cf-detail", ariaLabel: "Sayfa ayrıntısı" }, h("p", { class: "muted", textContent: "Bir sayfayı seçerek içeriğini okuyun." }));
-    area.append(info, controls, h("div", { class: "cf-split" }, results, detail));
+    area.append(info, controls, adjustableSplit("confluence", "cf-split", results, detail, 0.40));
     function input(placeholder, value = "", type = "text") {
         return h("input", { type, placeholder, value, ariaLabel: placeholder, class: "cf-input" });
     }
