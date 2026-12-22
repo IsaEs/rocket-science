@@ -1,0 +1,156 @@
+# Radar Manual — çevrimdışı kullanım kılavuzu
+
+Radar, kurumsal Jira/Tempo, Bitbucket, Confluence, Graylog, Jenkins,
+OpenShift, SonarQube ve Fortify verilerini CLI ve MCP ile sunar.
+Örneklerdeki PROJ, app ve test ortam adları hayalidir.
+
+Bölümler: radar manual kurulum | ayarlar | komutlar | guvenlik.
+Her komutun gerçek seçenekleri: radar <komut> [alt-komut] --help.
+Tam örnek settings.json: radar manual ayarlar.
+Makine-okunur kılavuz: radar --json manual. Bu komutlar ağ, ayar,
+token veya daemon gerektirmez.
+
+## kurulum
+
+- TED ile aynı release'ten Radar binary'sini kullanın. Windows'ta radar.exe;
+  kurduğunuz klasörü PATH'e ekleyin veya PowerShell'de .\radar.exe kullanın.
+  macOS/Linux chmod +x gerekebilir. radar --version ile sürümü kontrol edin.
+- radar init: çalışılan dizine örnek settings.json oluşturur.
+  radar init --global: ~/.radar/settings.json (%USERPROFILE%\.radar).
+  --force var olan ayarı değiştirir; yedek almadan kullanmayın.
+- Alternatif: radar setup [--global] ile etkileşimli profil/ortam ayarları.
+  Sihirbaz tokenı terminalde gizleyerek OS keyring'de saklar; ENV
+  kullanmak isterseniz settings.json token referansını elle düzenleyin.
+- radar doctor veya radar --profile default --json doctor ile config ve
+  token durumlarını (değerleri yazmadan) inceleyin. Graylog/OpenShift için
+  her named instance ayrı görünür. doctor canlı ağ bağlantısı testi değildir.
+- Düşük kapsamlı bir okuma ile doğru konumu doğrulayın, örneğin
+  radar jira search --limit 1. --profile açıkça belirlenmezse active_profile
+  kullanılır; yanlış profile bağlanmamak için önce ayarı kontrol edin.
+- radar daemon start/status/stop yerel IPC yönetimidir; --no-daemon
+  tek komutu doğrudan başlatır. radar mcp STDIO sunucusunu başlatır.
+- radar update --check release kontrolü yapar; radar update binary'yi
+  değiştirebilir. Güvenilir yayın kaynağını kullanın.
+
+## ayarlar
+
+settings.json: önce komutun cwd dizinindeki settings.json, yoksa
+%USERPROFILE%\.radar\settings.json (HOME fallback) kullanılır.
+TED'de --cwd bu dizini belirtir. Tam şablon aşağıdaki komutla gelir:
+radar manual ayarlar. Yalnız kullandığınız servisleri tanımlayabilirsiniz.
+
+- active_profile: default seçilecek profil. profiles sözlüğündeki
+  profil adları --profile ile seçilebilir.
+- network.accept_invalid_certs=false: TLS doğrulaması açık kalsın;
+  timeout_seconds (örnekte 30), bypass_proxy (örnekte true).
+- cache.enabled=true; encrypt_at_rest=false varsayılan. Cache veri
+  içerebilir; depolama güvenliğini göz önünde bulundurun. --fresh cache
+  okumalarını atlar ama başarılı yanıtları cache'e yazar; sürekli
+  kullanmayın. radar cache status, radar cache clear tüm yerel profillere
+  etki eder.
+- Servisler: jira, confluence, bitbucket, sonarqube, fortify ve jenkins
+  bağlantılarında url, token. Jenkins username da gerektirir (Basic auth).
+  Tempo Jira ayarını kullanır. Kendi servisinize ait doğru API URL'sini
+  kullanın (Fortify SSC URL, Graylog API URL, OpenShift api_url).
+- Token alanı: "ENV:RADAR_JIRA_TOKEN" gibi ortam referansı veya
+  "KEYRING:hesap" gibi OS keyring referansı. Plaintext token kabul
+  edilse de Git'e/config'e gerçek token yazmak yerine güvenli referans
+  kullanın. Radar'ı başlatan proses ENV değerini görmeli; IDE/masaüstü
+  uygulaması terminalin .bashrc dosyasını okumayabilir.
+- graylog_environments: ortama göre URL/token kaydı, seçimi
+  graylog_default_environment ile yapın; --graylog-environment test
+  yalnız komut için ezer. openshift_clusters benzer biçimde api_url,
+  token, default_namespace tutar. openshift_default_cluster ile varsayılanı,
+  --cluster test ile komut başına ortamı seçin. Namespace -n ile ezilebilir.
+  Tek legacy graylog/openshift kaydı da desteklenir; çoklu kayıtta
+  belirsiz seçim hata verir. OpenShift token süresi dolduğunda mevcut
+  sürümde yeni geçerli token sağlayın; token alanı parola değildir.
+- bitbucket_default_reviewers: PR oluşturma varsayılan reviewer listesi.
+  release_gate.min_pr_approvals (2), jira_statuses, require_sonar_pass,
+  max_fortify_critical (0) ve max_fortify_high (null = kontrol yok).
+  release-check için kurumsal kurallarınızı tanımlayın.
+
+Örnek OpenShift ortam kaydı (profil içindeki openshift_clusters altında):
+    "test": {
+      "api_url": "https://api.example.invalid:6443",
+      "token": "ENV:RADAR_OCP_TEST_TOKEN",
+      "default_namespace": "app-test"
+    }
+
+## komutlar
+
+Genel seçenekler: --json (makine-okunur), --profile, --fresh,
+--no-daemon, --graylog-environment, --cluster. Ağa bağlanan komutlar
+aşağıda örneklenir. Komut listesi için radar --help; alt komut ayrıntıları
+örn. radar jira search --help; read/write/local listesi radar capabilities.
+
+Yerel teşhis:
+  radar --json doctor
+  radar capabilities
+  radar cache status
+  radar daemon status
+  radar live path
+  radar live list
+
+Jira ve Bitbucket:
+  radar jira search --jql "assignee = currentUser()" --limit 20
+  radar jira view PROJ-123 --extra-fields customfield_10003
+  radar jira transitions PROJ-123
+  radar bb dashboard-prs --role REVIEWER --state OPEN
+  radar bb view-pr --project PROJ --repo app --pr 42
+  radar bb diff --project PROJ --repo app --pr 42
+  radar bb commits --project PROJ --repo app --ref refs/tags/v1.2.3 --limit 1
+  radar bb branches --project PROJ --repo app --order-by modification --limit 10
+
+Jenkins (read-only; kesin numaralı build için hafif sorgu):
+  radar jenkins job --job team/app
+  radar jenkins build --job team/app --build 42 --summary
+  radar jenkins log --job team/app --build 42 --lines 100
+TED'in jenkins_tag deploy modu için exact build ve logdan hedefe göre tag
+okunur; Bitbucket refs/tags/... gerçek source commit'e çözülür.
+Sürüm son ekinin gerçekten Git hash olduğu varsayılmamalıdır.
+
+OpenShift / Graylog:
+  radar --cluster test oc pods -n app-test
+  radar --cluster test oc logs app-pod -n app-test --tail 100
+  radar --graylog-environment test graylog streams
+  radar --graylog-environment test graylog search --query "level:3" --range 3600 --limit 50
+  radar trace example-id --skip-pods --range 900
+
+Diğer:
+  radar confluence --help
+  radar sonar --help
+  radar fortify --help
+  radar diagnose PROJ-123
+  radar service-health app --range 900
+  radar release-check --project PROJ --repo app --pr 42 --strict
+  radar tempo worklogs --from 2026-01-01 --to 2026-01-01
+  radar tempo attributes
+  radar tempo worklog-add PROJ-123 --date 2026-01-01 --time 30m --dry-run
+
+MCP istemcisinde executable + ["mcp"] komutu STDIO ile çalışır.
+Her araç için gerçek read/write sınıfı capabilities çıktısında bulunur.
+
+## guvenlik
+
+- Jira comment/transition/create/update/assign/worklog-add, Tempo
+  worklog-add, Bitbucket create-pr/approve/decline/comment-pr/
+  delete-pr-comment, OpenShift rollout-restart, Confluence create-page/
+  update-page/push/migrate ve live set/unset yazma işlemleridir.
+  Komutun --help çıktısı ve hedef profil/ortamı kontrol edin.
+  Confluence pull yerel mirror yazabilir. Cache clear yerel veri siler.
+- Tempo worklog-add --dry-run ile önizle; --idempotency-key aynı gün ve
+  issue'da var olan işareti kontrol eder. Yazma sonucu belirsizse gerçek
+  kaydı doğrulamadan tekrar yazma. Radar genel HTTP yazma isteklerini
+  otomatik tekrar etmez.
+- 429 Too Many Requests: Radar GET/HEAD için sınırlı backoff uygular,
+  uygun Retry-After bilgisini gözetir; uzun beklemede hatayı çağırana
+  aktarır. İstekleri hızlandırmayın; küçük limit ve zaman aralıkları seçin.
+  --fresh'i yalnız güncel bilgi gerektiğinde kullanın. Jenkins folder/job
+  sorgusunu sürekli tekrarlamak yerine exact numbered build --summary
+  ve ilgili kısa logu isteyin.
+- release-check exit 0 = GO, 2 = NO-GO. Sayfalı okuma yarım kalırsa
+  exit 3 ile eksik sonuç belirtilebilir. JSON'da complete/next_start
+  alanlarını ve exit code'u kontrol edin; eksik veriyle karar vermeyin.
+- doctor token değerini göstermez, ancak işe özel log ve JSON çıktılarında
+  hassas veri olabilir. Dışarı paylaşmadan önce inceleyin.

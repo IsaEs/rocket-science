@@ -98,6 +98,7 @@ const WRITE: &[&str] = &[
 
 /// Local setup and process management; not for workflows.
 const LOCAL: &[&str] = &[
+    "manual",
     "capabilities",
     "mcp",
     "init",

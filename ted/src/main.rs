@@ -1,3 +1,5 @@
+mod manual;
+
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use std::{fs, path::PathBuf};
@@ -14,7 +16,11 @@ use ted::{
 };
 
 #[derive(Parser)]
-#[command(version = ted::selfupdate::version(), about)]
+#[command(
+    version = ted::selfupdate::version(),
+    about = "TED: Jira iş akışı, PR, deploy, worklog ve yerel geliştirici paneli",
+    after_long_help = "BAŞLANGIÇ:\n  ted manual                 çevrimdışı tam kılavuz\n  ted manual ayarlar         tüm config bölümleri ve örnek\n  ted config validate ted.toml\n  radar doctor               bağlantı ayarlarının yerel teşhisi\n  ted daemon --config ted.toml\n\nKOMUT YARDIMI: ted deploy --help, ted deploy run --help\nYazma etkisi olan komutları çalıştırmadan önce kılavuzdaki güvenlik bölümünü okuyun."
+)]
 struct Cli {
     /// Without a command, TED starts the local UI (same as `ted daemon`).
     #[command(subcommand)]
@@ -40,6 +46,12 @@ enum SupportCommand {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Çevrimdışı kullanım kılavuzu; config, örnekler ve güvenlik.
+    Manual {
+        /// Bölüm seçin; boş bırakılırsa tüm kullanım kılavuzu.
+        #[arg(value_enum)]
+        topic: Option<manual::Topic>,
+    },
     /// Validate a TED configuration file without starting a daemon.
     Config {
         #[command(subcommand)]
@@ -51,6 +63,9 @@ enum Command {
         command: WorkflowCommand,
     },
     /// Evaluate a local PR snapshot without taking any external action.
+    #[command(
+        after_long_help = "Yerel politika: ted pr evaluate --policy policy.toml --snapshot snapshot.json\nOtomatik onay önizleme: ted pr gate --config ted.toml --dry-run"
+    )]
     Pr {
         #[command(subcommand)]
         command: PrCommand,
@@ -122,6 +137,9 @@ enum Command {
         command: ReviewCommand,
     },
     /// Run the local UI and the daily worklog draft scheduler (loopback only).
+    #[command(
+        after_long_help = "Yerel panel: ted daemon --config ted.toml --cwd .\nİlk açılış varsayılan configi oluşturabilir. Otomatik yazma ayarlarını başlatmadan önce kontrol edin."
+    )]
     Daemon {
         /// Defaults to ./ted.toml, then ted.toml next to the executable (created from the example if missing).
         #[arg(long)]
@@ -154,6 +172,9 @@ enum Command {
         force: bool,
     },
     /// Prepare, review and send the day's worklog.
+    #[command(
+        after_long_help = "Akış: ted worklog --config ted.toml prepare, sonra show, yalnız kontrol ettikten sonra send.\nSend Jira/Tempo kaydı yazar. 429 durumunda bekleyin; gönderilen satırlar tekrar yazılmaz."
+    )]
     Worklog {
         #[arg(long)]
         config: PathBuf,
@@ -172,6 +193,9 @@ enum Command {
         cwd: PathBuf,
     },
     /// Deploy tasks: what is deployed, what waits, and start a deploy (see `[deploy]`).
+    #[command(
+        after_long_help = "Örnek: ted deploy --config ted.toml status --json\njenkins_tag modunda [deploy] build_url_field, jenkins_base_url ve doğru ortam hedefi gerekir (jenkins_target veya name).\nAyrıntılar: ted manual ayarlar."
+    )]
     Deploy {
         #[arg(long)]
         config: PathBuf,
@@ -182,6 +206,9 @@ enum Command {
         command: Option<DeployCommand>,
     },
     /// Watched Jenkins jobs, read-only (see `[jenkins]`).
+    #[command(
+        after_long_help = "Örnek: ted jenkins --config ted.toml status\nLog: ted jenkins --config ted.toml log team/app 42 --lines 100\nOtomatik sorgu varsayılan olarak kapalıdır; deploy doğrulaması bağımsızdır."
+    )]
     Jenkins {
         #[arg(long)]
         config: PathBuf,
@@ -846,6 +873,7 @@ async fn run() -> Result<()> {
         keep_session: false,
     });
     match command {
+        Command::Manual { topic } => print!("{}", manual::render(topic)),
         Command::Support {
             command: SupportCommand::Bundle { out, days, config },
         } => {
