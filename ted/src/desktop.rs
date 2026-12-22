@@ -285,6 +285,32 @@ fn run_gui(
         ])
         .build(tauri::generate_context!())?;
     let terminal_app = app.handle().clone();
+    let terminal_stopped = Arc::new(AtomicBool::new(false));
+    let stop_terminal = Arc::clone(&terminal_stopped);
+    let (terminal_tx, terminal_rx) = mpsc::sync_channel(8);
+    // WebView2 disallows recursively creating a controller inside a navigation
+    // callback. Wry executes run_on_main_thread immediately on that thread, so
+    // it is NOT a deferral. Hand off to a single external worker: the callback
+    // returns/cancels navigation first, and Tauri marshals window creation back
+    // onto the event loop. Serial requests also prevent duplicate windows.
+    thread::spawn(move || {
+        while !stop_terminal.load(Ordering::SeqCst) {
+            match terminal_rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(selection) => {
+                    if stop_terminal.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if let Err(e) =
+                        crate::desktop_terminal::open(&terminal_app, &terminal_host, selection)
+                    {
+                        eprintln!("TED terminal: {e}");
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    });
     let window = WebviewWindowBuilder::new(&app, WINDOW, WebviewUrl::External(url))
         .title("TED · Rocket Science")
         .inner_size(1420.0, 880.0)
@@ -293,13 +319,9 @@ fn run_gui(
         .initialization_script("window.__TED_DESKTOP__ = true;")
         .on_navigation(move |url| {
             if let Some(selection) = crate::desktop_terminal::selection_url(url, port) {
-                let app = terminal_app.clone();
-                let host = terminal_host.clone();
-                let _ = terminal_app.run_on_main_thread(move || {
-                    if let Err(e) = crate::desktop_terminal::open(&app, &host, selection) {
-                        eprintln!("TED terminal: {e}");
-                    }
-                });
+                if let Err(e) = terminal_tx.try_send(selection) {
+                    eprintln!("TED terminal request queue unavailable: {e}");
+                }
                 return false;
             }
             if local_window_url(url, port) {
@@ -400,6 +422,9 @@ fn run_gui(
             explicit_quit.store(true, Ordering::SeqCst);
         }
     });
+    terminal_stopped.store(true, Ordering::SeqCst);
+    // A terminal window build dispatches back into the event loop; do not join
+    // that worker after the loop exits (which could block shutdown).
     watch_stop.store(true, Ordering::SeqCst);
     // The watcher only schedules event-loop actions, so joining cannot wait
     // on the closed UI thread.

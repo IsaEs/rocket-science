@@ -59,7 +59,14 @@ async function connect(target) {
     assert.equal(blocked,true,"loopback webview must have no terminal IPC");
     fs.writeFileSync(path.join(root,"claude-fixture-root"),"fixture");
     await main.eval("location.href="+JSON.stringify(origin+"/__ted_terminal?key=DEMO-1&id="+encodeURIComponent(id))+"; true");
-    terminal=await wait(async()=>{const t=(await targets()).find(x=>x.url.endsWith("/terminal.html"));return t&&connect(t);},"packaged Claude terminal");
+    terminal=await wait(async()=>{
+      const pages=await targets();
+      const t=pages.find(x=>x.url.endsWith("/terminal.html"));
+      // Never log main page query/fragment (which contains the session token).
+      if(!t)throw new Error("available targets: "+pages.map(x=>{try{const u=new URL(x.url);return u.origin+u.pathname;}catch{return x.type;}}).join(", "));
+      return connect(t);
+    },"packaged Claude terminal");
+    assert.equal(await main.eval("window.__TED_DESKTOP__ === true"),true,"main survives opening terminal");
     await wait(()=>terminal.eval("document.getElementById('issue')?.textContent.includes('DEMO-1')"),"Jira session shown");
     await terminal.eval("document.getElementById('start').click();true");
     await wait(()=>terminal.eval("document.querySelector('.xterm-rows')?.innerText.includes('TED_CLAUDE_READY')"),"actual ConPTY stdout");
