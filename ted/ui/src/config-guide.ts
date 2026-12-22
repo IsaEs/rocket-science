@@ -37,7 +37,7 @@ const CONFIG_GUIDE: ConfigGuideSection[] = [
       allow_push: "Varsayılan false. true yalnız önizleme özetiyle birebir eşleşen, açıkça onaylanmış, sürüm kontrollü push'a izin verir. Force ve ham blok silme yok.",
     },
     example: `[confluence]\nmirror_dir = "C:/work/confluence-mirror"\nallow_push = false`,
-    note: "TED MCP: ted mcp --config ted.toml --cwd .; aynı ayarlar ve Confluence işlemleri. Ayar değişikliği sonrası TED ve MCP'yi yeniden başlatın.",
+    note: "TED MCP: ted mcp --config ted.toml --cwd .; aynı ayarlar, Confluence ve çalışma kokpiti işlemleri. Ayar değişikliği sonrası TED ve MCP'yi yeniden başlatın.",
   },
   {
     id: "workflows", title: "İş akışları · yerel dosyalar",
@@ -299,7 +299,7 @@ const CONFIG_GUIDE: ConfigGuideSection[] = [
       command: "Program + argüman dizisi. Boşsa çalıştırıcı kapalı. {dir}, {task}, {run}, {session}, {model} şablonları kullanılabilir. Çalıştırılabilir komut gerçek işlemler yapabilir.",
       name: "UI ve oturum günlüğü etiketi; boşsa program adı.",
       mode: "background (varsayılan, etkileşimsiz çıktı) veya terminal (etkileşimli pencere).",
-      auto_run: "UI'dan review görevi yazıldıktan sonra ajanı otomatik çalıştırır; varsayılan false.",
+      auto_run: "Eski config uyumluluğu için okunur fakat yeni kokpit UI'si otomatik model başlatmaz; Claude MCP üzerinden yönetilir.",
       terminal: "Özel terminal başlatıcı argümanları; {dir} ve {script} çözülür. TED böyle bir pencerenin kapanışını izleyemez.",
       "ai.base_url": "OpenAI uyumlu gateway URL'si, boşsa entegrasyon kapalı. Mevcut Claude kurulumu bunu gerektirmez.",
       "ai.model": "Varsayılan model; boşsa ilk [[agent.ai.models]] kaydı.",

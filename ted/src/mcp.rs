@@ -145,10 +145,138 @@ fn tools() -> Vec<Value> {
         &["id", "preview_sha256", "confirmed"],
         false,
     );
+    entries.extend(workspace_tools());
     entries
 }
+fn workspace_tools() -> Vec<Value> {
+    let strg = || json!({"type":"string"});
+    let flag = || json!({"type":"boolean"});
+    let mut entries = Vec::new();
+    let mut tool = |name: &str, desc: &str, props: Value, required: &[&str], read_only: bool| {
+        entries.push(json!({
+        "name":format!("ted_workspace_{name}"),"description":desc,
+        "inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false},
+        "annotations":{"readOnlyHint":read_only,"destructiveHint":false,"openWorldHint":matches!(name,"work_context"|"morning"|"resume")}
+    }))
+    };
+    tool(
+        "overview",
+        "Günüm: local focus (max three), recent Jira-linked sessions and cached deploy evidence.",
+        json!({}),
+        &[],
+        true,
+    );
+    tool(
+        "morning",
+        "Manually collect Jira/PR/Jenkins morning decisions; failures are explicit.",
+        json!({}),
+        &[],
+        true,
+    );
+    tool(
+        "focus_add",
+        "Add one Jira key to focus; max 3, never silently replace.",
+        json!({"key":strg()}),
+        &["key"],
+        false,
+    );
+    tool(
+        "focus_remove",
+        "Remove focus pin, not Jira work or sessions.",
+        json!({"key":strg()}),
+        &["key"],
+        false,
+    );
+    tool(
+        "work_get",
+        "Read saved plan, packages, session IDs and timeline without Jira/network.",
+        json!({"key":strg()}),
+        &["key"],
+        true,
+    );
+    tool(
+        "work_context",
+        "Read Jira and local work; optionally fetch linked PRs. Local records available even if Jira is offline.",
+        json!({"key":strg(),"include_dev":flag()}),
+        &["key"],
+        true,
+    );
+    tool(
+        "session_attach",
+        "Link current Claude Code UUID (explicit ID preferred after /clear or --continue; otherwise env fallback) and exact local cwd to Jira key, idempotent. Does not read transcripts.",
+        json!({"key":strg(),"external_id":strg(),"cwd":strg(),"package":strg(),"repo":strg(),"branch":strg()}),
+        &["key", "cwd"],
+        false,
+    );
+    tool(
+        "session_checkpoint",
+        "Store short progress and next action for linked Claude session. Never save full transcript or secrets.",
+        json!({"key":strg(),"external_id":strg(),"summary":strg(),"next_action":strg()}),
+        &["key", "summary", "next_action"],
+        false,
+    );
+    tool(
+        "session_end",
+        "Mark TED bookkeeping ended, preserve session and transcript; does not stop Claude.",
+        json!({"key":strg(),"id":strg()}),
+        &["key", "id"],
+        false,
+    );
+    tool(
+        "resume_info",
+        "Show exact Claude --resume UUID and original local working directory; no execution.",
+        json!({"key":strg(),"id":strg()}),
+        &["key", "id"],
+        true,
+    );
+    tool(
+        "resume",
+        "Open existing Claude session in a visible local Windows terminal only after explicit user approval; never start a new session. Other platforms return instructions.",
+        json!({"key":strg(),"id":strg(),"confirmed":flag()}),
+        &["key", "id", "confirmed"],
+        false,
+    );
+    tool(
+        "note",
+        "Append local note to Jira work timeline.",
+        json!({"key":strg(),"text":strg()}),
+        &["key", "text"],
+        false,
+    );
+    tool(
+        "package_add",
+        "Add local work package, not Jira task.",
+        json!({"key":strg(),"title":strg(),"repo":strg(),"branch":strg()}),
+        &["key", "title"],
+        false,
+    );
+    tool(
+        "package_set",
+        "Update local package status/note/PR URL only.",
+        json!({"key":strg(),"id":strg(),"status":strg(),"note":strg(),"pr_url":strg()}),
+        &["key", "id"],
+        false,
+    );
+    entries
+}
+fn decode_workspace(name: &str, mut args: Value) -> Result<crate::workspace::Request> {
+    if !workspace_tools().iter().any(|v| v["name"] == name) {
+        bail!("Bilinmeyen TED workspace aracı");
+    }
+    let Some(a) = args.as_object_mut() else {
+        bail!("arguments bir nesne olmalı");
+    };
+    if a.contains_key("action") {
+        bail!("action araç adından belirlenir");
+    }
+    a.insert(
+        "action".into(),
+        json!(name.trim_start_matches("ted_workspace_")),
+    );
+    Ok(serde_json::from_value(args)?)
+}
 fn decode(name: &str, mut args: Value) -> Result<ConfluenceRequest> {
-    if !tools().iter().any(|v| v["name"] == name) {
+    if !name.starts_with("ted_confluence_") || !tools().iter().any(|v| v["name"] == name) {
         bail!("Bilinmeyen TED MCP aracı");
     }
     let Some(a) = args.as_object_mut() else {
@@ -186,6 +314,15 @@ async fn handle(line: &str, config: &TedConfig, cwd: &Path, state_dir: &Path) ->
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             let result = async {
+                if name.starts_with("ted_workspace_") {
+                    return crate::workspace::execute(
+                        decode_workspace(name, args)?,
+                        config,
+                        cwd,
+                        state_dir,
+                    )
+                    .await;
+                }
                 let request = decode(name, args)?;
                 let _lock = crate::confluence::operation_lock(state_dir)?;
                 RadarBridge::new(&config.radar, cwd)
@@ -228,7 +365,15 @@ mod tests {
     use super::*;
     #[test]
     fn tools_are_typed_and_not_overridable() {
-        assert_eq!(tools().len(), 19);
+        assert_eq!(tools().len(), 33);
+        assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());
+        assert!(
+            decode_workspace(
+                "ted_workspace_focus_add",
+                json!({"key":"DEMO-1","action":"resume"})
+            )
+            .is_err()
+        );
         assert!(
             decode(
                 "ted_confluence_search",

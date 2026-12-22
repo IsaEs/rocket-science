@@ -40,8 +40,9 @@ iş mantığı tipli ortak çekirdekte, hem kullanıcı arayüzü hem MCP için 
 Okuma/yazma ayrımı, açık onay, yapılandırma, sınırlar, hata davranışı ve testler iki
 giriş noktasında aynı kalır. Radar'ın mevcut MCP araçlarını yeniden icat etmeyin.
 `ted mcp --config ted.toml --cwd .` ile başlayan TED MCP adaptörü bu sürümde
-Confluence ekranının tüm işlemlerini sunar; diğer TED ekranları için MCP kapsamı
-aşamalı genişletilecektir.
+Confluence işlemleri, Jira iş bağlamı, odak listesi, Claude oturum bağlantısı,
+checkpoint ve yerel iş paketlerini sunar; diğer TED ekranları için MCP kapsamı
+aşamalı genişletilecektir. TED'in varsayılan kokpit görünümü model başlatmaz.
 
 ## Build
 

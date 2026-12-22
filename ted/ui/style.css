@@ -419,3 +419,21 @@ header nav {min-width:0;overflow-x:auto;scrollbar-width:thin;}
 header nav .tab {flex-shrink:0;white-space:nowrap;}
 #status {flex-shrink:0;}
 @media(max-width:1500px){header{flex-wrap:wrap;gap:4px 12px}header nav{order:3;flex:1 1 100%;max-width:100%}#status{max-width:75%;overflow-wrap:anywhere;flex-shrink:1}.cf-head{flex-wrap:wrap}.cf-input{width:100%}}
+/* Jira-centered workspace */
+#workspace-nav{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:8px 16px;border-bottom:1px solid var(--line);background:var(--bg)}
+#workspace-nav[hidden]{display:none}
+.daydesk{max-width:1500px;margin:0 auto}
+.day-hero{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:10px 0 18px;flex-wrap:wrap}
+.day-hero h1{font-size:30px;margin:0}.day-hero p{margin:4px 0}
+.day-grid{display:grid;grid-template-columns:minmax(0,1.16fr) minmax(0,1fr) minmax(0,1fr);gap:14px;align-items:start}
+.day-card{border:1px solid var(--line);border-radius:10px;padding:14px;min-width:0;overflow-wrap:anywhere}
+.day-card h2{font-size:17px;margin:0}.day-card h3{font-size:14px;margin:13px 0 4px}
+.day-title,.session-head{display:flex;align-items:center;flex-wrap:wrap;gap:8px;justify-content:space-between}
+.focus-item,.day-session,.day-signal,.session-card{border:1px solid var(--line);border-radius:8px;padding:10px;margin:8px 0;background:var(--bg);min-width:0;overflow-wrap:anywhere}
+.day-session p,.day-signal p,.focus-item p,.session-card p{margin:5px 0}
+.focus-item h3{margin:7px 0;font-size:15px}.focus-number{background:var(--soft);border-radius:50%;padding:4px 10px;color:var(--accent);font-weight:700}
+.session-id,.session-path{overflow-wrap:anywhere;word-break:break-word}.session-next{border-left:3px solid var(--accent);padding-left:8px}
+.session-attach{margin:8px 0}.session-attach input,.day-card input{min-width:0;max-width:100%;flex:1}
+.session-section{margin-bottom:18px}.session-section h3{margin:0}
+@media(max-width:1100px){.day-grid{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}}
+@media(max-width:750px){.day-grid{grid-template-columns:minmax(0,1fr)}.day-hero h1{font-size:24px}}

@@ -64,9 +64,34 @@ Varsayılan yalnız istek üzerine çalışır. Ayna yolu `[confluence].mirror_d
 `allow_push = true`, birebir önizleme SHA-256 doğrulaması, sürüm kontrolü ve
 açık onay zorunludur. Yerel kirli dosyalar çekme sırasında ezilmez.
 Windows aynı config ile MCP: `ted.exe mcp --config ted.toml --cwd .`.
-19 `ted_confluence_*` aracı UI ile ortak kod kullanır. Radar'ın kendi MCP
-servisi mevcut diğer servis araçlarını korur. Eski TED ekranlarının ayrı MCP
-adaptasyonu bu özellik kapsamında yapılmadı.
+19 `ted_confluence_*` + 14 `ted_workspace_*` aracı UI ile ortak kod kullanır.
+Radar'ın diğer MCP araçları korunur; kalan eski TED ekranlarının MCP adaptasyonu
+aşamalı genişletilir.
+
+**Çalışma kokpiti.** Günüm, İşler, Servisler ve Ayarlar üst gezinmesi;
+bütün eski ekranlar alt gezinmede kalır. Günüm'de üç manuel odak işi, son sekiz
+Jira oturumu ve deploy önbelleği, isteğe bağlı review/build kontrolü vardır.
+TED artık PR taslağı isteyince otomatik ajan başlatmaz; eski açıkça çağrılan
+CLI ve geçmiş kayıtlar Ayarlar → Eski çalışma kayıtları altında korunur.
+
+**Claude Code oturumu.** Claude'un sohbetleri kendi yerel geçmişinde kalır.
+TED'in eski `work/<KEY>/work.json`, plan ve timeline dosyaları aynı yerde ve
+aynı şemayla okunur; ilk yerel değişiklikten önce orijinal work.json
+`work.pre-workspace.json` adıyla tek seferlik yedeklenir. Okuma sırasında
+migration veya silme yapılmaz. Eski `agent-runs` değişmeden kalır.
+`Devam et` yalnız bilinen yerel Claude UUID ve orijinal dizin ile
+`claude --resume <uuid>` çağırır; Windows'ta kullanıcı onayından sonra görünür
+terminal açar, dizini olmayan eski kayıt için aynı UUID ile orijinal klasörü
+bağlayın. Diğer işletim sistemlerinde kesin komut/dizin gösterilir.
+TED process/run ID'si ile Claude session UUID farklı alanlarda saklanır.
+Claude MCP'de `ted_workspace_session_attach` (key, cwd, external_id)
+ile mevcut session'ı kaydeder, `ted_workspace_work_context` ile Jira+yerel
+bağlamı (isteğe bağlı PR'lar) alır, `ted_workspace_session_checkpoint` ile
+özeti ve sonraki adımı bırakır. Aynı UUID'nin tekrar bağlanması yeni satır
+açmaz. `CLAUDE_CODE_SESSION_ID` yeni Claude sürümlerinde kullanılır; /clear
+veya ID'siz --continue sonrası güncel UUID açıkça verilmelidir. Tam sohbeti,
+token veya şirket verisini başka yere kopyalamayın; kurumun Claude/MCP
+politikası geçerlidir. Worklog zamanlayıcı kayıtları bu oturumlarla karıştırılmaz.
 
 **Sabah işi.** İşler ekranındaki **Sabah işi** bölümünü açınca Jira ve Bitbucket
 salt okunur olarak sorgulanır, Jenkins için daemon önbelleği kullanılır. Her

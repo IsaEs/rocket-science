@@ -26,7 +26,7 @@ const CONFIG_GUIDE = [
             allow_push: "Varsayılan false. true yalnız önizleme özetiyle birebir eşleşen, açıkça onaylanmış, sürüm kontrollü push'a izin verir. Force ve ham blok silme yok.",
         },
         example: `[confluence]\nmirror_dir = "C:/work/confluence-mirror"\nallow_push = false`,
-        note: "TED MCP: ted mcp --config ted.toml --cwd .; aynı ayarlar ve Confluence işlemleri. Ayar değişikliği sonrası TED ve MCP'yi yeniden başlatın.",
+        note: "TED MCP: ted mcp --config ted.toml --cwd .; aynı ayarlar, Confluence ve çalışma kokpiti işlemleri. Ayar değişikliği sonrası TED ve MCP'yi yeniden başlatın.",
     },
     {
         id: "workflows", title: "İş akışları · yerel dosyalar",
@@ -288,7 +288,7 @@ const CONFIG_GUIDE = [
             command: "Program + argüman dizisi. Boşsa çalıştırıcı kapalı. {dir}, {task}, {run}, {session}, {model} şablonları kullanılabilir. Çalıştırılabilir komut gerçek işlemler yapabilir.",
             name: "UI ve oturum günlüğü etiketi; boşsa program adı.",
             mode: "background (varsayılan, etkileşimsiz çıktı) veya terminal (etkileşimli pencere).",
-            auto_run: "UI'dan review görevi yazıldıktan sonra ajanı otomatik çalıştırır; varsayılan false.",
+            auto_run: "Eski config uyumluluğu için okunur fakat yeni kokpit UI'si otomatik model başlatmaz; Claude MCP üzerinden yönetilir.",
             terminal: "Özel terminal başlatıcı argümanları; {dir} ve {script} çözülür. TED böyle bir pencerenin kapanışını izleyemez.",
             "ai.base_url": "OpenAI uyumlu gateway URL'si, boşsa entegrasyon kapalı. Mevcut Claude kurulumu bunu gerektirmez.",
             "ai.model": "Varsayılan model; boşsa ilk [[agent.ai.models]] kaydı.",
@@ -441,6 +441,7 @@ function sprintLine(sprint) {
 let tasks = [];
 let triage = null;
 let selectedKey = "";
+let requestedIssue = "";
 const ISSUES_CACHE = "ted.issues.cache";
 function morningPanel() {
     const refresh = h("button", { type: "button", textContent: "Sabah işini yenile" });
@@ -511,6 +512,13 @@ async function renderIssues() {
                 seen.set(t.sprint.name, t.sprint);
         sprintNote.replaceChildren(...[...seen.values()].map((sp) => h("span", { class: "pill sprint-pill", textContent: sprintLine(sp), title: "Jira sprint bitiş zamanı" })));
     };
+    const openIssue = (t) => {
+        selectedKey = t.key;
+        split.classList.add("narrow");
+        closeDetail.hidden = false;
+        draw();
+        void showDetail(panel, t);
+    };
     const draw = () => {
         const q = filter.value.trim().toLowerCase();
         const shown = sortTasks(tasks.filter((t) => !q || [t.key, t.summary, t.status, t.issue_type].some((v) => v.toLowerCase().includes(q))), sort.value);
@@ -525,13 +533,7 @@ async function renderIssues() {
                     class: "sub",
                     textContent: t.children.map((c) => `${c.key} · ${c.status}`).join("   "),
                 }));
-            const open = () => {
-                selectedKey = t.key;
-                split.classList.add("narrow");
-                closeDetail.hidden = false;
-                draw();
-                void showDetail(panel, t);
-            };
+            const open = () => openIssue(t);
             row.addEventListener("click", open);
             row.addEventListener("keydown", (e) => {
                 if (e.key === "Enter")
@@ -579,6 +581,13 @@ async function renderIssues() {
         draw();
     });
     refresh.addEventListener("click", () => void load(true));
+    // A pinned/previous session's issue must open even when Jira is unavailable or
+    // it no longer matches the current assigned-issues filter.
+    const wanted = requestedIssue;
+    requestedIssue = "";
+    if (wanted) {
+        openIssue(tasks.find(t => t.key === wanted) ?? { key: wanted, summary: wanted, status: "Jira durumu bilinmiyor", status_category: "", issue_type: "", priority: "", updated: "", children: [] });
+    }
     await load();
 }
 // Score from the last agent triage run (`ted triage submit`), if any.
@@ -679,16 +688,28 @@ async function showDetail(panel, task, back) {
         h("div", { class: "meta" }, pill(task.status, task.status_category), task.priority && h("span", { textContent: `Öncelik: ${task.priority}` })),
     ];
     const devBox = h("div");
+    const workBox = h("div");
+    const focus = h("button", { type: "button", textContent: "Günüm'e sabitle" });
+    const focusMsg = h("span", { class: "muted small", role: "status" });
+    focus.addEventListener("click", async () => { focus.disabled = true; try {
+        await workspaceRequest({ action: "focus_add", key: task.key });
+        focusMsg.textContent = "Günüm'e eklendi";
+    }
+    catch (e) {
+        focusMsg.textContent = String(e);
+    }
+    finally {
+        focus.disabled = false;
+    } });
     const body = h("div", {}, h("p", { class: "muted", textContent: `${task.key} ayrıntıları yükleniyor…` }));
-    panel.replaceChildren(...head, h("h3", { textContent: "Geliştirme" }), devBox, body);
+    panel.replaceChildren(...head, h("div", { class: "bar" }, focus, focusMsg), workBox, h("h3", { textContent: "Geliştirme" }), devBox, body);
+    void drawWork(task.key, workBox);
     void loadDev(devBox, task);
     try {
         const d = await api(`/issues/${encodeURIComponent(task.key)}`);
         if (selectedKey !== (back ?? task).key)
             return;
         const mine = new Set(task.children.map((c) => c.key));
-        const workBox = h("div");
-        void drawWork(task.key, workBox);
         body.replaceChildren(...compact([
             h("div", { class: "meta" }, d.assignee && h("span", { textContent: `Atanan: ${d.assignee}` }), d.updated && h("span", { textContent: `Güncellendi: ${d.updated.slice(0, 16).replace("T", " ")}` })),
             d.parent &&
@@ -718,7 +739,6 @@ async function showDetail(panel, task, back) {
                     });
                     return row;
                 })),
-            workBox,
             h("h3", { textContent: "Açıklama" }),
             wikiBlock(d.description, "Açıklama yok."),
             d.comments.length > 0 && h("h3", { textContent: "Son yorumlar" }),
@@ -728,6 +748,55 @@ async function showDetail(panel, task, back) {
     catch (error) {
         showError(body, error);
     }
+}
+function workspaceRequest(data) { return api("/workspace", { method: "POST", body: JSON.stringify(data) }); }
+function openWorkspaceIssue(key) { requestedIssue = key; show("issues"); }
+function sessionCard(key, s, reload) {
+    const shell = h("div", { class: "session-card" });
+    const claude = s.agent.toLowerCase().includes("claude") && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(s.external_id);
+    const status = s.ended_at ? pill("Kayıt kapalı") : pill("Açık kayıt · canlı durum bilinmiyor", "indeterminate");
+    const msg = h("div", { class: "small", role: "status" });
+    const resume = h("button", { type: "button", class: "primary", textContent: "Devam et", disabled: !claude });
+    const copy = h("button", { type: "button", textContent: "Oturum ID kopyala", disabled: !s.external_id });
+    copy.addEventListener("click", () => { if (!navigator.clipboard) {
+        msg.textContent = s.external_id;
+        return;
+    } void navigator.clipboard.writeText(s.external_id).then(() => { msg.textContent = "ID kopyalandı"; }, () => { msg.textContent = s.external_id; }); });
+    resume.addEventListener("click", async () => {
+        resume.disabled = true;
+        try {
+            const spec = await workspaceRequest({ action: "resume_info", key, id: s.id });
+            msg.replaceChildren(h("div", { class: "mono", textContent: spec.cwd || "Çalışma dizini bilinmiyor. Aynı ID'yi aşağıdan orijinal klasörle bağlayın." }), h("pre", { class: "code", textContent: [spec.program, ...spec.args].join(" ") }));
+            if (spec.can_launch && confirm("Bu Claude oturumu aynı çalışma dizininde bir terminalde açılsın mı? Yeni session oluşturulmaz.")) {
+                const r = await workspaceRequest({ action: "resume", key, id: s.id, confirmed: true });
+                if (r.launched)
+                    msg.append(h("p", { textContent: "Claude terminali açıldı." }));
+            }
+        }
+        catch (e) {
+            showError(msg, e);
+        }
+        finally {
+            resume.disabled = false;
+        }
+    });
+    const close = h("button", { type: "button", textContent: "Kaydı kapat", disabled: !!s.ended_at });
+    close.addEventListener("click", async () => { if (!confirm("Sadece TED oturum kaydı kapanır; Claude sohbeti silinmez veya durdurulmaz."))
+        return; try {
+        await workspaceRequest({ action: "session_end", key, id: s.id });
+        reload();
+    }
+    catch (e) {
+        showError(msg, e);
+    } });
+    shell.append(...compact([h("div", { class: "session-head" }, h("strong", { textContent: s.agent + " · " + s.id }), status),
+        h("div", { class: "session-id mono", textContent: s.external_id || "Harici ID yok" }),
+        h("div", { class: "meta" }, h("span", { textContent: "Son kayıt: " + (s.last_seen_at || s.ended_at || s.started_at).slice(0, 16).replace("T", " ") }), s.package && h("span", { textContent: "Paket " + s.package }), s.repo && h("span", { textContent: s.repo }), s.branch && h("span", { textContent: s.branch })),
+        s.cwd ? h("p", { class: "muted small session-path", textContent: s.cwd }) : h("p", { class: "muted small", textContent: "Orijinal dizin kayıtlı değil (eski kayıt)." }),
+        s.checkpoint ? h("p", { textContent: s.checkpoint }) : null, s.next_action ? h("p", { class: "session-next", textContent: "Sıradaki: " + s.next_action }) : null,
+        s.note ? h("details", {}, h("summary", { textContent: "Eski oturum notu" }), h("p", { textContent: s.note })) : null,
+        h("div", { class: "bar" }, resume, copy, close, s.url && /^https?:\/\//i.test(s.url) ? h("a", { href: s.url, target: "_blank", rel: "noopener noreferrer", textContent: "Oturumu aç" }) : null), msg]));
+    return shell;
 }
 const PACKAGE_STATUSES = [["todo", "Yapılacak"], ["doing", "Sürüyor"], ["done", "Bitti"], ["blocked", "Engelli"]];
 /// Plan, work packages and agent sessions of a story (recorded with `ted work ...`).
@@ -750,7 +819,22 @@ async function drawWork(key, box) {
                 addNote.disabled = false;
             }
         });
-        box.replaceChildren(h("h3", { textContent: "Çalışma" }), h("p", { class: "small" }, filesLink(`work/${key}`)), ...(plan ? [h("details", {}, h("summary", { textContent: `Plan${work.plan_updated_at ? ` (${work.plan_updated_at.slice(0, 16).replace("T", " ")})` : ""}` }), h("pre", { class: "mono", textContent: plan }))] : []), ...(work.packages.length
+        const sid = h("input", { type: "text", placeholder: "Claude session UUID", ariaLabel: "Claude session UUID" });
+        const cwd = h("input", { type: "text", placeholder: "Orijinal çalışma dizini (tam yol)", ariaLabel: "Orijinal çalışma dizini" });
+        const attach = h("button", { type: "button", textContent: "Oturumu bağla", class: "primary" });
+        attach.addEventListener("click", async () => {
+            attach.disabled = true;
+            try {
+                await workspaceRequest({ action: "session_attach", key, external_id: sid.value.trim(), cwd: cwd.value.trim() });
+                await drawWork(key, box);
+            }
+            catch (e) {
+                showError(msg, e);
+                attach.disabled = false;
+            }
+        });
+        const sessions = h("section", { class: "session-section" }, h("div", { class: "session-head" }, h("h3", { textContent: "Claude oturumları" }), pill(String(work.sessions.length) + " kayıt")), h("p", { class: "muted small", textContent: "Sohbet geçmişi Claude'da kalır. TED sadece Jira işi ve session ID bağlantısını saklar." }), ...[...work.sessions].reverse().map(s => sessionCard(key, s, () => void drawWork(key, box))), h("details", { class: "session-attach" }, h("summary", { textContent: "Mevcut Claude oturumu bağla / eski dizini tamamla" }), h("div", { class: "bar" }, sid, cwd, attach)));
+        box.replaceChildren(sessions, h("h3", { textContent: "İş planı ve paketler" }), h("p", { class: "small" }, filesLink(`work/${key}`)), ...(plan ? [h("details", {}, h("summary", { textContent: `Plan${work.plan_updated_at ? ` (${work.plan_updated_at.slice(0, 16).replace("T", " ")})` : ""}` }), h("pre", { class: "mono", textContent: plan }))] : []), ...(work.packages.length
             ? [
                 h("table", {}, ...work.packages.map((p) => {
                     const sel = h("select", { ariaLabel: "Durum" }, ...PACKAGE_STATUSES.map(([v, l]) => h("option", { value: v, textContent: l, selected: v === p.status })));
@@ -759,11 +843,6 @@ async function drawWork(key, box) {
                     });
                     return h("tr", {}, h("td", { class: "key", textContent: p.id }), h("td", { textContent: p.title + (p.repo ? ` (${p.repo}${p.branch ? `:${p.branch}` : ""})` : "") }), h("td", {}, sel), h("td", {}, p.pr_url ? h("a", { href: p.pr_url, target: "_blank", rel: "noreferrer", textContent: "PR" }) : null));
                 })),
-            ]
-            : []), ...(work.sessions.length
-            ? [
-                h("h4", { textContent: "Ajan oturumları" }),
-                h("table", {}, ...work.sessions.map((s) => h("tr", {}, h("td", { textContent: s.agent }), h("td", {}, s.url ? h("a", { href: s.url, target: "_blank", rel: "noreferrer", textContent: s.external_id || "oturum" }) : h("span", { textContent: s.external_id })), h("td", { textContent: s.package }), h("td", { class: "muted", textContent: `${s.started_at.slice(0, 16).replace("T", " ")}${s.ended_at ? ` → ${s.ended_at.slice(11, 16)}` : " (sürüyor)"}` }), h("td", { textContent: s.note })))),
             ]
             : []), h("h4", { textContent: "Zaman çizelgesi" }), h("div", { class: "bar" }, note, addNote), ...(events.length
             ? [h("table", {}, ...[...events].reverse().map((e) => h("tr", {}, h("td", { class: "muted", textContent: e.at.slice(0, 16).replace("T", " ") }), h("td", { textContent: e.kind }), h("td", { textContent: e.text }))))]
@@ -2994,20 +3073,15 @@ async function drawDrafts(base, d, box) {
         if (!t)
             return taskBox.replaceChildren();
         taskDir = t.dir;
-        drawAgentButtons();
+        taskButtons.replaceChildren(h("span", { class: "muted", textContent: "Bu görev klasörünü Claude üzerinden aç; TED yeni ajan başlatmaz." }));
         const waiting = t.status === "waiting";
         taskBox.replaceChildren(h("p", { class: waiting ? "warn" : "muted", textContent: waiting ? "Ajan sonucu bekleniyor. Harici ajan TASK.md'yi okuyup result.json yazar ve `ted review submit` çalıştırır." : `Son istek tamamlandı (${t.drafts} taslak).` }), h("p", { class: "mono", textContent: t.dir }), ...(waiting ? [h("p", { class: "mono", textContent: `ted review submit ${t.id}` })] : []), taskButtons, agentBox, ...t.last_errors.map((e) => h("p", { class: "error", textContent: e })));
     };
     const agentBox = h("div");
-    let agentOn = false;
     const showRun = (run) => agentBox.replaceChildren(agentRunView(run));
-    const agentBtns = (dir) => agentButtons(dir, agentOn, showRun, (e) => showError(msg, e));
     const taskButtons = h("span", { class: "bar" });
     let taskDir = "";
-    const drawAgentButtons = () => taskButtons.replaceChildren(...(taskDir ? agentBtns(taskDir) : []));
     void api("/agent").then((a) => {
-        agentOn = a.enabled;
-        drawAgentButtons();
         const last = a.runs.find((r) => r.dir === taskDir);
         if (last)
             showRun(last);
@@ -3093,25 +3167,6 @@ function runSummary(r) {
     const code = r.exit_code === null ? "" : ` · çıkış ${r.exit_code}`;
     return `${r.started_at.slice(0, 16).replace("T", " ")}${dur}${code} · ${r.mode === "terminal" ? "terminal" : "arka plan"}`;
 }
-/// Starts the configured command in a task folder; `onStarted` gets the new run.
-function agentButtons(dir, enabled, onStarted, onError) {
-    const start = async (mode) => {
-        try {
-            onStarted(await api("/agent/runs", { method: "POST", body: JSON.stringify({ dir, mode }) }));
-        }
-        catch (e) {
-            onError(e);
-        }
-    };
-    const run = h("button", { type: "button", textContent: "Ajanı başlat", disabled: !enabled });
-    const term = h("button", { type: "button", textContent: "Terminalde aç", disabled: !enabled });
-    const hint = enabled ? "ted.toml [agent] command komutunu görev klasöründe çalıştırır." : "ted.toml içinde [agent] command ayarlanmamış.";
-    run.title = hint;
-    term.title = `${hint} Görünür bir terminal penceresi açar; ajanla etkileşebilirsin.`;
-    run.addEventListener("click", () => void start());
-    term.addEventListener("click", () => void start("terminal"));
-    return [run, term];
-}
 /// One run: status line, stop button and the output, refreshed while it runs.
 function agentRunView(initial, onChange) {
     const box = h("div", { class: "agentrun" });
@@ -3189,7 +3244,7 @@ async function renderAgents() {
         const reload = async (open) => draw((await api("/agent")).runs, open);
         const refresh = h("button", { type: "button", textContent: "Yenile" });
         refresh.addEventListener("click", () => void reload());
-        body.replaceChildren(h("div", { class: "bar" }, h("span", { class: "muted small", textContent: st.enabled ? `Komut: ${st.command.join(" ")} · mod: ${st.mode === "terminal" ? "terminal" : "arka plan"}${st.auto_run ? " · otomatik başlat" : ""}` : "Ajan başlatıcı kapalı. ted.toml içinde [agent] command = [\"copilot\", \"-p\", \"...\"] ayarla (ted.example.toml'a bakın)." }), h("span", { class: "grow" }), refresh), list);
+        body.replaceChildren(h("div", { class: "bar" }, h("span", { class: "muted small", textContent: "Eski TED çalışma geçmişi · Yeni işler Claude MCP üzerinden yönetilir." }), h("span", { class: "grow" }), refresh), list);
         draw(st.runs);
     }
     catch (error) {
@@ -3462,9 +3517,119 @@ async function renderJenkins() {
         body.replaceChildren(h("p", { class: "error", textContent: error instanceof Error ? error.message : String(error) }));
     }
 }
+async function renderDay() {
+    const day = h("div", { class: "daydesk" });
+    const focus = h("section", { class: "day-card" });
+    const sessions = h("section", { class: "day-card" });
+    const signals = h("section", { class: "day-card" });
+    const msg = h("p", { class: "muted small", role: "status" });
+    const refresh = h("button", { type: "button", textContent: "Yerel durumu yenile" });
+    day.append(h("div", { class: "day-hero" }, h("div", {}, h("p", { class: "muted small", textContent: new Date().toLocaleDateString("tr-TR", { weekday: "long", day: "numeric", month: "long", year: "numeric" }) }), h("h1", { textContent: "Günüm" }), h("p", { class: "muted", textContent: "Üç odak işi. Bekleyen kararlar. Kaldığın yerden devam." })), refresh), h("div", { class: "day-grid" }, focus, sessions, signals), msg);
+    root.replaceChildren(day);
+    const pin = h("input", { placeholder: "Jira anahtarı (örn. PROJ-123)", ariaLabel: "Odak Jira anahtarı", type: "text" });
+    const add = h("button", { type: "button", textContent: "Sabitle", class: "primary" });
+    const pick = h("button", { type: "button", textContent: "Jira işlerine git" });
+    pick.addEventListener("click", () => show("issues"));
+    const result = h("div");
+    const signalMsg = h("p", { class: "muted", role: "status", textContent: "Review ve build kaynakları henüz sorgulanmadı." });
+    const fetchSignals = h("button", { type: "button", textContent: "Review ve build sinyallerini getir" });
+    fetchSignals.addEventListener("click", async () => {
+        fetchSignals.disabled = true;
+        signalMsg.textContent = "Kaynaklar okunuyor…";
+        try {
+            const r = await workspaceRequest({ action: "morning" });
+            if (!document.contains(day))
+                return;
+            // Keep sources with required actions or unavailable evidence, not clear Jira task rows.
+            const rows = r.decision_rows.filter(x => x.state !== "clear" && (x.source !== "Jira" || x.state === "unavailable" || x.state === "stale"));
+            result.replaceChildren(...rows.slice(0, 8).map(x => h("div", { class: "day-signal" }, h("strong", { textContent: x.title }), pill(x.state === "action" ? "Takip et" : "Veri doğrulanmadı", x.state === "action" ? "indeterminate" : ""), h("p", { class: "small", textContent: x.blocker }), h("p", { class: "muted small", textContent: x.source + " · " + x.next_action }), x.url && /^https?:\/\//i.test(x.url) ? h("a", { href: x.url, target: "_blank", rel: "noopener noreferrer", textContent: "Kaynağı aç" }) : null)));
+            signalMsg.textContent = rows.length ? rows.length + " sinyal · " + new Date().toLocaleTimeString("tr-TR") : "Kaynakların döndürdüğü acil sinyal yok.";
+        }
+        catch (e) {
+            signalMsg.textContent = String(e);
+        }
+        finally {
+            fetchSignals.disabled = false;
+        }
+    });
+    let cached = tasks;
+    if (!cached.length) {
+        try {
+            cached = (JSON.parse(localStorage.getItem(ISSUES_CACHE) || "{}").tasks ?? []);
+        }
+        catch {
+            cached = [];
+        }
+    }
+    const title = (key) => cached.find(t => t.key === key)?.summary || key;
+    const open = (key, label = "İşi aç") => { const b = h("button", { type: "button", class: "linkish", textContent: label }); b.addEventListener("click", () => openWorkspaceIssue(key)); return b; };
+    let refreshing = false;
+    const draw = async () => {
+        if (refreshing)
+            return;
+        refreshing = true;
+        refresh.disabled = true;
+        try {
+            const data = await workspaceRequest({ action: "overview" });
+            if (!document.contains(day))
+                return;
+            focus.replaceChildren(h("div", { class: "day-title" }, h("h2", { textContent: "Odak işlerim" }), pill(data.focus.length + "/3")), h("p", { class: "muted small", textContent: "Sıralamayı sen belirlersin. TED başka bir işi sessizce öne almaz." }), ...data.focus.map((key, index) => {
+                const info = data.focus_sessions.find(s => s.key === key);
+                const rm = h("button", { type: "button", class: "ghost", textContent: "Kaldır", ariaLabel: key + " odaktan kaldır" });
+                rm.addEventListener("click", async () => { try {
+                    await workspaceRequest({ action: "focus_remove", key });
+                    await draw();
+                }
+                catch (e) {
+                    showError(msg, e);
+                } });
+                return h("article", { class: "focus-item" }, h("div", { class: "session-head" }, h("span", { class: "focus-number", textContent: String(index + 1) }), h("strong", { textContent: key }), rm), h("h3", { textContent: title(key) }), info?.next_action ? h("p", { class: "session-next", textContent: "Sıradaki: " + info.next_action }) : h("p", { class: "muted small", textContent: "Sıradaki adım henüz kaydedilmedi." }), open(key));
+            }), ...(data.focus.length ? [] : [h("p", { class: "muted", textContent: "Bugün hangi üç iş önemli? Jira anahtarıyla sabitle veya İşler ekranından seç." })]), h("div", { class: "bar" }, pin, add), pick);
+            add.disabled = data.focus.length >= 3;
+            sessions.replaceChildren(h("div", { class: "day-title" }, h("h2", { textContent: "Son oturumlar" }), pill(data.session_count + " kayıt")), h("p", { class: "muted small", textContent: "Son kayıtlar; Claude'un canlı process durumu değildir." }), ...data.sessions.slice(0, 5).map(s => h("article", { class: "day-session" }, h("div", { class: "session-head" }, open(s.key, s.key), pill(s.ended_at ? "Kapalı kayıt" : "Açık kayıt")), h("strong", { textContent: title(s.key) }), h("p", { class: "muted small", textContent: s.agent + " · " + s.last_seen_at.slice(0, 16).replace("T", " ") }), s.next_action ? h("p", { textContent: "Sıradaki: " + s.next_action }) : null)), ...(data.sessions.length ? [] : [h("p", { class: "muted", textContent: "Jira işinin altında bir Claude oturumu bağladığında burada görünür." })]));
+            const dep = data.deploy;
+            signals.replaceChildren(h("div", { class: "day-title" }, h("h2", { textContent: "Bekleyen kararlar" }), pill("Manuel", "indeterminate")), h("h3", { textContent: "Deploy önbelleği" }), h("p", { class: "muted small", textContent: !dep.enabled ? "Deploy izleme kapalı." : !dep.fresh ? "Güncel deploy kanıtı yok; Servisler'den doğrula." : "Son kontrol: " + new Date((dep.checked_at || 0) * 1000).toLocaleTimeString("tr-TR") }), ...(dep.fresh ? dep.items.map(r => h("div", { class: "day-signal" }, h("strong", { textContent: r.env + " · " + r.service }), pill(r.phase, "indeterminate"), r.detail ? h("p", { class: "small", textContent: r.detail }) : null, open(r.key))) : []), ...(dep.fresh && !dep.items.length ? [h("p", { class: "muted small", textContent: "Son önbellekte aksiyon gerektiren deploy yok." })] : []), h("h3", { textContent: "Review / Build" }), fetchSignals, signalMsg, result);
+            msg.textContent = data.warnings.join(" · ");
+        }
+        catch (e) {
+            showError(msg, e);
+        }
+        finally {
+            refreshing = false;
+            refresh.disabled = false;
+        }
+    };
+    add.addEventListener("click", async () => { if (!pin.value.trim())
+        return; try {
+        await workspaceRequest({ action: "focus_add", key: pin.value.trim().toUpperCase() });
+        pin.value = "";
+        await draw();
+    }
+    catch (e) {
+        showError(msg, e);
+    } });
+    refresh.addEventListener("click", () => void draw());
+    await draw();
+}
+const navGroups = {
+    today: [],
+    issues: [["issues", "Jira işleri"], ["prs", "PR'lar"], ["worklog", "Worklog"], ["confluence", "Dokümanlar"], ["files", "Dosyalar"]],
+    services: [["deploy", "Deploy"], ["jenkins", "Jenkins"], ["compare", "Karşılaştır"], ["errors", "Hata Takibi"], ["pods", "Pod logları"], ["live", "Canlı sürümler"]],
+    config: [["config", "Ayarlar"], ["agents", "Eski çalışma kayıtları"]],
+};
 function show(name) {
-    document.querySelectorAll("button.tab").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
-    const views = { deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, errors: renderErrors, files: renderFiles, confluence: renderConfluence, pods: renderPods, compare: renderCompare, prs: renderPrs, agents: renderAgents, config: renderConfig };
+    if (name === "services")
+        name = "deploy";
+    const group = Object.keys(navGroups).find(k => k === name || navGroups[k].some(([id]) => id === name)) ?? "issues";
+    document.querySelectorAll("button.tab").forEach((b) => b.classList.toggle("active", b.dataset.view === group));
+    const secondary = document.getElementById("workspace-nav");
+    secondary.replaceChildren(...navGroups[group].map(([id, label]) => {
+        const b = h("button", { type: "button", class: "chip" + (id === name ? " on" : ""), textContent: label });
+        b.addEventListener("click", () => show(id));
+        return b;
+    }));
+    secondary.hidden = navGroups[group].length === 0;
+    const views = { today: renderDay, deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, errors: renderErrors, files: renderFiles, confluence: renderConfluence, pods: renderPods, compare: renderCompare, prs: renderPrs, agents: renderAgents, config: renderConfig };
     view = root;
     void (views[name] ?? renderIssues)();
 }
@@ -3484,7 +3649,7 @@ async function renderErrors() {
 document.querySelectorAll("button.tab").forEach((b) => b.addEventListener("click", () => show(b.dataset.view ?? "issues")));
 void refreshStatus();
 setInterval(() => void refreshStatus(), 60000);
-show("issues");
+show("today");
 const analyzerState = {
     config: null,
     query: "",

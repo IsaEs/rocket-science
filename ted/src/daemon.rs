@@ -483,6 +483,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/status", get(status))
         .route("/issues", get(list_issues))
         .route("/morning", get(morning_status))
+        .route("/workspace", post(workspace_action))
         .route("/issues/{key}", get(issue_detail))
         .route("/issues/{key}/dev", get(issue_dev))
         .route("/work/{key}", get(get_work))
@@ -1195,15 +1196,8 @@ async fn request_pr_drafts(State(app): State<Arc<App>>, UrlPath((p, r, id)): PrP
         .prepare(&app.bridge(), &app.config.prs, &p, &r, id)
         .await
     {
-        Ok(run) => {
-            if app.config.agent.auto_run
-                && app.config.agent.enabled()
-                && let Err(err) = app.launcher.start(&app.config.agent, &run.dir, None, None)
-            {
-                eprintln!("Agent could not be started: {err:#}");
-            }
-            Json(run).into_response()
-        }
+        // Work files only: Claude owns execution. Legacy explicit CLI launcher remains.
+        Ok(run) => Json(run).into_response(),
         Err(err) => failure(err),
     }
 }
@@ -1216,7 +1210,7 @@ async fn agent_state(State(app): State<Arc<App>>) -> Response {
             "enabled": agent.enabled(),
             "command": agent.command,
             "mode": agent.mode,
-            "auto_run": agent.auto_run,
+            "auto_run": false,
             "runs": runs.into_iter().take(30).collect::<Vec<_>>(),
         }))
         .into_response(),
@@ -1656,6 +1650,16 @@ async fn save_compare_exclusions(
     }
 }
 
+async fn workspace_action(
+    State(app): State<Arc<App>>,
+    Json(req): Json<crate::workspace::Request>,
+) -> Response {
+    match crate::workspace::execute(req, &app.config, &app.radar_cwd, &app.state_dir).await {
+        Ok(result) => Json(result).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
 async fn morning_status(State(app): State<Arc<App>>) -> Response {
     Json(crate::morning::collect(&app.bridge(), &app.config, &app.state_dir).await).into_response()
 }
@@ -1722,11 +1726,7 @@ async fn issue_detail(
 }
 
 async fn get_work(State(app): State<Arc<App>>, UrlPath(key): UrlPath<String>) -> Response {
-    let result = blocking(&app, move |app| {
-        let work = app.work_store.load(&key)?;
-        Ok(json!({ "work": work, "plan": app.work_store.plan(&key)?, "events": app.work_store.timeline(&key)? }))
-    })
-    .await;
+    let result = blocking(&app, move |app| app.work_store.context(&key)).await;
     match result {
         Ok(v) => Json(v).into_response(),
         Err(err) => failure(err),

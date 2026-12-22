@@ -68,7 +68,7 @@ enum Command {
         #[arg(value_enum)]
         topic: Option<manual::Topic>,
     },
-    /// STDIO MCP server for TED Confluence tools (same config and operations as UI).
+    /// STDIO MCP server for TED Confluence and work cockpit (same config and operations as UI).
     Mcp {
         #[arg(long)]
         config: Option<PathBuf>,

@@ -53,7 +53,7 @@ pub struct AgentConfig {
     pub name: String,
     /// `background` (streamed output) or `terminal` (visible window).
     pub mode: RunMode,
-    /// Start the command right after TED writes a review task from the UI.
+    /// Legacy config compatibility: the cockpit never starts a model automatically.
     pub auto_run: bool,
     /// Terminal launcher that replaces the built-in one, e.g.
     /// `["wt", "-d", "{dir}", "cmd", "/k", "{script}"]`. `{dir}` and `{script}` are replaced.
@@ -198,6 +198,9 @@ pub struct Run {
     /// Story whose work request this run belongs to.
     #[serde(default)]
     pub story: Option<String>,
+    /// TED work-session row ID, not the external Claude UUID.
+    #[serde(default)]
+    pub work_session_id: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
 }
@@ -242,7 +245,7 @@ fn new_uuid() -> String {
 
 /// Finds `program` on PATH the way a shell would on Windows (`.exe`, `.cmd`, `.bat`);
 /// elsewhere the name is used as is.
-fn resolve_program(program: &str) -> PathBuf {
+pub(crate) fn resolve_program(program: &str) -> PathBuf {
     if !cfg!(windows) || Path::new(program).extension().is_some() || program.contains(['\\', '/']) {
         return PathBuf::from(program);
     }
@@ -414,7 +417,22 @@ impl Launcher {
             .load(story)
             .map(|w| w.sessions)
             .unwrap_or_default();
-        if let Some(s) = sessions.iter().find(|s| s.external_id == run.id) {
+        let explicit = run.work_session_id.as_deref();
+        let legacy_uuid = run
+            .command
+            .windows(2)
+            .find(|a| a[0] == "--session-id")
+            .map(|a| a[1].as_str());
+        if let Some(s) = sessions.iter().find(|s| {
+            explicit.map_or_else(
+                || {
+                    s.run_id.as_deref() == Some(run.id.as_str())
+                        || s.external_id == run.id
+                        || legacy_uuid.is_some_and(|id| id == s.external_id)
+                },
+                |id| id == s.id,
+            )
+        }) {
             let _ = self.work.end_session(story, &s.id.clone(), Some(&note));
         }
     }
@@ -492,6 +510,7 @@ impl Launcher {
                 PathBuf::new()
             },
             story: story_of(&dir),
+            work_session_id: None,
             error: None,
         };
         let child = match mode {
@@ -500,11 +519,18 @@ impl Launcher {
         };
         if let Some(story) = &run.story {
             let note = format!("TED başlattı ({:?}): {}", mode, command.join(" "));
-            if let Err(e) = self
-                .work
-                .start_session(story, &run.name, &external_id, "", "", &note)
-            {
-                run.error = Some(format!("Oturum kaydı yazılamadı: {e:#}"));
+            match self.work.start_session_with_launch(
+                story,
+                &run.name,
+                &external_id,
+                "",
+                "",
+                &note,
+                Some(dir.clone()),
+                Some(id.clone()),
+            ) {
+                Ok((_, session_id)) => run.work_session_id = Some(session_id),
+                Err(e) => run.error = Some(format!("Oturum kaydı yazılamadı: {e:#}")),
             }
         }
         self.save(&run)?;
@@ -796,7 +822,11 @@ mod tests {
                 "sh".into(),
                 "-c".into(),
                 "echo merhaba; echo err >&2; exit 3".into(),
+                "fixture".into(),
+                "--session-id".into(),
+                "{session}".into(),
             ],
+            name: "Claude".into(),
             ..Default::default()
         };
         let run = launcher.start(&config, &dir, None, None).unwrap();
@@ -817,6 +847,12 @@ mod tests {
         let work = work::Store::new(tmp.path()).load("ABC-1").unwrap();
         assert_eq!(work.sessions.len(), 1);
         assert!(work.sessions[0].ended_at.is_some());
+        assert_ne!(work.sessions[0].external_id, run.id);
+        assert_eq!(work.sessions[0].run_id.as_deref(), Some(run.id.as_str()));
+        assert_eq!(
+            run.work_session_id.as_deref(),
+            Some(work.sessions[0].id.as_str())
+        );
         assert_eq!(launcher.list().unwrap().len(), 1);
     }
 
