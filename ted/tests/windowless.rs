@@ -11,12 +11,16 @@ use ted::{
 async fn background_processes_have_no_console_and_keep_json_pipes() {
     let cwd = tempfile::tempdir().unwrap();
     let binary = cwd.path().join("fake-radar.exe");
-    let status = background_process::command("rustc")
+    let output = background_process::command("rustc")
         .args(["--edition=2021", "tests/fixtures/fake-radar.rs", "-o"])
         .arg(&binary)
-        .status()
+        .output()
         .unwrap();
-    assert!(status.success());
+    assert!(
+        output.status.success(),
+        "fixture compiler failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     std::fs::write(cwd.path().join("assert-console-less"), "").unwrap();
 
     let cfg = RadarConfig {

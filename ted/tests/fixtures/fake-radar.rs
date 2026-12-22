@@ -1,6 +1,6 @@
 use std::{env, fs, io::Write, process, thread, time::Duration};
 
-// Windows CREATE_NO_WINDOW must leave the child without an attached console,
+// A Windows detached child must not have an attached or visible console,
 // even when the desktop has detached and output is redirected to pipes.
 #[cfg(windows)]
 fn assert_consoleless() {
@@ -10,8 +10,21 @@ fn assert_consoleless() {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetConsoleCP() -> u32;
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+        fn GetConsoleWindow() -> *mut std::ffi::c_void;
     }
-    assert_eq!(unsafe { GetConsoleCP() }, 0, "background process has a console");
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn IsWindowVisible(hwnd: *mut std::ffi::c_void) -> i32;
+    }
+    let mut processes = [0u32; 4];
+    let count = unsafe { GetConsoleProcessList(processes.as_mut_ptr(), processes.len() as u32) };
+    let window = unsafe { GetConsoleWindow() };
+    let visible = !window.is_null() && unsafe { IsWindowVisible(window) } != 0;
+    // GetConsoleCP is supplemental: the OS process list establishes attachment,
+    // and IsWindowVisible directly checks the pop-up symptom.
+    assert_eq!(count, 0, "background process is console-attached; code page {}", unsafe { GetConsoleCP() });
+    assert!(!visible, "background process has a visible console window");
     let mut proof = fs::OpenOptions::new().create(true).append(true).open("windowless-probe").unwrap();
     writeln!(proof, "{}", env::args().skip(1).collect::<Vec<_>>().join(" ")).unwrap();
 }

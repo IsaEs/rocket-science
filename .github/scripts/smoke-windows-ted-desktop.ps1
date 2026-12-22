@@ -63,7 +63,7 @@ New-Item -ItemType Directory -Path $claudeDir -Force | Out-Null
 & rustc --edition=2021 (Join-Path $PSScriptRoot '../../ted/tests/fixtures/fake-claude.rs') -o (Join-Path $claudeDir 'claude.exe')
 if ($LASTEXITCODE -ne 0) { throw 'Claude fixture failed to build.' }
 # Compile a console-subsystem Radar fixture. Its marker enables Win32
-# GetConsoleCP verification, not merely absence of a visible window when sampled.
+# GetConsoleProcessList and window visibility verification, not merely absence of a visible window when sampled.
 $fakeBinary = Join-Path $root 'fake-radar.exe'
 & rustc --edition=2021 (Join-Path $PSScriptRoot '../../ted/tests/fixtures/fake-radar.rs') -o $fakeBinary
 if ($LASTEXITCODE -ne 0) { throw 'Console probe fixture failed to build.' }
