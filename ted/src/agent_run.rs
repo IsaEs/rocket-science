@@ -401,6 +401,10 @@ impl Launcher {
 
     fn end_story_session(&self, run: &Run) {
         let Some(story) = &run.story else { return };
+        // Detached terminal launch is not evidence a conversation ended.
+        if matches!(run.status, RunStatus::Running | RunStatus::Launched) {
+            return;
+        }
         let note = match (run.status, run.exit_code) {
             (RunStatus::Done, _) => "tamamlandı".to_string(),
             (RunStatus::Failed, Some(c)) => format!("hata (çıkış kodu {c})"),
@@ -422,7 +426,12 @@ impl Launcher {
             .command
             .windows(2)
             .find(|a| a[0] == "--session-id")
-            .map(|a| a[1].as_str());
+            .map(|a| a[1].as_str())
+            .or_else(|| {
+                run.command
+                    .iter()
+                    .find_map(|a| a.strip_prefix("--session-id="))
+            });
         if let Some(s) = sessions.iter().find(|s| {
             explicit.map_or_else(
                 || {
@@ -600,8 +609,8 @@ impl Launcher {
                 };
             }
         }
-        let _ = self.save(&run);
         self.end_story_session(&run);
+        let _ = self.save(&run);
     }
 }
 

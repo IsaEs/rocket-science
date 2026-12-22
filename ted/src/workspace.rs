@@ -178,6 +178,7 @@ fn overview(config: &TedConfig, state_dir: &Path) -> Result<Value> {
     let state = crate::deploy::Store::new(state_dir).load();
     let now = chrono::Utc::now().timestamp();
     let fresh = config.deploy.enabled
+        && state.errors.is_empty()
         && state.checked_at.is_some_and(|t| {
             t <= now
                 && now.saturating_sub(t) as u64 <= config.deploy.interval_seconds.saturating_mul(2)

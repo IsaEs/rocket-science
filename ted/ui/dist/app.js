@@ -2847,7 +2847,7 @@ async function drawStory(body) {
             return row;
         }));
         const card = (n, label, bad = false) => h("div", { class: `kpi${bad ? " bad" : ""}` }, h("b", { textContent: String(n) }), h("span", { textContent: label }));
-        out.replaceChildren(...r.warnings.map((w) => h("p", { class: "warn", textContent: w })), h("div", { class: "kpis" }, card(r.repos.length, "repo değişti"), card(commits, "commit"), card(keyRows, "config anahtarı eklendi/değişti"), card(missing, "ortamda eksik", missing > 0)), adjustableSplit("prs", "split", list, panel, 0.40));
+        out.replaceChildren(...r.warnings.map((w) => h("p", { class: "warn", textContent: w })), h("div", { class: "kpis" }, card(r.repos.length, "repo değişti"), card(commits, "commit"), card(keyRows, "config anahtarı eklendi/değişti"), card(missing, "ortamda eksik", missing > 0)), adjustableSplit("story-compare", "split", list, panel, 0.40));
         const preferred = items.findIndex((it) => it.title.startsWith("Config:"));
         select(Math.min(storyState.selected || Math.max(preferred, 0), items.length - 1));
     };
@@ -2985,7 +2985,7 @@ async function renderPrs() {
     const refresh = h("button", { type: "button", textContent: "Yenile" });
     const gateBox = h("div", {});
     void drawGate(gateBox);
-    view.replaceChildren(gateBox, h("p", { class: "muted small", textContent: "Sonar pipeline'da yalnız release branch'lerinde çalışır: PR için \"geçti\" denmez, hedef release branch'in son analizi bilgi olarak gösterilir." }), h("div", { class: "bar" }, chips, find, refresh), h("div", { class: "split" }, list, panel));
+    view.replaceChildren(gateBox, h("p", { class: "muted small", textContent: "Sonar pipeline'da yalnız release branch'lerinde çalışır: PR için \"geçti\" denmez, hedef release branch'in son analizi bilgi olarak gösterilir." }), h("div", { class: "bar" }, chips, find, refresh), adjustableSplit("prs", "split", list, panel, 0.40));
     const key = (p) => `${p.project}/${p.repo}/${p.id}`;
     const draw = () => {
         const groups = REVIEW_GROUPS;

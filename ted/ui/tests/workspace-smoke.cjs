@@ -1,0 +1,65 @@
+// Synthetic browser smoke. All requests intercepted; no real Jira/Claude or commands.
+const { chromium } = require(process.env.TED_PLAYWRIGHT_MODULE || "playwright");
+const assert = require("node:assert/strict");
+const fs = require("node:fs"), path = require("node:path");
+(async()=>{
+ const browser=await chromium.launch({headless:true});
+ try{
+  const page=await browser.newPage({viewport:{width:1440,height:950}});
+  const uuid="8bafb3ab-7ab1-4cd6-b0f4-ff10ff231234";
+  const row={id:"s7",agent:"Claude",external_id:uuid,url:"",package:"",started_at:"2026-12-20T10:00:00+03:00",ended_at:null,note:"old note",cwd:"C:/fixture/repo",next_action:"Run tests",checkpoint:"Review ready"};
+  let focus=[];
+  const shell=path.join(__dirname,"..");
+  const issue={key:"DEMO-1",summary:"Example story",status:"Open",status_category:"new",issue_type:"Story",priority:"",updated:"",children:[]};
+  const errors=[];page.on("pageerror",e=>errors.push(e.message));
+  await page.route("**/*", async route=>{
+    const url=new URL(route.request().url());if(url.hostname!=="ted.test")return route.abort();
+    const files={"/":["index.html","text/html"],"/app.js":["dist/app.js","text/javascript"],"/style.css":["style.css","text/css"]};
+    const f=files[url.pathname];if(f)return route.fulfill({contentType:f[1],body:fs.readFileSync(path.join(shell,f[0]))});
+    const respond=(json,status=200)=>route.fulfill({json,status});
+    if(url.pathname==="/api/workspace"){
+      const req=route.request().postDataJSON();
+      switch(req.action){
+        case "overview":return respond({focus,focus_sessions:focus.map(key=>({...row,key,last_seen_at:row.started_at})),sessions:[{...row,key:"DEMO-1",last_seen_at:row.started_at}],session_count:1,warnings:[],deploy:{enabled:false,fresh:false,checked_at:null,items:[]}});
+        case "focus_add":if(!focus.includes(req.key)&&focus.length<3)focus.push(req.key);return respond({keys:focus});
+        case "focus_remove":focus=focus.filter(k=>k!==req.key);return respond({keys:focus});
+        case "resume_info":return respond({session_id:uuid,cwd:"C:/fixture/repo",program:"claude",args:["--resume",uuid],can_launch:false});
+        case "session_attach":assert.equal(req.external_id,uuid);assert.equal(req.cwd,"C:/fixture/repo");return respond({id:"s7"});
+        case "session_end":row.ended_at="2026-12-22T15:00:00+03:00";return respond({sessions:[row]});
+        default:return respond({error:"unsupported fixture"},400);
+      }
+    }
+    if(url.pathname==="/api/status")return respond({today:"2026-12-22",backend:"tempo",run_at:"16:50",auto_send:false,notify:false});
+    if(url.pathname==="/api/issues")return respond({tasks:[issue]});
+    if(url.pathname==="/api/issues/DEMO-1")return respond({error:"Jira unavailable"},502);
+    if(url.pathname==="/api/issues/DEMO-1/dev")return respond({prs:[],warnings:[]});
+    if(url.pathname==="/api/work/DEMO-1")return respond({work:{sessions:[row],packages:[],plan_updated_at:null},plan:"Existing plan",events:[]});
+    return respond({},404);
+  });
+  await page.goto("http://ted.test/#token=fixture");
+  await page.getByRole("heading",{name:"Günüm",exact:true}).waitFor();
+  await page.getByText("Run tests",{exact:false}).first().waitFor();
+  await page.getByRole("textbox",{name:"Odak Jira anahtarı"}).fill("DEMO-1");
+  await page.getByRole("button",{name:"Sabitle",exact:true}).click();
+  await page.getByText("1/3",{exact:true}).waitFor();
+  await page.getByRole("button",{name:"İşi aç",exact:true}).click();
+  await page.getByRole("heading",{name:"Claude oturumları",exact:true}).waitFor();
+  // Even though remote Jira detail fails, the local session is usable.
+  await page.getByText("Jira unavailable",{exact:false}).waitFor();
+  await page.getByRole("button",{name:"Devam et",exact:true}).click();
+  await page.getByText("claude --resume "+uuid,{exact:true}).waitFor();
+  await page.getByText("Mevcut Claude oturumu bağla / eski dizini tamamla",{exact:true}).click();
+  await page.getByRole("textbox",{name:"Claude session UUID"}).fill(uuid);
+  await page.getByRole("textbox",{name:"Orijinal çalışma dizini"}).fill("C:/fixture/repo");
+  await page.getByRole("button",{name:"Oturumu bağla"}).click();
+  assert.equal(await page.locator(".session-card").count(),1);
+  await page.getByRole("button",{name:"Günüm",exact:true}).click();
+  await page.getByText("1/3",{exact:true}).waitFor();
+  await page.getByRole("button",{name:"DEMO-1 odaktan kaldır",exact:true}).click();
+  await page.getByText("0/3",{exact:true}).waitFor();
+  await page.setViewportSize({width:390,height:844});
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+  assert.deepEqual(errors,[]);
+  console.log("Workspace focus, offline session history, exact resume command, re-attach and responsive UI PASS");
+ }finally{await browser.close();}
+})().catch(e=>{console.error(e);process.exitCode=1;});

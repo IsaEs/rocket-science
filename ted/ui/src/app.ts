@@ -2908,7 +2908,7 @@ async function drawStory(body: HTMLElement): Promise<void> {
     out.replaceChildren(
       ...r.warnings.map((w) => h("p", { class: "warn", textContent: w })),
       h("div", { class: "kpis" }, card(r.repos.length, "repo değişti"), card(commits, "commit"), card(keyRows, "config anahtarı eklendi/değişti"), card(missing, "ortamda eksik", missing > 0)),
-      adjustableSplit("prs","split",list,panel,0.40),
+      adjustableSplit("story-compare","split",list,panel,0.40),
     );
     const preferred = items.findIndex((it) => it.title.startsWith("Config:"));
     select(Math.min(storyState.selected || Math.max(preferred, 0), items.length - 1));
@@ -3141,7 +3141,7 @@ async function renderPrs(): Promise<void> {
     gateBox,
     h("p", { class: "muted small", textContent: "Sonar pipeline'da yalnız release branch'lerinde çalışır: PR için \"geçti\" denmez, hedef release branch'in son analizi bilgi olarak gösterilir." }),
     h("div", { class: "bar" }, chips, find, refresh),
-    h("div", { class: "split" }, list, panel),
+    adjustableSplit("prs","split",list,panel,0.40),
   );
   const key = (p: PrItem) => `${p.project}/${p.repo}/${p.id}`;
   const draw = () => {
