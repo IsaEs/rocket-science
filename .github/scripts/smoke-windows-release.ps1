@@ -71,7 +71,7 @@ try {
         New-NetFirewallRule -Name $rule -DisplayName $rule -Program $exe -Direction Outbound -Action Block -Profile Any | Out-Null
         $firewallRules.Add($rule)
 
-        # No-arg startup opens GUIs or launches a daemon. These two parser paths exit
+        # No-arg startup opens GUIs or launches a daemon. These documentation paths exit
         # before loading tool configuration, contacting systems, or checking updates.
         $manifestSource = Join-Path $PSScriptRoot "../../$name/Cargo.toml"
         $packageVersion = [Regex]::Match((Get-Content -LiteralPath $manifestSource -Raw), '(?m)^version\s*=\s*"([^"]+)"')
@@ -86,10 +86,17 @@ try {
         if ($help -notmatch $usagePattern) {
             throw "Missing usage output for $file."
         }
+        if ($help -notmatch '(?im)^\s+manual(?:\s|$)') {
+            throw "Missing manual command in CLI help for $file."
+        }
+        $manual = Invoke-SmokeCommand $exe 'manual' $root
+        if ($manual.Length -lt 500 -or $manual -notmatch ('(?:\A|\n)#\s+' + [Regex]::Escape($name) + '\s+Manual(?:\s|$)')) {
+            throw "Missing embedded manual content for $file."
+        }
         if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() -cne $hash) {
             throw "$file changed while being checked."
         }
-        Write-Host "Verified $version startup and CLI help."
+        Write-Host "Verified $version startup, CLI help and embedded manual."
         $manifest.Add("$hash  $file")
     }
 
