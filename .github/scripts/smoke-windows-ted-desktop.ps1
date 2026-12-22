@@ -44,7 +44,9 @@ public static class TedWindow {
 
 $root = Join-Path ([IO.Path]::GetTempPath()) ("ted-desktop-smoke-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $root | Out-Null
-$binary = Join-Path $root 'ted.exe'
+# Unique executable name confines the hosted-runner WebView2 policy to this exact copy.
+$binaryName = 'ted-smoke-' + [Guid]::NewGuid().ToString('N') + '.exe'
+$binary = Join-Path $root $binaryName
 Copy-Item -LiteralPath $Exe -Destination $binary
 $config = Join-Path $root 'ted.toml'
 $state = Join-Path $root 'state'
@@ -52,9 +54,23 @@ $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
 $listener.Start()
 $port = $listener.LocalEndpoint.Port
 $listener.Stop()
+$debugListener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+$debugListener.Start()
+$debugPort = $debugListener.LocalEndpoint.Port
+$debugListener.Stop()
 $homeDir = Join-Path $root 'home'
 New-Item -ItemType Directory -Path $homeDir | Out-Null
-$fake = (Join-Path $root 'nonexistent-radar.exe').Replace('\', '/')
+$claudeDir = Join-Path $homeDir '.local/bin'
+New-Item -ItemType Directory -Path $claudeDir -Force | Out-Null
+& rustc --edition=2021 (Join-Path $PSScriptRoot '../../ted/tests/fixtures/fake-claude.rs') -o (Join-Path $claudeDir 'claude.exe')
+if ($LASTEXITCODE -ne 0) { throw 'Claude fixture failed to build.' }
+# Compile a console-subsystem Radar fixture. Its marker enables Win32
+# GetConsoleProcessList and window visibility verification, not merely absence of a visible window when sampled.
+$fakeBinary = Join-Path $root 'fake-radar.exe'
+& rustc --edition=2021 (Join-Path $PSScriptRoot '../../ted/tests/fixtures/fake-radar.rs') -o $fakeBinary
+if ($LASTEXITCODE -ne 0) { throw 'Console probe fixture failed to build.' }
+$fake = $fakeBinary.Replace('\', '/')
+New-Item -ItemType File -Path (Join-Path $root 'assert-console-less') | Out-Null
 @"
 version = 1
 [radar]
@@ -99,6 +115,8 @@ function Start-Ted([string[]] $Flags) {
         $start.Environment[$key] = $homeDir
     }
     $start.Environment['WEBVIEW2_USER_DATA_FOLDER'] = Join-Path $root 'webview'
+    # Isolated smoke only, localhost, no corporate data or account credentials.
+    $start.Environment['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'] = "--remote-debugging-port=$debugPort --remote-debugging-address=127.0.0.1"
     return [Diagnostics.Process]::Start($start)
 }
 
@@ -130,7 +148,23 @@ function Request-Desktop([string[]] $Flags) {
 $desktop = $null
 $desktopOut = $null
 $desktopErr = $null
+$ciPolicy = $null
+$ciProfile = $null
 try {
+    # Runtime 150+ ignores WEBVIEW2_* overrides on elevated Windows runners.
+    # Use Microsoft's supported machine policy ONLY inside the disposable
+    # GitHub-hosted VM, scoped to our randomly named fixture executable.
+    # The shipped binary/config never enables a debug port. No wildcard policy.
+    # https://github.com/MicrosoftEdge/WebView2Feedback/issues/5645
+    if ($env:GITHUB_ACTIONS -eq 'true' -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted') {
+        $hklm = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+        try {
+            $ciPolicy = $hklm.CreateSubKey('SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments')
+            $ciProfile = $hklm.CreateSubKey('SOFTWARE\Policies\Microsoft\Edge\WebView2\UserDataFolder')
+            $ciPolicy.SetValue($binaryName, "--remote-debugging-port=$debugPort --remote-debugging-address=127.0.0.1", [Microsoft.Win32.RegistryValueKind]::String)
+            $ciProfile.SetValue($binaryName, (Join-Path $root 'webview'), [Microsoft.Win32.RegistryValueKind]::String)
+        } finally { $hklm.Dispose() }
+    }
     $desktop = Start-Ted @('--hidden')
     $desktopOut = $desktop.StandardOutput.ReadToEndAsync()
     $desktopErr = $desktop.StandardError.ReadToEndAsync()
@@ -153,6 +187,16 @@ try {
         if ($desktop.HasExited) { throw 'Desktop exited before becoming visible.' }
         [TedWindow]::VisibleTedWindow($desktop.Id) -ne [IntPtr]::Zero
     } 'desktop window after second launch'
+    # Exercise the actual packaged desktop's background service. Force fresh
+    # Radar subprocess work and assert its stdout still supplies the issue list.
+    $issues = Invoke-RestMethod -Uri "http://127.0.0.1:$port/api/issues?refresh=true" -Headers $headers -TimeoutSec 20 -NoProxy
+    if (-not $issues.tasks -or $issues.tasks.Count -eq 0) { throw 'TED background issue query returned no fixture tasks.' }
+    $proof = Join-Path $root 'windowless-probe'
+    if (-not (Test-Path -LiteralPath $proof) -or -not ((Get-Content -LiteralPath $proof -Raw).Contains('jira search'))) {
+        throw 'No successful console-less Radar process was observed at desktop entry point.'
+    }
+    & node (Join-Path $PSScriptRoot 'smoke-ted-terminal.cjs') $root $port $debugPort $match.Groups[1].Value
+    if ($LASTEXITCODE -ne 0) { throw 'Native Claude terminal smoke failed.' }
     $hwnd = [TedWindow]::VisibleTedWindow($desktop.Id)
     if (-not [TedWindow]::PostMessage($hwnd, 0x0010, [UIntPtr]::Zero, [IntPtr]::Zero)) {
         throw 'Could not close the real TED window.'
@@ -171,7 +215,7 @@ try {
         throw 'Desktop did not quit cleanly.'
     }
     if (Backend-Ready) { throw 'Background daemon was orphaned after explicit quit.' }
-    Write-Host 'Verified Windows TED WebView2, single instance, hide/reopen, and clean daemon shutdown.'
+    Write-Host 'Verified Windows TED WebView2, single instance, hide/reopen, console-less Radar background reads, and clean daemon shutdown.'
 }
 finally {
     if ($null -ne $desktop) {
@@ -186,6 +230,12 @@ finally {
             Write-Host ("TED stderr: " + $desktopErr.GetAwaiter().GetResult())
         }
         $desktop.Dispose()
+    }
+    foreach ($policy in @($ciPolicy, $ciProfile)) {
+        if ($null -ne $policy) {
+            try { $policy.DeleteValue($binaryName, $false) }
+            finally { $policy.Dispose() }
+        }
     }
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
 }

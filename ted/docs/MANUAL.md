@@ -46,6 +46,11 @@ TED ayar dosyası TOML, version = 1. Windows yollarında C:/tools/radar.exe
 veya tek tırnaklı TOML dizeleri kullanın. Canlı token/parola TED config'ine
 yazılmaz; Radar settings.json içinde ENV: veya KEYRING: referansları tanımlanır.
 Mevcut [blok] içine alanları ekleyin, aynı tabloyu tekrar açmayın.
+OpenShift otomatik token yenileme için Radar settings.json'da her cluster'ın
+username ve openshift_oauth.authorize_url / password_ref alanlarını tanımlayın;
+statik token alanını kaldırın. Örnek ve kısıtlar: radar manual ayarlar.
+TED'i ENV değişkenini görecek şekilde yeniden başlatın; TED config'e parola yazmayın.
+Windows'ta OS keyring ve kurumun OAuth Basic challenge desteği gereklidir.
 
 - [radar] executable (Radar yolu), timeout_seconds, max_output_bytes,
   no_daemon (IPC atlama); [workflows] directory (workflow dosyaları).
@@ -133,6 +138,14 @@ log_lines istenen son satır. notify_failure/recovery/success bildirimleri.
 Geniş geçmiş listesi istenmez. DİKKAT: [deploy] etkin ve jenkins_tag modunda
 deploy izleyicisi ayrı çalışır; Jenkins ekranının auto_poll=false olması
 deploy'un yeni build kanıtı okumalarını kapatmaz.
+
+### Confluence
+TED → Confluence: anahtar/kelime veya CQL ile arama, alanlar, Markdown sayfa içeriği ve ham storage (metin); yerel ayna durum/arama/çekme, graf ve wiki denetimi. Hiçbir otomatik sorgu yoktur. Radar settings.json'daki Confluence profili ve token kullanılır. Ayna yolu için `[confluence] mirror_dir = "C:/work/confluence-mirror"` veya RADAR_MIRROR_DIR; varsayılan yol yok. Alt ağaç çekme isteğe bağlı ve derinlik 1–3; kirli sayfalar korunur. Uzak sürüm kontrolü her ayna sayfası için ayrı çağrı yapar. Push önizlemesi yazmaz; gerçek gönderim için allow_push = true ve açık onay gerekir; önizlenen içerik değişirse veya uzak sürüm ilerlemişse durur. Force/ham blok silme yok. Eski biçim taşıması önizleme ve onayla yerelde yapılır.
+
+MCP (STDIO): `ted mcp --config ted.toml --cwd .` aynı TED config ve typed Confluence işlemlerini sunar. MCP istemcisinde command: ted.exe, args: ["mcp","--config","C:/work/ted.toml","--cwd","C:/work"]. tools/list ile `ted_confluence_*` araçları keşfedilir. UI ve MCP aynı Radar köprüsünü, ayna yolu ve push güvenlik kurallarını kullanır. Diğer Radar araçları `radar mcp` ile erişilebilir. TED MCP ek olarak 15 `ted_workspace_*` aracıyla Günüm, Jira iş bağlamı, yerel oturum ve paket işlemlerini sunar.
+
+### Günüm ve Claude çalışma alanı
+Günüm: en fazla üç odak, son kayıtlar, önbellekten deploy ve elle review/build yenileme. İşler içinde Claude oturumlarını gör, aynı UUID ile mevcut yerel oturumu devam ettir. Windows'ta yalnız açık onaylı Devam et, terminal açar; eksik dizin için eski UUID ve doğru klasörle bağlama yap. macOS/Linux'ta komut/dizin gösterilir. İlk work.json mutasyonu orijinal dosyayı work.pre-workspace.json olarak saklar; eski oturumlar, plan, timeline ve agent-runs silinmez. Claude MCP'den ted_workspace_session_attach(key,cwd,external_id), ted_workspace_work_context(key,include_dev), ted_workspace_session_checkpoint(key,external_id,summary,next_action). Güncel gerçek UUID kullan; ortam değişkeni id'si /clear veya ID'siz resume sonrası güncel olmayabilir. TED model çağırmaz; otomatik ajan başlatma anahtarı eski config uyumluluğu için korunur ancak UI yeni ajan başlatmaz. Eski açık CLI iş akışı ve kayıtlar korunur.
 
 ## komutlar
 

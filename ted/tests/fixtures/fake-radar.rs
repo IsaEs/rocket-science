@@ -1,6 +1,37 @@
 use std::{env, fs, io::Write, process, thread, time::Duration};
 
+// A Windows detached child must not have an attached or visible console,
+// even when the desktop has detached and output is redirected to pipes.
+#[cfg(windows)]
+fn assert_consoleless() {
+    if !std::path::Path::new("assert-console-less").exists() {
+        return;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleCP() -> u32;
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+        fn GetConsoleWindow() -> *mut std::ffi::c_void;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn IsWindowVisible(hwnd: *mut std::ffi::c_void) -> i32;
+    }
+    let mut processes = [0u32; 4];
+    let count = unsafe { GetConsoleProcessList(processes.as_mut_ptr(), processes.len() as u32) };
+    let window = unsafe { GetConsoleWindow() };
+    let visible = !window.is_null() && unsafe { IsWindowVisible(window) } != 0;
+    // GetConsoleCP is supplemental: the OS process list establishes attachment,
+    // and IsWindowVisible directly checks the pop-up symptom.
+    assert_eq!(count, 0, "background process is console-attached; code page {}", unsafe { GetConsoleCP() });
+    assert!(!visible, "background process has a visible console window");
+    let mut proof = fs::OpenOptions::new().create(true).append(true).open("windowless-probe").unwrap();
+    writeln!(proof, "{}", env::args().skip(1).collect::<Vec<_>>().join(" ")).unwrap();
+}
+
 fn main() {
+    #[cfg(windows)]
+    assert_consoleless();
     let args: Vec<_> = env::args().skip(1).collect();
     assert_eq!(&args[..2], &["--json", "--fresh"]);
     // Metadata only: not counted as executing a command.
@@ -103,10 +134,24 @@ fn main() {
         return;
     }
     if args.iter().any(|arg| arg == "confluence") {
-        if key == "999" {
+        fs::write("confluence-args", args.join("\n")).unwrap();
+        if args.iter().any(|arg| arg == "search") {
+            println!(r#"{{"results":[{{"id":"42","title":"Example Doc","space":{{"key":"DOC"}},"version":{{"number":7}}}}]}}"#);
+        } else if args.iter().any(|arg| arg == "build") {
+            println!(r#"{{"nodes":3,"edges":2,"broken_links":1}}"#);
+        } else if args.iter().any(|arg| arg == "neighbors") {
+            println!(r#"{{"nodes":[{{"id":"page:42","title":"Example Doc","type":"page"}}],"edges":[{{"from":"page:42","to":"jira:DEMO-1","type":"mentions"}}]}}"#);
+        } else if args.iter().any(|arg| arg == "push") && args.iter().any(|arg| arg == "--dry-run") {
+            println!(r##"{{"id":"42","status":"dry-run","title":"Example Doc","base_version":7,"preview_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","preview_markdown":"# Draft","preview_storage":"<h1>Draft</h1>","raw_kept":1,"blocks":2}}"##);
+        } else if args.iter().any(|arg| arg == "lint") {
+            println!(r#"{{"issues":[{{"severity":"error","note":"Example","message":"Missing source"}}],"errors":1}}"#);
+            process::exit(1);
+        } else if args.iter().any(|arg| arg == "status") {
+            println!(r#"{{"pages":[{{"id":"42","title":"Example Doc","dirty":true,"version":7,"path":"example"}}],"total":1,"dirty":1,"remote_ahead":0}}"#);
+        } else if key == "999" {
             println!(r#"{{"id":"999","body":{{}}}}"#);
         } else {
-            println!(r#"{{"id":"{key}","body":{{"storage":{{"value":"Example"}}}}}}"#);
+            println!(r##"{{"id":"{key}","title":"Example Doc","body_markdown":"# Example","body":{{"storage":{{"value":"Example"}}}}}}"##);
         }
         return;
     }

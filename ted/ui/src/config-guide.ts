@@ -13,7 +13,7 @@ type ConfigGuideSection = {
 const CONFIG_GUIDE: ConfigGuideSection[] = [
   {
     id: "genel", title: "Genel · ilk kurulum",
-    description: "TED, Radar üzerinden kaynak sistemleri okur; erişim bilgileri Radar'ın kendi config dosyasındadır. TED config'i iş kurallarını ve yerel çalışma biçimini belirler.",
+    description: "TED, Radar üzerinden kaynak sistemleri okur; erişim bilgileri Radar'ın kendi config dosyasındadır. OpenShift token yenileme: Radar settings.json içinde username ve openshift_oauth.authorize_url / password_ref; statik tokenı kaldırın. ENV veya KEYRING referansı kullanın, TED’i yeniden başlatın. Örnek: radar manual ayarlar. TED config'i iş kurallarını ve yerel çalışma biçimini belirler.",
     fields: { version: "Config şema sürümü. Zorunlu: 1. Uygulama sürümüyle karıştırmayın." },
     example: `version = 1\n[radar]\nexecutable = "radar"\n[workflows]\ndirectory = "workflows"`,
     note: "Önce Radar ve TED aynı sürümden mi, Kurulum teşhisi'nden kontrol edin. Token ve parolayı örneklere veya destek metnine eklemeyin.",
@@ -28,6 +28,16 @@ const CONFIG_GUIDE: ConfigGuideSection[] = [
       no_daemon: "Varsayılan false; true ise Radar'a --no-daemon ile doğrudan komut yolu kullanılır.",
     },
     example: `[radar]\nexecutable = "radar"\ntimeout_seconds = 60\nno_daemon = false`,
+  },
+  {
+    id: "confluence", title: "Confluence · doküman, ayna, graf ve wiki",
+    description: "Radar config'indeki Confluence token'ı kullanılır. Arama ve sayfa okuma talep üzerine; ayna, graf ve wiki işlemleri yereldir.",
+    fields: {
+      mirror_dir: "İsteğe bağlı ayna klasörü; tam Windows yolu (C:/work/confluence-mirror) veya Radar çalışma dizinine göre göreli yol. Yoksa RADAR_MIRROR_DIR; ikisi de yoksa ayna işlemleri kapalı.",
+      allow_push: "Varsayılan false. true yalnız önizleme özetiyle birebir eşleşen, açıkça onaylanmış, sürüm kontrollü push'a izin verir. Force ve ham blok silme yok.",
+    },
+    example: `[confluence]\nmirror_dir = "C:/work/confluence-mirror"\nallow_push = false`,
+    note: "TED MCP: ted mcp --config ted.toml --cwd .; aynı ayarlar, Confluence ve çalışma kokpiti işlemleri. Ayar değişikliği sonrası TED ve MCP'yi yeniden başlatın.",
   },
   {
     id: "workflows", title: "İş akışları · yerel dosyalar",
@@ -289,7 +299,7 @@ const CONFIG_GUIDE: ConfigGuideSection[] = [
       command: "Program + argüman dizisi. Boşsa çalıştırıcı kapalı. {dir}, {task}, {run}, {session}, {model} şablonları kullanılabilir. Çalıştırılabilir komut gerçek işlemler yapabilir.",
       name: "UI ve oturum günlüğü etiketi; boşsa program adı.",
       mode: "background (varsayılan, etkileşimsiz çıktı) veya terminal (etkileşimli pencere).",
-      auto_run: "UI'dan review görevi yazıldıktan sonra ajanı otomatik çalıştırır; varsayılan false.",
+      auto_run: "Eski config uyumluluğu için okunur fakat yeni kokpit UI'si otomatik model başlatmaz; Claude MCP üzerinden yönetilir.",
       terminal: "Özel terminal başlatıcı argümanları; {dir} ve {script} çözülür. TED böyle bir pencerenin kapanışını izleyemez.",
       "ai.base_url": "OpenAI uyumlu gateway URL'si, boşsa entegrasyon kapalı. Mevcut Claude kurulumu bunu gerektirmez.",
       "ai.model": "Varsayılan model; boşsa ilk [[agent.ai.models]] kaydı.",

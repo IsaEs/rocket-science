@@ -9,6 +9,11 @@ no_daemon = false
 [workflows]
 directory = "workflows"
 
+# Confluence UI/MCP: uses Radar's own Confluence credentials. No background polling.
+[confluence]
+# mirror_dir = "C:/work/confluence-mirror"  # or RADAR_MIRROR_DIR; no default directory
+allow_push = false  # explicitly enable only if you intend to write reviewed mirror changes
+
 # Optional: Jira list in `ted daemon` UI and `ted issues`. Sub-tasks are shown under their main task.
 [jira]
 jql = "assignee = currentUser() AND resolution = Unresolved ORDER BY updated DESC"
@@ -317,7 +322,7 @@ keep_builds = 10          # locally observed builds, not remote history
 # name = "Copilot"           # label; default is the program name
 # mode = "background"        # "background": streamed output, no input (use a non-interactive command)
 #                            # "terminal":   visible window (cmd on Windows) you can type into
-# auto_run = false           # start right after a PR review task is written from the UI
+# auto_run = false           # legacy key; cockpit never starts agents automatically
 # terminal = []              # custom launcher, e.g. ["wt", "-d", "{dir}", "cmd", "/k", "{script}"]
 
 # OpenAI-compatible gateway for agents (Claude needs no config: your own `claude` setup is used).

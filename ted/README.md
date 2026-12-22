@@ -57,6 +57,51 @@ runtime'ı gerekir. `--config` verilmezse önce `./ted.toml`, sonra exe'nin yan�
 gibi yalın bir ad önce ted.exe ile aynı klasörde (`radar.exe` veya
 `radar-windows-x86_64.exe`) aranır, sonra PATH'te.
 
+**Confluence.** Doküman araması, CQL, space, ID ile Markdown/ham storage okuma;
+yerel ayna çekme, durum, arama, taşıma önizlemesi, graf ve wiki denetimleri.
+Varsayılan yalnız istek üzerine çalışır. Ayna yolu `[confluence].mirror_dir`
+(veya `RADAR_MIRROR_DIR`); uzak yazma varsayılan kapalıdır. Push için
+`allow_push = true`, birebir önizleme SHA-256 doğrulaması, sürüm kontrolü ve
+açık onay zorunludur. Yerel kirli dosyalar çekme sırasında ezilmez.
+Windows aynı config ile MCP: `ted.exe mcp --config ted.toml --cwd .`.
+19 `ted_confluence_*` + 15 `ted_workspace_*` aracı UI ile ortak kod kullanır.
+Radar'ın diğer MCP araçları korunur; kalan eski TED ekranlarının MCP adaptasyonu
+aşamalı genişletilir.
+
+**Çalışma kokpiti.** Günüm, İşler, Servisler ve Ayarlar üst gezinmesi;
+bütün eski ekranlar alt gezinmede kalır. Günüm'de üç manuel odak işi, son sekiz
+Jira oturumu ve deploy önbelleği, isteğe bağlı review/build kontrolü vardır. Açılışta spekülatif Jira/PR/canlı sürüm ve
+git sorguları yapılmaz; açıkça yapılandırılmış zamanlayıcılar korunur.
+TED artık PR taslağı isteyince otomatik ajan başlatmaz; eski açıkça çağrılan
+CLI ve geçmiş kayıtlar Ayarlar → Eski çalışma kayıtları altında korunur.
+
+**Claude Code oturumu.** Claude'un sohbetleri kendi yerel geçmişinde kalır.
+TED'in eski `work/<KEY>/work.json`, plan ve timeline dosyaları aynı yerde ve
+aynı şemayla okunur; ilk yerel değişiklikten önce orijinal work.json
+`work.pre-workspace.json` adıyla tek seferlik yedeklenir. Okuma sırasında
+migration veya silme yapılmaz. Eski `agent-runs` değişmeden kalır.
+`Devam et` yalnız bilinen yerel Claude UUID ve orijinal dizin ile
+`claude --resume <uuid>` çağırır. TED masaüstünde ayrı TED-owned terminal
+paneli açılır: seçilen Jira işi ve orijinal dizin gösterilir; başlatmayı panelde
+kullanıcı onaylar. Üstteki Claude Terminal düğmesi paneli tekrar açar. Aynı UUID başka bir
+Claude uygulamasında açıksa önce orada normal çıkış yapın. Sekmeler aynı
+Claude UUID ile tekrar açılır, panel kapatılınca
+gizlenir ve çalışan oturumlar kalır. Aktif terminali kapatmak Claude sürecini
+durdurur, sohbeti veya TED kayıtlarını silmez. Windows ConPTY ve Unix PTY,
+xterm.js ile yerelde çalışır; yeni HTTP/MCP shell veya terminal girdi API'si yoktur.
+Windows'ta Claude Code native `claude.exe` kurulumunu ve PATH'i kontrol edin.
+Dizini olmayan eski kayıt için aynı UUID ile orijinal klasörü bağlayın.
+Tarayıcı/CLI'de mevcut harici terminal davranışı korunur.
+TED process/run ID'si ile Claude session UUID farklı alanlarda saklanır.
+Claude MCP'de `ted_workspace_session_attach` (key, cwd, external_id)
+ile mevcut session'ı kaydeder, `ted_workspace_work_context` ile Jira+yerel
+bağlamı (isteğe bağlı PR'lar) alır, `ted_workspace_session_checkpoint` ile
+özeti ve sonraki adımı bırakır. Aynı UUID'nin tekrar bağlanması yeni satır
+açmaz. `CLAUDE_CODE_SESSION_ID` yeni Claude sürümlerinde kullanılır; /clear
+veya ID'siz --continue sonrası güncel UUID açıkça verilmelidir. Tam sohbeti,
+token veya şirket verisini başka yere kopyalamayın; kurumun Claude/MCP
+politikası geçerlidir. Worklog zamanlayıcı kayıtları bu oturumlarla karıştırılmaz.
+
 **Sabah işi.** İşler ekranındaki **Sabah işi** bölümünü açınca Jira ve Bitbucket
 salt okunur olarak sorgulanır, Jenkins için daemon önbelleği kullanılır. Her
 satır son doğrulamayı, engeli, sonraki adımı ve kaynağı gösterir. Güncel olmayan

@@ -722,6 +722,9 @@ enum ConfluenceAction {
         /// --dry-run ile üretilen XHTML'i dosyaya yaz
         #[arg(long)]
         outfile: Option<PathBuf>,
+        /// Yalnız bu önizleme ile birebir eşleşen içeriği gönder (TED onay akışı).
+        #[arg(long, conflicts_with_all = ["dry_run", "force", "allow_removals"])]
+        expected_preview_sha256: Option<String>,
     },
 }
 
@@ -1431,7 +1434,7 @@ fn run_update(
     };
     if installed {
         // Arka plandaki daemon eski sürümle çalışıyor; bir sonraki komut yenisini başlatır.
-        let _ = std::process::Command::new(&exe)
+        let _ = selfupdate::hidden(std::process::Command::new(&exe))
             .args(["daemon", "stop"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -2245,6 +2248,7 @@ async fn execute_cli(
                     force,
                     allow_removals,
                     outfile,
+                    expected_preview_sha256,
                 } => {
                     let dir = mirror::resolve_dir(&cwd, mirror)?;
                     let data = mirror::push(
@@ -2257,6 +2261,7 @@ async fn execute_cli(
                             force,
                             allow_removals,
                             outfile,
+                            expected_preview_sha256,
                         },
                     )
                     .await?;

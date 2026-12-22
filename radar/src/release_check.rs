@@ -526,6 +526,7 @@ mod tests {
             api_url: None,
             token: zeroize::Zeroizing::new("tok".to_string()),
             default_namespace: None,
+            openshift_oauth: None,
             allow_process_environment: None,
             username: None,
         })

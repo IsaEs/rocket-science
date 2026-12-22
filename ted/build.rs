@@ -6,5 +6,15 @@ fn main() {
     {
         println!("cargo:rustc-link-arg-bin=ted=/STACK:16777216");
     }
-    tauri_build::build()
+    tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
+        tauri_build::AppManifest::new().commands(&[
+            "terminal_snapshot",
+            "terminal_start",
+            "terminal_read",
+            "terminal_write",
+            "terminal_resize",
+            "terminal_close",
+        ]),
+    ))
+    .expect("TED desktop build metadata");
 }

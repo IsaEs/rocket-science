@@ -192,6 +192,7 @@ mod tests {
             username: Some("user".into()),
             token: Zeroizing::new("pass".into()),
             default_namespace: None,
+            openshift_oauth: None,
             allow_process_environment: None,
         };
         let client = JenkinsClient::new(&http, &cfg).unwrap();
@@ -240,6 +241,7 @@ mod tests {
             username: Some("user".into()),
             token: Zeroizing::new("pass".into()),
             default_namespace: None,
+            openshift_oauth: None,
             allow_process_environment: None,
         };
         let client = JenkinsClient::new(&http, &cfg).unwrap();

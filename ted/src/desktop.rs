@@ -67,7 +67,7 @@ fn open_external(url: &Url) {
         return;
     }
     #[cfg(windows)]
-    let result = std::process::Command::new("rundll32")
+    let result = ted::background_process::command("rundll32")
         .args(["url.dll,FileProtocolHandler", url.as_str()])
         .spawn();
     #[cfg(target_os = "macos")]
@@ -211,7 +211,7 @@ pub fn run(
         config: settings,
         config_path: config.clone(),
         radar_cwd: cwd.clone(),
-        state_dir,
+        state_dir: state_dir.clone(),
         open_browser: false,
         keep_session,
     };
@@ -235,8 +235,7 @@ pub fn run(
             Ok(url) if local_window_url(&url, port) => run_gui(
                 url,
                 port,
-                &activate,
-                &quit_file,
+                &state_dir,
                 Arc::clone(&hidden),
                 Arc::clone(&done),
                 Arc::clone(&explicit_quit),
@@ -254,7 +253,7 @@ pub fn run(
     drop(lock);
     gui_result?;
     if server_result? == Exit::Restart && !explicit_quit.load(Ordering::SeqCst) {
-        let mut process = std::process::Command::new(std::env::current_exe()?);
+        let mut process = ted::background_process::command(std::env::current_exe()?);
         process.args(["desktop", "--config"]).arg(config);
         process.arg("--cwd").arg(cwd).arg("--keep-session");
         if hidden.load(Ordering::SeqCst) {
@@ -268,19 +267,63 @@ pub fn run(
 fn run_gui(
     url: Url,
     port: u16,
-    activate: &Path,
-    quit_file: &Path,
+    state_dir: &Path,
     hidden: Arc<AtomicBool>,
     worker_done: Arc<AtomicBool>,
     explicit_quit: Arc<AtomicBool>,
 ) -> Result<()> {
-    let app = tauri::Builder::default().build(tauri::generate_context!())?;
+    let terminal_host = crate::desktop_terminal::TerminalHost::new(state_dir.to_path_buf());
+    let app = tauri::Builder::default()
+        .manage(terminal_host.clone())
+        .invoke_handler(tauri::generate_handler![
+            crate::desktop_terminal::terminal_snapshot,
+            crate::desktop_terminal::terminal_start,
+            crate::desktop_terminal::terminal_read,
+            crate::desktop_terminal::terminal_write,
+            crate::desktop_terminal::terminal_resize,
+            crate::desktop_terminal::terminal_close,
+        ])
+        .build(tauri::generate_context!())?;
+    let terminal_app = app.handle().clone();
+    let terminal_stopped = Arc::new(AtomicBool::new(false));
+    let stop_terminal = Arc::clone(&terminal_stopped);
+    let (terminal_tx, terminal_rx) = mpsc::sync_channel(8);
+    // WebView2 disallows recursively creating a controller inside a navigation
+    // callback. Wry executes run_on_main_thread immediately on that thread, so
+    // it is NOT a deferral. Hand off to a single external worker: the callback
+    // returns/cancels navigation first, and Tauri marshals window creation back
+    // onto the event loop. Serial requests also prevent duplicate windows.
+    thread::spawn(move || {
+        while !stop_terminal.load(Ordering::SeqCst) {
+            match terminal_rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(selection) => {
+                    if stop_terminal.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if let Err(e) =
+                        crate::desktop_terminal::open(&terminal_app, &terminal_host, selection)
+                    {
+                        eprintln!("TED terminal: {e}");
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    });
     let window = WebviewWindowBuilder::new(&app, WINDOW, WebviewUrl::External(url))
         .title("TED · Rocket Science")
         .inner_size(1420.0, 880.0)
         .min_inner_size(840.0, 560.0)
         .visible(!hidden.load(Ordering::SeqCst))
+        .initialization_script("window.__TED_DESKTOP__ = true;")
         .on_navigation(move |url| {
+            if let Some(selection) = crate::desktop_terminal::selection_url(url, port) {
+                if let Err(e) = terminal_tx.try_send(selection) {
+                    eprintln!("TED terminal request queue unavailable: {e}");
+                }
+                return false;
+            }
             if local_window_url(url, port) {
                 return true;
             }
@@ -348,8 +391,8 @@ fn run_gui(
     let handle = app.handle().clone();
     let watch_stop = Arc::new(AtomicBool::new(false));
     let stop = Arc::clone(&watch_stop);
-    let activate = activate.to_path_buf();
-    let quit_file = quit_file.to_path_buf();
+    let activate = state_dir.join("desktop.activate");
+    let quit_file = state_dir.join("desktop.quit");
     let watch_hidden = Arc::clone(&hidden);
     let watch_quit = Arc::clone(&explicit_quit);
     let watch_done = Arc::clone(&worker_done);
@@ -379,6 +422,9 @@ fn run_gui(
             explicit_quit.store(true, Ordering::SeqCst);
         }
     });
+    terminal_stopped.store(true, Ordering::SeqCst);
+    // A terminal window build dispatches back into the event loop; do not join
+    // that worker after the loop exits (which could block shutdown).
     watch_stop.store(true, Ordering::SeqCst);
     // The watcher only schedules event-loop actions, so joining cannot wait
     // on the closed UI thread.

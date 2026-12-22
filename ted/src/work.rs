@@ -62,6 +62,21 @@ pub struct AgentSession {
     pub ended_at: Option<String>,
     #[serde(default)]
     pub note: String,
+    /// Optional metadata; old work.json records remain readable without migration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub repo: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub branch: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub checkpoint: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub next_action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
 }
 
 /// One line of a story's timeline (`events.jsonl`, append only).
@@ -219,8 +234,12 @@ impl Store {
         match std::fs::read_dir(&self.root) {
             Ok(entries) => {
                 for e in entries.flatten() {
-                    if e.path().join("work.json").exists() {
-                        keys.push(e.file_name().to_string_lossy().into_owned());
+                    let key = e.file_name().to_string_lossy().into_owned();
+                    if valid_issue_key(&key)
+                        && e.file_type().is_ok_and(|t| t.is_dir())
+                        && e.path().join("work.json").is_file()
+                    {
+                        keys.push(key);
                     }
                 }
             }
@@ -287,7 +306,7 @@ impl Store {
         if text.len() > 20_000 {
             bail!("Note is too long (max 20000 bytes)");
         }
-        self.dir(key)?;
+        let _lock = self.lock(key)?;
         self.log(key, "note", text);
         Ok(())
     }
@@ -300,7 +319,39 @@ impl Store {
         }
     }
 
+    // A shared OS lock serializes read-modify-write across daemon, CLI and MCP.
+    fn lock(&self, key: &str) -> Result<std::fs::File> {
+        let dir = self.dir(key)?;
+        std::fs::create_dir_all(&dir)?;
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(".work.lock"))?;
+        fs2::FileExt::lock_exclusive(&f)?;
+        Ok(f)
+    }
+
     fn save(&self, work: &Work) -> Result<()> {
+        use std::io::Write;
+        let dir = self.dir(&work.key)?;
+        let source = dir.join("work.json");
+        let backup = dir.join("work.pre-workspace.json");
+        // Never rewrite a legacy record just by reading it. Preserve the exact bytes
+        // of the original work.json before the first mutation in the new build.
+        if source.is_file() && !backup.exists() {
+            let bytes = std::fs::read(&source)?;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&backup)?;
+            if let Err(e) = file.write_all(&bytes).and_then(|_| file.sync_all()) {
+                drop(file);
+                let _ = std::fs::remove_file(&backup);
+                return Err(e.into());
+            }
+        }
         write_atomic(
             &self.dir(&work.key)?.join("work.json"),
             &serde_json::to_vec_pretty(work)?,
@@ -344,6 +395,7 @@ impl Store {
         if !problems.is_empty() {
             bail!("result.json rejected:\n  - {}", problems.join("\n  - "));
         }
+        let _lock = self.lock(key)?;
         let mut work = self.load(key)?;
         for p in result.packages {
             let title = p.title.trim().to_string();
@@ -436,6 +488,7 @@ impl Store {
                 .context("radar did not return the new issue key")?
                 .to_string();
             // Save after every sub-task so a later failure never loses a created key.
+            let _lock = self.lock(key)?;
             let mut work = self.load(key)?;
             if let Some(p) = work.packages.iter_mut().find(|p| p.id == pkg.id) {
                 p.subtask = sub.clone();
@@ -455,6 +508,7 @@ impl Store {
         if title.trim().is_empty() {
             bail!("Package title is empty");
         }
+        let _lock = self.lock(key)?;
         let mut work = self.load(key)?;
         let id = next_id("p", work.packages.iter().map(|x| x.id.clone()));
         work.packages.push(Package {
@@ -486,6 +540,7 @@ impl Store {
             bail!("status must be one of {STATUSES:?}");
         }
         check_url(pr_url.unwrap_or_default())?;
+        let _lock = self.lock(key)?;
         let mut work = self.load(key)?;
         let p = work
             .packages
@@ -516,10 +571,26 @@ impl Store {
         package: &str,
         note: &str,
     ) -> Result<(Work, String)> {
+        self.start_session_with_launch(key, agent, external_id, url, package, note, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_session_with_launch(
+        &self,
+        key: &str,
+        agent: &str,
+        external_id: &str,
+        url: &str,
+        package: &str,
+        note: &str,
+        cwd: Option<PathBuf>,
+        run_id: Option<String>,
+    ) -> Result<(Work, String)> {
         if agent.trim().is_empty() {
             bail!("Agent name is empty");
         }
         check_url(url)?;
+        let _lock = self.lock(key)?;
         let mut work = self.load(key)?;
         if !package.is_empty() && !work.packages.iter().any(|p| p.id == package) {
             bail!("No package {package} on {key}");
@@ -534,13 +605,140 @@ impl Store {
             started_at: now(),
             ended_at: None,
             note: note.into(),
+            cwd,
+            run_id,
+            repo: String::new(),
+            branch: String::new(),
+            checkpoint: String::new(),
+            next_action: String::new(),
+            last_seen_at: None,
         });
         self.save(&work)?;
         self.log(key, "session", &format!("{agent} session {id} started"));
         Ok((work, id))
     }
 
+    /// Link the genuine Claude Code conversation ID from MCP or a user-provided local
+    /// UUID. Re-attaching does not create a duplicate or erase the old session note.
+    pub fn attach_claude(
+        &self,
+        key: &str,
+        external_id: &str,
+        cwd: &Path,
+        package: Option<&str>,
+        repo: Option<&str>,
+        branch: Option<&str>,
+    ) -> Result<(Work, String)> {
+        if !crate::workspace::valid_claude_id(external_id) {
+            bail!("Claude Code oturum UUID'si gerekli");
+        }
+        if !cwd.is_absolute() || !cwd.is_dir() {
+            bail!("Oturumun mevcut yerel çalışma dizini gerekli");
+        }
+        let _lock = self.lock(key)?;
+        let mut w = self.load(key)?;
+        if let Some(p) = package
+            && !p.is_empty()
+            && !w.packages.iter().any(|x| x.id == p)
+        {
+            bail!("Bilinmeyen iş paketi");
+        }
+        let id;
+        if let Some(s) = w.sessions.iter_mut().find(|s| s.external_id == external_id) {
+            if !s.agent.to_ascii_lowercase().contains("claude") {
+                bail!("Bu ID farklı bir ajan kaydına ait");
+            }
+            if let Some(old) = &s.cwd
+                && old != cwd
+                && old
+                    .canonicalize()
+                    .ok()
+                    .zip(cwd.canonicalize().ok())
+                    .is_none_or(|(a, b)| a != b)
+            {
+                bail!("Oturum başka dizine bağlı; mevcut kayıt korunuyor");
+            }
+            id = s.id.clone();
+            s.cwd = Some(cwd.into());
+            if let Some(p) = package {
+                s.package = p.into();
+            }
+            if let Some(repo) = repo {
+                s.repo = repo.into();
+            }
+            if let Some(branch) = branch {
+                s.branch = branch.into();
+            }
+            s.last_seen_at = Some(now());
+            // An explicit resumed session may be reopened; previous close is preserved in timeline and backup.
+            s.ended_at = None;
+        } else {
+            id = next_id("s", w.sessions.iter().map(|x| x.id.clone()));
+            w.sessions.push(AgentSession {
+                id: id.clone(),
+                agent: "Claude".into(),
+                external_id: external_id.into(),
+                url: String::new(),
+                package: package.unwrap_or("").into(),
+                started_at: now(),
+                ended_at: None,
+                note: String::new(),
+                cwd: Some(cwd.into()),
+                repo: repo.unwrap_or("").into(),
+                branch: branch.unwrap_or("").into(),
+                checkpoint: String::new(),
+                next_action: String::new(),
+                last_seen_at: Some(now()),
+                run_id: None,
+            });
+        }
+        self.save(&w)?;
+        self.log(
+            key,
+            "session",
+            &format!("Claude oturumu {id} bağlandı/devam etti"),
+        );
+        Ok((w, id))
+    }
+
+    pub fn checkpoint(
+        &self,
+        key: &str,
+        external_id: &str,
+        summary: &str,
+        next: &str,
+    ) -> Result<Work> {
+        if !crate::workspace::valid_claude_id(external_id)
+            || summary.len() > 20_000
+            || next.len() > 4000
+            || summary.trim().is_empty()
+        {
+            bail!("Geçerli oturum, kısa özet ve sonraki adım gerekli");
+        }
+        let _lock = self.lock(key)?;
+        let mut work = self.load(key)?;
+        let s = work
+            .sessions
+            .iter_mut()
+            .find(|s| {
+                s.external_id == external_id && s.agent.to_ascii_lowercase().contains("claude")
+            })
+            .context("Önce Claude oturumunu bu Jira işine bağlayın")?;
+        s.checkpoint = summary.trim().into();
+        s.next_action = next.trim().into();
+        s.last_seen_at = Some(now());
+        let line = format!("{}: {} · Sonraki: {}", s.id, s.checkpoint, s.next_action);
+        self.save(&work)?;
+        self.log(key, "checkpoint", &line);
+        Ok(work)
+    }
+
+    pub fn context(&self, key: &str) -> Result<serde_json::Value> {
+        Ok(json!({"work": self.load(key)?, "plan":self.plan(key)?, "events":self.timeline(key)?}))
+    }
+
     pub fn end_session(&self, key: &str, id: &str, note: Option<&str>) -> Result<Work> {
+        let _lock = self.lock(key)?;
         let mut work = self.load(key)?;
         let s = work
             .sessions
@@ -550,8 +748,14 @@ impl Store {
         if s.ended_at.is_none() {
             s.ended_at = Some(now());
         }
-        if let Some(n) = note {
-            s.note = n.into();
+        if let Some(n) = note
+            && !n.trim().is_empty()
+            && !s.note.lines().any(|old| old == n)
+        {
+            if !s.note.is_empty() {
+                s.note.push('\n');
+            }
+            s.note.push_str(n);
         }
         let line = format!("{} session {} ended", s.agent, s.id);
         self.save(&work)?;

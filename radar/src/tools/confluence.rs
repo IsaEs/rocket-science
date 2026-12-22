@@ -27,6 +27,11 @@ impl<'a> ConfluenceClient<'a> {
         })
     }
 
+    /// Include the instance identity in preview fingerprints, never the token.
+    pub(crate) fn endpoint_identity(&self) -> &str {
+        &self.api_base
+    }
+
     pub async fn search_cql(&self, cql: &str, limit: u32) -> Result<Value> {
         let endpoint = format!("{}/search", self.api_base);
         let req = self.http.get(&endpoint).bearer_auth(&*self.token).query(&[

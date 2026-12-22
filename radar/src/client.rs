@@ -21,6 +21,7 @@ pub type MockHandler = Arc<dyn Fn(&reqwest::Request) -> (u16, String) + Send + S
 #[derive(Clone)]
 pub struct RadarHttp {
     client: Client,
+    network: NetworkConfig,
     request_limit: Arc<Semaphore>,
     cache: Option<Arc<CacheStore>>,
     profile: String,
@@ -72,17 +73,19 @@ impl RadarHttp {
         profile: String,
         fresh: bool,
     ) -> Result<Self> {
-        Self::build_with_client(build_reqwest_client(net)?, cache, profile, fresh)
+        Self::build_with_client(build_reqwest_client(net)?, net, cache, profile, fresh)
     }
 
     fn build_with_client(
         client: Client,
+        network: &NetworkConfig,
         cache: Option<Arc<CacheStore>>,
         profile: String,
         fresh: bool,
     ) -> Result<Self> {
         Ok(Self {
             client,
+            network: network.clone(),
             request_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
             cache,
             profile,
@@ -99,6 +102,11 @@ impl RadarHttp {
     pub fn with_mock(handler: MockHandler) -> Self {
         Self {
             client: Client::new(),
+            network: NetworkConfig {
+                accept_invalid_certs: false,
+                timeout_seconds: 30,
+                bypass_proxy: true,
+            },
             request_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
             cache: None,
             profile: String::new(),
@@ -115,6 +123,14 @@ impl RadarHttp {
         let mut copy = self.clone();
         copy.fresh = true;
         copy
+    }
+
+    pub(crate) fn network_config(&self) -> &NetworkConfig {
+        &self.network
+    }
+
+    pub(crate) fn profile_name(&self) -> &str {
+        &self.profile
     }
 
     pub fn get(&self, url: &str) -> RequestBuilder {
@@ -526,7 +542,7 @@ pub fn build_http_client_with_pool(
     } else {
         None
     };
-    RadarHttp::build_with_client(pool.client(net)?, cache, profile.to_string(), fresh)
+    RadarHttp::build_with_client(pool.client(net)?, net, cache, profile.to_string(), fresh)
 }
 
 static SHARED_HTTP_CLIENT_POOL: OnceLock<HttpClientPool> = OnceLock::new();

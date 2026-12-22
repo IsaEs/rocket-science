@@ -166,7 +166,7 @@ fn previous_token(url_file: &std::path::Path) -> Option<String> {
 /// Best effort; the address is printed and written to daemon.url anyway.
 fn open_in_browser(url: &str) {
     #[cfg(windows)]
-    let result = std::process::Command::new("rundll32")
+    let result = crate::background_process::command("rundll32")
         .args(["url.dll,FileProtocolHandler", url])
         .spawn();
     #[cfg(target_os = "macos")]
@@ -242,26 +242,32 @@ async fn run_inner(
     let port = options.config.daemon.port;
     let settings_path = options.state_dir.join("settings.json");
     let url_file = options.state_dir.join("daemon.url");
-    // A second `ted` opens the running daemon's UI instead of failing on the busy port.
-    // (After a self-update restart the old process is still shutting down: wait for it.)
-    if !options.keep_session
-        && tokio::net::TcpListener::bind(("127.0.0.1", port))
-            .await
-            .is_err()
-        && let Some(url) = running_daemon(&url_file, port).await
-    {
-        if ready.is_some() {
-            anyhow::bail!(
-                "TED daemon is already running. Stop the separately started daemon before launching the desktop."
-            );
+    // Keep the first successful bind. A throwaway async listener followed
+    // by a second bind can leave the Windows networking driver with lingering
+    // socket registrations and needlessly races another process for the port.
+    let initial_listener = if !options.keep_session {
+        match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(listener) => Some(listener),
+            Err(_) => {
+                if let Some(url) = running_daemon(&url_file, port).await {
+                    if ready.is_some() {
+                        anyhow::bail!(
+                            "TED daemon is already running. Stop the separately started daemon before launching the desktop."
+                        );
+                    }
+                    println!("TED daemon is already running: {url}");
+                    if options.open_browser {
+                        open_in_browser(&url);
+                    }
+                    println!("To restart it (e.g. after an update), stop that ted process first.");
+                    return Ok(Exit::Stopped);
+                }
+                None
+            }
         }
-        println!("TED daemon is already running: {url}");
-        if options.open_browser {
-            open_in_browser(&url);
-        }
-        println!("To restart it (e.g. after an update), stop that ted process first.");
-        return Ok(Exit::Stopped);
-    }
+    } else {
+        None
+    };
     let token = match options
         .keep_session
         .then(|| previous_token(&url_file))
@@ -306,7 +312,10 @@ async fn run_inner(
         analyzer_jobs: std::sync::Mutex::new(AnalyzerJobs::default()),
     });
     app.launcher.recover();
-    let listener = bind(port).await?;
+    let listener = match initial_listener {
+        Some(listener) => listener,
+        None => bind(port).await?,
+    };
     let url = format!("http://127.0.0.1:{port}/#token={}", app.token);
     std::fs::create_dir_all(&options.state_dir).ok();
     if let Err(error) = std::fs::write(&url_file, &url) {
@@ -336,18 +345,19 @@ async fn run_inner(
         );
     }
 
-    tokio::spawn(scheduler(Arc::clone(&app)));
-    tokio::spawn(warm_up(Arc::clone(&app)));
+    let mut background = vec![tokio::spawn(scheduler(Arc::clone(&app)))];
+    // Günüm is local-first. Avoid speculative Jira/PR/live/git reads at startup;
+    // explicitly enabled scheduler/PR/deploy/Jenkins tasks retain their behavior.
     if app.config.pr_gate.has_auto_rules() {
         println!(
             "PR auto-approve checks every {} min while it is on in the UI (now {}).",
             app.config.pr_gate.interval_minutes,
             if settings.pr_gate() { "on" } else { "off" }
         );
-        tokio::spawn(gate_loop(Arc::clone(&app)));
+        background.push(tokio::spawn(gate_loop(Arc::clone(&app))));
     }
     if app.config.deploy.enabled {
-        tokio::spawn(deployer(Arc::clone(&app)));
+        background.push(tokio::spawn(deployer(Arc::clone(&app))));
     }
     if app.config.jenkins.enabled && app.config.jenkins.auto_poll {
         println!(
@@ -355,10 +365,10 @@ async fn run_inner(
             app.config.jenkins.interval_seconds,
             app.config.jenkins.jobs.len()
         );
-        tokio::spawn(jenkins_watcher(Arc::clone(&app)));
+        background.push(tokio::spawn(jenkins_watcher(Arc::clone(&app))));
     }
     if app.config.update.enabled && crate::selfupdate::current_tag().is_some() {
-        tokio::spawn(updater(Arc::clone(&app)));
+        background.push(tokio::spawn(updater(Arc::clone(&app))));
     }
     let restart = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let shutdown = {
@@ -379,42 +389,21 @@ async fn run_inner(
             }
         }
     };
-    axum::serve(listener, router(Arc::clone(&app)))
+    let served = axum::serve(listener, router(Arc::clone(&app)))
         .with_graceful_shutdown(shutdown)
-        .await
-        .context("Daemon server failed")?;
+        .await;
+    for task in &background {
+        task.abort();
+    }
+    for task in background {
+        let _ = task.await;
+    }
+    served.context("Daemon server failed")?;
     Ok(if restart.load(std::sync::atomic::Ordering::SeqCst) {
         Exit::Restart
     } else {
         Exit::Stopped
     })
-}
-
-/// Fills the read cache once at start, so the first look at a tab does not wait for radar.
-async fn warm_up(app: Arc<App>) {
-    let issues = app.cache.get("issues", false, || async {
-        let tasks = issues::list(&app.bridge(), &app.config.jira).await?;
-        Ok(json!({ "tasks": tasks }))
-    });
-    let prs = app.cache.get("prs", false, || async {
-        Ok(serde_json::to_value(
-            prs::list(&app.bridge(), &app.config.prs).await?,
-        )?)
-    });
-    let live = app.cache.get("live", false, || async {
-        app.bridge().read(ReadRequest::LiveVersions).await
-    });
-    // Failures (an unconfigured section, radar down) show up when the tab opens.
-    let compare = tokio::task::spawn_blocking({
-        let app = Arc::clone(&app);
-        move || {
-            // Parse every configured file once so the first Karşılaştır screen is instant.
-            if let Ok(excl) = app.compare_store.exclusions() {
-                let _ = compare::api::overview(&app.config.compare, &app.compare_cache, &excl);
-            }
-        }
-    });
-    let _ = tokio::join!(issues, prs, live, compare);
 }
 
 /// After a self-update restart the old process may still hold the port for a moment.
@@ -483,6 +472,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/status", get(status))
         .route("/issues", get(list_issues))
         .route("/morning", get(morning_status))
+        .route("/workspace", post(workspace_action))
         .route("/issues/{key}", get(issue_detail))
         .route("/issues/{key}/dev", get(issue_dev))
         .route("/work/{key}", get(get_work))
@@ -522,6 +512,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/pods", get(pods_list))
         .route("/pods/logs", get(pods_logs))
         .route("/pods/exceptions", get(pods_exceptions))
+        .route("/confluence/config", get(confluence_config))
+        .route("/confluence", post(confluence_action))
         .route("/files", get(files_list))
         .route("/files/read", get(files_read))
         .route("/files/open", post(files_open))
@@ -1193,15 +1185,8 @@ async fn request_pr_drafts(State(app): State<Arc<App>>, UrlPath((p, r, id)): PrP
         .prepare(&app.bridge(), &app.config.prs, &p, &r, id)
         .await
     {
-        Ok(run) => {
-            if app.config.agent.auto_run
-                && app.config.agent.enabled()
-                && let Err(err) = app.launcher.start(&app.config.agent, &run.dir, None, None)
-            {
-                eprintln!("Agent could not be started: {err:#}");
-            }
-            Json(run).into_response()
-        }
+        // Work files only: Claude owns execution. Legacy explicit CLI launcher remains.
+        Ok(run) => Json(run).into_response(),
         Err(err) => failure(err),
     }
 }
@@ -1214,7 +1199,7 @@ async fn agent_state(State(app): State<Arc<App>>) -> Response {
             "enabled": agent.enabled(),
             "command": agent.command,
             "mode": agent.mode,
-            "auto_run": agent.auto_run,
+            "auto_run": false,
             "runs": runs.into_iter().take(30).collect::<Vec<_>>(),
         }))
         .into_response(),
@@ -1292,6 +1277,42 @@ async fn pods_exceptions(State(app): State<Arc<App>>, Query(q): Query<PodQuery>)
     match crate::pods::exceptions(&app.bridge(), &services, &q.namespace, q.tail).await {
         Ok(v) => Json(v).into_response(),
         Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
+async fn confluence_config(State(app): State<Arc<App>>) -> Response {
+    let cfg = &app.config.confluence;
+    let mirror = cfg.mirror_dir.clone().or_else(|| {
+        std::env::var_os("RADAR_MIRROR_DIR")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+    });
+    Json(json!({"mirror_configured":mirror.is_some(), "mirror_dir":mirror, "allow_push":cfg.allow_push})).into_response()
+}
+
+async fn confluence_action(
+    State(app): State<Arc<App>>,
+    Json(request): Json<crate::confluence::ConfluenceRequest>,
+) -> Response {
+    let _lock = match crate::confluence::operation_lock(&app.state_dir) {
+        Ok(lock) => lock,
+        Err(_) => {
+            return error(
+                StatusCode::CONFLICT,
+                "Bir Confluence işlemi zaten çalışıyor",
+            );
+        }
+    };
+    if let Err(err) = request.args(&app.config.confluence) {
+        return error(StatusCode::BAD_REQUEST, &format!("{err:#}"));
+    }
+    match app
+        .bridge()
+        .confluence(&request, &app.config.confluence)
+        .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(err) => failure(err),
     }
 }
 
@@ -1618,6 +1639,16 @@ async fn save_compare_exclusions(
     }
 }
 
+async fn workspace_action(
+    State(app): State<Arc<App>>,
+    Json(req): Json<crate::workspace::Request>,
+) -> Response {
+    match crate::workspace::execute(req, &app.config, &app.radar_cwd, &app.state_dir).await {
+        Ok(result) => Json(result).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
 async fn morning_status(State(app): State<Arc<App>>) -> Response {
     Json(crate::morning::collect(&app.bridge(), &app.config, &app.state_dir).await).into_response()
 }
@@ -1684,11 +1715,7 @@ async fn issue_detail(
 }
 
 async fn get_work(State(app): State<Arc<App>>, UrlPath(key): UrlPath<String>) -> Response {
-    let result = blocking(&app, move |app| {
-        let work = app.work_store.load(&key)?;
-        Ok(json!({ "work": work, "plan": app.work_store.plan(&key)?, "events": app.work_store.timeline(&key)? }))
-    })
-    .await;
+    let result = blocking(&app, move |app| app.work_store.context(&key)).await;
     match result {
         Ok(v) => Json(v).into_response(),
         Err(err) => failure(err),
@@ -2274,7 +2301,7 @@ mod tests {
         use super::*;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let state = tempfile::tempdir().unwrap();
-        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = probe.local_addr().unwrap().port();
         drop(probe);
         let options = || {
@@ -2330,11 +2357,28 @@ mod tests {
                 .unwrap(),
             Exit::Stopped
         );
-        // Immediate rebinding is not portable while old connections remain in TIME_WAIT.
+        // Verify ownership release via a fresh OS bind, not Tokio's async
+        // connect readiness (which may report a stale handshake on Windows).
+        // An authenticated HTTP response already proved the port was ours.
+        // The new exclusive std listener must actually obtain the same port.
+        let stopped = tokio::task::spawn_blocking(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                match std::net::TcpListener::bind(("127.0.0.1", port)) {
+                    Ok(listener) => {
+                        assert_eq!(listener.local_addr().unwrap().port(), port);
+                        return Ok(());
+                    }
+                    Err(error) if std::time::Instant::now() >= deadline => return Err(error),
+                    Err(_) => std::thread::sleep(Duration::from_millis(50)),
+                }
+            }
+        })
+        .await
+        .unwrap();
         assert!(
-            tokio::net::TcpStream::connect(("127.0.0.1", port))
-                .await
-                .is_err()
+            stopped.is_ok(),
+            "desktop listener port still owned after shutdown: {stopped:?}"
         );
     }
 }

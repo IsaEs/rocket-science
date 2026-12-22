@@ -1,0 +1,566 @@
+//! Desktop-only terminal host. Never registered on the HTTP or MCP server.
+use anyhow::{Context, Result, bail};
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io::{Read, Write},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, SyncSender},
+    },
+    thread,
+};
+use tauri::{
+    Manager, State, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    webview::NewWindowResponse,
+};
+
+const WINDOW: &str = "ted-terminal";
+const MAX_SESSIONS: usize = 8;
+const MAX_BYTES: usize = 65536;
+const MAX_BUFFER: usize = 1024 * 1024;
+
+#[derive(Clone, Debug, Serialize)]
+struct Selection {
+    key: String,
+    id: String,
+    session_id: String,
+    cwd: PathBuf,
+}
+
+#[derive(Serialize)]
+struct Tab {
+    selection: Selection,
+    running: bool,
+}
+
+#[derive(Serialize)]
+pub struct Snapshot {
+    pending: Option<Selection>,
+    tabs: Vec<Tab>,
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct Output {
+    bytes: Vec<u8>,
+    exit_code: Option<u32>,
+    dropped_bytes: usize,
+}
+
+#[derive(Default)]
+struct OutputBuffer {
+    bytes: VecDeque<u8>,
+    dropped: usize,
+}
+impl OutputBuffer {
+    fn push(&mut self, bytes: &[u8]) {
+        let excess = (self.bytes.len() + bytes.len()).saturating_sub(MAX_BUFFER);
+        self.bytes.drain(..excess);
+        self.dropped = self.dropped.saturating_add(excess);
+        self.bytes.extend(bytes);
+    }
+}
+
+struct Terminal {
+    selection: Selection,
+    child: Box<dyn Child + Send + Sync>,
+    master: Box<dyn MasterPty + Send>,
+    input: SyncSender<Vec<u8>>,
+    output: Arc<Mutex<OutputBuffer>>,
+    last_output: std::time::Instant,
+    exit_code: Option<u32>,
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        // Only a process spawned by this terminal is stopped. Claude's own history
+        // and TED's work files are never deleted.
+        if self.child.try_wait().ok().flatten().is_none() && self.child.kill().is_ok() {
+            let _ = self.child.wait();
+        }
+    }
+}
+
+fn size(cols: u16, rows: u16) -> PtySize {
+    PtySize {
+        cols: cols.clamp(10, 500),
+        rows: rows.clamp(3, 250),
+        pixel_width: 0,
+        pixel_height: 0,
+    }
+}
+
+impl Terminal {
+    fn spawn(selection: Selection, command: CommandBuilder, cols: u16, rows: u16) -> Result<Self> {
+        let pair = native_pty_system().openpty(size(cols, rows))?;
+        let mut reader = pair.master.try_clone_reader()?;
+        let mut writer = pair.master.take_writer()?;
+        let child = pair
+            .slave
+            .spawn_command(command)
+            .context("Claude Code başlatılamadı")?;
+        drop(pair.slave);
+        // The reader never blocks on a hidden/throttled webview. A bounded
+        // in-memory buffer retains recent output and reports dropped bytes.
+        let output = Arc::new(Mutex::new(OutputBuffer::default()));
+        let sink = Arc::clone(&output);
+        thread::spawn(move || {
+            let mut buf = [0; 8192];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut buffer) = sink.lock() {
+                    buffer.push(&buf[..n]);
+                }
+            }
+        });
+        let (input, in_rx) = mpsc::sync_channel::<Vec<u8>>(32);
+        thread::spawn(move || {
+            while let Ok(bytes) = in_rx.recv() {
+                if writer
+                    .write_all(&bytes)
+                    .and_then(|_| writer.flush())
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        Ok(Self {
+            selection,
+            child,
+            master: pair.master,
+            input,
+            output,
+            last_output: std::time::Instant::now(),
+            exit_code: None,
+        })
+    }
+
+    fn poll(&mut self) -> Result<Output> {
+        let (bytes, dropped_bytes) = {
+            let mut buf = self
+                .output
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Terminal çıktı kilidi"))?;
+            let count = buf.bytes.len().min(MAX_BYTES);
+            (
+                buf.bytes.drain(..count).collect::<Vec<_>>(),
+                std::mem::take(&mut buf.dropped),
+            )
+        };
+        if !bytes.is_empty() {
+            self.last_output = std::time::Instant::now();
+        }
+        if self.exit_code.is_none() {
+            self.exit_code = self.child.try_wait()?.map(|s| s.exit_code());
+            if self.exit_code.is_some() {
+                self.last_output = std::time::Instant::now();
+            }
+        }
+        Ok(Output {
+            bytes,
+            dropped_bytes,
+            exit_code: self
+                .exit_code
+                .filter(|_| self.last_output.elapsed() >= std::time::Duration::from_millis(700)),
+        })
+    }
+}
+
+#[derive(Default)]
+struct Inner {
+    pending: Option<Selection>,
+    tabs: BTreeMap<String, Terminal>,
+    error: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct TerminalHost {
+    state_dir: PathBuf,
+    inner: Arc<Mutex<Inner>>,
+}
+
+impl TerminalHost {
+    pub fn new(state_dir: PathBuf) -> Self {
+        Self {
+            state_dir,
+            inner: Arc::new(Mutex::new(Inner::default())),
+        }
+    }
+
+    fn select(&self, key: &str, id: &str) -> Result<()> {
+        let spec = ted::workspace::resume_spec(&self.state_dir, key, id)?;
+        let cwd = spec
+            .cwd
+            .filter(|p| p.is_absolute() && p.is_dir())
+            .context("Orijinal çalışma dizini bulunamadı; oturumu doğru klasörle bağlayın.")?;
+        self.inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Terminal kilidi"))?
+            .pending = Some(Selection {
+            key: key.into(),
+            id: id.into(),
+            session_id: spec.session_id,
+            cwd,
+        });
+        Ok(())
+    }
+}
+
+// Only accept an exact, app-generated loopback navigation; it never becomes an HTTP request.
+pub fn selection_url(url: &Url, port: u16) -> Option<Option<(String, String)>> {
+    if url.scheme() != "http"
+        || url.host_str() != Some("127.0.0.1")
+        || url.port() != Some(port)
+        || url.path() != "/__ted_terminal"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    if url.query().is_none() {
+        return Some(None);
+    }
+    let mut pairs = url.query_pairs();
+    let (k, key) = pairs.next()?;
+    let (i, id) = pairs.next()?;
+    if k != "key" || i != "id" || pairs.next().is_some() || key.len() > 128 || id.len() > 128 {
+        return None;
+    }
+    Some(Some((key.into_owned(), id.into_owned())))
+}
+
+fn asset_url(url: &Url) -> bool {
+    let origin = (url.scheme() == "tauri" && url.host_str() == Some("localhost"))
+        || (url.scheme() == "http" && url.host_str() == Some("tauri.localhost"));
+    origin
+        && url.path() == "/terminal.html"
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+}
+
+pub fn open(
+    app: &tauri::AppHandle,
+    host: &TerminalHost,
+    selection: Option<(String, String)>,
+) -> Result<()> {
+    if let Some((key, id)) = selection {
+        let result = host.select(&key, &id);
+        let mut inner = host
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Terminal kilidi"))?;
+        inner.error = result.err().map(|e| format!("{e:#}"));
+        if inner.error.is_some() {
+            inner.pending = None;
+        }
+    }
+    if let Some(window) = app.get_webview_window(WINDOW) {
+        window.show()?;
+        window.set_focus()?;
+        return Ok(());
+    }
+    let window = WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::App("terminal.html".into()))
+        .title("TED · Claude çalışma terminali")
+        .inner_size(1120.0, 720.0)
+        .min_inner_size(600.0, 380.0)
+        .on_navigation(asset_url)
+        .on_new_window(|_, _| NewWindowResponse::Deny)
+        .build()?;
+    let win = window.clone();
+    window.on_window_event(move |event| {
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            let _ = win.hide();
+        }
+    });
+    Ok(())
+}
+
+fn ensure_window(window: &WebviewWindow) -> Result<(), String> {
+    if window.label() != WINDOW || !window.url().is_ok_and(|url| asset_url(&url)) {
+        return Err("Terminal yalnızca TED'in yerel terminal penceresinde kullanılabilir.".into());
+    }
+    Ok(())
+}
+
+fn lock(host: &TerminalHost) -> Result<std::sync::MutexGuard<'_, Inner>, String> {
+    host.inner.lock().map_err(|_| "Terminal kilidi".to_string())
+}
+
+fn error(e: anyhow::Error) -> String {
+    format!("{e:#}")
+}
+
+/// Only resolve a trusted user-installed native executable; no shell interpolation or
+/// fallback to a program under the project's cwd. The normal Claude installer provides claude.exe.
+fn claude_program() -> Result<PathBuf> {
+    let name = if cfg!(windows) {
+        "claude.exe"
+    } else {
+        "claude"
+    };
+    if let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
+        let candidate = PathBuf::from(home).join(".local").join("bin").join(name);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+        let candidate = dir.join(name);
+        if candidate.is_absolute() && candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    bail!(
+        "Claude Code'un yerel çalıştırılabilir dosyası bulunamadı. Claude Code native kurulumunu ve PATH'i kontrol edin."
+    )
+}
+
+#[tauri::command]
+pub fn terminal_snapshot(
+    window: WebviewWindow,
+    host: State<'_, TerminalHost>,
+) -> Result<Snapshot, String> {
+    ensure_window(&window)?;
+    let inner = lock(&host)?;
+    Ok(Snapshot {
+        pending: inner.pending.clone(),
+        error: inner.error.clone(),
+        tabs: inner
+            .tabs
+            .values()
+            .map(|t| Tab {
+                selection: t.selection.clone(),
+                running: t.exit_code.is_none(),
+            })
+            .collect(),
+    })
+}
+
+#[tauri::command]
+pub fn terminal_start(
+    window: WebviewWindow,
+    host: State<'_, TerminalHost>,
+    session_id: String,
+    cols: u16,
+    rows: u16,
+) -> Result<(), String> {
+    ensure_window(&window)?;
+    let mut inner = lock(&host)?;
+    let selection = inner
+        .pending
+        .clone()
+        .filter(|p| p.session_id == session_id)
+        .ok_or("Önce Jira işinden bir Claude oturumu seçin.")?;
+    if let Some(tab) = inner.tabs.get(&session_id)
+        && tab.exit_code.is_none()
+    {
+        inner.pending = None;
+        return Ok(());
+    }
+    if inner.tabs.len() >= MAX_SESSIONS && !inner.tabs.contains_key(&session_id) {
+        return Err("En fazla sekiz terminal; önce birini kapatın.".into());
+    }
+    // Re-read the authoritative record immediately before launching.
+    let spec = ted::workspace::resume_spec(&host.state_dir, &selection.key, &selection.id)
+        .map_err(error)?;
+    if spec.session_id != selection.session_id
+        || spec.cwd.as_ref() != Some(&selection.cwd)
+        || !selection.cwd.is_dir()
+    {
+        return Err("Oturum kaydı değişti; Jira işinden tekrar seçin.".into());
+    }
+    let mut command = CommandBuilder::new(claude_program().map_err(error)?);
+    command.args(spec.args);
+    command.cwd(&selection.cwd);
+    command.env("TERM", "xterm-256color");
+    let terminal = Terminal::spawn(selection, command, cols, rows).map_err(error)?;
+    if let Some(old) = inner.tabs.insert(session_id, terminal) {
+        thread::spawn(move || drop(old));
+    }
+    inner.pending = None;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn terminal_read(
+    window: WebviewWindow,
+    host: State<'_, TerminalHost>,
+    session_id: String,
+) -> Result<Output, String> {
+    ensure_window(&window)?;
+    lock(&host)?
+        .tabs
+        .get_mut(&session_id)
+        .ok_or("Terminal bulunamadı".into())
+        .and_then(|t| t.poll().map_err(error))
+}
+
+#[tauri::command]
+pub fn terminal_write(
+    window: WebviewWindow,
+    host: State<'_, TerminalHost>,
+    session_id: String,
+    data: String,
+) -> Result<(), String> {
+    ensure_window(&window)?;
+    if data.len() > MAX_BYTES {
+        return Err("Terminal girdisi çok uzun.".into());
+    }
+    lock(&host)?
+        .tabs
+        .get(&session_id)
+        .ok_or("Terminal bulunamadı".into())
+        .and_then(|t| {
+            t.input
+                .try_send(data.into_bytes())
+                .map_err(|_| "Terminal girdi kuyruğu dolu veya kapalı.".into())
+        })
+}
+
+#[tauri::command]
+pub fn terminal_resize(
+    window: WebviewWindow,
+    host: State<'_, TerminalHost>,
+    session_id: String,
+    cols: u16,
+    rows: u16,
+) -> Result<(), String> {
+    ensure_window(&window)?;
+    let inner = lock(&host)?;
+    inner
+        .tabs
+        .get(&session_id)
+        .ok_or("Terminal bulunamadı".into())
+        .and_then(|t| t.master.resize(size(cols, rows)).map_err(error))
+}
+
+#[tauri::command]
+pub fn terminal_close(
+    window: WebviewWindow,
+    host: State<'_, TerminalHost>,
+    session_id: String,
+) -> Result<(), String> {
+    ensure_window(&window)?;
+    let terminal = lock(&host)?.tabs.remove(&session_id);
+    // The PTY's handles are released outside the state lock and UI thread.
+    thread::spawn(move || drop(terminal));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_exact_navigation_and_asset_origin() {
+        assert!(
+            selection_url(
+                &Url::parse("http://127.0.0.1:7878/__ted_terminal?key=DEMO-1&id=s31").unwrap(),
+                7878
+            )
+            .is_some()
+        );
+        for url in [
+            "http://localhost:7878/__ted_terminal?key=DEMO-1&id=s31",
+            "http://127.0.0.1:7878/__ted_terminal?key=DEMO-1&id=s31&x=y",
+            "http://127.0.0.1:7878/__ted_terminal?key=DEMO-1&id=s31#x",
+        ] {
+            assert!(selection_url(&Url::parse(url).unwrap(), 7878).is_none());
+        }
+        assert!(asset_url(
+            &Url::parse("tauri://localhost/terminal.html").unwrap()
+        ));
+        assert!(asset_url(
+            &Url::parse("http://tauri.localhost/terminal.html").unwrap()
+        ));
+        assert!(!asset_url(
+            &Url::parse("http://127.0.0.1:7878/terminal.html").unwrap()
+        ));
+    }
+    #[test]
+    fn background_output_is_bounded_without_blocking() {
+        let mut buffer = OutputBuffer::default();
+        for _ in 0..(MAX_BUFFER / 8192 + 3) {
+            buffer.push(&[b'x'; 8192]);
+        }
+        assert_eq!(buffer.bytes.len(), MAX_BUFFER);
+        assert_eq!(buffer.dropped, 8192 * 3);
+    }
+
+    #[test]
+    fn actual_pty_output_and_exit() {
+        let cwd = tempfile::tempdir().unwrap();
+        let selection = Selection {
+            key: "DEMO-1".into(),
+            id: "s1".into(),
+            session_id: "fixture".into(),
+            cwd: cwd.path().into(),
+        };
+        let mut cmd = CommandBuilder::new(if cfg!(windows) {
+            "powershell.exe"
+        } else {
+            "/bin/sh"
+        });
+        if cfg!(windows) {
+            cmd.args([
+                "-NoProfile",
+                "-Command",
+                "$x=Read-Host 'TED_INPUT'; Write-Output ('TED_PTY_FIXTURE_'+$x)",
+            ]);
+        } else {
+            cmd.args([
+                "-c",
+                r#"printf TED_INPUT; read -r x; printf 'TED_PTY_FIXTURE_%s' "$x""#,
+            ]);
+        }
+        cmd.cwd(cwd.path());
+        let mut t = Terminal::spawn(selection, cmd, 80, 24).unwrap();
+        let mut bytes = Vec::new();
+        let mut sent = false;
+        let mut cursor_reports = 0;
+        let mut private_cursor_reports = 0;
+        for _ in 0..500 {
+            let o = t.poll().unwrap();
+            bytes.extend(o.bytes);
+            // ConPTY asks the attached terminal for its cursor position before
+            // releasing console output. xterm.js answers these in production;
+            // this raw PTY fixture must emulate that part of a terminal host.
+            let screen = String::from_utf8_lossy(&bytes);
+            let reports = screen.matches("\x1b[6n").count();
+            while cursor_reports < reports {
+                t.input.send(b"\x1b[1;1R".to_vec()).unwrap();
+                cursor_reports += 1;
+            }
+            let private_reports = screen.matches("\x1b[?6n").count();
+            while private_cursor_reports < private_reports {
+                t.input.send(b"\x1b[?1;1R".to_vec()).unwrap();
+                private_cursor_reports += 1;
+            }
+            if !sent && String::from_utf8_lossy(&bytes).contains("TED_INPUT") {
+                t.master.resize(size(100, 30)).unwrap();
+                t.input.send(b"ping\r".to_vec()).unwrap();
+                sent = true;
+            }
+            if o.exit_code == Some(0)
+                && String::from_utf8_lossy(&bytes).contains("TED_PTY_FIXTURE_ping")
+            {
+                return;
+            }
+            thread::sleep(std::time::Duration::from_millis(30));
+        }
+        panic!(
+            "PTY fixture did not complete: {:?}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
+}

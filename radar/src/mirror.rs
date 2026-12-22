@@ -706,6 +706,7 @@ pub struct PushOptions {
     pub force: bool,
     pub allow_removals: bool,
     pub outfile: Option<PathBuf>,
+    pub expected_preview_sha256: Option<String>,
 }
 
 fn locate_page(dir: &Path, cwd: &Path, target: &str) -> Result<PathBuf> {
@@ -770,6 +771,9 @@ pub async fn push(
     }
     let md = fs::read_to_string(page_dir.join("page.md")).context("page.md okunamadı")?;
     if !opts.force && sha_hex(&md) == meta.content_hash {
+        if opts.expected_preview_sha256.is_some() {
+            bail!("Önizleme değişti; yeniden önizleyin.");
+        }
         return Ok(
             json!({ "status": "unchanged", "id": meta.id, "message": "Yerelde değişiklik yok" }),
         );
@@ -829,7 +833,24 @@ pub async fn push(
         );
     }
 
+    // Bind a review to the exact page, baseline version, title and generated XHTML.
+    let preview_sha256 = sha_hex(&serde_json::to_string(&json!([
+        client.endpoint_identity(),
+        meta.id,
+        meta.version,
+        meta.content_hash,
+        new_title,
+        xhtml
+    ]))?);
+    if let Some(expected) = &opts.expected_preview_sha256 {
+        if opts.dry_run || opts.force || opts.allow_removals || expected != &preview_sha256 {
+            bail!(
+                "Önizleme değişti veya güvenli gönderim koşulları sağlanamadı; yeniden önizleyin."
+            );
+        }
+    }
     let report = json!({
+        "preview_sha256": preview_sha256,
         "id": meta.id, "title": new_title, "title_changed": new_title != meta.title,
         "base_version": meta.version, "blocks": items.len(),
         "raw_kept": used.len(), "raw_removed": removed,
@@ -838,6 +859,8 @@ pub async fn push(
     if opts.dry_run {
         let mut report = report;
         report["status"] = json!("dry-run");
+        report["preview_markdown"] = json!(md);
+        report["preview_storage"] = json!(xhtml);
         if let Some(out) = &opts.outfile {
             fs::write(cwd.join(out), &xhtml)?;
             report["outfile"] = json!(out.display().to_string());
@@ -985,6 +1008,7 @@ mod tests {
             username: None,
             token: zeroize::Zeroizing::new("t".into()),
             default_namespace: None,
+            openshift_oauth: None,
             allow_process_environment: None,
         };
         let client = ConfluenceClient::new(&http, &cfg).unwrap();
@@ -1005,6 +1029,7 @@ mod tests {
             force: false,
             allow_removals: false,
             outfile: None,
+            expected_preview_sha256: None,
         };
         let r = push(&client, &tmp, &tmp, "101", &popts).await.unwrap();
         assert_eq!(r["status"], "unchanged");
@@ -1021,18 +1046,27 @@ mod tests {
         let r = push(&client, &tmp, &tmp, "101", &dry).await.unwrap();
         assert_eq!(r["status"], "dry-run");
         assert_eq!(state.lock().unwrap().0, 1);
+        let bound = PushOptions {
+            expected_preview_sha256: Some(r["preview_sha256"].as_str().unwrap().to_string()),
+            ..popts_clone()
+        };
+        let md = fs::read_to_string(child.join("page.md")).unwrap();
+        fs::write(child.join("page.md"), format!("{md}\nBaşka değişiklik\n")).unwrap();
+        assert!(push(&client, &tmp, &tmp, "101", &bound)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Önizleme değişti"));
+        assert_eq!(state.lock().unwrap().0, 1);
+        fs::write(child.join("page.md"), md).unwrap();
 
         // Başkası araya girdi: sürüm çakışması.
         state.lock().unwrap().0 = 2;
-        let err = push(&client, &tmp, &tmp, "101", &popts_clone())
-            .await
-            .unwrap_err();
+        let err = push(&client, &tmp, &tmp, "101", &bound).await.unwrap_err();
         assert!(err.to_string().contains("Sürüm çakışması"), "{err:#}");
         state.lock().unwrap().0 = 1;
 
-        let r = push(&client, &tmp, &tmp, "101", &popts_clone())
-            .await
-            .unwrap();
+        let r = push(&client, &tmp, &tmp, "101", &bound).await.unwrap();
         assert_eq!(r["status"], "pushed");
         assert_eq!(
             state.lock().unwrap().1,
@@ -1148,6 +1182,7 @@ mod tests {
             force: false,
             allow_removals: false,
             outfile: None,
+            expected_preview_sha256: None,
         }
     }
 }

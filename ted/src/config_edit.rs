@@ -372,6 +372,12 @@ mod tests {
             (include_str!("config.rs"), "RadarConfig", "radar", ""),
             (include_str!("config.rs"), "WorkflowConfig", "workflows", ""),
             (include_str!("config.rs"), "JiraListConfig", "jira", ""),
+            (
+                include_str!("confluence.rs"),
+                "ConfluenceConfig",
+                "confluence",
+                "",
+            ),
             (include_str!("config.rs"), "DaemonConfig", "daemon", ""),
             (include_str!("config.rs"), "UpdateConfig", "update", ""),
             (include_str!("config.rs"), "WorklogConfig", "worklog", ""),

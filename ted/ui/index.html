@@ -10,21 +10,15 @@
 <header>
   <strong>TED</strong>
   <nav>
-    <button type="button" data-view="issues" class="tab active">İşler</button>
-    <button type="button" data-view="worklog" class="tab">Worklog <span id="badge" hidden>●</span></button>
-    <button type="button" data-view="prs" class="tab">PR'lar</button>
-    <button type="button" data-view="agents" class="tab">Ajanlar</button>
-    <button type="button" data-view="deploy" class="tab">Deploy</button>
-    <button type="button" data-view="jenkins" class="tab">Jenkins</button>
-    <button type="button" data-view="compare" class="tab">Karşılaştır</button>
-    <button type="button" data-view="errors" class="tab">Hata Takibi</button>
-    <button type="button" data-view="pods" class="tab">Pod logları</button>
-    <button type="button" data-view="files" class="tab">Dosyalar</button>
-    <button type="button" data-view="live" class="tab">Canlı sürümler</button>
+    <button type="button" data-view="today" class="tab active">Günüm</button>
+    <button type="button" data-view="issues" class="tab">İşler</button>
+    <button type="button" data-view="services" class="tab">Servisler</button>
     <button type="button" data-view="config" class="tab">Ayarlar</button>
   </nav>
-  <span id="status"></span>
+  <button type="button" id="desktop-terminal" hidden>Claude Terminal</button>
+  <span id="status"></span><span id="badge" hidden>●</span>
 </header>
+<nav id="workspace-nav" aria-label="Çalışma alanı bölümleri"></nav>
 <main id="view"></main>
 <script src="/app.js"></script>
 </body>
