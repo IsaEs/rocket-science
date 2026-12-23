@@ -17,6 +17,7 @@ pub mod git_diff;
 pub mod issues;
 pub mod jenkins;
 pub mod mcp;
+pub mod mcp_compare;
 pub mod morning;
 pub mod notify;
 pub mod pods;

@@ -136,6 +136,61 @@ impl AiConfig {
         ])
     }
 
+    /// Sends a one-token chat request with `curl` (already needed by the agents; no TLS
+    /// stack inside TED). The token goes through curl's stdin config, never argv or output.
+    pub async fn ping(&self, name: &str) -> Result<String> {
+        use tokio::io::AsyncWriteExt;
+        let model = self.pick(Some(name))?;
+        let token = std::env::var(&model.token_env)
+            .ok()
+            .filter(|t| !t.trim().is_empty())
+            .with_context(|| format!("environment variable {} is not set", model.token_env))?;
+        let url = format!(
+            "{}/chat/completions",
+            self.base_url.trim().trim_end_matches('/')
+        );
+        let body = serde_json::json!({
+            "model": model.name,
+            "max_tokens": 1,
+            "messages": [{"role": "user", "content": "ping"}]
+        })
+        .to_string();
+        let mut child = tokio::process::Command::new("curl")
+            .args([
+                "-sS",
+                "-m",
+                "30",
+                "-o",
+                "/dev/null",
+                "-w",
+                "%{http_code}",
+                "-K",
+                "-",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .context("curl could not be started")?;
+        // curl reads the config from stdin, so the body is part of the same config.
+        let config = format!(
+            "url = {}\nheader = \"Authorization: Bearer {}\"\nheader = \"Content-Type: application/json\"\ndata = {}\n",
+            serde_json::to_string(&url)?,
+            token.replace(['"', '\\', '\n', '\r'], ""),
+            serde_json::to_string(&body)?
+        );
+        let mut stdin = child.stdin.take().context("curl stdin")?;
+        stdin.write_all(config.as_bytes()).await?;
+        drop(stdin);
+        let out = child.wait_with_output().await?;
+        let code = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !out.status.success() || !code.starts_with('2') {
+            let err = String::from_utf8_lossy(&out.stderr);
+            anyhow::bail!("HTTP {code} {}", err.trim().replace(&token, "***"));
+        }
+        Ok(format!("HTTP {code}"))
+    }
+
     /// Model list with token status, for `ted ai models`. Never exposes tokens.
     pub fn describe(&self) -> Vec<(String, String, bool)> {
         self.models

@@ -753,6 +753,12 @@ enum AgentCommand {
     Models {
         #[arg(long)]
         config: PathBuf,
+        /// Also send a one-token request to each listed model (or `--model`) to test the gateway.
+        #[arg(long)]
+        ping: bool,
+        /// With --ping: only this model.
+        #[arg(long)]
+        model: Option<String>,
     },
     /// Agent runs, newest first (JSON).
     Runs {
@@ -1669,7 +1675,12 @@ async fn run(command: Command) -> Result<()> {
             .await?;
         }
         Command::Agent {
-            command: AgentCommand::Models { config },
+            command:
+                AgentCommand::Models {
+                    config,
+                    ping,
+                    model,
+                },
         } => {
             let (settings, _) = load_config(&config)?;
             let ai = &settings.agent.ai;
@@ -1682,6 +1693,12 @@ async fn run(command: Command) -> Result<()> {
                     "{name}{mark}  token {var}: {}",
                     if set { "set" } else { "MISSING" }
                 );
+                if ping && set && model.as_deref().is_none_or(|m| m == name) {
+                    match ai.ping(&name).await {
+                        Ok(r) => println!("  ping: {r}"),
+                        Err(e) => println!("  ping failed: {e:#}"),
+                    }
+                }
             }
         }
         Command::Agent {
