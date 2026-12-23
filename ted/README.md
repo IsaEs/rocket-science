@@ -64,7 +64,7 @@ Varsayılan yalnız istek üzerine çalışır. Ayna yolu `[confluence].mirror_d
 `allow_push = true`, birebir önizleme SHA-256 doğrulaması, sürüm kontrolü ve
 açık onay zorunludur. Yerel kirli dosyalar çekme sırasında ezilmez.
 Windows aynı config ile MCP: `ted.exe mcp --config ted.toml --cwd .`.
-19 `ted_confluence_*` + 24 `ted_workspace_*` aracı UI ile ortak kod kullanır.
+19 `ted_confluence_*` + 26 `ted_workspace_*` aracı UI ile ortak kod kullanır.
 Radar'ın diğer MCP araçları korunur; kalan eski TED ekranlarının MCP adaptasyonu
 aşamalı genişletilir.
 
@@ -98,7 +98,7 @@ git sorguları yapılmaz; açıkça yapılandırılmış zamanlayıcılar korunu
 TED artık PR taslağı isteyince otomatik ajan başlatmaz; eski açıkça çağrılan
 CLI ve geçmiş kayıtlar Ayarlar → Eski çalışma kayıtları altında korunur.
 
-**Claude Code oturumu.** Claude'un sohbetleri kendi yerel geçmişinde kalır.
+**CLI oturumları.** Claude ve Copilot sohbetleri kendi sağlayıcı geçmişlerinde kalır.
 TED'in eski `work/<KEY>/work.json`, plan ve timeline dosyaları aynı yerde ve
 aynı şemayla okunur; ilk yerel değişiklikten önce orijinal work.json
 `work.pre-workspace.json` adıyla tek seferlik yedeklenir. Okuma sırasında
@@ -125,18 +125,17 @@ veya ID'siz --continue sonrası güncel UUID açıkça verilmelidir. Tam sohbeti
 token veya şirket verisini başka yere kopyalamayın; kurumun Claude/MCP
 politikası geçerlidir. Worklog zamanlayıcı kayıtları bu oturumlarla karıştırılmaz.
 
+**Claude + Copilot CLI yönetimi.** İşler → Jira işi → Claude ve Copilot oturumları: sağlayıcıyı seçip yeni oturum hazırla, ardından TED alt terminalinde açıkça başlat. Mevcut Copilot kaydı tam UUID ve özgün dizinle devam eder; yeni kayıt kendi UUID'sini alır. Windows'ta native PATH veya resmi npm @github/copilot paketi içindeki Node.js npm-loader.js doğrudan kullanılır; .cmd, shell interpolasyonu, otomatik güven/izin açma ve kurumsal MCP politikasını değiştirme yoktur. Copilot kendi hesabı ve izinlerine bağlıdır. MCP: ted_workspace_session_prepare(key,provider,cwd?), ted_workspace_session_retry(key,id,external_id,confirmed), ted_workspace_resume_info(key,id), ted_workspace_resume(key,id,confirmed), ted_workspace_session_checkpoint(key,provider?,external_id?,summary,next_action); Copilot checkpoint'te tam ID açıkça verilir. Eksik/legacy opaque ID kayıtları aktarım için korunur, tahmini oturum açılmaz.
+
 **Analiz → Development.** İşler → herhangi bir Jira işi → Analiz ve development.
 Ayrı Jira analiz işi/alt görev gerekmez. Tek mevcut geçerli oturum dizini varsa TED onu kullanır; yoksa yapılandırılmış state dizinindeki standart Jira iş klasörünü (work/<KEY>/request) oluşturur. Farklı bir dizin seçmek isteğe bağlıdır.
-`Analizi başlat` ile yeni bir Claude UUID'si hazırla (aynı dizinde tekrar tıklama
-aynı kayda döner). Analiz yönergesini göster, kopyala ve TED terminalindeki
-analiz oturumuna kendin yapıştır. Claude'dan iş kurallarını birlikte çıkarıp
-soruları sormasını, doğrulanabilir kabul kriterleri önermesini iste. MCP varsa
+`Analizi başlat` ile seçili sağlayıcı için yeni UUID hazırlanır; TED terminalindeki ilk açık onaylı başlatma, analiz görüşmesini başlatan sabit yerel yönergeyi tek argüman olarak verir. Devam eden oturumda tekrar göndermez. Eski oturuma manuel yönergeyi göster/kopyala seçeneği korunur. Adım adım çalışma ekranında alanları insan doldurabilir; izinli MCP ile ajan da her anlamlı cevaptan sonra taslağı kaydedebilir. TED yerel revizyonu otomatik yeniler, kaydedilmemiş insan düzenlemesini ezmez. MCP varsa
 `ted_workspace_analysis_get` ve `ted_workspace_analysis_save` ile yapılandırılmış
 taslağı kaydeder; `Analizi yenile` ile gör ve gerekirse düzenle. MCP yoksa Claude'un
 özetini elle kaydet. Amaç, gereksinimler ve kabul kriterleri zorunlu; varsayımlar,
 açık sorular, karar/risk alanları ihtiyaca göre doldurulur. Bir açık soru kaldıysa
 çöz veya gerekçesiyle açıkça kabul et. Kaydedilmiş tam revizyonu inceleyip onayla,
-`Development’a geç` ile aynı özgün dizinde farklı bir Claude development UUID'si
+`Development’a geç` ile seçilen sağlayıcı için aynı özgün dizinde farklı development UUID'si
 hazırlanır; analiz oturumu ve eski iş kayıtları korunur. Onaylı özeti göster,
 kopyala ve development terminaline kendin yapıştır. Her ikisi de ilk açılışta
 `--session-id`, daha sonra `--resume` ile aynı UUID'yi kullanır. İlk açılış hiç
@@ -146,10 +145,10 @@ başlatma bloke olur (çalışan süreç durdurulmaz); yeniden onay aynı develo
 kaydını kullanır. Önceki onaylı özet yeni onaya kadar saklanır. İş planı,
 mevcut oturumlar ve eski timeline girdileri korunur; yalnız yeni yerel analiz
 olayları eklenir. Jira veri/akışları değiştirilmez. TED otomatik
-model çağırmaz, prompt göndermez, Jira geçişi veya alt görev oluşturmaz.
-MCP işlemleri: `ted_workspace_analysis_get(key)`, `ted_workspace_analysis_start(key,cwd?)`,
+doğrudan model API çağırmaz; yalnız onaylı ilk analiz CLI açılışında sabit yönerge ile başlar. Jira geçişi veya alt görev oluşturmaz.
+MCP işlemleri: `ted_workspace_analysis_get(key)`, `ted_workspace_analysis_start(key,cwd?,provider?)`,
 `ted_workspace_analysis_save(key,expected_revision,draft)`,
-`ted_workspace_analysis_approve(key,expected_revision,confirmed,accept_questions?,question_reason?)`,
+`ted_workspace_analysis_approve(key,expected_revision,confirmed,accept_questions?,question_reason?,provider?)`,
 `ted_workspace_analysis_retry(key,id,external_id,confirmed)`. Eski revizyon üzerinden
 yazma reddedilir. Analiz onayı kullanıcıya aittir, MCP ajanı kendi başına onaylamaz.
 

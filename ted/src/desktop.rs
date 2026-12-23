@@ -539,7 +539,7 @@ fn run_gui(
     // A blank, invisible native window is ready for moving the existing
     // webview. Its close button returns the panel to TED without killing PTYs.
     let secondary = Window::builder(&app, crate::desktop_terminal::DETACHED)
-        .title("TED · Claude terminali")
+        .title("TED · Ajan terminali")
         .inner_size(1120.0, 650.0)
         .min_inner_size(540.0, 300.0)
         .visible(false)

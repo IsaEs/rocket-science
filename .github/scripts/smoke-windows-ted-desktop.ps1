@@ -47,7 +47,7 @@ public static class TedWindow {
             if (owner != pid || !IsWindowVisible(hwnd)) return true;
             var caption = new StringBuilder(256);
             GetWindowText(hwnd, caption, caption.Capacity);
-            if (caption.ToString().StartsWith("TED · Claude", StringComparison.Ordinal))
+            if (caption.ToString().StartsWith("TED · Ajan", StringComparison.Ordinal))
                 count++;
             return true;
         }, IntPtr.Zero);
@@ -79,6 +79,9 @@ $claudeDir = Join-Path $homeDir '.local/bin'
 New-Item -ItemType Directory -Path $claudeDir -Force | Out-Null
 & rustc --edition=2021 (Join-Path $PSScriptRoot '../../ted/tests/fixtures/fake-claude.rs') -o (Join-Path $claudeDir 'claude.exe')
 if ($LASTEXITCODE -ne 0) { throw 'Claude fixture failed to build.' }
+& rustc --edition=2021 (Join-Path $PSScriptRoot '../../ted/tests/fixtures/fake-copilot.rs') -o (Join-Path $claudeDir 'copilot.exe')
+if ($LASTEXITCODE -ne 0) { throw 'Copilot fixture failed to build.' }
+
 # Compile a console-subsystem Radar fixture. Its marker enables Win32
 # GetConsoleProcessList and window visibility verification, not merely absence of a visible window when sampled.
 $fakeBinary = Join-Path $root 'fake-radar.exe'

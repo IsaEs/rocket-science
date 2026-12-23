@@ -4,6 +4,15 @@
 const invoke = window.__TAURI__.core.invoke;
 const $ = id => document.getElementById(id);
 const tabs = new Map();
+// Match the same system theme as TED's dashboard. Keep live PTYs and scrollback.
+const darkTheme=window.matchMedia("(prefers-color-scheme: dark)");
+function terminalTheme(){
+  return darkTheme.matches ? {background:"#11151d",foreground:"#d9e1ed",cursor:"#d9e1ed"} :
+    {background:"#ffffff",foreground:"#1b1f24",cursor:"#1b1f24",cursorAccent:"#fff",selectionBackground:"#b6ddff",
+     black:"#24292f",red:"#cf222e",green:"#116329",yellow:"#9a6700",blue:"#0969da",magenta:"#8250df",cyan:"#055d63",white:"#57606a",
+     brightBlack:"#656d76",brightRed:"#a40e26",brightGreen:"#1a7f37",brightYellow:"#7d4e00",brightBlue:"#0550ae",brightMagenta:"#6639ba",brightCyan:"#1b7c83",brightWhite:"#24292f"};
+}
+darkTheme.addEventListener("change",()=>{for(const t of tabs.values())t.term.options.theme=terminalTheme();});
 let active = null, pending = null, polling = false, rendering = false;
 let maximized=false, detached=false, transitioning=false;
 function message(text){$("message").textContent=String(text);}
@@ -20,6 +29,8 @@ $("review-copy").addEventListener("click",async()=>{
 });
 function show(id){
   active=id;
+  const selected=tabs.get(id)?.selection;
+  $("provider-badge").textContent=selected?.program==="copilot"?"COPILOT CLI":selected?"CLAUDE CLI":"AJAN CLI";
   for(const [key,t] of tabs){
     t.pane.hidden=key!==id;
     t.button.setAttribute("aria-selected",String(key===id));
@@ -40,8 +51,8 @@ function addTab(selection){
   const id=selection.session_id;
   if(tabs.has(id))return tabs.get(id);
   const pane=document.createElement("div");pane.className="pane";pane.hidden=true;$("panes").append(pane);
-  const button=document.createElement("button");button.textContent=selection.key+" · Claude";button.setAttribute("aria-selected","false");button.title=selection.cwd;button.addEventListener("click",()=>show(id));$("tabs").append(button);
-  const term=new Terminal({cursorBlink:true,scrollback:3000,fontSize:13,fontFamily:"Consolas, Menlo, monospace",theme:{background:"#11151d",foreground:"#d9e1ed"},allowProposedApi:false});
+  const button=document.createElement("button");button.textContent=selection.key+" · "+(selection.program==="copilot"?"Copilot":"Claude");button.setAttribute("aria-selected","false");button.title=selection.cwd;button.addEventListener("click",()=>show(id));$("tabs").append(button);
+  const term=new Terminal({cursorBlink:true,scrollback:3000,fontSize:13,fontFamily:"Consolas, Menlo, monospace",theme:terminalTheme(),minimumContrastRatio:4.5,allowProposedApi:false});
   const fit=new FitAddon.FitAddon();term.loadAddon(fit);term.open(pane);
   const t={id,selection,pane,button,term,fit,exited:false,send:Promise.resolve()};
   // Never interpret terminal output as HTML, never register a URL-opening handler.
@@ -80,10 +91,11 @@ async function snapshot(){
     if(s.error)message(s.error);
     $("pending").hidden=!pending;
     if(pending){
-      $("issue").textContent=pending.key+(pending.kind==="review"?" · PR inceleme":" · Claude Code");
+      $("issue").textContent=pending.key+(pending.kind==="review"?" · PR inceleme":pending.program==="copilot"?" · Copilot CLI":" · Claude Code");
       $("cwd").textContent=pending.cwd;
       $("uuid").textContent=pending.session_id;
-      $("start").textContent=tabs.has(pending.session_id)&&!tabs.get(pending.session_id).exited?"Açık terminale geç":pending.new_session?"Yeni Claude oturumunu başlat":"Oturumu devam ettir";
+      $("analysis-start-note").hidden=!pending.initial_prompt;
+      $("start").textContent=tabs.has(pending.session_id)&&!tabs.get(pending.session_id).exited?"Açık terminale geç":pending.new_session?(pending.program==="copilot"?"Yeni Copilot oturumunu başlat":"Yeni Claude oturumunu başlat"):"Oturumu devam ettir";
     }
     for(const tab of s.tabs)addTab(tab.selection);
     for(const id of [...tabs.keys()])if(!s.tabs.some(t=>t.selection.session_id===id))removeTab(id);
@@ -97,12 +109,12 @@ async function poll(){
     for(const [id,t] of tabs){
       if(t.exited)continue;
       const out=await invoke("terminal_read",{sessionId:id});
-      if(out.dropped_bytes){t.term.reset();t.term.writeln("[TED · Arka plan çıktısının "+out.dropped_bytes+" baytı bellek sınırını aştı. Claude geçmişi korunuyor.]");}
+      if(out.dropped_bytes){t.term.reset();t.term.writeln("[TED · Arka plan çıktısının "+out.dropped_bytes+" baytı bellek sınırını aştı. Oturum geçmişi korunuyor.]");}
       if(out.bytes.length)await new Promise(resolve=>t.term.write(Uint8Array.from(out.bytes),resolve));
       if(out.exit_code!==null&&out.bytes.length===0){
         t.exited=true;t.button.textContent=t.selection.key+" · Bitti";
-        t.term.writeln("\r\n[Claude kapandı · çıkış "+out.exit_code+". Oturum kaydı korunuyor.]");
-        if(active===id)message("Claude kapandı. Aynı görev üzerinden yeniden devam edebilirsin.");
+        t.term.writeln("\r\n[CLI kapandı · çıkış "+out.exit_code+". Oturum kaydı korunuyor.]");
+        if(active===id)message("CLI kapandı. Aynı görev üzerinden yeniden devam edebilirsin.");
       }
     }
   }catch(e){message(e);}finally{polling=false;}

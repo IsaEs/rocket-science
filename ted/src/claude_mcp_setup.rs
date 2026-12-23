@@ -464,6 +464,74 @@ pub fn discover_claude_cli(home: &Path) -> Option<ClaudeCli> {
     find_program("claude", &home.join(".local/bin")).map(ClaudeCli::native)
 }
 
+// Copilot is launched only with its existing account/policies. No MCP override,
+// trust-folder, permission or sandbox flags are injected by TED.
+#[cfg(any(windows, test))]
+fn npm_copilot_cli(directory: &Path, node: &Path) -> Option<ClaudeCli> {
+    if !local_absolute(directory) || !native_file(node) || !directory.join("copilot.cmd").is_file()
+    {
+        return None;
+    }
+    let package = directory.join("node_modules/@github/copilot");
+    let root = package.canonicalize().ok()?;
+    if !local_absolute(&root) {
+        return None;
+    }
+    #[derive(Deserialize)]
+    struct Package {
+        name: String,
+        bin: Value,
+    }
+    let meta: Package =
+        serde_json::from_reader(open_config(&package.join("package.json")).ok()??).ok()?;
+    if meta.name != "@github/copilot"
+        || meta
+            .bin
+            .get("copilot")
+            .and_then(Value::as_str)
+            .or_else(|| meta.bin.as_str())
+            .map(|v| v.trim_start_matches("./"))
+            != Some("npm-loader.js")
+    {
+        return None;
+    }
+    let script = package.join("npm-loader.js").canonicalize().ok()?;
+    if !script.starts_with(&root) || !script.is_file() {
+        return None;
+    }
+    let cli = ClaudeCli {
+        program: node.to_path_buf(),
+        prefix: vec![script],
+    };
+    cli.valid().then_some(cli)
+}
+pub fn discover_copilot_cli(home: &Path) -> Option<ClaudeCli> {
+    #[cfg(windows)]
+    {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let dirs = std::env::split_paths(&path)
+            .chain(std::iter::once(home.join(".local/bin")))
+            .chain(std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("npm")));
+        for dir in dirs {
+            if !local_absolute(&dir) {
+                continue;
+            }
+            let native = dir.join("copilot.exe");
+            if native_file(&native) {
+                return Some(ClaudeCli::native(native));
+            }
+            if let Some(node) = find_program("node", &dir)
+                && let Some(cli) = npm_copilot_cli(&dir, &node)
+            {
+                return Some(cli);
+            }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    find_program("copilot", &home.join(".local/bin")).map(ClaudeCli::native)
+}
+
 struct SetupEnv {
     home: PathBuf,
     ted_config: PathBuf,
@@ -989,6 +1057,35 @@ mod tests {
         assert_eq!(get(&p, "ted").status, "conflict");
         assert_eq!(get(&p, "radar").status, "missing");
         assert!(!serde_json::to_string(&p).unwrap().contains("NEVER_PRINT"));
+    }
+
+    #[test]
+    fn copilot_npm_cli_resolves_only_known_official_loader() {
+        let t = tempfile::tempdir().unwrap();
+        let env = fixture(t.path(), false);
+        let node = env.claude.unwrap().program;
+        let dir = t.path().join("npm path & space");
+        let package = dir.join("node_modules/@github/copilot");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(dir.join("copilot.cmd"), "not executed").unwrap();
+        std::fs::write(
+            package.join("package.json"),
+            r#"{"name":"@github/copilot","bin":{"copilot":"npm-loader.js"}}"#,
+        )
+        .unwrap();
+        std::fs::write(package.join("npm-loader.js"), "fixture only").unwrap();
+        let cli = npm_copilot_cli(&dir, &node).unwrap();
+        assert_eq!(cli.program, node);
+        assert_eq!(
+            cli.prefix,
+            vec![package.join("npm-loader.js").canonicalize().unwrap()]
+        );
+        std::fs::write(
+            package.join("package.json"),
+            r#"{"name":"@github/copilot","bin":{"copilot":"../../arbitrary.js"}}"#,
+        )
+        .unwrap();
+        assert!(npm_copilot_cli(&dir, &node).is_none());
     }
 
     #[tokio::test]

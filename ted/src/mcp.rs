@@ -255,6 +255,20 @@ fn workspace_tools() -> Vec<Value> {
         false,
     );
     tool(
+        "session_prepare",
+        "Reserve a distinct Claude or Copilot CLI UUID and local issue workspace. No process, permissions, policy or Jira changes. Start explicitly from TED desktop or resume after user approval.",
+        json!({"key":strg(),"provider":{"type":"string","enum":["claude","copilot"]},"cwd":strg()}),
+        &["key", "provider"],
+        false,
+    );
+    tool(
+        "session_retry",
+        "Only after the user confirms startup failed, no conversation was created and old terminal is closed: prepare the exact original CLI UUID again.",
+        json!({"key":strg(),"id":strg(),"external_id":strg(),"confirmed":flag()}),
+        &["key", "id", "external_id", "confirmed"],
+        false,
+    );
+    tool(
         "copilot_attach",
         "Link an existing Copilot conversation's own opaque ID and exact local cwd to a Jira issue. Optional explicit record_id fills a missing ID/cwd on that legacy Copilot record without changing a known ID or cwd. Never convert that ID to a Claude UUID or read provider transcripts.",
         json!({"key":strg(),"external_id":strg(),"cwd":strg(),"record_id":strg()}),
@@ -291,8 +305,8 @@ fn workspace_tools() -> Vec<Value> {
     );
     tool(
         "analysis_start",
-        "Prepare a new Claude analysis UUID for any Jira issue, even without a separate analysis task. Optional cwd overrides the default; otherwise reuse a unique existing session directory or the configured standard Jira work/request directory. No process or Jira change; original analysis record is reused.",
-        json!({"key":strg(),"cwd":strg()}),
+        "Prepare a new Claude or Copilot analysis UUID for any Jira issue, even without a separate analysis task. Optional cwd overrides the default; otherwise reuse a unique existing session directory or the configured standard Jira work/request directory. No process or Jira change; original analysis record is reused.",
+        json!({"key":strg(),"cwd":strg(),"provider":{"type":"string","enum":["claude","copilot"]}}),
         &["key"],
         false,
     );
@@ -305,8 +319,8 @@ fn workspace_tools() -> Vec<Value> {
     );
     tool(
         "analysis_approve",
-        "Only after the user reviews the exact current analysis and explicitly approves development: save approval and prepare a linked Claude development UUID in the same cwd. If unresolved questions remain, user must explicitly accept them with their reason. Never launch or transition Jira.",
-        json!({"key":strg(),"expected_revision":{"type":"integer","minimum":0},"confirmed":flag(),"accept_questions":flag(),"question_reason":strg()}),
+        "Only after the user reviews the exact current analysis and explicitly approves development: save approval and prepare a linked Claude or Copilot development UUID in the same cwd. If unresolved questions remain, user must explicitly accept them with their reason. Never launch or transition Jira.",
+        json!({"key":strg(),"expected_revision":{"type":"integer","minimum":0},"confirmed":flag(),"accept_questions":flag(),"question_reason":strg(),"provider":{"type":"string","enum":["claude","copilot"]}}),
         &["key", "expected_revision", "confirmed"],
         false,
     );
@@ -319,28 +333,28 @@ fn workspace_tools() -> Vec<Value> {
     );
     tool(
         "session_checkpoint",
-        "Store short progress and next action for linked Claude session. Never save full transcript or secrets.",
-        json!({"key":strg(),"external_id":strg(),"summary":strg(),"next_action":strg()}),
+        "Store short progress and next action for linked Claude or Copilot session; Copilot requires explicit provider and external ID. Never save full transcript or secrets.",
+        json!({"key":strg(),"external_id":strg(),"summary":strg(),"next_action":strg(),"provider":{"type":"string","enum":["claude","copilot"]}}),
         &["key", "summary", "next_action"],
         false,
     );
     tool(
         "session_end",
-        "Mark TED bookkeeping ended, preserve session and transcript; does not stop Claude.",
+        "Mark TED bookkeeping ended, preserve session and transcript; does not stop the provider CLI.",
         json!({"key":strg(),"id":strg()}),
         &["key", "id"],
         false,
     );
     tool(
         "resume_info",
-        "Show exact Claude --resume UUID (or --session-id for prepared first startup) and original local working directory; no execution.",
+        "Show exact provider resume command (or --session-id for prepared first startup) and original local working directory; no execution.",
         json!({"key":strg(),"id":strg()}),
         &["key", "id"],
         true,
     );
     tool(
         "resume",
-        "Open the exact local Claude session in a visible Windows terminal only after explicit user approval; prepared handoff or analysis/development session uses its own fresh UUID. Other platforms return instructions. No context is transmitted.",
+        "Open the exact local Claude or Copilot session in a visible Windows terminal only after explicit user approval; prepared handoff or analysis/development session uses its own fresh UUID. Other platforms return instructions. No context is transmitted.",
         json!({"key":strg(),"id":strg(),"confirmed":flag()}),
         &["key", "id", "confirmed"],
         false,
@@ -582,6 +596,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn copilot_mcp_reserves_and_reads_exact_session_without_launch() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path();
+        let config: TedConfig = toml::from_str(include_str!("../ted.example.toml")).unwrap();
+        let call = |name: &str, args: Value| {
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}}).to_string()
+        };
+        let key = "DEMO-42";
+        for args in [
+            json!({"key":key,"provider":"powershell"}),
+            json!({"key":key,"provider":"copilot","command":"evil"}),
+        ] {
+            let request = call("ted_workspace_session_prepare", args);
+            let r = Box::pin(handle(&request, &config, dir, dir, dir))
+                .await
+                .unwrap();
+            assert_eq!(r["result"]["isError"], true);
+        }
+        let request = call(
+            "ted_workspace_session_prepare",
+            json!({"key":key,"provider":"copilot"}),
+        );
+        let r = Box::pin(handle(&request, &config, dir, dir, dir))
+            .await
+            .unwrap();
+        assert_eq!(r["result"]["isError"], false);
+        let data: Value =
+            serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let id = data["id"].as_str().unwrap();
+        let uuid = data["work"]["sessions"][0]["external_id"].as_str().unwrap();
+        let request = call("ted_workspace_resume_info", json!({"key":key,"id":id}));
+        let r = Box::pin(handle(&request, &config, dir, dir, dir))
+            .await
+            .unwrap();
+        let info: Value =
+            serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(info["program"], "copilot");
+        assert_eq!(info["args"], json!(["--session-id", uuid]));
+        let request = call(
+            "ted_workspace_resume",
+            json!({"key":key,"id":id,"confirmed":false}),
+        );
+        let r = Box::pin(handle(&request, &config, dir, dir, dir))
+            .await
+            .unwrap();
+        assert_eq!(r["result"]["isError"], true);
+    }
+
+    #[tokio::test]
     async fn analysis_json_rpc_stages_current_revision_without_jira() {
         let state = tempfile::tempdir().unwrap();
         let dir = state.path();
@@ -737,7 +800,7 @@ mod tests {
     }
     #[test]
     fn tools_are_typed_and_not_overridable() {
-        assert_eq!(tools().len(), 47);
+        assert_eq!(tools().len(), 49);
         assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());
         assert!(
             decode_workspace(

@@ -528,3 +528,12 @@ header nav .tab {flex-shrink:0;white-space:nowrap;}
 .claude-mcp-row{border:1px solid var(--line);border-radius:6px;padding:10px;min-width:0;background:var(--bg)}
 .claude-mcp-row p{margin:5px 0;overflow-wrap:anywhere}
 .claude-mcp-spec{white-space:pre-wrap;overflow-wrap:anywhere;max-width:100%;padding:8px;background:var(--soft);border-radius:6px}
+
+/* Analysis worksheet: one guided step at a time; all fields remain available. */
+.analysis-wizard-steps{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
+.analysis-wizard-step{font-size:.85em;white-space:normal;text-align:left}
+.analysis-wizard-step.active{border-color:var(--accent);font-weight:650;color:var(--fg)}
+.analysis-fields.analysis-one-step{grid-template-columns:minmax(0,1fr)}
+.analysis-fields label[hidden],.analysis-wizard-controls button[hidden]{display:none}
+.analysis-field-hint{display:block;margin:4px 0}
+.analysis-one-step textarea{min-height:120px}

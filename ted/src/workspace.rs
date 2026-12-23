@@ -70,6 +70,46 @@ fn focus_edit(state_dir: &Path, key: &str, add: bool) -> Result<Value> {
     Ok(json!(f))
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CliProvider {
+    #[default]
+    Claude,
+    Copilot,
+}
+impl CliProvider {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude",
+            Self::Copilot => "Copilot",
+        }
+    }
+    pub fn program(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Copilot => "copilot",
+        }
+    }
+    pub fn for_session(s: &work::AgentSession) -> Option<Self> {
+        if s.is_copilot() {
+            Some(Self::Copilot)
+        } else if s.agent.to_ascii_lowercase().contains("claude") {
+            Some(Self::Claude)
+        } else {
+            None
+        }
+    }
+    pub fn args(self, id: &str, new: bool) -> Result<Vec<String>> {
+        if !valid_claude_id(id) {
+            bail!("Tam sağlayıcı oturum UUID'si gerekli; eski kayıt korunuyor.");
+        }
+        Ok(match (self, new) {
+            (_, true) => vec!["--session-id".into(), id.into()],
+            (Self::Claude, false) => vec!["--resume".into(), id.into()],
+            (Self::Copilot, false) => vec![format!("--resume={id}")],
+        })
+    }
+}
 #[derive(Debug, Serialize)]
 pub struct Resume {
     pub session_id: String,
@@ -78,6 +118,24 @@ pub struct Resume {
     pub args: Vec<String>,
     pub can_launch: bool,
     pub new_session: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub initial_prompt: Option<String>,
+}
+impl Resume {
+    /// Append a fixed initial analysis prompt as one argument only at explicit
+    /// first launch. No shell, stdin automation, trust/policy override or dev draft.
+    pub fn launch_args(&self) -> Vec<String> {
+        let mut args = self.args.clone();
+        if self.new_session
+            && let Some(prompt) = &self.initial_prompt
+        {
+            if self.program == "copilot" {
+                args.push("--interactive".into());
+            }
+            args.push(prompt.clone());
+        }
+        args
+    }
 }
 pub fn resume_spec(state_dir: &Path, key: &str, id: &str) -> Result<Resume> {
     let w = Store::new(state_dir).load(key)?;
@@ -86,11 +144,10 @@ pub fn resume_spec(state_dir: &Path, key: &str, id: &str) -> Result<Resume> {
         .iter()
         .find(|s| s.id == id)
         .context("Oturum bulunamadı")?;
-    if s.is_copilot()
-        || !s.agent.to_ascii_lowercase().contains("claude")
-        || !valid_claude_id(&s.external_id)
-    {
-        bail!("Bu kayıt yerel Claude Code UUID'si içermiyor; özgün oturum kaydı korundu.");
+    let provider =
+        CliProvider::for_session(s).context("CLI sağlayıcısı bilinmiyor; özgün kayıt korunuyor")?;
+    if !valid_claude_id(&s.external_id) {
+        bail!("Bu kayıt tam yerel sağlayıcı UUID'si içermiyor; özgün kayıt korunuyor.");
     }
     if s.analysis_session
         .as_ref()
@@ -103,6 +160,9 @@ pub fn resume_spec(state_dir: &Path, key: &str, id: &str) -> Result<Resume> {
         bail!("Development için güncel analiz revizyonunu inceleyip onaylayın");
     }
     let cwd = s.cwd.clone().or_else(|| {
+        if provider != CliProvider::Claude {
+            return None;
+        }
         // Legacy TED launcher stored the original working directory and exact command.
         // Infer only on an exact UUID and issue match, never from another story.
         Launcher::new(state_dir)
@@ -121,36 +181,49 @@ pub fn resume_spec(state_dir: &Path, key: &str, id: &str) -> Result<Resume> {
             })
             .map(|r| r.dir)
     });
+    if provider == CliProvider::Copilot
+        && cwd.as_ref().is_none_or(|p| !p.is_absolute() || !p.is_dir())
+    {
+        bail!("Copilot oturumunun özgün dizinini bağlayın; kayıt korunuyor.");
+    }
     let new_session = s.handoff.as_ref().is_some_and(|h| !h.launched)
-        || s.analysis_session.as_ref().is_some_and(|h| !h.launched);
+        || s.analysis_session.as_ref().is_some_and(|h| !h.launched)
+        || s.cli_prepared == Some(false);
     let can_launch = cfg!(windows) && cwd.as_ref().is_some_and(|p| p.is_absolute() && p.is_dir());
     Ok(Resume {
         session_id: s.external_id.clone(),
         cwd,
-        program: "claude",
-        args: vec![
-            if new_session {
-                "--session-id"
-            } else {
-                "--resume"
-            }
-            .into(),
-            s.external_id.clone(),
-        ],
+        program: provider.program(),
+        args: provider.args(&s.external_id, new_session)?,
         can_launch,
         new_session,
+        initial_prompt: if new_session
+            && s.analysis_session
+                .as_ref()
+                .is_some_and(|m| m.stage == crate::analysis_work::AnalysisStage::Analysis)
+        {
+            Some(crate::analysis_work::analysis_prompt(
+                key,
+                w.analysis.as_ref().map_or(0, |a| a.revision),
+            ))
+        } else {
+            None
+        },
     })
 }
 /// Called only after an actual Claude process starts; no transcript is read.
 pub fn mark_handoff_launched(state_dir: &Path, key: &str, id: &str, uuid: &str) -> Result<()> {
     let store = Store::new(state_dir);
-    if store
-        .load(key)?
+    let w = store.load(key)?;
+    let session = w
         .sessions
         .iter()
-        .any(|s| s.id == id && s.external_id == uuid && s.analysis_session.is_some())
-    {
+        .find(|s| s.id == id && s.external_id == uuid)
+        .context("Oturum kaydı bulunamadı")?;
+    if session.analysis_session.is_some() {
         store.analysis_launch_state(key, id, uuid, true)
+    } else if session.cli_prepared.is_some() {
+        store.cli_launch_state(key, id, uuid, true)
     } else {
         store.handoff_launch_state(key, id, uuid, true)
     }
@@ -164,21 +237,30 @@ fn resume(state_dir: &Path, key: &str, id: &str, confirmed: bool) -> Result<Valu
     #[cfg(windows)]
     if spec.can_launch {
         use std::os::windows::process::CommandExt;
-        let cmd = crate::agent_run::resolve_program("claude");
-        std::process::Command::new(cmd)
-            .args(&spec.args)
+        let home = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .context("Kullanıcı dizini bulunamadı")?;
+        let cli = if spec.program == "copilot" {
+            crate::claude_mcp_setup::discover_copilot_cli(&home)
+        } else {
+            crate::claude_mcp_setup::discover_claude_cli(&home)
+        }
+        .context("İstenen CLI bulunamadı")?;
+        std::process::Command::new(cli.program)
+            .args(cli.prefix)
+            .args(spec.launch_args())
             .current_dir(spec.cwd.as_ref().unwrap())
             .creation_flags(0x00000010)
             .spawn()
-            .context("Claude Code terminali açılamadı")?;
+            .context("CLI terminali açılamadı")?;
         if spec.new_session {
             mark_handoff_launched(state_dir, key, id, &spec.session_id)
-                .context("Claude süreci açıldı, ancak aktarım kaydı güncellenemedi")?;
+                .context("CLI süreci açıldı, ancak oturum kaydı güncellenemedi")?;
         }
         return Ok(json!({"launched":true,"resume":spec}));
     }
     Ok(
-        json!({"launched":false,"resume":spec,"message":"Komutu kayıtlı yerel dizinde terminalde çalıştırın ve gerekiyorsa gerçek Claude UUID’yi bağlayın; TED burada süreç başlatmadı."}),
+        json!({"launched":false,"resume":spec,"message":"Komutu kayıtlı yerel dizinde terminalde çalıştırın ve gerekiyorsa gerçek sağlayıcı UUID’yi bağlayın; TED burada süreç başlatmadı."}),
     )
 }
 
@@ -265,6 +347,18 @@ pub enum Request {
         #[serde(default)]
         branch: Option<String>,
     },
+    SessionPrepare {
+        key: String,
+        provider: CliProvider,
+        #[serde(default)]
+        cwd: Option<PathBuf>,
+    },
+    SessionRetry {
+        key: String,
+        id: String,
+        external_id: String,
+        confirmed: bool,
+    },
     CopilotAttach {
         key: String,
         external_id: String,
@@ -295,6 +389,8 @@ pub enum Request {
         key: String,
         #[serde(default)]
         cwd: Option<PathBuf>,
+        #[serde(default)]
+        provider: Option<CliProvider>,
     },
     AnalysisSave {
         key: String,
@@ -305,6 +401,8 @@ pub enum Request {
         key: String,
         expected_revision: u64,
         confirmed: bool,
+        #[serde(default)]
+        provider: Option<CliProvider>,
         #[serde(default)]
         accept_questions: bool,
         #[serde(default)]
@@ -320,6 +418,8 @@ pub enum Request {
         key: String,
         #[serde(default)]
         external_id: Option<String>,
+        #[serde(default)]
+        provider: CliProvider,
         summary: String,
         next_action: String,
     },
@@ -433,6 +533,22 @@ pub async fn execute(
             )?;
             Ok(json!({"id":id,"work":work}))
         }
+        SessionPrepare { key, provider, cwd } => {
+            let (work, id) = store.prepare_cli(&key, provider, cwd.as_deref())?;
+            Ok(json!({"id":id,"work":work}))
+        }
+        SessionRetry {
+            key,
+            id,
+            external_id,
+            confirmed,
+        } => {
+            if !confirmed {
+                bail!("İlk açılışın tekrar hazırlanması için açık onay gerekli");
+            }
+            store.cli_launch_state(&key, &id, &external_id, false)?;
+            Ok(json!({"ok":true}))
+        }
         CopilotAttach {
             key,
             external_id,
@@ -466,8 +582,8 @@ pub async fn execute(
             Ok(json!({"ok":true}))
         }
         AnalysisGet { key } => store.analysis_get(&key),
-        AnalysisStart { key, cwd } => {
-            let (work, id) = store.analysis_start_resolved(&key, cwd.as_deref())?;
+        AnalysisStart { key, cwd, provider } => {
+            let (work, id) = store.analysis_start_provider(&key, cwd.as_deref(), provider)?;
             Ok(json!({"id":id,"work":work}))
         }
         AnalysisSave {
@@ -485,13 +601,15 @@ pub async fn execute(
             confirmed,
             accept_questions,
             question_reason,
+            provider,
         } => {
-            let (work, id) = store.analysis_approve(
+            let (work, id) = store.analysis_approve_provider(
                 &key,
                 expected_revision,
                 confirmed,
                 accept_questions,
                 &question_reason,
+                provider,
             )?;
             Ok(json!({"id":id,"work":work}))
         }
@@ -510,14 +628,23 @@ pub async fn execute(
         SessionCheckpoint {
             key,
             external_id,
+            provider,
             summary,
             next_action,
-        } => Ok(json!(store.checkpoint(
-            &key,
-            &identity(external_id)?,
-            &summary,
-            &next_action
-        )?)),
+        } => {
+            let external_id = if provider == CliProvider::Claude {
+                identity(external_id)?
+            } else {
+                external_id.context("Copilot için gerçek oturum ID gerekli")?
+            };
+            Ok(json!(store.checkpoint_provider(
+                &key,
+                &external_id,
+                &summary,
+                &next_action,
+                provider
+            )?))
+        }
         SessionEnd { key, id } => Ok(json!(store.end_session(&key, &id, None)?)),
         ResumeInfo { key, id } => Ok(json!(resume_spec(state_dir, &key, &id)?)),
         Resume { key, id, confirmed } => resume(state_dir, &key, &id, confirmed),
@@ -611,6 +738,38 @@ mod tests {
         );
     }
     #[test]
+    fn copilot_cli_prepared_and_existing_sessions_are_provider_exact() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(tmp.path());
+        let key = "DEMO-42";
+        let (w, id) = store.prepare_cli(key, CliProvider::Copilot, None).unwrap();
+        let uuid = w.sessions[0].external_id.clone();
+        assert_eq!(w.sessions[0].agent, "Copilot");
+        let spec = resume_spec(tmp.path(), key, &id).unwrap();
+        assert_eq!(spec.program, "copilot");
+        assert_eq!(spec.args, vec!["--session-id", &uuid]);
+        assert!(spec.initial_prompt.is_none());
+        assert!(spec.cwd.unwrap().ends_with("request"));
+        assert!(resume(tmp.path(), key, &id, false).is_err());
+        assert!(mark_handoff_launched(tmp.path(), key, &id, "other").is_err());
+        mark_handoff_launched(tmp.path(), key, &id, &uuid).unwrap();
+        let spec = resume_spec(tmp.path(), key, &id).unwrap();
+        assert_eq!(spec.args, vec![format!("--resume={uuid}")]);
+        assert!(!spec.new_session);
+        assert!(store.checkpoint(key, &uuid, "Summary", "Next").is_err());
+        store
+            .checkpoint_provider(key, &uuid, "Summary", "Next", CliProvider::Copilot)
+            .unwrap();
+        assert_eq!(store.load(key).unwrap().sessions[0].checkpoint, "Summary");
+        store.cli_launch_state(key, &id, &uuid, false).unwrap();
+        assert!(resume_spec(tmp.path(), key, &id).unwrap().new_session);
+        let (_, legacy) = store
+            .attach_copilot(key, "opaque-old-id", tmp.path(), None)
+            .unwrap();
+        assert!(resume_spec(tmp.path(), key, &legacy).is_err());
+    }
+
+    #[test]
     fn explicitly_selected_legacy_copilot_row_gets_missing_id_without_duplicates() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -703,6 +862,9 @@ mod tests {
             .attach_copilot(key, external, &work_cwd, None)
             .unwrap();
         assert_eq!(same_id, source_id);
+        let spec = resume_spec(tmp.path(), key, &source_id).unwrap();
+        assert_eq!(spec.program, "copilot");
+        assert_eq!(spec.args, vec![format!("--resume={external}")]);
         assert!(
             store
                 .attach_copilot(key, external, tmp.path(), None)

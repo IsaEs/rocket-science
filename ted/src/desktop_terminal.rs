@@ -39,8 +39,10 @@ struct Selection {
     key: String,
     id: String,
     session_id: String,
+    program: String,
     cwd: PathBuf,
     new_session: bool,
+    initial_prompt: Option<String>,
     review_prompt: Option<String>,
 }
 
@@ -116,7 +118,7 @@ impl Terminal {
         let child = pair
             .slave
             .spawn_command(command)
-            .context("Claude Code başlatılamadı")?;
+            .context("CLI başlatılamadı")?;
         drop(pair.slave);
         // The reader never blocks on a hidden/throttled webview. A bounded
         // in-memory buffer retains recent output and reports dropped bytes.
@@ -264,8 +266,10 @@ impl TerminalHost {
             key: key.into(),
             id: id.into(),
             session_id: spec.session_id,
+            program: spec.program.into(),
             cwd,
             new_session: spec.new_session,
+            initial_prompt: spec.initial_prompt,
             review_prompt: None,
         });
         Ok(())
@@ -289,8 +293,10 @@ impl TerminalHost {
             key: format!("PR #{} · {}", info.pr, info.repo),
             id: id.into(),
             session_id: session.uuid,
+            program: "claude".into(),
             cwd: info.cwd,
             new_session: !session.launched,
+            initial_prompt: None,
             review_prompt: Some(prompt),
         });
         Ok(())
@@ -612,12 +618,18 @@ fn error(e: anyhow::Error) -> String {
 }
 
 /// Resolve the same installed Claude CLI as settings/MCP configuration.
-fn claude_program() -> Result<ted::claude_mcp_setup::ClaudeCli> {
+fn cli_program(program: &str) -> Result<ted::claude_mcp_setup::ClaudeCli> {
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .map(PathBuf::from)
         .context("Kullanıcı ana dizini bulunamadı")?;
-    ted::claude_mcp_setup::discover_claude_cli(&home)
-        .context("Claude CLI bulunamadı. Native veya npm CLI kurulumu ve PATH’i kontrol edin.")
+    match program {
+        "claude" => ted::claude_mcp_setup::discover_claude_cli(&home),
+        "copilot" => ted::claude_mcp_setup::discover_copilot_cli(&home),
+        _ => None,
+    }
+    .with_context(|| {
+        format!("{program} CLI bulunamadı. Native/npm kurulumunu ve PATH’i kontrol edin.")
+    })
 }
 
 #[tauri::command]
@@ -656,11 +668,12 @@ pub fn terminal_start(
         .pending
         .clone()
         .filter(|p| p.session_id == session_id)
-        .ok_or("Önce Jira veya PR inceleme görevinden bir Claude oturumu seçin.")?;
+        .ok_or("Önce Jira veya PR inceleme görevinden bir CLI oturumu seçin.")?;
     if let Some(tab) = inner.tabs.get(&session_id)
         && tab.exit_code.is_none()
     {
         if tab.selection.kind != selection.kind
+            || tab.selection.program != selection.program
             || tab.selection.cwd != selection.cwd
             || (selection.kind == SelectionKind::Review && tab.selection.id != selection.id)
         {
@@ -674,11 +687,21 @@ pub fn terminal_start(
     }
     // Re-read the authoritative record immediately before launching. Never
     // accept a directory or command from the web frontend.
-    let (actual_id, actual_cwd, actual_new, args) = match selection.kind {
+    let (actual_id, actual_cwd, actual_new, actual_program, actual_prompt, args) = match selection
+        .kind
+    {
         SelectionKind::Jira => {
             let spec = ted::workspace::resume_spec(&host.state_dir, &selection.key, &selection.id)
                 .map_err(error)?;
-            (spec.session_id, spec.cwd, spec.new_session, spec.args)
+            let args = spec.launch_args();
+            (
+                spec.session_id,
+                spec.cwd,
+                spec.new_session,
+                spec.program,
+                spec.initial_prompt,
+                args,
+            )
         }
         SelectionKind::Review => {
             let info = ted::review_task::Store::new(&host.state_dir)
@@ -686,10 +709,19 @@ pub fn terminal_start(
                 .map_err(error)?;
             let args = info.args().map_err(error)?;
             let session = info.session.ok_or("Claude inceleme oturumu bulunamadı")?;
-            (session.uuid, Some(info.cwd), !session.launched, args)
+            (
+                session.uuid,
+                Some(info.cwd),
+                !session.launched,
+                "claude",
+                None,
+                args,
+            )
         }
     };
     if actual_id != selection.session_id
+        || actual_program != selection.program
+        || actual_prompt != selection.initial_prompt
         || actual_new != selection.new_session
         || actual_cwd.as_ref() != Some(&selection.cwd)
         || !selection.cwd.is_dir()
@@ -704,7 +736,7 @@ pub fn terminal_start(
             session_id.clone(),
         )
     });
-    let cli = claude_program().map_err(error)?;
+    let cli = cli_program(&selection.program).map_err(error)?;
     let mut command = CommandBuilder::new(cli.program);
     command.args(cli.prefix);
     command.args(args);
@@ -725,7 +757,7 @@ pub fn terminal_start(
     });
     if let Some(Err(e)) = mark {
         inner.error = Some(format!(
-            "Claude süreci açıldı, ancak oturum kaydı güncellenemedi: {e:#}"
+            "CLI süreci açıldı, ancak oturum kaydı güncellenemedi: {e:#}"
         ));
     }
     Ok(())
@@ -878,8 +910,10 @@ mod tests {
             key: "DEMO-1".into(),
             id: "s1".into(),
             session_id: "fixture".into(),
+            program: "claude".into(),
             cwd: cwd.path().into(),
             new_session: false,
+            initial_prompt: None,
             review_prompt: None,
         };
         let mut cmd = CommandBuilder::new(if cfg!(windows) {
