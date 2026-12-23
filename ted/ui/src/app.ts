@@ -1640,7 +1640,7 @@ async function renderLive(): Promise<void> {
         check && h("span", { class: "muted", textContent: `Son kontrol: ${check.checked_at.slice(0, 16).replace("T", " ")}` }),
         checkButton,
       ),
-      h("p", { class: "muted small", textContent: "Yeni Jira işleri için ajanlar ilgili servisin buradaki tag/branch değerini başlangıç referansı olarak doğrular. Liste otomatik deploy kanıtı değildir; mevcut işlere dokunulmaz." }),
+      h("p", { class: "muted small", textContent: "Yeni Jira işlerinde ajan yönergesi, doğru servis ve ortam kaydını seçip başlangıç commit SHA’sını doğrulamayı ister. Örn. order-dev ve order-test ayrı kayıtlar olabilir. Liste otomatik deploy kanıtı değildir; TED mevcut işlere dokunmaz." }),
       rows.length === 0
         ? h("p", { class: "muted", textContent: "Liste boş." })
         : h(

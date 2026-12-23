@@ -1388,6 +1388,9 @@ fn ted_workspace_mcp_preserves_existing_claude_session_and_focus() {
         "resume must not replay startup"
     );
     assert_eq!(val(7)["services"]["order"], "origin/release/DEMO-1");
+    assert_eq!(val(7)["services"]["order-dev"], "origin/release/dev");
+    assert_eq!(val(7)["services"]["order-test"], "origin/release/test");
+    assert_eq!(val(4)["cwd"].as_str(), cwd.path().to_str());
     assert!(!cwd.path().join("live-write").exists());
     assert_eq!(val(6)["work"]["sessions"].as_array().unwrap().len(), 1);
     assert_eq!(val(6)["work"]["sessions"][0]["note"], "old note");

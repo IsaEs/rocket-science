@@ -89,7 +89,7 @@ fn main() {
         if !rest.is_empty() {
             fs::write("live-write", rest.join(" ")).unwrap();
         }
-        println!(r#"{{"path":"live.toml","services":{{"order":"origin/release/DEMO-1"}}}}"#);
+        println!(r#"{{"path":"live.toml","services":{{"order":"origin/release/DEMO-1","order-dev":"origin/release/dev","order-test":"origin/release/test"}}}}"#);
         return;
     }
     if args.iter().any(|arg| arg == "graylog") {
