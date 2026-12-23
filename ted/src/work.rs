@@ -735,6 +735,7 @@ impl Store {
         key: &str,
         external_id: &str,
         cwd: &Path,
+        record_id: Option<&str>,
     ) -> Result<(Work, String)> {
         let external_id = external_id.trim();
         if external_id.is_empty()
@@ -748,10 +749,33 @@ impl Store {
         }
         let _lock = self.lock(key)?;
         let mut w = self.load(key)?;
+        // An explicit row ID lets a legacy record receive its missing opaque ID.
+        // Never guess a row from an empty ID, nor overwrite a known provider ID.
+        let selected = if let Some(id) = record_id {
+            Some(
+                w.sessions
+                    .iter()
+                    .position(|s| s.id == id && s.is_copilot())
+                    .context("Seçilen Copilot kaydı bulunamadı")?,
+            )
+        } else {
+            w.sessions.iter().position(|s| s.external_id == external_id)
+        };
+        if w.sessions
+            .iter()
+            .enumerate()
+            .any(|(i, s)| Some(i) != selected && s.external_id.eq_ignore_ascii_case(external_id))
+        {
+            bail!("Bu Copilot ID'si başka bir oturum kaydında zaten var");
+        }
         let id;
-        if let Some(s) = w.sessions.iter_mut().find(|s| s.external_id == external_id) {
+        if let Some(index) = selected {
+            let s = &mut w.sessions[index];
             if !s.is_copilot() {
                 bail!("Bu ID farklı bir ajan kaydına ait");
+            }
+            if !s.external_id.is_empty() && s.external_id != external_id {
+                bail!("Mevcut Copilot ID değiştirilemez");
             }
             if let Some(old) = &s.cwd
                 && old != cwd
@@ -764,7 +788,12 @@ impl Store {
                 bail!("Copilot oturumu başka dizine bağlı; mevcut kayıt korunuyor");
             }
             id = s.id.clone();
-            s.cwd = Some(cwd.into());
+            if s.cwd.is_none() {
+                s.cwd = Some(cwd.into());
+            }
+            if s.external_id.is_empty() {
+                s.external_id = external_id.into();
+            }
             s.last_seen_at = Some(now());
             // Don't reopen or otherwise change the historical Copilot record.
         } else {

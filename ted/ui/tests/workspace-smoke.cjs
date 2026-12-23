@@ -13,7 +13,8 @@ const fs = require("node:fs"), path = require("node:path");
   const copilot={...row,id:"s8",agent:"Copilot",external_id:copilotUuid,note:"Copilot local checkpoint",checkpoint:"",next_action:""};
   const linked={...row,id:"s9",external_id:claudeHandoffUuid,checkpoint:"",next_action:"",note:""};
   const handoffRequests=[];
-  let sessions=[row];
+  const legacy={...row,id:"s6",agent:"Copilot",external_id:"",cwd:null,note:"Preserve old Copilot note",checkpoint:"",next_action:""};
+  let sessions=[row,legacy];
   let focus=[];
   const shell=path.join(__dirname,"..");
   const issue={key:"DEMO-1",summary:"Example story",status:"Open",status_category:"new",issue_type:"Story",priority:"",updated:"",children:[]};
@@ -35,8 +36,14 @@ const fs = require("node:fs"), path = require("node:path");
           const fresh=!!selected.handoff&&!selected.handoff.launched;
           return respond({session_id:selected.external_id,cwd:selected.cwd,program:"claude",args:[fresh?"--session-id":"--resume",selected.external_id],can_launch:false,new_session:fresh});
         }
-        case "copilot_attach":assert.equal(req.external_id,copilotUuid);assert.equal(req.cwd,copilot.cwd);sessions.push(copilot);return respond({id:copilot.id});
-        case "handoff_preview":assert.equal(req.source_id,copilot.id);handoffRequests.push(req.action);return respond({source_id:copilot.id,source_external_id:copilot.external_id,cwd:copilot.cwd,suggested_context:copilot.note,existing_claude_id:sessions.includes(linked)?linked.id:null});
+        case "copilot_attach":
+          if(req.record_id){assert.equal(req.record_id,legacy.id);assert.equal(req.external_id,"legacy-real-id");assert.equal(req.cwd,"C:/fixture/legacy");legacy.external_id=req.external_id;legacy.cwd=req.cwd;return respond({id:legacy.id});}
+          assert.equal(req.external_id,copilotUuid);assert.equal(req.cwd,copilot.cwd);sessions.push(copilot);return respond({id:copilot.id});
+        case "handoff_preview": {
+          const source=sessions.find(s=>s.id===req.source_id);assert.equal(source.agent,"Copilot");
+          if(source===copilot)handoffRequests.push(req.action);
+          return respond({source_id:source.id,source_external_id:source.external_id,cwd:source.cwd,suggested_context:source.note,existing_claude_id:source===copilot&&sessions.includes(linked)?linked.id:null});
+        }
         case "handoff_create":assert.equal(req.source_id,copilot.id);assert.equal(req.confirmed,true);assert.equal(req.context,"Reviewed synthetic context – no credentials");handoffRequests.push(req.action);linked.handoff={source_provider:"copilot",source_record_id:copilot.id,source_external_id:copilot.external_id,context:req.context,launched:false};sessions.push(linked);return respond({id:linked.id});
         case "session_attach":assert.equal(req.external_id,uuid);assert.equal(req.cwd,"C:/fixture/repo");return respond({id:"s7"});
         case "session_end":row.ended_at="2026-12-22T15:00:00+03:00";return respond({sessions:[row]});
@@ -68,7 +75,7 @@ const fs = require("node:fs"), path = require("node:path");
   await page.getByRole("textbox",{name:"Claude session UUID"}).fill(uuid);
   await page.getByRole("textbox",{name:"Orijinal çalışma dizini"}).fill("C:/fixture/repo");
   await page.getByRole("button",{name:"Oturumu bağla"}).click();
-  assert.equal(await page.locator(".session-card").count(),1);
+  assert.equal(await page.locator(".session-card").count(),2);
   await page.getByText("Mevcut Copilot oturumunu bağla / eski dizini tamamla",{exact:true}).click();
   await page.getByRole("textbox",{name:"Copilot session ID"}).fill(copilotUuid);
   await page.getByRole("textbox",{name:"Copilot çalışma dizini"}).fill("C:/fixture/repo");
@@ -96,6 +103,18 @@ const fs = require("node:fs"), path = require("node:path");
   await linkedCard.getByText("claude --session-id "+claudeHandoffUuid,{exact:true}).waitFor();
   assert.deepEqual(handoffRequests,["handoff_preview","handoff_create"]);
   assert.equal(await sourceCard.count(),1,"source is preserved");
+  const legacyCard=page.locator(".session-card").filter({has:page.getByText("Copilot · s6",{exact:true})});
+  await legacyCard.getByText("Claude’a aktar",{exact:true}).click();
+  await legacyCard.getByRole("button",{name:"Yerel özeti hazırla"}).click();
+  await legacyCard.getByRole("textbox",{name:"Bu kaydın Copilot ID’si"}).fill("legacy-real-id");
+  await legacyCard.getByRole("textbox",{name:"Bu kaydın çalışma dizini"}).fill("C:/fixture/legacy");
+  await legacyCard.getByRole("button",{name:"Bu Copilot kaydını tamamla"}).click();
+  await legacyCard.getByText("legacy-real-id",{exact:true}).waitFor();
+  assert.equal(await page.locator(".session-card").count(),4,"legacy row completes in place");
+  await legacyCard.getByText("Claude’a aktar",{exact:true}).click();
+  await legacyCard.getByRole("button",{name:"Yerel özeti hazırla"}).click();
+  await legacyCard.getByRole("textbox",{name:"Claude aktarım metni"}).waitFor();
+  assert.equal(await legacyCard.getByRole("textbox",{name:"Claude aktarım metni"}).inputValue(),legacy.note);
   if(process.env.TED_SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.TED_SCREENSHOT_DIR,"TED-Copilot-Aktarim.png"),fullPage:true});
   await page.getByRole("button",{name:"Günüm",exact:true}).click();
   await page.getByText("1/3",{exact:true}).waitFor();

@@ -248,6 +248,8 @@ pub enum Request {
         key: String,
         external_id: String,
         cwd: PathBuf,
+        #[serde(default)]
+        record_id: Option<String>,
     },
     HandoffPreview {
         key: String,
@@ -386,8 +388,10 @@ pub async fn execute(
             key,
             external_id,
             cwd,
+            record_id,
         } => {
-            let (work, id) = store.attach_copilot(&key, &external_id, &cwd)?;
+            let (work, id) =
+                store.attach_copilot(&key, &external_id, &cwd, record_id.as_deref())?;
             Ok(json!({"id":id,"work":work}))
         }
         HandoffPreview { key, source_id } => store.handoff_preview(&key, &source_id),
@@ -516,6 +520,67 @@ mod tests {
         );
     }
     #[test]
+    fn explicitly_selected_legacy_copilot_row_gets_missing_id_without_duplicates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let store = Store::new(root);
+        let key = "DEMO-7";
+        let (_, source) = store
+            .start_session_with_launch(
+                key,
+                "Copilot",
+                "",
+                "",
+                "",
+                "Keep original notes",
+                Some(root.into()),
+                None,
+            )
+            .unwrap();
+        let (_, other) = store
+            .start_session(key, "Copilot", "existing-id", "", "", "Other session")
+            .unwrap();
+        assert!(
+            store
+                .attach_copilot(key, "existing-id", root, Some(&source))
+                .is_err()
+        );
+        assert!(
+            store
+                .attach_copilot(key, "new-id", root, Some("wrong-row"))
+                .is_err()
+        );
+        let different = root.join("other-folder");
+        std::fs::create_dir(&different).unwrap();
+        assert!(
+            store
+                .attach_copilot(key, "new-id", &different, Some(&source))
+                .is_err()
+        );
+        let (w, id) = store
+            .attach_copilot(key, "new-id", root, Some(&source))
+            .unwrap();
+        assert_eq!(id, source);
+        assert_eq!(w.sessions.len(), 2);
+        assert_eq!(w.sessions[0].note, "Keep original notes");
+        assert_eq!(w.sessions[0].cwd.as_deref(), Some(root));
+        assert_eq!(w.sessions[0].external_id, "new-id");
+        assert_eq!(w.sessions[1].id, other);
+        assert!(
+            store
+                .attach_copilot(key, "wrong-replacement", root, Some(&source))
+                .is_err()
+        );
+        let (_, id) = store.attach_copilot(key, "new-id", root, None).unwrap();
+        assert_eq!(id, source);
+        assert_eq!(store.load(key).unwrap().sessions.len(), 2);
+        assert!(
+            store
+                .handoff_create(key, &source, "Reviewed summary", true)
+                .is_ok()
+        );
+    }
+    #[test]
     fn copilot_handoff_preserves_source_and_uses_distinct_uuid_and_exact_cwd() {
         let tmp = tempfile::tempdir().unwrap();
         let work_cwd = tmp.path().join("original working directory");
@@ -543,9 +608,15 @@ mod tests {
                 .is_err()
         );
         assert!(resume_spec(tmp.path(), key, &source_id).is_err());
-        let (_, same_id) = store.attach_copilot(key, external, &work_cwd).unwrap();
+        let (_, same_id) = store
+            .attach_copilot(key, external, &work_cwd, None)
+            .unwrap();
         assert_eq!(same_id, source_id);
-        assert!(store.attach_copilot(key, external, tmp.path()).is_err());
+        assert!(
+            store
+                .attach_copilot(key, external, tmp.path(), None)
+                .is_err()
+        );
         let source = store.load(key).unwrap().sessions[0].clone();
         let context = "Reviewed fixture summary: kararlar;\nnext: tests.";
         assert!(

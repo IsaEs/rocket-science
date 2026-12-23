@@ -893,7 +893,21 @@ function copilotHandoffForm(key, s, reload) {
                 return;
             }
             if (!draft.cwd || !draft.source_external_id) {
-                body.replaceChildren(h("p", { class: "muted", textContent: "Önce Copilot oturumunun kendi ID’sini ve orijinal çalışma dizinini aşağıdaki formdan bağlayın." }));
+                const missingId = h("input", { value: draft.source_external_id, readOnly: !!draft.source_external_id, placeholder: "Copilot session ID", ariaLabel: "Bu kaydın Copilot ID’si" });
+                const missingCwd = h("input", { value: draft.cwd || "", readOnly: !!draft.cwd, placeholder: "Orijinal çalışma dizini (tam yol)", ariaLabel: "Bu kaydın çalışma dizini" });
+                const complete = h("button", { type: "button", class: "primary", textContent: "Bu Copilot kaydını tamamla" });
+                complete.addEventListener("click", async () => {
+                    complete.disabled = true;
+                    try {
+                        await workspaceRequest({ action: "copilot_attach", key, record_id: s.id, external_id: missingId.value.trim(), cwd: missingCwd.value.trim() });
+                        reload();
+                    }
+                    catch (e) {
+                        showError(msg, e);
+                        complete.disabled = false;
+                    }
+                });
+                body.replaceChildren(h("p", { class: "muted", textContent: "Bu eski Copilot kaydının eksik ID/dizin bilgisini tamamla. Mevcut notlar ve özgün kayıt korunur." }), h("div", { class: "bar" }, missingId, missingCwd, complete));
                 return;
             }
             const summary = h("textarea", { rows: 9, maxLength: 20000, ariaLabel: "Claude aktarım metni" });

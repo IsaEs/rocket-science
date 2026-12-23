@@ -105,6 +105,8 @@ politikası geçerlidir. Worklog zamanlayıcı kayıtları bu oturumlarla karı�
 **Copilot → Claude aktarımı.** İşler → ilgili Jira işi → Claude ve Copilot oturumları.
 Mevcut Copilot kaydı TED'den başlatıldıysa karttaki ID ve dizin korunur;
 diğer oturumlarda Copilot'un kendi ID'sini ve özgün yerel dizinini bağlayın.
+Eksik kimlikli eski kartı açıp `Bu Copilot kaydını tamamla` ile aynı kaydı
+doldurabilirsiniz; bilinen ID/dizin ve eski notlar değiştirilmez.
 `Claude’a aktar` → `Yerel özeti hazırla`: öneri yalnız yerel TED bağlamından
 üretilir, hiçbir Copilot sohbet dosyası taranmaz. Copilot'tan isteyeceğiniz kısa
 özetle yapılan işleri, kararları, testleri ve sıradaki adımı tamamlayın; gizli
@@ -120,7 +122,7 @@ sadece sürecin başladığını gösterir; Claude'un konuşmayı kaydettiğini 
 `İlk açılışı yeniden hazırla` ile aynı ayrılmış UUID'yi tekrar kullanabilirsiniz.
 Harici terminalde gerçek Claude oturumunu açtıysanız aynı UUID'yi bağlayarak
 normal resume yapabilirsiniz. Copilot orijinal kaydı ve geçmişi silinmez.
-MCP'de `ted_workspace_copilot_attach`, `ted_workspace_handoff_preview`,
+MCP'de `ted_workspace_copilot_attach` (isteğe bağlı eski TED `record_id`), `ted_workspace_handoff_preview`,
 `ted_workspace_handoff_create` ve `ted_workspace_handoff_retry` aynı yerel
 işlemleri sunar; oluşturma/yeniden hazırlama kullanıcı onayı gerektirir.
 [Claude CLI seçenekleri](https://code.claude.com/docs/en/cli-reference).

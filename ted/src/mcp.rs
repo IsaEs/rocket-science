@@ -217,8 +217,8 @@ fn workspace_tools() -> Vec<Value> {
     );
     tool(
         "copilot_attach",
-        "Link an existing Copilot conversation's own opaque ID and exact local cwd to a Jira issue. Never convert that ID to a Claude UUID or read provider transcripts.",
-        json!({"key":strg(),"external_id":strg(),"cwd":strg()}),
+        "Link an existing Copilot conversation's own opaque ID and exact local cwd to a Jira issue. Optional explicit record_id fills a missing ID/cwd on that legacy Copilot record without changing a known ID or cwd. Never convert that ID to a Claude UUID or read provider transcripts.",
+        json!({"key":strg(),"external_id":strg(),"cwd":strg(),"record_id":strg()}),
         &["key", "external_id", "cwd"],
         false,
     );
