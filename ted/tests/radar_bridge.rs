@@ -1250,7 +1250,7 @@ fn ted_mcp_confluence_uses_typed_bridge_and_denies_unapproved_operations() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(replies.len(), 7);
-    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 34);
+    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 38);
     for r in &replies[2..5] {
         assert_eq!(r["result"]["isError"], false, "{r}");
     }
