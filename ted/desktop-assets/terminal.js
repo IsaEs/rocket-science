@@ -62,7 +62,7 @@ async function snapshot(){
       $("issue").textContent=pending.key+" · Claude Code";
       $("cwd").textContent=pending.cwd;
       $("uuid").textContent=pending.session_id;
-      $("start").textContent=tabs.has(pending.session_id)&&!tabs.get(pending.session_id).exited?"Açık terminale geç":"Oturumu devam ettir";
+      $("start").textContent=tabs.has(pending.session_id)&&!tabs.get(pending.session_id).exited?"Açık terminale geç":pending.new_session?"Yeni Claude oturumunu başlat":"Oturumu devam ettir";
     }
     for(const tab of s.tabs)addTab(tab.selection);
     for(const id of [...tabs.keys()])if(!s.tabs.some(t=>t.selection.session_id===id))removeTab(id);

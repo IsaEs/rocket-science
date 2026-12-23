@@ -495,3 +495,9 @@ header nav .tab {flex-shrink:0;white-space:nowrap;}
   .work-timeline-row { grid-template-columns: minmax(124px, 150px) minmax(0, 1fr); gap: 16px; align-items: start; }
   .work-timeline-meta { flex-direction: column; align-items: flex-start; gap: 5px; }
 }
+/* Provider handoff is local text; preserve line breaks and avoid narrow-card overflow. */
+.session-handoff{margin:9px 0;padding:8px;border:1px solid var(--line);border-radius:6px;min-width:0}
+.session-handoff textarea{display:block;width:100%;max-width:100%;min-width:0;box-sizing:border-box;resize:vertical;margin:8px 0;white-space:pre-wrap;overflow-wrap:anywhere;font:inherit}
+.handoff-check{display:flex;align-items:flex-start;gap:8px;margin:8px 0}
+.handoff-check input{flex:none;margin-top:3px}
+.handoff-check span{min-width:0}

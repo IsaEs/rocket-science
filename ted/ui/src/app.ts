@@ -554,16 +554,59 @@ async function showDetail(panel: HTMLElement, task: MainTask, back?: MainTask): 
 }
 
 type WorkPackage = { id: string; title: string; repo: string; branch: string; status: string; pr_url: string; note: string };
-type AgentSession = { id: string; agent: string; external_id: string; url: string; package: string; started_at: string; ended_at: string | null; note: string; cwd?:string; repo?:string; branch?:string; checkpoint?:string; next_action?:string; last_seen_at?:string; run_id?:string };
-type ResumeInfo = {session_id:string;cwd:string|null;program:string;args:string[];can_launch:boolean};
+type CopilotHandoff = {source_provider:string;source_record_id:string;source_external_id:string;context:string;launched:boolean};
+type AgentSession = { id: string; agent: string; external_id: string; url: string; package: string; started_at: string; ended_at: string | null; note: string; cwd?:string; repo?:string; branch?:string; checkpoint?:string; next_action?:string; last_seen_at?:string; run_id?:string; handoff?:CopilotHandoff };
+type ResumeInfo = {session_id:string;cwd:string|null;program:string;args:string[];can_launch:boolean;new_session?:boolean};
 function workspaceRequest<T=unknown>(data:Record<string,unknown>):Promise<T>{return api<T>("/workspace",{method:"POST",body:JSON.stringify(data)});}
 function openWorkspaceIssue(key:string):void {requestedIssue=key;show("issues");}
+type HandoffPreview={source_id:string;source_external_id:string;cwd:string|null;suggested_context:string;existing_claude_id:string|null};
+function copilotHandoffForm(key:string,s:AgentSession,reload:()=>void):HTMLElement {
+ const panel=h("details",{class:"session-handoff"});
+ const body=h("div",{}),msg=h("p",{class:"small",role:"status"});
+ const load=h("button",{type:"button",textContent:"Yerel özeti hazırla"});
+ load.addEventListener("click",async()=>{
+   load.disabled=true;msg.replaceChildren();
+   try {
+    const draft=await workspaceRequest<HandoffPreview>({action:"handoff_preview",key,source_id:s.id});
+    if(draft.existing_claude_id){body.replaceChildren(h("p",{textContent:"Aktarım zaten bağlı: Claude · "+draft.existing_claude_id+". İlgili Claude kartından devam et."}));return;}
+    if(!draft.cwd||!draft.source_external_id){body.replaceChildren(h("p",{class:"muted",textContent:"Önce Copilot oturumunun kendi ID’sini ve orijinal çalışma dizinini aşağıdaki formdan bağlayın."}));return;}
+    const summary=h("textarea",{rows:9,maxLength:20000,ariaLabel:"Claude aktarım metni"});summary.value=draft.suggested_context;
+    const reviewed=h("input",{type:"checkbox"});
+    const save=h("button",{type:"button",class:"primary",textContent:"Yeni Claude kaydı oluştur",disabled:true});
+    const check=()=>{save.disabled=!reviewed.checked||!summary.value.trim()||new TextEncoder().encode(summary.value).length>20000;};
+    reviewed.addEventListener("change",check);summary.addEventListener("input",()=>{reviewed.checked=false;check();});
+    save.addEventListener("click",async()=>{save.disabled=true;try{
+      await workspaceRequest({action:"handoff_create",key,source_id:s.id,context:summary.value,confirmed:reviewed.checked});reload();
+    }catch(e){showError(msg,e);check();}});
+    body.replaceChildren(h("p",{class:"muted small session-path",textContent:"Çalışma dizini: "+draft.cwd}),
+      h("p",{class:"muted small",textContent:"Copilot ile Claude farklı oturumlardır. Yerel kayıt önerisini düzenle, istersen Copilot’un özetini buraya yapıştır. Gizli bilgileri çıkar. TED bu metni hiçbir servise otomatik göndermez."}),
+      summary,h("label",{class:"handoff-check"},reviewed,h("span",{textContent:"Metni ve dizini gözden geçirdim; yeni bir Claude UUID’si oluşturulsun."})),save);
+   }catch(e){showError(msg,e);}finally{load.disabled=false;}
+ });
+ panel.append(h("summary",{textContent:"Claude’a aktar"}),load,body,msg);return panel;
+}
+function savedHandoff(key:string,s:AgentSession,reload:()=>void):HTMLElement|null {
+ const data=s.handoff;if(!data)return null;
+ const summary=h("textarea",{rows:6,readOnly:true,ariaLabel:"Onaylanan aktarım metni"});summary.value=data.context;
+ const copy=h("button",{type:"button",textContent:"Aktarım metnini kopyala"});const status=h("p",{class:"small",role:"status"});
+ copy.addEventListener("click",async()=>{try{if(!navigator.clipboard)throw new Error("Pano kullanılamıyor");await navigator.clipboard.writeText(data.context);status.textContent="Kopyalandı. Claude terminaline kendin yapıştırıp gönder.";}catch{summary.focus();summary.select();status.textContent="Metin seçildi. Ctrl+C ile kopyala.";}});
+ const retry=h("button",{type:"button",textContent:"İlk açılışı yeniden hazırla"});
+ retry.addEventListener("click",async()=>{
+   if(!confirm("Yalnızca Claude ilk açılışta başarısız olduysa, konuşma hiç oluşmadıysa ve önceki terminal kapalıysa kullan. Aynı yeni Claude UUID ile tekrar başlangıç hazırlansın mı?"))return;
+   retry.disabled=true;try{await workspaceRequest({action:"handoff_retry",key,id:s.id,external_id:s.external_id,confirmed:true});reload();}catch(e){showError(status,e);retry.disabled=false;}
+ });
+ return h("details",{class:"session-handoff",open:!data.launched},h("summary",{textContent:"Copilot · "+data.source_record_id+" üzerinden aktarım"}),
+    h("p",{class:"muted small session-path",textContent:"Kaynak Copilot ID: "+data.source_external_id}),
+    h("p",{class:"muted small",textContent:"Aşağıdaki onaylanmış yerel metni kopyala, Claude terminaline kendin yapıştır. Otomatik gönderim yapılmaz."}),
+    summary,h("div",{class:"bar"},copy,data.launched?retry:null),status);
+}
 function sessionCard(key:string,s:AgentSession,reload:()=>void):HTMLElement{
  const shell = h("div",{class:"session-card"});
- const claude = s.agent.toLowerCase().includes("claude") && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(s.external_id);
+ const copilot = s.agent.toLowerCase().includes("copilot");
+ const claude = !copilot && s.agent.toLowerCase().includes("claude") && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(s.external_id);
  const status = s.ended_at ? pill("Kayıt kapalı") : pill("Açık kayıt · canlı durum bilinmiyor","indeterminate");
  const msg=h("div",{class:"small",role:"status"});
- const resume=h("button",{type:"button",class:"primary",textContent:"Devam et",disabled:!claude});
+ const resume=h("button",{type:"button",class:"primary",textContent:s.handoff?"Claude’da aç":"Devam et",disabled:!claude});
  const copy=h("button",{type:"button",textContent:"Oturum ID kopyala",disabled:!s.external_id});
  copy.addEventListener("click",()=>{if(!navigator.clipboard){msg.textContent=s.external_id;return;}void navigator.clipboard.writeText(s.external_id).then(()=>{msg.textContent="ID kopyalandı";},()=>{msg.textContent=s.external_id;});});
  resume.addEventListener("click",async()=>{
@@ -574,9 +617,9 @@ function sessionCard(key:string,s:AgentSession,reload:()=>void):HTMLElement{
     if ((window as Window & { __TED_DESKTOP__?: boolean }).__TED_DESKTOP__ && spec.cwd) {
      msg.append(h("p",{textContent:"TED terminal panelinden oturumu açın."}));
      window.location.href = "/__ted_terminal?key="+encodeURIComponent(key)+"&id="+encodeURIComponent(s.id);
-    } else if(spec.can_launch&&confirm("Bu Claude oturumu aynı çalışma dizininde bir terminalde açılsın mı? Yeni session oluşturulmaz.")){
+    } else if(spec.can_launch&&confirm(spec.new_session?"Aynı dizinde yeni, ayrılmış Claude oturumu başlatılsın mı? Özet otomatik gönderilmez.":"Bu Claude oturumu aynı çalışma dizininde bir terminalde açılsın mı? Yeni session oluşturulmaz.")){
      const r=await workspaceRequest<{launched:boolean}>({action:"resume",key,id:s.id,confirmed:true});
-     if(r.launched)msg.append(h("p",{textContent:"Claude terminali açıldı."}));
+     if(r.launched){msg.append(h("p",{textContent:"Claude terminali açıldı."}));if(spec.new_session)reload();}
     }
    }catch(e){showError(msg,e);}finally{resume.disabled=false;}
  });
@@ -588,7 +631,8 @@ function sessionCard(key:string,s:AgentSession,reload:()=>void):HTMLElement{
    s.cwd?h("p",{class:"muted small session-path",textContent:s.cwd}):h("p",{class:"muted small",textContent:"Orijinal dizin kayıtlı değil (eski kayıt)."}),
    s.checkpoint?h("p",{textContent:s.checkpoint}):null,s.next_action?h("p",{class:"session-next",textContent:"Sıradaki: "+s.next_action}):null,
    s.note?h("details",{},h("summary",{textContent:"Eski oturum notu"}),h("p",{textContent:s.note})):null,
-   h("div",{class:"bar"},resume,copy,close,s.url&&/^https?:\/\//i.test(s.url)?h("a",{href:s.url,target:"_blank",rel:"noopener noreferrer",textContent:"Oturumu aç"}):null),msg]));
+   savedHandoff(key,s,reload),copilot?copilotHandoffForm(key,s,reload):null,
+   h("div",{class:"bar"},claude?resume:null,copy,close,s.url&&/^https?:\/\//i.test(s.url)?h("a",{href:s.url,target:"_blank",rel:"noopener noreferrer",textContent:"Oturumu aç"}):null),msg]));
  return shell;
 }
 type WorkEvent = { at: string; kind: string; text: string };
@@ -619,11 +663,18 @@ async function drawWork(key: string, box: HTMLElement): Promise<void> {
     attach.addEventListener("click",async()=>{attach.disabled=true;try{
       await workspaceRequest({action:"session_attach",key,external_id:sid.value.trim(),cwd:cwd.value.trim()});await drawWork(key,box);
     }catch(e){showError(msg,e);attach.disabled=false;}});
+    const copilotId=h("input",{type:"text",placeholder:"Copilot session ID",ariaLabel:"Copilot session ID"});
+    const copilotCwd=h("input",{type:"text",placeholder:"Orijinal çalışma dizini (tam yol)",ariaLabel:"Copilot çalışma dizini"});
+    const copilotAttach=h("button",{type:"button",textContent:"Copilot oturumunu bağla",class:"primary"});
+    copilotAttach.addEventListener("click",async()=>{copilotAttach.disabled=true;try{
+      await workspaceRequest({action:"copilot_attach",key,external_id:copilotId.value.trim(),cwd:copilotCwd.value.trim()});await drawWork(key,box);
+    }catch(e){showError(msg,e);copilotAttach.disabled=false;}});
     const sessions = h("section",{class:"session-section"},
-      h("div",{class:"session-head"},h("h3",{textContent:"Claude oturumları"}),pill(String(work.sessions.length)+" kayıt")),
-      h("p",{class:"muted small",textContent:"Sohbet geçmişi Claude'da kalır. TED sadece Jira işi ve session ID bağlantısını saklar."}),
+      h("div",{class:"session-head"},h("h3",{textContent:"Claude ve Copilot oturumları"}),pill(String(work.sessions.length)+" kayıt")),
+      h("p",{class:"muted small",textContent:"Sohbet geçmişleri kendi sağlayıcılarında kalır. TED oturum bağlantılarını ve yalnız onayladığın aktarım metnini saklar."}),
       ...[...work.sessions].reverse().map(s=>sessionCard(key,s,()=>void drawWork(key,box))),
-      h("details",{class:"session-attach"},h("summary",{textContent:"Mevcut Claude oturumu bağla / eski dizini tamamla"}),h("div",{class:"bar"},sid,cwd,attach)));
+      h("details",{class:"session-attach"},h("summary",{textContent:"Mevcut Claude oturumu bağla / eski dizini tamamla"}),h("div",{class:"bar"},sid,cwd,attach)),
+      h("details",{class:"session-attach"},h("summary",{textContent:"Mevcut Copilot oturumunu bağla / eski dizini tamamla"}),h("div",{class:"bar"},copilotId,copilotCwd,copilotAttach)));
     box.replaceChildren(
       sessions,
       h("h3", { textContent: "İş planı ve paketler" }),
@@ -3980,7 +4031,7 @@ async function renderDay():Promise<void>{
       sessions.replaceChildren(h("div",{class:"day-title"},h("h2",{textContent:"Son oturumlar"}),pill(data.session_count+" kayıt")),
        h("p",{class:"muted small",textContent:"Son kayıtlar; Claude'un canlı process durumu değildir."}),
        ...data.sessions.slice(0,5).map(s=>h("article",{class:"day-session"},h("div",{class:"session-head"},open(s.key,s.key),pill(s.ended_at?"Kapalı kayıt":"Açık kayıt")),h("strong",{textContent:title(s.key)}),h("p",{class:"muted small",textContent:s.agent+" · "+s.last_seen_at.slice(0,16).replace("T"," ")}),s.next_action?h("p",{textContent:"Sıradaki: "+s.next_action}):null)),
-       ...(data.sessions.length?[]:[h("p",{class:"muted",textContent:"Jira işinin altında bir Claude oturumu bağladığında burada görünür."})]));
+       ...(data.sessions.length?[]:[h("p",{class:"muted",textContent:"Jira işinin altında bir Claude veya Copilot oturumu bağladığında burada görünür."})]));
       const dep=data.deploy;
       signals.replaceChildren(h("div",{class:"day-title"},h("h2",{textContent:"Bekleyen kararlar"}),pill("Manuel","indeterminate")),
        h("h3",{textContent:"Deploy önbelleği"}),

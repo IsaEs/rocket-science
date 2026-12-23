@@ -64,7 +64,7 @@ Varsayılan yalnız istek üzerine çalışır. Ayna yolu `[confluence].mirror_d
 `allow_push = true`, birebir önizleme SHA-256 doğrulaması, sürüm kontrolü ve
 açık onay zorunludur. Yerel kirli dosyalar çekme sırasında ezilmez.
 Windows aynı config ile MCP: `ted.exe mcp --config ted.toml --cwd .`.
-19 `ted_confluence_*` + 15 `ted_workspace_*` aracı UI ile ortak kod kullanır.
+19 `ted_confluence_*` + 19 `ted_workspace_*` aracı UI ile ortak kod kullanır.
 Radar'ın diğer MCP araçları korunur; kalan eski TED ekranlarının MCP adaptasyonu
 aşamalı genişletilir.
 
@@ -101,6 +101,30 @@ açmaz. `CLAUDE_CODE_SESSION_ID` yeni Claude sürümlerinde kullanılır; /clear
 veya ID'siz --continue sonrası güncel UUID açıkça verilmelidir. Tam sohbeti,
 token veya şirket verisini başka yere kopyalamayın; kurumun Claude/MCP
 politikası geçerlidir. Worklog zamanlayıcı kayıtları bu oturumlarla karıştırılmaz.
+
+**Copilot → Claude aktarımı.** İşler → ilgili Jira işi → Claude ve Copilot oturumları.
+Mevcut Copilot kaydı TED'den başlatıldıysa karttaki ID ve dizin korunur;
+diğer oturumlarda Copilot'un kendi ID'sini ve özgün yerel dizinini bağlayın.
+`Claude’a aktar` → `Yerel özeti hazırla`: öneri yalnız yerel TED bağlamından
+üretilir, hiçbir Copilot sohbet dosyası taranmaz. Copilot'tan isteyeceğiniz kısa
+özetle yapılan işleri, kararları, testleri ve sıradaki adımı tamamlayın; gizli
+bilgi ve bütün sohbet geçmişini eklemeyin. Metni kontrol edip onaylayarak yeni
+Claude kaydı oluşturun. TED farklı, rasgele bir Claude UUID'si ayırır; Copilot
+ID'si sadece kaynak bağlantısıdır. Aynı kayıt için çift aktarım oluşturulmaz.
+`Aktarım metnini kopyala` → `Claude’da aç` → terminalde açıkça başlat → özeti
+kendiniz yapıştırıp gönderin. TED otomatik prompt göndermez, metni komut satırı
+argümanına koymaz. İlk terminal açılışı `claude --session-id <yeni-uuid>`, sonraki
+açılışlar aynı dizinde `claude --resume <yeni-uuid>` çalıştırır. Açılış damgası
+sadece sürecin başladığını gösterir; Claude'un konuşmayı kaydettiğini doğrulamaz.
+İlk başlatma hata verdiyse, konuşma hiç oluşmadıysa ve terminal kapalıysa
+`İlk açılışı yeniden hazırla` ile aynı ayrılmış UUID'yi tekrar kullanabilirsiniz.
+Harici terminalde gerçek Claude oturumunu açtıysanız aynı UUID'yi bağlayarak
+normal resume yapabilirsiniz. Copilot orijinal kaydı ve geçmişi silinmez.
+MCP'de `ted_workspace_copilot_attach`, `ted_workspace_handoff_preview`,
+`ted_workspace_handoff_create` ve `ted_workspace_handoff_retry` aynı yerel
+işlemleri sunar; oluşturma/yeniden hazırlama kullanıcı onayı gerektirir.
+[Claude CLI seçenekleri](https://code.claude.com/docs/en/cli-reference).
+Kurumunuzun Claude/Copilot veri paylaşım politikasına uygun hareket edin.
 
 **Sabah işi.** İşler ekranındaki **Sabah işi** bölümünü açınca Jira ve Bitbucket
 salt okunur olarak sorgulanır, Jenkins için daemon önbelleği kullanılır. Her

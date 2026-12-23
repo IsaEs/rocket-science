@@ -216,6 +216,34 @@ fn workspace_tools() -> Vec<Value> {
         false,
     );
     tool(
+        "copilot_attach",
+        "Link an existing Copilot conversation's own opaque ID and exact local cwd to a Jira issue. Never convert that ID to a Claude UUID or read provider transcripts.",
+        json!({"key":strg(),"external_id":strg(),"cwd":strg()}),
+        &["key", "external_id", "cwd"],
+        false,
+    );
+    tool(
+        "handoff_preview",
+        "Preview suggested handoff context from local work metadata only; review/edit before copying to Claude. Never fetch provider transcripts or start Claude.",
+        json!({"key":strg(),"source_id":strg()}),
+        &["key", "source_id"],
+        true,
+    );
+    tool(
+        "handoff_create",
+        "After explicit user review and approval, save handoff context and a separate fresh Claude UUID in the Copilot working directory. Does not launch an agent or transmit context; use TED desktop terminal or local command. Keep secrets out of summary.",
+        json!({"key":strg(),"source_id":strg(),"context":strg(),"confirmed":flag()}),
+        &["key", "source_id", "context", "confirmed"],
+        false,
+    );
+    tool(
+        "handoff_retry",
+        "Only if the user confirms first startup failed, no Claude conversation was created, and old terminal is closed: prepare first startup again with the same distinct Claude UUID. Does not launch or delete anything.",
+        json!({"key":strg(),"id":strg(),"external_id":strg(),"confirmed":flag()}),
+        &["key", "id", "external_id", "confirmed"],
+        false,
+    );
+    tool(
         "session_checkpoint",
         "Store short progress and next action for linked Claude session. Never save full transcript or secrets.",
         json!({"key":strg(),"external_id":strg(),"summary":strg(),"next_action":strg()}),
@@ -231,14 +259,14 @@ fn workspace_tools() -> Vec<Value> {
     );
     tool(
         "resume_info",
-        "Show exact Claude --resume UUID and original local working directory; no execution.",
+        "Show exact Claude --resume UUID (or --session-id for a prepared first handoff) and original local working directory; no execution.",
         json!({"key":strg(),"id":strg()}),
         &["key", "id"],
         true,
     );
     tool(
         "resume",
-        "Open existing Claude session in a visible local Windows terminal only after explicit user approval; never start a new session. Other platforms return instructions.",
+        "Open the exact local Claude session in a visible Windows terminal only after explicit user approval; prepared handoff uses its own fresh UUID. Other platforms return instructions. No context is transmitted.",
         json!({"key":strg(),"id":strg(),"confirmed":flag()}),
         &["key", "id", "confirmed"],
         false,
@@ -370,9 +398,68 @@ pub async fn run(config: &TedConfig, cwd: &Path, state_dir: &Path) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn copilot_handoff_json_rpc_uses_local_workspace_store() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path();
+        let config: TedConfig = toml::from_str(include_str!("../ted.example.toml")).unwrap();
+        let call = |name: &str, args: Value| {
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}}).to_string()
+        };
+        let invoke = |name: &str, args: Value| {
+            let request = call(name, args);
+            let config = &config;
+            async move { handle(&request, config, dir, dir).await.unwrap()["result"].clone() }
+        };
+        let payload = |v: &Value| {
+            serde_json::from_str::<Value>(v["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        let key = "DEMO-9";
+        let linked = invoke(
+            "ted_workspace_copilot_attach",
+            json!({"key":key,"cwd":dir,"external_id":"opaque-id"}),
+        )
+        .await;
+        assert_eq!(linked["isError"], false);
+        let source = payload(&linked)["id"].as_str().unwrap().to_string();
+        let preview = invoke(
+            "ted_workspace_handoff_preview",
+            json!({"key":key,"source_id":source}),
+        )
+        .await;
+        assert_eq!(preview["isError"], false);
+        assert_eq!(payload(&preview)["source_external_id"], "opaque-id");
+        let denied = invoke(
+            "ted_workspace_handoff_create",
+            json!({"key":key,"source_id":source,"context":"fixture summary","confirmed":false}),
+        )
+        .await;
+        assert_eq!(denied["isError"], true);
+        let created = invoke(
+            "ted_workspace_handoff_create",
+            json!({"key":key,"source_id":source,"context":"fixture summary","confirmed":true}),
+        )
+        .await;
+        assert_eq!(created["isError"], false);
+        let created = payload(&created);
+        let target = &created["id"];
+        let resume = invoke("ted_workspace_resume_info", json!({"key":key,"id":target})).await;
+        assert_eq!(resume["isError"], false);
+        let spec = payload(&resume);
+        assert_eq!(spec["args"][0], "--session-id");
+        assert_eq!(spec["args"].as_array().unwrap().len(), 2);
+        assert_ne!(spec["args"][1], "opaque-id");
+        let context = invoke("ted_workspace_work_get", json!({"key":key})).await;
+        let context = payload(&context);
+        assert_eq!(context["work"]["sessions"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            context["work"]["sessions"][1]["handoff"]["context"],
+            "fixture summary"
+        );
+    }
     #[test]
     fn tools_are_typed_and_not_overridable() {
-        assert_eq!(tools().len(), 34);
+        assert_eq!(tools().len(), 38);
         assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());
         assert!(
             decode_workspace(
@@ -401,6 +488,34 @@ mod tests {
                 json!({"action":"push","cql":"type=page","limit":10})
             )
             .is_err()
+        );
+        assert!(
+            decode_workspace(
+                "ted_workspace_copilot_attach",
+                json!({"key":"DEMO-1","cwd":"/fixture","external_id":"copilot-opaque"})
+            )
+            .is_ok()
+        );
+        assert!(
+            decode_workspace(
+                "ted_workspace_handoff_preview",
+                json!({"key":"DEMO-1","source_id":"s1","command":"shell"})
+            )
+            .is_err()
+        );
+        assert!(
+            decode_workspace(
+                "ted_workspace_handoff_create",
+                json!({"key":"DEMO-1","source_id":"s1","context":"summary"})
+            )
+            .is_err()
+        );
+        assert!(
+            decode_workspace(
+                "ted_workspace_handoff_create",
+                json!({"key":"DEMO-1","source_id":"s1","context":"summary","confirmed":true})
+            )
+            .is_ok()
         );
         assert!(decode("ted_confluence_shell", json!({})).is_err());
     }

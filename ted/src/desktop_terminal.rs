@@ -30,6 +30,7 @@ struct Selection {
     id: String,
     session_id: String,
     cwd: PathBuf,
+    new_session: bool,
 }
 
 #[derive(Serialize)]
@@ -244,6 +245,7 @@ impl TerminalHost {
             id: id.into(),
             session_id: spec.session_id,
             cwd,
+            new_session: spec.new_session,
         });
         Ok(())
     }
@@ -485,11 +487,19 @@ pub fn terminal_start(
     let spec = ted::workspace::resume_spec(&host.state_dir, &selection.key, &selection.id)
         .map_err(error)?;
     if spec.session_id != selection.session_id
+        || spec.new_session != selection.new_session
         || spec.cwd.as_ref() != Some(&selection.cwd)
         || !selection.cwd.is_dir()
     {
         return Err("Oturum kaydı değişti; Jira işinden tekrar seçin.".into());
     }
+    let handoff_launch = spec.new_session.then(|| {
+        (
+            selection.key.clone(),
+            selection.id.clone(),
+            session_id.clone(),
+        )
+    });
     let mut command = CommandBuilder::new(claude_program().map_err(error)?);
     command.args(spec.args);
     command.cwd(&selection.cwd);
@@ -499,6 +509,13 @@ pub fn terminal_start(
         thread::spawn(move || drop(old));
     }
     inner.pending = None;
+    if let Some((key, id, uuid)) = handoff_launch
+        && let Err(e) = ted::workspace::mark_handoff_launched(&host.state_dir, &key, &id, &uuid)
+    {
+        inner.error = Some(format!(
+            "Claude süreci açıldı, ancak aktarım kaydı güncellenemedi: {e:#}"
+        ));
+    }
     Ok(())
 }
 
@@ -632,6 +649,7 @@ mod tests {
             id: "s1".into(),
             session_id: "fixture".into(),
             cwd: cwd.path().into(),
+            new_session: false,
         };
         let mut cmd = CommandBuilder::new(if cfg!(windows) {
             "powershell.exe"

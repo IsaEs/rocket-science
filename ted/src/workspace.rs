@@ -77,6 +77,7 @@ pub struct Resume {
     pub program: &'static str,
     pub args: Vec<String>,
     pub can_launch: bool,
+    pub new_session: bool,
 }
 pub fn resume_spec(state_dir: &Path, key: &str, id: &str) -> Result<Resume> {
     let w = Store::new(state_dir).load(key)?;
@@ -85,7 +86,10 @@ pub fn resume_spec(state_dir: &Path, key: &str, id: &str) -> Result<Resume> {
         .iter()
         .find(|s| s.id == id)
         .context("Oturum bulunamadı")?;
-    if !s.agent.to_ascii_lowercase().contains("claude") || !valid_claude_id(&s.external_id) {
+    if s.is_copilot()
+        || !s.agent.to_ascii_lowercase().contains("claude")
+        || !valid_claude_id(&s.external_id)
+    {
         bail!("Bu kayıt yerel Claude Code UUID'si içermiyor; özgün oturum kaydı korundu.");
     }
     let cwd = s.cwd.clone().or_else(|| {
@@ -107,14 +111,28 @@ pub fn resume_spec(state_dir: &Path, key: &str, id: &str) -> Result<Resume> {
             })
             .map(|r| r.dir)
     });
+    let new_session = s.handoff.as_ref().is_some_and(|h| !h.launched);
     let can_launch = cfg!(windows) && cwd.as_ref().is_some_and(|p| p.is_absolute() && p.is_dir());
     Ok(Resume {
         session_id: s.external_id.clone(),
         cwd,
         program: "claude",
-        args: vec!["--resume".into(), s.external_id.clone()],
+        args: vec![
+            if new_session {
+                "--session-id"
+            } else {
+                "--resume"
+            }
+            .into(),
+            s.external_id.clone(),
+        ],
         can_launch,
+        new_session,
     })
+}
+/// Called only after an actual Claude process starts; no transcript is read.
+pub fn mark_handoff_launched(state_dir: &Path, key: &str, id: &str, uuid: &str) -> Result<()> {
+    Store::new(state_dir).handoff_launch_state(key, id, uuid, true)
 }
 fn resume(state_dir: &Path, key: &str, id: &str, confirmed: bool) -> Result<Value> {
     let spec = resume_spec(state_dir, key, id)?;
@@ -132,10 +150,14 @@ fn resume(state_dir: &Path, key: &str, id: &str, confirmed: bool) -> Result<Valu
             .creation_flags(0x00000010)
             .spawn()
             .context("Claude Code terminali açılamadı")?;
+        if spec.new_session {
+            mark_handoff_launched(state_dir, key, id, &spec.session_id)
+                .context("Claude süreci açıldı, ancak aktarım kaydı güncellenemedi")?;
+        }
         return Ok(json!({"launched":true,"resume":spec}));
     }
     Ok(
-        json!({"launched":false,"resume":spec,"message":"Aynı yerel dizinde komutu terminalde çalıştırın; yeni bir oturum oluşturulmadı."}),
+        json!({"launched":false,"resume":spec,"message":"Komutu kayıtlı yerel dizinde terminalde çalıştırın ve gerekiyorsa gerçek Claude UUID’yi bağlayın; TED burada süreç başlatmadı."}),
     )
 }
 
@@ -221,6 +243,27 @@ pub enum Request {
         repo: Option<String>,
         #[serde(default)]
         branch: Option<String>,
+    },
+    CopilotAttach {
+        key: String,
+        external_id: String,
+        cwd: PathBuf,
+    },
+    HandoffPreview {
+        key: String,
+        source_id: String,
+    },
+    HandoffCreate {
+        key: String,
+        source_id: String,
+        context: String,
+        confirmed: bool,
+    },
+    HandoffRetry {
+        key: String,
+        id: String,
+        external_id: String,
+        confirmed: bool,
     },
     SessionCheckpoint {
         key: String,
@@ -339,6 +382,36 @@ pub async fn execute(
             )?;
             Ok(json!({"id":id,"work":work}))
         }
+        CopilotAttach {
+            key,
+            external_id,
+            cwd,
+        } => {
+            let (work, id) = store.attach_copilot(&key, &external_id, &cwd)?;
+            Ok(json!({"id":id,"work":work}))
+        }
+        HandoffPreview { key, source_id } => store.handoff_preview(&key, &source_id),
+        HandoffCreate {
+            key,
+            source_id,
+            context,
+            confirmed,
+        } => {
+            let (work, id) = store.handoff_create(&key, &source_id, &context, confirmed)?;
+            Ok(json!({"id":id,"work":work}))
+        }
+        HandoffRetry {
+            key,
+            id,
+            external_id,
+            confirmed,
+        } => {
+            if !confirmed {
+                bail!("İlk açılışın tekrar hazırlanması için açık onay gerekli");
+            }
+            store.handoff_launch_state(&key, &id, &external_id, false)?;
+            Ok(json!({"ok":true}))
+        }
         SessionCheckpoint {
             key,
             external_id,
@@ -440,6 +513,108 @@ mod tests {
                     None
                 )
                 .is_err()
+        );
+    }
+    #[test]
+    fn copilot_handoff_preserves_source_and_uses_distinct_uuid_and_exact_cwd() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work_cwd = tmp.path().join("original working directory");
+        std::fs::create_dir(&work_cwd).unwrap();
+        let store = Store::new(tmp.path());
+        let external = "8bafb3ab-7ab1-4cd6-b0f4-ff10ff231344";
+        let key = "DEMO-4";
+        let (_, source_id) = store
+            .start_session(key, "GitHub Copilot", external, "", "", "Legacy local note")
+            .unwrap();
+        let path = store.dir(key).unwrap().join("work.json");
+        let before_preview = std::fs::read(&path).unwrap();
+        let preview = store.handoff_preview(key, &source_id).unwrap();
+        assert!(
+            preview["suggested_context"]
+                .as_str()
+                .unwrap()
+                .contains("Legacy local note")
+        );
+        assert_eq!(preview["cwd"], serde_json::Value::Null);
+        assert_eq!(std::fs::read(&path).unwrap(), before_preview);
+        assert!(
+            store
+                .handoff_create(key, &source_id, "Summary", true)
+                .is_err()
+        );
+        assert!(resume_spec(tmp.path(), key, &source_id).is_err());
+        let (_, same_id) = store.attach_copilot(key, external, &work_cwd).unwrap();
+        assert_eq!(same_id, source_id);
+        assert!(store.attach_copilot(key, external, tmp.path()).is_err());
+        let source = store.load(key).unwrap().sessions[0].clone();
+        let context = "Reviewed fixture summary: kararlar;\nnext: tests.";
+        assert!(
+            store
+                .handoff_create(key, &source_id, context, false)
+                .is_err()
+        );
+        assert!(
+            store
+                .handoff_create(key, &source_id, "\x1b[200~", true)
+                .is_err()
+        );
+        let (w, target_id) = store
+            .handoff_create(key, &source_id, context, true)
+            .unwrap();
+        assert_eq!(w.sessions.len(), 2);
+        assert_eq!(w.sessions[0], source);
+        let target = &w.sessions[1];
+        assert!(valid_claude_id(&target.external_id));
+        assert_ne!(target.external_id, external);
+        assert_eq!(target.cwd.as_ref(), Some(&work_cwd));
+        let h = target.handoff.as_ref().unwrap();
+        assert_eq!(h.source_record_id, source_id);
+        assert_eq!(h.source_external_id, external);
+        assert_eq!(h.source_provider, "copilot");
+        assert_eq!(h.context, context);
+        assert!(!h.launched);
+        let uuid = target.external_id.clone();
+        let spec = resume_spec(tmp.path(), key, &target_id).unwrap();
+        assert!(spec.new_session);
+        assert_eq!(spec.args, vec!["--session-id", &uuid]);
+        assert_eq!(spec.cwd.as_ref(), Some(&work_cwd));
+        assert!(resume(tmp.path(), key, &target_id, false).is_err());
+        let (_, again) = store
+            .handoff_create(key, &source_id, context, true)
+            .unwrap();
+        assert_eq!(again, target_id);
+        assert!(
+            store
+                .handoff_create(key, &source_id, "Different review", true)
+                .is_err()
+        );
+        assert!(mark_handoff_launched(tmp.path(), key, &target_id, external).is_err());
+        mark_handoff_launched(tmp.path(), key, &target_id, &uuid).unwrap();
+        let spec = resume_spec(tmp.path(), key, &target_id).unwrap();
+        assert!(!spec.new_session);
+        assert_eq!(spec.args, vec!["--resume", &uuid]);
+        // First launch failure recovery: same allocated UUID, no source mutation.
+        store
+            .handoff_launch_state(key, &target_id, &uuid, false)
+            .unwrap();
+        assert!(
+            resume_spec(tmp.path(), key, &target_id)
+                .unwrap()
+                .new_session
+        );
+        let (w, id) = store
+            .attach_claude(key, &uuid, &work_cwd, None, None, None)
+            .unwrap();
+        assert_eq!(id, target_id);
+        assert_eq!(w.sessions[0], source);
+        assert!(w.sessions[1].handoff.as_ref().unwrap().launched);
+        assert_eq!(w.sessions[1].handoff.as_ref().unwrap().context, context);
+        assert!(
+            !store
+                .timeline(key)
+                .unwrap()
+                .iter()
+                .any(|e| e.text.contains(context))
         );
     }
     #[test]
