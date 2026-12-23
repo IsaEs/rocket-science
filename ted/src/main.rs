@@ -877,6 +877,12 @@ enum AgentCommand {
         config: PathBuf,
         run: String,
     },
+    /// Stop a running background agent run.
+    Stop {
+        #[arg(long)]
+        config: PathBuf,
+        run: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1925,6 +1931,13 @@ async fn run(command: Command) -> Result<()> {
                     }
                 }
             }
+        }
+        Command::Agent {
+            command: AgentCommand::Stop { config, run },
+        } => {
+            let (_, state_dir) = load_config(&config)?;
+            ted::agent_run::Launcher::new(&state_dir).stop(&run)?;
+            println!("Run {run} stopped.");
         }
         Command::Agent {
             command: AgentCommand::Runs { config },
