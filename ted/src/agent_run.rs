@@ -45,6 +45,9 @@ pub enum RunMode {
 #[derive(Debug, Deserialize, Clone, Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct AgentConfig {
+    /// Optional absolute project/worktree parent for new interactive Jira CLI sessions.
+    /// Empty preserves the normal per-issue directory selection. Existing sessions never move.
+    pub session_root: PathBuf,
     /// Program and arguments, run in the task folder. `{dir}` (task folder), `{task}`
     /// (path of TASK.md) and `{run}` (folder name) are replaced. Empty switches the
     /// launcher off. Example: `["copilot", "-p", "TASK.md dosyasındaki görevi uygula"]`.

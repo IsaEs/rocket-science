@@ -843,3 +843,26 @@ Bitti) değiştirilir. Raporlar `state_dir/analyzer-reports.json` içindedir
 ted analyze --config ted.toml --cwd /path/to/radar-settings --query errors --env test --days 5 --top 20 --out hatalar.json
 ```
 
+
+
+### Ortak proje kökünde yeni CLI oturumları
+
+Örneğin repo ve `.worktrees` dizinlerinin ortak üst dizini `D:/Projects` ise:
+
+```toml
+[daemon]
+state_dir = "D:/Projects/.ted"
+
+[agent]
+session_root = "D:/Projects"
+```
+
+`daemon.state_dir` TED kayıtlarının konumudur; `agent.session_root` yalnız yeni
+interaktif Jira Claude/Copilot oturumlarının başlangıç dizinidir. Ayarı mevcut
+tablolarına ekleyin, tekrar tablo açmayın. Dizin mevcut olmalı, disk kökü olamaz.
+TED kapalıyken mevcut .ted klasörünü yeni yere kopyalayın, eski kayıtlı oturum
+dizinlerini silmeyin (oturum geçmişi sağlayıcının kayıtlı yoluna bağlıdır). Eski
+oturumlar aynı UUID ve aynı çalışma diziniyle devam eder. Ayarlar için TED'i
+yeniden başlatın. Sadece ortak proje kökünü kullanmak istiyorsanız state_dir'i
+değiştirmeniz gerekmez. Claude/Copilot normal klasör güveni ve kurum izinlerini
+uygular; TED bunları otomatik kabul etmez. İlgili repo/worktree'yi ayrıca doğrulayın.

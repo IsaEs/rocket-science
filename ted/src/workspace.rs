@@ -472,7 +472,7 @@ pub async fn execute(
     state_dir: &Path,
 ) -> Result<Value> {
     use Request::*;
-    let store = Store::new(state_dir);
+    let store = Store::new(state_dir).with_session_root(&config.agent.session_root);
     match req {
         Overview => overview(config, state_dir),
         Issues => Ok(

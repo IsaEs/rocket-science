@@ -212,7 +212,7 @@ impl Store {
         }))
     }
 
-    /// Resolve a unique prior work directory, otherwise the configured request folder.
+    /// Explicit directory, then configured project root, then unique prior work directory or request folder.
     pub(crate) fn resolve_session_cwd(
         &self,
         key: &str,
@@ -221,6 +221,13 @@ impl Store {
     ) -> Result<PathBuf> {
         let cwd = if let Some(path) = requested {
             path.to_path_buf()
+        } else if let Some(root) = &self.session_root {
+            if !root.is_absolute() || root.parent().is_none() || !root.is_dir() {
+                bail!(
+                    "agent.session_root: mevcut, tam bir proje kökü dizini seçin; disk kökü kullanılamaz"
+                );
+            }
+            root.clone()
         } else {
             let mut candidates: Vec<&Path> = Vec::new();
             for path in w.sessions.iter().filter_map(|s| s.cwd.as_deref()) {
@@ -633,6 +640,59 @@ mod tests {
         assert_eq!(
             work.sessions.last().unwrap().cwd.as_deref(),
             Some(b.as_path())
+        );
+    }
+
+    #[test]
+    fn configured_shared_root_applies_only_to_new_sessions() {
+        use crate::workspace::CliProvider;
+        let t = tempfile::tempdir().unwrap();
+        let project = t.path().join("projects with spaces");
+        let state = project.join(".ted");
+        let tree = project.join(".worktrees").join("feature");
+        std::fs::create_dir_all(&tree).unwrap();
+        let legacy = Store::new(&state);
+        let (old, old_id) = legacy.analysis_start_resolved("DEMO-20", None).unwrap();
+        let old_cwd = old.sessions[0].cwd.clone();
+        let old_uuid = old.sessions[0].external_id.clone();
+        let shared = Store::new(&state).with_session_root(&project);
+        let (old_again, id) = shared.analysis_start_resolved("DEMO-20", None).unwrap();
+        assert_eq!(id, old_id);
+        assert_eq!(old_again.sessions[0].cwd, old_cwd);
+        assert_eq!(old_again.sessions[0].external_id, old_uuid);
+        for (key, provider) in [
+            ("DEMO-21", CliProvider::Claude),
+            ("DEMO-22", CliProvider::Copilot),
+        ] {
+            let (work, _) = shared
+                .analysis_start_provider(key, None, Some(provider))
+                .unwrap();
+            assert_eq!(work.sessions[0].cwd.as_deref(), Some(project.as_path()));
+            assert!(!shared.dir(key).unwrap().join("request").exists());
+        }
+        let (work, _) = shared
+            .prepare_cli("DEMO-23", CliProvider::Claude, None)
+            .unwrap();
+        assert_eq!(work.sessions[0].cwd.as_deref(), Some(project.as_path()));
+        let (explicit, _) = shared
+            .prepare_cli("DEMO-23", CliProvider::Copilot, Some(&tree))
+            .unwrap();
+        assert_eq!(
+            explicit.sessions.last().unwrap().cwd.as_deref(),
+            Some(tree.as_path())
+        );
+        let missing = Store::new(&state).with_session_root(&project.join("missing"));
+        assert!(missing.analysis_start_resolved("DEMO-24", None).is_err());
+        assert!(
+            missing
+                .prepare_cli("DEMO-24", CliProvider::Claude, None)
+                .is_err()
+        );
+        assert!(!project.join("missing").exists());
+        // A broken new default cannot break a previously reserved analysis.
+        assert_eq!(
+            missing.analysis_start_resolved("DEMO-20", None).unwrap().1,
+            old_id
         );
     }
 

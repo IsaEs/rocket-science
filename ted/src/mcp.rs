@@ -599,7 +599,10 @@ mod tests {
     async fn copilot_mcp_reserves_and_reads_exact_session_without_launch() {
         let state = tempfile::tempdir().unwrap();
         let dir = state.path();
-        let config: TedConfig = toml::from_str(include_str!("../ted.example.toml")).unwrap();
+        let mut config: TedConfig = toml::from_str(include_str!("../ted.example.toml")).unwrap();
+        let root = dir.join("projects");
+        std::fs::create_dir_all(root.join(".worktrees")).unwrap();
+        config.agent.session_root = root.clone();
         let call = |name: &str, args: Value| {
             json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}}).to_string()
         };
@@ -624,6 +627,7 @@ mod tests {
         assert_eq!(r["result"]["isError"], false);
         let data: Value =
             serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(data["work"]["sessions"][0]["cwd"], json!(root));
         let id = data["id"].as_str().unwrap();
         let uuid = data["work"]["sessions"][0]["external_id"].as_str().unwrap();
         let request = call("ted_workspace_resume_info", json!({"key":key,"id":id}));

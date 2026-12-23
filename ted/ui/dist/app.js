@@ -171,7 +171,7 @@ const CONFIG_GUIDE = [
         description: "Yerel TED arayüzünün bağlantı noktası, çalışma durumu ve önbellek süresi.",
         fields: {
             port: "Yerel loopback UI/API portu, 1–65535; varsayılan 7878. Farklı portta UI adresi de değişir.",
-            state_dir: "Taslaklar, raporlar ve yerel çalışma durumu dizini; varsayılan .ted. Göreli yol config klasörüne göredir. Değiştirirseniz önceki kayıtlar yeni dizine taşınmaz.",
+            state_dir: "Taslaklar, raporlar ve yerel çalışma durumu dizini; varsayılan .ted. Göreli yol config klasörüne göredir. Değiştirirseniz önceki kayıtlar otomatik taşınmaz; TED kapalıyken .ted klasörünü kopyalayın, eski oturum dizinlerini koruyun.",
             cache_seconds: "Radar üzerinden okunan listelerin/detayların yeniden kullanılma süresi; varsayılan 300 saniye. Yenile düğmesi yeniden okur.",
         },
         example: `[daemon]\nport = 7878\nstate_dir = ".ted"\ncache_seconds = 300`,
@@ -285,6 +285,7 @@ const CONFIG_GUIDE = [
         id: "agent", title: "Ajanlar · görev çalıştırıcı ve AI gateway",
         description: "TED'in oluşturduğu görev klasöründe sizin seçtiğiniz komutu çalıştırır; model/kimlik bilgisi yönetimi sizdedir.",
         fields: {
+            session_root: "Yeni Claude/Copilot Jira oturumları için repo ve .worktrees ortak üst dizininin tam yolu. Boşsa eski otomatik dizin seçimi; mevcut oturumlar taşınmaz. Klasör güveni sağlayıcıya aittir.",
             command: "Program + argüman dizisi. Boşsa çalıştırıcı kapalı. {dir}, {task}, {run}, {session}, {model} şablonları kullanılabilir. Çalıştırılabilir komut gerçek işlemler yapabilir.",
             name: "UI ve oturum günlüğü etiketi; boşsa program adı.",
             mode: "background (varsayılan, etkileşimsiz çıktı) veya terminal (etkileşimli pencere).",
@@ -1203,7 +1204,7 @@ function analysisPanel(key, work, reload) {
                 start.disabled = false;
             }
         });
-        section.append(h("div", { class: "bar analysis-start" }, provider, start, h("span", { class: "muted small", textContent: "Kayıtlı oturum dizini veya TED’in standart Jira iş klasörü otomatik kullanılır." })), h("details", {}, h("summary", { textContent: "Farklı çalışma dizini seç (isteğe bağlı)" }), input, suggestions));
+        section.append(h("div", { class: "bar analysis-start" }, provider, start, h("span", { class: "muted small", textContent: "Varsayılan: ayarlardaki ortak proje kökü; yoksa kayıtlı dizin veya Jira iş klasörü." })), h("details", {}, h("summary", { textContent: "Farklı çalışma dizini seç (isteğe bağlı)" }), input, suggestions));
     }
     else {
         section.append(h("h4", { textContent: source.agent + " analiz oturumu" }), analysisPrompt(key, "analysis", source.agent), sessionCard(key, source, reload));
