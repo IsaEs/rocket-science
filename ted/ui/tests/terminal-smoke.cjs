@@ -2,7 +2,7 @@
 const {chromium}=require(process.env.TED_PLAYWRIGHT_MODULE||"playwright");
 const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("node:path");
 (async()=>{
- const browser=await chromium.launch({headless:true,...(process.env.TED_CHROMIUM_PATH?{executablePath:process.env.TED_CHROMIUM_PATH}:{})});
+ const browser=await chromium.launch({headless:true,...((process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE||process.env.TED_CHROMIUM_PATH)?{executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE||process.env.TED_CHROMIUM_PATH}:{})});
  try{
   const page=await browser.newPage({viewport:{width:1120,height:720}});
   const errors=[];page.on("pageerror",e=>errors.push(e.message));
