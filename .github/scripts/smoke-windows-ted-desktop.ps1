@@ -39,6 +39,21 @@ public static class TedWindow {
         }, IntPtr.Zero);
         return found;
     }
+    public static int VisibleTerminalWindows(uint pid) {
+        int count = 0;
+        EnumWindows((hwnd, _) => {
+            uint owner;
+            GetWindowThreadProcessId(hwnd, out owner);
+            if (owner != pid || !IsWindowVisible(hwnd)) return true;
+            var caption = new StringBuilder(256);
+            GetWindowText(hwnd, caption, caption.Capacity);
+            if (caption.ToString().StartsWith("TED · Claude", StringComparison.Ordinal))
+                count++;
+            return true;
+        }, IntPtr.Zero);
+        return count;
+    }
+
 }
 '@
 
@@ -197,6 +212,7 @@ try {
     }
     & node (Join-Path $PSScriptRoot 'smoke-ted-terminal.cjs') $root $port $debugPort $match.Groups[1].Value
     if ($LASTEXITCODE -ne 0) { throw 'Native Claude terminal smoke failed.' }
+    if ([TedWindow]::VisibleTerminalWindows($desktop.Id) -ne 0) { throw 'Terminal created a separate top-level desktop window.' }
     $hwnd = [TedWindow]::VisibleTedWindow($desktop.Id)
     if (-not [TedWindow]::PostMessage($hwnd, 0x0010, [UIntPtr]::Zero, [IntPtr]::Zero)) {
         throw 'Could not close the real TED window.'

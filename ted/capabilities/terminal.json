@@ -1,10 +1,10 @@
 {
   "identifier": "terminal",
   "description": "Only the bundled TED terminal webview can use local PTY IPC.",
-  "windows": ["ted-terminal"],
+  "webviews": ["ted-terminal"],
   "local": true,
   "permissions": [
     "allow-terminal-snapshot", "allow-terminal-start", "allow-terminal-read",
-    "allow-terminal-write", "allow-terminal-resize", "allow-terminal-close"
+    "allow-terminal-write", "allow-terminal-resize", "allow-terminal-close", "allow-terminal-dock"
   ]
 }

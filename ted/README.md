@@ -81,14 +81,14 @@ aynı şemayla okunur; ilk yerel değişiklikten önce orijinal work.json
 `work.pre-workspace.json` adıyla tek seferlik yedeklenir. Okuma sırasında
 migration veya silme yapılmaz. Eski `agent-runs` değişmeden kalır.
 `Devam et` yalnız bilinen yerel Claude UUID ve orijinal dizin ile
-`claude --resume <uuid>` çağırır. TED masaüstünde ayrı TED-owned terminal
+`claude --resume <uuid>` çağırır. TED masaüstünde aynı pencerenin altına sabitlenmiş sekmeli terminal
 paneli açılır: seçilen Jira işi ve orijinal dizin gösterilir; başlatmayı panelde
-kullanıcı onaylar. Üstteki Claude Terminal düğmesi paneli tekrar açar. Aynı UUID başka bir
+kullanıcı onaylar. Panelin üst sınırını sürükleyerek veya ok tuşlarını kullanarak yüksekliğini değiştirin; büyüt/gizle düğmeleriyle çalışma alanını düzenleyin. Üstteki Claude Terminal düğmesi paneli tekrar açar. Aynı UUID başka bir
 Claude uygulamasında açıksa önce orada normal çıkış yapın. Sekmeler aynı
 Claude UUID ile tekrar açılır, panel kapatılınca
 gizlenir ve çalışan oturumlar kalır. Aktif terminali kapatmak Claude sürecini
 durdurur, sohbeti veya TED kayıtlarını silmez. Windows ConPTY ve Unix PTY,
-xterm.js ile yerelde çalışır; yeni HTTP/MCP shell veya terminal girdi API'si yoktur.
+xterm.js ile yerelde çalışır. Aynı pencereyi paylaşan ayrı güvenilir webview yalnız terminale özel IPC kullanır; yeni HTTP/MCP shell veya terminal girdi API'si yoktur. Windows çift tıklamada OS konsolu kısa süre gösterebilir; TED masaüstü komutu yapılandırma ve daemon başlangıcından önce kendi konsolunu gizler ve ayırır, mevcut CLI terminalini etkilemez.
 Windows'ta Claude Code native `claude.exe` kurulumunu ve PATH'i kontrol edin.
 Dizini olmayan eski kayıt için aynı UUID ile orijinal klasörü bağlayın.
 Tarayıcı/CLI'de mevcut harici terminal davranışı korunur.

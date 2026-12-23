@@ -17,17 +17,22 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   });
   await page.addInitScript(()=>{
     const make=(n)=>({key:"DEMO-"+n,id:"s"+n,session_id:"fixture-"+n,cwd:"C:/fixture/repo-"+n});
-    const data={pending:make(1),tabs:[],calls:[],make};
+    const data={pending:make(1),tabs:[],calls:[],make,dock:{visible:true,maximized:false,height:340}};
     window.fixture=data;
     window.__TAURI__={core:{invoke:async(name,args={})=>{
       data.calls.push({name,args});
-      if(name==="terminal_snapshot")return {pending:data.pending,tabs:data.tabs.map(selection=>({selection,running:true}))};
+      if(name==="terminal_snapshot")return {pending:data.pending,tabs:data.tabs.map(selection=>({selection,running:true})),dock:data.dock};
       if(name==="terminal_start"){
         if(!data.tabs.some(t=>t.session_id===args.sessionId))data.tabs.push(data.pending);
         data.pending=null;
       }
       if(name==="terminal_read")return {bytes:[],exit_code:null};
       if(name==="terminal_close")data.tabs=data.tabs.filter(t=>t.session_id!==args.sessionId);
+      if(name==="terminal_dock"){
+        if(args.action==="hide")data.dock.visible=false;
+        if(args.action==="toggle_maximize")data.dock.maximized=!data.dock.maximized;
+        if(args.action==="resize")data.dock.height=args.height;
+      }
     }}};
   });
   await page.goto("http://terminal.test/terminal.html");
@@ -42,6 +47,16 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   assert.equal(await page.locator(".pane").count(),2);
   await page.getByRole("button",{name:"DEMO-1 · Claude"}).click();
   assert.equal(await page.getByRole("button",{name:"DEMO-1 · Claude"}).getAttribute("aria-selected"),"true");
+  await page.getByRole("button",{name:"Terminal panelini büyüt"}).click();
+  await page.getByRole("button",{name:"Terminali eski boyutuna getir"}).waitFor();
+  await page.getByRole("button",{name:"Terminali eski boyutuna getir"}).click();
+  await page.getByRole("button",{name:"Terminal panelini büyüt"}).waitFor();
+  await page.locator("#dock-resize").focus();
+  await page.keyboard.press("ArrowUp");
+  await page.waitForFunction(()=>window.fixture.calls.some(c=>c.name==="terminal_dock"&&c.args.action==="resize"));
+  await page.getByRole("button",{name:"Terminal panelini gizle"}).click();
+  await page.waitForFunction(()=>!window.fixture.dock.visible);
+  assert.equal(await page.locator(".pane").count(),2,"hiding preserves both tabs");
   await page.setViewportSize({width:840,height:540});
   await page.waitForFunction(()=>window.fixture.calls.some(c=>c.name==="terminal_resize"));
   await page.evaluate(()=>window.fixture.pending=window.fixture.make(1));
@@ -51,6 +66,6 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   await page.getByRole("button",{name:"Aktif terminali kapat"}).click();
   await page.waitForFunction(()=>window.fixture.tabs.length===1);
   assert.deepEqual(errors,[]);
-  console.log("Packaged Claude UI: two tabs, select, stdin, resize, resume dedup, close PASS");
+  console.log("Packaged Claude UI: two tabs, select, stdin, dock resize/maximize/hide, resume dedup, close PASS");
  }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});

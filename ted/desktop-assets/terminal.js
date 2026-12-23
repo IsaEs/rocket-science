@@ -1,10 +1,11 @@
 "use strict";
 // This page has no HTTP access or arbitrary shell API; native commands are
-// allowlisted for this one packaged window only.
+// allowlisted for this one packaged child webview only.
 const invoke = window.__TAURI__.core.invoke;
 const $ = id => document.getElementById(id);
 const tabs = new Map();
 let active = null, pending = null, polling = false, rendering = false;
+let maximized=false;
 function message(text){$("message").textContent=String(text);}
 function show(id){
   active=id;
@@ -16,7 +17,7 @@ function show(id){
   $("close").disabled=!id;
   if(id && tabs.has(id)){
     const t=tabs.get(id);
-    requestAnimationFrame(()=>{if(active!==id)return;t.fit.fit(); t.term.focus(); resize(t);});
+    requestAnimationFrame(()=>{if(active!==id)return;if(t.pane.clientHeight>0){t.fit.fit(); t.term.focus(); resize(t);}});
   }
 }
 function resize(t){
@@ -49,6 +50,12 @@ async function snapshot(){
   try{
     const s=await invoke("terminal_snapshot");
     pending=s.pending;
+    maximized=!!s.dock?.maximized;
+    $("maximize").setAttribute("aria-label",maximized?"Terminali eski boyutuna getir":"Terminal panelini büyüt");
+    $("maximize").title=$("maximize").getAttribute("aria-label");
+    $("maximize").textContent=maximized?"❐":"⛶";
+    $("dock-resize").tabIndex=maximized?-1:0;
+    $("dock-resize").setAttribute("aria-disabled",String(maximized));
     if(s.error)message(s.error);
     $("pending").hidden=!pending;
     if(pending){
@@ -97,5 +104,36 @@ $("close").addEventListener("click",async()=>{
   if(!confirm("Önce /exit ile normal çıkış yapabilirsiniz. Bu işlem çalışan Claude sürecini durdurur; kayıtları silmez. Devam edilsin mi?"))return;
   try{await invoke("terminal_close",{sessionId:id});removeTab(id);message("Terminal kapandı; kayıt korunuyor.");}catch(e){message(e);}
 });
-new ResizeObserver(()=>{if(active&&tabs.has(active)){const t=tabs.get(active);t.fit.fit();}}).observe($("panes"));
+async function dock(action,height){
+  try{await invoke("terminal_dock",{action,height});await snapshot();}catch(e){message(e);}
+}
+$("hide").addEventListener("click",()=>dock("hide"));
+$("maximize").addEventListener("click",()=>dock("toggle_maximize"));
+const handle=$("dock-resize");
+let drag=null;
+let requested=null, sending=false;
+async function sendResize(height){
+  requested=height;
+  if(sending)return;sending=true;
+  try {while(requested!==null){const h=requested;requested=null;await invoke("terminal_dock",{action:"resize",height:h});}}
+  catch(e){message(e);}finally{sending=false;}
+}
+handle.addEventListener("pointerdown",e=>{
+  if(maximized||e.button!==0)return;
+  handle.setPointerCapture(e.pointerId);
+  drag={id:e.pointerId,y:e.screenY,h:window.innerHeight};e.preventDefault();
+});
+handle.addEventListener("pointermove",e=>{
+  if(!drag||drag.id!==e.pointerId)return;
+  // screenY stays stable while the dock's own origin is moving.
+  void sendResize(drag.h+drag.y-e.screenY);
+});
+handle.addEventListener("lostpointercapture",()=>{drag=null;});
+handle.addEventListener("pointerup",e=>{if(drag?.id===e.pointerId){drag=null;handle.releasePointerCapture(e.pointerId);}});
+handle.addEventListener("pointercancel",()=>{drag=null;});
+handle.addEventListener("keydown",e=>{
+  if(maximized||!["ArrowUp","ArrowDown"].includes(e.key))return;
+  e.preventDefault();void sendResize(window.innerHeight+(e.key==="ArrowUp"?24:-24));
+});
+new ResizeObserver(()=>{if(active&&tabs.has(active)){const t=tabs.get(active);if(t.pane.clientHeight>0)t.fit.fit();}}).observe($("panes"));
 setInterval(snapshot,750);setInterval(poll,100);snapshot();

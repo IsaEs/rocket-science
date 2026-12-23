@@ -7,6 +7,7 @@ const [root, port, debugPort, token] = process.argv.slice(2);
 const origin = "http://127.0.0.1:" + port;
 const debug = "http://127.0.0.1:" + debugPort;
 const uuid = "12345678-1234-4abc-8def-123456789abc";
+const uuid2 = "12345678-1234-4abc-8def-123456789abd";
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function wait(fn, label) {
   const until=Date.now()+25000;
@@ -51,12 +52,22 @@ async function connect(target) {
   const reply=await fetch(origin+"/api/workspace",{method:"POST",headers:{"Content-Type":"application/json","X-Ted-Token":token,"Origin":origin},body:JSON.stringify({action:"session_attach",key:"DEMO-1",external_id:uuid,cwd:root})});
   if(!reply.ok)throw new Error("fixture attach failed "+reply.status+": "+(await reply.text()).slice(0,300));
   const {id}=await reply.json();assert.ok(id);
+  const root2=path.join(root,"second-workspace");
+  fs.mkdirSync(root2);
+  fs.writeFileSync(path.join(root2,"claude-fixture-root"),"fixture-2");
+  const reply2=await fetch(origin+"/api/workspace",{method:"POST",headers:{"Content-Type":"application/json","X-Ted-Token":token,"Origin":origin},body:JSON.stringify({action:"session_attach",key:"DEMO-2",external_id:uuid2,cwd:root2})});
+  assert.ok(reply2.ok,"second fixture attach");
+  const id2=(await reply2.json()).id;assert.ok(id2);
   const main=await wait(async()=>{const t=(await targets()).find(x=>x.url.startsWith(origin+"/"));return t&&connect(t);},"main WebView2");
   let terminal;
   try {
     await wait(()=>main.eval("window.__TED_DESKTOP__ === true"),"native marker");
-    const blocked=await main.eval("(async()=>{try{await window.__TAURI__.core.invoke('terminal_snapshot');return false;}catch{return true;}})()");
-    assert.equal(blocked,true,"loopback webview must have no terminal IPC");
+    for (const [command,args] of [["terminal_snapshot",{}],["terminal_dock",{action:"hide"}]]) {
+      const blocked=await main.eval("(async()=>{try{await window.__TAURI__.core.invoke("+JSON.stringify(command)+","+JSON.stringify(args)+");return false;}catch{return true;}})()");
+      assert.equal(blocked,true,"loopback webview must have no terminal IPC");
+    }
+    const fullHeight=await main.eval("innerHeight");
+    assert.ok(fullHeight>=500,"full dashboard height");
     fs.writeFileSync(path.join(root,"claude-fixture-root"),"fixture");
     await main.eval("location.href="+JSON.stringify(origin+"/__ted_terminal?key=DEMO-1&id="+encodeURIComponent(id))+"; true");
     terminal=await wait(async()=>{
@@ -68,15 +79,78 @@ async function connect(target) {
     },"packaged Claude terminal");
     assert.equal(await main.eval("window.__TED_DESKTOP__ === true"),true,"main survives opening terminal");
     await wait(()=>terminal.eval("document.getElementById('issue')?.textContent.includes('DEMO-1')"),"Jira session shown");
+    const dockHeight=await wait(async()=>{const h=await terminal.eval("innerHeight");return h>=200&&h;},"terminal attached below dashboard");
+    const reduced=await wait(async()=>{const h=await main.eval("innerHeight");return h<fullHeight-100&&h;},"dashboard shrinks when dock opens");
+    assert.ok(Math.abs(dockHeight+reduced-fullHeight)<=4,"two child webviews share the same window client area");
     await terminal.eval("document.getElementById('start').click();true");
     await wait(()=>terminal.eval("document.querySelector('.xterm-rows')?.innerText.includes('TED_CLAUDE_READY')"),"actual ConPTY stdout");
+    // A second session creates a new tab without stopping the first child.
+    await main.eval("location.href="+JSON.stringify(origin+"/__ted_terminal?key=DEMO-2&id="+encodeURIComponent(id2))+"; true");
+    await wait(()=>terminal.eval("document.getElementById('issue')?.textContent.includes('DEMO-2')"),"second Jira session shown");
+    await terminal.eval("document.getElementById('start').click();true");
+    await wait(()=>terminal.eval("document.querySelectorAll('#tabs button').length===2 && document.querySelector('.pane:not([hidden]) .xterm-rows')?.innerText.includes('TED_CLAUDE_READY')"),"two running tabs");
+    await terminal.eval("document.getElementById('maximize').click(); true");
+    await wait(async()=>await terminal.eval("innerHeight")>=fullHeight-4,"maximize dock");
+    await terminal.eval("document.getElementById('maximize').click(); true");
+    await wait(async()=>await terminal.eval("innerHeight")<fullHeight-100,"restore dock");
+    await terminal.eval("window.__TAURI__.core.invoke('terminal_dock',{action:'resize',height:250})");
+    await wait(async()=>Math.abs(await terminal.eval("innerHeight")-250)<=4,"resize dock");
+    await terminal.eval("document.getElementById('hide').click(); true");
+    await wait(async()=>Math.abs(await main.eval("innerHeight")-fullHeight)<=4,"hide expands dashboard");
+    await main.eval("location.href="+JSON.stringify(origin+"/__ted_terminal")+"; true");
+    await wait(async()=>Math.abs(await terminal.eval("innerHeight")-250)<=4,"reopen retains dock height");
+    await wait(async()=>await main.eval("innerHeight")<fullHeight-100,"reopened dock shrinks dashboard");
+    assert.equal(await terminal.eval("document.querySelectorAll('#tabs button').length"),2,"hide/reopen preserves both live tabs");
+    await terminal.eval("window.__TAURI__.core.invoke('terminal_write',{sessionId:"+JSON.stringify(uuid2)+",data:'ping\\r'})");
+    await wait(()=>fs.existsSync(path.join(root2,"claude-fixture-proof")),"second exact resume cwd");
+    assert.equal(fs.readFileSync(path.join(root2,"claude-fixture-proof"),"utf8"),"exact-resume-cwd-and-input");
     await terminal.eval("window.__TAURI__.core.invoke('terminal_write',{sessionId:"+JSON.stringify(uuid)+",data:'ping\\r'})");
     await wait(()=>fs.existsSync(path.join(root,"claude-fixture-proof")),"actual ConPTY stdin and exact resume cwd");
     assert.equal(fs.readFileSync(path.join(root,"claude-fixture-proof"),"utf8"),"exact-resume-cwd-and-input");
-    await wait(()=>terminal.eval("document.getElementById('tabs')?.innerText.includes('Bitti')"),"session exit shown");
+    await wait(()=>terminal.eval("document.getElementById('tabs')?.innerText.split('Bitti').length===3"),"both session exits shown");
     await terminal.eval("window.__TAURI__.core.invoke('terminal_close',{sessionId:"+JSON.stringify(uuid)+"})");
+    await terminal.eval("window.__TAURI__.core.invoke('terminal_close',{sessionId:"+JSON.stringify(uuid2)+"})");
     const state=await terminal.eval("window.__TAURI__.core.invoke('terminal_snapshot')");
     assert.equal(state.tabs.length,0);
-    console.log("Actual WebView2 private terminal IPC, exact Claude resume/cwd, ConPTY round-trip and exit PASS");
+    // A Copilot handoff must not pass a Copilot identifier or context text as
+    // argv. The first new Claude invocation uses its own exact new UUID;
+    // after it runs successfully the same record resumes that same UUID.
+    const root3=path.join(root,"handoff-workspace");
+    fs.mkdirSync(root3);
+    fs.writeFileSync(path.join(root3,"claude-fixture-root"),"fixture-3");
+    const workspace=async body=>{
+      const r=await fetch(origin+"/api/workspace",{method:"POST",headers:{"Content-Type":"application/json","X-Ted-Token":token,"Origin":origin},body:JSON.stringify(body)});
+      assert.ok(r.ok,"workspace action "+body.action+" returned "+r.status);
+      return r.json();
+    };
+    const {id:sourceId}=await workspace({action:"copilot_attach",key:"DEMO-3",external_id:"copilot-opaque-fixture",cwd:root3});
+    const preview=await workspace({action:"handoff_preview",key:"DEMO-3",source_id:sourceId});
+    assert.equal(preview.source_external_id,"copilot-opaque-fixture");
+    const {id:handoffId}=await workspace({action:"handoff_create",key:"DEMO-3",source_id:sourceId,context:"Reviewed synthetic summary",confirmed:true});
+    const spec=await workspace({action:"resume_info",key:"DEMO-3",id:handoffId});
+    assert.equal(spec.new_session,true);assert.equal(spec.args[0],"--session-id");
+    const newUuid=spec.args[1];assert.match(newUuid,/^[0-9a-f-]{36}$/i);
+    const proof3=path.join(root3,"claude-fixture-proof");
+    fs.writeFileSync(path.join(root3,"expected-uuid"),newUuid);
+    async function runHandoff(mode) {
+      fs.writeFileSync(path.join(root3,"expected-mode"),mode);
+      if(fs.existsSync(proof3))fs.unlinkSync(proof3);
+      await main.eval("location.href="+JSON.stringify(origin+"/__ted_terminal?key=DEMO-3&id="+encodeURIComponent(handoffId))+"; true");
+      await wait(()=>terminal.eval("document.getElementById('issue')?.textContent.includes('DEMO-3') && !document.getElementById('pending').hidden"),"handoff record selected");
+      await terminal.eval("document.getElementById('start').click();true");
+      await wait(()=>terminal.eval("document.querySelector('.pane:not([hidden]) .xterm-rows')?.innerText.includes('TED_CLAUDE_READY')"),"handoff Claude process ready");
+      await terminal.eval("window.__TAURI__.core.invoke('terminal_write',{sessionId:"+JSON.stringify(newUuid)+",data:'ping\\r'})");
+      await wait(()=>fs.existsSync(proof3),"handoff exact cwd and launch mode");
+      assert.equal(fs.readFileSync(proof3,"utf8"),"exact-resume-cwd-and-input");
+      await wait(()=>terminal.eval("document.getElementById('tabs')?.innerText.includes('Bitti')"),"handoff exits");
+      await terminal.eval("window.__TAURI__.core.invoke('terminal_close',{sessionId:"+JSON.stringify(newUuid)+"})");
+      await wait(()=>terminal.eval("document.querySelectorAll('#tabs button').length===0"),"handoff terminal closed");
+    }
+    await runHandoff("--session-id");
+    const resumed=await workspace({action:"resume_info",key:"DEMO-3",id:handoffId});
+    assert.equal(resumed.new_session,false);
+    assert.deepEqual(resumed.args,["--resume",newUuid]);
+    await runHandoff("--resume");
+    console.log("Actual WebView2 private dock IPC, same-window tabs, resize/maximize/hide, exact Claude resume/cwd, Copilot handoff exact launch/resume, ConPTY round-trips and exit PASS");
   } finally { main.close();terminal?.close(); }
 })().catch(e=>{console.error(e);process.exitCode=1;});

@@ -13,11 +13,13 @@ use std::{
     thread,
 };
 use tauri::{
-    Manager, State, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
-    webview::NewWindowResponse,
+    LogicalPosition, LogicalSize, Manager, Rect, State, Url, Webview, WebviewUrl,
+    webview::{NewWindowResponse, WebviewBuilder},
 };
 
-const WINDOW: &str = "ted-terminal";
+pub const WINDOW: &str = "ted-terminal";
+pub const PARENT: &str = "ted-main";
+pub const MAIN: &str = "ted-main-ui";
 const MAX_SESSIONS: usize = 8;
 const MAX_BYTES: usize = 65536;
 const MAX_BUFFER: usize = 1024 * 1024;
@@ -41,6 +43,7 @@ pub struct Snapshot {
     pending: Option<Selection>,
     tabs: Vec<Tab>,
     error: Option<String>,
+    dock: DockState,
 }
 
 #[derive(Serialize)]
@@ -172,11 +175,45 @@ impl Terminal {
     }
 }
 
+#[derive(Clone, Copy, Debug, Serialize)]
+struct DockState {
+    visible: bool,
+    maximized: bool,
+    height: f64,
+}
+
+impl Default for DockState {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            maximized: false,
+            height: 340.0,
+        }
+    }
+}
+
+impl DockState {
+    /// Logical pixels, never allow the drag to collapse either pane. At small
+    /// window heights use a proportional minimum instead of overflowing.
+    fn split_height(self, total: f64) -> f64 {
+        if !self.visible {
+            return 0.0;
+        }
+        if self.maximized {
+            return total;
+        }
+        let min_dock = 220.0_f64.min(total * 0.55);
+        let min_main = 150.0_f64.min(total * 0.35);
+        self.height.clamp(min_dock, total - min_main)
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     pending: Option<Selection>,
     tabs: BTreeMap<String, Terminal>,
     error: Option<String>,
+    dock: DockState,
 }
 
 #[derive(Clone)]
@@ -248,6 +285,51 @@ fn asset_url(url: &Url) -> bool {
         && url.port().is_none()
 }
 
+/// Construct the private child webview once, before processing any navigation.
+pub fn builder() -> WebviewBuilder<tauri::Wry> {
+    WebviewBuilder::new(WINDOW, WebviewUrl::App("terminal.html".into()))
+        .on_navigation(asset_url)
+        .on_new_window(|_, _| NewWindowResponse::Deny)
+}
+
+/// Keep both native webviews inside the same parent HWND. The loopback
+/// dashboard never receives the terminal capability, even during resize.
+pub fn layout(app: &tauri::AppHandle, host: &TerminalHost) -> Result<()> {
+    let state = host
+        .inner
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Terminal kilidi"))?
+        .dock;
+    let window = app.get_window(PARENT).context("TED main window missing")?;
+    let main = app.get_webview(MAIN).context("TED dashboard missing")?;
+    let terminal = app.get_webview(WINDOW).context("TED dock missing")?;
+    let size = window
+        .inner_size()?
+        .to_logical::<f64>(window.scale_factor()?);
+    if size.width <= 1.0 || size.height <= 1.0 {
+        return Ok(());
+    }
+    let dock_height = state.split_height(size.height);
+    let top_height = size.height - dock_height;
+    let bounds = |y: f64, height: f64| Rect {
+        position: LogicalPosition::new(0.0, y).into(),
+        size: LogicalSize::new(size.width, height.max(1.0)).into(),
+    };
+    if top_height > 0.0 {
+        main.set_bounds(bounds(0.0, top_height))?;
+        main.show()?;
+    } else {
+        main.hide()?;
+    }
+    if dock_height > 0.0 {
+        terminal.set_bounds(bounds(top_height, dock_height))?;
+        terminal.show()?;
+    } else {
+        terminal.hide()?;
+    }
+    Ok(())
+}
+
 pub fn open(
     app: &tauri::AppHandle,
     host: &TerminalHost,
@@ -264,31 +346,58 @@ pub fn open(
             inner.pending = None;
         }
     }
-    if let Some(window) = app.get_webview_window(WINDOW) {
-        window.show()?;
-        window.set_focus()?;
-        return Ok(());
+    host.inner
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Terminal kilidi"))?
+        .dock
+        .visible = true;
+    layout(app, host)?;
+    if let Some(webview) = app.get_webview(WINDOW) {
+        webview.set_focus()?;
     }
-    let window = WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::App("terminal.html".into()))
-        .title("TED · Claude çalışma terminali")
-        .inner_size(1120.0, 720.0)
-        .min_inner_size(600.0, 380.0)
-        .on_navigation(asset_url)
-        .on_new_window(|_, _| NewWindowResponse::Deny)
-        .build()?;
-    let win = window.clone();
-    window.on_window_event(move |event| {
-        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-            api.prevent_close();
-            let _ = win.hide();
-        }
-    });
     Ok(())
 }
 
-fn ensure_window(window: &WebviewWindow) -> Result<(), String> {
-    if window.label() != WINDOW || !window.url().is_ok_and(|url| asset_url(&url)) {
-        return Err("Terminal yalnızca TED'in yerel terminal penceresinde kullanılabilir.".into());
+fn ensure_window(window: &Webview) -> Result<(), String> {
+    if window.label() != WINDOW
+        || window.window().label() != PARENT
+        || !window.url().is_ok_and(|url| asset_url(&url))
+    {
+        return Err("Terminal yalnızca TED'in yerel terminal panelinde kullanılabilir.".into());
+    }
+    Ok(())
+}
+
+/// The terminal surface exclusively controls its own dock layout; these
+/// commands cannot perform shell I/O, launch processes, or read other data.
+#[tauri::command]
+pub fn terminal_dock(
+    window: Webview,
+    host: State<'_, TerminalHost>,
+    action: String,
+    height: Option<f64>,
+) -> Result<(), String> {
+    ensure_window(&window)?;
+    {
+        let mut inner = lock(&host)?;
+        match action.as_str() {
+            "hide" => inner.dock.visible = false,
+            "toggle_maximize" => inner.dock.maximized = !inner.dock.maximized,
+            "resize" => {
+                let h = height
+                    .filter(|h| h.is_finite())
+                    .ok_or("Geçersiz panel yüksekliği")?;
+                inner.dock.height = h.clamp(100.0, 4000.0);
+                inner.dock.maximized = false;
+            }
+            _ => return Err("Bilinmeyen panel işlemi".into()),
+        }
+    }
+    layout(window.app_handle(), &host).map_err(error)?;
+    if action == "hide"
+        && let Some(main) = window.app_handle().get_webview(MAIN)
+    {
+        main.set_focus().map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -328,7 +437,7 @@ fn claude_program() -> Result<PathBuf> {
 
 #[tauri::command]
 pub fn terminal_snapshot(
-    window: WebviewWindow,
+    window: Webview,
     host: State<'_, TerminalHost>,
 ) -> Result<Snapshot, String> {
     ensure_window(&window)?;
@@ -336,6 +445,7 @@ pub fn terminal_snapshot(
     Ok(Snapshot {
         pending: inner.pending.clone(),
         error: inner.error.clone(),
+        dock: inner.dock,
         tabs: inner
             .tabs
             .values()
@@ -349,7 +459,7 @@ pub fn terminal_snapshot(
 
 #[tauri::command]
 pub fn terminal_start(
-    window: WebviewWindow,
+    window: Webview,
     host: State<'_, TerminalHost>,
     session_id: String,
     cols: u16,
@@ -394,7 +504,7 @@ pub fn terminal_start(
 
 #[tauri::command]
 pub fn terminal_read(
-    window: WebviewWindow,
+    window: Webview,
     host: State<'_, TerminalHost>,
     session_id: String,
 ) -> Result<Output, String> {
@@ -408,7 +518,7 @@ pub fn terminal_read(
 
 #[tauri::command]
 pub fn terminal_write(
-    window: WebviewWindow,
+    window: Webview,
     host: State<'_, TerminalHost>,
     session_id: String,
     data: String,
@@ -430,7 +540,7 @@ pub fn terminal_write(
 
 #[tauri::command]
 pub fn terminal_resize(
-    window: WebviewWindow,
+    window: Webview,
     host: State<'_, TerminalHost>,
     session_id: String,
     cols: u16,
@@ -447,7 +557,7 @@ pub fn terminal_resize(
 
 #[tauri::command]
 pub fn terminal_close(
-    window: WebviewWindow,
+    window: Webview,
     host: State<'_, TerminalHost>,
     session_id: String,
 ) -> Result<(), String> {
@@ -486,6 +596,23 @@ mod tests {
         assert!(!asset_url(
             &Url::parse("http://127.0.0.1:7878/terminal.html").unwrap()
         ));
+    }
+    #[test]
+    fn dock_geometry_is_bounded_and_restores_height() {
+        let mut dock = DockState::default();
+        assert_eq!(dock.split_height(880.0), 0.0);
+        dock.visible = true;
+        assert_eq!(dock.split_height(880.0), 340.0);
+        dock.height = 900.0;
+        assert_eq!(dock.split_height(560.0), 410.0);
+        dock.maximized = true;
+        assert_eq!(dock.split_height(560.0), 560.0);
+        dock.visible = false;
+        assert_eq!(dock.split_height(560.0), 0.0);
+        dock.visible = true;
+        dock.maximized = false;
+        assert_eq!(dock.split_height(560.0), 410.0);
+        assert!(dock.split_height(50.0) < 50.0);
     }
     #[test]
     fn background_output_is_bounded_without_blocking() {

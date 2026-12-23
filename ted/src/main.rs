@@ -889,8 +889,15 @@ struct DesktopInvocation {
 }
 
 fn main() -> Result<()> {
+    let first = std::env::args_os().nth(1);
+    if first.as_ref().is_none_or(|arg| arg == "desktop") {
+        // Detach before loading configuration or starting the daemon. The
+        // CLI remains a console executable; a double-click may show a brief
+        // OS-created window before Rust reaches this point.
+        desktop::detach_own_console();
+    }
     ted::errlog::install_panic_hook();
-    let result = match std::env::args_os().nth(1) {
+    let result = match first {
         // Double-click: do not even build the full Clap command tree.
         None => desktop::run(None, PathBuf::from("."), false, false, false),
         Some(first) if first == "desktop" => {

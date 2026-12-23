@@ -22,7 +22,7 @@ saphyr = "0.4"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 sha2 = "0.10"
 fs2 = "0.4"
-tauri = { version = "2", features = ["custom-protocol", "tray-icon"] }
+tauri = { version = "2", features = ["custom-protocol", "tray-icon", "unstable"] }
 portable-pty = "0.9.0"
 
 [build-dependencies]

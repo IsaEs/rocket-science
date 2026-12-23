@@ -6,11 +6,18 @@
 <link rel="stylesheet" href="vendor/xterm.css"><link rel="stylesheet" href="terminal.css">
 </head>
 <body>
-<header><div><strong>TED</strong><span class="badge">CLAUDE CODE</span></div><span class="muted">Yerel çalışma terminali · Oturum geçmişi Claude'da kalır</span></header>
+<div id="dock-resize" role="separator" aria-orientation="horizontal" tabindex="0" title="Boyutu sürükleyin veya yukarı/aşağı ok tuşlarını kullanın" aria-label="Terminal panelinin boyutunu değiştir"></div>
+<header>
+  <span class="label">TERMİNAL <span class="badge">CLAUDE CODE</span></span>
+  <nav id="tabs" role="tablist" aria-label="Açık terminaller"></nav>
+  <div class="tools">
+    <button id="maximize" class="icon" aria-label="Terminal panelini büyüt" title="Terminal panelini büyüt">⛶</button>
+    <button id="hide" class="icon" aria-label="Terminal panelini gizle" title="Paneli gizle; çalışan terminaller açık kalır">⌄</button>
+  </div>
+</header>
 <section id="pending" hidden><div><b id="issue"></b><div id="cwd" class="muted"></div><div id="uuid" class="mono"></div><div class="muted">Aynı oturum başka bir Claude terminalinde açıksa önce oradan çıkın.</div></div><button id="start">Oturumu devam ettir</button></section>
-<nav id="tabs" aria-label="Açık terminaller"></nav>
 <div id="empty">Bir Jira işindeki <b>Devam et</b> düğmesiyle oturum seçin.</div>
 <main id="panes"></main>
-<footer><span id="message" role="status">Terminal yalnızca TED masaüstünde çalışır.</span><button id="close" disabled>Aktif terminali kapat</button></footer>
+<footer><span id="message" role="status">Yerel terminal · Claude geçmişi korunur.</span><button id="close" disabled>Aktif terminali kapat</button></footer>
 <script src="vendor/xterm.js"></script><script src="vendor/addon-fit.js"></script><script src="terminal.js"></script>
 </body></html>

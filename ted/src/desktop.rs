@@ -15,14 +15,15 @@ use std::{
     time::Duration,
 };
 use tauri::{
-    AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+    AppHandle, LogicalPosition, LogicalSize, Manager, RunEvent, Url, WebviewUrl, Window,
+    WindowEvent,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    webview::NewWindowResponse,
+    webview::{NewWindowResponse, WebviewBuilder},
 };
 use ted::daemon::{self, Exit, Options};
 
-const WINDOW: &str = "ted-main";
+const WINDOW: &str = crate::desktop_terminal::PARENT;
 const SHOW: &str = "show";
 const QUIT: &str = "quit";
 
@@ -82,7 +83,7 @@ fn open_external(url: &Url) {
 }
 
 fn show(app: &AppHandle, hidden: &AtomicBool) {
-    let Some(window) = app.get_webview_window(WINDOW) else {
+    let Some(window) = app.get_window(WINDOW) else {
         eprintln!("TED desktop: main window missing on reopen");
         return;
     };
@@ -124,18 +125,29 @@ fn show(app: &AppHandle, hidden: &AtomicBool) {
 
 /// Match Pist: detach only a console created for the desktop itself, never
 /// a caller's terminal or the CLI paths used by scripts.
-fn detach_own_console() {
+pub fn detach_own_console() {
     #[cfg(windows)]
     {
         #[link(name = "kernel32")]
         unsafe extern "system" {
             fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
             fn FreeConsole() -> i32;
+            fn GetConsoleWindow() -> *mut std::ffi::c_void;
+        }
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn ShowWindow(hwnd: *mut std::ffi::c_void, command: i32) -> i32;
         }
         let mut list = [0u32; 2];
         // The buffer is valid for the two process IDs requested.
         unsafe {
             if GetConsoleProcessList(list.as_mut_ptr(), 2) == 1 {
+                // Hide the console Explorer allocated to our console-subsystem
+                // binary before detaching. Never hide a caller's shared shell.
+                let hwnd = GetConsoleWindow();
+                if !hwnd.is_null() {
+                    ShowWindow(hwnd, 0); // SW_HIDE
+                }
                 FreeConsole();
             }
         }
@@ -282,17 +294,17 @@ fn run_gui(
             crate::desktop_terminal::terminal_write,
             crate::desktop_terminal::terminal_resize,
             crate::desktop_terminal::terminal_close,
+            crate::desktop_terminal::terminal_dock,
         ])
         .build(tauri::generate_context!())?;
     let terminal_app = app.handle().clone();
+    let worker_host = terminal_host.clone();
     let terminal_stopped = Arc::new(AtomicBool::new(false));
     let stop_terminal = Arc::clone(&terminal_stopped);
     let (terminal_tx, terminal_rx) = mpsc::sync_channel(8);
-    // WebView2 disallows recursively creating a controller inside a navigation
-    // callback. Wry executes run_on_main_thread immediately on that thread, so
-    // it is NOT a deferral. Hand off to a single external worker: the callback
-    // returns/cancels navigation first, and Tauri marshals window creation back
-    // onto the event loop. Serial requests also prevent duplicate windows.
+    // Precreate both webviews outside navigation callbacks. Dispatch selection
+    // to a serialized worker to avoid reentrant WebView2 calls and filesystem
+    // reads inside navigation handlers.
     thread::spawn(move || {
         while !stop_terminal.load(Ordering::SeqCst) {
             match terminal_rx.recv_timeout(Duration::from_millis(250)) {
@@ -301,7 +313,7 @@ fn run_gui(
                         break;
                     }
                     if let Err(e) =
-                        crate::desktop_terminal::open(&terminal_app, &terminal_host, selection)
+                        crate::desktop_terminal::open(&terminal_app, &worker_host, selection)
                     {
                         eprintln!("TED terminal: {e}");
                     }
@@ -311,11 +323,17 @@ fn run_gui(
             }
         }
     });
-    let window = WebviewWindowBuilder::new(&app, WINDOW, WebviewUrl::External(url))
+    let window = Window::builder(&app, WINDOW)
         .title("TED · Rocket Science")
         .inner_size(1420.0, 880.0)
         .min_inner_size(840.0, 560.0)
-        .visible(!hidden.load(Ordering::SeqCst))
+        // Avoid flicker while laying out the two child webviews.
+        .visible(false)
+        .build()?;
+    let size = window
+        .inner_size()?
+        .to_logical::<f64>(window.scale_factor()?);
+    let dashboard = WebviewBuilder::new(crate::desktop_terminal::MAIN, WebviewUrl::External(url))
         .initialization_script("window.__TED_DESKTOP__ = true;")
         .on_navigation(move |url| {
             if let Some(selection) = crate::desktop_terminal::selection_url(url, port) {
@@ -337,8 +355,31 @@ fn run_gui(
                 open_external(&url);
             }
             NewWindowResponse::Deny
-        })
-        .build()?;
+        });
+    window.add_child(
+        dashboard,
+        LogicalPosition::new(0.0, 0.0),
+        LogicalSize::new(size.width, size.height),
+    )?;
+    let terminal = window.add_child(
+        crate::desktop_terminal::builder(),
+        LogicalPosition::new(0.0, size.height - 1.0),
+        LogicalSize::new(size.width, 1.0),
+    )?;
+    terminal.hide()?;
+    if !hidden.load(Ordering::SeqCst) {
+        window.show()?;
+    }
+    let layout_app = app.handle().clone();
+    window.on_window_event(move |event| {
+        if matches!(
+            event,
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
+        ) && let Err(error) = crate::desktop_terminal::layout(&layout_app, &terminal_host)
+        {
+            eprintln!("TED dock layout: {error}");
+        }
+    });
 
     let close_window = window.clone();
     let close_hidden = Arc::clone(&hidden);
@@ -416,15 +457,13 @@ fn run_gui(
             thread::sleep(Duration::from_millis(250));
         }
     });
-    detach_own_console();
     let exit = app.run_return(move |_, event| {
         if matches!(event, RunEvent::ExitRequested { .. }) && !worker_done.load(Ordering::SeqCst) {
             explicit_quit.store(true, Ordering::SeqCst);
         }
     });
     terminal_stopped.store(true, Ordering::SeqCst);
-    // A terminal window build dispatches back into the event loop; do not join
-    // that worker after the loop exits (which could block shutdown).
+    // Do not join a layout worker that may be dispatching to the closed UI loop.
     watch_stop.store(true, Ordering::SeqCst);
     // The watcher only schedules event-loop actions, so joining cannot wait
     // on the closed UI thread.
