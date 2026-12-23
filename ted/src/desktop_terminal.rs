@@ -192,6 +192,7 @@ impl Terminal {
 #[derive(Clone, Copy, Debug, Serialize)]
 struct DockState {
     visible: bool,
+    collapsed: bool,
     maximized: bool,
     detached: bool,
     transitioning: bool,
@@ -202,6 +203,7 @@ impl Default for DockState {
     fn default() -> Self {
         Self {
             visible: false,
+            collapsed: false,
             maximized: false,
             detached: false,
             transitioning: false,
@@ -214,7 +216,13 @@ impl DockState {
     /// Logical pixels, never allow the drag to collapse either pane. At small
     /// window heights use a proportional minimum instead of overflowing.
     fn split_height(self, total: f64) -> f64 {
-        if !self.visible || self.detached {
+        if self.detached {
+            return 0.0;
+        }
+        if self.collapsed {
+            return 32.0_f64.min(total * 0.5);
+        }
+        if !self.visible {
             return 0.0;
         }
         if self.maximized {
@@ -443,11 +451,14 @@ pub fn open(
             inner.pending = None;
         }
     }
-    host.inner
-        .lock()
-        .map_err(|_| anyhow::anyhow!("Terminal kilidi"))?
-        .dock
-        .visible = true;
+    {
+        let mut inner = host
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Terminal kilidi"))?;
+        inner.dock.visible = true;
+        inner.dock.collapsed = false;
+    }
     let app2 = app.clone();
     let host2 = host.clone();
     app.run_on_main_thread(move || {
@@ -502,6 +513,7 @@ fn move_dock(app: &tauri::AppHandle, host: &TerminalHost, detach: bool) -> Resul
             .map_err(|_| anyhow::anyhow!("Terminal kilidi"))?;
         inner.dock.detached = detach;
         inner.dock.visible = true;
+        inner.dock.collapsed = false;
         inner.dock.maximized = false;
     }
     layout(app, host)?;
@@ -588,8 +600,20 @@ pub fn terminal_dock(
             return Err("Ayrılmış terminalin boyutunu pencere kenarlarından değiştirin.".into());
         }
         match action.as_str() {
-            "hide" => inner.dock.visible = false,
-            "toggle_maximize" => inner.dock.maximized = !inner.dock.maximized,
+            "hide" => {
+                inner.dock.visible = false;
+                inner.dock.collapsed = true;
+            }
+            "restore" => {
+                inner.dock.visible = true;
+                inner.dock.collapsed = false;
+            }
+            "toggle_maximize" if !inner.dock.collapsed => {
+                inner.dock.maximized = !inner.dock.maximized;
+            }
+            "resize" | "toggle_maximize" if inner.dock.collapsed => {
+                return Ok(());
+            }
             "resize" => {
                 let h = height
                     .filter(|h| h.is_finite())
@@ -920,8 +944,11 @@ mod tests {
         dock.maximized = true;
         assert_eq!(dock.split_height(560.0), 560.0);
         dock.visible = false;
-        assert_eq!(dock.split_height(560.0), 0.0);
+        dock.collapsed = true;
+        assert_eq!(dock.split_height(560.0), 32.0);
+        assert_eq!(dock.split_height(40.0), 20.0);
         dock.visible = true;
+        dock.collapsed = false;
         dock.maximized = false;
         assert_eq!(dock.split_height(560.0), 410.0);
         assert!(dock.split_height(50.0) < 50.0);

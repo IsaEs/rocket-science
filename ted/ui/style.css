@@ -4,6 +4,8 @@
 body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.5 system-ui, sans-serif; }
 header { display: flex; gap: 16px; align-items: center; padding: 8px 16px; border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--bg); z-index: 1; }
 header nav { display: flex; gap: 4px; }
+header .settings-icon { display:inline-flex; align-items:center; justify-content:center; width:34px; height:34px; padding:0; flex:none; }
+header .settings-icon:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
 #status { margin-left: auto; color: var(--muted); font-size: 12px; }
 #badge { color: var(--warn); }
 button, input, select { font: inherit; color: inherit; }
@@ -418,7 +420,7 @@ button.icon-btn { padding: 2px 8px; font-size: 16px; line-height: 1; color: var(
 header nav {min-width:0;overflow-x:auto;scrollbar-width:thin;}
 header nav .tab {flex-shrink:0;white-space:nowrap;}
 #status {flex-shrink:0;}
-@media(max-width:900px){header{flex-wrap:wrap;gap:4px 12px}header nav{order:3;flex:1 1 100%;max-width:100%}#status{max-width:75%;overflow-wrap:anywhere;flex-shrink:1}.cf-head{flex-wrap:wrap}.cf-input{width:100%}}
+@media(max-width:900px){header{flex-wrap:wrap;gap:4px 12px}header nav{order:3;flex:1 1 100%;max-width:100%}#status{max-width:55%;overflow-wrap:anywhere;flex-shrink:1}.cf-head{flex-wrap:wrap}.cf-input{width:100%}}
 /* Jira-centered workspace */
 #workspace-nav{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:8px 16px;border-bottom:1px solid var(--line);background:var(--bg)}
 #workspace-nav[hidden]{display:none}

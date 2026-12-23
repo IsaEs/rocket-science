@@ -13,10 +13,12 @@
     <button type="button" data-view="today" class="tab active">Günüm</button>
     <button type="button" data-view="issues" class="tab">İşler</button>
     <button type="button" data-view="services" class="tab">Servisler</button>
-    <button type="button" data-view="config" class="tab">Ayarlar</button>
   </nav>
-  <button type="button" id="desktop-terminal" hidden>Claude Terminal</button>
+  <button type="button" id="desktop-terminal" hidden>Terminal</button>
   <span id="status"></span><span id="badge" hidden>●</span>
+  <button type="button" data-view="config" class="tab settings-icon" aria-label="Ayarlar" title="Ayarlar">
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z"/><path d="m10 2-.5 2.6L7.7 5.7 5.2 4.8 3.2 8.2l2 1.8v2.1l-2 1.8 2 3.4 2.5-.9 1.8 1.1L10 20h4l.5-2.5 1.8-1.1 2.5.9 2-3.4-2-1.8V10l2-1.8-2-3.4-2.5.9-1.8-1.1L14 2z" transform="translate(0 1)"/></svg>
+  </button>
 </header>
 <nav id="workspace-nav" aria-label="Çalışma alanı bölümleri"></nav>
 <main id="view"></main>

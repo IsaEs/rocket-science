@@ -164,9 +164,17 @@ async function connect(target) {
     await terminal.eval("window.__TAURI__.core.invoke('terminal_dock',{action:'resize',height:250})");
     await wait(async()=>Math.abs(await terminal.eval("innerHeight")-250)<=4,"resize dock");
     await terminal.eval("document.getElementById('hide').click(); true");
-    await wait(async()=>Math.abs(await main.eval("innerHeight")-fullHeight)<=4,"hide expands dashboard");
+    await wait(async()=>Math.abs(await main.eval("innerHeight")-(fullHeight-32))<=4,"collapse expands dashboard except status bar");
+    await wait(async()=>Math.abs(await terminal.eval("innerHeight")-32)<=4,"thin native terminal bar");
+    await wait(()=>terminal.eval("!document.getElementById('collapsed-bar').hidden && getComputedStyle(document.getElementById('panes')).display==='none'"),"collapsed bar visible, terminal panes hidden");
+    assert.equal(await terminal.eval("document.getElementById('collapsed-count').textContent"),"2 çalışan oturum");
+    await terminal.eval("document.getElementById('collapsed-bar').click(); true");
+    await wait(async()=>Math.abs(await terminal.eval("innerHeight")-250)<=4,"bar restores retained dock height");
+    await wait(()=>terminal.eval("document.getElementById('collapsed-bar').hidden"),"full dock controls restored");
+    await terminal.eval("document.getElementById('hide').click(); true");
+    await wait(async()=>Math.abs(await terminal.eval("innerHeight")-32)<=4,"second collapse");
     await main.eval("location.href="+JSON.stringify(origin+"/__ted_terminal")+"; true");
-    await wait(async()=>Math.abs(await terminal.eval("innerHeight")-250)<=4,"reopen retains dock height");
+    await wait(async()=>Math.abs(await terminal.eval("innerHeight")-250)<=4,"header button restores retained dock height");
     await wait(async()=>await main.eval("innerHeight")<fullHeight-100,"reopened dock shrinks dashboard");
     assert.equal(await terminal.eval("document.querySelectorAll('#tabs button').length"),2,"hide/reopen preserves both live tabs");
     // Detach and re-dock the *same* webview while two PTYs are still alive
