@@ -15,12 +15,15 @@ const PALETTE: [&str; 8] = [
     "#0969da", "#8250df", "#1a7f37", "#bf8700", "#cf222e", "#0a7ea4", "#bc4c00", "#57606a",
 ];
 const STREAM_PARALLELISM: usize = 4;
+/// Longest relative range a trace search may cover (60 days).
+pub const MAX_RANGE_SECONDS: u32 = 60 * 86400;
 
 #[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct SearchRequest {
     pub value: String,
-    /// A configured search field; empty sends `value` as a raw Graylog query.
+    /// A configured search field; empty ("All") searches every field: a single
+    /// word (an id) is sent quoted, anything else as a raw Graylog query.
     pub field: String,
     /// A configured environment name; empty uses radar's default Graylog.
     pub environment: String,
@@ -100,14 +103,32 @@ pub fn valid_token(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
-/// Builds the Graylog query: `field:"value"` for a configured field, the raw
-/// value otherwise.
+/// True when an "All" search value is a single word with no Graylog query
+/// syntax (field, quote, wildcard, grouping, fuzzy, boost or escape), e.g. a
+/// UUID. Graylog splits an unquoted UUID at its hyphens and matches any of the
+/// pieces, so such a value is searched as an exact phrase instead.
+fn is_plain_word(value: &str) -> bool {
+    !value.chars().any(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                ':' | '"' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '~' | '^' | '\\'
+            )
+    })
+}
+
+/// Builds the Graylog query: `field:"value"` for a configured field. With no
+/// field ("All"), a single word is sent quoted (`"value"`) so only that exact
+/// value matches; anything else is sent as the raw Graylog query.
 pub fn build_query(cfg: &TraceConfig, field: &str, value: &str) -> Result<String> {
     let value = value.trim();
     if value.is_empty() || value.len() > 2000 || value.contains(['\n', '\r']) {
         bail!("Aranacak değer tek satır olmalı (en fazla 2000 karakter)");
     }
     if field.is_empty() {
+        if is_plain_word(value) {
+            return Ok(format!("\"{value}\""));
+        }
         return Ok(value.to_string());
     }
     if !cfg.search_fields.iter().any(|f| f.field == field) {
@@ -280,8 +301,8 @@ pub async fn search(
 ) -> Result<SearchResult> {
     let query = build_query(cfg, &request.field, &request.value)?;
     let range_seconds = request.range_seconds.unwrap_or(cfg.range_seconds);
-    if !(60..=30 * 86400).contains(&range_seconds) {
-        bail!("Zaman aralığı 1 dakika ile 30 gün arasında olmalı");
+    if !(60..=MAX_RANGE_SECONDS).contains(&range_seconds) {
+        bail!("Zaman aralığı 1 dakika ile 60 gün arasında olmalı");
     }
     let graylog_environment = if request.environment.is_empty() {
         String::new()
@@ -420,7 +441,7 @@ mod tests {
     #[test]
     fn query_quotes_configured_fields_and_rejects_unknown() {
         let c = cfg();
-        assert_eq!(build_query(&c, "", " abc ").unwrap(), "abc");
+        assert_eq!(build_query(&c, "", " abc ").unwrap(), "\"abc\"");
         assert_eq!(
             build_query(&c, "correlationId", r#"a"b\c"#).unwrap(),
             r#"correlationId:"a\"b\\c""#
@@ -428,6 +449,28 @@ mod tests {
         assert!(build_query(&c, "secret", "x").is_err());
         assert!(build_query(&c, "", "a\nb").is_err());
         assert!(build_query(&c, "", "  ").is_err());
+    }
+
+    #[test]
+    fn all_mode_quotes_a_single_word_and_keeps_queries_raw() {
+        let c = cfg();
+        let uuid = "3f2b8c1e-9a4d-4e6b-8c2f-1d0e5a7b9c3d";
+        assert_eq!(build_query(&c, "", uuid).unwrap(), format!("\"{uuid}\""));
+        assert_eq!(
+            build_query(&c, "", " TRX-42.a_b ").unwrap(),
+            "\"TRX-42.a_b\""
+        );
+        for raw in [
+            "trxId:abc",
+            "\"already quoted\"",
+            "abc*",
+            "foo bar",
+            "level:3 AND app:x",
+            "(a OR b)",
+            r"a\-b",
+        ] {
+            assert_eq!(build_query(&c, "", raw).unwrap(), raw, "{raw}");
+        }
     }
 
     #[test]

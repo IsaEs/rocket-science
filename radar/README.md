@@ -94,6 +94,7 @@ radar confluence update-page 4242 --storage-file page.xml
 
 # Confluence yerel aynası (markdown; ajanlar dosyayla çalışır)
 radar confluence pull 4242 --mirror ~/confluence-mirror      # sayfa + alt ağaç
+radar confluence sync --mirror ~/confluence-mirror           # tüm kaynakları yenile; taşınanı izler, sileneni _stale/ altına alır
 radar confluence status --mirror ~/confluence-mirror --remote
 radar confluence find "timeout" --mirror ~/confluence-mirror
 radar confluence push 4242 --mirror ~/confluence-mirror --dry-run

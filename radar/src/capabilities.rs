@@ -30,6 +30,7 @@ const READ: &[&str] = &[
     "confluence spaces",
     "confluence space",
     "confluence pull",
+    "confluence sync",
     "confluence status",
     "confluence find",
     "confluence graph build",

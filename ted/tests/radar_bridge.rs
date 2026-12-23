@@ -918,6 +918,26 @@ async fn trace_search_merges_streams_dedupes_and_reports_failed_stream() {
         ..SearchRequest::default()
     };
     assert!(trace::search(&bridge, &trace_cfg, &only_bad).await.is_err());
+
+    // "All" (no field): a UUID goes to Graylog quoted, over up to 60 days.
+    let uuid = "3f2b8c1e-9a4d-4e6b-8c2f-1d0e5a7b9c3d";
+    let all = SearchRequest {
+        value: uuid.into(),
+        environment: "Test".into(),
+        streams: vec!["s1".into()],
+        range_seconds: Some(60 * 86400),
+        ..SearchRequest::default()
+    };
+    let result = trace::search(&bridge, &trace_cfg, &all).await.unwrap();
+    assert_eq!(result.query, format!("\"{uuid}\""));
+    let args = std::fs::read_to_string(cwd.path().join("graylog-args")).unwrap();
+    assert!(args.contains(&format!("--query=\"{uuid}\"")), "{args}");
+    assert!(args.contains("--range 5184000 --limit 300"), "{args}");
+    let too_long = SearchRequest {
+        range_seconds: Some(60 * 86400 + 1),
+        ..all
+    };
+    assert!(trace::search(&bridge, &trace_cfg, &too_long).await.is_err());
 }
 
 #[tokio::test]

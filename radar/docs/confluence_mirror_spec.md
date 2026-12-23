@@ -1,6 +1,6 @@
 # Confluence yerel aynası ve wiki katmanı
 
-Durum: Faz 1 (ayna, PR #31), Faz 2 (graf) ve Faz 3 (wiki) uygulandı. Eski ayna taşıma (`migrate`) ve süslemeli tablo desteği eklendi.
+Durum: Faz 1 (ayna, PR #31), Faz 2 (graf) ve Faz 3 (wiki) uygulandı. Eski ayna taşıma (`migrate`) ve süslemeli tablo desteği eklendi. Toplu yenileme (`sync`), taşınan sayfaları izleme ve silinenleri `_stale/` altına alma eklendi.
 
 ## Hedef
 
@@ -47,13 +47,25 @@ Bir blok yalnızca "gidiş-dönüş" testini geçerse markdown olur: XHTML → m
 | Komut | Ne yapar |
 |---|---|
 | `radar confluence pull <id> --out <klasör>` | Sayfayı ve alt ağacını çeker (`--no-children`, `--depth N`). Yerelde değiştirilmiş sayfanın üstüne yazmaz (`--overwrite-dirty` ile yazar). |
-| `radar confluence status [klasör]` | Yerel değişiklik olan sayfalar. `--remote` uzak sürüm farkını da gösterir. |
+| `radar confluence sync` | `.radar-mirror` içindeki tüm kaynakları sırayla alt ağaçlarıyla çeker (`--depth N`, `--overwrite-dirty`). Bir kaynağın hatası diğerlerini durdurmaz; rapor yine yazılır ve çıkış kodu 2 olur. |
+| `radar confluence status [klasör]` | Yerel değişiklik olan sayfalar ve `_stale/` altındaki sayfa sayısı. `--remote` uzak sürüm farkını da gösterir. |
 | `radar confluence find <terim> [klasör]` | Aynada büyük/küçük harf duyarsız arama. |
 | `radar confluence push <id veya klasör> [--dry-run]` | page.md'den XHTML üretir. Uzak sürüm aynadaki sürümden farklıysa durur (`--force` ile aşılır). Silinen işaretçi varsa `--allow-removals` ister. Başarıdan sonra baseline yenilenir. |
 
 Ayna klasörü: `--out`, yoksa `RADAR_MIRROR_DIR`. Bilinçli olarak varsayılan yol yok.
 
-Faz 1'de olmayanlar: ek/resim indirme, taşıma (move), yeni sayfa oluşturma, Confluence'ta silinen sayfaları `_stale` altına alma. Bunlar sonraki küçük adımlar.
+Faz 1'de olmayanlar: ek/resim indirme, push ile taşıma (move) ve yeni sayfa oluşturma. Bunlar sonraki küçük adımlar.
+
+## Taşınan, yeniden adlandırılan ve silinen sayfalar
+
+Alt ağaçla yapılan her `pull` (ve `sync`) aynayı Confluence ağacına uydurur:
+
+- **Taşınan ya da adı değişen sayfa:** klasörü alt klasörleriyle birlikte yeni yerine (yeni üst sayfanın klasörü + yeni başlığın slugı) taşınır. Aynı üst altında aynı başlıkla duran sayfa yerinde kalır, çakışma son eki (`-<id>`) korunur. Hedef doluysa `-<id>` eklenir. Yerel değişiklik taşımada kaybolmaz. Raporda `moved: [{id, from, to}]`.
+- **Kök sayfa** klasörü yeniden adlandırılmaz; kaynağın klasör adı sabittir.
+- **Bu çekimde görülmeyen sayfalar:** kökün altında olup ağaçta çıkmayan her sayfa tek tek Confluence'a sorulur. 404 ya da `trashed` ise silinmiş sayılır; kökün dışına ve aynadaki hiçbir kaynağın altına taşınmışsa `moved_out` sayılır. İkisinde de klasör silinmez, `_stale/<eski yol>` altına taşınır ve içine `stale.json` (id, başlık, eski yol, neden, yerel değişiklik var mı) yazılır. Raporda `stale: [{id, from, to, reason, dirty}]`.
+- Derinlik sınırı yüzünden görülmeyen ama hâlâ kökün altında olan sayfalar ve aynadaki başka bir kaynağın altına taşınan sayfalar yerinde kalır; o kaynağın çekimi onları yerine koyar.
+- `--no-children` ile çekimde bu denetim yapılmaz.
+- `_stale/` altı sayfa listesine, aramaya, grafa ve push'a girmez. Wiki notları kaynaklarını yol değil sayfa kimliğiyle tuttuğu için klasör taşıma notları bozmaz; silinen kaynak `wiki lint`'te görünür.
 
 ## Faz 2: graf (deterministik, yapay zekasız)
 
