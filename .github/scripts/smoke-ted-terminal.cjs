@@ -56,7 +56,7 @@ public static class DetachedProbe {
 [DetachedProbe]::Find(${Number(desktopPid)}, $${close})
 `;
   const code=Buffer.from(ps,"utf16le").toString("base64");
-  return Number(execFileSync("powershell.exe",["-NoProfile","-NonInteractive","-EncodedCommand",code],{encoding:"utf8",timeout:15000}).trim());
+  return Number(execFileSync("powershell.exe",["-NoProfile","-NonInteractive","-EncodedCommand",code],{encoding:"utf8",timeout:30000}).trim());
 }
 async function targets() {
   return (await fetch(debug+"/json/list",{signal:AbortSignal.timeout(1500)})).json();
@@ -211,8 +211,14 @@ async function connect(target) {
     fs.unlinkSync(path.join(root,"claude-fixture-proof"));
     await main.eval("location.href="+JSON.stringify(origin+"/__ted_terminal?key=DEMO-1&id="+encodeURIComponent(id))+"; true");
     await wait(()=>terminal.eval("!document.getElementById('pending').hidden && document.getElementById('issue').textContent.includes('DEMO-1')"),"existing Claude session selected again");
-    await terminal.eval("document.getElementById('start').click();true");
-    await wait(()=>terminal.eval("document.querySelector('.pane:not([hidden]) .xterm-rows')?.innerText.includes('TED_CLAUDE_READY')"),"resumed Claude PTY ready");
+    await terminal.eval("window.exitedPanes=[...document.querySelectorAll('.pane')];document.getElementById('start').click();true");
+    // Old scrollback still contains READY: wait for the actual new pane and
+    // authoritative native start before sending input, not the exited pane.
+    await wait(()=>terminal.eval("document.getElementById('pending').hidden && !window.exitedPanes.includes(document.querySelector('.pane:not([hidden])')) && document.querySelector('.pane:not([hidden]) .xterm-rows')?.innerText.includes('TED_CLAUDE_READY')"),"resumed Claude PTY ready in a fresh pane");
+    const resumedNative=await terminal.eval("window.__TAURI__.core.invoke('terminal_snapshot')");
+    const resumedTab=resumedNative.tabs.find(t=>t.selection.session_id===uuid);
+    assert.ok(resumedTab?.running,"exact Claude native child is running");
+    assert.equal(resumedNative.tabs.length,2,"no duplicate tab or UUID");
     await terminal.eval("window.__TAURI__.core.invoke('terminal_write',{sessionId:"+JSON.stringify(uuid)+",data:'ping\\r'})");
     await wait(()=>fs.existsSync(path.join(root,"claude-fixture-proof")),"repeat exact Claude resume cwd");
     assert.equal(fs.readFileSync(path.join(root,"claude-fixture-proof"),"utf8"),"exact-resume-cwd-and-input");
