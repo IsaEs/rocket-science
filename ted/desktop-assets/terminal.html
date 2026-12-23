@@ -17,7 +17,8 @@
   </div>
 </header>
 <section id="pending" hidden><div><b id="issue"></b><div id="cwd" class="muted"></div><div id="uuid" class="mono"></div><div class="muted">Aynı oturum başka bir Claude terminalinde açıksa önce oradan çıkın.</div></div><button id="start">Oturumu devam ettir</button></section>
-<div id="empty">Bir Jira işindeki <b>Devam et</b> düğmesiyle oturum seçin.</div>
+<details id="review-guide" hidden><summary>PR inceleme talimatı · TASK.md → yerel result.json</summary><div class="review-guide-body"><textarea id="review-prompt" readonly aria-label="Claude PR inceleme talimatı"></textarea><button id="review-copy">Talimatı kopyala</button></div></details>
+<div id="empty">Bir Jira işindeki <b>Devam et</b> veya PR taslağındaki <b>Claude’da incele</b> düğmesiyle oturum seçin.</div>
 <main id="panes"></main>
 <footer><span id="message" role="status">Yerel terminal · Claude geçmişi korunur.</span><button id="close" disabled>Aktif terminali kapat</button></footer>
 <script src="vendor/xterm.js"></script><script src="vendor/addon-fit.js"></script><script src="terminal.js"></script>

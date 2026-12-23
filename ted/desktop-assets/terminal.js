@@ -7,6 +7,17 @@ const tabs = new Map();
 let active = null, pending = null, polling = false, rendering = false;
 let maximized=false, detached=false, transitioning=false;
 function message(text){$("message").textContent=String(text);}
+function updateReviewGuide(){
+  const s=pending || tabs.get(active)?.selection;
+  const prompt=s?.kind==="review"?s.review_prompt:null;
+  $("review-guide").hidden=!prompt;
+  if(prompt && $("review-prompt").value!==prompt){$("review-prompt").value=prompt;$("review-guide").open=false;}
+}
+$("review-copy").addEventListener("click",async()=>{
+  const input=$("review-prompt");input.focus();input.select();
+  try{await navigator.clipboard.writeText(input.value);message("İnceleme talimatı kopyalandı; Claude terminaline yapıştırabilirsin.");}
+  catch{message("Talimat seçildi. Ctrl/Cmd+C ile kopyalayabilirsin.");}
+});
 function show(id){
   active=id;
   for(const [key,t] of tabs){
@@ -15,6 +26,7 @@ function show(id){
   }
   $("empty").hidden=!!id;
   $("close").disabled=!id;
+  updateReviewGuide();
   if(id && tabs.has(id)){
     const t=tabs.get(id);
     requestAnimationFrame(()=>{if(active!==id)return;if(t.pane.clientHeight>0){t.fit.fit(); t.term.focus(); resize(t);}});
@@ -68,7 +80,7 @@ async function snapshot(){
     if(s.error)message(s.error);
     $("pending").hidden=!pending;
     if(pending){
-      $("issue").textContent=pending.key+" · Claude Code";
+      $("issue").textContent=pending.key+(pending.kind==="review"?" · PR inceleme":" · Claude Code");
       $("cwd").textContent=pending.cwd;
       $("uuid").textContent=pending.session_id;
       $("start").textContent=tabs.has(pending.session_id)&&!tabs.get(pending.session_id).exited?"Açık terminale geç":pending.new_session?"Yeni Claude oturumunu başlat":"Oturumu devam ettir";
@@ -76,6 +88,7 @@ async function snapshot(){
     for(const tab of s.tabs)addTab(tab.selection);
     for(const id of [...tabs.keys()])if(!s.tabs.some(t=>t.selection.session_id===id))removeTab(id);
     if(!active&&tabs.size)show(tabs.keys().next().value);
+    updateReviewGuide();
   }catch(e){message(e);}finally{rendering=false;}
 }
 async function poll(){
@@ -89,7 +102,7 @@ async function poll(){
       if(out.exit_code!==null&&out.bytes.length===0){
         t.exited=true;t.button.textContent=t.selection.key+" · Bitti";
         t.term.writeln("\r\n[Claude kapandı · çıkış "+out.exit_code+". Oturum kaydı korunuyor.]");
-        if(active===id)message("Claude kapandı. Aynı Jira işi üzerinden yeniden devam edebilirsin.");
+        if(active===id)message("Claude kapandı. Aynı görev üzerinden yeniden devam edebilirsin.");
       }
     }
   }catch(e){message(e);}finally{polling=false;}

@@ -79,6 +79,16 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   page.on("dialog",d=>d.accept());
   await page.getByRole("button",{name:"Aktif terminali kapat"}).click();
   await page.waitForFunction(()=>window.fixture.tabs.length===1);
+  const review={key:"PR #7 · svc",id:"20261223-082100-svc-7",session_id:"fixture-review",cwd:"C:/state/review-tasks/20261223-082100-svc-7",new_session:true,kind:"review",review_prompt:"Read TASK.md. Write result.json; do not publish or approve."};
+  await page.evaluate(r=>window.fixture.pending=r,review);
+  await page.getByText("PR #7 · svc · PR inceleme",{exact:true}).waitFor();
+  await page.locator("#review-guide summary").click();
+  assert.equal(await page.getByRole("textbox",{name:"Claude PR inceleme talimatı"}).inputValue(),review.review_prompt);
+  assert.equal(await page.evaluate(()=>window.fixture.tabs.some(t=>t.session_id==="fixture-review")),false,"review selection alone does not start");
+  await page.getByRole("button",{name:"Yeni Claude oturumunu başlat"}).click();
+  await page.getByRole("button",{name:"PR #7 · svc · Claude"}).waitFor();
+  assert.equal(await page.evaluate(()=>window.fixture.tabs.some(t=>t.session_id==="fixture-review")),true);
+  assert.equal(await page.locator("#review-guide").isVisible(),true,"review prompt remains available");
   assert.deepEqual(errors,[]);
   console.log("Packaged Claude UI: two tabs, select, stdin, dock resize/maximize/hide, detach/redock preserves panes and pending, resume dedup, close PASS");
  }finally{await browser.close();}

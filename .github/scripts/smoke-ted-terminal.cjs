@@ -219,6 +219,60 @@ async function connect(target) {
     assert.equal(resumed.new_session,false);
     assert.deepEqual(resumed.args,["--resume",newUuid]);
     await runHandoff("--resume");
-    console.log("Actual WebView2 private dock IPC, same-window tabs, resize/maximize/hide, detach/re-dock and native close, exact Claude resume/cwd, Copilot handoff exact launch/resume, ConPTY round-trips and exit PASS");
+    // Use the real review prepare endpoint and generated local folder.
+    // The isolated fake Radar returns synthetic PR/diff data, never company data.
+    const reviewBase=origin+"/api/prs/DEMO/coupon-svc/42/drafts";
+    const prep=await fetch(reviewBase+"/task",{method:"POST",headers:{"X-Ted-Token":token,"Origin":origin}});
+    assert.ok(prep.ok,"review task preparation "+prep.status);
+    const task=await prep.json();
+    const reviewDir=task.dir;
+    assert.equal(path.basename(reviewDir),task.id);
+    const bindingFile=path.join(reviewDir,"claude-session.json");
+    assert.ok(fs.existsSync(path.join(reviewDir,"TASK.md")));
+    assert.ok(!fs.existsSync(bindingFile),"preparing review does not allocate or start Claude");
+    await main.eval("location.href="+JSON.stringify(origin+"/__ted_terminal?review="+encodeURIComponent(task.id))+"; true");
+    await wait(()=>terminal.eval("!document.getElementById('pending').hidden && document.getElementById('issue').textContent.includes('PR #42')"),"review-specific pending session");
+    const binding=JSON.parse(fs.readFileSync(bindingFile,"utf8"));
+    assert.equal(binding.run,task.id);assert.equal(binding.launched,false);
+    const reviewUuid=binding.uuid;
+    const pendingReview=await terminal.eval("window.__TAURI__.core.invoke('terminal_snapshot')");
+    assert.equal(pendingReview.pending.kind,"review");
+    assert.equal(pendingReview.pending.cwd,reviewDir);
+    assert.equal(pendingReview.pending.new_session,true);
+    assert.deepEqual(pendingReview.tabs,[]);
+    assert.match(pendingReview.pending.review_prompt,/TASK\.md.*result\.json/);
+    assert.ok(pendingReview.pending.review_prompt.includes("do not edit code, contact Bitbucket"));
+    fs.writeFileSync(path.join(reviewDir,"claude-fixture-root"),"fixture-review");
+    fs.writeFileSync(path.join(reviewDir,"expected-uuid"),reviewUuid);
+    const reviewProof=path.join(reviewDir,"claude-fixture-proof");
+    async function runReview(mode) {
+      fs.writeFileSync(path.join(reviewDir,"expected-mode"),mode);
+      if(fs.existsSync(reviewProof))fs.unlinkSync(reviewProof);
+      await terminal.eval("document.getElementById('start').click();true");
+      await wait(()=>terminal.eval("document.querySelector('.pane:not([hidden]) .xterm-rows')?.innerText.includes('TED_CLAUDE_READY')"),"actual review Claude process ready");
+      assert.equal(JSON.parse(fs.readFileSync(bindingFile,"utf8")).uuid,reviewUuid);
+      assert.equal(JSON.parse(fs.readFileSync(bindingFile,"utf8")).launched,true);
+      await terminal.eval("window.__TAURI__.core.invoke('terminal_write',{sessionId:"+JSON.stringify(reviewUuid)+",data:'ping\\r'})");
+      await wait(()=>fs.existsSync(reviewProof),"review exact generated cwd and UUID");
+      await wait(()=>terminal.eval("document.getElementById('tabs')?.innerText.includes('Bitti')"),"review process exits");
+      await terminal.eval("window.__TAURI__.core.invoke('terminal_close',{sessionId:"+JSON.stringify(reviewUuid)+"})");
+      await wait(()=>terminal.eval("document.querySelectorAll('#tabs button').length===0"),"review terminal closed");
+    }
+    await runReview("--session-id");
+    const tedBin=path.join(root,fs.readdirSync(root).find(name=>/^ted-smoke-.+\.exe$/i.test(name)));
+    const submit=execFileSync(tedBin,["review","--config",path.join(root,"ted.toml"),"submit",task.id],{cwd:reviewDir,encoding:"utf8",timeout:15000,windowsHide:true});
+    assert.match(submit,/draft\(s\) stored/);
+    const savedDrafts=await (await fetch(reviewBase,{headers:{"X-Ted-Token":token,"Origin":origin}})).json();
+    assert.equal(savedDrafts.drafts.length,1);
+    assert.equal(savedDrafts.drafts[0].text,"Synthetic local draft");
+    assert.equal(savedDrafts.drafts[0].published,false);
+    assert.ok(!fs.existsSync(path.join(root,"bb-write")),"never published or approved a review");
+    await main.eval("location.href="+JSON.stringify(origin+"/__ted_terminal?review="+encodeURIComponent(task.id))+"; true");
+    await wait(()=>terminal.eval("!document.getElementById('pending').hidden && document.getElementById('issue').textContent.includes('PR #42')"),"reopened same review task");
+    const reviewResumed=await terminal.eval("window.__TAURI__.core.invoke('terminal_snapshot')");
+    assert.equal(reviewResumed.pending.new_session,false);
+    assert.equal(reviewResumed.pending.session_id,reviewUuid);
+    await runReview("--resume");
+    console.log("Actual WebView2 private dock IPC, same-window tabs, resize/maximize/hide, detach/re-dock and native close, exact Claude resume/cwd, Copilot handoff exact launch/resume, local PR review exact UUID/cwd and draft submit, ConPTY round-trips and exit PASS");
   } finally { main.close();terminal?.close(); }
 })().catch(e=>{console.error(e);process.exitCode=1;});

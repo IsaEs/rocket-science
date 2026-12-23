@@ -4,7 +4,7 @@ fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     assert_eq!(args.len(), 2);
     let marker = std::fs::read_to_string("claude-fixture-root").unwrap();
-    if marker == "fixture-3" {
+    if marker == "fixture-3" || marker == "fixture-review" {
         let expected = std::fs::read_to_string("expected-uuid").unwrap();
         let mode = std::fs::read_to_string("expected-mode").unwrap();
         assert_eq!(
@@ -37,5 +37,14 @@ fn main() {
     io::stdin().read_line(&mut line).unwrap();
     assert_eq!(line.trim(), "ping");
     std::fs::write("claude-fixture-proof", "exact-resume-cwd-and-input").unwrap();
+    if marker == "fixture-review" && args[0] == "--session-id" {
+        let cwd = std::env::current_dir().unwrap();
+        let id = cwd.file_name().unwrap().to_str().unwrap();
+        assert!(std::fs::read_to_string("TASK.md")
+            .unwrap()
+            .starts_with(&format!("# PR review run {id}")));
+        assert!(std::path::Path::new("input.json").is_file());
+        std::fs::write("result.json",format!(r#"{{"version":1,"run":"{id}","drafts":[{{"severity":"Not","path":"src/main/resources/application.yml","line":2,"text":"Synthetic local draft"}}]}}"#)).unwrap();
+    }
     println!("TED_CLAUDE_DONE");
 }

@@ -248,6 +248,7 @@ pub fn run(
                 url,
                 port,
                 &state_dir,
+                &config,
                 Arc::clone(&hidden),
                 Arc::clone(&done),
                 Arc::clone(&explicit_quit),
@@ -280,12 +281,16 @@ fn run_gui(
     url: Url,
     port: u16,
     state_dir: &Path,
+    config_path: &Path,
     hidden: Arc<AtomicBool>,
     worker_done: Arc<AtomicBool>,
     explicit_quit: Arc<AtomicBool>,
 ) -> Result<()> {
-    let terminal_host =
-        crate::desktop_terminal::TerminalHost::new(state_dir.to_path_buf(), Arc::clone(&hidden));
+    let terminal_host = crate::desktop_terminal::TerminalHost::new(
+        state_dir.to_path_buf(),
+        config_path.to_path_buf(),
+        Arc::clone(&hidden),
+    );
     let app = tauri::Builder::default()
         .manage(terminal_host.clone())
         .invoke_handler(tauri::generate_handler![

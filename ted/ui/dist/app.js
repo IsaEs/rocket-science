@@ -3543,12 +3543,21 @@ async function drawDrafts(base, d, box) {
     const msg = h("div");
     const taskBox = h("div", { class: "small" });
     const showTask = (t) => {
-        if (!t)
+        if (!t) {
+            taskDir = "";
             return taskBox.replaceChildren();
+        }
         taskDir = t.dir;
-        taskButtons.replaceChildren(h("span", { class: "muted", textContent: "Bu görev klasörünü Claude üzerinden aç; TED yeni ajan başlatmaz." }));
+        if (window.__TED_DESKTOP__) {
+            const open = h("button", { type: "button", class: "primary", textContent: "Claude’da incele", title: "Bu görevin ayrı Claude oturumu terminal panelinde açılır; başlatmayı orada onayla." });
+            open.addEventListener("click", () => { window.location.href = "/__ted_terminal?review=" + encodeURIComponent(t.id); });
+            taskButtons.replaceChildren(open, h("span", { class: "muted", textContent: "Aynı göreve özel Claude oturumu; yorumlar yalnız yerel taslak olarak kaydedilir." }));
+        }
+        else {
+            taskButtons.replaceChildren(h("span", { class: "muted", textContent: "Claude oturumunu TED masaüstünden açabilir veya bu görev klasöründe harici ajan çalıştırabilirsin." }));
+        }
         const waiting = t.status === "waiting";
-        taskBox.replaceChildren(h("p", { class: waiting ? "warn" : "muted", textContent: waiting ? "Ajan sonucu bekleniyor. Harici ajan TASK.md'yi okuyup result.json yazar ve `ted review submit` çalıştırır." : `Son istek tamamlandı (${t.drafts} taslak).` }), h("p", { class: "mono", textContent: t.dir }), ...(waiting ? [h("p", { class: "mono", textContent: `ted review submit ${t.id}` })] : []), taskButtons, agentBox, ...t.last_errors.map((e) => h("p", { class: "error", textContent: e })));
+        taskBox.replaceChildren(h("p", { class: waiting ? "warn" : "muted", textContent: waiting ? "Ajan sonucu bekleniyor. Harici ajan TASK.md'yi okuyup result.json yazar ve `ted review submit` çalıştırır." : `Son istek tamamlandı (${t.drafts} taslak).` }), h("p", { class: "mono", textContent: t.dir }), ...(waiting ? [h("p", { class: "mono", textContent: `ted review --config <ted.toml> submit ${t.id}` })] : []), ...(t.head && t.head !== d.head ? [h("p", { class: "warn", textContent: "Bu inceleme görevi eski bir PR commit’ine ait; güncel inceleme için yeniden taslak iste." })] : []), taskButtons, agentBox, ...t.last_errors.map((e) => h("p", { class: "error", textContent: e })));
     };
     const agentBox = h("div");
     const showRun = (run) => agentBox.replaceChildren(agentRunView(run));

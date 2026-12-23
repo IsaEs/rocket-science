@@ -592,7 +592,11 @@ radar'ın `bb dashboard-prs` komutu gerekir. Ayarlar `[prs]` bölümündedir.
   eşleşmezse "bu hedefte çalışmaz" yazar ve Sonar'a istek atılmaz.
 - Diff: dosya listesi ve satır numaralı değişiklikler.
 - **Review taslağı**: "Taslak iste" ajan için görev dosyalarını yazar (bölüm 10);
-  TED yapay zekayı çağırmaz. Ajan sonucu `ted review submit` ile gönderince
+  TED model API'si çağırmaz. Masaüstünde **Claude’da incele** düğmesi tam bu göreve
+  ait Claude UUID'sini bağlar; alttaki/ayrılmış terminalde ayrıca başlatmayı onaylayın.
+  Terminaldeki PR inceleme talimatını kopyalayıp Claude'a yapıştırın; aynı görev
+  yeniden açılınca aynı UUID kullanılır. Ajan sonucu
+  `ted review --config <ted.toml> submit <run>` ile yerel taslak olarak gönderince
   "Yenile" taslakları gösterir. Taslaklar `<state_dir>/reviews/` altında
   saklanır ve düzenlenebilir. Yalnız seçilenler, onaydan sonra PR yorumu olarak
   yayınlanır. Satır diff'te varsa yorum o satıra, yoksa dosyaya/PR'a eklenir.

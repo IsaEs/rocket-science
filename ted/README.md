@@ -280,12 +280,24 @@ dönebilir; sonuç bir review veya otomatik onay değildir.
 Radar sayfalama sınırı ve eksik sayfa yanıtları nedeniyle PR değişikliklerinin
 ve aktivitelerin eksiksizliği bu aşamada doğrulanmaz.
 
-TED yapay zekayı çağırmaz ve bir ajan oturumu açmaz. Yapay zeka gerektiren işler
-dosya tabanlıdır: `ted review prepare <proje> <repo> <pr>` bir çalıştırma klasörüne
-`input.json` (PR ve satır numaralı diff) ile `TASK.md` yazar; harici ajan (Claude,
-Copilot, başka) `result.json` yazıp `ted review submit <run>` çalıştırır; TED sonucu
-diff'e karşı doğrular ve taslakları PR ekranına koyar. Bekleyen görevler:
-`ted agent tasks`.
+TED doğrudan bir model API'si çağırmaz. Yapay zekâ gerektiren işler dosya tabanlıdır:
+`ted review --config ted.toml prepare <proje> <repo> <pr>` bir çalışma klasörüne
+`input.json` (PR ve satır numaralı diff) ile `TASK.md` yazar. TED masaüstünde
+PR ekranında **Taslak iste → Claude’da incele → Yeni Claude oturumunu başlat**
+ile bu kesin review görevi için ayrı bir UUID'ye sahip yerel Claude Code
+oturumu alttaki veya ayrılmış terminalde açılır. Aynı görevi tekrar açmak
+aynı UUID ile devam eder; eski Jira/Copilot oturumlarına dokunulmaz.
+Terminaldeki **PR inceleme talimatı** açılır; kopyalayıp Claude’a yapıştırın.
+TED talimatı veya PR içeriğini otomatik olarak modele göndermez.
+Ajan yalnızca yerel `result.json` yazıp
+`ted review --config ted.toml submit <run>` çalıştırır (terminal talimatı
+gerçek yürütülebilir dosya ve config yolunu gösterir). TED sonucu diff'e
+karşı doğrular; taslaklar ancak insanın seçimi ve ayrı onayıyla Bitbucket'a
+yayınlanır. Yeni oturumun kaydı `review-tasks/<run>/claude-session.json`
+içinde UUID ve görev kimliği olarak korunur; sohbet Claude'da kalır.
+Bekleyen görevler: `ted agent tasks`. MCP `ted_review_session_info(id)` ve
+`ted_review_session_prepare(id, confirmed)` yalnız yerel bağlama bilgisini
+okur/hazırlar; Claude başlatmaz ve yayınlama yapmaz.
 
 `radar` komutu radar'ı shell kullanmadan `--json --fresh` ile başlatır;
 `--cwd` radar'ın kendi `settings.json` aramasını belirler. TED konfigürasyonu

@@ -146,7 +146,44 @@ fn tools() -> Vec<Value> {
         false,
     );
     entries.extend(workspace_tools());
+    entries.extend(review_session_tools());
     entries
+}
+fn review_session_tools() -> Vec<Value> {
+    vec![
+        json!({"name":"ted_review_session_info","description":"Read one exact generated PR review task and its local Claude binding. Never reads transcripts, calls Bitbucket, or starts Claude.",
+            "inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},
+            "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}),
+        json!({"name":"ted_review_session_prepare","description":"With explicit user approval, idempotently allocate the separate local Claude UUID for one exact generated review task. Does not launch Claude or publish anything; use TED desktop's explicit terminal start.",
+            "inputSchema":{"type":"object","properties":{"id":{"type":"string"},"confirmed":{"type":"boolean"}},"required":["id","confirmed"],"additionalProperties":false},
+            "annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":false}}),
+    ]
+}
+
+fn review_session_call(name: &str, args: Value, state_dir: &Path) -> Result<Value> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Info {
+        id: String,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Prepare {
+        id: String,
+        confirmed: bool,
+    }
+    let store = crate::review_task::Store::new(state_dir);
+    let info = match name {
+        "ted_review_session_info" => {
+            store.session_info(&serde_json::from_value::<Info>(args)?.id)?
+        }
+        "ted_review_session_prepare" => {
+            let req: Prepare = serde_json::from_value(args)?;
+            store.prepare_session(&req.id, req.confirmed)?
+        }
+        _ => bail!("Bilinmeyen TED inceleme oturumu aracı"),
+    };
+    Ok(serde_json::to_value(info)?)
 }
 fn workspace_tools() -> Vec<Value> {
     let strg = || json!({"type":"string"});
@@ -384,6 +421,9 @@ async fn handle(line: &str, config: &TedConfig, cwd: &Path, state_dir: &Path) ->
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             let result = async {
+                if name.starts_with("ted_review_session_") {
+                    return review_session_call(name, args, state_dir);
+                }
                 if name.starts_with("ted_workspace_") {
                     return crate::workspace::execute(
                         decode_workspace(name, args)?,
@@ -433,6 +473,51 @@ pub async fn run(config: &TedConfig, cwd: &Path, state_dir: &Path) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn review_session_tools_are_local_exact_and_confirmed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = "20261223-082100-svc-7";
+        let dir = tmp.path().join("review-tasks").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("state.json"),serde_json::to_vec(&json!({"id":id,"project":"DEMO","repo":"svc","pr":7,"head":"abc","status":"waiting","created_at":"now","dir":dir})).unwrap()).unwrap();
+        std::fs::write(dir.join("TASK.md"), format!("# PR review run {id}\n")).unwrap();
+        std::fs::write(
+            dir.join("input.json"),
+            r#"{"project":"DEMO","repo":"svc","pr":7,"head":"abc","files":[]}"#,
+        )
+        .unwrap();
+        assert!(review_session_call("ted_review_session_info",json!({"id":id}),tmp.path()).unwrap()["session"].is_null());
+        assert!(
+            review_session_call(
+                "ted_review_session_prepare",
+                json!({"id":id,"confirmed":false}),
+                tmp.path()
+            )
+            .is_err()
+        );
+        assert!(
+            review_session_call(
+                "ted_review_session_prepare",
+                json!({"id":id,"confirmed":true,"cwd":"other"}),
+                tmp.path()
+            )
+            .is_err()
+        );
+        let first = review_session_call(
+            "ted_review_session_prepare",
+            json!({"id":id,"confirmed":true}),
+            tmp.path(),
+        )
+        .unwrap();
+        let reopened =
+            review_session_call("ted_review_session_info", json!({"id":id}), tmp.path()).unwrap();
+        assert_eq!(first["session"], reopened["session"]);
+        assert_eq!(first["session"]["launched"], false);
+        assert!(
+            review_session_call("ted_review_session_launch", json!({"id":id}), tmp.path()).is_err()
+        );
+    }
+
     #[tokio::test]
     async fn analysis_json_rpc_stages_current_revision_without_jira() {
         let state = tempfile::tempdir().unwrap();
@@ -570,7 +655,7 @@ mod tests {
     }
     #[test]
     fn tools_are_typed_and_not_overridable() {
-        assert_eq!(tools().len(), 43);
+        assert_eq!(tools().len(), 45);
         assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());
         assert!(
             decode_workspace(

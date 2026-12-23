@@ -29,3 +29,10 @@ footer{padding:3px 8px 3px 13px;background:#161d28;border-top:1px solid #293445;
 footer button{font-size:11px;flex:none}
 #message{white-space:pre-wrap;overflow-wrap:anywhere;min-width:0;max-height:48px;overflow:auto}
 @media(max-width:640px){.badge{display:none}section{gap:6px}#start{font-size:11px;padding:4px}}
+
+#review-guide{background:#1b2635;border-bottom:1px solid #293445;padding:4px 12px;font-size:11px;flex:none}
+#review-guide[hidden]{display:none}
+#review-guide summary{cursor:pointer;color:#9cbddf;white-space:normal}
+.review-guide-body{display:flex;align-items:flex-start;gap:6px;padding:5px 0}
+.review-guide-body textarea{min-width:0;flex:1;height:58px;resize:vertical;max-height:95px;background:#11151d;color:#d9e1ed;border:1px solid #344760;border-radius:4px;font:11px system-ui,sans-serif;padding:5px}
+.review-guide-body button{flex:none}
