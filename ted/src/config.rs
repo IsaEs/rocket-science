@@ -296,8 +296,10 @@ impl Default for TraceConfig {
 impl TraceConfig {
     pub fn validate(&self) -> Result<()> {
         let field_ok = |f: &str| crate::trace::valid_field(f);
-        if !(60..=30 * 86400).contains(&self.range_seconds) || !(1..=300).contains(&self.limit) {
-            bail!("trace.range_seconds must be 60..2592000 and trace.limit 1..300");
+        if !(60..=crate::trace::MAX_RANGE_SECONDS).contains(&self.range_seconds)
+            || !(1..=300).contains(&self.limit)
+        {
+            bail!("trace.range_seconds must be 60..5184000 and trace.limit 1..300");
         }
         if self.group_by.is_empty() || self.message_fields.is_empty() {
             bail!("trace.group_by and trace.message_fields must not be empty");

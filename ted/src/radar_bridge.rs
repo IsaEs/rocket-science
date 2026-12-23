@@ -654,7 +654,9 @@ impl ReadRequest<'_> {
                 if query.trim().is_empty() || query.len() > 4000 || query.contains(['\n', '\r']) {
                     bail!("Graylog query must be a non-empty single line");
                 }
-                if !(1..=30 * 86400).contains(range_seconds) || !(1..=300).contains(limit) {
+                if !(1..=crate::trace::MAX_RANGE_SECONDS).contains(range_seconds)
+                    || !(1..=300).contains(limit)
+                {
                     bail!("Invalid Graylog range or limit");
                 }
                 let mut args = Vec::new();

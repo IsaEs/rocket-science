@@ -1894,7 +1894,9 @@ async function renderLive() {
         showError(body, error);
     }
 }
-const RANGES = [["15 dk", 900], ["1 saat", 3600], ["6 saat", 21600], ["24 saat", 86400], ["7 gün", 604800]];
+const RANGES = [["15 dk", 900], ["1 saat", 3600], ["6 saat", 21600], ["24 saat", 86400], ["7 gün", 604800], ["30 gün", 2592000], ["60 gün", 5184000]];
+// "All" (no field) searches an id across every field, so it looks back 60 days by default.
+const ALL_RANGE = 5184000;
 const RECENT_KEY = "ted-trace-recent";
 const trace = {
     config: null,
@@ -1969,7 +1971,7 @@ async function renderTrace() {
     if (!trace.config) {
         try {
             trace.config = await api("/trace/config");
-            trace.range = trace.config.range_seconds;
+            trace.range = trace.field === "" ? ALL_RANGE : trace.config.range_seconds;
             trace.env = trace.config.environments[0]?.name ?? "";
         }
         catch (error) {
@@ -1991,6 +1993,13 @@ async function renderTrace() {
     if (!RANGES.some(([, s]) => s === trace.range))
         range.prepend(h("option", { value: String(trace.range), textContent: `${Math.round(trace.range / 60)} dk` }));
     range.value = String(trace.range);
+    field.addEventListener("change", () => {
+        const next = field.value === "" ? ALL_RANGE : cfg.range_seconds;
+        if (!RANGES.some(([, s]) => s === next))
+            return;
+        range.value = String(next);
+        trace.range = next;
+    });
     const streams = h("details", { class: "streams" });
     const drawStreams = () => {
         const current = cfg.environments.find((e) => e.name === env.value)?.streams ?? [];

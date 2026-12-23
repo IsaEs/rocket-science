@@ -93,6 +93,7 @@ radar confluence update-page 4242 --storage-file page.xml
 
 # Confluence local mirror (markdown; agents work on files)
 radar confluence pull 4242 --mirror ~/confluence-mirror      # page + subtree
+radar confluence sync --mirror ~/confluence-mirror           # refresh every source; follows moves, retires deleted pages to _stale/
 radar confluence status --mirror ~/confluence-mirror --remote
 radar confluence find "timeout" --mirror ~/confluence-mirror
 radar confluence push 4242 --mirror ~/confluence-mirror --dry-run
