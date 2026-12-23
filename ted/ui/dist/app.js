@@ -1014,7 +1014,7 @@ function sessionCard(key, s, reload, analysisReady = true) {
         resume.disabled = true;
         try {
             const spec = await workspaceRequest({ action: "resume_info", key, id: s.id });
-            msg.replaceChildren(h("div", { class: "mono", textContent: spec.cwd || "Çalışma dizini bilinmiyor. Aynı ID'yi aşağıdan orijinal klasörle bağlayın." }), h("pre", { class: "code", textContent: [spec.program, ...spec.args].join(" ") }), ...(spec.initial_prompt ? [h("p", { class: "muted small", textContent: "İlk açılışta analiz görüşmesi otomatik başlayacak." })] : []));
+            msg.replaceChildren(h("div", { class: "mono", textContent: spec.cwd || "Çalışma dizini bilinmiyor. Aynı ID'yi aşağıdan orijinal klasörle bağlayın." }), h("pre", { class: "code", textContent: [spec.program, ...spec.args].join(" ") }), ...(spec.initial_prompt ? [h("p", { class: "muted small", textContent: "İlk açılış yönergesi: canlı sürüm başlangıç referansını doğrula." }), h("details", {}, h("summary", { textContent: "İlk açılış yönergesi (harici terminal için kopyalanabilir)" }), h("textarea", { readOnly: true, rows: 5, value: spec.initial_prompt, ariaLabel: "İlk açılış yönergesi" }))] : []));
             if (window.__TED_DESKTOP__ && spec.cwd) {
                 msg.append(h("p", { textContent: "TED terminal panelinden oturumu açın." }));
                 window.location.href = "/__ted_terminal?key=" + encodeURIComponent(key) + "&id=" + encodeURIComponent(s.id);
@@ -2005,12 +2005,12 @@ async function renderLive() {
         const newRef = h("input", { class: "grow ref", placeholder: "origin/release/…" });
         const add = h("button", { type: "button", textContent: "Ekle" });
         add.addEventListener("click", () => void save(newService.value.trim(), newRef.value.trim(), add));
-        body.replaceChildren(h("div", { class: "bar" }, h("span", { class: "muted grow", textContent: `pist ve radar ile ortak liste: ${live.path}` }), check && h("span", { class: "muted", textContent: `Son kontrol: ${check.checked_at.slice(0, 16).replace("T", " ")}` }), checkButton), rows.length === 0
+        body.replaceChildren(h("div", { class: "bar" }, h("span", { class: "muted grow", textContent: `pist ve radar ile ortak liste: ${live.path}` }), check && h("span", { class: "muted", textContent: `Son kontrol: ${check.checked_at.slice(0, 16).replace("T", " ")}` }), checkButton), h("p", { class: "muted small", textContent: "Yeni Jira işleri için ajanlar ilgili servisin buradaki tag/branch değerini başlangıç referansı olarak doğrular. Liste otomatik deploy kanıtı değildir; mevcut işlere dokunulmaz." }), rows.length === 0
             ? h("p", { class: "muted", textContent: "Liste boş." })
             : h("table", { class: "live" }, h("thead", {}, h("tr", {}, ...["Servis", "Tag / branch", "Güncellik", ""].map((t) => h("th", { textContent: t })))), h("tbody", {}, ...rows)), h("div", { class: "bar" }, newService, newRef, add), message);
     };
     try {
-        draw(await api("/live"));
+        draw(await api("/live?refresh=1"));
     }
     catch (error) {
         showError(body, error);
@@ -4236,8 +4236,8 @@ async function renderDay() {
 const navGroups = {
     today: [],
     issues: [["issues", "Jira işleri"], ["prs", "PR'lar"], ["worklog", "Worklog"], ["confluence", "Dokümanlar"], ["files", "Dosyalar"]],
-    services: [["deploy", "Deploy"], ["jenkins", "Jenkins"], ["compare", "Karşılaştır"], ["errors", "Hata Takibi"], ["pods", "Pod logları"], ["live", "Canlı sürümler"]],
-    config: [["config", "Ayarlar"], ["agents", "Eski çalışma kayıtları"]],
+    services: [["deploy", "Deploy"], ["jenkins", "Jenkins"], ["compare", "Karşılaştır"], ["errors", "Hata Takibi"], ["pods", "Pod logları"]],
+    config: [["config", "Ayarlar"], ["live", "Canlı sürümler"], ["agents", "Eski çalışma kayıtları"]],
 };
 function show(name) {
     if (name === "services")

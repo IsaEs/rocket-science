@@ -175,14 +175,17 @@ fn same_dir(original: &Path, candidate: &Path) -> bool {
 
 pub(crate) fn analysis_prompt(key: &str, revision: u64) -> String {
     format!(
-        "Bu TED Jira işi {key} için interaktif analiz görüşmesini şimdi başlat. Türkçe, kısa ve somut ilerle: önce mevcut Jira/yerel bağlamı özetle, sonra bana en önemli eksik gereksinimi sor ve cevabımı bekle. Formu benim doldurmamı bekleme. Her cevabımdan sonra iş kuralları, amaç, varsayımlar, ölçülebilir kabul kriterleri, açık sorular ve karar/riskleri birlikte netleştir; varsayımları gerçeklerden ayır, uydurma. TED MCP mevcut ve izinliyse ted_workspace_work_get ile yerel plan/notları, gerekli olduğunda ted_workspace_work_context ile Jira bağlamını oku; ted_workspace_analysis_get ile güncel revizyonu al ve her anlamlı değişiklikte ted_workspace_analysis_save (expected_revision) ile tüm yapılandırılmış taslağı güncelle. Diğer alanları koru, revizyon çakışırsa tekrar oku ve çözmek için bana sor. Şu anki TED revizyonu {revision}; önce güncel revizyonu kontrol et. MCP erişimi yoksa veya kurum politikası engelliyorsa bunu aşmaya çalışma; bana aynı altı alanın güncel metnini ver, TED formuna elle kaydedebilirim. Analiz aşamasında kod değişikliği, PR, deploy veya Jira geçişi yapma. Development'a ancak TED'de benim açık inceleme/onayımdan sonra geç."
+        "Bu TED Jira işi {key} için interaktif analiz görüşmesini şimdi başlat. Türkçe, kısa ve somut ilerle: önce mevcut Jira/yerel bağlamı özetle, sonra bana en önemli eksik gereksinimi sor ve cevabımı bekle. Formu benim doldurmamı bekleme. Her cevabımdan sonra iş kuralları, amaç, varsayımlar, ölçülebilir kabul kriterleri, açık sorular ve karar/riskleri birlikte netleştir; varsayımları gerçeklerden ayır, uydurma. TED MCP mevcut ve izinliyse ted_workspace_work_get ile yerel plan/notları, gerekli olduğunda ted_workspace_work_context ile Jira bağlamını oku; ted_workspace_analysis_get ile güncel revizyonu al ve her anlamlı değişiklikte ted_workspace_analysis_save (expected_revision) ile tüm yapılandırılmış taslağı güncelle. Diğer alanları koru, revizyon çakışırsa tekrar oku ve çözmek için bana sor. Şu anki TED revizyonu {revision}; önce güncel revizyonu kontrol et. {baseline} MCP erişimi yoksa veya kurum politikası engelliyorsa bunu aşmaya çalışma; bana aynı altı alanın güncel metnini ver, TED formuna elle kaydedebilirim. Analiz aşamasında kod değişikliği, PR, deploy veya Jira geçişi yapma. Development'a ancak TED'de benim açık inceleme/onayımdan sonra geç.",
+        baseline = crate::workspace::LIVE_BASELINE_RULE
     )
 }
 
 fn development_prompt(key: &str, approval: &AnalysisApproval) -> String {
     let mut prompt = format!(
-        "Jira işi {key} için TED'de onayladığım analiz r{} sürümüne göre development'a geç. Aynı yerel çalışma dizinindeyiz. Bu TED iş klasörü ise önce ilgili kod deposunu iş bağlamından/config’ten doğrula; belirsizse sor, yanlış depoda işlem yapma. Önce mevcut Git durumunu doğrula; TED MCP varsa ted_workspace_analysis_get ile güncel onaylı sürümü kontrol et. Revizyon onayı geçersizleştiyse dur ve bana sor. Aşağıdaki kapsam/kriterleri baz al, varsayımları ve açık soruların kabul gerekçesini göz önünde tut. Kapsam dışı değişiklik, PR/merge, deploy veya Jira geçişini ayrıca açıkça istemedikçe yapma. Test ve ilerleme sonuçlarını rapor et.\n\nOnaylanan analiz (r{}):\n",
-        approval.revision, approval.revision
+        "Jira işi {key} için TED'de onayladığım analiz r{} sürümüne göre development'a geç. Aynı yerel çalışma dizinindeyiz. Bu TED iş klasörü ise önce ilgili kod deposunu iş bağlamından/config’ten doğrula; belirsizse sor, yanlış depoda işlem yapma. Önce mevcut Git durumunu doğrula. {baseline} TED MCP varsa ted_workspace_analysis_get ile güncel onaylı sürümü kontrol et. Revizyon onayı geçersizleştiyse dur ve bana sor. Aşağıdaki kapsam/kriterleri baz al, varsayımları ve açık soruların kabul gerekçesini göz önünde tut. Kapsam dışı değişiklik, PR/merge, deploy veya Jira geçişini ayrıca açıkça istemedikçe yapma. Test ve ilerleme sonuçlarını rapor et.\n\nOnaylanan analiz (r{}):\n",
+        approval.revision,
+        approval.revision,
+        baseline = crate::workspace::LIVE_BASELINE_RULE
     );
     for (label, text) in approval.draft.fields() {
         prompt.push_str(label);
@@ -552,6 +555,7 @@ mod tests {
         assert_eq!(args[..3], ["--session-id", &uuid, "--interactive"]);
         assert!(args[3].contains("cevabımı bekle"));
         assert!(args[3].contains("ted_workspace_analysis_save"));
+        assert!(args[3].contains("ted_workspace_live_versions"));
         assert!(
             store
                 .analysis_start_provider(key, None, Some(CliProvider::Claude))
@@ -573,7 +577,9 @@ mod tests {
             resume_spec(t.path(), key, &dev)
                 .unwrap()
                 .initial_prompt
-                .is_none()
+                .as_deref()
+                .unwrap()
+                .contains("Onaylı development yönergesini kullanıcı göndermeden")
         );
         assert!(
             store

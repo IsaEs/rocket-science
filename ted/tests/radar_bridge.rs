@@ -1270,7 +1270,7 @@ fn ted_mcp_confluence_uses_typed_bridge_and_denies_unapproved_operations() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(replies.len(), 7);
-    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 49);
+    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 50);
     for r in &replies[2..5] {
         assert_eq!(r["result"]["isError"], false, "{r}");
     }
@@ -1350,6 +1350,7 @@ fn ted_workspace_mcp_preserves_existing_claude_session_and_focus() {
             "ted_workspace_work_get",
             serde_json::json!({"key":"DEMO-1"}),
         ),
+        call(8, "ted_workspace_live_versions", serde_json::json!({})),
     ];
     {
         let mut pipe = child.stdin.take().unwrap();
@@ -1368,7 +1369,7 @@ fn ted_workspace_mcp_preserves_existing_claude_session_and_focus() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(replies.len(), 7);
+    assert_eq!(replies.len(), 8);
     for (idx, r) in replies.iter().enumerate() {
         assert_eq!(r["result"]["isError"], idx == 5, "{r}");
     }
@@ -1382,6 +1383,12 @@ fn ted_workspace_mcp_preserves_existing_claude_session_and_focus() {
     assert_eq!(val(3)["focus"][0], "DEMO-1");
     assert_eq!(val(3)["focus_sessions"][0]["next_action"], "Run tests");
     assert_eq!(val(4)["args"], serde_json::json!(["--resume", uuid]));
+    assert!(
+        val(4)["initial_prompt"].is_null(),
+        "resume must not replay startup"
+    );
+    assert_eq!(val(7)["services"]["order"], "origin/release/DEMO-1");
+    assert!(!cwd.path().join("live-write").exists());
     assert_eq!(val(6)["work"]["sessions"].as_array().unwrap().len(), 1);
     assert_eq!(val(6)["work"]["sessions"][0]["note"], "old note");
     assert_eq!(

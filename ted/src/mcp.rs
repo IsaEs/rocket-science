@@ -206,6 +206,13 @@ fn workspace_tools() -> Vec<Value> {
         true,
     );
     tool(
+        "live_versions",
+        "Read the current shared TED/Radar/Pist service -> production tag/branch list locally via configured Radar. Use the matching ref as the starting baseline for new work; not evidence of an actual deploy. No changes or remote polling.",
+        json!({}),
+        &[],
+        true,
+    );
+    tool(
         "issues",
         "List Jira issues configured for TED, using Radar.",
         json!({}),
@@ -354,7 +361,7 @@ fn workspace_tools() -> Vec<Value> {
     );
     tool(
         "resume",
-        "Open the exact local Claude or Copilot session in a visible Windows terminal only after explicit user approval; prepared handoff or analysis/development session uses its own fresh UUID. Other platforms return instructions. No context is transmitted.",
+        "Open the exact local Claude or Copilot session in a visible Windows terminal only after explicit user approval; prepared handoff or analysis/development session uses its own fresh UUID. Other platforms return instructions. Only fixed startup guidance is sent for a new session; approved development/handoff text stays manual.",
         json!({"key":strg(),"id":strg(),"confirmed":flag()}),
         &["key", "id", "confirmed"],
         false,
@@ -638,6 +645,12 @@ mod tests {
             serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(info["program"], "copilot");
         assert_eq!(info["args"], json!(["--session-id", uuid]));
+        assert!(
+            info["initial_prompt"]
+                .as_str()
+                .unwrap()
+                .contains("ted_workspace_live_versions")
+        );
         let request = call(
             "ted_workspace_resume",
             json!({"key":key,"id":id,"confirmed":false}),
@@ -804,7 +817,7 @@ mod tests {
     }
     #[test]
     fn tools_are_typed_and_not_overridable() {
-        assert_eq!(tools().len(), 49);
+        assert_eq!(tools().len(), 50);
         assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());
         assert!(
             decode_workspace(

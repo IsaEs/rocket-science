@@ -338,6 +338,7 @@ async function connect(target) {
     assert.equal(copSpec.program,"copilot");
     assert.equal(path.normalize(copSpec.cwd),path.normalize(copilotRoot));
     assert.ok(copSpec.initial_prompt.includes("ted_workspace_analysis_save"));
+    assert.ok(copSpec.initial_prompt.includes("ted_workspace_live_versions"));
     const copUuid=copSpec.session_id;
     fs.writeFileSync(path.join(copilotRoot,"expected-uuid"),copUuid);
     const copProof=path.join(copilotRoot,"copilot-fixture-proof");

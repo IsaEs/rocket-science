@@ -15,7 +15,7 @@ const fs = require("node:fs"), path = require("node:path");
   const handoffRequests=[];
   const legacy={...row,id:"s6",agent:"Copilot",external_id:"",cwd:null,note:"Preserve old Copilot note",checkpoint:"",next_action:""};
   let sessions=[row,legacy];
-  let focus=[];
+  let focus=[];let liveReads=0;
   const shell=path.join(__dirname,"..");
   const issue={key:"DEMO-1",summary:"Example story",status:"Open",status_category:"new",issue_type:"Story",priority:"",updated:"",children:[]};
   const errors=[];page.on("pageerror",e=>errors.push(e.message));
@@ -55,6 +55,8 @@ const fs = require("node:fs"), path = require("node:path");
         default:return respond({error:"unsupported fixture"},400);
       }
     }
+    if(url.pathname==="/api/live"){assert.equal(url.searchParams.get("refresh"),"1");liveReads++;return respond({path:"C:/fixture/live.toml",services:{order:"origin/release/DEMO-1"}});}
+    if(url.pathname==="/api/releases/check")return respond(null);
     if(url.pathname==="/api/status")return respond({today:"2026-12-22",backend:"tempo",run_at:"16:50",auto_send:false,notify:false});
     if(url.pathname==="/api/issues")return respond({tasks:[issue]});
     if(url.pathname==="/api/issues/DEMO-1")return respond({error:"Jira unavailable"},502);
@@ -139,6 +141,16 @@ const fs = require("node:fs"), path = require("node:path");
   await page.getByText("1/3",{exact:true}).waitFor();
   await page.getByRole("button",{name:"DEMO-1 odaktan kaldır",exact:true}).click();
   await page.getByText("0/3",{exact:true}).waitFor();
+  await page.getByRole("button",{name:"Servisler",exact:true}).click();
+  assert.equal(await page.getByRole("button",{name:"Canlı sürümler",exact:true}).count(),0);
+  assert.equal(liveReads,0);
+  await page.locator('header button[data-view="config"]').click();
+  await page.getByRole("button",{name:"Canlı sürümler",exact:true}).click();
+  await page.getByRole("textbox",{name:"order canlı sürümü"}).waitFor();
+  assert.equal(await page.getByRole("textbox",{name:"order canlı sürümü"}).inputValue(),"origin/release/DEMO-1");
+  assert.equal(liveReads,1);
+  assert.equal(await page.locator('header button[data-view="config"]').evaluate(b=>b.classList.contains("active")),true);
+  await page.getByRole("button",{name:"Günüm",exact:true}).click();
   await page.setViewportSize({width:390,height:844});
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
   assert.deepEqual(errors,[]);
