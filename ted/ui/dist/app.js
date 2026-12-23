@@ -61,7 +61,7 @@ const CONFIG_GUIDE = [
             build_url_field: "Jira'daki job/build numarası içeren Jenkins linkinin alan ID'si. jenkins_tag modunda zorunlu.",
             version_commit_pattern: "Yalnızca version_hash modunda sürüm içindeki 7–40 haneli Git hash'ini yakalayan regex. Jenkins tag modunda kaynak kanıtı değildir.",
             commit_source: "Varsayılan version_hash: sürümdeki hash gerçek Git commit'i olmalı. jenkins_tag: Jira'nın işaret ettiği başarılı Jenkins build'inden deploy tag alır ve Bitbucket refs/tags/<tag> ile gerçek commit'i doğrular.",
-            jenkins_base_url: "jenkins_tag için Radar'daki Jenkins ana adresi (örn. https://jenkins.example.invalid); tam numaralı build URL'si değil. build_url_field ile birlikte zorunlu.",
+            jenkins_base_url: "İsteğe bağlı eski Jenkins ana adresi kısıtı; boş ise Radar aktif profilinden otomatik gelir. Jira’dan kesin build linki alınır.",
             jenkins_retry_seconds: "Başarısız Jenkins kanıt okumasını yeniden deneme aralığı, 600–86400 saniye; varsayılan 1800. Başarılı build kanıtı saklanır.",
             success_values: "Başarılı kabul edilen Jira build durumları; varsayılan [\"success\"]. Harf büyüklüğü önemsiz.",
             running_values: "Devam eden build değerleri (running, pending vb.); bunlarda otomatik deploy bekler.",
@@ -76,8 +76,8 @@ const CONFIG_GUIDE = [
             "environments.auto": "Bu ortamda otomatik deploy izni; varsayılan true, ayrıca ana otomatik deploy düğmesi de açık olmalıdır.",
             "environments.transition_fields": "Deploy geçişine gönderilecek Jira alanları; örn. { customfield_10004 = { value = \"app-dev\" } }. Dosya görünümünden düzenleyin.",
         },
-        example: `[deploy]\nenabled = true\nauto = false\nrepos = ["PROJ/service-a"]\nversion_field = "customfield_10001"\nbuild_status_field = "customfield_10002"\nbuild_url_field = "customfield_10003"\ncommit_source = "jenkins_tag"\njenkins_base_url = "https://jenkins.example.invalid"\njenkins_retry_seconds = 1800\n\n[[deploy.environments]]\nname = "dev"\nlabel = "DEV"\njenkins_target = "app-dev"\njql = 'project = PROJ AND issuetype = Deployment'\nauto = false`,
-        note: "Geçiş için Dosya görünümünde commit_source, jenkins_base_url ve build_url_field birlikte düzenleyin; mevcut ortam bloklarına kendi jenkins_target değerlerini ekleyin. Otomatik deploy kapalıyken doğrulayın. Kanıt eksik/çelişkili veya tag taşınmışsa otomatik deploy yapılmaz. Jenkins ekranının auto_poll ayarı ayrı bir izleyicidir; deploy tag doğrulaması kendi aralığında yeni build kanıtı okur.",
+        example: `[deploy]\nenabled = true\nauto = false\nrepos = ["PROJ/service-a"]\nversion_field = "customfield_10001"\nbuild_status_field = "customfield_10002"\nbuild_url_field = "customfield_10003"\ncommit_source = "jenkins_tag"\njenkins_base_url = ""\njenkins_retry_seconds = 1800\n\n[[deploy.environments]]\nname = "dev"\nlabel = "DEV"\njenkins_target = "app-dev"\njql = 'project = PROJ AND issuetype = Deployment'\nauto = false`,
+        note: "Form görünümünde Commit kaynağı grubunda commit_source ve build_url_field birlikte uygulanır; Jenkins ana adresi Radar’dan otomatik alınır (eski override isteğe bağlıdır); mevcut ortam bloklarına kendi jenkins_target değerlerini ekleyin. Otomatik deploy kapalıyken doğrulayın. Kanıt eksik/çelişkili veya tag taşınmışsa otomatik deploy yapılmaz. Jenkins ekranının auto_poll ayarı ayrı bir izleyicidir; deploy tag doğrulaması kendi aralığında yeni build kanıtı okur.",
     },
     {
         id: "jenkins", title: "Jenkins · düşük sorgu yükü",
@@ -1160,23 +1160,23 @@ function analysisPanel(key, work, reload) {
     const section = h("section", { class: "analysis-workspace", ariaLabel: "Analiz ve development" }, h("div", { class: "session-head" }, h("h3", { textContent: "Analiz → Development" }), pill(ready ? "Onaylı · r" + state.revision : source ? "Analiz · r" + state.revision : "Analiz bekliyor"), refresh), h("p", { class: "muted small", textContent: "Ayrı Jira analiz işi gerekmiyor. Claude ile iş kurallarını ve kabul kriterlerini birlikte çıkar; sonuçları burada inceleyip onayla." }), h("div", { class: "analysis-steps" }, h("span", { class: ready ? "analysis-step done" : "analysis-step active", textContent: "1  Analiz" }), h("span", { class: ready ? "analysis-step active" : "analysis-step", textContent: "2  Development" })));
     if (!source) {
         const paths = [...new Set(work.sessions.flatMap(s => s.cwd ? [s.cwd] : []))];
-        const input = h("input", { type: "text", placeholder: "Mevcut yerel çalışma dizini (tam yol)", ariaLabel: "Analiz çalışma dizini", value: paths.length === 1 ? paths[0] : "" });
+        const input = h("input", { type: "text", placeholder: "İsteğe bağlı: farklı yerel dizin (tam yol)", ariaLabel: "Analiz çalışma dizini", value: "" });
         const suggestions = h("datalist", { id: "analysis-cwd-" + key }, ...paths.map(p => h("option", { value: p })));
         input.setAttribute("list", suggestions.id);
-        const start = h("button", { type: "button", class: "primary", textContent: "Analizi başlat", disabled: !input.value.trim() });
-        input.addEventListener("input", () => start.disabled = !input.value.trim());
+        const start = h("button", { type: "button", class: "primary", textContent: "Analizi başlat" });
         start.addEventListener("click", async () => {
             start.disabled = true;
             try {
-                await workspaceRequest({ action: "analysis_start", key, cwd: input.value.trim() });
+                const cwd = input.value.trim();
+                await workspaceRequest({ action: "analysis_start", key, ...(cwd ? { cwd } : {}) });
                 reload();
             }
             catch (e) {
                 showError(msg, e);
-                start.disabled = !input.value.trim();
+                start.disabled = false;
             }
         });
-        section.append(h("div", { class: "bar analysis-start" }, input, suggestions, start));
+        section.append(h("div", { class: "bar analysis-start" }, start, h("span", { class: "muted small", textContent: "Kayıtlı oturum dizini veya TED’in standart Jira iş klasörü otomatik kullanılır." })), h("details", {}, h("summary", { textContent: "Farklı çalışma dizini seç (isteğe bağlı)" }), input, suggestions));
     }
     else {
         section.append(h("h4", { textContent: "Claude analiz oturumu" }), analysisPrompt(key, "analysis"), sessionCard(key, source, reload));
@@ -4905,7 +4905,7 @@ function doctorPanel() {
     return section;
 }
 function claudeMcpPanel() {
-    const box = h("section", { class: "card claude-mcp-setup", ariaLabel: "Claude Code MCP kurulumu" });
+    const box = h("section", { class: "card claude-mcp-setup", ariaLabel: "Claude CLI MCP kurulumu" });
     const rows = h("div", { class: "claude-mcp-rows" }), status = h("p", { class: "muted small", role: "status" });
     const check = h("button", { type: "button", textContent: "MCP kayıtlarını denetle" });
     const apply = h("button", { type: "button", class: "primary", textContent: "Eksik MCP’leri yapılandır", disabled: true });
@@ -4915,7 +4915,7 @@ function claudeMcpPanel() {
         current = preview;
         apply.disabled = !preview.can_apply;
         rows.replaceChildren(...compact([
-            h("p", { class: "muted small session-path", textContent: "Claude Code: " + (preview.claude || "Native program bulunamadı") }),
+            h("p", { class: "muted small session-path", textContent: "Claude CLI: " + (preview.claude || "CLI programı bulunamadı") }),
             preview.blocker ? h("p", { class: "error", textContent: preview.blocker }) : null,
             ...preview.rows.map(row => h("article", { class: "claude-mcp-row" }, h("div", { class: "session-head" }, h("strong", { textContent: row.name.toUpperCase() }), pill(labels[row.status], row.status === "configured" ? "done" : row.status === "conflict" ? "indeterminate" : "")), h("p", { class: "small", textContent: row.detail }), row.config_hint ? h("p", { class: "muted small session-path", textContent: "Araç ayar yolu: " + row.config_hint }) : null, row.spec ? h("details", {}, h("summary", { textContent: "Önerilen sabit komut ve argümanlar" }), h("pre", { class: "claude-mcp-spec", textContent: JSON.stringify(row.spec, null, 2) })) : null)),
         ]));
@@ -4941,10 +4941,10 @@ function claudeMcpPanel() {
         if (!plan?.can_apply)
             return;
         const names = plan.rows.filter(r => r.status === "missing").map(r => r.name.toUpperCase()).join(", ");
-        if (!confirm(names + " eksik MCP kayıtları yalnız Claude Code kullanıcı kapsamına eklensin mi? Farklı veya proje kayıtları değiştirilmez."))
+        if (!confirm(names + " eksik MCP kayıtları yalnız Claude CLI kullanıcı kapsamına eklensin mi? Farklı veya proje kayıtları değiştirilmez."))
             return;
         apply.disabled = check.disabled = true;
-        status.textContent = "Claude Code kullanıcı kayıtları ekleniyor…";
+        status.textContent = "Claude CLI kullanıcı kayıtları ekleniyor…";
         try {
             const result = await api("/config/claude-mcp", { method: "POST", body: JSON.stringify({ preview_id: plan.preview_id, confirmed: true }) });
             draw(result.preview);
@@ -4959,7 +4959,7 @@ function claudeMcpPanel() {
             check.disabled = false;
         }
     });
-    box.append(h("h2", { textContent: "Claude Code · MCP kurulumu" }), h("p", { textContent: "TED, Radar ve Pist’in yerel STDIO araçlarını Claude Code’a ekle. Yalnız kullanıcı kapsamına, eksik sabit kayıtlar eklenir; diğer sunucular ve kurum/proje ayarları korunur." }), h("p", { class: "muted small", textContent: "Çalışan TED’in kaydedilmiş ayar yolu ve çalışma dizini kullanılır. Token/parola kopyalanmaz; sunucular başlatılmaz. Kullanıcı kapsamındaki araçlar yeni Claude oturumlarında görünür." }), h("div", { class: "bar" }, check, apply), rows, status);
+    box.append(h("h2", { textContent: "Claude CLI · MCP kurulumu" }), h("p", { textContent: "TED, Radar ve Pist’in yerel STDIO araçlarını Claude CLI’ye ekle. Yalnız kullanıcı kapsamına, eksik sabit kayıtlar eklenir; diğer sunucular ve kurum/proje ayarları korunur." }), h("p", { class: "muted small", textContent: "Çalışan TED’in kaydedilmiş ayar yolu ve çalışma dizini kullanılır. Token/parola kopyalanmaz; sunucular başlatılmaz. Kullanıcı kapsamındaki araçlar yeni Claude oturumlarında görünür." }), h("div", { class: "bar" }, check, apply), rows, status);
     return box;
 }
 async function renderConfig() {
@@ -5120,12 +5120,60 @@ async function renderConfig() {
         });
         return input;
     };
+    // These values form one validated contract. Missing example values must not
+    // look like actual saved inputs; submit the group in one apply transaction.
+    const deploySourceKeys = ["commit_source", "build_url_field", "jenkins_base_url"];
+    const deploySourceField = (f) => f.section === "deploy" && deploySourceKeys.includes(f.key);
+    const deploySourceGroup = () => {
+        const value = (key) => {
+            const field = formFields.find(f => f.section === "deploy" && f.key === key);
+            return field && !field.default ? String(field.value ?? "") : "";
+        };
+        const source = h("select", { ariaLabel: "Deploy commit_source" }, h("option", { value: "version_hash", textContent: "version_hash" }), h("option", { value: "jenkins_tag", textContent: "jenkins_tag" }));
+        source.value = value("commit_source") || "version_hash";
+        const field = h("input", { type: "text", ariaLabel: "Deploy build_url_field", placeholder: "Gerçek Jira alan ID'si", value: value("build_url_field") });
+        const base = h("input", { type: "text", ariaLabel: "Deploy jenkins_base_url", placeholder: "Otomatik: Radar aktif profili", value: value("jenkins_base_url") });
+        const apply = h("button", { type: "button", textContent: "Commit kaynağını uygula" });
+        const notice = h("p", { class: "small muted", role: "status" });
+        const update = () => {
+            const tag = source.value === "jenkins_tag";
+            field.required = tag;
+            apply.disabled = tag && !field.value.trim();
+            notice.textContent = apply.disabled ? "jenkins_tag için Jira build bağlantısının alan ID’si gerekli." : "Jenkins adresi boşsa Radar’dan alınır. Kaydet ve yeniden başlat ile etkinleştirilir.";
+        };
+        source.addEventListener("change", update);
+        field.addEventListener("input", update);
+        base.addEventListener("input", update);
+        update();
+        apply.addEventListener("click", async () => {
+            apply.disabled = true;
+            const values = [source.value, field.value.trim(), base.value.trim()];
+            try {
+                const r = await api("/config/apply", { method: "POST", body: JSON.stringify({ text: editor.value, changes: deploySourceKeys.map((key, i) => ({ path: ["deploy", key], value: values[i] })) }) });
+                editor.value = r.text;
+                for (const [i, key] of deploySourceKeys.entries()) {
+                    const f = formFields.find(f => f.section === "deploy" && f.key === key);
+                    if (f) {
+                        f.value = values[i];
+                        f.default = false;
+                    }
+                }
+                say("Commit kaynağı doğrulandı. Kaydedilmemiş değişiklik var.");
+                update();
+            }
+            catch (error) {
+                fail(error);
+                update();
+            }
+        });
+        return h("div", { class: "card", ariaLabel: "Deploy commit kaynağı" }, h("label", { class: "cfgrow" }, h("span", { textContent: "commit_source" }), source), h("label", { class: "cfgrow" }, h("span", { textContent: "build_url_field" }), field), h("details", { open: !!base.value }, h("summary", { textContent: "Eski Jenkins adresi kısıtı (isteğe bağlı)" }), h("label", { class: "cfgrow" }, h("span", { textContent: "jenkins_base_url" }), base)), h("div", { class: "bar" }, apply, notice));
+    };
     const drawForm = () => {
         const q = cfgSearchText(formFind.value.trim());
         const shown = formFields.filter((f) => !q || cfgSearchText(`${f.section} ${f.key} ${f.comment} ${configGuideField(f.path) ?? ""}`).includes(q));
         const sections = [...new Set(shown.map((f) => f.section))];
-        formBox.replaceChildren(...(shown.length === 0 ? [h("p", { class: "muted", textContent: "Eşleşen ayar yok." })] : []), ...sections.map((sec) => h("fieldset", {}, h("legend", { textContent: sec || "genel" }), h("button", { type: "button", class: "ghost small cfg-section-help", textContent: "Bölüm kılavuzu", onclick: () => openGuideSection(sec.split(/[.[]/)[0] || "genel") }), ...shown
-            .filter((f) => f.section === sec)
+        formBox.replaceChildren(...(shown.length === 0 ? [h("p", { class: "muted", textContent: "Eşleşen ayar yok." })] : []), ...sections.map((sec) => h("fieldset", {}, h("legend", { textContent: sec || "genel" }), h("button", { type: "button", class: "ghost small cfg-section-help", textContent: "Bölüm kılavuzu", onclick: () => openGuideSection(sec.split(/[.[]/)[0] || "genel") }), ...(sec === "deploy" && shown.some(deploySourceField) ? [deploySourceGroup()] : []), ...shown
+            .filter((f) => f.section === sec && !deploySourceField(f))
             .map((f) => h("label", { class: `cfgrow${f.default ? " isdefault" : ""}` }, h("span", { class: "k", textContent: f.key, title: f.path.join(".") }), control(f), h("span", { class: "small c" }, f.default ? h("span", { class: "cfg-example-label", textContent: "Örnek · dosyada yok" }) : null, h("span", { textContent: configGuideField(f.path) ?? (f.comment || "Bu anahtar için kılavuzda açıklama yok.") }), f.comment && configGuideField(f.path) ? h("span", { class: "muted cfg-file-comment", textContent: f.comment }) : null))))));
     };
     formFind.addEventListener("input", drawForm);

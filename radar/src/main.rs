@@ -1171,6 +1171,8 @@ enum FortifyAction {
 
 #[derive(Subcommand)]
 enum JenkinsAction {
+    /// Aktif profilin Jenkins ana adresi; ağ veya token çözümleme yok.
+    Endpoint,
     /// Job/klasör bilgisi ve yalnız son build (job verilmezse kök liste)
     Job {
         #[arg(short, long)]
@@ -1498,6 +1500,8 @@ fn should_forward_to_daemon(cli: &Cli) -> bool {
         &cli.command,
         Commands::Bb {
             action: BitbucketAction::CreatePr { .. }
+        } | Commands::Jenkins {
+            action: JenkinsAction::Endpoint
         } | Commands::Confluence {
             action: ConfluenceAction::Pull { .. }
                 | ConfluenceAction::Status { .. }
@@ -1704,6 +1708,29 @@ async fn execute_cli(
         }
         Commands::Capabilities => {
             print_json(&capabilities::document())?;
+            return Ok(());
+        }
+        Commands::Jenkins {
+            action: JenkinsAction::Endpoint,
+        } => {
+            let settings = match settings_path.as_deref() {
+                Some(path) => Settings::load_path(path)?,
+                None => Settings::load_from(&cwd)?,
+            };
+            let profile = settings.profile(cli.profile.as_deref())?;
+            let ep = profile.jenkins.as_ref().context("Jenkins ayarı yok")?;
+            let base = ep.base_url("jenkins")?;
+            let url = reqwest::Url::parse(&base).context("Jenkins adresi geçersiz")?;
+            if !matches!(url.scheme(), "https" | "http")
+                || url.host_str().is_none()
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+            {
+                anyhow::bail!("Jenkins ana adresi geçersiz");
+            }
+            print_json(&serde_json::json!({"url":base}))?;
             return Ok(());
         }
         Commands::Doctor => {
@@ -3084,6 +3111,7 @@ async fn execute_cli(
                 .context("settings.json içinde jenkins ayarı yok")?;
             let jenkins = JenkinsClient::new(&http, cfg)?;
             match action {
+                JenkinsAction::Endpoint => unreachable!("Handled before resolving credentials"),
                 JenkinsAction::Job { job } => print_json(&jenkins.job(job.as_deref()).await?)?,
                 JenkinsAction::Build {
                     job,

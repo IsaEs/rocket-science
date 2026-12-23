@@ -124,6 +124,7 @@ Jira ve Bitbucket:
   radar bb branches --project PROJ --repo app --order-by modification --limit 10
 
 Jenkins (read-only; kesin numaralı build için hafif sorgu):
+  radar --json jenkins endpoint  # Aktif profilin ana adresi; ağ ve token çözümlemesi yok
   radar jenkins job --job team/app
   radar jenkins build --job team/app --build 42 --summary
   radar jenkins log --job team/app --build 42 --lines 100

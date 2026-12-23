@@ -266,7 +266,7 @@ version_commit_pattern = '(?:^|[-_.+])([0-9a-fA-F]{7,40})$'
 # Reads the exact successful build linked from Jira, extracts the deploy tag
 # and resolves refs/tags/<tag> in the service repo. Ambiguous/missing evidence blocks auto deploy.
 commit_source = "version_hash" # or "jenkins_tag"
-# jenkins_base_url = "https://jenkins.example" # required in jenkins_tag mode
+jenkins_base_url = "" # optional legacy override; blank uses Radar active profile
 jenkins_retry_seconds = 1800 # retry failed evidence no sooner than this; successful build evidence is retained
 success_values = ["success"]
 running_values = ["ongoing", "in progress", "building", "running", "pending"]

@@ -179,7 +179,7 @@ fn analysis_prompt(key: &str, revision: u64) -> String {
 
 fn development_prompt(key: &str, approval: &AnalysisApproval) -> String {
     let mut prompt = format!(
-        "Jira işi {key} için TED'de onayladığım analiz r{} sürümüne göre development'a geç. Aynı yerel çalışma dizinindeyiz. Önce mevcut Git durumunu doğrula; TED MCP varsa ted_workspace_analysis_get ile güncel onaylı sürümü kontrol et. Revizyon onayı geçersizleştiyse dur ve bana sor. Aşağıdaki kapsam/kriterleri baz al, varsayımları ve açık soruların kabul gerekçesini göz önünde tut. Kapsam dışı değişiklik, PR/merge, deploy veya Jira geçişini ayrıca açıkça istemedikçe yapma. Test ve ilerleme sonuçlarını rapor et.\n\nOnaylanan analiz (r{}):\n",
+        "Jira işi {key} için TED'de onayladığım analiz r{} sürümüne göre development'a geç. Aynı yerel çalışma dizinindeyiz. Bu TED iş klasörü ise önce ilgili kod deposunu iş bağlamından/config’ten doğrula; belirsizse sor, yanlış depoda işlem yapma. Önce mevcut Git durumunu doğrula; TED MCP varsa ted_workspace_analysis_get ile güncel onaylı sürümü kontrol et. Revizyon onayı geçersizleştiyse dur ve bana sor. Aşağıdaki kapsam/kriterleri baz al, varsayımları ve açık soruların kabul gerekçesini göz önünde tut. Kapsam dışı değişiklik, PR/merge, deploy veya Jira geçişini ayrıca açıkça istemedikçe yapma. Test ve ilerleme sonuçlarını rapor et.\n\nOnaylanan analiz (r{}):\n",
         approval.revision, approval.revision
     );
     for (label, text) in approval.draft.fields() {
@@ -213,7 +213,20 @@ impl Store {
     /// Reserve one analysis UUID without launching a process. Repeated starts in
     /// the same original directory reuse it rather than create more sessions.
     pub fn analysis_start(&self, key: &str, cwd: &Path) -> Result<(Work, String)> {
-        exact_dir(cwd)?;
+        self.analysis_start_resolved(key, Some(cwd))
+    }
+
+    /// Existing analysis always retains its original cwd. For a new analysis,
+    /// reuse a unique live session directory; otherwise use the same issue-scoped
+    /// request directory as the standard work launcher, never guess a repository.
+    pub fn analysis_start_resolved(
+        &self,
+        key: &str,
+        requested: Option<&Path>,
+    ) -> Result<(Work, String)> {
+        if let Some(path) = requested {
+            exact_dir(path)?;
+        }
         let _lock = self.lock(key)?;
         let mut w = self.load(key)?;
         if let Some(old) = session_for(&w, AnalysisStage::Analysis) {
@@ -221,12 +234,34 @@ impl Store {
                 .cwd
                 .as_deref()
                 .context("Analiz oturumunun dizini kayıtlı değil")?;
-            if !same_dir(original, cwd) {
+            exact_dir(original)?;
+            if requested.is_some_and(|path| !same_dir(original, path)) {
                 bail!("Bu işin analiz oturumu başka bir özgün dizine bağlı");
             }
             return Ok((w.clone(), old.id.clone()));
         }
-        let id = new_session(&mut w, cwd, AnalysisStage::Analysis, None);
+        let cwd = if let Some(path) = requested {
+            path.to_path_buf()
+        } else {
+            let mut candidates: Vec<&Path> = Vec::new();
+            for path in w.sessions.iter().filter_map(|s| s.cwd.as_deref()) {
+                if path.is_absolute()
+                    && path.is_dir()
+                    && !candidates.iter().any(|p| same_dir(p, path))
+                {
+                    candidates.push(path);
+                }
+            }
+            if candidates.len() == 1 {
+                candidates[0].to_path_buf()
+            } else {
+                let directory = self.dir(key)?.join("request");
+                std::fs::create_dir_all(&directory)?;
+                directory
+            }
+        };
+        exact_dir(&cwd)?;
+        let id = new_session(&mut w, &cwd, AnalysisStage::Analysis, None);
         w.analysis.get_or_insert_with(AnalysisState::default);
         self.save(&w)?;
         self.log(
@@ -425,6 +460,56 @@ mod tests {
             open_questions: "Timeout threshold?".into(),
             decisions_risks: "Unknown threshold risks slow reconciliation".into(),
         }
+    }
+
+    #[test]
+    fn automatic_cwd_uses_standard_request_or_unique_session_and_preserves_analysis() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("configured state");
+        let store = Store::new(&root);
+        let key = "DEMO-10";
+        let request = store.dir(key).unwrap().join("request");
+        assert!(!request.exists());
+        let (work, id) = store.analysis_start_resolved(key, None).unwrap();
+        assert!(request.is_dir());
+        assert_eq!(work.sessions[0].cwd.as_deref(), Some(request.as_path()));
+        std::fs::write(request.join("TASK.md"), "existing work").unwrap();
+        assert_eq!(store.analysis_start_resolved(key, None).unwrap().1, id);
+        assert_eq!(
+            std::fs::read_to_string(request.join("TASK.md")).unwrap(),
+            "existing work"
+        );
+        assert!(store.analysis_start_resolved("../outside", None).is_err());
+
+        let a = t.path().join("repo a");
+        let b = t.path().join("repo b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        store
+            .attach_copilot("DEMO-11", "copilot-11", &a, None)
+            .unwrap();
+        let (work, _) = store.analysis_start_resolved("DEMO-11", None).unwrap();
+        assert_eq!(
+            work.sessions.last().unwrap().cwd.as_deref(),
+            Some(a.as_path())
+        );
+        assert!(store.analysis_start_resolved("DEMO-11", Some(&b)).is_err());
+        store
+            .attach_copilot("DEMO-12", "copilot-12a", &a, None)
+            .unwrap();
+        store
+            .attach_copilot("DEMO-12", "copilot-12b", &b, None)
+            .unwrap();
+        let (work, _) = store.analysis_start_resolved("DEMO-12", None).unwrap();
+        assert_eq!(
+            work.sessions.last().unwrap().cwd,
+            Some(store.dir("DEMO-12").unwrap().join("request"))
+        );
+        let (work, _) = store.analysis_start_resolved("DEMO-13", Some(&b)).unwrap();
+        assert_eq!(
+            work.sessions.last().unwrap().cwd.as_deref(),
+            Some(b.as_path())
+        );
     }
 
     #[test]

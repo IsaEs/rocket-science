@@ -7,7 +7,8 @@ fn quoted(s:&str)->String{
     out.push('"');out
 }
 fn main(){
-    let argv=env::args().skip(1).collect::<Vec<_>>();
+    let mut argv=env::args().skip(1).collect::<Vec<_>>();
+    if argv.first().is_some_and(|arg| PathBuf::from(arg).file_name().is_some_and(|n| n=="cli.js")) { argv.remove(0); }
     assert_eq!(&argv[..4],["mcp","add","--scope","user"]);
     let mut i=4;
     let mut env_fields=Vec::new();

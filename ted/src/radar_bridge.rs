@@ -298,6 +298,17 @@ impl<'a> RadarBridge<'a> {
         self.exec(vec!["capabilities".into()]).await
     }
 
+    /// The active Radar profile is the source of truth for the Jenkins endpoint.
+    /// The fixed local command does not resolve a token or send a network request.
+    pub async fn jenkins_endpoint(&self) -> Result<String> {
+        let result = self.exec(vec!["jenkins".into(), "endpoint".into()]).await?;
+        result["url"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .context("Radar Jenkins ana adresi bulunamadı")
+    }
+
     pub async fn read(&self, request: ReadRequest<'_>) -> Result<Value> {
         let args = request.args()?;
         let data = self.exec(args).await?;

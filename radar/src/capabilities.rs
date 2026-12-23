@@ -104,6 +104,7 @@ const LOCAL: &[&str] = &[
     "init",
     "setup",
     "doctor",
+    "jenkins endpoint",
     "update",
     "cache status",
     "cache clear",

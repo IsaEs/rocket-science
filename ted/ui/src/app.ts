@@ -734,14 +734,14 @@ function analysisPanel(key:string,work:WorkState["work"],reload:()=>void):HTMLEl
   h("div",{class:"analysis-steps"},h("span",{class:ready?"analysis-step done":"analysis-step active",textContent:"1  Analiz"}),h("span",{class:ready?"analysis-step active":"analysis-step",textContent:"2  Development"})));
  if(!source){
   const paths=[...new Set(work.sessions.flatMap(s=>s.cwd?[s.cwd]:[]))];
-  const input=h("input",{type:"text",placeholder:"Mevcut yerel çalışma dizini (tam yol)",ariaLabel:"Analiz çalışma dizini",value:paths.length===1?paths[0]:""});
+  const input=h("input",{type:"text",placeholder:"İsteğe bağlı: farklı yerel dizin (tam yol)",ariaLabel:"Analiz çalışma dizini",value:""});
   const suggestions=h("datalist",{id:"analysis-cwd-"+key},...paths.map(p=>h("option",{value:p})));
   input.setAttribute("list",suggestions.id);
-  const start=h("button",{type:"button",class:"primary",textContent:"Analizi başlat",disabled:!input.value.trim()});
-  input.addEventListener("input",()=>start.disabled=!input.value.trim());
-  start.addEventListener("click",async()=>{start.disabled=true;try{await workspaceRequest({action:"analysis_start",key,cwd:input.value.trim()});reload();}
-    catch(e){showError(msg,e);start.disabled=!input.value.trim();}});
-  section.append(h("div",{class:"bar analysis-start"},input,suggestions,start));
+  const start=h("button",{type:"button",class:"primary",textContent:"Analizi başlat"});
+  start.addEventListener("click",async()=>{start.disabled=true;try{const cwd=input.value.trim();await workspaceRequest({action:"analysis_start",key,...(cwd?{cwd}:{})});reload();}
+    catch(e){showError(msg,e);start.disabled=false;}});
+  section.append(h("div",{class:"bar analysis-start"},start,h("span",{class:"muted small",textContent:"Kayıtlı oturum dizini veya TED’in standart Jira iş klasörü otomatik kullanılır."})),
+    h("details",{},h("summary",{textContent:"Farklı çalışma dizini seç (isteğe bağlı)"}),input,suggestions));
  }else {
    section.append(h("h4",{textContent:"Claude analiz oturumu"}),analysisPrompt(key,"analysis"),sessionCard(key,source,reload));
  }
@@ -5127,7 +5127,7 @@ type ClaudeMcpRow={name:string;status:"missing"|"configured"|"conflict"|"unavail
 type ClaudeMcpPreview={scope:"user";claude:string|null;rows:ClaudeMcpRow[];blocker:string|null;can_apply:boolean;health_checked:boolean;preview_id:string};
 type ClaudeMcpResult={added:string[];issues:string[];preview:ClaudeMcpPreview};
 function claudeMcpPanel():HTMLElement {
- const box=h("section",{class:"card claude-mcp-setup",ariaLabel:"Claude Code MCP kurulumu"});
+ const box=h("section",{class:"card claude-mcp-setup",ariaLabel:"Claude CLI MCP kurulumu"});
  const rows=h("div",{class:"claude-mcp-rows"}),status=h("p",{class:"muted small",role:"status"});
  const check=h("button",{type:"button",textContent:"MCP kayıtlarını denetle"});
  const apply=h("button",{type:"button",class:"primary",textContent:"Eksik MCP’leri yapılandır",disabled:true});
@@ -5136,7 +5136,7 @@ function claudeMcpPanel():HTMLElement {
  function draw(preview:ClaudeMcpPreview){
   current=preview;apply.disabled=!preview.can_apply;
   rows.replaceChildren(...compact([
-   h("p",{class:"muted small session-path",textContent:"Claude Code: "+(preview.claude||"Native program bulunamadı")}),
+   h("p",{class:"muted small session-path",textContent:"Claude CLI: "+(preview.claude||"CLI programı bulunamadı")}),
    preview.blocker?h("p",{class:"error",textContent:preview.blocker}):null,
    ...preview.rows.map(row=>h("article",{class:"claude-mcp-row"},
     h("div",{class:"session-head"},h("strong",{textContent:row.name.toUpperCase()}),pill(labels[row.status],row.status==="configured"?"done":row.status==="conflict"?"indeterminate":"")),
@@ -5154,16 +5154,16 @@ function claudeMcpPanel():HTMLElement {
  apply.addEventListener("click",async()=>{
   const plan=current;if(!plan?.can_apply)return;
   const names=plan.rows.filter(r=>r.status==="missing").map(r=>r.name.toUpperCase()).join(", ");
-  if(!confirm(names+" eksik MCP kayıtları yalnız Claude Code kullanıcı kapsamına eklensin mi? Farklı veya proje kayıtları değiştirilmez."))return;
-  apply.disabled=check.disabled=true;status.textContent="Claude Code kullanıcı kayıtları ekleniyor…";
+  if(!confirm(names+" eksik MCP kayıtları yalnız Claude CLI kullanıcı kapsamına eklensin mi? Farklı veya proje kayıtları değiştirilmez."))return;
+  apply.disabled=check.disabled=true;status.textContent="Claude CLI kullanıcı kayıtları ekleniyor…";
   try{
     const result=await api<ClaudeMcpResult>("/config/claude-mcp",{method:"POST",body:JSON.stringify({preview_id:plan.preview_id,confirmed:true})});
     draw(result.preview);
     status.textContent=(result.added.length?"Eklenen: "+result.added.join(", ")+". ":"Yeni kayıt eklenmedi. ")+(result.issues.length?result.issues.join(" "):"Yapılandırma doğrulandı.")+" Yeni Claude oturumu aç veya mevcut oturumu normal şekilde yeniden aç. Bağlantı/model kontrolü yapılmadı.";
   }catch(e){current=null;apply.disabled=true;showError(status,e);}finally{check.disabled=false;}
  });
- box.append(h("h2",{textContent:"Claude Code · MCP kurulumu"}),
-  h("p",{textContent:"TED, Radar ve Pist’in yerel STDIO araçlarını Claude Code’a ekle. Yalnız kullanıcı kapsamına, eksik sabit kayıtlar eklenir; diğer sunucular ve kurum/proje ayarları korunur."}),
+ box.append(h("h2",{textContent:"Claude CLI · MCP kurulumu"}),
+  h("p",{textContent:"TED, Radar ve Pist’in yerel STDIO araçlarını Claude CLI’ye ekle. Yalnız kullanıcı kapsamına, eksik sabit kayıtlar eklenir; diğer sunucular ve kurum/proje ayarları korunur."}),
   h("p",{class:"muted small",textContent:"Çalışan TED’in kaydedilmiş ayar yolu ve çalışma dizini kullanılır. Token/parola kopyalanmaz; sunucular başlatılmaz. Kullanıcı kapsamındaki araçlar yeni Claude oturumlarında görünür."}),
   h("div",{class:"bar"},check,apply),rows,status);
  return box;
@@ -5333,6 +5333,46 @@ async function renderConfig(): Promise<void> {
     });
     return input;
   };
+  // These values form one validated contract. Missing example values must not
+  // look like actual saved inputs; submit the group in one apply transaction.
+  const deploySourceKeys = ["commit_source", "build_url_field", "jenkins_base_url"];
+  const deploySourceField = (f: CfgField) => f.section === "deploy" && deploySourceKeys.includes(f.key);
+  const deploySourceGroup = () => {
+    const value = (key: string) => {
+      const field = formFields.find(f => f.section === "deploy" && f.key === key);
+      return field && !field.default ? String(field.value ?? "") : "";
+    };
+    const source = h("select", {ariaLabel:"Deploy commit_source"},
+      h("option",{value:"version_hash",textContent:"version_hash"}),h("option",{value:"jenkins_tag",textContent:"jenkins_tag"}));
+    source.value=value("commit_source") || "version_hash";
+    const field=h("input",{type:"text",ariaLabel:"Deploy build_url_field",placeholder:"Gerçek Jira alan ID'si",value:value("build_url_field")});
+    const base=h("input",{type:"text",ariaLabel:"Deploy jenkins_base_url",placeholder:"Otomatik: Radar aktif profili",value:value("jenkins_base_url")});
+    const apply=h("button",{type:"button",textContent:"Commit kaynağını uygula"});
+    const notice=h("p",{class:"small muted",role:"status"});
+    const update=()=>{
+      const tag=source.value==="jenkins_tag";
+      field.required=tag;
+      apply.disabled=tag&&!field.value.trim();
+      notice.textContent=apply.disabled?"jenkins_tag için Jira build bağlantısının alan ID’si gerekli.": "Jenkins adresi boşsa Radar’dan alınır. Kaydet ve yeniden başlat ile etkinleştirilir.";
+    };
+    source.addEventListener("change",update);field.addEventListener("input",update);base.addEventListener("input",update);update();
+    apply.addEventListener("click",async()=>{
+      apply.disabled=true;
+      const values=[source.value,field.value.trim(),base.value.trim()];
+      try {
+        const r=await api<{text:string}>("/config/apply",{method:"POST",body:JSON.stringify({text:editor.value,changes:deploySourceKeys.map((key,i)=>({path:["deploy",key],value:values[i]}))})});
+        editor.value=r.text;
+        for(const [i,key] of deploySourceKeys.entries()){const f=formFields.find(f=>f.section==="deploy"&&f.key===key);if(f){f.value=values[i];f.default=false;}}
+        say("Commit kaynağı doğrulandı. Kaydedilmemiş değişiklik var.");
+        update();
+      }catch(error){fail(error);update();}
+    });
+    return h("div",{class:"card",ariaLabel:"Deploy commit kaynağı"},
+      h("label",{class:"cfgrow"},h("span",{textContent:"commit_source"}),source),
+      h("label",{class:"cfgrow"},h("span",{textContent:"build_url_field"}),field),
+      h("details",{open:!!base.value},h("summary",{textContent:"Eski Jenkins adresi kısıtı (isteğe bağlı)"}),h("label",{class:"cfgrow"},h("span",{textContent:"jenkins_base_url"}),base)),
+      h("div",{class:"bar"},apply,notice));
+  };
   const drawForm = () => {
     const q = cfgSearchText(formFind.value.trim());
     const shown = formFields.filter((f) => !q || cfgSearchText(`${f.section} ${f.key} ${f.comment} ${configGuideField(f.path) ?? ""}`).includes(q));
@@ -5345,8 +5385,9 @@ async function renderConfig(): Promise<void> {
           {},
           h("legend", { textContent: sec || "genel" }),
           h("button", { type: "button", class: "ghost small cfg-section-help", textContent: "Bölüm kılavuzu", onclick: () => openGuideSection(sec.split(/[.[]/)[0] || "genel") }),
+          ...(sec==="deploy"&&shown.some(deploySourceField)?[deploySourceGroup()]:[]),
           ...shown
-            .filter((f) => f.section === sec)
+            .filter((f) => f.section === sec && !deploySourceField(f))
             .map((f) => h("label", { class: `cfgrow${f.default ? " isdefault" : ""}` }, h("span", { class: "k", textContent: f.key, title: f.path.join(".") }), control(f),
               h("span", { class: "small c" },
                 f.default ? h("span", { class: "cfg-example-label", textContent: "Örnek · dosyada yok" }) : null,

@@ -291,9 +291,9 @@ fn workspace_tools() -> Vec<Value> {
     );
     tool(
         "analysis_start",
-        "Prepare a new Claude analysis UUID for any Jira issue, even without a separate analysis task. Requires the existing original absolute local working directory. No process or Jira change; same directory reuses the record.",
+        "Prepare a new Claude analysis UUID for any Jira issue, even without a separate analysis task. Optional cwd overrides the default; otherwise reuse a unique existing session directory or the configured standard Jira work/request directory. No process or Jira change; original analysis record is reused.",
         json!({"key":strg(),"cwd":strg()}),
-        &["key", "cwd"],
+        &["key"],
         false,
     );
     tool(
@@ -606,9 +606,18 @@ mod tests {
         let initial = invoke("ted_workspace_analysis_get", json!({"key":key})).await;
         assert_eq!(initial["isError"], false);
         assert_eq!(data(&initial)["analysis"]["revision"], 0);
-        let started = invoke("ted_workspace_analysis_start", json!({"key":key,"cwd":dir})).await;
+        let started = invoke("ted_workspace_analysis_start", json!({"key":key})).await;
         assert_eq!(started["isError"], false);
         let start_id = data(&started)["id"].clone();
+        assert_eq!(
+            data(&started)["work"]["sessions"][0]["cwd"],
+            json!(
+                crate::work::Store::new(dir)
+                    .dir(key)
+                    .unwrap()
+                    .join("request")
+            )
+        );
         let draft = json!({"problem":"Goal","requirements":"Business rule","assumptions":"","acceptance_criteria":"Check observable result","open_questions":"Pending choice","decisions_risks":""});
         assert!(
             decode_workspace(

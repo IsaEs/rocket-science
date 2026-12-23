@@ -348,12 +348,127 @@ fn find_program(name: &str, preferred_dir: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Resolved CLI invocation shared by MCP setup and the desktop PTY. npm's
+/// Windows shim is never executed through cmd.exe: invoke its official installed
+/// JS entry point with the resolved Node executable and discrete argv instead.
+#[derive(Clone)]
+pub struct ClaudeCli {
+    pub program: PathBuf,
+    pub prefix: Vec<PathBuf>,
+}
+impl ClaudeCli {
+    fn native(program: PathBuf) -> Self {
+        Self {
+            program,
+            prefix: Vec::new(),
+        }
+    }
+
+    fn valid(&self) -> bool {
+        native_file(&self.program)
+            && text_path(&self.program).is_some()
+            && self
+                .prefix
+                .iter()
+                .all(|p| local_absolute(p) && p.is_file() && text_path(p).is_some())
+    }
+
+    fn display(&self) -> Option<String> {
+        let mut value = text_path(&self.program)?;
+        for path in &self.prefix {
+            value.push_str(" · ");
+            value.push_str(&text_path(path)?);
+        }
+        Some(value)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn npm_cli(directory: &Path, node: Option<&Path>) -> Option<ClaudeCli> {
+    if !local_absolute(directory) || !directory.join("claude.cmd").is_file() {
+        return None;
+    }
+    let package = directory.join("node_modules/@anthropic-ai/claude-code");
+    let root = package.canonicalize().ok()?;
+    if !local_absolute(&root) {
+        return None;
+    }
+    // Use the official package identity and fixed entry point, not arbitrary
+    // executable text from a batch file or an untrusted project directory.
+    #[derive(Deserialize)]
+    struct Package {
+        name: String,
+        bin: Value,
+    }
+    let meta: Package =
+        serde_json::from_reader(open_config(&package.join("package.json")).ok()??).ok()?;
+    if meta.name != "@anthropic-ai/claude-code" {
+        return None;
+    }
+    let entry = meta
+        .bin
+        .get("claude")
+        .and_then(Value::as_str)
+        .or_else(|| meta.bin.as_str())?
+        .trim_start_matches("./");
+    let path = match entry {
+        "cli.js" | "bin/claude.exe" => package.join(entry).canonicalize().ok()?,
+        _ => return None,
+    };
+    if !path.starts_with(&root) || !path.is_file() {
+        return None;
+    }
+    let result = if entry == "bin/claude.exe" {
+        ClaudeCli::native(path)
+    } else {
+        ClaudeCli {
+            program: node.filter(|p| native_file(p))?.to_path_buf(),
+            prefix: vec![path],
+        }
+    };
+    result.valid().then_some(result)
+}
+
+pub fn discover_claude_cli(home: &Path) -> Option<ClaudeCli> {
+    #[cfg(windows)]
+    {
+        let dirs = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .chain(std::iter::once(home.join(".local/bin")))
+            .chain(std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("npm")));
+        for dir in dirs {
+            if !local_absolute(&dir) {
+                continue;
+            }
+            // WindowsApps can expose the Claude Desktop GUI execution alias.
+            // Do not select it in a terminal-only flow.
+            if dir.components().any(|part| {
+                part.as_os_str()
+                    .to_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("WindowsApps"))
+            }) {
+                continue;
+            }
+            let native = dir.join("claude.exe");
+            if native_file(&native) {
+                return Some(ClaudeCli::native(native));
+            }
+            let node = find_program("node", &dir);
+            if let Some(cli) = npm_cli(&dir, node.as_deref()) {
+                return Some(cli);
+            }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    find_program("claude", &home.join(".local/bin")).map(ClaudeCli::native)
+}
+
 struct SetupEnv {
     home: PathBuf,
     ted_config: PathBuf,
     radar_cwd: PathBuf,
     pist_home: Option<PathBuf>,
-    claude: Option<PathBuf>,
+    claude: Option<ClaudeCli>,
     ted: Option<PathBuf>,
     radar: Option<PathBuf>,
     pist: Option<PathBuf>,
@@ -400,7 +515,7 @@ impl SetupEnv {
         };
         let blocker = profile_blocker(&home)?;
         Ok(Self {
-            claude: find_program("claude", &home.join(".local/bin")),
+            claude: discover_claude_cli(&home),
             ted,
             radar,
             pist: find_program("pist", sibling),
@@ -541,13 +656,10 @@ fn preview_env(env: &SetupEnv) -> Result<Preview> {
         None
     };
     let mut blocker = env.blocker.clone().or(profile_problem.clone());
-    if env
-        .claude
-        .as_ref()
-        .is_none_or(|p| !native_file(p) || text_path(p).is_none())
-    {
+    if env.claude.as_ref().is_none_or(|cli| !cli.valid()) {
         blocker.get_or_insert(
-            "Yerel Claude Code native programı bulunamadı; kurulum ve PATH'i kontrol edin.".into(),
+            "Claude CLI bulunamadı. Native veya npm Claude CLI kurulumu ve PATH’i kontrol edin."
+                .into(),
         );
     }
     // For custom/managed profiles do not inspect a different user's/default
@@ -652,7 +764,7 @@ fn preview_env(env: &SetupEnv) -> Result<Preview> {
     let can_apply = blocker.is_none() && rows.iter().any(|r| r.status == "missing");
     let mut result = Preview {
         scope: "user",
-        claude: env.claude.as_deref().and_then(text_path),
+        claude: env.claude.as_ref().and_then(ClaudeCli::display),
         rows,
         blocker,
         can_apply,
@@ -668,9 +780,10 @@ pub fn preview(config: &TedConfig, path: &Path, cwd: &Path) -> Result<Preview> {
     preview_env(&SetupEnv::discover(config, path, cwd)?)
 }
 
-async fn add_command(claude: &Path, home: &Path, name: &str, spec: &ServerSpec) -> Result<()> {
-    let mut cmd = background_process::async_command(claude);
-    cmd.args(spec.cli_args(name))
+async fn add_command(claude: &ClaudeCli, home: &Path, name: &str, spec: &ServerSpec) -> Result<()> {
+    let mut cmd = background_process::async_command(&claude.program);
+    cmd.args(&claude.prefix)
+        .args(spec.cli_args(name))
         .current_dir(home)
         .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
         .env("DISABLE_TELEMETRY", "1")
@@ -715,9 +828,9 @@ async fn apply_env(env: &SetupEnv, state_dir: &Path, request: ApplyRequest) -> R
     }
     let claude = env
         .claude
-        .as_deref()
-        .filter(|p| native_file(p))
-        .context("Claude Code native programı bulunamadı")?;
+        .as_ref()
+        .filter(|cli| cli.valid())
+        .context("Claude CLI bulunamadı")?;
     let mut added = Vec::new();
     let mut issues = Vec::new();
     for row in before.rows.iter().filter(|r| r.status == "missing") {
@@ -818,7 +931,7 @@ mod tests {
             ted_config: config,
             radar_cwd: cwd,
             pist_home: Some(pist_home),
-            claude: Some(claude),
+            claude: Some(ClaudeCli::native(claude)),
             ted: Some(paths[0].clone()),
             radar: Some(paths[1].clone()),
             pist: Some(paths[2].clone()),
@@ -875,6 +988,62 @@ mod tests {
         assert_eq!(get(&p, "ted").status, "conflict");
         assert_eq!(get(&p, "radar").status, "missing");
         assert!(!serde_json::to_string(&p).unwrap().contains("NEVER_PRINT"));
+    }
+
+    #[tokio::test]
+    async fn npm_cli_uses_node_and_official_entrypoint_without_shell() {
+        let t = tempfile::tempdir().unwrap();
+        let mut env = fixture(t.path(), true);
+        let node = env.claude.as_ref().unwrap().program.clone();
+        let shim = t.path().join("npm folder & #");
+        let package = shim.join("node_modules/@anthropic-ai/claude-code");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(shim.join("claude.cmd"), "must not execute").unwrap();
+        std::fs::write(
+            package.join("package.json"),
+            r#"{"name":"@anthropic-ai/claude-code","bin":{"claude":"cli.js"}}"#,
+        )
+        .unwrap();
+        std::fs::write(package.join("cli.js"), "fixture").unwrap();
+        let cli = npm_cli(&shim, Some(&node)).unwrap();
+        assert_eq!(cli.program, node);
+        assert_eq!(
+            cli.prefix,
+            vec![package.join("cli.js").canonicalize().unwrap()]
+        );
+        env.claude = Some(cli);
+        let before = preview_env(&env).unwrap();
+        assert!(before.can_apply);
+        let result = apply_env(
+            &env,
+            t.path(),
+            ApplyRequest {
+                preview_id: before.preview_id,
+                confirmed: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.added.len(), 3);
+        std::fs::write(
+            package.join("package.json"),
+            r#"{"name":"other","bin":{"claude":"cli.js"}}"#,
+        )
+        .unwrap();
+        assert!(npm_cli(&shim, Some(&node)).is_none());
+        std::fs::create_dir_all(package.join("bin")).unwrap();
+        std::fs::copy(&node, package.join("bin/claude.exe")).unwrap();
+        std::fs::write(
+            package.join("package.json"),
+            r#"{"name":"@anthropic-ai/claude-code","bin":{"claude":"bin/claude.exe"}}"#,
+        )
+        .unwrap();
+        let native = npm_cli(&shim, None).unwrap();
+        assert!(native.prefix.is_empty());
+        assert_eq!(
+            native.program,
+            package.join("bin/claude.exe").canonicalize().unwrap()
+        );
     }
 
     #[tokio::test]
