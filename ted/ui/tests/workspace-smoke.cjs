@@ -3,7 +3,7 @@ const { chromium } = require(process.env.TED_PLAYWRIGHT_MODULE || "playwright");
 const assert = require("node:assert/strict");
 const fs = require("node:fs"), path = require("node:path");
 (async()=>{
- const browser=await chromium.launch({headless:true});
+ const browser=await chromium.launch({headless:true,...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE } : {})});
  try{
   const page=await browser.newPage({viewport:{width:1440,height:950}});
   const uuid="8bafb3ab-7ab1-4cd6-b0f4-ff10ff231234";
