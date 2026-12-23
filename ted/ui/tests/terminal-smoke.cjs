@@ -4,7 +4,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
 (async()=>{
  const browser=await chromium.launch({headless:true,...((process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE||process.env.TED_CHROMIUM_PATH)?{executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE||process.env.TED_CHROMIUM_PATH}:{})});
  try{
-  const page=await browser.newPage({viewport:{width:1120,height:720}});
+  const page=await browser.newPage({viewport:{width:1120,height:720},colorScheme:"light"});
   const errors=[];page.on("pageerror",e=>errors.push(e.message));
   const assets=path.join(__dirname,"../../desktop-assets");
   await page.route("**/*",async route=>{
@@ -40,6 +40,16 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   await page.goto("http://terminal.test/terminal.html");
   await page.getByRole("button",{name:"Oturumu devam ettir"}).click();
   await page.getByRole("button",{name:"DEMO-1 · Claude"}).waitFor();
+  assert.equal(await page.evaluate(()=>getComputedStyle(document.body).backgroundColor),"rgb(255, 255, 255)");
+  await page.waitForFunction(()=>getComputedStyle(document.querySelector(".xterm-viewport")).backgroundColor==="rgb(255, 255, 255)");
+  await page.evaluate(()=>window.fixture.themePane=document.querySelector(".pane"));
+  await page.emulateMedia({colorScheme:"dark"});
+  await page.waitForFunction(()=>getComputedStyle(document.body).backgroundColor==="rgb(17, 21, 29)");
+  await page.waitForFunction(()=>getComputedStyle(document.querySelector(".xterm-viewport")).backgroundColor==="rgb(17, 21, 29)");
+  assert.equal(await page.evaluate(()=>window.fixture.themePane===document.querySelector(".pane")),true);
+  await page.emulateMedia({colorScheme:"light"});
+  await page.waitForFunction(()=>getComputedStyle(document.querySelector(".xterm-viewport")).backgroundColor==="rgb(255, 255, 255)");
+
   await page.locator(".xterm-helper-textarea").first().focus();
   await page.keyboard.type("merhaba");
   await page.waitForFunction(()=>window.fixture.calls.some(c=>c.name==="terminal_write"&&c.args.sessionId==="fixture-1"));
@@ -89,6 +99,11 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   await page.getByRole("button",{name:"PR #7 · svc · Claude"}).waitFor();
   assert.equal(await page.evaluate(()=>window.fixture.tabs.some(t=>t.session_id==="fixture-review")),true);
   assert.equal(await page.locator("#review-guide").isVisible(),true,"review prompt remains available");
+  await page.evaluate(()=>window.fixture.pending={...window.fixture.make(4),program:"copilot",new_session:true,initial_prompt:"Ask the first analysis question"});
+  await page.getByText("DEMO-4 · Copilot CLI",{exact:true}).waitFor();
+  assert.equal(await page.locator("#analysis-start-note").isVisible(),true);
+  await page.getByRole("button",{name:"Yeni Copilot oturumunu başlat"}).click();
+  await page.getByRole("button",{name:"DEMO-4 · Copilot"}).waitFor();
   assert.deepEqual(errors,[]);
   console.log("Packaged Claude UI: two tabs, select, stdin, dock resize/maximize/hide, detach/redock preserves panes and pending, resume dedup, close PASS");
  }finally{await browser.close();}

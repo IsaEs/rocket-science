@@ -44,7 +44,7 @@ public static class DetachedProbe {
       if (owner != pid || !IsWindowVisible(hwnd)) return true;
       var title=new StringBuilder(256);
       GetWindowText(hwnd,title,title.Capacity);
-      if (!title.ToString().StartsWith("TED · Claude",StringComparison.Ordinal)) return true;
+      if (!title.ToString().StartsWith("TED · Ajan",StringComparison.Ordinal)) return true;
       count++;
       if (close && !PostMessage(hwnd,0x0010,UIntPtr.Zero,IntPtr.Zero)) throw new Exception("Native close failed.");
       return true;
@@ -303,6 +303,36 @@ async function connect(target) {
     assert.equal(reviewResumed.pending.new_session,false);
     assert.equal(reviewResumed.pending.session_id,reviewUuid);
     await runReview("--resume");
+    // Exact native Copilot first launch with guided analysis prompt, then exact
+    // resume without replaying the prompt. Company policy/auth is not touched.
+    const copilotRoot=path.join(root,"copilot-analysis-workspace");
+    fs.mkdirSync(copilotRoot);
+    fs.writeFileSync(path.join(copilotRoot,"copilot-fixture-root"),"guided");
+    const {id:copId}=await workspace({action:"analysis_start",key:"DEMO-5",provider:"copilot",cwd:copilotRoot});
+    const copSpec=await workspace({action:"resume_info",key:"DEMO-5",id:copId});
+    assert.equal(copSpec.program,"copilot");
+    assert.ok(copSpec.initial_prompt.includes("ted_workspace_analysis_save"));
+    const copUuid=copSpec.session_id;
+    fs.writeFileSync(path.join(copilotRoot,"expected-uuid"),copUuid);
+    const copProof=path.join(copilotRoot,"copilot-fixture-proof");
+    async function runCopilot(mode){
+      fs.writeFileSync(path.join(copilotRoot,"expected-mode"),mode);
+      if(fs.existsSync(copProof))fs.unlinkSync(copProof);
+      await main.eval("location.href="+JSON.stringify(origin+"/__ted_terminal?key=DEMO-5&id="+encodeURIComponent(copId))+"; true");
+      await wait(()=>terminal.eval("!document.getElementById('pending').hidden && document.getElementById('issue').textContent.includes('Copilot CLI')"),"Copilot analysis terminal selected");
+      await terminal.eval("document.getElementById('start').click();true");
+      await wait(()=>terminal.eval("document.querySelector('.pane:not([hidden]) .xterm-rows')?.innerText.includes('TED_COPILOT_READY')"),"actual Copilot ConPTY ready");
+      await terminal.eval("window.__TAURI__.core.invoke('terminal_write',{sessionId:"+JSON.stringify(copUuid)+",data:'ping\\r'})");
+      await wait(()=>fs.existsSync(copProof),"Copilot exact cwd and args proof");
+      assert.equal(fs.readFileSync(copProof,"utf8"),mode);
+      await wait(()=>terminal.eval("document.getElementById('tabs')?.innerText.includes('Bitti')"),"Copilot exits");
+      await terminal.eval("window.__TAURI__.core.invoke('terminal_close',{sessionId:"+JSON.stringify(copUuid)+"})");
+      await wait(()=>terminal.eval("document.querySelectorAll('#tabs button').length===0"),"Copilot terminal closed");
+    }
+    await runCopilot("new");
+    const copResume=await workspace({action:"resume_info",key:"DEMO-5",id:copId});
+    assert.deepEqual(copResume.args,["--resume="+copUuid]);assert.equal(copResume.initial_prompt,undefined);
+    await runCopilot("resume");
     console.log("Actual WebView2 private dock IPC, same-window tabs, resize/maximize/hide, detach/re-dock and native close, exact Claude resume/cwd, Copilot handoff exact launch/resume, local PR review exact UUID/cwd and draft submit, ConPTY round-trips and exit PASS");
   } finally {
     if(probeServer){

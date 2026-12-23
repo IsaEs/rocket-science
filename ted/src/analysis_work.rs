@@ -117,6 +117,7 @@ fn new_session(
     cwd: &Path,
     stage: AnalysisStage,
     source_record_id: Option<String>,
+    provider: crate::workspace::CliProvider,
 ) -> String {
     let id = next_id("s", w.sessions.iter().map(|s| s.id.clone()));
     let external_id = loop {
@@ -131,7 +132,7 @@ fn new_session(
     };
     w.sessions.push(AgentSession {
         id: id.clone(),
-        agent: "Claude".into(),
+        agent: provider.name().into(),
         external_id,
         url: String::new(),
         package: String::new(),
@@ -146,6 +147,7 @@ fn new_session(
         last_seen_at: Some(now()),
         run_id: None,
         handoff: None,
+        cli_prepared: None,
         analysis_session: Some(AnalysisSession {
             stage,
             source_record_id,
@@ -171,9 +173,9 @@ fn same_dir(original: &Path, candidate: &Path) -> bool {
             .is_some_and(|(a, b)| a == b)
 }
 
-fn analysis_prompt(key: &str, revision: u64) -> String {
+pub(crate) fn analysis_prompt(key: &str, revision: u64) -> String {
     format!(
-        "Bu TED Jira işi için benimle birlikte analiz yap: {key}. Ayrı bir analiz Jira işi gerekmiyor. Önce amaç, mevcut iş bağlamı, plan/notlar, kod ve iş kurallarını anla; gözlemler ile varsayımları ayır. Belirsiz noktaları bana sor, kapsamı ve somut kabul kriterlerini birlikte oluştur. Kararları, riskleri ve açık soruları kaydet. TED MCP mevcutsa ted_workspace_work_get ile yerel plan/notları, yalnız gerekli olduğunda ted_workspace_work_context ile Jira bağlamını oku; ted_workspace_analysis_get ile güncel revizyonu al ve ted_workspace_analysis_save (expected_revision) ile structured draft alanlarını kaydet. Şu anki TED revizyonu {revision}; değişiklik öncesi tekrar oku. MCP yoksa alanlara uygun kısa sonucu göster, TED'e elle kaydedeceğim. Analiz aşamasında kod değişikliği, PR, deploy veya Jira geçişi yapma. Development'a ancak TED'de benim açık inceleme/onayımdan sonra geç."
+        "Bu TED Jira işi {key} için interaktif analiz görüşmesini şimdi başlat. Türkçe, kısa ve somut ilerle: önce mevcut Jira/yerel bağlamı özetle, sonra bana en önemli eksik gereksinimi sor ve cevabımı bekle. Formu benim doldurmamı bekleme. Her cevabımdan sonra iş kuralları, amaç, varsayımlar, ölçülebilir kabul kriterleri, açık sorular ve karar/riskleri birlikte netleştir; varsayımları gerçeklerden ayır, uydurma. TED MCP mevcut ve izinliyse ted_workspace_work_get ile yerel plan/notları, gerekli olduğunda ted_workspace_work_context ile Jira bağlamını oku; ted_workspace_analysis_get ile güncel revizyonu al ve her anlamlı değişiklikte ted_workspace_analysis_save (expected_revision) ile tüm yapılandırılmış taslağı güncelle. Diğer alanları koru, revizyon çakışırsa tekrar oku ve çözmek için bana sor. Şu anki TED revizyonu {revision}; önce güncel revizyonu kontrol et. MCP erişimi yoksa veya kurum politikası engelliyorsa bunu aşmaya çalışma; bana aynı altı alanın güncel metnini ver, TED formuna elle kaydedebilirim. Analiz aşamasında kod değişikliği, PR, deploy veya Jira geçişi yapma. Development'a ancak TED'de benim açık inceleme/onayımdan sonra geç."
     )
 }
 
@@ -210,36 +212,13 @@ impl Store {
         }))
     }
 
-    /// Reserve one analysis UUID without launching a process. Repeated starts in
-    /// the same original directory reuse it rather than create more sessions.
-    pub fn analysis_start(&self, key: &str, cwd: &Path) -> Result<(Work, String)> {
-        self.analysis_start_resolved(key, Some(cwd))
-    }
-
-    /// Existing analysis always retains its original cwd. For a new analysis,
-    /// reuse a unique live session directory; otherwise use the same issue-scoped
-    /// request directory as the standard work launcher, never guess a repository.
-    pub fn analysis_start_resolved(
+    /// Resolve a unique prior work directory, otherwise the configured request folder.
+    pub(crate) fn resolve_session_cwd(
         &self,
         key: &str,
+        w: &Work,
         requested: Option<&Path>,
-    ) -> Result<(Work, String)> {
-        if let Some(path) = requested {
-            exact_dir(path)?;
-        }
-        let _lock = self.lock(key)?;
-        let mut w = self.load(key)?;
-        if let Some(old) = session_for(&w, AnalysisStage::Analysis) {
-            let original = old
-                .cwd
-                .as_deref()
-                .context("Analiz oturumunun dizini kayıtlı değil")?;
-            exact_dir(original)?;
-            if requested.is_some_and(|path| !same_dir(original, path)) {
-                bail!("Bu işin analiz oturumu başka bir özgün dizine bağlı");
-            }
-            return Ok((w.clone(), old.id.clone()));
-        }
+    ) -> Result<PathBuf> {
         let cwd = if let Some(path) = requested {
             path.to_path_buf()
         } else {
@@ -261,7 +240,60 @@ impl Store {
             }
         };
         exact_dir(&cwd)?;
-        let id = new_session(&mut w, &cwd, AnalysisStage::Analysis, None);
+        Ok(cwd)
+    }
+
+    /// Reserve one analysis UUID without launching a process. Repeated starts in
+    /// the same original directory reuse it rather than create more sessions.
+    pub fn analysis_start(&self, key: &str, cwd: &Path) -> Result<(Work, String)> {
+        self.analysis_start_resolved(key, Some(cwd))
+    }
+
+    /// Existing analysis always retains its original cwd. For a new analysis,
+    /// reuse a unique live session directory; otherwise use the same issue-scoped
+    /// request directory as the standard work launcher, never guess a repository.
+    pub fn analysis_start_resolved(
+        &self,
+        key: &str,
+        requested: Option<&Path>,
+    ) -> Result<(Work, String)> {
+        self.analysis_start_provider(key, requested, None)
+    }
+
+    pub fn analysis_start_provider(
+        &self,
+        key: &str,
+        requested: Option<&Path>,
+        provider: Option<crate::workspace::CliProvider>,
+    ) -> Result<(Work, String)> {
+        if let Some(path) = requested {
+            exact_dir(path)?;
+        }
+        let _lock = self.lock(key)?;
+        let mut w = self.load(key)?;
+        if let Some(old) = session_for(&w, AnalysisStage::Analysis) {
+            let original = old
+                .cwd
+                .as_deref()
+                .context("Analiz oturumunun dizini kayıtlı değil")?;
+            exact_dir(original)?;
+            if provider.is_some_and(|p| crate::workspace::CliProvider::for_session(old) != Some(p))
+            {
+                bail!("Mevcut analiz sağlayıcısı değiştirilemez; önceki kayıt korunuyor");
+            }
+            if requested.is_some_and(|path| !same_dir(original, path)) {
+                bail!("Bu işin analiz oturumu başka bir özgün dizine bağlı");
+            }
+            return Ok((w.clone(), old.id.clone()));
+        }
+        let cwd = self.resolve_session_cwd(key, &w, requested)?;
+        let id = new_session(
+            &mut w,
+            &cwd,
+            AnalysisStage::Analysis,
+            None,
+            provider.unwrap_or_default(),
+        );
         w.analysis.get_or_insert_with(AnalysisState::default);
         self.save(&w)?;
         self.log(
@@ -327,6 +359,24 @@ impl Store {
         accept_questions: bool,
         reason: &str,
     ) -> Result<(Work, String)> {
+        self.analysis_approve_provider(
+            key,
+            expected_revision,
+            confirmed,
+            accept_questions,
+            reason,
+            None,
+        )
+    }
+    pub fn analysis_approve_provider(
+        &self,
+        key: &str,
+        expected_revision: u64,
+        confirmed: bool,
+        accept_questions: bool,
+        reason: &str,
+        provider: Option<crate::workspace::CliProvider>,
+    ) -> Result<(Work, String)> {
         if !confirmed {
             bail!("Development'a geçmek için açık kullanıcı onayı gerekli");
         }
@@ -361,7 +411,14 @@ impl Store {
             .context("Analiz oturumunun özgün dizini kayıtlı değil")?;
         exact_dir(&cwd)?;
         let source_id = source.id.clone();
+        let source_provider = crate::workspace::CliProvider::for_session(source)
+            .context("Analiz sağlayıcısı bilinmiyor")?;
         if let Some(existing) = session_for(&w, AnalysisStage::Development) {
+            if provider
+                .is_some_and(|p| crate::workspace::CliProvider::for_session(existing) != Some(p))
+            {
+                bail!("Mevcut development sağlayıcısı değiştirilemez; eski kayıt korunuyor");
+            }
             if existing.cwd.as_deref() != Some(&cwd)
                 || existing
                     .analysis_session
@@ -398,7 +455,13 @@ impl Store {
         let id = if let Some(existing) = session_for(&w, AnalysisStage::Development) {
             existing.id.clone()
         } else {
-            new_session(&mut w, &cwd, AnalysisStage::Development, Some(source_id))
+            new_session(
+                &mut w,
+                &cwd,
+                AnalysisStage::Development,
+                Some(source_id),
+                provider.unwrap_or(source_provider),
+            )
         };
         w.analysis.as_mut().unwrap().approval = Some(approval);
         self.save(&w)?;
@@ -418,8 +481,12 @@ impl Store {
         let s = w
             .sessions
             .iter_mut()
-            .find(|s| s.id == id && s.external_id == uuid && s.agent.eq_ignore_ascii_case("Claude"))
-            .context("Claude analiz/development kaydı bulunamadı")?;
+            .find(|s| {
+                s.id == id
+                    && s.external_id == uuid
+                    && crate::workspace::CliProvider::for_session(s).is_some()
+            })
+            .context("Analiz/development kaydı bulunamadı")?;
         let metadata = s
             .analysis_session
             .as_mut()
@@ -434,7 +501,7 @@ impl Store {
             key,
             "session",
             &format!(
-                "Claude {id} açılışı {}",
+                "CLI {id} açılışı {}",
                 if launched {
                     "başlatıldı"
                 } else {
@@ -460,6 +527,63 @@ mod tests {
             open_questions: "Timeout threshold?".into(),
             decisions_risks: "Unknown threshold risks slow reconciliation".into(),
         }
+    }
+
+    #[test]
+    fn guided_copilot_analysis_and_claude_development_keep_separate_uuids() {
+        use crate::workspace::CliProvider;
+        let t = tempfile::tempdir().unwrap();
+        let store = Store::new(t.path());
+        let key = "DEMO-42";
+        let (w, id) = store
+            .analysis_start_provider(key, None, Some(CliProvider::Copilot))
+            .unwrap();
+        let uuid = w.sessions[0].external_id.clone();
+        let spec = resume_spec(t.path(), key, &id).unwrap();
+        assert_eq!(spec.program, "copilot");
+        let args = spec.launch_args();
+        assert_eq!(args[..3], ["--session-id", &uuid, "--interactive"]);
+        assert!(args[3].contains("cevabımı bekle"));
+        assert!(args[3].contains("ted_workspace_analysis_save"));
+        assert!(
+            store
+                .analysis_start_provider(key, None, Some(CliProvider::Claude))
+                .is_err()
+        );
+        mark_handoff_launched(t.path(), key, &id, &uuid).unwrap();
+        let resumed = resume_spec(t.path(), key, &id).unwrap();
+        assert_eq!(resumed.launch_args(), vec![format!("--resume={uuid}")]);
+        assert!(resumed.initial_prompt.is_none());
+        store.analysis_save(key, 0, draft()).unwrap();
+        let (w, dev) = store
+            .analysis_approve_provider(key, 1, true, true, "Reviewed", Some(CliProvider::Claude))
+            .unwrap();
+        let ds = w.sessions.iter().find(|r| r.id == dev).unwrap();
+        assert_eq!(ds.agent, "Claude");
+        assert_ne!(ds.external_id, uuid);
+        assert_eq!(ds.cwd, w.sessions[0].cwd);
+        assert!(
+            resume_spec(t.path(), key, &dev)
+                .unwrap()
+                .initial_prompt
+                .is_none()
+        );
+        assert!(
+            store
+                .analysis_approve_provider(
+                    key,
+                    1,
+                    true,
+                    true,
+                    "Reviewed",
+                    Some(CliProvider::Copilot)
+                )
+                .is_err()
+        );
+        let (_, again) = store
+            .analysis_approve(key, 1, true, true, "Reviewed")
+            .unwrap();
+        assert_eq!(again, dev);
     }
 
     #[test]

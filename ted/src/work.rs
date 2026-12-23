@@ -94,6 +94,9 @@ pub struct AgentSession {
     pub handoff: Option<CopilotHandoff>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analysis_session: Option<crate::analysis_work::AnalysisSession>,
+    /// A provider-specific UUID reserved by TED; false until its first process starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_prepared: Option<bool>,
 }
 
 impl AgentSession {
@@ -639,10 +642,86 @@ impl Store {
             last_seen_at: None,
             handoff: None,
             analysis_session: None,
+            cli_prepared: None,
         });
         self.save(&work)?;
         self.log(key, "session", &format!("{agent} session {id} started"));
         Ok((work, id))
+    }
+
+    /// Reserve a new first-start UUID. No model, process, policy or Jira mutation.
+    pub fn prepare_cli(
+        &self,
+        key: &str,
+        provider: crate::workspace::CliProvider,
+        cwd: Option<&Path>,
+    ) -> Result<(Work, String)> {
+        let _lock = self.lock(key)?;
+        let mut w = self.load(key)?;
+        let cwd = self.resolve_session_cwd(key, &w, cwd)?;
+        let id = next_id("s", w.sessions.iter().map(|s| s.id.clone()));
+        let external_id = loop {
+            let uuid = crate::agent_run::new_uuid();
+            if !w
+                .sessions
+                .iter()
+                .any(|s| s.external_id.eq_ignore_ascii_case(&uuid))
+            {
+                break uuid;
+            }
+        };
+        w.sessions.push(AgentSession {
+            id: id.clone(),
+            agent: provider.name().into(),
+            external_id,
+            url: String::new(),
+            package: String::new(),
+            started_at: now(),
+            ended_at: None,
+            note: String::new(),
+            cwd: Some(cwd),
+            repo: String::new(),
+            branch: String::new(),
+            checkpoint: String::new(),
+            next_action: String::new(),
+            last_seen_at: Some(now()),
+            run_id: None,
+            handoff: None,
+            analysis_session: None,
+            cli_prepared: Some(false),
+        });
+        self.save(&w)?;
+        self.log(
+            key,
+            "session",
+            &format!("{} oturumu {id} hazırlandı", provider.name()),
+        );
+        Ok((w, id))
+    }
+    pub fn cli_launch_state(&self, key: &str, id: &str, uuid: &str, launched: bool) -> Result<()> {
+        let _lock = self.lock(key)?;
+        let mut w = self.load(key)?;
+        let session = w
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == id && s.external_id == uuid)
+            .context("CLI oturumu bulunamadı")?;
+        let state = session
+            .cli_prepared
+            .as_mut()
+            .context("Bu kayıt TED tarafından hazırlanmış CLI oturumu değil")?;
+        if *state == launched {
+            return Ok(());
+        }
+        *state = launched;
+        session.last_seen_at = Some(now());
+        self.save(&w)?;
+        self.log(
+            key,
+            "session",
+            &format!("CLI oturumu {id} açılış durumu: {launched}"),
+        );
+        Ok(())
     }
 
     /// Link the genuine Claude Code conversation ID from MCP or a user-provided local
@@ -707,6 +786,9 @@ impl Store {
             if let Some(h) = &mut s.analysis_session {
                 h.launched = true;
             }
+            if let Some(launched) = &mut s.cli_prepared {
+                *launched = true;
+            }
         } else {
             id = next_id("s", w.sessions.iter().map(|x| x.id.clone()));
             w.sessions.push(AgentSession {
@@ -727,6 +809,7 @@ impl Store {
                 run_id: None,
                 handoff: None,
                 analysis_session: None,
+                cli_prepared: None,
             });
         }
         self.save(&w)?;
@@ -804,6 +887,13 @@ impl Store {
                 s.external_id = external_id.into();
             }
             s.last_seen_at = Some(now());
+            // Explicit attachment is proof that the referenced CLI conversation exists.
+            if let Some(launched) = &mut s.cli_prepared {
+                *launched = true;
+            }
+            if let Some(a) = &mut s.analysis_session {
+                a.launched = true;
+            }
             // Don't reopen or otherwise change the historical Copilot record.
         } else {
             id = next_id("s", w.sessions.iter().map(|x| x.id.clone()));
@@ -825,6 +915,7 @@ impl Store {
                 run_id: None,
                 handoff: None,
                 analysis_session: None,
+                cli_prepared: None,
             });
         }
         self.save(&w)?;
@@ -982,6 +1073,7 @@ impl Store {
                 launched: false,
             }),
             analysis_session: None,
+            cli_prepared: None,
         });
         self.save(&w)?;
         self.log(
@@ -1039,6 +1131,23 @@ impl Store {
         summary: &str,
         next: &str,
     ) -> Result<Work> {
+        self.checkpoint_provider(
+            key,
+            external_id,
+            summary,
+            next,
+            crate::workspace::CliProvider::Claude,
+        )
+    }
+
+    pub fn checkpoint_provider(
+        &self,
+        key: &str,
+        external_id: &str,
+        summary: &str,
+        next: &str,
+        provider: crate::workspace::CliProvider,
+    ) -> Result<Work> {
         if !crate::workspace::valid_claude_id(external_id)
             || summary.len() > 20_000
             || next.len() > 4000
@@ -1052,9 +1161,10 @@ impl Store {
             .sessions
             .iter_mut()
             .find(|s| {
-                s.external_id == external_id && s.agent.to_ascii_lowercase().contains("claude")
+                s.external_id == external_id
+                    && crate::workspace::CliProvider::for_session(s) == Some(provider)
             })
-            .context("Önce Claude oturumunu bu Jira işine bağlayın")?;
+            .context("Önce sağlayıcı oturumunu bu Jira işine bağlayın")?;
         s.checkpoint = summary.trim().into();
         s.next_action = next.trim().into();
         s.last_seen_at = Some(now());

@@ -33,9 +33,9 @@ const path=require("node:path"),fs=require("node:fs");
    switch(req.action){
     case "overview":return send({focus:[key],focus_sessions:[],sessions:[],session_count:0,warnings:[],deploy:{enabled:false,fresh:false,checked_at:null,items:[]}});
     case "analysis_start":
-     assert.equal(req.key,key);assert.equal(req.cwd,undefined);
+     assert.equal(req.key,key);assert.equal(req.cwd,undefined);assert.equal(req.provider,"copilot");
      work.analysis={revision:0,draft:{...blank},updated_at:null,approval:null};
-     sessions.push({...base,id:"s1",external_id:analysisUuid,analysis_session:{stage:"analysis",launched:false}});
+     sessions.push({...base,agent:"Copilot",id:"s1",external_id:analysisUuid,analysis_session:{stage:"analysis",launched:false}});
      return send({id:"s1",work});
     case "analysis_get":return send({analysis:work.analysis,ready:ready(),
       analysis_prompt:"Claude ile iş kurallarını çıkar, TED MCP analysis_save ile kaydet. Kod değiştirme.",
@@ -53,7 +53,7 @@ const path=require("node:path"),fs=require("node:fs");
     case "resume_info":{
       const s=sessions.find(s=>s.id===req.id);
       if(s.analysis_session.stage==="development")assert.ok(ready());
-      return send({session_id:s.external_id,cwd:s.cwd,program:"claude",args:[s.analysis_session.launched?"--resume":"--session-id",s.external_id],can_launch:false,new_session:!s.analysis_session.launched});
+      return send({session_id:s.external_id,cwd:s.cwd,program:s.agent==="Copilot"?"copilot":"claude",args:[s.analysis_session.launched?"--resume":"--session-id",s.external_id],can_launch:false,new_session:!s.analysis_session.launched,initial_prompt:s.analysis_session.stage==="analysis"?"First question":undefined});
     }
     default:return send({error:"Unsupported fixture action"},400);
    }
@@ -64,18 +64,23 @@ const path=require("node:path"),fs=require("node:fs");
   await panel.waitFor();
   assert.equal(await panel.getByRole("button",{name:"Analizi başlat"}).isEnabled(),true);
   assert.equal(await panel.getByLabel("Analiz çalışma dizini").isVisible(),false);
+  await panel.getByLabel("Analiz sağlayıcısı").selectOption("copilot");
   await panel.getByRole("button",{name:"Analizi başlat"}).click();
-  await panel.getByRole("heading",{name:"Claude analiz oturumu"}).waitFor();
+  await panel.getByRole("heading",{name:"Copilot analiz oturumu"}).waitFor();
   await panel.getByRole("button",{name:"Analiz yönergesini göster"}).click();
-  await panel.getByRole("textbox",{name:"Claude analiz yönergesi"}).waitFor();
-  assert.match(await panel.getByRole("textbox",{name:"Claude analiz yönergesi"}).inputValue(),/TED MCP analysis_save/);
+  await panel.getByRole("textbox",{name:"Copilot analiz yönergesi"}).waitFor();
+  assert.match(await panel.getByRole("textbox",{name:"Copilot analiz yönergesi"}).inputValue(),/TED MCP analysis_save/);
   await panel.getByRole("button",{name:"Analiz terminalini aç"}).click();
-  await panel.getByText("claude --session-id "+analysisUuid,{exact:true}).waitFor();
+  await panel.getByText("copilot --session-id "+analysisUuid,{exact:true}).waitFor();
   assert.equal(await panel.getByRole("button",{name:"Development’a geç"}).isDisabled(),true);
+  assert.equal(await panel.getByRole("textbox",{name:"Gereksinimler / iş kuralları"}).isVisible(),false);
+  await panel.getByRole("button",{name:"Sonraki adım"}).click();
+  assert.equal(await panel.getByRole("textbox",{name:"Gereksinimler / iş kuralları"}).isVisible(),true);
+  await panel.getByRole("button",{name:"Tüm alanları göster"}).click();
   // Simulate agent writing local structured analysis, then user reviews it.
   work.analysis={revision:1,draft:{...draft},updated_at:"2026-12-23T05:10:00Z",approval:null};
-  await panel.getByRole("button",{name:"Analizi yenile"}).click();
-  await panel.getByText("Analiz taslağı · r1",{exact:true}).waitFor();
+  // Local polling reflects AI draft saves without a manual refresh.
+  await panel.getByText("Analiz taslağı · r1",{exact:true}).waitFor({timeout:10000});
   assert.equal(await panel.getByRole("textbox",{name:"Gereksinimler / iş kuralları"}).inputValue(),draft.requirements);
   let advance=panel.getByRole("button",{name:"Development’a geç"});
   await panel.getByRole("checkbox",{name:"Güncel analizi inceledim"}).check();
@@ -92,6 +97,7 @@ const path=require("node:path"),fs=require("node:fs");
   await panel.getByRole("checkbox",{name:"Güncel analizi inceledim"}).check();
   await panel.getByRole("checkbox",{name:"Açık soruları kabul et"}).check();
   await panel.getByRole("textbox",{name:"Açık sorularla devam etme gerekçesi"}).fill("Accepted default threshold");
+  await panel.getByLabel("Development sağlayıcısı").selectOption("claude");
   await panel.getByRole("button",{name:"Development’a geç"}).click();
   await panel.getByRole("heading",{name:"Claude development oturumu"}).waitFor();
   await panel.getByText("Onaylı analiz · r2",{exact:true}).waitFor();
@@ -111,6 +117,15 @@ const path=require("node:path"),fs=require("node:fs");
   await panel.getByText("Onaylı analiz · r3",{exact:true}).waitFor();
   assert.equal(sessions.length,2,"same linked development record is retained");
   await page.getByText("Prior local note remains",{exact:true}).waitFor();
+  // A newer MCP revision must not discard an unsaved human edit.
+  const summary=panel.getByText("Analiz taslağı · r3",{exact:true});
+  await summary.click();
+  const local=panel.getByRole("textbox",{name:"Amaç / problem"});
+  await local.fill("Unsaved human edit");
+  work.analysis={...work.analysis,revision:4,draft:{...work.analysis.draft,problem:"AI suggestion"}};
+  await panel.getByText("Ajan taslağı güncelledi. Kaydedilmemiş düzenlemelerin korunuyor; değerlendirmek için Analizi yenile.",{exact:true}).waitFor({timeout:10000});
+  assert.equal(await local.inputValue(),"Unsaved human edit");
+
   await page.setViewportSize({width:390,height:844});
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
   assert.deepEqual(errors,[]);
