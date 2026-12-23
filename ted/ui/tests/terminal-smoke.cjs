@@ -24,7 +24,14 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
       if(name==="terminal_snapshot")return {pending:data.pending,tabs:data.tabs.map(selection=>({selection,running:true})),dock:data.dock};
       if(name==="terminal_start"){
         if(!data.tabs.some(t=>t.session_id===args.sessionId))data.tabs.push(data.pending);
+        const selection=data.pending;
+        if(data.startDelay)await new Promise(resolve=>setTimeout(resolve,data.startDelay));
+        if(data.startError)throw new Error(data.startError);
+        const started=data.forceRestart || !data.started?.includes(args.sessionId);
+        data.started=[...(data.started||[]),args.sessionId];
+        data.forceRestart=false;
         data.pending=null;
+        return {started,selection};
       }
       if(name==="terminal_read")return {bytes:[],exit_code:null};
       if(name==="terminal_close")data.tabs=data.tabs.filter(t=>t.session_id!==args.sessionId);
@@ -86,6 +93,24 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   await page.evaluate(()=>window.fixture.pending=window.fixture.make(1));
   await page.getByRole("button",{name:"Açık terminale geç"}).click();
   assert.equal(await page.locator(".pane").count(),2);
+  // Native process already exited, but the old DOM tab has not seen the exit yet.
+  // The resume result must replace that pane, without closing the new process.
+  await page.evaluate(()=>{const f=window.fixture;f.previousPane=document.querySelector(".pane:not([hidden])");f.forceRestart=true;f.startDelay=450;f.pending=f.make(1);});
+  await page.getByRole("button",{name:"Açık terminale geç"}).click();
+  await page.getByRole("button",{name:"Claude açılıyor…"}).waitFor();
+  await page.waitForFunction(()=>document.getElementById("message").textContent.includes("başlatılıyor"));
+  await page.waitForFunction(()=>document.getElementById("message").textContent.includes("terminali açıldı"));
+  assert.equal(await page.evaluate(()=>window.fixture.previousPane!==document.querySelector(".pane:not([hidden])")),true);
+  assert.equal(await page.evaluate(()=>window.fixture.calls.filter(c=>c.name==="terminal_close").length),0);
+  assert.equal(await page.locator(".pane").count(),2);
+  // Visible failure and retry without deleting the session or changing UUID.
+  await page.evaluate(()=>{const f=window.fixture;f.pending=f.make(1);f.startError="fixture launch blocked";});
+  await page.getByRole("button",{name:"Açık terminale geç"}).click();
+  await page.getByText(/Claude açılamadı:.*fixture launch blocked/).waitFor();
+  assert.equal(await page.getByRole("button",{name:"Açık terminale geç"}).isEnabled(),true);
+  await page.evaluate(()=>{window.fixture.startError=null;window.fixture.startDelay=0;});
+  await page.getByRole("button",{name:"Açık terminale geç"}).click();
+  await page.getByText(/zaten açık; seçildi/).waitFor();
   page.on("dialog",d=>d.accept());
   await page.getByRole("button",{name:"Aktif terminali kapat"}).click();
   await page.waitForFunction(()=>window.fixture.tabs.length===1);
