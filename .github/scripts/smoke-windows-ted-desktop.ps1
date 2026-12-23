@@ -231,6 +231,12 @@ try {
         throw 'Desktop did not quit cleanly.'
     }
     if (Backend-Ready) { throw 'Background daemon was orphaned after explicit quit.' }
+    if ($env:GITHUB_ACTIONS -eq 'true' -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted') {
+        $launchOutput = $desktopOut.GetAwaiter().GetResult()
+        $accepted = [regex]::Matches($launchOutput, 'TED desktop: system browser request accepted').Count
+        if ($accepted -ne 2) { throw "Expected two accepted OS browser requests (docked/detached), got $accepted." }
+        Write-Host 'Default browser accepted two loopback external link requests; own TED token URL was denied.'
+    }
     Write-Host 'Verified Windows TED WebView2, single instance, hide/reopen, console-less Radar background reads, and clean daemon shutdown.'
 }
 finally {

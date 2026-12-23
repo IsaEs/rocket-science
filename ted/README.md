@@ -91,7 +91,7 @@ durdurur, sohbeti veya TED kayıtlarını silmez. Windows ConPTY ve Unix PTY,
 xterm.js ile yerelde çalışır. Aynı pencereyi paylaşan ayrı güvenilir webview yalnız terminale özel IPC kullanır; yeni HTTP/MCP shell veya terminal girdi API'si yoktur. Windows çift tıklamada OS konsolu kısa süre gösterebilir; TED masaüstü komutu yapılandırma ve daemon başlangıcından önce kendi konsolunu gizler ve ayırır, mevcut CLI terminalini etkilemez.
 Windows'ta Claude Code native `claude.exe` kurulumunu ve PATH'i kontrol edin.
 Dizini olmayan eski kayıt için aynı UUID ile orijinal klasörü bağlayın.
-Tarayıcı/CLI'de mevcut harici terminal davranışı korunur.
+Tarayıcı/CLI'de mevcut harici terminal davranışı korunur. TED masaüstünde Bitbucket, Jira ve diğer HTTP(S) dış bağlantıları sistemin varsayılan web tarayıcısında açılır; TED oturum anahtarı veya panel bağlantısı harici tarayıcıya aktarılmaz.
 TED process/run ID'si ile Claude session UUID farklı alanlarda saklanır.
 Claude MCP'de `ted_workspace_session_attach` (key, cwd, external_id)
 ile mevcut session'ı kaydeder, `ted_workspace_work_context` ile Jira+yerel

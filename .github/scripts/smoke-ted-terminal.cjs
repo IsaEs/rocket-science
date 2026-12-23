@@ -4,6 +4,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const {execFileSync}=require("node:child_process");
+const http=require("node:http");
 const [root, port, debugPort, token, desktopPid] = process.argv.slice(2);
 const origin = "http://127.0.0.1:" + port;
 const debug = "http://127.0.0.1:" + debugPort;
@@ -99,8 +100,36 @@ async function connect(target) {
   const id2=(await reply2.json()).id;assert.ok(id2);
   const main=await wait(async()=>{const t=(await targets()).find(x=>x.url.startsWith(origin+"/"));return t&&connect(t);},"main WebView2");
   let terminal;
+  // Actual OS browser association is exercised only in the disposable hosted
+  // Windows runner. The URL always points to this synthetic loopback listener.
+  const browserProbe=process.env.GITHUB_ACTIONS==="true" && process.env.RUNNER_ENVIRONMENT==="github-hosted";
+  let probeServer,probeUrl,probeHits=0;
+  if(browserProbe){
+    probeServer=http.createServer((req,res)=>{
+      if(req.url.startsWith("/ted-browser-probe"))probeHits++;
+      res.writeHead(200,{"Content-Type":"text/plain","Cache-Control":"no-store"});
+      res.end("TED browser launch fixture, no company data");
+    });
+    await new Promise((resolve,reject)=>{probeServer.once("error",reject);probeServer.listen(0,"127.0.0.1",resolve);});
+    probeUrl="http://127.0.0.1:"+probeServer.address().port+"/ted-browser-probe";
+  }
+  async function openProbe(label) {
+    if(!browserProbe)return;
+    // A real target=_blank anchor (with a nested element as in the PR UI).
+    const href=probeUrl+"?state="+label+"#L23";
+    await main.eval("(()=>{const a=document.createElement('a');a.href="+JSON.stringify(href)+";a.target='_blank';a.rel='noreferrer';const span=document.createElement('span');span.textContent="+JSON.stringify("Bitbucket'ta aç")+";a.append(span);document.body.append(a);span.click();a.remove();return true;})()");
+    // Let WebView2 process the cancelled native navigation before another
+    // synthetic location assignment can supersede it.
+    await sleep(900);
+    await wait(()=>main.eval("location.pathname==='/' && window.__TED_DESKTOP__===true"),"dashboard survives external anchor");
+  }
   try {
     await wait(()=>main.eval("window.__TED_DESKTOP__ === true"),"native marker");
+    await openProbe("main");
+    // A token-bearing destination must never produce a launcher request.
+    await main.eval("location.href="+JSON.stringify(origin+"/__ted_open_external?url="+encodeURIComponent("http://127.0.0.1:"+port+"/#token=INVALID_FIXTURE_ONLY"))+"; true");
+    await sleep(400);
+    await wait(()=>main.eval("location.pathname==='/'"),"own-daemon token signal denied");
     for (const [command,args] of [["terminal_snapshot",{}],["terminal_dock",{action:"hide"}],["terminal_dock",{action:"detach"}]]) {
       const blocked=await main.eval("(async()=>{try{await window.__TAURI__.core.invoke("+JSON.stringify(command)+","+JSON.stringify(args)+");return false;}catch{return true;}})()");
       assert.equal(blocked,true,"loopback webview must have no terminal IPC");
@@ -160,6 +189,7 @@ async function connect(target) {
     }
     await terminal.eval("document.getElementById('detach').click(); true");
     await waitPlacement(true);
+    await openProbe("detached");
     assert.equal(detachedWindow(),1,"one independent native terminal window");
     await terminal.eval("document.getElementById('detach').click(); true");
     await waitPlacement(false);
@@ -274,5 +304,12 @@ async function connect(target) {
     assert.equal(reviewResumed.pending.session_id,reviewUuid);
     await runReview("--resume");
     console.log("Actual WebView2 private dock IPC, same-window tabs, resize/maximize/hide, detach/re-dock and native close, exact Claude resume/cwd, Copilot handoff exact launch/resume, local PR review exact UUID/cwd and draft submit, ConPTY round-trips and exit PASS");
-  } finally { main.close();terminal?.close(); }
+  } finally {
+    if(probeServer){
+      console.log("Loopback browser probe HTTP requests (OS acceptance checked after exit): "+probeHits);
+      probeServer.closeAllConnections();
+      await new Promise(resolve=>probeServer.close(resolve));
+    }
+    main.close();terminal?.close();
+  }
 })().catch(e=>{console.error(e);process.exitCode=1;});
