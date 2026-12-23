@@ -3168,7 +3168,7 @@ async function drawStory(body: HTMLElement): Promise<void> {
 
 type ReviewStatus = "approved" | "needs_work" | "waiting" | "unknown";
 type ReviewPerson = { name: string; status: ReviewStatus; is_me: boolean; assigned: boolean };
-type PrItem = { group: string; project: string; repo: string; id: number; title: string; from: string; to: string; author: string; updated: number; issue: string | null; approvals: number; reviewers: number; reviewers_known: boolean; review_people: ReviewPerson[]; my_review: ReviewStatus | null; url: string };
+type PrItem = { group: string; project: string; repo: string; id: number; title: string; from: string; to: string; author: string; updated: number; issue: string | null; approvals: number; reviewers: number; reviewers_known: boolean; review_people: ReviewPerson[]; my_review: ReviewStatus | null; approval_source?: "automatic"|"historical_automatic"|"manual"|"unknown"|null; url: string };
 type PrDetail = {
   item: PrItem;
   description: string;
@@ -3191,7 +3191,7 @@ type GateItem = {
   project: string; repo: string; id: number; title: string; author: string; from: string; to: string; url: string;
   rule: string | null; status: "approved" | "waiting" | "would_approve" | "review" | "skipped" | "failed"; message: string; approved_at: string | null;
 };
-type GateHistory = { at: string; repo: string; id: number; title: string; to: string; approved: boolean; message: string };
+type GateHistory = { at: string; repo: string; id: number; title: string; to: string; approved: boolean; message: string; source?:string|null };
 type Gate = {
   available: boolean; on: boolean; interval_minutes: number; error: string | null;
   rules: {
@@ -3262,7 +3262,7 @@ async function drawGate(box: HTMLElement): Promise<void> {
   const checked = gate.state.checked_at ? `son kontrol ${ago(Date.parse(gate.state.checked_at))} önce` : "henüz kontrol edilmedi";
   const items = gate.state.items.filter((i) => i.status !== "approved" || i.approved_at);
   const today = new Date().toDateString();
-  const approvedToday = gate.state.history.filter((x) => x.approved && new Date(x.at).toDateString() === today).length;
+  const approvedToday = gate.state.history.filter((x) => x.source!=="manual" && x.approved && new Date(x.at).toDateString() === today).length;
   const rows = items.map((i) =>
     h(
       "div",
@@ -3273,7 +3273,7 @@ async function drawGate(box: HTMLElement): Promise<void> {
       h("span", { class: "sub", textContent: `${i.repo} · ${i.author} · ${i.from} → ${i.to}${i.message ? ` · ${i.message}` : ""}` }),
     ),
   );
-  const history = gate.state.history.slice(0, 30).map((x) =>
+  const history = gate.state.history.filter(x=>x.source!=="manual"&&x.source!=="observed").slice(0, 30).map((x) =>
     h(
       "div",
       { class: "row" },
@@ -3317,6 +3317,15 @@ function approvalPill(p: PrItem): HTMLElement {
     : pill("Onay bilgisi yok");
 }
 
+function myApprovalText(p:PrItem):string {
+  switch(p.approval_source){
+    case "automatic":return "✓ Otomatik onaylandı";
+    case "historical_automatic":return "✓ Otomatik onay kaydı var";
+    case "manual":return "✓ Sen onayladın";
+    default:return "✓ Hesabın onaylı";
+  }
+}
+function myApprovalTitle(p:PrItem):string { return p.approval_source==="historical_automatic"?"TED geçmişinde otomatik onay var; son commit’in onay kaynağı kesin doğrulanmadı.":p.approval_source==="unknown"||!p.approval_source?"Bitbucket hesabın onaylı; onay yöntemi bilinmiyor.":""; }
 function reviewerNames(p: PrItem): string {
   const approved = (p.review_people ?? []).filter(r => r.status === "approved");
   return approved.map(r => r.is_me ? `${r.name} (Sen)` : r.name).join(", ");
@@ -3336,7 +3345,7 @@ function reviewSummary(p: PrItem): HTMLElement {
   return h("section", { class: "pr-reviewers", ariaLabel: "Review durumu" },
     h("div", { class: "pr-reviewers-header" },
       h("h3", { textContent: "Reviewer’lar" }), approvalPill(p)),
-    p.my_review === "approved" ? h("p", { class: "pr-self-approved", textContent: "✓ Bu PR’ı onayladın." }) : null,
+    p.my_review === "approved" ? h("p", { class: "pr-self-approved", title:myApprovalTitle(p), textContent: myApprovalText(p) }) : null,
     entries.length ? h("ul", { class: "pr-people" }, ...entries) :
       h("p", { class: "muted small", textContent: p.reviewers_known ? "Atanmış reviewer yok." : "Bitbucket reviewer bilgisi göndermedi." }),
     p.my_review == null && p.group !== "Benim açtıklarım"
@@ -3396,7 +3405,7 @@ async function renderPrs(): Promise<void> {
         approvalPill(p),
         h("span", { class: "sub", textContent: `${p.repo} · ${p.author} · ${ago(p.updated)} önce · ${p.from} → ${p.to}` }),
         h("div", { class: "pr-list-review" },
-          p.my_review === "approved" ? pill("✓ Sen onayladın", "done") : null,
+          p.my_review === "approved" ? h("span",{title:myApprovalTitle(p)},pill(myApprovalText(p), "done")) : null,
           p.my_review === "needs_work" ? pill("Değişiklik istedin", "failed") : null,
           h("span", { class: "muted small", textContent: reviewerNames(p) ? `Onaylayan: ${reviewerNames(p)}` : p.reviewers_known ? "Henüz onaylayan yok" : "Review bilgisi yok" })),
       );

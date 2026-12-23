@@ -3283,9 +3283,9 @@ async function drawGate(box) {
     const checked = gate.state.checked_at ? `son kontrol ${ago(Date.parse(gate.state.checked_at))} önce` : "henüz kontrol edilmedi";
     const items = gate.state.items.filter((i) => i.status !== "approved" || i.approved_at);
     const today = new Date().toDateString();
-    const approvedToday = gate.state.history.filter((x) => x.approved && new Date(x.at).toDateString() === today).length;
+    const approvedToday = gate.state.history.filter((x) => x.source !== "manual" && x.approved && new Date(x.at).toDateString() === today).length;
     const rows = items.map((i) => h("div", { class: "row" }, h("span", { class: "key", textContent: `#${i.id}` }), h("span", { textContent: i.title }), pill(GATE_STATUS[i.status][0], GATE_STATUS[i.status][1]), h("span", { class: "sub", textContent: `${i.repo} · ${i.author} · ${i.from} → ${i.to}${i.message ? ` · ${i.message}` : ""}` })));
-    const history = gate.state.history.slice(0, 30).map((x) => h("div", { class: "row" }, h("span", { class: "key", textContent: `#${x.id}` }), h("span", { textContent: `${x.repo}: ${x.title}` }), pill(x.approved ? "Onaylandı" : "Onaylanmadı", x.approved ? "done" : "failed"), h("span", { class: "sub", textContent: `${ago(Date.parse(x.at))} önce · → ${x.to}${x.approved ? "" : ` · ${x.message}`}` })));
+    const history = gate.state.history.filter(x => x.source !== "manual" && x.source !== "observed").slice(0, 30).map((x) => h("div", { class: "row" }, h("span", { class: "key", textContent: `#${x.id}` }), h("span", { textContent: `${x.repo}: ${x.title}` }), pill(x.approved ? "Onaylandı" : "Onaylanmadı", x.approved ? "done" : "failed"), h("span", { class: "sub", textContent: `${ago(Date.parse(x.at))} önce · → ${x.to}${x.approved ? "" : ` · ${x.message}`}` })));
     box.replaceChildren(h("details", { class: "gate" }, h("summary", {}, h("b", { textContent: "Otomatik onay " }), h("span", { class: "muted small", textContent: `${gate.on ? "açık" : "kapalı"} · ${rules} · ${checked} · bugün ${approvedToday} onay` })), h("div", { class: "bar" }, h("label", { class: "toggle" }, box_, ` Her ${gate.interval_minutes} dk'da kurala uyan PR'ları onayla`), h("span", { class: "grow" }), run), gate.error ? h("p", { class: "error", textContent: gate.error }) : null, h("details", {}, h("summary", { class: "small", textContent: "Kurallar (ilk eşleşen kazanır)" }), ruleList), h("p", { class: "muted small", textContent: "radar onaydan önce PR'ın açık, taslak olmadığını, sizin açmadığınızı, conflict olmadığını ve build'lerin geçtiğini kontrol eder; geçmeyenler sonraki kontrolde tekrar denenir. Yorum yazılmaz, decline yapılmaz." }), h("div", { class: "list" }, ...(rows.length ? rows : [h("p", { class: "muted pad", textContent: "Kurala uyan açık PR yok." })])), history.length ? h("details", {}, h("summary", { textContent: "Onay geçmişi" }), h("div", { class: "list" }, ...history)) : null));
 }
 const REVIEW_GROUPS = ["Benden review bekleyen", "Onayladıklarım", "Benim açtıklarım"];
@@ -3300,6 +3300,15 @@ function approvalPill(p) {
         ? pill(`Onay ${p.approvals}/${p.reviewers}`, p.reviewers > 0 && p.approvals === p.reviewers ? "done" : "")
         : pill("Onay bilgisi yok");
 }
+function myApprovalText(p) {
+    switch (p.approval_source) {
+        case "automatic": return "✓ Otomatik onaylandı";
+        case "historical_automatic": return "✓ Otomatik onay kaydı var";
+        case "manual": return "✓ Sen onayladın";
+        default: return "✓ Hesabın onaylı";
+    }
+}
+function myApprovalTitle(p) { return p.approval_source === "historical_automatic" ? "TED geçmişinde otomatik onay var; son commit’in onay kaynağı kesin doğrulanmadı." : p.approval_source === "unknown" || !p.approval_source ? "Bitbucket hesabın onaylı; onay yöntemi bilinmiyor." : ""; }
 function reviewerNames(p) {
     const approved = (p.review_people ?? []).filter(r => r.status === "approved");
     return approved.map(r => r.is_me ? `${r.name} (Sen)` : r.name).join(", ");
@@ -3311,7 +3320,7 @@ function reviewSummary(p) {
         const [label, kind] = REVIEW_LABEL[r.status];
         return h("li", { class: "pr-person" }, h("span", { class: "pr-person-name", textContent: r.name }), r.is_me ? pill("Sen", "indeterminate") : null, !r.assigned ? h("span", { class: "muted small", textContent: "Katılımcı" }) : null, pill(label, kind));
     });
-    return h("section", { class: "pr-reviewers", ariaLabel: "Review durumu" }, h("div", { class: "pr-reviewers-header" }, h("h3", { textContent: "Reviewer’lar" }), approvalPill(p)), p.my_review === "approved" ? h("p", { class: "pr-self-approved", textContent: "✓ Bu PR’ı onayladın." }) : null, entries.length ? h("ul", { class: "pr-people" }, ...entries) :
+    return h("section", { class: "pr-reviewers", ariaLabel: "Review durumu" }, h("div", { class: "pr-reviewers-header" }, h("h3", { textContent: "Reviewer’lar" }), approvalPill(p)), p.my_review === "approved" ? h("p", { class: "pr-self-approved", title: myApprovalTitle(p), textContent: myApprovalText(p) }) : null, entries.length ? h("ul", { class: "pr-people" }, ...entries) :
         h("p", { class: "muted small", textContent: p.reviewers_known ? "Atanmış reviewer yok." : "Bitbucket reviewer bilgisi göndermedi." }), p.my_review == null && p.group !== "Benim açtıklarım"
         ? h("p", { class: "muted small", textContent: "Kendi durumun belirlenemediğinde Ayarlar’daki Bitbucket kullanıcı adını kontrol et." }) : null);
 }
@@ -3352,7 +3361,7 @@ async function renderPrs() {
                 rows.push(h("div", { class: "grp", textContent: p.group }));
                 last = p.group;
             }
-            const row = h("div", { class: `row pr-row${key(p) === prState.selected ? " selected" : ""}`, tabIndex: 0 }, h("span", { class: "key", textContent: `#${p.id}` }), h("span", { class: "pr-title", textContent: p.title }), approvalPill(p), h("span", { class: "sub", textContent: `${p.repo} · ${p.author} · ${ago(p.updated)} önce · ${p.from} → ${p.to}` }), h("div", { class: "pr-list-review" }, p.my_review === "approved" ? pill("✓ Sen onayladın", "done") : null, p.my_review === "needs_work" ? pill("Değişiklik istedin", "failed") : null, h("span", { class: "muted small", textContent: reviewerNames(p) ? `Onaylayan: ${reviewerNames(p)}` : p.reviewers_known ? "Henüz onaylayan yok" : "Review bilgisi yok" })));
+            const row = h("div", { class: `row pr-row${key(p) === prState.selected ? " selected" : ""}`, tabIndex: 0 }, h("span", { class: "key", textContent: `#${p.id}` }), h("span", { class: "pr-title", textContent: p.title }), approvalPill(p), h("span", { class: "sub", textContent: `${p.repo} · ${p.author} · ${ago(p.updated)} önce · ${p.from} → ${p.to}` }), h("div", { class: "pr-list-review" }, p.my_review === "approved" ? h("span", { title: myApprovalTitle(p) }, pill(myApprovalText(p), "done")) : null, p.my_review === "needs_work" ? pill("Değişiklik istedin", "failed") : null, h("span", { class: "muted small", textContent: reviewerNames(p) ? `Onaylayan: ${reviewerNames(p)}` : p.reviewers_known ? "Henüz onaylayan yok" : "Review bilgisi yok" })));
             const open = () => {
                 prState.selected = key(p);
                 draw();

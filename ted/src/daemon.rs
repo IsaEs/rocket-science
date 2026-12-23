@@ -1100,9 +1100,12 @@ async fn list_prs(State(app): State<Arc<App>>, Query(q): Query<Fresh>) -> Respon
     let loaded = app
         .cache
         .get("prs", q.refresh, || async {
-            Ok(serde_json::to_value(
-                prs::list(&app.bridge(), &app.config.prs).await?,
-            )?)
+            let mut rows = prs::list(&app.bridge(), &app.config.prs).await?;
+            let gate = app.gate_store.load();
+            for row in &mut rows {
+                prs::annotate_approval(row, &gate, &app.config.prs.user_slug);
+            }
+            Ok(serde_json::to_value(rows)?)
         })
         .await;
     match loaded {
@@ -1119,7 +1122,12 @@ async fn pr_detail(
     let loaded = app
         .cache
         .get(&format!("prs:{p}/{r}/{id}"), q.refresh, || async {
-            let d = prs::detail(&app.bridge(), &app.config.prs, &p, &r, id).await?;
+            let mut d = prs::detail(&app.bridge(), &app.config.prs, &p, &r, id).await?;
+            prs::annotate_approval(
+                &mut d.item,
+                &app.gate_store.load(),
+                &app.config.prs.user_slug,
+            );
             Ok(serde_json::to_value(d)?)
         })
         .await;
@@ -1399,7 +1407,16 @@ async fn publish_pr_drafts(
 }
 
 async fn approve_pr(State(app): State<Arc<App>>, UrlPath((p, r, id)): PrPath) -> Response {
+    let _guard = app.gate_lock.lock().await;
     let approved = prs::approve(&app.bridge(), &app.config.prs, &p, &r, id).await;
+    if approved.is_ok()
+        && let Err(err) = app
+            .gate_store
+            .record_manual(&p, &r, id, &app.config.prs.user_slug)
+    {
+        // Approval already succeeded; never encourage retry because a local label write failed.
+        eprintln!("Manual PR approval provenance could not be recorded: {err:#}");
+    }
     // Prefix invalidation refreshes both the PR list and all cached details.
     app.cache.invalidate("prs");
     match approved {
