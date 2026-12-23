@@ -1,0 +1,11 @@
+{
+  "name": "ted-ui-smoke-tests",
+  "private": true,
+  "version": "1.0.0",
+  "scripts": {
+    "test": "node workspace-smoke.cjs && node split-layout-smoke.cjs && node work-timeline-smoke.cjs"
+  },
+  "devDependencies": {
+    "playwright": "1.56.0"
+  }
+}
