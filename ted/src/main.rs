@@ -116,6 +116,11 @@ enum Command {
         #[command(subcommand)]
         command: PrCommand,
     },
+    /// Pods of the cluster namespace, read-only (through radar).
+    Pods {
+        #[command(subcommand)]
+        command: PodsCommand,
+    },
     /// Compare committed changes from a merge base, without modifying the repository.
     Diff {
         #[arg(long)]
@@ -668,6 +673,107 @@ enum PrCommand {
         #[arg(long)]
         dry_run: bool,
     },
+    /// PRs you review, own or take part in, with approval/check state (JSON).
+    List {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+    },
+    /// One PR: head, description, comments, builds (JSON).
+    Show {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        project: String,
+        repo: String,
+        pr: u64,
+    },
+    /// Changed files and hunks of one PR (JSON).
+    Diff {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        project: String,
+        repo: String,
+        pr: u64,
+    },
+    /// Stored review comment drafts of one PR (JSON); local files only.
+    Drafts {
+        #[arg(long)]
+        config: PathBuf,
+        project: String,
+        repo: String,
+        pr: u64,
+    },
+    /// Post stored drafts as PR comments. Visible to others, so `--yes` is required.
+    Publish {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        project: String,
+        repo: String,
+        pr: u64,
+        /// Draft numbers from `ted pr drafts` (0-based).
+        #[arg(long, required = true, value_delimiter = ',')]
+        indexes: Vec<usize>,
+        /// Confirm that you want these comments posted.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Approve one PR as the configured user. Needs `--yes`; never merges.
+    Approve {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        project: String,
+        repo: String,
+        pr: u64,
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum PodsCommand {
+    /// Pods with phase and restart counts.
+    List {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        #[arg(long, default_value = "")]
+        namespace: String,
+    },
+    /// Last lines of one pod's log.
+    Logs {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        #[arg(long, default_value = "")]
+        namespace: String,
+        #[arg(long, default_value_t = 300)]
+        tail: u32,
+        pod: String,
+    },
+    /// Exception groups of pods whose names start with the given services.
+    Exceptions {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        #[arg(long, default_value = "")]
+        namespace: String,
+        #[arg(long, default_value_t = 300)]
+        tail: u32,
+        #[arg(required = true)]
+        services: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1085,6 +1191,125 @@ async fn run(command: Command) -> Result<()> {
                 "{}",
                 serde_json::to_string_pretty(&policy.evaluate(&snapshot)?)?
             );
+        }
+        Command::Pr {
+            command: PrCommand::List { config, cwd },
+        } => {
+            let (settings, state_dir) = load_config(&config)?;
+            let bridge = RadarBridge::new(&settings.radar, &cwd);
+            emit(&ted::pr_ops::list(&bridge, &settings, &state_dir).await?)?;
+        }
+        Command::Pr {
+            command:
+                PrCommand::Show {
+                    config,
+                    cwd,
+                    project,
+                    repo,
+                    pr,
+                },
+        } => {
+            let (settings, state_dir) = load_config(&config)?;
+            let bridge = RadarBridge::new(&settings.radar, &cwd);
+            emit(&ted::pr_ops::detail(&bridge, &settings, &state_dir, &project, &repo, pr).await?)?;
+        }
+        Command::Pr {
+            command:
+                PrCommand::Diff {
+                    config,
+                    cwd,
+                    project,
+                    repo,
+                    pr,
+                },
+        } => {
+            let (settings, _) = load_config(&config)?;
+            let bridge = RadarBridge::new(&settings.radar, &cwd);
+            emit(&serde_json::to_value(
+                ted::prs::diff(&bridge, &project, &repo, pr).await?,
+            )?)?;
+        }
+        Command::Pr {
+            command:
+                PrCommand::Drafts {
+                    config,
+                    project,
+                    repo,
+                    pr,
+                },
+        } => {
+            let (_, state_dir) = load_config(&config)?;
+            emit(&serde_json::to_value(
+                ted::prs::DraftStore::new(&state_dir).load(&project, &repo, pr)?,
+            )?)?;
+        }
+        Command::Pr {
+            command:
+                PrCommand::Publish {
+                    config,
+                    cwd,
+                    project,
+                    repo,
+                    pr,
+                    indexes,
+                    yes,
+                },
+        } => {
+            if !yes {
+                bail!("Yorumlar PR'da herkese görünür olur; onaylamak için --yes ekleyin");
+            }
+            let (settings, state_dir) = load_config(&config)?;
+            let bridge = RadarBridge::new(&settings.radar, &cwd);
+            emit(
+                &ted::pr_ops::publish_drafts(&bridge, &state_dir, &project, &repo, pr, &indexes)
+                    .await?,
+            )?;
+        }
+        Command::Pr {
+            command:
+                PrCommand::Approve {
+                    config,
+                    cwd,
+                    project,
+                    repo,
+                    pr,
+                    yes,
+                },
+        } => {
+            if !yes {
+                bail!("PR'ı onaylamak için --yes ekleyin");
+            }
+            let (settings, state_dir) = load_config(&config)?;
+            let bridge = RadarBridge::new(&settings.radar, &cwd);
+            emit(
+                &ted::pr_ops::approve_pr(&bridge, &settings, &state_dir, &project, &repo, pr)
+                    .await?,
+            )?;
+        }
+        Command::Pods { command } => {
+            let (config, cwd) = match &command {
+                PodsCommand::List { config, cwd, .. }
+                | PodsCommand::Logs { config, cwd, .. }
+                | PodsCommand::Exceptions { config, cwd, .. } => (config.clone(), cwd.clone()),
+            };
+            let (settings, _) = load_config(&config)?;
+            let bridge = RadarBridge::new(&settings.radar, &cwd);
+            let out = match command {
+                PodsCommand::List { namespace, .. } => ted::pods::list(&bridge, &namespace).await?,
+                PodsCommand::Logs {
+                    namespace,
+                    tail,
+                    pod,
+                    ..
+                } => ted::pods::logs(&bridge, &pod, &namespace, tail).await?,
+                PodsCommand::Exceptions {
+                    namespace,
+                    tail,
+                    services,
+                    ..
+                } => ted::pods::exceptions(&bridge, &services, &namespace, tail).await?,
+            };
+            emit(&out)?;
         }
         Command::Pr {
             command:
@@ -2180,6 +2405,11 @@ fn load_config(path: &PathBuf) -> Result<(TedConfig, PathBuf)> {
             .join(&config.daemon.state_dir)
     };
     Ok((config, state_dir))
+}
+
+fn emit(value: &serde_json::Value) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
 }
 
 fn print_release_report(report: &ted::releases::Report) {
