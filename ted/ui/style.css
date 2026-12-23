@@ -478,3 +478,20 @@ header nav .tab {flex-shrink:0;white-space:nowrap;}
 }
 .adjustable-split.difflayout > .lines, .adjustable-split.difflayout > .flist { min-width: 0; max-width: 100%; }
 .adjustable-split.difflayout > .flist [role="button"]:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+/* Work history adapts to the actual detail pane, not the window width.
+   Keep timestamp and kind together; long free-form notes use available space. */
+.work-timeline { container: work-history / inline-size; min-width: 0; }
+.work-timeline-note input { flex: 1 1 180px; min-width: 0; max-width: 100%; }
+.work-timeline-note button { flex: 0 0 auto; }
+.work-timeline-list { list-style: none; margin: 0; padding: 0; border: 1px solid var(--line); border-radius: 8px; }
+.work-timeline-row { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 10px 12px; min-width: 0; }
+.work-timeline-row + .work-timeline-row { border-top: 1px solid var(--line); }
+.work-timeline-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 10px; min-width: 0; }
+.work-timeline-time { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; overflow-wrap: normal; word-break: normal; }
+.work-timeline-kind { display: inline-block; padding: 1px 7px; font-size: 12px; color: var(--muted); border: 1px solid var(--line); border-radius: 5px; background: var(--soft); max-width: 100%; overflow-wrap: anywhere; }
+.work-timeline-text { min-width: 0; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+@container work-history (min-width: 500px) {
+  .work-timeline-row { grid-template-columns: minmax(124px, 150px) minmax(0, 1fr); gap: 16px; align-items: start; }
+  .work-timeline-meta { flex-direction: column; align-items: flex-start; gap: 5px; }
+}

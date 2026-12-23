@@ -651,11 +651,20 @@ async function drawWork(key: string, box: HTMLElement): Promise<void> {
             ),
           ]
         : []),
-      h("h4", { textContent: "Zaman çizelgesi" }),
-      h("div", { class: "bar" }, note, addNote),
-      ...(events.length
-        ? [h("table", {}, ...[...events].reverse().map((e) => h("tr", {}, h("td", { class: "muted", textContent: e.at.slice(0, 16).replace("T", " ") }), h("td", { textContent: e.kind }), h("td", { textContent: e.text }))))]
-        : []),
+      h("section", { class: "work-timeline", ariaLabel: "Zaman çizelgesi" },
+        h("h4", { textContent: "Zaman çizelgesi" }),
+        h("div", { class: "bar work-timeline-note" }, note, addNote),
+        events.length
+          ? h("ol", { class: "work-timeline-list" }, ...[...events].reverse().map((e) =>
+              h("li", { class: "work-timeline-row" },
+                h("div", { class: "work-timeline-meta" },
+                  h("time", { class: "work-timeline-time", dateTime: e.at, textContent: e.at.slice(0, 16).replace("T", " ") }),
+                  h("span", { class: "work-timeline-kind", textContent: e.kind }),
+                ),
+                h("p", { class: "work-timeline-text", textContent: e.text }),
+              )))
+          : h("p", { class: "muted small", textContent: "Henüz kayıt yok." }),
+      ),
       msg,
     );
   } catch (error) {
