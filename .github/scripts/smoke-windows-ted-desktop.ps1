@@ -210,7 +210,7 @@ try {
     if (-not (Test-Path -LiteralPath $proof) -or -not ((Get-Content -LiteralPath $proof -Raw).Contains('jira search'))) {
         throw 'No successful console-less Radar process was observed at desktop entry point.'
     }
-    & node (Join-Path $PSScriptRoot 'smoke-ted-terminal.cjs') $root $port $debugPort $match.Groups[1].Value
+    & node (Join-Path $PSScriptRoot 'smoke-ted-terminal.cjs') $root $port $debugPort $match.Groups[1].Value $desktop.Id
     if ($LASTEXITCODE -ne 0) { throw 'Native Claude terminal smoke failed.' }
     if ([TedWindow]::VisibleTerminalWindows($desktop.Id) -ne 0) { throw 'Terminal created a separate top-level desktop window.' }
     $hwnd = [TedWindow]::VisibleTedWindow($desktop.Id)

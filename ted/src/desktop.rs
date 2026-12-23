@@ -82,7 +82,7 @@ fn open_external(url: &Url) {
     }
 }
 
-fn show(app: &AppHandle, hidden: &AtomicBool) {
+pub(crate) fn show(app: &AppHandle, hidden: &AtomicBool) {
     let Some(window) = app.get_window(WINDOW) else {
         eprintln!("TED desktop: main window missing on reopen");
         return;
@@ -284,7 +284,8 @@ fn run_gui(
     worker_done: Arc<AtomicBool>,
     explicit_quit: Arc<AtomicBool>,
 ) -> Result<()> {
-    let terminal_host = crate::desktop_terminal::TerminalHost::new(state_dir.to_path_buf());
+    let terminal_host =
+        crate::desktop_terminal::TerminalHost::new(state_dir.to_path_buf(), Arc::clone(&hidden));
     let app = tauri::Builder::default()
         .manage(terminal_host.clone())
         .invoke_handler(tauri::generate_handler![
@@ -367,6 +368,32 @@ fn run_gui(
         LogicalSize::new(size.width, 1.0),
     )?;
     terminal.hide()?;
+    // A blank, invisible native window is ready for moving the existing
+    // webview. Its close button returns the panel to TED without killing PTYs.
+    let secondary = Window::builder(&app, crate::desktop_terminal::DETACHED)
+        .title("TED · Claude terminali")
+        .inner_size(1120.0, 650.0)
+        .min_inner_size(540.0, 300.0)
+        .visible(false)
+        .build()?;
+    let secondary_app = app.handle().clone();
+    let secondary_host = terminal_host.clone();
+    secondary.on_window_event(move |event| match event {
+        WindowEvent::CloseRequested { api, .. } => {
+            api.prevent_close();
+            if let Err(e) =
+                crate::desktop_terminal::request_transition(&secondary_app, &secondary_host, false)
+            {
+                eprintln!("TED terminal redock: {e}");
+            }
+        }
+        WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+            if let Err(e) = crate::desktop_terminal::layout(&secondary_app, &secondary_host) {
+                eprintln!("TED detached layout: {e}");
+            }
+        }
+        _ => {}
+    });
     if !hidden.load(Ordering::SeqCst) {
         window.show()?;
     }

@@ -17,7 +17,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   });
   await page.addInitScript(()=>{
     const make=(n)=>({key:"DEMO-"+n,id:"s"+n,session_id:"fixture-"+n,cwd:"C:/fixture/repo-"+n});
-    const data={pending:make(1),tabs:[],calls:[],make,dock:{visible:true,maximized:false,height:340}};
+    const data={pending:make(1),tabs:[],calls:[],make,dock:{visible:true,maximized:false,height:340,detached:false,transitioning:false}};
     window.fixture=data;
     window.__TAURI__={core:{invoke:async(name,args={})=>{
       data.calls.push({name,args});
@@ -32,6 +32,8 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
         if(args.action==="hide")data.dock.visible=false;
         if(args.action==="toggle_maximize")data.dock.maximized=!data.dock.maximized;
         if(args.action==="resize")data.dock.height=args.height;
+        if(args.action==="detach")data.dock.detached=true;
+        if(args.action==="redock")data.dock.detached=false;
       }
     }}};
   });
@@ -47,6 +49,18 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   assert.equal(await page.locator(".pane").count(),2);
   await page.getByRole("button",{name:"DEMO-1 · Claude"}).click();
   assert.equal(await page.getByRole("button",{name:"DEMO-1 · Claude"}).getAttribute("aria-selected"),"true");
+  await page.evaluate(()=>{window.fixture.retainedPane=document.querySelector(".pane");window.fixture.pending=window.fixture.make(3);});
+  await page.getByRole("button",{name:"Terminali ayrı pencerede aç"}).click();
+  await page.getByRole("button",{name:"Terminali TED'e sabitle"}).waitFor();
+  assert.equal(await page.locator("#dock-resize").isVisible(),false);
+  assert.equal(await page.locator(".pane").count(),2);
+  assert.equal(await page.evaluate(()=>window.fixture.retainedPane===document.querySelector(".pane")),true);
+  assert.equal(await page.locator("#issue").textContent(),"DEMO-3 · Claude Code");
+  await page.getByRole("button",{name:"Terminali TED'e sabitle"}).click();
+  await page.getByRole("button",{name:"Terminali ayrı pencerede aç"}).waitFor();
+  assert.equal(await page.locator("#dock-resize").isVisible(),true);
+  assert.equal(await page.evaluate(()=>window.fixture.retainedPane===document.querySelector(".pane")),true);
+  assert.equal(await page.locator("#issue").textContent(),"DEMO-3 · Claude Code");
   await page.getByRole("button",{name:"Terminal panelini büyüt"}).click();
   await page.getByRole("button",{name:"Terminali eski boyutuna getir"}).waitFor();
   await page.getByRole("button",{name:"Terminali eski boyutuna getir"}).click();
@@ -66,6 +80,6 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   await page.getByRole("button",{name:"Aktif terminali kapat"}).click();
   await page.waitForFunction(()=>window.fixture.tabs.length===1);
   assert.deepEqual(errors,[]);
-  console.log("Packaged Claude UI: two tabs, select, stdin, dock resize/maximize/hide, resume dedup, close PASS");
+  console.log("Packaged Claude UI: two tabs, select, stdin, dock resize/maximize/hide, detach/redock preserves panes and pending, resume dedup, close PASS");
  }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});

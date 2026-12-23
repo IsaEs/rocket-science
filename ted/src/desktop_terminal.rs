@@ -8,6 +8,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
+        atomic::AtomicBool,
         mpsc::{self, SyncSender},
     },
     thread,
@@ -19,6 +20,7 @@ use tauri::{
 
 pub const WINDOW: &str = "ted-terminal";
 pub const PARENT: &str = "ted-main";
+pub const DETACHED: &str = "ted-terminal-detached";
 pub const MAIN: &str = "ted-main-ui";
 const MAX_SESSIONS: usize = 8;
 const MAX_BYTES: usize = 65536;
@@ -180,6 +182,8 @@ impl Terminal {
 struct DockState {
     visible: bool,
     maximized: bool,
+    detached: bool,
+    transitioning: bool,
     height: f64,
 }
 
@@ -188,6 +192,8 @@ impl Default for DockState {
         Self {
             visible: false,
             maximized: false,
+            detached: false,
+            transitioning: false,
             height: 340.0,
         }
     }
@@ -197,7 +203,7 @@ impl DockState {
     /// Logical pixels, never allow the drag to collapse either pane. At small
     /// window heights use a proportional minimum instead of overflowing.
     fn split_height(self, total: f64) -> f64 {
-        if !self.visible {
+        if !self.visible || self.detached {
             return 0.0;
         }
         if self.maximized {
@@ -220,13 +226,15 @@ struct Inner {
 #[derive(Clone)]
 pub struct TerminalHost {
     state_dir: PathBuf,
+    desktop_hidden: Arc<AtomicBool>,
     inner: Arc<Mutex<Inner>>,
 }
 
 impl TerminalHost {
-    pub fn new(state_dir: PathBuf) -> Self {
+    pub fn new(state_dir: PathBuf, desktop_hidden: Arc<AtomicBool>) -> Self {
         Self {
             state_dir,
+            desktop_hidden,
             inner: Arc::new(Mutex::new(Inner::default())),
         }
     }
@@ -294,8 +302,10 @@ pub fn builder() -> WebviewBuilder<tauri::Wry> {
         .on_new_window(|_, _| NewWindowResponse::Deny)
 }
 
-/// Keep both native webviews inside the same parent HWND. The loopback
-/// dashboard never receives the terminal capability, even during resize.
+/// Keep the dashboard and private terminal webview laid out in their native
+/// parents. Detach moves the very same webview, preserving its DOM, xterm
+/// scrollback, pending selection and live PTYs. The dashboard never receives
+/// the terminal capability, regardless of the terminal's parent.
 pub fn layout(app: &tauri::AppHandle, host: &TerminalHost) -> Result<()> {
     let state = host
         .inner
@@ -308,25 +318,41 @@ pub fn layout(app: &tauri::AppHandle, host: &TerminalHost) -> Result<()> {
     let size = window
         .inner_size()?
         .to_logical::<f64>(window.scale_factor()?);
-    if size.width <= 1.0 || size.height <= 1.0 {
-        return Ok(());
-    }
+    let main_valid = size.width > 1.0 && size.height > 1.0;
     let dock_height = state.split_height(size.height);
     let top_height = size.height - dock_height;
     let bounds = |y: f64, height: f64| Rect {
         position: LogicalPosition::new(0.0, y).into(),
         size: LogicalSize::new(size.width, height.max(1.0)).into(),
     };
-    if top_height > 0.0 {
-        main.set_bounds(bounds(0.0, top_height))?;
-        main.show()?;
-    } else {
-        main.hide()?;
+    if main_valid {
+        if top_height > 0.0 {
+            main.set_bounds(bounds(0.0, top_height))?;
+            main.show()?;
+        } else {
+            main.hide()?;
+        }
     }
-    if dock_height > 0.0 {
+    if state.detached {
+        // The secondary window may be minimized; do not restore or focus it
+        // from a resize of either native window.
+        let secondary = app
+            .get_window(DETACHED)
+            .context("TED ayrılmış terminal penceresi bulunamadı")?;
+        let size = secondary
+            .inner_size()?
+            .to_logical::<f64>(secondary.scale_factor()?);
+        if size.width > 1.0 && size.height > 1.0 {
+            terminal.set_bounds(Rect {
+                position: LogicalPosition::new(0.0, 0.0).into(),
+                size: LogicalSize::new(size.width, size.height).into(),
+            })?;
+        }
+        terminal.show()?;
+    } else if main_valid && dock_height > 0.0 {
         terminal.set_bounds(bounds(top_height, dock_height))?;
         terminal.show()?;
-    } else {
+    } else if main_valid {
         terminal.hide()?;
     }
     Ok(())
@@ -353,16 +379,120 @@ pub fn open(
         .map_err(|_| anyhow::anyhow!("Terminal kilidi"))?
         .dock
         .visible = true;
-    layout(app, host)?;
-    if let Some(webview) = app.get_webview(WINDOW) {
-        webview.set_focus()?;
+    let app2 = app.clone();
+    let host2 = host.clone();
+    app.run_on_main_thread(move || {
+        let result = (|| -> Result<()> {
+            layout(&app2, &host2)?;
+            let detached = host2
+                .inner
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Terminal kilidi"))?
+                .dock
+                .detached;
+            if detached && let Some(window) = app2.get_window(DETACHED) {
+                window.show()?;
+                if window.is_minimized()? {
+                    window.unminimize()?;
+                }
+                window.set_focus()?;
+            }
+            if let Some(webview) = app2.get_webview(WINDOW) {
+                webview.set_focus()?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            eprintln!("TED terminal: {e}");
+        }
+    })?;
+    Ok(())
+}
+
+/// On the UI thread, move just the existing packaged webview into the already
+/// created native window. No extra PTY or webview is launched.
+fn move_dock(app: &tauri::AppHandle, host: &TerminalHost, detach: bool) -> Result<()> {
+    let terminal = app
+        .get_webview(WINDOW)
+        .context("TED terminali bulunamadı")?;
+    let target = app
+        .get_window(if detach { DETACHED } else { PARENT })
+        .context("TED terminal hedef penceresi bulunamadı")?;
+    let secondary = app
+        .get_window(DETACHED)
+        .context("TED ayrılmış terminal penceresi bulunamadı")?;
+    if terminal.window().label() != target.label() {
+        terminal
+            .reparent(&target)
+            .context("Terminal paneli taşınamadı")?;
     }
+    {
+        let mut inner = host
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Terminal kilidi"))?;
+        inner.dock.detached = detach;
+        inner.dock.visible = true;
+        inner.dock.maximized = false;
+    }
+    layout(app, host)?;
+    if detach {
+        target.show()?;
+        if target.is_minimized()? {
+            target.unminimize()?;
+        }
+        target.set_focus()?;
+    } else {
+        secondary.hide()?;
+        crate::desktop::show(app, &host.desktop_hidden);
+    }
+    terminal.set_focus()?;
+    Ok(())
+}
+
+/// Do not reparent a native controller inside a WebView2 IPC or close callback.
+/// One in-flight move is permitted. Dispatch from a worker to the UI loop so
+/// the originating callback returns before Wry's native SetParent operation.
+pub fn request_transition(app: &tauri::AppHandle, host: &TerminalHost, detach: bool) -> Result<()> {
+    {
+        let mut inner = host
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Terminal kilidi"))?;
+        if inner.dock.transitioning || inner.dock.detached == detach {
+            return Ok(());
+        }
+        inner.dock.transitioning = true;
+        inner.error = None;
+    }
+    let app = app.clone();
+    let host = host.clone();
+    thread::spawn(move || {
+        let app2 = app.clone();
+        let host2 = host.clone();
+        let result = app.run_on_main_thread(move || {
+            let result = move_dock(&app2, &host2, detach);
+            if let Ok(mut inner) = host2.inner.lock() {
+                inner.dock.transitioning = false;
+                if let Err(e) = result {
+                    eprintln!("TED terminal detach: {e:#}");
+                    inner.error = Some(format!("{e:#}"));
+                }
+            }
+        });
+        if let Err(e) = result
+            && let Ok(mut inner) = host.inner.lock()
+        {
+            inner.dock.transitioning = false;
+            inner.error = Some(e.to_string());
+        }
+    });
     Ok(())
 }
 
 fn ensure_window(window: &Webview) -> Result<(), String> {
     if window.label() != WINDOW
-        || window.window().label() != PARENT
+        || !matches!(window.window().label(), PARENT | DETACHED)
         || !window.url().is_ok_and(|url| asset_url(&url))
     {
         return Err("Terminal yalnızca TED'in yerel terminal panelinde kullanılabilir.".into());
@@ -380,8 +510,14 @@ pub fn terminal_dock(
     height: Option<f64>,
 ) -> Result<(), String> {
     ensure_window(&window)?;
+    if matches!(action.as_str(), "detach" | "redock") {
+        return request_transition(window.app_handle(), &host, action == "detach").map_err(error);
+    }
     {
         let mut inner = lock(&host)?;
+        if inner.dock.transitioning || inner.dock.detached {
+            return Err("Ayrılmış terminalin boyutunu pencere kenarlarından değiştirin.".into());
+        }
         match action.as_str() {
             "hide" => inner.dock.visible = false,
             "toggle_maximize" => inner.dock.maximized = !inner.dock.maximized,
@@ -630,6 +766,10 @@ mod tests {
         dock.maximized = false;
         assert_eq!(dock.split_height(560.0), 410.0);
         assert!(dock.split_height(50.0) < 50.0);
+        dock.detached = true;
+        assert_eq!(dock.split_height(560.0), 0.0);
+        dock.detached = false;
+        assert_eq!(dock.split_height(560.0), 410.0);
     }
     #[test]
     fn background_output_is_bounded_without_blocking() {

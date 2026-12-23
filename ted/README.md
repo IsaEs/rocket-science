@@ -83,7 +83,7 @@ migration veya silme yapılmaz. Eski `agent-runs` değişmeden kalır.
 `Devam et` yalnız bilinen yerel Claude UUID ve orijinal dizin ile
 `claude --resume <uuid>` çağırır. TED masaüstünde aynı pencerenin altına sabitlenmiş sekmeli terminal
 paneli açılır: seçilen Jira işi ve orijinal dizin gösterilir; başlatmayı panelde
-kullanıcı onaylar. Panelin üst sınırını sürükleyerek veya ok tuşlarını kullanarak yüksekliğini değiştirin; büyüt/gizle düğmeleriyle çalışma alanını düzenleyin. Üstteki Claude Terminal düğmesi paneli tekrar açar. Aynı UUID başka bir
+kullanıcı onaylar. Panelin üst sınırını sürükleyerek veya ok tuşlarını kullanarak yüksekliğini değiştirin; büyüt/gizle düğmeleriyle çalışma alanını düzenleyin. ↗ ayrı pencere düğmesi mevcut terminal panelini aynı oturumlarla bağımsız bir pencereye taşır; ↙ ile veya o pencerenin X düğmesiyle TED'e geri sabitleyebilirsiniz. Sekmeler, canlı süreçler, bekleyen oturum seçimi ve ekrandaki terminal geçmişi korunur. Üstteki Claude Terminal düğmesi paneli tekrar açar. Aynı UUID başka bir
 Claude uygulamasında açıksa önce orada normal çıkış yapın. Sekmeler aynı
 Claude UUID ile tekrar açılır, panel kapatılınca
 gizlenir ve çalışan oturumlar kalır. Aktif terminali kapatmak Claude sürecini

@@ -3,7 +3,8 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
-const [root, port, debugPort, token] = process.argv.slice(2);
+const {execFileSync}=require("node:child_process");
+const [root, port, debugPort, token, desktopPid] = process.argv.slice(2);
 const origin = "http://127.0.0.1:" + port;
 const debug = "http://127.0.0.1:" + debugPort;
 const uuid = "12345678-1234-4abc-8def-123456789abc";
@@ -17,6 +18,44 @@ async function wait(fn, label) {
     await sleep(200);
   }
   throw new Error("Timed out: "+label+(last?" ("+last.message+(last.cause?.code?": "+last.cause.code:"")+")":""));
+}
+// Use Win32 only in the isolated fixture, scoped to the exact desktop PID.
+// Posting WM_CLOSE tests the native titlebar close path, not a JS substitute.
+function detachedWindow(close=false) {
+  assert.match(desktopPid,/^[0-9]+$/);
+  const ps=`$ErrorActionPreference = 'Stop'
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class DetachedProbe {
+  private delegate bool EnumProc(IntPtr hwnd, IntPtr param);
+  [DllImport("user32.dll")] private static extern bool EnumWindows(EnumProc callback, IntPtr param);
+  [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
+  [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetWindowText(IntPtr hwnd, StringBuilder caption, int length);
+  [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr hwnd, uint msg, UIntPtr wparam, IntPtr lparam);
+  public static int Find(uint pid, bool close) {
+    int count=0;
+    EnumWindows((hwnd, _) => {
+      uint owner;
+      GetWindowThreadProcessId(hwnd, out owner);
+      if (owner != pid || !IsWindowVisible(hwnd)) return true;
+      var title=new StringBuilder(256);
+      GetWindowText(hwnd,title,title.Capacity);
+      if (!title.ToString().StartsWith("TED · Claude",StringComparison.Ordinal)) return true;
+      count++;
+      if (close && !PostMessage(hwnd,0x0010,UIntPtr.Zero,IntPtr.Zero)) throw new Exception("Native close failed.");
+      return true;
+    }, IntPtr.Zero);
+    return count;
+  }
+}
+'@
+[DetachedProbe]::Find(${Number(desktopPid)}, $${close})
+`;
+  const code=Buffer.from(ps,"utf16le").toString("base64");
+  return Number(execFileSync("powershell.exe",["-NoProfile","-NonInteractive","-EncodedCommand",code],{encoding:"utf8",timeout:15000}).trim());
 }
 async function targets() {
   return (await fetch(debug+"/json/list",{signal:AbortSignal.timeout(1500)})).json();
@@ -62,7 +101,7 @@ async function connect(target) {
   let terminal;
   try {
     await wait(()=>main.eval("window.__TED_DESKTOP__ === true"),"native marker");
-    for (const [command,args] of [["terminal_snapshot",{}],["terminal_dock",{action:"hide"}]]) {
+    for (const [command,args] of [["terminal_snapshot",{}],["terminal_dock",{action:"hide"}],["terminal_dock",{action:"detach"}]]) {
       const blocked=await main.eval("(async()=>{try{await window.__TAURI__.core.invoke("+JSON.stringify(command)+","+JSON.stringify(args)+");return false;}catch{return true;}})()");
       assert.equal(blocked,true,"loopback webview must have no terminal IPC");
     }
@@ -101,6 +140,35 @@ async function connect(target) {
     await wait(async()=>Math.abs(await terminal.eval("innerHeight")-250)<=4,"reopen retains dock height");
     await wait(async()=>await main.eval("innerHeight")<fullHeight-100,"reopened dock shrinks dashboard");
     assert.equal(await terminal.eval("document.querySelectorAll('#tabs button').length"),2,"hide/reopen preserves both live tabs");
+    // Detach and re-dock the *same* webview while two PTYs are still alive
+    // and a pending selection is present. The xterm DOM/scrollback survives.
+    await main.eval("location.href="+JSON.stringify(origin+"/__ted_terminal?key=DEMO-1&id="+encodeURIComponent(id))+"; true");
+    await wait(()=>terminal.eval("!document.getElementById('pending').hidden && document.getElementById('issue').textContent.includes('DEMO-1')"),"pending resume before detach");
+    await terminal.eval("window.retainedTerminalPane=document.querySelector('.pane'); true");
+    async function waitPlacement(detached) {
+      await wait(async()=>{
+        const s=await terminal.eval("window.__TAURI__.core.invoke('terminal_snapshot')");
+        return s.dock.detached===detached&&!s.dock.transitioning;
+      },detached?"actual detach":"actual re-dock");
+      await wait(async()=>detached ? Math.abs(await main.eval("innerHeight")-fullHeight)<=4 : Math.abs(await terminal.eval("innerHeight")-250)<=4,"restored expected panel geometry");
+      assert.equal(await terminal.eval("window.retainedTerminalPane===document.querySelector('.pane')"),true,"unchanged live WebView and xterm DOM");
+      assert.equal(await terminal.eval("document.querySelectorAll('#tabs button').length"),2,"same two live terminal tabs");
+      assert.equal(await terminal.eval("!document.getElementById('pending').hidden && document.getElementById('issue').textContent.includes('DEMO-1')"),true,"pending session preserved");
+      assert.equal(await terminal.eval("document.querySelector('.pane:not([hidden]) .xterm-rows')?.innerText.includes('TED_CLAUDE_READY')"),true,"terminal screen preserved");
+      const s=await terminal.eval("window.__TAURI__.core.invoke('terminal_snapshot')");
+      assert.ok(s.tabs.every(t=>t.running),"both native children remain running");
+    }
+    await terminal.eval("document.getElementById('detach').click(); true");
+    await waitPlacement(true);
+    assert.equal(detachedWindow(),1,"one independent native terminal window");
+    await terminal.eval("document.getElementById('detach').click(); true");
+    await waitPlacement(false);
+    assert.equal(detachedWindow(),0,"re-docking hides independent native window");
+    await terminal.eval("document.getElementById('detach').click(); true");
+    await waitPlacement(true);
+    assert.equal(detachedWindow(true),1,"posted close to the separate terminal window");
+    await waitPlacement(false);
+    assert.equal(detachedWindow(),0,"native titlebar close re-docks instead of killing terminal");
     await terminal.eval("window.__TAURI__.core.invoke('terminal_write',{sessionId:"+JSON.stringify(uuid2)+",data:'ping\\r'})");
     await wait(()=>fs.existsSync(path.join(root2,"claude-fixture-proof")),"second exact resume cwd");
     assert.equal(fs.readFileSync(path.join(root2,"claude-fixture-proof"),"utf8"),"exact-resume-cwd-and-input");
@@ -151,6 +219,6 @@ async function connect(target) {
     assert.equal(resumed.new_session,false);
     assert.deepEqual(resumed.args,["--resume",newUuid]);
     await runHandoff("--resume");
-    console.log("Actual WebView2 private dock IPC, same-window tabs, resize/maximize/hide, exact Claude resume/cwd, Copilot handoff exact launch/resume, ConPTY round-trips and exit PASS");
+    console.log("Actual WebView2 private dock IPC, same-window tabs, resize/maximize/hide, detach/re-dock and native close, exact Claude resume/cwd, Copilot handoff exact launch/resume, ConPTY round-trips and exit PASS");
   } finally { main.close();terminal?.close(); }
 })().catch(e=>{console.error(e);process.exitCode=1;});

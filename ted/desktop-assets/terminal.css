@@ -15,6 +15,8 @@ section{padding:7px 13px;justify-content:space-between;border-bottom:1px solid #
 section>div{min-width:0}section[hidden]{display:none}
 button{font:inherit;border:1px solid #344760;border-radius:4px;background:#1d2838;color:#e4edf9;padding:4px 8px;cursor:pointer}
 button:hover{background:#293f58}button:focus-visible{outline:2px solid #76aaf1;outline-offset:1px}button:disabled{opacity:.45;cursor:default}
+.tools button[hidden]{display:none}
+#dock-resize[hidden]{display:none}
 .icon{width:28px;height:27px;font-size:17px;padding:0;background:transparent;border-color:transparent}
 #start{background:#2773bd;border-color:#3b8fdb;flex:none}
 nav{overflow-x:auto;min-width:0;align-self:stretch;flex:1;gap:2px;padding:3px 2px}
