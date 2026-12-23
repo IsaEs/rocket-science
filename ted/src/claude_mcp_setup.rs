@@ -432,7 +432,8 @@ fn npm_cli(directory: &Path, node: Option<&Path>) -> Option<ClaudeCli> {
 pub fn discover_claude_cli(home: &Path) -> Option<ClaudeCli> {
     #[cfg(windows)]
     {
-        let dirs = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let dirs = std::env::split_paths(&path)
             .chain(std::iter::once(home.join(".local/bin")))
             .chain(std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("npm")));
         for dir in dirs {
