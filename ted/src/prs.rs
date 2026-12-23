@@ -90,6 +90,8 @@ pub struct PrItem {
     pub review_people: Vec<ReviewPerson>,
     /// None when the configured identity or its review status cannot be determined.
     pub my_review: Option<ReviewStatus>,
+    pub source_commit: String,
+    pub approval_source: Option<ApprovalSource>,
     pub url: String,
 }
 
@@ -108,6 +110,62 @@ pub enum ReviewStatus {
     NeedsWork,
     Waiting,
     Unknown,
+}
+
+#[derive(Debug, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalSource {
+    Automatic,
+    HistoricalAutomatic,
+    Manual,
+    Unknown,
+}
+
+/// Only exact checked successful gate writes on the observed revision get an
+/// automatic badge. Historic receipts without revision/identity remain explicit.
+pub fn annotate_approval(item: &mut PrItem, gate: &crate::pr_gate::GateState, me: &str) {
+    if item.my_review != Some(ReviewStatus::Approved) {
+        return;
+    }
+    item.approval_source = Some(ApprovalSource::Unknown);
+    if me.trim().is_empty() {
+        return;
+    }
+    for event in &gate.history {
+        if event.project != item.project || event.repo != item.repo || event.id != item.id {
+            continue;
+        }
+        if event
+            .reviewer
+            .as_deref()
+            .is_some_and(|v| !v.eq_ignore_ascii_case(me))
+        {
+            continue;
+        }
+        if event.source.as_deref() == Some("manual") && event.approved {
+            item.approval_source = Some(ApprovalSource::Manual);
+            return;
+        }
+        if !event.approved
+            || event.source.as_deref() == Some("observed")
+            || event.message.contains("zaten onaylanmış")
+        {
+            continue;
+        }
+        if event.source.as_deref() == Some("automatic")
+            && event
+                .reviewer
+                .as_deref()
+                .is_some_and(|v| v.eq_ignore_ascii_case(me))
+            && !item.source_commit.is_empty()
+            && event.commit.as_deref() == Some(item.source_commit.as_str())
+        {
+            item.approval_source = Some(ApprovalSource::Automatic);
+        } else {
+            item.approval_source = Some(ApprovalSource::HistoricalAutomatic);
+        }
+        return;
+    }
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -218,6 +276,8 @@ pub fn item(group: &str, pr: &Value, key: &Regex, me: &str) -> PrItem {
         reviewers_known: pr["reviewers"].is_array(),
         review_people: people,
         my_review,
+        source_commit: s(&pr["fromRef"]["latestCommit"]),
+        approval_source: None,
         url: s(&pr["links"]["self"][0]["href"]),
     }
 }
@@ -641,6 +701,64 @@ pub async fn approve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_badge_requires_successful_current_revision_and_matching_user() {
+        let raw = json!({"id":7,"fromRef":{"displayId":"feature/x","latestCommit":"head-one"},"toRef":{"repository":{"project":{"key":"D"},"slug":"svc"}},"reviewers":[{"user":{"slug":"me"},"status":"APPROVED"}]});
+        let mut row = item(APPROVED, &raw, &Regex::new("DEMO-[0-9]+").unwrap(), "me");
+        let evidence = |source: Option<&str>, commit: Option<&str>, reviewer: Option<&str>| {
+            crate::pr_gate::HistoryEntry {
+                at: "2026-12-23".into(),
+                project: "D".into(),
+                repo: "svc".into(),
+                id: 7,
+                title: "fixture".into(),
+                to: "main".into(),
+                approved: true,
+                message: "Otomatik onaylandı".into(),
+                source: source.map(str::to_string),
+                commit: commit.map(str::to_string),
+                reviewer: reviewer.map(str::to_string),
+            }
+        };
+        let mut gate = crate::pr_gate::GateState {
+            history: vec![evidence(Some("automatic"), Some("head-one"), Some("ME"))],
+            ..Default::default()
+        };
+        annotate_approval(&mut row, &gate, "me");
+        assert_eq!(row.approval_source, Some(ApprovalSource::Automatic));
+        row.source_commit = "head-two".into();
+        annotate_approval(&mut row, &gate, "me");
+        assert_eq!(
+            row.approval_source,
+            Some(ApprovalSource::HistoricalAutomatic)
+        );
+        gate.history
+            .insert(0, evidence(Some("manual"), None, Some("me")));
+        annotate_approval(&mut row, &gate, "me");
+        assert_eq!(row.approval_source, Some(ApprovalSource::Manual));
+        gate.history = vec![evidence(
+            Some("automatic"),
+            Some("head-two"),
+            Some("someone-else"),
+        )];
+        annotate_approval(&mut row, &gate, "me");
+        assert_eq!(row.approval_source, Some(ApprovalSource::Unknown));
+        gate.history = vec![evidence(None, None, None)];
+        annotate_approval(&mut row, &gate, "me");
+        assert_eq!(
+            row.approval_source,
+            Some(ApprovalSource::HistoricalAutomatic)
+        );
+        gate.history[0].message = "PR bu kullanıcı tarafından zaten onaylanmış".into();
+        annotate_approval(&mut row, &gate, "me");
+        assert_eq!(row.approval_source, Some(ApprovalSource::Unknown));
+        gate.history[0].message = "Otomatik onaylandı".into();
+        row.my_review = Some(ReviewStatus::Waiting);
+        row.approval_source = None;
+        annotate_approval(&mut row, &gate, "me");
+        assert_eq!(row.approval_source, None);
+    }
 
     #[test]
     fn parses_diff_and_drafts() {

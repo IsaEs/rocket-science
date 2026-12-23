@@ -630,6 +630,7 @@ impl<'a> BitbucketClient<'a> {
             "repo": input.repo,
             "pr": input.pr_id,
             "user_slug": user_slug,
+            "source_commit": pr["fromRef"]["latestCommit"],
             "validation": validation,
             "forced": input.force && !passed,
             "approved": false,

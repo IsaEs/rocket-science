@@ -43,6 +43,19 @@ pub struct Package {
     pub subtask: String,
 }
 
+/// Local, explicitly reviewed bridge between two provider-specific conversations.
+/// No provider transcript is copied or fetched by TED; context is pasted by the user.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct CopilotHandoff {
+    pub source_provider: String,
+    pub source_record_id: String,
+    pub source_external_id: String,
+    pub context: String,
+    /// Only means the first process was started, not that Claude saved a conversation.
+    #[serde(default)]
+    pub launched: bool,
+}
+
 /// One agent working session on the story (which agent, where to find it, when).
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct AgentSession {
@@ -77,6 +90,16 @@ pub struct AgentSession {
     pub last_seen_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<CopilotHandoff>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis_session: Option<crate::analysis_work::AnalysisSession>,
+}
+
+impl AgentSession {
+    pub fn is_copilot(&self) -> bool {
+        self.agent.to_ascii_lowercase().contains("copilot")
+    }
 }
 
 /// One line of a story's timeline (`events.jsonl`, append only).
@@ -98,6 +121,8 @@ pub struct Work {
     pub packages: Vec<Package>,
     #[serde(default)]
     pub sessions: Vec<AgentSession>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis: Option<crate::analysis_work::AnalysisState>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -197,11 +222,11 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     std::fs::rename(&tmp, path).with_context(|| format!("Cannot replace {}", path.display()))
 }
 
-fn now() -> String {
+pub(crate) fn now() -> String {
     chrono::Local::now().to_rfc3339()
 }
 
-fn next_id(prefix: &str, ids: impl Iterator<Item = String>) -> String {
+pub(crate) fn next_id(prefix: &str, ids: impl Iterator<Item = String>) -> String {
     let max = ids
         .filter_map(|id| id.strip_prefix(prefix)?.parse::<u32>().ok())
         .max()
@@ -265,7 +290,7 @@ impl Store {
     }
 
     /// Appends a timeline line. Timeline problems never fail the change itself.
-    fn log(&self, key: &str, kind: &str, text: &str) {
+    pub(crate) fn log(&self, key: &str, kind: &str, text: &str) {
         use std::io::Write;
         let Ok(dir) = self.dir(key) else { return };
         let event = Event {
@@ -320,7 +345,7 @@ impl Store {
     }
 
     // A shared OS lock serializes read-modify-write across daemon, CLI and MCP.
-    fn lock(&self, key: &str) -> Result<std::fs::File> {
+    pub(crate) fn lock(&self, key: &str) -> Result<std::fs::File> {
         let dir = self.dir(key)?;
         std::fs::create_dir_all(&dir)?;
         let f = std::fs::OpenOptions::new()
@@ -333,7 +358,7 @@ impl Store {
         Ok(f)
     }
 
-    fn save(&self, work: &Work) -> Result<()> {
+    pub(crate) fn save(&self, work: &Work) -> Result<()> {
         use std::io::Write;
         let dir = self.dir(&work.key)?;
         let source = dir.join("work.json");
@@ -612,6 +637,8 @@ impl Store {
             checkpoint: String::new(),
             next_action: String::new(),
             last_seen_at: None,
+            handoff: None,
+            analysis_session: None,
         });
         self.save(&work)?;
         self.log(key, "session", &format!("{agent} session {id} started"));
@@ -672,6 +699,14 @@ impl Store {
             s.last_seen_at = Some(now());
             // An explicit resumed session may be reopened; previous close is preserved in timeline and backup.
             s.ended_at = None;
+            // Linking the actual Claude UUID explicitly also fixes bookkeeping
+            // if the conversation was originally started outside TED.
+            if let Some(h) = &mut s.handoff {
+                h.launched = true;
+            }
+            if let Some(h) = &mut s.analysis_session {
+                h.launched = true;
+            }
         } else {
             id = next_id("s", w.sessions.iter().map(|x| x.id.clone()));
             w.sessions.push(AgentSession {
@@ -690,6 +725,8 @@ impl Store {
                 next_action: String::new(),
                 last_seen_at: Some(now()),
                 run_id: None,
+                handoff: None,
+                analysis_session: None,
             });
         }
         self.save(&w)?;
@@ -699,6 +736,300 @@ impl Store {
             &format!("Claude oturumu {id} bağlandı/devam etti"),
         );
         Ok((w, id))
+    }
+
+    /// Link an existing Copilot conversation; its opaque ID is never passed to Claude.
+    pub fn attach_copilot(
+        &self,
+        key: &str,
+        external_id: &str,
+        cwd: &Path,
+        record_id: Option<&str>,
+    ) -> Result<(Work, String)> {
+        let external_id = external_id.trim();
+        if external_id.is_empty()
+            || external_id.len() > 256
+            || external_id.chars().any(char::is_control)
+        {
+            bail!("Geçerli Copilot oturum ID'si gerekli (en fazla 256 bayt)");
+        }
+        if !cwd.is_absolute() || !cwd.is_dir() {
+            bail!("Copilot oturumunun mevcut yerel çalışma dizini gerekli");
+        }
+        let _lock = self.lock(key)?;
+        let mut w = self.load(key)?;
+        // An explicit row ID lets a legacy record receive its missing opaque ID.
+        // Never guess a row from an empty ID, nor overwrite a known provider ID.
+        let selected = if let Some(id) = record_id {
+            Some(
+                w.sessions
+                    .iter()
+                    .position(|s| s.id == id && s.is_copilot())
+                    .context("Seçilen Copilot kaydı bulunamadı")?,
+            )
+        } else {
+            w.sessions.iter().position(|s| s.external_id == external_id)
+        };
+        if w.sessions
+            .iter()
+            .enumerate()
+            .any(|(i, s)| Some(i) != selected && s.external_id.eq_ignore_ascii_case(external_id))
+        {
+            bail!("Bu Copilot ID'si başka bir oturum kaydında zaten var");
+        }
+        let id;
+        if let Some(index) = selected {
+            let s = &mut w.sessions[index];
+            if !s.is_copilot() {
+                bail!("Bu ID farklı bir ajan kaydına ait");
+            }
+            if !s.external_id.is_empty() && s.external_id != external_id {
+                bail!("Mevcut Copilot ID değiştirilemez");
+            }
+            if let Some(old) = &s.cwd
+                && old != cwd
+                && old
+                    .canonicalize()
+                    .ok()
+                    .zip(cwd.canonicalize().ok())
+                    .is_none_or(|(a, b)| a != b)
+            {
+                bail!("Copilot oturumu başka dizine bağlı; mevcut kayıt korunuyor");
+            }
+            id = s.id.clone();
+            if s.cwd.is_none() {
+                s.cwd = Some(cwd.into());
+            }
+            if s.external_id.is_empty() {
+                s.external_id = external_id.into();
+            }
+            s.last_seen_at = Some(now());
+            // Don't reopen or otherwise change the historical Copilot record.
+        } else {
+            id = next_id("s", w.sessions.iter().map(|x| x.id.clone()));
+            w.sessions.push(AgentSession {
+                id: id.clone(),
+                agent: "Copilot".into(),
+                external_id: external_id.into(),
+                url: String::new(),
+                package: String::new(),
+                started_at: now(),
+                ended_at: None,
+                note: String::new(),
+                cwd: Some(cwd.into()),
+                repo: String::new(),
+                branch: String::new(),
+                checkpoint: String::new(),
+                next_action: String::new(),
+                last_seen_at: Some(now()),
+                run_id: None,
+                handoff: None,
+                analysis_session: None,
+            });
+        }
+        self.save(&w)?;
+        self.log(key, "session", &format!("Copilot oturumu {id} bağlandı"));
+        Ok((w, id))
+    }
+
+    /// Only read local work metadata; never scan provider files or fetch Jira.
+    pub fn handoff_preview(&self, key: &str, source_id: &str) -> Result<serde_json::Value> {
+        let w = self.load(key)?;
+        let s = w
+            .sessions
+            .iter()
+            .find(|s| s.id == source_id && s.is_copilot())
+            .context("Copilot oturum kaydı bulunamadı")?;
+        let existing = w.sessions.iter().find(|row| {
+            row.handoff
+                .as_ref()
+                .is_some_and(|h| h.source_record_id == source_id)
+        });
+        let summary = format!(
+            "{key} üzerinde Copilot ile başladığım işe devam et.\nÖnce mevcut kodu ve Git durumunu doğrula.\n{}{}{}{}{}\nYapılanlar / kararlar:\n{}\nSonraki adım:\n{}",
+            if s.repo.is_empty() {
+                String::new()
+            } else {
+                format!("Repo: {}\n", s.repo)
+            },
+            if s.branch.is_empty() {
+                String::new()
+            } else {
+                format!("Branch: {}\n", s.branch)
+            },
+            if s.package.is_empty() {
+                String::new()
+            } else {
+                format!("Paket: {}\n", s.package)
+            },
+            if s.note.is_empty() || s.note.starts_with("TED başlattı (") {
+                String::new()
+            } else {
+                format!("Yerel not: {}\n", s.note)
+            },
+            if s.external_id.is_empty() {
+                String::new()
+            } else {
+                format!("Copilot kaydı: {}\n", s.external_id)
+            },
+            s.checkpoint,
+            s.next_action
+        );
+        // Very old notes may be arbitrarily long. Limit only the proposed text,
+        // and explicitly mark any truncation so the user can edit the result.
+        let mut proposed = String::new();
+        for c in summary
+            .chars()
+            .filter(|c| !c.is_control() || matches!(*c, '\n' | '\r' | '\t'))
+        {
+            if proposed.len() + c.len_utf8() > 19_000 {
+                proposed
+                    .push_str("\n[Uzun yerel not kısaltıldı; aktarım öncesi gözden geçirin.]\n");
+                break;
+            }
+            proposed.push(c);
+        }
+        Ok(
+            json!({"source_id": s.id, "source_external_id":s.external_id, "cwd":s.cwd,
+            "suggested_context": existing.and_then(|r|r.handoff.as_ref()).map_or(proposed, |h|h.context.clone()),
+            "existing_claude_id":existing.map(|r| &r.id), "existing_claude_uuid":existing.map(|r| &r.external_id)}),
+        )
+    }
+
+    /// Persist one separate Claude UUID and the approved context before any launch.
+    pub fn handoff_create(
+        &self,
+        key: &str,
+        source_id: &str,
+        context: &str,
+        confirmed: bool,
+    ) -> Result<(Work, String)> {
+        if !confirmed {
+            bail!("Aktarım metni için açık onay gerekli");
+        }
+        if context.trim().is_empty()
+            || context.len() > 20_000
+            || context
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        {
+            bail!("Aktarım metni 1-20000 bayt olmalı ve komut kontrol karakterleri içermemeli");
+        }
+        let _lock = self.lock(key)?;
+        let mut w = self.load(key)?;
+        let source = w
+            .sessions
+            .iter()
+            .find(|r| r.id == source_id && r.is_copilot())
+            .context("Copilot oturum kaydı bulunamadı")?
+            .clone();
+        let cwd = source
+            .cwd
+            .as_ref()
+            .filter(|p| p.is_absolute() && p.is_dir())
+            .context("Önce Copilot kaydına orijinal çalışma dizinini bağlayın")?;
+        if source.external_id.trim().is_empty() {
+            bail!("Önce Copilot oturumunun harici ID'sini bağlayın");
+        }
+        if let Some(existing) = w.sessions.iter().find(|s| {
+            s.handoff
+                .as_ref()
+                .is_some_and(|h| h.source_record_id == source_id)
+        }) {
+            if existing
+                .handoff
+                .as_ref()
+                .is_some_and(|h| h.context == context)
+            {
+                return Ok((w.clone(), existing.id.clone()));
+            }
+            bail!(
+                "Bu Copilot kaydının Claude aktarımı zaten var; mevcut Claude oturumunu kullanın"
+            );
+        }
+        let id = next_id("s", w.sessions.iter().map(|x| x.id.clone()));
+        let external_id = loop {
+            let id = crate::agent_run::new_uuid();
+            if !w
+                .sessions
+                .iter()
+                .any(|s| s.external_id.eq_ignore_ascii_case(&id))
+            {
+                break id;
+            }
+        };
+        w.sessions.push(AgentSession {
+            id: id.clone(),
+            agent: "Claude".into(),
+            external_id,
+            url: String::new(),
+            package: source.package,
+            started_at: now(),
+            ended_at: None,
+            note: String::new(),
+            cwd: Some(cwd.clone()),
+            repo: source.repo,
+            branch: source.branch,
+            checkpoint: String::new(),
+            next_action: String::new(),
+            last_seen_at: Some(now()),
+            run_id: None,
+            handoff: Some(CopilotHandoff {
+                source_provider: "copilot".into(),
+                source_record_id: source_id.into(),
+                source_external_id: source.external_id,
+                context: context.into(),
+                launched: false,
+            }),
+            analysis_session: None,
+        });
+        self.save(&w)?;
+        self.log(
+            key,
+            "session",
+            &format!("Copilot {source_id} → Claude {id} aktarımı hazır; henüz başlatılmadı"),
+        );
+        Ok((w, id))
+    }
+
+    /// Mark an exact handoff UUID started or intentionally retry its first startup.
+    pub fn handoff_launch_state(
+        &self,
+        key: &str,
+        id: &str,
+        uuid: &str,
+        launched: bool,
+    ) -> Result<()> {
+        let _lock = self.lock(key)?;
+        let mut w = self.load(key)?;
+        let s = w
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == id && s.external_id == uuid && s.agent.eq_ignore_ascii_case("Claude"))
+            .context("Claude aktarım kaydı bulunamadı")?;
+        let h = s
+            .handoff
+            .as_mut()
+            .context("Bu oturum Copilot aktarımı değil")?;
+        if h.launched == launched {
+            return Ok(());
+        }
+        h.launched = launched;
+        s.last_seen_at = Some(now());
+        self.save(&w)?;
+        self.log(
+            key,
+            "session",
+            &format!(
+                "Claude {id} aktarım açılışı {}",
+                if launched {
+                    "başlatıldı"
+                } else {
+                    "tekrar hazırlanıyor"
+                }
+            ),
+        );
+        Ok(())
     }
 
     pub fn checkpoint(

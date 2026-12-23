@@ -39,6 +39,21 @@ public static class TedWindow {
         }, IntPtr.Zero);
         return found;
     }
+    public static int VisibleTerminalWindows(uint pid) {
+        int count = 0;
+        EnumWindows((hwnd, _) => {
+            uint owner;
+            GetWindowThreadProcessId(hwnd, out owner);
+            if (owner != pid || !IsWindowVisible(hwnd)) return true;
+            var caption = new StringBuilder(256);
+            GetWindowText(hwnd, caption, caption.Capacity);
+            if (caption.ToString().StartsWith("TED · Claude", StringComparison.Ordinal))
+                count++;
+            return true;
+        }, IntPtr.Zero);
+        return count;
+    }
+
 }
 '@
 
@@ -195,8 +210,9 @@ try {
     if (-not (Test-Path -LiteralPath $proof) -or -not ((Get-Content -LiteralPath $proof -Raw).Contains('jira search'))) {
         throw 'No successful console-less Radar process was observed at desktop entry point.'
     }
-    & node (Join-Path $PSScriptRoot 'smoke-ted-terminal.cjs') $root $port $debugPort $match.Groups[1].Value
+    & node (Join-Path $PSScriptRoot 'smoke-ted-terminal.cjs') $root $port $debugPort $match.Groups[1].Value $desktop.Id
     if ($LASTEXITCODE -ne 0) { throw 'Native Claude terminal smoke failed.' }
+    if ([TedWindow]::VisibleTerminalWindows($desktop.Id) -ne 0) { throw 'Terminal created a separate top-level desktop window.' }
     $hwnd = [TedWindow]::VisibleTedWindow($desktop.Id)
     if (-not [TedWindow]::PostMessage($hwnd, 0x0010, [UIntPtr]::Zero, [IntPtr]::Zero)) {
         throw 'Could not close the real TED window.'
@@ -215,6 +231,12 @@ try {
         throw 'Desktop did not quit cleanly.'
     }
     if (Backend-Ready) { throw 'Background daemon was orphaned after explicit quit.' }
+    if ($env:GITHUB_ACTIONS -eq 'true' -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted') {
+        $launchOutput = $desktopOut.GetAwaiter().GetResult()
+        $accepted = [regex]::Matches($launchOutput, 'TED desktop: system browser request accepted').Count
+        if ($accepted -ne 2) { throw "Expected two accepted OS browser requests (docked/detached), got $accepted." }
+        Write-Host 'Default browser accepted two loopback external link requests; own TED token URL was denied.'
+    }
     Write-Host 'Verified Windows TED WebView2, single instance, hide/reopen, console-less Radar background reads, and clean daemon shutdown.'
 }
 finally {

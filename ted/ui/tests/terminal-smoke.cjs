@@ -2,7 +2,7 @@
 const {chromium}=require(process.env.TED_PLAYWRIGHT_MODULE||"playwright");
 const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("node:path");
 (async()=>{
- const browser=await chromium.launch({headless:true,...(process.env.TED_CHROMIUM_PATH?{executablePath:process.env.TED_CHROMIUM_PATH}:{})});
+ const browser=await chromium.launch({headless:true,...((process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE||process.env.TED_CHROMIUM_PATH)?{executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE||process.env.TED_CHROMIUM_PATH}:{})});
  try{
   const page=await browser.newPage({viewport:{width:1120,height:720}});
   const errors=[];page.on("pageerror",e=>errors.push(e.message));
@@ -17,17 +17,24 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   });
   await page.addInitScript(()=>{
     const make=(n)=>({key:"DEMO-"+n,id:"s"+n,session_id:"fixture-"+n,cwd:"C:/fixture/repo-"+n});
-    const data={pending:make(1),tabs:[],calls:[],make};
+    const data={pending:make(1),tabs:[],calls:[],make,dock:{visible:true,maximized:false,height:340,detached:false,transitioning:false}};
     window.fixture=data;
     window.__TAURI__={core:{invoke:async(name,args={})=>{
       data.calls.push({name,args});
-      if(name==="terminal_snapshot")return {pending:data.pending,tabs:data.tabs.map(selection=>({selection,running:true}))};
+      if(name==="terminal_snapshot")return {pending:data.pending,tabs:data.tabs.map(selection=>({selection,running:true})),dock:data.dock};
       if(name==="terminal_start"){
         if(!data.tabs.some(t=>t.session_id===args.sessionId))data.tabs.push(data.pending);
         data.pending=null;
       }
       if(name==="terminal_read")return {bytes:[],exit_code:null};
       if(name==="terminal_close")data.tabs=data.tabs.filter(t=>t.session_id!==args.sessionId);
+      if(name==="terminal_dock"){
+        if(args.action==="hide")data.dock.visible=false;
+        if(args.action==="toggle_maximize")data.dock.maximized=!data.dock.maximized;
+        if(args.action==="resize")data.dock.height=args.height;
+        if(args.action==="detach")data.dock.detached=true;
+        if(args.action==="redock")data.dock.detached=false;
+      }
     }}};
   });
   await page.goto("http://terminal.test/terminal.html");
@@ -42,6 +49,28 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   assert.equal(await page.locator(".pane").count(),2);
   await page.getByRole("button",{name:"DEMO-1 · Claude"}).click();
   assert.equal(await page.getByRole("button",{name:"DEMO-1 · Claude"}).getAttribute("aria-selected"),"true");
+  await page.evaluate(()=>{window.fixture.retainedPane=document.querySelector(".pane");window.fixture.pending=window.fixture.make(3);});
+  await page.getByRole("button",{name:"Terminali ayrı pencerede aç"}).click();
+  await page.getByRole("button",{name:"Terminali TED'e sabitle"}).waitFor();
+  assert.equal(await page.locator("#dock-resize").isVisible(),false);
+  assert.equal(await page.locator(".pane").count(),2);
+  assert.equal(await page.evaluate(()=>window.fixture.retainedPane===document.querySelector(".pane")),true);
+  assert.equal(await page.locator("#issue").textContent(),"DEMO-3 · Claude Code");
+  await page.getByRole("button",{name:"Terminali TED'e sabitle"}).click();
+  await page.getByRole("button",{name:"Terminali ayrı pencerede aç"}).waitFor();
+  assert.equal(await page.locator("#dock-resize").isVisible(),true);
+  assert.equal(await page.evaluate(()=>window.fixture.retainedPane===document.querySelector(".pane")),true);
+  assert.equal(await page.locator("#issue").textContent(),"DEMO-3 · Claude Code");
+  await page.getByRole("button",{name:"Terminal panelini büyüt"}).click();
+  await page.getByRole("button",{name:"Terminali eski boyutuna getir"}).waitFor();
+  await page.getByRole("button",{name:"Terminali eski boyutuna getir"}).click();
+  await page.getByRole("button",{name:"Terminal panelini büyüt"}).waitFor();
+  await page.locator("#dock-resize").focus();
+  await page.keyboard.press("ArrowUp");
+  await page.waitForFunction(()=>window.fixture.calls.some(c=>c.name==="terminal_dock"&&c.args.action==="resize"));
+  await page.getByRole("button",{name:"Terminal panelini gizle"}).click();
+  await page.waitForFunction(()=>!window.fixture.dock.visible);
+  assert.equal(await page.locator(".pane").count(),2,"hiding preserves both tabs");
   await page.setViewportSize({width:840,height:540});
   await page.waitForFunction(()=>window.fixture.calls.some(c=>c.name==="terminal_resize"));
   await page.evaluate(()=>window.fixture.pending=window.fixture.make(1));
@@ -50,7 +79,17 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   page.on("dialog",d=>d.accept());
   await page.getByRole("button",{name:"Aktif terminali kapat"}).click();
   await page.waitForFunction(()=>window.fixture.tabs.length===1);
+  const review={key:"PR #7 · svc",id:"20261223-082100-svc-7",session_id:"fixture-review",cwd:"C:/state/review-tasks/20261223-082100-svc-7",new_session:true,kind:"review",review_prompt:"Read TASK.md. Write result.json; do not publish or approve."};
+  await page.evaluate(r=>window.fixture.pending=r,review);
+  await page.getByText("PR #7 · svc · PR inceleme",{exact:true}).waitFor();
+  await page.locator("#review-guide summary").click();
+  assert.equal(await page.getByRole("textbox",{name:"Claude PR inceleme talimatı"}).inputValue(),review.review_prompt);
+  assert.equal(await page.evaluate(()=>window.fixture.tabs.some(t=>t.session_id==="fixture-review")),false,"review selection alone does not start");
+  await page.getByRole("button",{name:"Yeni Claude oturumunu başlat"}).click();
+  await page.getByRole("button",{name:"PR #7 · svc · Claude"}).waitFor();
+  assert.equal(await page.evaluate(()=>window.fixture.tabs.some(t=>t.session_id==="fixture-review")),true);
+  assert.equal(await page.locator("#review-guide").isVisible(),true,"review prompt remains available");
   assert.deepEqual(errors,[]);
-  console.log("Packaged Claude UI: two tabs, select, stdin, resize, resume dedup, close PASS");
+  console.log("Packaged Claude UI: two tabs, select, stdin, dock resize/maximize/hide, detach/redock preserves panes and pending, resume dedup, close PASS");
  }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});

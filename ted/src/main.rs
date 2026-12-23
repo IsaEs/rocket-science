@@ -47,6 +47,19 @@ enum SupportCommand {
 }
 
 #[derive(Subcommand)]
+enum ClaudeMcpCommand {
+    /// Sadece üç sabit MCP kaydı için yerel yapılandırma önizlemesi; sunucuları başlatmaz.
+    Preview,
+    /// Önizlemeyi inceleyip açık onayla eksik kullanıcı MCP kayıtlarını ekler.
+    Configure {
+        #[arg(long)]
+        preview_id: String,
+        #[arg(long)]
+        approve: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum Command {
     /// Launch TED's desktop window and keep monitoring in the system tray.
     Desktop {
@@ -75,6 +88,15 @@ enum Command {
         config: Option<PathBuf>,
         #[arg(long, default_value = ".")]
         cwd: PathBuf,
+    },
+    /// Claude Code kullanıcı kapsamı MCP yapılandırması (TED/Radar/Pist, yalnız yerel).
+    ClaudeMcp {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        #[command(subcommand)]
+        command: ClaudeMcpCommand,
     },
     /// Validate a TED configuration file without starting a daemon.
     Config {
@@ -889,8 +911,15 @@ struct DesktopInvocation {
 }
 
 fn main() -> Result<()> {
+    let first = std::env::args_os().nth(1);
+    if first.as_ref().is_none_or(|arg| arg == "desktop") {
+        // Detach before loading configuration or starting the daemon. The
+        // CLI remains a console executable; a double-click may show a brief
+        // OS-created window before Rust reaches this point.
+        desktop::detach_own_console();
+    }
     ted::errlog::install_panic_hook();
-    let result = match std::env::args_os().nth(1) {
+    let result = match first {
         // Double-click: do not even build the full Clap command tree.
         None => desktop::run(None, PathBuf::from("."), false, false, false),
         Some(first) if first == "desktop" => {
@@ -948,7 +977,42 @@ async fn run(command: Command) -> Result<()> {
                 None => default_config_path()?,
             };
             let (settings, state_dir) = load_config(&path)?;
-            ted::mcp::run(&settings, &cwd, &state_dir).await?;
+            ted::mcp::run(&settings, &path, &cwd, &state_dir).await?;
+        }
+        Command::ClaudeMcp {
+            config,
+            cwd,
+            command,
+        } => {
+            let (settings, state_dir) = load_config(&config)?;
+            match command {
+                ClaudeMcpCommand::Preview => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&ted::claude_mcp_setup::preview(
+                        &settings, &config, &cwd
+                    )?)?
+                ),
+                ClaudeMcpCommand::Configure {
+                    preview_id,
+                    approve,
+                } => {
+                    let result = ted::claude_mcp_setup::apply(
+                        &settings,
+                        &config,
+                        &cwd,
+                        &state_dir,
+                        ted::claude_mcp_setup::ApplyRequest {
+                            preview_id,
+                            confirmed: approve,
+                        },
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&result)?);
+                    if !result.issues.is_empty() {
+                        bail!("Bazı MCP kayıtları eklenemedi; önizleme sonucunu inceleyin");
+                    }
+                }
+            }
         }
         Command::Support {
             command: SupportCommand::Bundle { out, days, config },

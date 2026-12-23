@@ -1,11 +1,23 @@
 "use strict";
 // This page has no HTTP access or arbitrary shell API; native commands are
-// allowlisted for this one packaged window only.
+// allowlisted for this one packaged child webview only.
 const invoke = window.__TAURI__.core.invoke;
 const $ = id => document.getElementById(id);
 const tabs = new Map();
 let active = null, pending = null, polling = false, rendering = false;
+let maximized=false, detached=false, transitioning=false;
 function message(text){$("message").textContent=String(text);}
+function updateReviewGuide(){
+  const s=pending || tabs.get(active)?.selection;
+  const prompt=s?.kind==="review"?s.review_prompt:null;
+  $("review-guide").hidden=!prompt;
+  if(prompt && $("review-prompt").value!==prompt){$("review-prompt").value=prompt;$("review-guide").open=false;}
+}
+$("review-copy").addEventListener("click",async()=>{
+  const input=$("review-prompt");input.focus();input.select();
+  try{await navigator.clipboard.writeText(input.value);message("İnceleme talimatı kopyalandı; Claude terminaline yapıştırabilirsin.");}
+  catch{message("Talimat seçildi. Ctrl/Cmd+C ile kopyalayabilirsin.");}
+});
 function show(id){
   active=id;
   for(const [key,t] of tabs){
@@ -14,9 +26,10 @@ function show(id){
   }
   $("empty").hidden=!!id;
   $("close").disabled=!id;
+  updateReviewGuide();
   if(id && tabs.has(id)){
     const t=tabs.get(id);
-    requestAnimationFrame(()=>{if(active!==id)return;t.fit.fit(); t.term.focus(); resize(t);});
+    requestAnimationFrame(()=>{if(active!==id)return;if(t.pane.clientHeight>0){t.fit.fit(); t.term.focus(); resize(t);}});
   }
 }
 function resize(t){
@@ -49,17 +62,33 @@ async function snapshot(){
   try{
     const s=await invoke("terminal_snapshot");
     pending=s.pending;
+    maximized=!!s.dock?.maximized;
+    detached=!!s.dock?.detached;
+    transitioning=!!s.dock?.transitioning;
+    $("detach").setAttribute("aria-label",detached?"Terminali TED'e sabitle":"Terminali ayrı pencerede aç");
+    $("detach").title=$("detach").getAttribute("aria-label");
+    $("detach").textContent=detached?"↙":"↗";
+    $("detach").disabled=transitioning;
+    $("maximize").hidden=detached;
+    $("hide").hidden=detached;
+    $("dock-resize").hidden=detached;
+    $("maximize").setAttribute("aria-label",maximized?"Terminali eski boyutuna getir":"Terminal panelini büyüt");
+    $("maximize").title=$("maximize").getAttribute("aria-label");
+    $("maximize").textContent=maximized?"❐":"⛶";
+    $("dock-resize").tabIndex=maximized||detached||transitioning?-1:0;
+    $("dock-resize").setAttribute("aria-disabled",String(maximized||detached||transitioning));
     if(s.error)message(s.error);
     $("pending").hidden=!pending;
     if(pending){
-      $("issue").textContent=pending.key+" · Claude Code";
+      $("issue").textContent=pending.key+(pending.kind==="review"?" · PR inceleme":" · Claude Code");
       $("cwd").textContent=pending.cwd;
       $("uuid").textContent=pending.session_id;
-      $("start").textContent=tabs.has(pending.session_id)&&!tabs.get(pending.session_id).exited?"Açık terminale geç":"Oturumu devam ettir";
+      $("start").textContent=tabs.has(pending.session_id)&&!tabs.get(pending.session_id).exited?"Açık terminale geç":pending.new_session?"Yeni Claude oturumunu başlat":"Oturumu devam ettir";
     }
     for(const tab of s.tabs)addTab(tab.selection);
     for(const id of [...tabs.keys()])if(!s.tabs.some(t=>t.selection.session_id===id))removeTab(id);
     if(!active&&tabs.size)show(tabs.keys().next().value);
+    updateReviewGuide();
   }catch(e){message(e);}finally{rendering=false;}
 }
 async function poll(){
@@ -73,7 +102,7 @@ async function poll(){
       if(out.exit_code!==null&&out.bytes.length===0){
         t.exited=true;t.button.textContent=t.selection.key+" · Bitti";
         t.term.writeln("\r\n[Claude kapandı · çıkış "+out.exit_code+". Oturum kaydı korunuyor.]");
-        if(active===id)message("Claude kapandı. Aynı Jira işi üzerinden yeniden devam edebilirsin.");
+        if(active===id)message("Claude kapandı. Aynı görev üzerinden yeniden devam edebilirsin.");
       }
     }
   }catch(e){message(e);}finally{polling=false;}
@@ -97,5 +126,41 @@ $("close").addEventListener("click",async()=>{
   if(!confirm("Önce /exit ile normal çıkış yapabilirsiniz. Bu işlem çalışan Claude sürecini durdurur; kayıtları silmez. Devam edilsin mi?"))return;
   try{await invoke("terminal_close",{sessionId:id});removeTab(id);message("Terminal kapandı; kayıt korunuyor.");}catch(e){message(e);}
 });
-new ResizeObserver(()=>{if(active&&tabs.has(active)){const t=tabs.get(active);t.fit.fit();}}).observe($("panes"));
+async function dock(action,height){
+  try{await invoke("terminal_dock",{action,height});await snapshot();}catch(e){message(e);}
+}
+$("detach").addEventListener("click",()=>{
+  if(transitioning)return;
+  $("detach").disabled=true;
+  void dock(detached?"redock":"detach");
+});
+$("hide").addEventListener("click",()=>dock("hide"));
+$("maximize").addEventListener("click",()=>dock("toggle_maximize"));
+const handle=$("dock-resize");
+let drag=null;
+let requested=null, sending=false;
+async function sendResize(height){
+  requested=height;
+  if(sending)return;sending=true;
+  try {while(requested!==null){const h=requested;requested=null;await invoke("terminal_dock",{action:"resize",height:h});}}
+  catch(e){message(e);}finally{sending=false;}
+}
+handle.addEventListener("pointerdown",e=>{
+  if(maximized||detached||transitioning||e.button!==0)return;
+  handle.setPointerCapture(e.pointerId);
+  drag={id:e.pointerId,y:e.screenY,h:window.innerHeight};e.preventDefault();
+});
+handle.addEventListener("pointermove",e=>{
+  if(!drag||drag.id!==e.pointerId)return;
+  // screenY stays stable while the dock's own origin is moving.
+  void sendResize(drag.h+drag.y-e.screenY);
+});
+handle.addEventListener("lostpointercapture",()=>{drag=null;});
+handle.addEventListener("pointerup",e=>{if(drag?.id===e.pointerId){drag=null;handle.releasePointerCapture(e.pointerId);}});
+handle.addEventListener("pointercancel",()=>{drag=null;});
+handle.addEventListener("keydown",e=>{
+  if(maximized||detached||transitioning||!["ArrowUp","ArrowDown"].includes(e.key))return;
+  e.preventDefault();void sendResize(window.innerHeight+(e.key==="ArrowUp"?24:-24));
+});
+new ResizeObserver(()=>{if(active&&tabs.has(active)){const t=tabs.get(active);if(t.pane.clientHeight>0)t.fit.fit();}}).observe($("panes"));
 setInterval(snapshot,750);setInterval(poll,100);snapshot();

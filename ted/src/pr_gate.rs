@@ -122,6 +122,13 @@ pub struct HistoryEntry {
     pub to: String,
     pub approved: bool,
     pub message: String,
+    /// Added for provenance; older entries prove only a historical gate result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
@@ -150,6 +157,30 @@ impl Store {
             .unwrap_or_default()
     }
 
+    /// A manual successful click supersedes auto-origin evidence for this PR.
+    /// The manual write returns no checked source commit, so never fabricate it.
+    pub fn record_manual(&self, project: &str, repo: &str, id: u64, reviewer: &str) -> Result<()> {
+        let mut state = self.load();
+        state.history.insert(
+            0,
+            HistoryEntry {
+                at: Local::now().to_rfc3339(),
+                project: project.into(),
+                repo: repo.into(),
+                id,
+                title: String::new(),
+                to: String::new(),
+                approved: true,
+                message: "TED manuel onay".into(),
+                source: Some("manual".into()),
+                commit: None,
+                reviewer: Some(reviewer.into()),
+            },
+        );
+        state.history.truncate(HISTORY);
+        self.save(&state)
+    }
+
     pub fn save(&self, state: &GateState) -> Result<()> {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)
@@ -172,6 +203,14 @@ pub struct Outcome {
 
 fn text(v: &Value) -> String {
     v.as_str().unwrap_or_default().to_string()
+}
+
+/// The checked approval endpoint also returns approved=true when the account
+/// was already approved. Only its actual write receipt proves a TED action.
+fn performed_auto_approval(report: &Value) -> bool {
+    report["approved"] == true
+        && report["validation"]["already_approved"] == false
+        && report.get("result").is_some()
 }
 
 /// Failed radar checks as one line, e.g. "Build: 1 çalışıyor; Conflict var".
@@ -339,7 +378,9 @@ pub async fn run(
         }
         let key = item.key();
         let old = before.items.iter().find(|o| o.key() == key);
-        item.approved_at = old.and_then(|o| o.approved_at.clone());
+        item.approved_at = old
+            .filter(|o| o.commit == item.commit)
+            .and_then(|o| o.approved_at.clone());
         // Comments and diff are read only when a rule for these branches needs them.
         let (needs_comments, needs_stats) = policy.needs(&item.from, &item.to);
         let open = pr["state"].as_str().unwrap_or("OPEN") == "OPEN";
@@ -405,6 +446,8 @@ pub async fn run(
                         })
                         .await;
                     let label = format!("{} #{}: {}", item.repo, item.id, item.title);
+                    let mut actual_auto = false;
+                    let mut checked_commit = None;
                     match report {
                         Ok(report) if report["approved"] == true => {
                             item.status = ItemStatus::Approved;
@@ -412,8 +455,17 @@ pub async fn run(
                                 .as_str()
                                 .unwrap_or("Otomatik onaylandı")
                                 .to_string();
-                            item.approved_at = Some(now());
-                            outcome.approved.push(label.clone());
+                            // A checked API may report success simply because the account
+                            // had already approved. That is observation, not a TED write.
+                            actual_auto = performed_auto_approval(&report);
+                            if actual_auto {
+                                checked_commit = report["source_commit"]
+                                    .as_str()
+                                    .filter(|v| !v.is_empty())
+                                    .map(str::to_string);
+                                item.approved_at = Some(now());
+                                outcome.approved.push(label.clone());
+                            }
                         }
                         Ok(report) => {
                             item.status = ItemStatus::Waiting;
@@ -439,8 +491,20 @@ pub async fn run(
                                 id: item.id,
                                 title: item.title.clone(),
                                 to: item.to.clone(),
-                                approved: item.status == ItemStatus::Approved,
+                                approved: actual_auto,
                                 message: item.message.clone(),
+                                source: Some(
+                                    if actual_auto {
+                                        "automatic"
+                                    } else if item.status == ItemStatus::Approved {
+                                        "observed"
+                                    } else {
+                                        "attempt"
+                                    }
+                                    .into(),
+                                ),
+                                commit: checked_commit,
+                                reviewer: Some(me.into()),
                             },
                         );
                     }
@@ -595,6 +659,17 @@ decision = "review"
             (stats.files, stats.added, stats.deleted, stats.complete),
             (2, 4, 2, true)
         );
+    }
+
+    #[test]
+    fn distinguishes_existing_approval_from_actual_checked_write() {
+        assert!(!performed_auto_approval(
+            &json!({"approved":true,"validation":{"already_approved":true}})
+        ));
+        assert!(!performed_auto_approval(&json!({"approved":true})));
+        assert!(performed_auto_approval(
+            &json!({"approved":true,"validation":{"already_approved":false},"result":{"status":"APPROVED"},"source_commit":"abc"})
+        ));
     }
 
     #[test]

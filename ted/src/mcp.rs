@@ -146,7 +146,46 @@ fn tools() -> Vec<Value> {
         false,
     );
     entries.extend(workspace_tools());
+    entries.extend(review_session_tools());
+    entries.push(json!({"name":"ted_claude_mcp_preview","description":"Preview only the three fixed local TED/Radar/Pist Claude Code user-scope MCP registrations. No server health checks, model calls or other config entries returned.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}));
+    entries.push(json!({"name":"ted_claude_mcp_configure","description":"Only after the user reviews the exact preview and explicitly authorizes: add missing fixed TED/Radar/Pist user-scope registrations using native Claude Code CLI. Never overwrite or remove any entry; does not start MCP servers. User must reopen Claude to use them.","inputSchema":{"type":"object","properties":{"preview_id":string(),"confirmed":flag()},"required":["preview_id","confirmed"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":false}}));
     entries
+}
+fn review_session_tools() -> Vec<Value> {
+    vec![
+        json!({"name":"ted_review_session_info","description":"Read one exact generated PR review task and its local Claude binding. Never reads transcripts, calls Bitbucket, or starts Claude.",
+            "inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},
+            "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}),
+        json!({"name":"ted_review_session_prepare","description":"With explicit user approval, idempotently allocate the separate local Claude UUID for one exact generated review task. Does not launch Claude or publish anything; use TED desktop's explicit terminal start.",
+            "inputSchema":{"type":"object","properties":{"id":{"type":"string"},"confirmed":{"type":"boolean"}},"required":["id","confirmed"],"additionalProperties":false},
+            "annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":false}}),
+    ]
+}
+
+fn review_session_call(name: &str, args: Value, state_dir: &Path) -> Result<Value> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Info {
+        id: String,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Prepare {
+        id: String,
+        confirmed: bool,
+    }
+    let store = crate::review_task::Store::new(state_dir);
+    let info = match name {
+        "ted_review_session_info" => {
+            store.session_info(&serde_json::from_value::<Info>(args)?.id)?
+        }
+        "ted_review_session_prepare" => {
+            let req: Prepare = serde_json::from_value(args)?;
+            store.prepare_session(&req.id, req.confirmed)?
+        }
+        _ => bail!("Bilinmeyen TED inceleme oturumu aracı"),
+    };
+    Ok(serde_json::to_value(info)?)
 }
 fn workspace_tools() -> Vec<Value> {
     let strg = || json!({"type":"string"});
@@ -216,6 +255,69 @@ fn workspace_tools() -> Vec<Value> {
         false,
     );
     tool(
+        "copilot_attach",
+        "Link an existing Copilot conversation's own opaque ID and exact local cwd to a Jira issue. Optional explicit record_id fills a missing ID/cwd on that legacy Copilot record without changing a known ID or cwd. Never convert that ID to a Claude UUID or read provider transcripts.",
+        json!({"key":strg(),"external_id":strg(),"cwd":strg(),"record_id":strg()}),
+        &["key", "external_id", "cwd"],
+        false,
+    );
+    tool(
+        "handoff_preview",
+        "Preview suggested handoff context from local work metadata only; review/edit before copying to Claude. Never fetch provider transcripts or start Claude.",
+        json!({"key":strg(),"source_id":strg()}),
+        &["key", "source_id"],
+        true,
+    );
+    tool(
+        "handoff_create",
+        "After explicit user review and approval, save handoff context and a separate fresh Claude UUID in the Copilot working directory. Does not launch an agent or transmit context; use TED desktop terminal or local command. Keep secrets out of summary.",
+        json!({"key":strg(),"source_id":strg(),"context":strg(),"confirmed":flag()}),
+        &["key", "source_id", "context", "confirmed"],
+        false,
+    );
+    tool(
+        "handoff_retry",
+        "Only if the user confirms first startup failed, no Claude conversation was created, and old terminal is closed: prepare first startup again with the same distinct Claude UUID. Does not launch or delete anything.",
+        json!({"key":strg(),"id":strg(),"external_id":strg(),"confirmed":flag()}),
+        &["key", "id", "external_id", "confirmed"],
+        false,
+    );
+    tool(
+        "analysis_get",
+        "Read current structured Jira work analysis, exact revision, reviewed status, prepared Claude analysis/development sessions, and manually copyable prompts. Local only; no Jira/network.",
+        json!({"key":strg()}),
+        &["key"],
+        true,
+    );
+    tool(
+        "analysis_start",
+        "Prepare a new Claude analysis UUID for any Jira issue, even without a separate analysis task. Requires the existing original absolute local working directory. No process or Jira change; same directory reuses the record.",
+        json!({"key":strg(),"cwd":strg()}),
+        &["key", "cwd"],
+        false,
+    );
+    tool(
+        "analysis_save",
+        "Save a full, structured analysis draft after collaborating with the user. Read analysis_get first and provide exact expected_revision. No code or Jira changes; edits invalidate older approval. Keep secrets out; optional fields may be empty strings.",
+        json!({"key":strg(),"expected_revision":{"type":"integer","minimum":0},"draft":{"type":"object","additionalProperties":false,"properties":{"problem":strg(),"requirements":strg(),"assumptions":strg(),"acceptance_criteria":strg(),"open_questions":strg(),"decisions_risks":strg()},"required":["problem","requirements","assumptions","acceptance_criteria","open_questions","decisions_risks"]}}),
+        &["key", "expected_revision", "draft"],
+        false,
+    );
+    tool(
+        "analysis_approve",
+        "Only after the user reviews the exact current analysis and explicitly approves development: save approval and prepare a linked Claude development UUID in the same cwd. If unresolved questions remain, user must explicitly accept them with their reason. Never launch or transition Jira.",
+        json!({"key":strg(),"expected_revision":{"type":"integer","minimum":0},"confirmed":flag(),"accept_questions":flag(),"question_reason":strg()}),
+        &["key", "expected_revision", "confirmed"],
+        false,
+    );
+    tool(
+        "analysis_retry",
+        "Only if the user confirms first startup failed, no conversation was created and the terminal is closed: prepare the same analysis/development UUID for first startup again. No launch or deletion.",
+        json!({"key":strg(),"id":strg(),"external_id":strg(),"confirmed":flag()}),
+        &["key", "id", "external_id", "confirmed"],
+        false,
+    );
+    tool(
         "session_checkpoint",
         "Store short progress and next action for linked Claude session. Never save full transcript or secrets.",
         json!({"key":strg(),"external_id":strg(),"summary":strg(),"next_action":strg()}),
@@ -231,14 +333,14 @@ fn workspace_tools() -> Vec<Value> {
     );
     tool(
         "resume_info",
-        "Show exact Claude --resume UUID and original local working directory; no execution.",
+        "Show exact Claude --resume UUID (or --session-id for prepared first startup) and original local working directory; no execution.",
         json!({"key":strg(),"id":strg()}),
         &["key", "id"],
         true,
     );
     tool(
         "resume",
-        "Open existing Claude session in a visible local Windows terminal only after explicit user approval; never start a new session. Other platforms return instructions.",
+        "Open the exact local Claude session in a visible Windows terminal only after explicit user approval; prepared handoff or analysis/development session uses its own fresh UUID. Other platforms return instructions. No context is transmitted.",
         json!({"key":strg(),"id":strg(),"confirmed":flag()}),
         &["key", "id", "confirmed"],
         false,
@@ -298,7 +400,13 @@ fn decode(name: &str, mut args: Value) -> Result<ConfluenceRequest> {
     );
     Ok(serde_json::from_value(args)?)
 }
-async fn handle(line: &str, config: &TedConfig, cwd: &Path, state_dir: &Path) -> Option<Value> {
+async fn handle(
+    line: &str,
+    config: &TedConfig,
+    config_path: &Path,
+    cwd: &Path,
+    state_dir: &Path,
+) -> Option<Value> {
     let req: Value = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(_) => {
@@ -321,6 +429,33 @@ async fn handle(line: &str, config: &TedConfig, cwd: &Path, state_dir: &Path) ->
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             let result = async {
+                if name.starts_with("ted_review_session_") {
+                    return review_session_call(name, args, state_dir);
+                }
+                if name == "ted_claude_mcp_preview" {
+                    if args.as_object().is_none_or(|a| !a.is_empty()) {
+                        bail!("Önizleme herhangi bir argüman kabul etmez");
+                    }
+                    return Ok(serde_json::to_value(crate::claude_mcp_setup::preview(
+                        config,
+                        config_path,
+                        cwd,
+                    )?)?);
+                }
+                if name == "ted_claude_mcp_configure" {
+                    let request: crate::claude_mcp_setup::ApplyRequest =
+                        serde_json::from_value(args)?;
+                    return Ok(serde_json::to_value(
+                        crate::claude_mcp_setup::apply(
+                            config,
+                            config_path,
+                            cwd,
+                            state_dir,
+                            request,
+                        )
+                        .await?,
+                    )?);
+                }
                 if name.starts_with("ted_workspace_") {
                     return crate::workspace::execute(
                         decode_workspace(name, args)?,
@@ -354,11 +489,16 @@ async fn handle(line: &str, config: &TedConfig, cwd: &Path, state_dir: &Path) ->
     };
     Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
 }
-pub async fn run(config: &TedConfig, cwd: &Path, state_dir: &Path) -> Result<()> {
+pub async fn run(
+    config: &TedConfig,
+    config_path: &Path,
+    cwd: &Path,
+    state_dir: &Path,
+) -> Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut out = tokio::io::stdout();
     while let Some(line) = lines.next_line().await? {
-        if let Some(response) = handle(&line, config, cwd, state_dir).await {
+        if let Some(response) = handle(&line, config, config_path, cwd, state_dir).await {
             let mut bytes = serde_json::to_vec(&response)?;
             bytes.push(b'\n');
             out.write_all(&bytes).await?;
@@ -371,8 +511,224 @@ pub async fn run(config: &TedConfig, cwd: &Path, state_dir: &Path) -> Result<()>
 mod tests {
     use super::*;
     #[test]
+    fn review_session_tools_are_local_exact_and_confirmed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = "20261223-082100-svc-7";
+        let dir = tmp.path().join("review-tasks").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("state.json"),serde_json::to_vec(&json!({"id":id,"project":"DEMO","repo":"svc","pr":7,"head":"abc","status":"waiting","created_at":"now","dir":dir})).unwrap()).unwrap();
+        std::fs::write(dir.join("TASK.md"), format!("# PR review run {id}\n")).unwrap();
+        std::fs::write(
+            dir.join("input.json"),
+            r#"{"project":"DEMO","repo":"svc","pr":7,"head":"abc","files":[]}"#,
+        )
+        .unwrap();
+        assert!(review_session_call("ted_review_session_info",json!({"id":id}),tmp.path()).unwrap()["session"].is_null());
+        assert!(
+            review_session_call(
+                "ted_review_session_prepare",
+                json!({"id":id,"confirmed":false}),
+                tmp.path()
+            )
+            .is_err()
+        );
+        assert!(
+            review_session_call(
+                "ted_review_session_prepare",
+                json!({"id":id,"confirmed":true,"cwd":"other"}),
+                tmp.path()
+            )
+            .is_err()
+        );
+        let first = review_session_call(
+            "ted_review_session_prepare",
+            json!({"id":id,"confirmed":true}),
+            tmp.path(),
+        )
+        .unwrap();
+        let reopened =
+            review_session_call("ted_review_session_info", json!({"id":id}), tmp.path()).unwrap();
+        assert_eq!(first["session"], reopened["session"]);
+        assert_eq!(first["session"]["launched"], false);
+        assert!(
+            review_session_call("ted_review_session_launch", json!({"id":id}), tmp.path()).is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn setup_rpc_rejects_unreviewed_mutation_and_unexpected_arguments_before_config_access() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path();
+        let config: TedConfig = toml::from_str(include_str!("../ted.example.toml")).unwrap();
+        for (name, args) in [
+            ("ted_claude_mcp_preview", json!({"command":"arbitrary"})),
+            (
+                "ted_claude_mcp_configure",
+                json!({"preview_id":"fake","confirmed":false}),
+            ),
+            (
+                "ted_claude_mcp_configure",
+                json!({"preview_id":"fake","confirmed":true,"program":"arbitrary"}),
+            ),
+        ] {
+            let request=json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}}).to_string();
+            let r = Box::pin(handle(&request, &config, dir, dir, dir))
+                .await
+                .unwrap();
+            assert_eq!(r["result"]["isError"], true);
+        }
+        // No setup lock or real profile should be accessed under invalid/denied requests.
+        assert!(!dir.join("claude-mcp-setup.lock").exists());
+    }
+
+    #[tokio::test]
+    async fn analysis_json_rpc_stages_current_revision_without_jira() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path();
+        let config: TedConfig = toml::from_str(include_str!("../ted.example.toml")).unwrap();
+        let call = |name: &str, args: Value| {
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}}).to_string()
+        };
+        let invoke = |name: &str, args: Value| {
+            let request = call(name, args);
+            let config = &config;
+            async move {
+                Box::pin(handle(&request, config, dir, dir, dir))
+                    .await
+                    .unwrap()["result"]
+                    .clone()
+            }
+        };
+        let data = |v: &Value| {
+            serde_json::from_str::<Value>(v["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        let key = "DEMO-14";
+        let initial = invoke("ted_workspace_analysis_get", json!({"key":key})).await;
+        assert_eq!(initial["isError"], false);
+        assert_eq!(data(&initial)["analysis"]["revision"], 0);
+        let started = invoke("ted_workspace_analysis_start", json!({"key":key,"cwd":dir})).await;
+        assert_eq!(started["isError"], false);
+        let start_id = data(&started)["id"].clone();
+        let draft = json!({"problem":"Goal","requirements":"Business rule","assumptions":"","acceptance_criteria":"Check observable result","open_questions":"Pending choice","decisions_risks":""});
+        assert!(
+            decode_workspace(
+                "ted_workspace_analysis_save",
+                json!({"key":key,"expected_revision":0,"draft":{"problem":"incomplete"}})
+            )
+            .is_err()
+        );
+        let saved = invoke(
+            "ted_workspace_analysis_save",
+            json!({"key":key,"expected_revision":0,"draft":draft}),
+        )
+        .await;
+        assert_eq!(saved["isError"], false);
+        let denied=invoke("ted_workspace_analysis_approve",json!({"key":key,"expected_revision":1,"confirmed":false,"accept_questions":true,"question_reason":"risk"})).await;
+        assert_eq!(denied["isError"], true);
+        let denied = invoke(
+            "ted_workspace_analysis_approve",
+            json!({"key":key,"expected_revision":1,"confirmed":true}),
+        )
+        .await;
+        assert_eq!(denied["isError"], true);
+        let accepted=invoke("ted_workspace_analysis_approve",json!({"key":key,"expected_revision":1,"confirmed":true,"accept_questions":true,"question_reason":"fixture accepted"})).await;
+        assert_eq!(accepted["isError"], false);
+        let dev_id = data(&accepted)["id"].clone();
+        assert_ne!(start_id, dev_id);
+        let spec = invoke("ted_workspace_resume_info", json!({"key":key,"id":dev_id})).await;
+        assert_eq!(data(&spec)["args"][0], "--session-id");
+        assert_eq!(data(&spec)["args"].as_array().unwrap().len(), 2);
+        let info = invoke("ted_workspace_analysis_get", json!({"key":key})).await;
+        assert_eq!(data(&info)["ready"], true);
+        assert!(
+            data(&info)["development_prompt"]
+                .as_str()
+                .unwrap()
+                .contains("fixture accepted")
+        );
+        let mut changed = draft.clone();
+        changed["requirements"] = json!("revised rule");
+        assert_eq!(
+            invoke(
+                "ted_workspace_analysis_save",
+                json!({"key":key,"expected_revision":1,"draft":changed})
+            )
+            .await["isError"],
+            false
+        );
+        assert_eq!(
+            invoke("ted_workspace_resume_info", json!({"key":key,"id":dev_id})).await["isError"],
+            true
+        );
+    }
+
+    #[tokio::test]
+    async fn copilot_handoff_json_rpc_uses_local_workspace_store() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path();
+        let config: TedConfig = toml::from_str(include_str!("../ted.example.toml")).unwrap();
+        let call = |name: &str, args: Value| {
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}}).to_string()
+        };
+        let invoke = |name: &str, args: Value| {
+            let request = call(name, args);
+            let config = &config;
+            async move {
+                Box::pin(handle(&request, config, dir, dir, dir))
+                    .await
+                    .unwrap()["result"]
+                    .clone()
+            }
+        };
+        let payload = |v: &Value| {
+            serde_json::from_str::<Value>(v["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        let key = "DEMO-9";
+        let linked = invoke(
+            "ted_workspace_copilot_attach",
+            json!({"key":key,"cwd":dir,"external_id":"opaque-id"}),
+        )
+        .await;
+        assert_eq!(linked["isError"], false);
+        let source = payload(&linked)["id"].as_str().unwrap().to_string();
+        let preview = invoke(
+            "ted_workspace_handoff_preview",
+            json!({"key":key,"source_id":source}),
+        )
+        .await;
+        assert_eq!(preview["isError"], false);
+        assert_eq!(payload(&preview)["source_external_id"], "opaque-id");
+        let denied = invoke(
+            "ted_workspace_handoff_create",
+            json!({"key":key,"source_id":source,"context":"fixture summary","confirmed":false}),
+        )
+        .await;
+        assert_eq!(denied["isError"], true);
+        let created = invoke(
+            "ted_workspace_handoff_create",
+            json!({"key":key,"source_id":source,"context":"fixture summary","confirmed":true}),
+        )
+        .await;
+        assert_eq!(created["isError"], false);
+        let created = payload(&created);
+        let target = &created["id"];
+        let resume = invoke("ted_workspace_resume_info", json!({"key":key,"id":target})).await;
+        assert_eq!(resume["isError"], false);
+        let spec = payload(&resume);
+        assert_eq!(spec["args"][0], "--session-id");
+        assert_eq!(spec["args"].as_array().unwrap().len(), 2);
+        assert_ne!(spec["args"][1], "opaque-id");
+        let context = invoke("ted_workspace_work_get", json!({"key":key})).await;
+        let context = payload(&context);
+        assert_eq!(context["work"]["sessions"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            context["work"]["sessions"][1]["handoff"]["context"],
+            "fixture summary"
+        );
+    }
+    #[test]
     fn tools_are_typed_and_not_overridable() {
-        assert_eq!(tools().len(), 34);
+        assert_eq!(tools().len(), 47);
         assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());
         assert!(
             decode_workspace(
@@ -401,6 +757,34 @@ mod tests {
                 json!({"action":"push","cql":"type=page","limit":10})
             )
             .is_err()
+        );
+        assert!(
+            decode_workspace(
+                "ted_workspace_copilot_attach",
+                json!({"key":"DEMO-1","cwd":"/fixture","external_id":"copilot-opaque"})
+            )
+            .is_ok()
+        );
+        assert!(
+            decode_workspace(
+                "ted_workspace_handoff_preview",
+                json!({"key":"DEMO-1","source_id":"s1","command":"shell"})
+            )
+            .is_err()
+        );
+        assert!(
+            decode_workspace(
+                "ted_workspace_handoff_create",
+                json!({"key":"DEMO-1","source_id":"s1","context":"summary"})
+            )
+            .is_err()
+        );
+        assert!(
+            decode_workspace(
+                "ted_workspace_handoff_create",
+                json!({"key":"DEMO-1","source_id":"s1","context":"summary","confirmed":true})
+            )
+            .is_ok()
         );
         assert!(decode("ted_confluence_shell", json!({})).is_err());
     }

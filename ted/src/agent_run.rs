@@ -227,7 +227,7 @@ fn expand(arg: &str, dir: &Path, run: &str) -> String {
         .replace("{run}", run)
 }
 
-fn new_uuid() -> String {
+pub(crate) fn new_uuid() -> String {
     let mut b = [0u8; 16];
     getrandom::fill(&mut b).expect("system randomness");
     b[6] = (b[6] & 0x0f) | 0x40;

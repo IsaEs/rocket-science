@@ -263,7 +263,11 @@ worklog-add yazma işlemidir. --dry-run ve --idempotency-key seçeneklerini ince
         strict: bool,
     },
     /// Tüm sistemleri MCP (Model Context Protocol) tool olarak STDIO üzerinden sunar
-    Mcp,
+    Mcp {
+        /// settings.json çözümlemesi için mevcut mutlak çalışma dizini (varsayılan: süreç dizini).
+        #[arg(long)]
+        cwd: Option<std::path::PathBuf>,
+    },
     /// Örnek settings.json yapılandırma dosyasını oluşturur
     Init {
         /// ~/.radar/settings.json konumuna oluşturur
@@ -1348,7 +1352,15 @@ async fn run() -> Result<std::process::ExitCode> {
     let raw_args = std::env::args_os().skip(1).collect::<Vec<_>>();
     let cli =
         Cli::parse_from(std::iter::once(std::ffi::OsString::from("radar")).chain(raw_args.clone()));
-    if matches!(&cli.command, Commands::Mcp) {
+    if let Commands::Mcp { cwd } = &cli.command {
+        if let Some(dir) = cwd {
+            if !dir.is_absolute() || !dir.is_dir() {
+                anyhow::bail!("MCP çalışma dizini mevcut mutlak bir dizin olmalıdır");
+            }
+            // This is the dedicated stdio process, before any tool runs. Preserve
+            // normal local settings.json scope even when a client changes cwd.
+            std::env::set_current_dir(dir).context("MCP çalışma dizini seçilemedi")?;
+        }
         mcp::run_mcp_server(
             cli.profile.clone(),
             cli.graylog_environment.clone(),
@@ -1474,7 +1486,7 @@ fn should_forward_to_daemon(cli: &Cli) -> bool {
         &cli.command,
         Commands::Daemon { .. }
             | Commands::Update { .. }
-            | Commands::Mcp
+            | Commands::Mcp { .. }
             | Commands::Manual { .. }
             | Commands::Init { .. }
             | Commands::Setup { .. }
@@ -1642,7 +1654,7 @@ async fn execute_cli(
             }
             return Ok(());
         }
-        Commands::Mcp => anyhow::bail!("MCP server komutu doğrudan çalıştırılmalıdır"),
+        Commands::Mcp { .. } => anyhow::bail!("MCP server komutu doğrudan çalıştırılmalıdır"),
         Commands::Init { global, force } => {
             let target = setup::default_init_path(global)?;
             let created = setup::init_settings_at(&target, force)?;
@@ -3230,7 +3242,7 @@ async fn execute_cli(
                 return Err(ExitStatus(release_check::NO_GO_EXIT_CODE).into());
             }
         }
-        Commands::Mcp
+        Commands::Mcp { .. }
         | Commands::Manual { .. }
         | Commands::Init { .. }
         | Commands::Setup { .. }

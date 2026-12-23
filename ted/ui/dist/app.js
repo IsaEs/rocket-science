@@ -805,14 +805,28 @@ function triageBlock(key) {
         s.escapes.length > 0 && h("ul", {}, ...s.escapes.map((m) => h("li", { textContent: m }))),
     ];
 }
+function jiraTitleLink(label, key, url) {
+    if (url) {
+        try {
+            const target = new URL(url);
+            if ((target.protocol === "https:" || target.protocol === "http:") && !target.username && !target.password && !target.search && !target.hash && target.pathname.endsWith("/browse/" + encodeURIComponent(key))) {
+                return h("a", { class: "jira-header-link", href: target.href, target: "_blank", rel: "noopener noreferrer", title: key + " · Jira’da aç", textContent: label });
+            }
+        }
+        catch { /* A missing/malformed self URL leaves safe plain text. */ }
+    }
+    return h("span", { textContent: label });
+}
 async function showDetail(panel, task, back) {
     // What the list already knows is shown immediately; Jira's full detail fills in below.
     const backLink = back ? h("button", { type: "button", textContent: `← ${back.key}` }) : null;
     backLink?.addEventListener("click", () => void showDetail(panel, back));
+    const keyHead = h("span", {}, jiraTitleLink(task.key, task.key, task.browse_url));
+    const titleHead = h("h2", {}, jiraTitleLink(task.summary, task.key, task.browse_url));
     const head = [
         ...(backLink ? [backLink] : []),
-        h("div", { class: "meta" }, h("span", { textContent: task.key }), h("span", { textContent: task.issue_type }), task.sprint && h("span", { class: "pill sprint-pill", textContent: sprintLine(task.sprint) })),
-        h("h2", { textContent: task.summary }),
+        h("div", { class: "meta" }, keyHead, h("span", { textContent: task.issue_type }), task.sprint && h("span", { class: "pill sprint-pill", textContent: sprintLine(task.sprint) })),
+        titleHead,
         h("div", { class: "meta" }, pill(task.status, task.status_category), task.priority && h("span", { textContent: `Öncelik: ${task.priority}` })),
     ];
     const devBox = h("div");
@@ -837,6 +851,10 @@ async function showDetail(panel, task, back) {
         const d = await api(`/issues/${encodeURIComponent(task.key)}`);
         if (selectedKey !== (back ?? task).key)
             return;
+        if (d.browse_url) {
+            keyHead.replaceChildren(jiraTitleLink(task.key, task.key, d.browse_url));
+            titleHead.replaceChildren(jiraTitleLink(task.summary, task.key, d.browse_url));
+        }
         const mine = new Set(task.children.map((c) => c.key));
         body.replaceChildren(...compact([
             h("div", { class: "meta" }, d.assignee && h("span", { textContent: `Atanan: ${d.assignee}` }), d.updated && h("span", { textContent: `Güncellendi: ${d.updated.slice(0, 16).replace("T", " ")}` })),
@@ -850,6 +868,7 @@ async function showDetail(panel, task, back) {
                     const open = () => {
                         const sub = {
                             key: s.key,
+                            browse_url: s.browse_url,
                             summary: s.summary ?? "",
                             status: s.status ?? "",
                             status_category: "",
@@ -879,12 +898,110 @@ async function showDetail(panel, task, back) {
 }
 function workspaceRequest(data) { return api("/workspace", { method: "POST", body: JSON.stringify(data) }); }
 function openWorkspaceIssue(key) { requestedIssue = key; show("issues"); }
-function sessionCard(key, s, reload) {
+function copilotHandoffForm(key, s, reload) {
+    const panel = h("details", { class: "session-handoff" });
+    const body = h("div", {}), msg = h("p", { class: "small", role: "status" });
+    const load = h("button", { type: "button", textContent: "Yerel özeti hazırla" });
+    load.addEventListener("click", async () => {
+        load.disabled = true;
+        msg.replaceChildren();
+        try {
+            const draft = await workspaceRequest({ action: "handoff_preview", key, source_id: s.id });
+            if (draft.existing_claude_id) {
+                body.replaceChildren(h("p", { textContent: "Aktarım zaten bağlı: Claude · " + draft.existing_claude_id + ". İlgili Claude kartından devam et." }));
+                return;
+            }
+            if (!draft.cwd || !draft.source_external_id) {
+                const missingId = h("input", { value: draft.source_external_id, readOnly: !!draft.source_external_id, placeholder: "Copilot session ID", ariaLabel: "Bu kaydın Copilot ID’si" });
+                const missingCwd = h("input", { value: draft.cwd || "", readOnly: !!draft.cwd, placeholder: "Orijinal çalışma dizini (tam yol)", ariaLabel: "Bu kaydın çalışma dizini" });
+                const complete = h("button", { type: "button", class: "primary", textContent: "Bu Copilot kaydını tamamla" });
+                complete.addEventListener("click", async () => {
+                    complete.disabled = true;
+                    try {
+                        await workspaceRequest({ action: "copilot_attach", key, record_id: s.id, external_id: missingId.value.trim(), cwd: missingCwd.value.trim() });
+                        reload();
+                    }
+                    catch (e) {
+                        showError(msg, e);
+                        complete.disabled = false;
+                    }
+                });
+                body.replaceChildren(h("p", { class: "muted", textContent: "Bu eski Copilot kaydının eksik ID/dizin bilgisini tamamla. Mevcut notlar ve özgün kayıt korunur." }), h("div", { class: "bar" }, missingId, missingCwd, complete));
+                return;
+            }
+            const summary = h("textarea", { rows: 9, maxLength: 20000, ariaLabel: "Claude aktarım metni" });
+            summary.value = draft.suggested_context;
+            const reviewed = h("input", { type: "checkbox" });
+            const save = h("button", { type: "button", class: "primary", textContent: "Yeni Claude kaydı oluştur", disabled: true });
+            const check = () => { save.disabled = !reviewed.checked || !summary.value.trim() || new TextEncoder().encode(summary.value).length > 20000; };
+            reviewed.addEventListener("change", check);
+            summary.addEventListener("input", () => { reviewed.checked = false; check(); });
+            save.addEventListener("click", async () => {
+                save.disabled = true;
+                try {
+                    await workspaceRequest({ action: "handoff_create", key, source_id: s.id, context: summary.value, confirmed: reviewed.checked });
+                    reload();
+                }
+                catch (e) {
+                    showError(msg, e);
+                    check();
+                }
+            });
+            body.replaceChildren(h("p", { class: "muted small session-path", textContent: "Çalışma dizini: " + draft.cwd }), h("p", { class: "muted small", textContent: "Copilot ile Claude farklı oturumlardır. Yerel kayıt önerisini düzenle, istersen Copilot’un özetini buraya yapıştır. Gizli bilgileri çıkar. TED bu metni hiçbir servise otomatik göndermez." }), summary, h("label", { class: "handoff-check" }, reviewed, h("span", { textContent: "Metni ve dizini gözden geçirdim; yeni bir Claude UUID’si oluşturulsun." })), save);
+        }
+        catch (e) {
+            showError(msg, e);
+        }
+        finally {
+            load.disabled = false;
+        }
+    });
+    panel.append(h("summary", { textContent: "Claude’a aktar" }), load, body, msg);
+    return panel;
+}
+function savedHandoff(key, s, reload) {
+    const data = s.handoff;
+    if (!data)
+        return null;
+    const summary = h("textarea", { rows: 6, readOnly: true, ariaLabel: "Onaylanan aktarım metni" });
+    summary.value = data.context;
+    const copy = h("button", { type: "button", textContent: "Aktarım metnini kopyala" });
+    const status = h("p", { class: "small", role: "status" });
+    copy.addEventListener("click", async () => { try {
+        if (!navigator.clipboard)
+            throw new Error("Pano kullanılamıyor");
+        await navigator.clipboard.writeText(data.context);
+        status.textContent = "Kopyalandı. Claude terminaline kendin yapıştırıp gönder.";
+    }
+    catch {
+        summary.focus();
+        summary.select();
+        status.textContent = "Metin seçildi. Ctrl+C ile kopyala.";
+    } });
+    const retry = h("button", { type: "button", textContent: "İlk açılışı yeniden hazırla" });
+    retry.addEventListener("click", async () => {
+        if (!confirm("Yalnızca Claude ilk açılışta başarısız olduysa, konuşma hiç oluşmadıysa ve önceki terminal kapalıysa kullan. Aynı yeni Claude UUID ile tekrar başlangıç hazırlansın mı?"))
+            return;
+        retry.disabled = true;
+        try {
+            await workspaceRequest({ action: "handoff_retry", key, id: s.id, external_id: s.external_id, confirmed: true });
+            reload();
+        }
+        catch (e) {
+            showError(status, e);
+            retry.disabled = false;
+        }
+    });
+    return h("details", { class: "session-handoff", open: !data.launched }, h("summary", { textContent: "Copilot · " + data.source_record_id + " üzerinden aktarım" }), h("p", { class: "muted small session-path", textContent: "Kaynak Copilot ID: " + data.source_external_id }), h("p", { class: "muted small", textContent: "Aşağıdaki onaylanmış yerel metni kopyala, Claude terminaline kendin yapıştır. Otomatik gönderim yapılmaz." }), summary, h("div", { class: "bar" }, copy, data.launched ? retry : null), status);
+}
+function sessionCard(key, s, reload, analysisReady = true) {
     const shell = h("div", { class: "session-card" });
-    const claude = s.agent.toLowerCase().includes("claude") && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(s.external_id);
+    const copilot = s.agent.toLowerCase().includes("copilot");
+    const claude = !copilot && s.agent.toLowerCase().includes("claude") && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(s.external_id);
     const status = s.ended_at ? pill("Kayıt kapalı") : pill("Açık kayıt · canlı durum bilinmiyor", "indeterminate");
     const msg = h("div", { class: "small", role: "status" });
-    const resume = h("button", { type: "button", class: "primary", textContent: "Devam et", disabled: !claude });
+    const blocked = s.analysis_session?.stage === "development" && !analysisReady;
+    const resume = h("button", { type: "button", class: "primary", textContent: s.analysis_session?.stage === "analysis" ? "Analiz terminalini aç" : s.analysis_session?.stage === "development" ? "Development terminalini aç" : s.handoff ? "Claude’da aç" : "Devam et", disabled: !claude || blocked });
     const copy = h("button", { type: "button", textContent: "Oturum ID kopyala", disabled: !s.external_id });
     copy.addEventListener("click", () => { if (!navigator.clipboard) {
         msg.textContent = s.external_id;
@@ -899,10 +1016,13 @@ function sessionCard(key, s, reload) {
                 msg.append(h("p", { textContent: "TED terminal panelinden oturumu açın." }));
                 window.location.href = "/__ted_terminal?key=" + encodeURIComponent(key) + "&id=" + encodeURIComponent(s.id);
             }
-            else if (spec.can_launch && confirm("Bu Claude oturumu aynı çalışma dizininde bir terminalde açılsın mı? Yeni session oluşturulmaz.")) {
+            else if (spec.can_launch && confirm(spec.new_session ? "Aynı dizinde yeni, ayrılmış Claude oturumu başlatılsın mı? Özet otomatik gönderilmez." : "Bu Claude oturumu aynı çalışma dizininde bir terminalde açılsın mı? Yeni session oluşturulmaz.")) {
                 const r = await workspaceRequest({ action: "resume", key, id: s.id, confirmed: true });
-                if (r.launched)
+                if (r.launched) {
                     msg.append(h("p", { textContent: "Claude terminali açıldı." }));
+                    if (spec.new_session)
+                        reload();
+                }
             }
         }
         catch (e) {
@@ -927,8 +1047,211 @@ function sessionCard(key, s, reload) {
         s.cwd ? h("p", { class: "muted small session-path", textContent: s.cwd }) : h("p", { class: "muted small", textContent: "Orijinal dizin kayıtlı değil (eski kayıt)." }),
         s.checkpoint ? h("p", { textContent: s.checkpoint }) : null, s.next_action ? h("p", { class: "session-next", textContent: "Sıradaki: " + s.next_action }) : null,
         s.note ? h("details", {}, h("summary", { textContent: "Eski oturum notu" }), h("p", { textContent: s.note })) : null,
-        h("div", { class: "bar" }, resume, copy, close, s.url && /^https?:\/\//i.test(s.url) ? h("a", { href: s.url, target: "_blank", rel: "noopener noreferrer", textContent: "Oturumu aç" }) : null), msg]));
+        savedHandoff(key, s, reload), copilot ? copilotHandoffForm(key, s, reload) : null,
+        s.analysis_session?.source_record_id ? h("p", { class: "muted small", textContent: "Bağlı analiz oturumu: " + s.analysis_session.source_record_id }) : null,
+        s.analysis_session ? analysisRetry(key, s, reload) : null,
+        blocked ? h("p", { class: "muted small", textContent: "Güncel analizi onaylayana kadar development yeniden açılamaz." }) : null,
+        h("div", { class: "bar" }, claude ? resume : null, copy, close, s.url && /^https?:\/\//i.test(s.url) ? h("a", { href: s.url, target: "_blank", rel: "noopener noreferrer", textContent: "Oturumu aç" }) : null), msg]));
     return shell;
+}
+const ANALYSIS_FIELDS = [
+    ["problem", "Amaç / problem", "Neyi çözmemiz gerekiyor?"],
+    ["requirements", "Gereksinimler / iş kuralları", "Kapsam, iş kuralları, kapsam dışı davranışlar"],
+    ["acceptance_criteria", "Kabul kriterleri", "Doğrulanabilir beklenen sonuçlar ve senaryolar"],
+    ["assumptions", "Varsayımlar", "Doğrulanması gereken varsayımlar"],
+    ["open_questions", "Açık sorular", "Çözülemeyen ve karar gerektiren noktalar"],
+    ["decisions_risks", "Kararlar / riskler", "Alınan kararlar, riskler ve bağımlılıklar"],
+];
+const emptyAnalysis = () => ({ revision: 0, draft: { problem: "", requirements: "", acceptance_criteria: "", assumptions: "", open_questions: "", decisions_risks: "" }, updated_at: null, approval: null });
+function analysisReady(state) {
+    const a = state.approval;
+    return !!a && a.revision === state.revision && ANALYSIS_FIELDS.every(([k]) => a.draft[k] === state.draft[k]) &&
+        !!state.draft.problem.trim() && !!state.draft.requirements.trim() && !!state.draft.acceptance_criteria.trim() &&
+        (!state.draft.open_questions.trim() || a.accepted_questions && !!a.question_reason.trim());
+}
+function analysisRetry(key, s, reload) {
+    if (!s.analysis_session?.launched)
+        return null;
+    const msg = h("p", { class: "small", role: "status" });
+    const button = h("button", { type: "button", textContent: "İlk açılışı yeniden hazırla" });
+    button.addEventListener("click", async () => {
+        if (!confirm("İlk Claude açılışı başarısız olduysa, konuşma hiç oluşmadıysa ve önceki terminal kapalıysa aynı UUID ile tekrar hazırlamak istiyor musun?"))
+            return;
+        button.disabled = true;
+        try {
+            await workspaceRequest({ action: "analysis_retry", key, id: s.id, external_id: s.external_id, confirmed: true });
+            reload();
+        }
+        catch (e) {
+            showError(msg, e);
+            button.disabled = false;
+        }
+    });
+    return h("div", { class: "bar" }, button, msg);
+}
+function analysisPrompt(key, stage) {
+    const preview = h("textarea", { rows: 7, readOnly: true, ariaLabel: stage === "analysis" ? "Claude analiz yönergesi" : "Onaylı development yönergesi", hidden: true });
+    const msg = h("p", { class: "small", role: "status" });
+    const prepare = h("button", { type: "button", textContent: stage === "analysis" ? "Analiz yönergesini göster" : "Onaylı özeti göster" });
+    const copy = h("button", { type: "button", textContent: "Yönergeyi kopyala", disabled: true });
+    prepare.addEventListener("click", async () => {
+        prepare.disabled = true;
+        try {
+            const info = await workspaceRequest({ action: "analysis_get", key });
+            const text = stage === "analysis" ? info.analysis_prompt : info.development_prompt;
+            if (!text)
+                throw new Error("Güncel analiz onayı yok; önce revizyonu onaylayın.");
+            preview.value = text;
+            preview.hidden = false;
+            copy.disabled = false;
+            msg.textContent = "Metni kontrol et, Claude terminaline kendin yapıştır. TED otomatik göndermez.";
+        }
+        catch (e) {
+            preview.value = "";
+            preview.hidden = true;
+            copy.disabled = true;
+            showError(msg, e);
+        }
+        finally {
+            prepare.disabled = false;
+        }
+    });
+    copy.addEventListener("click", async () => {
+        if (stage === "development") {
+            try {
+                const fresh = await workspaceRequest({ action: "analysis_get", key });
+                if (!fresh.development_prompt || fresh.development_prompt !== preview.value) {
+                    preview.hidden = true;
+                    preview.value = "";
+                    copy.disabled = true;
+                    msg.textContent = "Onaylı analiz değişti. Yönergeyi yeniden gösterip incele.";
+                    return;
+                }
+            }
+            catch (e) {
+                showError(msg, e);
+                return;
+            }
+        }
+        try {
+            if (!navigator.clipboard)
+                throw new Error("Pano kullanılamıyor");
+            await navigator.clipboard.writeText(preview.value);
+            msg.textContent = "Kopyalandı. Claude terminaline yapıştırıp kendin gönder.";
+        }
+        catch {
+            preview.focus();
+            preview.select();
+            msg.textContent = "Metin seçildi, Ctrl+C ile kopyalayabilirsin.";
+        }
+    });
+    return h("div", { class: "analysis-prompt" }, h("div", { class: "bar" }, prepare, copy), preview, msg);
+}
+function analysisPanel(key, work, reload) {
+    const state = work.analysis ?? emptyAnalysis();
+    const ready = analysisReady(state);
+    const source = work.sessions.find(s => s.analysis_session?.stage === "analysis");
+    const development = work.sessions.find(s => s.analysis_session?.stage === "development");
+    const msg = h("div", { class: "small", role: "status" });
+    let draftDirty = () => false;
+    const refresh = h("button", { type: "button", textContent: "Analizi yenile" });
+    refresh.addEventListener("click", () => { if (draftDirty() && !confirm("Kaydedilmemiş analiz taslağı değişiklikleri var. Yenileyip bu değişiklikleri bırakmak istiyor musun?"))
+        return; reload(); });
+    const section = h("section", { class: "analysis-workspace", ariaLabel: "Analiz ve development" }, h("div", { class: "session-head" }, h("h3", { textContent: "Analiz → Development" }), pill(ready ? "Onaylı · r" + state.revision : source ? "Analiz · r" + state.revision : "Analiz bekliyor"), refresh), h("p", { class: "muted small", textContent: "Ayrı Jira analiz işi gerekmiyor. Claude ile iş kurallarını ve kabul kriterlerini birlikte çıkar; sonuçları burada inceleyip onayla." }), h("div", { class: "analysis-steps" }, h("span", { class: ready ? "analysis-step done" : "analysis-step active", textContent: "1  Analiz" }), h("span", { class: ready ? "analysis-step active" : "analysis-step", textContent: "2  Development" })));
+    if (!source) {
+        const paths = [...new Set(work.sessions.flatMap(s => s.cwd ? [s.cwd] : []))];
+        const input = h("input", { type: "text", placeholder: "Mevcut yerel çalışma dizini (tam yol)", ariaLabel: "Analiz çalışma dizini", value: paths.length === 1 ? paths[0] : "" });
+        const suggestions = h("datalist", { id: "analysis-cwd-" + key }, ...paths.map(p => h("option", { value: p })));
+        input.setAttribute("list", suggestions.id);
+        const start = h("button", { type: "button", class: "primary", textContent: "Analizi başlat", disabled: !input.value.trim() });
+        input.addEventListener("input", () => start.disabled = !input.value.trim());
+        start.addEventListener("click", async () => {
+            start.disabled = true;
+            try {
+                await workspaceRequest({ action: "analysis_start", key, cwd: input.value.trim() });
+                reload();
+            }
+            catch (e) {
+                showError(msg, e);
+                start.disabled = !input.value.trim();
+            }
+        });
+        section.append(h("div", { class: "bar analysis-start" }, input, suggestions, start));
+    }
+    else {
+        section.append(h("h4", { textContent: "Claude analiz oturumu" }), analysisPrompt(key, "analysis"), sessionCard(key, source, reload));
+    }
+    if (source || work.analysis) {
+        const fields = new Map();
+        const form = h("div", { class: "analysis-fields" });
+        for (const [k, label, hint] of ANALYSIS_FIELDS) {
+            const input = h("textarea", { rows: k === "requirements" || k === "acceptance_criteria" ? 4 : 3, placeholder: hint, ariaLabel: label, maxLength: 12000 });
+            input.value = state.draft[k];
+            fields.set(k, input);
+            form.append(h("label", {}, h("span", { textContent: label + (["problem", "requirements", "acceptance_criteria"].includes(k) ? " *" : "") }), input));
+        }
+        const details = h("details", { class: "analysis-draft", open: !ready }, h("summary", { textContent: "Analiz taslağı · r" + state.revision }), h("p", { class: "muted small", textContent: "Claude, TED MCP ile bu alanları doldurabilir. Analizi yenile ile sonucu burada gör; düzenlemelerin mevcut development onayını geçersiz kılar." }), form);
+        const save = h("button", { type: "button", class: "primary", textContent: "Analizi kaydet", disabled: true });
+        const review = h("input", { type: "checkbox", ariaLabel: "Güncel analizi inceledim" });
+        const accept = h("input", { type: "checkbox", ariaLabel: "Açık soruları kabul et" });
+        const reason = h("textarea", { rows: 2, maxLength: 4000, ariaLabel: "Açık sorularla devam etme gerekçesi", placeholder: "Hangi riskle/varsayımla devam ediyoruz?" });
+        const questionReview = h("div", { class: "analysis-questions" }, h("label", { class: "handoff-check" }, accept, h("span", { textContent: "Açık sorularla devam etmeyi bilinçli kabul ediyorum." })), reason);
+        const approve = h("button", { type: "button", class: "primary", textContent: "Development’a geç", disabled: true });
+        const hint = h("p", { class: "muted small", role: "status" });
+        const draftValue = () => Object.fromEntries([...fields].map(([k, f]) => [k, f.value]));
+        const dirty = () => ANALYSIS_FIELDS.some(([k]) => draftValue()[k] !== state.draft[k]);
+        draftDirty = dirty;
+        const update = () => {
+            const draft = draftValue(), changed = dirty(), hasQuestions = !!draft.open_questions.trim(), required = !!draft.problem.trim() && !!draft.requirements.trim() && !!draft.acceptance_criteria.trim();
+            save.disabled = !changed;
+            questionReview.hidden = !hasQuestions;
+            approve.disabled = !source || changed || ready || !required || !review.checked || (hasQuestions && (!accept.checked || !reason.value.trim()));
+            hint.textContent = changed ? "Onaylamadan önce değişiklikleri kaydet." : !required ? "Amaç, gereksinimler ve kabul kriterleri gerekli." : ready ? "Bu revizyon onaylandı." : "Development’a geçmeden önce güncel taslağı incele.";
+        };
+        for (const field of fields.values())
+            field.addEventListener("input", () => { review.checked = false; accept.checked = false; update(); });
+        review.addEventListener("change", update);
+        accept.addEventListener("change", update);
+        reason.addEventListener("input", update);
+        save.addEventListener("click", async () => {
+            save.disabled = true;
+            try {
+                await workspaceRequest({ action: "analysis_save", key, expected_revision: state.revision, draft: draftValue() });
+                reload();
+            }
+            catch (e) {
+                showError(msg, e);
+                update();
+            }
+        });
+        approve.addEventListener("click", async () => {
+            approve.disabled = true;
+            try {
+                await workspaceRequest({ action: "analysis_approve", key, expected_revision: state.revision, confirmed: review.checked, accept_questions: accept.checked, question_reason: reason.value });
+                reload();
+            }
+            catch (e) {
+                showError(msg, e);
+                update();
+            }
+        });
+        details.append(h("div", { class: "bar" }, save));
+        section.append(details);
+        if (state.approval) {
+            section.append(h("div", { class: "analysis-review-summary" }, h("strong", { textContent: (ready ? "Onaylı analiz" : "Önceki onay · geçersiz") + " · r" + state.approval.revision }), h("p", { class: "muted small", textContent: state.approval.reviewed_at }), state.approval.accepted_questions ? h("p", { textContent: "Açık soru kabul gerekçesi: " + state.approval.question_reason }) : null));
+        }
+        if (!ready)
+            section.append(h("div", { class: "analysis-review" }, h("label", { class: "handoff-check" }, review, h("span", { textContent: "Bu kaydedilmiş revizyonu, iş kurallarını ve kabul kriterlerini inceledim." })), questionReview, hint, approve, h("p", { class: "muted small", textContent: "Bu işlem yalnız yerel onay ve Claude development kaydını hazırlar; Jira geçişi veya otomatik gönderim yapmaz." })));
+        update();
+    }
+    if (development) {
+        section.append(h("h4", { textContent: "Claude development oturumu" }));
+        if (ready)
+            section.append(analysisPrompt(key, "development"));
+        section.append(sessionCard(key, development, reload, ready));
+    }
+    section.append(msg);
+    return section;
 }
 const PACKAGE_STATUSES = [["todo", "Yapılacak"], ["doing", "Sürüyor"], ["done", "Bitti"], ["blocked", "Engelli"]];
 /// Plan, work packages and agent sessions of a story (recorded with `ted work ...`).
@@ -965,8 +1288,22 @@ async function drawWork(key, box) {
                 attach.disabled = false;
             }
         });
-        const sessions = h("section", { class: "session-section" }, h("div", { class: "session-head" }, h("h3", { textContent: "Claude oturumları" }), pill(String(work.sessions.length) + " kayıt")), h("p", { class: "muted small", textContent: "Sohbet geçmişi Claude'da kalır. TED sadece Jira işi ve session ID bağlantısını saklar." }), ...[...work.sessions].reverse().map(s => sessionCard(key, s, () => void drawWork(key, box))), h("details", { class: "session-attach" }, h("summary", { textContent: "Mevcut Claude oturumu bağla / eski dizini tamamla" }), h("div", { class: "bar" }, sid, cwd, attach)));
-        box.replaceChildren(sessions, h("h3", { textContent: "İş planı ve paketler" }), h("p", { class: "small" }, filesLink(`work/${key}`)), ...(plan ? [h("details", {}, h("summary", { textContent: `Plan${work.plan_updated_at ? ` (${work.plan_updated_at.slice(0, 16).replace("T", " ")})` : ""}` }), h("pre", { class: "mono", textContent: plan }))] : []), ...(work.packages.length
+        const copilotId = h("input", { type: "text", placeholder: "Copilot session ID", ariaLabel: "Copilot session ID" });
+        const copilotCwd = h("input", { type: "text", placeholder: "Orijinal çalışma dizini (tam yol)", ariaLabel: "Copilot çalışma dizini" });
+        const copilotAttach = h("button", { type: "button", textContent: "Copilot oturumunu bağla", class: "primary" });
+        copilotAttach.addEventListener("click", async () => {
+            copilotAttach.disabled = true;
+            try {
+                await workspaceRequest({ action: "copilot_attach", key, external_id: copilotId.value.trim(), cwd: copilotCwd.value.trim() });
+                await drawWork(key, box);
+            }
+            catch (e) {
+                showError(msg, e);
+                copilotAttach.disabled = false;
+            }
+        });
+        const sessions = h("section", { class: "session-section" }, h("div", { class: "session-head" }, h("h3", { textContent: "Claude ve Copilot oturumları" }), pill(String(work.sessions.filter(s => !s.analysis_session).length) + " kayıt")), h("p", { class: "muted small", textContent: "Sohbet geçmişleri kendi sağlayıcılarında kalır. TED oturum bağlantılarını ve yalnız onayladığın aktarım metnini saklar." }), ...[...work.sessions].reverse().filter(s => !s.analysis_session).map(s => sessionCard(key, s, () => void drawWork(key, box))), h("details", { class: "session-attach" }, h("summary", { textContent: "Mevcut Claude oturumu bağla / eski dizini tamamla" }), h("div", { class: "bar" }, sid, cwd, attach)), h("details", { class: "session-attach" }, h("summary", { textContent: "Mevcut Copilot oturumunu bağla / eski dizini tamamla" }), h("div", { class: "bar" }, copilotId, copilotCwd, copilotAttach)));
+        box.replaceChildren(analysisPanel(key, work, () => void drawWork(key, box)), sessions, h("h3", { textContent: "İş planı ve paketler" }), h("p", { class: "small" }, filesLink(`work/${key}`)), ...(plan ? [h("details", {}, h("summary", { textContent: `Plan${work.plan_updated_at ? ` (${work.plan_updated_at.slice(0, 16).replace("T", " ")})` : ""}` }), h("pre", { class: "mono", textContent: plan }))] : []), ...(work.packages.length
             ? [
                 h("table", {}, ...work.packages.map((p) => {
                     const sel = h("select", { ariaLabel: "Durum" }, ...PACKAGE_STATUSES.map(([v, l]) => h("option", { value: v, textContent: l, selected: v === p.status })));
@@ -976,9 +1313,9 @@ async function drawWork(key, box) {
                     return h("tr", {}, h("td", { class: "key", textContent: p.id }), h("td", { textContent: p.title + (p.repo ? ` (${p.repo}${p.branch ? `:${p.branch}` : ""})` : "") }), h("td", {}, sel), h("td", {}, p.pr_url ? h("a", { href: p.pr_url, target: "_blank", rel: "noreferrer", textContent: "PR" }) : null));
                 })),
             ]
-            : []), h("h4", { textContent: "Zaman çizelgesi" }), h("div", { class: "bar" }, note, addNote), ...(events.length
-            ? [h("table", {}, ...[...events].reverse().map((e) => h("tr", {}, h("td", { class: "muted", textContent: e.at.slice(0, 16).replace("T", " ") }), h("td", { textContent: e.kind }), h("td", { textContent: e.text }))))]
-            : []), msg);
+            : []), h("section", { class: "work-timeline", ariaLabel: "Zaman çizelgesi" }, h("h4", { textContent: "Zaman çizelgesi" }), h("div", { class: "bar work-timeline-note" }, note, addNote), events.length
+            ? h("ol", { class: "work-timeline-list" }, ...[...events].reverse().map((e) => h("li", { class: "work-timeline-row" }, h("div", { class: "work-timeline-meta" }, h("time", { class: "work-timeline-time", dateTime: e.at, textContent: e.at.slice(0, 16).replace("T", " ") }), h("span", { class: "work-timeline-kind", textContent: e.kind })), h("p", { class: "work-timeline-text", textContent: e.text }))))
+            : h("p", { class: "muted small", textContent: "Henüz kayıt yok." })), msg);
     }
     catch (error) {
         showError(box, error);
@@ -2946,9 +3283,9 @@ async function drawGate(box) {
     const checked = gate.state.checked_at ? `son kontrol ${ago(Date.parse(gate.state.checked_at))} önce` : "henüz kontrol edilmedi";
     const items = gate.state.items.filter((i) => i.status !== "approved" || i.approved_at);
     const today = new Date().toDateString();
-    const approvedToday = gate.state.history.filter((x) => x.approved && new Date(x.at).toDateString() === today).length;
+    const approvedToday = gate.state.history.filter((x) => x.source !== "manual" && x.approved && new Date(x.at).toDateString() === today).length;
     const rows = items.map((i) => h("div", { class: "row" }, h("span", { class: "key", textContent: `#${i.id}` }), h("span", { textContent: i.title }), pill(GATE_STATUS[i.status][0], GATE_STATUS[i.status][1]), h("span", { class: "sub", textContent: `${i.repo} · ${i.author} · ${i.from} → ${i.to}${i.message ? ` · ${i.message}` : ""}` })));
-    const history = gate.state.history.slice(0, 30).map((x) => h("div", { class: "row" }, h("span", { class: "key", textContent: `#${x.id}` }), h("span", { textContent: `${x.repo}: ${x.title}` }), pill(x.approved ? "Onaylandı" : "Onaylanmadı", x.approved ? "done" : "failed"), h("span", { class: "sub", textContent: `${ago(Date.parse(x.at))} önce · → ${x.to}${x.approved ? "" : ` · ${x.message}`}` })));
+    const history = gate.state.history.filter(x => x.source !== "manual" && x.source !== "observed").slice(0, 30).map((x) => h("div", { class: "row" }, h("span", { class: "key", textContent: `#${x.id}` }), h("span", { textContent: `${x.repo}: ${x.title}` }), pill(x.approved ? "Onaylandı" : "Onaylanmadı", x.approved ? "done" : "failed"), h("span", { class: "sub", textContent: `${ago(Date.parse(x.at))} önce · → ${x.to}${x.approved ? "" : ` · ${x.message}`}` })));
     box.replaceChildren(h("details", { class: "gate" }, h("summary", {}, h("b", { textContent: "Otomatik onay " }), h("span", { class: "muted small", textContent: `${gate.on ? "açık" : "kapalı"} · ${rules} · ${checked} · bugün ${approvedToday} onay` })), h("div", { class: "bar" }, h("label", { class: "toggle" }, box_, ` Her ${gate.interval_minutes} dk'da kurala uyan PR'ları onayla`), h("span", { class: "grow" }), run), gate.error ? h("p", { class: "error", textContent: gate.error }) : null, h("details", {}, h("summary", { class: "small", textContent: "Kurallar (ilk eşleşen kazanır)" }), ruleList), h("p", { class: "muted small", textContent: "radar onaydan önce PR'ın açık, taslak olmadığını, sizin açmadığınızı, conflict olmadığını ve build'lerin geçtiğini kontrol eder; geçmeyenler sonraki kontrolde tekrar denenir. Yorum yazılmaz, decline yapılmaz." }), h("div", { class: "list" }, ...(rows.length ? rows : [h("p", { class: "muted pad", textContent: "Kurala uyan açık PR yok." })])), history.length ? h("details", {}, h("summary", { textContent: "Onay geçmişi" }), h("div", { class: "list" }, ...history)) : null));
 }
 const REVIEW_GROUPS = ["Benden review bekleyen", "Onayladıklarım", "Benim açtıklarım"];
@@ -2963,6 +3300,15 @@ function approvalPill(p) {
         ? pill(`Onay ${p.approvals}/${p.reviewers}`, p.reviewers > 0 && p.approvals === p.reviewers ? "done" : "")
         : pill("Onay bilgisi yok");
 }
+function myApprovalText(p) {
+    switch (p.approval_source) {
+        case "automatic": return "✓ Otomatik onaylandı";
+        case "historical_automatic": return "✓ Otomatik onay kaydı var";
+        case "manual": return "✓ Sen onayladın";
+        default: return "✓ Hesabın onaylı";
+    }
+}
+function myApprovalTitle(p) { return p.approval_source === "historical_automatic" ? "TED geçmişinde otomatik onay var; son commit’in onay kaynağı kesin doğrulanmadı." : p.approval_source === "unknown" || !p.approval_source ? "Bitbucket hesabın onaylı; onay yöntemi bilinmiyor." : ""; }
 function reviewerNames(p) {
     const approved = (p.review_people ?? []).filter(r => r.status === "approved");
     return approved.map(r => r.is_me ? `${r.name} (Sen)` : r.name).join(", ");
@@ -2974,7 +3320,7 @@ function reviewSummary(p) {
         const [label, kind] = REVIEW_LABEL[r.status];
         return h("li", { class: "pr-person" }, h("span", { class: "pr-person-name", textContent: r.name }), r.is_me ? pill("Sen", "indeterminate") : null, !r.assigned ? h("span", { class: "muted small", textContent: "Katılımcı" }) : null, pill(label, kind));
     });
-    return h("section", { class: "pr-reviewers", ariaLabel: "Review durumu" }, h("div", { class: "pr-reviewers-header" }, h("h3", { textContent: "Reviewer’lar" }), approvalPill(p)), p.my_review === "approved" ? h("p", { class: "pr-self-approved", textContent: "✓ Bu PR’ı onayladın." }) : null, entries.length ? h("ul", { class: "pr-people" }, ...entries) :
+    return h("section", { class: "pr-reviewers", ariaLabel: "Review durumu" }, h("div", { class: "pr-reviewers-header" }, h("h3", { textContent: "Reviewer’lar" }), approvalPill(p)), p.my_review === "approved" ? h("p", { class: "pr-self-approved", title: myApprovalTitle(p), textContent: myApprovalText(p) }) : null, entries.length ? h("ul", { class: "pr-people" }, ...entries) :
         h("p", { class: "muted small", textContent: p.reviewers_known ? "Atanmış reviewer yok." : "Bitbucket reviewer bilgisi göndermedi." }), p.my_review == null && p.group !== "Benim açtıklarım"
         ? h("p", { class: "muted small", textContent: "Kendi durumun belirlenemediğinde Ayarlar’daki Bitbucket kullanıcı adını kontrol et." }) : null);
 }
@@ -3015,7 +3361,7 @@ async function renderPrs() {
                 rows.push(h("div", { class: "grp", textContent: p.group }));
                 last = p.group;
             }
-            const row = h("div", { class: `row pr-row${key(p) === prState.selected ? " selected" : ""}`, tabIndex: 0 }, h("span", { class: "key", textContent: `#${p.id}` }), h("span", { class: "pr-title", textContent: p.title }), approvalPill(p), h("span", { class: "sub", textContent: `${p.repo} · ${p.author} · ${ago(p.updated)} önce · ${p.from} → ${p.to}` }), h("div", { class: "pr-list-review" }, p.my_review === "approved" ? pill("✓ Sen onayladın", "done") : null, p.my_review === "needs_work" ? pill("Değişiklik istedin", "failed") : null, h("span", { class: "muted small", textContent: reviewerNames(p) ? `Onaylayan: ${reviewerNames(p)}` : p.reviewers_known ? "Henüz onaylayan yok" : "Review bilgisi yok" })));
+            const row = h("div", { class: `row pr-row${key(p) === prState.selected ? " selected" : ""}`, tabIndex: 0 }, h("span", { class: "key", textContent: `#${p.id}` }), h("span", { class: "pr-title", textContent: p.title }), approvalPill(p), h("span", { class: "sub", textContent: `${p.repo} · ${p.author} · ${ago(p.updated)} önce · ${p.from} → ${p.to}` }), h("div", { class: "pr-list-review" }, p.my_review === "approved" ? h("span", { title: myApprovalTitle(p) }, pill(myApprovalText(p), "done")) : null, p.my_review === "needs_work" ? pill("Değişiklik istedin", "failed") : null, h("span", { class: "muted small", textContent: reviewerNames(p) ? `Onaylayan: ${reviewerNames(p)}` : p.reviewers_known ? "Henüz onaylayan yok" : "Review bilgisi yok" })));
             const open = () => {
                 prState.selected = key(p);
                 draw();
@@ -3206,12 +3552,21 @@ async function drawDrafts(base, d, box) {
     const msg = h("div");
     const taskBox = h("div", { class: "small" });
     const showTask = (t) => {
-        if (!t)
+        if (!t) {
+            taskDir = "";
             return taskBox.replaceChildren();
+        }
         taskDir = t.dir;
-        taskButtons.replaceChildren(h("span", { class: "muted", textContent: "Bu görev klasörünü Claude üzerinden aç; TED yeni ajan başlatmaz." }));
+        if (window.__TED_DESKTOP__) {
+            const open = h("button", { type: "button", class: "primary", textContent: "Claude’da incele", title: "Bu görevin ayrı Claude oturumu terminal panelinde açılır; başlatmayı orada onayla." });
+            open.addEventListener("click", () => { window.location.href = "/__ted_terminal?review=" + encodeURIComponent(t.id); });
+            taskButtons.replaceChildren(open, h("span", { class: "muted", textContent: "Aynı göreve özel Claude oturumu; yorumlar yalnız yerel taslak olarak kaydedilir." }));
+        }
+        else {
+            taskButtons.replaceChildren(h("span", { class: "muted", textContent: "Claude oturumunu TED masaüstünden açabilir veya bu görev klasöründe harici ajan çalıştırabilirsin." }));
+        }
         const waiting = t.status === "waiting";
-        taskBox.replaceChildren(h("p", { class: waiting ? "warn" : "muted", textContent: waiting ? "Ajan sonucu bekleniyor. Harici ajan TASK.md'yi okuyup result.json yazar ve `ted review submit` çalıştırır." : `Son istek tamamlandı (${t.drafts} taslak).` }), h("p", { class: "mono", textContent: t.dir }), ...(waiting ? [h("p", { class: "mono", textContent: `ted review submit ${t.id}` })] : []), taskButtons, agentBox, ...t.last_errors.map((e) => h("p", { class: "error", textContent: e })));
+        taskBox.replaceChildren(h("p", { class: waiting ? "warn" : "muted", textContent: waiting ? "Ajan sonucu bekleniyor. Harici ajan TASK.md'yi okuyup result.json yazar ve `ted review submit` çalıştırır." : `Son istek tamamlandı (${t.drafts} taslak).` }), h("p", { class: "mono", textContent: t.dir }), ...(waiting ? [h("p", { class: "mono", textContent: `ted review --config <ted.toml> submit ${t.id}` })] : []), ...(t.head && t.head !== d.head ? [h("p", { class: "warn", textContent: "Bu inceleme görevi eski bir PR commit’ine ait; güncel inceleme için yeniden taslak iste." })] : []), taskButtons, agentBox, ...t.last_errors.map((e) => h("p", { class: "error", textContent: e })));
     };
     const agentBox = h("div");
     const showRun = (run) => agentBox.replaceChildren(agentRunView(run));
@@ -3722,7 +4077,7 @@ async function renderDay() {
                 return h("article", { class: "focus-item" }, h("div", { class: "session-head" }, h("span", { class: "focus-number", textContent: String(index + 1) }), h("strong", { textContent: key }), rm), h("h3", { textContent: title(key) }), info?.next_action ? h("p", { class: "session-next", textContent: "Sıradaki: " + info.next_action }) : h("p", { class: "muted small", textContent: "Sıradaki adım henüz kaydedilmedi." }), open(key));
             }), ...(data.focus.length ? [] : [h("p", { class: "muted", textContent: "Bugün hangi üç iş önemli? Jira anahtarıyla sabitle veya İşler ekranından seç." })]), h("div", { class: "bar" }, pin, add), pick);
             add.disabled = data.focus.length >= 3;
-            sessions.replaceChildren(h("div", { class: "day-title" }, h("h2", { textContent: "Son oturumlar" }), pill(data.session_count + " kayıt")), h("p", { class: "muted small", textContent: "Son kayıtlar; Claude'un canlı process durumu değildir." }), ...data.sessions.slice(0, 5).map(s => h("article", { class: "day-session" }, h("div", { class: "session-head" }, open(s.key, s.key), pill(s.ended_at ? "Kapalı kayıt" : "Açık kayıt")), h("strong", { textContent: title(s.key) }), h("p", { class: "muted small", textContent: s.agent + " · " + s.last_seen_at.slice(0, 16).replace("T", " ") }), s.next_action ? h("p", { textContent: "Sıradaki: " + s.next_action }) : null)), ...(data.sessions.length ? [] : [h("p", { class: "muted", textContent: "Jira işinin altında bir Claude oturumu bağladığında burada görünür." })]));
+            sessions.replaceChildren(h("div", { class: "day-title" }, h("h2", { textContent: "Son oturumlar" }), pill(data.session_count + " kayıt")), h("p", { class: "muted small", textContent: "Son kayıtlar; Claude'un canlı process durumu değildir." }), ...data.sessions.slice(0, 5).map(s => h("article", { class: "day-session" }, h("div", { class: "session-head" }, open(s.key, s.key), pill(s.ended_at ? "Kapalı kayıt" : "Açık kayıt")), h("strong", { textContent: title(s.key) }), h("p", { class: "muted small", textContent: s.agent + (s.analysis_stage === "analysis" ? " · Analiz" : s.analysis_stage === "development" ? " · Development" : "") + " · " + s.last_seen_at.slice(0, 16).replace("T", " ") }), s.next_action ? h("p", { textContent: "Sıradaki: " + s.next_action }) : null)), ...(data.sessions.length ? [] : [h("p", { class: "muted", textContent: "Jira işinin altında bir Claude veya Copilot oturumu bağladığında burada görünür." })]));
             const dep = data.deploy;
             signals.replaceChildren(h("div", { class: "day-title" }, h("h2", { textContent: "Bekleyen kararlar" }), pill("Manuel", "indeterminate")), h("h3", { textContent: "Deploy önbelleği" }), h("p", { class: "muted small", textContent: !dep.enabled ? "Deploy izleme kapalı." : !dep.fresh ? "Güncel deploy kanıtı yok; Servisler'den doğrula." : "Son kontrol: " + new Date((dep.checked_at || 0) * 1000).toLocaleTimeString("tr-TR") }), ...(dep.fresh ? dep.items.map(r => h("div", { class: "day-signal" }, h("strong", { textContent: r.env + " · " + r.service }), pill(r.phase, "indeterminate"), r.detail ? h("p", { class: "small", textContent: r.detail }) : null, open(r.key))) : []), ...(dep.fresh && !dep.items.length ? [h("p", { class: "muted small", textContent: "Son önbellekte aksiyon gerektiren deploy yok." })] : []), h("h3", { textContent: "Review / Build" }), fetchSignals, signalMsg, result);
             msg.textContent = data.warnings.join(" · ");
@@ -4549,6 +4904,64 @@ function doctorPanel() {
     void refresh();
     return section;
 }
+function claudeMcpPanel() {
+    const box = h("section", { class: "card claude-mcp-setup", ariaLabel: "Claude Code MCP kurulumu" });
+    const rows = h("div", { class: "claude-mcp-rows" }), status = h("p", { class: "muted small", role: "status" });
+    const check = h("button", { type: "button", textContent: "MCP kayıtlarını denetle" });
+    const apply = h("button", { type: "button", class: "primary", textContent: "Eksik MCP’leri yapılandır", disabled: true });
+    let current = null;
+    const labels = { missing: "Eksik", configured: "Yapılandırılmış", conflict: "Mevcut kayıt korunuyor", unavailable: "Hazır değil" };
+    function draw(preview) {
+        current = preview;
+        apply.disabled = !preview.can_apply;
+        rows.replaceChildren(...compact([
+            h("p", { class: "muted small session-path", textContent: "Claude Code: " + (preview.claude || "Native program bulunamadı") }),
+            preview.blocker ? h("p", { class: "error", textContent: preview.blocker }) : null,
+            ...preview.rows.map(row => h("article", { class: "claude-mcp-row" }, h("div", { class: "session-head" }, h("strong", { textContent: row.name.toUpperCase() }), pill(labels[row.status], row.status === "configured" ? "done" : row.status === "conflict" ? "indeterminate" : "")), h("p", { class: "small", textContent: row.detail }), row.config_hint ? h("p", { class: "muted small session-path", textContent: "Araç ayar yolu: " + row.config_hint }) : null, row.spec ? h("details", {}, h("summary", { textContent: "Önerilen sabit komut ve argümanlar" }), h("pre", { class: "claude-mcp-spec", textContent: JSON.stringify(row.spec, null, 2) })) : null)),
+        ]));
+    }
+    check.addEventListener("click", async () => {
+        current = null;
+        apply.disabled = true;
+        check.disabled = true;
+        status.textContent = "Yalnız TED/Radar/Pist kayıtları okunuyor…";
+        try {
+            draw(await api("/config/claude-mcp"));
+            status.textContent = "Yerel yapılandırma okundu. Sunucular başlatılmadı; bağlantı denetlenmedi.";
+        }
+        catch (e) {
+            showError(status, e);
+        }
+        finally {
+            check.disabled = false;
+        }
+    });
+    apply.addEventListener("click", async () => {
+        const plan = current;
+        if (!plan?.can_apply)
+            return;
+        const names = plan.rows.filter(r => r.status === "missing").map(r => r.name.toUpperCase()).join(", ");
+        if (!confirm(names + " eksik MCP kayıtları yalnız Claude Code kullanıcı kapsamına eklensin mi? Farklı veya proje kayıtları değiştirilmez."))
+            return;
+        apply.disabled = check.disabled = true;
+        status.textContent = "Claude Code kullanıcı kayıtları ekleniyor…";
+        try {
+            const result = await api("/config/claude-mcp", { method: "POST", body: JSON.stringify({ preview_id: plan.preview_id, confirmed: true }) });
+            draw(result.preview);
+            status.textContent = (result.added.length ? "Eklenen: " + result.added.join(", ") + ". " : "Yeni kayıt eklenmedi. ") + (result.issues.length ? result.issues.join(" ") : "Yapılandırma doğrulandı.") + " Yeni Claude oturumu aç veya mevcut oturumu normal şekilde yeniden aç. Bağlantı/model kontrolü yapılmadı.";
+        }
+        catch (e) {
+            current = null;
+            apply.disabled = true;
+            showError(status, e);
+        }
+        finally {
+            check.disabled = false;
+        }
+    });
+    box.append(h("h2", { textContent: "Claude Code · MCP kurulumu" }), h("p", { textContent: "TED, Radar ve Pist’in yerel STDIO araçlarını Claude Code’a ekle. Yalnız kullanıcı kapsamına, eksik sabit kayıtlar eklenir; diğer sunucular ve kurum/proje ayarları korunur." }), h("p", { class: "muted small", textContent: "Çalışan TED’in kaydedilmiş ayar yolu ve çalışma dizini kullanılır. Token/parola kopyalanmaz; sunucular başlatılmaz. Kullanıcı kapsamındaki araçlar yeni Claude oturumlarında görünür." }), h("div", { class: "bar" }, check, apply), rows, status);
+    return box;
+}
 async function renderConfig() {
     view.replaceChildren(h("p", { class: "muted", textContent: "Yükleniyor…" }));
     let file;
@@ -4792,7 +5205,7 @@ async function renderConfig() {
     });
     editor.addEventListener("input", () => say(editor.value === saved ? "" : "Kaydedilmemiş değişiklik var."));
     const hint = h("p", { class: "muted small", textContent: "Yorumlar korunur. Kaydetmeden önce dosya doğrulanır; geçersizse yazılmaz. Önceki hâl config-backups/ klasörüne yedeklenir (son 10). Ctrl+S kaydeder." });
-    view.replaceChildren(h("div", { class: "bar" }, h("strong", { textContent: "ted.toml" }), modeBar, h("span", { class: "muted small", textContent: file.path }), h("span", { class: "grow" }), jump, check, save, saveRestart, reload, support), msg, formIntro, formBar, formBox, guide, editor, hint, doctorPanel());
+    view.replaceChildren(h("div", { class: "bar" }, h("strong", { textContent: "ted.toml" }), modeBar, h("span", { class: "muted small", textContent: file.path }), h("span", { class: "grow" }), jump, check, save, saveRestart, reload, support), msg, claudeMcpPanel(), formIntro, formBar, formBox, guide, editor, hint, doctorPanel());
     const lastMode = localStorage.getItem("ted.config.mode");
     setMode(lastMode === "file" || lastMode === "guide" ? lastMode : "form");
 }

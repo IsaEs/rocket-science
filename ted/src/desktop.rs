@@ -15,14 +15,15 @@ use std::{
     time::Duration,
 };
 use tauri::{
-    AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+    AppHandle, LogicalPosition, LogicalSize, Manager, RunEvent, Url, WebviewUrl, Window,
+    WindowEvent,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    webview::NewWindowResponse,
+    webview::{NewWindowResponse, WebviewBuilder},
 };
 use ted::daemon::{self, Exit, Options};
 
-const WINDOW: &str = "ted-main";
+const WINDOW: &str = crate::desktop_terminal::PARENT;
 const SHOW: &str = "show";
 const QUIT: &str = "quit";
 
@@ -55,34 +56,157 @@ fn local_window_url(url: &Url, port: u16) -> bool {
         && url.path() == "/"
 }
 
-fn external_link(url: &Url) -> bool {
-    matches!(url.scheme(), "http" | "https")
-        && url.host_str().is_some()
-        && url.username().is_empty()
-        && url.password().is_none()
+const DESKTOP_NAVIGATION: &str = r#"
+window.__TED_DESKTOP__ = true;
+// Child WebView2 can suppress target=_blank through popup handling. Use the
+// existing main navigation callback instead; ordinary browser UI is untouched.
+function tedExternalClick(event) {
+    if (event.defaultPrevented || (event.type === "click" && event.button !== 0)
+        || (event.type === "auxclick" && event.button !== 1)) return;
+    const anchor = event.target instanceof Element && event.target.closest("a[href]");
+    if (!(anchor instanceof HTMLAnchorElement) || anchor.hasAttribute("download")) return;
+    let url;
+    try { url = new URL(anchor.href, location.href); } catch (_) { return; }
+    if (!["http:", "https:"].includes(url.protocol) || url.origin === location.origin) return;
+    event.preventDefault();
+    location.href = "/__ted_open_external?url=" + encodeURIComponent(url.href);
+}
+document.addEventListener("click", tedExternalClick);
+document.addEventListener("auxclick", tedExternalClick);
+"#;
+
+fn external_link(url: &Url, port: u16) -> bool {
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return false;
+    }
+    // Never send our daemon's own loopback origin (including aliases) or its
+    // session-token fragment to the system browser. Other local web tools are
+    // valid targets, as are external page/file-line anchors.
+    let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+    let is_loopback = host.eq_ignore_ascii_case("localhost") || host.trim_matches(['[',']']).parse::<std::net::IpAddr>().is_ok_and(|ip| {
+        ip.is_loopback() || matches!(ip, std::net::IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some_and(|v4|v4.is_loopback()))
+    });
+    if is_loopback && url.port_or_known_default() == Some(port) {
+        return false;
+    }
+    if let Some(fragment) = url.fragment() {
+        let mut parsed = Url::parse("https://fragment.invalid/").expect("fixed URL");
+        parsed.set_query(Some(fragment));
+        if fragment.to_ascii_lowercase().contains("token=")
+            || parsed.query_pairs().any(|(key, value)| {
+                key.eq_ignore_ascii_case("token")
+                    || key.to_ascii_lowercase().contains("token=")
+                    || value.to_ascii_lowercase().contains("token=")
+            })
+        {
+            return false;
+        }
+    }
+    true
 }
 
-fn open_external(url: &Url) {
-    if !external_link(url) {
-        return;
+/// Exact internal navigation signal, consumed by Tauri before any HTTP
+/// request. The decoded target is independently validated like normal links.
+fn external_request_url(url: &Url, port: u16) -> Option<Url> {
+    if url.scheme() != "http"
+        || url.host_str() != Some("127.0.0.1")
+        || url.port() != Some(port)
+        || url.path() != "/__ted_open_external"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    let mut pairs = url.query_pairs();
+    let (key, target) = pairs.next()?;
+    if key != "url" || target.len() > 8192 || pairs.next().is_some() {
+        return None;
+    }
+    let target = Url::parse(&target).ok()?;
+    external_link(&target, port).then_some(target)
+}
+
+fn open_external(url: &Url, port: u16) -> Result<()> {
+    if !external_link(url, port) {
+        bail!("Unsafe external link");
     }
     #[cfg(windows)]
-    let result = ted::background_process::command("rundll32")
-        .args(["url.dll,FileProtocolHandler", url.as_str()])
-        .spawn();
-    #[cfg(target_os = "macos")]
-    let result = std::process::Command::new("open").arg(url.as_str()).spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let result = std::process::Command::new("xdg-open")
-        .arg(url.as_str())
-        .spawn();
-    if let Err(error) = result {
-        eprintln!("Cannot open external link: {error}");
+    {
+        use std::ffi::c_void;
+        // ShellExecuteW resolves the user's default HTTP(S) application.
+        // Unlike rundll32 invocation, this uses the system URL association
+        // directly with a single wide-string argument (no shell parsing).
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut c_void,
+                verb: *const u16,
+                file: *const u16,
+                params: *const u16,
+                directory: *const u16,
+                show: i32,
+            ) -> isize;
+        }
+        #[link(name = "ole32")]
+        unsafe extern "system" {
+            fn CoInitializeEx(reserved: *mut c_void, flags: u32) -> i32;
+            fn CoUninitialize();
+        }
+        let filename: Vec<u16> = url.as_str().encode_utf16().chain([0]).collect();
+        let verb: Vec<u16> = "open".encode_utf16().chain([0]).collect();
+        // This executes on TED's dedicated launcher worker, not on a webview
+        // navigation callback. Initialise its COM apartment for shell handlers.
+        let status = unsafe { CoInitializeEx(std::ptr::null_mut(), 0x2 | 0x4) };
+        if status < 0 {
+            bail!("Cannot initialize external browser launcher (HRESULT {status:#x})");
+        }
+        let result = unsafe {
+            let result = ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                filename.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            );
+            CoUninitialize();
+            result
+        };
+        if result <= 32 {
+            bail!("System browser rejected the external link (code {result})");
+        }
     }
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("/usr/bin/open")
+            .arg("--")
+            .arg(url.as_str())
+            .status()?;
+        if !status.success() {
+            bail!("System browser rejected the external link");
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut child = std::process::Command::new("xdg-open")
+            .arg(url.as_str())
+            .spawn()?;
+        thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+    // Report acceptance without logging any destination URL, query or token.
+    println!("TED desktop: system browser request accepted");
+    Ok(())
 }
 
-fn show(app: &AppHandle, hidden: &AtomicBool) {
-    let Some(window) = app.get_webview_window(WINDOW) else {
+pub(crate) fn show(app: &AppHandle, hidden: &AtomicBool) {
+    let Some(window) = app.get_window(WINDOW) else {
         eprintln!("TED desktop: main window missing on reopen");
         return;
     };
@@ -124,18 +248,29 @@ fn show(app: &AppHandle, hidden: &AtomicBool) {
 
 /// Match Pist: detach only a console created for the desktop itself, never
 /// a caller's terminal or the CLI paths used by scripts.
-fn detach_own_console() {
+pub fn detach_own_console() {
     #[cfg(windows)]
     {
         #[link(name = "kernel32")]
         unsafe extern "system" {
             fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
             fn FreeConsole() -> i32;
+            fn GetConsoleWindow() -> *mut std::ffi::c_void;
+        }
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn ShowWindow(hwnd: *mut std::ffi::c_void, command: i32) -> i32;
         }
         let mut list = [0u32; 2];
         // The buffer is valid for the two process IDs requested.
         unsafe {
             if GetConsoleProcessList(list.as_mut_ptr(), 2) == 1 {
+                // Hide the console Explorer allocated to our console-subsystem
+                // binary before detaching. Never hide a caller's shared shell.
+                let hwnd = GetConsoleWindow();
+                if !hwnd.is_null() {
+                    ShowWindow(hwnd, 0); // SW_HIDE
+                }
                 FreeConsole();
             }
         }
@@ -236,6 +371,7 @@ pub fn run(
                 url,
                 port,
                 &state_dir,
+                &config,
                 Arc::clone(&hidden),
                 Arc::clone(&done),
                 Arc::clone(&explicit_quit),
@@ -268,11 +404,16 @@ fn run_gui(
     url: Url,
     port: u16,
     state_dir: &Path,
+    config_path: &Path,
     hidden: Arc<AtomicBool>,
     worker_done: Arc<AtomicBool>,
     explicit_quit: Arc<AtomicBool>,
 ) -> Result<()> {
-    let terminal_host = crate::desktop_terminal::TerminalHost::new(state_dir.to_path_buf());
+    let terminal_host = crate::desktop_terminal::TerminalHost::new(
+        state_dir.to_path_buf(),
+        config_path.to_path_buf(),
+        Arc::clone(&hidden),
+    );
     let app = tauri::Builder::default()
         .manage(terminal_host.clone())
         .invoke_handler(tauri::generate_handler![
@@ -282,17 +423,45 @@ fn run_gui(
             crate::desktop_terminal::terminal_write,
             crate::desktop_terminal::terminal_resize,
             crate::desktop_terminal::terminal_close,
+            crate::desktop_terminal::terminal_dock,
         ])
         .build(tauri::generate_context!())?;
     let terminal_app = app.handle().clone();
+    let (external_tx, external_rx) = mpsc::sync_channel::<Url>(16);
+    let external_stop = Arc::new(AtomicBool::new(false));
+    let launcher_stopped = external_stop.clone();
+    let launcher_app = app.handle().clone();
+    // URL association resolution may block briefly. Do not execute it in the
+    // WebView2 NewWindowRequested / NavigationStarting callback.
+    thread::spawn(move || {
+        while !launcher_stopped.load(Ordering::SeqCst) {
+            match external_rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(url) => {
+                    if launcher_stopped.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if let Err(error) = open_external(&url, port) {
+                        eprintln!("TED external link: {error}");
+                        if let Some(main) = launcher_app.get_webview(crate::desktop_terminal::MAIN)
+                        {
+                            // Static message, never include the destination URL.
+                            let _=main.eval("window.alert('Bağlantı sistem tarayıcısında açılamadı. Varsayılan tarayıcı ayarınızı kontrol edin.');");
+                        }
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    });
+    let popup_tx = external_tx.clone();
+    let worker_host = terminal_host.clone();
     let terminal_stopped = Arc::new(AtomicBool::new(false));
     let stop_terminal = Arc::clone(&terminal_stopped);
     let (terminal_tx, terminal_rx) = mpsc::sync_channel(8);
-    // WebView2 disallows recursively creating a controller inside a navigation
-    // callback. Wry executes run_on_main_thread immediately on that thread, so
-    // it is NOT a deferral. Hand off to a single external worker: the callback
-    // returns/cancels navigation first, and Tauri marshals window creation back
-    // onto the event loop. Serial requests also prevent duplicate windows.
+    // Precreate both webviews outside navigation callbacks. Dispatch selection
+    // to a serialized worker to avoid reentrant WebView2 calls and filesystem
+    // reads inside navigation handlers.
     thread::spawn(move || {
         while !stop_terminal.load(Ordering::SeqCst) {
             match terminal_rx.recv_timeout(Duration::from_millis(250)) {
@@ -301,7 +470,7 @@ fn run_gui(
                         break;
                     }
                     if let Err(e) =
-                        crate::desktop_terminal::open(&terminal_app, &terminal_host, selection)
+                        crate::desktop_terminal::open(&terminal_app, &worker_host, selection)
                     {
                         eprintln!("TED terminal: {e}");
                     }
@@ -311,12 +480,18 @@ fn run_gui(
             }
         }
     });
-    let window = WebviewWindowBuilder::new(&app, WINDOW, WebviewUrl::External(url))
+    let window = Window::builder(&app, WINDOW)
         .title("TED · Rocket Science")
         .inner_size(1420.0, 880.0)
         .min_inner_size(840.0, 560.0)
-        .visible(!hidden.load(Ordering::SeqCst))
-        .initialization_script("window.__TED_DESKTOP__ = true;")
+        // Avoid flicker while laying out the two child webviews.
+        .visible(false)
+        .build()?;
+    let size = window
+        .inner_size()?
+        .to_logical::<f64>(window.scale_factor()?);
+    let dashboard = WebviewBuilder::new(crate::desktop_terminal::MAIN, WebviewUrl::External(url))
+        .initialization_script(DESKTOP_NAVIGATION)
         .on_navigation(move |url| {
             if let Some(selection) = crate::desktop_terminal::selection_url(url, port) {
                 if let Err(e) = terminal_tx.try_send(selection) {
@@ -324,21 +499,82 @@ fn run_gui(
                 }
                 return false;
             }
+            if let Some(target) = external_request_url(url, port) {
+                if let Err(e) = external_tx.try_send(target) {
+                    eprintln!("TED external-link queue unavailable: {e}");
+                }
+                return false;
+            }
             if local_window_url(url, port) {
                 return true;
             }
-            open_external(url);
+            if external_link(url, port)
+                && let Err(e) = external_tx.try_send(url.clone())
+            {
+                eprintln!("TED external-link queue unavailable: {e}");
+            }
             false
         })
         .on_new_window(move |url, _| {
             // Never grant a corporate website a privileged TED webview.
             // In particular don't forward TED's session fragment to an outside app.
-            if !local_window_url(&url, port) {
-                open_external(&url);
+            if external_link(&url, port)
+                && let Err(e) = popup_tx.try_send(url)
+            {
+                eprintln!("TED external-link queue unavailable: {e}");
             }
             NewWindowResponse::Deny
-        })
+        });
+    window.add_child(
+        dashboard,
+        LogicalPosition::new(0.0, 0.0),
+        LogicalSize::new(size.width, size.height),
+    )?;
+    let terminal = window.add_child(
+        crate::desktop_terminal::builder(),
+        LogicalPosition::new(0.0, size.height - 1.0),
+        LogicalSize::new(size.width, 1.0),
+    )?;
+    terminal.hide()?;
+    // A blank, invisible native window is ready for moving the existing
+    // webview. Its close button returns the panel to TED without killing PTYs.
+    let secondary = Window::builder(&app, crate::desktop_terminal::DETACHED)
+        .title("TED · Claude terminali")
+        .inner_size(1120.0, 650.0)
+        .min_inner_size(540.0, 300.0)
+        .visible(false)
         .build()?;
+    let secondary_app = app.handle().clone();
+    let secondary_host = terminal_host.clone();
+    secondary.on_window_event(move |event| match event {
+        WindowEvent::CloseRequested { api, .. } => {
+            api.prevent_close();
+            if let Err(e) =
+                crate::desktop_terminal::request_transition(&secondary_app, &secondary_host, false)
+            {
+                eprintln!("TED terminal redock: {e}");
+            }
+        }
+        WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+            if let Err(e) = crate::desktop_terminal::layout(&secondary_app, &secondary_host) {
+                eprintln!("TED detached layout: {e}");
+            }
+        }
+        _ => {}
+    });
+    if !hidden.load(Ordering::SeqCst) {
+        window.show()?;
+    }
+    let layout_app = app.handle().clone();
+    window.on_window_event(move |event| {
+        if matches!(
+            event,
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
+        ) && let Err(error) = crate::desktop_terminal::layout(&layout_app, &terminal_host)
+        {
+            eprintln!("TED dock layout: {error}");
+        }
+    });
 
     let close_window = window.clone();
     let close_hidden = Arc::clone(&hidden);
@@ -416,15 +652,14 @@ fn run_gui(
             thread::sleep(Duration::from_millis(250));
         }
     });
-    detach_own_console();
     let exit = app.run_return(move |_, event| {
         if matches!(event, RunEvent::ExitRequested { .. }) && !worker_done.load(Ordering::SeqCst) {
             explicit_quit.store(true, Ordering::SeqCst);
         }
     });
     terminal_stopped.store(true, Ordering::SeqCst);
-    // A terminal window build dispatches back into the event loop; do not join
-    // that worker after the loop exits (which could block shutdown).
+    external_stop.store(true, Ordering::SeqCst);
+    // Do not join a layout worker that may be dispatching to the closed UI loop.
     watch_stop.store(true, Ordering::SeqCst);
     // The watcher only schedules event-loop actions, so joining cannot wait
     // on the closed UI thread.
@@ -449,18 +684,61 @@ mod tests {
         for url in [
             "https://127.0.0.1:7878/",
             "http://localhost:7878/",
+            "http://localhost.:7878/",
+            "http://[::ffff:127.0.0.1]:7878/",
             "http://127.0.0.1:7879/",
             "http://127.0.0.1:7878/api/settings",
             "http://127.0.0.1:7878@external.invalid/",
         ] {
             assert!(!local_window_url(&parse(url), 7878));
         }
-        assert!(external_link(&parse("https://example.invalid/build")));
-        assert!(!external_link(&parse("file:///etc/passwd")));
-        assert!(!external_link(&parse("javascript:alert(1)")));
-        assert!(!external_link(&parse(
-            "https://user:secret@example.invalid/"
-        )));
+        assert!(external_link(
+            &parse("https://example.invalid/build#L10"),
+            7878
+        ));
+        assert!(!external_link(&parse("file:///etc/passwd"), 7878));
+        assert!(!external_link(&parse("javascript:alert(1)"), 7878));
+        assert!(!external_link(
+            &parse("https://user:secret@example.invalid/"),
+            7878
+        ));
+    }
+
+    #[test]
+    fn desktop_external_link_signal_accepts_only_safe_exact_targets() {
+        let request = |target: &str| {
+            let mut url = Url::parse("http://127.0.0.1:7878/__ted_open_external").unwrap();
+            url.query_pairs_mut().append_pair("url", target);
+            url
+        };
+        let target = "https://bitbucket.example/pr/42?file=src%2Fa#L23";
+        assert_eq!(
+            external_request_url(&request(target), 7878)
+                .unwrap()
+                .as_str(),
+            target
+        );
+        assert!(external_request_url(&request("http://127.0.0.1:9999/tool"), 7878).is_some());
+        for target in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "https://user:password@example.test/",
+            "http://127.0.0.1:7878/#token=abc",
+            "http://localhost:7878/",
+            "http://localhost.:7878/",
+            "http://[::ffff:127.0.0.1]:7878/",
+            "https://example.test/#token=abc",
+            "https://example.test/#%74oken=abc",
+        ] {
+            assert!(
+                external_request_url(&request(target), 7878).is_none(),
+                "{target}"
+            );
+        }
+        let mut extra = request(target);
+        extra.query_pairs_mut().append_pair("command", "anything");
+        assert!(external_request_url(&extra, 7878).is_none());
+        assert!(external_request_url(&request(target), 7879).is_none());
     }
 
     #[test]

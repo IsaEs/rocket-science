@@ -478,3 +478,53 @@ header nav .tab {flex-shrink:0;white-space:nowrap;}
 }
 .adjustable-split.difflayout > .lines, .adjustable-split.difflayout > .flist { min-width: 0; max-width: 100%; }
 .adjustable-split.difflayout > .flist [role="button"]:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+/* Work history adapts to the actual detail pane, not the window width.
+   Keep timestamp and kind together; long free-form notes use available space. */
+.work-timeline { container: work-history / inline-size; min-width: 0; }
+.work-timeline-note input { flex: 1 1 180px; min-width: 0; max-width: 100%; }
+.work-timeline-note button { flex: 0 0 auto; }
+.work-timeline-list { list-style: none; margin: 0; padding: 0; border: 1px solid var(--line); border-radius: 8px; }
+.work-timeline-row { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 10px 12px; min-width: 0; }
+.work-timeline-row + .work-timeline-row { border-top: 1px solid var(--line); }
+.work-timeline-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 10px; min-width: 0; }
+.work-timeline-time { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; overflow-wrap: normal; word-break: normal; }
+.work-timeline-kind { display: inline-block; padding: 1px 7px; font-size: 12px; color: var(--muted); border: 1px solid var(--line); border-radius: 5px; background: var(--soft); max-width: 100%; overflow-wrap: anywhere; }
+.work-timeline-text { min-width: 0; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+@container work-history (min-width: 500px) {
+  .work-timeline-row { grid-template-columns: minmax(124px, 150px) minmax(0, 1fr); gap: 16px; align-items: start; }
+  .work-timeline-meta { flex-direction: column; align-items: flex-start; gap: 5px; }
+}
+/* Provider handoff is local text; preserve line breaks and avoid narrow-card overflow. */
+.session-handoff{margin:9px 0;padding:8px;border:1px solid var(--line);border-radius:6px;min-width:0}
+.session-handoff textarea{display:block;width:100%;max-width:100%;min-width:0;box-sizing:border-box;resize:vertical;margin:8px 0;white-space:pre-wrap;overflow-wrap:anywhere;font:inherit}
+.session-handoff input:not([type=checkbox]){min-width:0;max-width:100%;flex:1}
+.handoff-check{display:flex;align-items:flex-start;gap:8px;margin:8px 0}
+.handoff-check input{flex:none;margin-top:3px}
+.handoff-check span{min-width:0}
+
+/* Jira title links stay visually aligned with detail headers. */
+.jira-header-link{color:inherit;text-decoration:underline;text-underline-offset:3px;text-decoration-color:var(--line)}
+.jira-header-link:hover,.jira-header-link:focus-visible{color:var(--accent);text-decoration-color:currentColor}
+/* Issue-centered analysis: concise staged control, readable under resizable columns. */
+.analysis-workspace{border:1px solid var(--line);border-radius:8px;padding:10px;margin:0 0 12px;background:var(--bg);min-width:0;overflow-wrap:anywhere}
+.analysis-steps{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
+.analysis-step{border:1px solid var(--line);border-radius:6px;padding:5px 9px;font-size:.86em;color:var(--muted)}
+.analysis-step.active{font-weight:600;color:var(--fg);border-color:var(--accent)}
+.analysis-step.done{font-weight:600}
+.analysis-start input{flex:1;min-width:0;max-width:100%}
+.analysis-workspace textarea{display:block;width:100%;max-width:100%;min-width:0;box-sizing:border-box;resize:vertical;font:inherit;margin:5px 0 8px;white-space:pre-wrap;overflow-wrap:anywhere}
+.analysis-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(235px,100%),1fr));gap:8px 12px}
+.analysis-fields label{min-width:0;display:block}
+.analysis-fields label span{font-weight:600;font-size:.9em}
+.analysis-draft,.analysis-review,.analysis-review-summary,.analysis-prompt{margin:10px 0;padding:8px;border:1px solid var(--line);border-radius:6px;min-width:0}
+.analysis-questions[hidden],.analysis-prompt textarea[hidden]{display:none}
+
+/* Local Claude MCP setup: capability status, no unrelated config output. */
+.claude-mcp-setup{min-width:0;overflow-wrap:anywhere;margin:10px 0 14px}
+.claude-mcp-setup h2{font-size:16px;margin:0 0 6px}
+.claude-mcp-rows{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));gap:8px;margin:8px 0}
+.claude-mcp-rows>p{grid-column:1/-1;margin:0}
+.claude-mcp-row{border:1px solid var(--line);border-radius:6px;padding:10px;min-width:0;background:var(--bg)}
+.claude-mcp-row p{margin:5px 0;overflow-wrap:anywhere}
+.claude-mcp-spec{white-space:pre-wrap;overflow-wrap:anywhere;max-width:100%;padding:8px;background:var(--soft);border-radius:6px}

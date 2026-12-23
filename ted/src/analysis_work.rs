@@ -1,0 +1,598 @@
+//! Jira-centered analysis and development preparation. TED stores structured local
+//! drafts and explicit approvals; it does not call a model or transition Jira.
+use crate::work::{AgentSession, Store, Work, next_id, now};
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AnalysisStage {
+    Analysis,
+    Development,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct AnalysisSession {
+    pub stage: AnalysisStage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_record_id: Option<String>,
+    /// Process launch accepted, not proof Claude has saved the conversation.
+    #[serde(default)]
+    pub launched: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AnalysisDraft {
+    pub problem: String,
+    pub requirements: String,
+    pub assumptions: String,
+    pub acceptance_criteria: String,
+    pub open_questions: String,
+    pub decisions_risks: String,
+}
+
+impl AnalysisDraft {
+    fn fields(&self) -> [(&'static str, &str); 6] {
+        [
+            ("Amaç / problem", &self.problem),
+            ("Gereksinimler / iş kuralları", &self.requirements),
+            ("Varsayımlar", &self.assumptions),
+            ("Kabul kriterleri", &self.acceptance_criteria),
+            ("Açık sorular", &self.open_questions),
+            ("Kararlar / riskler", &self.decisions_risks),
+        ]
+    }
+
+    fn validate(&self) -> Result<()> {
+        let mut total = 0;
+        for (label, text) in self.fields() {
+            if text.len() > 12_000 || !safe_text(text) {
+                bail!("{label}: en fazla 12000 bayt ve yalnız normal metin");
+            }
+            total += text.len();
+        }
+        if total > 40_000 {
+            bail!("Analiz toplamı en fazla 40000 bayt olabilir");
+        }
+        Ok(())
+    }
+
+    fn required_complete(&self) -> bool {
+        [&self.problem, &self.requirements, &self.acceptance_criteria]
+            .iter()
+            .all(|s| !s.trim().is_empty())
+    }
+}
+
+fn safe_text(text: &str) -> bool {
+    !text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct AnalysisApproval {
+    pub revision: u64,
+    pub reviewed_at: String,
+    /// Exact approved version, retained when a subsequent draft is edited.
+    pub draft: AnalysisDraft,
+    pub accepted_questions: bool,
+    pub question_reason: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct AnalysisState {
+    pub revision: u64,
+    pub draft: AnalysisDraft,
+    pub updated_at: Option<String>,
+    pub approval: Option<AnalysisApproval>,
+}
+
+impl AnalysisState {
+    /// Approval is valid only for the exact current draft, including its revision.
+    pub fn ready(&self) -> bool {
+        self.draft.required_complete()
+            && self.approval.as_ref().is_some_and(|a| {
+                a.revision == self.revision
+                    && a.draft == self.draft
+                    && (self.draft.open_questions.trim().is_empty()
+                        || a.accepted_questions && !a.question_reason.trim().is_empty())
+            })
+    }
+}
+
+fn session_for(w: &Work, stage: AnalysisStage) -> Option<&AgentSession> {
+    w.sessions.iter().find(|s| {
+        s.analysis_session
+            .as_ref()
+            .is_some_and(|m| m.stage == stage)
+    })
+}
+
+fn new_session(
+    w: &mut Work,
+    cwd: &Path,
+    stage: AnalysisStage,
+    source_record_id: Option<String>,
+) -> String {
+    let id = next_id("s", w.sessions.iter().map(|s| s.id.clone()));
+    let external_id = loop {
+        let uuid = crate::agent_run::new_uuid();
+        if !w
+            .sessions
+            .iter()
+            .any(|s| s.external_id.eq_ignore_ascii_case(&uuid))
+        {
+            break uuid;
+        }
+    };
+    w.sessions.push(AgentSession {
+        id: id.clone(),
+        agent: "Claude".into(),
+        external_id,
+        url: String::new(),
+        package: String::new(),
+        started_at: now(),
+        ended_at: None,
+        note: String::new(),
+        cwd: Some(cwd.to_path_buf()),
+        repo: String::new(),
+        branch: String::new(),
+        checkpoint: String::new(),
+        next_action: String::new(),
+        last_seen_at: Some(now()),
+        run_id: None,
+        handoff: None,
+        analysis_session: Some(AnalysisSession {
+            stage,
+            source_record_id,
+            launched: false,
+        }),
+    });
+    id
+}
+
+fn exact_dir(cwd: &Path) -> Result<()> {
+    if !cwd.is_absolute() || !cwd.is_dir() {
+        bail!("Mevcut mutlak yerel çalışma dizini gerekli");
+    }
+    Ok(())
+}
+
+fn same_dir(original: &Path, candidate: &Path) -> bool {
+    original == candidate
+        || original
+            .canonicalize()
+            .ok()
+            .zip(candidate.canonicalize().ok())
+            .is_some_and(|(a, b)| a == b)
+}
+
+fn analysis_prompt(key: &str, revision: u64) -> String {
+    format!(
+        "Bu TED Jira işi için benimle birlikte analiz yap: {key}. Ayrı bir analiz Jira işi gerekmiyor. Önce amaç, mevcut iş bağlamı, plan/notlar, kod ve iş kurallarını anla; gözlemler ile varsayımları ayır. Belirsiz noktaları bana sor, kapsamı ve somut kabul kriterlerini birlikte oluştur. Kararları, riskleri ve açık soruları kaydet. TED MCP mevcutsa ted_workspace_work_get ile yerel plan/notları, yalnız gerekli olduğunda ted_workspace_work_context ile Jira bağlamını oku; ted_workspace_analysis_get ile güncel revizyonu al ve ted_workspace_analysis_save (expected_revision) ile structured draft alanlarını kaydet. Şu anki TED revizyonu {revision}; değişiklik öncesi tekrar oku. MCP yoksa alanlara uygun kısa sonucu göster, TED'e elle kaydedeceğim. Analiz aşamasında kod değişikliği, PR, deploy veya Jira geçişi yapma. Development'a ancak TED'de benim açık inceleme/onayımdan sonra geç."
+    )
+}
+
+fn development_prompt(key: &str, approval: &AnalysisApproval) -> String {
+    let mut prompt = format!(
+        "Jira işi {key} için TED'de onayladığım analiz r{} sürümüne göre development'a geç. Aynı yerel çalışma dizinindeyiz. Önce mevcut Git durumunu doğrula; TED MCP varsa ted_workspace_analysis_get ile güncel onaylı sürümü kontrol et. Revizyon onayı geçersizleştiyse dur ve bana sor. Aşağıdaki kapsam/kriterleri baz al, varsayımları ve açık soruların kabul gerekçesini göz önünde tut. Kapsam dışı değişiklik, PR/merge, deploy veya Jira geçişini ayrıca açıkça istemedikçe yapma. Test ve ilerleme sonuçlarını rapor et.\n\nOnaylanan analiz (r{}):\n",
+        approval.revision, approval.revision
+    );
+    for (label, text) in approval.draft.fields() {
+        prompt.push_str(label);
+        prompt.push_str(":\n");
+        prompt.push_str(text);
+        prompt.push_str("\n\n");
+    }
+    if approval.accepted_questions {
+        prompt.push_str("Açık sorularla devam etme gerekçesi:\n");
+        prompt.push_str(&approval.question_reason);
+    }
+    prompt
+}
+
+impl Store {
+    /// Local read-only; no Jira request, provider transcript or model call.
+    pub fn analysis_get(&self, key: &str) -> Result<Value> {
+        let w = self.load(key)?;
+        let state = w.analysis.clone().unwrap_or_default();
+        Ok(json!({
+            "analysis": state,
+            "ready": state.ready(),
+            "analysis_session":session_for(&w,AnalysisStage::Analysis),
+            "development_session":session_for(&w,AnalysisStage::Development),
+            "analysis_prompt":analysis_prompt(key,state.revision),
+            "development_prompt":state.approval.as_ref().filter(|_|state.ready()).map(|a|development_prompt(key,a)),
+        }))
+    }
+
+    /// Reserve one analysis UUID without launching a process. Repeated starts in
+    /// the same original directory reuse it rather than create more sessions.
+    pub fn analysis_start(&self, key: &str, cwd: &Path) -> Result<(Work, String)> {
+        exact_dir(cwd)?;
+        let _lock = self.lock(key)?;
+        let mut w = self.load(key)?;
+        if let Some(old) = session_for(&w, AnalysisStage::Analysis) {
+            let original = old
+                .cwd
+                .as_deref()
+                .context("Analiz oturumunun dizini kayıtlı değil")?;
+            if !same_dir(original, cwd) {
+                bail!("Bu işin analiz oturumu başka bir özgün dizine bağlı");
+            }
+            return Ok((w.clone(), old.id.clone()));
+        }
+        let id = new_session(&mut w, cwd, AnalysisStage::Analysis, None);
+        w.analysis.get_or_insert_with(AnalysisState::default);
+        self.save(&w)?;
+        self.log(
+            key,
+            "analysis",
+            &format!("Analiz oturumu {id} hazırlandı; Jira değişmedi"),
+        );
+        Ok((w, id))
+    }
+
+    /// Optimistic draft write: an agent with a stale revision cannot overwrite
+    /// the user's newer edits. Any material edit invalidates the current review.
+    pub fn analysis_save(
+        &self,
+        key: &str,
+        expected_revision: u64,
+        draft: AnalysisDraft,
+    ) -> Result<Work> {
+        draft.validate()?;
+        let _lock = self.lock(key)?;
+        let mut w = self.load(key)?;
+        let state = w.analysis.get_or_insert_with(AnalysisState::default);
+        if state.revision != expected_revision {
+            bail!(
+                "Analiz revizyonu değişti; son r{} kaydını yeniden okuyun",
+                state.revision
+            );
+        }
+        if state.draft == draft {
+            return Ok(w);
+        }
+        let previously_ready = state.ready();
+        state.revision = state
+            .revision
+            .checked_add(1)
+            .context("Revizyon sınırı aşıldı")?;
+        state.draft = draft;
+        state.updated_at = Some(now());
+        let revision = state.revision;
+        self.save(&w)?;
+        self.log(
+            key,
+            "analysis",
+            &format!(
+                "Analiz r{revision} kaydedildi{}",
+                if previously_ready {
+                    "; development onayı yeniden gerekli"
+                } else {
+                    ""
+                }
+            ),
+        );
+        Ok(w)
+    }
+
+    /// Review the exact revision and prepare a linked development session in the
+    /// original analysis working directory. Never launch processes or change Jira.
+    pub fn analysis_approve(
+        &self,
+        key: &str,
+        expected_revision: u64,
+        confirmed: bool,
+        accept_questions: bool,
+        reason: &str,
+    ) -> Result<(Work, String)> {
+        if !confirmed {
+            bail!("Development'a geçmek için açık kullanıcı onayı gerekli");
+        }
+        if reason.len() > 4000 || !safe_text(reason) {
+            bail!("Açık soru gerekçesi en fazla 4000 bayt normal metin olmalı");
+        }
+        let _lock = self.lock(key)?;
+        let mut w = self.load(key)?;
+        let state = w
+            .analysis
+            .as_ref()
+            .context("Önce analiz taslağını hazırlayın")?;
+        if state.revision != expected_revision {
+            bail!(
+                "Analiz revizyonu değişti; son r{} kaydını inceleyin",
+                state.revision
+            );
+        }
+        state.draft.validate()?;
+        if !state.draft.required_complete() {
+            bail!("Amaç, gereksinimler ve kabul kriterleri doldurulmalı");
+        }
+        let has_questions = !state.draft.open_questions.trim().is_empty();
+        if has_questions && (!accept_questions || reason.trim().is_empty()) {
+            bail!("Açık soruları çözün veya devam etme gerekçesiyle açıkça kabul edin");
+        }
+        let source =
+            session_for(&w, AnalysisStage::Analysis).context("Önce analiz oturumunu hazırlayın")?;
+        let cwd: PathBuf = source
+            .cwd
+            .clone()
+            .context("Analiz oturumunun özgün dizini kayıtlı değil")?;
+        exact_dir(&cwd)?;
+        let source_id = source.id.clone();
+        if let Some(existing) = session_for(&w, AnalysisStage::Development) {
+            if existing.cwd.as_deref() != Some(&cwd)
+                || existing
+                    .analysis_session
+                    .as_ref()
+                    .and_then(|m| m.source_record_id.as_ref())
+                    != Some(&source_id)
+            {
+                bail!("Development kaydı özgün analiz diziniyle uyuşmuyor");
+            }
+            if state.ready() {
+                if has_questions
+                    && state
+                        .approval
+                        .as_ref()
+                        .is_some_and(|a| a.question_reason != reason.trim())
+                {
+                    bail!("Bu revizyon zaten onaylandı; yeni gerekçe için analizi güncelleyin");
+                }
+                return Ok((w.clone(), existing.id.clone()));
+            }
+        }
+        let approval = AnalysisApproval {
+            revision: state.revision,
+            reviewed_at: now(),
+            draft: state.draft.clone(),
+            accepted_questions: has_questions,
+            question_reason: if has_questions {
+                reason.trim().into()
+            } else {
+                String::new()
+            },
+        };
+        let revision = approval.revision;
+        let id = if let Some(existing) = session_for(&w, AnalysisStage::Development) {
+            existing.id.clone()
+        } else {
+            new_session(&mut w, &cwd, AnalysisStage::Development, Some(source_id))
+        };
+        w.analysis.as_mut().unwrap().approval = Some(approval);
+        self.save(&w)?;
+        self.log(key,"analysis",&format!("Analiz r{revision} kullanıcı tarafından onaylandı; development oturumu {id} hazır{}",if has_questions{" (açık sorular gerekçeli kabul edildi)"}else{""}));
+        Ok((w, id))
+    }
+
+    pub fn analysis_launch_state(
+        &self,
+        key: &str,
+        id: &str,
+        uuid: &str,
+        launched: bool,
+    ) -> Result<()> {
+        let _lock = self.lock(key)?;
+        let mut w = self.load(key)?;
+        let s = w
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == id && s.external_id == uuid && s.agent.eq_ignore_ascii_case("Claude"))
+            .context("Claude analiz/development kaydı bulunamadı")?;
+        let metadata = s
+            .analysis_session
+            .as_mut()
+            .context("Bu oturum analiz/development kaydı değil")?;
+        if metadata.launched == launched {
+            return Ok(());
+        }
+        metadata.launched = launched;
+        s.last_seen_at = Some(now());
+        self.save(&w)?;
+        self.log(
+            key,
+            "session",
+            &format!(
+                "Claude {id} açılışı {}",
+                if launched {
+                    "başlatıldı"
+                } else {
+                    "tekrar hazırlanıyor"
+                }
+            ),
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::{mark_handoff_launched, resume_spec};
+
+    fn draft() -> AnalysisDraft {
+        AnalysisDraft {
+            problem: "Order status uncertainty".into(),
+            requirements: "Verify before retry; do not duplicate events".into(),
+            assumptions: "Lookup is read-only".into(),
+            acceptance_criteria: "Timeout followed by confirmed success is not retried".into(),
+            open_questions: "Timeout threshold?".into(),
+            decisions_risks: "Unknown threshold risks slow reconciliation".into(),
+        }
+    }
+
+    #[test]
+    fn staged_work_preserves_history_and_gates_exact_revision() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let key = "DEMO-1";
+        let cwd = root.join("original directory");
+        std::fs::create_dir(&cwd).unwrap();
+        let store = Store::new(root);
+        assert_eq!(store.analysis_get(key).unwrap()["ready"], false);
+        assert!(
+            !store.dir(key).unwrap().exists(),
+            "read-only does not persist"
+        );
+        store.add_note(key, "old note").unwrap();
+        store.add_package(key, "Existing work", "repo", "").unwrap();
+        let (_, copilot) = store
+            .attach_copilot(key, "prior-copilot-id", &cwd, None)
+            .unwrap();
+        let before = store.load(key).unwrap();
+        assert!(store.analysis_start(key, Path::new("relative")).is_err());
+        let (work, analysis) = store.analysis_start(key, &cwd).unwrap();
+        assert_eq!(work.sessions[0], before.sessions[0]);
+        assert_eq!(work.packages, before.packages);
+        assert_eq!(work.sessions[0].id, copilot);
+        assert_eq!(work.analysis.as_ref().unwrap().revision, 0);
+        let uuid = work.sessions[1].external_id.clone();
+        assert!(crate::workspace::valid_claude_id(&uuid));
+        assert_eq!(
+            resume_spec(root, key, &analysis).unwrap().args,
+            vec!["--session-id", &uuid]
+        );
+        let (_, again) = store.analysis_start(key, &cwd).unwrap();
+        assert_eq!(again, analysis);
+        assert!(store.analysis_start(key, root).is_err());
+        assert!(mark_handoff_launched(root, key, &analysis, "not-exact").is_err());
+        mark_handoff_launched(root, key, &analysis, &uuid).unwrap();
+        assert_eq!(
+            resume_spec(root, key, &analysis).unwrap().args,
+            vec!["--resume", &uuid]
+        );
+        assert!(
+            store
+                .handoff_launch_state(key, &analysis, &uuid, false)
+                .is_err()
+        );
+        assert!(store.analysis_approve(key, 0, true, false, "").is_err());
+        assert!(
+            store
+                .analysis_save(
+                    key,
+                    0,
+                    AnalysisDraft {
+                        problem: "".into(),
+                        ..draft()
+                    }
+                )
+                .is_err()
+        );
+        let saved = store.analysis_save(key, 0, draft()).unwrap();
+        assert_eq!(saved.analysis.unwrap().revision, 1);
+        assert!(store.analysis_save(key, 0, draft()).is_err());
+        assert!(
+            store
+                .analysis_approve(key, 0, true, true, "reviewed")
+                .is_err()
+        );
+        assert!(
+            store
+                .analysis_approve(key, 1, false, true, "reviewed")
+                .is_err()
+        );
+        assert!(
+            store
+                .analysis_approve(key, 1, true, false, "reason")
+                .is_err()
+        );
+        assert!(store.analysis_approve(key, 1, true, true, " ").is_err());
+        assert_eq!(store.load(key).unwrap().sessions.len(), 2);
+        assert_eq!(
+            store.analysis_get(key).unwrap()["development_prompt"],
+            Value::Null
+        );
+        let (w, dev) = store
+            .analysis_approve(key, 1, true, true, "Proceed with agreed default threshold")
+            .unwrap();
+        assert_eq!(w.sessions.len(), 3);
+        assert_eq!(
+            w.sessions[2]
+                .analysis_session
+                .as_ref()
+                .unwrap()
+                .source_record_id
+                .as_deref(),
+            Some(analysis.as_str())
+        );
+        let dev_uuid = w.sessions[2].external_id.clone();
+        assert_ne!(dev_uuid, uuid);
+        assert_eq!(w.sessions[2].cwd.as_deref(), Some(cwd.as_path()));
+        let info = store.analysis_get(key).unwrap();
+        assert_eq!(info["ready"], true);
+        assert!(info["development_prompt"].as_str().unwrap().contains("r1"));
+        assert!(
+            info["development_prompt"]
+                .as_str()
+                .unwrap()
+                .contains("agreed default threshold")
+        );
+        assert_eq!(
+            resume_spec(root, key, &dev).unwrap().args,
+            vec!["--session-id", &dev_uuid]
+        );
+        mark_handoff_launched(root, key, &dev, &dev_uuid).unwrap();
+        assert_eq!(
+            resume_spec(root, key, &dev).unwrap().args,
+            vec!["--resume", &dev_uuid]
+        );
+        let (_, again) = store
+            .analysis_approve(key, 1, true, true, "Proceed with agreed default threshold")
+            .unwrap();
+        assert_eq!(again, dev);
+        let mut updated = draft();
+        updated.open_questions.clear();
+        updated.requirements.push_str("; use agreed threshold");
+        let w = store.analysis_save(key, 1, updated.clone()).unwrap();
+        let state = w.analysis.unwrap();
+        assert_eq!(state.revision, 2);
+        assert!(!state.ready());
+        assert_eq!(
+            state.approval.unwrap().draft,
+            draft(),
+            "previous reviewed snapshot retained"
+        );
+        assert!(
+            resume_spec(root, key, &dev).is_err(),
+            "stale approval blocks development relaunch"
+        );
+        assert_eq!(
+            store.analysis_get(key).unwrap()["development_prompt"],
+            Value::Null
+        );
+        let (w, again) = store.analysis_approve(key, 2, true, false, "").unwrap();
+        assert_eq!(again, dev);
+        assert_eq!(w.sessions.len(), 3);
+        assert!(w.analysis.unwrap().ready());
+        assert_eq!(
+            resume_spec(root, key, &dev).unwrap().args,
+            vec!["--resume", &dev_uuid]
+        );
+        store
+            .analysis_launch_state(key, &analysis, &uuid, false)
+            .unwrap();
+        assert_eq!(
+            resume_spec(root, key, &analysis).unwrap().args,
+            vec!["--session-id", &uuid]
+        );
+        let (w, id) = store
+            .attach_claude(key, &uuid, &cwd, None, None, None)
+            .unwrap();
+        assert_eq!(id, analysis);
+        assert!(w.sessions[1].analysis_session.as_ref().unwrap().launched);
+        assert!(
+            store
+                .timeline(key)
+                .unwrap()
+                .iter()
+                .any(|e| e.text == "old note")
+        );
+    }
+}
