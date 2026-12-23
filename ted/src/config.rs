@@ -436,6 +436,14 @@ impl TedConfig {
         if self.version != 1 {
             bail!("Unsupported TED configuration version: {}", self.version);
         }
+        if !self.agent.session_root.as_os_str().is_empty()
+            && (!self.agent.session_root.is_absolute()
+                || self.agent.session_root.parent().is_none())
+        {
+            bail!(
+                "agent.session_root must be an absolute project directory, not a filesystem root"
+            );
+        }
         self.radar.validate()?;
         self.confluence.validate()?;
         self.jenkins.validate()?;

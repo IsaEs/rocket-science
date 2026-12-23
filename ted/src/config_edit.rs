@@ -270,6 +270,50 @@ mod tests {
     const GOOD: &str = include_str!("../ted.example.toml");
 
     #[test]
+    fn shared_project_root_form_field_is_optional_and_validated() {
+        let path = vec!["agent".to_string(), "session_root".to_string()];
+        assert!(fields(GOOD).unwrap().iter().any(|f| f.path == path));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repos");
+        std::fs::create_dir_all(&root).unwrap();
+        let text = apply(
+            GOOD,
+            &[Change {
+                path: path.clone(),
+                value: serde_json::json!(root),
+            }],
+        )
+        .unwrap();
+        assert_eq!(TedConfig::parse(&text).unwrap().agent.session_root, root);
+        assert!(
+            apply(
+                GOOD,
+                &[Change {
+                    path: path.clone(),
+                    value: serde_json::json!("relative/path"),
+                }]
+            )
+            .is_err()
+        );
+        let text = apply(
+            &text,
+            &[Change {
+                path,
+                value: serde_json::Value::Null,
+            }],
+        )
+        .unwrap();
+        assert!(
+            TedConfig::parse(&text)
+                .unwrap()
+                .agent
+                .session_root
+                .as_os_str()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn deploy_commit_source_group_applies_dependencies_atomically() {
         // Edit through the same TOML API, independent of Git checkout line endings.
         let text = apply(

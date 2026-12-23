@@ -306,11 +306,12 @@ async function connect(target) {
     // Exact native Copilot first launch with guided analysis prompt, then exact
     // resume without replaying the prompt. Company policy/auth is not touched.
     const copilotRoot=path.join(root,"copilot-analysis-workspace");
-    fs.mkdirSync(copilotRoot);
+    assert.ok(fs.statSync(path.join(copilotRoot,".worktrees")).isDirectory());
     fs.writeFileSync(path.join(copilotRoot,"copilot-fixture-root"),"guided");
-    const {id:copId}=await workspace({action:"analysis_start",key:"DEMO-5",provider:"copilot",cwd:copilotRoot});
+    const {id:copId}=await workspace({action:"analysis_start",key:"DEMO-5",provider:"copilot"});
     const copSpec=await workspace({action:"resume_info",key:"DEMO-5",id:copId});
     assert.equal(copSpec.program,"copilot");
+    assert.equal(path.normalize(copSpec.cwd),path.normalize(copilotRoot));
     assert.ok(copSpec.initial_prompt.includes("ted_workspace_analysis_save"));
     const copUuid=copSpec.session_id;
     fs.writeFileSync(path.join(copilotRoot,"expected-uuid"),copUuid);

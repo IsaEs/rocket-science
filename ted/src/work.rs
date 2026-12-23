@@ -239,6 +239,7 @@ pub(crate) fn next_id(prefix: &str, ids: impl Iterator<Item = String>) -> String
 
 pub struct Store {
     root: PathBuf,
+    pub(crate) session_root: Option<PathBuf>,
 }
 
 impl Store {
@@ -246,7 +247,16 @@ impl Store {
         let root = state_dir.join("work");
         Self {
             root: std::path::absolute(&root).unwrap_or(root),
+            session_root: None,
         }
+    }
+
+    /// Applies only when preparing a new interactive session, never when resuming.
+    pub fn with_session_root(mut self, path: &Path) -> Self {
+        if !path.as_os_str().is_empty() {
+            self.session_root = Some(path.to_path_buf());
+        }
+        self
     }
 
     pub fn dir(&self, key: &str) -> Result<PathBuf> {

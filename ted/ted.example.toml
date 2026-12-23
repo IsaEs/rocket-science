@@ -314,7 +314,8 @@ keep_builds = 10          # locally observed builds, not remote history
 # Use it from the UI ("Ajanı başlat" / "Terminalde aç", Ajanlar tab) or the CLI:
 #   ted agent run --config ted.toml <folder> [--terminal]
 #   ted review prepare ... --run     ted work prepare KEY --run [--terminal]
-# [agent]
+[agent]
+session_root = ""            # Optional absolute parent of repos and .worktrees; new CLI sessions only
 # command = ["copilot", "-p", "TASK.md dosyasındaki görevi uygula"]
 # Claude Code (uses your own gateway setup; sessions show in VS Code / `claude --resume`):
 # command = ["claude", "--session-id", "{session}", "-p", "TASK.md dosyasındaki görevi uygula"]

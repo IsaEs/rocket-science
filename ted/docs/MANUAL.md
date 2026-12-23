@@ -84,7 +84,7 @@ Windows'ta OS keyring ve kurumun OAuth Basic challenge desteği gereklidir.
 - [triage] jql, limit, rubric ve readiness dış ajan için Jira skorlamasını;
   [release_notes] key_pattern commit içinden Jira anahtarını belirler.
   [agent] command argüman dizisi, mode (background/terminal), name,
-  auto_run, terminal; [agent.ai] ile model ve token_env referansı.
+  auto_run, terminal; session_root (opsiyonel tam proje kökü, yalnız yeni interaktif Jira oturumları); [agent.ai] ile model ve token_env referansı.
   TED kendisi model çağırmaz. Çalıştırılan komut sizin yetkinizle çalışır.
 - [update] enabled, interval_hours, repo/base/proxy. Güvenilir release
   kaynağı kullanın; değişen sürüm otomatik kurulabilir.

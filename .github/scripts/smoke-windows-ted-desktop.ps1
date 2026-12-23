@@ -65,6 +65,9 @@ $binary = Join-Path $root $binaryName
 Copy-Item -LiteralPath $Exe -Destination $binary
 $config = Join-Path $root 'ted.toml'
 $state = Join-Path $root 'state'
+$sessionRoot = Join-Path $root 'copilot-analysis-workspace'
+New-Item -ItemType Directory -Path (Join-Path $sessionRoot '.worktrees') -Force | Out-Null
+$sessionRootToml = $sessionRoot.Replace('\', '/')
 $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
 $listener.Start()
 $port = $listener.LocalEndpoint.Port
@@ -98,6 +101,8 @@ directory = 'workflows'
 [daemon]
 port = $port
 state_dir = 'state'
+[agent]
+session_root = '$sessionRootToml'
 [worklog]
 auto_send = false
 notify = false

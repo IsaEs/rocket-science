@@ -756,7 +756,7 @@ function analysisPanel(key:string,work:WorkState["work"],reload:()=>void):HTMLEl
   const start=h("button",{type:"button",class:"primary",textContent:"Analizi başlat"});
   start.addEventListener("click",async()=>{start.disabled=true;try{const cwd=input.value.trim();await workspaceRequest({action:"analysis_start",key,provider:provider.value,...(cwd?{cwd}:{})});reload();}
     catch(e){showError(msg,e);start.disabled=false;}});
-  section.append(h("div",{class:"bar analysis-start"},provider,start,h("span",{class:"muted small",textContent:"Kayıtlı oturum dizini veya TED’in standart Jira iş klasörü otomatik kullanılır."})),
+  section.append(h("div",{class:"bar analysis-start"},provider,start,h("span",{class:"muted small",textContent:"Varsayılan: ayarlardaki ortak proje kökü; yoksa kayıtlı dizin veya Jira iş klasörü."})),
     h("details",{},h("summary",{textContent:"Farklı çalışma dizini seç (isteğe bağlı)"}),input,suggestions));
  }else {
    section.append(h("h4",{textContent:source.agent+" analiz oturumu"}),analysisPrompt(key,"analysis",source.agent),sessionCard(key,source,reload));
