@@ -805,14 +805,28 @@ function triageBlock(key) {
         s.escapes.length > 0 && h("ul", {}, ...s.escapes.map((m) => h("li", { textContent: m }))),
     ];
 }
+function jiraTitleLink(label, key, url) {
+    if (url) {
+        try {
+            const target = new URL(url);
+            if ((target.protocol === "https:" || target.protocol === "http:") && !target.username && !target.password && !target.search && !target.hash && target.pathname.endsWith("/browse/" + encodeURIComponent(key))) {
+                return h("a", { class: "jira-header-link", href: target.href, target: "_blank", rel: "noopener noreferrer", title: key + " · Jira’da aç", textContent: label });
+            }
+        }
+        catch { /* A missing/malformed self URL leaves safe plain text. */ }
+    }
+    return h("span", { textContent: label });
+}
 async function showDetail(panel, task, back) {
     // What the list already knows is shown immediately; Jira's full detail fills in below.
     const backLink = back ? h("button", { type: "button", textContent: `← ${back.key}` }) : null;
     backLink?.addEventListener("click", () => void showDetail(panel, back));
+    const keyHead = h("span", {}, jiraTitleLink(task.key, task.key, task.browse_url));
+    const titleHead = h("h2", {}, jiraTitleLink(task.summary, task.key, task.browse_url));
     const head = [
         ...(backLink ? [backLink] : []),
-        h("div", { class: "meta" }, h("span", { textContent: task.key }), h("span", { textContent: task.issue_type }), task.sprint && h("span", { class: "pill sprint-pill", textContent: sprintLine(task.sprint) })),
-        h("h2", { textContent: task.summary }),
+        h("div", { class: "meta" }, keyHead, h("span", { textContent: task.issue_type }), task.sprint && h("span", { class: "pill sprint-pill", textContent: sprintLine(task.sprint) })),
+        titleHead,
         h("div", { class: "meta" }, pill(task.status, task.status_category), task.priority && h("span", { textContent: `Öncelik: ${task.priority}` })),
     ];
     const devBox = h("div");
@@ -837,6 +851,10 @@ async function showDetail(panel, task, back) {
         const d = await api(`/issues/${encodeURIComponent(task.key)}`);
         if (selectedKey !== (back ?? task).key)
             return;
+        if (d.browse_url) {
+            keyHead.replaceChildren(jiraTitleLink(task.key, task.key, d.browse_url));
+            titleHead.replaceChildren(jiraTitleLink(task.summary, task.key, d.browse_url));
+        }
         const mine = new Set(task.children.map((c) => c.key));
         body.replaceChildren(...compact([
             h("div", { class: "meta" }, d.assignee && h("span", { textContent: `Atanan: ${d.assignee}` }), d.updated && h("span", { textContent: `Güncellendi: ${d.updated.slice(0, 16).replace("T", " ")}` })),
@@ -850,6 +868,7 @@ async function showDetail(panel, task, back) {
                     const open = () => {
                         const sub = {
                             key: s.key,
+                            browse_url: s.browse_url,
                             summary: s.summary ?? "",
                             status: s.status ?? "",
                             status_category: "",

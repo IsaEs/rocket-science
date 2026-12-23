@@ -58,6 +58,8 @@ pub fn sprint_from(value: &Value) -> Option<Sprint> {
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct MainTask {
     pub key: String,
+    /// Browser link derived from the Jira REST self URL, not a configured hostname guess.
+    pub browse_url: Option<String>,
     pub summary: String,
     pub status: String,
     pub status_category: String,
@@ -74,6 +76,7 @@ pub struct MainTask {
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Child {
     pub key: String,
+    pub browse_url: Option<String>,
     pub summary: String,
     pub status: String,
 }
@@ -82,9 +85,51 @@ fn text(value: &Value) -> String {
     value.as_str().unwrap_or_default().to_string()
 }
 
-fn task_from(key: &str, fields: &Value, sprint_field: &str) -> MainTask {
+/// Jira returns an absolute `self` REST URL. Keep the instance/context path,
+/// replace only the known issue endpoint, and reject credentials or unsafe schemes.
+fn browse_url(self_url: &Value, key: &str) -> Option<String> {
+    if !valid_issue_key(key) {
+        return None;
+    }
+    let mut url = tauri::Url::parse(self_url.as_str()?).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    let segments: Vec<_> = url.path_segments()?.collect();
+    if segments.len() < 5 {
+        return None;
+    }
+    let tail = &segments[segments.len() - 5..];
+    if tail[0] != "rest"
+        || tail[1] != "api"
+        || !matches!(tail[2], "2" | "3" | "latest")
+        || tail[3] != "issue"
+        || tail[4].is_empty()
+    {
+        return None;
+    }
+    url.path_segments_mut()
+        .ok()?
+        .pop()
+        .pop()
+        .pop()
+        .pop()
+        .pop()
+        .push("browse")
+        .push(key);
+    Some(url.into())
+}
+
+fn task_from(key: &str, fields: &Value, self_url: &Value, sprint_field: &str) -> MainTask {
     MainTask {
         key: key.to_string(),
+        browse_url: browse_url(self_url, key),
         summary: text(&fields["summary"]),
         status: text(&fields["status"]["name"]),
         status_category: text(&fields["status"]["statusCategory"]["key"]),
@@ -120,6 +165,9 @@ fn merge(task: &mut MainTask, full: MainTask) {
             *slot = value;
         }
     }
+    if task.browse_url.is_none() {
+        task.browse_url = full.browse_url;
+    }
     if task.sprint.is_none() {
         task.sprint = full.sprint;
     }
@@ -141,7 +189,12 @@ pub fn main_tasks(search: &Value, sprint_field: &str) -> Vec<MainTask> {
                 let index = match tasks.iter().position(|t| t.key == parent_key) {
                     Some(index) => index,
                     None => {
-                        tasks.push(task_from(parent_key, &parent["fields"], sprint_field));
+                        let mut task =
+                            task_from(parent_key, &parent["fields"], &parent["self"], sprint_field);
+                        if task.browse_url.is_none() {
+                            task.browse_url = browse_url(&issue["self"], parent_key);
+                        }
+                        tasks.push(task);
                         tasks.len() - 1
                     }
                 };
@@ -154,13 +207,17 @@ pub fn main_tasks(search: &Value, sprint_field: &str) -> Vec<MainTask> {
                 }
                 tasks[index].children.push(Child {
                     key: key.to_string(),
+                    browse_url: browse_url(&issue["self"], key),
                     summary: text(&fields["summary"]),
                     status: text(&fields["status"]["name"]),
                 });
             }
             None => match tasks.iter_mut().find(|t| t.key == key) {
-                Some(existing) => merge(existing, task_from(key, fields, sprint_field)),
-                None => tasks.push(task_from(key, fields, sprint_field)),
+                Some(existing) => merge(
+                    existing,
+                    task_from(key, fields, &issue["self"], sprint_field),
+                ),
+                None => tasks.push(task_from(key, fields, &issue["self"], sprint_field)),
             },
         }
     }
@@ -322,6 +379,7 @@ pub fn trim_detail(data: &Value) -> Value {
         .map(|s| {
             json!({
                 "key": s["key"],
+                "browse_url": s["key"].as_str().and_then(|key| browse_url(&s["self"], key).or_else(|| browse_url(&data["self"], key))),
                 "summary": s["fields"]["summary"],
                 "status": s["fields"]["status"]["name"],
             })
@@ -345,6 +403,7 @@ pub fn trim_detail(data: &Value) -> Value {
         .unwrap_or_default();
     json!({
         "key": data["key"],
+        "browse_url": data["key"].as_str().and_then(|key| browse_url(&data["self"], key)),
         "summary": fields["summary"],
         "status": fields["status"]["name"],
         "status_category": fields["status"]["statusCategory"]["key"],
@@ -370,6 +429,63 @@ pub fn trim_detail(data: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jira_browse_url_preserves_context_and_refuses_unsafe_urls() {
+        assert_eq!(
+            browse_url(
+                &json!("https://jira.example:8443/context/rest/api/2/issue/234"),
+                "DEMO-1"
+            )
+            .as_deref(),
+            Some("https://jira.example:8443/context/browse/DEMO-1")
+        );
+        assert_eq!(
+            browse_url(
+                &json!("https://jira.example/rest/api/3/issue/DEMO-1"),
+                "DEMO-1"
+            )
+            .as_deref(),
+            Some("https://jira.example/browse/DEMO-1")
+        );
+        for url in [
+            "javascript:alert(1)",
+            "https://secret:pw@jira.example/rest/api/2/issue/123",
+            "https://jira.example/rest/api/2/issue/123?token=secret",
+            "https://jira.example/wrong/route",
+            "https://jira.example/rest/api/2/issue/123/extra",
+        ] {
+            assert!(browse_url(&json!(url), "DEMO-1").is_none());
+        }
+        assert!(
+            browse_url(
+                &json!("https://jira.example/rest/api/2/issue/123"),
+                "../bad"
+            )
+            .is_none()
+        );
+        let search = json!({"issues":[{"key":"DEMO-2","self":"https://jira.example/context/rest/api/2/issue/234","fields":{"issuetype":{"subtask":true},"parent":{"key":"DEMO-1","fields":{"summary":"Parent"}}}}]});
+        let tasks = main_tasks(&search, "");
+        assert_eq!(
+            tasks[0].browse_url.as_deref(),
+            Some("https://jira.example/context/browse/DEMO-1")
+        );
+        assert_eq!(
+            tasks[0].children[0].browse_url.as_deref(),
+            Some("https://jira.example/context/browse/DEMO-2")
+        );
+        let detail = trim_detail(
+            &json!({"key":"DEMO-1","self":"https://jira.example/context/rest/api/2/issue/123","fields":{"subtasks":[{"key":"DEMO-2","fields":{}}]}}),
+        );
+        assert_eq!(
+            detail["browse_url"],
+            "https://jira.example/context/browse/DEMO-1"
+        );
+        assert_eq!(
+            detail["subtasks"][0]["browse_url"],
+            "https://jira.example/context/browse/DEMO-2"
+        );
+    }
 
     #[test]
     fn subtasks_fold_into_their_parent_and_order_is_kept() {

@@ -502,3 +502,7 @@ header nav .tab {flex-shrink:0;white-space:nowrap;}
 .handoff-check{display:flex;align-items:flex-start;gap:8px;margin:8px 0}
 .handoff-check input{flex:none;margin-top:3px}
 .handoff-check span{min-width:0}
+
+/* Jira title links stay visually aligned with detail headers. */
+.jira-header-link{color:inherit;text-decoration:underline;text-underline-offset:3px;text-decoration-color:var(--line)}
+.jira-header-link:hover,.jira-header-link:focus-visible{color:var(--accent);text-decoration-color:currentColor}
