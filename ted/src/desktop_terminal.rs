@@ -654,21 +654,52 @@ pub fn terminal_snapshot(
     })
 }
 
+#[derive(Serialize)]
+pub struct StartOutcome {
+    /// True only when the native host created a new PTY for this exact UUID.
+    started: bool,
+    selection: Selection,
+}
+
 #[tauri::command]
-pub fn terminal_start(
+pub async fn terminal_start(
     window: Webview,
     host: State<'_, TerminalHost>,
     session_id: String,
     cols: u16,
     rows: u16,
-) -> Result<(), String> {
+) -> Result<StartOutcome, String> {
     ensure_window(&window)?;
-    let mut inner = lock(&host)?;
+    let host = host.inner().clone();
+    // ConPTY/native CLI startup can block. Keep it off the WebView event thread.
+    tauri::async_runtime::spawn_blocking(move || start_terminal(&host, session_id, cols, rows))
+        .await
+        .map_err(|e| format!("Terminal başlatma işlemi tamamlanamadı: {e}"))?
+}
+
+fn start_terminal(
+    host: &TerminalHost,
+    session_id: String,
+    cols: u16,
+    rows: u16,
+) -> Result<StartOutcome, String> {
+    let mut inner = lock(host)?;
     let selection = inner
         .pending
         .clone()
         .filter(|p| p.session_id == session_id)
         .ok_or("Önce Jira veya PR inceleme görevinden bir CLI oturumu seçin.")?;
+    // The process may have exited before the JavaScript output poll notices.
+    // Native process state, not an old DOM tab, decides whether to reuse it.
+    if let Some(tab) = inner.tabs.get_mut(&session_id)
+        && tab.exit_code.is_none()
+    {
+        tab.exit_code = tab
+            .child
+            .try_wait()
+            .map_err(|e| e.to_string())?
+            .map(|s| s.exit_code());
+    }
     if let Some(tab) = inner.tabs.get(&session_id)
         && tab.exit_code.is_none()
     {
@@ -679,8 +710,12 @@ pub fn terminal_start(
         {
             return Err("UUID başka bir görevde açık; özgün terminal korunuyor.".into());
         }
+        let selection = tab.selection.clone();
         inner.pending = None;
-        return Ok(());
+        return Ok(StartOutcome {
+            started: false,
+            selection,
+        });
     }
     if inner.tabs.len() >= MAX_SESSIONS && !inner.tabs.contains_key(&session_id) {
         return Err("En fazla sekiz terminal; önce birini kapatın.".into());
@@ -742,7 +777,7 @@ pub fn terminal_start(
     command.args(args);
     command.cwd(&selection.cwd);
     command.env("TERM", "xterm-256color");
-    let terminal = Terminal::spawn(selection, command, cols, rows).map_err(error)?;
+    let terminal = Terminal::spawn(selection.clone(), command, cols, rows).map_err(error)?;
     if let Some(old) = inner.tabs.insert(session_id, terminal) {
         thread::spawn(move || drop(old));
     }
@@ -760,7 +795,10 @@ pub fn terminal_start(
             "CLI süreci açıldı, ancak oturum kaydı güncellenemedi: {e:#}"
         ));
     }
-    Ok(())
+    Ok(StartOutcome {
+        started: true,
+        selection,
+    })
 }
 
 #[tauri::command]

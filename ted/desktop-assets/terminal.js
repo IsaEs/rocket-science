@@ -13,7 +13,7 @@ function terminalTheme(){
      brightBlack:"#656d76",brightRed:"#a40e26",brightGreen:"#1a7f37",brightYellow:"#7d4e00",brightBlue:"#0550ae",brightMagenta:"#6639ba",brightCyan:"#1b7c83",brightWhite:"#24292f"};
 }
 darkTheme.addEventListener("change",()=>{for(const t of tabs.values())t.term.options.theme=terminalTheme();});
-let active = null, pending = null, polling = false, rendering = false;
+let active = null, pending = null, polling = false, rendering = false, starting = false;
 let maximized=false, detached=false, transitioning=false;
 function message(text){$("message").textContent=String(text);}
 function updateReviewGuide(){
@@ -44,7 +44,7 @@ function show(id){
   }
 }
 function resize(t){
-  if(t.exited)return;
+  if(t.exited||starting)return;
   invoke("terminal_resize",{sessionId:t.id,cols:t.term.cols,rows:t.term.rows}).catch(e=>message(e));
 }
 function addTab(selection){
@@ -57,7 +57,7 @@ function addTab(selection){
   const t={id,selection,pane,button,term,fit,exited:false,send:Promise.resolve()};
   // Never interpret terminal output as HTML, never register a URL-opening handler.
   term.onData(data=>{
-    if(t.exited)return;
+    if(t.exited||starting)return;
     t.send=t.send.then(()=>invoke("terminal_write",{sessionId:id,data})).catch(e=>message(e));
   });
   term.onResize(()=>{if(active===id)resize(t);});
@@ -69,9 +69,10 @@ function removeTab(id){
   if(active===id)show(tabs.keys().next().value||null);
 }
 async function snapshot(){
-  if(rendering)return;rendering=true;
+  if(rendering||starting)return;rendering=true;
   try{
     const s=await invoke("terminal_snapshot");
+    if(starting)return;
     pending=s.pending;
     maximized=!!s.dock?.maximized;
     detached=!!s.dock?.detached;
@@ -104,14 +105,16 @@ async function snapshot(){
   }catch(e){message(e);}finally{rendering=false;}
 }
 async function poll(){
-  if(polling)return;polling=true;
+  if(polling||starting)return;polling=true;
   try{
     for(const [id,t] of tabs){
-      if(t.exited)continue;
+      if(t.exited||starting)continue;
       const out=await invoke("terminal_read",{sessionId:id});
+      // Ignore a late read from an earlier PTY of the same UUID.
+      if(starting||tabs.get(id)!==t)continue;
       if(out.dropped_bytes){t.term.reset();t.term.writeln("[TED · Arka plan çıktısının "+out.dropped_bytes+" baytı bellek sınırını aştı. Oturum geçmişi korunuyor.]");}
       if(out.bytes.length)await new Promise(resolve=>t.term.write(Uint8Array.from(out.bytes),resolve));
-      if(out.exit_code!==null&&out.bytes.length===0){
+      if(!starting&&tabs.get(id)===t&&out.exit_code!==null&&out.bytes.length===0){
         t.exited=true;t.button.textContent=t.selection.key+" · Bitti";
         t.term.writeln("\r\n[CLI kapandı · çıkış "+out.exit_code+". Oturum kaydı korunuyor.]");
         if(active===id)message("CLI kapandı. Aynı görev üzerinden yeniden devam edebilirsin.");
@@ -120,29 +123,43 @@ async function poll(){
   }catch(e){message(e);}finally{polling=false;}
 }
 $("start").addEventListener("click",async()=>{
-  if(!pending)return;const s=pending;const button=$("start");button.disabled=true;
+  if(starting)return;
+  if(!pending){message("Oturum seçilmedi. Jira işinden tekrar seçin.");return;}
+  const s=pending,button=$("start"),provider=s.program==="copilot"?"Copilot":"Claude";
+  starting=true;button.disabled=true;button.setAttribute("aria-busy","true");$("close").disabled=true;button.textContent=provider+" açılıyor…";
+  message(s.key+" · "+provider+" başlatılıyor. Mevcut oturum ID korunuyor.");
+  const slow=setTimeout(()=>message(provider+" henüz yanıt vermedi. Başlatma sürüyor; ikinci süreç açılmayacak."),8000);
   try{
-    let t=tabs.get(s.session_id);
-    if(t?.exited){
-      await invoke("terminal_close",{sessionId:s.session_id});
-      removeTab(s.session_id);t=null;
-    }
-    await invoke("terminal_start",{sessionId:s.session_id,cols:t?.term.cols||100,rows:t?.term.rows||30});
-    if(!t)t=addTab(s);
+    const old=tabs.get(s.session_id);
+    const result=await invoke("terminal_start",{sessionId:s.session_id,cols:old?.term.cols||100,rows:old?.term.rows||30});
+    // Only the native host can tell whether an existing process was reused.
+    // Never close an old tab first: a late exit notification could kill the new PTY.
+    if(result.started&&old)removeTab(s.session_id);
+    const t=addTab(result.selection);
+    t.exited=false;
+    t.button.textContent=t.selection.key+" · "+provider;
+    pending=null;
+    $("pending").hidden=true;
     show(s.session_id);
-    message(s.key+" · Bağlı");await snapshot();
-  }catch(e){message(e);await snapshot();}finally{button.disabled=false;}
+    message(s.key+" · "+provider+" terminali "+(result.started?"açıldı":"zaten açık; seçildi")+".");
+  }catch(e){message(provider+" açılamadı: "+String(e)+" — kayıt korunuyor.");}
+  finally{
+    clearTimeout(slow);starting=false;button.disabled=false;button.removeAttribute("aria-busy");$("close").disabled=!active;
+    await snapshot();
+    if(active&&tabs.has(active))resize(tabs.get(active));
+  }
 });
 $("close").addEventListener("click",async()=>{
-  const id=active;if(!id)return;
+  const id=active;if(starting||!id)return;
   if(!confirm("Önce /exit ile normal çıkış yapabilirsiniz. Bu işlem çalışan Claude sürecini durdurur; kayıtları silmez. Devam edilsin mi?"))return;
   try{await invoke("terminal_close",{sessionId:id});removeTab(id);message("Terminal kapandı; kayıt korunuyor.");}catch(e){message(e);}
 });
 async function dock(action,height){
+  if(starting){message("Terminal başlatılıyor; işlem tamamlanınca paneli düzenleyebilirsin.");return;}
   try{await invoke("terminal_dock",{action,height});await snapshot();}catch(e){message(e);}
 }
 $("detach").addEventListener("click",()=>{
-  if(transitioning)return;
+  if(transitioning||starting)return;
   $("detach").disabled=true;
   void dock(detached?"redock":"detach");
 });

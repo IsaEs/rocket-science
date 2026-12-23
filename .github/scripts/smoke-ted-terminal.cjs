@@ -206,6 +206,17 @@ async function connect(target) {
     await wait(()=>fs.existsSync(path.join(root,"claude-fixture-proof")),"actual ConPTY stdin and exact resume cwd");
     assert.equal(fs.readFileSync(path.join(root,"claude-fixture-proof"),"utf8"),"exact-resume-cwd-and-input");
     await wait(()=>terminal.eval("document.getElementById('tabs')?.innerText.split('Bitti').length===3"),"both session exits shown");
+    // Resume the exact Claude UUID while its exited terminal is still in TED.
+    // No manual tab-close or new provider session is necessary.
+    fs.unlinkSync(path.join(root,"claude-fixture-proof"));
+    await main.eval("location.href="+JSON.stringify(origin+"/__ted_terminal?key=DEMO-1&id="+encodeURIComponent(id))+"; true");
+    await wait(()=>terminal.eval("!document.getElementById('pending').hidden && document.getElementById('issue').textContent.includes('DEMO-1')"),"existing Claude session selected again");
+    await terminal.eval("document.getElementById('start').click();true");
+    await wait(()=>terminal.eval("document.querySelector('.pane:not([hidden]) .xterm-rows')?.innerText.includes('TED_CLAUDE_READY')"),"resumed Claude PTY ready");
+    await terminal.eval("window.__TAURI__.core.invoke('terminal_write',{sessionId:"+JSON.stringify(uuid)+",data:'ping\\r'})");
+    await wait(()=>fs.existsSync(path.join(root,"claude-fixture-proof")),"repeat exact Claude resume cwd");
+    assert.equal(fs.readFileSync(path.join(root,"claude-fixture-proof"),"utf8"),"exact-resume-cwd-and-input");
+    await wait(()=>terminal.eval("document.getElementById('tabs')?.innerText.split('Bitti').length===3"),"both session exits shown again");
     await terminal.eval("window.__TAURI__.core.invoke('terminal_close',{sessionId:"+JSON.stringify(uuid)+"})");
     await terminal.eval("window.__TAURI__.core.invoke('terminal_close',{sessionId:"+JSON.stringify(uuid2)+"})");
     const state=await terminal.eval("window.__TAURI__.core.invoke('terminal_snapshot')");
