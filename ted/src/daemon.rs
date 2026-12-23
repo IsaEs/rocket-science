@@ -495,6 +495,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/config/validate", post(validate_config))
         .route("/config/fields", post(config_fields))
         .route("/config/apply", post(config_apply))
+        .route(
+            "/config/claude-mcp",
+            get(claude_mcp_preview).post(claude_mcp_apply),
+        )
         .route("/support/bundle", post(support_bundle))
         .route("/deploy", get(deploy_state))
         .route("/deploy/refresh", post(deploy_refresh))
@@ -695,6 +699,31 @@ async fn local_doctor(State(app): State<Arc<App>>) -> Response {
 
 async fn doctor_connections(State(app): State<Arc<App>>) -> Response {
     Json(crate::doctor::connections(&app.config, &app.radar_cwd).await).into_response()
+}
+
+async fn claude_mcp_preview(State(app): State<Arc<App>>) -> Response {
+    match crate::claude_mcp_setup::preview(&app.config, &app.config_path, &app.radar_cwd) {
+        Ok(result) => Json(result).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+async fn claude_mcp_apply(
+    State(app): State<Arc<App>>,
+    Json(request): Json<crate::claude_mcp_setup::ApplyRequest>,
+) -> Response {
+    match crate::claude_mcp_setup::apply(
+        &app.config,
+        &app.config_path,
+        &app.radar_cwd,
+        &app.state_dir,
+        request,
+    )
+    .await
+    {
+        Ok(result) => Json(result).into_response(),
+        Err(err) => failure(err),
+    }
 }
 
 async fn get_config(State(app): State<Arc<App>>) -> Response {

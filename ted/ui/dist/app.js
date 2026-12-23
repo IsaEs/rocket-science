@@ -4904,6 +4904,64 @@ function doctorPanel() {
     void refresh();
     return section;
 }
+function claudeMcpPanel() {
+    const box = h("section", { class: "card claude-mcp-setup", ariaLabel: "Claude Code MCP kurulumu" });
+    const rows = h("div", { class: "claude-mcp-rows" }), status = h("p", { class: "muted small", role: "status" });
+    const check = h("button", { type: "button", textContent: "MCP kayıtlarını denetle" });
+    const apply = h("button", { type: "button", class: "primary", textContent: "Eksik MCP’leri yapılandır", disabled: true });
+    let current = null;
+    const labels = { missing: "Eksik", configured: "Yapılandırılmış", conflict: "Mevcut kayıt korunuyor", unavailable: "Hazır değil" };
+    function draw(preview) {
+        current = preview;
+        apply.disabled = !preview.can_apply;
+        rows.replaceChildren(...compact([
+            h("p", { class: "muted small session-path", textContent: "Claude Code: " + (preview.claude || "Native program bulunamadı") }),
+            preview.blocker ? h("p", { class: "error", textContent: preview.blocker }) : null,
+            ...preview.rows.map(row => h("article", { class: "claude-mcp-row" }, h("div", { class: "session-head" }, h("strong", { textContent: row.name.toUpperCase() }), pill(labels[row.status], row.status === "configured" ? "done" : row.status === "conflict" ? "indeterminate" : "")), h("p", { class: "small", textContent: row.detail }), row.config_hint ? h("p", { class: "muted small session-path", textContent: "Araç ayar yolu: " + row.config_hint }) : null, row.spec ? h("details", {}, h("summary", { textContent: "Önerilen sabit komut ve argümanlar" }), h("pre", { class: "claude-mcp-spec", textContent: JSON.stringify(row.spec, null, 2) })) : null)),
+        ]));
+    }
+    check.addEventListener("click", async () => {
+        current = null;
+        apply.disabled = true;
+        check.disabled = true;
+        status.textContent = "Yalnız TED/Radar/Pist kayıtları okunuyor…";
+        try {
+            draw(await api("/config/claude-mcp"));
+            status.textContent = "Yerel yapılandırma okundu. Sunucular başlatılmadı; bağlantı denetlenmedi.";
+        }
+        catch (e) {
+            showError(status, e);
+        }
+        finally {
+            check.disabled = false;
+        }
+    });
+    apply.addEventListener("click", async () => {
+        const plan = current;
+        if (!plan?.can_apply)
+            return;
+        const names = plan.rows.filter(r => r.status === "missing").map(r => r.name.toUpperCase()).join(", ");
+        if (!confirm(names + " eksik MCP kayıtları yalnız Claude Code kullanıcı kapsamına eklensin mi? Farklı veya proje kayıtları değiştirilmez."))
+            return;
+        apply.disabled = check.disabled = true;
+        status.textContent = "Claude Code kullanıcı kayıtları ekleniyor…";
+        try {
+            const result = await api("/config/claude-mcp", { method: "POST", body: JSON.stringify({ preview_id: plan.preview_id, confirmed: true }) });
+            draw(result.preview);
+            status.textContent = (result.added.length ? "Eklenen: " + result.added.join(", ") + ". " : "Yeni kayıt eklenmedi. ") + (result.issues.length ? result.issues.join(" ") : "Yapılandırma doğrulandı.") + " Yeni Claude oturumu aç veya mevcut oturumu normal şekilde yeniden aç. Bağlantı/model kontrolü yapılmadı.";
+        }
+        catch (e) {
+            current = null;
+            apply.disabled = true;
+            showError(status, e);
+        }
+        finally {
+            check.disabled = false;
+        }
+    });
+    box.append(h("h2", { textContent: "Claude Code · MCP kurulumu" }), h("p", { textContent: "TED, Radar ve Pist’in yerel STDIO araçlarını Claude Code’a ekle. Yalnız kullanıcı kapsamına, eksik sabit kayıtlar eklenir; diğer sunucular ve kurum/proje ayarları korunur." }), h("p", { class: "muted small", textContent: "Çalışan TED’in kaydedilmiş ayar yolu ve çalışma dizini kullanılır. Token/parola kopyalanmaz; sunucular başlatılmaz. Kullanıcı kapsamındaki araçlar yeni Claude oturumlarında görünür." }), h("div", { class: "bar" }, check, apply), rows, status);
+    return box;
+}
 async function renderConfig() {
     view.replaceChildren(h("p", { class: "muted", textContent: "Yükleniyor…" }));
     let file;
@@ -5147,7 +5205,7 @@ async function renderConfig() {
     });
     editor.addEventListener("input", () => say(editor.value === saved ? "" : "Kaydedilmemiş değişiklik var."));
     const hint = h("p", { class: "muted small", textContent: "Yorumlar korunur. Kaydetmeden önce dosya doğrulanır; geçersizse yazılmaz. Önceki hâl config-backups/ klasörüne yedeklenir (son 10). Ctrl+S kaydeder." });
-    view.replaceChildren(h("div", { class: "bar" }, h("strong", { textContent: "ted.toml" }), modeBar, h("span", { class: "muted small", textContent: file.path }), h("span", { class: "grow" }), jump, check, save, saveRestart, reload, support), msg, formIntro, formBar, formBox, guide, editor, hint, doctorPanel());
+    view.replaceChildren(h("div", { class: "bar" }, h("strong", { textContent: "ted.toml" }), modeBar, h("span", { class: "muted small", textContent: file.path }), h("span", { class: "grow" }), jump, check, save, saveRestart, reload, support), msg, claudeMcpPanel(), formIntro, formBar, formBox, guide, editor, hint, doctorPanel());
     const lastMode = localStorage.getItem("ted.config.mode");
     setMode(lastMode === "file" || lastMode === "guide" ? lastMode : "form");
 }

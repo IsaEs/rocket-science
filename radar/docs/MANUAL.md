@@ -175,3 +175,6 @@ Her araç için gerçek read/write sınıfı capabilities çıktısında bulunur
   alanlarını ve exit code'u kontrol edin; eksik veriyle karar vermeyin.
 - doctor token değerini göstermez, ancak işe özel log ve JSON çıktılarında
   hassas veri olabilir. Dışarı paylaşmadan önce inceleyin.
+
+### MCP çalışma dizini
+`radar mcp --cwd "C:/work/tools"` mevcut mutlak çalışma dizinini sabitler. Bu dizindeki settings.json önceliklidir; yoksa olağan kullanıcı ayar yolu kullanılır. Sunucu yalnız STDIO olarak çalışır; --cwd verilmezse eski davranış değişmez.

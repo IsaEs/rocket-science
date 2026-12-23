@@ -68,6 +68,30 @@ Windows aynı config ile MCP: `ted.exe mcp --config ted.toml --cwd .`.
 Radar'ın diğer MCP araçları korunur; kalan eski TED ekranlarının MCP adaptasyonu
 aşamalı genişletilir.
 
+**Claude MCP kurulumu.** Ayarlar → Claude Code · MCP kurulumu → MCP kayıtlarını
+denetle. TED, Radar ve Pist'in kendi yerel native executable yollarını, sabit STDIO
+argümanlarını ve kullanılacak ayar/dizinleri gösterir. Eksik kullanıcı kapsamı
+kayıtlarını inceleyip `Eksik MCP’leri yapılandır` ile açıkça onayla. TED yalnız
+`claude mcp add --scope user --transport stdio NAME -- PROGRAM ARGS` üzerinden
+eksik kayıtları ekler ve beklenen kaydı yerelde doğrular; hiçbir MCP sunucusunu
+başlatmaz veya sağlık/bağlantı kontrolü yapmaz. Farklı aynı adlı kayıtlar, tespit
+edilen geçerli yerel/proje kayıtları ve diğer sunucular silinmez/değişmez.
+Gösterilen `PIST_HOME` yalnız Pist MCP sürecine sabitlenen mevcut ayar yoludur;
+sistem/kullanıcı ortam değişkeni değiştirilmez. Radar `mcp --cwd` ile TED'in
+özgün Radar ayar kapsamını kullanır. TED kendi mutlak `--config` ve `--cwd`
+yoluyla başlar. Token veya parola config'e kopyalanmaz. Kullanıcı kapsamı
+kişisel tüm projelerde kullanılabilir; proje/kurum politikası üstün gelebilir.
+Özel `CLAUDE_CONFIG_DIR`, yönetilen özel MCP dosyası veya okunamayan/çakışan
+kayıt varsa otomatik ekleme kapalı/ilgili kayıt atlanır. Yeni Claude oturumu aç
+veya normal şekilde yeniden başlat. Ayar kaydı doğrulaması, canlı bağlantı
+başarısı anlamına gelmez. Claude Code native kurulumu ve Windows'ta `claude.exe`
+gereklidir; shell, .cmd, npm paket indirme veya serbest komut çalıştırma yoktur.
+TED CLI: `ted claude-mcp --config ted.toml --cwd . preview`, ardından dönen
+`preview_id` ile `ted claude-mcp --config ted.toml --cwd . configure --preview-id <id> --approve`.
+MCP üzerinden aynı iki sabit araç `ted_claude_mcp_preview` ve
+`ted_claude_mcp_configure(preview_id,confirmed)` bulunur; açık kullanıcı onayı
+zorunludur. Kaynak: [Claude Code MCP kurulumu](https://code.claude.com/docs/en/mcp).
+
 **Çalışma kokpiti.** Günüm, İşler, Servisler ve Ayarlar üst gezinmesi;
 bütün eski ekranlar alt gezinmede kalır. Günüm'de üç manuel odak işi, son sekiz
 Jira oturumu ve deploy önbelleği, isteğe bağlı review/build kontrolü vardır. Açılışta spekülatif Jira/PR/canlı sürüm ve

@@ -519,3 +519,12 @@ header nav .tab {flex-shrink:0;white-space:nowrap;}
 .analysis-fields label span{font-weight:600;font-size:.9em}
 .analysis-draft,.analysis-review,.analysis-review-summary,.analysis-prompt{margin:10px 0;padding:8px;border:1px solid var(--line);border-radius:6px;min-width:0}
 .analysis-questions[hidden],.analysis-prompt textarea[hidden]{display:none}
+
+/* Local Claude MCP setup: capability status, no unrelated config output. */
+.claude-mcp-setup{min-width:0;overflow-wrap:anywhere;margin:10px 0 14px}
+.claude-mcp-setup h2{font-size:16px;margin:0 0 6px}
+.claude-mcp-rows{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));gap:8px;margin:8px 0}
+.claude-mcp-rows>p{grid-column:1/-1;margin:0}
+.claude-mcp-row{border:1px solid var(--line);border-radius:6px;padding:10px;min-width:0;background:var(--bg)}
+.claude-mcp-row p{margin:5px 0;overflow-wrap:anywhere}
+.claude-mcp-spec{white-space:pre-wrap;overflow-wrap:anywhere;max-width:100%;padding:8px;background:var(--soft);border-radius:6px}

@@ -2,6 +2,7 @@ pub mod agent_run;
 pub mod analysis_work;
 pub mod analyzer;
 pub mod background_process;
+pub mod claude_mcp_setup;
 pub mod compare;
 pub mod config;
 pub mod config_edit;

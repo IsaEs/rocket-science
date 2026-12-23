@@ -147,6 +147,8 @@ fn tools() -> Vec<Value> {
     );
     entries.extend(workspace_tools());
     entries.extend(review_session_tools());
+    entries.push(json!({"name":"ted_claude_mcp_preview","description":"Preview only the three fixed local TED/Radar/Pist Claude Code user-scope MCP registrations. No server health checks, model calls or other config entries returned.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}));
+    entries.push(json!({"name":"ted_claude_mcp_configure","description":"Only after the user reviews the exact preview and explicitly authorizes: add missing fixed TED/Radar/Pist user-scope registrations using native Claude Code CLI. Never overwrite or remove any entry; does not start MCP servers. User must reopen Claude to use them.","inputSchema":{"type":"object","properties":{"preview_id":string(),"confirmed":flag()},"required":["preview_id","confirmed"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":false}}));
     entries
 }
 fn review_session_tools() -> Vec<Value> {
@@ -398,7 +400,13 @@ fn decode(name: &str, mut args: Value) -> Result<ConfluenceRequest> {
     );
     Ok(serde_json::from_value(args)?)
 }
-async fn handle(line: &str, config: &TedConfig, cwd: &Path, state_dir: &Path) -> Option<Value> {
+async fn handle(
+    line: &str,
+    config: &TedConfig,
+    config_path: &Path,
+    cwd: &Path,
+    state_dir: &Path,
+) -> Option<Value> {
     let req: Value = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(_) => {
@@ -423,6 +431,30 @@ async fn handle(line: &str, config: &TedConfig, cwd: &Path, state_dir: &Path) ->
             let result = async {
                 if name.starts_with("ted_review_session_") {
                     return review_session_call(name, args, state_dir);
+                }
+                if name == "ted_claude_mcp_preview" {
+                    if args.as_object().is_none_or(|a| !a.is_empty()) {
+                        bail!("Önizleme herhangi bir argüman kabul etmez");
+                    }
+                    return Ok(serde_json::to_value(crate::claude_mcp_setup::preview(
+                        config,
+                        config_path,
+                        cwd,
+                    )?)?);
+                }
+                if name == "ted_claude_mcp_configure" {
+                    let request: crate::claude_mcp_setup::ApplyRequest =
+                        serde_json::from_value(args)?;
+                    return Ok(serde_json::to_value(
+                        crate::claude_mcp_setup::apply(
+                            config,
+                            config_path,
+                            cwd,
+                            state_dir,
+                            request,
+                        )
+                        .await?,
+                    )?);
                 }
                 if name.starts_with("ted_workspace_") {
                     return crate::workspace::execute(
@@ -457,11 +489,16 @@ async fn handle(line: &str, config: &TedConfig, cwd: &Path, state_dir: &Path) ->
     };
     Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
 }
-pub async fn run(config: &TedConfig, cwd: &Path, state_dir: &Path) -> Result<()> {
+pub async fn run(
+    config: &TedConfig,
+    config_path: &Path,
+    cwd: &Path,
+    state_dir: &Path,
+) -> Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut out = tokio::io::stdout();
     while let Some(line) = lines.next_line().await? {
-        if let Some(response) = handle(&line, config, cwd, state_dir).await {
+        if let Some(response) = handle(&line, config, config_path, cwd, state_dir).await {
             let mut bytes = serde_json::to_vec(&response)?;
             bytes.push(b'\n');
             out.write_all(&bytes).await?;
@@ -519,6 +556,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn setup_rpc_rejects_unreviewed_mutation_and_unexpected_arguments_before_config_access() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path();
+        let config: TedConfig = toml::from_str(include_str!("../ted.example.toml")).unwrap();
+        for (name, args) in [
+            ("ted_claude_mcp_preview", json!({"command":"arbitrary"})),
+            (
+                "ted_claude_mcp_configure",
+                json!({"preview_id":"fake","confirmed":false}),
+            ),
+            (
+                "ted_claude_mcp_configure",
+                json!({"preview_id":"fake","confirmed":true,"program":"arbitrary"}),
+            ),
+        ] {
+            let request=json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}}).to_string();
+            let r = Box::pin(handle(&request, &config, dir, dir, dir))
+                .await
+                .unwrap();
+            assert_eq!(r["result"]["isError"], true);
+        }
+        // No setup lock or real profile should be accessed under invalid/denied requests.
+        assert!(!dir.join("claude-mcp-setup.lock").exists());
+    }
+
+    #[tokio::test]
     async fn analysis_json_rpc_stages_current_revision_without_jira() {
         let state = tempfile::tempdir().unwrap();
         let dir = state.path();
@@ -529,7 +592,12 @@ mod tests {
         let invoke = |name: &str, args: Value| {
             let request = call(name, args);
             let config = &config;
-            async move { Box::pin(handle(&request, config, dir, dir)).await.unwrap()["result"].clone() }
+            async move {
+                Box::pin(handle(&request, config, dir, dir, dir))
+                    .await
+                    .unwrap()["result"]
+                    .clone()
+            }
         };
         let data = |v: &Value| {
             serde_json::from_str::<Value>(v["content"][0]["text"].as_str().unwrap()).unwrap()
@@ -605,7 +673,12 @@ mod tests {
         let invoke = |name: &str, args: Value| {
             let request = call(name, args);
             let config = &config;
-            async move { handle(&request, config, dir, dir).await.unwrap()["result"].clone() }
+            async move {
+                Box::pin(handle(&request, config, dir, dir, dir))
+                    .await
+                    .unwrap()["result"]
+                    .clone()
+            }
         };
         let payload = |v: &Value| {
             serde_json::from_str::<Value>(v["content"][0]["text"].as_str().unwrap()).unwrap()
@@ -655,7 +728,7 @@ mod tests {
     }
     #[test]
     fn tools_are_typed_and_not_overridable() {
-        assert_eq!(tools().len(), 45);
+        assert_eq!(tools().len(), 47);
         assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());
         assert!(
             decode_workspace(
