@@ -53,7 +53,7 @@ pub struct DeployConfig {
     pub version_commit_pattern: String,
     /// How the deployed source commit is established.
     pub commit_source: CommitSource,
-    /// Jenkins base URL as used by radar; only exact numbered builds under it are accepted.
+    /// Optional legacy Jenkins base restriction. Empty uses Radar’s active profile.
     pub jenkins_base_url: String,
     /// Backoff for unsuccessful Jenkins evidence reads, per exact build.
     pub jenkins_retry_seconds: u64,
@@ -195,9 +195,14 @@ impl DeployConfig {
             if !(600..=86400).contains(&self.jenkins_retry_seconds) {
                 bail!("deploy.jenkins_retry_seconds must be 600..86400");
             }
-            if self.build_url_field.is_empty() || !valid_jenkins_base(&self.jenkins_base_url) {
+            if self.build_url_field.is_empty() {
                 bail!(
-                    "deploy jenkins_tag requires build_url_field and a valid jenkins_base_url (http[s] URL)"
+                    "deploy jenkins_tag: build_url_field boş. Jira Jenkins build bağlantısının alan ID'sini girin."
+                );
+            }
+            if !self.jenkins_base_url.is_empty() && !valid_jenkins_base(&self.jenkins_base_url) {
+                bail!(
+                    "deploy jenkins_tag: jenkins_base_url geçersiz. Otomatik Radar ayarı için boş bırakın."
                 );
             }
         }
@@ -908,6 +913,16 @@ pub async fn refresh(
         ..State::default()
     };
     let mut events = Vec::new();
+    // Resolve once per scan from the configured Radar profile, not from a
+    // Jira-provided host. A missing/invalid endpoint fails closed before reads.
+    let mut resolved = cfg.clone();
+    if cfg.commit_source == CommitSource::JenkinsTag && cfg.jenkins_base_url.is_empty() {
+        match radar.jenkins_endpoint().await {
+            Ok(base) if valid_jenkins_base(&base) => resolved.jenkins_base_url = base,
+            _ => state.errors.push("Radar aktif profilinde Jenkins ana adresi doğrulanamadı; Jenkins sorgusu yapılmadı.".into()),
+        }
+    }
+    let cfg = &resolved;
     let fields = cfg.fields();
     // Temporary per-refresh cache: a shared successful build's console is read
     // once even when multiple tasks/environments refer to it. Never persisted.

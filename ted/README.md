@@ -68,7 +68,7 @@ Windows aynı config ile MCP: `ted.exe mcp --config ted.toml --cwd .`.
 Radar'ın diğer MCP araçları korunur; kalan eski TED ekranlarının MCP adaptasyonu
 aşamalı genişletilir.
 
-**Claude MCP kurulumu.** Ayarlar → Claude Code · MCP kurulumu → MCP kayıtlarını
+**Claude MCP kurulumu.** Ayarlar → Claude CLI · MCP kurulumu → MCP kayıtlarını
 denetle. TED, Radar ve Pist'in kendi yerel native executable yollarını, sabit STDIO
 argümanlarını ve kullanılacak ayar/dizinleri gösterir. Eksik kullanıcı kapsamı
 kayıtlarını inceleyip `Eksik MCP’leri yapılandır` ile açıkça onayla. TED yalnız
@@ -84,8 +84,7 @@ kişisel tüm projelerde kullanılabilir; proje/kurum politikası üstün gelebi
 Özel `CLAUDE_CONFIG_DIR`, yönetilen özel MCP dosyası veya okunamayan/çakışan
 kayıt varsa otomatik ekleme kapalı/ilgili kayıt atlanır. Yeni Claude oturumu aç
 veya normal şekilde yeniden başlat. Ayar kaydı doğrulaması, canlı bağlantı
-başarısı anlamına gelmez. Claude Code native kurulumu ve Windows'ta `claude.exe`
-gereklidir; shell, .cmd, npm paket indirme veya serbest komut çalıştırma yoktur.
+başarısı anlamına gelmez. Claude CLI native veya Windows resmi npm kurulumu desteklenir. Npm shim’i çalıştırmak yerine paket içindeki native executable veya klasik Node.js cli.js doğrudan kullanılır; shell, npm paket indirme veya serbest komut çalıştırma yoktur.
 TED CLI: `ted claude-mcp --config ted.toml --cwd . preview`, ardından dönen
 `preview_id` ile `ted claude-mcp --config ted.toml --cwd . configure --preview-id <id> --approve`.
 MCP üzerinden aynı iki sabit araç `ted_claude_mcp_preview` ve
@@ -113,7 +112,7 @@ Claude UUID ile tekrar açılır, panel kapatılınca
 gizlenir ve çalışan oturumlar kalır. Aktif terminali kapatmak Claude sürecini
 durdurur, sohbeti veya TED kayıtlarını silmez. Windows ConPTY ve Unix PTY,
 xterm.js ile yerelde çalışır. Aynı pencereyi paylaşan ayrı güvenilir webview yalnız terminale özel IPC kullanır; yeni HTTP/MCP shell veya terminal girdi API'si yoktur. Windows çift tıklamada OS konsolu kısa süre gösterebilir; TED masaüstü komutu yapılandırma ve daemon başlangıcından önce kendi konsolunu gizler ve ayırır, mevcut CLI terminalini etkilemez.
-Windows'ta Claude Code native `claude.exe` kurulumunu ve PATH'i kontrol edin.
+Windows'ta Claude CLI native veya npm kurulumunu ve PATH'i kontrol edin.
 Dizini olmayan eski kayıt için aynı UUID ile orijinal klasörü bağlayın.
 Tarayıcı/CLI'de mevcut harici terminal davranışı korunur. TED masaüstünde Bitbucket, Jira ve diğer HTTP(S) dış bağlantıları sistemin varsayılan web tarayıcısında açılır; TED oturum anahtarı veya panel bağlantısı harici tarayıcıya aktarılmaz.
 TED process/run ID'si ile Claude session UUID farklı alanlarda saklanır.
@@ -127,7 +126,7 @@ token veya şirket verisini başka yere kopyalamayın; kurumun Claude/MCP
 politikası geçerlidir. Worklog zamanlayıcı kayıtları bu oturumlarla karıştırılmaz.
 
 **Analiz → Development.** İşler → herhangi bir Jira işi → Analiz ve development.
-Ayrı Jira analiz işi/alt görev gerekmez. Mevcut yerel çalışma dizinini seçip
+Ayrı Jira analiz işi/alt görev gerekmez. Tek mevcut geçerli oturum dizini varsa TED onu kullanır; yoksa yapılandırılmış state dizinindeki standart Jira iş klasörünü (work/<KEY>/request) oluşturur. Farklı bir dizin seçmek isteğe bağlıdır.
 `Analizi başlat` ile yeni bir Claude UUID'si hazırla (aynı dizinde tekrar tıklama
 aynı kayda döner). Analiz yönergesini göster, kopyala ve TED terminalindeki
 analiz oturumuna kendin yapıştır. Claude'dan iş kurallarını birlikte çıkarıp
@@ -148,7 +147,7 @@ kaydını kullanır. Önceki onaylı özet yeni onaya kadar saklanır. İş plan
 mevcut oturumlar ve eski timeline girdileri korunur; yalnız yeni yerel analiz
 olayları eklenir. Jira veri/akışları değiştirilmez. TED otomatik
 model çağırmaz, prompt göndermez, Jira geçişi veya alt görev oluşturmaz.
-MCP işlemleri: `ted_workspace_analysis_get(key)`, `ted_workspace_analysis_start(key,cwd)`,
+MCP işlemleri: `ted_workspace_analysis_get(key)`, `ted_workspace_analysis_start(key,cwd?)`,
 `ted_workspace_analysis_save(key,expected_revision,draft)`,
 `ted_workspace_analysis_approve(key,expected_revision,confirmed,accept_questions?,question_reason?)`,
 `ted_workspace_analysis_retry(key,id,external_id,confirmed)`. Eski revizyon üzerinden

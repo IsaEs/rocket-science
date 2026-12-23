@@ -33,7 +33,7 @@ const path=require("node:path"),fs=require("node:fs");
    switch(req.action){
     case "overview":return send({focus:[key],focus_sessions:[],sessions:[],session_count:0,warnings:[],deploy:{enabled:false,fresh:false,checked_at:null,items:[]}});
     case "analysis_start":
-     assert.equal(req.key,key);assert.equal(req.cwd,cwd);
+     assert.equal(req.key,key);assert.equal(req.cwd,undefined);
      work.analysis={revision:0,draft:{...blank},updated_at:null,approval:null};
      sessions.push({...base,id:"s1",external_id:analysisUuid,analysis_session:{stage:"analysis",launched:false}});
      return send({id:"s1",work});
@@ -62,8 +62,8 @@ const path=require("node:path"),fs=require("node:fs");
   await page.getByRole("button",{name:"İşi aç",exact:true}).click();
   const panel=page.getByRole("region",{name:"Analiz ve development"});
   await panel.waitFor();
-  assert.equal(await panel.getByRole("button",{name:"Analizi başlat"}).isDisabled(),true);
-  await panel.getByLabel("Analiz çalışma dizini").fill(cwd);
+  assert.equal(await panel.getByRole("button",{name:"Analizi başlat"}).isEnabled(),true);
+  assert.equal(await panel.getByLabel("Analiz çalışma dizini").isVisible(),false);
   await panel.getByRole("button",{name:"Analizi başlat"}).click();
   await panel.getByRole("heading",{name:"Claude analiz oturumu"}).waitFor();
   await panel.getByRole("button",{name:"Analiz yönergesini göster"}).click();

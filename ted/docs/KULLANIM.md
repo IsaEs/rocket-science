@@ -622,8 +622,9 @@ komutları gerekir. Bütün kurallar `[deploy]` bölümündedir (örnek:
   doğrulamasını kullanın. Build `running_values` içindeyse "Build sürüyor",
   `failure_values` içindeyse "Başarısız" gösterilir.
 - **Jenkins tag doğrulaması** (versiyon hash'i Git commit'i olmayan ortamlar):
-  `[deploy].commit_source = "jenkins_tag"`, `jenkins_base_url` ve mevcut
-  `build_url_field` ayarlanır. Her ortamda `jenkins_target`, logdaki gerçek
+  `[deploy].commit_source = "jenkins_tag"` ve mevcut `build_url_field` kullanılır.
+  Jenkins ana adresi Radar aktif profilinden yerel olarak gelir;
+  `jenkins_base_url` yalnız eski isteğe bağlı kısıt olarak korunur. Her ortamda `jenkins_target`, logdaki gerçek
   hedef adıdır (varsayılan: ortam `name`). TED yalnız Jira'nın link verdiği
   **numaralı ve SUCCESS** build'i okur; son 2.000 log satırındaki
   `DeployMethods.deploy --> <branch>: deployto-..._<target>` kaydını görev,

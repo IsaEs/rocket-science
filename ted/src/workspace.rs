@@ -293,7 +293,8 @@ pub enum Request {
     },
     AnalysisStart {
         key: String,
-        cwd: PathBuf,
+        #[serde(default)]
+        cwd: Option<PathBuf>,
     },
     AnalysisSave {
         key: String,
@@ -466,7 +467,7 @@ pub async fn execute(
         }
         AnalysisGet { key } => store.analysis_get(&key),
         AnalysisStart { key, cwd } => {
-            let (work, id) = store.analysis_start(&key, &cwd)?;
+            let (work, id) = store.analysis_start_resolved(&key, cwd.as_deref())?;
             Ok(json!({"id":id,"work":work}))
         }
         AnalysisSave {

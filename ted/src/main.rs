@@ -240,7 +240,7 @@ enum Command {
     },
     /// Deploy tasks: what is deployed, what waits, and start a deploy (see `[deploy]`).
     #[command(
-        after_long_help = "Örnek: ted deploy --config ted.toml status --json\njenkins_tag modunda [deploy] build_url_field, jenkins_base_url ve doğru ortam hedefi gerekir (jenkins_target veya name).\nAyrıntılar: ted manual ayarlar."
+        after_long_help = "Örnek: ted deploy --config ted.toml status --json\njenkins_tag modunda [deploy] build_url_field ve doğru ortam hedefi gerekir; Jenkins ana adresi Radar’dan otomatik alınır (jenkins_target veya name).\nAyrıntılar: ted manual ayarlar."
     )]
     Deploy {
         #[arg(long)]

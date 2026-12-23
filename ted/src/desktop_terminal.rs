@@ -1,5 +1,5 @@
 //! Desktop-only terminal host. Never registered on the HTTP or MCP server.
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::Serialize;
 use std::{
@@ -611,29 +611,13 @@ fn error(e: anyhow::Error) -> String {
     format!("{e:#}")
 }
 
-/// Only resolve a trusted user-installed native executable; no shell interpolation or
-/// fallback to a program under the project's cwd. The normal Claude installer provides claude.exe.
-fn claude_program() -> Result<PathBuf> {
-    let name = if cfg!(windows) {
-        "claude.exe"
-    } else {
-        "claude"
-    };
-    if let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
-        let candidate = PathBuf::from(home).join(".local").join("bin").join(name);
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-    }
-    for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
-        let candidate = dir.join(name);
-        if candidate.is_absolute() && candidate.is_file() {
-            return Ok(candidate);
-        }
-    }
-    bail!(
-        "Claude Code'un yerel çalıştırılabilir dosyası bulunamadı. Claude Code native kurulumunu ve PATH'i kontrol edin."
-    )
+/// Resolve the same installed Claude CLI as settings/MCP configuration.
+fn claude_program() -> Result<ted::claude_mcp_setup::ClaudeCli> {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .map(PathBuf::from)
+        .context("Kullanıcı ana dizini bulunamadı")?;
+    ted::claude_mcp_setup::discover_claude_cli(&home)
+        .context("Claude CLI bulunamadı. Native veya npm CLI kurulumu ve PATH’i kontrol edin.")
 }
 
 #[tauri::command]
@@ -720,7 +704,9 @@ pub fn terminal_start(
             session_id.clone(),
         )
     });
-    let mut command = CommandBuilder::new(claude_program().map_err(error)?);
+    let cli = claude_program().map_err(error)?;
+    let mut command = CommandBuilder::new(cli.program);
+    command.args(cli.prefix);
     command.args(args);
     command.cwd(&selection.cwd);
     command.env("TERM", "xterm-256color");

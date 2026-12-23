@@ -6,7 +6,7 @@ const fs=require("node:fs"),path=require("node:path");
  const browser=await chromium.launch({headless:true,...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE?{executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE}:{})});
  try{
   const page=await browser.newPage({viewport:{width:1280,height:900}});
-  const errors=[],calls=[];page.on("pageerror",e=>errors.push(e.message));
+  const errors=[],calls=[],configCalls=[];page.on("pageerror",e=>errors.push(e.message));
   const shell=path.join(__dirname,"..");
   const rows=[
    {name:"ted",status:"missing",detail:"Kullanıcı kapsamında eklenebilir.",spec:{command:"C:/tools/ted.exe",args:["mcp","--config","C:/settings path/ted.toml","--cwd","C:/work"],env:{}},config_hint:"C:/settings path/ted.toml"},
@@ -23,7 +23,20 @@ const fs=require("node:fs"),path=require("node:path");
     case "/api/status":return send({today:"2026-12-23",backend:"tempo",run_at:"16:50",auto_send:false,notify:false});
     case "/api/workspace":return send({focus:[],focus_sessions:[],sessions:[],session_count:0,warnings:[],deploy:{enabled:false,fresh:false,checked_at:null,items:[]}});
     case "/api/config":return send({path:"C:/settings path/ted.toml",text:"version = 1",sections:[]});
-    case "/api/config/fields":return send({fields:[]});
+    case "/api/config/fields":return send({fields:[
+      {path:["deploy","commit_source"],section:"deploy",key:"commit_source",kind:"string",value:"version_hash",default:false,comment:""},
+      {path:["deploy","build_url_field"],section:"deploy",key:"build_url_field",kind:"string",value:"customfield_10003",default:true,comment:"example only"},
+      {path:["deploy","jenkins_base_url"],section:"deploy",key:"jenkins_base_url",kind:"string",value:"",default:true,comment:""}
+    ]});
+    case "/api/config/apply":{
+      const req=route.request().postDataJSON();configCalls.push(req);
+      assert.deepEqual(req.changes,[
+        {path:["deploy","commit_source"],value:"jenkins_tag"},
+        {path:["deploy","build_url_field"],value:"customfield_20001"},
+        {path:["deploy","jenkins_base_url"],value:""}
+      ]);
+      return send({text:'version = 1\n[deploy]\ncommit_source = "jenkins_tag"\nbuild_url_field = "customfield_20001"\njenkins_base_url = ""'});
+    }
     case "/api/doctor":return send({tools:[],ted_config:"present",workflows:"present",pist_config:"present",radar_config:"present",radar_services:[]});
     case "/api/config/claude-mcp":{
      calls.push(route.request().method());
@@ -38,7 +51,7 @@ const fs=require("node:fs"),path=require("node:path");
   });
   await page.goto("http://ted.test/#token=fixture");
   await page.getByRole("button",{name:"Ayarlar",exact:true}).click();
-  const panel=page.getByRole("region",{name:"Claude Code MCP kurulumu"});
+  const panel=page.getByRole("region",{name:"Claude CLI MCP kurulumu"});
   await panel.waitFor();
   assert.deepEqual(calls,[],"opening Settings must not read Claude config automatically");
   const apply=panel.getByRole("button",{name:"Eksik MCP’leri yapılandır"});
@@ -60,6 +73,20 @@ const fs=require("node:fs"),path=require("node:path");
   assert.equal(await apply.isDisabled(),true);
   assert.equal(await panel.getByText("Mevcut kayıt korunuyor",{exact:true}).count(),1);
   assert.match(await panel.innerText(),/Bağlantı\/model kontrolü yapılmadı/);
+  await page.getByLabel("Deploy commit_source").selectOption("jenkins_tag");
+  const field=page.getByLabel("Deploy build_url_field");
+  const base=page.getByLabel("Deploy jenkins_base_url");
+  const applySource=page.getByRole("button",{name:"Commit kaynağını uygula"});
+  assert.equal(await field.inputValue(),"","example is not a saved Jira field");
+  assert.equal(await applySource.isDisabled(),true);
+  await field.fill("customfield_20001");
+  assert.equal(await base.inputValue(),"","Radar base is automatic");
+  assert.equal(await applySource.isEnabled(),true);
+  await applySource.click();
+  await page.getByText("Commit kaynağı doğrulandı. Kaydedilmemiş değişiklik var.").waitFor();
+  assert.equal(configCalls.length,1);
+  await page.getByRole("button",{name:"Dosya",exact:true}).click();
+  assert.match(await page.locator("textarea").first().inputValue(),/jenkins_tag/);
   await page.setViewportSize({width:390,height:844});
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
   assert.deepEqual(errors,[]);

@@ -270,6 +270,62 @@ mod tests {
     const GOOD: &str = include_str!("../ted.example.toml");
 
     #[test]
+    fn deploy_commit_source_group_applies_dependencies_atomically() {
+        // Edit through the same TOML API, independent of Git checkout line endings.
+        let text = apply(
+            GOOD,
+            &[Change {
+                path: vec!["deploy".into(), "enabled".into()],
+                value: serde_json::json!(true),
+            }],
+        )
+        .unwrap();
+        assert!(TedConfig::parse(&text).unwrap().deploy.enabled);
+        let key = |field: &str, value: &str| Change {
+            path: vec!["deploy".into(), field.into()],
+            value: serde_json::json!(value),
+        };
+        assert!(
+            apply(
+                &text,
+                &[
+                    key("commit_source", "jenkins_tag"),
+                    key("build_url_field", "")
+                ]
+            )
+            .is_err()
+        );
+        let automatic = apply(&text, &[key("commit_source", "jenkins_tag")]).unwrap();
+        assert!(
+            TedConfig::parse(&automatic)
+                .unwrap()
+                .deploy
+                .jenkins_base_url
+                .is_empty()
+        );
+        let output = apply(
+            &text,
+            &[
+                key("commit_source", "jenkins_tag"),
+                key("build_url_field", "customfield_20001"),
+                key("jenkins_base_url", "https://jenkins.example.invalid"),
+            ],
+        )
+        .unwrap();
+        let config = TedConfig::parse(&output).unwrap();
+        assert_eq!(
+            config.deploy.commit_source,
+            crate::deploy::CommitSource::JenkinsTag
+        );
+        assert_eq!(config.deploy.build_url_field, "customfield_20001");
+        assert_eq!(
+            config.deploy.jenkins_base_url,
+            "https://jenkins.example.invalid"
+        );
+        assert!(output.contains("# optional legacy override"));
+    }
+
+    #[test]
     fn example_is_valid_and_sections_found() {
         validate_text(GOOD).unwrap();
         let s = sections(GOOD);

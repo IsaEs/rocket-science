@@ -155,7 +155,7 @@ async fn jenkins_tag_resolves_real_commit_and_fails_closed() {
     let bridge = RadarBridge::new(&radar, cwd.path());
     let mut cfg = deploy_config();
     cfg.commit_source = deploy::CommitSource::JenkinsTag;
-    cfg.jenkins_base_url = "https://ci.example".into();
+    assert!(cfg.jenkins_base_url.is_empty());
     cfg.build_url_field = "customfield_3".into();
     cfg.environments[0].jenkins_target = "app-dev".into();
     cfg.validate().unwrap();
@@ -187,11 +187,26 @@ async fn jenkins_tag_resolves_real_commit_and_fails_closed() {
             .count()
     };
     assert_eq!(request_count(), 2);
+    assert_eq!(
+        std::fs::read_to_string(cwd.path().join("jenkins-endpoint-reads"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
     assert!(
         std::fs::read_to_string(cwd.path().join("jenkins-requests"))
             .unwrap()
             .contains("--build 123 --summary")
     );
+    // No API call may follow when the current Radar profile endpoint is unavailable.
+    std::fs::write(cwd.path().join("jenkins-endpoint-unavailable"), "yes").unwrap();
+    let (blocked, _) = deploy::refresh(&bridge, &cfg, &previous, 101).await;
+    assert!(blocked.items[0].deployed.is_none());
+    assert_eq!(request_count(), 2);
+    assert!(!blocked.errors.is_empty());
+    std::fs::remove_file(cwd.path().join("jenkins-endpoint-unavailable")).unwrap();
+
     // Restart/load persisted evidence: no Jenkins calls for the same build.
     let encoded = serde_json::to_string(&previous).unwrap();
     previous = serde_json::from_str(&encoded).unwrap();

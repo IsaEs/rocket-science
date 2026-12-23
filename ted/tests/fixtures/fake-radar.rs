@@ -46,6 +46,14 @@ fn main() {
         return;
     }
     fs::write("executed", "yes").unwrap();
+    if args.ends_with(&["jenkins".into(),"endpoint".into()]) {
+        if std::path::Path::new("jenkins-endpoint-unavailable").exists() { process::exit(1); }
+        let base=fs::read_to_string("jenkins-endpoint").unwrap_or_else(|_|"https://ci.example".into());
+        let mut out=fs::OpenOptions::new().create(true).append(true).open("jenkins-endpoint-reads").unwrap();
+        writeln!(out,"local").unwrap();
+        println!(r#"{{"url":"{}"}}"#,base.trim());
+        return;
+    }
     if args.iter().any(|a| a == "jenkins") {
         let mut out = fs::OpenOptions::new().create(true).append(true).open("jenkins-requests").unwrap();
         writeln!(out, "{}", args.join(" ")).unwrap();
