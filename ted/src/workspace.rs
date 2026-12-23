@@ -92,6 +92,16 @@ pub fn resume_spec(state_dir: &Path, key: &str, id: &str) -> Result<Resume> {
     {
         bail!("Bu kayıt yerel Claude Code UUID'si içermiyor; özgün oturum kaydı korundu.");
     }
+    if s.analysis_session
+        .as_ref()
+        .is_some_and(|m| m.stage == crate::analysis_work::AnalysisStage::Development)
+        && !w
+            .analysis
+            .as_ref()
+            .is_some_and(crate::analysis_work::AnalysisState::ready)
+    {
+        bail!("Development için güncel analiz revizyonunu inceleyip onaylayın");
+    }
     let cwd = s.cwd.clone().or_else(|| {
         // Legacy TED launcher stored the original working directory and exact command.
         // Infer only on an exact UUID and issue match, never from another story.
@@ -111,7 +121,8 @@ pub fn resume_spec(state_dir: &Path, key: &str, id: &str) -> Result<Resume> {
             })
             .map(|r| r.dir)
     });
-    let new_session = s.handoff.as_ref().is_some_and(|h| !h.launched);
+    let new_session = s.handoff.as_ref().is_some_and(|h| !h.launched)
+        || s.analysis_session.as_ref().is_some_and(|h| !h.launched);
     let can_launch = cfg!(windows) && cwd.as_ref().is_some_and(|p| p.is_absolute() && p.is_dir());
     Ok(Resume {
         session_id: s.external_id.clone(),
@@ -132,7 +143,17 @@ pub fn resume_spec(state_dir: &Path, key: &str, id: &str) -> Result<Resume> {
 }
 /// Called only after an actual Claude process starts; no transcript is read.
 pub fn mark_handoff_launched(state_dir: &Path, key: &str, id: &str, uuid: &str) -> Result<()> {
-    Store::new(state_dir).handoff_launch_state(key, id, uuid, true)
+    let store = Store::new(state_dir);
+    if store
+        .load(key)?
+        .sessions
+        .iter()
+        .any(|s| s.id == id && s.external_id == uuid && s.analysis_session.is_some())
+    {
+        store.analysis_launch_state(key, id, uuid, true)
+    } else {
+        store.handoff_launch_state(key, id, uuid, true)
+    }
 }
 fn resume(state_dir: &Path, key: &str, id: &str, confirmed: bool) -> Result<Value> {
     let spec = resume_spec(state_dir, key, id)?;
@@ -174,7 +195,7 @@ fn overview(config: &TedConfig, state_dir: &Path) -> Result<Value> {
                     });
                     sessions.push(json!({"key":key,"id":s.id,"agent":s.agent,"external_id":s.external_id,
                     "package":s.package,"repo":s.repo,"branch":s.branch,"cwd":s.cwd,"last_seen_at":date,
-                    "ended_at":s.ended_at,"checkpoint":s.checkpoint,"next_action":s.next_action}));
+                    "ended_at":s.ended_at,"checkpoint":s.checkpoint,"next_action":s.next_action,"analysis_stage":s.analysis_session.as_ref().map(|m|m.stage)}));
                 }
             }
             Err(_) => warnings.push(format!("{key}: çalışma kaydı okunamadı; değiştirilmedi")),
@@ -262,6 +283,33 @@ pub enum Request {
         confirmed: bool,
     },
     HandoffRetry {
+        key: String,
+        id: String,
+        external_id: String,
+        confirmed: bool,
+    },
+    AnalysisGet {
+        key: String,
+    },
+    AnalysisStart {
+        key: String,
+        cwd: PathBuf,
+    },
+    AnalysisSave {
+        key: String,
+        expected_revision: u64,
+        draft: crate::analysis_work::AnalysisDraft,
+    },
+    AnalysisApprove {
+        key: String,
+        expected_revision: u64,
+        confirmed: bool,
+        #[serde(default)]
+        accept_questions: bool,
+        #[serde(default)]
+        question_reason: String,
+    },
+    AnalysisRetry {
         key: String,
         id: String,
         external_id: String,
@@ -414,6 +462,48 @@ pub async fn execute(
                 bail!("İlk açılışın tekrar hazırlanması için açık onay gerekli");
             }
             store.handoff_launch_state(&key, &id, &external_id, false)?;
+            Ok(json!({"ok":true}))
+        }
+        AnalysisGet { key } => store.analysis_get(&key),
+        AnalysisStart { key, cwd } => {
+            let (work, id) = store.analysis_start(&key, &cwd)?;
+            Ok(json!({"id":id,"work":work}))
+        }
+        AnalysisSave {
+            key,
+            expected_revision,
+            draft,
+        } => Ok(json!(store.analysis_save(
+            &key,
+            expected_revision,
+            draft
+        )?)),
+        AnalysisApprove {
+            key,
+            expected_revision,
+            confirmed,
+            accept_questions,
+            question_reason,
+        } => {
+            let (work, id) = store.analysis_approve(
+                &key,
+                expected_revision,
+                confirmed,
+                accept_questions,
+                &question_reason,
+            )?;
+            Ok(json!({"id":id,"work":work}))
+        }
+        AnalysisRetry {
+            key,
+            id,
+            external_id,
+            confirmed,
+        } => {
+            if !confirmed {
+                bail!("İlk açılışın tekrar hazırlanması için açık onay gerekli");
+            }
+            store.analysis_launch_state(&key, &id, &external_id, false)?;
             Ok(json!({"ok":true}))
         }
         SessionCheckpoint {

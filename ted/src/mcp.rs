@@ -244,6 +244,41 @@ fn workspace_tools() -> Vec<Value> {
         false,
     );
     tool(
+        "analysis_get",
+        "Read current structured Jira work analysis, exact revision, reviewed status, prepared Claude analysis/development sessions, and manually copyable prompts. Local only; no Jira/network.",
+        json!({"key":strg()}),
+        &["key"],
+        true,
+    );
+    tool(
+        "analysis_start",
+        "Prepare a new Claude analysis UUID for any Jira issue, even without a separate analysis task. Requires the existing original absolute local working directory. No process or Jira change; same directory reuses the record.",
+        json!({"key":strg(),"cwd":strg()}),
+        &["key", "cwd"],
+        false,
+    );
+    tool(
+        "analysis_save",
+        "Save a full, structured analysis draft after collaborating with the user. Read analysis_get first and provide exact expected_revision. No code or Jira changes; edits invalidate older approval. Keep secrets out; optional fields may be empty strings.",
+        json!({"key":strg(),"expected_revision":{"type":"integer","minimum":0},"draft":{"type":"object","additionalProperties":false,"properties":{"problem":strg(),"requirements":strg(),"assumptions":strg(),"acceptance_criteria":strg(),"open_questions":strg(),"decisions_risks":strg()},"required":["problem","requirements","assumptions","acceptance_criteria","open_questions","decisions_risks"]}}),
+        &["key", "expected_revision", "draft"],
+        false,
+    );
+    tool(
+        "analysis_approve",
+        "Only after the user reviews the exact current analysis and explicitly approves development: save approval and prepare a linked Claude development UUID in the same cwd. If unresolved questions remain, user must explicitly accept them with their reason. Never launch or transition Jira.",
+        json!({"key":strg(),"expected_revision":{"type":"integer","minimum":0},"confirmed":flag(),"accept_questions":flag(),"question_reason":strg()}),
+        &["key", "expected_revision", "confirmed"],
+        false,
+    );
+    tool(
+        "analysis_retry",
+        "Only if the user confirms first startup failed, no conversation was created and the terminal is closed: prepare the same analysis/development UUID for first startup again. No launch or deletion.",
+        json!({"key":strg(),"id":strg(),"external_id":strg(),"confirmed":flag()}),
+        &["key", "id", "external_id", "confirmed"],
+        false,
+    );
+    tool(
         "session_checkpoint",
         "Store short progress and next action for linked Claude session. Never save full transcript or secrets.",
         json!({"key":strg(),"external_id":strg(),"summary":strg(),"next_action":strg()}),
@@ -259,14 +294,14 @@ fn workspace_tools() -> Vec<Value> {
     );
     tool(
         "resume_info",
-        "Show exact Claude --resume UUID (or --session-id for a prepared first handoff) and original local working directory; no execution.",
+        "Show exact Claude --resume UUID (or --session-id for prepared first startup) and original local working directory; no execution.",
         json!({"key":strg(),"id":strg()}),
         &["key", "id"],
         true,
     );
     tool(
         "resume",
-        "Open the exact local Claude session in a visible Windows terminal only after explicit user approval; prepared handoff uses its own fresh UUID. Other platforms return instructions. No context is transmitted.",
+        "Open the exact local Claude session in a visible Windows terminal only after explicit user approval; prepared handoff or analysis/development session uses its own fresh UUID. Other platforms return instructions. No context is transmitted.",
         json!({"key":strg(),"id":strg(),"confirmed":flag()}),
         &["key", "id", "confirmed"],
         false,
@@ -399,6 +434,82 @@ pub async fn run(config: &TedConfig, cwd: &Path, state_dir: &Path) -> Result<()>
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn analysis_json_rpc_stages_current_revision_without_jira() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path();
+        let config: TedConfig = toml::from_str(include_str!("../ted.example.toml")).unwrap();
+        let call = |name: &str, args: Value| {
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}}).to_string()
+        };
+        let invoke = |name: &str, args: Value| {
+            let request = call(name, args);
+            let config = &config;
+            async move { Box::pin(handle(&request, config, dir, dir)).await.unwrap()["result"].clone() }
+        };
+        let data = |v: &Value| {
+            serde_json::from_str::<Value>(v["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        let key = "DEMO-14";
+        let initial = invoke("ted_workspace_analysis_get", json!({"key":key})).await;
+        assert_eq!(initial["isError"], false);
+        assert_eq!(data(&initial)["analysis"]["revision"], 0);
+        let started = invoke("ted_workspace_analysis_start", json!({"key":key,"cwd":dir})).await;
+        assert_eq!(started["isError"], false);
+        let start_id = data(&started)["id"].clone();
+        let draft = json!({"problem":"Goal","requirements":"Business rule","assumptions":"","acceptance_criteria":"Check observable result","open_questions":"Pending choice","decisions_risks":""});
+        assert!(
+            decode_workspace(
+                "ted_workspace_analysis_save",
+                json!({"key":key,"expected_revision":0,"draft":{"problem":"incomplete"}})
+            )
+            .is_err()
+        );
+        let saved = invoke(
+            "ted_workspace_analysis_save",
+            json!({"key":key,"expected_revision":0,"draft":draft}),
+        )
+        .await;
+        assert_eq!(saved["isError"], false);
+        let denied=invoke("ted_workspace_analysis_approve",json!({"key":key,"expected_revision":1,"confirmed":false,"accept_questions":true,"question_reason":"risk"})).await;
+        assert_eq!(denied["isError"], true);
+        let denied = invoke(
+            "ted_workspace_analysis_approve",
+            json!({"key":key,"expected_revision":1,"confirmed":true}),
+        )
+        .await;
+        assert_eq!(denied["isError"], true);
+        let accepted=invoke("ted_workspace_analysis_approve",json!({"key":key,"expected_revision":1,"confirmed":true,"accept_questions":true,"question_reason":"fixture accepted"})).await;
+        assert_eq!(accepted["isError"], false);
+        let dev_id = data(&accepted)["id"].clone();
+        assert_ne!(start_id, dev_id);
+        let spec = invoke("ted_workspace_resume_info", json!({"key":key,"id":dev_id})).await;
+        assert_eq!(data(&spec)["args"][0], "--session-id");
+        assert_eq!(data(&spec)["args"].as_array().unwrap().len(), 2);
+        let info = invoke("ted_workspace_analysis_get", json!({"key":key})).await;
+        assert_eq!(data(&info)["ready"], true);
+        assert!(
+            data(&info)["development_prompt"]
+                .as_str()
+                .unwrap()
+                .contains("fixture accepted")
+        );
+        let mut changed = draft.clone();
+        changed["requirements"] = json!("revised rule");
+        assert_eq!(
+            invoke(
+                "ted_workspace_analysis_save",
+                json!({"key":key,"expected_revision":1,"draft":changed})
+            )
+            .await["isError"],
+            false
+        );
+        assert_eq!(
+            invoke("ted_workspace_resume_info", json!({"key":key,"id":dev_id})).await["isError"],
+            true
+        );
+    }
+
+    #[tokio::test]
     async fn copilot_handoff_json_rpc_uses_local_workspace_store() {
         let state = tempfile::tempdir().unwrap();
         let dir = state.path();
@@ -459,7 +570,7 @@ mod tests {
     }
     #[test]
     fn tools_are_typed_and_not_overridable() {
-        assert_eq!(tools().len(), 38);
+        assert_eq!(tools().len(), 43);
         assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());
         assert!(
             decode_workspace(

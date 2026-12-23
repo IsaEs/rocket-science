@@ -92,6 +92,8 @@ pub struct AgentSession {
     pub run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff: Option<CopilotHandoff>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis_session: Option<crate::analysis_work::AnalysisSession>,
 }
 
 impl AgentSession {
@@ -119,6 +121,8 @@ pub struct Work {
     pub packages: Vec<Package>,
     #[serde(default)]
     pub sessions: Vec<AgentSession>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis: Option<crate::analysis_work::AnalysisState>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -218,11 +222,11 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     std::fs::rename(&tmp, path).with_context(|| format!("Cannot replace {}", path.display()))
 }
 
-fn now() -> String {
+pub(crate) fn now() -> String {
     chrono::Local::now().to_rfc3339()
 }
 
-fn next_id(prefix: &str, ids: impl Iterator<Item = String>) -> String {
+pub(crate) fn next_id(prefix: &str, ids: impl Iterator<Item = String>) -> String {
     let max = ids
         .filter_map(|id| id.strip_prefix(prefix)?.parse::<u32>().ok())
         .max()
@@ -286,7 +290,7 @@ impl Store {
     }
 
     /// Appends a timeline line. Timeline problems never fail the change itself.
-    fn log(&self, key: &str, kind: &str, text: &str) {
+    pub(crate) fn log(&self, key: &str, kind: &str, text: &str) {
         use std::io::Write;
         let Ok(dir) = self.dir(key) else { return };
         let event = Event {
@@ -341,7 +345,7 @@ impl Store {
     }
 
     // A shared OS lock serializes read-modify-write across daemon, CLI and MCP.
-    fn lock(&self, key: &str) -> Result<std::fs::File> {
+    pub(crate) fn lock(&self, key: &str) -> Result<std::fs::File> {
         let dir = self.dir(key)?;
         std::fs::create_dir_all(&dir)?;
         let f = std::fs::OpenOptions::new()
@@ -354,7 +358,7 @@ impl Store {
         Ok(f)
     }
 
-    fn save(&self, work: &Work) -> Result<()> {
+    pub(crate) fn save(&self, work: &Work) -> Result<()> {
         use std::io::Write;
         let dir = self.dir(&work.key)?;
         let source = dir.join("work.json");
@@ -634,6 +638,7 @@ impl Store {
             next_action: String::new(),
             last_seen_at: None,
             handoff: None,
+            analysis_session: None,
         });
         self.save(&work)?;
         self.log(key, "session", &format!("{agent} session {id} started"));
@@ -699,6 +704,9 @@ impl Store {
             if let Some(h) = &mut s.handoff {
                 h.launched = true;
             }
+            if let Some(h) = &mut s.analysis_session {
+                h.launched = true;
+            }
         } else {
             id = next_id("s", w.sessions.iter().map(|x| x.id.clone()));
             w.sessions.push(AgentSession {
@@ -718,6 +726,7 @@ impl Store {
                 last_seen_at: Some(now()),
                 run_id: None,
                 handoff: None,
+                analysis_session: None,
             });
         }
         self.save(&w)?;
@@ -815,6 +824,7 @@ impl Store {
                 last_seen_at: Some(now()),
                 run_id: None,
                 handoff: None,
+                analysis_session: None,
             });
         }
         self.save(&w)?;
@@ -971,6 +981,7 @@ impl Store {
                 context: context.into(),
                 launched: false,
             }),
+            analysis_session: None,
         });
         self.save(&w)?;
         self.log(

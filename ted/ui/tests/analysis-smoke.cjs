@@ -1,0 +1,121 @@
+// Synthetic UI: no real Jira, Claude, credentials or process launch.
+const {chromium}=require(process.env.TED_PLAYWRIGHT_MODULE||"playwright");
+const assert=require("node:assert/strict");
+const path=require("node:path"),fs=require("node:fs");
+(async()=>{
+ const browser=await chromium.launch({headless:true,...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE?{executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE}:{})});
+ try{
+  const page=await browser.newPage({viewport:{width:1440,height:950}});
+  const key="DEMO-1",cwd="C:/fixture/analysis repo";
+  const work={sessions:[],packages:[],plan_updated_at:null};
+  const issue={key,summary:"Fixture story without analysis subtask",status:"Open",status_category:"new",issue_type:"Story",priority:"",updated:"",children:[]};
+  const draft={problem:"Collaborative fixture problem",requirements:"Business rule",assumptions:"Read-only lookup",acceptance_criteria:"Expected result",open_questions:"Which threshold?",decisions_risks:"Risk noted"};
+  const blank={problem:"",requirements:"",assumptions:"",acceptance_criteria:"",open_questions:"",decisions_risks:""};
+  const sessions=work.sessions;
+  const analysisUuid="8bafb3ab-7ab1-4cd6-b0f4-ff10ff231111";
+  const developmentUuid="8bafb3ab-7ab1-4cd6-b0f4-ff10ff231222";
+  const base={agent:"Claude",url:"",package:"",started_at:"2026-12-23T05:00:00Z",ended_at:null,note:"",cwd};
+  const ready=()=>!!work.analysis?.approval&&work.analysis.revision===work.analysis.approval.revision;
+  const shell=path.join(__dirname,".."), requests=[], errors=[];
+  page.on("pageerror",e=>errors.push(e.message));
+  await page.route("**/*",async r=>{
+   const url=new URL(r.request().url());if(url.hostname!=="ted.test")return r.abort();
+   const files={"/":["index.html","text/html"],"/app.js":["dist/app.js","text/javascript"],"/style.css":["style.css","text/css"]},f=files[url.pathname];
+   if(f)return r.fulfill({contentType:f[1],body:fs.readFileSync(path.join(shell,f[0]))});
+   const send=(json,status=200)=>r.fulfill({json,status});
+   if(url.pathname==="/api/status")return send({today:"2026-12-23",backend:"tempo",run_at:"16:50",auto_send:false,notify:false});
+   if(url.pathname==="/api/issues")return send({tasks:[issue]});
+   if(url.pathname==="/api/issues/DEMO-1")return send({error:"Fixture Jira detail unavailable"},502);
+   if(url.pathname==="/api/issues/DEMO-1/dev")return send({prs:[],warnings:[]});
+   if(url.pathname==="/api/work/DEMO-1")return send({work,plan:"Old plan",events:[{at:"2026-12-22T10:00:00Z",kind:"note",text:"Prior local note remains"}]});
+   if(url.pathname!=="/api/workspace")return send({},404);
+   const req=r.request().postDataJSON();requests.push(req);
+   switch(req.action){
+    case "overview":return send({focus:[key],focus_sessions:[],sessions:[],session_count:0,warnings:[],deploy:{enabled:false,fresh:false,checked_at:null,items:[]}});
+    case "analysis_start":
+     assert.equal(req.key,key);assert.equal(req.cwd,cwd);
+     work.analysis={revision:0,draft:{...blank},updated_at:null,approval:null};
+     sessions.push({...base,id:"s1",external_id:analysisUuid,analysis_session:{stage:"analysis",launched:false}});
+     return send({id:"s1",work});
+    case "analysis_get":return send({analysis:work.analysis,ready:ready(),
+      analysis_prompt:"Claude ile iş kurallarını çıkar, TED MCP analysis_save ile kaydet. Kod değiştirme.",
+      development_prompt:ready()?`Onaylı r${work.analysis.revision}: ${work.analysis.draft.requirements}; ${work.analysis.approval.question_reason}`:null});
+    case "analysis_save":
+     assert.equal(req.expected_revision,work.analysis.revision);
+     work.analysis={...work.analysis,revision:work.analysis.revision+1,draft:req.draft,updated_at:"2026-12-23T05:10:00Z"};
+     return send(work);
+    case "analysis_approve":
+     assert.equal(req.expected_revision,work.analysis.revision);assert.equal(req.confirmed,true);
+     if(work.analysis.draft.open_questions){assert.equal(req.accept_questions,true);assert.ok(req.question_reason.trim());}
+     work.analysis.approval={revision:work.analysis.revision,reviewed_at:"2026-12-23T05:15:00Z",draft:{...work.analysis.draft},accepted_questions:!!work.analysis.draft.open_questions,question_reason:req.question_reason};
+     if(sessions.length===1)sessions.push({...base,id:"s2",external_id:developmentUuid,analysis_session:{stage:"development",launched:false,source_record_id:"s1"}});
+     return send({id:"s2",work});
+    case "resume_info":{
+      const s=sessions.find(s=>s.id===req.id);
+      if(s.analysis_session.stage==="development")assert.ok(ready());
+      return send({session_id:s.external_id,cwd:s.cwd,program:"claude",args:[s.analysis_session.launched?"--resume":"--session-id",s.external_id],can_launch:false,new_session:!s.analysis_session.launched});
+    }
+    default:return send({error:"Unsupported fixture action"},400);
+   }
+  });
+  await page.goto("http://ted.test/#token=fixture");
+  await page.getByRole("button",{name:"İşi aç",exact:true}).click();
+  const panel=page.getByRole("region",{name:"Analiz ve development"});
+  await panel.waitFor();
+  assert.equal(await panel.getByRole("button",{name:"Analizi başlat"}).isDisabled(),true);
+  await panel.getByLabel("Analiz çalışma dizini").fill(cwd);
+  await panel.getByRole("button",{name:"Analizi başlat"}).click();
+  await panel.getByRole("heading",{name:"Claude analiz oturumu"}).waitFor();
+  await panel.getByRole("button",{name:"Analiz yönergesini göster"}).click();
+  await panel.getByRole("textbox",{name:"Claude analiz yönergesi"}).waitFor();
+  assert.match(await panel.getByRole("textbox",{name:"Claude analiz yönergesi"}).inputValue(),/TED MCP analysis_save/);
+  await panel.getByRole("button",{name:"Analiz terminalini aç"}).click();
+  await panel.getByText("claude --session-id "+analysisUuid,{exact:true}).waitFor();
+  assert.equal(await panel.getByRole("button",{name:"Development’a geç"}).isDisabled(),true);
+  // Simulate agent writing local structured analysis, then user reviews it.
+  work.analysis={revision:1,draft:{...draft},updated_at:"2026-12-23T05:10:00Z",approval:null};
+  await panel.getByRole("button",{name:"Analizi yenile"}).click();
+  await panel.getByText("Analiz taslağı · r1",{exact:true}).waitFor();
+  assert.equal(await panel.getByRole("textbox",{name:"Gereksinimler / iş kuralları"}).inputValue(),draft.requirements);
+  let advance=panel.getByRole("button",{name:"Development’a geç"});
+  await panel.getByRole("checkbox",{name:"Güncel analizi inceledim"}).check();
+  assert.equal(await advance.isDisabled(),true,"unresolved questions block development");
+  await panel.getByRole("checkbox",{name:"Açık soruları kabul et"}).check();
+  assert.equal(await advance.isDisabled(),true,"reason required");
+  await panel.getByRole("textbox",{name:"Açık sorularla devam etme gerekçesi"}).fill("Accepted default threshold");
+  assert.equal(await advance.isEnabled(),true);
+  await panel.getByRole("textbox",{name:"Gereksinimler / iş kuralları"}).fill("Revised business rule");
+  assert.equal(await advance.isDisabled(),true,"unsaved edit invalidates review");
+  await panel.getByRole("button",{name:"Analizi kaydet"}).click();
+  await panel.getByText("Analiz taslağı · r2",{exact:true}).waitFor();
+  assert.equal(await panel.getByRole("checkbox",{name:"Güncel analizi inceledim"}).isChecked(),false);
+  await panel.getByRole("checkbox",{name:"Güncel analizi inceledim"}).check();
+  await panel.getByRole("checkbox",{name:"Açık soruları kabul et"}).check();
+  await panel.getByRole("textbox",{name:"Açık sorularla devam etme gerekçesi"}).fill("Accepted default threshold");
+  await panel.getByRole("button",{name:"Development’a geç"}).click();
+  await panel.getByRole("heading",{name:"Claude development oturumu"}).waitFor();
+  await panel.getByText("Onaylı analiz · r2",{exact:true}).waitFor();
+  await panel.getByRole("button",{name:"Onaylı özeti göster"}).click();
+  await panel.getByRole("textbox",{name:"Onaylı development yönergesi"}).waitFor();
+  assert.match(await panel.getByRole("textbox",{name:"Onaylı development yönergesi"}).inputValue(),/Revised business rule/);
+  await panel.getByRole("button",{name:"Development terminalini aç"}).click();
+  await panel.getByText("claude --session-id "+developmentUuid,{exact:true}).waitFor();
+  await panel.getByText("Analiz taslağı · r2",{exact:true}).click();
+  await panel.getByRole("textbox",{name:"Açık sorular",exact:true}).fill("");
+  await panel.getByRole("button",{name:"Analizi kaydet"}).click();
+  await panel.getByText("Analiz taslağı · r3",{exact:true}).waitFor();
+  assert.equal(await panel.getByRole("button",{name:"Development terminalini aç"}).isDisabled(),true);
+  assert.equal(await panel.getByRole("button",{name:"Onaylı özeti göster"}).count(),0);
+  await panel.getByRole("checkbox",{name:"Güncel analizi inceledim"}).check();
+  await panel.getByRole("button",{name:"Development’a geç"}).click();
+  await panel.getByText("Onaylı analiz · r3",{exact:true}).waitFor();
+  assert.equal(sessions.length,2,"same linked development record is retained");
+  await page.getByText("Prior local note remains",{exact:true}).waitFor();
+  await page.setViewportSize({width:390,height:844});
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+  assert.deepEqual(errors,[]);
+  assert.ok(requests.every(r=>!["resume","jira_transition"].includes(r.action)));
+  if(process.env.TED_SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.TED_SCREENSHOT_DIR,"TED-Analiz-Development.png"),fullPage:true});
+  console.log("Analysis without Jira subtask, explicit launch spec, collaborative draft, revision approval and unresolved-question gate PASS");
+ }finally{await browser.close();}
+})().catch(e=>{console.error(e);process.exitCode=1;});

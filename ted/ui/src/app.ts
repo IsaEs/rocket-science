@@ -573,7 +573,8 @@ async function showDetail(panel: HTMLElement, task: MainTask, back?: MainTask): 
 
 type WorkPackage = { id: string; title: string; repo: string; branch: string; status: string; pr_url: string; note: string };
 type CopilotHandoff = {source_provider:string;source_record_id:string;source_external_id:string;context:string;launched:boolean};
-type AgentSession = { id: string; agent: string; external_id: string; url: string; package: string; started_at: string; ended_at: string | null; note: string; cwd?:string; repo?:string; branch?:string; checkpoint?:string; next_action?:string; last_seen_at?:string; run_id?:string; handoff?:CopilotHandoff };
+type AnalysisSession = {stage:"analysis"|"development";launched:boolean;source_record_id?:string};
+type AgentSession = { id: string; agent: string; external_id: string; url: string; package: string; started_at: string; ended_at: string | null; note: string; cwd?:string; repo?:string; branch?:string; checkpoint?:string; next_action?:string; last_seen_at?:string; run_id?:string; handoff?:CopilotHandoff; analysis_session?:AnalysisSession };
 type ResumeInfo = {session_id:string;cwd:string|null;program:string;args:string[];can_launch:boolean;new_session?:boolean};
 function workspaceRequest<T=unknown>(data:Record<string,unknown>):Promise<T>{return api<T>("/workspace",{method:"POST",body:JSON.stringify(data)});}
 function openWorkspaceIssue(key:string):void {requestedIssue=key;show("issues");}
@@ -627,13 +628,14 @@ function savedHandoff(key:string,s:AgentSession,reload:()=>void):HTMLElement|nul
     h("p",{class:"muted small",textContent:"Aşağıdaki onaylanmış yerel metni kopyala, Claude terminaline kendin yapıştır. Otomatik gönderim yapılmaz."}),
     summary,h("div",{class:"bar"},copy,data.launched?retry:null),status);
 }
-function sessionCard(key:string,s:AgentSession,reload:()=>void):HTMLElement{
+function sessionCard(key:string,s:AgentSession,reload:()=>void,analysisReady=true):HTMLElement{
  const shell = h("div",{class:"session-card"});
  const copilot = s.agent.toLowerCase().includes("copilot");
  const claude = !copilot && s.agent.toLowerCase().includes("claude") && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(s.external_id);
  const status = s.ended_at ? pill("Kayıt kapalı") : pill("Açık kayıt · canlı durum bilinmiyor","indeterminate");
  const msg=h("div",{class:"small",role:"status"});
- const resume=h("button",{type:"button",class:"primary",textContent:s.handoff?"Claude’da aç":"Devam et",disabled:!claude});
+ const blocked=s.analysis_session?.stage==="development"&&!analysisReady;
+ const resume=h("button",{type:"button",class:"primary",textContent:s.analysis_session?.stage==="analysis"?"Analiz terminalini aç":s.analysis_session?.stage==="development"?"Development terminalini aç":s.handoff?"Claude’da aç":"Devam et",disabled:!claude||blocked});
  const copy=h("button",{type:"button",textContent:"Oturum ID kopyala",disabled:!s.external_id});
  copy.addEventListener("click",()=>{if(!navigator.clipboard){msg.textContent=s.external_id;return;}void navigator.clipboard.writeText(s.external_id).then(()=>{msg.textContent="ID kopyalandı";},()=>{msg.textContent=s.external_id;});});
  resume.addEventListener("click",async()=>{
@@ -659,11 +661,137 @@ function sessionCard(key:string,s:AgentSession,reload:()=>void):HTMLElement{
    s.checkpoint?h("p",{textContent:s.checkpoint}):null,s.next_action?h("p",{class:"session-next",textContent:"Sıradaki: "+s.next_action}):null,
    s.note?h("details",{},h("summary",{textContent:"Eski oturum notu"}),h("p",{textContent:s.note})):null,
    savedHandoff(key,s,reload),copilot?copilotHandoffForm(key,s,reload):null,
+   s.analysis_session?.source_record_id?h("p",{class:"muted small",textContent:"Bağlı analiz oturumu: "+s.analysis_session.source_record_id}):null,
+   s.analysis_session?analysisRetry(key,s,reload):null,
+   blocked?h("p",{class:"muted small",textContent:"Güncel analizi onaylayana kadar development yeniden açılamaz."}):null,
    h("div",{class:"bar"},claude?resume:null,copy,close,s.url&&/^https?:\/\//i.test(s.url)?h("a",{href:s.url,target:"_blank",rel:"noopener noreferrer",textContent:"Oturumu aç"}):null),msg]));
  return shell;
 }
 type WorkEvent = { at: string; kind: string; text: string };
-type WorkState = { work: { packages: WorkPackage[]; sessions: AgentSession[]; plan_updated_at: string | null }; plan: string; events: WorkEvent[] };
+type AnalysisDraft = {problem:string;requirements:string;assumptions:string;acceptance_criteria:string;open_questions:string;decisions_risks:string};
+type AnalysisApproval = {revision:number;reviewed_at:string;draft:AnalysisDraft;accepted_questions:boolean;question_reason:string};
+type AnalysisState = {revision:number;draft:AnalysisDraft;updated_at:string|null;approval:AnalysisApproval|null};
+type WorkState = { work: { packages: WorkPackage[]; sessions: AgentSession[]; plan_updated_at: string | null; analysis?:AnalysisState }; plan: string; events: WorkEvent[] };
+type AnalysisInfo = {analysis:AnalysisState;ready:boolean;analysis_prompt:string;development_prompt:string|null};
+const ANALYSIS_FIELDS:[keyof AnalysisDraft,string,string][]=[
+ ["problem","Amaç / problem","Neyi çözmemiz gerekiyor?"],
+ ["requirements","Gereksinimler / iş kuralları","Kapsam, iş kuralları, kapsam dışı davranışlar"],
+ ["acceptance_criteria","Kabul kriterleri","Doğrulanabilir beklenen sonuçlar ve senaryolar"],
+ ["assumptions","Varsayımlar","Doğrulanması gereken varsayımlar"],
+ ["open_questions","Açık sorular","Çözülemeyen ve karar gerektiren noktalar"],
+ ["decisions_risks","Kararlar / riskler","Alınan kararlar, riskler ve bağımlılıklar"],
+];
+const emptyAnalysis=():AnalysisState=>({revision:0,draft:{problem:"",requirements:"",acceptance_criteria:"",assumptions:"",open_questions:"",decisions_risks:""},updated_at:null,approval:null});
+function analysisReady(state:AnalysisState):boolean {
+ const a=state.approval;
+ return !!a&&a.revision===state.revision&&ANALYSIS_FIELDS.every(([k])=>a.draft[k]===state.draft[k])&&
+   !!state.draft.problem.trim()&&!!state.draft.requirements.trim()&&!!state.draft.acceptance_criteria.trim()&&
+   (!state.draft.open_questions.trim()||a.accepted_questions&&!!a.question_reason.trim());
+}
+function analysisRetry(key:string,s:AgentSession,reload:()=>void):HTMLElement|null {
+ if(!s.analysis_session?.launched)return null;
+ const msg=h("p",{class:"small",role:"status"});
+ const button=h("button",{type:"button",textContent:"İlk açılışı yeniden hazırla"});
+ button.addEventListener("click",async()=>{if(!confirm("İlk Claude açılışı başarısız olduysa, konuşma hiç oluşmadıysa ve önceki terminal kapalıysa aynı UUID ile tekrar hazırlamak istiyor musun?"))return;
+  button.disabled=true;try{await workspaceRequest({action:"analysis_retry",key,id:s.id,external_id:s.external_id,confirmed:true});reload();}
+  catch(e){showError(msg,e);button.disabled=false;}
+ });
+ return h("div",{class:"bar"},button,msg);
+}
+function analysisPrompt(key:string,stage:"analysis"|"development"):HTMLElement {
+ const preview=h("textarea",{rows:7,readOnly:true,ariaLabel:stage==="analysis"?"Claude analiz yönergesi":"Onaylı development yönergesi",hidden:true});
+ const msg=h("p",{class:"small",role:"status"});
+ const prepare=h("button",{type:"button",textContent:stage==="analysis"?"Analiz yönergesini göster":"Onaylı özeti göster"});
+ const copy=h("button",{type:"button",textContent:"Yönergeyi kopyala",disabled:true});
+ prepare.addEventListener("click",async()=>{prepare.disabled=true;try{
+   const info=await workspaceRequest<AnalysisInfo>({action:"analysis_get",key});
+   const text=stage==="analysis"?info.analysis_prompt:info.development_prompt;
+   if(!text)throw new Error("Güncel analiz onayı yok; önce revizyonu onaylayın.");
+   preview.value=text;preview.hidden=false;copy.disabled=false;msg.textContent="Metni kontrol et, Claude terminaline kendin yapıştır. TED otomatik göndermez.";
+ }catch(e){preview.value="";preview.hidden=true;copy.disabled=true;showError(msg,e);}finally{prepare.disabled=false;}});
+ copy.addEventListener("click",async()=>{
+ if(stage==="development"){
+  try{const fresh=await workspaceRequest<AnalysisInfo>({action:"analysis_get",key});
+   if(!fresh.development_prompt||fresh.development_prompt!==preview.value){preview.hidden=true;preview.value="";copy.disabled=true;msg.textContent="Onaylı analiz değişti. Yönergeyi yeniden gösterip incele.";return;}
+  }catch(e){showError(msg,e);return;}
+ }
+ try{if(!navigator.clipboard)throw new Error("Pano kullanılamıyor");await navigator.clipboard.writeText(preview.value);msg.textContent="Kopyalandı. Claude terminaline yapıştırıp kendin gönder.";}
+ catch{preview.focus();preview.select();msg.textContent="Metin seçildi, Ctrl+C ile kopyalayabilirsin.";}});
+ return h("div",{class:"analysis-prompt"},h("div",{class:"bar"},prepare,copy),preview,msg);
+}
+function analysisPanel(key:string,work:WorkState["work"],reload:()=>void):HTMLElement {
+ const state=work.analysis??emptyAnalysis();
+ const ready=analysisReady(state);
+ const source=work.sessions.find(s=>s.analysis_session?.stage==="analysis");
+ const development=work.sessions.find(s=>s.analysis_session?.stage==="development");
+ const msg=h("div",{class:"small",role:"status"});
+ let draftDirty=()=>false;
+ const refresh=h("button",{type:"button",textContent:"Analizi yenile"});
+ refresh.addEventListener("click",()=>{if(draftDirty()&&!confirm("Kaydedilmemiş analiz taslağı değişiklikleri var. Yenileyip bu değişiklikleri bırakmak istiyor musun?"))return;reload();});
+ const section=h("section",{class:"analysis-workspace",ariaLabel:"Analiz ve development"},
+  h("div",{class:"session-head"},h("h3",{textContent:"Analiz → Development"}),pill(ready?"Onaylı · r"+state.revision:source?"Analiz · r"+state.revision:"Analiz bekliyor"),refresh),
+  h("p",{class:"muted small",textContent:"Ayrı Jira analiz işi gerekmiyor. Claude ile iş kurallarını ve kabul kriterlerini birlikte çıkar; sonuçları burada inceleyip onayla."}),
+  h("div",{class:"analysis-steps"},h("span",{class:ready?"analysis-step done":"analysis-step active",textContent:"1  Analiz"}),h("span",{class:ready?"analysis-step active":"analysis-step",textContent:"2  Development"})));
+ if(!source){
+  const paths=[...new Set(work.sessions.flatMap(s=>s.cwd?[s.cwd]:[]))];
+  const input=h("input",{type:"text",placeholder:"Mevcut yerel çalışma dizini (tam yol)",ariaLabel:"Analiz çalışma dizini",value:paths.length===1?paths[0]:""});
+  const suggestions=h("datalist",{id:"analysis-cwd-"+key},...paths.map(p=>h("option",{value:p})));
+  input.setAttribute("list",suggestions.id);
+  const start=h("button",{type:"button",class:"primary",textContent:"Analizi başlat",disabled:!input.value.trim()});
+  input.addEventListener("input",()=>start.disabled=!input.value.trim());
+  start.addEventListener("click",async()=>{start.disabled=true;try{await workspaceRequest({action:"analysis_start",key,cwd:input.value.trim()});reload();}
+    catch(e){showError(msg,e);start.disabled=!input.value.trim();}});
+  section.append(h("div",{class:"bar analysis-start"},input,suggestions,start));
+ }else {
+   section.append(h("h4",{textContent:"Claude analiz oturumu"}),analysisPrompt(key,"analysis"),sessionCard(key,source,reload));
+ }
+ if(source||work.analysis){
+  const fields=new Map<keyof AnalysisDraft,HTMLTextAreaElement>();
+  const form=h("div",{class:"analysis-fields"});
+  for(const [k,label,hint] of ANALYSIS_FIELDS){
+    const input=h("textarea",{rows:k==="requirements"||k==="acceptance_criteria"?4:3,placeholder:hint,ariaLabel:label,maxLength:12000});
+    input.value=state.draft[k];fields.set(k,input);
+    form.append(h("label",{},h("span",{textContent:label+((["problem","requirements","acceptance_criteria"] as string[]).includes(k)?" *":"")}),input));
+  }
+  const details=h("details",{class:"analysis-draft",open:!ready},
+    h("summary",{textContent:"Analiz taslağı · r"+state.revision}),
+    h("p",{class:"muted small",textContent:"Claude, TED MCP ile bu alanları doldurabilir. Analizi yenile ile sonucu burada gör; düzenlemelerin mevcut development onayını geçersiz kılar."}),form);
+  const save=h("button",{type:"button",class:"primary",textContent:"Analizi kaydet",disabled:true});
+  const review=h("input",{type:"checkbox",ariaLabel:"Güncel analizi inceledim"});
+  const accept=h("input",{type:"checkbox",ariaLabel:"Açık soruları kabul et"});
+  const reason=h("textarea",{rows:2,maxLength:4000,ariaLabel:"Açık sorularla devam etme gerekçesi",placeholder:"Hangi riskle/varsayımla devam ediyoruz?"});
+  const questionReview=h("div",{class:"analysis-questions"},h("label",{class:"handoff-check"},accept,h("span",{textContent:"Açık sorularla devam etmeyi bilinçli kabul ediyorum."})),reason);
+  const approve=h("button",{type:"button",class:"primary",textContent:"Development’a geç",disabled:true});
+  const hint=h("p",{class:"muted small",role:"status"});
+  const draftValue=()=>Object.fromEntries([...fields].map(([k,f])=>[k,f.value])) as AnalysisDraft;
+  const dirty=()=>ANALYSIS_FIELDS.some(([k])=>draftValue()[k]!==state.draft[k]);draftDirty=dirty;
+  const update=()=>{
+    const draft=draftValue(), changed=dirty(), hasQuestions=!!draft.open_questions.trim(), required=!!draft.problem.trim()&&!!draft.requirements.trim()&&!!draft.acceptance_criteria.trim();
+    save.disabled=!changed;
+    questionReview.hidden=!hasQuestions;
+    approve.disabled=!source||changed||ready||!required||!review.checked||(hasQuestions&&(!accept.checked||!reason.value.trim()));
+    hint.textContent=changed?"Onaylamadan önce değişiklikleri kaydet.":!required?"Amaç, gereksinimler ve kabul kriterleri gerekli.":ready?"Bu revizyon onaylandı.":"Development’a geçmeden önce güncel taslağı incele.";
+  };
+  for(const field of fields.values())field.addEventListener("input",()=>{review.checked=false;accept.checked=false;update();});
+  review.addEventListener("change",update);accept.addEventListener("change",update);reason.addEventListener("input",update);
+  save.addEventListener("click",async()=>{save.disabled=true;try{await workspaceRequest({action:"analysis_save",key,expected_revision:state.revision,draft:draftValue()});reload();}
+    catch(e){showError(msg,e);update();}});
+  approve.addEventListener("click",async()=>{approve.disabled=true;try{await workspaceRequest({action:"analysis_approve",key,expected_revision:state.revision,confirmed:review.checked,accept_questions:accept.checked,question_reason:reason.value});reload();}
+    catch(e){showError(msg,e);update();}});
+  details.append(h("div",{class:"bar"},save));section.append(details);
+  if(state.approval){section.append(h("div",{class:"analysis-review-summary"},h("strong",{textContent:(ready?"Onaylı analiz":"Önceki onay · geçersiz")+" · r"+state.approval.revision}),h("p",{class:"muted small",textContent:state.approval.reviewed_at}),
+    state.approval.accepted_questions?h("p",{textContent:"Açık soru kabul gerekçesi: "+state.approval.question_reason}):null));}
+  if(!ready) section.append(h("div",{class:"analysis-review"},h("label",{class:"handoff-check"},review,h("span",{textContent:"Bu kaydedilmiş revizyonu, iş kurallarını ve kabul kriterlerini inceledim."})),questionReview,hint,approve,
+    h("p",{class:"muted small",textContent:"Bu işlem yalnız yerel onay ve Claude development kaydını hazırlar; Jira geçişi veya otomatik gönderim yapmaz."})));
+  update();
+ }
+ if(development){
+  section.append(h("h4",{textContent:"Claude development oturumu"}));
+  if(ready)section.append(analysisPrompt(key,"development"));
+  section.append(sessionCard(key,development,reload,ready));
+ }
+ section.append(msg);return section;
+}
 const PACKAGE_STATUSES: [string, string][] = [["todo", "Yapılacak"], ["doing", "Sürüyor"], ["done", "Bitti"], ["blocked", "Engelli"]];
 
 /// Plan, work packages and agent sessions of a story (recorded with `ted work ...`).
@@ -697,12 +825,13 @@ async function drawWork(key: string, box: HTMLElement): Promise<void> {
       await workspaceRequest({action:"copilot_attach",key,external_id:copilotId.value.trim(),cwd:copilotCwd.value.trim()});await drawWork(key,box);
     }catch(e){showError(msg,e);copilotAttach.disabled=false;}});
     const sessions = h("section",{class:"session-section"},
-      h("div",{class:"session-head"},h("h3",{textContent:"Claude ve Copilot oturumları"}),pill(String(work.sessions.length)+" kayıt")),
+      h("div",{class:"session-head"},h("h3",{textContent:"Claude ve Copilot oturumları"}),pill(String(work.sessions.filter(s=>!s.analysis_session).length)+" kayıt")),
       h("p",{class:"muted small",textContent:"Sohbet geçmişleri kendi sağlayıcılarında kalır. TED oturum bağlantılarını ve yalnız onayladığın aktarım metnini saklar."}),
-      ...[...work.sessions].reverse().map(s=>sessionCard(key,s,()=>void drawWork(key,box))),
+      ...[...work.sessions].reverse().filter(s=>!s.analysis_session).map(s=>sessionCard(key,s,()=>void drawWork(key,box))),
       h("details",{class:"session-attach"},h("summary",{textContent:"Mevcut Claude oturumu bağla / eski dizini tamamla"}),h("div",{class:"bar"},sid,cwd,attach)),
       h("details",{class:"session-attach"},h("summary",{textContent:"Mevcut Copilot oturumunu bağla / eski dizini tamamla"}),h("div",{class:"bar"},copilotId,copilotCwd,copilotAttach)));
     box.replaceChildren(
+      analysisPanel(key,work,()=>void drawWork(key,box)),
       sessions,
       h("h3", { textContent: "İş planı ve paketler" }),
       h("p", { class: "small" }, filesLink(`work/${key}`)),
@@ -4004,7 +4133,7 @@ async function renderJenkins(): Promise<void> {
   }
 }
 
-type DaySession={key:string;id:string;agent:string;external_id:string;last_seen_at:string;ended_at:string|null;checkpoint?:string;next_action?:string;repo?:string;branch?:string};
+type DaySession={key:string;id:string;agent:string;external_id:string;last_seen_at:string;ended_at:string|null;checkpoint?:string;next_action?:string;repo?:string;branch?:string;analysis_stage?:"analysis"|"development"};
 type DayState={focus:string[];focus_sessions:DaySession[];sessions:DaySession[];session_count:number;warnings:string[];deploy:{enabled:boolean;fresh:boolean;checked_at:number|null;items:{env:string;key:string;service:string;phase:string;detail?:string|null}[]}};
 async function renderDay():Promise<void>{
   const day=h("div",{class:"daydesk"});
@@ -4057,7 +4186,7 @@ async function renderDay():Promise<void>{
       add.disabled=data.focus.length>=3;
       sessions.replaceChildren(h("div",{class:"day-title"},h("h2",{textContent:"Son oturumlar"}),pill(data.session_count+" kayıt")),
        h("p",{class:"muted small",textContent:"Son kayıtlar; Claude'un canlı process durumu değildir."}),
-       ...data.sessions.slice(0,5).map(s=>h("article",{class:"day-session"},h("div",{class:"session-head"},open(s.key,s.key),pill(s.ended_at?"Kapalı kayıt":"Açık kayıt")),h("strong",{textContent:title(s.key)}),h("p",{class:"muted small",textContent:s.agent+" · "+s.last_seen_at.slice(0,16).replace("T"," ")}),s.next_action?h("p",{textContent:"Sıradaki: "+s.next_action}):null)),
+       ...data.sessions.slice(0,5).map(s=>h("article",{class:"day-session"},h("div",{class:"session-head"},open(s.key,s.key),pill(s.ended_at?"Kapalı kayıt":"Açık kayıt")),h("strong",{textContent:title(s.key)}),h("p",{class:"muted small",textContent:s.agent+(s.analysis_stage==="analysis"?" · Analiz":s.analysis_stage==="development"?" · Development":"")+" · "+s.last_seen_at.slice(0,16).replace("T"," ")}),s.next_action?h("p",{textContent:"Sıradaki: "+s.next_action}):null)),
        ...(data.sessions.length?[]:[h("p",{class:"muted",textContent:"Jira işinin altında bir Claude veya Copilot oturumu bağladığında burada görünür."})]));
       const dep=data.deploy;
       signals.replaceChildren(h("div",{class:"day-title"},h("h2",{textContent:"Bekleyen kararlar"}),pill("Manuel","indeterminate")),
