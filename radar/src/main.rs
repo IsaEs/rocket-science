@@ -674,6 +674,19 @@ enum ConfluenceAction {
         #[arg(long)]
         overwrite_dirty: bool,
     },
+    /// Aynadaki tüm kaynakları (.radar-mirror listesi) alt ağaçlarıyla yeniden çeker;
+    /// taşınan sayfaları yeni yerine götürür, silinenleri _stale/ altına alır
+    Sync {
+        /// Ayna klasörü (yoksa RADAR_MIRROR_DIR)
+        #[arg(long, alias = "out", short = 'm')]
+        mirror: Option<PathBuf>,
+        /// En fazla alt sayfa derinliği
+        #[arg(long, default_value_t = 10)]
+        depth: u32,
+        /// Yerel değişikliği olan sayfaların üstüne yaz
+        #[arg(long)]
+        overwrite_dirty: bool,
+    },
     /// Aynada yerel değişikliği olan sayfaları listeler
     Status {
         #[arg(long, alias = "out", short = 'm')]
@@ -1224,6 +1237,53 @@ fn search_note(data: &Value) -> Option<String> {
     })
 }
 
+fn print_pull_report(data: &Value) {
+    let count = |key: &str| data[key].as_array().map_or(0, Vec::len);
+    println!(
+        "Çekildi: {}, atlandı (yerel değişiklik): {}, taşındı: {}, _stale: {}, hata: {}",
+        count("pulled"),
+        count("skipped"),
+        count("moved"),
+        count("stale"),
+        count("failed")
+    );
+    let text = |v: &Value| v.as_str().unwrap_or("-").to_string();
+    for item in data["skipped"].as_array().into_iter().flatten() {
+        println!(
+            "  atlandı: {} ({})",
+            text(&item["title"]),
+            text(&item["id"])
+        );
+    }
+    for item in data["moved"].as_array().into_iter().flatten() {
+        println!(
+            "  taşındı: {} -> {}",
+            text(&item["from"]),
+            text(&item["to"])
+        );
+    }
+    for item in data["stale"].as_array().into_iter().flatten() {
+        println!(
+            "  _stale ({}{}): {} -> {}",
+            text(&item["reason"]),
+            if item["dirty"] == true {
+                ", yerel değişiklik var"
+            } else {
+                ""
+            },
+            text(&item["from"]),
+            text(&item["to"])
+        );
+    }
+    for item in data["failed"].as_array().into_iter().flatten() {
+        println!(
+            "  hata: {} {}",
+            text(&item["id"]),
+            item["reason"].as_str().unwrap_or("")
+        );
+    }
+}
+
 fn print_mirror_status(data: &Value, json: bool) -> Result<()> {
     if json {
         return print_json(data);
@@ -1243,8 +1303,8 @@ fn print_mirror_status(data: &Value, json: bool) -> Result<()> {
         }
     }
     println!(
-        "{} sayfa, {} yerelde değişmiş (M), {} Confluence'ta daha yeni (U)",
-        data["total"], data["dirty"], data["remote_ahead"]
+        "{} sayfa, {} yerelde değişmiş (M), {} Confluence'ta daha yeni (U), {} _stale altında",
+        data["total"], data["dirty"], data["remote_ahead"], data["stale"]
     );
     Ok(())
 }
@@ -1504,6 +1564,7 @@ fn should_forward_to_daemon(cli: &Cli) -> bool {
             action: JenkinsAction::Endpoint
         } | Commands::Confluence {
             action: ConfluenceAction::Pull { .. }
+                | ConfluenceAction::Sync { .. }
                 | ConfluenceAction::Status { .. }
                 | ConfluenceAction::Find { .. }
                 | ConfluenceAction::Push { .. }
@@ -2252,27 +2313,45 @@ async fn execute_cli(
                     if cli.json {
                         print_json(&data)?;
                     } else {
-                        println!(
-                            "Çekildi: {}, atlandı (yerel değişiklik): {}, hata: {}",
-                            data["pulled"].as_array().map_or(0, Vec::len),
-                            data["skipped"].as_array().map_or(0, Vec::len),
-                            data["failed"].as_array().map_or(0, Vec::len)
-                        );
-                        for item in data["skipped"].as_array().into_iter().flatten() {
+                        print_pull_report(&data);
+                        println!("Ayna: {}", dir.display());
+                    }
+                }
+                ConfluenceAction::Sync {
+                    mirror,
+                    depth,
+                    overwrite_dirty,
+                } => {
+                    let dir = mirror::resolve_dir(&cwd, mirror)?;
+                    let data = mirror::sync(
+                        &confluence,
+                        &dir,
+                        &mirror::SyncOptions {
+                            depth,
+                            overwrite_dirty,
+                        },
+                    )
+                    .await?;
+                    if cli.json {
+                        print_json(&data)?;
+                    } else {
+                        for source in data["sources"].as_array().into_iter().flatten() {
                             println!(
-                                "  atlandı: {} ({})",
-                                item["title"].as_str().unwrap_or("-"),
-                                item["id"].as_str().unwrap_or("-")
+                                "{} ({})",
+                                source["title"].as_str().unwrap_or("-"),
+                                source["root_page_id"].as_str().unwrap_or("-")
                             );
-                        }
-                        for item in data["failed"].as_array().into_iter().flatten() {
-                            println!(
-                                "  hata: {} {}",
-                                item["id"].as_str().unwrap_or("-"),
-                                item["reason"].as_str().unwrap_or("")
-                            );
+                            if source["ok"] == true {
+                                print_pull_report(&source["report"]);
+                            } else {
+                                println!("  hata: {}", source["error"].as_str().unwrap_or(""));
+                            }
                         }
                         println!("Ayna: {}", dir.display());
+                    }
+                    // Rapor stdout'ta; bir kaynak çekilemediyse release-check gibi 2 ile çık.
+                    if data["source_errors"].as_u64().unwrap_or(0) > 0 {
+                        return Err(ExitStatus(release_check::NO_GO_EXIT_CODE).into());
                     }
                 }
                 ConfluenceAction::Status { mirror, remote } => {

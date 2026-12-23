@@ -531,8 +531,11 @@ adlarının hiçbiri koda gömülü değildir:
 - `group_by`: grubu belirleyen alanlar (ilk dolu olan kullanılır).
 - `type_field`, `types`: log tipi alanı ve çiplerin etiketi, rengi, yönü
   (`in` ←, `out` →). Ayarda olmayan tipler de çip olarak görünür.
-- `search_fields`: arama kutusunun yanındaki alan seçimi (`All` ham Graylog
-  sorgusu gönderir).
+- `search_fields`: arama kutusunun yanındaki alan seçimi. `All` tüm alanlarda
+  arar: tek kelimelik değer (ör. trxid UUID'si) tırnaklı gönderilir, yalnız o
+  değer eşleşir; boşluk, `:`, `*` gibi sorgu işareti içeren değer ham Graylog
+  sorgusu olarak gider. `All` seçilince aralık 60 güne geçer.
+- `range_seconds`: varsayılan zaman aralığı; en fazla 60 gün (5184000).
 - `detail_fields`: detay panelinin üstündeki alanlar.
 - `chunk_field`, `chunk_key`: parçalı mesajlar; "Parçaları birleştir" bunları
   sırayla birleştirir.

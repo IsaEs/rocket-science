@@ -572,6 +572,13 @@ pub async fn pull(
         PathBuf::from(name)
     };
 
+    let mut current: HashMap<String, PathBuf> = existing
+        .iter()
+        .map(|(id, rel)| (id.clone(), PathBuf::from(rel)))
+        .collect();
+    let mut visited: BTreeSet<String> = BTreeSet::from([root_id.clone()]);
+    let mut moved: Vec<Value> = Vec::new();
+    let root_rel = root_path.clone();
     let mut rows = vec![Row {
         page: root,
         path: root_path,
@@ -588,19 +595,53 @@ pub async fn pull(
                     let mut used: BTreeSet<String> = BTreeSet::new();
                     for child in children {
                         let cid = child["id"].as_str().unwrap_or("").to_string();
-                        let path = match existing.get(&cid) {
-                            Some(rel) => PathBuf::from(rel),
+                        let slug = slug_or_id(child["title"].as_str().unwrap_or(""), &cid);
+                        let suffixed = format!("{slug}-{cid}");
+                        let here: Option<PathBuf> = current.get(&cid).cloned();
+                        // Aynı üst altında ve aynı başlıkla duruyorsa yerinde kalır (çakışma son ekini korur).
+                        let keep = here.as_ref().filter(|rel| {
+                            rel.parent() == Some(parent_path.as_path())
+                                && rel
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(|n| n == slug || n == suffixed)
+                        });
+                        let path = match keep {
+                            Some(rel) => {
+                                used.insert(rel.file_name().unwrap().to_string_lossy().into_owned());
+                                rel.clone()
+                            }
                             None => {
-                                let mut slug = slug_or_id(child["title"].as_str().unwrap_or(""), &cid);
-                                if !used.insert(slug.clone())
-                                    || dir.join(&parent_path).join(&slug).join("meta.json").exists()
-                                {
-                                    slug = format!("{slug}-{cid}");
-                                    used.insert(slug.clone());
+                                let mut name = slug.clone();
+                                if used.contains(&name) || occupied_by_other(dir, &parent_path.join(&name), &cid) {
+                                    name = suffixed.clone();
                                 }
-                                parent_path.join(slug)
+                                used.insert(name.clone());
+                                let target = parent_path.join(&name);
+                                match here.clone() {
+                                    Some(from) => match move_page_dir(dir, &from, &target, &mut current) {
+                                        Ok(()) => {
+                                            moved.push(json!({
+                                                "id": cid,
+                                                "title": child["title"],
+                                                "from": rel_str(&from),
+                                                "to": rel_str(&target),
+                                            }));
+                                            target
+                                        }
+                                        Err(err) => {
+                                            failed.push(json!({
+                                                "id": cid,
+                                                "reason": format!("klasör taşınamadı ({} -> {}): {err:#}", rel_str(&from), rel_str(&target)),
+                                            }));
+                                            from
+                                        }
+                                    },
+                                    None => target,
+                                }
                             }
                         };
+                        visited.insert(cid.clone());
                         frontier.push((cid, path.clone(), level + 1));
                         rows.push(Row { page: child, path });
                     }
@@ -633,10 +674,226 @@ pub async fn pull(
             }
         }
     }
+    let stale = if opts.children {
+        retire_missing(
+            client,
+            dir,
+            &root_id,
+            &root_rel,
+            &visited,
+            &marker,
+            &mut failed,
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
     let total = write_index(dir)?;
     Ok(json!({
         "mirror": dir.display().to_string(),
-        "pulled": pulled, "skipped": skipped, "failed": failed, "index_pages": total
+        "pulled": pulled, "skipped": skipped, "moved": moved, "stale": stale,
+        "failed": failed, "index_pages": total
+    }))
+}
+
+fn rel_str(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// Hedef klasör başka bir sayfaya (ya da sayfa olmayan bir klasöre) ait mi?
+fn occupied_by_other(dir: &Path, rel: &Path, id: &str) -> bool {
+    let abs = dir.join(rel);
+    if !abs.exists() {
+        return false;
+    }
+    read_meta(&abs).is_none_or(|m| m.id != id)
+}
+
+/// Sayfa klasörünü (alt klasörleriyle) taşır ve `current` içindeki alt yolları günceller.
+fn move_page_dir(
+    dir: &Path,
+    from: &Path,
+    to: &Path,
+    current: &mut HashMap<String, PathBuf>,
+) -> Result<()> {
+    if from == to {
+        return Ok(());
+    }
+    let target = dir.join(to);
+    if target.exists() {
+        bail!("hedef klasör dolu");
+    }
+    if to.starts_with(from) {
+        bail!("klasör kendi altına taşınamaz");
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::rename(dir.join(from), &target)?;
+    for rel in current.values_mut() {
+        if let Ok(rest) = rel.strip_prefix(from) {
+            *rel = to.join(rest);
+        }
+    }
+    Ok(())
+}
+
+pub const STALE_DIR: &str = "_stale";
+const STALE_NOTE: &str = "stale.json";
+
+fn is_not_found(err: &anyhow::Error) -> bool {
+    format!("{err:#}").contains("HTTP 404")
+}
+
+/// Kök sayfanın klasörü altında olup bu çekimde görülmeyen sayfaları Confluence'a sorar.
+/// Silinmiş ya da çöpe atılmışsa veya aynadaki hiçbir kaynağın altında değilse klasörü
+/// `_stale/` altına taşır (silmez). Derinlik sınırı yüzünden görülmeyen ama hâlâ kökün
+/// altında olan sayfalar ve başka bir kaynağa taşınmış sayfalar yerinde kalır.
+async fn retire_missing(
+    client: &ConfluenceClient<'_>,
+    dir: &Path,
+    root_id: &str,
+    root_rel: &Path,
+    visited: &BTreeSet<String>,
+    marker: &Marker,
+    failed: &mut Vec<Value>,
+) -> Result<Vec<Value>> {
+    let source_roots: BTreeSet<&str> = marker
+        .sources
+        .iter()
+        .map(|s| s.root_page_id.as_str())
+        .collect();
+    let mut candidates: Vec<(String, PageMeta)> = scan_pages(dir)
+        .into_iter()
+        .filter(|(rel, m)| {
+            !visited.contains(&m.id)
+                && Path::new(rel).starts_with(root_rel)
+                && Path::new(rel) != root_rel
+        })
+        .collect();
+    // Üstten alta: üst klasör taşınınca altındakiler de onunla gider.
+    candidates.sort_by_key(|(rel, _)| rel.matches('/').count());
+    let mut retired: Vec<Value> = Vec::new();
+    let mut gone: Vec<PathBuf> = Vec::new();
+    for (rel, meta) in candidates {
+        let rel_path = PathBuf::from(&rel);
+        if gone.iter().any(|g| rel_path.starts_with(g)) {
+            continue;
+        }
+        let reason = match client.fetch_page_full(&meta.id).await {
+            Ok(page) if page["status"].as_str() == Some("trashed") => "deleted",
+            Ok(page) => {
+                let ancestors: Vec<&str> = page["ancestors"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|a| a["id"].as_str())
+                    .collect();
+                if ancestors.contains(&root_id) {
+                    continue; // derinlik sınırının ötesinde; hâlâ ağaçta
+                }
+                if ancestors.iter().any(|a| source_roots.contains(a)) {
+                    continue; // başka bir kaynağa taşındı; o kaynağın çekimi yerine koyar
+                }
+                "moved_out"
+            }
+            Err(err) if is_not_found(&err) => "deleted",
+            Err(err) => {
+                failed
+                    .push(json!({ "id": meta.id, "reason": format!("durum okunamadı: {err:#}") }));
+                continue;
+            }
+        };
+        let dirty = is_dirty(&dir.join(&rel_path), &meta);
+        let mut target = Path::new(STALE_DIR).join(&rel_path);
+        if dir.join(&target).exists() {
+            target = Path::new(STALE_DIR).join(format!("{rel}-{}", now_secs()));
+        }
+        if let Some(parent) = dir.join(&target).parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::rename(dir.join(&rel_path), dir.join(&target))
+            .with_context(|| format!("{rel} _stale altına taşınamadı"))?;
+        let note = json!({
+            "id": meta.id, "title": meta.title, "from": rel, "reason": reason,
+            "dirty": dirty, "retired_at": now_secs()
+        });
+        fs::write(
+            dir.join(&target).join(STALE_NOTE),
+            serde_json::to_string_pretty(&note)? + "\n",
+        )?;
+        gone.push(rel_path);
+        retired.push(json!({
+            "id": meta.id, "title": meta.title, "from": rel, "to": rel_str(&target),
+            "reason": reason, "dirty": dirty
+        }));
+    }
+    Ok(retired)
+}
+
+/// `_stale/` altındaki sayfa sayısı (`stale.json` notu olan klasörler).
+pub fn stale_count(dir: &Path) -> usize {
+    fn walk(path: &Path) -> usize {
+        let Ok(entries) = fs::read_dir(path) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .map(|p| usize::from(p.join(STALE_NOTE).exists()) + walk(&p))
+            .sum()
+    }
+    walk(&dir.join(STALE_DIR))
+}
+
+pub struct SyncOptions {
+    pub depth: u32,
+    pub overwrite_dirty: bool,
+}
+
+/// Aynadaki tüm kaynakları (`.radar-mirror` listesi) sırayla alt ağaçlarıyla çeker.
+/// Bir kaynağın hatası diğerlerini durdurmaz; her kaynağın sonucu ayrı raporlanır.
+pub async fn sync(client: &ConfluenceClient<'_>, dir: &Path, opts: &SyncOptions) -> Result<Value> {
+    let marker = ensure_dir(dir, false)?;
+    if marker.sources.is_empty() {
+        bail!("Aynada kaynak yok; önce `radar confluence pull <id>` ile bir kök sayfa çekin.");
+    }
+    let pull_opts = PullOptions {
+        children: true,
+        depth: opts.depth,
+        overwrite_dirty: opts.overwrite_dirty,
+    };
+    let mut sources = Vec::new();
+    let mut totals: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut errors = 0usize;
+    for source in &marker.sources {
+        match pull(client, dir, &source.root_page_id, &pull_opts).await {
+            Ok(report) => {
+                for key in ["pulled", "skipped", "moved", "stale", "failed"] {
+                    *totals.entry(key).or_default() += report[key].as_array().map_or(0, Vec::len);
+                }
+                sources.push(json!({
+                    "root_page_id": source.root_page_id, "title": source.root_title,
+                    "dir": source.dir_name, "ok": true, "report": report
+                }));
+            }
+            Err(err) => {
+                errors += 1;
+                sources.push(json!({
+                    "root_page_id": source.root_page_id, "title": source.root_title,
+                    "dir": source.dir_name, "ok": false, "error": format!("{err:#}")
+                }));
+            }
+        }
+    }
+    let total = write_index(dir)?;
+    Ok(json!({
+        "mirror": dir.display().to_string(),
+        "sources": sources,
+        "totals": totals,
+        "source_errors": errors,
+        "index_pages": total
     }))
 }
 
@@ -673,7 +930,10 @@ pub async fn status(client: Option<&ConfluenceClient<'_>>, dir: &Path) -> Result
     }
     let dirty = rows.iter().filter(|r| r["dirty"] == true).count();
     let ahead = rows.iter().filter(|r| r["remote_ahead"] == true).count();
-    Ok(json!({ "total": rows.len(), "dirty": dirty, "remote_ahead": ahead, "pages": rows }))
+    Ok(json!({
+        "total": rows.len(), "dirty": dirty, "remote_ahead": ahead,
+        "stale": stale_count(dir), "pages": rows
+    }))
 }
 
 pub fn find(dir: &Path, term: &str, limit: usize) -> Result<Value> {
@@ -1174,6 +1434,143 @@ mod tests {
             .contains("eski"));
         assert_eq!(read_meta(&pd).unwrap().version, 3);
         let _ = fs::remove_dir_all(&old);
+    }
+
+    #[tokio::test]
+    async fn sync_follows_moves_and_retires_deleted_pages() {
+        use crate::client::RadarHttp;
+        use crate::config::ServiceEndpoint;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::Arc;
+
+        // 1. tur: Kök(100) -> Alt Sayfa(101) -> Taşınacak(103); Kök -> Silinecek(102).
+        // 2. tur: 101 "Alt Sayfa Yeni" olur, 103 "Taşındı" adıyla Kök'ün altına geçer, 102 silinir.
+        let round = Arc::new(AtomicU32::new(1));
+        let r = Arc::clone(&round);
+        let http = RadarHttp::with_mock(Arc::new(move |req| {
+            let second = r.load(Ordering::SeqCst) == 2;
+            let page = |id: &str, title: &str, anc: Value| {
+                json!({"id": id, "title": title, "space": {"key": "DOC"}, "version": {"number": 1},
+                       "ancestors": anc, "body": {"storage": {"value": format!("<p>{title}</p>")}}})
+            };
+            let kok = json!([{"id": "100", "title": "Kök"}]);
+            let alt_title = if second {
+                "Alt Sayfa Yeni"
+            } else {
+                "Alt Sayfa"
+            };
+            let alt = page("101", alt_title, kok.clone());
+            let tasinan = if second {
+                page("103", "Taşındı", kok.clone())
+            } else {
+                page(
+                    "103",
+                    "Taşınacak",
+                    json!([{"id": "100", "title": "Kök"}, {"id": "101", "title": "Alt Sayfa"}]),
+                )
+            };
+            let silinecek = page("102", "Silinecek", kok.clone());
+            let path = req.url().path().to_string();
+            match path.as_str() {
+                "/rest/api/content/100" => (200, page("100", "Kök", json!([])).to_string()),
+                "/rest/api/content/100/child/page" => {
+                    let list = if second {
+                        json!([alt, tasinan])
+                    } else {
+                        json!([alt, silinecek])
+                    };
+                    (200, json!({ "results": list }).to_string())
+                }
+                "/rest/api/content/101/child/page" => {
+                    let list = if second { json!([]) } else { json!([tasinan]) };
+                    (200, json!({ "results": list }).to_string())
+                }
+                "/rest/api/content/102/child/page" | "/rest/api/content/103/child/page" => {
+                    (200, json!({ "results": [] }).to_string())
+                }
+                "/rest/api/content/102" if second => (404, "yok".to_string()),
+                "/rest/api/content/102" => (200, silinecek.to_string()),
+                other => (404, format!("beklenmeyen istek {other}")),
+            }
+        }));
+        let cfg = ServiceEndpoint {
+            url: Some("https://confluence.local".into()),
+            api_url: None,
+            username: None,
+            token: zeroize::Zeroizing::new("t".into()),
+            default_namespace: None,
+            allow_process_environment: None,
+            openshift_oauth: None,
+        };
+        let client = ConfluenceClient::new(&http, &cfg).unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "radar-mirror-sync-{}-{}",
+            now_secs(),
+            std::process::id()
+        ));
+        let opts = PullOptions {
+            children: true,
+            depth: 5,
+            overwrite_dirty: false,
+        };
+        pull(&client, &tmp, "100", &opts).await.unwrap();
+        assert!(tmp.join("kok/alt-sayfa/tasinacak/page.md").exists());
+        let deleted = tmp.join("kok/silinecek");
+        fs::write(
+            deleted.join("page.md"),
+            fs::read_to_string(deleted.join("page.md")).unwrap() + "\nyerel not\n",
+        )
+        .unwrap();
+
+        round.store(2, Ordering::SeqCst);
+        let report = sync(
+            &client,
+            &tmp,
+            &SyncOptions {
+                depth: 5,
+                overwrite_dirty: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report["source_errors"], 0, "{report:#}");
+        let source = &report["sources"][0]["report"];
+        assert_eq!(source["moved"].as_array().unwrap().len(), 2, "{source:#}");
+        assert!(tmp.join("kok/alt-sayfa-yeni/page.md").exists());
+        assert!(tmp.join("kok/tasindi/page.md").exists());
+        assert!(!tmp.join("kok/alt-sayfa").exists());
+
+        let stale = source["stale"].as_array().unwrap();
+        assert_eq!(stale.len(), 1, "{source:#}");
+        assert_eq!(stale[0]["reason"], "deleted");
+        assert_eq!(stale[0]["dirty"], true);
+        let retired = tmp.join(STALE_DIR).join("kok/silinecek");
+        assert!(fs::read_to_string(retired.join("page.md"))
+            .unwrap()
+            .contains("yerel not"));
+        assert!(retired.join(STALE_NOTE).exists());
+        assert!(!deleted.exists());
+
+        // _stale ne sayfa listesine ne de aramaya girer; durum sayısını verir.
+        let st = status(None, &tmp).await.unwrap();
+        assert_eq!(st["total"], 3);
+        assert_eq!(st["stale"], 1);
+
+        // Değişiklik yoksa ikinci senkron hiçbir şeyi taşımaz.
+        let again = sync(
+            &client,
+            &tmp,
+            &SyncOptions {
+                depth: 5,
+                overwrite_dirty: false,
+            },
+        )
+        .await
+        .unwrap();
+        let source = &again["sources"][0]["report"];
+        assert_eq!(source["moved"].as_array().unwrap().len(), 0);
+        assert_eq!(source["stale"].as_array().unwrap().len(), 0);
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     fn popts_clone() -> PushOptions {

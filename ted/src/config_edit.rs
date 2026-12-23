@@ -271,7 +271,16 @@ mod tests {
 
     #[test]
     fn deploy_commit_source_group_applies_dependencies_atomically() {
-        let text = GOOD.replace("[deploy]\nenabled = false", "[deploy]\nenabled = true");
+        // Edit through the same TOML API, independent of Git checkout line endings.
+        let text = apply(
+            GOOD,
+            &[Change {
+                path: vec!["deploy".into(), "enabled".into()],
+                value: serde_json::json!(true),
+            }],
+        )
+        .unwrap();
+        assert!(TedConfig::parse(&text).unwrap().deploy.enabled);
         let key = |field: &str, value: &str| Change {
             path: vec!["deploy".into(), field.into()],
             value: serde_json::json!(value),
