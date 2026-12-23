@@ -227,3 +227,7 @@ Yazma (onay ve doğru ortam kontrolü gerekir):
 ### Yeni işin canlı sürüm başlangıç referansı
 
 **Ayarlar → Canlı sürümler**, TED/Radar/Pist ortak servis → tag/branch listesidir. Yeni Jira oturumunun ilk yönergesi ve plan/analiz/development yönergeleri ilgili servisin kayıtlı canlı ref’ini güncel olarak okumayı, doğru depoda gerçek commit’ini doğrulamayı ve yeni işi o commit’ten ayrı branch/worktree olarak başlatmayı ister. Salt okunur MCP: `ted_workspace_live_versions()` veya `radar_live_versions()`; izinli CLI: `radar --json --fresh live`. Liste canlı deploy kanıtı değildir. Eksik/belirsiz değerlerde kullanıcıya sorulur; main’e veya en yeni release’e otomatik dönülmez. Devam eden oturumlar, worktree’ler ve kayıtlı canlı liste otomatik değiştirilmez.
+
+### Ayarlar formuna eksik alan ekleme ve yeniden yükleme
+
+Ayarlar → Form → **+ Ayar ekle** ile dosyada olmayan alanı (örn. confluence.mirror_dir) veya yeni PR kuralı/ortam kaydını arayıp seçin. Değer girip Taslağa ekle; örnekler otomatik kaydedilmez. Karmaşık TOML değerleri ve tablo kayıtları doğrulanır. Kaydet ve yeniden başlat, aynı port/state_dir için sunucu ayarlarını yeniden yükler; UI yeni çalışma kimliğini doğrular ve masaüstü terminal oturumları açık kalır. Port veya state_dir değişirse kaydedilir fakat yeni konum/port için TED’i açık oturumları güvenli biçimde sonlandırdıktan sonra kapatıp açmanız gerekir; veri kendiliğinden taşınmaz. Ayrı MCP süreçleri ayrıca yeniden açılmalıdır.

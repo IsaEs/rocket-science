@@ -5109,7 +5109,7 @@ async function renderConfig() {
     editor.rows = 32;
     editor.style.fontFamily = "ui-monospace, monospace";
     editor.style.whiteSpace = "pre";
-    const msg = h("p", { class: "muted small" });
+    const msg = h("p", { class: "muted small", role: "status" });
     const jump = h("select", {});
     const fillSections = (sections) => {
         jump.replaceChildren(h("option", { value: "", textContent: "Bölüme git…" }), ...sections.map((s) => h("option", { value: s, textContent: s })));
@@ -5166,8 +5166,10 @@ async function renderConfig() {
     const guideBar = h("div", { class: "bar" }, guideSearch, guideCount);
     const guideIntro = h("section", { class: "card cfg-intro" }, h("h2", { textContent: "Config kullanım kılavuzu" }), h("p", { textContent: "Her ayarın amacı, geçerli değerleri ve örnekleri. Bu sayfa çevrimdışı çalışır; mevcut config’i değiştirmez." }), h("p", { class: "small muted", textContent: "Örnekler tam config değil, TOML parçalarıdır. Mevcut bölümle birleştirin; aynı başlığı ikinci defa yazmayın. Gerçek alan ID, repo, URL ve ortam isimlerinizi kullanın. Bağlı alanları ve tablo/dizi yapılarını Dosya görünümünde birlikte düzenleyin, Doğrula ve sonra Kaydet ve yeniden başlat ile uygulayın." }));
     const guide = h("div", {}, guideIntro, guideBar, guideBox);
-    const formBar = h("div", { class: "bar" }, formFind, h("button", { type: "button", class: "ghost", textContent: "Config kullanım kılavuzu", onclick: () => setMode("guide") }));
-    const formIntro = h("p", { class: "muted small", textContent: "Form basit değerleri gösterir. Dosyada olmayan örnek değerler uygulanmış ayar sayılmaz. Sayı dizileri, iç içe tablolar, yeni ortamlar ve birbirine bağlı değerleri Dosya görünümünde düzenleyin. Kılavuzda tüm alanlar ve örnekler var." });
+    const addPanel = h("section", { class: "card cfg-add-panel", hidden: true, ariaLabel: "Yeni ayar ekle" });
+    const addToggle = h("button", { type: "button", class: "primary", textContent: "+ Ayar ekle", ariaExpanded: "false", disabled: true });
+    const formBar = h("div", { class: "bar" }, formFind, addToggle, h("button", { type: "button", class: "ghost", textContent: "Config kullanım kılavuzu", onclick: () => setMode("guide") }));
+    const formIntro = h("p", { class: "muted small", textContent: "Form yalnız tanımlı ayarları gösterir. + Ayar ekle ile henüz tanımlanmamış alanları veya yeni kural/ortam kayıtlarını seç. Ekleme yalnız taslağı değiştirir; Kaydet ile diske yazılır. Kılavuz her alanı açıklar." });
     const openGuideSection = (section) => {
         guideSearch.value = section;
         setMode("guide");
@@ -5212,20 +5214,199 @@ async function renderConfig() {
     };
     guideSearch.addEventListener("input", drawGuide);
     let formFields = [];
-    const edit = async (field, value) => {
-        try {
-            const r = await api("/config/apply", { method: "POST", body: JSON.stringify({ text: editor.value, changes: [{ path: field.path, value }] }) });
-            editor.value = r.text;
-            field.value = value;
-            field.default = false;
-            say("Kaydedilmemiş değişiklik var.");
-        }
-        catch (error) {
-            fail(error);
-            drawForm();
-        }
+    // Blur/change and immediate Save must be serialized; previously a save could
+    // submit the old text while the asynchronous form edit was still in flight.
+    let editQueue = Promise.resolve();
+    let editFailed = false;
+    let saving = false;
+    const applyChanges = (changes) => {
+        if (saving)
+            return Promise.resolve(false);
+        let ok = false;
+        editQueue = editQueue.then(async () => {
+            try {
+                const r = await api("/config/apply", { method: "POST", body: JSON.stringify({ text: editor.value, changes }) });
+                editor.value = r.text;
+                editFailed = false;
+                ok = true;
+                say("Kaydedilmemiş değişiklik var.");
+            }
+            catch (error) {
+                editFailed = true;
+                fail(error);
+            }
+        });
+        return editQueue.then(() => ok);
     };
+    const edit = async (field, value) => {
+        if (await applyChanges([{ path: field.path, value }])) {
+            field.value = field.kind === "toml" ? value.$toml : value;
+            field.default = false;
+        }
+        else
+            drawForm();
+    };
+    // Every documented field can be discovered, even when absent from the
+    // example template. Complex values remain typed TOML and are validated by Rust.
+    const arrays = {
+        "pr_gate.rules": 'id = ""\ntarget_pattern = ""\ndecision = "review"',
+        "deploy.environments": 'name = ""\nlabel = ""\njql = ""\nauto = false',
+        "trace.environments": 'name = ""\ngraylog_environment = ""\nstreams = []',
+        "analyzer.queries": 'id = ""\nlabel = ""\nquery = ""\nkind = "exception"',
+        "compare.environments": 'id = ""\nlabel = ""\nkind = "code"\napplication = ""',
+        "compare.comparisons": 'left = ""\nright = ""',
+        "compare.services": 'id = ""\nlabel = ""\nvars = {}',
+        "agent.ai.models": 'name = ""\ntoken_env = ""',
+    };
+    const addSearch = h("input", { type: "search", placeholder: "Eksik ayar, bölüm veya kural ara", ariaLabel: "Eksik ayar ara" });
+    const choices = h("div", { class: "cfg-add-options" });
+    const addEditor = h("div", { class: "cfg-add-editor" });
+    const samePath = (a, b) => a.length === b.length && a.every((p, i) => p === b[i]);
+    const prefix = (a, b) => a.length <= b.length && a.every((p, i) => p === b[i]);
+    const normalized = (p) => p.filter(x => !/^\d+$/.test(x)).join(".");
+    const buildChoices = () => {
+        const actual = formFields.filter(f => !f.default), out = [];
+        const add = (path, description) => {
+            if (actual.some(f => prefix(f.path, path) || prefix(path, f.path)) || out.some(c => samePath(c.path, path)))
+                return;
+            if (deploySourceKeys.includes(path[path.length - 1]) && path[0] === "deploy")
+                return;
+            const field = formFields.find(f => samePath(f.path, path)) ?? formFields.find(f => normalized(f.path) === normalized(path));
+            out.push({ path, label: path.join("."), description, field });
+        };
+        for (const f of formFields.filter(f => f.default))
+            add(f.path, configGuideField(f.path) ?? f.comment);
+        for (const [name, entry] of Object.entries(arrays)) {
+            const path = name.split(".");
+            out.push({ path: [...path, "+"], label: name + " · Yeni kayıt", description: "Yeni tablo dizisi kaydı. Mevcut kayıtlar korunur.", entry });
+        }
+        for (const group of CONFIG_GUIDE)
+            for (const [key, description] of Object.entries(group.fields)) {
+                const path = group.id === "genel" ? [key] : [group.id, ...key.split(".")];
+                const arr = Object.keys(arrays).map(a => a.split(".")).find(a => prefix(a, path));
+                if (arr) {
+                    if (path.length === arr.length)
+                        continue;
+                    const indices = [...new Set(actual.filter(f => prefix(arr, f.path) && /^\d+$/.test(f.path[arr.length] ?? "")).map(f => f.path[arr.length]))];
+                    for (const i of indices)
+                        add([...arr, i, ...path.slice(arr.length)], description);
+                }
+                else
+                    add(path, description);
+            }
+        return out.sort((a, b) => a.label.localeCompare(b.label));
+    };
+    const addPrRule = (choice) => {
+        const field = (name, type = "text") => h("input", { type, ariaLabel: name, placeholder: name });
+        const id = field("Kural ID"), target = field("Hedef branch regex"), source = field("Kaynak branch regex (isteğe bağlı)");
+        const decision = h("select", { ariaLabel: "Kural kararı" }, h("option", { value: "review", textContent: "review · manuel" }), h("option", { value: "auto_approve", textContent: "auto_approve" }));
+        const files = field("En fazla dosya", "number"), lines = field("En fazla değişen satır", "number");
+        files.min = lines.min = "0";
+        const author = field("Yorum sahibi regex (isteğe bağlı)"), comment = field("Yorum metni regex (isteğe bağlı)");
+        const limits = h("div", { class: "bar", hidden: true }, files, lines);
+        decision.addEventListener("change", () => { limits.hidden = decision.value !== "auto_approve"; });
+        const add = h("button", { type: "button", class: "primary", textContent: "Taslağa ekle" });
+        add.addEventListener("click", async () => {
+            if (!id.value.trim() || !target.value.trim()) {
+                say("Kural ID ve hedef regex gerekli.", "error");
+                return;
+            }
+            if (Boolean(author.value.trim()) !== Boolean(comment.value.trim())) {
+                say("Yorum koşulu için hem yazar hem metin regex'i gerekli.", "error");
+                return;
+            }
+            const raw = ["id = " + JSON.stringify(id.value.trim()), "target_pattern = " + JSON.stringify(target.value), "decision = " + JSON.stringify(decision.value)];
+            if (source.value.trim())
+                raw.push("source_pattern = " + JSON.stringify(source.value));
+            if (author.value.trim())
+                raw.push("comment = { author_pattern = " + JSON.stringify(author.value) + ", text_pattern = " + JSON.stringify(comment.value) + " }");
+            if (decision.value === "auto_approve") {
+                const parts = [[files, "max_files"], [lines, "max_changed_lines"]];
+                const given = parts.filter(([i]) => i.value !== "");
+                if (given.some(([i]) => !Number.isSafeInteger(Number(i.value)) || Number(i.value) < 0)) {
+                    say("Limitler negatif olmayan tam sayı olmalı.", "error");
+                    return;
+                }
+                if (given.length)
+                    raw.push("limits = { " + given.map(([i, k]) => k + " = " + Number(i.value)).join(", ") + " }");
+            }
+            add.disabled = true;
+            if (await applyChanges([{ path: choice.path, value: { $table: raw.join("\n") } }])) {
+                addEditor.replaceChildren();
+                await loadForm();
+                say("Kural taslağa eklendi; otomatik onay anahtarı değiştirilmedi.", "ok small");
+            }
+            else
+                add.disabled = false;
+        });
+        addEditor.replaceChildren(h("strong", { textContent: "Yeni PR kuralı" }), h("p", { class: "small muted", textContent: "İlk eşleşen kural kazanır; yeni kural listenin sonuna eklenir. Varsayılan manuel review." }), h("div", { class: "bar" }, id, target, source, decision), limits, h("details", {}, h("summary", { textContent: "Yorum koşulu (isteğe bağlı)" }), h("div", { class: "bar" }, author, comment)), h("div", { class: "bar" }, add));
+        id.focus();
+    };
+    const showAddChoice = (choice) => {
+        if (choice.path.join(".") === "pr_gate.rules.+") {
+            addPrRule(choice);
+            return;
+        }
+        const kind = choice.entry !== undefined ? "entry" : choice.field?.kind ?? "toml";
+        let input;
+        if (kind === "entry" || kind === "toml" || kind === "list") {
+            input = h("textarea", { rows: kind === "entry" ? 6 : 3, ariaLabel: "Yeni ayar değeri", spellcheck: false, value: choice.entry ?? "" });
+            input.placeholder = kind === "toml" ? 'TOML değeri: örn. "metin", true, 123, [] veya {}' : kind === "list" ? "Her satıra bir değer" : "";
+        }
+        else if (kind === "bool") {
+            input = h("select", { ariaLabel: "Yeni ayar değeri" }, h("option", { value: "", textContent: "Değer seç…" }), h("option", { value: "true", textContent: "true" }), h("option", { value: "false", textContent: "false" }));
+        }
+        else {
+            input = h("input", { type: kind === "int" || kind === "float" ? "number" : "text", ariaLabel: "Yeni ayar değeri", placeholder: choice.field?.value !== undefined ? String(choice.field.value) : "" });
+            if (kind === "float")
+                input.step = "any";
+        }
+        const add = h("button", { type: "button", class: "primary", textContent: "Taslağa ekle" });
+        add.addEventListener("click", async () => {
+            const raw = input.value;
+            if (!raw.trim() && kind !== "string" && kind !== "list") {
+                say("Önce bir değer girin.", "error");
+                return;
+            }
+            const value = kind === "entry" ? { $table: raw } : kind === "toml" ? { $toml: raw } : kind === "list" ? raw.split("\n").map(s => s.trim()).filter(Boolean) : kind === "bool" ? raw === "true" : kind === "int" || kind === "float" ? Number(raw) : raw;
+            add.disabled = true;
+            if (await applyChanges([{ path: choice.path, value }])) {
+                addEditor.replaceChildren();
+                await loadForm();
+                say("Ayar taslağa eklendi; henüz diske kaydedilmedi.", "ok small");
+            }
+            else
+                add.disabled = false;
+        });
+        addEditor.replaceChildren(h("strong", { textContent: choice.label }), h("p", { class: "small muted", textContent: choice.description }), input, h("div", { class: "bar" }, add));
+        input.focus();
+    };
+    const drawAddChoices = () => {
+        if (addPanel.hidden)
+            return;
+        const q = cfgSearchText(addSearch.value.trim());
+        const list = buildChoices().filter(c => !q || cfgSearchText(c.label + " " + c.description).includes(q));
+        choices.replaceChildren(...list.map(c => h("button", { type: "button", class: "ghost cfg-add-choice", textContent: "+ " + c.label, onclick: () => showAddChoice(c) })), ...(list.length ? [] : [h("p", { class: "muted small", textContent: "Eşleşen eksik ayar yok." })]));
+    };
+    addSearch.addEventListener("input", drawAddChoices);
+    addToggle.addEventListener("click", () => {
+        addPanel.hidden = !addPanel.hidden;
+        addToggle.setAttribute("aria-expanded", String(!addPanel.hidden));
+        if (!addPanel.hidden) {
+            drawAddChoices();
+            addSearch.focus();
+        }
+        else {
+            addEditor.replaceChildren();
+        }
+    });
+    addPanel.append(h("p", { class: "muted small", textContent: "Bir ayar veya yeni kayıt seç. Örnek değerler kendiliğinden kaydedilmez." }), addSearch, choices, addEditor);
     const control = (f) => {
+        if (f.kind === "toml") {
+            const input = h("textarea", { rows: 3, spellcheck: false, value: String(f.value ?? ""), ariaLabel: f.path.join(".") });
+            input.addEventListener("change", () => void edit(f, { $toml: input.value }));
+            return input;
+        }
         if (f.kind === "bool") {
             const box = h("input", { type: "checkbox", checked: f.value === true });
             box.addEventListener("change", () => void edit(f, box.checked));
@@ -5237,7 +5418,7 @@ async function renderConfig() {
             area.addEventListener("change", () => void edit(f, area.value.split("\n").map((x) => x.trim()).filter(Boolean)));
             return area;
         }
-        const input = h("input", { type: f.kind === "string" ? "text" : "number", class: "grow", spellcheck: false });
+        const input = h("input", { type: f.kind === "string" ? "text" : "number", class: "grow", spellcheck: false, ariaLabel: f.path.join(".") });
         if (f.kind === "float")
             input.step = "any";
         input.value = String(f.value ?? "");
@@ -5280,8 +5461,10 @@ async function renderConfig() {
             apply.disabled = true;
             const values = [source.value, field.value.trim(), base.value.trim()];
             try {
-                const r = await api("/config/apply", { method: "POST", body: JSON.stringify({ text: editor.value, changes: deploySourceKeys.map((key, i) => ({ path: ["deploy", key], value: values[i] })) }) });
-                editor.value = r.text;
+                if (!await applyChanges(deploySourceKeys.map((key, i) => ({ path: ["deploy", key], value: values[i] })))) {
+                    update();
+                    return;
+                }
                 for (const [i, key] of deploySourceKeys.entries()) {
                     const f = formFields.find(f => f.section === "deploy" && f.key === key);
                     if (f) {
@@ -5301,22 +5484,27 @@ async function renderConfig() {
     };
     const drawForm = () => {
         const q = cfgSearchText(formFind.value.trim());
-        const shown = formFields.filter((f) => !q || cfgSearchText(`${f.section} ${f.key} ${f.comment} ${configGuideField(f.path) ?? ""}`).includes(q));
+        const shown = formFields.filter((f) => (!f.default || deploySourceField(f)) && (!q || cfgSearchText(`${f.section} ${f.key} ${f.comment} ${configGuideField(f.path) ?? ""}`).includes(q)));
         const sections = [...new Set(shown.map((f) => f.section))];
-        formBox.replaceChildren(...(shown.length === 0 ? [h("p", { class: "muted", textContent: "Eşleşen ayar yok." })] : []), ...sections.map((sec) => h("fieldset", {}, h("legend", { textContent: sec || "genel" }), h("button", { type: "button", class: "ghost small cfg-section-help", textContent: "Bölüm kılavuzu", onclick: () => openGuideSection(sec.split(/[.[]/)[0] || "genel") }), ...(sec === "deploy" && shown.some(deploySourceField) ? [deploySourceGroup()] : []), ...shown
+        formBox.replaceChildren(...(shown.length === 0 ? [h("div", { class: "bar" }, h("p", { class: "muted", textContent: "Tanımlı eşleşen ayar yok." }), h("button", { type: "button", class: "ghost", textContent: "+ Eksik ayarlarda ara", onclick: () => { addPanel.hidden = false; addToggle.setAttribute("aria-expanded", "true"); addSearch.value = formFind.value; drawAddChoices(); addSearch.focus(); } }))] : []), ...sections.map((sec) => h("fieldset", {}, h("legend", { textContent: sec || "genel" }), h("button", { type: "button", class: "ghost small cfg-section-help", textContent: "Bölüm kılavuzu", onclick: () => openGuideSection(sec.split(/[.[]/)[0] || "genel") }), ...(sec === "deploy" && shown.some(deploySourceField) ? [deploySourceGroup()] : []), ...shown
             .filter((f) => f.section === sec && !deploySourceField(f))
             .map((f) => h("label", { class: `cfgrow${f.default ? " isdefault" : ""}` }, h("span", { class: "k", textContent: f.key, title: f.path.join(".") }), control(f), h("span", { class: "small c" }, f.default ? h("span", { class: "cfg-example-label", textContent: "Örnek · dosyada yok" }) : null, h("span", { textContent: configGuideField(f.path) ?? (f.comment || "Bu anahtar için kılavuzda açıklama yok.") }), f.comment && configGuideField(f.path) ? h("span", { class: "muted cfg-file-comment", textContent: f.comment }) : null))))));
     };
     formFind.addEventListener("input", drawForm);
     const loadForm = async () => {
+        addToggle.disabled = true;
         try {
             formFields = (await api("/config/fields", { method: "POST", body: JSON.stringify({ text: editor.value, restart: false }) })).fields;
             say(editor.value === saved ? "" : "Kaydedilmemiş değişiklik var.");
             drawForm();
+            drawAddChoices();
         }
         catch (error) {
             fail(error);
             setMode("file");
+        }
+        finally {
+            addToggle.disabled = false;
         }
     };
     const modeBar = h("span", { class: "subtabs" });
@@ -5330,6 +5518,10 @@ async function renderConfig() {
         }));
         const isForm = mode === "form";
         formIntro.hidden = formBar.hidden = formBox.hidden = !isForm;
+        if (!isForm) {
+            addPanel.hidden = true;
+            addToggle.setAttribute("aria-expanded", "false");
+        }
         editor.hidden = jump.hidden = hint.hidden = mode !== "file";
         guide.hidden = mode !== "guide";
         for (const button of [check, save, saveRestart, reload, support])
@@ -5353,6 +5545,9 @@ async function renderConfig() {
     check.addEventListener("click", async () => {
         busy(true);
         try {
+            await editQueue;
+            if (editFailed)
+                throw new Error("Önce başarısız form değişikliğini düzeltin.");
             const r = await api("/config/validate", { method: "POST", body: body(false) });
             fillSections(r.sections);
             say("Geçerli.", "ok small");
@@ -5363,17 +5558,56 @@ async function renderConfig() {
         busy(false);
     });
     const doSave = async (restart) => {
+        if (saving)
+            return;
+        saving = true;
         busy(true);
+        formBox.inert = addPanel.inert = true;
+        editor.readOnly = true;
         try {
-            const r = await api("/config", { method: "PUT", body: body(restart) });
-            saved = editor.value;
+            await editQueue;
+            if (editFailed)
+                throw new Error("Önce başarısız form değişikliğini düzeltin.");
+            const text = editor.value;
+            const r = await api("/config", { method: "PUT", body: JSON.stringify({ text, restart }) });
+            saved = text;
             fillSections(r.sections);
-            say(`Kaydedildi${r.backup ? ` (yedek: ${r.backup})` : ""}. ${r.restarting ? "Daemon yeniden başlıyor; sayfayı birkaç saniye sonra yenileyin." : "Değişiklikler daemon yeniden başlatılınca geçerli olur."}`, "ok small");
+            if (r.requires_reopen) {
+                say("Kaydedildi. Port veya state_dir değişti; açık ajanları korumak için TED'i kendin kapatıp yeniden aç. Eski kayıtlar taşınmadı.", "warn small");
+            }
+            else if (r.restarting) {
+                const previous = r.runtime_id ?? file.runtime_id;
+                say("Kaydedildi. TED ayarları yeniden yükleniyor; terminal oturumları açık kalacak.");
+                let changed = false;
+                for (let i = 0; i < 40; i++) {
+                    await new Promise(resolve => setTimeout(resolve, 750));
+                    try {
+                        const fresh = await api("/config", { signal: AbortSignal.timeout(2000) });
+                        if (fresh.runtime_id && fresh.runtime_id !== previous && fresh.text === text) {
+                            file = fresh;
+                            changed = true;
+                            break;
+                        }
+                    }
+                    catch { /* Listener is temporarily unavailable during reload. */ }
+                }
+                if (!changed)
+                    throw new Error("Ayar kaydedildi fakat yeniden yükleme doğrulanamadı. TED durumunu kontrol edin.");
+                say("Kaydedildi ve TED yeniden yüklendi. Terminal oturumları korunuyor.", "ok small");
+                void refreshStatus();
+            }
+            else
+                say("Kaydedildi. Değişiklikler yeniden başlatılınca geçerli olur.", "ok small");
         }
         catch (error) {
             fail(error);
         }
-        busy(false);
+        finally {
+            saving = false;
+            busy(false);
+            formBox.inert = addPanel.inert = false;
+            editor.readOnly = false;
+        }
     };
     save.addEventListener("click", () => void doSave(false));
     saveRestart.addEventListener("click", () => void doSave(true));
@@ -5382,9 +5616,9 @@ async function renderConfig() {
             return;
         void renderConfig();
     });
-    editor.addEventListener("input", () => say(editor.value === saved ? "" : "Kaydedilmemiş değişiklik var."));
+    editor.addEventListener("input", () => { editFailed = false; say(editor.value === saved ? "" : "Kaydedilmemiş değişiklik var."); });
     const hint = h("p", { class: "muted small", textContent: "Yorumlar korunur. Kaydetmeden önce dosya doğrulanır; geçersizse yazılmaz. Önceki hâl config-backups/ klasörüne yedeklenir (son 10). Ctrl+S kaydeder." });
-    view.replaceChildren(h("div", { class: "bar" }, h("strong", { textContent: "ted.toml" }), modeBar, h("span", { class: "muted small", textContent: file.path }), h("span", { class: "grow" }), jump, check, save, saveRestart, reload, support), msg, claudeMcpPanel(), formIntro, formBar, formBox, guide, editor, hint, doctorPanel());
+    view.replaceChildren(h("div", { class: "bar" }, h("strong", { textContent: "ted.toml" }), modeBar, h("span", { class: "muted small", textContent: file.path }), h("span", { class: "grow" }), jump, check, save, saveRestart, reload, support), msg, claudeMcpPanel(), formIntro, formBar, addPanel, formBox, guide, editor, hint, doctorPanel());
     const lastMode = localStorage.getItem("ted.config.mode");
     setMode(lastMode === "file" || lastMode === "guide" ? lastMode : "form");
 }

@@ -539,3 +539,10 @@ header nav .tab {flex-shrink:0;white-space:nowrap;}
 .analysis-fields label[hidden],.analysis-wizard-controls button[hidden]{display:none}
 .analysis-field-hint{display:block;margin:4px 0}
 .analysis-one-step textarea{min-height:120px}
+
+.cfg-add-panel{margin:0 0 12px;padding:12px;border:1px solid var(--line);border-radius:8px}
+.cfg-add-panel>input,.cfg-add-editor>input,.cfg-add-editor>select,.cfg-add-editor>textarea{width:100%;max-width:100%;box-sizing:border-box}
+.cfg-add-options{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr));gap:5px;max-height:230px;overflow:auto;margin:8px 0}
+.cfg-add-choice{text-align:left;white-space:normal;overflow-wrap:anywhere}
+.cfg-add-editor:not(:empty){border-top:1px solid var(--line);padding-top:10px}
+.cfg-add-editor>textarea{font-family:ui-monospace,monospace}

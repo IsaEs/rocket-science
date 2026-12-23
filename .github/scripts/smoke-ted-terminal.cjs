@@ -157,6 +157,29 @@ async function connect(target) {
     await wait(()=>terminal.eval("document.getElementById('issue')?.textContent.includes('DEMO-2')"),"second Jira session shown");
     await terminal.eval("document.getElementById('start').click();true");
     await wait(()=>terminal.eval("document.querySelectorAll('#tabs button').length===2 && document.querySelector('.pane:not([hidden]) .xterm-rows')?.innerText.includes('TED_CLAUDE_READY')"),"two running tabs");
+    // Save/reload settings through the actual dashboard while two native PTYs
+    // are running. The same window, token, session UUIDs and xterm DOM must survive.
+    const mirrorDir=path.join(root,"migrated-mirror");fs.mkdirSync(mirrorDir,{recursive:true});
+    const beforeConfig=await (await fetch(origin+"/api/config",{headers:{"X-Ted-Token":token,"Origin":origin}})).json();
+    await terminal.eval("window.configReloadPane=document.querySelector('.pane'); true");
+    await main.eval("document.querySelector('header button[data-view=config]').click(); true");
+    await wait(()=>main.eval("[...document.querySelectorAll('button')].some(b=>b.textContent==='+ Ayar ekle'&&!b.hidden&&!b.disabled)"),"settings add picker");
+    await main.eval("[...document.querySelectorAll('button')].find(b=>b.textContent==='+ Ayar ekle').click(); true");
+    await main.eval("(()=>{const i=document.querySelector('input[aria-label=\"Eksik ayar ara\"]');i.value='mirror_dir';i.dispatchEvent(new Event('input'));return true})()");
+    await wait(()=>main.eval("[...document.querySelectorAll('button')].some(b=>b.textContent==='+ confluence.mirror_dir')"),"missing mirror option");
+    await main.eval("[...document.querySelectorAll('button')].find(b=>b.textContent==='+ confluence.mirror_dir').click();true");
+    await main.eval("document.querySelector('[aria-label=\"Yeni ayar değeri\"]').value="+JSON.stringify(mirrorDir)+";true");
+    await main.eval("[...document.querySelectorAll('.cfg-add-panel button')].find(b=>b.textContent==='Taslağa ekle').click();true");
+    await wait(()=>main.eval("document.querySelector('[aria-label=\"confluence.mirror_dir\"]')?.value==="+JSON.stringify(mirrorDir)),"mirror appears in form draft");
+    await main.eval("[...document.querySelectorAll('button')].find(b=>b.textContent==='Kaydet ve yeniden başlat').click();true");
+    await wait(()=>main.eval("document.body.innerText.includes('TED yeniden yüklendi.')"),"dashboard verified config reload");
+    const afterConfig=await (await fetch(origin+"/api/config",{headers:{"X-Ted-Token":token,"Origin":origin}})).json();
+    assert.notEqual(afterConfig.runtime_id,beforeConfig.runtime_id,"a new HTTP runtime");
+    const mirror=await (await fetch(origin+"/api/confluence/config",{headers:{"X-Ted-Token":token,"Origin":origin}})).json();
+    assert.equal(path.normalize(mirror.mirror_dir),path.normalize(mirrorDir));
+    assert.equal(await terminal.eval("window.configReloadPane===document.querySelector('.pane') && document.querySelectorAll('#tabs button').length===2"),true,"config reload keeps both native terminals and DOM");
+    const stillRunning=await terminal.eval("window.__TAURI__.core.invoke('terminal_snapshot')");
+    assert.equal(stillRunning.tabs.filter(t=>t.running).length,2);
     await terminal.eval("document.getElementById('maximize').click(); true");
     await wait(async()=>await terminal.eval("innerHeight")>=fullHeight-4,"maximize dock");
     await terminal.eval("document.getElementById('maximize').click(); true");

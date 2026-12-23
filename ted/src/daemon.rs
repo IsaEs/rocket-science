@@ -45,6 +45,7 @@ pub struct App {
     session_store: sessions::Store,
     work_store: work::Store,
     token: String,
+    runtime_id: String,
     port: u16,
     /// Serializes prepare/edit/send so two requests never race on one draft.
     worklog_lock: Mutex<()>,
@@ -70,6 +71,9 @@ pub struct App {
     jenkins_lock: Mutex<()>,
     /// Signalled after a self-update replaced ted.exe; the server stops and restarts.
     restart: tokio::sync::Notify,
+    /// Ordinary config saves restart only the owned HTTP service, not native PTYs.
+    reload: tokio::sync::Notify,
+    pending_config: Arc<Mutex<Option<TedConfig>>>,
     /// Radar reads shown in the UI (lists, details); see `[daemon] cache_seconds`.
     cache: ReadCache,
     state_dir: PathBuf,
@@ -135,6 +139,7 @@ struct SchedulerState {
     last_error: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct Options {
     pub config: TedConfig,
     /// The ted.toml this daemon was started from (edited by the settings screen).
@@ -154,6 +159,8 @@ pub enum Exit {
     Stopped,
     /// ted.exe was replaced by a self-update; start the new one.
     Restart,
+    /// Rebuild the same-origin daemon with validated settings; keep the desktop alive.
+    Reload,
 }
 
 /// The token in a previous daemon.url, if it looks like one this daemon created.
@@ -221,23 +228,64 @@ async fn running_daemon(url_file: &std::path::Path, port: u16) -> Option<String>
 }
 
 pub async fn run(options: Options) -> Result<Exit> {
-    run_inner(options, None, None).await
+    run_loop(options, None, None).await
 }
 
-/// Owned desktop server: report readiness only after the listener has bound,
-/// and stop when the desktop explicitly exits. Closing its window does not send stop.
+/// Owned desktop server: report readiness once, keep the same native window on a config reload,
+/// and stop when the desktop explicitly exits.
 pub async fn run_desktop(
     options: Options,
     ready: std::sync::mpsc::Sender<String>,
     stop: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<Exit> {
-    run_inner(options, Some(ready), Some(stop)).await
+    run_loop(options, Some(ready), Some(stop)).await
+}
+
+async fn run_loop(
+    mut options: Options,
+    mut ready: Option<std::sync::mpsc::Sender<String>>,
+    stop: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> Result<Exit> {
+    let url_file = options.state_dir.join("daemon.url");
+    let token = options
+        .keep_session
+        .then(|| previous_token(&url_file))
+        .flatten()
+        .map_or_else(random_token, Ok)?;
+    let stop = stop.map(|receiver| Arc::new(Mutex::new(receiver)));
+    let launcher = Arc::new(crate::agent_run::Launcher::new(&options.state_dir));
+    let pending_config = Arc::new(Mutex::new(None));
+    loop {
+        let exit = run_inner(
+            options.clone(),
+            ready.take(),
+            stop.clone(),
+            token.clone(),
+            Arc::clone(&launcher),
+            Arc::clone(&pending_config),
+        )
+        .await?;
+        if exit != Exit::Reload {
+            return Ok(exit);
+        }
+        options.config = pending_config
+            .lock()
+            .await
+            .take()
+            .context("Missing validated reload config")?;
+        // Origin, token, filesystem state and live launcher handles stay the same.
+        options.keep_session = true;
+        options.open_browser = false;
+    }
 }
 
 async fn run_inner(
     options: Options,
     ready: Option<std::sync::mpsc::Sender<String>>,
-    stop: Option<tokio::sync::oneshot::Receiver<()>>,
+    stop: Option<Arc<Mutex<tokio::sync::oneshot::Receiver<()>>>>,
+    token: String,
+    launcher: Arc<crate::agent_run::Launcher>,
+    pending_config: Arc<Mutex<Option<TedConfig>>>,
 ) -> Result<Exit> {
     let port = options.config.daemon.port;
     let settings_path = options.state_dir.join("settings.json");
@@ -268,14 +316,6 @@ async fn run_inner(
     } else {
         None
     };
-    let token = match options
-        .keep_session
-        .then(|| previous_token(&url_file))
-        .flatten()
-    {
-        Some(token) => token,
-        None => random_token()?,
-    };
     let settings = Settings::load(&settings_path, &options.config);
     let cache_ttl = Duration::from_secs(options.config.daemon.cache_seconds);
     let app = Arc::new(App {
@@ -289,7 +329,7 @@ async fn run_inner(
         git_lock: Mutex::new(()),
         drafts: prs::DraftStore::new(&options.state_dir),
         review_tasks: review_task::Store::new(&options.state_dir),
-        launcher: Arc::new(crate::agent_run::Launcher::new(&options.state_dir)),
+        launcher,
         gate_store: pr_gate::Store::new(&options.state_dir),
         gate_lock: Mutex::new(()),
         gate_error: Mutex::new(None),
@@ -301,10 +341,13 @@ async fn run_inner(
         config_path: options.config_path,
         radar_cwd: options.radar_cwd,
         token,
+        runtime_id: random_token()?,
         port,
         worklog_lock: Mutex::new(()),
         scheduler: Mutex::new(SchedulerState::default()),
         restart: tokio::sync::Notify::new(),
+        reload: tokio::sync::Notify::new(),
+        pending_config,
         cache: ReadCache::new(cache_ttl),
         state_dir: options.state_dir.clone(),
         analyzer_reports: analyzer::ReportStore::new(&options.state_dir),
@@ -370,21 +413,30 @@ async fn run_inner(
     if app.config.update.enabled && crate::selfupdate::current_tag().is_some() {
         background.push(tokio::spawn(updater(Arc::clone(&app))));
     }
-    let restart = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let exit = Arc::new(std::sync::Mutex::new(Exit::Stopped));
     let shutdown = {
         let app = Arc::clone(&app);
-        let restart = Arc::clone(&restart);
+        let exit = Arc::clone(&exit);
         async move {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {}
                 _ = async {
                     match stop {
-                        Some(rx) => { let _ = rx.await; }
+                        Some(rx) => { let _ = (&mut *rx.lock().await).await; }
                         None => std::future::pending::<()>().await,
                     }
                 } => {}
                 () = app.restart.notified() => {
-                    restart.store(true, std::sync::atomic::Ordering::SeqCst);
+                    *exit.lock().unwrap() = Exit::Restart;
+                }
+                () = app.reload.notified() => {
+                    // Let background mutations reach their persisted result before
+                    // cancelling periodic tasks and replacing the settings snapshot.
+                    let _worklog = app.worklog_lock.lock().await;
+                    let _git = app.git_lock.lock().await;
+                    let _gate = app.gate_lock.lock().await;
+                    let _deploy = app.deploy_lock.lock().await;
+                    *exit.lock().unwrap() = Exit::Reload;
                 }
             }
         }
@@ -399,11 +451,8 @@ async fn run_inner(
         let _ = task.await;
     }
     served.context("Daemon server failed")?;
-    Ok(if restart.load(std::sync::atomic::Ordering::SeqCst) {
-        Exit::Restart
-    } else {
-        Exit::Stopped
-    })
+    let result = *exit.lock().unwrap();
+    Ok(result)
 }
 
 /// After a self-update restart the old process may still hold the port for a moment.
@@ -728,7 +777,7 @@ async fn claude_mcp_apply(
 
 async fn get_config(State(app): State<Arc<App>>) -> Response {
     match crate::config_edit::load(&app.config_path) {
-        Ok(loaded) => Json(loaded).into_response(),
+        Ok(loaded) => Json(json!({"path":loaded.path,"text":loaded.text,"sections":loaded.sections,"runtime_id":app.runtime_id})).into_response(),
         Err(err) => failure(err),
     }
 }
@@ -770,17 +819,29 @@ async fn validate_config(Json(body): Json<ConfigBody>) -> Response {
 
 async fn put_config(State(app): State<Arc<App>>, Json(body): Json<ConfigBody>) -> Response {
     let _guard = app.git_lock.lock().await;
-    if let Err(err) = crate::config_edit::validate_text(&body.text) {
-        return error(StatusCode::UNPROCESSABLE_ENTITY, &format!("{err:#}"));
-    }
+    let config = match TedConfig::parse(&body.text).and_then(|cfg| {
+        cfg.validate()?;
+        Ok(cfg)
+    }) {
+        Ok(config) => config,
+        Err(err) => return error(StatusCode::UNPROCESSABLE_ENTITY, &format!("{err:#}")),
+    };
+    // A new port or state directory requires reopening the whole app; do not
+    // kill live agent terminals or silently move their history on a config save.
+    let identity_changed =
+        config.daemon.port != app.port || config.daemon.state_dir != app.config.daemon.state_dir;
     match crate::config_edit::save(&app.config_path, &body.text) {
         Ok(backup) => {
-            if body.restart {
-                app.restart.notify_one();
+            let reloading = body.restart && !identity_changed;
+            if reloading {
+                *app.pending_config.lock().await = Some(config);
+                app.reload.notify_one();
             }
             Json(json!({
                 "saved": true,
-                "restarting": body.restart,
+                "restarting": reloading,
+                "requires_reopen": body.restart && identity_changed,
+                "runtime_id": app.runtime_id,
                 "backup": backup.map(|b| b.display().to_string()),
                 "sections": crate::config_edit::sections(&body.text),
             }))
@@ -847,6 +908,7 @@ async fn status(State(app): State<Arc<App>>) -> Response {
     let draft = app.store.load(&today).ok().flatten();
     Json(json!({
         "version": crate::selfupdate::version(),
+        "runtime_id": app.runtime_id,
         "today": today,
         "backend": match app.config.worklog.backend {
             crate::config::WorklogBackend::Tempo => "tempo",

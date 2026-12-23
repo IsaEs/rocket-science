@@ -95,14 +95,14 @@ fn prune(dir: &Path) {
 // ---------- Form view: the same file as typed fields ----------
 
 /// One editable setting for the form view. `default` marks keys missing from the file; the
-/// value then comes from `ted.example.toml` and editing it adds the key.
+/// value then comes from the example or optional catalog; explicitly adding it creates the key.
 #[derive(Debug, Serialize, PartialEq)]
 pub struct Field {
     pub path: Vec<String>,
     /// Table the key lives in, e.g. `jira` or `trace.environments[0]`.
     pub section: String,
     pub key: String,
-    /// string, int, float, bool or list (of strings).
+    /// string, int, float, bool, list (of strings), or a compound TOML value.
     pub kind: &'static str,
     pub value: serde_json::Value,
     pub default: bool,
@@ -118,6 +118,39 @@ pub struct Change {
 }
 
 const EXAMPLE: &str = include_str!("../ted.example.toml");
+// Optional settings deliberately commented out in the install template. These are
+// type examples for the add-picker, never automatically inserted into user configs.
+const OPTIONAL: &str = r#"
+[confluence]
+mirror_dir = ""
+[worklog.meeting]
+issue = ""
+issue_type = ""
+[releases]
+default_project = ""
+repos = {}
+[triage]
+jql = ""
+rubric = ""
+[compare]
+secret_pattern = ""
+secret_value_pattern = ""
+[update]
+repo = ""
+base = ""
+proxy = ""
+[agent]
+command = []
+name = ""
+mode = "background"
+auto_run = false
+terminal = []
+[agent.ai]
+base_url = ""
+model = ""
+[release_notes]
+key_pattern = ""
+"#;
 
 fn field_of(
     path: &[String],
@@ -134,9 +167,13 @@ fn field_of(
         Value::Boolean(b) => ("bool", serde_json::json!(b.value())),
         Value::Array(a) => {
             let items: Option<Vec<&str>> = a.iter().map(|v| v.as_str()).collect();
-            ("list", serde_json::json!(items?))
+            if let Some(items) = items {
+                ("list", serde_json::json!(items))
+            } else {
+                ("toml", serde_json::json!(value.to_string().trim()))
+            }
         }
-        _ => return None,
+        _ => ("toml", serde_json::json!(value.to_string().trim())),
     };
     let comment = value
         .decor()
@@ -191,6 +228,8 @@ pub fn fields(text: &str) -> Result<Vec<Field>> {
     let example: toml_edit::DocumentMut = EXAMPLE.parse().context("Bad example file")?;
     let mut extra = Vec::new();
     walk(example.as_table(), &mut Vec::new(), "", &mut extra);
+    let optional: toml_edit::DocumentMut = OPTIONAL.parse().context("Bad optional catalog")?;
+    walk(optional.as_table(), &mut Vec::new(), "", &mut extra);
     for mut f in extra {
         // Array elements differ per file; only plain tables get defaults.
         if f.path.iter().any(|p| p.parse::<usize>().is_ok()) || f.path.len() < 2 {
@@ -220,6 +259,19 @@ fn to_value(v: &serde_json::Value) -> Result<toml_edit::Value> {
             }
             arr.into()
         }
+        J::Object(map) if map.len() == 1 && map.contains_key("$toml") => {
+            let raw = map["$toml"].as_str().context("Expected TOML value text")?;
+            let doc: toml_edit::DocumentMut = format!("value = {raw}")
+                .parse()
+                .context("Geçersiz TOML değeri")?;
+            if doc.as_table().len() != 1 {
+                anyhow::bail!("Yalnızca tek bir TOML değeri girin");
+            }
+            doc.get("value")
+                .and_then(toml_edit::Item::as_value)
+                .cloned()
+                .context("TOML değeri gerekli")?
+        }
         _ => anyhow::bail!("Unsupported value"),
     })
 }
@@ -237,6 +289,23 @@ fn set_in(table: &mut toml_edit::Table, path: &[String], value: &serde_json::Val
             *new.decor_mut() = old.decor().clone();
         }
         table.insert(first, Item::Value(new));
+        return Ok(());
+    }
+    if rest == ["+"] {
+        let raw = value
+            .get("$table")
+            .and_then(|v| v.as_str())
+            .context("Yeni kayıt için TOML alanları gerekli")?;
+        let entry: toml_edit::DocumentMut = raw.parse().context("Geçersiz yeni kayıt")?;
+        if entry.as_table().is_empty() {
+            anyhow::bail!("Yeni kayıt boş olamaz");
+        }
+        let arr = table
+            .entry(first)
+            .or_insert(Item::ArrayOfTables(toml_edit::ArrayOfTables::new()));
+        arr.as_array_of_tables_mut()
+            .context("Mevcut değer tablo dizisi değil")?
+            .push(entry.into_table());
         return Ok(());
     }
     if let Some(Ok(index)) = rest.first().map(|s| s.parse::<usize>())
@@ -673,6 +742,73 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn missing_mirror_and_rule_can_be_added_without_overwriting_existing_values() {
+        let minimal = "version = 1\n[radar]\nexecutable = \"radar\"\n[workflows]\ndirectory = \"workflows\"\n[confluence]\nallow_push = false # keep\n";
+        let missing = fields(minimal).unwrap();
+        let mirror = missing
+            .iter()
+            .find(|f| f.path == ["confluence", "mirror_dir"])
+            .unwrap();
+        assert!(mirror.default);
+        assert_eq!(mirror.kind, "string");
+        let text = apply(
+            minimal,
+            &[Change {
+                path: vec!["confluence".into(), "mirror_dir".into()],
+                value: serde_json::json!("C:/migrated mirror"),
+            }],
+        )
+        .unwrap();
+        assert!(text.contains("allow_push = false # keep"));
+        assert_eq!(
+            TedConfig::parse(&text).unwrap().confluence.mirror_dir,
+            Some(PathBuf::from("C:/migrated mirror"))
+        );
+        assert!(
+            !fields(&text)
+                .unwrap()
+                .iter()
+                .find(|f| f.path == ["confluence", "mirror_dir"])
+                .unwrap()
+                .default
+        );
+        let append = |raw: &str| Change {
+            path: vec!["pr_gate".into(), "rules".into(), "+".into()],
+            value: serde_json::json!({"$table":raw}),
+        };
+        let text = apply(
+            &text,
+            &[append(
+                "id = 'manual'\ntarget_pattern = '^release/'\ndecision = 'review'",
+            )],
+        )
+        .unwrap();
+        let text=apply(&text,&[append("id = 'small'\ntarget_pattern = '^epic/'\ndecision = 'auto_approve'\nlimits = { max_files = 3 }")]).unwrap();
+        let cfg = TedConfig::parse(&text).unwrap();
+        assert_eq!(cfg.pr_gate.rules.len(), 2);
+        assert!(!cfg.pr_gate.enabled);
+        assert_eq!(cfg.pr_gate.rules[0].id, "manual");
+        assert_eq!(cfg.pr_gate.rules[1].id, "small");
+        let values = fields(&text).unwrap();
+        assert!(
+            values
+                .iter()
+                .any(|f| f.path == ["pr_gate", "rules", "1", "limits"] && f.kind == "toml")
+        );
+        assert!(
+            apply(
+                &text,
+                &[Change {
+                    path: vec!["worklog".into(), "workdays".into()],
+                    value: serde_json::json!({"$toml":"[1, 2]\nother = true"})
+                }]
+            )
+            .is_err()
+        );
+        assert!(apply(&text, &[append("id = 'bad'")]).is_err());
     }
 
     #[test]
