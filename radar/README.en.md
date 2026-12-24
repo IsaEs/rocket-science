@@ -267,6 +267,23 @@ and can be overridden per call with `--min-approvals`, `--jira-status`,
 `radar_release_check` takes the same parameters and returns `verdict`,
 `blocking`, `skipped` and the per-check details.
 
+## Log payload slicing (`radar payload`)
+
+Instead of feeding a whole XML/JSON log message to an AI, give it the outline first and the requested field afterwards. The parser finds the payload inside the message itself (prefixes like "response: <...>" are fine; XML/JSON embedded as a string inside JSON is expanded too).
+
+```bash
+radar --json graylog search "correlationId:abc" | radar payload join - --index 0 > message.txt   # join a chunked message
+radar payload outline message.txt            # structure map: Offer x48 (all same shape), warning-flagged error fields
+radar payload get message.txt 'Error/Code'  # fetch a field; Offer[3]/Price, **/Code, Offer/@id, a.b[0].c
+radar payload get message.txt 'Offer' --offset 20 --limit 20   # page by page
+```
+
+- Over MCP the same flow: `graylog_payloads` searches, joins, keeps the message under `~/.radar/payloads` for 24h and returns only a handle plus the outline; content comes from `payload_get {handle, path}` (CLI: `payload store` / `@handle`).
+- Paths are 0-indexed; a missing name suggests the closest names.
+- Card numbers (Luhn) and field names such as `passport`, `surname`, `email` are masked by default (`--no-mask`, `--mask-keys`, `mask_keys` in settings).
+- Chunk joining is configured per profile under `graylog_chunks` (`chunk_field`, `chunk_key`, `message_fields`) and can be overridden by flags. Missing chunk numbers are reported as warnings.
+- No schema or service names live in the code; everything is driven by paths and settings. No AI call is made.
+
 ## Live Versions (`radar live`)
 
 Records which tag or branch each service runs in production. The file is shared
@@ -361,8 +378,8 @@ updates the radar next to it.
 ## MCP Server Mode (`radar mcp`)
 
 `radar mcp` starts a JSON-RPC 2.0 Model Context Protocol server over STDIO and
-exposes 56 tools (`jira_*`, `tempo_*`, `confluence_*`, `bitbucket_*`, `oc_*`,
-`graylog_search`, `graylog_streams`, `sonar_status`, `fortify_issues`, `jenkins_job`, `jenkins_build`, `jenkins_log`,
+exposes 59 tools (`jira_*`, `tempo_*`, `confluence_*`, `bitbucket_*`, `oc_*`,
+`graylog_search`, `graylog_streams`, `graylog_payloads`, `payload_outline`, `payload_get`, `sonar_status`, `fortify_issues`, `jenkins_job`, `jenkins_build`, `jenkins_log`,
 `radar_diagnose`, `radar_service_health`, `radar_release_check`, `radar_trace`, `radar_live_versions`, `db_list`, `db_query`, and `db_execute`).
 
 Commit and branch listings are paginated; use `--start` and `--limit` to fetch

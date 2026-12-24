@@ -73,6 +73,10 @@ const READ: &[&str] = &[
     "release-check",
     "live list",
     "live path",
+    "payload outline",
+    "payload get",
+    "payload join",
+    "payload store",
 ];
 
 /// Change an external system or the shared live-versions file.

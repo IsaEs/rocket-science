@@ -16,6 +16,8 @@ mod mirror_graph;
 mod mirror_md;
 mod mirror_wiki;
 mod output;
+mod payload;
+mod payload_cmd;
 mod release_check;
 mod selfupdate;
 mod setup;
@@ -136,6 +138,11 @@ rollout-restart gerçek Deployment değişikliğidir."#)]
     Oc {
         #[command(subcommand)]
         action: OpenShiftAction,
+    },
+    /// Log mesajındaki XML/JSON yükünü parça parça incelemek için (harita, alan çekme, birleştirme)
+    Payload {
+        #[command(subcommand)]
+        action: PayloadAction,
     },
     /// Graylog log arama işlemleri
     #[command(
@@ -1134,6 +1141,70 @@ enum OpenShiftAction {
 }
 
 #[derive(Subcommand)]
+enum PayloadAction {
+    /// Yükün yapı haritasını verir (içerik değil yapı; tekrarlar ×N olarak özetlenir)
+    Outline {
+        /// Dosya yolu veya stdin için `-`
+        input: String,
+        /// Haritanın derinliği
+        #[arg(long, default_value_t = 3)]
+        depth: usize,
+        /// Mesajda birden çok yük varsa kaçıncısı (0'dan başlar)
+        #[arg(long)]
+        payload: Option<usize>,
+        /// Maskelemeyi kapat
+        #[arg(long)]
+        no_mask: bool,
+        /// Ek maskelenecek alan adı parçaları (virgülle)
+        #[arg(long)]
+        mask_keys: Option<String>,
+    },
+    /// Yoldan alan çeker: `Error/Code`, `Offer[3]/Price`, `**/Code`, `Offer/@id`, `a.b[0].c`
+    Get {
+        input: String,
+        /// Yol; `[i]` 0'dan başlar, `*` tek seviye, `**` her derinlik, `@ad` öznitelik
+        path: String,
+        #[arg(long)]
+        payload: Option<usize>,
+        /// Kaçıncı eşleşmeden başlansın
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// En fazla eşleşme sayısı
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Tek değer için en fazla karakter
+        #[arg(long, default_value_t = 500)]
+        max_chars: usize,
+        #[arg(long)]
+        no_mask: bool,
+        #[arg(long)]
+        mask_keys: Option<String>,
+    },
+    /// Metni yerelde saklar ve tutamaç (handle) yazar; sonra `@tutamaç` girdi olarak kullanılır
+    Store {
+        /// Dosya yolu veya stdin için `-`
+        input: String,
+    },
+    /// Graylog arama çıktısındaki (--json) parçalı mesajları birleştirir; ayar: graylog_chunks
+    Join {
+        /// `radar --json graylog search ...` çıktısı (dosya veya `-`)
+        input: String,
+        /// Parça sırası alanı (ayarı ezer)
+        #[arg(long)]
+        chunk_field: Option<String>,
+        /// Eşleştirme alanları, virgülle (ayarı ezer)
+        #[arg(long)]
+        chunk_key: Option<String>,
+        /// Mesaj metni alanları, virgülle (ayarı ezer)
+        #[arg(long)]
+        message_fields: Option<String>,
+        /// Yalnız bu numaralı birleşik mesajın metnini yazdır
+        #[arg(long)]
+        index: Option<usize>,
+    },
+}
+
+#[derive(Subcommand)]
 enum GraylogAction {
     /// Göreli zaman aralığında log arar
     Search {
@@ -1591,6 +1662,7 @@ fn should_forward_to_daemon(cli: &Cli) -> bool {
             | Commands::Capabilities
             | Commands::Live { .. }
             | Commands::Cache { .. }
+            | Commands::Payload { .. }
     ) && !matches!(
         &cli.command,
         Commands::Bb {
@@ -1800,6 +1872,10 @@ async fn execute_cli(
             } else {
                 print!("{}", live::render_text(&report));
             }
+            return Ok(());
+        }
+        Commands::Payload { action } => {
+            payload_cmd::run_payload(action, cli.json)?;
             return Ok(());
         }
         Commands::Capabilities => {
@@ -3416,6 +3492,7 @@ async fn execute_cli(
         | Commands::Capabilities
         | Commands::Live { .. }
         | Commands::Cache { .. }
+        | Commands::Payload { .. }
         | Commands::Update { .. }
         | Commands::Daemon { .. } => {
             unreachable!("Handled before loading settings")
