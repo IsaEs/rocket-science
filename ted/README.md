@@ -64,7 +64,7 @@ Varsayılan yalnız istek üzerine çalışır. Ayna yolu `[confluence].mirror_d
 `allow_push = true`, birebir önizleme SHA-256 doğrulaması, sürüm kontrolü ve
 açık onay zorunludur. Yerel kirli dosyalar çekme sırasında ezilmez.
 Windows aynı config ile MCP: `ted.exe mcp --config ted.toml --cwd .`.
-19 `ted_confluence_*` + 26 `ted_workspace_*` aracı UI ile ortak kod kullanır.
+19 `ted_confluence_*` + 26 `ted_workspace_*` aracı UI ile ortak kod kullanır. Compare git işlemleri için 4 `ted_compare_git_*` aracı (durum, conflict görünümü, önizleme, onaylı uygulama; yalnız stash ve conflict çözümü, `confirmed=true` gerekir, push/checkout/commit yok). PR için `ted_pr_list/detail/diff/drafts` (okuma), `ted_pr_publish` ve `ted_pr_approve` (onaylı yazma, `confirmed=true`; merge yok) ile pod için `ted_pods_list/logs/exceptions` araçları; aynı işlemler CLI'da `ted pr list|show|diff|drafts|publish|approve` ve `ted pods list|logs|exceptions` (yazanlar `--yes` ister).
 Radar'ın diğer MCP araçları korunur; kalan eski TED ekranlarının MCP adaptasyonu
 aşamalı genişletilir.
 

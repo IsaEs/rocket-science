@@ -330,6 +330,7 @@ session_root = ""            # Optional absolute parent of repos and .worktrees;
 # ted never stores tokens: each model names the environment variable that holds its token.
 # The agent gets OPENAI_BASE_URL, OPENAI_API_KEY, OPENAI_MODEL; `{model}` works in [agent] command.
 # Check with `ted agent models --config ted.toml`; choose per run with `ted agent run --model NAME`.
+# `ted agent models --ping` sends a one-token request to each model (needs curl) to test URL and token.
 # [agent.ai]
 # base_url = "https://ai-gateway.example.com/v1"
 # model = "model-a"                       # default; otherwise the first listed

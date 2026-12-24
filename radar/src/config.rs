@@ -85,6 +85,78 @@ impl std::fmt::Debug for ServiceEndpoint {
     }
 }
 
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DatabaseKind {
+    Postgres,
+    Couchbase,
+}
+
+/// Bir veritabanı bağlantısı. Varsayılan salt okunurdur: `allow_write` açık
+/// olmadıkça yazma komutu/aracı reddedilir.
+#[derive(Deserialize, Clone)]
+pub struct DatabaseConfig {
+    pub kind: DatabaseKind,
+    /// Postgres sunucusu.
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    /// Postgres veritabanı adı.
+    pub database: Option<String>,
+    /// Couchbase sorgu servisi adresi (örn. https://host:18093).
+    pub url: Option<String>,
+    pub username: Option<String>,
+    /// Parola; `ENV:AD` veya `KEYRING:ad` referansı önerilir.
+    #[serde(default)]
+    pub token: Zeroizing<String>,
+    /// Postgres TLS: `prefer` (varsayılan), `require` veya `disable`.
+    pub tls: Option<String>,
+    #[serde(default)]
+    pub allow_write: bool,
+    pub max_rows: Option<usize>,
+    pub timeout_seconds: Option<u64>,
+    #[serde(skip)]
+    pub(crate) allow_process_environment: Option<bool>,
+}
+
+impl std::fmt::Debug for DatabaseConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DatabaseConfig")
+            .field("kind", &self.kind)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("database", &self.database)
+            .field("url", &self.url)
+            .field("username", &self.username)
+            .field("token", &"<redacted>")
+            .field("allow_write", &self.allow_write)
+            .finish()
+    }
+}
+
+impl DatabaseConfig {
+    pub const DEFAULT_MAX_ROWS: usize = 1000;
+    pub const DEFAULT_TIMEOUT_SECONDS: u64 = 30;
+
+    pub fn max_rows(&self) -> usize {
+        self.max_rows.unwrap_or(Self::DEFAULT_MAX_ROWS).max(1)
+    }
+
+    pub fn timeout_seconds(&self) -> u64 {
+        self.timeout_seconds
+            .unwrap_or(Self::DEFAULT_TIMEOUT_SECONDS)
+            .max(1)
+    }
+
+    pub fn resolved_password(&self) -> Result<Zeroizing<String>> {
+        if self.allow_process_environment == Some(false) && self.token.starts_with("ENV:") {
+            let name = self.token.strip_prefix("ENV:").unwrap_or_default();
+            bail!("Ortam değişkeni tanımlı değil: {name}");
+        }
+        resolve_secret(&self.token)
+    }
+}
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct ProfileConfig {
     pub jira: Option<ServiceEndpoint>,
@@ -105,6 +177,10 @@ pub struct ProfileConfig {
     pub openshift_default_cluster: Option<String>,
     #[serde(default)]
     pub release_gate: ReleaseGateConfig,
+    /// Adlandırılmış veritabanı bağlantıları (Postgres, Couchbase).
+    #[serde(default)]
+    pub databases: HashMap<String, DatabaseConfig>,
+    pub default_database: Option<String>,
 }
 
 /// `radar release-check` kapı kuralları. Her alan CLI/MCP parametresiyle ezilebilir.
@@ -171,7 +247,42 @@ impl ProfileConfig {
                 }
             }
         }
+        for db in self.databases.values_mut() {
+            db.allow_process_environment = Some(allow_process_environment);
+            if let Some(name) = db.token.strip_prefix("ENV:") {
+                let value = env_overrides
+                    .get(name)
+                    .map(|value| value.to_string())
+                    .or_else(|| {
+                        allow_process_environment
+                            .then(|| env::var(name).ok())
+                            .flatten()
+                    });
+                if let Some(value) = value {
+                    db.token = Zeroizing::new(value);
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Seçilen, varsayılan veya tek tanımlı veritabanı bağlantısı.
+    pub fn database(&self, name: Option<&str>) -> Result<(&str, &DatabaseConfig)> {
+        if let Some(name) = name.or(self.default_database.as_deref()) {
+            return self
+                .databases
+                .get_key_value(name)
+                .map(|(key, db)| (key.as_str(), db))
+                .with_context(|| format!("Veritabanı '{name}' bulunamadı"));
+        }
+        let mut all = self.databases.iter();
+        match (all.next(), all.next()) {
+            (None, _) => bail!("settings.json içinde 'databases' yapılandırması yok"),
+            (Some((key, db)), None) => Ok((key.as_str(), db)),
+            _ => bail!(
+                "Birden çok veritabanı tanımlı: --db ile seçin veya default_database ayarlayın"
+            ),
+        }
     }
 
     pub fn graylog_endpoint(&self, name: Option<&str>) -> Result<Option<&ServiceEndpoint>> {
@@ -382,6 +493,8 @@ mod tests {
             openshift_clusters: HashMap::new(),
             openshift_default_cluster: None,
             release_gate: Default::default(),
+            databases: HashMap::new(),
+            default_database: None,
         };
         let overrides = HashMap::from([(
             String::from("RADAR_TEST_TOKEN"),

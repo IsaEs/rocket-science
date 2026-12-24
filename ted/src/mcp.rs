@@ -145,6 +145,8 @@ fn tools() -> Vec<Value> {
         &["id", "preview_sha256", "confirmed"],
         false,
     );
+    entries.extend(crate::mcp_compare::tools());
+    entries.extend(crate::mcp_pr::tools());
     entries.extend(workspace_tools());
     entries.extend(review_session_tools());
     entries.push(json!({"name":"ted_claude_mcp_preview","description":"Preview only the three fixed local TED/Radar/Pist Claude Code user-scope MCP registrations. No server health checks, model calls or other config entries returned.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}));
@@ -476,6 +478,12 @@ async fn handle(
                         )
                         .await?,
                     )?);
+                }
+                if crate::mcp_pr::handles(name) {
+                    return crate::mcp_pr::call(name, args, config, cwd, state_dir).await;
+                }
+                if crate::mcp_compare::handles(name) {
+                    return crate::mcp_compare::call(name, args, &config.compare).await;
                 }
                 if name.starts_with("ted_workspace_") {
                     return crate::workspace::execute(
@@ -817,7 +825,7 @@ mod tests {
     }
     #[test]
     fn tools_are_typed_and_not_overridable() {
-        assert_eq!(tools().len(), 50);
+        assert_eq!(tools().len(), 63);
         assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());
         assert!(
             decode_workspace(

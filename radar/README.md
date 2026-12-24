@@ -5,14 +5,14 @@
 [![CI](https://github.com/IsaEs/radar/actions/workflows/ci.yml/badge.svg)](https://github.com/IsaEs/radar/actions/workflows/ci.yml)
 [![Release](https://github.com/IsaEs/radar/actions/workflows/release.yml/badge.svg)](https://github.com/IsaEs/radar/actions/workflows/release.yml)
 
-Kurumsal Data Center ortamları (**Jira, Tempo, Confluence, Bitbucket, OpenShift, Graylog, SonarQube, Fortify, Jenkins**) için tek binary olarak çalışan **Rust CLI ve MCP (Model Context Protocol) Sunucusu**.
+Kurumsal Data Center ortamları (**Jira, Tempo, Confluence, Bitbucket, OpenShift, Graylog, SonarQube, Fortify, Jenkins, Postgres, Couchbase**) için tek binary olarak çalışan **Rust CLI ve MCP (Model Context Protocol) Sunucusu**.
 
-**Bölümler:** [Hızlı Başlangıç](#hızlı-başlangıç) · [CLI Kullanım Örnekleri](#cli-kullanım-örnekleri) · [Worklog ve Tempo](#worklog-ve-tempo) · [Canlıya çıkış kapısı](#canlıya-çıkış-kapısı-radar-release-check) · [Yerel cache](#yerel-cache) · [Graylog ve OpenShift bağlantıları](#graylog-ortamları-ve-openshift-clusterları) · [MCP Sunucusu](#mcp-sunucu-modu-radar-mcp) · [Test ve Doğrulama](#test-ve-doğrulama)
+**Bölümler:** [Hızlı Başlangıç](#hızlı-başlangıç) · [CLI Kullanım Örnekleri](#cli-kullanım-örnekleri) · [Veritabanı](#veritabanı-radar-db) · [Worklog ve Tempo](#worklog-ve-tempo) · [Canlıya çıkış kapısı](#canlıya-çıkış-kapısı-radar-release-check) · [Yerel cache](#yerel-cache) · [Graylog ve OpenShift bağlantıları](#graylog-ortamları-ve-openshift-clusterları) · [MCP Sunucusu](#mcp-sunucu-modu-radar-mcp) · [Test ve Doğrulama](#test-ve-doğrulama)
 
 ## Hızlı Başlangıç
 
 1. `radar init` (veya `~/.radar/settings.json` için `radar init --global`) ile yapılandırma şablonunu oluşturup kurum içi URL'lerinizi girin.
-2. Token değerlerini ortam değişkeni (`RADAR_JIRA_TOKEN`, `RADAR_CONFLUENCE_TOKEN`, `RADAR_BB_TOKEN`, `RADAR_OCP_TOKEN`, `RADAR_GRAYLOG_TOKEN`, `RADAR_SONAR_TOKEN`, `RADAR_FORTIFY_TOKEN`, `RADAR_JENKINS_TOKEN`) olarak tanımlayın.
+2. Token değerlerini ortam değişkeni (`RADAR_JIRA_TOKEN`, `RADAR_CONFLUENCE_TOKEN`, `RADAR_BB_TOKEN`, `RADAR_OCP_TOKEN`, `RADAR_GRAYLOG_TOKEN`, `RADAR_SONAR_TOKEN`, `RADAR_FORTIFY_TOKEN`, `RADAR_JENKINS_TOKEN`) olarak tanımlayın. Veritabanı parolaları da aynı şekilde `ENV:` veya `KEYRING:` ile verilir (ör. `RADAR_DB_ORDERS`); bkz. [Veritabanı](#veritabanı-radar-db).
 3. Kurulumu doğrulayın, derleyin ve çalıştırın:
 
 ```bash
@@ -149,6 +149,11 @@ radar jenkins job --job team/payment-service
 radar jenkins build --job team/payment-service/main
 radar jenkins log --job team/payment-service/main --build lastFailedBuild --lines 200
 
+# Veritabanı (settings.json: databases; varsayılan salt okunur)
+radar db list
+radar db query "select id, name from users limit 10"
+radar db --db sessions query "SELECT * FROM `app` LIMIT 5"
+
 # Çapraz Sistem Korelasyonu (tokio::join! ile paralel)
 radar diagnose PROJ-123 --project CORE --repo payment-service --sonar-project payment-service --json
 radar service-health payment-service -n prod-core --fortify-version 88
@@ -178,6 +183,32 @@ issue tipinin oluşturma ekranına göre eksik zorunlu alanları
 (`missing_required`) ve ekranda olmayan alanları (`unknown_fields`) listeler;
 update'te issue'nun editmeta'sına göre düzenlenemeyen alanları listeler. Boş
 açıklama ve etiket artık gönderilmez.
+
+## Veritabanı (`radar db`)
+
+Postgres ve Couchbase için **varsayılan salt okunur** sorgu. `settings.json` profilinde adlandırılmış bağlantılar tanımlanır:
+
+```json
+"databases": {
+  "orders": { "kind": "postgres", "host": "db.company.local", "port": 5432, "database": "orders",
+              "username": "readonly_user", "token": "ENV:RADAR_DB_ORDERS", "tls": "prefer" },
+  "sessions": { "kind": "couchbase", "url": "https://cb.company.local:18093",
+                "username": "readonly_user", "token": "ENV:RADAR_CB_PASSWORD" }
+},
+"default_database": "orders"
+```
+
+```bash
+radar db list                                   # ağ yok, parola yok
+radar db query "select id, name from users limit 10"
+radar --profile test db --db sessions query "SELECT * FROM `app` LIMIT 5"
+```
+
+- Postgres: tek SQL ifadesi; salt okunur işlemde (`BEGIN READ ONLY`) yalnızca SELECT/WITH/VALUES/TABLE/EXPLAIN/SHOW. Satır sınırı gerçek bir cursor ile uygulanır. Değerler metin olarak (string) döner. `tls`: `prefer` (varsayılan), `require`, `disable`; `network.accept_invalid_certs` TLS doğrulamasını da kapatır.
+- Couchbase: Query servisine (8093/18093) HTTP ile bağlanır, ek istemci kütüphanesi yoktur. Okuma `GET /query/service` ile yapılır; Couchbase bunu salt okunur zorlar.
+- `max_rows` (varsayılan 1000) ve `timeout_seconds` (varsayılan 30) bağlantı başına ayarlanır; `--limit` bunu aşamaz.
+- **Yazma kapalıdır.** Açmak için bağlantıya `"allow_write": true` ekleyin ve `radar db exec "..."` (MCP: `db_execute`) kullanın. Ayar yalnızca `settings.json` içinden açılır; MCP üzerinden bir ajan açamaz.
+- Asıl güvence veritabanında **yalnızca okuma yetkisi olan bir kullanıcıdır**; radar'ın kontrolü ikinci katmandır. Sorgu sonuçları canlı veri içerir ve MCP ile bir AI'ya gidebilir.
 
 ## Trace (`radar trace`)
 
@@ -375,7 +406,7 @@ mutlak dizinde `settings.json` aranır, yoksa Radar her zamanki kullanıcı
 ayarına düşer. Bu seçenek sunucu başlangıcında çalışma dizinini sabitler;
 verilmezse eski davranış korunur.
 
-`radar mcp` komutu STDIO üzerinden JSON-RPC 2.0 tabanlı Model Context Protocol sunucusu başlatır ve 53 aracı (`jira_*`, `tempo_*`, `confluence_*`, `bitbucket_*`, `oc_*`, `graylog_search`, `graylog_streams`, `sonar_status`, `fortify_issues`, `jenkins_job`, `jenkins_build`, `jenkins_log`, `radar_diagnose`, `radar_service_health`, `radar_release_check`, `radar_trace`, `radar_live_versions`) dışarı açar.
+`radar mcp` komutu STDIO üzerinden JSON-RPC 2.0 tabanlı Model Context Protocol sunucusu başlatır ve 56 aracı (`jira_*`, `tempo_*`, `confluence_*`, `bitbucket_*`, `oc_*`, `graylog_search`, `graylog_streams`, `sonar_status`, `fortify_issues`, `jenkins_job`, `jenkins_build`, `jenkins_log`, `radar_diagnose`, `radar_service_health`, `radar_release_check`, `radar_trace`, `radar_live_versions`, `db_list`, `db_query`, `db_execute`) dışarı açar.
 
 Commit ve branch listeleme sayfalıdır; `--start` ve `--limit` ile sonraki
 sayfalar alınır. Yanıtta Bitbucket `values` ve sayfalama alanları korunur;
