@@ -97,6 +97,8 @@ radar confluence pull 4242 --mirror ~/confluence-mirror      # sayfa + alt ağa�
 radar confluence sync --mirror ~/confluence-mirror           # tüm kaynakları yenile; taşınanı izler, sileneni _stale/ altına alır
 radar confluence status --mirror ~/confluence-mirror --remote
 radar confluence find "timeout" --mirror ~/confluence-mirror
+radar confluence show 4242 --mirror ~/confluence-mirror          # yerel sayfa: meta, alt sayfalar, Markdown
+radar confluence diff 4242 --mirror ~/confluence-mirror          # page.md ile son çekilen sürüm arasındaki fark (ağ yok)
 radar confluence push 4242 --mirror ~/confluence-mirror --dry-run
 radar confluence push 4242 --mirror ~/confluence-mirror      # sürüm kontrollü gönderim
 radar confluence migrate --mirror ~/confluence-mirror        # eski biçimdeki aynayı taşı (--apply ile uygula)

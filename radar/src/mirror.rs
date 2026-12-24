@@ -915,7 +915,9 @@ pub async fn status(client: Option<&ConfluenceClient<'_>>, dir: &Path) -> Result
         let dirty = is_dirty(&dir.join(&rel), &meta);
         let mut row = json!({
             "id": meta.id, "title": meta.title, "path": rel,
-            "version": meta.version, "dirty": dirty
+            "version": meta.version, "dirty": dirty,
+            "space": meta.space, "parent_id": meta.parent_id,
+            "ancestors": meta.ancestors
         });
         if let Some(client) = client {
             match client.page_version(&meta.id).await {
@@ -957,6 +959,112 @@ pub fn find(dir: &Path, term: &str, limit: usize) -> Result<Value> {
         }
     }
     Ok(json!({ "term": term, "count": hits.len(), "hits": hits }))
+}
+
+// ───────────────────────── show / diff ─────────────────────────
+
+/// Tek bir ayna sayfasının yerel görünümü: meta + page.md + değişiklik durumu.
+pub fn show(dir: &Path, cwd: &Path, target: &str) -> Result<Value> {
+    ensure_dir(dir, false)?;
+    let page_dir = locate_page(dir, cwd, target)?;
+    let meta = read_meta(&page_dir).ok_or_else(|| anyhow!("meta.json okunamadı"))?;
+    let markdown = fs::read_to_string(page_dir.join("page.md"))?;
+    let children: Vec<Value> = scan_pages(dir)
+        .into_iter()
+        .filter(|(_, m)| m.parent_id.as_deref() == Some(meta.id.as_str()))
+        .map(|(_, m)| json!({"id": m.id, "title": m.title}))
+        .collect();
+    Ok(json!({
+        "id": meta.id, "title": meta.title, "space": meta.space, "version": meta.version,
+        "parent_id": meta.parent_id, "ancestors": meta.ancestors,
+        "pulled_at": meta.pulled_at, "dirty": is_dirty(&page_dir, &meta),
+        "raw_blocks": meta.raw_blocks, "children": children, "markdown": markdown
+    }))
+}
+
+/// Satır tabanlı fark: ("=" | "-" | "+", satır). Ortak baş/son atılır, ortası LCS ile hesaplanır.
+fn line_diff(old: &[&str], new: &[&str]) -> Option<Vec<(char, String)>> {
+    let pre = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let suf = old[pre..]
+        .iter()
+        .rev()
+        .zip(new[pre..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let (a, b) = (&old[pre..old.len() - suf], &new[pre..new.len() - suf]);
+    if a.len().saturating_mul(b.len()) > 16_000_000 {
+        return None;
+    }
+    let w = b.len() + 1;
+    let mut t = vec![0u32; (a.len() + 1) * w];
+    for i in (0..a.len()).rev() {
+        for j in (0..b.len()).rev() {
+            t[i * w + j] = if a[i] == b[j] {
+                t[(i + 1) * w + j + 1] + 1
+            } else {
+                t[(i + 1) * w + j].max(t[i * w + j + 1])
+            };
+        }
+    }
+    let mut out: Vec<(char, String)> = old[..pre].iter().map(|l| ('=', (*l).into())).collect();
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() || j < b.len() {
+        if i < a.len() && j < b.len() && a[i] == b[j] {
+            out.push(('=', a[i].into()));
+            i += 1;
+            j += 1;
+        } else if j >= b.len() || (i < a.len() && t[(i + 1) * w + j] >= t[i * w + j + 1]) {
+            out.push(('-', a[i].into()));
+            i += 1;
+        } else {
+            out.push(('+', b[j].into()));
+            j += 1;
+        }
+    }
+    out.extend(old[old.len() - suf..].iter().map(|l| ('=', (*l).into())));
+    Some(out)
+}
+
+/// page.md ile son çekilen sürümün (raw.xhtml) Markdown hali arasındaki fark.
+/// Ağ gerekmez; yalnız değişen satırlar ve 2 satır bağlam döner.
+pub fn diff(dir: &Path, cwd: &Path, target: &str) -> Result<Value> {
+    ensure_dir(dir, false)?;
+    let page_dir = locate_page(dir, cwd, target)?;
+    let meta = read_meta(&page_dir).ok_or_else(|| anyhow!("meta.json okunamadı"))?;
+    let raw = fs::read_to_string(page_dir.join("raw.xhtml"))?;
+    let current = fs::read_to_string(page_dir.join("page.md"))?;
+    let (baseline, _) = render_page(&json!({
+        "id": meta.id, "title": meta.title, "space": {"key": meta.space},
+        "version": {"number": meta.version}, "body": {"storage": {"value": raw}}
+    }))?;
+    let (old, new): (Vec<&str>, Vec<&str>) =
+        (baseline.lines().collect(), current.lines().collect());
+    let Some(full) = line_diff(&old, &new) else {
+        return Ok(json!({
+            "id": meta.id, "title": meta.title, "changed": baseline != current,
+            "too_large": true, "added": 0, "removed": 0, "lines": []
+        }));
+    };
+    let added = full.iter().filter(|(k, _)| *k == '+').count();
+    let removed = full.iter().filter(|(k, _)| *k == '-').count();
+    let keep: Vec<bool> = (0..full.len())
+        .map(|i| {
+            let lo = i.saturating_sub(2);
+            let hi = (i + 3).min(full.len());
+            full[lo..hi].iter().any(|(k, _)| *k != '=')
+        })
+        .collect();
+    let lines: Vec<Value> = full
+        .iter()
+        .zip(&keep)
+        .filter(|(_, k)| **k)
+        .take(2000)
+        .map(|((k, l), _)| json!({"op": k.to_string(), "text": l}))
+        .collect();
+    Ok(json!({
+        "id": meta.id, "title": meta.title, "version": meta.version,
+        "changed": added + removed > 0, "added": added, "removed": removed, "lines": lines
+    }))
 }
 
 // ───────────────────────── push ─────────────────────────
@@ -1162,6 +1270,32 @@ mod tests {
             "cozum-mimarisi-is-akisi"
         );
         assert_eq!(slugify("???"), "");
+    }
+
+    #[test]
+    fn show_and_diff_report_local_edits_without_network() {
+        let tmp = std::env::temp_dir().join(format!("radar-mirror-diff-{}", now_secs()));
+        let page_dir = tmp.join("kok").join("ornek");
+        ensure_dir(&tmp, true).unwrap();
+        write_page_dir(&page_dir, &sample_page()).unwrap();
+        let clean = diff(&tmp, &tmp, "10").unwrap();
+        assert_eq!(clean["changed"], false);
+        let md = fs::read_to_string(page_dir.join("page.md")).unwrap();
+        fs::write(
+            page_dir.join("page.md"),
+            md.replace("# Giriş", "# Yeni Giriş"),
+        )
+        .unwrap();
+        let d = diff(&tmp, &tmp, "10").unwrap();
+        assert_eq!(d["changed"], true);
+        assert_eq!(
+            (d["added"].as_u64(), d["removed"].as_u64()),
+            (Some(1), Some(1))
+        );
+        let s = show(&tmp, &tmp, "10").unwrap();
+        assert_eq!(s["dirty"], true);
+        assert_eq!(s["ancestors"][0]["title"], "Kök");
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

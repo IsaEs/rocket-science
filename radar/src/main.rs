@@ -763,6 +763,20 @@ enum ConfluenceAction {
         #[arg(short, long, default_value_t = 50)]
         limit: usize,
     },
+    /// Aynadaki tek sayfayı yerel olarak gösterir (meta, alt sayfalar, Markdown)
+    Show {
+        /// Sayfa ID veya sayfa klasörü
+        target: String,
+        #[arg(long, alias = "out", short = 'm')]
+        mirror: Option<PathBuf>,
+    },
+    /// page.md ile son çekilen sürüm arasındaki farkı gösterir (ağ gerekmez)
+    Diff {
+        /// Sayfa ID veya sayfa klasörü
+        target: String,
+        #[arg(long, alias = "out", short = 'm')]
+        mirror: Option<PathBuf>,
+    },
     /// Aynadaki page.md değişikliğini sürüm kontrolüyle Confluence'a gönderir
     Push {
         /// Sayfa ID veya sayfa klasörü
@@ -1674,6 +1688,8 @@ fn should_forward_to_daemon(cli: &Cli) -> bool {
                 | ConfluenceAction::Sync { .. }
                 | ConfluenceAction::Status { .. }
                 | ConfluenceAction::Find { .. }
+                | ConfluenceAction::Show { .. }
+                | ConfluenceAction::Diff { .. }
                 | ConfluenceAction::Push { .. }
                 | ConfluenceAction::Migrate { .. }
                 | ConfluenceAction::Graph { .. }
@@ -2368,6 +2384,31 @@ async fn execute_cli(
             }
         }
         Commands::Confluence {
+            action: ConfluenceAction::Show { target, mirror },
+        } => {
+            let dir = mirror::resolve_dir(&cwd, mirror)?;
+            print_json(&mirror::show(&dir, &cwd, &target)?)?;
+        }
+        Commands::Confluence {
+            action: ConfluenceAction::Diff { target, mirror },
+        } => {
+            let dir = mirror::resolve_dir(&cwd, mirror)?;
+            let data = mirror::diff(&dir, &cwd, &target)?;
+            if cli.json {
+                print_json(&data)?;
+            } else {
+                for l in data["lines"].as_array().into_iter().flatten() {
+                    let op = l["op"].as_str().unwrap_or("=");
+                    println!(
+                        "{} {}",
+                        if op == "=" { " " } else { op },
+                        l["text"].as_str().unwrap_or("")
+                    );
+                }
+                println!("+{} -{}", data["added"], data["removed"]);
+            }
+        }
+        Commands::Confluence {
             action:
                 ConfluenceAction::Find {
                     term,
@@ -2411,6 +2452,8 @@ async fn execute_cli(
             let confluence = ConfluenceClient::new(&fresh_http, cfg)?;
             match action {
                 ConfluenceAction::Find { .. }
+                | ConfluenceAction::Show { .. }
+                | ConfluenceAction::Diff { .. }
                 | ConfluenceAction::Migrate { .. }
                 | ConfluenceAction::Graph { .. }
                 | ConfluenceAction::Wiki { .. } => unreachable!("Yerel komut önce işlenir"),
