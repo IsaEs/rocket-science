@@ -96,6 +96,7 @@ pub fn all_mcp_tools() -> Vec<McpToolSpec> {
     specs.push(crate::trace::trace_tool_spec());
     specs.push(release_check_tool_spec());
     specs.push(crate::live::live_tool_spec());
+    specs.extend(crate::payload_cmd::tool_specs());
     specs
 }
 
@@ -238,6 +239,11 @@ async fn execute_mcp_tool(tool_name: &str, args: &Value, ctx: &McpContext) -> Re
     if tool_name == crate::live::TOOL_NAME {
         return crate::live::list_at(&crate::live::path()?);
     }
+    match tool_name {
+        "payload_outline" => return crate::payload_cmd::tool_outline(args),
+        "payload_get" => return crate::payload_cmd::tool_get(args),
+        _ => {}
+    }
     let settings = Settings::load_optional()?
         .context("settings.json bulunamadı. Lütfen çalışma dizininde veya ~/.radar/settings.json konumunda oluşturun.")?;
     let profile_name = ctx
@@ -315,6 +321,15 @@ pub async fn dispatch_tool(
             require_endpoint(profile.openshift_endpoint(cluster)?, "openshift")?,
         )?;
         return client.call_tool(tool_name, args).await;
+    }
+    if tool_name == "graylog_payloads" {
+        let client = GraylogClient::new(
+            http,
+            require_endpoint(profile.graylog_endpoint(graylog_environment)?, "graylog")?,
+        )?;
+        let found = client.call_tool("graylog_search", args).await?;
+        let depth = opt_u32(args, "depth", 3) as usize;
+        return crate::payload_cmd::fetch_payloads(&found, &profile.graylog_chunks, depth);
     }
     if tool_name.starts_with("graylog_") {
         let client = GraylogClient::new(
@@ -401,7 +416,7 @@ mod tests {
     #[test]
     fn all_mcp_tools_have_unique_names_and_object_schemas() {
         let tools = all_mcp_tools();
-        assert_eq!(tools.len(), 53);
+        assert_eq!(tools.len(), 56);
         let mut names = HashSet::new();
         for tool in tools {
             assert!(
@@ -482,7 +497,7 @@ mod tests {
         let list = handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, &ctx)
             .await
             .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 53);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 56);
 
         let bad_json = handle_jsonrpc_line("{not-json", &ctx).await.unwrap();
         assert_eq!(bad_json["error"]["code"], -32700);

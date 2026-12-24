@@ -909,6 +909,11 @@ enum PayloadAction {
         #[arg(long)]
         mask_keys: Option<String>,
     },
+    /// Metni yerelde saklar ve tutamaç (handle) yazar; sonra `@tutamaç` girdi olarak kullanılır
+    Store {
+        /// Dosya yolu veya stdin için `-`
+        input: String,
+    },
     /// Graylog arama çıktısındaki (--json) parçalı mesajları birleştirir; ayar: graylog_chunks
     Join {
         /// `radar --json graylog search ...` çıktısı (dosya veya `-`)

@@ -297,7 +297,7 @@ require a default or an explicit selection; unknown names return an error.
 each connection separately.
 
 For MCP, `graylog_environment` can be used with `graylog_search` /
-`graylog_streams`, and `cluster` with `oc_*` tools. Both fields can be used
+`graylog_streams`, `graylog_payloads`, `payload_outline`, `payload_get`, and `cluster` with `oc_*` tools. Both fields can be used
 with `radar_diagnose` and `radar_service_health`. If the MCP server is started
 with these selections (`radar mcp --cluster test --graylog-environment test`),
 they become defaults; tool parameters can override them.
@@ -325,7 +325,7 @@ updates the radar next to it.
 ## MCP Server Mode (`radar mcp`)
 
 `radar mcp` starts a JSON-RPC 2.0 Model Context Protocol server over STDIO and
-exposes 53 tools (`jira_*`, `tempo_*`, `confluence_*`, `bitbucket_*`, `oc_*`,
+exposes 56 tools (`jira_*`, `tempo_*`, `confluence_*`, `bitbucket_*`, `oc_*`,
 `graylog_search`, `graylog_streams`, `sonar_status`, `fortify_issues`, `jenkins_job`, `jenkins_build`, `jenkins_log`,
 `radar_diagnose`, `radar_service_health`, `radar_release_check`, `radar_trace`, and `radar_live_versions`).
 

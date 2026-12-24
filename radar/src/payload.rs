@@ -862,6 +862,75 @@ fn field_text(m: &Value, f: &str) -> String {
     m.get(f).map(scalar).unwrap_or_default()
 }
 
+// ---------------------------------------------------------------- yerel saklama
+
+/// Mesaj metnini yerelde saklar; AI'a yalnızca kısa bir tutamaç (handle) gider.
+/// Dizin: RADAR_PAYLOAD_DIR veya ~/.radar/payloads. 24 saatten eski dosyalar silinir.
+pub fn store_dir() -> anyhow::Result<std::path::PathBuf> {
+    if let Ok(d) = std::env::var("RADAR_PAYLOAD_DIR") {
+        return Ok(d.into());
+    }
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .map_err(|_| anyhow::anyhow!("Kullanıcı ana dizini bulunamadı"))?;
+    Ok(std::path::PathBuf::from(home)
+        .join(".radar")
+        .join("payloads"))
+}
+
+pub fn store_put(text: &str) -> anyhow::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    let dir = store_dir()?;
+    std::fs::create_dir_all(&dir)?;
+    prune(&dir);
+    let digest = Sha256::digest(text.as_bytes());
+    let handle: String = std::iter::once('p')
+        .chain(digest.iter().take(5).flat_map(|b| {
+            let h = format!("{b:02x}");
+            h.chars().collect::<Vec<_>>()
+        }))
+        .collect();
+    let path = dir.join(format!("{handle}.txt"));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(&path)?.write_all(text.as_bytes())?;
+    Ok(handle)
+}
+
+pub fn store_get(handle: &str) -> anyhow::Result<String> {
+    let h = handle.trim_start_matches('@');
+    if h.is_empty() || !h.chars().all(|c| c.is_ascii_alphanumeric()) {
+        anyhow::bail!("Geçersiz tutamaç: {handle}");
+    }
+    let path = store_dir()?.join(format!("{h}.txt"));
+    std::fs::read_to_string(&path).map_err(|_| {
+        anyhow::anyhow!("`{h}` tutamacı bulunamadı (24 saat sonra silinir); yeniden getirin")
+    })
+}
+
+fn prune(dir: &std::path::Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|d| d.as_secs() > 24 * 3600);
+        if old {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -917,6 +986,16 @@ mod tests {
     fn card_numbers_masked() {
         assert_eq!(mask_cards("pan 4111111111111111 ok"), "pan *** ok");
         assert_eq!(mask_cards("id 1234567890123"), "id 1234567890123");
+    }
+
+    #[test]
+    fn store_round_trip() {
+        let dir = std::env::temp_dir().join(format!("radar-pl-{}", std::process::id()));
+        std::env::set_var("RADAR_PAYLOAD_DIR", &dir);
+        let h = store_put("abc <a>1</a>").unwrap();
+        assert!(h.starts_with('p') && h.len() == 11);
+        assert_eq!(store_get(&format!("@{h}")).unwrap(), "abc <a>1</a>");
+        assert!(store_get("../x").is_err());
     }
 
     #[test]
