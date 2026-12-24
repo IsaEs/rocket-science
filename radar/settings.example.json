@@ -44,6 +44,12 @@
         "username": "your.username",
         "token": "ENV:RADAR_JENKINS_TOKEN"
       },
+      "graylog_chunks": {
+        "chunk_field": "chunkId",
+        "chunk_key": ["correlationId", "methodName", "logType"],
+        "message_fields": ["full_message", "message"],
+        "mask_keys": ["loyaltyno"]
+      },
       "default_database": "orders",
       "databases": {
         "orders": {

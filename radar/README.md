@@ -265,6 +265,23 @@ kapatmaz. Kurallar aktif profilin `release_gate` alanından okunur
 `radar_release_check` MCP aracı aynı parametreleri alır ve `verdict`,
 `blocking`, `skipped` ile kontrol ayrıntılarını döner.
 
+## Log yükü parçalama (`radar payload`)
+
+Log mesajındaki XML/JSON'u AI'a bütün olarak vermek yerine önce haritasını, sonra istenen alanı verin. Ayrıştırıcı mesajın içinde yükü kendisi bulur ("response: <...>" gibi önekler serbest; JSON içinde string olarak gömülü XML/JSON da açılır).
+
+```bash
+radar --json graylog search "correlationId:abc" | radar payload join - --index 0 > mesaj.txt   # parçalı mesajı birleştir
+radar payload outline mesaj.txt            # yapı haritası: Offer ×48 (hepsi aynı yapıda), ⚠ hata alanları
+radar payload get mesaj.txt 'Error/Code'   # alan çek; Offer[3]/Price, **/Code, Offer/@id, a.b[0].c
+radar payload get mesaj.txt 'Offer' --offset 20 --limit 20   # sayfa sayfa
+```
+
+- MCP'de aynı akış: `graylog_payloads` arar, birleştirir, mesajı `~/.radar/payloads` altında 24 saat saklar ve yalnız tutamaç + harita döner; içerik `payload_get {handle, path}` ile alınır (`payload store` / `@tutamaç` CLI karşılığı).
+- Yollar 0'dan indekslenir; bulunamazsa en yakın adlar önerilir.
+- Kart numarası (Luhn) ve `passport`, `surname`, `email` gibi alan adları varsayılan maskelenir (`--no-mask`, `--mask-keys`, ayarda `mask_keys`).
+- Parça birleştirme ayarı profilde `graylog_chunks` altındadır (`chunk_field`, `chunk_key`, `message_fields`); bayraklarla ezilir. Eksik parça numaraları uyarı olarak yazılır.
+- Hiçbir şema/servis adı kodda yoktur; hepsi yol ve ayarla verilir. Ayrı bir AI çağrısı yapılmaz.
+
 ## Canlı sürümler (`radar live`)
 
 Hangi servisin canlıda hangi tag/branch'ten çalıştığını tutar. Dosya pist ve ted ile ortaktır:
@@ -406,7 +423,7 @@ mutlak dizinde `settings.json` aranır, yoksa Radar her zamanki kullanıcı
 ayarına düşer. Bu seçenek sunucu başlangıcında çalışma dizinini sabitler;
 verilmezse eski davranış korunur.
 
-`radar mcp` komutu STDIO üzerinden JSON-RPC 2.0 tabanlı Model Context Protocol sunucusu başlatır ve 56 aracı (`jira_*`, `tempo_*`, `confluence_*`, `bitbucket_*`, `oc_*`, `graylog_search`, `graylog_streams`, `sonar_status`, `fortify_issues`, `jenkins_job`, `jenkins_build`, `jenkins_log`, `radar_diagnose`, `radar_service_health`, `radar_release_check`, `radar_trace`, `radar_live_versions`, `db_list`, `db_query`, `db_execute`) dışarı açar.
+`radar mcp` komutu STDIO üzerinden JSON-RPC 2.0 tabanlı Model Context Protocol sunucusu başlatır ve 59 aracı (`jira_*`, `tempo_*`, `confluence_*`, `bitbucket_*`, `oc_*`, `graylog_search`, `graylog_streams`, `graylog_payloads`, `payload_outline`, `payload_get`, `sonar_status`, `fortify_issues`, `jenkins_job`, `jenkins_build`, `jenkins_log`, `radar_diagnose`, `radar_service_health`, `radar_release_check`, `radar_trace`, `radar_live_versions`, `db_list`, `db_query`, `db_execute`) dışarı açar.
 
 Commit ve branch listeleme sayfalıdır; `--start` ve `--limit` ile sonraki
 sayfalar alınır. Yanıtta Bitbucket `values` ve sayfalama alanları korunur;
