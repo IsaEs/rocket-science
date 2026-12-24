@@ -1241,6 +1241,8 @@ fn mock_profile(base_url: &str) -> ProfileConfig {
         openshift_clusters: Default::default(),
         openshift_default_cluster: None,
         release_gate: Default::default(),
+        databases: Default::default(),
+        default_database: None,
     }
 }
 

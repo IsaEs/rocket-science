@@ -192,7 +192,8 @@ impl RadarHttp {
         let url = request.url().as_str().to_string();
         let service_key = service_id(service).to_string();
         // Jenkins job names can look like other APIs' paths, and build state must be live.
-        let policy = cache_policy(&method, &path).filter(|_| service_key != "jenkins");
+        let policy = cache_policy(&method, &path)
+            .filter(|_| service_key != "jenkins" && !path.ends_with("/query/service"));
         let cache_key = policy
             .as_ref()
             .map(|_| cache_key(&self.profile, &service_key, &url));

@@ -30,6 +30,10 @@ getrandom = "0.3"
 fs2 = "0.4"
 zeroize = { version = "1.8", features = ["derive", "serde"] }
 rpassword = "7.4"
+tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"] }
+tokio-postgres-rustls = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
 
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 mimalloc = { version = "0.1", optional = true }

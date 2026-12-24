@@ -1,5 +1,6 @@
 pub mod bitbucket;
 pub mod confluence;
+pub mod database;
 pub mod fortify;
 pub mod graylog;
 pub mod jenkins;
@@ -44,6 +45,7 @@ pub fn all_service_tool_specs() -> Vec<McpToolSpec> {
     specs.extend(fortify::FortifyClient::tool_specs());
     specs.extend(jenkins::JenkinsClient::tool_specs());
     specs.extend(tempo::TempoClient::tool_specs());
+    specs.extend(database::DatabaseClient::tool_specs());
     specs
 }
 

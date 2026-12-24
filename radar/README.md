@@ -179,6 +179,32 @@ issue tipinin oluşturma ekranına göre eksik zorunlu alanları
 update'te issue'nun editmeta'sına göre düzenlenemeyen alanları listeler. Boş
 açıklama ve etiket artık gönderilmez.
 
+## Veritabanı (`radar db`)
+
+Postgres ve Couchbase için **varsayılan salt okunur** sorgu. `settings.json` profilinde adlandırılmış bağlantılar tanımlanır:
+
+```json
+"databases": {
+  "orders": { "kind": "postgres", "host": "db.company.local", "port": 5432, "database": "orders",
+              "username": "readonly_user", "token": "ENV:RADAR_DB_ORDERS", "tls": "prefer" },
+  "sessions": { "kind": "couchbase", "url": "https://cb.company.local:18093",
+                "username": "readonly_user", "token": "ENV:RADAR_CB_PASSWORD" }
+},
+"default_database": "orders"
+```
+
+```bash
+radar db list                                   # ağ yok, parola yok
+radar db query "select id, name from users limit 10"
+radar --profile test db --db sessions query "SELECT * FROM `app` LIMIT 5"
+```
+
+- Postgres: tek SQL ifadesi; salt okunur işlemde (`BEGIN READ ONLY`) yalnızca SELECT/WITH/VALUES/TABLE/EXPLAIN/SHOW. Satır sınırı gerçek bir cursor ile uygulanır. Değerler metin olarak (string) döner. `tls`: `prefer` (varsayılan), `require`, `disable`; `network.accept_invalid_certs` TLS doğrulamasını da kapatır.
+- Couchbase: Query servisine (8093/18093) HTTP ile bağlanır, ek istemci kütüphanesi yoktur. Okuma `GET /query/service` ile yapılır; Couchbase bunu salt okunur zorlar.
+- `max_rows` (varsayılan 1000) ve `timeout_seconds` (varsayılan 30) bağlantı başına ayarlanır; `--limit` bunu aşamaz.
+- **Yazma kapalıdır.** Açmak için bağlantıya `"allow_write": true` ekleyin ve `radar db exec "..."` (MCP: `db_execute`) kullanın. Ayar yalnızca `settings.json` içinden açılır; MCP üzerinden bir ajan açamaz.
+- Asıl güvence veritabanında **yalnızca okuma yetkisi olan bir kullanıcıdır**; radar'ın kontrolü ikinci katmandır. Sorgu sonuçları canlı veri içerir ve MCP ile bir AI'ya gidebilir.
+
 ## Trace (`radar trace`)
 
 `radar trace <ID>` bir correlation/trace id'yi Graylog'da (`"<ID>"` tam eşleşme,
@@ -375,7 +401,7 @@ mutlak dizinde `settings.json` aranır, yoksa Radar her zamanki kullanıcı
 ayarına düşer. Bu seçenek sunucu başlangıcında çalışma dizinini sabitler;
 verilmezse eski davranış korunur.
 
-`radar mcp` komutu STDIO üzerinden JSON-RPC 2.0 tabanlı Model Context Protocol sunucusu başlatır ve 53 aracı (`jira_*`, `tempo_*`, `confluence_*`, `bitbucket_*`, `oc_*`, `graylog_search`, `graylog_streams`, `sonar_status`, `fortify_issues`, `jenkins_job`, `jenkins_build`, `jenkins_log`, `radar_diagnose`, `radar_service_health`, `radar_release_check`, `radar_trace`, `radar_live_versions`) dışarı açar.
+`radar mcp` komutu STDIO üzerinden JSON-RPC 2.0 tabanlı Model Context Protocol sunucusu başlatır ve 56 aracı (`jira_*`, `tempo_*`, `confluence_*`, `bitbucket_*`, `oc_*`, `graylog_search`, `graylog_streams`, `sonar_status`, `fortify_issues`, `jenkins_job`, `jenkins_build`, `jenkins_log`, `radar_diagnose`, `radar_service_health`, `radar_release_check`, `radar_trace`, `radar_live_versions`, `db_list`, `db_query`, `db_execute`) dışarı açar.
 
 Commit ve branch listeleme sayfalıdır; `--start` ve `--limit` ile sonraki
 sayfalar alınır. Yanıtta Bitbucket `values` ve sayfalama alanları korunur;

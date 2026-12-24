@@ -278,6 +278,11 @@ pub async fn dispatch_tool(
         let client = JiraClient::new(http, require_endpoint(profile.jira.as_ref(), "jira")?)?;
         return client.call_tool(tool_name, args).await;
     }
+    if tool_name.starts_with("db_") {
+        return crate::tools::database::DatabaseClient::new(http, profile)
+            .call_tool(tool_name, args)
+            .await;
+    }
     if tool_name.starts_with("tempo_") {
         let client = TempoClient::new(http, require_endpoint(profile.jira.as_ref(), "jira")?)?;
         return client.call_tool(tool_name, args).await;
@@ -401,7 +406,7 @@ mod tests {
     #[test]
     fn all_mcp_tools_have_unique_names_and_object_schemas() {
         let tools = all_mcp_tools();
-        assert_eq!(tools.len(), 53);
+        assert_eq!(tools.len(), 56);
         let mut names = HashSet::new();
         for tool in tools {
             assert!(
@@ -427,6 +432,9 @@ mod tests {
             "tempo_worklogs",
             "tempo_worklog_add",
             "tempo_attributes",
+            "db_list",
+            "db_query",
+            "db_execute",
         ] {
             assert!(names.contains(expected), "Missing MCP tool: {expected}");
         }
@@ -482,7 +490,7 @@ mod tests {
         let list = handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, &ctx)
             .await
             .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 53);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 56);
 
         let bad_json = handle_jsonrpc_line("{not-json", &ctx).await.unwrap();
         assert_eq!(bad_json["error"]["code"], -32700);
@@ -522,6 +530,8 @@ mod tests {
             openshift_clusters: Default::default(),
             openshift_default_cluster: None,
             release_gate: Default::default(),
+            databases: Default::default(),
+            default_database: None,
         };
         let err = dispatch_tool(
             &http,
