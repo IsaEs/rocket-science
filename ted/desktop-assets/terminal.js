@@ -57,12 +57,25 @@ function resize(t){
   if(t.exited||starting||collapsed||window.innerHeight<=32)return;
   invoke("terminal_resize",{sessionId:t.id,cols:t.term.cols,rows:t.term.rows}).catch(e=>message(e));
 }
+// Measure how many columns/rows the pane really fits, before the PTY exists,
+// so the process starts at the on-screen size instead of a guessed 100x30.
+function measureDims(){
+  const pane=document.createElement("div");pane.className="pane";$("panes").append(pane);
+  try{
+    const term=new Terminal({fontSize:13,fontFamily:"Consolas, Menlo, monospace",scrollback:0});
+    const fit=new FitAddon.FitAddon();term.loadAddon(fit);term.open(pane);
+    const d=fit.proposeDimensions();term.dispose();
+    return d&&d.cols>=20&&d.rows>=5?d:null;
+  }catch{return null;}finally{pane.remove();}
+}
 function addTab(selection){
   const id=selection.session_id;
   if(tabs.has(id))return tabs.get(id);
   const pane=document.createElement("div");pane.className="pane";pane.hidden=true;$("panes").append(pane);
   const button=document.createElement("button");button.textContent=selection.key+" · "+(selection.program==="copilot"?"Copilot":"Claude");button.setAttribute("aria-selected","false");button.title=selection.cwd;button.addEventListener("click",()=>show(id));$("tabs").append(button);
-  const term=new Terminal({cursorBlink:true,scrollback:3000,fontSize:13,fontFamily:"Consolas, Menlo, monospace",theme:terminalTheme(),minimumContrastRatio:4.5,allowProposedApi:false});
+  const term=new Terminal({cursorBlink:true,scrollback:3000,fontSize:13,fontFamily:"Consolas, Menlo, monospace",theme:terminalTheme(),minimumContrastRatio:4.5,allowProposedApi:false,
+    // ConPTY reflows lines itself; tell xterm so resizes do not leave duplicated prompt lines.
+    ...(/Windows/i.test(navigator.userAgent)?{windowsPty:{backend:"conpty",buildNumber:22621}}:{})});
   const fit=new FitAddon.FitAddon();term.loadAddon(fit);term.open(pane);
   const t={id,selection,pane,button,term,fit,exited:false,send:Promise.resolve()};
   // Never interpret terminal output as HTML, never register a URL-opening handler.
@@ -146,16 +159,20 @@ $("start").addEventListener("click",async()=>{
   const slow=setTimeout(()=>message(provider+" henüz yanıt vermedi. Başlatma sürüyor; ikinci süreç açılmayacak."),8000);
   try{
     const old=tabs.get(s.session_id);
-    const result=await invoke("terminal_start",{sessionId:s.session_id,cols:old?.term.cols||100,rows:old?.term.rows||30});
+    const dims=measureDims()||{cols:old?.term.cols||100,rows:old?.term.rows||30};
+    const result=await invoke("terminal_start",{sessionId:s.session_id,cols:dims.cols,rows:dims.rows});
     // Only the native host can tell whether an existing process was reused.
     // Never close an old tab first: a late exit notification could kill the new PTY.
     if(result.started&&old)removeTab(s.session_id);
     const t=addTab(result.selection);
+    // The new xterm must match the PTY size before the first output is written.
+    if(result.started&&(t.term.cols!==dims.cols||t.term.rows!==dims.rows))t.term.resize(dims.cols,dims.rows);
     t.exited=false;
     t.button.textContent=t.selection.key+" · "+provider;
     pending=null;
     $("pending").hidden=true;
     show(s.session_id);
+    fitActive();
     message(s.key+" · "+provider+" terminali "+(result.started?"açıldı":"zaten açık; seçildi")+".");
   }catch(e){message(provider+" açılamadı: "+String(e)+" — kayıt korunuyor.");}
   finally{
@@ -209,3 +226,15 @@ handle.addEventListener("keydown",e=>{
 });
 new ResizeObserver(()=>fitActive()).observe($("panes"));
 setInterval(snapshot,750);setInterval(poll,100);snapshot();
+
+// No browser menu (Print, Save as...) in the terminal: right click copies a
+// selection, or pastes when nothing is selected. Real text fields keep theirs.
+document.addEventListener("contextmenu",async e=>{
+  if(e.target instanceof Element&&e.target.closest("#review-guide textarea, input"))return;
+  e.preventDefault();
+  const t=tabs.get(active);if(!t||t.exited||starting)return;
+  try{
+    if(t.term.hasSelection()){await navigator.clipboard.writeText(t.term.getSelection());t.term.clearSelection();}
+    else{const text=await navigator.clipboard.readText();if(text)t.term.paste(text);}
+  }catch{message("Pano erişimi reddedildi; Ctrl+C / Ctrl+V kullanabilirsin.");}
+});

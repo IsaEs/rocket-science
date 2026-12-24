@@ -173,6 +173,13 @@ function tedExternalClick(event) {
     event.preventDefault();
     location.href = "/__ted_open_external?url=" + encodeURIComponent(url.href);
 }
+// The browser's own menu (Print, Save as, Inspect) is meaningless in the desktop
+// window. Keep it only where it edits text: inputs, textareas, editable content.
+document.addEventListener("contextmenu", (event) => {
+    const el = event.target instanceof Element ? event.target : null;
+    if (el && el.closest("input, textarea, [contenteditable=''], [contenteditable='true']")) return;
+    event.preventDefault();
+});
 document.addEventListener("click", tedExternalClick);
 document.addEventListener("auxclick", tedExternalClick);
 "#;
