@@ -334,7 +334,10 @@ pub async fn dispatch_tool(
         )?;
         let found = client.call_tool("graylog_search", args).await?;
         let depth = opt_u32(args, "depth", 3) as usize;
-        return crate::payload_cmd::fetch_payloads(&found, &profile.graylog_chunks, depth);
+        let masking = profile
+            .graylog_chunks
+            .mask_enabled(graylog_environment.or(profile.graylog_default_environment.as_deref()));
+        return crate::payload_cmd::fetch_payloads(&found, &profile.graylog_chunks, depth, masking);
     }
     if tool_name.starts_with("graylog_") {
         let client = GraylogClient::new(

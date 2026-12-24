@@ -900,7 +900,20 @@ pub fn store_put(text: &str) -> anyhow::Result<String> {
         opts.mode(0o600);
     }
     opts.open(&path)?.write_all(text.as_bytes())?;
+    let _ = std::fs::remove_file(dir.join(format!("{handle}.nomask")));
     Ok(handle)
+}
+
+/// Bu tutamaç için maskeleme kapalı çalıştırıldı (ayar: graylog_chunks.mask).
+pub fn store_mark_unmasked(handle: &str) -> anyhow::Result<()> {
+    std::fs::write(store_dir()?.join(format!("{handle}.nomask")), b"")?;
+    Ok(())
+}
+
+pub fn store_unmasked(handle: &str) -> bool {
+    let h = handle.trim_start_matches('@');
+    h.chars().all(|c| c.is_ascii_alphanumeric())
+        && store_dir().is_ok_and(|d| d.join(format!("{h}.nomask")).exists())
 }
 
 pub fn store_get(handle: &str) -> anyhow::Result<String> {

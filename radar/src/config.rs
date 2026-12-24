@@ -198,6 +198,20 @@ pub struct ChunkConfig {
     pub message_fields: Vec<String>,
     /// Varsayılanlara ek olarak maskelenecek alan adı parçaları
     pub mask_keys: Vec<String>,
+    /// Maskeleme (varsayılan: açık). `false` ise yük değerleri AI'a maskesiz gider.
+    pub mask: Option<bool>,
+    /// Graylog ortamına göre maskeleme açma/kapama (örn. {"test": false}); `mask`'ı ezer
+    pub mask_environments: HashMap<String, bool>,
+}
+
+impl ChunkConfig {
+    /// Verilen Graylog ortamı için maskeleme açık mı? Ortam ayarı > genel ayar > açık.
+    pub fn mask_enabled(&self, environment: Option<&str>) -> bool {
+        environment
+            .and_then(|e| self.mask_environments.get(e).copied())
+            .or(self.mask)
+            .unwrap_or(true)
+    }
 }
 
 /// `radar release-check` kapı kuralları. Her alan CLI/MCP parametresiyle ezilebilir.
