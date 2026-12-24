@@ -196,9 +196,18 @@ pub fn lint(dir: &Path) -> Result<Value> {
         .flat_map(|n| wikilinks(&n.body))
         .collect();
     let now = today();
-    let mut issues: Vec<Value> = Vec::new();
-    let mut add = |sev: &str, note: &str, msg: String| {
-        issues.push(json!({"severity": sev, "note": note, "message": msg}));
+    let issues: std::cell::RefCell<Vec<Value>> = std::cell::RefCell::new(Vec::new());
+    let add = |sev: &str, note: &str, msg: String| {
+        issues
+            .borrow_mut()
+            .push(json!({"severity": sev, "note": note, "message": msg}));
+    };
+    // Same as `add`, plus the page and versions behind a version mismatch.
+    let add_src = |sev: &str, note: &str, msg: String, id: &str, from: u64, to: u64| {
+        issues.borrow_mut().push(json!({
+            "severity": sev, "note": note, "message": msg,
+            "page_id": id, "note_version": from, "mirror_version": to
+        }));
     };
     for n in &notes {
         let is_meta = matches!(n.rel.as_str(), "SCHEMA.md" | "log.md" | "index.md");
@@ -225,15 +234,21 @@ pub fn lint(dir: &Path) -> Result<Value> {
                 ),
                 Some((id, ver)) => match pages.get(&id) {
                     None => add("error", &n.rel, format!("kaynak sayfa aynada yok: {id}")),
-                    Some(cur) if *cur > ver => add(
+                    Some(cur) if *cur > ver => add_src(
                         "stale",
                         &n.rel,
                         format!("kaynak page:{id} v{ver} -> v{cur}; not bayat"),
+                        &id,
+                        ver,
+                        *cur,
                     ),
-                    Some(cur) if *cur < ver => add(
+                    Some(cur) if *cur < ver => add_src(
                         "warning",
                         &n.rel,
                         format!("page:{id}: notta v{ver}, aynada v{cur}; ayna eski olabilir"),
+                        &id,
+                        ver,
+                        *cur,
                     ),
                     _ => {}
                 },
@@ -257,6 +272,7 @@ pub fn lint(dir: &Path) -> Result<Value> {
             add("warning", &n.rel, "index.md içinden bağlanmamış".into());
         }
     }
+    let issues = issues.into_inner();
     let count = |sev: &str| issues.iter().filter(|i| i["severity"] == sev).count();
     Ok(json!({
         "notes": notes.len(), "errors": count("error"), "stale": count("stale"),

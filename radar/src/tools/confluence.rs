@@ -394,9 +394,10 @@ pub fn xhtml_to_markdown(xhtml: &str) -> String {
     let mut rest = xhtml;
     let mut link_href: Option<String> = None;
     let mut in_pre = false;
+    let mut in_ac_link = false;
 
     while !rest.is_empty() {
-        if let Some(after_cdata_start) = rest.strip_prefix("<![CDATA[") {
+        if let Some(after_cdata_start) = rest.strip_prefix("<![CDATA[").filter(|_| !in_ac_link) {
             if let Some(end_idx) = after_cdata_start.find("]]>") {
                 let block = &after_cdata_start[..end_idx];
                 if !out.ends_with('\n') && !out.is_empty() {
@@ -504,6 +505,18 @@ pub fn xhtml_to_markdown(xhtml: &str) -> String {
                         out.push_str("```\n\n");
                     }
                 }
+                // Confluence-internal links: keep the target so it is not lost.
+                "ac:link" => in_ac_link = !is_closing,
+                "ri:page" if !is_closing => {
+                    if let Some(title) = extract_attr(tag_body, "ri:content-title") {
+                        out.push_str(&format!("[[{}]]", decode_entities(&title)));
+                    }
+                }
+                "ri:attachment" => {
+                    if let Some(name) = extract_attr(tag_body, "ri:filename") {
+                        out.push_str(&format!("[Ek: {}]", decode_entities(&name)));
+                    }
+                }
                 "a" => {
                     if !is_closing {
                         link_href = extract_attr(tag_body, "href");
@@ -602,6 +615,15 @@ fn collapse_whitespace(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn internal_page_links_survive_markdown_conversion() {
+        let md = super::xhtml_to_markdown(
+            "<p><strong>Destek <ac:link><ri:page ri:space-key=\"K\" ri:content-title=\"API Docs\" /><ac:plain-text-link-body><![CDATA[etiket]]></ac:plain-text-link-body></ac:link></strong></p>",
+        );
+        assert!(md.contains("[[API Docs]]"), "{md}");
+        assert!(!md.contains("```"), "{md}");
+    }
+
     use super::{collapse_whitespace, xhtml_to_markdown};
 
     #[test]

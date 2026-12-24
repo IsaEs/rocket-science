@@ -6172,6 +6172,46 @@ function cfRows(v: unknown): CfRecord[] { return Array.isArray(v) ? v.map(cfObj)
 function cfText(v: unknown): string { return typeof v === "string" || typeof v === "number" || typeof v === "boolean" ? String(v) : ""; }
 let cfTab = "search";
 
+// Render Confluence storage XHTML as a readable page. The content is untrusted:
+// it is parsed inertly and rebuilt from an allowlist (no attributes except
+// http(s) hrefs, no scripts, styles, classes, images or macros).
+const CF_BLOCKS = new Set(["p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "blockquote", "pre", "code", "table", "thead", "tbody", "tr", "th", "td", "strong", "b", "em", "i", "u", "s", "del", "sub", "sup", "br", "hr", "span", "a"]);
+function cfRenderStorage(storage: string): HTMLElement {
+  const doc = new DOMParser().parseFromString("<root>" + storage.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, (_m, t: string) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")) + "</root>", "application/xml");
+  const out = h("div", { class: "cf-rendered" });
+  if (doc.querySelector("parsererror") || !doc.documentElement) { out.append(h("p", { class: "muted", textContent: "Sayfa görüntülenemedi; Markdown veya ham sekmesine bakın." })); return out; }
+  const walk = (src: Node, dst: Node): void => {
+    src.childNodes.forEach(n => {
+      if (n.nodeType === Node.TEXT_NODE) { dst.appendChild(document.createTextNode(n.textContent ?? "")); return; }
+      if (!(n instanceof Element)) return;
+      const tag = n.localName.toLowerCase(), qname = n.tagName.toLowerCase();
+      if (qname === "ac:link") {
+        const page = n.getElementsByTagName("ri:page")[0], att = n.getElementsByTagName("ri:attachment")[0];
+        const body = n.getElementsByTagName("ac:plain-text-link-body")[0]?.textContent || n.getElementsByTagName("ac:link-body")[0]?.textContent || "";
+        const target = page?.getAttribute("ri:content-title") || att?.getAttribute("ri:filename") || "";
+        dst.appendChild(h("span", { class: "cf-ilink", title: "Confluence bağlantısı", textContent: (body || target || "bağlantı") }));
+        return;
+      }
+      if (qname === "ac:structured-macro") {
+        const name = n.getAttribute("ac:name") || "makro";
+        const rich = n.getElementsByTagName("ac:rich-text-body")[0];
+        const box = h("div", { class: "cf-macro" }, h("b", { textContent: name }));
+        if (rich) walk(rich, box); else { const plain = n.getElementsByTagName("ac:plain-text-body")[0]; if (plain?.textContent) box.append(h("pre", { class: "code", textContent: plain.textContent })); }
+        dst.appendChild(box); return;
+      }
+      if (!CF_BLOCKS.has(tag) || qname.includes(":")) { walk(n, dst); return; }
+      const el = document.createElement(tag);
+      if (tag === "a") {
+        const href = n.getAttribute("href") || "";
+        if (/^https?:\/\//i.test(href)) { el.setAttribute("href", href); el.setAttribute("rel", "noopener noreferrer"); }
+      }
+      walk(n, el); dst.appendChild(el);
+    });
+  };
+  walk(doc.documentElement, out);
+  return out;
+}
+
 async function renderConfluence(): Promise<void> {
   const area = h("div", { class: "cf-desk" });
   const tabs = subTabs([["search", "Dokümanlar"], ["mirror", "Yerel ayna"], ["graph", "Graf & Wiki"]], cfTab, id => { cfTab = id; void renderConfluence(); });
@@ -6209,9 +6249,21 @@ async function renderConfluence(): Promise<void> {
   }
   function openPage(id: string): void {
     void run({ action: "read", id }, detail, data => {
-      detail.replaceChildren(heading(cfText(data.title) || "Sayfa", "ID " + id + " · " + cfText(cfObj(data.space).key) + " · v" + cfText(cfObj(data.version).number)), h("pre", { class: "cf-document", textContent: cfText(data.body_markdown) || "(İçerik boş)" }));
       const storage = cfText(cfObj(cfObj(data.body).storage).value);
-      if (storage) detail.append(h("details", { class: "cf-raw" }, h("summary", { textContent: "Ham storage (metin)" }), h("pre", { class: "code", textContent: storage })));
+      const markdown = cfText(data.body_markdown) || "(İçerik boş)";
+      const page = h("div", { class: "cf-page" }, storage ? cfRenderStorage(storage) : h("p", { class: "muted", textContent: "(İçerik boş)" }));
+      const aiView = h("div", {}, h("p", { class: "muted small", textContent: "Yapay zekaya verilen temiz bağlam: sayfanın Markdown hali." }), h("pre", { class: "cf-document", textContent: markdown }));
+      const rawView = h("pre", { class: "code", textContent: storage || "(Ham içerik yok)" });
+      const views: [string, string, HTMLElement][] = [["page", "Sayfa", page], ["ai", "AI bağlamı (Markdown)", aiView], ["raw", "Ham storage", rawView]];
+      const body = h("div", { class: "cf-view" });
+      const bar = h("div", { class: "bar cf-bar", role: "tablist" });
+      const show = (id: string): void => {
+        views.forEach(([key, , el]) => { el.hidden = key !== id; });
+        Array.from(bar.children).forEach((b, i) => b.setAttribute("aria-selected", String(views[i]![0] === id)));
+      };
+      views.forEach(([key, label, el]) => { const b = button(label, () => show(key)); b.setAttribute("role", "tab"); bar.append(b); body.append(el); });
+      show("page");
+      detail.replaceChildren(heading(cfText(data.title) || "Sayfa", "ID " + id + " · " + cfText(cfObj(data.space).key) + " · v" + cfText(cfObj(data.version).number)), bar, body);
     });
   }
   function pageButton(id: string): HTMLButtonElement | null { return /^\d+$/.test(id) ? button("Oku", () => openPage(id)) : null; }
@@ -6296,6 +6348,6 @@ async function renderConfluence(): Promise<void> {
       row(from, depth, button("Komşuları bul", () => void run({ action: "graph_neighbors", id: from.value.trim(), depth: Number(depth.value) }, results, data => results.replaceChildren(heading("Komşular"), kpis([["Düğüm", cfRows(data.nodes).length], ["Bağlantı", cfRows(data.edges).length]]), items(cfRows(data.nodes), graphNode), h("h4", { textContent: "Bağlantılar" }), items(cfRows(data.edges), r => card(cfText(r.type), cfText(r.from) + " → " + cfText(r.to))), raw(data)))), to,
         button("En kısa yol", () => void run({ action: "graph_path", from: from.value.trim(), to: to.value.trim() }, results, data => listResult(data.found ? "En kısa yol" : "Bağlantı yolu yok", cfRows(data.path), graphNode, data)))),
       row(button("Wiki iskeleti", () => void run({ action: "wiki_init" }, results, data => results.replaceChildren(heading("Wiki iskeleti"), h("p", { textContent: cfText(data.wiki) }), raw(data)))),
-        ...[["wiki_lint", "Wiki denetle"], ["wiki_stale", "Bayat notlar"]].map(([action, label]) => button(label, () => void run({ action }, results, data => results.replaceChildren(heading(label), kpis([["Hata", data.errors], ["Uyarı", data.warnings], ["Bayat", data.stale]]), items(cfRows(data.issues), r => card(cfText(r.note), cfText(r.message), pill(cfText(r.severity), r.severity === "error" ? "failed" : "indeterminate"))), raw(data)))))));
+        ...[["wiki_lint", "Wiki denetle"], ["wiki_stale", "Bayat notlar"]].map(([action, label]) => button(label, () => void run({ action }, results, data => results.replaceChildren(heading(label), kpis([["Hata", data.errors], ["Uyarı", data.warnings], ["Bayat", data.stale]]), items(cfRows(data.issues), r => card(cfText(r.note), cfText(r.message) + (r.page_id ? " · kaynak sayfa " + cfText(r.page_id) + ": nottaki sürüm v" + cfText(r.note_version) + ", aynadaki v" + cfText(r.mirror_version) : ""), pill(cfText(r.severity), r.severity === "error" ? "failed" : "indeterminate"), pageButton(cfText(r.page_id))), "Bu kategoride kayıt yok."), raw(data)))))));
   }
 }
