@@ -149,6 +149,8 @@ Diğer:
   radar tempo worklogs --from 2026-01-01 --to 2026-01-01
   radar tempo attributes
   radar tempo worklog-add PROJ-123 --date 2026-01-01 --time 30m --dry-run
+  radar db list
+  radar db query "select 1"          # Postgres/Couchbase, salt okunur varsayılan
 
 MCP istemcisinde executable + ["mcp"] komutu STDIO ile çalışır.
 Her araç için gerçek read/write sınıfı capabilities çıktısında bulunur.

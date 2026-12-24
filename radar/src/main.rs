@@ -165,6 +165,20 @@ Job klasörünü veya tüm build geçmişini sürekli sorgulamayın."#)]
         #[command(subcommand)]
         action: JenkinsAction,
     },
+    /// Postgres / Couchbase sorguları (varsayılan salt okunur)
+    #[command(after_long_help = r#"Örnek: radar db list
+radar db query "select id, name from users limit 10"
+radar db --db orders query "select count(*) from orders"
+Bağlantılar settings.json içindeki "databases" bölümünde tanımlanır ve varsayılan
+olarak salt okunurdur. `db exec` yalnızca bağlantıda allow_write: true ise çalışır.
+Asıl güvence veritabanında yalnızca okuma yetkisi olan bir kullanıcıdır."#)]
+    Db {
+        /// Bağlantı adı (tek bağlantı veya default_database varsa gerekmez)
+        #[arg(long = "db", global = true)]
+        db: Option<String>,
+        #[command(subcommand)]
+        action: DbAction,
+    },
     /// Tempo Timesheets worklog işlemleri (Jira bağlantısını kullanır)
     #[command(
         after_long_help = r#"Örnek: radar tempo worklogs --from 2026-01-01 --to 2026-01-01
@@ -538,6 +552,27 @@ enum JiraAction {
         comment: Option<String>,
         #[arg(long)]
         dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum DbAction {
+    /// Yapılandırılmış bağlantıları listeler; ağ ve parola kullanmaz
+    List,
+    /// Salt okunur sorgu (Postgres: tek SQL ifadesi, Couchbase: N1QL)
+    Query {
+        /// Sorgu metni
+        sql: String,
+        /// En fazla satır (bağlantıdaki max_rows değerini aşamaz)
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// Yazabilen komut; bağlantıda allow_write: true gerekir
+    Exec {
+        /// Komut metni
+        sql: String,
+        #[arg(long)]
+        limit: Option<usize>,
     },
 }
 
@@ -1769,6 +1804,18 @@ async fn execute_cli(
         }
         Commands::Capabilities => {
             print_json(&capabilities::document())?;
+            return Ok(());
+        }
+        Commands::Db {
+            action: DbAction::List,
+            ..
+        } => {
+            let settings = match settings_path.as_deref() {
+                Some(path) => Settings::load_path(path)?,
+                None => Settings::load_from(&cwd)?,
+            };
+            let profile = settings.profile(cli.profile.as_deref())?;
+            print_json(&tools::database::DatabaseClient::list(profile))?;
             return Ok(());
         }
         Commands::Jenkins {
@@ -3030,6 +3077,18 @@ async fn execute_cli(
                             }
                         }
                     }
+                }
+            }
+        }
+        Commands::Db { db, action } => {
+            let client = tools::database::DatabaseClient::new(&http, profile);
+            match action {
+                DbAction::List => unreachable!("Handled before resolving credentials"),
+                DbAction::Query { sql, limit } => {
+                    print_json(&client.query(db.as_deref(), &sql, limit).await?)?
+                }
+                DbAction::Exec { sql, limit } => {
+                    print_json(&client.execute(db.as_deref(), &sql, limit).await?)?
                 }
             }
         }

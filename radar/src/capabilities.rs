@@ -65,6 +65,8 @@ const READ: &[&str] = &[
     "jenkins log",
     "tempo worklogs",
     "tempo attributes",
+    "db list",
+    "db query",
     "diagnose",
     "service-health",
     "trace",
@@ -93,6 +95,7 @@ const WRITE: &[&str] = &[
     "bb delete-pr-comment",
     "oc rollout-restart",
     "tempo worklog-add",
+    "db exec",
     "live set",
     "live unset",
 ];
@@ -130,6 +133,7 @@ const MCP_WRITE: &[&str] = &[
     "bitbucket_delete_pr_comment",
     "oc_rollout_restart",
     "tempo_worklog_add",
+    "db_execute",
 ];
 
 pub fn access(path: &str) -> Option<&'static str> {
