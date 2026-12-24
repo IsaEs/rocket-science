@@ -48,8 +48,10 @@ Bir blok yalnızca "gidiş-dönüş" testini geçerse markdown olur: XHTML → m
 |---|---|
 | `radar confluence pull <id> --out <klasör>` | Sayfayı ve alt ağacını çeker (`--no-children`, `--depth N`). Yerelde değiştirilmiş sayfanın üstüne yazmaz (`--overwrite-dirty` ile yazar). |
 | `radar confluence sync` | `.radar-mirror` içindeki tüm kaynakları sırayla alt ağaçlarıyla çeker (`--depth N`, `--overwrite-dirty`). Bir kaynağın hatası diğerlerini durdurmaz; rapor yine yazılır ve çıkış kodu 2 olur. |
-| `radar confluence status [klasör]` | Yerel değişiklik olan sayfalar ve `_stale/` altındaki sayfa sayısı. `--remote` uzak sürüm farkını da gösterir. |
+| `radar confluence status [klasör]` | Aynadaki sayfalar (üst zinciri ve space dahil), yerel değişiklik durumu ve `_stale/` altındaki sayfa sayısı. `--remote` uzak sürüm farkını da gösterir. |
 | `radar confluence find <terim> [klasör]` | Aynada büyük/küçük harf duyarsız arama. |
+| `radar confluence show <id veya klasör>` | Yerel sayfa: meta, üst zinciri, alt sayfalar, değişiklik durumu ve page.md. Ağ gerekmez. |
+| `radar confluence diff <id veya klasör>` | page.md ile son çekilen sürümün (raw.xhtml) Markdown hali arasında satır farkı; 2 satır bağlam. Ağ gerekmez. |
 | `radar confluence push <id veya klasör> [--dry-run]` | page.md'den XHTML üretir. Uzak sürüm aynadaki sürümden farklıysa durur (`--force` ile aşılır). Silinen işaretçi varsa `--allow-removals` ister. Başarıdan sonra baseline yenilenir. |
 
 Ayna klasörü: `--out`, yoksa `RADAR_MIRROR_DIR`. Bilinçli olarak varsayılan yol yok.

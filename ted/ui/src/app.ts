@@ -6171,6 +6171,42 @@ function cfObj(v: unknown): CfRecord { return v !== null && typeof v === "object
 function cfRows(v: unknown): CfRecord[] { return Array.isArray(v) ? v.map(cfObj) : []; }
 function cfText(v: unknown): string { return typeof v === "string" || typeof v === "number" || typeof v === "boolean" ? String(v) : ""; }
 let cfTab = "search";
+const cfTreeOpen = new Set<string>();
+const cfTreeClosedRoots = new Set<string>();
+interface CfTreeNode { id: string; title: string; space: string; version: string; dirty: boolean; remoteAhead: boolean; missing: boolean; children: CfTreeNode[]; }
+// Build the page tree from status rows (parent chain = ancestors). Ancestors that
+// are not in the mirror but sit between mirrored pages become "missing" nodes.
+function cfBuildTree(rows: CfRecord[]): CfTreeNode[] {
+  const byId = new Map<string, CfTreeNode>();
+  for (const r of rows) {
+    const id = cfText(r.id);
+    byId.set(id, { id, title: cfText(r.title) || id, space: cfText(r.space), version: cfText(r.version), dirty: r.dirty === true, remoteAhead: r.remote_ahead === true, missing: false, children: [] });
+  }
+  const roots: CfTreeNode[] = [];
+  const attached = new Set<string>();
+  const attach = (child: CfTreeNode, parent: CfTreeNode | null): void => {
+    if (attached.has(child.id)) return;
+    attached.add(child.id);
+    (parent ? parent.children : roots).push(child);
+  };
+  for (const r of rows) {
+    const node = byId.get(cfText(r.id))!;
+    const anc = cfRows(r.ancestors).map(a => ({ id: cfText(a.id), title: cfText(a.title) }));
+    let k = -1;
+    for (let i = anc.length - 1; i >= 0; i--) if (byId.has(anc[i]!.id) && !byId.get(anc[i]!.id)!.missing) { k = i; break; }
+    if (k < 0) { attach(node, null); continue; }
+    let parent = byId.get(anc[k]!.id)!;
+    for (let i = k + 1; i < anc.length; i++) {
+      let gap = byId.get(anc[i]!.id);
+      if (!gap) { gap = { id: anc[i]!.id, title: anc[i]!.title || anc[i]!.id, space: parent.space, version: "", dirty: false, remoteAhead: false, missing: true, children: [] }; byId.set(gap.id, gap); }
+      attach(gap, parent); parent = gap;
+    }
+    attach(node, parent);
+  }
+  const sort = (list: CfTreeNode[]): void => { list.sort((a, b) => a.title.localeCompare(b.title, "tr")); list.forEach(n => sort(n.children)); };
+  sort(roots);
+  return roots;
+}
 
 // Render Confluence storage XHTML as a readable page. The content is untrusted:
 // it is parsed inertly and rebuilt from an allowlist (no attributes except
@@ -6214,7 +6250,7 @@ function cfRenderStorage(storage: string): HTMLElement {
 
 async function renderConfluence(): Promise<void> {
   const area = h("div", { class: "cf-desk" });
-  const tabs = subTabs([["search", "Dokümanlar"], ["mirror", "Yerel ayna"], ["graph", "Graf & Wiki"]], cfTab, id => { cfTab = id; void renderConfluence(); });
+  const tabs = subTabs([["search", "Dokümanlar"], ["tree", "Sayfa ağacı"], ["mirror", "Yerel ayna"], ["graph", "Graf & Wiki"]], cfTab, id => { cfTab = id; void renderConfluence(); });
   root.replaceChildren(h("section", { class: "cf-head" }, h("div", {}, h("h2", { textContent: "Confluence" }), h("p", { class: "muted", textContent: "Dokümanları bul, Markdown aynanı yönet, Jira ve sayfa bağlantılarını keşfet." })), pill("Radar · Manuel", "indeterminate")), tabs, area);
   let busy = false;
   let latest = 0;
@@ -6289,6 +6325,16 @@ async function renderConfluence(): Promise<void> {
       return card(cfText(r.title), "ID " + id + " · " + cfText(cfObj(r.space).key) + " · v" + cfText(cfObj(r.version).number), pageButton(id));
     }, data));
   }
+  function pushPreview(id0: string, target: HTMLElement): void {
+    void run({ action: "push_preview", id: id0 }, target, data => {
+      const id = cfText(data.id), fingerprint = cfText(data.preview_sha256);
+      target.replaceChildren(heading("Gönderim önizlemesi", cfText(data.status)), h("p", { textContent: cfText(data.title) || cfText(data.message) }), kpis([["Temel sürüm", data.base_version], ["Blok", data.blocks], ["Korunan ham blok", data.raw_kept]]), h("pre", { class: "cf-document", textContent: cfText(data.preview_markdown) || cfText(data.message) }), h("details", { class: "cf-raw" }, h("summary", { textContent: "Gönderilecek XHTML (metin)" }), h("pre", { class: "code", textContent: cfText(data.preview_storage) })), raw(data));
+      if (data.status === "dry-run" && /^[0-9a-f]{64}$/.test(fingerprint)) {
+        if (config.allow_push) target.append(button("Onayla ve Confluence'a gönder", () => { if (confirm("ID " + id + " sayfasına bu önizlemenin içeriği gönderilsin mi? Yereldeki page.md'yi incelemiş olmalısınız. Değişmiş içerik/sürüm reddedilir.")) void run({ action: "push", id, preview_sha256: fingerprint, confirmed: true }, target, d => target.replaceChildren(heading("Gönderildi", "Yeni sürüm " + cfText(d.new_version)), raw(d))); }, true));
+        else target.append(h("p", { class: "muted", textContent: "Gerçek gönderim kapalı: [confluence].allow_push = true yapıp TED'i yeniden başlatın. Önizleme hiçbir şeyi göndermez." }));
+      }
+    });
+  }
   config = await api<typeof config>("/confluence/config").catch(() => config);
   if (!document.contains(area)) return;
   info.textContent = config.mirror_configured ? "Ayna: " + config.mirror_dir + " · " + (config.allow_push ? "Onaylı gönderim açık" : "Uzak yazma kapalı") : "Ayna yolu yok. Ayarlar → Kılavuz → Confluence: mirror_dir veya RADAR_MIRROR_DIR. Doküman arama bağımsız çalışır.";
@@ -6304,6 +6350,78 @@ async function renderConfluence(): Promise<void> {
       row(space, button("Space sayfaları", () => { const key = space.value.trim(); if (/^[A-Za-z0-9~_-]+$/.test(key)) search('type = page AND space = "' + key + '"'); else showError(results, "Geçerli space anahtarı girin."); }),
         button("Space ayrıntısı", () => void run({ action: "space", key: space.value.trim() }, detail, data => detail.replaceChildren(heading(cfText(data.name) || cfText(data.key), cfText(data.type)), raw(data)))),
         button("Space listesi", () => void run({ action: "spaces", limit: 100 }, results, data => listResult("Space listesi", cfRows(data.results), r => card(cfText(r.name), cfText(r.key), button("Sayfalar", () => { const key = cfText(r.key); if (/^[A-Za-z0-9~_-]+$/.test(key)) search('type = page AND space = "' + key + '"'); })), data)))));
+  } else if (cfTab === "tree") {
+    const filter = input("Ağaçta başlık filtrele");
+    let rows: CfRecord[] = [];
+    let selected = "";
+    let remoteChecked = false;
+    const treeBox = h("div", { class: "cf-tree", role: "tree", ariaLabel: "Confluence sayfa ağacı" });
+    const draw = (): void => {
+      const roots = cfBuildTree(rows);
+      const q = filter.value.trim().toLocaleLowerCase("tr");
+      const shown = (n: CfTreeNode): boolean => !q || n.title.toLocaleLowerCase("tr").includes(q) || n.children.some(shown);
+      const nodeEl = (n: CfTreeNode, depth: number): HTMLElement => {
+        const kids = n.children.filter(shown);
+        const open = !!q || cfTreeOpen.has(n.id) || (depth === 0 && !cfTreeClosedRoots.has(n.id));
+        const toggle = h("button", { type: "button", class: "cf-toggle", ariaLabel: kids.length ? (open ? "Daralt" : "Genişlet") : "Alt sayfa yok", textContent: kids.length ? (open ? "▾" : "▸") : "·" });
+        toggle.disabled = !kids.length;
+        toggle.addEventListener("click", () => {
+          if (depth === 0) { if (cfTreeClosedRoots.has(n.id)) cfTreeClosedRoots.delete(n.id); else cfTreeClosedRoots.add(n.id); }
+          else if (cfTreeOpen.has(n.id)) cfTreeOpen.delete(n.id); else cfTreeOpen.add(n.id);
+          draw();
+        });
+        const label = h("button", { type: "button", class: "cf-node" + (n.id === selected ? " on" : ""), title: n.missing ? "Bu başlığın kendi sayfası aynada yok. Üst sayfayı 'Bu sayfayı güncelle' ile tamamlayın." : "v" + n.version + " · " + n.space + (n.children.length ? " · " + n.children.length + " alt sayfa" : ""), textContent: n.title });
+        if (n.missing) label.disabled = true;
+        else label.addEventListener("click", () => { selected = n.id; draw(); showPage(n.id); });
+        const marks: Node[] = [];
+        if (n.missing) marks.push(pill("çekilmemiş", "failed"));
+        if (n.dirty) marks.push(pill("Yerel değişiklik", "indeterminate"));
+        if (n.remoteAhead) marks.push(pill("Uzakta yeni sürüm", "indeterminate"));
+        if (depth === 0 && n.space) marks.push(h("span", { class: "muted small", textContent: n.space }));
+        const li = h("div", { class: "cf-treeitem", role: "treeitem", ariaExpanded: kids.length ? String(open) : "", ariaLevel: String(depth + 1) }, (() => { const rowEl = h("div", { class: "cf-treerow" }, toggle, label, ...marks); rowEl.style.paddingLeft = depth * 16 + "px"; return rowEl; })());
+        if (open && kids.length) li.append(h("div", { role: "group" }, ...kids.map(k => nodeEl(k, depth + 1))));
+        return li;
+      };
+      const visible = roots.filter(shown);
+      treeBox.replaceChildren(...(visible.length ? visible.map(r => nodeEl(r, 0)) : [h("p", { class: "muted", textContent: rows.length ? "Filtreye uyan sayfa yok." : "Aynada sayfa yok. Yerel ayna sekmesinden bir kök sayfa çekin." })]));
+    };
+    function showPage(id: string): void {
+      void run({ action: "show", id }, detail, data => {
+        const crumbs = cfRows(data.ancestors).map(a => cfText(a.title)).filter(Boolean);
+        const kids = cfRows(data.children);
+        const dirty = data.dirty === true;
+        const head = h("div", { class: "cf-treehead" }, heading(cfText(data.title), "ID " + id + " · " + cfText(data.space) + " · v" + cfText(data.version)),
+          h("p", { class: "muted small", textContent: crumbs.length ? crumbs.join(" › ") : "Kök sayfa" }),
+          row(dirty ? pill("Yerel değişiklik", "indeterminate") : pill("Temiz", "done"), cfText(data.pulled_at) ? h("span", { class: "muted small", textContent: "Çekildi: " + new Date(Number(data.pulled_at) * 1000).toLocaleString("tr-TR") }) : h("span")));
+        const actions = row(
+          button("Fark", () => showDiff(id)),
+          button("Push önizleme", () => pushPreview(id, view)),
+          button("Bu sayfayı güncelle", () => { if (!dirty || confirm("Yerel değişiklik korunur; sayfa atlanabilir. Devam?")) void run({ action: "pull", id, depth: 0, children: false }, view, d => { view.replaceChildren(heading("Güncelleme raporu"), kpis([["Çekildi", cfRows(d.pulled).length], ["Korundu", cfRows(d.skipped).length], ["Hata", cfRows(d.failed).length]]), raw(d)); void reload(); }); }),
+          button("Alt sayfalarla güncelle", () => { if (confirm("Alt sayfalar dahil (en çok 3 derinlik) ağdan çekilecek; yerel değişiklikler korunur. Devam?")) void run({ action: "pull", id, depth: 3, children: true }, view, d => { view.replaceChildren(heading("Güncelleme raporu"), kpis([["Çekildi", cfRows(d.pulled).length], ["Korundu", cfRows(d.skipped).length], ["Hata", cfRows(d.failed).length]]), raw(d)); void reload(); }); }));
+        const view = h("div", { class: "cf-view" }, h("pre", { class: "cf-document", textContent: cfText(data.markdown) || "(Boş sayfa)" }));
+        const childBar = kids.length ? h("div", { class: "cf-children" }, h("div", { class: "muted small", textContent: "Alt sayfalar (" + kids.length + ")" }), row(...kids.map(k => button(cfText(k.title), () => { selected = cfText(k.id); cfTreeOpen.add(id); draw(); showPage(selected); })))) : null;
+        detail.replaceChildren(head, actions, ...(childBar ? [childBar] : []), view);
+      });
+    }
+    function showDiff(id: string): void {
+      const view = detail.querySelector<HTMLElement>(".cf-view");
+      if (!view) return;
+      void run({ action: "diff", id }, view, d => {
+        const lines = cfRows(d.lines);
+        view.replaceChildren(heading(d.changed === true ? "Yerel fark" : "Fark yok", "+" + cfText(d.added) + " −" + cfText(d.removed)),
+          d.too_large === true ? h("p", { class: "muted", textContent: "Sayfa fark göstermek için çok büyük; Push önizleme kullanın." }) : h("pre", { class: "cf-diff" }, ...lines.map(l => h("div", { class: "cf-d" + (l.op === "+" ? " add" : l.op === "-" ? " del" : ""), textContent: (l.op === "=" ? "  " : cfText(l.op) + " ") + cfText(l.text) }))));
+      });
+    }
+    async function reload(): Promise<void> {
+      await run({ action: "status", remote: remoteChecked }, treeBox, data => { rows = cfRows(data.pages); draw(); });
+    }
+    results.replaceChildren(treeBox);
+    filter.addEventListener("input", draw);
+    controls.append(row(filter, button("Yenile", () => { remoteChecked = false; void reload(); }, true),
+      button("Uzak sürümleri kontrol et", () => { if (confirm("Aynadaki her sayfa için Confluence sürümü okunacak. Devam?")) { remoteChecked = true; void reload(); } }),
+      button("Tümünü aç", () => { rows.forEach(r => cfTreeOpen.add(cfText(r.id))); cfTreeClosedRoots.clear(); draw(); }),
+      button("Tümünü kapat", () => { cfTreeOpen.clear(); cfBuildTree(rows).forEach(r => cfTreeClosedRoots.add(r.id)); draw(); })));
+    await reload();
   } else if (cfTab === "mirror") {
     const pid = input("Sayfa ID");
     const term = input("Aynada metin ara");
@@ -6324,14 +6442,7 @@ async function renderConfluence(): Promise<void> {
           const pulled = cfRows(data.pulled), skipped = cfRows(data.skipped), failed = cfRows(data.failed);
           results.replaceChildren(heading("Aynaya çekme raporu"), kpis([["Çekildi", pulled.length], ["Yerel değişiklik korundu", skipped.length], ["Hata", failed.length]]), ...[["Çekildi", pulled], ["Atlandı", skipped], ["Hata", failed]].map(([label, rows]) => h("section", {}, h("h4", { textContent: String(label) }), items(rows as CfRecord[], r => card(cfText(r.title) || cfText(r.id), cfText(r.reason) || cfText(r.path), pageButton(cfText(r.id)))))), raw(data));
         }); }, true),
-        button("Push önizleme", () => void run({ action: "push_preview", id: pid.value.trim() }, results, data => {
-          const id = cfText(data.id), fingerprint = cfText(data.preview_sha256);
-          results.replaceChildren(heading("Gönderim önizlemesi", cfText(data.status)), h("p", { textContent: cfText(data.title) || cfText(data.message) }), kpis([["Temel sürüm", data.base_version], ["Blok", data.blocks], ["Korunan ham blok", data.raw_kept]]), h("pre", { class: "cf-document", textContent: cfText(data.preview_markdown) || cfText(data.message) }), h("details", { class: "cf-raw" }, h("summary", { textContent: "Gönderilecek XHTML (metin)" }), h("pre", { class: "code", textContent: cfText(data.preview_storage) })), raw(data));
-          if (data.status === "dry-run" && /^[0-9a-f]{64}$/.test(fingerprint)) {
-            if (config.allow_push) results.append(button("Onayla ve Confluence'a gönder", () => { if (confirm("ID " + id + " sayfasına bu önizlemenin içeriği gönderilsin mi? Yereldeki page.md'yi incelemiş olmalısınız. Değişmiş içerik/sürüm reddedilir.")) void run({ action: "push", id, preview_sha256: fingerprint, confirmed: true }, results, d => results.replaceChildren(heading("Gönderildi", "Yeni sürüm " + cfText(d.new_version)), raw(d))); }, true));
-            else results.append(h("p", { class: "muted", textContent: "Gerçek gönderim kapalı: [confluence].allow_push = true yapıp TED'i yeniden başlatın. Önizleme hiçbir şeyi göndermez." }));
-          }
-        }))),
+        button("Push önizleme", () => pushPreview(pid.value.trim(), results))),
       row(button("Eski ayna taşıma önizlemesi", () => void run({ action: "migrate_preview" }, results, data => {
         results.replaceChildren(heading("Taşıma önizlemesi"), h("p", { textContent: cfText(data.note) }), items(cfRows(data.pages), r => card(cfText(r.path), cfText(r.status))), raw(data),
           button("Yerel taşımayı uygula", () => { if (confirm("Eski ayna yerel olarak dönüştürülsün mü? page.legacy.md yedekleri oluşturulur.")) void run({ action: "migrate_apply", confirmed: true }, results, d => results.replaceChildren(heading("Taşıma sonucu"), raw(d))); }));

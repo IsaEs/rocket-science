@@ -52,6 +52,12 @@ pub enum ConfluenceRequest {
         term: String,
         limit: u32,
     },
+    Show {
+        id: String,
+    },
+    Diff {
+        id: String,
+    },
     GraphBuild {
         #[serde(default)]
         jira_projects: Vec<String>,
@@ -187,6 +193,14 @@ impl ConfluenceRequest {
                     true,
                 )
             }
+            Show { id } => {
+                page(id)?;
+                (vec!["show".into(), id.clone()], true)
+            }
+            Diff { id } => {
+                page(id)?;
+                (vec!["diff".into(), id.clone()], true)
+            }
             GraphBuild { jira_projects } => {
                 if jira_projects.len() > 25
                     || jira_projects.iter().any(|k| {
@@ -304,6 +318,8 @@ impl ConfluenceRequest {
             }
             Status { .. } | GraphOrphans => result["pages"].is_array(),
             Find { .. } => result["hits"].is_array(),
+            Show { id } => result["id"] == *id && result["markdown"].is_string(),
+            Diff { id } => result["id"] == *id && result["lines"].is_array(),
             GraphBuild { .. } => result["nodes"].is_u64() && result["edges"].is_u64(),
             GraphNeighbors { .. } => result["nodes"].is_array() && result["edges"].is_array(),
             GraphPath { .. } => result["found"].is_boolean(),
@@ -421,6 +437,22 @@ mod tests {
                 "--no-children",
                 "--mirror=C:/docs/Confluence ayna"
             ]
+        );
+        assert_eq!(
+            ConfluenceRequest::Diff { id: "7".into() }
+                .args(&cfg)
+                .unwrap(),
+            vec![
+                "confluence",
+                "diff",
+                "7",
+                "--mirror=C:/docs/Confluence ayna"
+            ]
+        );
+        assert!(
+            ConfluenceRequest::Show { id: "--x".into() }
+                .args(&cfg)
+                .is_err()
         );
         assert!(
             ConfluenceRequest::MigrateApply { confirmed: false }
