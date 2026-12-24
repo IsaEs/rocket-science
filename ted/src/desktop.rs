@@ -63,21 +63,38 @@ fn desktop_lock_free(state: &Path) -> bool {
     FileExt::try_lock_exclusive(&file).is_ok()
 }
 
-/// Open terminal tabs of the running desktop. A build that predates the session file
-/// counts as "none known".
-fn open_sessions(state: &Path) -> usize {
+/// Open terminal tabs of the running desktop; `None` when its build does not report them.
+fn open_sessions(state: &Path) -> Option<usize> {
     fs::read_to_string(state.join(SESSIONS_FILE))
+        .ok()?
+        .trim()
+        .parse()
         .ok()
-        .and_then(|text| text.trim().parse().ok())
+}
+
+/// Background agent runs still marked running. The running desktop already recovered
+/// stale records at its own start, so these are live and end with it.
+fn running_agent_runs(state: &Path) -> usize {
+    ted::agent_run::Launcher::new(state)
+        .list()
+        .map(|runs| {
+            runs.iter()
+                .filter(|r| r.status == ted::agent_run::RunStatus::Running)
+                .count()
+        })
         .unwrap_or(0)
 }
 
 /// Asks before closing an older desktop that still has open terminal sessions.
 /// Windows shows a Yes/No box; elsewhere there is no prompt, so nothing is closed.
 #[cfg(windows)]
-fn confirm_replace(running: &str, ours: &str, open: usize) -> bool {
+fn confirm_replace(running: &str, ours: &str, terminals: Option<usize>, runs: usize) -> bool {
+    let open = match terminals {
+        Some(n) => format!("{n} açık terminal oturumu"),
+        None => "açık terminal oturumları olabilir (bu sürüm bildirmiyor)".to_string(),
+    };
     let text = format!(
-        "Çalışan TED ({running}) içinde {open} açık terminal oturumu var. Yeni sürümü ({ours}) açmak için kapatılsın mı? Açık oturumlar kapanır."
+        "Çalışan TED ({running}) içinde {open} ve {runs} çalışan ajan işi var. Yeni sürümü ({ours}) açmak için kapatılsın mı? Açık oturumlar ve çalışan işler kapanır."
     );
     let script = format!(
         "Add-Type -AssemblyName PresentationFramework; [System.Windows.MessageBox]::Show('{}', 'TED', 'YesNo', 'Question')",
@@ -91,7 +108,7 @@ fn confirm_replace(running: &str, ours: &str, open: usize) -> bool {
 }
 
 #[cfg(not(windows))]
-fn confirm_replace(_running: &str, _ours: &str, _open: usize) -> bool {
+fn confirm_replace(_: &str, _: &str, _: Option<usize>, _: usize) -> bool {
     false
 }
 
@@ -110,9 +127,11 @@ fn replace_older_desktop(state: &Path, port: u16) {
     if running == ours {
         return;
     }
-    let open = open_sessions(state);
-    if open > 0 && !confirm_replace(&running, ours, open) {
-        eprintln!("TED desktop: kept the running build {running} ({open} open sessions).");
+    // Unknown (an older build that does not report its sessions) is treated as "may have some".
+    let terminals = open_sessions(state);
+    let runs = running_agent_runs(state);
+    if (terminals != Some(0) || runs > 0) && !confirm_replace(&running, ours, terminals, runs) {
+        eprintln!("TED desktop: kept the running build {running}.");
         return;
     }
     eprintln!("TED desktop: running build {running} differs from {ours}; asking it to exit.");
@@ -842,11 +861,12 @@ mod tests {
     #[test]
     fn open_sessions_reads_the_count_and_defaults_to_none() {
         let state = tempfile::tempdir().unwrap();
-        assert_eq!(open_sessions(state.path()), 0);
+        assert_eq!(open_sessions(state.path()), None);
         fs::write(state.path().join(SESSIONS_FILE), "3").unwrap();
-        assert_eq!(open_sessions(state.path()), 3);
+        assert_eq!(open_sessions(state.path()), Some(3));
         fs::write(state.path().join(SESSIONS_FILE), "junk").unwrap();
-        assert_eq!(open_sessions(state.path()), 0);
+        assert_eq!(open_sessions(state.path()), None);
+        assert_eq!(running_agent_runs(state.path()), 0);
     }
 
     #[test]
