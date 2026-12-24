@@ -1,0 +1,1471 @@
+//! Deploy tracking and automatic deploy.
+//!
+//! Every rule is configuration (`[deploy]`): which Jira issues are deploy tasks
+//! (JQL per environment), where their code lives (Bitbucket repositories and a
+//! branch pattern with `{key}`), which Jira fields hold the deployed version and
+//! build result, how a commit is read from the version, and which Jira
+//! transitions start a deploy. All external calls go through radar.
+//!
+//! A task needs a deploy when its branch head differs from the verified deployed
+//! source commit. Automatic deploy is deliberately conservative:
+//! - only once per branch head (a failed deploy is never retried for the same head),
+//! - only after the head has been stable for `settle_seconds` (several pushes = one deploy),
+//! - never while a build is running or a deploy we started is still open,
+//! - never on first sight when the deployed commit is unknown (no surprise deploys
+//!   right after enabling it); a new push after that is deployed.
+
+use crate::radar_bridge::{RadarBridge, ReadRequest, WriteRequest};
+use anyhow::{Context, Result, bail};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(deny_unknown_fields, default)]
+pub struct DeployConfig {
+    /// Track deploy tasks in the daemon.
+    pub enabled: bool,
+    /// Automatic deploy default; the UI switch overrides it.
+    pub auto: bool,
+    /// How often the daemon checks.
+    pub interval_seconds: u64,
+    /// A new branch head must stay unchanged this long before it is deployed.
+    pub settle_seconds: u64,
+    /// A deploy we started that Jira has not confirmed by then counts as failed.
+    pub attempt_timeout_minutes: u64,
+    /// Bitbucket repositories (`PROJECT/repo`) searched for a task's branch.
+    pub repos: Vec<String>,
+    /// Regex for the task's branch; `{key}` is replaced by the Jira key.
+    pub branch_pattern: String,
+    /// Regex on the summary whose first group is the service name; empty = whole summary.
+    pub service_pattern: String,
+    /// Jira field with the deployed version (e.g. `app-1.2.3-<commit>`).
+    pub version_field: String,
+    /// Jira field with the last build result.
+    pub build_status_field: String,
+    /// Jira field with the last build URL; empty = none.
+    pub build_url_field: String,
+    /// Legacy regex whose first group is the commit inside the deployed version.
+    pub version_commit_pattern: String,
+    /// How the deployed source commit is established.
+    pub commit_source: CommitSource,
+    /// Optional legacy Jenkins base restriction. Empty uses Radar’s active profile.
+    pub jenkins_base_url: String,
+    /// Backoff for unsuccessful Jenkins evidence reads, per exact build.
+    pub jenkins_retry_seconds: u64,
+    /// Build results (case-insensitive) meaning success / running / failure.
+    pub success_values: Vec<String>,
+    pub running_values: Vec<String>,
+    pub failure_values: Vec<String>,
+    /// Regex for the Jira transition that starts a deploy.
+    pub deploy_transition: String,
+    /// Regex for the transition applied first when the deploy transition is not
+    /// available (e.g. the task already went to a "deployed" state); empty = none.
+    pub reset_transition: String,
+    /// Commits fetched to list what is waiting.
+    pub max_commits: u32,
+    pub environments: Vec<DeployEnvironment>,
+}
+
+impl Default for DeployConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            auto: true,
+            interval_seconds: 300,
+            settle_seconds: 120,
+            attempt_timeout_minutes: 60,
+            repos: Vec::new(),
+            branch_pattern: "^epic/{key}([_-].*)?$".into(),
+            service_pattern: r"^(.*?)\s*-?\s*\[[^\]]*\]\s*$".into(),
+            version_field: String::new(),
+            build_status_field: String::new(),
+            build_url_field: String::new(),
+            version_commit_pattern: r"(?:^|[-_.+])([0-9a-fA-F]{7,40})$".into(),
+            commit_source: CommitSource::VersionHash,
+            jenkins_base_url: String::new(),
+            jenkins_retry_seconds: 1800,
+            success_values: vec!["success".into()],
+            running_values: vec![
+                "ongoing".into(),
+                "in progress".into(),
+                "building".into(),
+                "running".into(),
+                "pending".into(),
+            ],
+            failure_values: vec!["failure".into(), "failed".into(), "error".into()],
+            deploy_transition: "(?i)^deploy$".into(),
+            reset_transition: "(?i)^back$".into(),
+            max_commits: 50,
+            environments: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CommitSource {
+    #[default]
+    VersionHash,
+    JenkinsTag,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct DeployEnvironment {
+    /// Short id (`dev`, `test`).
+    pub name: String,
+    #[serde(default)]
+    pub label: String,
+    /// Deploy tasks of this environment.
+    pub jql: String,
+    /// Automatic deploy for this environment.
+    #[serde(default = "yes")]
+    pub auto: bool,
+    /// Jira fields sent with the deploy transition (e.g. the target environment).
+    #[serde(default)]
+    pub transition_fields: Map<String, Value>,
+    /// Exact target in Jenkins deploy logs (defaults to the environment id).
+    #[serde(default)]
+    pub jenkins_target: String,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn valid_field(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+impl DeployConfig {
+    pub fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if !(30..=86400).contains(&self.interval_seconds)
+            || self.settle_seconds > 3600
+            || !(1..=1440).contains(&self.attempt_timeout_minutes)
+            || !(1..=100).contains(&self.max_commits)
+        {
+            bail!(
+                "deploy: interval_seconds 30..86400, settle_seconds <= 3600, attempt_timeout_minutes 1..1440, max_commits 1..100"
+            );
+        }
+        if self.repos.is_empty() {
+            bail!("deploy.repos must list at least one PROJECT/repo");
+        }
+        for repo in &self.repos {
+            if split_repo(repo).is_none() {
+                bail!("deploy.repos entry `{repo}` must be PROJECT/repo");
+            }
+        }
+        if !self.branch_pattern.contains("{key}") {
+            bail!("deploy.branch_pattern must contain {{key}}");
+        }
+        Regex::new(&self.branch_pattern.replace("{key}", "ABC-1"))
+            .context("deploy.branch_pattern is not a valid regex")?;
+        for (name, re) in [
+            ("service_pattern", &self.service_pattern),
+            ("version_commit_pattern", &self.version_commit_pattern),
+            ("deploy_transition", &self.deploy_transition),
+            ("reset_transition", &self.reset_transition),
+        ] {
+            Regex::new(re).with_context(|| format!("deploy.{name} is not a valid regex"))?;
+        }
+        if self.deploy_transition.is_empty() {
+            bail!("deploy.deploy_transition must not be empty");
+        }
+        for (name, id) in [
+            ("version_field", &self.version_field),
+            ("build_status_field", &self.build_status_field),
+        ] {
+            if !valid_field(id) {
+                bail!("deploy.{name} must be a Jira field id such as customfield_12345");
+            }
+        }
+        if !self.build_url_field.is_empty() && !valid_field(&self.build_url_field) {
+            bail!("deploy.build_url_field must be a Jira field id");
+        }
+        if self.commit_source == CommitSource::JenkinsTag {
+            if !(600..=86400).contains(&self.jenkins_retry_seconds) {
+                bail!("deploy.jenkins_retry_seconds must be 600..86400");
+            }
+            if self.build_url_field.is_empty() {
+                bail!(
+                    "deploy jenkins_tag: build_url_field boş. Jira Jenkins build bağlantısının alan ID'sini girin."
+                );
+            }
+            if !self.jenkins_base_url.is_empty() && !valid_jenkins_base(&self.jenkins_base_url) {
+                bail!(
+                    "deploy jenkins_tag: jenkins_base_url geçersiz. Otomatik Radar ayarı için boş bırakın."
+                );
+            }
+        }
+        if self.environments.is_empty() {
+            bail!("deploy.environments must not be empty");
+        }
+        let mut names = std::collections::BTreeSet::new();
+        for env in &self.environments {
+            if env.name.is_empty()
+                || !env
+                    .name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                || !names.insert(env.name.as_str())
+            {
+                bail!("deploy.environments need unique names (letters, digits, - and _)");
+            }
+            if !env.jenkins_target.is_empty() && !valid_tag_part(&env.jenkins_target) {
+                bail!("deploy environment {}: invalid jenkins_target", env.name);
+            }
+            if env.jql.trim().is_empty() || env.jql.contains('\n') {
+                bail!("deploy environment {}: jql must be one line", env.name);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn environment(&self, name: &str) -> Option<&DeployEnvironment> {
+        self.environments.iter().find(|e| e.name == name)
+    }
+
+    fn fields(&self) -> String {
+        let mut fields = vec![
+            "summary",
+            "status",
+            &self.version_field,
+            &self.build_status_field,
+        ];
+        if !self.build_url_field.is_empty() {
+            fields.push(&self.build_url_field);
+        }
+        fields.join(",")
+    }
+
+    fn build_state(&self, value: Option<&str>) -> Build {
+        let Some(value) = value.map(|v| v.trim().to_lowercase()) else {
+            return Build::Unknown;
+        };
+        let has = |list: &[String]| list.iter().any(|v| v.trim().to_lowercase() == value);
+        if has(&self.success_values) {
+            Build::Success
+        } else if has(&self.running_values) {
+            Build::Running
+        } else if has(&self.failure_values) {
+            Build::Failure
+        } else {
+            Build::Unknown
+        }
+    }
+
+    /// Commit (lower-case hex) inside a deployed version.
+    pub fn version_commit(&self, version: &str) -> Option<String> {
+        let re = Regex::new(&self.version_commit_pattern).ok()?;
+        let hash = re.captures(version.trim())?.get(1)?.as_str().to_lowercase();
+        (hash.len() >= 7 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hash)
+    }
+
+    fn service(&self, summary: &str) -> String {
+        if !self.service_pattern.is_empty()
+            && let Ok(re) = Regex::new(&self.service_pattern)
+            && let Some(m) = re.captures(summary).and_then(|c| c.get(1))
+            && !m.as_str().trim().is_empty()
+        {
+            return m.as_str().trim().to_string();
+        }
+        summary.trim().to_string()
+    }
+}
+
+fn split_repo(repo: &str) -> Option<(&str, &str)> {
+    let (project, slug) = repo.split_once('/')?;
+    let ok = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            && !s.starts_with(['-', '.'])
+    };
+    (ok(project) && ok(slug)).then_some((project, slug))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Build {
+    Success,
+    Running,
+    Failure,
+    #[default]
+    Unknown,
+}
+
+/// What the UI shows first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    /// Deployed commit equals the branch head.
+    UpToDate,
+    /// The branch has commits that are not deployed.
+    Pending,
+    /// A build is running in Jira/CI.
+    Building,
+    /// ted started a deploy and waits for Jira to confirm it.
+    Deploying,
+    /// The last build or deploy failed.
+    Failed,
+    /// Branch or fields could not be read.
+    Error,
+    /// Nothing to compare (e.g. no deployed version yet).
+    #[default]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Commit {
+    pub id: String,
+    pub author: String,
+    /// Unix milliseconds.
+    pub time: i64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Attempt {
+    pub target: String,
+    /// Unix seconds.
+    pub at: i64,
+    pub previous_version: Option<String>,
+    /// Build result and URL when the deploy started; a change means a new build.
+    #[serde(default)]
+    pub previous_build: Build,
+    #[serde(default)]
+    pub previous_build_url: Option<String>,
+    pub saw_running: bool,
+    pub auto: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Outcome {
+    pub at: i64,
+    /// Branch head the deploy was for.
+    pub target: String,
+    pub ok: bool,
+    pub auto: bool,
+    pub message: String,
+}
+
+/// Persist only compact evidence, never the Jenkins console. A finished numbered
+/// build is immutable; the tag is re-resolved in Bitbucket to detect tag movement.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JenkinsEvidence {
+    base: String,
+    url: String,
+    repo: String,
+    target: String,
+    checked_at: i64,
+    tag: Option<String>,
+    commit: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Item {
+    pub env: String,
+    pub key: String,
+    pub service: String,
+    pub summary: String,
+    pub status: String,
+    pub repo: Option<String>,
+    pub branch: Option<String>,
+    pub head: Option<String>,
+    /// When the current head was first seen (unix seconds).
+    pub head_seen_at: Option<i64>,
+    /// First head ever seen for this task.
+    pub baseline_head: Option<String>,
+    pub version: Option<String>,
+    pub build_status: Option<String>,
+    pub build_url: Option<String>,
+    pub build: Build,
+    /// Commit of the deployed version, when the last build succeeded.
+    pub deployed: Option<String>,
+    #[serde(default)]
+    pub verification_required: bool,
+    #[serde(default)]
+    pub deploy_tag: Option<String>,
+    #[serde(default)]
+    pub verification_error: Option<String>,
+    #[serde(default)]
+    pub jenkins_evidence: Option<JenkinsEvidence>,
+    pub pending: Vec<Commit>,
+    pub pending_count: u32,
+    /// More commits are pending than were fetched.
+    pub pending_more: bool,
+    pub phase: Phase,
+    pub attempt: Option<Attempt>,
+    pub last: Option<Outcome>,
+    pub error: Option<String>,
+}
+
+impl Item {
+    fn same_commit(a: &str, b: &str) -> bool {
+        let (a, b) = (a.to_lowercase(), b.to_lowercase());
+        a.starts_with(&b) || b.starts_with(&a)
+    }
+
+    /// The branch head is not what is deployed.
+    pub fn needs_deploy(&self) -> bool {
+        match (&self.head, &self.deployed) {
+            (Some(head), Some(deployed)) => !Self::same_commit(head, deployed),
+            (Some(_), None) => true,
+            _ => false,
+        }
+    }
+
+    fn phase(&self) -> Phase {
+        if self.error.is_some() {
+            Phase::Error
+        } else if self.attempt.is_some() {
+            Phase::Deploying
+        } else if self.build == Build::Running {
+            Phase::Building
+        } else if self.build == Build::Success && self.deployed.is_some() && !self.needs_deploy() {
+            // A verified successful deployment supersedes an older failed trigger.
+            Phase::UpToDate
+        } else if self.verification_required
+            && self.build == Build::Success
+            && (self.deployed.is_none() || self.verification_error.is_some())
+        {
+            Phase::Unknown
+        } else if self.build == Build::Failure
+            || self.last.as_ref().is_some_and(|l| {
+                !l.ok
+                    && self
+                        .head
+                        .as_deref()
+                        .is_some_and(|h| Self::same_commit(h, &l.target))
+            })
+        {
+            Phase::Failed
+        } else if self.deployed.is_none() {
+            if self.head != self.baseline_head && self.head.is_some() {
+                Phase::Pending
+            } else {
+                Phase::Unknown
+            }
+        } else if self.needs_deploy() {
+            Phase::Pending
+        } else {
+            Phase::UpToDate
+        }
+    }
+
+    /// Whether the daemon should deploy this item now (see module docs).
+    pub fn auto_deploy_due(&self, now: i64, settle_seconds: u64) -> bool {
+        let Some(head) = self.head.as_deref() else {
+            return false;
+        };
+        self.error.is_none()
+            && self.verification_error.is_none()
+            && (!self.verification_required
+                || (self.deployed.is_some() && self.build == Build::Success && !self.pending_more))
+            && self.attempt.is_none()
+            && self.build != Build::Running
+            && self.needs_deploy()
+            && (self.deployed.is_some() || self.baseline_head.as_deref() != Some(head))
+            && !self
+                .last
+                .as_ref()
+                .is_some_and(|l| Self::same_commit(head, &l.target))
+            && self
+                .head_seen_at
+                .is_some_and(|t| now - t >= settle_seconds as i64)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct State {
+    pub checked_at: Option<i64>,
+    pub items: Vec<Item>,
+    /// Problems of the last check that are not tied to one task.
+    #[serde(default)]
+    pub errors: Vec<String>,
+}
+
+/// Something worth a notification.
+#[derive(Debug, Clone)]
+pub enum Event {
+    Deployed {
+        env: String,
+        key: String,
+        service: String,
+    },
+    Failed {
+        env: String,
+        key: String,
+        service: String,
+        message: String,
+    },
+}
+
+pub struct Store {
+    path: PathBuf,
+}
+
+impl Store {
+    pub fn new(state_dir: &Path) -> Self {
+        Self {
+            path: state_dir.join("deploy.json"),
+        }
+    }
+
+    pub fn load(&self) -> State {
+        std::fs::read_to_string(&self.path)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, state: &State) -> Result<()> {
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir).ok();
+        }
+        let tmp = self.path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(state)?)
+            .with_context(|| format!("Cannot write {}", tmp.display()))?;
+        std::fs::rename(&tmp, &self.path)
+            .with_context(|| format!("Cannot write {}", self.path.display()))
+    }
+}
+
+pub fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+fn text(value: &Value) -> Option<String> {
+    let s = match value {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Object(o) => ["value", "name", "displayName"]
+            .iter()
+            .find_map(|k| o.get(*k).and_then(Value::as_str))?
+            .to_string(),
+        _ => return None,
+    };
+    let s = s.trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+/// Branch name and head commit.
+struct Branch {
+    repo: String,
+    name: String,
+    head: String,
+}
+
+async fn find_branch(
+    radar: &RadarBridge<'_>,
+    cfg: &DeployConfig,
+    key: &str,
+    known: Option<(&str, &str)>,
+) -> Result<Option<Branch>> {
+    let pattern = Regex::new(&cfg.branch_pattern.replace("{key}", &regex::escape(key)))?;
+    let lookup = |repo: &str, filter: &str| {
+        let (project, slug) = split_repo(repo).unwrap_or_default();
+        (project.to_string(), slug.to_string(), filter.to_string())
+    };
+    let mut searches = Vec::new();
+    if let Some((repo, branch)) = known {
+        searches.push(lookup(repo, branch));
+    }
+    searches.extend(cfg.repos.iter().map(|r| lookup(r, key)));
+    for (project, slug, filter) in searches {
+        let data = radar
+            .read(ReadRequest::BitbucketBranches {
+                project: &project,
+                repo: &slug,
+                filter: &filter,
+            })
+            .await?;
+        let hit = data["values"].as_array().into_iter().flatten().find(|b| {
+            b["displayId"]
+                .as_str()
+                .is_some_and(|name| pattern.is_match(name))
+        });
+        if let Some(b) = hit {
+            let head = b["latestCommit"]
+                .as_str()
+                .unwrap_or_default()
+                .to_lowercase();
+            if head.is_empty() {
+                bail!("Branch has no head commit");
+            }
+            return Ok(Some(Branch {
+                repo: format!("{project}/{slug}"),
+                name: b["displayId"].as_str().unwrap_or_default().to_string(),
+                head,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+// Restrict URL handling to a configured base, no arbitrary HTTP requests.
+fn valid_jenkins_base(base: &str) -> bool {
+    let rest = base
+        .strip_prefix("https://")
+        .or_else(|| base.strip_prefix("http://"));
+    rest.is_some_and(|v| {
+        !v.is_empty()
+            && v.as_bytes()[0].is_ascii_alphanumeric()
+            && !v.contains("..")
+            && v.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-_:/".contains(&b))
+    })
+}
+
+fn valid_tag_part(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 240
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+fn exact_build(base: &str, url: &str) -> Result<(String, u64)> {
+    if !valid_jenkins_base(base) {
+        bail!("Jenkins adresi ayarlı değil");
+    }
+    let rest = url
+        .trim_end_matches('/')
+        .strip_prefix(base.trim_end_matches('/'))
+        .and_then(|s| s.strip_prefix("/job/"))
+        .context("Build URL ayarlı Jenkins adresinin altında değil")?;
+    let (path, number) = rest.rsplit_once('/').context("Build numarası bulunamadı")?;
+    let build = number
+        .parse::<u64>()
+        .ok()
+        .filter(|n| *n > 0)
+        .context("Build URL kesin bir numara içermiyor")?;
+    let parts: Vec<_> = path.split("/job/").collect();
+    if parts.iter().any(|p| !valid_tag_part(p)) {
+        bail!("Jenkins job yolu desteklenmiyor");
+    }
+    Ok((parts.join("/"), build))
+}
+
+fn deploy_tag_from_log(log: &str, key: &str, target: &str, repo: &str) -> Result<String> {
+    let fields = Regex::new(r"<(branch|repourl|target)>:\s*([^,\s]+)")?;
+    let key_prefix = format!("deployto-{}-", key.to_ascii_lowercase());
+    let suffix = format!("_{target}");
+    let repo = repo.to_ascii_lowercase();
+    let mut tags = std::collections::BTreeSet::new();
+    for line in log
+        .lines()
+        .filter(|l| l.contains("DeployMethods.deploy -->"))
+    {
+        let values: std::collections::HashMap<_, _> = fields
+            .captures_iter(line)
+            .map(|c| (c.get(1).unwrap().as_str(), c.get(2).unwrap().as_str()))
+            .collect();
+        let (Some(tag), Some(actual_target), Some(remote)) = (
+            values.get("branch"),
+            values.get("target"),
+            values.get("repourl"),
+        ) else {
+            continue;
+        };
+        let remote = remote
+            .trim_end_matches('/')
+            .trim_end_matches(".git")
+            .to_ascii_lowercase();
+        let repo_matches =
+            remote.ends_with(&format!("/{repo}")) || remote.ends_with(&format!(":{repo}"));
+        if *actual_target == target
+            && repo_matches
+            && valid_tag_part(tag)
+            && tag.to_ascii_lowercase().starts_with(&key_prefix)
+            && tag.ends_with(&suffix)
+        {
+            tags.insert((*tag).to_string());
+        }
+    }
+    if tags.len() != 1 {
+        bail!("Jenkins logunda görev, repo ve ortamla eşleşen tek deploy tag’i bulunamadı");
+    }
+    Ok(tags.into_iter().next().unwrap())
+}
+
+async fn read_jenkins_log(
+    radar: &RadarBridge<'_>,
+    cfg: &DeployConfig,
+    url: &str,
+) -> Result<String> {
+    let (job, number) = exact_build(&cfg.jenkins_base_url, url)?;
+    let build = radar
+        .read(ReadRequest::JenkinsBuild {
+            job: &job,
+            build: number,
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("Jenkins build bilgisi okunamadı"))?;
+    if build["result"] != "SUCCESS"
+        || build["building"] != false
+        || build["url"].as_str().map(|s| s.trim_end_matches('/')) != Some(url.trim_end_matches('/'))
+    {
+        bail!("Jira linkindeki build başarılı ve tamamlanmış olarak doğrulanmadı");
+    }
+    let log = radar
+        .read(ReadRequest::JenkinsLog {
+            job: &job,
+            build: number,
+            lines: 2000,
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("Jenkins build logu okunamadı"))?;
+    Ok(log["log"].as_str().unwrap_or_default().to_string())
+}
+
+async fn resolve_tag(radar: &RadarBridge<'_>, repo: &str, tag: &str) -> Result<String> {
+    let (project, slug) = split_repo(repo).context("Geçersiz repo")?;
+    let reference = format!("refs/tags/{tag}");
+    let data = radar
+        .read(ReadRequest::BitbucketCommits {
+            project,
+            repo: slug,
+            reference: &reference,
+            limit: 1,
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("Deploy tag’i Bitbucket’ta commit’e çözülemedi"))?;
+    let id = data["values"][0]["id"]
+        .as_str()
+        .filter(|v| v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+        .context("Deploy tag’inin tam Git commit’i bulunamadı")?;
+    Ok(id.to_ascii_lowercase())
+}
+
+async fn verify_jenkins_tag(
+    radar: &RadarBridge<'_>,
+    cfg: &DeployConfig,
+    item: &mut Item,
+    now: i64,
+    jenkins_reads: &mut HashMap<String, Result<String, String>>,
+) -> Result<(String, String)> {
+    let full_hash = |v: &str| v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit());
+    if !item.head.as_deref().is_some_and(full_hash) {
+        bail!("Branch HEAD tam Git commit’i değil");
+    }
+    let url = item
+        .build_url
+        .as_deref()
+        .context("Jira build URL bilgisi yok")?
+        .trim_end_matches('/')
+        .to_string();
+    let repo = item.repo.clone().context("Servis repo bilgisi yok")?;
+    let env = cfg
+        .environment(&item.env)
+        .context("Deploy ortamı bulunamadı")?;
+    let target = if env.jenkins_target.is_empty() {
+        &env.name
+    } else {
+        &env.jenkins_target
+    }
+    .clone();
+    let base = cfg.jenkins_base_url.trim_end_matches('/').to_string();
+    // Validate even cached evidence against the current settings.
+    exact_build(&base, &url)?;
+    let mut evidence = item
+        .jenkins_evidence
+        .take()
+        .filter(|e| e.base == base && e.url == url && e.repo == repo && e.target == target)
+        .unwrap_or(JenkinsEvidence {
+            base,
+            url: url.clone(),
+            repo: repo.clone(),
+            target: target.clone(),
+            checked_at: 0,
+            tag: None,
+            commit: None,
+            error: None,
+        });
+    if evidence.tag.is_none() {
+        if evidence.error.is_some()
+            && now.saturating_sub(evidence.checked_at) < cfg.jenkins_retry_seconds as i64
+        {
+            let message = evidence.error.clone().unwrap_or_default();
+            item.jenkins_evidence = Some(evidence);
+            bail!("{message} (Jenkins tekrar kontrolü beklemede)");
+        }
+        evidence.checked_at = now;
+        if !jenkins_reads.contains_key(&url) {
+            let result = read_jenkins_log(radar, cfg, &url)
+                .await
+                .map_err(|err| err.to_string());
+            jenkins_reads.insert(url.clone(), result);
+        }
+        let tag_result = match &jenkins_reads[&url] {
+            Ok(log) => deploy_tag_from_log(log, &item.key, &target, &repo),
+            Err(error) => Err(anyhow::anyhow!("{error}")),
+        };
+        match tag_result {
+            Ok(tag) => {
+                evidence.tag = Some(tag);
+                evidence.error = None;
+            }
+            Err(err) => {
+                evidence.error = Some(err.to_string());
+                item.jenkins_evidence = Some(evidence);
+                return Err(err);
+            }
+        }
+    }
+    let tag = evidence.tag.clone().context("Jenkins tag bilgisi yok")?;
+    let resolved = resolve_tag(radar, &repo, &tag).await;
+    match resolved {
+        Ok(commit) => {
+            if evidence.commit.as_ref().is_some_and(|old| old != &commit) {
+                item.jenkins_evidence = Some(evidence);
+                bail!("Deploy tag’i önceki doğrulamadan sonra değişti; otomatik deploy engellendi");
+            }
+            evidence.commit = Some(commit.clone());
+            item.jenkins_evidence = Some(evidence);
+            Ok((tag, commit))
+        }
+        Err(err) => {
+            item.jenkins_evidence = Some(evidence);
+            Err(err)
+        }
+    }
+}
+
+async fn pending_commits(
+    radar: &RadarBridge<'_>,
+    cfg: &DeployConfig,
+    item: &mut Item,
+) -> Result<()> {
+    item.pending.clear();
+    item.pending_count = 0;
+    item.pending_more = false;
+    let (Some(repo), Some(branch), Some(deployed)) = (&item.repo, &item.branch, &item.deployed)
+    else {
+        return Ok(());
+    };
+    if !item.needs_deploy() {
+        return Ok(());
+    }
+    let (project, slug) = split_repo(repo).context("Invalid repository")?;
+    let data = radar
+        .read(ReadRequest::BitbucketCommits {
+            project,
+            repo: slug,
+            reference: branch,
+            limit: cfg.max_commits,
+        })
+        .await?;
+    let mut found = false;
+    for c in data["values"].as_array().into_iter().flatten() {
+        let id = c["id"].as_str().unwrap_or_default();
+        if Item::same_commit(id, deployed) {
+            found = true;
+            break;
+        }
+        item.pending.push(Commit {
+            id: id.to_string(),
+            author: text(&c["author"]["displayName"])
+                .or_else(|| text(&c["author"]["name"]))
+                .unwrap_or_default(),
+            time: c["authorTimestamp"].as_i64().unwrap_or(0),
+            message: c["message"]
+                .as_str()
+                .unwrap_or_default()
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_string(),
+        });
+    }
+    item.pending_count = item.pending.len() as u32;
+    item.pending_more = !found;
+    if item.verification_required && !found {
+        // A tag can point to a rewritten/diverged history, or be older than
+        // our page limit. Do not display an invented pending-commit count.
+        item.pending.clear();
+        item.pending_count = 0;
+        item.verification_error = Some("Deploy commit’i okunan branch geçmişinde bulunamadı; commit farkı ve otomatik deploy doğrulanmadı".into());
+    }
+    Ok(())
+}
+
+/// Reads Jira and Bitbucket and returns the new state plus notification events.
+/// Never changes anything outside ted.
+pub async fn refresh(
+    radar: &RadarBridge<'_>,
+    cfg: &DeployConfig,
+    previous: &State,
+    now: i64,
+) -> (State, Vec<Event>) {
+    let mut state = State {
+        checked_at: Some(now),
+        ..State::default()
+    };
+    let mut events = Vec::new();
+    // Resolve once per scan from the configured Radar profile, not from a
+    // Jira-provided host. A missing/invalid endpoint fails closed before reads.
+    let mut resolved = cfg.clone();
+    if cfg.commit_source == CommitSource::JenkinsTag && cfg.jenkins_base_url.is_empty() {
+        match radar.jenkins_endpoint().await {
+            Ok(base) if valid_jenkins_base(&base) => resolved.jenkins_base_url = base,
+            _ => state.errors.push("Radar aktif profilinde Jenkins ana adresi doğrulanamadı; Jenkins sorgusu yapılmadı.".into()),
+        }
+    }
+    let cfg = &resolved;
+    let fields = cfg.fields();
+    // Temporary per-refresh cache: a shared successful build's console is read
+    // once even when multiple tasks/environments refer to it. Never persisted.
+    let mut jenkins_reads = HashMap::new();
+    for env in &cfg.environments {
+        let found = radar
+            .read(ReadRequest::JiraSearch {
+                jql: &env.jql,
+                fields: &fields,
+                limit: 100,
+            })
+            .await;
+        let issues = match found {
+            Ok(data) => data["issues"].as_array().cloned().unwrap_or_default(),
+            Err(err) => {
+                state
+                    .errors
+                    .push(format!("{}: Jira araması başarısız: {err:#}", env.name));
+                state.items.extend(
+                    previous
+                        .items
+                        .iter()
+                        .filter(|i| i.env == env.name)
+                        .cloned()
+                        .map(|mut i| {
+                            // Stale rows must never trigger a deployment.
+                            i.error = Some("Jira yenilenemedi; durum eski".into());
+                            if cfg.commit_source == CommitSource::JenkinsTag {
+                                i.verification_required = true;
+                                i.deploy_tag = None;
+                                i.deployed = None;
+                                i.pending.clear();
+                                i.pending_count = 0;
+                                i.pending_more = false;
+                            }
+                            i.phase = Phase::Error;
+                            i
+                        }),
+                );
+                continue;
+            }
+        };
+        for issue in issues {
+            let Some(key) = issue["key"].as_str() else {
+                continue;
+            };
+            let old = previous
+                .items
+                .iter()
+                .find(|i| i.env == env.name && i.key == key);
+            let item = observe(
+                radar,
+                cfg,
+                &env.name,
+                key,
+                &issue["fields"],
+                old,
+                now,
+                &mut events,
+                &mut jenkins_reads,
+            )
+            .await;
+            state.items.push(item);
+        }
+    }
+    (state, events)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn observe(
+    radar: &RadarBridge<'_>,
+    cfg: &DeployConfig,
+    env: &str,
+    key: &str,
+    f: &Value,
+    old: Option<&Item>,
+    now: i64,
+    events: &mut Vec<Event>,
+    jenkins_reads: &mut HashMap<String, Result<String, String>>,
+) -> Item {
+    let summary = text(&f["summary"]).unwrap_or_default();
+    let mut item = Item {
+        env: env.to_string(),
+        key: key.to_string(),
+        service: cfg.service(&summary),
+        summary,
+        status: text(&f["status"]).unwrap_or_default(),
+        version: text(&f[&cfg.version_field]),
+        build_status: text(&f[&cfg.build_status_field]),
+        build_url: (!cfg.build_url_field.is_empty())
+            .then(|| text(&f[&cfg.build_url_field]))
+            .flatten(),
+        attempt: old.and_then(|o| o.attempt.clone()),
+        last: old.and_then(|o| o.last.clone()),
+        baseline_head: old.and_then(|o| o.baseline_head.clone()),
+        verification_required: cfg.commit_source == CommitSource::JenkinsTag,
+        jenkins_evidence: old.and_then(|o| o.jenkins_evidence.clone()),
+        ..Item::default()
+    };
+    item.build = cfg.build_state(item.build_status.as_deref());
+    if item.build == Build::Success && !item.verification_required {
+        item.deployed = item.version.as_deref().and_then(|v| cfg.version_commit(v));
+    }
+    let known = old.and_then(|o| Some((o.repo.as_deref()?, o.branch.as_deref()?)));
+    match find_branch(radar, cfg, key, known).await {
+        Ok(Some(branch)) => {
+            item.head_seen_at = match old {
+                Some(o) if o.head.as_deref() == Some(branch.head.as_str()) => o.head_seen_at,
+                _ => Some(now),
+            };
+            if item.baseline_head.is_none() {
+                item.baseline_head = Some(branch.head.clone());
+            }
+            item.repo = Some(branch.repo);
+            item.branch = Some(branch.name);
+            item.head = Some(branch.head);
+        }
+        Ok(None) => {
+            item.error = Some(format!(
+                "Ayarlı repolarda branch bulunamadı ({})",
+                cfg.branch_pattern.replace("{key}", key)
+            ));
+        }
+        Err(err) => item.error = Some(format!("Branch okunamadı: {err:#}")),
+    }
+    if item.error.is_none() && item.verification_required && item.build == Build::Success {
+        match verify_jenkins_tag(radar, cfg, &mut item, now, jenkins_reads).await {
+            Ok((tag, commit)) => {
+                item.deploy_tag = Some(tag);
+                item.deployed = Some(commit);
+            }
+            Err(err) => item.verification_error = Some(format!("{err}")),
+        }
+    }
+    if item.error.is_none()
+        && let Err(err) = pending_commits(radar, cfg, &mut item).await
+    {
+        item.error = Some(format!("Commitler okunamadı: {err:#}"));
+    }
+    settle_attempt(cfg, &mut item, now, events);
+    item.phase = item.phase();
+    item
+}
+
+/// Resolves a deploy ted started, from what Jira reports now.
+fn settle_attempt(cfg: &DeployConfig, item: &mut Item, now: i64, events: &mut Vec<Event>) {
+    let Some(mut attempt) = item.attempt.take() else {
+        return;
+    };
+    if item.build == Build::Running {
+        attempt.saw_running = true;
+    }
+    let new_build = attempt.saw_running
+        || item.version != attempt.previous_version
+        || item.build != attempt.previous_build
+        || item.build_url != attempt.previous_build_url;
+    let outcome = if item.build == Build::Success
+        && (!item.verification_required || item.build_url != attempt.previous_build_url)
+        && item
+            .deployed
+            .as_deref()
+            .is_some_and(|d| Item::same_commit(d, &attempt.target))
+    {
+        Some((true, "Deploy tamamlandı".to_string()))
+    } else if item.build == Build::Failure && new_build {
+        Some((
+            false,
+            format!(
+                "Build başarısız: {}",
+                item.build_status.as_deref().unwrap_or("?")
+            ),
+        ))
+    } else if now - attempt.at > cfg.attempt_timeout_minutes as i64 * 60 {
+        Some((
+            false,
+            format!(
+                "{} dakikada Jira'da doğrulanmadı",
+                cfg.attempt_timeout_minutes
+            ),
+        ))
+    } else {
+        None
+    };
+    match outcome {
+        None => item.attempt = Some(attempt),
+        Some((ok, message)) => {
+            events.push(if ok {
+                Event::Deployed {
+                    env: item.env.clone(),
+                    key: item.key.clone(),
+                    service: item.service.clone(),
+                }
+            } else {
+                Event::Failed {
+                    env: item.env.clone(),
+                    key: item.key.clone(),
+                    service: item.service.clone(),
+                    message: message.clone(),
+                }
+            });
+            item.last = Some(Outcome {
+                at: now,
+                target: attempt.target,
+                ok,
+                auto: attempt.auto,
+                message,
+            });
+        }
+    }
+}
+
+/// Starts a deploy through the configured Jira transitions and records it on `item`.
+pub async fn trigger(
+    radar: &RadarBridge<'_>,
+    cfg: &DeployConfig,
+    item: &mut Item,
+    auto: bool,
+    now: i64,
+) -> Result<String> {
+    let env = cfg
+        .environment(&item.env)
+        .with_context(|| format!("Unknown deploy environment {}", item.env))?;
+    let head = item.head.clone().context("Branch head is unknown")?;
+    if cfg.commit_source == CommitSource::JenkinsTag
+        && (!item.verification_required || item.error.is_some() || item.build == Build::Running)
+    {
+        bail!("Deploy durumu güncel değil veya build sürüyor; önce listeyi yenileyin");
+    }
+    if auto
+        && cfg.commit_source == CommitSource::JenkinsTag
+        && (item.deployed.is_none()
+            || item.verification_error.is_some()
+            || item.build != Build::Success
+            || item.error.is_some()
+            || item.pending_more
+            || !item.needs_deploy())
+    {
+        bail!("Deploy kaynağı doğrulanmadı veya branch zaten güncel; otomatik deploy engellendi");
+    }
+    let result = run_transitions(radar, cfg, env, &item.key).await;
+    match result {
+        Ok(name) => {
+            item.attempt = Some(Attempt {
+                target: head.clone(),
+                at: now,
+                previous_version: item.version.clone(),
+                previous_build: item.build,
+                previous_build_url: item.build_url.clone(),
+                saw_running: false,
+                auto,
+            });
+            item.phase = Phase::Deploying;
+            Ok(format!(
+                "{} {}: \"{name}\" tetiklendi ({} @ {})",
+                item.env,
+                item.key,
+                item.branch.as_deref().unwrap_or("?"),
+                &head[..head.len().min(10)]
+            ))
+        }
+        Err(err) => {
+            item.last = Some(Outcome {
+                at: now,
+                target: head,
+                ok: false,
+                auto,
+                message: format!("Deploy başlatılamadı: {err:#}"),
+            });
+            item.phase = Phase::Failed;
+            Err(err)
+        }
+    }
+}
+
+async fn run_transitions(
+    radar: &RadarBridge<'_>,
+    cfg: &DeployConfig,
+    env: &DeployEnvironment,
+    key: &str,
+) -> Result<String> {
+    let deploy_re = Regex::new(&cfg.deploy_transition)?;
+    let list = |data: Value| -> Vec<(String, String)> {
+        data["transitions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| {
+                Some((
+                    t["id"].as_str()?.to_string(),
+                    t["name"].as_str()?.to_string(),
+                ))
+            })
+            .collect()
+    };
+    let names = |l: &[(String, String)]| {
+        l.iter()
+            .map(|(_, n)| n.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut transitions = list(radar.read(ReadRequest::JiraTransitions { key }).await?);
+    let mut deploy = transitions
+        .iter()
+        .find(|(_, n)| deploy_re.is_match(n))
+        .cloned();
+    if deploy.is_none() && !cfg.reset_transition.is_empty() {
+        let reset_re = Regex::new(&cfg.reset_transition)?;
+        let reset = transitions
+            .iter()
+            .find(|(_, n)| reset_re.is_match(n))
+            .cloned()
+            .with_context(|| format!("Uygun geçiş yok (mevcut: {})", names(&transitions)))?;
+        radar
+            .write(WriteRequest::JiraTransition {
+                key,
+                transition_id: &reset.0,
+                fields: None,
+            })
+            .await
+            .with_context(|| format!("\"{}\" geçişi başarısız", reset.1))?;
+        transitions = list(radar.read(ReadRequest::JiraTransitions { key }).await?);
+        deploy = transitions
+            .iter()
+            .find(|(_, n)| deploy_re.is_match(n))
+            .cloned();
+    }
+    let (id, name) =
+        deploy.with_context(|| format!("Deploy geçişi yok (mevcut: {})", names(&transitions)))?;
+    let fields =
+        (!env.transition_fields.is_empty()).then(|| Value::Object(env.transition_fields.clone()));
+    radar
+        .write(WriteRequest::JiraTransition {
+            key,
+            transition_id: &id,
+            fields: fields.as_ref(),
+        })
+        .await
+        .with_context(|| format!("\"{name}\" geçişi başarısız"))?;
+    Ok(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg() -> DeployConfig {
+        DeployConfig {
+            enabled: true,
+            repos: vec!["PROJ/app".into()],
+            version_field: "customfield_1".into(),
+            build_status_field: "customfield_2".into(),
+            environments: vec![DeployEnvironment {
+                name: "dev".into(),
+                label: "DEV".into(),
+                jql: "type = Deployment".into(),
+                auto: true,
+                transition_fields: Map::new(),
+                jenkins_target: String::new(),
+            }],
+            ..DeployConfig::default()
+        }
+    }
+
+    fn item(head: &str, deployed: Option<&str>) -> Item {
+        Item {
+            env: "dev".into(),
+            key: "ABC-1".into(),
+            head: Some(head.into()),
+            head_seen_at: Some(0),
+            baseline_head: Some("0000000aaaa".into()),
+            deployed: deployed.map(Into::into),
+            build: if deployed.is_some() {
+                Build::Success
+            } else {
+                Build::Unknown
+            },
+            ..Item::default()
+        }
+    }
+
+    #[test]
+    fn config_validates_and_reads_versions() {
+        let c = cfg();
+        c.validate().unwrap();
+        assert_eq!(
+            c.version_commit("app-1.2.3-ABCDEF1234").as_deref(),
+            Some("abcdef1234")
+        );
+        assert_eq!(c.version_commit("1.2.3"), None);
+        assert_eq!(c.service("Payments - [APP_DEV]"), "Payments");
+        assert_eq!(c.build_state(Some("SUCCESS")), Build::Success);
+        assert_eq!(c.build_state(Some("In Progress")), Build::Running);
+        let mut bad = cfg();
+        bad.branch_pattern = "^epic/".into();
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn auto_deploy_rules() {
+        // New commits over a known deployed commit, settled: deploy.
+        let i = item("bbbbbbb1111", Some("aaaaaaa"));
+        assert!(i.auto_deploy_due(1000, 120));
+        // Not settled yet.
+        assert!(!i.auto_deploy_due(60, 120));
+        // Already deployed.
+        assert!(!item("aaaaaaa1111", Some("aaaaaaa")).auto_deploy_due(1000, 120));
+        // Build running.
+        let mut r = i.clone();
+        r.build = Build::Running;
+        assert!(!r.auto_deploy_due(1000, 120));
+        // Tried this head already (failed): never retried automatically.
+        let mut f = i.clone();
+        f.last = Some(Outcome {
+            at: 0,
+            target: "bbbbbbb1111".into(),
+            ok: false,
+            auto: true,
+            message: String::new(),
+        });
+        assert!(!f.auto_deploy_due(1000, 120));
+        // ...but a newer push is.
+        f.head = Some("ccccccc2222".into());
+        assert!(f.auto_deploy_due(1000, 120));
+        // Unknown deployed commit on first sight: no surprise deploy.
+        let mut u = item("0000000aaaa", None);
+        assert!(!u.auto_deploy_due(1000, 120));
+        // A push after that is deployed.
+        u.head = Some("ddddddd3333".into());
+        assert!(u.auto_deploy_due(1000, 120));
+    }
+
+    #[test]
+    fn attempt_resolves_from_jira() {
+        let c = cfg();
+        let mut events = Vec::new();
+        let mut i = item("bbbbbbb1111", Some("aaaaaaa"));
+        i.attempt = Some(Attempt {
+            target: "bbbbbbb1111".into(),
+            at: 0,
+            previous_version: Some("v-aaaaaaa".into()),
+            previous_build: Build::Success,
+            previous_build_url: None,
+            saw_running: false,
+            auto: true,
+        });
+        i.version = Some("v-aaaaaaa".into());
+        settle_attempt(&c, &mut i, 10, &mut events);
+        assert!(i.attempt.is_some() && events.is_empty());
+        i.deployed = Some("bbbbbbb".into());
+        i.version = Some("v-bbbbbbb".into());
+        settle_attempt(&c, &mut i, 20, &mut events);
+        assert!(i.attempt.is_none() && i.last.as_ref().unwrap().ok);
+        assert!(matches!(events[0], Event::Deployed { .. }));
+        // Failure after a running build.
+        let mut j = item("ccccccc", Some("aaaaaaa"));
+        j.attempt = Some(Attempt {
+            target: "ccccccc".into(),
+            at: 0,
+            previous_version: None,
+            previous_build: Build::Success,
+            previous_build_url: None,
+            saw_running: true,
+            auto: true,
+        });
+        j.build = Build::Failure;
+        settle_attempt(&c, &mut j, 30, &mut events);
+        assert!(!j.last.unwrap().ok);
+        // Timeout.
+        let mut k = item("ddddddd", Some("aaaaaaa"));
+        k.attempt = Some(Attempt {
+            target: "ddddddd".into(),
+            at: 0,
+            previous_version: None,
+            previous_build: Build::Success,
+            previous_build_url: None,
+            saw_running: false,
+            auto: false,
+        });
+        settle_attempt(&c, &mut k, 61 * 60, &mut events);
+        assert!(!k.last.unwrap().ok);
+    }
+    #[test]
+    fn exact_jenkins_build_and_deploy_tag_matching() {
+        assert_eq!(
+            exact_build(
+                "https://ci.example/jenkins",
+                "https://ci.example/jenkins/job/team/job/deploy/42/"
+            )
+            .unwrap(),
+            ("team/deploy".into(), 42)
+        );
+        for url in [
+            "https://ci.example.evil/jenkins/job/deploy/42/",
+            "https://ci.example/jenkins/job/deploy/lastBuild/",
+            "https://ci.example/jenkins/job/deploy/42/?x=y",
+            "https://ci.example/jenkins/job/../42/",
+        ] {
+            assert!(
+                exact_build("https://ci.example/jenkins", url).is_err(),
+                "{url}"
+            );
+        }
+        let line = |tag: &str, target: &str, repo: &str| {
+            format!(
+                "DeployMethods.deploy --> <branch>: {tag}, <repourl>: {repo}, <commitId>: not-a-git-sha, <target>: {target}, <deployIndex>: 0"
+            )
+        };
+        let good = line(
+            "deployto-abc-123-run1_app-dev",
+            "app-dev",
+            "https://git.example/scm/PROJ/app.git",
+        );
+        let other = line(
+            "deployto-abc-123-run2_app-test",
+            "app-test",
+            "https://git.example/scm/PROJ/app.git",
+        );
+        assert_eq!(
+            deploy_tag_from_log(
+                &format!("{other}\n{good}\n{good}"),
+                "ABC-123",
+                "app-dev",
+                "PROJ/app"
+            )
+            .unwrap(),
+            "deployto-abc-123-run1_app-dev"
+        );
+        let different = line(
+            "deployto-abc-123-run3_app-dev",
+            "app-dev",
+            "https://git.example/scm/PROJ/app.git",
+        );
+        assert!(
+            deploy_tag_from_log(
+                &format!("{good}\n{different}"),
+                "ABC-123",
+                "app-dev",
+                "PROJ/app"
+            )
+            .is_err()
+        );
+        assert!(deploy_tag_from_log(&good, "ABC-12", "app-dev", "PROJ/app").is_err());
+        assert!(deploy_tag_from_log(&good, "ABC-123", "app-dev", "PROJ/other").is_err());
+        assert!(deploy_tag_from_log(&good, "ABC-123", "app-test", "PROJ/app").is_err());
+    }
+}

@@ -2,10 +2,14 @@
   "name": "ted-ui",
   "private": true,
   "scripts": {
-    "build": "tsc -p .",
+    "build": "tsc -p . && node vendor-terminal.cjs",
     "check": "tsc -p . --noEmit"
   },
   "devDependencies": {
     "typescript": "5.7.3"
+  },
+  "dependencies": {
+    "@xterm/addon-fit": "0.10.0",
+    "@xterm/xterm": "5.5.0"
   }
 }

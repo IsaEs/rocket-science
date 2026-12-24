@@ -1,0 +1,769 @@
+//! Native desktop shell for the existing loopback TED backend.
+//! The scheduler has exactly one owner. Closing the window only hides it;
+//! explicit tray exit signals the owned server and joins its worker.
+use anyhow::{Context, Result, bail};
+use fs2::FileExt;
+use std::{
+    fs::{self, File, OpenOptions},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::Duration,
+};
+use tauri::{
+    AppHandle, LogicalPosition, LogicalSize, Manager, RunEvent, Url, WebviewUrl, Window,
+    WindowEvent,
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    webview::{NewWindowResponse, WebviewBuilder},
+};
+use ted::daemon::{self, Exit, Options};
+
+const WINDOW: &str = crate::desktop_terminal::PARENT;
+const SHOW: &str = "show";
+const QUIT: &str = "quit";
+
+/// The lock is held for the entire lifetime of the native shell; a second
+/// launch requests activation rather than starting another scheduler.
+fn desktop_lock(state: &Path, request: &str) -> Result<Option<File>> {
+    fs::create_dir_all(state).context("Cannot create TED state directory")?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(state.join("desktop.lock"))?;
+    match FileExt::try_lock_exclusive(&file) {
+        Ok(()) => Ok(Some(file)),
+        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+            fs::write(state.join(request), b"")?;
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn local_window_url(url: &Url, port: u16) -> bool {
+    url.scheme() == "http"
+        && url.host_str() == Some("127.0.0.1")
+        && url.port_or_known_default() == Some(port)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path() == "/"
+}
+
+const DESKTOP_NAVIGATION: &str = r#"
+window.__TED_DESKTOP__ = true;
+// Child WebView2 can suppress target=_blank through popup handling. Use the
+// existing main navigation callback instead; ordinary browser UI is untouched.
+function tedExternalClick(event) {
+    if (event.defaultPrevented || (event.type === "click" && event.button !== 0)
+        || (event.type === "auxclick" && event.button !== 1)) return;
+    const anchor = event.target instanceof Element && event.target.closest("a[href]");
+    if (!(anchor instanceof HTMLAnchorElement) || anchor.hasAttribute("download")) return;
+    let url;
+    try { url = new URL(anchor.href, location.href); } catch (_) { return; }
+    if (!["http:", "https:"].includes(url.protocol) || url.origin === location.origin) return;
+    event.preventDefault();
+    location.href = "/__ted_open_external?url=" + encodeURIComponent(url.href);
+}
+document.addEventListener("click", tedExternalClick);
+document.addEventListener("auxclick", tedExternalClick);
+"#;
+
+fn external_link(url: &Url, port: u16) -> bool {
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return false;
+    }
+    // Never send our daemon's own loopback origin (including aliases) or its
+    // session-token fragment to the system browser. Other local web tools are
+    // valid targets, as are external page/file-line anchors.
+    let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+    let is_loopback = host.eq_ignore_ascii_case("localhost") || host.trim_matches(['[',']']).parse::<std::net::IpAddr>().is_ok_and(|ip| {
+        ip.is_loopback() || matches!(ip, std::net::IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some_and(|v4|v4.is_loopback()))
+    });
+    if is_loopback && url.port_or_known_default() == Some(port) {
+        return false;
+    }
+    if let Some(fragment) = url.fragment() {
+        let mut parsed = Url::parse("https://fragment.invalid/").expect("fixed URL");
+        parsed.set_query(Some(fragment));
+        if fragment.to_ascii_lowercase().contains("token=")
+            || parsed.query_pairs().any(|(key, value)| {
+                key.eq_ignore_ascii_case("token")
+                    || key.to_ascii_lowercase().contains("token=")
+                    || value.to_ascii_lowercase().contains("token=")
+            })
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Exact internal navigation signal, consumed by Tauri before any HTTP
+/// request. The decoded target is independently validated like normal links.
+fn external_request_url(url: &Url, port: u16) -> Option<Url> {
+    if url.scheme() != "http"
+        || url.host_str() != Some("127.0.0.1")
+        || url.port() != Some(port)
+        || url.path() != "/__ted_open_external"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    let mut pairs = url.query_pairs();
+    let (key, target) = pairs.next()?;
+    if key != "url" || target.len() > 8192 || pairs.next().is_some() {
+        return None;
+    }
+    let target = Url::parse(&target).ok()?;
+    external_link(&target, port).then_some(target)
+}
+
+fn open_external(url: &Url, port: u16) -> Result<()> {
+    if !external_link(url, port) {
+        bail!("Unsafe external link");
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        // ShellExecuteW resolves the user's default HTTP(S) application.
+        // Unlike rundll32 invocation, this uses the system URL association
+        // directly with a single wide-string argument (no shell parsing).
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut c_void,
+                verb: *const u16,
+                file: *const u16,
+                params: *const u16,
+                directory: *const u16,
+                show: i32,
+            ) -> isize;
+        }
+        #[link(name = "ole32")]
+        unsafe extern "system" {
+            fn CoInitializeEx(reserved: *mut c_void, flags: u32) -> i32;
+            fn CoUninitialize();
+        }
+        let filename: Vec<u16> = url.as_str().encode_utf16().chain([0]).collect();
+        let verb: Vec<u16> = "open".encode_utf16().chain([0]).collect();
+        // This executes on TED's dedicated launcher worker, not on a webview
+        // navigation callback. Initialise its COM apartment for shell handlers.
+        let status = unsafe { CoInitializeEx(std::ptr::null_mut(), 0x2 | 0x4) };
+        if status < 0 {
+            bail!("Cannot initialize external browser launcher (HRESULT {status:#x})");
+        }
+        let result = unsafe {
+            let result = ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                filename.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            );
+            CoUninitialize();
+            result
+        };
+        if result <= 32 {
+            bail!("System browser rejected the external link (code {result})");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("/usr/bin/open")
+            .arg("--")
+            .arg(url.as_str())
+            .status()?;
+        if !status.success() {
+            bail!("System browser rejected the external link");
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut child = std::process::Command::new("xdg-open")
+            .arg(url.as_str())
+            .spawn()?;
+        thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+    // Report acceptance without logging any destination URL, query or token.
+    println!("TED desktop: system browser request accepted");
+    Ok(())
+}
+
+pub(crate) fn show(app: &AppHandle, hidden: &AtomicBool) {
+    let Some(window) = app.get_window(WINDOW) else {
+        eprintln!("TED desktop: main window missing on reopen");
+        return;
+    };
+    if let Err(error) = window.show() {
+        eprintln!("TED desktop: show failed: {error}");
+    }
+    if window.is_minimized().unwrap_or(false) {
+        let _ = window.unminimize();
+    }
+    // On Windows, WM_CLOSE may leave the HWND hidden although the webview
+    // layer still thinks it is visible. Explicitly show/restore the owned
+    // native window on the UI thread, rather than relying on cached flags.
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn IsWindowVisible(hwnd: *mut std::ffi::c_void) -> i32;
+            fn ShowWindow(hwnd: *mut std::ffi::c_void, command: i32) -> i32;
+        }
+        if let Ok(hwnd) = window.hwnd() {
+            // SAFETY: this HWND belongs to our own existing Tauri window;
+            // this callback always runs on its UI thread.
+            unsafe {
+                if IsWindowVisible(hwnd.0) == 0 {
+                    ShowWindow(hwnd.0, 9); // SW_RESTORE
+                    ShowWindow(hwnd.0, 5); // SW_SHOW
+                }
+            }
+        }
+    }
+    match window.is_visible() {
+        Ok(true) => hidden.store(false, Ordering::SeqCst),
+        Ok(false) => eprintln!("TED desktop: window remains hidden after reopen"),
+        Err(error) => eprintln!("TED desktop: cannot verify window visibility: {error}"),
+    }
+    let _ = window.set_focus();
+    println!("TED desktop: activation handled");
+}
+
+/// Match Pist: detach only a console created for the desktop itself, never
+/// a caller's terminal or the CLI paths used by scripts.
+pub fn detach_own_console() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+            fn FreeConsole() -> i32;
+            fn GetConsoleWindow() -> *mut std::ffi::c_void;
+        }
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn ShowWindow(hwnd: *mut std::ffi::c_void, command: i32) -> i32;
+        }
+        let mut list = [0u32; 2];
+        // The buffer is valid for the two process IDs requested.
+        unsafe {
+            if GetConsoleProcessList(list.as_mut_ptr(), 2) == 1 {
+                // Hide the console Explorer allocated to our console-subsystem
+                // binary before detaching. Never hide a caller's shared shell.
+                let hwnd = GetConsoleWindow();
+                if !hwnd.is_null() {
+                    ShowWindow(hwnd, 0); // SW_HIDE
+                }
+                FreeConsole();
+            }
+        }
+    }
+}
+
+struct WorkerDone(Arc<AtomicBool>);
+impl Drop for WorkerDone {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+pub fn run(
+    config: Option<PathBuf>,
+    cwd: PathBuf,
+    hidden: bool,
+    quit: bool,
+    keep_session: bool,
+) -> Result<()> {
+    let config = match config {
+        Some(path) => path,
+        None if quit => {
+            let local = PathBuf::from("ted.toml");
+            if local.is_file() {
+                local
+            } else {
+                let exe = std::env::current_exe()?;
+                let path = exe
+                    .parent()
+                    .context("Missing executable directory")?
+                    .join("ted.toml");
+                if !path.is_file() {
+                    bail!("No existing TED configuration for desktop --quit");
+                }
+                path
+            }
+        }
+        None => crate::default_config_path()?,
+    };
+    let config = std::path::absolute(config)?;
+    let cwd = std::path::absolute(cwd)?;
+    let (settings, state_dir) = crate::load_config(&config)?;
+    let port = settings.daemon.port;
+    let request = if quit {
+        "desktop.quit"
+    } else {
+        "desktop.activate"
+    };
+    let started = std::time::SystemTime::now();
+    let Some(lock) = desktop_lock(&state_dir, request)? else {
+        return Ok(());
+    };
+    if quit {
+        bail!("No running TED desktop for this configuration");
+    }
+    let activate = state_dir.join("desktop.activate");
+    let quit_file = state_dir.join("desktop.quit");
+    // Stale requests from a crashed instance do not affect a subsequent launch.
+    for path in [&activate, &quit_file] {
+        if fs::metadata(path)
+            .and_then(|m| m.modified())
+            .is_ok_and(|at| at < started)
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let done = Arc::new(AtomicBool::new(false));
+    let worker_done = WorkerDone(Arc::clone(&done));
+    let options = Options {
+        config: settings,
+        config_path: config.clone(),
+        radar_cwd: cwd.clone(),
+        state_dir: state_dir.clone(),
+        open_browser: false,
+        keep_session,
+    };
+    let worker = thread::Builder::new()
+        .name("ted-desktop-daemon".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            let _guard = worker_done;
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?
+                .block_on(daemon::run_desktop(options, ready_tx, stop_rx))
+        })?;
+    let hidden = Arc::new(AtomicBool::new(hidden));
+    let explicit_quit = Arc::new(AtomicBool::new(false));
+    // No UI navigation until the owned daemon has bound its exact loopback listener.
+    // On startup failure or timeout we signal and join the worker rather than
+    // starting a second instance against an unrelated port.
+    let gui_result = match ready_rx.recv_timeout(Duration::from_secs(15)) {
+        Ok(url) => match Url::parse(&url) {
+            Ok(url) if local_window_url(&url, port) => run_gui(
+                url,
+                port,
+                &state_dir,
+                &config,
+                Arc::clone(&hidden),
+                Arc::clone(&done),
+                Arc::clone(&explicit_quit),
+            ),
+            _ => Err(anyhow::anyhow!("Invalid desktop daemon address")),
+        },
+        Err(mpsc::RecvTimeoutError::Disconnected) => Ok(()),
+        Err(error) => Err(error.into()),
+    };
+    let _ = stop_tx.send(());
+    let server_result = worker
+        .join()
+        .map_err(|_| anyhow::anyhow!("TED desktop daemon panicked"))?;
+    // Release the process lock before restarting the freshly installed executable.
+    drop(lock);
+    gui_result?;
+    if server_result? == Exit::Restart && !explicit_quit.load(Ordering::SeqCst) {
+        let mut process = ted::background_process::command(std::env::current_exe()?);
+        process.args(["desktop", "--config"]).arg(config);
+        process.arg("--cwd").arg(cwd).arg("--keep-session");
+        if hidden.load(Ordering::SeqCst) {
+            process.arg("--hidden");
+        }
+        process.spawn().context("Cannot restart TED desktop")?;
+    }
+    Ok(())
+}
+
+fn run_gui(
+    url: Url,
+    port: u16,
+    state_dir: &Path,
+    config_path: &Path,
+    hidden: Arc<AtomicBool>,
+    worker_done: Arc<AtomicBool>,
+    explicit_quit: Arc<AtomicBool>,
+) -> Result<()> {
+    let terminal_host = crate::desktop_terminal::TerminalHost::new(
+        state_dir.to_path_buf(),
+        config_path.to_path_buf(),
+        Arc::clone(&hidden),
+    );
+    let app = tauri::Builder::default()
+        .manage(terminal_host.clone())
+        .invoke_handler(tauri::generate_handler![
+            crate::desktop_terminal::terminal_snapshot,
+            crate::desktop_terminal::terminal_start,
+            crate::desktop_terminal::terminal_read,
+            crate::desktop_terminal::terminal_write,
+            crate::desktop_terminal::terminal_resize,
+            crate::desktop_terminal::terminal_close,
+            crate::desktop_terminal::terminal_dock,
+        ])
+        .build(tauri::generate_context!())?;
+    let terminal_app = app.handle().clone();
+    let (external_tx, external_rx) = mpsc::sync_channel::<Url>(16);
+    let external_stop = Arc::new(AtomicBool::new(false));
+    let launcher_stopped = external_stop.clone();
+    let launcher_app = app.handle().clone();
+    // URL association resolution may block briefly. Do not execute it in the
+    // WebView2 NewWindowRequested / NavigationStarting callback.
+    thread::spawn(move || {
+        while !launcher_stopped.load(Ordering::SeqCst) {
+            match external_rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(url) => {
+                    if launcher_stopped.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if let Err(error) = open_external(&url, port) {
+                        eprintln!("TED external link: {error}");
+                        if let Some(main) = launcher_app.get_webview(crate::desktop_terminal::MAIN)
+                        {
+                            // Static message, never include the destination URL.
+                            let _=main.eval("window.alert('Bağlantı sistem tarayıcısında açılamadı. Varsayılan tarayıcı ayarınızı kontrol edin.');");
+                        }
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    });
+    let popup_tx = external_tx.clone();
+    let worker_host = terminal_host.clone();
+    let terminal_stopped = Arc::new(AtomicBool::new(false));
+    let stop_terminal = Arc::clone(&terminal_stopped);
+    let (terminal_tx, terminal_rx) = mpsc::sync_channel(8);
+    // Precreate both webviews outside navigation callbacks. Dispatch selection
+    // to a serialized worker to avoid reentrant WebView2 calls and filesystem
+    // reads inside navigation handlers.
+    thread::spawn(move || {
+        while !stop_terminal.load(Ordering::SeqCst) {
+            match terminal_rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(selection) => {
+                    if stop_terminal.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if let Err(e) =
+                        crate::desktop_terminal::open(&terminal_app, &worker_host, selection)
+                    {
+                        eprintln!("TED terminal: {e}");
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    });
+    let window = Window::builder(&app, WINDOW)
+        .title("TED · Rocket Science")
+        .inner_size(1420.0, 880.0)
+        .min_inner_size(840.0, 560.0)
+        // Avoid flicker while laying out the two child webviews.
+        .visible(false)
+        .build()?;
+    let size = window
+        .inner_size()?
+        .to_logical::<f64>(window.scale_factor()?);
+    let dashboard = WebviewBuilder::new(crate::desktop_terminal::MAIN, WebviewUrl::External(url))
+        .initialization_script(DESKTOP_NAVIGATION)
+        .on_navigation(move |url| {
+            if let Some(selection) = crate::desktop_terminal::selection_url(url, port) {
+                if let Err(e) = terminal_tx.try_send(selection) {
+                    eprintln!("TED terminal request queue unavailable: {e}");
+                }
+                return false;
+            }
+            if let Some(target) = external_request_url(url, port) {
+                if let Err(e) = external_tx.try_send(target) {
+                    eprintln!("TED external-link queue unavailable: {e}");
+                }
+                return false;
+            }
+            if local_window_url(url, port) {
+                return true;
+            }
+            if external_link(url, port)
+                && let Err(e) = external_tx.try_send(url.clone())
+            {
+                eprintln!("TED external-link queue unavailable: {e}");
+            }
+            false
+        })
+        .on_new_window(move |url, _| {
+            // Never grant a corporate website a privileged TED webview.
+            // In particular don't forward TED's session fragment to an outside app.
+            if external_link(&url, port)
+                && let Err(e) = popup_tx.try_send(url)
+            {
+                eprintln!("TED external-link queue unavailable: {e}");
+            }
+            NewWindowResponse::Deny
+        });
+    window.add_child(
+        dashboard,
+        LogicalPosition::new(0.0, 0.0),
+        LogicalSize::new(size.width, size.height),
+    )?;
+    let terminal = window.add_child(
+        crate::desktop_terminal::builder(),
+        LogicalPosition::new(0.0, size.height - 1.0),
+        LogicalSize::new(size.width, 1.0),
+    )?;
+    terminal.hide()?;
+    // A blank, invisible native window is ready for moving the existing
+    // webview. Its close button returns the panel to TED without killing PTYs.
+    let secondary = Window::builder(&app, crate::desktop_terminal::DETACHED)
+        .title("TED · Ajan terminali")
+        .inner_size(1120.0, 650.0)
+        .min_inner_size(540.0, 300.0)
+        .visible(false)
+        .build()?;
+    let secondary_app = app.handle().clone();
+    let secondary_host = terminal_host.clone();
+    secondary.on_window_event(move |event| match event {
+        WindowEvent::CloseRequested { api, .. } => {
+            api.prevent_close();
+            if let Err(e) =
+                crate::desktop_terminal::request_transition(&secondary_app, &secondary_host, false)
+            {
+                eprintln!("TED terminal redock: {e}");
+            }
+        }
+        WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+            if let Err(e) = crate::desktop_terminal::layout(&secondary_app, &secondary_host) {
+                eprintln!("TED detached layout: {e}");
+            }
+        }
+        _ => {}
+    });
+    if !hidden.load(Ordering::SeqCst) {
+        window.show()?;
+    }
+    let layout_app = app.handle().clone();
+    window.on_window_event(move |event| {
+        if matches!(
+            event,
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
+        ) && let Err(error) = crate::desktop_terminal::layout(&layout_app, &terminal_host)
+        {
+            eprintln!("TED dock layout: {error}");
+        }
+    });
+
+    let close_window = window.clone();
+    let close_hidden = Arc::clone(&hidden);
+    window.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            if close_window.hide().is_ok() {
+                close_hidden.store(true, Ordering::SeqCst);
+                println!("TED desktop: window hidden; background running");
+            }
+        }
+    });
+    let show_item = MenuItem::with_id(&app, SHOW, "TED'i aç", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(&app, QUIT, "TED'den tamamen çık", true, None::<&str>)?;
+    let menu = Menu::with_items(&app, &[&show_item, &quit_item])?;
+    let icon = app
+        .default_window_icon()
+        .cloned()
+        .context("TED tray icon not found")?;
+    let hidden_menu = Arc::clone(&hidden);
+    let hidden_click = Arc::clone(&hidden);
+    let menu_quit = Arc::clone(&explicit_quit);
+    let _tray = TrayIconBuilder::with_id("ted-tray")
+        .icon(icon)
+        .tooltip("TED · Arka plan izleme")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(move |app, event| match event.id.as_ref() {
+            SHOW => show(app, &hidden_menu),
+            QUIT => {
+                menu_quit.store(true, Ordering::SeqCst);
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(move |tray, event| {
+            if matches!(
+                event,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                }
+            ) {
+                show(tray.app_handle(), &hidden_click);
+            }
+        })
+        .build(&app)?;
+
+    let handle = app.handle().clone();
+    let watch_stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::clone(&watch_stop);
+    let activate = state_dir.join("desktop.activate");
+    let quit_file = state_dir.join("desktop.quit");
+    let watch_hidden = Arc::clone(&hidden);
+    let watch_quit = Arc::clone(&explicit_quit);
+    let watch_done = Arc::clone(&worker_done);
+    let watch = thread::spawn(move || {
+        while !stop.load(Ordering::SeqCst) {
+            if fs::remove_file(&quit_file).is_ok() {
+                watch_quit.store(true, Ordering::SeqCst);
+            }
+            if watch_done.load(Ordering::SeqCst) || watch_quit.load(Ordering::SeqCst) {
+                let app = handle.clone();
+                let _ = handle.run_on_main_thread(move || app.exit(0));
+                break;
+            }
+            if fs::remove_file(&activate).is_ok() {
+                let app = handle.clone();
+                let hidden = Arc::clone(&watch_hidden);
+                if let Err(error) = handle.run_on_main_thread(move || show(&app, &hidden)) {
+                    eprintln!("TED desktop: activation dispatch failed: {error}");
+                }
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+    });
+    let exit = app.run_return(move |_, event| {
+        if matches!(event, RunEvent::ExitRequested { .. }) && !worker_done.load(Ordering::SeqCst) {
+            explicit_quit.store(true, Ordering::SeqCst);
+        }
+    });
+    terminal_stopped.store(true, Ordering::SeqCst);
+    external_stop.store(true, Ordering::SeqCst);
+    // Do not join a layout worker that may be dispatching to the closed UI loop.
+    watch_stop.store(true, Ordering::SeqCst);
+    // The watcher only schedules event-loop actions, so joining cannot wait
+    // on the closed UI thread.
+    let _ = watch.join();
+    if exit != 0 {
+        bail!("TED desktop exited with code {exit}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_navigation_stays_on_exact_loopback_origin() {
+        let parse = |s: &str| Url::parse(s).unwrap();
+        assert!(local_window_url(
+            &parse("http://127.0.0.1:7878/#token=abc"),
+            7878
+        ));
+        for url in [
+            "https://127.0.0.1:7878/",
+            "http://localhost:7878/",
+            "http://localhost.:7878/",
+            "http://[::ffff:127.0.0.1]:7878/",
+            "http://127.0.0.1:7879/",
+            "http://127.0.0.1:7878/api/settings",
+            "http://127.0.0.1:7878@external.invalid/",
+        ] {
+            assert!(!local_window_url(&parse(url), 7878));
+        }
+        assert!(external_link(
+            &parse("https://example.invalid/build#L10"),
+            7878
+        ));
+        assert!(!external_link(&parse("file:///etc/passwd"), 7878));
+        assert!(!external_link(&parse("javascript:alert(1)"), 7878));
+        assert!(!external_link(
+            &parse("https://user:secret@example.invalid/"),
+            7878
+        ));
+    }
+
+    #[test]
+    fn desktop_external_link_signal_accepts_only_safe_exact_targets() {
+        let request = |target: &str| {
+            let mut url = Url::parse("http://127.0.0.1:7878/__ted_open_external").unwrap();
+            url.query_pairs_mut().append_pair("url", target);
+            url
+        };
+        let target = "https://bitbucket.example/pr/42?file=src%2Fa#L23";
+        assert_eq!(
+            external_request_url(&request(target), 7878)
+                .unwrap()
+                .as_str(),
+            target
+        );
+        assert!(external_request_url(&request("http://127.0.0.1:9999/tool"), 7878).is_some());
+        for target in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "https://user:password@example.test/",
+            "http://127.0.0.1:7878/#token=abc",
+            "http://localhost:7878/",
+            "http://localhost.:7878/",
+            "http://[::ffff:127.0.0.1]:7878/",
+            "https://example.test/#token=abc",
+            "https://example.test/#%74oken=abc",
+        ] {
+            assert!(
+                external_request_url(&request(target), 7878).is_none(),
+                "{target}"
+            );
+        }
+        let mut extra = request(target);
+        extra.query_pairs_mut().append_pair("command", "anything");
+        assert!(external_request_url(&extra, 7878).is_none());
+        assert!(external_request_url(&request(target), 7879).is_none());
+    }
+
+    #[test]
+    fn duplicate_desktop_only_requests_activation() {
+        let state = tempfile::tempdir().unwrap();
+        let lock = desktop_lock(state.path(), "desktop.activate")
+            .unwrap()
+            .unwrap();
+        assert!(
+            desktop_lock(state.path(), "desktop.activate")
+                .unwrap()
+                .is_none()
+        );
+        assert!(state.path().join("desktop.activate").is_file());
+        assert!(
+            desktop_lock(state.path(), "desktop.quit")
+                .unwrap()
+                .is_none()
+        );
+        assert!(state.path().join("desktop.quit").is_file());
+        drop(lock);
+        assert!(
+            desktop_lock(state.path(), "desktop.activate")
+                .unwrap()
+                .is_some()
+        );
+    }
+}

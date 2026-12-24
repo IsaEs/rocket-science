@@ -67,6 +67,12 @@ pub struct Draft {
     /// Set once the daemon has tried the automatic send for this day.
     #[serde(default)]
     pub auto_send_attempted: bool,
+    /// Server-imposed cooldown after an exhausted Tempo 429; unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_not_before: Option<i64>,
+    /// At most one deferred automatic retry on the same day.
+    #[serde(default)]
+    pub auto_rate_retries: u8,
 }
 
 impl Draft {
@@ -76,6 +82,20 @@ impl Draft {
 
     pub fn has_sent_entries(&self) -> bool {
         self.entries.iter().any(|e| e.status == EntryStatus::Sent)
+    }
+
+    pub fn auto_rate_retry_due(&self, now: i64) -> bool {
+        self.auto_send_attempted
+            && self.auto_rate_retries == 0
+            && self.retry_not_before.is_some_and(|t| now >= t)
+            && self
+                .entries
+                .iter()
+                .any(|e| e.status != EntryStatus::Sent && e.minutes > 0)
+            && self.entries.iter().all(|e| {
+                e.status != EntryStatus::Failed
+                    || e.error.as_deref().is_some_and(|s| s.contains("HTTP 429"))
+            })
     }
 }
 
@@ -92,10 +112,58 @@ pub struct Store {
     dir: PathBuf,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedLookup {
+    fetched_at: i64,
+    data: serde_json::Value,
+}
+
+/// Per-day cache of Jira commit lookups (`<state>/worklog/commits-<date>.json`).
+pub struct CommitCache {
+    dir: PathBuf,
+}
+
+impl CommitCache {
+    fn path(&self, date: &str) -> PathBuf {
+        self.dir.join(format!("commits-{date}.json"))
+    }
+
+    /// A missing or damaged file is just an empty cache.
+    fn load(&self, date: &str) -> std::collections::HashMap<String, CachedLookup> {
+        std::fs::read_to_string(self.path(date))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(
+        &self,
+        date: &str,
+        lookups: &std::collections::HashMap<String, CachedLookup>,
+    ) -> Result<()> {
+        if !valid_date(date) {
+            bail!("Date must be a valid YYYY-MM-DD day");
+        }
+        std::fs::create_dir_all(&self.dir)
+            .with_context(|| format!("Cannot create {}", self.dir.display()))?;
+        let path = self.path(date);
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec(lookups)?)
+            .with_context(|| format!("Cannot write {}", tmp.display()))?;
+        std::fs::rename(&tmp, &path).with_context(|| format!("Cannot write {}", path.display()))
+    }
+}
+
 impl Store {
     pub fn new(state_dir: &Path) -> Self {
         Self {
             dir: state_dir.join("worklog"),
+        }
+    }
+
+    pub fn commit_cache(&self) -> CommitCache {
+        CommitCache {
+            dir: self.dir.clone(),
         }
     }
 
@@ -231,12 +299,23 @@ pub fn allocate(
 
 /// Fetches worklog-able issues (configured types) from Jira, matches them to the
 /// day's commits, and fills the workday: meeting first, then the related issues.
-pub async fn prepare(bridge: &RadarBridge<'_>, cfg: &WorklogConfig, date: &str) -> Result<Draft> {
+pub async fn prepare(
+    bridge: &RadarBridge<'_>,
+    cfg: &WorklogConfig,
+    cache: &CommitCache,
+    date: &str,
+) -> Result<Draft> {
     let day = NaiveDate::parse_from_str(date, "%Y-%m-%d").context("Date must use YYYY-MM-DD")?;
     let mut warnings = Vec::new();
 
     let mut candidates = jira_candidates(bridge, cfg, date, &mut warnings).await?;
     let meeting = pick_meeting(cfg, &mut candidates, &mut warnings);
+    // Other issues of the meeting type only joined the search for the meeting entry.
+    candidates.retain(|c| {
+        cfg.issue_types
+            .iter()
+            .any(|t| t.trim().eq_ignore_ascii_case(c.issue_type.trim()))
+    });
 
     if cfg.bitbucket_commits {
         let mut keys: Vec<String> = candidates.iter().map(|c| c.key.clone()).collect();
@@ -249,42 +328,96 @@ pub async fn prepare(bridge: &RadarBridge<'_>, cfg: &WorklogConfig, date: &str) 
             ));
             keys.truncate(MAX_COMMIT_LOOKUPS);
         }
-        let lookups = futures_util::stream::iter(keys.into_iter().map(|key| async move {
-            let result = bridge
-                .read(ReadRequest::JiraCommits {
-                    key: &key,
-                    from: date,
-                    to: date,
-                })
-                .await;
-            (key, result)
+        // Lookups are cached per issue and day: a finished day never changes, today's
+        // lookups stay valid for a few minutes. Only the misses reach Jira.
+        let mut stored = cache.load(date);
+        let now = chrono::Utc::now().timestamp();
+        let past_day = day < Local::now().date_naive();
+        let mut results = Vec::new();
+        let mut missing = Vec::new();
+        for key in keys {
+            match stored.get(&key) {
+                Some(hit) if past_day || now - hit.fetched_at < TODAY_CACHE_SECONDS => {
+                    results.push((key, hit.data.clone()));
+                }
+                _ => missing.push(key),
+            }
+        }
+        let rate_limited = std::sync::atomic::AtomicBool::new(false);
+        let lookups = futures_util::stream::iter(missing.into_iter().map(|key| {
+            let rate_limited = &rate_limited;
+            async move {
+                // After a rate limit, hammering on only makes it worse; skip the rest.
+                if rate_limited.load(std::sync::atomic::Ordering::Relaxed) {
+                    return (key, None);
+                }
+                let result = bridge
+                    .read(ReadRequest::JiraCommits {
+                        key: &key,
+                        from: date,
+                        to: date,
+                    })
+                    .await;
+                if let Err(error) = &result
+                    && format!("{error:#}").contains("429")
+                {
+                    rate_limited.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                (key, Some(result))
+            }
         }))
         .buffer_unordered(COMMIT_LOOKUP_PARALLELISM)
         .collect::<Vec<_>>()
         .await;
         let mut failed = 0;
+        let mut skipped = 0;
+        let mut first_error = None;
         for (key, result) in lookups {
             match result {
-                Ok(data) => {
-                    let commits: Vec<(String, String)> = data["commits"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter(|c| authored_by(c, &cfg.commit_authors))
-                        .map(|c| {
-                            (
-                                c["id"].as_str().unwrap_or("").to_string(),
-                                c["message"].as_str().unwrap_or("").to_string(),
-                            )
-                        })
-                        .collect();
-                    credit(&mut candidates, &key, &commits);
+                Some(Ok(data)) => {
+                    stored.insert(
+                        key.clone(),
+                        CachedLookup {
+                            fetched_at: now,
+                            data: data.clone(),
+                        },
+                    );
+                    results.push((key, data));
                 }
-                Err(_) => failed += 1,
+                Some(Err(error)) => {
+                    failed += 1;
+                    first_error.get_or_insert_with(|| format!("{key}: {error:#}"));
+                }
+                None => skipped += 1,
             }
         }
-        if failed > 0 {
-            warnings.push(format!("Commits could not be read for {failed} issue(s)"));
+        if let Err(error) = cache.save(date, &stored) {
+            warnings.push(format!("Commit cache could not be saved: {error:#}"));
+        }
+        if let Some(error) = first_error {
+            warnings.push(format!(
+                "Commits could not be read for {failed} issue(s); first error: {error}"
+            ));
+        }
+        if skipped > 0 {
+            warnings.push(format!(
+                "Jira rate limit hit; {skipped} issue(s) were not checked for commits. Prepare again in a minute: the ones already read are cached"
+            ));
+        }
+        for (key, data) in results {
+            let commits: Vec<(String, String)> = data["commits"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|c| authored_by(c, &cfg.commit_authors))
+                .map(|c| {
+                    (
+                        c["id"].as_str().unwrap_or("").to_string(),
+                        c["message"].as_str().unwrap_or("").to_string(),
+                    )
+                })
+                .collect();
+            credit(&mut candidates, &key, &commits);
         }
     }
 
@@ -374,11 +507,16 @@ pub async fn prepare(bridge: &RadarBridge<'_>, cfg: &WorklogConfig, date: &str) 
         warnings,
         entries,
         auto_send_attempted: false,
+        retry_not_before: None,
+        auto_rate_retries: 0,
     })
 }
 
 const MAX_COMMIT_LOOKUPS: usize = 60;
-const COMMIT_LOOKUP_PARALLELISM: usize = 6;
+/// Jira rate-limits bursts, so look commits up two at a time.
+const COMMIT_LOOKUP_PARALLELISM: usize = 2;
+/// How long today's commit lookups are reused.
+const TODAY_CACHE_SECONDS: i64 = 600;
 
 fn entry(c: Candidate, minutes: u32, comment: String, meeting: bool) -> Entry {
     Entry {
@@ -398,10 +536,25 @@ fn entry(c: Candidate, minutes: u32, comment: String, meeting: bool) -> Entry {
     }
 }
 
+/// Types to fetch: the worklog types plus the meeting issue type, so the meeting
+/// issue is found even when its type is not an ordinary worklog type.
+fn fetched_types(cfg: &WorklogConfig) -> Vec<String> {
+    let mut types = cfg.issue_types.clone();
+    if cfg.meeting.minutes > 0
+        && cfg.meeting.issue.is_none()
+        && let Some(meeting) = cfg.meeting.issue_type.as_deref()
+        && !types
+            .iter()
+            .any(|t| t.trim().eq_ignore_ascii_case(meeting.trim()))
+    {
+        types.push(meeting.trim().to_string());
+    }
+    types
+}
+
 /// Builds the candidate JQL from the template.
 pub fn candidate_jql(cfg: &WorklogConfig, date: &str) -> String {
-    let types = cfg
-        .issue_types
+    let types = fetched_types(cfg)
         .iter()
         .map(|t| format!("\"{}\"", t.trim()))
         .collect::<Vec<_>>()
@@ -429,7 +582,7 @@ async fn jira_candidates(
     if let Some(note) = crate::radar_bridge::incomplete_search(&data) {
         warnings.push(note);
     }
-    Ok(parse_candidates(&data, &cfg.issue_types))
+    Ok(parse_candidates(&data, &fetched_types(cfg)))
 }
 
 /// Keeps issues whose type is one of `issue_types` (case-insensitive).
@@ -611,7 +764,7 @@ pub fn apply_edits(draft: &mut Draft, edits: Vec<EntryEdit>) -> Result<()> {
         .filter(|e| e.status == EntryStatus::Sent)
         .cloned()
         .collect();
-    let mut entries = sent.clone();
+    let mut entries = Vec::new();
     for edit in edits {
         let key = edit.key.trim().to_string();
         if !valid_issue_key(&key) {
@@ -620,7 +773,10 @@ pub fn apply_edits(draft: &mut Draft, edits: Vec<EntryEdit>) -> Result<()> {
         if edit.minutes > 24 * 60 || edit.comment.len() > 4000 {
             bail!("Entry for {key} is too long");
         }
-        if sent.iter().any(|e| e.key == key) {
+        if let Some(entry) = sent.iter().find(|e| e.key == key) {
+            if !entries.iter().any(|e: &Entry| e.key == key) {
+                entries.push(entry.clone());
+            }
             continue;
         }
         if entries.iter().any(|e| e.key == key) {
@@ -638,13 +794,53 @@ pub fn apply_edits(draft: &mut Draft, edits: Vec<EntryEdit>) -> Result<()> {
             parent: previous.and_then(|p| p.parent.clone()),
             parent_summary: previous.and_then(|p| p.parent_summary.clone()),
             meeting: previous.is_some_and(|p| p.meeting),
-            status: EntryStatus::Draft,
-            error: None,
-            note: None,
+            status: previous
+                .filter(|p| p.minutes == edit.minutes && p.comment == edit.comment.trim())
+                .map_or(EntryStatus::Draft, |p| p.status),
+            error: previous
+                .filter(|p| p.minutes == edit.minutes && p.comment == edit.comment.trim())
+                .and_then(|p| p.error.clone()),
+            note: previous
+                .filter(|p| p.minutes == edit.minutes && p.comment == edit.comment.trim())
+                .and_then(|p| p.note.clone()),
         });
     }
-    draft.entries = entries;
+    // Keep sent rows even if the client omitted them. Preserve original positions
+    // for retries, and append genuinely new rows in the supplied order.
+    let mut ordered = Vec::new();
+    for old in &draft.entries {
+        if let Some(index) = entries.iter().position(|e| e.key == old.key) {
+            ordered.push(entries.remove(index));
+        } else if old.status == EntryStatus::Sent {
+            ordered.push(old.clone());
+        }
+    }
+    ordered.extend(entries);
+    draft.entries = ordered;
     Ok(())
+}
+
+const WORKLOG_RATE_RETRIES: u32 = 2;
+const MAX_INLINE_WAIT_SECONDS: u64 = 30;
+const DEFAULT_COOLDOWN_SECONDS: u64 = 60;
+
+/// Only explicit HTTP 429 is retryable, never a timeout or ambiguous 5xx.
+fn rate_wait(error: &str, attempt: u32, now: i64) -> Option<u64> {
+    if !error.contains("HTTP 429") {
+        return None;
+    }
+    if let Some((_, tail)) = error.rsplit_once("[Retry-After: ") {
+        let raw = tail.split(']').next().unwrap_or_default().trim();
+        if let Ok(seconds) = raw.parse::<u64>() {
+            return Some(seconds.max(1));
+        }
+        if let Ok(date) = chrono::DateTime::parse_from_rfc2822(raw) {
+            return Some(date.timestamp().saturating_sub(now).max(1) as u64);
+        }
+        // An unrecognized Retry-After is not permission to retry immediately.
+        return Some(DEFAULT_COOLDOWN_SECONDS);
+    }
+    Some(5 * (1u64 << attempt.min(2)))
 }
 
 /// Sends every unsent entry with minutes, in order, saving after each one.
@@ -654,10 +850,16 @@ pub async fn send(
     store: &Store,
     draft: &mut Draft,
 ) -> Result<()> {
+    let now = chrono::Utc::now().timestamp();
+    if draft.retry_not_before.is_some_and(|t| t > now) {
+        return Ok(());
+    }
+    draft.retry_not_before = None;
     let day = NaiveDate::parse_from_str(&draft.date, "%Y-%m-%d").context("Invalid draft date")?;
     let mut cursor =
         NaiveTime::parse_from_str(&cfg.start, "%H:%M").context("Invalid worklog.start")?;
     let attributes: Vec<(String, String)> = cfg.attributes.clone().into_iter().collect();
+    let mut attempted_previous = false;
     for index in 0..draft.entries.len() {
         let entry = draft.entries[index].clone();
         let start = cursor.format("%H:%M").to_string();
@@ -667,34 +869,60 @@ pub async fn send(
         if entry.status == EntryStatus::Sent || entry.minutes == 0 {
             continue;
         }
-        let result = match cfg.backend {
-            WorklogBackend::Tempo => {
-                let key = format!("[ted:{}:{}]", draft.date, entry.key);
-                bridge
-                    .write(WriteRequest::TempoWorklogAdd {
-                        issue: &entry.key,
-                        date: &draft.date,
-                        start: &start,
-                        minutes: entry.minutes,
-                        comment: &entry.comment,
-                        attributes: &attributes,
-                        idempotency_key: &key,
-                    })
-                    .await
+        if attempted_previous && cfg.backend == WorklogBackend::Tempo {
+            // Each radar invocation includes a read-before-write preflight.
+            // Space submissions instead of bursting multiple requests.
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+        attempted_previous = true;
+        let mut attempt = 0;
+        let mut cooldown = None;
+        let result = loop {
+            let sent = match cfg.backend {
+                WorklogBackend::Tempo => {
+                    let key = format!("[ted:{}:{}]", draft.date, entry.key);
+                    bridge
+                        .write(WriteRequest::TempoWorklogAdd {
+                            issue: &entry.key,
+                            date: &draft.date,
+                            start: &start,
+                            minutes: entry.minutes,
+                            comment: &entry.comment,
+                            attributes: &attributes,
+                            idempotency_key: &key,
+                        })
+                        .await
+                }
+                WorklogBackend::Jira => {
+                    let offset = local_offset(day, &start);
+                    bridge
+                        .write(WriteRequest::JiraWorklogAdd {
+                            issue: &entry.key,
+                            date: &draft.date,
+                            start: &start,
+                            utc_offset: &offset,
+                            minutes: entry.minutes,
+                            comment: &entry.comment,
+                        })
+                        .await
+                }
+            };
+            if cfg.backend == WorklogBackend::Tempo
+                && let Err(error) = &sent
+            {
+                let detail = format!("{error:#}");
+                if let Some(wait) = rate_wait(&detail, attempt, chrono::Utc::now().timestamp()) {
+                    if attempt < WORKLOG_RATE_RETRIES && wait <= MAX_INLINE_WAIT_SECONDS {
+                        // Re-run the full Tempo command with the identical idempotency marker.
+                        // Its fresh search verifies existing worklogs before doing another POST.
+                        attempt += 1;
+                        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                        continue;
+                    }
+                    cooldown = Some(wait.max(DEFAULT_COOLDOWN_SECONDS));
+                }
             }
-            WorklogBackend::Jira => {
-                let offset = local_offset(day, &start);
-                bridge
-                    .write(WriteRequest::JiraWorklogAdd {
-                        issue: &entry.key,
-                        date: &draft.date,
-                        start: &start,
-                        utc_offset: &offset,
-                        minutes: entry.minutes,
-                        comment: &entry.comment,
-                    })
-                    .await
-            }
+            break sent;
         };
         let target = &mut draft.entries[index];
         match result {
@@ -709,8 +937,17 @@ pub async fn send(
                 target.error = Some(format!("{error:#}"));
             }
         }
+        if let Some(wait) = cooldown {
+            let now = chrono::Utc::now().timestamp();
+            draft.retry_not_before =
+                Some(now.saturating_add(i64::try_from(wait).unwrap_or(i64::MAX)));
+            store.save(draft)?;
+            // Stop the entire batch on exhaustion; leave later rows untouched.
+            return Ok(());
+        }
         store.save(draft)?;
     }
+    store.save(draft)?;
     Ok(())
 }
 
@@ -723,6 +960,74 @@ fn local_offset(day: NaiveDate, start: &str) -> String {
     let sign = if seconds < 0 { '-' } else { '+' };
     let seconds = seconds.unsigned_abs();
     format!("{sign}{:02}:{:02}", seconds / 3600, (seconds % 3600) / 60)
+}
+
+/// A worklog already entered in Tempo, shown on the day timeline.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Logged {
+    pub key: String,
+    pub summary: String,
+    /// Minutes since midnight when the entry starts, when Tempo reports a time.
+    pub start_minute: Option<u32>,
+    pub minutes: u32,
+    pub comment: String,
+}
+
+/// Reads the worklogs already entered for `date`. Only Tempo can list them.
+pub async fn logged(
+    bridge: &RadarBridge<'_>,
+    cfg: &WorklogConfig,
+    date: &str,
+) -> Result<Vec<Logged>> {
+    if cfg.backend != WorklogBackend::Tempo {
+        return Ok(Vec::new());
+    }
+    let data = bridge
+        .read(ReadRequest::TempoWorklogs {
+            from: date,
+            to: date,
+        })
+        .await?;
+    Ok(parse_logged(&data))
+}
+
+pub fn parse_logged(data: &serde_json::Value) -> Vec<Logged> {
+    let mut list: Vec<Logged> = data["worklogs"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|log| {
+            let key = log["issue"]["key"]
+                .as_str()
+                .or_else(|| log["key"].as_str())?;
+            let seconds = log["timeSpentSeconds"].as_u64()?;
+            let started = ["started", "dateStarted", "timeStarted"]
+                .iter()
+                .find_map(|field| log[*field].as_str());
+            Some(Logged {
+                key: key.to_string(),
+                summary: log["issue"]["summary"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+                start_minute: started.and_then(start_minute),
+                minutes: seconds.div_ceil(60).min(u64::from(u32::MAX)) as u32,
+                comment: log["comment"].as_str().unwrap_or_default().to_string(),
+            })
+        })
+        .collect();
+    list.sort_by_key(|l| l.start_minute.unwrap_or(u32::MAX));
+    list
+}
+
+/// `2026-12-15T09:30:00.000` / `2026-12-15 09:30:00` / bare `09:30:00` → minutes.
+fn start_minute(text: &str) -> Option<u32> {
+    let time = text.split(['T', ' ']).next_back()?;
+    let mut parts = time.split(':');
+    let hour: u32 = parts.next()?.parse().ok()?;
+    let minute: u32 = parts.next()?.get(..2)?.parse().ok()?;
+    (hour < 24 && minute < 60).then_some(hour * 60 + minute)
 }
 
 #[cfg(test)]
@@ -772,6 +1077,8 @@ mod tests {
             already_logged_minutes: 0,
             warnings: Vec::new(),
             auto_send_attempted: false,
+            retry_not_before: None,
+            auto_rate_retries: 0,
             entries: vec![
                 Entry {
                     key: "A-1".into(),
@@ -863,6 +1170,24 @@ mod tests {
     }
 
     #[test]
+    fn jql_also_fetches_the_meeting_issue_type() {
+        let mut cfg = WorklogConfig {
+            issue_types: vec!["Dev Task".into()],
+            ..WorklogConfig::default()
+        };
+        cfg.meeting.issue_type = Some("Ops Task".into());
+        let jql = candidate_jql(&cfg, "2026-12-15");
+        assert!(jql.contains(r#"issuetype in ("Dev Task", "Ops Task")"#));
+        // Already a worklog type: not added twice (case-insensitive).
+        cfg.meeting.issue_type = Some("dev task".into());
+        assert!(candidate_jql(&cfg, "2026-12-15").contains(r#"issuetype in ("Dev Task")"#));
+        // A fixed meeting issue needs no extra type.
+        cfg.meeting.issue_type = Some("Ops Task".into());
+        cfg.meeting.issue = Some("OPS-1".into());
+        assert!(candidate_jql(&cfg, "2026-12-15").contains(r#"issuetype in ("Dev Task")"#));
+    }
+
+    #[test]
     fn commits_credit_sub_tasks_once_and_parents_spread_to_children() {
         let mut list = vec![
             Candidate {
@@ -898,5 +1223,68 @@ mod tests {
         assert_eq!(fallback(&list, "2026-12-15").len(), 2);
         assert_eq!(format_minutes(90), "1s 30dk");
         assert_eq!(format_minutes(480), "8s");
+    }
+
+    #[test]
+    fn parses_tempo_worklogs_for_the_timeline() {
+        let data = serde_json::json!({"worklogs":[
+            {"issue":{"key":"A-2","summary":"Later"},"timeSpentSeconds":1800,"started":"2026-12-15 13:00:00.000","comment":"x"},
+            {"issue":{"key":"A-1"},"timeSpentSeconds":90,"started":"2026-12-15T09:30:00.000+0300"},
+            {"issue":{"key":"A-3"},"timeSpentSeconds":600},
+            {"timeSpentSeconds":60}
+        ]});
+        let list = parse_logged(&data);
+        let got: Vec<_> = list
+            .iter()
+            .map(|l| (l.key.as_str(), l.start_minute, l.minutes))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("A-1", Some(570), 2),
+                ("A-2", Some(780), 30),
+                ("A-3", None, 10)
+            ]
+        );
+        assert_eq!(list[1].summary, "Later");
+    }
+
+    #[test]
+    fn commit_cache_roundtrips_and_ignores_damaged_files() {
+        let dir = std::env::temp_dir().join(format!("ted-commit-cache-{}", std::process::id()));
+        let cache = Store::new(&dir).commit_cache();
+        assert!(cache.load("2026-12-15").is_empty());
+        let mut lookups = std::collections::HashMap::new();
+        lookups.insert(
+            "A-1".to_string(),
+            CachedLookup {
+                fetched_at: 7,
+                data: serde_json::json!({"commits": []}),
+            },
+        );
+        cache.save("2026-12-15", &lookups).unwrap();
+        assert_eq!(cache.load("2026-12-15")["A-1"].fetched_at, 7);
+        std::fs::write(cache.path("2026-12-16"), "not json").unwrap();
+        assert!(cache.load("2026-12-16").is_empty());
+        assert!(cache.save("nope", &lookups).is_err());
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
+    fn retry_after_respects_seconds_and_http_date_and_never_retries_other_errors() {
+        assert_eq!(
+            rate_wait("Tempo HTTP 429 [Retry-After: 120]", 0, 0),
+            Some(120)
+        );
+        assert_eq!(
+            rate_wait(
+                "Tempo HTTP 429 [Retry-After: Thu, 01 Jan 1970 00:02:00 GMT]",
+                0,
+                0
+            ),
+            Some(120)
+        );
+        assert_eq!(rate_wait("Tempo HTTP 429", 1, 0), Some(10));
+        assert_eq!(rate_wait("Tempo HTTP 500", 0, 0), None);
+        assert_eq!(rate_wait("timeout", 0, 0), None);
     }
 }

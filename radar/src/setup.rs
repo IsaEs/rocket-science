@@ -125,18 +125,48 @@ pub fn run_setup_wizard_at(target: &Path, force: bool) -> Result<PathBuf> {
         }
         let api_url = prompt(&format!("{name} OpenShift API URL"), "")?;
         validate_url("OpenShift", &api_url)?;
-        let token = prompt_secret("OpenShift")?;
         let namespace = prompt(&format!("{name} varsayılan namespace (boş olabilir)"), "")?;
         let account = keyring_account(&profile_name, &format!("openshift-{name}"), &setup_id);
-        store_keyring_secret(&account, &token)?;
-        openshift_clusters.insert(
-            name,
-            json!({
-                "api_url": api_url,
-                "token": format!("KEYRING:{account}"),
-                "default_namespace": if namespace.is_empty() { Value::Null } else { json!(namespace) }
-            }),
-        );
+        let mode = prompt("OpenShift kimlik doğrulama (token / password)", "token")?;
+        let mut endpoint = json!({
+            "api_url": api_url,
+            "default_namespace": if namespace.is_empty() { Value::Null } else { json!(namespace) }
+        });
+        match mode.as_str() {
+            "token" => {
+                let token = prompt_secret("OpenShift")?;
+                store_keyring_secret(&account, &token)?;
+                endpoint["token"] = json!(format!("KEYRING:{account}"));
+            }
+            "password" => {
+                let authorize_url = prompt(
+                    "Güvenilen OpenShift OAuth HTTPS authorize URL (/oauth/authorize)",
+                    "",
+                )?;
+                let username = prompt("OpenShift kullanıcı adı", "")?;
+                let secret =
+                    Zeroizing::new(rpassword::prompt_password("OpenShift parola (gizli): ")?);
+                if secret.is_empty() {
+                    bail!("OpenShift parola boş olamaz");
+                }
+                endpoint["username"] = json!(username);
+                endpoint["openshift_oauth"] = json!({
+                    "authorize_url": authorize_url,
+                    "password_ref": format!("KEYRING:{account}")
+                });
+                // Validate explicit endpoints before writing the credential to the OS keyring.
+                crate::tools::openshift::validate_oauth_urls(
+                    endpoint["api_url"].as_str().unwrap_or_default(),
+                    endpoint["openshift_oauth"]["authorize_url"]
+                        .as_str()
+                        .unwrap_or_default(),
+                    endpoint["username"].as_str().unwrap_or_default(),
+                )?;
+                store_keyring_secret(&account, &secret)?;
+            }
+            _ => bail!("OpenShift kimlik doğrulama modu token veya password olmalı"),
+        }
+        openshift_clusters.insert(name, endpoint);
     }
     if !openshift_clusters.is_empty() {
         let names: Vec<_> = openshift_clusters.keys().cloned().collect();
@@ -353,7 +383,52 @@ fn collect_service_checks(profile: &ProfileConfig) -> Vec<Value> {
             );
         }
     }
+    let mut db_names: Vec<_> = profile.databases.keys().collect();
+    db_names.sort();
+    for name in db_names {
+        checks.push(check_database(name, &profile.databases[name]));
+    }
     checks
+}
+
+/// Ağ yok: yalnızca zorunlu alanları ve parola kaynağını denetler.
+fn check_database(name: &str, db: &crate::config::DatabaseConfig) -> Value {
+    use crate::config::DatabaseKind;
+    let missing: Vec<&str> = match db.kind {
+        DatabaseKind::Postgres => [
+            ("host", db.host.is_none()),
+            ("database", db.database.is_none()),
+            ("username", db.username.is_none()),
+        ],
+        DatabaseKind::Couchbase => [
+            ("url", db.url.is_none()),
+            ("username", db.username.is_none()),
+            ("", false),
+        ],
+    }
+    .into_iter()
+    .filter_map(|(field, absent)| absent.then_some(field))
+    .collect();
+    let kind = match db.kind {
+        DatabaseKind::Postgres => "postgres",
+        DatabaseKind::Couchbase => "couchbase",
+    };
+    let mut check = json!({
+        "service": "database",
+        "instance": name,
+        "kind": kind,
+        "read_only": !db.allow_write,
+    });
+    if !missing.is_empty() {
+        check["status"] = json!("missing_fields");
+        check["error"] = json!(format!("Eksik alan: {}", missing.join(", ")));
+    } else if let Err(e) = db.resolved_password() {
+        check["status"] = json!("missing_token");
+        check["error"] = json!(e.to_string());
+    } else {
+        check["status"] = json!("ready");
+    }
+    check
 }
 
 fn check_service(name: &str, cfg: Option<&ServiceEndpoint>) -> Value {
@@ -368,6 +443,15 @@ fn check_service(name: &str, cfg: Option<&ServiceEndpoint>) -> Value {
         return json!({ "service": name, "status": "missing_username" });
     }
 
+    if name == "openshift" && ep.openshift_oauth.is_some() {
+        return match crate::tools::openshift::validate_oauth_config(ep) {
+            Ok(()) => json!({"service": name, "status": "ready", "auth_mode": "password_oauth"}),
+            Err(_) => {
+                json!({"service": name, "status": "invalid_oauth", "auth_mode": "password_oauth",
+                "error": "OpenShift OAuth HTTPS URL, kullanıcı adı veya parola referansı eksik/geçersiz"})
+            }
+        };
+    }
     let url_res = ep.base_url(name);
     let token_res = ep.resolved_token();
     let token_source = if let Some(var_name) = ep.token.strip_prefix("ENV:") {
@@ -404,6 +488,22 @@ fn check_service(name: &str, cfg: Option<&ServiceEndpoint>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doctor_reports_database_connections_without_network() {
+        let ok: crate::config::DatabaseConfig = serde_json::from_str(
+            r#"{"kind":"postgres","host":"h","database":"d","username":"u","token":"p"}"#,
+        )
+        .unwrap();
+        let check = check_database("main", &ok);
+        assert_eq!(check["status"], "ready");
+        assert_eq!(check["read_only"], true);
+        let bad: crate::config::DatabaseConfig =
+            serde_json::from_str(r#"{"kind":"couchbase","token":"p"}"#).unwrap();
+        let check = check_database("cb", &bad);
+        assert_eq!(check["status"], "missing_fields");
+        assert!(check["error"].as_str().unwrap().contains("url, username"));
+    }
 
     #[test]
     fn init_settings_creates_file_and_respects_force() {

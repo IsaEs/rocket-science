@@ -1,45 +1,110 @@
 name: release
 
-# Builds radar, ted and pist for Windows and publishes them as one GitHub release.
+# Build and validate the exact Windows executables, then create a draft for manual publication.
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag to create, e.g. v2026.12.16
+        description: New tag for a draft release, e.g. v2026.12.16
         required: true
+        type: string
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: draft-release-${{ inputs.tag }}
+  cancel-in-progress: false
 
 jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate source branch and new tag
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo 'Run this workflow on main.' >&2
+            exit 1
+          fi
+          if ! [[ "$TAG" =~ ^v[[:alnum:]][[:alnum:]._-]{0,63}$ ]] || ! git check-ref-format "refs/tags/$TAG"; then
+            echo 'Invalid release tag. Use a new tag such as v2026.12.16.' >&2
+            exit 1
+          fi
+
   radar:
+    needs: validate
     uses: ./.github/workflows/radar.yml
     with:
       release_tag: ${{ inputs.tag }}
   ted:
+    needs: validate
     uses: ./.github/workflows/ted.yml
     with:
       release_tag: ${{ inputs.tag }}
   pist:
+    needs: validate
     uses: ./.github/workflows/pist.yml
     with:
       release_tag: ${{ inputs.tag }}
 
-  publish:
+  smoke:
     needs: [radar, ted, pist]
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '*-windows-x86_64'
+          path: smoke-input
+          merge-multiple: true
+      - name: Check startup and embedded release tag without company configuration
+        shell: pwsh
+        env:
+          TAG: ${{ inputs.tag }}
+        run: ./.github/scripts/smoke-windows-release.ps1 -InputDirectory ./smoke-input -Tag $env:TAG -ManifestPath ./SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smoke-verified-sha256
+          path: SHA256SUMS
+          if-no-files-found: error
+
+  draft:
+    needs: smoke
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: '*-windows-x86_64'
           path: dist
           merge-multiple: true
-      - name: Create release
+      - uses: actions/download-artifact@v4
+        with:
+          name: smoke-verified-sha256
+          path: verification
+      - name: Verify artifact identity and create draft
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ inputs.tag }}
         run: |
-          ls -l dist
-          # Self-update verifies downloads against this file.
-          (cd dist && sha256sum *.exe > SHA256SUMS && cat SHA256SUMS)
-          gh release create "$TAG" dist/*.exe dist/SHA256SUMS --target "$GITHUB_SHA" --title "$TAG" --generate-notes
+          set -euo pipefail
+          cmp <(printf '%s\n' pist.exe radar.exe ted.exe) <(LC_ALL=C ls -1A dist)
+          cmp <(printf '%s\n' pist.exe radar.exe ted.exe) <(awk '{print $2}' verification/SHA256SUMS)
+          cp verification/SHA256SUMS dist/SHA256SUMS
+          (cd dist && sha256sum --strict --check SHA256SUMS)
+          existing=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$TAG" --jq "any(.[]; .ref == \"refs/tags/$TAG\")")
+          if [[ "$existing" != false ]]; then
+            echo 'Refusing to create a release for an existing tag.' >&2
+            exit 1
+          fi
+          gh release create "$TAG" dist/pist.exe dist/radar.exe dist/ted.exe dist/SHA256SUMS \
+            --draft --target "$GITHUB_SHA" --title "$TAG" --generate-notes
+          echo 'Draft only. Review the target SHA and release notes before publishing manually.' >> "$GITHUB_STEP_SUMMARY"

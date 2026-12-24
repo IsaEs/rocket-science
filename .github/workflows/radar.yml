@@ -60,3 +60,34 @@ jobs:
           name: radar-windows-x86_64
           path: radar/dist/radar.exe
           if-no-files-found: error
+
+  macos:
+    # Disabled for now (Ted, 2026-12-18). To re-enable: delete the next line.
+    if: ${{ false }}
+    name: radar (macos-aarch64)
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: radar
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: radar
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Stage binary
+        run: |
+          mkdir -p dist
+          cp target/release/radar dist/radar-macos-aarch64
+          chmod +x dist/radar-macos-aarch64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: radar-macos-aarch64
+          path: radar/dist/radar-macos-aarch64
+          if-no-files-found: error

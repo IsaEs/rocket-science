@@ -2,16 +2,17 @@
 
 [Türkçe](README.md) · [English](README.en.md)
 
-[![radar](https://github.com/IsaEs/rocket-science/actions/workflows/radar.yml/badge.svg)](https://github.com/IsaEs/rocket-science/actions/workflows/radar.yml)
+[![CI](https://github.com/IsaEs/radar/actions/workflows/ci.yml/badge.svg)](https://github.com/IsaEs/radar/actions/workflows/ci.yml)
+[![Release](https://github.com/IsaEs/radar/actions/workflows/release.yml/badge.svg)](https://github.com/IsaEs/radar/actions/workflows/release.yml)
 
-Kurumsal Data Center ortamları (**Jira, Tempo, Confluence, Bitbucket, OpenShift, Graylog, SonarQube, Fortify, Jenkins**) için tek binary olarak çalışan **Rust CLI ve MCP (Model Context Protocol) Sunucusu**.
+Kurumsal Data Center ortamları (**Jira, Tempo, Confluence, Bitbucket, OpenShift, Graylog, SonarQube, Fortify, Jenkins, Postgres, Couchbase**) için tek binary olarak çalışan **Rust CLI ve MCP (Model Context Protocol) Sunucusu**.
 
-**Bölümler:** [Hızlı Başlangıç](#hızlı-başlangıç) · [CLI Kullanım Örnekleri](#cli-kullanım-örnekleri) · [Worklog ve Tempo](#worklog-ve-tempo) · [Canlıya çıkış kapısı](#canlıya-çıkış-kapısı-radar-release-check) · [Yerel cache](#yerel-cache) · [Graylog ve OpenShift bağlantıları](#graylog-ortamları-ve-openshift-clusterları) · [MCP Sunucusu](#mcp-sunucu-modu-radar-mcp) · [Test ve Doğrulama](#test-ve-doğrulama)
+**Bölümler:** [Hızlı Başlangıç](#hızlı-başlangıç) · [CLI Kullanım Örnekleri](#cli-kullanım-örnekleri) · [Veritabanı](#veritabanı-radar-db) · [Worklog ve Tempo](#worklog-ve-tempo) · [Canlıya çıkış kapısı](#canlıya-çıkış-kapısı-radar-release-check) · [Yerel cache](#yerel-cache) · [Graylog ve OpenShift bağlantıları](#graylog-ortamları-ve-openshift-clusterları) · [MCP Sunucusu](#mcp-sunucu-modu-radar-mcp) · [Test ve Doğrulama](#test-ve-doğrulama)
 
 ## Hızlı Başlangıç
 
 1. `radar init` (veya `~/.radar/settings.json` için `radar init --global`) ile yapılandırma şablonunu oluşturup kurum içi URL'lerinizi girin.
-2. Token değerlerini ortam değişkeni (`RADAR_JIRA_TOKEN`, `RADAR_CONFLUENCE_TOKEN`, `RADAR_BB_TOKEN`, `RADAR_OCP_TOKEN`, `RADAR_GRAYLOG_TOKEN`, `RADAR_SONAR_TOKEN`, `RADAR_FORTIFY_TOKEN`, `RADAR_JENKINS_TOKEN`) olarak tanımlayın.
+2. Token değerlerini ortam değişkeni (`RADAR_JIRA_TOKEN`, `RADAR_CONFLUENCE_TOKEN`, `RADAR_BB_TOKEN`, `RADAR_OCP_TOKEN`, `RADAR_GRAYLOG_TOKEN`, `RADAR_SONAR_TOKEN`, `RADAR_FORTIFY_TOKEN`, `RADAR_JENKINS_TOKEN`) olarak tanımlayın. Veritabanı parolaları da aynı şekilde `ENV:` veya `KEYRING:` ile verilir (ör. `RADAR_DB_ORDERS`); bkz. [Veritabanı](#veritabanı-radar-db).
 3. Kurulumu doğrulayın, derleyin ve çalıştırın:
 
 ```bash
@@ -20,7 +21,7 @@ cargo build --release
 ./target/release/radar --help
 ```
 
-> Windows'ta derlendiğinde veya GitHub Actions `radar` workflow'u çalıştırıldığında çıktı tek dosya (`radar.exe`) olarak üretilir.
+> Windows'ta derlendiğinde veya GitHub Actions `Release` workflow'u çalıştırıldığında çıktı tek dosya (`radar.exe`) olarak üretilir.
 
 Linux ve Windows derlemeleri varsayılan olarak `mimalloc` kullanır. Sistem
 allocator'ına dönmek için `cargo build --release --no-default-features`
@@ -73,6 +74,7 @@ radar jira create -p PROJ -s "Yeni görev" --issue-type Story --fields '{"custom
 radar jira update PROJ-123 --fields-file alanlar.json --dry-run
 radar jira worklogs PROJ-123 --from 2026-12-15 --to 2026-12-15
 radar jira commits PROJ-123 --from 2026-12-15 --to 2026-12-15   # Jira development panelindeki Bitbucket commit'leri
+radar jira prs PROJ-123   # Jira development panelindeki PR'lar (açık, merge edilmiş, reddedilmiş)
 radar jira worklog-add PROJ-123 --date 2026-12-15 --start 09:30 --utc-offset +03:00 --time 1h30m --comment "Analiz" --dry-run
 
 # Tempo Timesheets (Jira bağlantısı ve token'ı kullanılır)
@@ -90,11 +92,25 @@ radar confluence create-page --space OPS --title "Runbook" --content '<p>İçeri
 radar confluence update-page 4242 --content '<p>Güncel içerik</p>'
 radar confluence update-page 4242 --storage-file page.xml
 
+# Confluence yerel aynası (markdown; ajanlar dosyayla çalışır)
+radar confluence pull 4242 --mirror ~/confluence-mirror      # sayfa + alt ağaç
+radar confluence sync --mirror ~/confluence-mirror           # tüm kaynakları yenile; taşınanı izler, sileneni _stale/ altına alır
+radar confluence status --mirror ~/confluence-mirror --remote
+radar confluence find "timeout" --mirror ~/confluence-mirror
+radar confluence push 4242 --mirror ~/confluence-mirror --dry-run
+radar confluence push 4242 --mirror ~/confluence-mirror      # sürüm kontrollü gönderim
+radar confluence migrate --mirror ~/confluence-mirror        # eski biçimdeki aynayı taşı (--apply ile uygula)
+radar confluence graph build --mirror ~/confluence-mirror
+radar confluence graph neighbors 4242 --depth 2 --mirror ~/confluence-mirror
+radar confluence wiki init --mirror ~/confluence-mirror      # _wiki iskeleti + ajan kuralları
+radar confluence wiki lint --mirror ~/confluence-mirror      # kaynak/sürüm/bağlantı denetimi
+
 # Bitbucket Data Center
 radar bb prs --project CORE --repo payment-service --state OPEN
 radar bb dashboard-prs --role reviewer
 radar bb commits --project CORE --repo payment-service --ref main --limit 25
 radar bb branches --project CORE --repo payment-service --filter feature
+radar bb branches --project CORE --repo payment-service --filter release --order-by modification   # en son değişen önce
 radar bb diff --project CORE --repo payment-service --pr 7 --path src/main.rs --context-lines 15 --format compact
 radar bb view-pr --project CORE --repo payment-service --pr 7
 radar bb pr-comments --project CORE --repo payment-service --pr 7
@@ -119,6 +135,11 @@ radar graylog search --query "level:ERROR" --from 2026-12-08T00:00:00.000Z --to 
 radar graylog search --query "level:ERROR" --stream-id stream-id
 radar graylog search --graylog-environment test --query "level:ERROR"
 radar graylog streams
+radar bb browse -p PROJ -r repo src/main --ref release/1.0
+radar bb raw -p PROJ -r repo pom.xml --ref release/1.0
+radar bb search "FooService" -p PROJ
+radar graylog exceptions --since 1h --min-level error --top 20 --grep timeout
+radar oc exceptions orders-api billing-api -n my-ns --tail 500 --top 10
 radar sonar status --project payment-service
 radar sonar status --project payment-service --branch release/2027-01
 radar fortify issues --project 88 --severity critical_high
@@ -127,6 +148,11 @@ radar fortify issues --project 88 --severity critical_high
 radar jenkins job --job team/payment-service
 radar jenkins build --job team/payment-service/main
 radar jenkins log --job team/payment-service/main --build lastFailedBuild --lines 200
+
+# Veritabanı (settings.json: databases; varsayılan salt okunur)
+radar db list
+radar db query "select id, name from users limit 10"
+radar db --db sessions query "SELECT * FROM `app` LIMIT 5"
 
 # Çapraz Sistem Korelasyonu (tokio::join! ile paralel)
 radar diagnose PROJ-123 --project CORE --repo payment-service --sonar-project payment-service --json
@@ -157,6 +183,32 @@ issue tipinin oluşturma ekranına göre eksik zorunlu alanları
 (`missing_required`) ve ekranda olmayan alanları (`unknown_fields`) listeler;
 update'te issue'nun editmeta'sına göre düzenlenemeyen alanları listeler. Boş
 açıklama ve etiket artık gönderilmez.
+
+## Veritabanı (`radar db`)
+
+Postgres ve Couchbase için **varsayılan salt okunur** sorgu. `settings.json` profilinde adlandırılmış bağlantılar tanımlanır:
+
+```json
+"databases": {
+  "orders": { "kind": "postgres", "host": "db.company.local", "port": 5432, "database": "orders",
+              "username": "readonly_user", "token": "ENV:RADAR_DB_ORDERS", "tls": "prefer" },
+  "sessions": { "kind": "couchbase", "url": "https://cb.company.local:18093",
+                "username": "readonly_user", "token": "ENV:RADAR_CB_PASSWORD" }
+},
+"default_database": "orders"
+```
+
+```bash
+radar db list                                   # ağ yok, parola yok
+radar db query "select id, name from users limit 10"
+radar --profile test db --db sessions query "SELECT * FROM `app` LIMIT 5"
+```
+
+- Postgres: tek SQL ifadesi; salt okunur işlemde (`BEGIN READ ONLY`) yalnızca SELECT/WITH/VALUES/TABLE/EXPLAIN/SHOW. Satır sınırı gerçek bir cursor ile uygulanır. Değerler metin olarak (string) döner. `tls`: `prefer` (varsayılan), `require`, `disable`; `network.accept_invalid_certs` TLS doğrulamasını da kapatır.
+- Couchbase: Query servisine (8093/18093) HTTP ile bağlanır, ek istemci kütüphanesi yoktur. Okuma `GET /query/service` ile yapılır; Couchbase bunu salt okunur zorlar.
+- `max_rows` (varsayılan 1000) ve `timeout_seconds` (varsayılan 30) bağlantı başına ayarlanır; `--limit` bunu aşamaz.
+- **Yazma kapalıdır.** Açmak için bağlantıya `"allow_write": true` ekleyin ve `radar db exec "..."` (MCP: `db_execute`) kullanın. Ayar yalnızca `settings.json` içinden açılır; MCP üzerinden bir ajan açamaz.
+- Asıl güvence veritabanında **yalnızca okuma yetkisi olan bir kullanıcıdır**; radar'ın kontrolü ikinci katmandır. Sorgu sonuçları canlı veri içerir ve MCP ile bir AI'ya gidebilir.
 
 ## Trace (`radar trace`)
 
@@ -224,6 +276,7 @@ radar payload get mesaj.txt 'Error/Code'   # alan çek; Offer[3]/Price, **/Code,
 radar payload get mesaj.txt 'Offer' --offset 20 --limit 20   # sayfa sayfa
 ```
 
+- MCP'de aynı akış: `graylog_payloads` arar, birleştirir, mesajı `~/.radar/payloads` altında 24 saat saklar ve yalnız tutamaç + harita döner; içerik `payload_get {handle, path}` ile alınır (`payload store` / `@tutamaç` CLI karşılığı).
 - Yollar 0'dan indekslenir; bulunamazsa en yakın adlar önerilir.
 - Kart numarası (Luhn) ve `passport`, `surname`, `email` gibi alan adları varsayılan maskelenir (`--no-mask`, `--mask-keys`, ayarda `mask_keys`).
 - Parça birleştirme ayarı profilde `graylog_chunks` altındadır (`chunk_field`, `chunk_key`, `message_fields`); bayraklarla ezilir. Eksik parça numaraları uyarı olarak yazılır.
@@ -292,11 +345,56 @@ Birden fazla bağlantı için varsayılan veya açık seçim gereklidir; bilinme
 üretir. `--graylog-environment` ve `--cluster` seçimi varsayılanları geçersiz kılar;
 `doctor` tüm bağlantıları ayrı ayrı denetler.
 
+### OpenShift kullanıcı adı / parola (otomatik token yenileme)
+
+Statik token seçeneği değişmedi. OpenShift OAuth sunucusunun HTTP Basic challenge
+desteklediği cluster'larda `radar setup` içinde OpenShift için `password` seçilerek
+kullanıcı adı ve parola girilebilir. Parola gizli terminal girdisiyle işletim sisteminin
+kimlik bilgisi kasasında tutulur. Mevcut ayarı manuel düzenlerken örnek:
+
+```json
+{
+  "api_url": "https://api.example.invalid:6443",
+  "username": "my.user",
+  "default_namespace": "team",
+  "openshift_oauth": {
+    "authorize_url": "https://oauth.example.invalid/oauth/authorize",
+    "password_ref": "ENV:RADAR_OCP_PASSWORD"
+  }
+}
+```
+
+`openshift_oauth` kullanılırsa eski `token` alanı kaldırılmalı. Parola yalnızca
+`ENV:` veya sihirbazın ürettiği `KEYRING:` referansından alınır; doğrudan
+settings.json'a, komut satırına veya hata çıktısına yazılmaz. OAuth URL'sini
+cluster yöneticisinden doğrulayın: API ve OAuth bağlantılarında HTTPS sertifika
+kontrolü zorunludur; `accept_invalid_certs` bu modda uygulanmaz. Yönlendirmeler
+izlenmez. Etkileşimli SSO/MFA gerektiren kimlik sağlayıcıları bu modla çalışmaz;
+bu durumlarda statik token seçeneği kullanılmalıdır.
+
+İlk girişte OpenShift OAuth sunucusundan token alınır; token, profil/cluster API
+adresi/OAuth adresi/kullanıcı/parola referansına göre işletim sistemi kimlik
+bilgisi kasasında saklanır (Windows dahil). Aynı token sonraki CLI çağrılarında,
+TED ekranında ve eşzamanlı isteklerde tekrar kullanılır. API 401 döndürürse
+okuma isteği için yeni token alınıp bir kez tekrar denenir; 403 için parola
+yenilemesi yoktur. Yazma istekleri otomatik tekrar gönderilmez. Başarısız
+kimlik doğrulama sonrasında 90 saniye bekleme uygulanır; keyring erişilemezse
+işlem güvenli biçimde hata verir. Yerel doctor bağlantı ayarını kontrol eder,
+gerçek OAuth girişini veya rol yetkilerini doğrulamaz. Kurumun parola/SSO ve
+otomasyon politikalarına uyulmalıdır.
+
+Resmi OpenShift referansı:
+[Understanding authentication](https://docs.redhat.com/en/documentation/openshift_container_platform/4.15/html/authentication_and_authorization/understanding-authentication).
+
 MCP'de `graylog_search` / `graylog_streams` için `graylog_environment`, `oc_*` araçları için `cluster`,
 `radar_diagnose` ve `radar_service_health` için her iki alan kullanılabilir. MCP
 sunucusu bu seçimlerle başlatılırsa (`radar mcp --cluster test
 --graylog-environment test`) bunlar varsayılan olur; araç parametreleri onları geçersiz
 kılar.
+
+## Hata günlüğü
+
+Başarısız komutlar ve panikler radar, ted ve pist için ortak bir klasöre yazılır: `~/.ted-tools/logs/<araç>-YYYY-MM-DD.jsonl` (`TED_TOOLS_LOG_DIR` ile değişir). Her satır bir JSON nesnesidir: `time`, `tool`, `version`, `kind`, `command`, `error` (hata zinciri). Token, parola, Authorization/Cookie değerleri ve URL içindeki kullanıcı:parola yazılmadan önce `***` ile maskelenir. 7 günden eski dosyalar silinir. Paylaşmak için `ted support bundle` hepsini tek zip yapar (ted Ayarlar ekranındaki "Destek paketi oluştur" düğmesi de aynısını yapar).
 
 ## Güncelleme (`radar update`)
 
@@ -319,7 +417,13 @@ yanındaki radar'ı kendisi de günceller.
 
 ## MCP Sunucu Modu (`radar mcp`)
 
-`radar mcp` komutu STDIO üzerinden JSON-RPC 2.0 tabanlı Model Context Protocol sunucusu başlatır ve 56 aracı (`jira_*`, `tempo_*`, `confluence_*`, `bitbucket_*`, `oc_*`, `graylog_search`, `graylog_streams`, `graylog_payloads`, `payload_outline`, `payload_get`, `sonar_status`, `fortify_issues`, `jenkins_job`, `jenkins_build`, `jenkins_log`, `radar_diagnose`, `radar_service_health`, `radar_release_check`, `radar_trace`, `radar_live_versions`) dışarı açar.
+Claude gibi MCP istemcilerinin varsayılan çalışma dizinini değiştirmesinden
+bağımsız olmak için `radar mcp --cwd "C:/work/tools"` kullanılabilir. Mevcut
+mutlak dizinde `settings.json` aranır, yoksa Radar her zamanki kullanıcı
+ayarına düşer. Bu seçenek sunucu başlangıcında çalışma dizinini sabitler;
+verilmezse eski davranış korunur.
+
+`radar mcp` komutu STDIO üzerinden JSON-RPC 2.0 tabanlı Model Context Protocol sunucusu başlatır ve 59 aracı (`jira_*`, `tempo_*`, `confluence_*`, `bitbucket_*`, `oc_*`, `graylog_search`, `graylog_streams`, `graylog_payloads`, `payload_outline`, `payload_get`, `sonar_status`, `fortify_issues`, `jenkins_job`, `jenkins_build`, `jenkins_log`, `radar_diagnose`, `radar_service_health`, `radar_release_check`, `radar_trace`, `radar_live_versions`, `db_list`, `db_query`, `db_execute`) dışarı açar.
 
 Commit ve branch listeleme sayfalıdır; `--start` ve `--limit` ile sonraki
 sayfalar alınır. Yanıtta Bitbucket `values` ve sayfalama alanları korunur;

@@ -526,6 +526,7 @@ mod tests {
             api_url: None,
             token: zeroize::Zeroizing::new("tok".to_string()),
             default_namespace: None,
+            openshift_oauth: None,
             allow_process_environment: None,
             username: None,
         })
@@ -548,6 +549,8 @@ mod tests {
             jenkins: None,
             release_gate: ReleaseGateConfig::default(),
             graylog_chunks: Default::default(),
+            databases: Default::default(),
+            default_database: None,
         }
     }
 

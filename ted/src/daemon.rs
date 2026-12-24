@@ -4,11 +4,15 @@
 
 use crate::config::TedConfig;
 use crate::radar_bridge::{RadarBridge, ReadRequest, WriteRequest};
-use crate::{compare, issues, prs, trace, worklog};
+use crate::read_cache::ReadCache;
+use crate::{
+    analyzer, compare, deploy, issues, jenkins, pr_gate, prs, releases, review_task, sessions,
+    trace, triage, work, worklog,
+};
 use anyhow::{Context, Result};
 use axum::{
     Json, Router,
-    extract::{Path as UrlPath, Request, State},
+    extract::{Path as UrlPath, Query, Request, State},
     http::{HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -34,10 +38,14 @@ const RETRY_AFTER: Duration = Duration::from_secs(600);
 
 pub struct App {
     config: TedConfig,
+    config_path: PathBuf,
     /// Directory from which radar resolves its settings.
     radar_cwd: PathBuf,
     store: worklog::Store,
+    session_store: sessions::Store,
+    work_store: work::Store,
     token: String,
+    runtime_id: String,
     port: u16,
     /// Serializes prepare/edit/send so two requests never race on one draft.
     worklog_lock: Mutex<()>,
@@ -49,26 +57,79 @@ pub struct App {
     /// Serializes git actions and config writes.
     git_lock: Mutex<()>,
     drafts: prs::DraftStore,
+    review_tasks: review_task::Store,
+    launcher: Arc<crate::agent_run::Launcher>,
+    gate_store: pr_gate::Store,
+    /// Serializes PR gate runs (timer and "run now").
+    gate_lock: Mutex<()>,
+    gate_error: Mutex<Option<String>>,
+    deploy_store: deploy::Store,
+    /// Serializes deploy checks and deploys, so one task is never deployed twice.
+    deploy_lock: Mutex<()>,
+    jenkins_store: jenkins::Store,
+    /// Serializes Jenkins checks so events are never reported twice.
+    jenkins_lock: Mutex<()>,
     /// Signalled after a self-update replaced ted.exe; the server stops and restarts.
     restart: tokio::sync::Notify,
+    /// Ordinary config saves restart only the owned HTTP service, not native PTYs.
+    reload: tokio::sync::Notify,
+    pending_config: Arc<Mutex<Option<TedConfig>>>,
+    /// Radar reads shown in the UI (lists, details); see `[daemon] cache_seconds`.
+    cache: ReadCache,
+    state_dir: PathBuf,
+    analyzer_reports: analyzer::ReportStore,
+    analyzer_queries: analyzer::QueryStore,
+    analyzer_jobs: std::sync::Mutex<AnalyzerJobs>,
 }
 
-/// Switches the user can flip in the UI; defaults come from `[worklog]`.
+/// Running and finished Graylog analyzer scans; only the newest few are kept.
+#[derive(Default)]
+struct AnalyzerJobs {
+    next: u64,
+    jobs: Vec<(String, Arc<AnalyzerJob>)>,
+}
+
+struct AnalyzerJob {
+    cancel: std::sync::atomic::AtomicBool,
+    state: std::sync::Mutex<AnalyzerJobState>,
+}
+
+#[derive(Default)]
+struct AnalyzerJobState {
+    progress: analyzer::Progress,
+    result: Option<std::result::Result<Arc<analyzer::RunResult>, String>>,
+}
+
+/// Switches the user can flip in the UI; defaults come from `[worklog]` and `[pr_gate]`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Settings {
     pub auto_send: bool,
     pub notify: bool,
+    /// Automatic PR approval; missing in older settings files.
+    #[serde(default)]
+    pub pr_gate: Option<bool>,
+    /// Automatic deploy; unset follows `[deploy] auto`.
+    #[serde(default)]
+    pub auto_deploy: Option<bool>,
 }
 
 impl Settings {
-    fn load(path: &std::path::Path, cfg: &crate::config::WorklogConfig) -> Self {
-        std::fs::read_to_string(path)
+    fn load(path: &std::path::Path, cfg: &TedConfig) -> Self {
+        let mut settings = std::fs::read_to_string(path)
             .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
+            .and_then(|text| serde_json::from_str::<Self>(&text).ok())
             .unwrap_or(Self {
-                auto_send: cfg.auto_send,
-                notify: cfg.notify,
-            })
+                auto_send: cfg.worklog.auto_send,
+                notify: cfg.worklog.notify,
+                pr_gate: None,
+                auto_deploy: None,
+            });
+        settings.pr_gate.get_or_insert(cfg.pr_gate.enabled);
+        settings
+    }
+
+    fn pr_gate(&self) -> bool {
+        self.pr_gate.unwrap_or(false)
     }
 }
 
@@ -78,8 +139,11 @@ struct SchedulerState {
     last_error: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct Options {
     pub config: TedConfig,
+    /// The ted.toml this daemon was started from (edited by the settings screen).
+    pub config_path: PathBuf,
     pub radar_cwd: PathBuf,
     pub state_dir: PathBuf,
     /// Open the tokenised UI address in the default browser after start.
@@ -95,6 +159,8 @@ pub enum Exit {
     Stopped,
     /// ted.exe was replaced by a self-update; start the new one.
     Restart,
+    /// Rebuild the same-origin daemon with validated settings; keep the desktop alive.
+    Reload,
 }
 
 /// The token in a previous daemon.url, if it looks like one this daemon created.
@@ -107,7 +173,7 @@ fn previous_token(url_file: &std::path::Path) -> Option<String> {
 /// Best effort; the address is printed and written to daemon.url anyway.
 fn open_in_browser(url: &str) {
     #[cfg(windows)]
-    let result = std::process::Command::new("rundll32")
+    let result = crate::background_process::command("rundll32")
         .args(["url.dll,FileProtocolHandler", url])
         .spawn();
     #[cfg(target_os = "macos")]
@@ -130,42 +196,183 @@ fn random_token() -> Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// The address of a TED daemon already serving on `port`, if the port is taken by one:
+/// the saved daemon.url must point at it and the UI page must answer.
+async fn running_daemon(url_file: &std::path::Path, port: u16) -> Option<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let url = std::fs::read_to_string(url_file).ok()?.trim().to_string();
+    previous_token(url_file)?;
+    if !url.starts_with(&format!("http://127.0.0.1:{port}/")) {
+        return None;
+    }
+    let probe = async {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .ok()?;
+        stream
+            .write_all(
+                format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .ok()?;
+        let mut head = [0u8; 12];
+        stream.read_exact(&mut head).await.ok()?;
+        head.starts_with(b"HTTP/1.1 200").then_some(())
+    };
+    tokio::time::timeout(Duration::from_secs(2), probe)
+        .await
+        .ok()
+        .flatten()?;
+    Some(url)
+}
+
 pub async fn run(options: Options) -> Result<Exit> {
-    let port = options.config.daemon.port;
-    let settings_path = options.state_dir.join("settings.json");
+    run_loop(options, None, None).await
+}
+
+/// Owned desktop server: report readiness once, keep the same native window on a config reload,
+/// and stop when the desktop explicitly exits.
+pub async fn run_desktop(
+    options: Options,
+    ready: std::sync::mpsc::Sender<String>,
+    stop: tokio::sync::oneshot::Receiver<()>,
+) -> Result<Exit> {
+    run_loop(options, Some(ready), Some(stop)).await
+}
+
+async fn run_loop(
+    mut options: Options,
+    mut ready: Option<std::sync::mpsc::Sender<String>>,
+    stop: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> Result<Exit> {
     let url_file = options.state_dir.join("daemon.url");
-    let token = match options
+    let token = options
         .keep_session
         .then(|| previous_token(&url_file))
         .flatten()
-    {
-        Some(token) => token,
-        None => random_token()?,
+        .map_or_else(random_token, Ok)?;
+    let stop = stop.map(|receiver| Arc::new(Mutex::new(receiver)));
+    let launcher = Arc::new(crate::agent_run::Launcher::new(&options.state_dir));
+    let pending_config = Arc::new(Mutex::new(None));
+    loop {
+        let exit = run_inner(
+            options.clone(),
+            ready.take(),
+            stop.clone(),
+            token.clone(),
+            Arc::clone(&launcher),
+            Arc::clone(&pending_config),
+        )
+        .await?;
+        if exit != Exit::Reload {
+            return Ok(exit);
+        }
+        options.config = pending_config
+            .lock()
+            .await
+            .take()
+            .context("Missing validated reload config")?;
+        // Origin, token, filesystem state and live launcher handles stay the same.
+        options.keep_session = true;
+        options.open_browser = false;
+    }
+}
+
+async fn run_inner(
+    options: Options,
+    ready: Option<std::sync::mpsc::Sender<String>>,
+    stop: Option<Arc<Mutex<tokio::sync::oneshot::Receiver<()>>>>,
+    token: String,
+    launcher: Arc<crate::agent_run::Launcher>,
+    pending_config: Arc<Mutex<Option<TedConfig>>>,
+) -> Result<Exit> {
+    let port = options.config.daemon.port;
+    let settings_path = options.state_dir.join("settings.json");
+    let url_file = options.state_dir.join("daemon.url");
+    // Keep the first successful bind. A throwaway async listener followed
+    // by a second bind can leave the Windows networking driver with lingering
+    // socket registrations and needlessly races another process for the port.
+    let initial_listener = if !options.keep_session {
+        match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(listener) => Some(listener),
+            Err(_) => {
+                if let Some(url) = running_daemon(&url_file, port).await {
+                    if ready.is_some() {
+                        anyhow::bail!(
+                            "TED daemon is already running. Stop the separately started daemon before launching the desktop."
+                        );
+                    }
+                    println!("TED daemon is already running: {url}");
+                    if options.open_browser {
+                        open_in_browser(&url);
+                    }
+                    println!("To restart it (e.g. after an update), stop that ted process first.");
+                    return Ok(Exit::Stopped);
+                }
+                None
+            }
+        }
+    } else {
+        None
     };
-    let settings = Settings::load(&settings_path, &options.config.worklog);
+    let settings = Settings::load(&settings_path, &options.config);
+    let cache_ttl = Duration::from_secs(options.config.daemon.cache_seconds);
     let app = Arc::new(App {
         settings: Mutex::new(settings),
         settings_path,
         store: worklog::Store::new(&options.state_dir),
+        session_store: sessions::Store::new(&options.state_dir),
+        work_store: work::Store::new(&options.state_dir),
         compare_cache: compare::Cache::default(),
         compare_store: compare::store::Store::new(&options.state_dir),
         git_lock: Mutex::new(()),
         drafts: prs::DraftStore::new(&options.state_dir),
+        review_tasks: review_task::Store::new(&options.state_dir),
+        launcher,
+        gate_store: pr_gate::Store::new(&options.state_dir),
+        gate_lock: Mutex::new(()),
+        gate_error: Mutex::new(None),
+        deploy_store: deploy::Store::new(&options.state_dir),
+        deploy_lock: Mutex::new(()),
+        jenkins_store: jenkins::Store::new(&options.state_dir),
+        jenkins_lock: Mutex::new(()),
         config: options.config,
+        config_path: options.config_path,
         radar_cwd: options.radar_cwd,
         token,
+        runtime_id: random_token()?,
         port,
         worklog_lock: Mutex::new(()),
         scheduler: Mutex::new(SchedulerState::default()),
         restart: tokio::sync::Notify::new(),
+        reload: tokio::sync::Notify::new(),
+        pending_config,
+        cache: ReadCache::new(cache_ttl),
+        state_dir: options.state_dir.clone(),
+        analyzer_reports: analyzer::ReportStore::new(&options.state_dir),
+        analyzer_queries: analyzer::QueryStore::new(&options.state_dir),
+        analyzer_jobs: std::sync::Mutex::new(AnalyzerJobs::default()),
     });
-    let listener = bind(port).await?;
+    app.launcher.recover();
+    let listener = match initial_listener {
+        Some(listener) => listener,
+        None => bind(port).await?,
+    };
     let url = format!("http://127.0.0.1:{port}/#token={}", app.token);
     std::fs::create_dir_all(&options.state_dir).ok();
     if let Err(error) = std::fs::write(&url_file, &url) {
         eprintln!("Cannot write {}: {error}", url_file.display());
     }
-    println!("TED daemon: {url}");
+    if let Some(ready) = ready {
+        // A failed send means the desktop could not start; never leave an orphan server.
+        ready
+            .send(url.clone())
+            .map_err(|_| anyhow::anyhow!("Desktop startup cancelled"))?;
+        println!("TED desktop daemon ready on 127.0.0.1:{port}");
+    } else {
+        println!("TED daemon: {url}");
+    }
     if options.open_browser {
         open_in_browser(&url);
     }
@@ -181,32 +388,71 @@ pub async fn run(options: Options) -> Result<Exit> {
         );
     }
 
-    tokio::spawn(scheduler(Arc::clone(&app)));
-    if app.config.update.enabled && crate::selfupdate::current_tag().is_some() {
-        tokio::spawn(updater(Arc::clone(&app)));
+    let mut background = vec![tokio::spawn(scheduler(Arc::clone(&app)))];
+    // Günüm is local-first. Avoid speculative Jira/PR/live/git reads at startup;
+    // explicitly enabled scheduler/PR/deploy/Jenkins tasks retain their behavior.
+    if app.config.pr_gate.has_auto_rules() {
+        println!(
+            "PR auto-approve checks every {} min while it is on in the UI (now {}).",
+            app.config.pr_gate.interval_minutes,
+            if settings.pr_gate() { "on" } else { "off" }
+        );
+        background.push(tokio::spawn(gate_loop(Arc::clone(&app))));
     }
-    let restart = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if app.config.deploy.enabled {
+        background.push(tokio::spawn(deployer(Arc::clone(&app))));
+    }
+    if app.config.jenkins.enabled && app.config.jenkins.auto_poll {
+        println!(
+            "Jenkins is watched read-only every {} s ({} job entries).",
+            app.config.jenkins.interval_seconds,
+            app.config.jenkins.jobs.len()
+        );
+        background.push(tokio::spawn(jenkins_watcher(Arc::clone(&app))));
+    }
+    if app.config.update.enabled && crate::selfupdate::current_tag().is_some() {
+        background.push(tokio::spawn(updater(Arc::clone(&app))));
+    }
+    let exit = Arc::new(std::sync::Mutex::new(Exit::Stopped));
     let shutdown = {
         let app = Arc::clone(&app);
-        let restart = Arc::clone(&restart);
+        let exit = Arc::clone(&exit);
         async move {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {}
+                _ = async {
+                    match stop {
+                        Some(rx) => { let _ = (&mut *rx.lock().await).await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {}
                 () = app.restart.notified() => {
-                    restart.store(true, std::sync::atomic::Ordering::SeqCst);
+                    *exit.lock().unwrap() = Exit::Restart;
+                }
+                () = app.reload.notified() => {
+                    // Let background mutations reach their persisted result before
+                    // cancelling periodic tasks and replacing the settings snapshot.
+                    let _worklog = app.worklog_lock.lock().await;
+                    let _git = app.git_lock.lock().await;
+                    let _gate = app.gate_lock.lock().await;
+                    let _deploy = app.deploy_lock.lock().await;
+                    *exit.lock().unwrap() = Exit::Reload;
                 }
             }
         }
     };
-    axum::serve(listener, router(Arc::clone(&app)))
+    let served = axum::serve(listener, router(Arc::clone(&app)))
         .with_graceful_shutdown(shutdown)
-        .await
-        .context("Daemon server failed")?;
-    Ok(if restart.load(std::sync::atomic::Ordering::SeqCst) {
-        Exit::Restart
-    } else {
-        Exit::Stopped
-    })
+        .await;
+    for task in &background {
+        task.abort();
+    }
+    for task in background {
+        let _ = task.await;
+    }
+    served.context("Daemon server failed")?;
+    let result = *exit.lock().unwrap();
+    Ok(result)
 }
 
 /// After a self-update restart the old process may still hold the port for a moment.
@@ -274,38 +520,121 @@ pub fn router(app: Arc<App>) -> Router {
     let api = Router::new()
         .route("/status", get(status))
         .route("/issues", get(list_issues))
+        .route("/morning", get(morning_status))
+        .route("/workspace", post(workspace_action))
         .route("/issues/{key}", get(issue_detail))
+        .route("/issues/{key}/dev", get(issue_dev))
+        .route("/work/{key}", get(get_work))
+        .route("/work/{key}/packages/{id}", post(set_work_package))
+        .route("/work/{key}/notes", post(add_work_note))
         .route("/worklog/{date}", get(get_draft).put(save_draft))
+        .route("/worklog/{date}/logged", get(logged_worklogs))
         .route("/worklog/{date}/prepare", post(prepare_draft))
         .route("/worklog/{date}/send", post(send_draft))
+        .route("/sessions/{date}", get(list_sessions).post(add_session))
+        .route(
+            "/sessions/{date}/{id}",
+            axum::routing::delete(remove_session),
+        )
+        .route("/sessions/{date}/{id}/apply", post(apply_session))
         .route("/settings", get(get_settings).put(put_settings))
+        .route("/config", get(get_config).put(put_config))
+        .route("/doctor", get(local_doctor))
+        .route("/doctor/connections", post(doctor_connections))
+        .route("/config/validate", post(validate_config))
+        .route("/config/fields", post(config_fields))
+        .route("/config/apply", post(config_apply))
+        .route(
+            "/config/claude-mcp",
+            get(claude_mcp_preview).post(claude_mcp_apply),
+        )
+        .route("/support/bundle", post(support_bundle))
+        .route("/deploy", get(deploy_state))
+        .route("/deploy/refresh", post(deploy_refresh))
+        .route("/deploy/{env}/{key}", post(deploy_now))
+        .route("/jenkins", get(jenkins_state))
+        .route("/jenkins/refresh", post(jenkins_refresh))
+        .route("/jenkins/log", get(jenkins_log))
         .route("/live", get(list_live))
         .route("/live/{service}", put(set_live))
+        .route(
+            "/releases/check",
+            get(last_release_check).post(check_releases),
+        )
+        .route("/triage", get(triage_state))
+        .route("/pods", get(pods_list))
+        .route("/pods/logs", get(pods_logs))
+        .route("/pods/exceptions", get(pods_exceptions))
+        .route("/confluence/config", get(confluence_config))
+        .route("/confluence", post(confluence_action))
+        .route("/files", get(files_list))
+        .route("/files/read", get(files_read))
+        .route("/files/open", post(files_open))
+        .route("/agent", get(agent_state))
+        .route("/agent/runs", post(agent_start))
+        .route("/agent/runs/{id}/log", get(agent_log))
+        .route("/agent/runs/{id}/stop", post(agent_stop))
         .route("/trace/config", get(trace_config))
         .route("/trace/search", post(trace_search))
+        .route("/analyzer/config", get(analyzer_config))
+        .route("/analyzer/queries", post(analyzer_save_query))
+        .route(
+            "/analyzer/queries/{id}",
+            axum::routing::delete(analyzer_delete_query),
+        )
+        .route("/analyzer/run", post(analyzer_run))
+        .route("/analyzer/jobs/{id}", get(analyzer_job))
+        .route("/analyzer/jobs/{id}/cancel", post(analyzer_cancel))
+        .route(
+            "/analyzer/reports",
+            get(analyzer_reports).post(analyzer_save_report),
+        )
+        .route(
+            "/analyzer/reports/{id}",
+            get(analyzer_report)
+                .patch(analyzer_patch_report)
+                .delete(analyzer_delete_report),
+        )
         .route("/prs", get(list_prs))
         .route("/prs/{project}/{repo}/{id}", get(pr_detail))
         .route("/prs/{project}/{repo}/{id}/diff", get(pr_diff))
+        .route("/prs-diff-filter", get(pr_diff_filter))
         .route(
             "/prs/{project}/{repo}/{id}/drafts",
             get(pr_drafts).put(save_pr_drafts),
         )
         .route(
-            "/prs/{project}/{repo}/{id}/drafts/generate",
-            post(generate_pr_drafts),
+            "/prs/{project}/{repo}/{id}/drafts/task",
+            get(pr_draft_task).post(request_pr_drafts),
         )
         .route(
             "/prs/{project}/{repo}/{id}/drafts/publish",
             post(publish_pr_drafts),
         )
         .route("/prs/{project}/{repo}/{id}/approve", post(approve_pr))
+        .route("/pr-gate", get(gate_state))
+        .route("/pr-gate/run", post(gate_run))
         .route("/compare/config", get(compare_config))
+        .route("/compare/index", get(compare_index))
         .route("/compare/overview", get(compare_overview))
+        .route(
+            "/compare/gitdetail/{service}/{comparison}/{side}",
+            get(compare_git_detail),
+        )
         .route("/compare/diff/{service}/{comparison}", get(compare_diff))
         .route("/compare/apply", post(compare_apply))
+        .route("/compare/save-lines", post(compare_save_lines))
         .route(
             "/compare/git/{service}/{comparison}/{side}",
             get(compare_git_state).post(compare_git_action),
+        )
+        .route(
+            "/compare/git/{service}/{comparison}/{side}/conflict",
+            get(compare_git_conflict),
+        )
+        .route(
+            "/compare/git/{service}/{comparison}/{side}/preview",
+            post(compare_git_preview),
         )
         .route("/compare/story/{key}", get(compare_story))
         .route("/compare/history", get(compare_history))
@@ -413,12 +742,146 @@ impl App {
     }
 }
 
+async fn local_doctor(State(app): State<Arc<App>>) -> Response {
+    Json(crate::doctor::local(&app.config, &app.config_path, &app.radar_cwd).await).into_response()
+}
+
+async fn doctor_connections(State(app): State<Arc<App>>) -> Response {
+    Json(crate::doctor::connections(&app.config, &app.radar_cwd).await).into_response()
+}
+
+async fn claude_mcp_preview(State(app): State<Arc<App>>) -> Response {
+    match crate::claude_mcp_setup::preview(&app.config, &app.config_path, &app.radar_cwd) {
+        Ok(result) => Json(result).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+async fn claude_mcp_apply(
+    State(app): State<Arc<App>>,
+    Json(request): Json<crate::claude_mcp_setup::ApplyRequest>,
+) -> Response {
+    match crate::claude_mcp_setup::apply(
+        &app.config,
+        &app.config_path,
+        &app.radar_cwd,
+        &app.state_dir,
+        request,
+    )
+    .await
+    {
+        Ok(result) => Json(result).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+async fn get_config(State(app): State<Arc<App>>) -> Response {
+    match crate::config_edit::load(&app.config_path) {
+        Ok(loaded) => Json(json!({"path":loaded.path,"text":loaded.text,"sections":loaded.sections,"runtime_id":app.runtime_id})).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct ConfigBody {
+    text: String,
+    #[serde(default)]
+    restart: bool,
+}
+
+async fn config_fields(Json(body): Json<ConfigBody>) -> Response {
+    match crate::config_edit::fields(&body.text) {
+        Ok(fields) => Json(json!({ "fields": fields })).into_response(),
+        Err(err) => error(StatusCode::UNPROCESSABLE_ENTITY, &format!("{err:#}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct ConfigChanges {
+    text: String,
+    changes: Vec<crate::config_edit::Change>,
+}
+
+async fn config_apply(Json(body): Json<ConfigChanges>) -> Response {
+    match crate::config_edit::apply(&body.text, &body.changes) {
+        Ok(text) => Json(json!({ "text": text })).into_response(),
+        Err(err) => error(StatusCode::UNPROCESSABLE_ENTITY, &format!("{err:#}")),
+    }
+}
+
+async fn validate_config(Json(body): Json<ConfigBody>) -> Response {
+    match crate::config_edit::validate_text(&body.text) {
+        Ok(()) => Json(json!({ "ok": true, "sections": crate::config_edit::sections(&body.text) }))
+            .into_response(),
+        Err(err) => error(StatusCode::UNPROCESSABLE_ENTITY, &format!("{err:#}")),
+    }
+}
+
+async fn put_config(State(app): State<Arc<App>>, Json(body): Json<ConfigBody>) -> Response {
+    let _guard = app.git_lock.lock().await;
+    let config = match TedConfig::parse(&body.text).and_then(|cfg| {
+        cfg.validate()?;
+        Ok(cfg)
+    }) {
+        Ok(config) => config,
+        Err(err) => return error(StatusCode::UNPROCESSABLE_ENTITY, &format!("{err:#}")),
+    };
+    // A new port or state directory requires reopening the whole app; do not
+    // kill live agent terminals or silently move their history on a config save.
+    let identity_changed =
+        config.daemon.port != app.port || config.daemon.state_dir != app.config.daemon.state_dir;
+    match crate::config_edit::save(&app.config_path, &body.text) {
+        Ok(backup) => {
+            let reloading = body.restart && !identity_changed;
+            if reloading {
+                *app.pending_config.lock().await = Some(config);
+                app.reload.notify_one();
+            }
+            Json(json!({
+                "saved": true,
+                "restarting": reloading,
+                "requires_reopen": body.restart && identity_changed,
+                "runtime_id": app.runtime_id,
+                "backup": backup.map(|b| b.display().to_string()),
+                "sections": crate::config_edit::sections(&body.text),
+            }))
+            .into_response()
+        }
+        Err(err) => failure(err),
+    }
+}
+
+/// Writes the support zip (shared error logs, versions, masked ted.toml) and returns its path.
+async fn support_bundle(State(app): State<Arc<App>>) -> Response {
+    let app = app.clone();
+    let built = tokio::task::spawn_blocking(move || {
+        crate::support::bundle(
+            None,
+            crate::support::DEFAULT_DAYS,
+            Some(&app.config_path),
+            Some(&app.config),
+        )
+    })
+    .await;
+    match built {
+        Ok(Ok(path)) => Json(json!({ "path": path.display().to_string() })).into_response(),
+        Ok(Err(err)) => failure(err),
+        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+    }
+}
+
 async fn get_settings(State(app): State<Arc<App>>) -> Response {
-    Json(*app.settings.lock().await).into_response()
+    let mut settings = *app.settings.lock().await;
+    settings.auto_deploy = Some(settings.auto_deploy.unwrap_or(app.config.deploy.auto));
+    Json(settings).into_response()
 }
 
 async fn put_settings(State(app): State<Arc<App>>, Json(body): Json<Settings>) -> Response {
     let mut settings = app.settings.lock().await;
+    let mut body = body;
+    if body.pr_gate.is_none() {
+        body.pr_gate = settings.pr_gate;
+    }
     if let Some(dir) = app.settings_path.parent() {
         std::fs::create_dir_all(dir).ok();
     }
@@ -433,7 +896,9 @@ async fn put_settings(State(app): State<Arc<App>>, Json(body): Json<Settings>) -
         );
     }
     *settings = body;
-    Json(*settings).into_response()
+    let mut shown = *settings;
+    shown.auto_deploy = Some(shown.auto_deploy.unwrap_or(app.config.deploy.auto));
+    Json(shown).into_response()
 }
 
 async fn status(State(app): State<Arc<App>>) -> Response {
@@ -443,6 +908,7 @@ async fn status(State(app): State<Arc<App>>) -> Response {
     let draft = app.store.load(&today).ok().flatten();
     Json(json!({
         "version": crate::selfupdate::version(),
+        "runtime_id": app.runtime_id,
         "today": today,
         "backend": match app.config.worklog.backend {
             crate::config::WorklogBackend::Tempo => "tempo",
@@ -458,9 +924,57 @@ async fn status(State(app): State<Arc<App>>) -> Response {
     .into_response()
 }
 
-async fn list_live(State(app): State<Arc<App>>) -> Response {
-    match app.bridge().read(ReadRequest::LiveVersions).await {
+/// `?refresh=1` skips the daemon's read cache.
+#[derive(Deserialize, Default)]
+struct Fresh {
+    #[serde(default, deserialize_with = "flag")]
+    refresh: bool,
+}
+
+fn flag<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    let text = String::deserialize(d)?;
+    Ok(matches!(text.as_str(), "1" | "true" | "yes"))
+}
+
+async fn list_live(State(app): State<Arc<App>>, Query(q): Query<Fresh>) -> Response {
+    let loaded = app
+        .cache
+        .get("live", q.refresh, || async {
+            app.bridge().read(ReadRequest::LiveVersions).await
+        })
+        .await;
+    match loaded {
         Ok(live) => Json(live).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+/// Manual check: are the branches in the live versions list still the newest release branches?
+async fn check_releases(State(app): State<Arc<App>>) -> Response {
+    let bridge = app.bridge();
+    let result = async {
+        let live = bridge.read(ReadRequest::LiveVersions).await?;
+        let report = releases::check(&bridge, &app.config.releases, &live).await?;
+        releases::Store::new(&app.state_dir).save(&report)?;
+        Ok::<_, anyhow::Error>(report)
+    }
+    .await;
+    match result {
+        Ok(report) => Json(report).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+async fn last_release_check(State(app): State<Arc<App>>) -> Response {
+    match releases::Store::new(&app.state_dir).load() {
+        Ok(report) => Json(report).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+async fn triage_state(State(app): State<Arc<App>>) -> Response {
+    match triage::Store::new(&app.state_dir).list() {
+        Ok(runs) => Json(runs).into_response(),
         Err(err) => failure(err),
     }
 }
@@ -482,8 +996,9 @@ async fn set_live(
         reference: body.reference.trim(),
     };
     let written = app.bridge().write(request).await;
+    app.cache.invalidate("live");
     match written {
-        Ok(_) => list_live(State(app)).await,
+        Ok(_) => list_live(State(app), Query(Fresh::default())).await,
         Err(err) => failure(err),
     }
 }
@@ -502,24 +1017,235 @@ async fn trace_search(
     }
 }
 
+async fn analyzer_config(State(app): State<Arc<App>>) -> Response {
+    Json(analyzer::config_view(
+        &app.config.analyzer,
+        &app.analyzer_queries,
+        &app.config.trace,
+    ))
+    .into_response()
+}
+
+async fn analyzer_save_query(
+    State(app): State<Arc<App>>,
+    Json(query): Json<analyzer::AnalyzerQuery>,
+) -> Response {
+    match app.analyzer_queries.upsert(&app.config.analyzer, query) {
+        Ok(saved) => Json(saved).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
+async fn analyzer_delete_query(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+) -> Response {
+    match app.analyzer_queries.delete(&id) {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(err) => error(StatusCode::NOT_FOUND, &format!("{err:#}")),
+    }
+}
+
+async fn analyzer_run(
+    State(app): State<Arc<App>>,
+    Json(request): Json<analyzer::RunRequest>,
+) -> Response {
+    let job = Arc::new(AnalyzerJob {
+        cancel: std::sync::atomic::AtomicBool::new(false),
+        state: std::sync::Mutex::new(AnalyzerJobState::default()),
+    });
+    let id = {
+        let mut jobs = app.analyzer_jobs.lock().unwrap();
+        if jobs
+            .jobs
+            .iter()
+            .any(|(_, j)| j.state.lock().unwrap().result.is_none())
+        {
+            return error(StatusCode::CONFLICT, "Bir analiz zaten çalışıyor");
+        }
+        jobs.next += 1;
+        let id = jobs.next.to_string();
+        jobs.jobs.push((id.clone(), job.clone()));
+        let excess = jobs.jobs.len().saturating_sub(5);
+        jobs.jobs.drain(..excess);
+        id
+    };
+    let worker = app.clone();
+    let analyzer_config = app.analyzer_queries.effective(&app.config.analyzer);
+    tokio::spawn(async move {
+        let progress = |p: analyzer::Progress| job.state.lock().unwrap().progress = p;
+        let outcome = analyzer::run(
+            &worker.bridge(),
+            &analyzer_config,
+            &worker.config.trace.environments,
+            &request,
+            &job.cancel,
+            &progress,
+        )
+        .await;
+        job.state.lock().unwrap().result = Some(match outcome {
+            Ok(result) => Ok(Arc::new(result)),
+            Err(err) => Err(format!("{err:#}")),
+        });
+    });
+    Json(serde_json::json!({ "id": id })).into_response()
+}
+
+fn find_job(app: &App, id: &str) -> Option<Arc<AnalyzerJob>> {
+    app.analyzer_jobs
+        .lock()
+        .unwrap()
+        .jobs
+        .iter()
+        .find(|(i, _)| i == id)
+        .map(|(_, j)| j.clone())
+}
+
+async fn analyzer_job(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+    let Some(job) = find_job(&app, &id) else {
+        return error(StatusCode::NOT_FOUND, "Analiz bulunamadı");
+    };
+    let state = job.state.lock().unwrap();
+    match &state.result {
+        None => {
+            Json(serde_json::json!({ "done": false, "progress": state.progress })).into_response()
+        }
+        Some(Ok(result)) => {
+            Json(serde_json::json!({ "done": true, "result": &**result })).into_response()
+        }
+        Some(Err(message)) => {
+            Json(serde_json::json!({ "done": true, "error": message })).into_response()
+        }
+    }
+}
+
+async fn analyzer_cancel(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+    match find_job(&app, &id) {
+        Some(job) => {
+            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            Json(serde_json::json!({ "ok": true })).into_response()
+        }
+        None => error(StatusCode::NOT_FOUND, "Analiz bulunamadı"),
+    }
+}
+
+#[derive(Deserialize)]
+struct SaveReport {
+    job: String,
+    #[serde(default)]
+    name: String,
+}
+
+async fn analyzer_save_report(
+    State(app): State<Arc<App>>,
+    Json(body): Json<SaveReport>,
+) -> Response {
+    let Some(job) = find_job(&app, &body.job) else {
+        return error(StatusCode::NOT_FOUND, "Analiz bulunamadı");
+    };
+    let result = match &job.state.lock().unwrap().result {
+        Some(Ok(result)) => result.clone(),
+        _ => return error(StatusCode::CONFLICT, "Analiz tamamlanmadı"),
+    };
+    match app.analyzer_reports.add(&result, &body.name) {
+        Ok(report) => Json(report).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+async fn analyzer_reports(State(app): State<Arc<App>>) -> Response {
+    Json(app.analyzer_reports.list()).into_response()
+}
+
+async fn analyzer_report(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+    match app.analyzer_reports.get(&id) {
+        Some(report) => Json(report).into_response(),
+        None => error(StatusCode::NOT_FOUND, "Rapor bulunamadı"),
+    }
+}
+
+async fn analyzer_patch_report(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Json(patch): Json<analyzer::ReportPatch>,
+) -> Response {
+    match app.analyzer_reports.patch(&id, &patch) {
+        Ok(report) => Json(report).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
+async fn analyzer_delete_report(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+) -> Response {
+    match app.analyzer_reports.delete(&id) {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(err) => error(StatusCode::NOT_FOUND, &format!("{err:#}")),
+    }
+}
+
 type PrPath = UrlPath<(String, String, u64)>;
 
-async fn list_prs(State(app): State<Arc<App>>) -> Response {
-    match prs::list(&app.bridge(), &app.config.prs).await {
+async fn list_prs(State(app): State<Arc<App>>, Query(q): Query<Fresh>) -> Response {
+    let loaded = app
+        .cache
+        .get("prs", q.refresh, || async {
+            let mut rows = prs::list(&app.bridge(), &app.config.prs).await?;
+            let gate = app.gate_store.load();
+            for row in &mut rows {
+                prs::annotate_approval(row, &gate, &app.config.prs.user_slug);
+            }
+            Ok(serde_json::to_value(rows)?)
+        })
+        .await;
+    match loaded {
         Ok(list) => Json(list).into_response(),
         Err(err) => failure(err),
     }
 }
 
-async fn pr_detail(State(app): State<Arc<App>>, UrlPath((p, r, id)): PrPath) -> Response {
-    match prs::detail(&app.bridge(), &app.config.prs, &p, &r, id).await {
+async fn pr_detail(
+    State(app): State<Arc<App>>,
+    UrlPath((p, r, id)): PrPath,
+    Query(q): Query<Fresh>,
+) -> Response {
+    let loaded = app
+        .cache
+        .get(&format!("prs:{p}/{r}/{id}"), q.refresh, || async {
+            let mut d = prs::detail(&app.bridge(), &app.config.prs, &p, &r, id).await?;
+            prs::annotate_approval(
+                &mut d.item,
+                &app.gate_store.load(),
+                &app.config.prs.user_slug,
+            );
+            Ok(serde_json::to_value(d)?)
+        })
+        .await;
+    match loaded {
         Ok(d) => Json(d).into_response(),
         Err(err) => failure(err),
     }
 }
 
-async fn pr_diff(State(app): State<Arc<App>>, UrlPath((p, r, id)): PrPath) -> Response {
-    match prs::diff(&app.bridge(), &p, &r, id).await {
+async fn pr_diff_filter(State(app): State<Arc<App>>) -> Response {
+    Json(json!({ "pattern": app.config.prs.diff_hide_pattern })).into_response()
+}
+
+async fn pr_diff(
+    State(app): State<Arc<App>>,
+    UrlPath((p, r, id)): PrPath,
+    Query(q): Query<Fresh>,
+) -> Response {
+    let loaded = app
+        .cache
+        .get(&format!("prs:{p}/{r}/{id}:diff"), q.refresh, || async {
+            Ok(serde_json::to_value(
+                prs::diff(&app.bridge(), &p, &r, id).await?,
+            )?)
+        })
+        .await;
+    match loaded {
         Ok(d) => Json(d).into_response(),
         Err(err) => failure(err),
     }
@@ -543,23 +1269,205 @@ async fn save_pr_drafts(
     }
 }
 
-async fn generate_pr_drafts(State(app): State<Arc<App>>, UrlPath((p, r, id)): PrPath) -> Response {
-    let bridge = app.bridge();
-    let result = async {
-        let detail = prs::detail(&bridge, &app.config.prs, &p, &r, id).await?;
-        let files = prs::diff(&bridge, &p, &r, id).await?;
-        let drafts = prs::generate(&app.config.prs, &detail, &files).await?;
-        let saved = prs::Drafts {
-            head: detail.head,
-            drafts,
-        };
-        app.drafts.save(&p, &r, id, &saved)?;
-        Ok::<_, anyhow::Error>(saved)
+/// The newest review task for this PR (waiting for an outside agent, or done).
+async fn pr_draft_task(State(app): State<Arc<App>>, UrlPath((p, r, id)): PrPath) -> Response {
+    match blocking(&app, move |app| app.review_tasks.for_pr(&p, &r, id)).await {
+        Ok(run) => Json(run).into_response(),
+        Err(err) => failure(err),
     }
+}
+
+/// Writes the review task files; TED calls no model. An agent submits the result.
+async fn request_pr_drafts(State(app): State<Arc<App>>, UrlPath((p, r, id)): PrPath) -> Response {
+    match app
+        .review_tasks
+        .prepare(&app.bridge(), &app.config.prs, &p, &r, id)
+        .await
+    {
+        // Work files only: Claude owns execution. Legacy explicit CLI launcher remains.
+        Ok(run) => Json(run).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+/// The configured launcher and the newest runs.
+async fn agent_state(State(app): State<Arc<App>>) -> Response {
+    let agent = &app.config.agent;
+    match blocking(&app, |app| app.launcher.list()).await {
+        Ok(runs) => Json(json!({
+            "enabled": agent.enabled(),
+            "command": agent.command,
+            "mode": agent.mode,
+            "auto_run": false,
+            "runs": runs.into_iter().take(30).collect::<Vec<_>>(),
+        }))
+        .into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct AgentStart {
+    dir: PathBuf,
+    mode: Option<crate::agent_run::RunMode>,
+}
+
+/// Starts the configured command in a task folder. Only folders under the state
+/// directory (where TED writes its tasks) are accepted.
+async fn agent_start(State(app): State<Arc<App>>, Json(body): Json<AgentStart>) -> Response {
+    let allowed = match (body.dir.canonicalize(), app.state_dir.canonicalize()) {
+        (Ok(dir), Ok(root)) => dir.starts_with(root),
+        _ => false,
+    };
+    if !allowed {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Görev klasörü state_dir altında olmalı",
+        );
+    }
+    match app
+        .launcher
+        .start(&app.config.agent, &body.dir, body.mode, None)
+    {
+        Ok(run) => Json(run).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct PodQuery {
+    #[serde(default)]
+    namespace: String,
+    #[serde(default)]
+    pod: String,
+    /// Comma separated pod name prefixes.
+    #[serde(default)]
+    services: String,
+    #[serde(default = "pod_tail")]
+    tail: u32,
+}
+
+fn pod_tail() -> u32 {
+    300
+}
+
+async fn pods_list(State(app): State<Arc<App>>, Query(q): Query<PodQuery>) -> Response {
+    match crate::pods::list(&app.bridge(), &q.namespace).await {
+        Ok(v) => Json(v).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
+async fn pods_logs(State(app): State<Arc<App>>, Query(q): Query<PodQuery>) -> Response {
+    match crate::pods::logs(&app.bridge(), &q.pod, &q.namespace, q.tail).await {
+        Ok(v) => Json(v).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
+async fn pods_exceptions(State(app): State<Arc<App>>, Query(q): Query<PodQuery>) -> Response {
+    let services: Vec<String> = q
+        .services
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    match crate::pods::exceptions(&app.bridge(), &services, &q.namespace, q.tail).await {
+        Ok(v) => Json(v).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
+async fn confluence_config(State(app): State<Arc<App>>) -> Response {
+    let cfg = &app.config.confluence;
+    let mirror = cfg.mirror_dir.clone().or_else(|| {
+        std::env::var_os("RADAR_MIRROR_DIR")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+    });
+    Json(json!({"mirror_configured":mirror.is_some(), "mirror_dir":mirror, "allow_push":cfg.allow_push})).into_response()
+}
+
+async fn confluence_action(
+    State(app): State<Arc<App>>,
+    Json(request): Json<crate::confluence::ConfluenceRequest>,
+) -> Response {
+    let _lock = match crate::confluence::operation_lock(&app.state_dir) {
+        Ok(lock) => lock,
+        Err(_) => {
+            return error(
+                StatusCode::CONFLICT,
+                "Bir Confluence işlemi zaten çalışıyor",
+            );
+        }
+    };
+    if let Err(err) = request.args(&app.config.confluence) {
+        return error(StatusCode::BAD_REQUEST, &format!("{err:#}"));
+    }
+    match app
+        .bridge()
+        .confluence(&request, &app.config.confluence)
+        .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct FileQuery {
+    #[serde(default)]
+    path: String,
+}
+
+async fn files_list(State(app): State<Arc<App>>, Query(q): Query<FileQuery>) -> Response {
+    match blocking(&app, move |app| crate::files::list(&app.state_dir, &q.path)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
+async fn files_read(State(app): State<Arc<App>>, Query(q): Query<FileQuery>) -> Response {
+    match blocking(&app, move |app| crate::files::read(&app.state_dir, &q.path)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
+async fn files_open(State(app): State<Arc<App>>, Json(q): Json<FileQuery>) -> Response {
+    match crate::files::open_folder(&app.state_dir, &q.path) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct LogQuery {
+    #[serde(default)]
+    from: u64,
+}
+
+async fn agent_log(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Query(q): Query<LogQuery>,
+) -> Response {
+    let result = blocking(&app, move |app| {
+        let (text, next) = app.launcher.read_log(&id, q.from)?;
+        Ok(json!({ "run": app.launcher.get(&id)?, "text": text, "next": next }))
+    })
     .await;
     match result {
-        Ok(d) => Json(d).into_response(),
-        Err(err) => failure(err),
+        Ok(v) => Json(v).into_response(),
+        Err(err) => error(StatusCode::NOT_FOUND, &format!("{err:#}")),
+    }
+}
+
+async fn agent_stop(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+    match app.launcher.stop(&id) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(err) => error(StatusCode::NOT_FOUND, &format!("{err:#}")),
     }
 }
 
@@ -578,6 +1486,7 @@ async fn publish_pr_drafts(
         let mut drafts = app.drafts.load(&p, &r, id)?;
         let files = prs::diff(&bridge, &p, &r, id).await?;
         let errors = prs::publish(&bridge, &p, &r, id, &mut drafts, &body.indexes, &files).await?;
+        app.cache.invalidate(&format!("prs:{p}/{r}/{id}"));
         app.drafts.save(&p, &r, id, &drafts)?;
         Ok::<_, anyhow::Error>(json!({ "drafts": drafts, "errors": errors }))
     }
@@ -589,7 +1498,19 @@ async fn publish_pr_drafts(
 }
 
 async fn approve_pr(State(app): State<Arc<App>>, UrlPath((p, r, id)): PrPath) -> Response {
-    match prs::approve(&app.bridge(), &app.config.prs, &p, &r, id).await {
+    let _guard = app.gate_lock.lock().await;
+    let approved = prs::approve(&app.bridge(), &app.config.prs, &p, &r, id).await;
+    if approved.is_ok()
+        && let Err(err) = app
+            .gate_store
+            .record_manual(&p, &r, id, &app.config.prs.user_slug)
+    {
+        // Approval already succeeded; never encourage retry because a local label write failed.
+        eprintln!("Manual PR approval provenance could not be recorded: {err:#}");
+    }
+    // Prefix invalidation refreshes both the PR list and all cached details.
+    app.cache.invalidate("prs");
+    match approved {
         Ok(v) => Json(v).into_response(),
         Err(err) => failure(err),
     }
@@ -608,6 +1529,26 @@ async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(move || work(&app))
         .await
         .map_err(|e| anyhow::anyhow!("İş parçacığı hatası: {e}"))?
+}
+
+async fn compare_index(State(app): State<Arc<App>>) -> Response {
+    Json(compare::api::index(&app.config.compare)).into_response()
+}
+
+async fn compare_git_detail(
+    State(app): State<Arc<App>>,
+    UrlPath((service, comparison, side)): UrlPath<(String, String, String)>,
+) -> Response {
+    let cfg = &app.config.compare;
+    let read_only = compare::api::side_is_ref(cfg, &service, &comparison, &side).unwrap_or(false);
+    let path = match compare::api::side_path(cfg, &service, &comparison, &side) {
+        Ok(p) => p,
+        Err(e) => return error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+    };
+    if read_only {
+        return Json(compare::git::fast(&path)).into_response();
+    }
+    Json(compare::git::detail(&path).await).into_response()
 }
 
 async fn compare_overview(State(app): State<Arc<App>>) -> Response {
@@ -638,15 +1579,29 @@ async fn compare_diff(
     })
     .await;
     match result {
-        Ok(mut view) => {
-            if let Some(p) = view.left.path.clone() {
-                view.left.git = compare::git::detail(&p).await;
-            }
-            if let Some(p) = view.right.path.clone() {
-                view.right.git = compare::git::detail(&p).await;
-            }
-            Json(view).into_response()
-        }
+        // Branch and commit come from .git at once; ahead/behind and "dirty" are
+        // fetched by the screen afterwards (`/compare/gitdetail`), they spawn git.
+        Ok(view) => Json(view).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
+async fn compare_save_lines(
+    State(app): State<Arc<App>>,
+    Json(request): Json<compare::api::SaveLinesRequest>,
+) -> Response {
+    let _guard = app.git_lock.lock().await;
+    let result = blocking(&app, move |app| {
+        compare::api::save_lines(
+            &app.config.compare,
+            &app.compare_cache,
+            &app.compare_store,
+            &request,
+        )
+    })
+    .await;
+    match result {
+        Ok(entries) => Json(entries).into_response(),
         Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
     }
 }
@@ -687,6 +1642,46 @@ async fn compare_git_state(
     match compare::git::state(&root).await {
         Ok(state) => Json(state).into_response(),
         Err(err) => failure(err),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ConflictQuery {
+    file: String,
+}
+
+async fn compare_git_conflict(
+    State(app): State<Arc<App>>,
+    UrlPath((service, comparison, side)): UrlPath<(String, String, String)>,
+    Query(q): Query<ConflictQuery>,
+) -> Response {
+    let root = match git_root(&app, &service, &comparison, &side) {
+        Ok(root) => root,
+        Err(err) => return error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    };
+    let result = async {
+        let text = compare::git::conflict_text(&root, &q.file).await?;
+        compare::api::conflict_view(&app.config.compare, &q.file, &text, 3)
+    }
+    .await;
+    match result {
+        Ok(view) => Json(view).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
+async fn compare_git_preview(
+    State(app): State<Arc<App>>,
+    UrlPath((service, comparison, side)): UrlPath<(String, String, String)>,
+    Json(action): Json<compare::git::GitAction>,
+) -> Response {
+    let root = match git_root(&app, &service, &comparison, &side) {
+        Ok(root) => root,
+        Err(err) => return error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    };
+    match compare::git::preview(&root, &action).await {
+        Ok(v) => Json(v).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
     }
 }
 
@@ -752,16 +1747,128 @@ async fn save_compare_exclusions(
     }
 }
 
-async fn list_issues(State(app): State<Arc<App>>) -> Response {
-    match issues::list(&app.bridge(), &app.config.jira).await {
-        Ok(tasks) => Json(json!({ "tasks": tasks })).into_response(),
+async fn workspace_action(
+    State(app): State<Arc<App>>,
+    Json(req): Json<crate::workspace::Request>,
+) -> Response {
+    match crate::workspace::execute(req, &app.config, &app.radar_cwd, &app.state_dir).await {
+        Ok(result) => Json(result).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
+async fn morning_status(State(app): State<Arc<App>>) -> Response {
+    Json(crate::morning::collect(&app.bridge(), &app.config, &app.state_dir).await).into_response()
+}
+
+async fn list_issues(State(app): State<Arc<App>>, Query(q): Query<Fresh>) -> Response {
+    let loaded = app
+        .cache
+        .get("issues", q.refresh, || async {
+            let tasks = issues::list(&app.bridge(), &app.config.jira).await?;
+            Ok(json!({ "tasks": tasks }))
+        })
+        .await;
+    match loaded {
+        Ok(mut value) => {
+            // Scores from the last agent triage, if one was submitted.
+            if let Ok(Some(scores)) = triage::Store::new(&app.state_dir).latest_scores() {
+                value["triage"] = scores;
+            }
+            Json(value).into_response()
+        }
         Err(err) => failure(err),
     }
 }
 
-async fn issue_detail(State(app): State<Arc<App>>, UrlPath(key): UrlPath<String>) -> Response {
-    match issues::detail(&app.bridge(), &key).await {
+/// Pull requests of a task and of the sub-tasks listed in `with` (comma separated).
+async fn issue_dev(
+    State(app): State<Arc<App>>,
+    UrlPath(key): UrlPath<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let mut keys = vec![key];
+    keys.extend(
+        query
+            .get("with")
+            .map(|with| {
+                with.split(',')
+                    .filter(|k| !k.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default(),
+    );
+    match issues::dev(&app.bridge(), &keys).await {
+        Ok(report) => Json(report).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+async fn issue_detail(
+    State(app): State<Arc<App>>,
+    UrlPath(key): UrlPath<String>,
+    Query(q): Query<Fresh>,
+) -> Response {
+    let loaded = app
+        .cache
+        .get(&format!("issue:{key}"), q.refresh, || async {
+            issues::detail(&app.bridge(), &key).await
+        })
+        .await;
+    match loaded {
         Ok(detail) => Json(detail).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+async fn get_work(State(app): State<Arc<App>>, UrlPath(key): UrlPath<String>) -> Response {
+    let result = blocking(&app, move |app| app.work_store.context(&key)).await;
+    match result {
+        Ok(v) => Json(v).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct PackagePatch {
+    status: Option<String>,
+    note: Option<String>,
+}
+
+async fn set_work_package(
+    State(app): State<Arc<App>>,
+    UrlPath((key, id)): UrlPath<(String, String)>,
+    Json(body): Json<PackagePatch>,
+) -> Response {
+    let result = blocking(&app, move |app| {
+        app.work_store.set_package(
+            &key,
+            &id,
+            body.status.as_deref(),
+            None,
+            body.note.as_deref(),
+        )
+    })
+    .await;
+    match result {
+        Ok(w) => Json(w).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct NoteBody {
+    text: String,
+}
+
+async fn add_work_note(
+    State(app): State<Arc<App>>,
+    UrlPath(key): UrlPath<String>,
+    Json(body): Json<NoteBody>,
+) -> Response {
+    match blocking(&app, move |app| app.work_store.add_note(&key, &body.text)).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(err) => failure(err),
     }
 }
@@ -771,6 +1878,16 @@ async fn get_draft(State(app): State<Arc<App>>, UrlPath(date): UrlPath<String>) 
         Ok(Some(draft)) => Json(draft).into_response(),
         Ok(None) => error(StatusCode::NOT_FOUND, "No draft for this day"),
         Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
+async fn logged_worklogs(State(app): State<Arc<App>>, UrlPath(date): UrlPath<String>) -> Response {
+    if !crate::radar_bridge::valid_date(&date) {
+        return error(StatusCode::BAD_REQUEST, "Date must use YYYY-MM-DD");
+    }
+    match worklog::logged(&app.bridge(), &app.config.worklog, &date).await {
+        Ok(list) => Json(json!({ "logged": list })).into_response(),
+        Err(err) => failure(err),
     }
 }
 
@@ -786,7 +1903,14 @@ async fn prepare_draft(State(app): State<Arc<App>>, UrlPath(date): UrlPath<Strin
         Err(err) => return error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
         _ => {}
     }
-    let draft = match worklog::prepare(&app.bridge(), &app.config.worklog, &date).await {
+    let draft = match worklog::prepare(
+        &app.bridge(),
+        &app.config.worklog,
+        &app.store.commit_cache(),
+        &date,
+    )
+    .await
+    {
         Ok(draft) => draft,
         Err(err) => return failure(err),
     };
@@ -837,6 +1961,39 @@ async fn send_draft(State(app): State<Arc<App>>, UrlPath(date): UrlPath<String>)
     Json(draft).into_response()
 }
 
+fn sessions_reply(result: anyhow::Result<Vec<sessions::Session>>) -> Response {
+    match result {
+        Ok(list) => Json(json!({ "sessions": list })).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
+async fn list_sessions(State(app): State<Arc<App>>, UrlPath(date): UrlPath<String>) -> Response {
+    sessions_reply(app.session_store.load(&date))
+}
+
+async fn add_session(
+    State(app): State<Arc<App>>,
+    UrlPath(date): UrlPath<String>,
+    Json(body): Json<sessions::NewSession>,
+) -> Response {
+    sessions_reply(app.session_store.add(&date, body))
+}
+
+async fn apply_session(
+    State(app): State<Arc<App>>,
+    UrlPath((date, id)): UrlPath<(String, String)>,
+) -> Response {
+    sessions_reply(app.session_store.mark_applied(&date, &id))
+}
+
+async fn remove_session(
+    State(app): State<Arc<App>>,
+    UrlPath((date, id)): UrlPath<(String, String)>,
+) -> Response {
+    sessions_reply(app.session_store.remove(&date, &id))
+}
+
 fn sent_keys(draft: &worklog::Draft) -> Vec<String> {
     draft
         .entries
@@ -881,6 +2038,88 @@ async fn notify_sent(app: &App, draft: &worklog::Draft, before: &[String]) {
     crate::notify::show(summary, body).await;
 }
 
+async fn gate_state(State(app): State<Arc<App>>) -> Response {
+    let cfg = &app.config.pr_gate;
+    Json(json!({
+        "available": cfg.has_auto_rules(),
+        "on": app.settings.lock().await.pr_gate(),
+        "interval_minutes": cfg.interval_minutes,
+        "rules": cfg.rules,
+        "error": *app.gate_error.lock().await,
+        "state": app.gate_store.load(),
+    }))
+    .into_response()
+}
+
+async fn gate_run(State(app): State<Arc<App>>) -> Response {
+    if !app.config.pr_gate.has_auto_rules() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "ted.toml içinde [[pr_gate.rules]] auto_approve kuralı yok",
+        );
+    }
+    match run_gate(&app).await {
+        Ok(()) => gate_state(State(app)).await,
+        Err(err) => failure(err),
+    }
+}
+
+/// One gate pass; notifies about approvals and new failures.
+async fn run_gate(app: &App) -> Result<()> {
+    let _guard = app.gate_lock.lock().await;
+    let result = pr_gate::run(
+        &app.bridge(),
+        &app.config.pr_gate,
+        &app.config.prs.user_slug,
+        &app.gate_store,
+        false,
+    )
+    .await;
+    if matches!(&result, Ok((_, o)) if !o.approved.is_empty()) {
+        app.cache.invalidate("prs");
+    }
+    let outcome = match result {
+        Ok((_, outcome)) => {
+            *app.gate_error.lock().await = None;
+            outcome
+        }
+        Err(err) => {
+            *app.gate_error.lock().await = Some(format!("{err:#}"));
+            return Err(err);
+        }
+    };
+    for label in &outcome.approved {
+        println!("PR auto-approved: {label}");
+    }
+    if app.config.pr_gate.notify && app.settings.lock().await.notify {
+        if !outcome.approved.is_empty() {
+            crate::notify::show(
+                format!("{} PR otomatik onaylandı", outcome.approved.len()),
+                outcome.approved.join("\n"),
+            )
+            .await;
+        }
+        if !outcome.failed.is_empty() {
+            crate::notify::show("PR otomatik onaylanamadı".into(), outcome.failed.join("\n")).await;
+        }
+    }
+    Ok(())
+}
+
+async fn gate_loop(app: Arc<App>) {
+    let every = Duration::from_secs(u64::from(app.config.pr_gate.interval_minutes) * 60);
+    let mut interval = tokio::time::interval(every);
+    loop {
+        interval.tick().await;
+        if !app.settings.lock().await.pr_gate() {
+            continue;
+        }
+        if let Err(err) = run_gate(&app).await {
+            eprintln!("PR gate failed: {err:#}");
+        }
+    }
+}
+
 async fn scheduler(app: Arc<App>) {
     let mut interval = tokio::time::interval(TICK);
     loop {
@@ -894,7 +2133,10 @@ async fn scheduler(app: Arc<App>) {
         let auto_send = app.settings.lock().await.auto_send;
         let needs_send = auto_send
             && match &existing {
-                Ok(Some(draft)) => !draft.auto_send_attempted,
+                Ok(Some(draft)) => {
+                    !draft.auto_send_attempted
+                        || draft.auto_rate_retry_due(chrono::Utc::now().timestamp())
+                }
                 Ok(None) => true,
                 Err(_) => false,
             };
@@ -939,17 +2181,27 @@ async fn run_day(app: &App, today: &str, auto_send: bool) -> Result<String> {
     let mut draft = match app.store.load(today)? {
         Some(draft) => draft,
         None => {
-            let draft = worklog::prepare(&app.bridge(), &app.config.worklog, today).await?;
+            let draft = worklog::prepare(
+                &app.bridge(),
+                &app.config.worklog,
+                &app.store.commit_cache(),
+                today,
+            )
+            .await?;
             app.store.save(&draft)?;
             draft
         }
     };
-    if !auto_send || draft.auto_send_attempted {
+    let deferred_retry = draft.auto_rate_retry_due(chrono::Utc::now().timestamp());
+    if !auto_send || (draft.auto_send_attempted && !deferred_retry) {
         return Ok(format!(
             "{today} worklog draft ready: {} entries, {}. Review and send it in the TED UI.",
             draft.entries.len(),
             worklog::format_minutes(draft.total_minutes())
         ));
+    }
+    if deferred_retry {
+        draft.auto_rate_retries = draft.auto_rate_retries.saturating_add(1);
     }
     draft.auto_send_attempted = true;
     app.store.save(&draft)?;
@@ -969,6 +2221,178 @@ async fn run_day(app: &App, today: &str, auto_send: bool) -> Result<String> {
     ))
 }
 
+// ---------- Deploy ----------
+
+impl App {
+    async fn auto_deploy(&self) -> bool {
+        self.settings
+            .lock()
+            .await
+            .auto_deploy
+            .unwrap_or(self.config.deploy.auto)
+    }
+
+    async fn notify(&self, summary: String, body: String) {
+        if self.settings.lock().await.notify {
+            crate::notify::show(summary, body).await;
+        }
+    }
+}
+
+async fn deploy_view(app: &App, state: &deploy::State) -> Value {
+    let cfg = &app.config.deploy;
+    json!({
+        "enabled": cfg.enabled,
+        "auto": app.auto_deploy().await,
+        "interval_seconds": cfg.interval_seconds,
+        "settle_seconds": cfg.settle_seconds,
+        "environments": cfg.environments.iter().map(|e| json!({
+            "name": e.name,
+            "label": if e.label.is_empty() { e.name.to_uppercase() } else { e.label.clone() },
+            "auto": e.auto,
+        })).collect::<Vec<_>>(),
+        "state": state,
+    })
+}
+
+async fn deploy_state(State(app): State<Arc<App>>) -> Response {
+    let state = app.deploy_store.load();
+    Json(deploy_view(&app, &state).await).into_response()
+}
+
+async fn deploy_refresh(State(app): State<Arc<App>>) -> Response {
+    if !app.config.deploy.enabled {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Deploy takibi kapalı: ted.toml [deploy] enabled = true",
+        );
+    }
+    match deploy_cycle(&app).await {
+        Ok(state) => Json(deploy_view(&app, &state).await).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+/// A deploy the user asked for in the UI (after confirming it there).
+async fn deploy_now(
+    State(app): State<Arc<App>>,
+    UrlPath((env, key)): UrlPath<(String, String)>,
+) -> Response {
+    let _guard = app.deploy_lock.lock().await;
+    let mut state = app.deploy_store.load();
+    let Some(item) = state
+        .items
+        .iter_mut()
+        .find(|i| i.env == env && i.key == key)
+    else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "Görev deploy listesinde yok; listeyi yenileyin.",
+        );
+    };
+    if item.attempt.is_some() {
+        return error(StatusCode::CONFLICT, "Bu görev için deploy zaten sürüyor.");
+    }
+    let result = deploy::trigger(
+        &app.bridge(),
+        &app.config.deploy,
+        item,
+        false,
+        deploy::now(),
+    )
+    .await;
+    if let Err(err) = app.deploy_store.save(&state) {
+        return failure(err);
+    }
+    match result {
+        Ok(message) => {
+            println!("{message}");
+            Json(deploy_view(&app, &state).await).into_response()
+        }
+        Err(err) => failure(err),
+    }
+}
+
+/// Checks deploy tasks every `deploy.interval_seconds`.
+async fn deployer(app: Arc<App>) {
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let every = Duration::from_secs(app.config.deploy.interval_seconds);
+    loop {
+        if let Err(err) = deploy_cycle(&app).await {
+            eprintln!("Deploy check failed: {err:#}");
+        }
+        tokio::time::sleep(every).await;
+    }
+}
+
+/// One check: read Jira/Bitbucket, report finished deploys, then start the
+/// automatic deploys that are due (one at a time, each saved before the next).
+async fn deploy_cycle(app: &App) -> Result<deploy::State> {
+    let _guard = app.deploy_lock.lock().await;
+    let cfg = &app.config.deploy;
+    let previous = app.deploy_store.load();
+    let bridge = app.bridge();
+    let (mut state, events) = deploy::refresh(&bridge, cfg, &previous, deploy::now()).await;
+    app.deploy_store.save(&state)?;
+    for event in events {
+        match event {
+            deploy::Event::Deployed { env, key, service } => {
+                app.notify(
+                    format!("Deploy tamamlandı: {service}"),
+                    format!("{env} · {key}"),
+                )
+                .await;
+            }
+            deploy::Event::Failed {
+                env,
+                key,
+                service,
+                message,
+            } => {
+                app.notify(
+                    format!("Deploy başarısız: {service}"),
+                    format!("{env} · {key}\n{message}"),
+                )
+                .await;
+            }
+        }
+    }
+    if !app.auto_deploy().await {
+        return Ok(state);
+    }
+    for index in 0..state.items.len() {
+        let item = &state.items[index];
+        let env_auto = cfg.environment(&item.env).is_some_and(|e| e.auto);
+        if !env_auto || !item.auto_deploy_due(deploy::now(), cfg.settle_seconds) {
+            continue;
+        }
+        let item = &mut state.items[index];
+        let commits = item.pending_count;
+        match deploy::trigger(&bridge, cfg, item, true, deploy::now()).await {
+            Ok(message) => {
+                println!("Otomatik deploy: {message}");
+                let body = if commits > 0 {
+                    format!("{} · {} · {commits} yeni commit", item.env, item.key)
+                } else {
+                    format!("{} · {}", item.env, item.key)
+                };
+                app.notify(format!("Otomatik deploy başladı: {}", item.service), body)
+                    .await;
+            }
+            Err(err) => {
+                eprintln!("Otomatik deploy {} {}: {err:#}", item.env, item.key);
+                app.notify(
+                    format!("Otomatik deploy başlatılamadı: {}", item.service),
+                    format!("{} · {}\n{err:#}", item.env, item.key),
+                )
+                .await;
+            }
+        }
+        app.deploy_store.save(&state)?;
+    }
+    Ok(state)
+}
+
 #[cfg(test)]
 mod tests {
     use super::constant_time_eq;
@@ -978,5 +2402,174 @@ mod tests {
         assert!(constant_time_eq(b"abc", b"abc"));
         assert!(!constant_time_eq(b"abc", b"abd"));
         assert!(!constant_time_eq(b"abc", b"ab"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn desktop_server_is_owned_and_stops_only_on_exit_signal() {
+        use super::*;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let state = tempfile::tempdir().unwrap();
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let options = || {
+            let config_path = state.path().join("ted.toml");
+            let text = format!(
+                "version = 1\n[radar]\nexecutable = 'nonexistent-ted-desktop-fixture'\n[workflows]\ndirectory = 'workflows'\n[daemon]\nport = {port}\n[worklog]\nauto_send = false\nnotify = false\n[update]\nenabled = false\n[pr_gate]\nenabled = false\n[deploy]\nenabled = false\n[jenkins]\nenabled = false\n"
+            );
+            std::fs::write(&config_path, &text).unwrap();
+            Options {
+                config: TedConfig::parse(&text).unwrap(),
+                config_path,
+                radar_cwd: state.path().to_path_buf(),
+                state_dir: state.path().to_path_buf(),
+                open_browser: false,
+                keep_session: false,
+            }
+        };
+        let (ready, ready_rx) = std::sync::mpsc::channel();
+        let (stop, stop_rx) = tokio::sync::oneshot::channel();
+        let worker = tokio::spawn(run_desktop(options(), ready, stop_rx));
+        let url = tokio::task::spawn_blocking(move || {
+            ready_rx.recv_timeout(Duration::from_secs(10)).unwrap()
+        })
+        .await
+        .unwrap();
+        let (_, token) = url.split_once("#token=").unwrap();
+        let request = |token: String| async move {
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            stream.write_all(format!("GET /api/settings HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Ted-Token: {token}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            response
+        };
+        assert!(request(String::new()).await.starts_with("HTTP/1.1 401"));
+        assert!(request(token.to_owned()).await.starts_with("HTTP/1.1 200"));
+        let (duplicate_ready, _) = std::sync::mpsc::channel();
+        let (_duplicate_stop, duplicate_rx) = tokio::sync::oneshot::channel();
+        assert!(
+            run_desktop(options(), duplicate_ready, duplicate_rx)
+                .await
+                .is_err()
+        );
+        assert!(!worker.is_finished());
+        assert!(request(token.to_owned()).await.starts_with("HTTP/1.1 200"));
+        stop.send(()).unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(10), worker)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            Exit::Stopped
+        );
+        // Verify ownership release via a fresh OS bind, not Tokio's async
+        // connect readiness (which may report a stale handshake on Windows).
+        // An authenticated HTTP response already proved the port was ours.
+        // The new exclusive std listener must actually obtain the same port.
+        let stopped = tokio::task::spawn_blocking(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                match std::net::TcpListener::bind(("127.0.0.1", port)) {
+                    Ok(listener) => {
+                        assert_eq!(listener.local_addr().unwrap().port(), port);
+                        return Ok(());
+                    }
+                    Err(error) if std::time::Instant::now() >= deadline => return Err(error),
+                    Err(_) => std::thread::sleep(Duration::from_millis(50)),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            stopped.is_ok(),
+            "desktop listener port still owned after shutdown: {stopped:?}"
+        );
+    }
+}
+
+fn jenkins_view(app: &App, state: &jenkins::State) -> Value {
+    json!({
+        "enabled": app.config.jenkins.enabled,
+        "interval_seconds": app.config.jenkins.interval_seconds,
+        "auto_poll": app.config.jenkins.auto_poll,
+        "state": state,
+    })
+}
+
+async fn jenkins_state(State(app): State<Arc<App>>) -> Response {
+    Json(jenkins_view(&app, &app.jenkins_store.load())).into_response()
+}
+
+async fn jenkins_refresh(State(app): State<Arc<App>>) -> Response {
+    if !app.config.jenkins.enabled {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Jenkins izleme kapalı: ted.toml [jenkins] enabled = true",
+        );
+    }
+    match jenkins_cycle(&app).await {
+        Ok(state) => Json(jenkins_view(&app, &state)).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct JenkinsLogQuery {
+    job: String,
+    build: u64,
+}
+
+/// Console tail of a watched job's build, read on demand.
+async fn jenkins_log(
+    State(app): State<Arc<App>>,
+    Query(query): Query<JenkinsLogQuery>,
+) -> Response {
+    let watched = app
+        .jenkins_store
+        .load()
+        .jobs
+        .iter()
+        .any(|j| j.name == query.job);
+    if !watched {
+        return error(StatusCode::NOT_FOUND, "Bu job izlenmiyor.");
+    }
+    let request = ReadRequest::JenkinsLog {
+        job: &query.job,
+        build: query.build,
+        lines: app.config.jenkins.log_lines.max(200),
+    };
+    match app.bridge().read(request).await {
+        Ok(log) => Json(json!({ "log": log["log"] })).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+/// One read-only check: refresh the state and notify about finished builds.
+async fn jenkins_cycle(app: &App) -> Result<jenkins::State> {
+    let _guard = app.jenkins_lock.lock().await;
+    let cfg = &app.config.jenkins;
+    let previous = app.jenkins_store.load();
+    let (state, events) = jenkins::refresh(&app.bridge(), cfg, &previous, jenkins::now()).await;
+    app.jenkins_store.save(&state)?;
+    for event in &events {
+        if let Some((summary, body)) = jenkins::notification(cfg, event) {
+            app.notify(summary, body).await;
+        }
+    }
+    Ok(state)
+}
+
+async fn jenkins_watcher(app: Arc<App>) {
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let every = Duration::from_secs(app.config.jenkins.interval_seconds);
+    loop {
+        if let Err(err) = jenkins_cycle(&app).await {
+            eprintln!("Jenkins check failed: {err:#}");
+        }
+        tokio::time::sleep(every).await;
     }
 }

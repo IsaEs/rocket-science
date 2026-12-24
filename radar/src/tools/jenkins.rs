@@ -7,9 +7,10 @@ use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
 const DEFAULT_LOG_LINES: u32 = 200;
-const JOB_TREE: &str = "fullName,url,color,description,jobs[name,color,url],\
-    lastBuild[number,result,building,url],\
-    builds[number,result,building,timestamp,duration,url]{0,10}";
+// Works for both a folder and a leaf job: no history traversal or workflow stage expansion.
+const JOB_TREE: &str = "fullName,url,color,jobs[name,color,url],\
+    lastBuild[number,result,building,timestamp,duration,url]";
+const BUILD_SUMMARY_TREE: &str = "number,result,building,url";
 const BUILD_TREE: &str = "fullDisplayName,number,result,building,timestamp,duration,url,\
     actions[causes[shortDescription]],changeSet[items[commitId,msg]],\
     changeSets[items[commitId,msg]]";
@@ -80,6 +81,11 @@ impl<'a> JenkinsClient<'a> {
             .await
     }
 
+    pub async fn build_summary(&self, job: &str, build: &str) -> Result<Value> {
+        self.get_json(&self.build_url(job, build)?, BUILD_SUMMARY_TREE)
+            .await
+    }
+
     /// Returns the last `lines` lines of the build console.
     // shortcut: downloads the whole console then trims; use progressiveText if logs get too big.
     pub async fn log(&self, job: &str, build: &str, lines: u32) -> Result<String> {
@@ -110,7 +116,7 @@ impl<'a> ServiceTool for JenkinsClient<'a> {
         vec![
             McpToolSpec {
                 name: "jenkins_job",
-                description: "Jenkins job veya klasör bilgisini ve son build'leri getirir; job verilmezse kök job listesini döner.",
+                description: "Jenkins job veya klasör bilgisini ve yalnız son build’i getirir; job verilmezse kök job listesini döner.",
                 input_schema: json!({
                     "type": "object",
                     "properties": { "job": job }
@@ -121,7 +127,7 @@ impl<'a> ServiceTool for JenkinsClient<'a> {
                 description: "Jenkins build sonucunu, tetikleyen nedeni ve commit'leri getirir.",
                 input_schema: json!({
                     "type": "object",
-                    "properties": { "job": job, "build": build },
+                    "properties": { "job": job, "build": build, "summary": {"type": "boolean", "default": false, "description": "Only build result and URL; omit changes and causes"} },
                     "required": ["job"]
                 }),
             },
@@ -144,6 +150,10 @@ impl<'a> ServiceTool for JenkinsClient<'a> {
     async fn call_tool(&self, tool_name: &str, args: &Value) -> Result<Value> {
         match tool_name {
             "jenkins_job" => self.job(opt_str(args, "job")).await,
+            "jenkins_build" if args["summary"] == true => {
+                self.build_summary(req_str(args, "job")?, &build_arg(args))
+                    .await
+            }
             "jenkins_build" => self.build(req_str(args, "job")?, &build_arg(args)).await,
             "jenkins_log" => {
                 let job = req_str(args, "job")?;
@@ -182,6 +192,7 @@ mod tests {
             username: Some("user".into()),
             token: Zeroizing::new("pass".into()),
             default_namespace: None,
+            openshift_oauth: None,
             allow_process_environment: None,
         };
         let client = JenkinsClient::new(&http, &cfg).unwrap();
@@ -205,5 +216,50 @@ mod tests {
         assert!(client.build("..", "1").await.is_err());
         assert!(client.build("app", "1/../..").await.is_err());
         assert!(client.build("/", "lastBuild").await.is_err());
+    }
+    #[tokio::test]
+    async fn folder_and_build_summary_do_not_request_history_or_stages() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        let http = RadarHttp::with_mock(Arc::new(move |req| {
+            let tree = req
+                .url()
+                .query_pairs()
+                .find(|(k, _)| k == "tree")
+                .unwrap()
+                .1
+                .into_owned();
+            recorded
+                .lock()
+                .unwrap()
+                .push((req.url().path().to_string(), tree));
+            (200, "{}".into())
+        }));
+        let cfg = ServiceEndpoint {
+            url: Some("https://ci.local/jenkins/".into()),
+            api_url: None,
+            username: Some("user".into()),
+            token: Zeroizing::new("pass".into()),
+            default_namespace: None,
+            openshift_oauth: None,
+            allow_process_environment: None,
+        };
+        let client = JenkinsClient::new(&http, &cfg).unwrap();
+        client.job(Some("team")).await.unwrap();
+        client.build_summary("team/service", "42").await.unwrap();
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests[0].0, "/jenkins/job/team/api/json");
+        assert!(requests[0].1.contains("jobs[name,color,url]"));
+        assert!(!requests[0].1.contains("builds["));
+        assert_eq!(
+            requests[1],
+            (
+                "/jenkins/job/team/job/service/42/api/json".into(),
+                "number,result,building,url".into()
+            )
+        );
+        assert!(requests
+            .iter()
+            .all(|(path, tree)| !path.contains("wfapi") && !tree.contains("fullStages")));
     }
 }

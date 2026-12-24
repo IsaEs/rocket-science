@@ -1,6 +1,37 @@
-use std::{env, fs, process, thread, time::Duration};
+use std::{env, fs, io::Write, process, thread, time::Duration};
+
+// A Windows detached child must not have an attached or visible console,
+// even when the desktop has detached and output is redirected to pipes.
+#[cfg(windows)]
+fn assert_consoleless() {
+    if !std::path::Path::new("assert-console-less").exists() {
+        return;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleCP() -> u32;
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+        fn GetConsoleWindow() -> *mut std::ffi::c_void;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn IsWindowVisible(hwnd: *mut std::ffi::c_void) -> i32;
+    }
+    let mut processes = [0u32; 4];
+    let count = unsafe { GetConsoleProcessList(processes.as_mut_ptr(), processes.len() as u32) };
+    let window = unsafe { GetConsoleWindow() };
+    let visible = !window.is_null() && unsafe { IsWindowVisible(window) } != 0;
+    // GetConsoleCP is supplemental: the OS process list establishes attachment,
+    // and IsWindowVisible directly checks the pop-up symptom.
+    assert_eq!(count, 0, "background process is console-attached; code page {}", unsafe { GetConsoleCP() });
+    assert!(!visible, "background process has a visible console window");
+    let mut proof = fs::OpenOptions::new().create(true).append(true).open("windowless-probe").unwrap();
+    writeln!(proof, "{}", env::args().skip(1).collect::<Vec<_>>().join(" ")).unwrap();
+}
 
 fn main() {
+    #[cfg(windows)]
+    assert_consoleless();
     let args: Vec<_> = env::args().skip(1).collect();
     assert_eq!(&args[..2], &["--json", "--fresh"]);
     // Metadata only: not counted as executing a command.
@@ -15,18 +46,60 @@ fn main() {
         return;
     }
     fs::write("executed", "yes").unwrap();
+    if args.ends_with(&["jenkins".into(),"endpoint".into()]) {
+        if std::path::Path::new("jenkins-endpoint-unavailable").exists() { process::exit(1); }
+        let base=fs::read_to_string("jenkins-endpoint").unwrap_or_else(|_|"https://ci.example".into());
+        let mut out=fs::OpenOptions::new().create(true).append(true).open("jenkins-endpoint-reads").unwrap();
+        writeln!(out,"local").unwrap();
+        println!(r#"{{"url":"{}"}}"#,base.trim());
+        return;
+    }
+    if args.iter().any(|a| a == "jenkins") {
+        let mut out = fs::OpenOptions::new().create(true).append(true).open("jenkins-requests").unwrap();
+        writeln!(out, "{}", args.join(" ")).unwrap();
+    }
+    if deploy(&args) {
+        return;
+    }
+    if args.iter().any(|arg| arg == "jenkins") {
+        if std::path::Path::new("jenkins-offline").exists() {
+            eprintln!("fixture: Jenkins unreachable");
+            std::process::exit(1);
+        }
+        let read = |name: &str, default: &str| {
+            fs::read_to_string(name).map(|t| t.trim().to_string()).unwrap_or_else(|_| default.to_string())
+        };
+        if args.iter().any(|arg| arg == "log") {
+            println!(r#"{{"job":"x","build":"x","log":"compile error line\nBUILD FAILED"}}"#);
+        } else if args.windows(2).any(|p| p == ["--job", "team"]) {
+            println!(r#"{{"fullName":"team","jobs":[{{"name":"api","color":"blue"}},{{"name":"old","color":"disabled"}}]}}"#);
+        } else {
+            let number: u64 = read("jenkins-number", "5").parse().unwrap();
+            let result = read("jenkins-result", "SUCCESS");
+            let (res, building) = if result == "BUILDING" { ("null".to_string(), true) } else { (format!("\"{result}\""), false) };
+            println!(
+                r#"{{"fullName":"x","url":"https://ci.local/job/x/","lastBuild":{{"number":{number},"result":{res},"building":{building},"timestamp":1000000,"duration":61000,"url":"https://ci.local/job/x/{number}/"}}}}"#
+            );
+        }
+        return;
+    }
     let key = args.last().unwrap().as_str();
     if args.iter().any(|arg| arg == "live") {
         let rest: Vec<_> = args.iter().skip_while(|arg| *arg != "live").skip(1).cloned().collect();
         if !rest.is_empty() {
             fs::write("live-write", rest.join(" ")).unwrap();
         }
-        println!(r#"{{"path":"live.toml","services":{{"order":"origin/release/DEMO-1"}}}}"#);
+        println!(r#"{{"path":"live.toml","services":{{"order":"origin/release/DEMO-1","order-dev":"origin/release/dev","order-test":"origin/release/test"}}}}"#);
         return;
     }
     if args.iter().any(|arg| arg == "graylog") {
         assert!(args.iter().any(|arg| arg.starts_with("--query=")));
         fs::write("graylog-args", args.join(" ")).unwrap();
+        if let Some(from) = args.windows(2).find(|p| p[0] == "--from").map(|p| p[1].clone()) {
+            // Absolute search: one Java exception per window, id derived from the window start.
+            println!(r#"{{"messages":[{{"message":{{"_id":"{from}","timestamp":"{from}","source":"pod-1","fullUrl":"/orders/12","full_message":"java.lang.IllegalStateException: Duplicate key 7\n\tat org.example.Helper.run(Helper.java:3)"}}}}]}}"#);
+            return;
+        }
         if args.windows(2).any(|p| p == ["--stream-id", "bad"]) {
             eprintln!("stream not found");
             process::exit(1);
@@ -41,8 +114,9 @@ fn main() {
     }
     if args.iter().any(|arg| arg == "dashboard-prs") {
         let role = args.windows(2).find(|p| p[0] == "--role").map(|p| p[1].clone()).unwrap();
-        let title = if role == "reviewer" { "DEMO-1 add coupon" } else { "DEMO-7 timeout" };
-        println!(r#"{{"values":[{{"id":42,"title":"{title}","updatedDate":1765800000000,"fromRef":{{"displayId":"feature/DEMO-1-coupon","latestCommit":"0123456789abcdef0123456789abcdef01234567"}},"toRef":{{"displayId":"release/r1","repository":{{"slug":"coupon-svc","project":{{"key":"DEMO"}}}}}},"author":{{"user":{{"displayName":"Dev"}}}},"reviewers":[{{"approved":true}},{{"approved":false}}],"links":{{"self":[{{"href":"https://bitbucket.example/pr/42"}}]}}}}]}}"#);
+        let (id, title) = if role == "reviewer" { (42, "DEMO-1 add coupon") } else { (43, "DEMO-7 timeout") };
+        let reviewers = fixture_reviewers(id);
+        println!(r#"{{"values":[{{"id":{id},"title":"{title}","updatedDate":1765800000000,"fromRef":{{"displayId":"feature/DEMO-1-coupon","latestCommit":"0123456789abcdef0123456789abcdef01234567"}},"toRef":{{"displayId":"release/r1","repository":{{"slug":"coupon-svc","project":{{"key":"DEMO"}}}}}},"author":{{"user":{{"displayName":"Dev"}}}},"reviewers":{reviewers},"links":{{"self":[{{"href":"https://bitbucket.example/pr/42"}}]}}}}]}}"#);
         return;
     }
     if args.iter().any(|arg| arg == "sonar") {
@@ -51,12 +125,16 @@ fn main() {
         return;
     }
     if args.iter().any(|arg| arg == "comment-pr" || arg == "review-status") {
+        if args.iter().any(|arg| arg == "review-status") && args.windows(2).any(|p| p == ["--status","APPROVED"]) {
+            fs::write("review-approved", "yes").unwrap();
+        }
         fs::write("bb-write", args.join(" ")).unwrap();
         println!(r#"{{"id":1}}"#);
         return;
     }
     if args.iter().any(|arg| arg == "view-pr") && args.windows(2).any(|p| p == ["--repo", "coupon-svc"]) {
-        println!(r#"{{"pull_request":{{"id":42,"state":"OPEN","title":"DEMO-1 add coupon","description":"Adds coupon limit","fromRef":{{"displayId":"feature/DEMO-1-coupon","latestCommit":"0123456789abcdef0123456789abcdef01234567"}},"toRef":{{"displayId":"release/r1","repository":{{"slug":"coupon-svc","project":{{"key":"DEMO"}}}}}},"reviewers":[]}},"changes":[{{"type":"MODIFY","path":{{"toString":"src/main/resources/application.yml"}}}}]}}"#);
+        let reviewers = fixture_reviewers(42);
+        println!(r#"{{"pull_request":{{"id":42,"state":"OPEN","title":"DEMO-1 add coupon","description":"Adds coupon limit","fromRef":{{"displayId":"feature/DEMO-1-coupon","latestCommit":"0123456789abcdef0123456789abcdef01234567"}},"toRef":{{"displayId":"release/r1","repository":{{"slug":"coupon-svc","project":{{"key":"DEMO"}}}}}},"reviewers":{reviewers}}},"changes":[{{"type":"MODIFY","path":{{"toString":"src/main/resources/application.yml"}}}}]}}"#);
         return;
     }
     if args.iter().any(|arg| arg == "diff") && args.windows(2).any(|p| p == ["--repo", "coupon-svc"]) {
@@ -64,10 +142,24 @@ fn main() {
         return;
     }
     if args.iter().any(|arg| arg == "confluence") {
-        if key == "999" {
+        fs::write("confluence-args", args.join("\n")).unwrap();
+        if args.iter().any(|arg| arg == "search") {
+            println!(r#"{{"results":[{{"id":"42","title":"Example Doc","space":{{"key":"DOC"}},"version":{{"number":7}}}}]}}"#);
+        } else if args.iter().any(|arg| arg == "build") {
+            println!(r#"{{"nodes":3,"edges":2,"broken_links":1}}"#);
+        } else if args.iter().any(|arg| arg == "neighbors") {
+            println!(r#"{{"nodes":[{{"id":"page:42","title":"Example Doc","type":"page"}}],"edges":[{{"from":"page:42","to":"jira:DEMO-1","type":"mentions"}}]}}"#);
+        } else if args.iter().any(|arg| arg == "push") && args.iter().any(|arg| arg == "--dry-run") {
+            println!(r##"{{"id":"42","status":"dry-run","title":"Example Doc","base_version":7,"preview_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","preview_markdown":"# Draft","preview_storage":"<h1>Draft</h1>","raw_kept":1,"blocks":2}}"##);
+        } else if args.iter().any(|arg| arg == "lint") {
+            println!(r#"{{"issues":[{{"severity":"error","note":"Example","message":"Missing source"}}],"errors":1}}"#);
+            process::exit(1);
+        } else if args.iter().any(|arg| arg == "status") {
+            println!(r#"{{"pages":[{{"id":"42","title":"Example Doc","dirty":true,"version":7,"path":"example"}}],"total":1,"dirty":1,"remote_ahead":0}}"#);
+        } else if key == "999" {
             println!(r#"{{"id":"999","body":{{}}}}"#);
         } else {
-            println!(r#"{{"id":"{key}","body":{{"storage":{{"value":"Example"}}}}}}"#);
+            println!(r##"{{"id":"{key}","title":"Example Doc","body_markdown":"# Example","body":{{"storage":{{"value":"Example"}}}}}}"##);
         }
         return;
     }
@@ -95,6 +187,17 @@ fn main() {
             assert!(args.iter().any(|arg| arg == "worklog-add"));
             assert!(args.windows(2).any(|p| p[0] == "--idempotency-key" && p[1].starts_with("[ted:")));
             fs::write("worklog-add", args.join(" ")).unwrap();
+            let mut out = fs::OpenOptions::new().create(true).append(true).open("worklog-attempts").unwrap();
+            writeln!(out, "{}", args.join(" ")).unwrap();
+            if fs::read_to_string("worklog-429-once").ok().as_deref() == Some(key) {
+                fs::remove_file("worklog-429-once").unwrap();
+                eprintln!("Error: Tempo HTTP 429 Too Many Requests [Retry-After: 1]");
+                process::exit(1);
+            }
+            if fs::read_to_string("worklog-429-long").ok().as_deref() == Some(key) {
+                eprintln!("Error: Tempo HTTP 429 Too Many Requests [Retry-After: 120]");
+                process::exit(1);
+            }
             println!(r#"{{"tempoWorklogId":1,"issue":{{"key":"{key}"}}}}"#);
         }
         return;
@@ -145,4 +248,83 @@ fn main() {
         "MISSING-1" => println!(r#"{{"key":"MISSING-1","fields":{{}}}}"#),
         _ => println!(r#"{{"key":"{key}","fields":{{"summary":"Example","parent":{{"key":"DEMO-2"}},"customfield_12345":"0123456789abcdef0123456789abcdef01234567"}}}}"#),
     }
+}
+
+/// Deploy tracking scenario; files in the working directory drive it.
+fn deploy(args: &[String]) -> bool {
+    let has = |w: &str| args.iter().any(|a| a == w);
+    let read = |f: &str, d: &str| fs::read_to_string(f).unwrap_or_else(|_| d.to_string());
+    let base = "aaaaaaa000000000000000000000000000000000";
+    if args.windows(2).any(|p| p == ["--jql", "type = Deployment"]) {
+        let version = read("deploy-version", "app-1.0-aaaaaaa");
+        let build = read("deploy-build", "SUCCESS");
+        let build_url = read("deploy-build-url", "");
+        println!(
+            r#"{{"issues":[{{"key":"DEMO-5","fields":{{"summary":"Payments - [APP_DEV]","status":{{"name":"Open"}},"customfield_1":"{version}","customfield_2":{{"value":"{build}"}},"customfield_3":"{build_url}"}}}}]}}"#
+        );
+        return true;
+    }
+    if has("bb") && has("branches") {
+        let head = read("deploy-head", base);
+        println!(r#"{{"values":[{{"displayId":"epic/DEMO-5_dev","latestCommit":"{head}"}}],"isLastPage":true}}"#);
+        return true;
+    }
+    if has("jenkins") && (has("build") || has("log")) && std::path::Path::new("deploy-build-url").exists() {
+        let url = read("deploy-build-url", "");
+        let number = args.windows(2).find(|p| p[0] == "--build").unwrap()[1].parse::<u64>().unwrap();
+        if has("log") {
+            let tag = read("deploy-tag", "deployto-demo-5-run1_app-dev");
+            let target = read("deploy-target", "app-dev");
+            let repo = read("deploy-repo-url", "https://git.example/scm/DEMO/payments.git");
+            let second_target = read("deploy-second-target", "");
+            let second = if second_target.is_empty() { String::new() } else { format!(r#"\nDeployMethods.deploy --> <branch>: deployto-demo-5-run2_{second_target}, <repourl>: {repo}, <target>: {second_target}"#) };
+            println!(r#"{{"job":"deploy","build":"{number}","log":"DeployMethods.deploy --> <branch>: {tag}, <repourl>: {repo}, <commitId>: unrelated, <target>: {target}, <deployIndex>: 0{second}"}}"#);
+        } else {
+            let result = read("jenkins-build-result", "SUCCESS");
+            println!(r#"{{"number":{number},"result":"{result}","building":false,"url":"{url}"}}"#);
+        }
+        return true;
+    }
+    if has("bb") && has("commits") {
+        if args.windows(2).any(|p| p[0] == "--ref" && p[1].starts_with("refs/tags/")) {
+            fs::write("deploy-tag-read", args.join(" ")).unwrap();
+            if std::path::Path::new("deploy-tag-missing").exists() { println!(r#"{{"values":[]}}"#); }
+            else {
+                let commit = read("deploy-tag-commit", base);
+                println!(r#"{{"values":[{{"id":"{commit}"}}]}}"#);
+            }
+            return true;
+        }
+        let head = read("deploy-head", base);
+        println!(
+            r#"{{"values":[{{"id":"{head}","message":"fix payment\nbody","author":{{"name":"dev"}},"authorTimestamp":1}},{{"id":"{base}","message":"old","author":{{"name":"dev"}},"authorTimestamp":0}}],"isLastPage":false}}"#
+        );
+        return true;
+    }
+    if has("transitions") {
+        if fs::metadata("deploy-reset-needed").is_ok() {
+            println!(r#"{{"transitions":[{{"id":"31","name":"Back"}}]}}"#);
+        } else {
+            println!(r#"{{"transitions":[{{"id":"21","name":"Deploy"}}]}}"#);
+        }
+        return true;
+    }
+    if has("transition") {
+        let mut log = read("deploy-writes", "");
+        let rest: Vec<_> = args.iter().skip_while(|a| *a != "transition").skip(1).cloned().collect();
+        log.push_str(&rest.join(" "));
+        log.push('\n');
+        fs::write("deploy-writes", log).unwrap();
+        if args.windows(2).any(|p| p == ["--transition-id", "31"]) {
+            fs::remove_file("deploy-reset-needed").unwrap();
+        }
+        println!(r#"{{"key":"DEMO-5","transition_id":"21"}}"#);
+        return true;
+    }
+    false
+}
+
+fn fixture_reviewers(id: u64) -> String {
+    let status = if id == 42 && std::path::Path::new("review-approved").exists() { "APPROVED" } else { "UNAPPROVED" };
+    format!(r#"[{{"user":{{"slug":"other","displayName":"Reviewer Other"}},"status":"APPROVED"}},{{"user":{{"name":"me","displayName":"Reviewer Me"}},"status":"{status}"}}]"#)
 }

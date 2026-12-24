@@ -4,11 +4,15 @@ mod config;
 mod control;
 #[cfg(all(test, unix))]
 mod e2e;
+mod errlog;
 mod form;
 mod git;
+mod jira;
 mod live;
 mod logs;
+mod manual;
 mod mcp;
+mod ports;
 mod runner;
 mod scan;
 mod selfupdate;
@@ -23,7 +27,11 @@ use std::sync::{Arc, Mutex};
 
 /// Feature servislerini çalıştırır, loglarını toplar ve hatalarını özetler.
 #[derive(Parser)]
-#[command(name = "pist", version = selfupdate::version())]
+#[command(
+    name = "pist",
+    version = selfupdate::version(),
+    after_long_help = "BAŞLANGIÇ:\n  pist manual            çevrimdışı tam kılavuz\n  pist manual ayarlar    tüm pist.toml seçenekleri ve örnek\n  pist                   masaüstü penceresi\n  pist check --json      ayar/port kontrolü\n  pist list              kayıtlı feature ve servisler\n  pist errors --help     log analizinin ayrıntıları\n\nstart/stop açık pencereyi kontrol eder; worktree, fetch yapıp yerelde branch oluşturabilir."
+)]
 struct Cli {
     /// Komut verilmezse masaüstü penceresi açılır.
     #[command(subcommand)]
@@ -32,7 +40,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Çevrimdışı kullanım kılavuzu; config, örnekler ve güvenlik.
+    Manual {
+        /// Bölüm seçin; boş bırakılırsa tüm kullanım kılavuzu.
+        #[arg(value_enum)]
+        topic: Option<manual::Topic>,
+    },
     /// Bir servisi çalıştır ve çıktısını kaydet: pist run PROJ-1 shopping -- java -jar app.jar
+    #[command(
+        after_long_help = "Örnek: pist run PROJ-123 shopping -- java -jar shopping.jar\n-- işaretinden sonrası program ve ona ait parametrelerdir."
+    )]
     Run {
         #[arg(value_parser = name)]
         feature: String,
@@ -49,6 +66,9 @@ enum Cmd {
         json: bool,
     },
     /// Hataları gruplayıp özetle (her servisin son çalıştırması)
+    #[command(
+        after_long_help = "Örnek: pist errors PROJ-123 --service shopping --limit 10 --json\nSon çalıştırma varsayılandır; --all geçmişi, --warn uyarıları ekler."
+    )]
     Errors {
         #[arg(value_parser = name)]
         feature: String,
@@ -85,6 +105,9 @@ enum Cmd {
         lines: usize,
     },
     /// Jira task'ı (profil) için servislerin worktree'lerini aç: pist worktree PROJ-123 shopping
+    #[command(
+        after_long_help = "Örnek: pist worktree PROJ-123 shopping --json\nAna klonda git fetch yapabilir; yeni yerel branch/worktree açar. Var olan worktree korunur."
+    )]
     Worktree {
         #[arg(value_parser = name)]
         feature: String,
@@ -379,6 +402,7 @@ fn window(request: serde_json::Value) -> io::Result<serde_json::Value> {
 fn execute(command: Cmd) -> io::Result<u8> {
     let mut out = io::stdout().lock();
     match command {
+        Cmd::Manual { topic } => write!(out, "{}", manual::render(topic))?,
         Cmd::Run {
             feature,
             service,
@@ -644,6 +668,7 @@ fn detach_own_console() {
 }
 
 fn main() -> ExitCode {
+    errlog::install_panic_hook();
     let result = match Cli::parse().command {
         Some(command) => execute(command),
         None => {
@@ -656,6 +681,7 @@ fn main() -> ExitCode {
         // `pist logs ... | head` gibi erken kapanan boru hata değildir.
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(e) => {
+            errlog::record_error(&errlog::chain_of(&e));
             eprintln!("pist: {e}");
             ExitCode::FAILURE
         }

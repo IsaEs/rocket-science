@@ -2,16 +2,17 @@
 
 [Türkçe](README.md) · [English](README.en.md)
 
-[![radar](https://github.com/IsaEs/rocket-science/actions/workflows/radar.yml/badge.svg)](https://github.com/IsaEs/rocket-science/actions/workflows/radar.yml)
+[![CI](https://github.com/IsaEs/radar/actions/workflows/ci.yml/badge.svg)](https://github.com/IsaEs/radar/actions/workflows/ci.yml)
+[![Release](https://github.com/IsaEs/radar/actions/workflows/release.yml/badge.svg)](https://github.com/IsaEs/radar/actions/workflows/release.yml)
 
-A **Rust CLI and MCP (Model Context Protocol) server** distributed as a single binary for enterprise data center environments (**Jira, Tempo, Confluence, Bitbucket, OpenShift, Graylog, SonarQube, Fortify, and Jenkins**).
+A **Rust CLI and MCP (Model Context Protocol) server** distributed as a single binary for enterprise data center environments (**Jira, Tempo, Confluence, Bitbucket, OpenShift, Graylog, SonarQube, Fortify, Jenkins, Postgres, and Couchbase**).
 
-**Sections:** [Quick start](#quick-start) · [CLI examples](#cli-usage-examples) · [Worklogs and Tempo](#worklogs-and-tempo) · [Release gate](#release-gate-radar-release-check) · [Local cache](#local-cache) · [Graylog and OpenShift connections](#graylog-environments-and-openshift-clusters) · [MCP server](#mcp-server-mode-radar-mcp) · [Tests and validation](#tests-and-validation)
+**Sections:** [Quick start](#quick-start) · [CLI examples](#cli-usage-examples) · [Databases](#databases-radar-db) · [Worklogs and Tempo](#worklogs-and-tempo) · [Release gate](#release-gate-radar-release-check) · [Local cache](#local-cache) · [Graylog and OpenShift connections](#graylog-environments-and-openshift-clusters) · [MCP server](#mcp-server-mode-radar-mcp) · [Tests and validation](#tests-and-validation)
 
 ## Quick Start
 
 1. Run `radar init` (or `radar init --global` for `~/.radar/settings.json`) to create a configuration template, then enter your internal service URLs.
-2. Set token values as environment variables: `RADAR_JIRA_TOKEN`, `RADAR_CONFLUENCE_TOKEN`, `RADAR_BB_TOKEN`, `RADAR_OCP_TOKEN`, `RADAR_GRAYLOG_TOKEN`, `RADAR_SONAR_TOKEN`, `RADAR_FORTIFY_TOKEN`, and `RADAR_JENKINS_TOKEN`.
+2. Set token values as environment variables: `RADAR_JIRA_TOKEN`, `RADAR_CONFLUENCE_TOKEN`, `RADAR_BB_TOKEN`, `RADAR_OCP_TOKEN`, `RADAR_GRAYLOG_TOKEN`, `RADAR_SONAR_TOKEN`, `RADAR_FORTIFY_TOKEN`, and `RADAR_JENKINS_TOKEN`. Database passwords are given the same way, with `ENV:` or `KEYRING:` (e.g. `RADAR_DB_ORDERS`); see [Databases](#databases-radar-db).
 3. Build and verify the installation:
 
 ```bash
@@ -20,7 +21,7 @@ cargo build --release
 ./target/release/radar --help
 ```
 
-> On Windows, or when the GitHub Actions `radar` workflow runs, the build produces a standalone executable (`radar.exe` on Windows).
+> On Windows, or when the GitHub Actions `Release` workflow runs, the build produces a standalone executable (`radar.exe` on Windows).
 
 Linux and Windows builds use `mimalloc` by default. To use the system allocator,
 run `cargo build --release --no-default-features`. For a binary optimized only
@@ -72,6 +73,7 @@ radar jira create -p PROJ -s "New task" --issue-type Story --fields '{"customfie
 radar jira update PROJ-123 --fields-file fields.json --dry-run
 radar jira worklogs PROJ-123 --from 2026-12-15 --to 2026-12-15
 radar jira commits PROJ-123 --from 2026-12-15 --to 2026-12-15   # Bitbucket commits from Jira's development panel
+radar jira prs PROJ-123   # PRs from Jira's development panel (open, merged, declined)
 radar jira worklog-add PROJ-123 --date 2026-12-15 --start 09:30 --utc-offset +03:00 --time 1h30m --comment "Analysis" --dry-run
 
 # Tempo Timesheets (uses the Jira connection and token)
@@ -89,11 +91,25 @@ radar confluence create-page --space OPS --title "Runbook" --content '<p>Content
 radar confluence update-page 4242 --content '<p>Updated content</p>'
 radar confluence update-page 4242 --storage-file page.xml
 
+# Confluence local mirror (markdown; agents work on files)
+radar confluence pull 4242 --mirror ~/confluence-mirror      # page + subtree
+radar confluence sync --mirror ~/confluence-mirror           # refresh every source; follows moves, retires deleted pages to _stale/
+radar confluence status --mirror ~/confluence-mirror --remote
+radar confluence find "timeout" --mirror ~/confluence-mirror
+radar confluence push 4242 --mirror ~/confluence-mirror --dry-run
+radar confluence push 4242 --mirror ~/confluence-mirror      # version-checked push
+radar confluence migrate --mirror ~/confluence-mirror        # migrate a legacy-format mirror (--apply to run)
+radar confluence graph build --mirror ~/confluence-mirror
+radar confluence graph neighbors 4242 --depth 2 --mirror ~/confluence-mirror
+radar confluence wiki init --mirror ~/confluence-mirror      # _wiki scaffold + agent rules
+radar confluence wiki lint --mirror ~/confluence-mirror      # source/version/link checks
+
 # Bitbucket Data Center
 radar bb prs --project CORE --repo payment-service --state OPEN
 radar bb dashboard-prs --role reviewer
 radar bb commits --project CORE --repo payment-service --ref main --limit 25
 radar bb branches --project CORE --repo payment-service --filter feature
+radar bb branches --project CORE --repo payment-service --filter release --order-by modification   # most recently changed first
 radar bb diff --project CORE --repo payment-service --pr 7 --path src/main.rs --context-lines 15 --format compact
 radar bb view-pr --project CORE --repo payment-service --pr 7
 radar bb pr-comments --project CORE --repo payment-service --pr 7
@@ -118,6 +134,11 @@ radar graylog search --query "level:ERROR" --from 2026-12-08T00:00:00.000Z --to 
 radar graylog search --query "level:ERROR" --stream-id stream-id
 radar graylog search --graylog-environment test --query "level:ERROR"
 radar graylog streams
+radar bb browse -p PROJ -r repo src/main --ref release/1.0
+radar bb raw -p PROJ -r repo pom.xml --ref release/1.0
+radar bb search "FooService" -p PROJ
+radar graylog exceptions --since 1h --min-level error --top 20 --grep timeout
+radar oc exceptions orders-api billing-api -n my-ns --tail 500 --top 10
 radar sonar status --project payment-service
 radar sonar status --project payment-service --branch release/2027-01
 radar fortify issues --project 88 --severity critical_high
@@ -126,6 +147,11 @@ radar fortify issues --project 88 --severity critical_high
 radar jenkins job --job team/payment-service
 radar jenkins build --job team/payment-service/main
 radar jenkins log --job team/payment-service/main --build lastFailedBuild --lines 200
+
+# Databases (settings.json: databases; read-only by default)
+radar db list
+radar db query "select id, name from users limit 10"
+radar db --db sessions query "SELECT * FROM `app` LIMIT 5"
 
 # Cross-system correlation (parallel via tokio::join!)
 radar diagnose PROJ-123 --project CORE --repo payment-service --sonar-project payment-service --json
@@ -166,6 +192,32 @@ collapsed as `[xN]`. `--pod-filter` narrows pods by name (at most 40 pods are
 scanned; the report says when more exist), and `--skip-pods` searches Graylog
 only. If one source fails, the other's results are still shown. The MCP tool
 `radar_trace` takes the same parameters.
+
+## Databases (`radar db`)
+
+Read-only-by-default queries for Postgres and Couchbase. Define named connections in a profile of `settings.json`:
+
+```json
+"databases": {
+  "orders": { "kind": "postgres", "host": "db.company.local", "port": 5432, "database": "orders",
+              "username": "readonly_user", "token": "ENV:RADAR_DB_ORDERS", "tls": "prefer" },
+  "sessions": { "kind": "couchbase", "url": "https://cb.company.local:18093",
+                "username": "readonly_user", "token": "ENV:RADAR_CB_PASSWORD" }
+},
+"default_database": "orders"
+```
+
+```bash
+radar db list                                   # no network, no password
+radar db query "select id, name from users limit 10"
+radar --profile test db --db sessions query "SELECT * FROM `app` LIMIT 5"
+```
+
+- Postgres: one SQL statement; in a `BEGIN READ ONLY` transaction only SELECT/WITH/VALUES/TABLE/EXPLAIN/SHOW run. The row limit is enforced with a real cursor. Values come back as text (strings). `tls`: `prefer` (default), `require`, `disable`; `network.accept_invalid_certs` also disables TLS verification.
+- Couchbase: talks to the Query service (8093/18093) over HTTP, no client library. Reads use `GET /query/service`, which Couchbase enforces as read-only.
+- `max_rows` (default 1000) and `timeout_seconds` (default 30) are per connection; `--limit` cannot exceed them.
+- **Writes are off.** To enable, add `"allow_write": true` to the connection and use `radar db exec "..."` (MCP: `db_execute`). The flag can only be set in `settings.json`, never by an agent through MCP.
+- The real guarantee is a **database user with read-only grants**; radar's checks are the second layer. Query results contain live data and may reach an AI through MCP.
 
 ## Worklogs and Tempo
 
@@ -226,6 +278,7 @@ radar payload get message.txt 'Error/Code'  # fetch a field; Offer[3]/Price, **/
 radar payload get message.txt 'Offer' --offset 20 --limit 20   # page by page
 ```
 
+- Over MCP the same flow: `graylog_payloads` searches, joins, keeps the message under `~/.radar/payloads` for 24h and returns only a handle plus the outline; content comes from `payload_get {handle, path}` (CLI: `payload store` / `@handle`).
 - Paths are 0-indexed; a missing name suggests the closest names.
 - Card numbers (Luhn) and field names such as `passport`, `surname`, `email` are masked by default (`--no-mask`, `--mask-keys`, `mask_keys` in settings).
 - Chunk joining is configured per profile under `graylog_chunks` (`chunk_field`, `chunk_key`, `message_fields`) and can be overridden by flags. Missing chunk numbers are reported as warnings.
@@ -297,7 +350,7 @@ require a default or an explicit selection; unknown names return an error.
 each connection separately.
 
 For MCP, `graylog_environment` can be used with `graylog_search` /
-`graylog_streams`, `graylog_payloads`, `payload_outline`, `payload_get`, and `cluster` with `oc_*` tools. Both fields can be used
+`graylog_streams`, and `cluster` with `oc_*` tools. Both fields can be used
 with `radar_diagnose` and `radar_service_health`. If the MCP server is started
 with these selections (`radar mcp --cluster test --graylog-environment test`),
 they become defaults; tool parameters can override them.
@@ -325,9 +378,9 @@ updates the radar next to it.
 ## MCP Server Mode (`radar mcp`)
 
 `radar mcp` starts a JSON-RPC 2.0 Model Context Protocol server over STDIO and
-exposes 56 tools (`jira_*`, `tempo_*`, `confluence_*`, `bitbucket_*`, `oc_*`,
-`graylog_search`, `graylog_streams`, `sonar_status`, `fortify_issues`, `jenkins_job`, `jenkins_build`, `jenkins_log`,
-`radar_diagnose`, `radar_service_health`, `radar_release_check`, `radar_trace`, and `radar_live_versions`).
+exposes 59 tools (`jira_*`, `tempo_*`, `confluence_*`, `bitbucket_*`, `oc_*`,
+`graylog_search`, `graylog_streams`, `graylog_payloads`, `payload_outline`, `payload_get`, `sonar_status`, `fortify_issues`, `jenkins_job`, `jenkins_build`, `jenkins_log`,
+`radar_diagnose`, `radar_service_health`, `radar_release_check`, `radar_trace`, `radar_live_versions`, `db_list`, `db_query`, and `db_execute`).
 
 Commit and branch listings are paginated; use `--start` and `--limit` to fetch
 subsequent pages. Bitbucket `values` and pagination fields are preserved in the

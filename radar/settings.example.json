@@ -50,6 +50,23 @@
         "message_fields": ["full_message", "message"],
         "mask_keys": ["loyaltyno"]
       },
+      "default_database": "orders",
+      "databases": {
+        "orders": {
+          "kind": "postgres",
+          "host": "db.company.local",
+          "port": 5432,
+          "database": "orders",
+          "username": "readonly_user",
+          "token": "ENV:RADAR_DB_ORDERS"
+        },
+        "sessions": {
+          "kind": "couchbase",
+          "url": "https://cb.company.local:18093",
+          "username": "readonly_user",
+          "token": "ENV:RADAR_CB_PASSWORD"
+        }
+      },
       "graylog_default_environment": "prod",
       "graylog_environments": {
         "prod": {

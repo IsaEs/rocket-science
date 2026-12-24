@@ -112,6 +112,7 @@ async fn named_instances_route_mcp_and_correlation_to_selected_hosts() {
             username: None,
             token: zeroize::Zeroizing::new("test-gl".into()),
             default_namespace: None,
+            openshift_oauth: None,
             allow_process_environment: None,
         },
     );
@@ -123,6 +124,7 @@ async fn named_instances_route_mcp_and_correlation_to_selected_hosts() {
             username: None,
             token: zeroize::Zeroizing::new("test-oc".into()),
             default_namespace: Some("prod-core".into()),
+            openshift_oauth: None,
             allow_process_environment: None,
         },
     );
@@ -134,6 +136,7 @@ async fn named_instances_route_mcp_and_correlation_to_selected_hosts() {
             username: None,
             token: zeroize::Zeroizing::new("other-gl".into()),
             default_namespace: None,
+            openshift_oauth: None,
             allow_process_environment: None,
         },
     );
@@ -1212,6 +1215,7 @@ fn mock_profile(base_url: &str) -> ProfileConfig {
         username: None,
         token: zeroize::Zeroizing::new(token.to_string()),
         default_namespace: None,
+        openshift_oauth: None,
         allow_process_environment: None,
     };
     ProfileConfig {
@@ -1228,6 +1232,7 @@ fn mock_profile(base_url: &str) -> ProfileConfig {
             username: None,
             token: zeroize::Zeroizing::new("ocp-tok".to_string()),
             default_namespace: Some("prod-core".to_string()),
+            openshift_oauth: None,
             allow_process_environment: None,
         }),
         jenkins: None,
@@ -1237,6 +1242,8 @@ fn mock_profile(base_url: &str) -> ProfileConfig {
         openshift_default_cluster: None,
         release_gate: Default::default(),
         graylog_chunks: Default::default(),
+        databases: Default::default(),
+        default_database: None,
     }
 }
 

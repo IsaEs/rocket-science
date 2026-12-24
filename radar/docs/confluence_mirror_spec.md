@@ -1,0 +1,122 @@
+# Confluence yerel aynası ve wiki katmanı
+
+Durum: Faz 1 (ayna, PR #31), Faz 2 (graf) ve Faz 3 (wiki) uygulandı. Eski ayna taşıma (`migrate`) ve süslemeli tablo desteği eklendi. Toplu yenileme (`sync`), taşınan sayfaları izleme ve silinenleri `_stale/` altına alma eklendi.
+
+## Hedef
+
+Confluence sayfalarını yerelde markdown olarak tutmak, harici ajanların (Copilot, Claude Code vb.) bu dosyalarla çalışmasını sağlamak ve değişiklikleri sürüm kontrollü geri göndermek. Üstüne ajan tarafından beslenen bir bilgi katmanı (wiki, zihinsel model, graf) eklemek.
+
+Kurallar: radar saf Rust CLI, yapay zeka çağırmaz. Ajan yalnızca dosyaları okur ve yazar. Şirkete özel ad, host, space anahtarı kodda yoktur.
+
+## Klasör yapısı (wildgoose aynasıyla uyumlu)
+
+```
+<ayna>/
+  .radar-mirror          # işaretçi (schema, kaynak sayfa listesi)
+  _index.json  _index.md # sayfa listesi, bağlantılar (otomatik)
+  _stale/                # Confluence'ta kaybolan sayfalar (silinmez, taşınır)
+  <kök-sayfa>/
+    page.md              # düzenlenebilir taslak
+    raw.xhtml            # son çekilen storage (baseline), elle değiştirilmez
+    raw-blocks.json      # markdown'a çevrilemeyen blokların XHTML'i
+    meta.json            # id, başlık, sürüm, üst sayfalar, özetler
+    outline.md           # başlık ağacı
+    <alt-sayfa>/...      # alt sayfa = alt klasör
+```
+
+Her sayfa bir klasör, hiyerarşi Confluence ağacıyla aynı. Klasör adı başlığın ASCII sluğıdır (Türkçe harfler çevrilir), aynı üst altında çakışırsa `-<id>` eklenir.
+
+## page.md biçimi
+
+Başında YAML ön yazı: `id`, `title`, `version`, `space`. `title` değiştirilirse push sayfayı yeniden adlandırır; diğerleri bilgi amaçlıdır.
+
+Gövde sade markdown: başlıklar, paragraflar, `**kalın**`, `*italik*`, `` `kod` ``, `[bağlantı](url)`, iç içe listeler, tablolar (başlık satırlı), alıntı, `---`, kod bloğu.
+
+Makrolar, resimler, panoller, stil öznitelikli öğeler markdown'a güvenle çevrilemez. Bunlar tek satırlık işaretçiyle temsil edilir:
+
+```
+<!-- radar:raw R3 | ac:structured-macro code | önizleme metni -->
+```
+
+İşaretçinin içeriği `raw-blocks.json` içinde durur. Ajan işaretçiyi taşıyabilir veya silebilir (silmek için `--allow-removals` gerekir), içeriğini değiştiremez.
+
+Bir blok yalnızca "gidiş-dönüş" testini geçerse markdown olur: XHTML → markdown → XHTML sonucu özgün bloğun kanonik biçimiyle birebir aynı olmalı. Geçmeyen blok kendiliğinden işaretçiye döner. Böylece push sırasında sessiz içerik kaybı olmaz.
+
+## Komutlar (Faz 1)
+
+| Komut | Ne yapar |
+|---|---|
+| `radar confluence pull <id> --out <klasör>` | Sayfayı ve alt ağacını çeker (`--no-children`, `--depth N`). Yerelde değiştirilmiş sayfanın üstüne yazmaz (`--overwrite-dirty` ile yazar). |
+| `radar confluence sync` | `.radar-mirror` içindeki tüm kaynakları sırayla alt ağaçlarıyla çeker (`--depth N`, `--overwrite-dirty`). Bir kaynağın hatası diğerlerini durdurmaz; rapor yine yazılır ve çıkış kodu 2 olur. |
+| `radar confluence status [klasör]` | Yerel değişiklik olan sayfalar ve `_stale/` altındaki sayfa sayısı. `--remote` uzak sürüm farkını da gösterir. |
+| `radar confluence find <terim> [klasör]` | Aynada büyük/küçük harf duyarsız arama. |
+| `radar confluence push <id veya klasör> [--dry-run]` | page.md'den XHTML üretir. Uzak sürüm aynadaki sürümden farklıysa durur (`--force` ile aşılır). Silinen işaretçi varsa `--allow-removals` ister. Başarıdan sonra baseline yenilenir. |
+
+Ayna klasörü: `--out`, yoksa `RADAR_MIRROR_DIR`. Bilinçli olarak varsayılan yol yok.
+
+Faz 1'de olmayanlar: ek/resim indirme, push ile taşıma (move) ve yeni sayfa oluşturma. Bunlar sonraki küçük adımlar.
+
+## Taşınan, yeniden adlandırılan ve silinen sayfalar
+
+Alt ağaçla yapılan her `pull` (ve `sync`) aynayı Confluence ağacına uydurur:
+
+- **Taşınan ya da adı değişen sayfa:** klasörü alt klasörleriyle birlikte yeni yerine (yeni üst sayfanın klasörü + yeni başlığın slugı) taşınır. Aynı üst altında aynı başlıkla duran sayfa yerinde kalır, çakışma son eki (`-<id>`) korunur. Hedef doluysa `-<id>` eklenir. Yerel değişiklik taşımada kaybolmaz. Raporda `moved: [{id, from, to}]`.
+- **Kök sayfa** klasörü yeniden adlandırılmaz; kaynağın klasör adı sabittir.
+- **Bu çekimde görülmeyen sayfalar:** kökün altında olup ağaçta çıkmayan her sayfa tek tek Confluence'a sorulur. 404 ya da `trashed` ise silinmiş sayılır; kökün dışına ve aynadaki hiçbir kaynağın altına taşınmışsa `moved_out` sayılır. İkisinde de klasör silinmez, `_stale/<eski yol>` altına taşınır ve içine `stale.json` (id, başlık, eski yol, neden, yerel değişiklik var mı) yazılır. Raporda `stale: [{id, from, to, reason, dirty}]`.
+- Derinlik sınırı yüzünden görülmeyen ama hâlâ kökün altında olan sayfalar ve aynadaki başka bir kaynağın altına taşınan sayfalar yerinde kalır; o kaynağın çekimi onları yerine koyar.
+- `--no-children` ile çekimde bu denetim yapılmaz.
+- `_stale/` altı sayfa listesine, aramaya, grafa ve push'a girmez. Wiki notları kaynaklarını yol değil sayfa kimliğiyle tuttuğu için klasör taşıma notları bozmaz; silinen kaynak `wiki lint`'te görünür.
+
+## Faz 2: graf (deterministik, yapay zekasız)
+
+`radar confluence graph build`: aynadaki sayfalardan düğüm ve kenar dosyaları üretir.
+
+- Düğümler: sayfa, başlık bölümü, Jira anahtarı, dış bağlantı.
+- Kenarlar: üst-alt, sayfa → sayfa bağlantısı (`ri:page`, markdown bağlantısı), sayfa → Jira anahtarı, bölüm → sayfa.
+- Çıktı: `_graph/nodes.jsonl`, `_graph/edges.jsonl` (ajan doğrudan okur). Hızlı sorgu için aynı veri redb dosyasına da yazılır (zaten bağımlılık).
+- `radar confluence graph neighbors <id> [--depth N]`, `graph path <a> <b>`, `graph orphans`, `graph broken-links`.
+
+## Faz 3: wiki ve zihinsel model katmanı
+
+Ayna Confluence'ın kopyasıdır ve salt "kaynak"tır. Üstüne ajanın yazdığı bilgi dosyaları gelir:
+
+```
+<ayna>/_wiki/
+  index.md               # ajanın tuttuğu içindekiler
+  concepts/<ad>.md       # kavram/servis/süreç notları
+  model.md               # zihinsel model: sistemin kısa özeti, varsayımlar, boşluklar
+  log.md                 # ajan çalışma günlüğü
+```
+
+Her wiki dosyasının ön yazısı kaynaklarını sayfa kimliği ve sürümüyle listeler (`sources: [{page: 123, version: 7}]`). `radar confluence wiki lint` şunları denetler: kaynak sayfa kayboldu mu, kaynak sürümü ilerledi mi (not bayat), `[[kavram]]` bağlantıları çözülüyor mu, hiçbir yere bağlanmayan not var mı. `wiki stale` bayat notları ajana iş listesi olarak verir. Yazmayı ajan yapar, denetimi radar yapar. `_wiki` içindeki dosyalar push edilmez (isteğe bağlı olarak `wiki publish` ileride).
+
+## Ortak beyin: kullanılan teknikler
+
+Ayna + graf + wiki tek bir "beyin" klasörüdür; ted, pist ve harici ajanlar aynı dosyaları okur. Son dönem ajan belleği çalışmalarından (kalıcı bellek, çift zamanlı geçerlilik, kanıta dayalı bağlam, kendi kendini denetleyen ontoloji) alınan ilkeler, yapay zekasız ve dosya tabanlı biçimde uygulandı:
+
+| Teknik | Burada nasıl |
+|---|---|
+| Derlenmiş wiki (ham kaynaktan türetilmiş, bağlantılı notlar) | `_wiki/concepts/*.md`, `[[bağlantı]]`, `index.md`, `model.md`; ajan yazar |
+| Kanıt/köken (provenance) | Her not `sources: page:ID@SÜRÜM` taşır; kaynaksız not hatadır |
+| Zamansal geçerlilik | `valid_from`/`valid_until` ve kaynak sürümü; `wiki stale` bayatları verir |
+| Kendi kendini denetleme | `wiki lint` (kaynak yok, sürüm eski, kırık `[[ ]]`, dizinde yok) çıkış kodu 1 verir |
+| Graf katmanı | `_graph/nodes.jsonl` + `edges.jsonl`: sayfa, bölüm, Jira anahtarı, site; `parent_of`, `contains`, `links_to`, `mentions_jira` |
+| Yansıtma günlüğü | `_wiki/log.md`: ajan her oturumda ne okuduğunu ve neyin belirsiz kaldığını yazar |
+| Ajan sözleşmesi | `_wiki/SCHEMA.md` ajana kuralları verir (`wiki init` yazar) |
+
+Ted'in diğer araçları (ted, pist) aynı klasöre kendi türettiği bilgiyi `_wiki/` altında aynı biçimle ekleyebilir; denetimi tek yerden (`wiki lint`) yapılır.
+
+## Komutlar (Faz 2, 3 ve taşıma)
+
+| Komut | Ne yapar |
+|---|---|
+| `radar confluence graph build [--jira-projects A,B]` | Grafı üretir; aynada olmayan sayfaya giden bağlantıları `_graph/broken-links.json` yazar |
+| `graph neighbors <id> [--depth N]`, `graph path <a> <b>`, `graph orphans`, `graph broken-links` | Sorgular (id: `123` veya `page:123`, `jira:KEY-1`) |
+| `radar confluence wiki init \| lint \| stale` | İskele, denetim, bayat not listesi |
+| `radar confluence migrate [--apply]` | Eski biçimdeki aynayı (`.tkdoc-mirror`) taşır. Ağ gerekmez; yerel `raw.xhtml`'den yeniden üretir, eski `page.md`'yi `page.legacy.md` olarak yedekler, eski işaretçiyi silmez |
+
+Taşımayı radar yapar (ted değil): biçimin sahibi radar'dır, ted yalnızca radar'ı çağırır ve ağ gerektirmez. Eski ayna üzerinde `pull/status/push` çalıştırılırsa radar durur ve `migrate` önerir.
+
+## Süslemeli tablolar
+
+`class`, `colgroup`, hücre öznitelikleri olan tablolar markdown tablo olarak düzenlenir, önlerine `<!-- radar:tpl T1 -->` işaretçisi konur. Push sırasında yeni satırlara şablondaki öznitelikler konum eşlemesiyle uygulanır, `colgroup` ve tablo öznitelikleri korunur. Fazladan eklenen satır/sütunlar süssüz olur.

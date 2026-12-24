@@ -39,12 +39,36 @@ pub struct NetworkConfig {
 pub struct ServiceEndpoint {
     pub url: Option<String>,
     pub api_url: Option<String>,
-    /// Only Jenkins needs it (HTTP Basic auth).
+    /// Jenkins HTTP Basic auth; also OpenShift OAuth login username.
     pub username: Option<String>,
+    #[serde(default)]
     pub token: Zeroizing<String>,
+    pub openshift_oauth: Option<OpenShiftOAuth>,
     pub default_namespace: Option<String>,
     #[serde(skip)]
     pub(crate) allow_process_environment: Option<bool>,
+}
+
+#[derive(Deserialize, Clone)]
+pub struct OpenShiftOAuth {
+    pub authorize_url: String,
+    pub password_ref: String,
+    #[serde(skip)]
+    resolved_password: Option<Zeroizing<String>>,
+}
+
+impl OpenShiftOAuth {
+    pub fn password(&self, allow_env: bool) -> Result<Zeroizing<String>> {
+        if let Some(password) = &self.resolved_password {
+            return Ok(password.clone());
+        }
+        if self.password_ref.starts_with("KEYRING:")
+            || (allow_env && self.password_ref.starts_with("ENV:"))
+        {
+            return resolve_secret(&self.password_ref);
+        }
+        bail!("OpenShift parola için ENV: veya KEYRING: referansı gerekli")
+    }
 }
 
 impl std::fmt::Debug for ServiceEndpoint {
@@ -55,8 +79,81 @@ impl std::fmt::Debug for ServiceEndpoint {
             .field("api_url", &self.api_url)
             .field("username", &self.username)
             .field("token", &"<redacted>")
+            .field("openshift_oauth", &self.openshift_oauth.is_some())
             .field("default_namespace", &self.default_namespace)
             .finish()
+    }
+}
+
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DatabaseKind {
+    Postgres,
+    Couchbase,
+}
+
+/// Bir veritabanı bağlantısı. Varsayılan salt okunurdur: `allow_write` açık
+/// olmadıkça yazma komutu/aracı reddedilir.
+#[derive(Deserialize, Clone)]
+pub struct DatabaseConfig {
+    pub kind: DatabaseKind,
+    /// Postgres sunucusu.
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    /// Postgres veritabanı adı.
+    pub database: Option<String>,
+    /// Couchbase sorgu servisi adresi (örn. https://host:18093).
+    pub url: Option<String>,
+    pub username: Option<String>,
+    /// Parola; `ENV:AD` veya `KEYRING:ad` referansı önerilir.
+    #[serde(default)]
+    pub token: Zeroizing<String>,
+    /// Postgres TLS: `prefer` (varsayılan), `require` veya `disable`.
+    pub tls: Option<String>,
+    #[serde(default)]
+    pub allow_write: bool,
+    pub max_rows: Option<usize>,
+    pub timeout_seconds: Option<u64>,
+    #[serde(skip)]
+    pub(crate) allow_process_environment: Option<bool>,
+}
+
+impl std::fmt::Debug for DatabaseConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DatabaseConfig")
+            .field("kind", &self.kind)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("database", &self.database)
+            .field("url", &self.url)
+            .field("username", &self.username)
+            .field("token", &"<redacted>")
+            .field("allow_write", &self.allow_write)
+            .finish()
+    }
+}
+
+impl DatabaseConfig {
+    pub const DEFAULT_MAX_ROWS: usize = 1000;
+    pub const DEFAULT_TIMEOUT_SECONDS: u64 = 30;
+
+    pub fn max_rows(&self) -> usize {
+        self.max_rows.unwrap_or(Self::DEFAULT_MAX_ROWS).max(1)
+    }
+
+    pub fn timeout_seconds(&self) -> u64 {
+        self.timeout_seconds
+            .unwrap_or(Self::DEFAULT_TIMEOUT_SECONDS)
+            .max(1)
+    }
+
+    pub fn resolved_password(&self) -> Result<Zeroizing<String>> {
+        if self.allow_process_environment == Some(false) && self.token.starts_with("ENV:") {
+            let name = self.token.strip_prefix("ENV:").unwrap_or_default();
+            bail!("Ortam değişkeni tanımlı değil: {name}");
+        }
+        resolve_secret(&self.token)
     }
 }
 
@@ -83,6 +180,10 @@ pub struct ProfileConfig {
     /// Graylog mesaj parçalarını birleştirme ayarı (`radar payload join`)
     #[serde(default)]
     pub graylog_chunks: ChunkConfig,
+    /// Adlandırılmış veritabanı bağlantıları (Postgres, Couchbase).
+    #[serde(default)]
+    pub databases: HashMap<String, DatabaseConfig>,
+    pub default_database: Option<String>,
 }
 
 /// Graylog'da parçalı (chunk) yazılan mesajların birleştirilmesi. Hepsi isteğe bağlıdır.
@@ -144,6 +245,11 @@ impl ProfileConfig {
         .chain(self.openshift_clusters.values_mut())
         {
             endpoint.allow_process_environment = Some(allow_process_environment);
+            if let Some(oauth) = endpoint.openshift_oauth.as_mut() {
+                if let Some(name) = oauth.password_ref.strip_prefix("ENV:") {
+                    oauth.resolved_password = env_overrides.get(name).cloned();
+                }
+            }
             if let Some(name) = endpoint.token.strip_prefix("ENV:") {
                 let value = env_overrides
                     .get(name)
@@ -158,7 +264,42 @@ impl ProfileConfig {
                 }
             }
         }
+        for db in self.databases.values_mut() {
+            db.allow_process_environment = Some(allow_process_environment);
+            if let Some(name) = db.token.strip_prefix("ENV:") {
+                let value = env_overrides
+                    .get(name)
+                    .map(|value| value.to_string())
+                    .or_else(|| {
+                        allow_process_environment
+                            .then(|| env::var(name).ok())
+                            .flatten()
+                    });
+                if let Some(value) = value {
+                    db.token = Zeroizing::new(value);
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Seçilen, varsayılan veya tek tanımlı veritabanı bağlantısı.
+    pub fn database(&self, name: Option<&str>) -> Result<(&str, &DatabaseConfig)> {
+        if let Some(name) = name.or(self.default_database.as_deref()) {
+            return self
+                .databases
+                .get_key_value(name)
+                .map(|(key, db)| (key.as_str(), db))
+                .with_context(|| format!("Veritabanı '{name}' bulunamadı"));
+        }
+        let mut all = self.databases.iter();
+        match (all.next(), all.next()) {
+            (None, _) => bail!("settings.json içinde 'databases' yapılandırması yok"),
+            (Some((key, db)), None) => Ok((key.as_str(), db)),
+            _ => bail!(
+                "Birden çok veritabanı tanımlı: --db ile seçin veya default_database ayarlayın"
+            ),
+        }
     }
 
     pub fn graylog_endpoint(&self, name: Option<&str>) -> Result<Option<&ServiceEndpoint>> {
@@ -222,7 +363,11 @@ impl ServiceEndpoint {
             let name = self.token.strip_prefix("ENV:").unwrap_or_default();
             bail!("Ortam değişkeni tanımlı değil: {name}");
         }
-        resolve_secret(&self.token)
+        let token = resolve_secret(&self.token)?;
+        if token.trim().is_empty() {
+            bail!("Token boş olamaz");
+        }
+        Ok(token)
     }
 }
 
@@ -341,6 +486,7 @@ mod tests {
                 username: None,
                 token: Zeroizing::new("ENV:RADAR_TEST_TOKEN".into()),
                 default_namespace: None,
+                openshift_oauth: None,
                 allow_process_environment: None,
             }),
             confluence: None,
@@ -352,6 +498,7 @@ mod tests {
                 username: None,
                 token: Zeroizing::new(format!("ENV:{stale_env_name}")),
                 default_namespace: None,
+                openshift_oauth: None,
                 allow_process_environment: None,
             }),
             fortify: None,
@@ -364,6 +511,8 @@ mod tests {
             openshift_default_cluster: None,
             release_gate: Default::default(),
             graylog_chunks: Default::default(),
+            databases: HashMap::new(),
+            default_database: None,
         };
         let overrides = HashMap::from([(
             String::from("RADAR_TEST_TOKEN"),
@@ -395,6 +544,7 @@ mod tests {
             username: None,
             token: Zeroizing::new("t".to_string()),
             default_namespace: None,
+            openshift_oauth: None,
             allow_process_environment: None,
         };
         assert_eq!(ep.base_url("Jira").unwrap(), "https://jira.company.local");
@@ -405,6 +555,7 @@ mod tests {
             username: None,
             token: Zeroizing::new("t".to_string()),
             default_namespace: Some("prod".to_string()),
+            openshift_oauth: None,
             allow_process_environment: None,
         };
         assert_eq!(

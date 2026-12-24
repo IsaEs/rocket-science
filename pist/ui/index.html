@@ -38,6 +38,7 @@
         <input id="search" type="search" placeholder="Ara" aria-label="Loglarda ara">
         <select id="serviceFilter" aria-label="Servis filtresi"></select>
         <button id="errorsOnly" aria-pressed="false">Yalnız hata</button>
+        <button id="copyLogs" class="ghost" title="Katlanmış satırlar dahil filtreye uyan ekrandaki logları kopyala">Kopyala</button>
         <button id="clear" class="ghost">Temizle</button>
       </div>
       <div id="log" tabindex="0"></div>
@@ -71,11 +72,13 @@
         <button id="viewFile" aria-pressed="false">Dosya</button>
       </div>
     </div>
+    <div id="settingsFileInfo" class="muted" aria-live="polite"></div>
     <div id="form" hidden></div>
     <textarea id="content" spellcheck="false" aria-label="Dosya içeriği"></textarea>
-    <div class="actions"><span id="saveResult" role="status"></span><button id="scan">Repoları tara</button><button id="save" class="primary">Kaydet</button></div>
+    <div class="actions"><span id="saveResult" role="status"></span><button id="reloadSettings">Yeniden yükle</button><button id="scan">Repoları tara</button><button id="save" class="primary">Kaydet</button></div>
     <form method="dialog" class="actions"><button>Kapat</button></form>
   </dialog>
+  <script src="vmoptions.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

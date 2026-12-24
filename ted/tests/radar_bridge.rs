@@ -28,6 +28,41 @@ fn fake_radar() -> PathBuf {
         .clone()
 }
 
+#[test]
+fn morning_cli_shows_fresh_prs_and_unavailable_jenkins_separately() {
+    let cwd = tempfile::tempdir().unwrap();
+    let cfg = cwd.path().join("ted.toml");
+    let executable = toml::Value::String(fake_radar().to_string_lossy().into_owned());
+    std::fs::write(
+        &cfg,
+        format!("version = 1\n[radar]\nexecutable = {executable}\n[workflows]\ndirectory = \"workflows\"\n"),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_ted"))
+        .args(["morning", "--json", "--config"])
+        .arg(&cfg)
+        .arg("--cwd")
+        .arg(cwd.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["prs"]["review"][0]["title"], "DEMO-1 add coupon");
+    assert_eq!(report["prs"]["mine"][0]["title"], "DEMO-7 timeout");
+    let rows = report["decision_rows"].as_array().unwrap();
+    assert!(
+        rows.iter()
+            .any(|r| r["source"] == "Jira" && r["verified_at"].is_i64())
+    );
+    assert!(rows.iter().any(|r| r["source"] == "Jenkins (daemon cache)"
+        && r["state"] == "unavailable"
+        && r["verified_at"].is_null()));
+}
+
 #[tokio::test]
 async fn deployment_comparison_reports_matches_and_failed_build_without_declaring_readiness() {
     let cwd = tempfile::tempdir().unwrap();
@@ -749,7 +784,11 @@ async fn worklog_prepare_and_send_use_radar_and_never_duplicate_sent_entries() {
         },
         ..WorklogConfig::default()
     };
-    let mut draft = worklog::prepare(&bridge, &wl, "2026-12-15").await.unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let cache = worklog::Store::new(state.path()).commit_cache();
+    let mut draft = worklog::prepare(&bridge, &wl, &cache, "2026-12-15")
+        .await
+        .unwrap();
     assert_eq!(draft.already_logged_minutes, 60);
     assert_eq!(
         draft.total_minutes(),
@@ -879,6 +918,81 @@ async fn trace_search_merges_streams_dedupes_and_reports_failed_stream() {
         ..SearchRequest::default()
     };
     assert!(trace::search(&bridge, &trace_cfg, &only_bad).await.is_err());
+
+    // "All" (no field): a UUID goes to Graylog quoted, over up to 60 days.
+    let uuid = "3f2b8c1e-9a4d-4e6b-8c2f-1d0e5a7b9c3d";
+    let all = SearchRequest {
+        value: uuid.into(),
+        environment: "Test".into(),
+        streams: vec!["s1".into()],
+        range_seconds: Some(60 * 86400),
+        ..SearchRequest::default()
+    };
+    let result = trace::search(&bridge, &trace_cfg, &all).await.unwrap();
+    assert_eq!(result.query, format!("\"{uuid}\""));
+    let args = std::fs::read_to_string(cwd.path().join("graylog-args")).unwrap();
+    assert!(args.contains(&format!("--query=\"{uuid}\"")), "{args}");
+    assert!(args.contains("--range 5184000 --limit 300"), "{args}");
+    let too_long = SearchRequest {
+        range_seconds: Some(60 * 86400 + 1),
+        ..all
+    };
+    assert!(trace::search(&bridge, &trace_cfg, &too_long).await.is_err());
+}
+
+#[tokio::test]
+async fn analyzer_scans_daily_windows_and_groups_exceptions() {
+    use std::sync::atomic::AtomicBool;
+    use ted::analyzer::{self, AnalyzerConfig, RunRequest};
+    use ted::config::TraceConfig;
+    let cwd = tempfile::tempdir().unwrap();
+    let cfg = config();
+    let bridge = RadarBridge::new(&cfg, cwd.path());
+    let acfg = AnalyzerConfig::default();
+    let request = RunRequest {
+        query_id: "errors".into(),
+        days: Some(2),
+        ..Default::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let result = analyzer::run(
+        &bridge,
+        &acfg,
+        &TraceConfig::default().environments,
+        &request,
+        &cancel,
+        &|_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.stats.requests, 2, "two daily windows");
+    assert_eq!(result.scanned, 2);
+    assert_eq!(result.groups.len(), 1);
+    assert_eq!(result.groups[0].key, "java.lang.IllegalStateException");
+    assert_eq!(result.groups[0].count, 2);
+    assert_eq!(
+        result.groups[0].occurrences.len(),
+        1,
+        "Duplicate key 7 is one occurrence"
+    );
+    assert!(!result.stats.partial);
+    let args = std::fs::read_to_string(cwd.path().join("graylog-args")).unwrap();
+    assert!(args.contains("--from ") && args.contains("--to ") && args.contains("--limit 300"));
+
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    let stopped = analyzer::run(&bridge, &acfg, &[], &request, &cancel, &|_| {})
+        .await
+        .unwrap();
+    assert!(stopped.stats.partial && stopped.scanned == 0);
+    let unknown = RunRequest {
+        query_id: "nope".into(),
+        ..Default::default()
+    };
+    assert!(
+        analyzer::run(&bridge, &acfg, &[], &unknown, &cancel, &|_| {})
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -895,10 +1009,15 @@ async fn pr_screen_lists_details_and_publishes_only_selected_drafts() {
     assert_eq!(list.len(), 2);
     assert_eq!(list[0].group, "Benden review bekleyen");
     assert_eq!(list[0].issue.as_deref(), Some("DEMO-1"));
+    assert_eq!(list[0].approvals, 1);
+    assert_eq!(list[0].review_people[0].name, "Reviewer Other");
+    assert_eq!(list[0].my_review, Some(prs::ReviewStatus::Waiting));
 
     let d = prs::detail(&bridge, &pc, "DEMO", "coupon-svc", 42)
         .await
         .unwrap();
+    assert_eq!(d.item.my_review, Some(prs::ReviewStatus::Waiting));
+    assert!(d.can_approve);
     let sonar = d.sonar.as_ref().unwrap();
     assert!(sonar.applies, "release target");
     assert_eq!(sonar.status.as_deref(), Some("OK"));
@@ -960,6 +1079,14 @@ async fn pr_screen_lists_details_and_publishes_only_selected_drafts() {
             .unwrap()
             .contains("--user-slug me --status APPROVED")
     );
+    let refreshed = prs::list(&bridge, &pc).await.unwrap();
+    assert_eq!(refreshed[0].group, prs::APPROVED);
+    assert_eq!(refreshed[0].approvals, 2);
+    let detail = prs::detail(&bridge, &pc, "DEMO", "coupon-svc", 42)
+        .await
+        .unwrap();
+    assert_eq!(detail.item.my_review, Some(prs::ReviewStatus::Approved));
+    assert!(!detail.can_approve);
 }
 
 #[tokio::test]
@@ -1011,4 +1138,264 @@ fn incomplete_search_is_reported() {
         incomplete_search(&serde_json::json!({"complete": false, "total": 250, "issues": [1, 2]}))
             .unwrap();
     assert!(note.contains("2 of 250"), "{note}");
+}
+
+#[tokio::test]
+async fn worklog_429_retries_same_marker_then_pauses_batch_and_preserves_sent_rows() {
+    use ted::{
+        config::WorklogConfig,
+        worklog::{self, Draft, Entry, EntryEdit, EntryStatus, Store},
+    };
+    let cwd = tempfile::tempdir().unwrap();
+    let cfg = config();
+    let bridge = RadarBridge::new(&cfg, cwd.path());
+    let store = Store::new(cwd.path());
+    let mut draft: Draft = serde_json::from_value(serde_json::json!({
+        "date":"2026-12-15","prepared_at":"","target_minutes":180,"already_logged_minutes":0,
+        "entries":[{"key":"DEMO-1","minutes":60,"comment":"first","status":"draft"},
+            {"key":"DEMO-2","minutes":60,"comment":"middle","status":"draft"},
+            {"key":"DEMO-3","minutes":60,"comment":"last","status":"draft"}]
+    }))
+    .unwrap();
+    // Ensure the type is the normal persisted Worklog entry, not a test shim.
+    let _: &Entry = &draft.entries[0];
+    std::fs::write(cwd.path().join("worklog-429-once"), "DEMO-1").unwrap();
+    std::fs::write(cwd.path().join("worklog-429-long"), "DEMO-2").unwrap();
+    let wl = WorklogConfig::default();
+    worklog::send(&bridge, &wl, &store, &mut draft)
+        .await
+        .unwrap();
+    assert_eq!(draft.entries[0].status, EntryStatus::Sent);
+    assert_eq!(draft.entries[1].status, EntryStatus::Failed);
+    assert_eq!(draft.entries[2].status, EntryStatus::Draft);
+    assert!(draft.retry_not_before.unwrap() >= chrono::Utc::now().timestamp() + 115);
+    let attempts = std::fs::read_to_string(cwd.path().join("worklog-attempts")).unwrap();
+    let entries: Vec<_> = attempts.lines().collect();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(
+        entries[0], entries[1],
+        "same idempotency key/start on the only retry"
+    );
+    assert!(entries[0].contains("[ted:2026-12-15:DEMO-1]"));
+    worklog::send(&bridge, &wl, &store, &mut draft)
+        .await
+        .unwrap();
+    assert_eq!(
+        attempts,
+        std::fs::read_to_string(cwd.path().join("worklog-attempts")).unwrap(),
+        "no requests during server cooldown"
+    );
+    // Simulate a historic draft with a failed middle row and a later row already sent.
+    draft.entries[2].status = EntryStatus::Sent;
+    let edits = draft
+        .entries
+        .iter()
+        .map(|e| EntryEdit {
+            key: e.key.clone(),
+            minutes: e.minutes,
+            comment: e.comment.clone(),
+        })
+        .collect();
+    worklog::apply_edits(&mut draft, edits).unwrap();
+    assert_eq!(
+        draft
+            .entries
+            .iter()
+            .map(|e| e.key.as_str())
+            .collect::<Vec<_>>(),
+        ["DEMO-1", "DEMO-2", "DEMO-3"]
+    );
+    assert_eq!(draft.entries[1].status, EntryStatus::Failed);
+    std::fs::remove_file(cwd.path().join("worklog-429-long")).unwrap();
+    draft.retry_not_before = Some(0);
+    worklog::send(&bridge, &wl, &store, &mut draft)
+        .await
+        .unwrap();
+    let attempts = std::fs::read_to_string(cwd.path().join("worklog-attempts")).unwrap();
+    assert_eq!(attempts.lines().count(), 4);
+    assert!(attempts.lines().last().unwrap().contains("--start 09:00"));
+    assert!(draft.entries.iter().all(|e| e.status == EntryStatus::Sent));
+    assert!(draft.retry_not_before.is_none());
+}
+
+#[test]
+fn ted_mcp_confluence_uses_typed_bridge_and_denies_unapproved_operations() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let cwd = tempfile::tempdir().unwrap();
+    let cfg = cwd.path().join("ted.toml");
+    let executable = toml::Value::String(fake_radar().to_string_lossy().into_owned());
+    let mirror = toml::Value::String(
+        cwd.path()
+            .join("mirror with space")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    std::fs::write(&cfg, format!("version = 1\n[radar]\nexecutable = {executable}\n[workflows]\ndirectory = \"workflows\"\n[confluence]\nmirror_dir = {mirror}\n")).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ted"))
+        .args(["mcp", "--config"])
+        .arg(&cfg)
+        .arg("--cwd")
+        .arg(cwd.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let inputs = [
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+        serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+        serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ted_confluence_search","arguments":{"cql":"type = page","limit":10}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ted_confluence_read","arguments":{"id":"42"}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ted_confluence_wiki_lint","arguments":{}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"ted_confluence_push","arguments":{"id":"42","preview_sha256":"a".repeat(64),"confirmed":true}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"ted_confluence_pull","arguments":{"id":"42","depth":1,"children":true,"overwrite_dirty":true}}}),
+    ];
+    {
+        let mut pipe = child.stdin.take().unwrap();
+        for input in inputs {
+            writeln!(pipe, "{input}").unwrap();
+        }
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let replies: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 7);
+    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 63);
+    for r in &replies[2..5] {
+        assert_eq!(r["result"]["isError"], false, "{r}");
+    }
+    assert!(
+        replies[3]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Example Doc")
+    );
+    assert!(
+        replies[4]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Missing source")
+    );
+    assert_eq!(replies[5]["result"]["isError"], true);
+    assert_eq!(replies[6]["result"]["isError"], true);
+    let args = std::fs::read_to_string(cwd.path().join("confluence-args")).unwrap();
+    assert!(args.contains("wiki\nlint\n--mirror="));
+    assert!(args.contains("mirror with space"));
+    assert!(!args.contains("push"));
+}
+
+#[test]
+fn ted_workspace_mcp_preserves_existing_claude_session_and_focus() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let cwd = tempfile::tempdir().unwrap();
+    let cfg = cwd.path().join("ted.toml");
+    let executable = toml::Value::String(fake_radar().to_string_lossy().into_owned());
+    std::fs::write(&cfg,format!("version = 1\n[radar]\nexecutable = {executable}\n[workflows]\ndirectory = \"workflows\"\n")).unwrap();
+    let state = cwd.path().join(".ted/work/DEMO-1");
+    std::fs::create_dir_all(&state).unwrap();
+    let uuid = "8bafb3ab-7ab1-4cd6-b0f4-ff10ff231234";
+    let original=serde_json::to_vec_pretty(&serde_json::json!({"key":"DEMO-1","packages":[],"sessions":[{"id":"s7","agent":"Claude","external_id":uuid,"url":"","package":"","started_at":"2026-12-20T10:00:00+03:00","note":"old note"}]})).unwrap();
+    std::fs::write(state.join("work.json"), &original).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ted"))
+        .args(["mcp", "--config"])
+        .arg(&cfg)
+        .arg("--cwd")
+        .arg(cwd.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let call = |id: u32, name: &str, arguments: serde_json::Value| serde_json::json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+    let inputs = [
+        call(
+            1,
+            "ted_workspace_focus_add",
+            serde_json::json!({"key":"DEMO-1"}),
+        ),
+        call(
+            2,
+            "ted_workspace_session_attach",
+            serde_json::json!({"key":"DEMO-1","external_id":uuid,"cwd":cwd.path(),"repo":"example","branch":"feature/DEMO-1"}),
+        ),
+        call(
+            3,
+            "ted_workspace_session_checkpoint",
+            serde_json::json!({"key":"DEMO-1","external_id":uuid,"summary":"Review ready","next_action":"Run tests"}),
+        ),
+        call(4, "ted_workspace_overview", serde_json::json!({})),
+        call(
+            5,
+            "ted_workspace_resume_info",
+            serde_json::json!({"key":"DEMO-1","id":"s7"}),
+        ),
+        call(
+            6,
+            "ted_workspace_resume",
+            serde_json::json!({"key":"DEMO-1","id":"s7","confirmed":false}),
+        ),
+        call(
+            7,
+            "ted_workspace_work_get",
+            serde_json::json!({"key":"DEMO-1"}),
+        ),
+        call(8, "ted_workspace_live_versions", serde_json::json!({})),
+    ];
+    {
+        let mut pipe = child.stdin.take().unwrap();
+        for i in inputs {
+            writeln!(pipe, "{i}").unwrap();
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let replies: Vec<serde_json::Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 8);
+    for (idx, r) in replies.iter().enumerate() {
+        assert_eq!(r["result"]["isError"], idx == 5, "{r}");
+    }
+    let val = |i: usize| {
+        serde_json::from_str::<serde_json::Value>(
+            replies[i]["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(val(1)["id"], "s7");
+    assert_eq!(val(3)["focus"][0], "DEMO-1");
+    assert_eq!(val(3)["focus_sessions"][0]["next_action"], "Run tests");
+    assert_eq!(val(4)["args"], serde_json::json!(["--resume", uuid]));
+    assert!(
+        val(4)["initial_prompt"].is_null(),
+        "resume must not replay startup"
+    );
+    assert_eq!(val(7)["services"]["order"], "origin/release/DEMO-1");
+    assert_eq!(val(7)["services"]["order-dev"], "origin/release/dev");
+    assert_eq!(val(7)["services"]["order-test"], "origin/release/test");
+    assert_eq!(val(4)["cwd"].as_str(), cwd.path().to_str());
+    assert!(!cwd.path().join("live-write").exists());
+    assert_eq!(val(6)["work"]["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(val(6)["work"]["sessions"][0]["note"], "old note");
+    assert_eq!(
+        std::fs::read(state.join("work.pre-workspace.json")).unwrap(),
+        original
+    );
 }

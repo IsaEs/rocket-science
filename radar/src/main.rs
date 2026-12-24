@@ -5,9 +5,16 @@ mod config;
 mod correlation;
 #[cfg(test)]
 mod e2e_tests;
+mod errlog;
+mod exceptions;
 mod ipc;
 mod live;
+mod manual;
 mod mcp;
+mod mirror;
+mod mirror_graph;
+mod mirror_md;
+mod mirror_wiki;
 mod output;
 mod payload;
 mod payload_cmd;
@@ -62,7 +69,8 @@ macro_rules! println {
 #[command(
     name = "radar",
     version = selfupdate::version(),
-    about = "Kurumsal Data Center CLI & MCP Sunucusu"
+    about = "Kurumsal Data Center CLI & MCP Sunucusu",
+    after_long_help = "BAŞLANGIÇ:\n  radar manual                çevrimdışı tam kılavuz\n  radar manual ayarlar        tüm config seçenekleri ve örnek\n  radar init                  örnek settings.json\n  radar setup                 etkileşimli kurulum\n  radar doctor                profil ve token teşhisi\n  radar jira search --help    komutun ayrıntıları\n  radar --json capabilities   araçların makine-okunur read/write/local sınıfları\n\n--fresh: cache okumalarını atlar; sürekli kullanmak istek yükünü artırır.\nYazma işlemleri için radar manual guvenlik bölümünü okuyun."
 )]
 struct Cli {
     /// Çıktıyı ajan/otomasyon tüketimi için ham JSON olarak basar
@@ -95,7 +103,18 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Çevrimdışı kullanım kılavuzu; config, örnekler ve güvenlik.
+    Manual {
+        /// Bölüm seçin; boş bırakılırsa tüm kullanım kılavuzu.
+        #[arg(value_enum)]
+        topic: Option<manual::Topic>,
+    },
     /// Jira Data Center işlemleri
+    #[command(
+        after_long_help = r#"Örnek: radar jira search --jql "assignee = currentUser()" --limit 20
+Issue için: radar jira view PROJ-123
+comment, transition, create ve update gibi eylemler dış sistemde yazma yapar."#
+    )]
     Jira {
         #[command(subcommand)]
         action: JiraAction,
@@ -113,6 +132,9 @@ enum Commands {
     },
     /// OpenShift / Kubernetes REST API işlemleri
     #[command(visible_alias = "openshift")]
+    #[command(after_long_help = r#"Örnek: radar --cluster test oc pods -n app-test
+radar --cluster test oc logs app-pod -n app-test --tail 100
+rollout-restart gerçek Deployment değişikliğidir."#)]
     Oc {
         #[command(subcommand)]
         action: OpenShiftAction,
@@ -123,6 +145,10 @@ enum Commands {
         action: PayloadAction,
     },
     /// Graylog log arama işlemleri
+    #[command(
+        after_long_help = r#"Örnek: radar --graylog-environment test graylog search --query "level:3" --range 3600 --limit 50
+Aralık saniyedir; ortam adı settings.json içindeki bir anahtar olmalı."#
+    )]
     Graylog {
         #[command(subcommand)]
         action: GraylogAction,
@@ -138,11 +164,33 @@ enum Commands {
         action: FortifyAction,
     },
     /// Jenkins job, build ve konsol logu işlemleri
+    #[command(after_long_help = r#"Örnek: radar jenkins job --job team/app
+radar jenkins build --job team/app --build 42 --summary
+radar jenkins log --job team/app --build 42 --lines 100
+Job klasörünü veya tüm build geçmişini sürekli sorgulamayın."#)]
     Jenkins {
         #[command(subcommand)]
         action: JenkinsAction,
     },
+    /// Postgres / Couchbase sorguları (varsayılan salt okunur)
+    #[command(after_long_help = r#"Örnek: radar db list
+radar db query "select id, name from users limit 10"
+radar db --db orders query "select count(*) from orders"
+Bağlantılar settings.json içindeki "databases" bölümünde tanımlanır ve varsayılan
+olarak salt okunurdur. `db exec` yalnızca bağlantıda allow_write: true ise çalışır.
+Asıl güvence veritabanında yalnızca okuma yetkisi olan bir kullanıcıdır."#)]
+    Db {
+        /// Bağlantı adı (tek bağlantı veya default_database varsa gerekmez)
+        #[arg(long = "db", global = true)]
+        db: Option<String>,
+        #[command(subcommand)]
+        action: DbAction,
+    },
     /// Tempo Timesheets worklog işlemleri (Jira bağlantısını kullanır)
+    #[command(
+        after_long_help = r#"Örnek: radar tempo worklogs --from 2026-01-01 --to 2026-01-01
+worklog-add yazma işlemidir. --dry-run ve --idempotency-key seçeneklerini inceleyin."#
+    )]
     Tempo {
         #[command(subcommand)]
         action: TempoAction,
@@ -236,7 +284,11 @@ enum Commands {
         strict: bool,
     },
     /// Tüm sistemleri MCP (Model Context Protocol) tool olarak STDIO üzerinden sunar
-    Mcp,
+    Mcp {
+        /// settings.json çözümlemesi için mevcut mutlak çalışma dizini (varsayılan: süreç dizini).
+        #[arg(long)]
+        cwd: Option<std::path::PathBuf>,
+    },
     /// Örnek settings.json yapılandırma dosyasını oluşturur
     Init {
         /// ~/.radar/settings.json konumuna oluşturur
@@ -476,6 +528,8 @@ enum JiraAction {
         #[arg(long)]
         to: Option<String>,
     },
+    /// Issue'ya bağlı Bitbucket pull request'lerini listeler (Jira development paneli)
+    Prs { key: String },
     /// Issue worklog kayıtlarını listeler
     Worklogs {
         key: String,
@@ -505,6 +559,27 @@ enum JiraAction {
         comment: Option<String>,
         #[arg(long)]
         dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum DbAction {
+    /// Yapılandırılmış bağlantıları listeler; ağ ve parola kullanmaz
+    List,
+    /// Salt okunur sorgu (Postgres: tek SQL ifadesi, Couchbase: N1QL)
+    Query {
+        /// Sorgu metni
+        sql: String,
+        /// En fazla satır (bağlantıdaki max_rows değerini aşamaz)
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// Yazabilen komut; bağlantıda allow_write: true gerekir
+    Exec {
+        /// Komut metni
+        sql: String,
+        #[arg(long)]
+        limit: Option<usize>,
     },
 }
 
@@ -624,6 +699,148 @@ enum ConfluenceAction {
         #[arg(long)]
         title: Option<String>,
     },
+    /// Sayfayı (ve alt ağacını) yerel markdown aynasına çeker
+    Pull {
+        /// Kök sayfa ID
+        page_id: String,
+        /// Ayna klasörü (yoksa RADAR_MIRROR_DIR)
+        #[arg(long, alias = "out", short = 'm')]
+        mirror: Option<PathBuf>,
+        /// Alt sayfaları çekme
+        #[arg(long)]
+        no_children: bool,
+        /// En fazla alt sayfa derinliği
+        #[arg(long, default_value_t = 10)]
+        depth: u32,
+        /// Yerel değişikliği olan sayfaların üstüne yaz
+        #[arg(long)]
+        overwrite_dirty: bool,
+    },
+    /// Aynadaki tüm kaynakları (.radar-mirror listesi) alt ağaçlarıyla yeniden çeker;
+    /// taşınan sayfaları yeni yerine götürür, silinenleri _stale/ altına alır
+    Sync {
+        /// Ayna klasörü (yoksa RADAR_MIRROR_DIR)
+        #[arg(long, alias = "out", short = 'm')]
+        mirror: Option<PathBuf>,
+        /// En fazla alt sayfa derinliği
+        #[arg(long, default_value_t = 10)]
+        depth: u32,
+        /// Yerel değişikliği olan sayfaların üstüne yaz
+        #[arg(long)]
+        overwrite_dirty: bool,
+    },
+    /// Aynada yerel değişikliği olan sayfaları listeler
+    Status {
+        #[arg(long, alias = "out", short = 'm')]
+        mirror: Option<PathBuf>,
+        /// Confluence'taki sürümle de karşılaştır (ağ gerekir)
+        #[arg(long)]
+        remote: bool,
+    },
+    /// Eski biçimdeki aynayı radar biçimine taşır (varsayılan: önizleme)
+    Migrate {
+        #[arg(long, alias = "out", short = 'm')]
+        mirror: Option<PathBuf>,
+        /// Gerçekten uygula
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Aynadan deterministik graf üretir ve sorgular
+    Graph {
+        #[command(subcommand)]
+        action: GraphAction,
+    },
+    /// Aynanın üstündeki wiki/zihinsel model katmanı (ajan yazar, radar denetler)
+    Wiki {
+        #[command(subcommand)]
+        action: WikiAction,
+    },
+    /// Aynadaki sayfalarda arar
+    Find {
+        term: String,
+        #[arg(long, alias = "out", short = 'm')]
+        mirror: Option<PathBuf>,
+        #[arg(short, long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Aynadaki page.md değişikliğini sürüm kontrolüyle Confluence'a gönderir
+    Push {
+        /// Sayfa ID veya sayfa klasörü
+        target: String,
+        #[arg(long, alias = "out", short = 'm')]
+        mirror: Option<PathBuf>,
+        /// Göndermeden XHTML üretir ve özet verir
+        #[arg(long)]
+        dry_run: bool,
+        /// Uzak sürüm çakışmasını aş
+        #[arg(long)]
+        force: bool,
+        /// Silinen ham blokları (makro, resim) onayla
+        #[arg(long)]
+        allow_removals: bool,
+        /// --dry-run ile üretilen XHTML'i dosyaya yaz
+        #[arg(long)]
+        outfile: Option<PathBuf>,
+        /// Yalnız bu önizleme ile birebir eşleşen içeriği gönder (TED onay akışı).
+        #[arg(long, conflicts_with_all = ["dry_run", "force", "allow_removals"])]
+        expected_preview_sha256: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum GraphAction {
+    /// _graph/nodes.jsonl ve edges.jsonl üretir
+    Build {
+        #[arg(long, alias = "out", short = 'm')]
+        mirror: Option<PathBuf>,
+        /// Yalnız bu Jira proje anahtarlarını say (virgülle); boşsa genel desen
+        #[arg(long, value_delimiter = ',')]
+        jira_projects: Vec<String>,
+    },
+    /// Bir düğümün komşuları
+    Neighbors {
+        id: String,
+        #[arg(long, default_value_t = 1)]
+        depth: u32,
+        #[arg(long, alias = "out", short = 'm')]
+        mirror: Option<PathBuf>,
+    },
+    /// İki düğüm arasındaki en kısa yol
+    Path {
+        from: String,
+        to: String,
+        #[arg(long, alias = "out", short = 'm')]
+        mirror: Option<PathBuf>,
+    },
+    /// Hiçbir sayfayla bağlantısı olmayan sayfalar
+    Orphans {
+        #[arg(long, alias = "out", short = 'm')]
+        mirror: Option<PathBuf>,
+    },
+    /// Aynada olmayan sayfaya giden bağlantılar
+    BrokenLinks {
+        #[arg(long, alias = "out", short = 'm')]
+        mirror: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum WikiAction {
+    /// _wiki iskeletini ve ajan kurallarını (SCHEMA.md) oluşturur
+    Init {
+        #[arg(long, alias = "out", short = 'm')]
+        mirror: Option<PathBuf>,
+    },
+    /// Kaynak, bağlantı ve geçerlilik denetimi
+    Lint {
+        #[arg(long, alias = "out", short = 'm')]
+        mirror: Option<PathBuf>,
+    },
+    /// Kaynağı ilerlemiş (bayat) notlar
+    Stale {
+        #[arg(long, alias = "out", short = 'm')]
+        mirror: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -641,6 +858,43 @@ enum BitbucketAction {
         #[arg(short, long, default_value_t = 25)]
         limit: u32,
     },
+    /// Repository içinde klasörü listeler veya dosyayı satır satır getirir
+    Browse {
+        #[arg(short, long)]
+        project: String,
+        #[arg(short, long)]
+        repo: String,
+        /// Klasör veya dosya yolu (boş = kök)
+        #[arg(default_value = "")]
+        path: String,
+        /// Branch, tag veya commit
+        #[arg(long = "ref")]
+        reference: Option<String>,
+        #[arg(long, default_value_t = 0)]
+        start: u32,
+        #[arg(short, long, default_value_t = 100)]
+        limit: u32,
+    },
+    /// Dosyanın ham içeriğini yazdırır
+    Raw {
+        #[arg(short, long)]
+        project: String,
+        #[arg(short, long)]
+        repo: String,
+        path: String,
+        #[arg(long = "ref")]
+        reference: Option<String>,
+    },
+    /// Kod araması (Bitbucket Data Center arama servisi)
+    Search {
+        query: String,
+        #[arg(short, long)]
+        project: Option<String>,
+        #[arg(short, long)]
+        repo: Option<String>,
+        #[arg(short, long, default_value_t = 25)]
+        limit: u32,
+    },
     /// Repository branch listesini getirir
     Branches {
         #[arg(short, long)]
@@ -649,6 +903,9 @@ enum BitbucketAction {
         repo: String,
         #[arg(long)]
         filter: Option<String>,
+        /// `modification` (en son değişen önce) veya `alphabetical`
+        #[arg(long, value_parser = ["modification", "alphabetical"])]
+        order_by: Option<String>,
         #[arg(long, default_value_t = 0)]
         start: u32,
         #[arg(short, long, default_value_t = 25)]
@@ -860,6 +1117,20 @@ enum OpenShiftAction {
         #[arg(short, long)]
         container: Option<String>,
     },
+    /// Pod loglarındaki exception'ları gruplar (ad öneki verilen birden çok servis)
+    Exceptions {
+        /// Pod ad önekleri (servis adları)
+        #[arg(required = true)]
+        services: Vec<String>,
+        #[arg(short = 'n', long)]
+        namespace: Option<String>,
+        #[arg(long, default_value_t = 500)]
+        tail: u32,
+        #[arg(long)]
+        grep: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        top: usize,
+    },
     /// Deployment üzerinde sıfır kesintili rollout restart tetikler
     RolloutRestart {
         /// Deployment adı
@@ -961,6 +1232,35 @@ enum GraylogAction {
         #[arg(short, long, default_value_t = 25)]
         limit: u32,
     },
+    /// Hata kayıtlarını exception sınıfı ve normalleştirilmiş mesaja göre gruplar
+    Exceptions {
+        /// Ek Lucene sorgusu (varsayılan: tümü)
+        #[arg(short, long)]
+        query: Option<String>,
+        /// En düşük önem: error, warn, ... veya syslog 0-7
+        #[arg(long, default_value = "error")]
+        min_level: String,
+        /// Düzey alanının adı
+        #[arg(long, default_value = "level")]
+        level_field: String,
+        /// Geriye dönük süre: 15m, 2h, 1d
+        #[arg(long, default_value = "1h")]
+        since: String,
+        /// Yalnız bu metni içeren kayıtlar
+        #[arg(long)]
+        grep: Option<String>,
+        /// Gösterilecek en sık grup sayısı
+        #[arg(long, default_value_t = 20)]
+        top: usize,
+        /// Çekilecek en fazla kayıt (üst sınır 300)
+        #[arg(short, long, default_value_t = 300)]
+        limit: u32,
+        /// Servis adı alanı (kaynak olarak kullanılır)
+        #[arg(long, default_value = "source")]
+        source_field: String,
+        #[arg(long)]
+        stream_id: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -990,7 +1290,9 @@ enum FortifyAction {
 
 #[derive(Subcommand)]
 enum JenkinsAction {
-    /// Job/klasör bilgisi ve son build'ler (job verilmezse kök liste)
+    /// Aktif profilin Jenkins ana adresi; ağ veya token çözümleme yok.
+    Endpoint,
+    /// Job/klasör bilgisi ve yalnız son build (job verilmezse kök liste)
     Job {
         #[arg(short, long)]
         job: Option<String>,
@@ -1001,6 +1303,9 @@ enum JenkinsAction {
         job: String,
         #[arg(short, long, default_value = "lastBuild")]
         build: String,
+        /// Lightweight result only; do not request change sets or causes.
+        #[arg(long)]
+        summary: bool,
     },
     /// Konsol çıktısının son satırları
     Log {
@@ -1036,6 +1341,78 @@ fn search_note(data: &Value) -> Option<String> {
         ),
         (None, None) => format!("{returned}/{total} sonuç gösterildi."),
     })
+}
+
+fn print_pull_report(data: &Value) {
+    let count = |key: &str| data[key].as_array().map_or(0, Vec::len);
+    println!(
+        "Çekildi: {}, atlandı (yerel değişiklik): {}, taşındı: {}, _stale: {}, hata: {}",
+        count("pulled"),
+        count("skipped"),
+        count("moved"),
+        count("stale"),
+        count("failed")
+    );
+    let text = |v: &Value| v.as_str().unwrap_or("-").to_string();
+    for item in data["skipped"].as_array().into_iter().flatten() {
+        println!(
+            "  atlandı: {} ({})",
+            text(&item["title"]),
+            text(&item["id"])
+        );
+    }
+    for item in data["moved"].as_array().into_iter().flatten() {
+        println!(
+            "  taşındı: {} -> {}",
+            text(&item["from"]),
+            text(&item["to"])
+        );
+    }
+    for item in data["stale"].as_array().into_iter().flatten() {
+        println!(
+            "  _stale ({}{}): {} -> {}",
+            text(&item["reason"]),
+            if item["dirty"] == true {
+                ", yerel değişiklik var"
+            } else {
+                ""
+            },
+            text(&item["from"]),
+            text(&item["to"])
+        );
+    }
+    for item in data["failed"].as_array().into_iter().flatten() {
+        println!(
+            "  hata: {} {}",
+            text(&item["id"]),
+            item["reason"].as_str().unwrap_or("")
+        );
+    }
+}
+
+fn print_mirror_status(data: &Value, json: bool) -> Result<()> {
+    if json {
+        return print_json(data);
+    }
+    for page in data["pages"].as_array().into_iter().flatten() {
+        let dirty = page["dirty"] == true;
+        let ahead = page["remote_ahead"] == true;
+        if dirty || ahead {
+            println!(
+                "{}{} {} (id {}, v{})",
+                if dirty { "M" } else { " " },
+                if ahead { "U" } else { " " },
+                page["path"].as_str().unwrap_or("-"),
+                page["id"].as_str().unwrap_or("-"),
+                page["version"]
+            );
+        }
+    }
+    println!(
+        "{} sayfa, {} yerelde değişmiş (M), {} Confluence'ta daha yeni (U), {} _stale altında",
+        data["total"], data["dirty"], data["remote_ahead"], data["stale"]
+    );
+    Ok(())
 }
 
 fn print_json(val: &Value) -> Result<()> {
@@ -1121,7 +1498,8 @@ fn summarize_section(key: &str, data: &Value) -> String {
 /// The command dispatcher is one large future; Windows gives the main thread only
 /// 1 MiB of stack (debug builds overflow it), so run it on a thread with a larger stack.
 fn main() -> Result<std::process::ExitCode> {
-    std::thread::Builder::new()
+    errlog::install_panic_hook();
+    let result = std::thread::Builder::new()
         .name("radar-main".into())
         .stack_size(16 * 1024 * 1024)
         .spawn(|| {
@@ -1131,14 +1509,26 @@ fn main() -> Result<std::process::ExitCode> {
                 .block_on(run())
         })?
         .join()
-        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    if let Err(error) = &result {
+        errlog::record_error(&error.chain().map(|e| e.to_string()).collect::<Vec<_>>());
+    }
+    result
 }
 
 async fn run() -> Result<std::process::ExitCode> {
     let raw_args = std::env::args_os().skip(1).collect::<Vec<_>>();
     let cli =
         Cli::parse_from(std::iter::once(std::ffi::OsString::from("radar")).chain(raw_args.clone()));
-    if matches!(&cli.command, Commands::Mcp) {
+    if let Commands::Mcp { cwd } = &cli.command {
+        if let Some(dir) = cwd {
+            if !dir.is_absolute() || !dir.is_dir() {
+                anyhow::bail!("MCP çalışma dizini mevcut mutlak bir dizin olmalıdır");
+            }
+            // This is the dedicated stdio process, before any tool runs. Preserve
+            // normal local settings.json scope even when a client changes cwd.
+            std::env::set_current_dir(dir).context("MCP çalışma dizini seçilemedi")?;
+        }
         mcp::run_mcp_server(
             cli.profile.clone(),
             cli.graylog_environment.clone(),
@@ -1224,7 +1614,7 @@ fn run_update(
     };
     if installed {
         // Arka plandaki daemon eski sürümle çalışıyor; bir sonraki komut yenisini başlatır.
-        let _ = std::process::Command::new(&exe)
+        let _ = selfupdate::hidden(std::process::Command::new(&exe))
             .args(["daemon", "stop"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -1264,7 +1654,8 @@ fn should_forward_to_daemon(cli: &Cli) -> bool {
         &cli.command,
         Commands::Daemon { .. }
             | Commands::Update { .. }
-            | Commands::Mcp
+            | Commands::Mcp { .. }
+            | Commands::Manual { .. }
             | Commands::Init { .. }
             | Commands::Setup { .. }
             | Commands::Doctor
@@ -1276,6 +1667,17 @@ fn should_forward_to_daemon(cli: &Cli) -> bool {
         &cli.command,
         Commands::Bb {
             action: BitbucketAction::CreatePr { .. }
+        } | Commands::Jenkins {
+            action: JenkinsAction::Endpoint
+        } | Commands::Confluence {
+            action: ConfluenceAction::Pull { .. }
+                | ConfluenceAction::Sync { .. }
+                | ConfluenceAction::Status { .. }
+                | ConfluenceAction::Find { .. }
+                | ConfluenceAction::Push { .. }
+                | ConfluenceAction::Migrate { .. }
+                | ConfluenceAction::Graph { .. }
+                | ConfluenceAction::Wiki { .. }
         }
     )
 }
@@ -1415,7 +1817,16 @@ async fn execute_cli(
     env_overrides: HashMap<String, Zeroizing<String>>,
 ) -> Result<()> {
     match cli.command {
-        Commands::Mcp => anyhow::bail!("MCP server komutu doğrudan çalıştırılmalıdır"),
+        Commands::Manual { topic } => {
+            let text = manual::render(topic);
+            if cli.json {
+                print_json(&serde_json::json!({ "manual": text }))?;
+            } else {
+                print!("{}", text);
+            }
+            return Ok(());
+        }
+        Commands::Mcp { .. } => anyhow::bail!("MCP server komutu doğrudan çalıştırılmalıdır"),
         Commands::Init { global, force } => {
             let target = setup::default_init_path(global)?;
             let created = setup::init_settings_at(&target, force)?;
@@ -1469,6 +1880,41 @@ async fn execute_cli(
         }
         Commands::Capabilities => {
             print_json(&capabilities::document())?;
+            return Ok(());
+        }
+        Commands::Db {
+            action: DbAction::List,
+            ..
+        } => {
+            let settings = match settings_path.as_deref() {
+                Some(path) => Settings::load_path(path)?,
+                None => Settings::load_from(&cwd)?,
+            };
+            let profile = settings.profile(cli.profile.as_deref())?;
+            print_json(&tools::database::DatabaseClient::list(profile))?;
+            return Ok(());
+        }
+        Commands::Jenkins {
+            action: JenkinsAction::Endpoint,
+        } => {
+            let settings = match settings_path.as_deref() {
+                Some(path) => Settings::load_path(path)?,
+                None => Settings::load_from(&cwd)?,
+            };
+            let profile = settings.profile(cli.profile.as_deref())?;
+            let ep = profile.jenkins.as_ref().context("Jenkins ayarı yok")?;
+            let base = ep.base_url("jenkins")?;
+            let url = reqwest::Url::parse(&base).context("Jenkins adresi geçersiz")?;
+            if !matches!(url.scheme(), "https" | "http")
+                || url.host_str().is_none()
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+            {
+                anyhow::bail!("Jenkins ana adresi geçersiz");
+            }
+            print_json(&serde_json::json!({"url":base}))?;
             return Ok(());
         }
         Commands::Doctor => {
@@ -1764,6 +2210,24 @@ async fn execute_cli(
                     let data = jira.user(&username).await?;
                     print_json(&data)?;
                 }
+                JiraAction::Prs { key } => {
+                    let data = jira.issue_prs(&key).await?;
+                    if cli.json {
+                        print_json(&data)?;
+                    } else {
+                        for pr in data["pull_requests"].as_array().into_iter().flatten() {
+                            println!(
+                                "{:<9} | {:<8} | #{:<6} | {} -> {} | {}",
+                                pr["status"].as_str().unwrap_or("-"),
+                                pr["repo"].as_str().unwrap_or("-"),
+                                pr["id"],
+                                pr["from"].as_str().unwrap_or("-"),
+                                pr["to"].as_str().unwrap_or("-"),
+                                pr["title"].as_str().unwrap_or("")
+                            );
+                        }
+                    }
+                }
                 JiraAction::Commits { key, from, to } => {
                     let data = jira
                         .issue_commits(&key, from.as_deref(), to.as_deref())
@@ -1851,13 +2315,199 @@ async fn execute_cli(
                 }
             }
         }
+        Commands::Confluence {
+            action: ConfluenceAction::Migrate { mirror, apply },
+        } => {
+            let dir = mirror::resolve_dir(&cwd, mirror)?;
+            print_json(&mirror::migrate(&dir, apply)?)?;
+        }
+        Commands::Confluence {
+            action: ConfluenceAction::Graph { action },
+        } => {
+            let data = match action {
+                GraphAction::Build {
+                    mirror,
+                    jira_projects,
+                } => mirror_graph::build(&mirror::resolve_dir(&cwd, mirror)?, &jira_projects)?,
+                GraphAction::Neighbors { id, depth, mirror } => {
+                    mirror_graph::neighbors(&mirror::resolve_dir(&cwd, mirror)?, &id, depth)?
+                }
+                GraphAction::Path { from, to, mirror } => {
+                    mirror_graph::path(&mirror::resolve_dir(&cwd, mirror)?, &from, &to)?
+                }
+                GraphAction::Orphans { mirror } => {
+                    mirror_graph::orphans(&mirror::resolve_dir(&cwd, mirror)?)?
+                }
+                GraphAction::BrokenLinks { mirror } => {
+                    mirror_graph::broken_links(&mirror::resolve_dir(&cwd, mirror)?)?
+                }
+            };
+            print_json(&data)?;
+        }
+        Commands::Confluence {
+            action: ConfluenceAction::Wiki { action },
+        } => {
+            let (data, strict) = match action {
+                WikiAction::Init { mirror } => (
+                    mirror_wiki::init(&mirror::resolve_dir(&cwd, mirror)?)?,
+                    false,
+                ),
+                WikiAction::Lint { mirror } => (
+                    mirror_wiki::lint(&mirror::resolve_dir(&cwd, mirror)?)?,
+                    true,
+                ),
+                WikiAction::Stale { mirror } => (
+                    mirror_wiki::stale(&mirror::resolve_dir(&cwd, mirror)?)?,
+                    false,
+                ),
+            };
+            print_json(&data)?;
+            if strict && data["errors"].as_u64().unwrap_or(0) > 0 {
+                std::io::Write::flush(&mut std::io::stdout())?;
+                return Err(ExitStatus(1).into());
+            }
+        }
+        Commands::Confluence {
+            action:
+                ConfluenceAction::Find {
+                    term,
+                    mirror,
+                    limit,
+                },
+        } => {
+            let dir = mirror::resolve_dir(&cwd, mirror)?;
+            let data = mirror::find(&dir, &term, limit)?;
+            if cli.json {
+                print_json(&data)?;
+            } else {
+                for hit in data["hits"].as_array().into_iter().flatten() {
+                    println!(
+                        "{}:{}: {}",
+                        hit["file"].as_str().unwrap_or("-"),
+                        hit["line"],
+                        hit["text"].as_str().unwrap_or("")
+                    );
+                }
+                println!("{} eşleşme", data["count"]);
+            }
+        }
+        Commands::Confluence {
+            action:
+                ConfluenceAction::Status {
+                    mirror,
+                    remote: false,
+                },
+        } => {
+            let dir = mirror::resolve_dir(&cwd, mirror)?;
+            let data = mirror::status(None, &dir).await?;
+            print_mirror_status(&data, cli.json)?;
+        }
         Commands::Confluence { action } => {
             let cfg = profile
                 .confluence
                 .as_ref()
                 .context("settings.json içinde confluence ayarı yok")?;
-            let confluence = ConfluenceClient::new(&http, cfg)?;
+            let fresh_http = http.fresh_copy();
+            let confluence = ConfluenceClient::new(&fresh_http, cfg)?;
             match action {
+                ConfluenceAction::Find { .. }
+                | ConfluenceAction::Migrate { .. }
+                | ConfluenceAction::Graph { .. }
+                | ConfluenceAction::Wiki { .. } => unreachable!("Yerel komut önce işlenir"),
+                ConfluenceAction::Pull {
+                    page_id,
+                    mirror,
+                    no_children,
+                    depth,
+                    overwrite_dirty,
+                } => {
+                    let dir = mirror::resolve_dir(&cwd, mirror)?;
+                    let data = mirror::pull(
+                        &confluence,
+                        &dir,
+                        &page_id,
+                        &mirror::PullOptions {
+                            children: !no_children,
+                            depth,
+                            overwrite_dirty,
+                        },
+                    )
+                    .await?;
+                    if cli.json {
+                        print_json(&data)?;
+                    } else {
+                        print_pull_report(&data);
+                        println!("Ayna: {}", dir.display());
+                    }
+                }
+                ConfluenceAction::Sync {
+                    mirror,
+                    depth,
+                    overwrite_dirty,
+                } => {
+                    let dir = mirror::resolve_dir(&cwd, mirror)?;
+                    let data = mirror::sync(
+                        &confluence,
+                        &dir,
+                        &mirror::SyncOptions {
+                            depth,
+                            overwrite_dirty,
+                        },
+                    )
+                    .await?;
+                    if cli.json {
+                        print_json(&data)?;
+                    } else {
+                        for source in data["sources"].as_array().into_iter().flatten() {
+                            println!(
+                                "{} ({})",
+                                source["title"].as_str().unwrap_or("-"),
+                                source["root_page_id"].as_str().unwrap_or("-")
+                            );
+                            if source["ok"] == true {
+                                print_pull_report(&source["report"]);
+                            } else {
+                                println!("  hata: {}", source["error"].as_str().unwrap_or(""));
+                            }
+                        }
+                        println!("Ayna: {}", dir.display());
+                    }
+                    // Rapor stdout'ta; bir kaynak çekilemediyse release-check gibi 2 ile çık.
+                    if data["source_errors"].as_u64().unwrap_or(0) > 0 {
+                        return Err(ExitStatus(release_check::NO_GO_EXIT_CODE).into());
+                    }
+                }
+                ConfluenceAction::Status { mirror, remote } => {
+                    let dir = mirror::resolve_dir(&cwd, mirror)?;
+                    let data = mirror::status(remote.then_some(&confluence), &dir).await?;
+                    print_mirror_status(&data, cli.json)?;
+                }
+                ConfluenceAction::Push {
+                    target,
+                    mirror,
+                    dry_run,
+                    force,
+                    allow_removals,
+                    outfile,
+                    expected_preview_sha256,
+                } => {
+                    let dir = mirror::resolve_dir(&cwd, mirror)?;
+                    let data = mirror::push(
+                        &confluence,
+                        &dir,
+                        &cwd,
+                        &target,
+                        &mirror::PushOptions {
+                            dry_run,
+                            force,
+                            allow_removals,
+                            outfile,
+                            expected_preview_sha256,
+                        },
+                    )
+                    .await?;
+                    print_json(&data)?;
+                }
                 ConfluenceAction::Search { cql, limit } => {
                     let data = confluence.search_cql(&cql, limit).await?;
                     if cli.json {
@@ -1954,19 +2604,72 @@ async fn execute_cli(
                         .await?,
                     )?;
                 }
+                BitbucketAction::Browse {
+                    project,
+                    repo,
+                    path,
+                    reference,
+                    start,
+                    limit,
+                } => {
+                    let data = bb
+                        .browse(&project, &repo, &path, reference.as_deref(), start, limit)
+                        .await?;
+                    if cli.json {
+                        print_json(&data)?;
+                    } else if let Some(children) = data["children"]["values"].as_array() {
+                        for child in children {
+                            let name = child["path"]["name"].as_str().unwrap_or("-");
+                            let kind = child["type"].as_str().unwrap_or("");
+                            println!("{}{name}", if kind == "DIRECTORY" { "d " } else { "  " });
+                        }
+                    } else if let Some(lines) = data["lines"].as_array() {
+                        for line in lines {
+                            println!("{}", line["text"].as_str().unwrap_or(""));
+                        }
+                    } else {
+                        print_json(&data)?;
+                    }
+                }
+                BitbucketAction::Raw {
+                    project,
+                    repo,
+                    path,
+                    reference,
+                } => {
+                    let text = bb.raw(&project, &repo, &path, reference.as_deref()).await?;
+                    if cli.json {
+                        print_json(&serde_json::json!({ "path": path, "content": text }))?;
+                    } else {
+                        print!("{text}");
+                    }
+                }
+                BitbucketAction::Search {
+                    query,
+                    project,
+                    repo,
+                    limit,
+                } => {
+                    let data = bb
+                        .search_code(&query, project.as_deref(), repo.as_deref(), limit)
+                        .await?;
+                    print_json(&data)?;
+                }
                 BitbucketAction::Branches {
                     project,
                     repo,
                     filter,
+                    order_by,
                     start,
                     limit,
                 } => {
                     print_json(
-                        &bb.list_repository_items(
+                        &bb.list_repository_items_ordered(
                             &project,
                             &repo,
                             "branches",
                             filter.as_deref(),
+                            order_by.as_deref(),
                             start,
                             limit,
                         )
@@ -2266,6 +2969,40 @@ async fn execute_cli(
                         print!("{logs}");
                     }
                 }
+                OpenShiftAction::Exceptions {
+                    services,
+                    namespace,
+                    tail,
+                    grep,
+                    top,
+                } => {
+                    let pods = oc.list_pods(namespace.as_deref()).await?;
+                    let mut grouper = exceptions::Grouper::new(grep.as_deref());
+                    let mut scanned = 0usize;
+                    for pod in pods["items"].as_array().into_iter().flatten() {
+                        let name = pod["metadata"]["name"].as_str().unwrap_or("");
+                        let Some(svc) = services.iter().find(|s| name.starts_with(s.as_str()))
+                        else {
+                            continue;
+                        };
+                        scanned += 1;
+                        match oc
+                            .pod_logs_timestamped(name, namespace.as_deref(), tail)
+                            .await
+                        {
+                            Ok(logs) => grouper.add_log_text(svc, &logs),
+                            Err(e) => eprintln!("{name}: log alınamadı: {e}"),
+                        }
+                    }
+                    if cli.json {
+                        let mut v = grouper.to_json(top);
+                        v["pods_scanned"] = serde_json::json!(scanned);
+                        print_json(&v)?;
+                    } else {
+                        println!("{scanned} pod tarandı");
+                        grouper.print_text(top);
+                    }
+                }
                 OpenShiftAction::RolloutRestart {
                     deployment,
                     namespace,
@@ -2344,6 +3081,49 @@ async fn execute_cli(
                     let data = graylog.list_streams(limit).await?;
                     print_json(&data)?;
                 }
+                GraylogAction::Exceptions {
+                    query,
+                    min_level,
+                    level_field,
+                    since,
+                    grep,
+                    top,
+                    limit,
+                    source_field,
+                    stream_id,
+                } => {
+                    let level = exceptions::parse_min_level(&min_level)
+                        .context("--min-level geçersiz (error, warn veya 0-7)")?;
+                    let range = exceptions::parse_since(&since)
+                        .context("--since geçersiz (örn. 15m, 2h, 1d)")?;
+                    let level_q = format!("{level_field}:<={level}");
+                    let q = match query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(q) => format!("({q}) AND {level_q}"),
+                        None => level_q,
+                    };
+                    let data = graylog
+                        .search_relative_fields(&q, range, limit, None, stream_id.as_deref())
+                        .await?;
+                    let mut grouper = exceptions::Grouper::new(grep.as_deref());
+                    for entry in data["messages"].as_array().into_iter().flatten() {
+                        let msg = &entry["message"];
+                        let source = msg[source_field.as_str()]
+                            .as_str()
+                            .or_else(|| msg["source"].as_str())
+                            .unwrap_or("-");
+                        grouper.add(
+                            source,
+                            msg["timestamp"].as_str(),
+                            msg["message"].as_str().unwrap_or(""),
+                            true,
+                        );
+                    }
+                    if cli.json {
+                        print_json(&grouper.to_json(top))?;
+                    } else {
+                        grouper.print_text(top);
+                    }
+                }
             }
         }
         Commands::Sonar { action } => {
@@ -2373,6 +3153,18 @@ async fn execute_cli(
                             }
                         }
                     }
+                }
+            }
+        }
+        Commands::Db { db, action } => {
+            let client = tools::database::DatabaseClient::new(&http, profile);
+            match action {
+                DbAction::List => unreachable!("Handled before resolving credentials"),
+                DbAction::Query { sql, limit } => {
+                    print_json(&client.query(db.as_deref(), &sql, limit).await?)?
+                }
+                DbAction::Exec { sql, limit } => {
+                    print_json(&client.execute(db.as_deref(), &sql, limit).await?)?
                 }
             }
         }
@@ -2533,9 +3325,19 @@ async fn execute_cli(
                 .context("settings.json içinde jenkins ayarı yok")?;
             let jenkins = JenkinsClient::new(&http, cfg)?;
             match action {
+                JenkinsAction::Endpoint => unreachable!("Handled before resolving credentials"),
                 JenkinsAction::Job { job } => print_json(&jenkins.job(job.as_deref()).await?)?,
-                JenkinsAction::Build { job, build } => {
-                    print_json(&jenkins.build(&job, &build).await?)?
+                JenkinsAction::Build {
+                    job,
+                    build,
+                    summary,
+                } => {
+                    let result = if summary {
+                        jenkins.build_summary(&job, &build).await?
+                    } else {
+                        jenkins.build(&job, &build).await?
+                    };
+                    print_json(&result)?
                 }
                 JenkinsAction::Log { job, build, lines } => {
                     let log = jenkins.log(&job, &build, lines).await?;
@@ -2682,7 +3484,8 @@ async fn execute_cli(
                 return Err(ExitStatus(release_check::NO_GO_EXIT_CODE).into());
             }
         }
-        Commands::Mcp
+        Commands::Mcp { .. }
+        | Commands::Manual { .. }
         | Commands::Init { .. }
         | Commands::Setup { .. }
         | Commands::Doctor

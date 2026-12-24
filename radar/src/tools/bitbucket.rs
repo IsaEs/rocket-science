@@ -152,6 +152,31 @@ impl<'a> BitbucketClient<'a> {
         start: u32,
         limit: u32,
     ) -> Result<Value> {
+        self.list_repository_items_ordered(project, repo, kind, filter, None, start, limit)
+            .await
+    }
+
+    /// Like `list_repository_items`; `order_by` (branches only) is `modification`
+    /// (most recently changed first) or `alphabetical`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn list_repository_items_ordered(
+        &self,
+        project: &str,
+        repo: &str,
+        kind: &str,
+        filter: Option<&str>,
+        order_by: Option<&str>,
+        start: u32,
+        limit: u32,
+    ) -> Result<Value> {
+        let order = match (kind, order_by) {
+            (_, None) => None,
+            ("branches", Some(o)) if o.eq_ignore_ascii_case("modification") => Some("MODIFICATION"),
+            ("branches", Some(o)) if o.eq_ignore_ascii_case("alphabetical") => Some("ALPHABETICAL"),
+            _ => anyhow::bail!(
+                "order_by must be \"modification\" or \"alphabetical\" (branches only)"
+            ),
+        };
         let endpoint = format!(
             "{}/projects/{}/repos/{}/{}",
             self.api_base,
@@ -173,6 +198,9 @@ impl<'a> BitbucketClient<'a> {
                 },
                 filter,
             )]);
+        }
+        if let Some(order) = order {
+            req = req.query(&[("orderBy", order)]);
         }
         let mut page = self.http.send_json(req, "Bitbucket").await?;
         if let Some(values) = page["values"].as_array_mut() {
@@ -602,6 +630,7 @@ impl<'a> BitbucketClient<'a> {
             "repo": input.repo,
             "pr": input.pr_id,
             "user_slug": user_slug,
+            "source_commit": pr["fromRef"]["latestCommit"],
             "validation": validation,
             "forced": input.force && !passed,
             "approved": false,
@@ -745,6 +774,95 @@ impl<'a> BitbucketClient<'a> {
         Ok(values)
     }
 
+    fn file_endpoint(&self, project: &str, repo: &str, kind: &str, path: &str) -> String {
+        let encoded = path
+            .split('/')
+            .filter(|p| !p.is_empty())
+            .map(path_segment)
+            .collect::<Vec<_>>()
+            .join("/");
+        format!(
+            "{}/projects/{}/repos/{}/{kind}/{encoded}",
+            self.api_base,
+            path_segment(project),
+            path_segment(repo),
+        )
+    }
+
+    /// Klasör içeriği (alt öğeler) veya dosya satırları; `at` branch/tag/commit.
+    pub async fn browse(
+        &self,
+        project: &str,
+        repo: &str,
+        path: &str,
+        at: Option<&str>,
+        start: u32,
+        limit: u32,
+    ) -> Result<Value> {
+        let mut req = self
+            .http
+            .get(&self.file_endpoint(project, repo, "browse", path))
+            .bearer_auth(&*self.token)
+            .query(&[("start", start), ("limit", limit.clamp(1, 1000))]);
+        if let Some(at) = at {
+            req = req.query(&[("at", at)]);
+        }
+        self.http.send_json(req, "Bitbucket").await
+    }
+
+    /// Dosyanın ham içeriği.
+    pub async fn raw(
+        &self,
+        project: &str,
+        repo: &str,
+        path: &str,
+        at: Option<&str>,
+    ) -> Result<String> {
+        if path.trim_matches('/').is_empty() {
+            anyhow::bail!("raw için dosya yolu gerekli");
+        }
+        let mut req = self
+            .http
+            .get(&self.file_endpoint(project, repo, "raw", path))
+            .bearer_auth(&*self.token);
+        if let Some(at) = at {
+            req = req.query(&[("at", at)]);
+        }
+        self.http.send_text(req, "Bitbucket Raw").await
+    }
+
+    /// Bitbucket Data Center kod araması (7.x+ arama servisi gerekir).
+    pub async fn search_code(
+        &self,
+        query: &str,
+        project: Option<&str>,
+        repo: Option<&str>,
+        limit: u32,
+    ) -> Result<Value> {
+        if query.trim().is_empty() {
+            anyhow::bail!("Arama sorgusu boş");
+        }
+        let mut body = json!({
+            "query": query,
+            "entities": { "code": {} },
+            "limits": { "primary": limit.clamp(1, 100) },
+        });
+        if let Some(project) = project {
+            body["filters"] = json!({ "projectkey": [project] });
+            if let Some(repo) = repo {
+                body["filters"]["repository"] = json!([repo]);
+            }
+        } else if repo.is_some() {
+            anyhow::bail!("--repo için --project de verilmeli");
+        }
+        let req = self
+            .http
+            .post(&format!("{}/rest/search/latest/search", self.root_url))
+            .bearer_auth(&*self.token)
+            .json(&body);
+        self.http.send_json(req, "Bitbucket Search").await
+    }
+
     pub async fn build_status(&self, commit_hash: &str) -> Result<Value> {
         let endpoint = format!(
             "{}/rest/build-status/1.0/commits/{}",
@@ -780,6 +898,7 @@ impl<'a> ServiceTool for BitbucketClient<'a> {
                     "properties": {
                         "project": { "type": "string" }, "repo": { "type": "string" },
                         "filter": { "type": "string" }, "start": { "type": "integer", "minimum": 0 },
+                        "order_by": { "type": "string", "enum": ["modification", "alphabetical"], "description": "modification: en son değişen branch önce" },
                         "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 25 }
                     }, "required": ["project", "repo"]
                 }),
@@ -979,11 +1098,16 @@ impl<'a> ServiceTool for BitbucketClient<'a> {
         match tool_name {
             "bitbucket_commits" | "bitbucket_branches" => {
                 let commits = tool_name == "bitbucket_commits";
-                self.list_repository_items(
+                self.list_repository_items_ordered(
                     req_str(args, "project")?,
                     req_str(args, "repo")?,
                     if commits { "commits" } else { "branches" },
                     opt_str(args, if commits { "ref" } else { "filter" }),
+                    if commits {
+                        None
+                    } else {
+                        opt_str(args, "order_by")
+                    },
                     opt_u32(args, "start", 0),
                     opt_u32(args, "limit", 25),
                 )

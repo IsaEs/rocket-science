@@ -38,27 +38,175 @@ release veya test kanıtını doğrulamaz ve işlem yapmaz.
 kontrolü ile kullanıcı tarafından tanımlanmış soruları gösterir.
 `ted deployment compare`, seçilen commit için Jira, PR ve build kanıtlarını
 karşılaştırır; deployment başarısını veya verilerin güncelliğini belirlemez.
+`ted deploy` ve daemon'daki Deploy sekmesi deploy görevlerini izler (deploy edilen
+commit ↔ branch head, bekleyen commitler, build) ve isterseniz yeni push'ları
+otomatik deploy eder; tüm kurallar `[deploy]` ile ayarlanır. Ayrıntı:
+[docs/KULLANIM.md](docs/KULLANIM.md#16-deploy-takibi-ve-otomatik-deploy).
 Arayüzü açmanın en kısa yolu `ted.exe`'yi komutsuz çalıştırmaktır (çift tıklama
-dahil): `ted daemon` başlar, token'lı adres tarayıcıda açılır (`--no-open` ile
-kapatılır). `--config` verilmezse önce `./ted.toml`, sonra exe'nin yanındaki
+dahil): Pist gibi kendi Tauri masaüstü penceresi ve sistem tepsisi açılır.
+Pencerenin X düğmesi yalnızca pencereyi gizler; mevcut Worklog, deploy ve PR
+izleme ayarları arka planda işlemeye devam eder. Tepsi simgesine tıklamak
+pencereyi geri getirir; **TED'den tamamen çık** sunucuyu da durdurur.
+Aynı state diziniyle ikinci başlatma mevcut pencereyi açar; ikinci scheduler
+başlatılmaz. Komutla: `ted desktop --config ted.toml`,
+`ted desktop --hidden` (yalnız tepside), `ted desktop --quit` (tam çıkış). Tarayıcı modu eskisi gibi
+`ted daemon` (`--no-open` ile yalnız yerel sunucu). Eski tarayıcı daemon'u
+çalışıyorsa masaüstüne geçmeden önce onu durdurun. Windows'ta Pist gibi WebView2
+runtime'ı gerekir. `--config` verilmezse önce `./ted.toml`, sonra exe'nin yanındaki
 `ted.toml` kullanılır; yoksa örnekten oluşturulur. `radar.executable = "radar"`
 gibi yalın bir ad önce ted.exe ile aynı klasörde (`radar.exe` veya
 `radar-windows-x86_64.exe`) aranır, sonra PATH'te.
+
+**Confluence.** Doküman araması, CQL, space, ID ile Markdown/ham storage okuma;
+yerel ayna çekme, durum, arama, taşıma önizlemesi, graf ve wiki denetimleri.
+Varsayılan yalnız istek üzerine çalışır. Ayna yolu `[confluence].mirror_dir`
+(veya `RADAR_MIRROR_DIR`); uzak yazma varsayılan kapalıdır. Push için
+`allow_push = true`, birebir önizleme SHA-256 doğrulaması, sürüm kontrolü ve
+açık onay zorunludur. Yerel kirli dosyalar çekme sırasında ezilmez.
+Windows aynı config ile MCP: `ted.exe mcp --config ted.toml --cwd .`.
+19 `ted_confluence_*` + 26 `ted_workspace_*` aracı UI ile ortak kod kullanır. Compare git işlemleri için 4 `ted_compare_git_*` aracı (durum, conflict görünümü, önizleme, onaylı uygulama; yalnız stash ve conflict çözümü, `confirmed=true` gerekir, push/checkout/commit yok). PR için `ted_pr_list/detail/diff/drafts` (okuma), `ted_pr_publish` ve `ted_pr_approve` (onaylı yazma, `confirmed=true`; merge yok) ile pod için `ted_pods_list/logs/exceptions` araçları; aynı işlemler CLI'da `ted pr list|show|diff|drafts|publish|approve` ve `ted pods list|logs|exceptions` (yazanlar `--yes` ister).
+Radar'ın diğer MCP araçları korunur; kalan eski TED ekranlarının MCP adaptasyonu
+aşamalı genişletilir.
+
+**Claude MCP kurulumu.** Ayarlar → Claude CLI · MCP kurulumu → MCP kayıtlarını
+denetle. TED, Radar ve Pist'in kendi yerel native executable yollarını, sabit STDIO
+argümanlarını ve kullanılacak ayar/dizinleri gösterir. Eksik kullanıcı kapsamı
+kayıtlarını inceleyip `Eksik MCP’leri yapılandır` ile açıkça onayla. TED yalnız
+`claude mcp add --scope user --transport stdio NAME -- PROGRAM ARGS` üzerinden
+eksik kayıtları ekler ve beklenen kaydı yerelde doğrular; hiçbir MCP sunucusunu
+başlatmaz veya sağlık/bağlantı kontrolü yapmaz. Farklı aynı adlı kayıtlar, tespit
+edilen geçerli yerel/proje kayıtları ve diğer sunucular silinmez/değişmez.
+Gösterilen `PIST_HOME` yalnız Pist MCP sürecine sabitlenen mevcut ayar yoludur;
+sistem/kullanıcı ortam değişkeni değiştirilmez. Radar `mcp --cwd` ile TED'in
+özgün Radar ayar kapsamını kullanır. TED kendi mutlak `--config` ve `--cwd`
+yoluyla başlar. Token veya parola config'e kopyalanmaz. Kullanıcı kapsamı
+kişisel tüm projelerde kullanılabilir; proje/kurum politikası üstün gelebilir.
+Özel `CLAUDE_CONFIG_DIR`, yönetilen özel MCP dosyası veya okunamayan/çakışan
+kayıt varsa otomatik ekleme kapalı/ilgili kayıt atlanır. Yeni Claude oturumu aç
+veya normal şekilde yeniden başlat. Ayar kaydı doğrulaması, canlı bağlantı
+başarısı anlamına gelmez. Claude CLI native veya Windows resmi npm kurulumu desteklenir. Npm shim’i çalıştırmak yerine paket içindeki native executable veya klasik Node.js cli.js doğrudan kullanılır; shell, npm paket indirme veya serbest komut çalıştırma yoktur.
+TED CLI: `ted claude-mcp --config ted.toml --cwd . preview`, ardından dönen
+`preview_id` ile `ted claude-mcp --config ted.toml --cwd . configure --preview-id <id> --approve`.
+MCP üzerinden aynı iki sabit araç `ted_claude_mcp_preview` ve
+`ted_claude_mcp_configure(preview_id,confirmed)` bulunur; açık kullanıcı onayı
+zorunludur. Kaynak: [Claude Code MCP kurulumu](https://code.claude.com/docs/en/mcp).
+
+**Çalışma kokpiti.** Günüm, İşler, Servisler ve Ayarlar üst gezinmesi;
+bütün eski ekranlar alt gezinmede kalır. Günüm'de üç manuel odak işi, son sekiz
+Jira oturumu ve deploy önbelleği, isteğe bağlı review/build kontrolü vardır. Açılışta spekülatif Jira/PR/canlı sürüm ve
+git sorguları yapılmaz; açıkça yapılandırılmış zamanlayıcılar korunur.
+TED artık PR taslağı isteyince otomatik ajan başlatmaz; eski açıkça çağrılan
+CLI ve geçmiş kayıtlar Ayarlar → Eski çalışma kayıtları altında korunur.
+
+**CLI oturumları.** Claude ve Copilot sohbetleri kendi sağlayıcı geçmişlerinde kalır.
+TED'in eski `work/<KEY>/work.json`, plan ve timeline dosyaları aynı yerde ve
+aynı şemayla okunur; ilk yerel değişiklikten önce orijinal work.json
+`work.pre-workspace.json` adıyla tek seferlik yedeklenir. Okuma sırasında
+migration veya silme yapılmaz. Eski `agent-runs` değişmeden kalır.
+`Devam et` yalnız bilinen yerel Claude UUID ve orijinal dizin ile
+`claude --resume <uuid>` çağırır. TED masaüstünde aynı pencerenin altına sabitlenmiş sekmeli terminal
+paneli açılır: seçilen Jira işi ve orijinal dizin gösterilir; başlatmayı panelde
+kullanıcı onaylar. Panelin üst sınırını sürükleyerek veya ok tuşlarını kullanarak yüksekliğini değiştirin; büyüt/gizle düğmeleriyle çalışma alanını düzenleyin. ↗ ayrı pencere düğmesi mevcut terminal panelini aynı oturumlarla bağımsız bir pencereye taşır; ↙ ile veya o pencerenin X düğmesiyle TED'e geri sabitleyebilirsiniz. Sekmeler, canlı süreçler, bekleyen oturum seçimi ve ekrandaki terminal geçmişi korunur. Üstteki Claude Terminal düğmesi paneli tekrar açar. Aynı UUID başka bir
+Claude uygulamasında açıksa önce orada normal çıkış yapın. Sekmeler aynı
+Claude UUID ile tekrar açılır, panel kapatılınca
+gizlenir ve çalışan oturumlar kalır. Aktif terminali kapatmak Claude sürecini
+durdurur, sohbeti veya TED kayıtlarını silmez. Windows ConPTY ve Unix PTY,
+xterm.js ile yerelde çalışır. Aynı pencereyi paylaşan ayrı güvenilir webview yalnız terminale özel IPC kullanır; yeni HTTP/MCP shell veya terminal girdi API'si yoktur. Windows çift tıklamada OS konsolu kısa süre gösterebilir; TED masaüstü komutu yapılandırma ve daemon başlangıcından önce kendi konsolunu gizler ve ayırır, mevcut CLI terminalini etkilemez.
+Windows'ta Claude CLI native veya npm kurulumunu ve PATH'i kontrol edin.
+Dizini olmayan eski kayıt için aynı UUID ile orijinal klasörü bağlayın.
+Tarayıcı/CLI'de mevcut harici terminal davranışı korunur. TED masaüstünde Bitbucket, Jira ve diğer HTTP(S) dış bağlantıları sistemin varsayılan web tarayıcısında açılır; TED oturum anahtarı veya panel bağlantısı harici tarayıcıya aktarılmaz.
+TED process/run ID'si ile Claude session UUID farklı alanlarda saklanır.
+Claude MCP'de `ted_workspace_session_attach` (key, cwd, external_id)
+ile mevcut session'ı kaydeder, `ted_workspace_work_context` ile Jira+yerel
+bağlamı (isteğe bağlı PR'lar) alır, `ted_workspace_session_checkpoint` ile
+özeti ve sonraki adımı bırakır. Aynı UUID'nin tekrar bağlanması yeni satır
+açmaz. `CLAUDE_CODE_SESSION_ID` yeni Claude sürümlerinde kullanılır; /clear
+veya ID'siz --continue sonrası güncel UUID açıkça verilmelidir. Tam sohbeti,
+token veya şirket verisini başka yere kopyalamayın; kurumun Claude/MCP
+politikası geçerlidir. Worklog zamanlayıcı kayıtları bu oturumlarla karıştırılmaz.
+
+**Claude + Copilot CLI yönetimi.** İşler → Jira işi → Claude ve Copilot oturumları: sağlayıcıyı seçip yeni oturum hazırla, ardından TED alt terminalinde açıkça başlat. Mevcut Copilot kaydı tam UUID ve özgün dizinle devam eder; yeni kayıt kendi UUID'sini alır. Windows'ta native PATH veya resmi npm @github/copilot paketi içindeki Node.js npm-loader.js doğrudan kullanılır; .cmd, shell interpolasyonu, otomatik güven/izin açma ve kurumsal MCP politikasını değiştirme yoktur. Copilot kendi hesabı ve izinlerine bağlıdır. MCP: ted_workspace_session_prepare(key,provider,cwd?), ted_workspace_session_retry(key,id,external_id,confirmed), ted_workspace_resume_info(key,id), ted_workspace_resume(key,id,confirmed), ted_workspace_session_checkpoint(key,provider?,external_id?,summary,next_action); Copilot checkpoint'te tam ID açıkça verilir. Eksik/legacy opaque ID kayıtları aktarım için korunur, tahmini oturum açılmaz.
+
+**Analiz → Development.** İşler → herhangi bir Jira işi → Analiz ve development.
+Ayrı Jira analiz işi/alt görev gerekmez. Tek mevcut geçerli oturum dizini varsa TED onu kullanır; yoksa yapılandırılmış state dizinindeki standart Jira iş klasörünü (work/<KEY>/request) oluşturur. Farklı bir dizin seçmek isteğe bağlıdır.
+`Analizi başlat` ile seçili sağlayıcı için yeni UUID hazırlanır; TED terminalindeki ilk açık onaylı başlatma, analiz görüşmesini başlatan sabit yerel yönergeyi tek argüman olarak verir. Devam eden oturumda tekrar göndermez. Eski oturuma manuel yönergeyi göster/kopyala seçeneği korunur. Adım adım çalışma ekranında alanları insan doldurabilir; izinli MCP ile ajan da her anlamlı cevaptan sonra taslağı kaydedebilir. TED yerel revizyonu otomatik yeniler, kaydedilmemiş insan düzenlemesini ezmez. MCP varsa
+`ted_workspace_analysis_get` ve `ted_workspace_analysis_save` ile yapılandırılmış
+taslağı kaydeder; `Analizi yenile` ile gör ve gerekirse düzenle. MCP yoksa Claude'un
+özetini elle kaydet. Amaç, gereksinimler ve kabul kriterleri zorunlu; varsayımlar,
+açık sorular, karar/risk alanları ihtiyaca göre doldurulur. Bir açık soru kaldıysa
+çöz veya gerekçesiyle açıkça kabul et. Kaydedilmiş tam revizyonu inceleyip onayla,
+`Development’a geç` ile seçilen sağlayıcı için aynı özgün dizinde farklı development UUID'si
+hazırlanır; analiz oturumu ve eski iş kayıtları korunur. Onaylı özeti göster,
+kopyala ve development terminaline kendin yapıştır. Her ikisi de ilk açılışta
+`--session-id`, daha sonra `--resume` ile aynı UUID'yi kullanır. İlk açılış hiç
+konuşma oluşturmadıysa kapalı terminalden tekrar hazırlama mümkündür.
+Analiz düzenlenirse bir önceki onay geçerliliğini yitirir, development yeniden
+başlatma bloke olur (çalışan süreç durdurulmaz); yeniden onay aynı development
+kaydını kullanır. Önceki onaylı özet yeni onaya kadar saklanır. İş planı,
+mevcut oturumlar ve eski timeline girdileri korunur; yalnız yeni yerel analiz
+olayları eklenir. Jira veri/akışları değiştirilmez. TED otomatik
+doğrudan model API çağırmaz; yalnız onaylı ilk analiz CLI açılışında sabit yönerge ile başlar. Jira geçişi veya alt görev oluşturmaz.
+Development prompt'u sabit başlangıç kuralları içerir: microservis başına bir development alt görevi (eksikler yalnız onayınla `ted work subtasks --approve` ile açılır), servisin canlı sürümü `radar live list`'ten okunur (kayıt yoksa sorar), her alt görev kendi worktree'sinde (`pist worktree`) çalışır; yeni branch seçilen ortamın canlı ref’inden çözülen sabit commit SHA’sıyla açılır ve HEAD doğrulanır. Mevcut worktree ve yerel değişiklikler korunur.
+MCP işlemleri: `ted_workspace_analysis_get(key)`, `ted_workspace_analysis_start(key,cwd?,provider?)`,
+`ted_workspace_analysis_save(key,expected_revision,draft)`,
+`ted_workspace_analysis_approve(key,expected_revision,confirmed,accept_questions?,question_reason?,provider?)`,
+`ted_workspace_analysis_retry(key,id,external_id,confirmed)`. Eski revizyon üzerinden
+yazma reddedilir. Analiz onayı kullanıcıya aittir, MCP ajanı kendi başına onaylamaz.
+
+**Copilot → Claude aktarımı.** İşler → ilgili Jira işi → Claude ve Copilot oturumları.
+Mevcut Copilot kaydı TED'den başlatıldıysa karttaki ID ve dizin korunur;
+diğer oturumlarda Copilot'un kendi ID'sini ve özgün yerel dizinini bağlayın.
+Eksik kimlikli eski kartı açıp `Bu Copilot kaydını tamamla` ile aynı kaydı
+doldurabilirsiniz; bilinen ID/dizin ve eski notlar değiştirilmez.
+`Claude’a aktar` → `Yerel özeti hazırla`: öneri yalnız yerel TED bağlamından
+üretilir, hiçbir Copilot sohbet dosyası taranmaz. Copilot'tan isteyeceğiniz kısa
+özetle yapılan işleri, kararları, testleri ve sıradaki adımı tamamlayın; gizli
+bilgi ve bütün sohbet geçmişini eklemeyin. Metni kontrol edip onaylayarak yeni
+Claude kaydı oluşturun. TED farklı, rasgele bir Claude UUID'si ayırır; Copilot
+ID'si sadece kaynak bağlantısıdır. Aynı kayıt için çift aktarım oluşturulmaz.
+`Aktarım metnini kopyala` → `Claude’da aç` → terminalde açıkça başlat → özeti
+kendiniz yapıştırıp gönderin. TED otomatik prompt göndermez, metni komut satırı
+argümanına koymaz. İlk terminal açılışı `claude --session-id <yeni-uuid>`, sonraki
+açılışlar aynı dizinde `claude --resume <yeni-uuid>` çalıştırır. Açılış damgası
+sadece sürecin başladığını gösterir; Claude'un konuşmayı kaydettiğini doğrulamaz.
+İlk başlatma hata verdiyse, konuşma hiç oluşmadıysa ve terminal kapalıysa
+`İlk açılışı yeniden hazırla` ile aynı ayrılmış UUID'yi tekrar kullanabilirsiniz.
+Harici terminalde gerçek Claude oturumunu açtıysanız aynı UUID'yi bağlayarak
+normal resume yapabilirsiniz. Copilot orijinal kaydı ve geçmişi silinmez.
+MCP'de `ted_workspace_copilot_attach` (isteğe bağlı eski TED `record_id`), `ted_workspace_handoff_preview`,
+`ted_workspace_handoff_create` ve `ted_workspace_handoff_retry` aynı yerel
+işlemleri sunar; oluşturma/yeniden hazırlama kullanıcı onayı gerektirir.
+[Claude CLI seçenekleri](https://code.claude.com/docs/en/cli-reference).
+Kurumunuzun Claude/Copilot veri paylaşım politikasına uygun hareket edin.
+
+**Sabah işi.** İşler ekranındaki **Sabah işi** bölümünü açınca Jira ve Bitbucket
+salt okunur olarak sorgulanır, Jenkins için daemon önbelleği kullanılır. Her
+satır son doğrulamayı, engeli, sonraki adımı ve kaynağı gösterir. Güncel olmayan
+ya da okunamayan kaynak, boş sonuç olarak gösterilmez. `ted morning` aynı
+özeti JSON ve Markdown dosyası olarak kaydetmeye devam eder.
+
+**Kurulum teşhisi.** TED arayüzünde **Ayarlar → Kurulum teşhisi**, TED, Radar ve
+Pist sürümlerini, yerel ayar dosyalarını ve Radar profili için eksik alanları
+gösterir. Yerel kontrol uzak sistemlere bağlanmaz. **Jira ve Jenkins bağlantısını
+dene** düğmesi açıkça istendiğinde Jira'yı ve (yapılandırıldıysa) ilk izlenen
+Jenkins işini salt okunur olarak kontrol eder. Yanıt içeriği, adres ve token
+değerleri ekranda gösterilmez.
 
 **Otomatik güncelleme.** Yayından gelen `ted.exe` (`ted --version` çıktısında
 `(v...)` görünür) daemon açıldıktan kısa süre sonra ve `[update] interval_hours`
 (varsayılan 6) saatte bir en son GitHub yayınına bakar. Yeni sürüm varsa
 `ted.exe`'yi ve yanındaki `radar.exe` / `pist.exe`'yi indirir, yayında
 `SHA256SUMS` varsa özetleri doğrular, dosyaları değiştirir, bildirim gösterir ve
-sürmekte olan worklog/git işlemi bitince daemon'u yeniden başlatır; açık sekme
-aynı token'la çalışmaya devam eder. Elle: `ted update` (`--check` yalnız bakar,
+sürmekte olan worklog/git işlemi bitince aynı modda yeniden başlatır; masaüstü
+penceresinin görünür/gizli durumu korunur, tarayıcı sekmesi aynı token'la devam eder. Elle: `ted update` (`--check` yalnız bakar,
 `--force` yerel derlemeyi de değiştirir). Varsayılan kaynak bu sürümü yayınlayan
 repodur; `[update]` ile kapatılabilir, repo/ayna/proxy değiştirilebilir. İndirme
 Windows ile gelen `curl.exe` ile yapılır.
 
 `ted daemon`, yalnız `127.0.0.1` üzerinde çalışan yerel bir arayüz açar: basit
-Jira listesi (yalnız ana task'lar, tıklayınca detay ve ana task durumu) ve günlük
-worklog. Her iş günü `run_at` (varsayılan 16:50) saatinde ayarlı task
+Jira listesi (yalnız ana task'lar; son liste önbellekten anında açılır, durumlar
+arkadan güncellenir; tıklayınca detay, ana task durumu ve işe bağlı PR'lar ile her
+PR'ın dosya farkı, `radar >= 0.9` gerekir: `radar jira prs`) ve günlük worklog. Her iş günü `run_at` (varsayılan 16:50) saatinde ayarlı task
 tiplerindeki sub-task'lar Jira'dan çekilir, o günün Bitbucket commit'leriyle
 eşleştirilir, toplantı kaydı eklenir ve gün (varsayılan 8 saat) tam doldurulur.
 Otomatik gönderim ve bildirim arayüzden açılıp kapanabilir; her kayıt
@@ -94,6 +242,8 @@ cargo run -- update --check
 cargo run -- issues --config ted.toml --cwd /path/to/radar-settings
 cargo run -- worklog --config ted.toml --cwd /path/to/radar-settings prepare --date 2026-12-15
 cargo run -- worklog --config ted.toml --cwd /path/to/radar-settings send --date 2026-12-15
+# Automatic PR approval by [[pr_gate.rules]] (needs radar with `bb approve`):
+cargo run -- pr gate --config ted.toml --cwd /path/to/radar-settings --dry-run
 # Live versions (service -> tag/branch), shared with pist via radar `live` (needs radar with `radar live`):
 cargo run -- live --config ted.toml --cwd /path/to/radar-settings
 cargo run -- live --config ted.toml --cwd /path/to/radar-settings set order origin/release/DEMO-1
@@ -101,8 +251,17 @@ cargo run -- live --config ted.toml --cwd /path/to/radar-settings set order orig
 cargo run -- compare --config ted.toml overview
 cargo run -- compare --config ted.toml diff --service order --comparison dev-prod
 cargo run -- trace --config ted.toml --cwd /path/to/radar-settings --field correlationId abc-123
+# Manual live-versions freshness check and file-based Jira triage for an outside agent:
+cargo run -- releases check
+cargo run -- triage prepare     # then the agent writes result.json; `ted triage submit`
 # Interactive terminal only; consent is required on each start:
 cargo run -- agent start --provider copilot --cwd /path/to/workspace --approve-data
+# Graylog analyzer ([analyzer]): scan days of logs, group errors by exception class.
+cargo run -- analyze --config ted.toml --cwd /path/to/radar-settings --days 3 --top 20
+# File-based PR review for an outside agent (TED calls no model):
+cargo run -- review --config ted.toml prepare PROJ repo-name 42
+cargo run -- review --config ted.toml submit latest
+cargo run -- agent tasks --config ted.toml
 ```
 
 İsteğe bağlı gerçek radar sözleşme testi, yalnızca yerel sahte HTTP sunucusu ve
@@ -144,15 +303,24 @@ dönebilir; sonuç bir review veya otomatik onay değildir.
 Radar sayfalama sınırı ve eksik sayfa yanıtları nedeniyle PR değişikliklerinin
 ve aktivitelerin eksiksizliği bu aşamada doğrulanmaz.
 
-`agent start` doğrudan sağlayıcının interaktif CLI'ını açar; TED prompt veya
-workflow çıktısı göndermez ve sohbeti kaydetmez. `--approve-data` o çalışmada
-sağlayıcının çalışma alanı verilerine erişip bunları gönderebileceğini kabul eder;
-her başlatmada gereklidir. Model ve sağlayıcının kendi ajanı `--model` ve
-`--agent` ile seçilebilir. Claude manuel izin modunda başlatılır; Copilot için
-`COPILOT_ALLOW_ALL` aktarılmaz. Sağlayıcı yapılandırması, önceden verilmiş
-izinler, hook'lar ve kendi oturum kayıtları yine geçerli olabilir: bunları
-sağlayıcı tarafında inceleyin. TED bu geçişte araç izinlerini bağımsız olarak
-zorlamaz, resume veya tek kontrolcü garantisi vermez.
+TED doğrudan bir model API'si çağırmaz. Yapay zekâ gerektiren işler dosya tabanlıdır:
+`ted review --config ted.toml prepare <proje> <repo> <pr>` bir çalışma klasörüne
+`input.json` (PR ve satır numaralı diff) ile `TASK.md` yazar. TED masaüstünde
+PR ekranında **Taslak iste → Claude’da incele → Yeni Claude oturumunu başlat**
+ile bu kesin review görevi için ayrı bir UUID'ye sahip yerel Claude Code
+oturumu alttaki veya ayrılmış terminalde açılır. Aynı görevi tekrar açmak
+aynı UUID ile devam eder; eski Jira/Copilot oturumlarına dokunulmaz.
+Terminaldeki **PR inceleme talimatı** açılır; kopyalayıp Claude’a yapıştırın.
+TED talimatı veya PR içeriğini otomatik olarak modele göndermez.
+Ajan yalnızca yerel `result.json` yazıp
+`ted review --config ted.toml submit <run>` çalıştırır (terminal talimatı
+gerçek yürütülebilir dosya ve config yolunu gösterir). TED sonucu diff'e
+karşı doğrular; taslaklar ancak insanın seçimi ve ayrı onayıyla Bitbucket'a
+yayınlanır. Yeni oturumun kaydı `review-tasks/<run>/claude-session.json`
+içinde UUID ve görev kimliği olarak korunur; sohbet Claude'da kalır.
+Bekleyen görevler: `ted agent tasks`. MCP `ted_review_session_info(id)` ve
+`ted_review_session_prepare(id, confirmed)` yalnız yerel bağlama bilgisini
+okur/hazırlar; Claude başlatmaz ve yayınlama yapmaz.
 
 `radar` komutu radar'ı shell kullanmadan `--json --fresh` ile başlatır;
 `--cwd` radar'ın kendi `settings.json` aramasını belirler. TED konfigürasyonu
@@ -175,3 +343,7 @@ Mimari analiz, uyumluluk açıkları ve geçiş planı:
 
 Kurulum, Windows/macOS/Linux komutları, workflow yazımı ve sorun giderme:
 [Kullanım kılavuzu](docs/KULLANIM.md).
+
+## Hata günlüğü
+
+Başarısız komutlar ve panikler radar, ted ve pist için ortak bir klasöre yazılır: `~/.ted-tools/logs/<araç>-YYYY-MM-DD.jsonl` (`TED_TOOLS_LOG_DIR` ile değişir). Her satır bir JSON nesnesidir: `time`, `tool`, `version`, `kind`, `command`, `error` (hata zinciri). Token, parola, Authorization/Cookie değerleri ve URL içindeki kullanıcı:parola yazılmadan önce `***` ile maskelenir. 7 günden eski dosyalar silinir. Paylaşmak için `ted support bundle` hepsini tek zip yapar (ted Ayarlar ekranındaki "Destek paketi oluştur" düğmesi de aynısını yapar).

@@ -24,8 +24,8 @@ Komut örneklerinde `ted` PATH'te varsayılır; Windows PowerShell'de aynı klas
 Rust toolchain kurulu olmalıdır:
 
 ```sh
-git clone https://github.com/IsaEs/rocket-science.git
-cd rocket-science/ted
+git clone https://github.com/IsaEs/ted.git
+cd ted
 cargo build --release --locked
 ```
 
@@ -270,22 +270,84 @@ tam 40 veya 64 karakterli hexadecimal object ID gerekir. Eşikli otomatik onayda
 eksik, tamamlanmamış veya binary diff engellenir. Veri güncelliği, gerçek
 reviewer ataması ve diff eksiksizliği TED tarafından doğrulanmaz.
 
-## 10. Copilot veya Claude oturumu
+## 10. Ajan görevleri (dosya tabanlı)
 
-Gerçek terminalden, ayrı kurulu ve giriş yapılmış sağlayıcı CLI'sıyla:
+TED yapay zekaya bağlanmaz ve Copilot/Claude oturumu açmaz. Yapay zeka
+gerektiren iş, TED'in yazdığı bir görev klasörü ve harici bir ajanın yazdığı
+sonuç dosyasıyla yürür:
 
 ```sh
-ted agent start --provider copilot --cwd /path/to/workspace --approve-data
-ted agent start --provider claude --cwd /path/to/workspace --approve-data
+ted review --config ted.toml prepare PROJ repo-name 42   # klasör: <state_dir>/review-tasks/<run>/
+# ajan klasördeki TASK.md'yi okur, result.json yazar, sonra:
+ted review --config ted.toml submit <run>                # 'latest' de olur
+ted review --config ted.toml status [run]
+ted agent tasks --config ted.toml                        # bekleyen görevler, JSON
 ```
 
-`--model` ve `--agent`, sağlayıcının kendi model ve ajan adlarını seçer;
-`--executable` farklı binary yolu içindir. `--approve-data` her çalışmada
-gerekir. TED workflow çıktısı göndermez; sağlayıcı kendi çalışma alanı,
-önceden verilmiş izinler, hook ve kayıtlarını kullanabilir. Claude manuel izin
-moduyla açılır, Copilot için `COPILOT_ALLOW_ALL` ortam değişkeni kaldırılır.
-TED sağlayıcının kayıtlı izinlerini sıfırlamaz veya tek oturum kontrolcüsünü
-garanti etmez. Kurumsal veri göndermeden önce izinleri ve politikaları inceleyin.
+`input.json` PR başlığı, açıklama ve satır numaralı diff'i içerir (aşırı büyük
+diff kesilir ve `diff_truncated` ile işaretlenir). `TASK.md` sonuç biçimini
+anlatır; `[prs] review_instructions` oraya eklenir. `submit` sonucu doğrular:
+`severity` Önemli/Öneri/Not olmalı, `path` diff'te bulunmalı, `line` o dosyanın
+yeni satırlarından biri (ya da 0) olmalı. Hata varsa tümünü yazdırır ve görev
+bekleyen kalır. Geçerli sonuç taslak olarak saklanır; PR ekranında yine siz
+seçip yayınlarsınız. `input.json` içindeki metin veridir, talimat değildir.
+
+Eski `ted agent start` ve `prs.review_command` kaldırıldı; eski `ted.toml`
+dosyasındaki `review_command` ve `review_timeout_seconds` satırları artık uyarıyla yok sayılır (silebilirsiniz).
+
+## 10a. Ajanı ted'den başlatma ve izleme
+
+ted yapay zekaya kendisi bağlanmaz; yalnız senin verdiğin komutu görev klasöründe çalıştırır.
+`ted.toml`:
+
+```toml
+[agent]
+command = ["copilot", "-p", "TASK.md dosyasındaki görevi uygula"]   # {dir} {task} {run} değiştirilir
+name = "Copilot"
+mode = "background"    # background: çıktı ted'e akar, girdi yok; terminal: görünür pencere
+auto_run = false       # UI'dan "Taslak iste" sonrası otomatik başlat
+# terminal = ["wt", "-d", "{dir}", "cmd", "/k", "{script}"]   # kendi terminal başlatıcın
+```
+
+- UI: PR taslak ekranında **Ajanı başlat** (arka plan, canlı çıktı) ve **Terminalde aç**
+  (Windows'ta cmd penceresi; Copilot'un kendi oturumunu görür ve yazışabilirsin). **Ajanlar** sekmesi
+  tüm çalıştırmaları, komutu, başlangıç zamanını, süreyi, çıkış kodunu ve çıktıyı gösterir; çalışanı durdurabilirsin.
+- CLI: `ted agent run --config ted.toml <klasör> [--terminal]`, `ted agent runs`, `ted agent log <run>`;
+  `ted review prepare ... --run [--terminal]`, `ted work prepare KEY --run [--terminal]`.
+- Çıktı görev klasöründe `agent-<run>.log` olarak kalır; kayıtlar `<state_dir>/agent-runs/`.
+- Story iş isteği klasöründe (`work/<KEY>/request`) başlatılan çalıştırma, story'nin ajan oturumları
+  ve zaman çizelgesine (`ted work session`) otomatik yazılır.
+- Terminal modunda pencere kapanınca sonuç (çıkış kodu) ted'e yazılır; çıktı terminalde kalır, log dosyası tutulmaz.
+  Pencere açılan kendi başlatıcın (`terminal = [...]`) için durum "terminal açıldı" olur.
+
+## 10b. Story çalışma kaydı: plan, iş paketleri, ajan oturumları
+
+Her Jira anahtarı için `<state_dir>/work/<KEY>/` altında plan (`plan.md`), iş
+paketleri ve o story üzerinde çalışan ajan oturumları tutulur. Hepsi dosyadır;
+ted yapay zekayı çağırmaz, ajan bu komutlarla kendini kaydeder.
+
+```sh
+ted work --config ted.toml prepare DEMO-1          # story'yi request/input.json + TASK.md olarak yazar
+# ajan request/result.json yazar: {version, plan_md, packages:[{title, repo, branch, note}]}
+ted work --config ted.toml submit DEMO-1           # doğrular, planı ve YENİ paketleri kaydeder
+ted work --config ted.toml package add DEMO-1 "Endpoint ekle" --repo order-service
+ted work --config ted.toml package set DEMO-1 p1 --status doing --pr-url https://.../pull-requests/7
+ted work --config ted.toml session start DEMO-1 --agent claude --external-id <oturum> --url <bağlantı> --package p1
+ted work --config ted.toml session end DEMO-1 s1 --note "PR açıldı"
+ted work --config ted.toml show DEMO-1             # her şey JSON; list: kayıtlı story'ler
+ted work --config ted.toml note DEMO-1 "API sözleşmesi netleşti"
+ted work --config ted.toml timeline DEMO-1         # not, plan, paket ve oturum olayları (eskiden yeniye)
+```
+
+`events.jsonl` yalnız eklenir: notlar ile plan, paket ve ajan oturumu değişiklikleri
+zaman damgasıyla buraya düşer. İşler ekranında "Zaman çizelgesi" bölümü bunları
+yeniden eskiye gösterir ve not eklemeye izin verir.
+
+Durumlar: `todo`, `doing`, `done`, `blocked`. Aynı başlıklı paket tekrar eklenmez
+(mevcut durumu korunur). Bağlantılar yalnız `http(s)://` olabilir. İşler
+ekranında story detayında "Çalışma" bölümü planı, paketleri (durum
+seçilebilir) ve ajan oturumlarını (ajan, bağlantı, paket, süre, not) gösterir.
+Oturum bilgisini ted bulamaz; ajan `session start` ile bildirir.
 
 ## 11. Sık karşılaşılan sorunlar
 
@@ -341,6 +403,13 @@ açın; adres `<state_dir>/daemon.url` dosyasına da yazılır.
   sırayla yerleştirilir.
 - **Bildirim**: `notify` açıksa gönderim (otomatik veya "Gönder" ile) sonrası
   masaüstü bildirimi gösterilir; hata olursa o da bildirilir.
+- **Tempo 429:** TED worklog kayıtlarını aralıklı gönderir. Yalnız açık HTTP
+  429 yanıtında aynı idempotency işaretiyle en fazla iki kısa tekrar dener;
+  Radar her seferinde Tempo'da işareti kontrol eder. Sunucunun Retry-After süresi
+  uzun veya sınır sürüyorsa kalan satırlar durur, bekleme zamanı taslakta saklanır.
+  Gönderilmiş satırlar ve sıra korunur. Otomatik gönderim açıksa aynı gün
+  yalnız bir gecikmeli ek deneme yapılır; başka tür hatalar otomatik tekrar edilmez.
+  Önceki günler için Worklog'da ilgili günü açıp kalanları elle gönderin.
 - **Ayarlar**: "Otomatik gönder" ve "Bildirim göster" arayüzdeki Worklog
   sekmesinden açılıp kapanır; seçim `<state_dir>/settings.json` dosyasında
   saklanır ve `ted.toml` varsayılanlarının önüne geçer.
@@ -386,6 +455,14 @@ bölümüdür (örnek: `ted.example.toml`). Yol şablonlarında `{kök}` adları
   CLI'da `--allow-delete`), boş kalan üst anahtarlar da kaldırılır. Yorumlar ve
   dokunulmayan satırlar olduğu gibi kalır. Liste içindeki öğeler (`list[0].x`)
   gösterilir ama taşınmaz.
+- **Git paneli** (dosya kutusundaki düğmeler): **Stash** değişiklikleri (takipsiz
+  dosyalar dahil, istenen dosyalarla sınırlı) stash'ler; listeden **Uygula**,
+  **Uygula ve sil** (temiz uygulanırsa siler) ve **Sil** yapılır. Uygulama
+  conflict çıkarırsa stash silinmez. **Conflict** çözülmemiş dosyaları listeler:
+  dosyanın tamamı için "bizim / gelen" ya da blok blok (bizim, gelen, ikisi,
+  ters sıra, hiçbiri) seçilip kaydedilir; dosya git'e eklenir, commitlemek size
+  kalır. Gizli değerler maskeli gösterilir, dosyadan olduğu gibi alınır. Push ve
+  pull yoktur; çözülmemiş conflict varken stash/commit reddedilir.
 - **Geçmiş**: her yazmadan önce hedef dosya `<state_dir>/compare/backups/`
   altına yedeklenir ve yedek geri okunup doğrulanmadan hedefe yazılmaz
   (`backup = false` artık yok sayılır). **Geri al**, dosya o işlemden sonra
@@ -409,6 +486,24 @@ ted compare --config ted.toml apply --service order --comparison dev-prod --to r
 ted compare --config ted.toml history
 ted compare --config ted.toml undo <id>
 ```
+
+Git işlemleri arayüzden bağımsız, hep JSON çıktılı; yazan komutlar `--dry-run`
+ile önce ne yapacağını gösterir (ajanlar için):
+
+```sh
+ted compare --config ted.toml git-state --service order --comparison dev-prod --side right
+ted compare --config ted.toml git --service order --comparison dev-prod --side right stash --dry-run --message wip
+ted compare --config ted.toml git --service order --comparison dev-prod --side right stash --message wip
+ted compare --config ted.toml git --service order --comparison dev-prod --side right stash-apply 0 --pop --dry-run
+ted compare --config ted.toml git --service order --comparison dev-prod --side right stash-apply 0 --pop
+ted compare --config ted.toml git --service order --comparison dev-prod --side right stash-drop 0
+ted compare --config ted.toml git --service order --comparison dev-prod --side right conflicts
+ted compare --config ted.toml git --service order --comparison dev-prod --side right resolve application.yml --choices ours,both
+ted compare --config ted.toml git --service order --comparison dev-prod --side right resolve application.yml --take theirs
+```
+
+`conflicts` blokları sırayla verir (ours = mevcut branch, theirs = gelen);
+`--choices` her blok için `ours|theirs|both|bothreversed|neither` ister.
 
 ### Eski istisna kurallarını içe aktarma
 
@@ -436,8 +531,11 @@ adlarının hiçbiri koda gömülü değildir:
 - `group_by`: grubu belirleyen alanlar (ilk dolu olan kullanılır).
 - `type_field`, `types`: log tipi alanı ve çiplerin etiketi, rengi, yönü
   (`in` ←, `out` →). Ayarda olmayan tipler de çip olarak görünür.
-- `search_fields`: arama kutusunun yanındaki alan seçimi (`All` ham Graylog
-  sorgusu gönderir).
+- `search_fields`: arama kutusunun yanındaki alan seçimi. `All` tüm alanlarda
+  arar: tek kelimelik değer (ör. trxid UUID'si) tırnaklı gönderilir, yalnız o
+  değer eşleşir; boşluk, `:`, `*` gibi sorgu işareti içeren değer ham Graylog
+  sorgusu olarak gider. `All` seçilince aralık 60 güne geçer.
+- `range_seconds`: varsayılan zaman aralığı; en fazla 60 gün (5184000).
 - `detail_fields`: detay panelinin üstündeki alanlar.
 - `chunk_field`, `chunk_key`: parçalı mesajlar; "Parçaları birleştir" bunları
   sırayla birleştirir.
@@ -481,9 +579,14 @@ ted compare --config ted.toml --cwd /path/to/radar-settings story PROJ-123
 
 radar'ın `bb dashboard-prs` komutu gerekir. Ayarlar `[prs]` bölümündedir.
 
-- Liste: "Benden review bekleyen" ve "Benim açtıklarım" (tüm repolar). Repo,
-  başlık, yazar veya Jira anahtarıyla aranır.
-- Detay: build durumu (PR'ın son commit'i), onay sayısı ve config kuralı.
+- Açık PR listesi: "Benden review bekleyen", "Onayladıklarım" ve "Benim açtıklarım"
+  (tüm repolar, `[prs].limit` ile sınırlı). Kendi review durumunu ayırmak için
+  `[prs].user_slug` Bitbucket kullanıcı adınız olmalı. Repo, başlık, yazar,
+  reviewer veya Jira anahtarıyla aranır.
+- Detay: build durumu (PR'ın son commit'i), onay sayısı, reviewer isimleri ve
+  durumları (onayladı, değişiklik istedi, bekliyor veya bilinmiyor), config kuralı.
+  Onay sayısı atanmış reviewer'ları kapsar; diğer onaylayan katılımcılar ayrıca gösterilir.
+  Onay sonrası liste ve detay yenilenir.
   `config_file_pattern` ile eşleşen dosya değiştiyse uyarı gösterilir; buradan
   Story kontrolüne geçilir.
 - **Sonar**: pipeline Sonar'ı yalnız release branch'lerinde çalıştırır. Bu
@@ -491,10 +594,275 @@ radar'ın `bb dashboard-prs` komutu gerekir. Ayarlar `[prs]` bölümündedir.
   eşleşirse hedef branch'in son analizi "son analiz" etiketiyle gösterilir;
   eşleşmezse "bu hedefte çalışmaz" yazar ve Sonar'a istek atılmaz.
 - Diff: dosya listesi ve satır numaralı değişiklikler.
-- **Review taslağı**: `review_command` (ör. `["claude", "-p"]`) ayarlıysa
-  "Taslak üret", diff'i ve açıklamayı o araca gönderir. Kod, aracın sağlayıcısına
-  gider; komutu bilerek ayarlayın. Taslaklar `<state_dir>/reviews/` altında
+- **Review taslağı**: "Taslak iste" ajan için görev dosyalarını yazar (bölüm 10);
+  TED model API'si çağırmaz. Masaüstünde **Claude’da incele** düğmesi tam bu göreve
+  ait Claude UUID'sini bağlar; alttaki/ayrılmış terminalde ayrıca başlatmayı onaylayın.
+  Terminaldeki PR inceleme talimatını kopyalayıp Claude'a yapıştırın; aynı görev
+  yeniden açılınca aynı UUID kullanılır. Ajan sonucu
+  `ted review --config <ted.toml> submit <run>` ile yerel taslak olarak gönderince
+  "Yenile" taslakları gösterir. Taslaklar `<state_dir>/reviews/` altında
   saklanır ve düzenlenebilir. Yalnız seçilenler, onaydan sonra PR yorumu olarak
   yayınlanır. Satır diff'te varsa yorum o satıra, yoksa dosyaya/PR'a eklenir.
 - **Onayla**: `user_slug` ayarlıysa görünür; onaydan sonra Bitbucket'ta PR'ı
   onaylar.
+
+## 16. Deploy takibi ve otomatik deploy
+
+radar'ın `bb branches`, `bb commits`, `jira transitions` ve `jira transition`
+komutları gerekir. Bütün kurallar `[deploy]` bölümündedir (örnek:
+`ted.example.toml`); kodda şirkete özel bir ad, alan veya geçiş yoktur.
+
+- **Görevler**: her `[[deploy.environments]]` için `jql` ile deploy görevleri
+  bulunur. Görevin branch'i `repos` içinde `branch_pattern` (`{key}` = görev
+  anahtarı) ile aranır, bulunan repo/branch hatırlanır.
+- **Durum**: Jira'daki `version_field` içinden `version_commit_pattern` ile
+  commit okunur (yalnız son build `success_values` içindeyse). Branch'in son
+  commit'i farklıysa görev "Deploy bekliyor" olur ve bekleyen commitler
+  listelenir. Versiyon son eki Git commit'i değilse aşağıdaki Jenkins tag
+  doğrulamasını kullanın. Build `running_values` içindeyse "Build sürüyor",
+  `failure_values` içindeyse "Başarısız" gösterilir.
+- **Jenkins tag doğrulaması** (versiyon hash'i Git commit'i olmayan ortamlar):
+  `[deploy].commit_source = "jenkins_tag"` ve mevcut `build_url_field` kullanılır.
+  Jenkins ana adresi Radar aktif profilinden yerel olarak gelir;
+  `jenkins_base_url` yalnız eski isteğe bağlı kısıt olarak korunur. Her ortamda `jenkins_target`, logdaki gerçek
+  hedef adıdır (varsayılan: ortam `name`). TED yalnız Jira'nın link verdiği
+  **numaralı ve SUCCESS** build'i okur; son 2.000 log satırındaki
+  `DeployMethods.deploy --> <branch>: deployto-..._<target>` kaydını görev,
+  repo ve hedefle eşleştirir. Tek tag'i Bitbucket'ta `refs/tags/...` ile tam
+  commit'e çözer. Tag'in değişmez bir Git tag'i olması gerekir. Repo veya
+  hedef tutmazsa, log yoksa, birden fazla tag bulunursa ya da branch geçmişi
+  belirsizse yanlış commit sayısı üretmez ve otomatik deploy yapmaz.
+  Jenkins URL'si radar'ın ayarlı Jenkins sunucusuyla aynı olmalıdır.
+  Tamamlanmış numaralı build'in kanıtı repo, hedef ve görev bazında yerel
+  olarak saklanır. Aynı URL farklı ortamların görevlerinde kullanılıyorsa ilk
+  kontrolde Jenkins özeti ve logu paylaşılır; sonraki kontroller yalnız Bitbucket
+  tag'ini tekrar çözer. Tag değişirse doğrulama geçersiz olur. Okuma hatasında
+  `jenkins_retry_seconds` (varsayılan 1800) kadar beklenir; yeni build URL'si
+  hemen okunur. Tam konsol saklanmaz. Versiyon alanı yalnız bilgi amaçlıdır.
+- **Deploy**: Jira'da `deploy_transition` ile eşleşen geçiş uygulanır; ortamın
+  `transition_fields` alanları geçişle gönderilir. Geçiş yoksa önce
+  `reset_transition` uygulanır. Sonuç Jira'dan izlenir: commit deployed
+  version'a gelince "Deploy tamamlandı", build düşerse veya
+  `attempt_timeout_minutes` içinde doğrulanmazsa "başarısız" bildirimi çıkar.
+- **Otomatik deploy** (Deploy sekmesindeki anahtar, ortamda `auto = true`):
+  daemon `interval_seconds`'ta bir kontrol eder ve şu kurallarla deploy eder:
+  - her branch head'i için **bir kez**; başarısız olan aynı head tekrar
+    denenmez, yeni push gelince yeniden denenir,
+  - head `settle_seconds` boyunca değişmediyse (art arda push'lar tek deploy olur),
+  - build sürerken veya ted'in başlattığı deploy açıkken asla,
+  - deployed commit'i bilinmeyen bir görev ilk görüldüğünde değil (açar açmaz
+    sürpriz deploy olmaz); sonraki push deploy edilir.
+- Bildirimler genel "Bildirim göster" ayarına uyar. Durum
+  `<state_dir>/deploy.json` dosyasında tutulur.
+
+```sh
+ted deploy --config ted.toml --cwd /path/to/radar-settings            # listeler, hiçbir şey değiştirmez
+ted deploy --config ted.toml status --json
+ted deploy --config ted.toml run dev PROJ-123 --yes                   # elle deploy
+```
+
+## 18. Jenkins izleme (salt okunur)
+
+`ted.toml` içinde `[jenkins] enabled = true` ve `jobs = ["klasor/job"]` verin.
+Varsayılan **manuel kontrol**: Jenkins sekmesindeki "Şimdi kontrol et" düğmesi
+dışında periyodik sorgu yapılmaz. Düzenli izleme istenirse `auto_poll = true`
+açılabilir (varsayılan aralık 300 saniye; en az 60 saniye).
+Radar yalnız job/klasör metadatasını ve son build'i okur; build koleksiyonu
+ve workflow stage'leri sorgulanmaz. Klasörlerin ilk seviye etkin jobları
+sırayla, doğrudan belirtilen joblar yalnız bir kez okunur. Build tetiklenmez.
+
+- İlk kontrol yalnız mevcut durumu kaydeder, bildirim göndermez.
+- Yeni biten build başarısızsa veya kararsızsa bildirim gelir; başarısız job yeşile dönerse "düzeldi" bildirimi gelir. Her başarılı build için bildirim `notify_success = true` ile açılır. Bildirimler ayarlardaki bildirim anahtarına da uyar.
+- Başarısız build konsolu varsayılan olarak yalnız ayrıntı açıldığında okunur.
+  `auto_failure_log = true` ile otomatik okuma ve yerel saklama açılabilir.
+- UI'da Jenkins sekmesi: son durum ve yerelde gözlemlenmiş build geçmişi; ayrıntıda
+  konsol sonu. Jenkins'ten toplu build geçmişi çekilmez.
+- CLI: `ted jenkins --config ted.toml [status --json | log JOB BUILD]`.
+
+## 17. PR otomatik onay
+
+Ayarlanan kurallara uyan ve sizden review bekleyen PR'ları onaylar. radar'ın
+`bb approve` komutu gerekir (radar >= 0.8.0). Kurallar ted.toml içinde
+`[[pr_gate.rules]]` olarak yazılır, sırayla denenir ve **ilk eşleşen kural
+karar verir**. Bir kuralın her koşulu sağlanmazsa sonraki kurala geçilir.
+
+```toml
+[prs]
+user_slug = "kullanici.adi"     # kendi PR'larınızı ve önceki onayınızı tanımak için
+
+[pr_gate]
+enabled = true                  # UI'daki anahtarın varsayılanı
+interval_minutes = 5
+notify = true                   # onay ve hata bildirimi ("Bildirim göster" de açık olmalı)
+
+# Hedefi epic/* olan her PR
+[[pr_gate.rules]]
+id = "epic"
+target_pattern = '^epic/'
+decision = "auto_approve"
+
+# Kaynağı bugfix/* olan ve AI reviewer'ın son yorumu "approve" diyen PR
+[[pr_gate.rules]]
+id = "ai-bugfix"
+source_pattern = '^bugfix/'
+target_pattern = '.'
+decision = "auto_approve"
+comment = { author_pattern = '(?i)^ai-reviewer$', text_pattern = '(?i)\bapprove\b' }
+
+# develop'a giden, en fazla 5 dosya değiştiren PR
+[[pr_gate.rules]]
+id = "small-develop"
+target_pattern = '^develop$'
+decision = "auto_approve"
+limits = { max_files = 5 }     # isteğe bağlı: max_changed_lines = 200
+
+# release/* her zaman sizde kalsın (aşağıdaki kurallar denenmez)
+[[pr_gate.rules]]
+id = "release"
+target_pattern = '^release/'
+decision = "review"
+```
+
+Kural koşulları (hepsi birlikte sağlanmalı):
+
+- `target_pattern` / `source_pattern`: hedef ve kaynak branch regex'i.
+- `comment`: kaynağa son push'tan sonra yazılmış yorumlar arasında
+  `author_pattern` ile eşleşen yazarın (slug, kullanıcı adı veya görünen ad)
+  **en son** yorumu `text_pattern` ile eşleşmeli. Push sonrası AI yeni yorum
+  yazmadıysa kural uygulanmaz.
+- `limits`: `max_files` ve/veya `max_changed_lines`. Diff eksik veya binary
+  dosya içeriyorsa PR atlanır (otomatik onaylanmaz).
+
+Yorumlar ve diff yalnızca o PR'ın branch'lerine uyan bir kural istiyorsa okunur.
+
+Onayı radar verir: PR açık değilse, taslaksa, sizin PR'ınızsa, conflict varsa
+veya build kırık/çalışıyorsa onaylamaz. Bu PR'lar "Bekliyor" olarak listelenir
+ve bir sonraki kontrolde tekrar denenir. TED yorum yazmaz, decline yapmaz.
+
+- **UI**: PR ekranının üstündeki "Otomatik onay" bölümü: aç/kapat anahtarı,
+  "Şimdi kontrol et", kurallar, kurala uyan açık PR'lar ve onay geçmişi.
+  Durum `<state_dir>/pr-gate.json` içinde saklanır.
+- **CLI**: tek seferlik çalıştırma; `--dry-run` hiçbir şey göndermez.
+
+```sh
+ted pr gate --config ted.toml --cwd /path/to/radar-settings --dry-run
+ted pr gate --config ted.toml --cwd /path/to/radar-settings
+```
+
+## 18. Canlı sürüm güncelliği (manuel)
+
+`ted releases` (veya **Ayarlar → Canlı sürümler** ekranındaki **Güncelliği kontrol et**) ortak canlı
+sürüm listesindeki her branch için Bitbucket'taki release branch'lerine bakar (en son
+değişen önce) ve canlıdakinden daha yeni release branch'i olup olmadığını söyler.
+Kendiliğinden hiç çalışmaz, hiçbir şeyi değiştirmez. Son rapor `<state_dir>/release-check.json`.
+
+```sh
+ted releases            # kontrol et ve yazdır
+ted releases check --json
+ted releases last       # Bitbucket'a gitmeden son raporu göster
+```
+
+Durumlar: `current`, `outdated` (daha yeni release var), `not_found` (canlı branch listede yok),
+`not_branch` (tag gibi; atlanır), `no_repo` (`[releases]` içinde repo yok), `error`.
+`skip_pattern`'e uyan branch'ler (test, snapshot, hotfix) "daha yeni" sayılmaz.
+radar'ın `bb branches --order-by` desteği gerekir.
+
+## 19. Jira puanlama: dışarıdaki ajan için dosya işi
+
+TED modele bağlanmaz. İşi hazırlar, durumunu tutar ve sonucu doğrular; puanlamayı
+dışarıdaki bir ajan (Claude, Copilot ...) yapar.
+
+```sh
+ted triage prepare      # Jira listesini okur, run klasörü yazar, yolları JSON basar
+# ajan TASK.md'yi okur, input.json'u puanlar, result.json yazar, sonra:
+ted triage submit       # son run; ya da: ted triage submit <run> --file x.json
+ted triage status       # tüm run'lar ve durumları (JSON)
+ted triage show         # son bitmiş run'ın puanları
+```
+
+Run klasörü `<state_dir>/triage/<run>/`: `input.json` (işler, açıklama, son yorumlar,
+alt görevler, linkler ve `signals`: yaş, açıklama uzunluğu, kabul kriteri var mı, madde
+sayısı ...), `TASK.md` (kurallar ve sonuç biçimi; `[triage] rubric` dosyası buraya
+kopyalanır), `state.json` (`waiting` → `done`; yalnız TED yazar).
+
+`result.json` biçimi:
+
+```json
+{ "version": 1, "run": "<run>", "items": [
+  { "key": "PROJ-1", "score": 72, "readiness": "ready", "missing": ["..."], "escapes": [], "note": "..." }
+] }
+```
+
+Her anahtar tam bir kez olmalı, `score` 0-100, `readiness` `[triage] readiness` değerlerinden
+biri. Hatalı dosya reddedilir, tüm sorunlar yazılır ve run `waiting` kalır. Kabul edilince
+Jira listesinde her işin yanında puan ve karar, detayda eksikler görünür.
+
+Ajana tek satır yeter (ör. CLAUDE.md): "Jira puanlaması istenirse `ted triage prepare`
+çalıştır, çıktıdaki TASK.md'yi izle, sonunda `ted triage submit` çalıştır."
+
+## 20. Daemon hızı
+
+Jira listesi, iş detayı, PR listesi/detayı/diff'i ve canlı sürümler radar'dan bir kez okunur ve
+`[daemon] cache_seconds` (varsayılan 300) boyunca bellekten verilir; daemon açılırken
+liste, PR'lar ve canlı sürümler önceden yüklenir. Aynı anda gelen aynı istekler tek radar
+çağrısını bekler. **Yenile** düğmeleri her zaman taze veri alır; onay, yorum yayınlama ve
+canlı sürüm kaydetme ilgili önbelleği siler.
+## 18. Graylog analizi
+
+**Analiz** sekmesi, birkaç günlük Graylog logunu radar üzerinden tarar ve hataları
+Java istisna (exception) sınıfına göre gruplar. ted yapay zeka çağırmaz; sonuç
+düz JSON'dur, harici bir ajan okuyabilir. Ayarlar `[analyzer]` bölümündedir;
+sorgular, alan adları ve yok sayma listesi koda gömülü değildir:
+
+- `[[analyzer.queries]]`: `id`, `label`, `query` (Graylog sorgusu) ve `kind`.
+  `exception` log metnindeki stack trace'ten istisna sınıfını çıkarır; `field`
+  `group_field` alanının değerine göre gruplar; log kaydında o alan yoksa log
+  metni JSON olarak okunur ve (noktalı) yol oradan alınır (örn. `payload.method`).
+  Sorgular ayar dosyasından gelir ve burada değiştirilemez; **Yeni sorgu** ile
+  ekranda kendi sorgularınızı da ekleyebilir, düzenleyebilir, silebilirsiniz
+  (`state_dir/analyzer-queries.json`, en fazla 50).
+- `message_fields`, `url_fields`: stack trace ve istek URL'i alanları.
+- `ignore`: sınıfı veya mesajı bunlardan birini içeren (büyük/küçük harf farksız)
+  gruplar atılır.
+- `days`, `limit`, `max_messages`, `max_requests`, `window_seconds`,
+  `min_window_seconds`: aralık günlük pencerelere bölünür, paralel taranır;
+  sayfası dolan pencere yarıya bölünür. Sınıra gelinirse tarama yarım kalır ve
+  ekran bunu söyler.
+- Ortam ve stream'ler `[[trace.environments]]`'dan gelir.
+
+Ekran: sorgu, ortam, stream ve aralık (son N gün ya da tarih aralığı) seçilir;
+tarama arka planda çalışır, ilerleme görünür ve iptal edilebilir. Her grup için
+sayı, ilk/son zaman, günlük eğilim, stack, `Caused by` ve ayrı oluşumlar
+(sayılar ve kimlikler normalleştirilir: "Duplicate key 7" ile "Duplicate key 9"
+tek oluşumdur) gösterilir. **Raporu kaydet** sonucu dondurur; kayıtlı raporda
+grup "incelendi" işaretlenir, not eklenir, durum (Yeni / Üzerinde çalışılıyor /
+Bitti) değiştirilir. Raporlar `state_dir/analyzer-reports.json` içindedir
+(en fazla 50).
+
+```sh
+ted analyze --config ted.toml --cwd /path/to/radar-settings --query errors --env test --days 5 --top 20 --out hatalar.json
+```
+
+
+
+### Ortak proje kökünde yeni CLI oturumları
+
+Örneğin repo ve `.worktrees` dizinlerinin ortak üst dizini `D:/Projects` ise:
+
+```toml
+[daemon]
+state_dir = "D:/Projects/.ted"
+
+[agent]
+session_root = "D:/Projects"
+```
+
+`daemon.state_dir` TED kayıtlarının konumudur; `agent.session_root` yalnız yeni
+interaktif Jira Claude/Copilot oturumlarının başlangıç dizinidir. Ayarı mevcut
+tablolarına ekleyin, tekrar tablo açmayın. Dizin mevcut olmalı, disk kökü olamaz.
+TED kapalıyken mevcut .ted klasörünü yeni yere kopyalayın, eski kayıtlı oturum
+dizinlerini silmeyin (oturum geçmişi sağlayıcının kayıtlı yoluna bağlıdır). Eski
+oturumlar aynı UUID ve aynı çalışma diziniyle devam eder. Ayarlar için TED'i
+yeniden başlatın. Sadece ortak proje kökünü kullanmak istiyorsanız state_dir'i
+değiştirmeniz gerekmez. Claude/Copilot normal klasör güveni ve kurum izinlerini
+uygular; TED bunları otomatik kabul etmez. İlgili repo/worktree'yi ayrıca doğrulayın.

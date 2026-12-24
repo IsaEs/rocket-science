@@ -25,6 +25,7 @@ fn setup() -> (tempfile::TempDir, CompareConfig) {
         color: String::new(),
         kind: RepoKind::Config,
         live,
+        git_ref: String::new(),
         application: format!("{{base}}/{id}/{{service}}/application.{{ext}}"),
         values: String::new(),
     };
@@ -267,6 +268,7 @@ fn imports_legacy_exclusions() {
         color: String::new(),
         kind: RepoKind::Code,
         live: false,
+        git_ref: String::new(),
         application: "{base}/repo/{service}/application.{ext}".into(),
         values: String::new(),
     });
@@ -425,4 +427,29 @@ async fn git_actions_refuse_unsafe_states_and_commit_only_selected_files() {
     let s = state(root).await.unwrap();
     assert_eq!(s.branch.as_deref(), Some("feature/x"));
     assert_eq!(s.changes, vec![("??".to_string(), "b.yml".to_string())]);
+}
+
+#[test]
+fn writes_to_one_file_are_undone_newest_first() {
+    let (dir, cfg) = setup();
+    let cache = Cache::default();
+    let store = Store::new(&dir.path().join("state"));
+    let dev = dir.path().join("dev/svc/application.yml");
+    let before = std::fs::read_to_string(&dev).unwrap();
+    let first = api::apply(&cfg, &cache, &store, &request(&["a.url"], false)).unwrap();
+    let after_first = std::fs::read_to_string(&dev).unwrap();
+    let second = api::apply(&cfg, &cache, &store, &request(&["image.tag"], false)).unwrap();
+
+    let blocked = store.undo(&first.id).unwrap_err().to_string();
+    assert!(blocked.contains("daha yeni bir işlem"), "{blocked}");
+    store.undo(&second.id).unwrap();
+    assert_eq!(std::fs::read_to_string(&dev).unwrap(), after_first);
+    store.undo(&first.id).unwrap();
+    assert_eq!(std::fs::read_to_string(&dev).unwrap(), before);
+
+    // Edited outside ted: a different, accurate message.
+    let third = api::apply(&cfg, &cache, &store, &request(&["a.url"], false)).unwrap();
+    std::fs::write(&dev, "changed: 1\n").unwrap();
+    let outside = store.undo(&third.id).unwrap_err().to_string();
+    assert!(outside.contains("ted dışında"), "{outside}");
 }
