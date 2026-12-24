@@ -48,7 +48,9 @@
         "chunk_field": "chunkId",
         "chunk_key": ["correlationId", "methodName", "logType"],
         "message_fields": ["full_message", "message"],
-        "mask_keys": ["loyaltyno"]
+        "mask_keys": ["loyaltyno"],
+        "mask": true,
+        "mask_environments": { "test": false }
       },
       "default_database": "orders",
       "databases": {

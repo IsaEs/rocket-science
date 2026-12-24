@@ -1875,7 +1875,7 @@ async fn execute_cli(
             return Ok(());
         }
         Commands::Payload { action } => {
-            payload_cmd::run_payload(action, cli.json)?;
+            payload_cmd::run_payload(action, cli.json, cli.graylog_environment.as_deref())?;
             return Ok(());
         }
         Commands::Capabilities => {

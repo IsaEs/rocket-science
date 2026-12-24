@@ -24,15 +24,28 @@ fn csv_list(v: &str) -> Vec<String> {
 }
 
 fn chunk_config() -> config::ChunkConfig {
+    chunk_config_with_default_env().0
+}
+
+/// Ayar + profilin varsayılan Graylog ortamı.
+fn chunk_config_with_default_env() -> (config::ChunkConfig, Option<String>) {
     Settings::load_optional()
         .ok()
         .flatten()
         .and_then(|s| {
-            s.profiles
-                .get(&s.active_profile)
-                .map(|p| p.graylog_chunks.clone())
+            s.profiles.get(&s.active_profile).map(|p| {
+                (
+                    p.graylog_chunks.clone(),
+                    p.graylog_default_environment.clone(),
+                )
+            })
         })
         .unwrap_or_default()
+}
+
+fn mask_on_for(env: Option<&str>) -> bool {
+    let (cfg, default_env) = chunk_config_with_default_env();
+    cfg.mask_enabled(env.or(default_env.as_deref()))
 }
 
 fn pick_payload(text: &str, which: Option<usize>) -> Result<payload::Payload> {
@@ -53,7 +66,7 @@ fn pick_payload(text: &str, which: Option<usize>) -> Result<payload::Payload> {
     Ok(found.swap_remove(idx))
 }
 
-pub fn run_payload(action: PayloadAction, json: bool) -> Result<()> {
+pub fn run_payload(action: PayloadAction, json: bool, env: Option<&str>) -> Result<()> {
     match action {
         PayloadAction::Outline {
             input,
@@ -101,7 +114,7 @@ pub fn run_payload(action: PayloadAction, json: bool) -> Result<()> {
             mask_keys,
         } => {
             let text = read_input(&input)?;
-            let masker = masker_for(no_mask, mask_keys.as_deref());
+            let masker = masker_for(no_mask || !mask_on_for(env), mask_keys.as_deref());
             let (total, shown) =
                 get_matches(&text, which, &path, offset, limit, max_chars, &masker)?;
             if json {
@@ -277,6 +290,7 @@ pub fn fetch_payloads(
     search_result: &Value,
     chunks: &config::ChunkConfig,
     depth: usize,
+    masking: bool,
 ) -> Result<Value> {
     let list: Vec<Value> = search_result["messages"]
         .as_array()
@@ -317,10 +331,13 @@ pub fn fetch_payloads(
             })
             .collect(),
     };
-    let masker = masker_for(false, None);
+    let masker = masker_for(!masking, None);
     let mut out = Vec::new();
     for j in &joined {
         let handle = payload::store_put(&j.text)?;
+        if !masking {
+            payload::store_mark_unmasked(&handle)?;
+        }
         let payloads = payload_summaries(&j.text, depth);
         let mut e = serde_json::json!({
             "handle": handle, "key": j.key, "chunks": j.chunks,
@@ -356,7 +373,7 @@ pub fn tool_get(args: &Value) -> Result<Value> {
     let offset = crate::tools::opt_u32(args, "offset", 0) as usize;
     let limit = crate::tools::opt_u32(args, "limit", 20) as usize;
     let max_chars = crate::tools::opt_u32(args, "max_chars", 500) as usize;
-    let masker = masker_for(false, None);
+    let masker = masker_for(payload::store_unmasked(handle), None);
     let text = payload::store_get(handle)?;
     let (total, hits) = get_matches(&text, which, path, offset, limit, max_chars, &masker)?;
     let matches: Vec<Value> = hits
@@ -438,8 +455,9 @@ mod tests {
             chunk_key: vec!["k".into()],
             message_fields: vec!["m".into()],
             mask_keys: vec![],
+            ..Default::default()
         };
-        let r = fetch_payloads(&found, &cfg, 3).unwrap();
+        let r = fetch_payloads(&found, &cfg, 3, true).unwrap();
         let m = &r["messages"][0];
         assert_eq!(m["chunks"], 2);
         assert!(m["payloads"][0]["outline"]
@@ -451,5 +469,33 @@ mod tests {
         assert_eq!(g["matches"][0]["value"], "***");
         let id = tool_get(&serde_json::json!({"handle": h, "path": "Id"})).unwrap();
         assert_eq!(id["matches"][0]["value"], "7");
+    }
+
+    #[test]
+    fn masking_can_be_turned_off_per_environment() {
+        let dir = std::env::temp_dir().join(format!("radar-pm-{}", std::process::id()));
+        std::env::set_var("RADAR_PAYLOAD_DIR", &dir);
+        let mut cfg = config::ChunkConfig::default();
+        assert!(cfg.mask_enabled(Some("prod")));
+        cfg.mask_environments.insert("test".into(), false);
+        assert!(cfg.mask_enabled(Some("prod")));
+        assert!(!cfg.mask_enabled(Some("test")));
+        cfg.mask = Some(false);
+        assert!(!cfg.mask_enabled(None));
+        cfg.mask_environments.insert("prod".into(), true);
+        assert!(cfg.mask_enabled(Some("prod")));
+
+        let found = serde_json::json!({"messages":[
+            {"message":{"message":"<R><Pax><Surname>Doe</Surname></Pax></R>"}}
+        ]});
+        let get = |handle: &str| {
+            tool_get(&serde_json::json!({"handle": handle, "path": "**/Surname"})).unwrap()
+                ["matches"][0]["value"]
+                .clone()
+        };
+        let off = fetch_payloads(&found, &config::ChunkConfig::default(), 3, false).unwrap();
+        assert_eq!(get(off["messages"][0]["handle"].as_str().unwrap()), "Doe");
+        let on = fetch_payloads(&found, &config::ChunkConfig::default(), 3, true).unwrap();
+        assert_eq!(get(on["messages"][0]["handle"].as_str().unwrap()), "***");
     }
 }

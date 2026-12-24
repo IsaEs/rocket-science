@@ -280,6 +280,7 @@ radar payload get message.txt 'Offer' --offset 20 --limit 20   # page by page
 
 - Over MCP the same flow: `graylog_payloads` searches, joins, keeps the message under `~/.radar/payloads` for 24h and returns only a handle plus the outline; content comes from `payload_get {handle, path}` (CLI: `payload store` / `@handle`).
 - Paths are 0-indexed; a missing name suggests the closest names.
+- Masking can be turned off in settings: `graylog_chunks.mask` (default on) and per Graylog environment via `mask_environments` (e.g. `{"test": false}`). When off, values reach the AI unmasked; it can only be changed in settings.json, not over MCP. `--no-mask` disables it once on the CLI.
 - Card numbers (Luhn) and field names such as `passport`, `surname`, `email` are masked by default (`--no-mask`, `--mask-keys`, `mask_keys` in settings).
 - Chunk joining is configured per profile under `graylog_chunks` (`chunk_field`, `chunk_key`, `message_fields`) and can be overridden by flags. Missing chunk numbers are reported as warnings.
 - No schema or service names live in the code; everything is driven by paths and settings. No AI call is made.

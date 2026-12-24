@@ -278,6 +278,7 @@ radar payload get mesaj.txt 'Offer' --offset 20 --limit 20   # sayfa sayfa
 
 - MCP'de aynı akış: `graylog_payloads` arar, birleştirir, mesajı `~/.radar/payloads` altında 24 saat saklar ve yalnız tutamaç + harita döner; içerik `payload_get {handle, path}` ile alınır (`payload store` / `@tutamaç` CLI karşılığı).
 - Yollar 0'dan indekslenir; bulunamazsa en yakın adlar önerilir.
+- Maskeleme ayardan kapatılabilir: `graylog_chunks.mask` (varsayılan açık) ve Graylog ortamı başına `mask_environments` (örn. `{"test": false}`). Kapalıyken alanlar AI'a maskesiz gider; ayar yalnız settings.json'dan değişir, MCP'den değil. CLI'da `--no-mask` tek seferlik kapatır.
 - Kart numarası (Luhn) ve `passport`, `surname`, `email` gibi alan adları varsayılan maskelenir (`--no-mask`, `--mask-keys`, ayarda `mask_keys`).
 - Parça birleştirme ayarı profilde `graylog_chunks` altındadır (`chunk_field`, `chunk_key`, `message_fields`); bayraklarla ezilir. Eksik parça numaraları uyarı olarak yazılır.
 - Hiçbir şema/servis adı kodda yoktur; hepsi yol ve ayarla verilir. Ayrı bir AI çağrısı yapılmaz.
