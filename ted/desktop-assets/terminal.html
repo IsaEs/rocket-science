@@ -6,6 +6,11 @@
 <link rel="stylesheet" href="vendor/xterm.css"><link rel="stylesheet" href="terminal.css">
 </head>
 <body>
+<button id="collapsed-bar" hidden aria-label="Terminal panelini geri aç" title="Terminal panelini geri aç">
+  <span class="collapsed-label"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 6 6-6 6m9 0h7"/></svg>Terminal</span>
+  <span id="collapsed-count"></span><span id="collapsed-message">Yerel terminal · Sağlayıcı geçmişi korunur.</span>
+  <svg class="collapsed-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 15 6-6 6 6"/></svg>
+</button>
 <div id="dock-resize" role="separator" aria-orientation="horizontal" tabindex="0" title="Boyutu sürükleyin veya yukarı/aşağı ok tuşlarını kullanın" aria-label="Terminal panelinin boyutunu değiştir"></div>
 <header>
   <span class="label">TERMİNAL <span class="badge" id="provider-badge">AJAN CLI</span></span>
@@ -13,10 +18,10 @@
   <div class="tools">
     <button id="detach" class="icon" aria-label="Terminali ayrı pencerede aç" title="Terminali ayrı pencerede aç">↗</button>
     <button id="maximize" class="icon" aria-label="Terminal panelini büyüt" title="Terminal panelini büyüt">⛶</button>
-    <button id="hide" class="icon" aria-label="Terminal panelini gizle" title="Paneli gizle; çalışan terminaller açık kalır">⌄</button>
+    <button id="hide" class="icon" aria-label="Terminal panelini küçült" title="Paneli küçült; çalışan terminaller açık kalır"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
   </div>
 </header>
-<section id="pending" hidden><div><b id="issue"></b><div id="cwd" class="muted"></div><div id="uuid" class="mono"></div><div id="analysis-start-note" class="muted" hidden>Analiz sohbeti ilk soruyla otomatik başlayacak. Kurum izinleri geçerlidir.</div><div class="muted">Aynı oturum başka bir CLI terminalinde açıksa önce oradan çıkın.</div></div><button id="start">Oturumu devam ettir</button></section>
+<section id="pending" hidden><div><b id="issue"></b><div id="cwd" class="muted"></div><div id="uuid" class="mono"></div><div id="analysis-start-note" class="muted" hidden>İlk açılışta ajan, canlı sürüm başlangıç referansını doğrulayacak. Kurum izinleri geçerlidir.</div><div class="muted">Aynı oturum başka bir CLI terminalinde açıksa önce oradan çıkın.</div></div><button id="start">Oturumu devam ettir</button></section>
 <details id="review-guide" hidden><summary>PR inceleme talimatı · TASK.md → yerel result.json</summary><div class="review-guide-body"><textarea id="review-prompt" readonly aria-label="Claude PR inceleme talimatı"></textarea><button id="review-copy">Talimatı kopyala</button></div></details>
 <div id="empty">Bir Jira işindeki <b>Devam et</b> veya PR taslağındaki <b>Claude’da incele</b> düğmesiyle oturum seçin.</div>
 <main id="panes"></main>

@@ -751,7 +751,7 @@ ted pr gate --config ted.toml --cwd /path/to/radar-settings
 
 ## 18. Canlı sürüm güncelliği (manuel)
 
-`ted releases` (veya **Canlı sürümler** ekranındaki **Güncelliği kontrol et**) ortak canlı
+`ted releases` (veya **Ayarlar → Canlı sürümler** ekranındaki **Güncelliği kontrol et**) ortak canlı
 sürüm listesindeki her branch için Bitbucket'taki release branch'lerine bakar (en son
 değişen önce) ve canlıdakinden daha yeni release branch'i olup olmadığını söyler.
 Kendiliğinden hiç çalışmaz, hiçbir şeyi değiştirmez. Son rapor `<state_dir>/release-check.json`.

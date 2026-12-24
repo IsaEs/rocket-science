@@ -17,7 +17,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   });
   await page.addInitScript(()=>{
     const make=(n)=>({key:"DEMO-"+n,id:"s"+n,session_id:"fixture-"+n,cwd:"C:/fixture/repo-"+n});
-    const data={pending:make(1),tabs:[],calls:[],make,dock:{visible:true,maximized:false,height:340,detached:false,transitioning:false}};
+    const data={pending:make(1),tabs:[],calls:[],make,dock:{visible:true,collapsed:false,maximized:false,height:340,detached:false,transitioning:false}};
     window.fixture=data;
     window.__TAURI__={core:{invoke:async(name,args={})=>{
       data.calls.push({name,args});
@@ -36,7 +36,8 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
       if(name==="terminal_read")return {bytes:[],exit_code:null};
       if(name==="terminal_close")data.tabs=data.tabs.filter(t=>t.session_id!==args.sessionId);
       if(name==="terminal_dock"){
-        if(args.action==="hide")data.dock.visible=false;
+        if(args.action==="hide"){data.dock.visible=false;data.dock.collapsed=true;}
+        if(args.action==="restore"){data.dock.visible=true;data.dock.collapsed=false;}
         if(args.action==="toggle_maximize")data.dock.maximized=!data.dock.maximized;
         if(args.action==="resize")data.dock.height=args.height;
         if(args.action==="detach")data.dock.detached=true;
@@ -85,10 +86,23 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   await page.locator("#dock-resize").focus();
   await page.keyboard.press("ArrowUp");
   await page.waitForFunction(()=>window.fixture.calls.some(c=>c.name==="terminal_dock"&&c.args.action==="resize"));
-  await page.getByRole("button",{name:"Terminal panelini gizle"}).click();
-  await page.waitForFunction(()=>!window.fixture.dock.visible);
+  await page.getByRole("button",{name:"Terminal panelini küçült"}).click();
+  await page.waitForFunction(()=>!window.fixture.dock.visible&&window.fixture.dock.collapsed);
+  await page.setViewportSize({width:840,height:32});
+  const bar=page.getByRole("button",{name:"Terminal panelini geri aç"});
+  await bar.waitFor();
+  assert.equal(await page.locator("#collapsed-count").textContent(),"2 çalışan oturum");
+  assert.equal(await page.locator("#panes").isVisible(),false);
   assert.equal(await page.locator(".pane").count(),2,"hiding preserves both tabs");
+  const resizeCount=await page.evaluate(()=>window.fixture.calls.filter(c=>c.name==="terminal_resize").length);
+  await page.setViewportSize({width:760,height:32});
+  await page.waitForTimeout(150);
+  assert.equal(await page.evaluate(()=>window.fixture.calls.filter(c=>c.name==="terminal_resize").length),resizeCount,"collapsed status bar must not resize PTY");
+  await bar.focus();await page.keyboard.press("Enter");
+  await page.waitForFunction(()=>window.fixture.dock.visible&&!window.fixture.dock.collapsed);
   await page.setViewportSize({width:840,height:540});
+  await page.locator("#panes").waitFor();
+  assert.equal(await page.evaluate(()=>window.fixture.retainedPane===document.querySelector(".pane")),true);
   await page.waitForFunction(()=>window.fixture.calls.some(c=>c.name==="terminal_resize"));
   await page.evaluate(()=>window.fixture.pending=window.fixture.make(1));
   await page.getByRole("button",{name:"Açık terminale geç"}).click();
@@ -106,11 +120,11 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   // Visible failure and retry without deleting the session or changing UUID.
   await page.evaluate(()=>{const f=window.fixture;f.pending=f.make(1);f.startError="fixture launch blocked";});
   await page.getByRole("button",{name:"Açık terminale geç"}).click();
-  await page.getByText(/Claude açılamadı:.*fixture launch blocked/).waitFor();
+  await page.locator("#message").filter({hasText:/Claude açılamadı:.*fixture launch blocked/}).waitFor();
   assert.equal(await page.getByRole("button",{name:"Açık terminale geç"}).isEnabled(),true);
   await page.evaluate(()=>{window.fixture.startError=null;window.fixture.startDelay=0;});
   await page.getByRole("button",{name:"Açık terminale geç"}).click();
-  await page.getByText(/zaten açık; seçildi/).waitFor();
+  await page.locator("#message").filter({hasText:/zaten açık; seçildi/}).waitFor();
   page.on("dialog",d=>d.accept());
   await page.getByRole("button",{name:"Aktif terminali kapat"}).click();
   await page.waitForFunction(()=>window.fixture.tabs.length===1);

@@ -157,6 +157,29 @@ async function connect(target) {
     await wait(()=>terminal.eval("document.getElementById('issue')?.textContent.includes('DEMO-2')"),"second Jira session shown");
     await terminal.eval("document.getElementById('start').click();true");
     await wait(()=>terminal.eval("document.querySelectorAll('#tabs button').length===2 && document.querySelector('.pane:not([hidden]) .xterm-rows')?.innerText.includes('TED_CLAUDE_READY')"),"two running tabs");
+    // Save/reload settings through the actual dashboard while two native PTYs
+    // are running. The same window, token, session UUIDs and xterm DOM must survive.
+    const mirrorDir=path.join(root,"migrated-mirror");fs.mkdirSync(mirrorDir,{recursive:true});
+    const beforeConfig=await (await fetch(origin+"/api/config",{headers:{"X-Ted-Token":token,"Origin":origin}})).json();
+    await terminal.eval("window.configReloadPane=document.querySelector('.pane'); true");
+    await main.eval("document.querySelector('header button[data-view=config]').click(); true");
+    await wait(()=>main.eval("[...document.querySelectorAll('button')].some(b=>b.textContent==='+ Ayar ekle'&&!b.hidden&&!b.disabled)"),"settings add picker");
+    await main.eval("[...document.querySelectorAll('button')].find(b=>b.textContent==='+ Ayar ekle').click(); true");
+    await main.eval("(()=>{const i=document.querySelector('input[aria-label=\"Eksik ayar ara\"]');i.value='mirror_dir';i.dispatchEvent(new Event('input'));return true})()");
+    await wait(()=>main.eval("[...document.querySelectorAll('button')].some(b=>b.textContent==='+ confluence.mirror_dir')"),"missing mirror option");
+    await main.eval("[...document.querySelectorAll('button')].find(b=>b.textContent==='+ confluence.mirror_dir').click();true");
+    await main.eval("document.querySelector('[aria-label=\"Yeni ayar değeri\"]').value="+JSON.stringify(mirrorDir)+";true");
+    await main.eval("[...document.querySelectorAll('.cfg-add-panel button')].find(b=>b.textContent==='Taslağa ekle').click();true");
+    await wait(()=>main.eval("document.querySelector('[aria-label=\"confluence.mirror_dir\"]')?.value==="+JSON.stringify(mirrorDir)),"mirror appears in form draft");
+    await main.eval("[...document.querySelectorAll('button')].find(b=>b.textContent==='Kaydet ve yeniden başlat').click();true");
+    await wait(()=>main.eval("document.body.innerText.includes('TED yeniden yüklendi.')"),"dashboard verified config reload");
+    const afterConfig=await (await fetch(origin+"/api/config",{headers:{"X-Ted-Token":token,"Origin":origin}})).json();
+    assert.notEqual(afterConfig.runtime_id,beforeConfig.runtime_id,"a new HTTP runtime");
+    const mirror=await (await fetch(origin+"/api/confluence/config",{headers:{"X-Ted-Token":token,"Origin":origin}})).json();
+    assert.equal(path.normalize(mirror.mirror_dir),path.normalize(mirrorDir));
+    assert.equal(await terminal.eval("window.configReloadPane===document.querySelector('.pane') && document.querySelectorAll('#tabs button').length===2"),true,"config reload keeps both native terminals and DOM");
+    const stillRunning=await terminal.eval("window.__TAURI__.core.invoke('terminal_snapshot')");
+    assert.equal(stillRunning.tabs.filter(t=>t.running).length,2);
     await terminal.eval("document.getElementById('maximize').click(); true");
     await wait(async()=>await terminal.eval("innerHeight")>=fullHeight-4,"maximize dock");
     await terminal.eval("document.getElementById('maximize').click(); true");
@@ -164,9 +187,17 @@ async function connect(target) {
     await terminal.eval("window.__TAURI__.core.invoke('terminal_dock',{action:'resize',height:250})");
     await wait(async()=>Math.abs(await terminal.eval("innerHeight")-250)<=4,"resize dock");
     await terminal.eval("document.getElementById('hide').click(); true");
-    await wait(async()=>Math.abs(await main.eval("innerHeight")-fullHeight)<=4,"hide expands dashboard");
+    await wait(async()=>Math.abs(await main.eval("innerHeight")-(fullHeight-32))<=4,"collapse expands dashboard except status bar");
+    await wait(async()=>Math.abs(await terminal.eval("innerHeight")-32)<=4,"thin native terminal bar");
+    await wait(()=>terminal.eval("!document.getElementById('collapsed-bar').hidden && getComputedStyle(document.getElementById('panes')).display==='none'"),"collapsed bar visible, terminal panes hidden");
+    assert.equal(await terminal.eval("document.getElementById('collapsed-count').textContent"),"2 çalışan oturum");
+    await terminal.eval("document.getElementById('collapsed-bar').click(); true");
+    await wait(async()=>Math.abs(await terminal.eval("innerHeight")-250)<=4,"bar restores retained dock height");
+    await wait(()=>terminal.eval("document.getElementById('collapsed-bar').hidden"),"full dock controls restored");
+    await terminal.eval("document.getElementById('hide').click(); true");
+    await wait(async()=>Math.abs(await terminal.eval("innerHeight")-32)<=4,"second collapse");
     await main.eval("location.href="+JSON.stringify(origin+"/__ted_terminal")+"; true");
-    await wait(async()=>Math.abs(await terminal.eval("innerHeight")-250)<=4,"reopen retains dock height");
+    await wait(async()=>Math.abs(await terminal.eval("innerHeight")-250)<=4,"header button restores retained dock height");
     await wait(async()=>await main.eval("innerHeight")<fullHeight-100,"reopened dock shrinks dashboard");
     assert.equal(await terminal.eval("document.querySelectorAll('#tabs button').length"),2,"hide/reopen preserves both live tabs");
     // Detach and re-dock the *same* webview while two PTYs are still alive
@@ -330,6 +361,7 @@ async function connect(target) {
     assert.equal(copSpec.program,"copilot");
     assert.equal(path.normalize(copSpec.cwd),path.normalize(copilotRoot));
     assert.ok(copSpec.initial_prompt.includes("ted_workspace_analysis_save"));
+    assert.ok(copSpec.initial_prompt.includes("ted_workspace_live_versions"));
     const copUuid=copSpec.session_id;
     fs.writeFileSync(path.join(copilotRoot,"expected-uuid"),copUuid);
     const copProof=path.join(copilotRoot,"copilot-fixture-proof");

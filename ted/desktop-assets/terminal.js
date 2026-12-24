@@ -14,8 +14,18 @@ function terminalTheme(){
 }
 darkTheme.addEventListener("change",()=>{for(const t of tabs.values())t.term.options.theme=terminalTheme();});
 let active = null, pending = null, polling = false, rendering = false, starting = false;
-let maximized=false, detached=false, transitioning=false;
-function message(text){$("message").textContent=String(text);}
+let maximized=false, detached=false, transitioning=false, collapsed=false;
+function message(text){$("message").textContent=String(text);$("collapsed-message").textContent=String(text);}
+function updateCollapsedCount(){
+  const count=[...tabs.values()].filter(t=>!t.exited).length;
+  $("collapsed-count").textContent=count+" çalışan oturum";
+}
+function fitActive(focus=false){
+  const t=tabs.get(active);
+  if(!collapsed&&window.innerHeight>32&&t?.pane.clientHeight>0){
+    t.fit.fit();if(focus)t.term.focus();
+  }
+}
 function updateReviewGuide(){
   const s=pending || tabs.get(active)?.selection;
   const prompt=s?.kind==="review"?s.review_prompt:null;
@@ -40,11 +50,11 @@ function show(id){
   updateReviewGuide();
   if(id && tabs.has(id)){
     const t=tabs.get(id);
-    requestAnimationFrame(()=>{if(active!==id)return;if(t.pane.clientHeight>0){t.fit.fit(); t.term.focus(); resize(t);}});
+    requestAnimationFrame(()=>{if(active!==id)return;if(!collapsed&&window.innerHeight>32&&t.pane.clientHeight>0){t.fit.fit(); t.term.focus(); resize(t);}});
   }
 }
 function resize(t){
-  if(t.exited||starting)return;
+  if(t.exited||starting||collapsed||window.innerHeight<=32)return;
   invoke("terminal_resize",{sessionId:t.id,cols:t.term.cols,rows:t.term.rows}).catch(e=>message(e));
 }
 function addTab(selection){
@@ -74,6 +84,11 @@ async function snapshot(){
     const s=await invoke("terminal_snapshot");
     if(starting)return;
     pending=s.pending;
+    const wasCollapsed=collapsed;
+    collapsed=!!s.dock?.collapsed&&!s.dock?.detached;
+    document.body.classList.toggle("dock-collapsed",collapsed);
+    $("collapsed-bar").hidden=!collapsed;
+    if(wasCollapsed&&!collapsed)requestAnimationFrame(()=>fitActive(true));
     maximized=!!s.dock?.maximized;
     detached=!!s.dock?.detached;
     transitioning=!!s.dock?.transitioning;
@@ -101,7 +116,7 @@ async function snapshot(){
     for(const tab of s.tabs)addTab(tab.selection);
     for(const id of [...tabs.keys()])if(!s.tabs.some(t=>t.selection.session_id===id))removeTab(id);
     if(!active&&tabs.size)show(tabs.keys().next().value);
-    updateReviewGuide();
+    updateReviewGuide();updateCollapsedCount();
   }catch(e){message(e);}finally{rendering=false;}
 }
 async function poll(){
@@ -115,7 +130,7 @@ async function poll(){
       if(out.dropped_bytes){t.term.reset();t.term.writeln("[TED · Arka plan çıktısının "+out.dropped_bytes+" baytı bellek sınırını aştı. Oturum geçmişi korunuyor.]");}
       if(out.bytes.length)await new Promise(resolve=>t.term.write(Uint8Array.from(out.bytes),resolve));
       if(!starting&&tabs.get(id)===t&&out.exit_code!==null&&out.bytes.length===0){
-        t.exited=true;t.button.textContent=t.selection.key+" · Bitti";
+        t.exited=true;updateCollapsedCount();t.button.textContent=t.selection.key+" · Bitti";
         t.term.writeln("\r\n[CLI kapandı · çıkış "+out.exit_code+". Oturum kaydı korunuyor.]");
         if(active===id)message("CLI kapandı. Aynı görev üzerinden yeniden devam edebilirsin.");
       }
@@ -164,6 +179,7 @@ $("detach").addEventListener("click",()=>{
   void dock(detached?"redock":"detach");
 });
 $("hide").addEventListener("click",()=>dock("hide"));
+$("collapsed-bar").addEventListener("click",()=>dock("restore"));
 $("maximize").addEventListener("click",()=>dock("toggle_maximize"));
 const handle=$("dock-resize");
 let drag=null;
@@ -175,7 +191,7 @@ async function sendResize(height){
   catch(e){message(e);}finally{sending=false;}
 }
 handle.addEventListener("pointerdown",e=>{
-  if(maximized||detached||transitioning||e.button!==0)return;
+  if(collapsed||maximized||detached||transitioning||e.button!==0)return;
   handle.setPointerCapture(e.pointerId);
   drag={id:e.pointerId,y:e.screenY,h:window.innerHeight};e.preventDefault();
 });
@@ -188,8 +204,8 @@ handle.addEventListener("lostpointercapture",()=>{drag=null;});
 handle.addEventListener("pointerup",e=>{if(drag?.id===e.pointerId){drag=null;handle.releasePointerCapture(e.pointerId);}});
 handle.addEventListener("pointercancel",()=>{drag=null;});
 handle.addEventListener("keydown",e=>{
-  if(maximized||detached||transitioning||!["ArrowUp","ArrowDown"].includes(e.key))return;
+  if(collapsed||maximized||detached||transitioning||!["ArrowUp","ArrowDown"].includes(e.key))return;
   e.preventDefault();void sendResize(window.innerHeight+(e.key==="ArrowUp"?24:-24));
 });
-new ResizeObserver(()=>{if(active&&tabs.has(active)){const t=tabs.get(active);if(t.pane.clientHeight>0)t.fit.fit();}}).observe($("panes"));
+new ResizeObserver(()=>fitActive()).observe($("panes"));
 setInterval(snapshot,750);setInterval(poll,100);snapshot();
