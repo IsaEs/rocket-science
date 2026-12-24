@@ -808,7 +808,12 @@ mod tests {
         let info = store.analysis_get(key).unwrap();
         assert_eq!(info["ready"], true);
         assert!(info["development_prompt"].as_str().unwrap().contains("r1"));
-        assert!(info["development_prompt"].as_str().unwrap().contains("radar live list"));
+        assert!(
+            info["development_prompt"]
+                .as_str()
+                .unwrap()
+                .contains("radar live list")
+        );
         assert!(
             info["development_prompt"]
                 .as_str()
