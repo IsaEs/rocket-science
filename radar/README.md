@@ -5,14 +5,14 @@
 [![CI](https://github.com/IsaEs/radar/actions/workflows/ci.yml/badge.svg)](https://github.com/IsaEs/radar/actions/workflows/ci.yml)
 [![Release](https://github.com/IsaEs/radar/actions/workflows/release.yml/badge.svg)](https://github.com/IsaEs/radar/actions/workflows/release.yml)
 
-Kurumsal Data Center ortamları (**Jira, Tempo, Confluence, Bitbucket, OpenShift, Graylog, SonarQube, Fortify, Jenkins**) için tek binary olarak çalışan **Rust CLI ve MCP (Model Context Protocol) Sunucusu**.
+Kurumsal Data Center ortamları (**Jira, Tempo, Confluence, Bitbucket, OpenShift, Graylog, SonarQube, Fortify, Jenkins, Postgres, Couchbase**) için tek binary olarak çalışan **Rust CLI ve MCP (Model Context Protocol) Sunucusu**.
 
-**Bölümler:** [Hızlı Başlangıç](#hızlı-başlangıç) · [CLI Kullanım Örnekleri](#cli-kullanım-örnekleri) · [Worklog ve Tempo](#worklog-ve-tempo) · [Canlıya çıkış kapısı](#canlıya-çıkış-kapısı-radar-release-check) · [Yerel cache](#yerel-cache) · [Graylog ve OpenShift bağlantıları](#graylog-ortamları-ve-openshift-clusterları) · [MCP Sunucusu](#mcp-sunucu-modu-radar-mcp) · [Test ve Doğrulama](#test-ve-doğrulama)
+**Bölümler:** [Hızlı Başlangıç](#hızlı-başlangıç) · [CLI Kullanım Örnekleri](#cli-kullanım-örnekleri) · [Veritabanı](#veritabanı-radar-db) · [Worklog ve Tempo](#worklog-ve-tempo) · [Canlıya çıkış kapısı](#canlıya-çıkış-kapısı-radar-release-check) · [Yerel cache](#yerel-cache) · [Graylog ve OpenShift bağlantıları](#graylog-ortamları-ve-openshift-clusterları) · [MCP Sunucusu](#mcp-sunucu-modu-radar-mcp) · [Test ve Doğrulama](#test-ve-doğrulama)
 
 ## Hızlı Başlangıç
 
 1. `radar init` (veya `~/.radar/settings.json` için `radar init --global`) ile yapılandırma şablonunu oluşturup kurum içi URL'lerinizi girin.
-2. Token değerlerini ortam değişkeni (`RADAR_JIRA_TOKEN`, `RADAR_CONFLUENCE_TOKEN`, `RADAR_BB_TOKEN`, `RADAR_OCP_TOKEN`, `RADAR_GRAYLOG_TOKEN`, `RADAR_SONAR_TOKEN`, `RADAR_FORTIFY_TOKEN`, `RADAR_JENKINS_TOKEN`) olarak tanımlayın.
+2. Token değerlerini ortam değişkeni (`RADAR_JIRA_TOKEN`, `RADAR_CONFLUENCE_TOKEN`, `RADAR_BB_TOKEN`, `RADAR_OCP_TOKEN`, `RADAR_GRAYLOG_TOKEN`, `RADAR_SONAR_TOKEN`, `RADAR_FORTIFY_TOKEN`, `RADAR_JENKINS_TOKEN`) olarak tanımlayın. Veritabanı parolaları da aynı şekilde `ENV:` veya `KEYRING:` ile verilir (ör. `RADAR_DB_ORDERS`); bkz. [Veritabanı](#veritabanı-radar-db).
 3. Kurulumu doğrulayın, derleyin ve çalıştırın:
 
 ```bash
@@ -148,6 +148,11 @@ radar fortify issues --project 88 --severity critical_high
 radar jenkins job --job team/payment-service
 radar jenkins build --job team/payment-service/main
 radar jenkins log --job team/payment-service/main --build lastFailedBuild --lines 200
+
+# Veritabanı (settings.json: databases; varsayılan salt okunur)
+radar db list
+radar db query "select id, name from users limit 10"
+radar db --db sessions query "SELECT * FROM `app` LIMIT 5"
 
 # Çapraz Sistem Korelasyonu (tokio::join! ile paralel)
 radar diagnose PROJ-123 --project CORE --repo payment-service --sonar-project payment-service --json

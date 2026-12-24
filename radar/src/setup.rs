@@ -383,7 +383,52 @@ fn collect_service_checks(profile: &ProfileConfig) -> Vec<Value> {
             );
         }
     }
+    let mut db_names: Vec<_> = profile.databases.keys().collect();
+    db_names.sort();
+    for name in db_names {
+        checks.push(check_database(name, &profile.databases[name]));
+    }
     checks
+}
+
+/// Ağ yok: yalnızca zorunlu alanları ve parola kaynağını denetler.
+fn check_database(name: &str, db: &crate::config::DatabaseConfig) -> Value {
+    use crate::config::DatabaseKind;
+    let missing: Vec<&str> = match db.kind {
+        DatabaseKind::Postgres => [
+            ("host", db.host.is_none()),
+            ("database", db.database.is_none()),
+            ("username", db.username.is_none()),
+        ],
+        DatabaseKind::Couchbase => [
+            ("url", db.url.is_none()),
+            ("username", db.username.is_none()),
+            ("", false),
+        ],
+    }
+    .into_iter()
+    .filter_map(|(field, absent)| absent.then_some(field))
+    .collect();
+    let kind = match db.kind {
+        DatabaseKind::Postgres => "postgres",
+        DatabaseKind::Couchbase => "couchbase",
+    };
+    let mut check = json!({
+        "service": "database",
+        "instance": name,
+        "kind": kind,
+        "read_only": !db.allow_write,
+    });
+    if !missing.is_empty() {
+        check["status"] = json!("missing_fields");
+        check["error"] = json!(format!("Eksik alan: {}", missing.join(", ")));
+    } else if let Err(e) = db.resolved_password() {
+        check["status"] = json!("missing_token");
+        check["error"] = json!(e.to_string());
+    } else {
+        check["status"] = json!("ready");
+    }
+    check
 }
 
 fn check_service(name: &str, cfg: Option<&ServiceEndpoint>) -> Value {
@@ -443,6 +488,22 @@ fn check_service(name: &str, cfg: Option<&ServiceEndpoint>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doctor_reports_database_connections_without_network() {
+        let ok: crate::config::DatabaseConfig = serde_json::from_str(
+            r#"{"kind":"postgres","host":"h","database":"d","username":"u","token":"p"}"#,
+        )
+        .unwrap();
+        let check = check_database("main", &ok);
+        assert_eq!(check["status"], "ready");
+        assert_eq!(check["read_only"], true);
+        let bad: crate::config::DatabaseConfig =
+            serde_json::from_str(r#"{"kind":"couchbase","token":"p"}"#).unwrap();
+        let check = check_database("cb", &bad);
+        assert_eq!(check["status"], "missing_fields");
+        assert!(check["error"].as_str().unwrap().contains("url, username"));
+    }
 
     #[test]
     fn init_settings_creates_file_and_respects_force() {

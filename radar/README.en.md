@@ -5,14 +5,14 @@
 [![CI](https://github.com/IsaEs/radar/actions/workflows/ci.yml/badge.svg)](https://github.com/IsaEs/radar/actions/workflows/ci.yml)
 [![Release](https://github.com/IsaEs/radar/actions/workflows/release.yml/badge.svg)](https://github.com/IsaEs/radar/actions/workflows/release.yml)
 
-A **Rust CLI and MCP (Model Context Protocol) server** distributed as a single binary for enterprise data center environments (**Jira, Tempo, Confluence, Bitbucket, OpenShift, Graylog, SonarQube, Fortify, and Jenkins**).
+A **Rust CLI and MCP (Model Context Protocol) server** distributed as a single binary for enterprise data center environments (**Jira, Tempo, Confluence, Bitbucket, OpenShift, Graylog, SonarQube, Fortify, Jenkins, Postgres, and Couchbase**).
 
-**Sections:** [Quick start](#quick-start) · [CLI examples](#cli-usage-examples) · [Worklogs and Tempo](#worklogs-and-tempo) · [Release gate](#release-gate-radar-release-check) · [Local cache](#local-cache) · [Graylog and OpenShift connections](#graylog-environments-and-openshift-clusters) · [MCP server](#mcp-server-mode-radar-mcp) · [Tests and validation](#tests-and-validation)
+**Sections:** [Quick start](#quick-start) · [CLI examples](#cli-usage-examples) · [Databases](#databases-radar-db) · [Worklogs and Tempo](#worklogs-and-tempo) · [Release gate](#release-gate-radar-release-check) · [Local cache](#local-cache) · [Graylog and OpenShift connections](#graylog-environments-and-openshift-clusters) · [MCP server](#mcp-server-mode-radar-mcp) · [Tests and validation](#tests-and-validation)
 
 ## Quick Start
 
 1. Run `radar init` (or `radar init --global` for `~/.radar/settings.json`) to create a configuration template, then enter your internal service URLs.
-2. Set token values as environment variables: `RADAR_JIRA_TOKEN`, `RADAR_CONFLUENCE_TOKEN`, `RADAR_BB_TOKEN`, `RADAR_OCP_TOKEN`, `RADAR_GRAYLOG_TOKEN`, `RADAR_SONAR_TOKEN`, `RADAR_FORTIFY_TOKEN`, and `RADAR_JENKINS_TOKEN`.
+2. Set token values as environment variables: `RADAR_JIRA_TOKEN`, `RADAR_CONFLUENCE_TOKEN`, `RADAR_BB_TOKEN`, `RADAR_OCP_TOKEN`, `RADAR_GRAYLOG_TOKEN`, `RADAR_SONAR_TOKEN`, `RADAR_FORTIFY_TOKEN`, and `RADAR_JENKINS_TOKEN`. Database passwords are given the same way, with `ENV:` or `KEYRING:` (e.g. `RADAR_DB_ORDERS`); see [Databases](#databases-radar-db).
 3. Build and verify the installation:
 
 ```bash
@@ -147,6 +147,11 @@ radar fortify issues --project 88 --severity critical_high
 radar jenkins job --job team/payment-service
 radar jenkins build --job team/payment-service/main
 radar jenkins log --job team/payment-service/main --build lastFailedBuild --lines 200
+
+# Databases (settings.json: databases; read-only by default)
+radar db list
+radar db query "select id, name from users limit 10"
+radar db --db sessions query "SELECT * FROM `app` LIMIT 5"
 
 # Cross-system correlation (parallel via tokio::join!)
 radar diagnose PROJ-123 --project CORE --repo payment-service --sonar-project payment-service --json
