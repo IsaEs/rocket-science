@@ -5,7 +5,7 @@ Her araç kendi klasöründe, ayrı bir Rust projesi olarak durur.
 
 | Klasör | Ne yapar |
 | --- | --- |
-| [`radar/`](radar/) | Jira, Tempo, Confluence, Bitbucket, OpenShift, Graylog, SonarQube, Fortify ve Jenkins için tek binary CLI + MCP sunucusu. |
+| [`radar/`](radar/) | Jira, Tempo, Confluence, Bitbucket, OpenShift, Graylog, SonarQube, Fortify, Jenkins, Postgres ve Couchbase (varsayılan salt okunur) için tek binary CLI + MCP sunucusu. |
 | [`ted/`](ted/) | radar üzerinden çalışan orkestratör: worklog, PR'lar, Confluence, karşılaştırma, trace ekranları ve iş akışları; TED MCP girişi. |
 | [`pist/`](pist/) | Java mikroservislerini Docker olmadan yerelde çalıştırır, logları ve hataları toplar. |
 
