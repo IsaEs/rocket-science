@@ -179,9 +179,20 @@ pub(crate) fn analysis_prompt(key: &str, revision: u64) -> String {
     )
 }
 
+/// Fixed rules for starting development: one development sub-task, one worktree and one
+/// branch per microservice, based on that service's live version. Generic on purpose:
+/// service names, issue types and hosts come from the user's config and Jira.
+const DEVELOPMENT_RULES: &str = "Development başlangıç kuralları (sırayla uygula):\n\
+1. Etkilenen microservisleri analizden/Jira bağlamından çıkar ve listeyi bana göster; emin değilsen sor.\n\
+2. Her microservis için ayrı bir development alt görevi (sub-task) olmalı. Story altındaki mevcut alt görevleri `radar jira subtasks <KEY>` ile oku; hangi alt görevin hangi servise ait olduğu başlıktan/açıklamadan belli değilse bana sor, tahmin etme. Eksik servisler için önce `ted work package add <KEY> \"<başlık>\" --repo <servis-repo>` ile yerel paket ekle, sonra `ted work subtasks <KEY> --package <paket-id>` ile sadece neyin açılacağını göster. Alt görevleri ben açıkça onaylamadan `--approve` ile OLUŞTURMA; onayım gelince çalıştır.\n\
+3. Her servisin canlı sürümünü `radar live list` ile oku (`~/.live-versions.toml`). Servis için kayıt yoksa bana sor; varsayılan branch'e düşme.\n\
+4. Her alt görev kendi worktree'sinde çalışır. Önce servisin ana klonunda `git fetch`, sonra canlı ref'ten adında alt görev anahtarı geçen branch aç (ör. `git branch feature/<ALT-GÖREV-KEY> <canlı-ref>`), ardından `pist worktree <ALT-GÖREV-KEY> <servis>` ile worktree'yi hazırla (pist, adında anahtar geçen mevcut branch'i kullanır; böylece dal canlı sürümden başlar). Başka alt görevin worktree'sine dokunma, bir servisin değişikliğini diğerinin worktree'sinde yapma.\n\
+5. Her alt görevde yalnızca o servisin kapsamını geliştir, test et ve sonucu `ted work package set` ile yerel pakete not düş. PR/merge, deploy ve Jira geçişini ayrıca istemedikçe yapma.\n\
+Bu komutlar (radar, ted, pist) çalışmıyorsa veya yetkin yoksa bunu aşmaya çalışma; hangi adımın yapılamadığını söyle.\n";
+
 fn development_prompt(key: &str, approval: &AnalysisApproval) -> String {
     let mut prompt = format!(
-        "Jira işi {key} için TED'de onayladığım analiz r{} sürümüne göre development'a geç. Aynı yerel çalışma dizinindeyiz. Bu TED iş klasörü ise önce ilgili kod deposunu iş bağlamından/config’ten doğrula; belirsizse sor, yanlış depoda işlem yapma. Önce mevcut Git durumunu doğrula; TED MCP varsa ted_workspace_analysis_get ile güncel onaylı sürümü kontrol et. Revizyon onayı geçersizleştiyse dur ve bana sor. Aşağıdaki kapsam/kriterleri baz al, varsayımları ve açık soruların kabul gerekçesini göz önünde tut. Kapsam dışı değişiklik, PR/merge, deploy veya Jira geçişini ayrıca açıkça istemedikçe yapma. Test ve ilerleme sonuçlarını rapor et.\n\nOnaylanan analiz (r{}):\n",
+        "Jira işi {key} için TED'de onayladığım analiz r{} sürümüne göre development'a geç. Aynı yerel çalışma dizinindeyiz. Bu TED iş klasörü ise önce ilgili kod deposunu iş bağlamından/config’ten doğrula; belirsizse sor, yanlış depoda işlem yapma. Önce mevcut Git durumunu doğrula; TED MCP varsa ted_workspace_analysis_get ile güncel onaylı sürümü kontrol et. Revizyon onayı geçersizleştiyse dur ve bana sor. Aşağıdaki kapsam/kriterleri baz al, varsayımları ve açık soruların kabul gerekçesini göz önünde tut. Kapsam dışı değişiklik, PR/merge, deploy veya Jira geçişini ayrıca açıkça istemedikçe yapma. Test ve ilerleme sonuçlarını rapor et.\n\n{DEVELOPMENT_RULES}\nOnaylanan analiz (r{}):\n",
         approval.revision, approval.revision
     );
     for (label, text) in approval.draft.fields() {
@@ -797,6 +808,12 @@ mod tests {
         let info = store.analysis_get(key).unwrap();
         assert_eq!(info["ready"], true);
         assert!(info["development_prompt"].as_str().unwrap().contains("r1"));
+        assert!(
+            info["development_prompt"]
+                .as_str()
+                .unwrap()
+                .contains("radar live list")
+        );
         assert!(
             info["development_prompt"]
                 .as_str()
