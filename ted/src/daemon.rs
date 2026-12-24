@@ -2426,6 +2426,89 @@ async fn deploy_cycle(app: &App) -> Result<deploy::State> {
     Ok(state)
 }
 
+fn jenkins_view(app: &App, state: &jenkins::State) -> Value {
+    json!({
+        "enabled": app.config.jenkins.enabled,
+        "interval_seconds": app.config.jenkins.interval_seconds,
+        "auto_poll": app.config.jenkins.auto_poll,
+        "state": state,
+    })
+}
+
+async fn jenkins_state(State(app): State<Arc<App>>) -> Response {
+    Json(jenkins_view(&app, &app.jenkins_store.load())).into_response()
+}
+
+async fn jenkins_refresh(State(app): State<Arc<App>>) -> Response {
+    if !app.config.jenkins.enabled {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Jenkins izleme kapalı: ted.toml [jenkins] enabled = true",
+        );
+    }
+    match jenkins_cycle(&app).await {
+        Ok(state) => Json(jenkins_view(&app, &state)).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct JenkinsLogQuery {
+    job: String,
+    build: u64,
+}
+
+/// Console tail of a watched job's build, read on demand.
+async fn jenkins_log(
+    State(app): State<Arc<App>>,
+    Query(query): Query<JenkinsLogQuery>,
+) -> Response {
+    let watched = app
+        .jenkins_store
+        .load()
+        .jobs
+        .iter()
+        .any(|j| j.name == query.job);
+    if !watched {
+        return error(StatusCode::NOT_FOUND, "Bu job izlenmiyor.");
+    }
+    let request = ReadRequest::JenkinsLog {
+        job: &query.job,
+        build: query.build,
+        lines: app.config.jenkins.log_lines.max(200),
+    };
+    match app.bridge().read(request).await {
+        Ok(log) => Json(json!({ "log": log["log"] })).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+/// One read-only check: refresh the state and notify about finished builds.
+async fn jenkins_cycle(app: &App) -> Result<jenkins::State> {
+    let _guard = app.jenkins_lock.lock().await;
+    let cfg = &app.config.jenkins;
+    let previous = app.jenkins_store.load();
+    let (state, events) = jenkins::refresh(&app.bridge(), cfg, &previous, jenkins::now()).await;
+    app.jenkins_store.save(&state)?;
+    for event in &events {
+        if let Some((summary, body)) = jenkins::notification(cfg, event) {
+            app.notify(summary, body).await;
+        }
+    }
+    Ok(state)
+}
+
+async fn jenkins_watcher(app: Arc<App>) {
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let every = Duration::from_secs(app.config.jenkins.interval_seconds);
+    loop {
+        if let Err(err) = jenkins_cycle(&app).await {
+            eprintln!("Jenkins check failed: {err:#}");
+        }
+        tokio::time::sleep(every).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::running_version;
@@ -2562,88 +2645,5 @@ mod tests {
             stopped.is_ok(),
             "desktop listener port still owned after shutdown: {stopped:?}"
         );
-    }
-}
-
-fn jenkins_view(app: &App, state: &jenkins::State) -> Value {
-    json!({
-        "enabled": app.config.jenkins.enabled,
-        "interval_seconds": app.config.jenkins.interval_seconds,
-        "auto_poll": app.config.jenkins.auto_poll,
-        "state": state,
-    })
-}
-
-async fn jenkins_state(State(app): State<Arc<App>>) -> Response {
-    Json(jenkins_view(&app, &app.jenkins_store.load())).into_response()
-}
-
-async fn jenkins_refresh(State(app): State<Arc<App>>) -> Response {
-    if !app.config.jenkins.enabled {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "Jenkins izleme kapalı: ted.toml [jenkins] enabled = true",
-        );
-    }
-    match jenkins_cycle(&app).await {
-        Ok(state) => Json(jenkins_view(&app, &state)).into_response(),
-        Err(err) => failure(err),
-    }
-}
-
-#[derive(serde::Deserialize)]
-struct JenkinsLogQuery {
-    job: String,
-    build: u64,
-}
-
-/// Console tail of a watched job's build, read on demand.
-async fn jenkins_log(
-    State(app): State<Arc<App>>,
-    Query(query): Query<JenkinsLogQuery>,
-) -> Response {
-    let watched = app
-        .jenkins_store
-        .load()
-        .jobs
-        .iter()
-        .any(|j| j.name == query.job);
-    if !watched {
-        return error(StatusCode::NOT_FOUND, "Bu job izlenmiyor.");
-    }
-    let request = ReadRequest::JenkinsLog {
-        job: &query.job,
-        build: query.build,
-        lines: app.config.jenkins.log_lines.max(200),
-    };
-    match app.bridge().read(request).await {
-        Ok(log) => Json(json!({ "log": log["log"] })).into_response(),
-        Err(err) => failure(err),
-    }
-}
-
-/// One read-only check: refresh the state and notify about finished builds.
-async fn jenkins_cycle(app: &App) -> Result<jenkins::State> {
-    let _guard = app.jenkins_lock.lock().await;
-    let cfg = &app.config.jenkins;
-    let previous = app.jenkins_store.load();
-    let (state, events) = jenkins::refresh(&app.bridge(), cfg, &previous, jenkins::now()).await;
-    app.jenkins_store.save(&state)?;
-    for event in &events {
-        if let Some((summary, body)) = jenkins::notification(cfg, event) {
-            app.notify(summary, body).await;
-        }
-    }
-    Ok(state)
-}
-
-async fn jenkins_watcher(app: Arc<App>) {
-    tokio::time::sleep(Duration::from_secs(8)).await;
-    let every = Duration::from_secs(app.config.jenkins.interval_seconds);
-    loop {
-        if let Err(err) = jenkins_cycle(&app).await {
-            eprintln!("Jenkins check failed: {err:#}");
-        }
-        tokio::time::sleep(every).await;
     }
 }
