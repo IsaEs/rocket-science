@@ -547,6 +547,7 @@ mod tests {
             openshift_default_cluster: None,
             jenkins: None,
             release_gate: ReleaseGateConfig::default(),
+            graylog_chunks: Default::default(),
         }
     }
 

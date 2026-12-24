@@ -1236,6 +1236,7 @@ fn mock_profile(base_url: &str) -> ProfileConfig {
         openshift_clusters: Default::default(),
         openshift_default_cluster: None,
         release_gate: Default::default(),
+        graylog_chunks: Default::default(),
     }
 }
 

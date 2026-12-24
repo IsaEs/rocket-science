@@ -213,6 +213,22 @@ kapatmaz. Kurallar aktif profilin `release_gate` alanından okunur
 `radar_release_check` MCP aracı aynı parametreleri alır ve `verdict`,
 `blocking`, `skipped` ile kontrol ayrıntılarını döner.
 
+## Log yükü parçalama (`radar payload`)
+
+Log mesajındaki XML/JSON'u AI'a bütün olarak vermek yerine önce haritasını, sonra istenen alanı verin. Ayrıştırıcı mesajın içinde yükü kendisi bulur ("response: <...>" gibi önekler serbest; JSON içinde string olarak gömülü XML/JSON da açılır).
+
+```bash
+radar --json graylog search "correlationId:abc" | radar payload join - --index 0 > mesaj.txt   # parçalı mesajı birleştir
+radar payload outline mesaj.txt            # yapı haritası: Offer ×48 (hepsi aynı yapıda), ⚠ hata alanları
+radar payload get mesaj.txt 'Error/Code'   # alan çek; Offer[3]/Price, **/Code, Offer/@id, a.b[0].c
+radar payload get mesaj.txt 'Offer' --offset 20 --limit 20   # sayfa sayfa
+```
+
+- Yollar 0'dan indekslenir; bulunamazsa en yakın adlar önerilir.
+- Kart numarası (Luhn) ve `passport`, `surname`, `email` gibi alan adları varsayılan maskelenir (`--no-mask`, `--mask-keys`, ayarda `mask_keys`).
+- Parça birleştirme ayarı profilde `graylog_chunks` altındadır (`chunk_field`, `chunk_key`, `message_fields`); bayraklarla ezilir. Eksik parça numaraları uyarı olarak yazılır.
+- Hiçbir şema/servis adı kodda yoktur; hepsi yol ve ayarla verilir. Ayrı bir AI çağrısı yapılmaz.
+
 ## Canlı sürümler (`radar live`)
 
 Hangi servisin canlıda hangi tag/branch'ten çalıştığını tutar. Dosya pist ve ted ile ortaktır:

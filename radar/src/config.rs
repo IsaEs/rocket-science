@@ -80,6 +80,23 @@ pub struct ProfileConfig {
     pub openshift_default_cluster: Option<String>,
     #[serde(default)]
     pub release_gate: ReleaseGateConfig,
+    /// Graylog mesaj parçalarını birleştirme ayarı (`radar payload join`)
+    #[serde(default)]
+    pub graylog_chunks: ChunkConfig,
+}
+
+/// Graylog'da parçalı (chunk) yazılan mesajların birleştirilmesi. Hepsi isteğe bağlıdır.
+#[derive(Debug, Deserialize, Clone, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct ChunkConfig {
+    /// Parça sırasını tutan sayısal alan (örn. chunkId)
+    pub chunk_field: Option<String>,
+    /// Aynı mesaja ait parçaları eşleyen alanlar
+    pub chunk_key: Vec<String>,
+    /// Mesaj metnini taşıyan alanlar (ilk dolu olan alınır)
+    pub message_fields: Vec<String>,
+    /// Varsayılanlara ek olarak maskelenecek alan adı parçaları
+    pub mask_keys: Vec<String>,
 }
 
 /// `radar release-check` kapı kuralları. Her alan CLI/MCP parametresiyle ezilebilir.
@@ -346,6 +363,7 @@ mod tests {
             openshift_clusters: HashMap::new(),
             openshift_default_cluster: None,
             release_gate: Default::default(),
+            graylog_chunks: Default::default(),
         };
         let overrides = HashMap::from([(
             String::from("RADAR_TEST_TOKEN"),

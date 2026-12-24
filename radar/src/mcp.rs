@@ -522,6 +522,7 @@ mod tests {
             openshift_clusters: Default::default(),
             openshift_default_cluster: None,
             release_gate: Default::default(),
+            graylog_chunks: Default::default(),
         };
         let err = dispatch_tool(
             &http,
