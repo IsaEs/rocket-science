@@ -26,6 +26,8 @@ use ted::daemon::{self, Exit, Options};
 const WINDOW: &str = crate::desktop_terminal::PARENT;
 const SHOW: &str = "show";
 const QUIT: &str = "quit";
+/// Open terminal tab count of the running desktop, rewritten when it changes.
+const SESSIONS_FILE: &str = "desktop.sessions";
 
 /// The lock is held for the entire lifetime of the native shell; a second
 /// launch requests activation rather than starting another scheduler.
@@ -61,6 +63,38 @@ fn desktop_lock_free(state: &Path) -> bool {
     FileExt::try_lock_exclusive(&file).is_ok()
 }
 
+/// Open terminal tabs of the running desktop. A build that predates the session file
+/// counts as "none known".
+fn open_sessions(state: &Path) -> usize {
+    fs::read_to_string(state.join(SESSIONS_FILE))
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Asks before closing an older desktop that still has open terminal sessions.
+/// Windows shows a Yes/No box; elsewhere there is no prompt, so nothing is closed.
+#[cfg(windows)]
+fn confirm_replace(running: &str, ours: &str, open: usize) -> bool {
+    let text = format!(
+        "Çalışan TED ({running}) içinde {open} açık terminal oturumu var. Yeni sürümü ({ours}) açmak için kapatılsın mı? Açık oturumlar kapanır."
+    );
+    let script = format!(
+        "Add-Type -AssemblyName PresentationFramework; [System.Windows.MessageBox]::Show('{}', 'TED', 'YesNo', 'Question')",
+        text.replace('\'', "''")
+    );
+    crate::background_process::command("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim() == "Yes")
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+fn confirm_replace(_running: &str, _ours: &str, _open: usize) -> bool {
+    false
+}
+
 /// A second launch normally only re-shows the running desktop. When that desktop is a
 /// different (older) build, a plain activation would show the old UI again, so ask it
 /// to exit and wait for the lock. If the version cannot be read, or the old desktop
@@ -74,6 +108,11 @@ fn replace_older_desktop(state: &Path, port: u16) {
         return;
     };
     if running == ours {
+        return;
+    }
+    let open = open_sessions(state);
+    if open > 0 && !confirm_replace(&running, ours, open) {
+        eprintln!("TED desktop: kept the running build {running} ({open} open sessions).");
         return;
     }
     eprintln!("TED desktop: running build {running} differs from {ours}; asking it to exit.");
@@ -593,6 +632,7 @@ fn run_gui(
         .build()?;
     let secondary_app = app.handle().clone();
     let secondary_host = terminal_host.clone();
+    let watch_terminals = terminal_host.clone();
     secondary.on_window_event(move |event| match event {
         WindowEvent::CloseRequested { api, .. } => {
             api.prevent_close();
@@ -679,8 +719,19 @@ fn run_gui(
     let watch_hidden = Arc::clone(&hidden);
     let watch_quit = Arc::clone(&explicit_quit);
     let watch_done = Arc::clone(&worker_done);
+    let sessions_file = state_dir.join(SESSIONS_FILE);
     let watch = thread::spawn(move || {
+        let mut ticks = 0u32;
+        let mut written: Option<usize> = None;
         while !stop.load(Ordering::SeqCst) {
+            // About once a second; lets a newer launch know whether closing this one loses sessions.
+            if ticks.is_multiple_of(4) {
+                let open = watch_terminals.open_tabs();
+                if written != Some(open) && fs::write(&sessions_file, open.to_string()).is_ok() {
+                    written = Some(open);
+                }
+            }
+            ticks = ticks.wrapping_add(1);
             if fs::remove_file(&quit_file).is_ok() {
                 watch_quit.store(true, Ordering::SeqCst);
             }
@@ -786,6 +837,16 @@ mod tests {
         extra.query_pairs_mut().append_pair("command", "anything");
         assert!(external_request_url(&extra, 7878).is_none());
         assert!(external_request_url(&request(target), 7879).is_none());
+    }
+
+    #[test]
+    fn open_sessions_reads_the_count_and_defaults_to_none() {
+        let state = tempfile::tempdir().unwrap();
+        assert_eq!(open_sessions(state.path()), 0);
+        fs::write(state.path().join(SESSIONS_FILE), "3").unwrap();
+        assert_eq!(open_sessions(state.path()), 3);
+        fs::write(state.path().join(SESSIONS_FILE), "junk").unwrap();
+        assert_eq!(open_sessions(state.path()), 0);
     }
 
     #[test]

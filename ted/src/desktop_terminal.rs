@@ -251,6 +251,11 @@ pub struct TerminalHost {
 }
 
 impl TerminalHost {
+    /// Number of open terminal tabs (written to `desktop.sessions` for a newer launch to read).
+    pub fn open_tabs(&self) -> usize {
+        self.inner.lock().map(|inner| inner.tabs.len()).unwrap_or(0)
+    }
+
     pub fn new(state_dir: PathBuf, config_path: PathBuf, desktop_hidden: Arc<AtomicBool>) -> Self {
         Self {
             state_dir,
