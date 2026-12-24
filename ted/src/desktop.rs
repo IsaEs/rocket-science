@@ -100,7 +100,7 @@ fn confirm_replace(running: &str, ours: &str, terminals: Option<usize>, runs: us
         "Add-Type -AssemblyName PresentationFramework; [System.Windows.MessageBox]::Show('{}', 'TED', 'YesNo', 'Question')",
         text.replace('\'', "''")
     );
-    crate::background_process::command("powershell")
+    ted::background_process::command("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .output()
         .map(|out| String::from_utf8_lossy(&out.stdout).trim() == "Yes")
