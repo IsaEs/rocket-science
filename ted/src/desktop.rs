@@ -26,6 +26,8 @@ use ted::daemon::{self, Exit, Options};
 const WINDOW: &str = crate::desktop_terminal::PARENT;
 const SHOW: &str = "show";
 const QUIT: &str = "quit";
+/// Open terminal tab count of the running desktop, rewritten when it changes.
+const SESSIONS_FILE: &str = "desktop.sessions";
 
 /// The lock is held for the entire lifetime of the native shell; a second
 /// launch requests activation rather than starting another scheduler.
@@ -45,6 +47,106 @@ fn desktop_lock(state: &Path, request: &str) -> Result<Option<File>> {
         }
         Err(error) => Err(error.into()),
     }
+}
+
+/// True when no desktop holds the lock right now (the probe lock is released again).
+fn desktop_lock_free(state: &Path) -> bool {
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(state.join("desktop.lock"))
+    else {
+        return false;
+    };
+    FileExt::try_lock_exclusive(&file).is_ok()
+}
+
+/// Open terminal tabs of the running desktop; `None` when its build does not report them.
+fn open_sessions(state: &Path) -> Option<usize> {
+    fs::read_to_string(state.join(SESSIONS_FILE))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Background agent runs still marked running. The running desktop already recovered
+/// stale records at its own start, so these are live and end with it.
+fn running_agent_runs(state: &Path) -> usize {
+    ted::agent_run::Launcher::new(state)
+        .list()
+        .map(|runs| {
+            runs.iter()
+                .filter(|r| r.status == ted::agent_run::RunStatus::Running)
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// Asks before closing an older desktop that still has open terminal sessions.
+/// Windows shows a Yes/No box; elsewhere there is no prompt, so nothing is closed.
+#[cfg(windows)]
+fn confirm_replace(running: &str, ours: &str, terminals: Option<usize>, runs: usize) -> bool {
+    let open = match terminals {
+        Some(n) => format!("{n} açık terminal oturumu"),
+        None => "açık terminal oturumları olabilir (bu sürüm bildirmiyor)".to_string(),
+    };
+    let text = format!(
+        "Çalışan TED ({running}) içinde {open} ve {runs} çalışan ajan işi var. Yeni sürümü ({ours}) açmak için kapatılsın mı? Açık oturumlar ve çalışan işler kapanır."
+    );
+    let script = format!(
+        "Add-Type -AssemblyName PresentationFramework; [System.Windows.MessageBox]::Show('{}', 'TED', 'YesNo', 'Question')",
+        text.replace('\'', "''")
+    );
+    ted::background_process::command("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim() == "Yes")
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+fn confirm_replace(_: &str, _: &str, _: Option<usize>, _: usize) -> bool {
+    false
+}
+
+/// A second launch normally only re-shows the running desktop. When that desktop is a
+/// different (older) build, a plain activation would show the old UI again, so ask it
+/// to exit and wait for the lock. If the version cannot be read, or the old desktop
+/// does not exit, nothing is forced: the usual activation happens.
+fn replace_older_desktop(state: &Path, port: u16) {
+    if desktop_lock_free(state) {
+        return;
+    }
+    let ours = ted::selfupdate::version();
+    let Some(running) = ted::daemon::running_version(state, port) else {
+        return;
+    };
+    if running == ours {
+        return;
+    }
+    // Unknown (an older build that does not report its sessions) is treated as "may have some".
+    let terminals = open_sessions(state);
+    let runs = running_agent_runs(state);
+    if (terminals != Some(0) || runs > 0) && !confirm_replace(&running, ours, terminals, runs) {
+        eprintln!("TED desktop: kept the running build {running}.");
+        return;
+    }
+    eprintln!("TED desktop: running build {running} differs from {ours}; asking it to exit.");
+    if fs::write(state.join("desktop.quit"), b"").is_err() {
+        return;
+    }
+    for _ in 0..60 {
+        thread::sleep(Duration::from_millis(250));
+        if desktop_lock_free(state) {
+            return;
+        }
+    }
+    eprintln!(
+        "TED desktop: the older build did not exit; close it from the tray (\"TED'den tamamen çık\")."
+    );
 }
 
 fn local_window_url(url: &Url, port: u16) -> bool {
@@ -320,6 +422,9 @@ pub fn run(
     } else {
         "desktop.activate"
     };
+    if !quit {
+        replace_older_desktop(&state_dir, port);
+    }
     let started = std::time::SystemTime::now();
     let Some(lock) = desktop_lock(&state_dir, request)? else {
         return Ok(());
@@ -546,6 +651,7 @@ fn run_gui(
         .build()?;
     let secondary_app = app.handle().clone();
     let secondary_host = terminal_host.clone();
+    let watch_terminals = terminal_host.clone();
     secondary.on_window_event(move |event| match event {
         WindowEvent::CloseRequested { api, .. } => {
             api.prevent_close();
@@ -632,8 +738,19 @@ fn run_gui(
     let watch_hidden = Arc::clone(&hidden);
     let watch_quit = Arc::clone(&explicit_quit);
     let watch_done = Arc::clone(&worker_done);
+    let sessions_file = state_dir.join(SESSIONS_FILE);
     let watch = thread::spawn(move || {
+        let mut ticks = 0u32;
+        let mut written: Option<usize> = None;
         while !stop.load(Ordering::SeqCst) {
+            // About once a second; lets a newer launch know whether closing this one loses sessions.
+            if ticks.is_multiple_of(4) {
+                let open = watch_terminals.open_tabs();
+                if written != Some(open) && fs::write(&sessions_file, open.to_string()).is_ok() {
+                    written = Some(open);
+                }
+            }
+            ticks = ticks.wrapping_add(1);
             if fs::remove_file(&quit_file).is_ok() {
                 watch_quit.store(true, Ordering::SeqCst);
             }
@@ -739,6 +856,29 @@ mod tests {
         extra.query_pairs_mut().append_pair("command", "anything");
         assert!(external_request_url(&extra, 7878).is_none());
         assert!(external_request_url(&request(target), 7879).is_none());
+    }
+
+    #[test]
+    fn open_sessions_reads_the_count_and_defaults_to_none() {
+        let state = tempfile::tempdir().unwrap();
+        assert_eq!(open_sessions(state.path()), None);
+        fs::write(state.path().join(SESSIONS_FILE), "3").unwrap();
+        assert_eq!(open_sessions(state.path()), Some(3));
+        fs::write(state.path().join(SESSIONS_FILE), "junk").unwrap();
+        assert_eq!(open_sessions(state.path()), None);
+        assert_eq!(running_agent_runs(state.path()), 0);
+    }
+
+    #[test]
+    fn lock_free_probe_follows_the_desktop_lock() {
+        let state = tempfile::tempdir().unwrap();
+        assert!(desktop_lock_free(state.path()));
+        let lock = desktop_lock(state.path(), "desktop.activate")
+            .unwrap()
+            .unwrap();
+        assert!(!desktop_lock_free(state.path()));
+        drop(lock);
+        assert!(desktop_lock_free(state.path()));
     }
 
     #[test]
