@@ -78,6 +78,7 @@ type Status = {
   draft_ready: boolean;
   draft_unsent: boolean;
   scheduler_error: string | null;
+  version?: string;
 };
 
 class ApiError extends Error {
@@ -4121,6 +4122,13 @@ async function refreshStatus(): Promise<void> {
         ? `Worklog ${statusCache.run_at}'da girilir · ${statusCache.backend}`
         : `Worklog taslağı ${statusCache.run_at}'da hazırlanır, gönderim sizde · ${statusCache.backend}`;
     statusLine.className = statusCache.scheduler_error ? "error" : "";
+    if (statusCache.version) {
+      // The running build is always visible, so a stale background TED is easy to spot.
+      statusLine.textContent += ` · TED ${statusCache.version}`;
+      const logo = document.querySelector("header > strong");
+      if (logo) logo.setAttribute("title", `TED ${statusCache.version}`);
+      document.title = `TED ${statusCache.version}`;
+    }
   } catch (error) {
     statusLine.textContent =
       error instanceof ApiError && error.status === 401

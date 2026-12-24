@@ -47,6 +47,50 @@ fn desktop_lock(state: &Path, request: &str) -> Result<Option<File>> {
     }
 }
 
+/// True when no desktop holds the lock right now (the probe lock is released again).
+fn desktop_lock_free(state: &Path) -> bool {
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(state.join("desktop.lock"))
+    else {
+        return false;
+    };
+    FileExt::try_lock_exclusive(&file).is_ok()
+}
+
+/// A second launch normally only re-shows the running desktop. When that desktop is a
+/// different (older) build, a plain activation would show the old UI again, so ask it
+/// to exit and wait for the lock. If the version cannot be read, or the old desktop
+/// does not exit, nothing is forced: the usual activation happens.
+fn replace_older_desktop(state: &Path, port: u16) {
+    if desktop_lock_free(state) {
+        return;
+    }
+    let ours = ted::selfupdate::version();
+    let Some(running) = ted::daemon::running_version(state, port) else {
+        return;
+    };
+    if running == ours {
+        return;
+    }
+    eprintln!("TED desktop: running build {running} differs from {ours}; asking it to exit.");
+    if fs::write(state.join("desktop.quit"), b"").is_err() {
+        return;
+    }
+    for _ in 0..60 {
+        thread::sleep(Duration::from_millis(250));
+        if desktop_lock_free(state) {
+            return;
+        }
+    }
+    eprintln!(
+        "TED desktop: the older build did not exit; close it from the tray (\"TED'den tamamen çık\")."
+    );
+}
+
 fn local_window_url(url: &Url, port: u16) -> bool {
     url.scheme() == "http"
         && url.host_str() == Some("127.0.0.1")
@@ -320,6 +364,9 @@ pub fn run(
     } else {
         "desktop.activate"
     };
+    if !quit {
+        replace_older_desktop(&state_dir, port);
+    }
     let started = std::time::SystemTime::now();
     let Some(lock) = desktop_lock(&state_dir, request)? else {
         return Ok(());
@@ -739,6 +786,18 @@ mod tests {
         extra.query_pairs_mut().append_pair("command", "anything");
         assert!(external_request_url(&extra, 7878).is_none());
         assert!(external_request_url(&request(target), 7879).is_none());
+    }
+
+    #[test]
+    fn lock_free_probe_follows_the_desktop_lock() {
+        let state = tempfile::tempdir().unwrap();
+        assert!(desktop_lock_free(state.path()));
+        let lock = desktop_lock(state.path(), "desktop.activate")
+            .unwrap()
+            .unwrap();
+        assert!(!desktop_lock_free(state.path()));
+        drop(lock);
+        assert!(desktop_lock_free(state.path()));
     }
 
     #[test]

@@ -164,6 +164,31 @@ pub enum Exit {
 }
 
 /// The token in a previous daemon.url, if it looks like one this daemon created.
+/// The `version` a TED daemon on `port` reports (needs the token saved in daemon.url).
+/// `None` when nothing answers or the answer is not understood; never blocks long.
+pub fn running_version(state_dir: &std::path::Path, port: u16) -> Option<String> {
+    use std::io::{Read, Write};
+    let token = previous_token(&state_dir.join("daemon.url"))?;
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let timeout = Duration::from_secs(2);
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, timeout).ok()?;
+    stream.set_read_timeout(Some(timeout)).ok()?;
+    stream.set_write_timeout(Some(timeout)).ok()?;
+    stream
+        .write_all(
+            format!(
+                "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Ted-Token: {token}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .ok()?;
+    let mut text = String::new();
+    stream.read_to_string(&mut text).ok()?;
+    let body = text.get(text.find('{')?..=text.rfind('}')?)?;
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    value.get("version")?.as_str().map(str::to_string)
+}
+
 fn previous_token(url_file: &std::path::Path) -> Option<String> {
     let text = std::fs::read_to_string(url_file).ok()?;
     let token = text.trim().split_once("#token=")?.1;
@@ -304,6 +329,14 @@ async fn run_inner(
                         );
                     }
                     println!("TED daemon is already running: {url}");
+                    if let Some(old) = running_version(&options.state_dir, port)
+                        && old != crate::selfupdate::version()
+                    {
+                        println!(
+                            "WARNING: the running TED is {old}, this one is {}. Stop the running ted process to use the new version.",
+                            crate::selfupdate::version()
+                        );
+                    }
                     if options.open_browser {
                         open_in_browser(&url);
                     }
@@ -2395,6 +2428,47 @@ async fn deploy_cycle(app: &App) -> Result<deploy::State> {
 
 #[cfg(test)]
 mod tests {
+    use super::running_version;
+    #[test]
+    fn running_version_reads_the_status_of_a_listening_daemon() {
+        use std::io::{Read, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = "ab".repeat(24);
+        std::fs::write(
+            dir.path().join("daemon.url"),
+            format!("http://127.0.0.1:{port}/#token={token}"),
+        )
+        .unwrap();
+        let expected = token.clone();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let n = conn.read(&mut buf).unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            assert!(request.contains(&format!("X-Ted-Token: {expected}")));
+            let body = r#"{"version":"9.9.9 (v1)","today":"x"}"#;
+            write!(
+                conn,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        assert_eq!(
+            running_version(dir.path(), port).as_deref(),
+            Some("9.9.9 (v1)")
+        );
+        server.join().unwrap();
+        // Nothing listening or no saved token: unknown, never an error.
+        assert_eq!(running_version(dir.path(), 1), None);
+        assert_eq!(
+            running_version(tempfile::tempdir().unwrap().path(), port),
+            None
+        );
+    }
+
     use super::constant_time_eq;
 
     #[test]
