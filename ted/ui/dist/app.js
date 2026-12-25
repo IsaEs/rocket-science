@@ -470,8 +470,564 @@ function adjustableSplit(scope, className, left, right, defaultRatio = 0.40) {
     apply();
     return shell;
 }
+class UtilityDock {
+    constructor(callbacks) {
+        this.callbacks = callbacks;
+        this.active = null;
+        this.height = 300;
+        this.maximized = false;
+        this.dock = document.getElementById("utility-dock");
+        this.panels = {
+            output: document.getElementById("output-panel"),
+            trace: document.getElementById("trace-panel"),
+        };
+        this.toggles = {
+            output: document.getElementById("output-toggle"),
+            trace: document.getElementById("trace-toggle"),
+        };
+        this.handle = document.getElementById("utility-resize");
+        this.maximize = document.getElementById("utility-maximize");
+        this.collapse = document.getElementById("utility-collapse");
+        try {
+            const height = Number(localStorage.getItem("ted.utility.height"));
+            if (height >= 140 && height <= 900)
+                this.height = height;
+        }
+        catch { /* optional layout preference */ }
+        for (const id of ["output", "trace"]) {
+            this.toggles[id].addEventListener("click", () => this.select(this.active === id ? null : id));
+        }
+        this.collapse.addEventListener("click", () => this.select(null));
+        this.maximize.addEventListener("click", () => { this.maximized = !this.maximized; this.apply(); });
+        this.handle.addEventListener("keydown", e => {
+            if (e.key !== "ArrowUp" && e.key !== "ArrowDown")
+                return;
+            e.preventDefault();
+            this.resize(this.height + (e.key === "ArrowUp" ? 32 : -32));
+            this.persist();
+        });
+        let pointer = null;
+        this.handle.addEventListener("pointerdown", e => {
+            if (e.button !== 0)
+                return;
+            pointer = { id: e.pointerId, y: e.clientY, height: this.dock.getBoundingClientRect().height };
+            this.handle.setPointerCapture(e.pointerId);
+        });
+        this.handle.addEventListener("pointermove", e => {
+            if (pointer?.id === e.pointerId)
+                this.resize(pointer.height + pointer.y - e.clientY);
+        });
+        const end = (e) => {
+            if (pointer?.id !== e.pointerId)
+                return;
+            pointer = null;
+            this.persist();
+        };
+        for (const event of ["pointerup", "pointercancel", "lostpointercapture"])
+            this.handle.addEventListener(event, end);
+        this.apply();
+    }
+    select(next) {
+        const before = this.active;
+        if (before === next)
+            return;
+        if (before === "output")
+            this.callbacks.showOutput(false);
+        this.active = next;
+        if (next && before === null)
+            this.callbacks.hideTerminal();
+        this.apply();
+        if (next === "output")
+            this.callbacks.showOutput(true);
+        if (next === "trace")
+            this.callbacks.showTrace();
+    }
+    resize(height) {
+        this.maximized = false;
+        this.height = Math.round(Math.max(140, Math.min(900, height)));
+        this.apply();
+    }
+    persist() {
+        try {
+            localStorage.setItem("ted.utility.height", String(this.height));
+        }
+        catch { /* optional */ }
+    }
+    apply() {
+        this.dock.classList.toggle("utility-open", this.active !== null);
+        this.dock.classList.toggle("utility-maximized", this.active !== null && this.maximized);
+        this.dock.style.setProperty("--utility-height", this.height + "px");
+        for (const id of ["output", "trace"]) {
+            const selected = this.active === id;
+            this.panels[id].hidden = !selected;
+            this.toggles[id].setAttribute("aria-expanded", String(selected));
+            this.toggles[id].classList.toggle("active", selected);
+        }
+        this.handle.hidden = this.maximize.hidden = this.collapse.hidden = this.active === null;
+        this.maximize.setAttribute("aria-pressed", String(this.maximized));
+        this.maximize.setAttribute("aria-label", this.maximized ? "Alt paneli geri küçült" : "Alt paneli büyüt");
+    }
+}
+// Keep only bounded issue identities, not local drafts or server payloads.
+class IssueTabHistory {
+    constructor() {
+        this.keys = [];
+        this.active = "";
+        this.cap = 8;
+        try {
+            const saved = JSON.parse(localStorage.getItem("ted.issue-tabs") ?? "{}");
+            if (Array.isArray(saved.keys))
+                this.keys = [...new Set(saved.keys.filter((k) => typeof k === "string" && /^[A-Z][A-Z0-9_-]*-\d+$/.test(k) && k.length <= 128))].slice(-this.cap);
+            if (typeof saved.active === "string" && this.keys.includes(saved.active))
+                this.active = saved.active;
+        }
+        catch { /* stale preferences are disposable */ }
+    }
+    current() { return this.active; }
+    entries() { return this.keys; }
+    open(key) {
+        if (!this.keys.includes(key))
+            this.keys = [...this.keys, key].slice(-this.cap);
+        this.active = key;
+        this.persist();
+    }
+    close(key) {
+        const index = this.keys.indexOf(key);
+        this.keys = this.keys.filter(k => k !== key);
+        if (this.active === key)
+            this.active = this.keys[Math.min(index, this.keys.length - 1)] ?? "";
+        this.persist();
+    }
+    clearSelection() { this.active = ""; this.persist(); }
+    persist() {
+        try {
+            localStorage.setItem("ted.issue-tabs", JSON.stringify({ keys: this.keys, active: this.active }));
+        }
+        catch { /* optional */ }
+    }
+}
+// Existing Trace query and detail UI, mounted independently from the workspace.
+// ---------- Trace ----------
+const RANGES = [["15 dk", 900], ["1 saat", 3600], ["6 saat", 21600], ["24 saat", 86400], ["7 gün", 604800], ["30 gün", 2592000], ["60 gün", 5184000]];
+// "All" (no field) searches an id across every field, so it looks back 60 days by default.
+const ALL_RANGE = 5184000;
+const RECENT_KEY = "ted-trace-recent";
+const trace = {
+    config: null,
+    result: null,
+    hidden: new Set(),
+    invert: false,
+    closed: new Set(),
+    selected: "",
+    find: "",
+    format: "pretty",
+    value: "",
+    field: "",
+    env: "",
+    streams: new Set(),
+    range: 0,
+};
+function arrow(direction) {
+    return direction === "in" ? "←" : direction === "out" ? "→" : "•";
+}
+function clock(ts) {
+    const d = new Date(ts);
+    if (Number.isNaN(d.getTime()))
+        return ts;
+    const pad = (n, w = 2) => String(n).padStart(w, "0");
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`;
+}
+function prettyText(text) {
+    const t = text.trim();
+    if (t.startsWith("{") || t.startsWith("[")) {
+        try {
+            return JSON.stringify(JSON.parse(t), null, 2);
+        }
+        catch {
+            return text;
+        }
+    }
+    if (t.startsWith("<")) {
+        let depth = 0;
+        return t
+            .replace(/>\s*</g, ">\n<")
+            .split("\n")
+            .map((line) => {
+            if (/^<\//.test(line))
+                depth = Math.max(0, depth - 1);
+            const out = "  ".repeat(depth) + line;
+            if (/^<[^!?/][^>]*[^/]>$/.test(line) && !/<\/[^>]+>$/.test(line))
+                depth++;
+            return out;
+        })
+            .join("\n");
+    }
+    return text;
+}
+function rememberSearch(value) {
+    const list = JSON.parse(localStorage.getItem(RECENT_KEY) ?? "[]");
+    const next = [value, ...list.filter((v) => v !== value)].slice(0, 10);
+    localStorage.setItem(RECENT_KEY, JSON.stringify(next));
+    return next;
+}
+async function copyText(text, button) {
+    try {
+        await navigator.clipboard.writeText(text);
+        const old = button.textContent;
+        button.textContent = "Kopyalandı";
+        setTimeout(() => (button.textContent = old), 1200);
+    }
+    catch {
+        button.textContent = "Kopyalanamadı";
+    }
+}
+async function renderTrace(target) {
+    if (!trace.config) {
+        try {
+            trace.config = await api("/trace/config");
+            trace.range = trace.field === "" ? ALL_RANGE : trace.config.range_seconds;
+            trace.env = trace.config.environments[0]?.name ?? "";
+        }
+        catch (error) {
+            showError(target, error);
+            return;
+        }
+    }
+    const cfg = trace.config;
+    const value = h("input", { class: "grow", type: "search", value: trace.value, placeholder: "Correlation / transaction id veya Graylog sorgusu", ariaLabel: "Aranacak değer" });
+    value.setAttribute("list", "trace-recent");
+    const recent = h("datalist", { id: "trace-recent" });
+    const fillRecent = (items) => recent.replaceChildren(...items.map((v) => h("option", { value: v })));
+    try {
+        const stored = JSON.parse(localStorage.getItem(RECENT_KEY) ?? "[]");
+        if (Array.isArray(stored))
+            fillRecent(stored.filter((v) => typeof v === "string"));
+    }
+    catch { /* optional search history */ }
+    const field = h("select", { ariaLabel: "Alan" }, h("option", { value: "", textContent: "All" }), ...cfg.search_fields.map((f) => h("option", { value: f.field, textContent: f.label })));
+    field.value = trace.field;
+    const env = h("select", { ariaLabel: "Ortam" }, ...(cfg.environments.length ? cfg.environments.map((e) => h("option", { value: e.name, textContent: e.name })) : [h("option", { value: "", textContent: "varsayılan" })]));
+    env.value = trace.env;
+    const range = h("select", { ariaLabel: "Zaman aralığı" }, ...RANGES.map(([label, s]) => h("option", { value: String(s), textContent: label })));
+    if (!RANGES.some(([, s]) => s === trace.range))
+        range.prepend(h("option", { value: String(trace.range), textContent: `${Math.round(trace.range / 60)} dk` }));
+    range.value = String(trace.range);
+    field.addEventListener("change", () => {
+        const next = field.value === "" ? ALL_RANGE : cfg.range_seconds;
+        if (!RANGES.some(([, s]) => s === next))
+            return;
+        range.value = String(next);
+        trace.range = next;
+    });
+    const streams = h("details", { class: "streams" });
+    const drawStreams = () => {
+        const current = cfg.environments.find((e) => e.name === env.value)?.streams ?? [];
+        for (const id of [...trace.streams])
+            if (!current.some((s) => s.id === id))
+                trace.streams.delete(id);
+        const summary = h("summary", { textContent: trace.streams.size ? `Stream (${trace.streams.size})` : "Stream (hepsi)" });
+        streams.replaceChildren(summary, h("div", { class: "menu" }, current.length === 0 ? h("p", { class: "muted", textContent: "Ayarlarda stream yok; tümünde aranır." }) : null, ...current.map((s) => {
+            const box = h("input", { type: "checkbox", checked: trace.streams.has(s.id) });
+            box.addEventListener("change", () => {
+                if (box.checked)
+                    trace.streams.add(s.id);
+                else
+                    trace.streams.delete(s.id);
+                summary.textContent = trace.streams.size ? `Stream (${trace.streams.size})` : "Stream (hepsi)";
+            });
+            return h("label", {}, box, ` ${s.label || s.id}`);
+        })));
+    };
+    drawStreams();
+    env.addEventListener("change", drawStreams);
+    const search = h("button", { type: "button", class: "primary", textContent: "Ara" });
+    const count = h("span", { class: "muted small" });
+    const filterBar = h("div", { class: "bar" });
+    const list = h("div", { class: "list lanes" });
+    const detail = h("div", { class: "panel tdet" });
+    const foot = h("p", { class: "muted small" });
+    const message = h("div");
+    const visible = (log) => {
+        if (trace.hidden.has(log.log_type) === !trace.invert)
+            return false;
+        const q = trace.find.trim().toLowerCase();
+        return !q || log.summary.toLowerCase().includes(q) || log.message.toLowerCase().includes(q);
+    };
+    const draw = () => {
+        const r = trace.result;
+        if (!r) {
+            filterBar.replaceChildren();
+            list.replaceChildren(h("p", { class: "muted pad", textContent: "Bir değer girip arayın. Sonuçlar işlem (transaction) gruplarıyla gelir." }));
+            detail.replaceChildren(h("p", { class: "muted", textContent: "Detay için bir loga tıklayın." }));
+            foot.textContent = "";
+            count.textContent = "";
+            return;
+        }
+        const types = new Map(r.types.map((t) => [t.value, t]));
+        const toggleAll = h("button", { type: "button", class: "chip", textContent: trace.closed.size ? "Hepsini aç" : "Hepsini kapat" });
+        toggleAll.addEventListener("click", () => {
+            if (trace.closed.size)
+                trace.closed.clear();
+            else
+                r.groups.forEach((g) => trace.closed.add(g.id));
+            draw();
+        });
+        const find = h("input", { type: "search", value: trace.find, placeholder: "Mesaj veya metot ara", ariaLabel: "Sonuçlarda ara" });
+        find.addEventListener("input", () => {
+            trace.find = find.value;
+            drawList();
+        });
+        const chips = r.types.map((t) => {
+            const off = trace.hidden.has(t.value) !== trace.invert;
+            const chip = h("button", { type: "button", class: `chip${off ? " off" : ""}`, title: t.value }, `${arrow(t.direction)} ${t.label} `, h("span", { class: "muted", textContent: String(t.count) }));
+            if (!off)
+                chip.style.cssText = `border-color:${t.color};color:${t.color}`;
+            chip.addEventListener("click", () => {
+                if (trace.hidden.has(t.value))
+                    trace.hidden.delete(t.value);
+                else
+                    trace.hidden.add(t.value);
+                draw();
+            });
+            return chip;
+        });
+        const invert = h("button", { type: "button", class: `chip${trace.invert ? " on" : ""}`, textContent: "Invert", title: "Seçimi tersine çevir" });
+        invert.addEventListener("click", () => {
+            trace.invert = !trace.invert;
+            draw();
+        });
+        filterBar.replaceChildren(toggleAll, find, ...chips, invert);
+        const drawList = () => {
+            const blocks = r.groups.flatMap((g, i) => {
+                const logs = g.logs.map((log, index) => ({ log, index })).filter(({ log }) => visible(log));
+                if (logs.length === 0)
+                    return [];
+                const closed = trace.closed.has(g.id);
+                const head = h("div", { class: "tgh", tabIndex: 0 }, h("span", { textContent: closed ? "▶" : "▼" }), h("span", { class: "muted mono small", textContent: `#${i + 1}` }), h("span", { class: "key mono small", textContent: g.id }), h("span", { class: "grow" }), g.error ? pill("ERROR", "failed") : g.complete ? pill("OK Complete", "done") : null, h("span", { class: "muted small", textContent: `${g.logs.length} log` }));
+                const toggle = () => {
+                    if (closed)
+                        trace.closed.delete(g.id);
+                    else
+                        trace.closed.add(g.id);
+                    drawList();
+                };
+                head.addEventListener("click", toggle);
+                head.addEventListener("keydown", (e) => {
+                    if (e.key === "Enter")
+                        toggle();
+                });
+                const rows = closed
+                    ? []
+                    : logs.map(({ log, index }) => {
+                        const t = types.get(log.log_type);
+                        const key = `${g.id}\u0000${index}`;
+                        const row = h("div", { class: `ev${key === trace.selected ? " sel" : ""}${log.error ? " err" : ""}`, tabIndex: 0 }, h("span", { class: "t", textContent: clock(log.timestamp) }), h("span", { class: "s", textContent: `${arrow(t?.direction ?? "")} ${t?.label ?? log.log_type}` }), h("span", { class: "m", textContent: log.summary || log.message.slice(0, 200), title: log.summary }));
+                        row.children[1].style.color = t?.color ?? "";
+                        const open = () => {
+                            trace.selected = key;
+                            trace.format = "pretty";
+                            list.querySelector(".ev.sel")?.classList.remove("sel");
+                            row.classList.add("sel");
+                            drawDetail(g, log);
+                        };
+                        row.addEventListener("click", open);
+                        row.addEventListener("keydown", (e) => {
+                            if (e.key === "Enter")
+                                open();
+                        });
+                        return row;
+                    });
+                const block = h("div", { class: "tg" }, head, ...rows);
+                block.style.borderLeft = `3px solid ${g.error ? "var(--bad)" : g.complete ? "var(--ok)" : "var(--line)"}`;
+                return [block];
+            });
+            list.replaceChildren(...(blocks.length ? blocks : [h("p", { class: "muted pad", textContent: r.total ? "Filtreye uyan log yok." : "Sonuç yok." })]));
+        };
+        const drawDetail = (g, log) => {
+            const t = types.get(log.log_type);
+            const chunks = log.chunk === null ? [] : g.logs.filter((l) => l.chunk !== null && l.chunk_key === log.chunk_key).sort((a, b) => (a.chunk ?? 0) - (b.chunk ?? 0));
+            const merged = chunks.map((l) => l.message).join("");
+            const shown = trace.format === "merged" ? prettyText(merged) : trace.format === "raw" ? log.message : prettyText(log.message);
+            const fmt = (name, label, disabled = false) => {
+                const b = h("button", { type: "button", class: `chip${trace.format === name ? " on" : ""}`, textContent: label, disabled });
+                b.addEventListener("click", () => {
+                    trace.format = name;
+                    drawDetail(g, log);
+                });
+                return b;
+            };
+            const copyMsg = h("button", { type: "button", textContent: "Kopyala" });
+            copyMsg.addEventListener("click", () => void copyText(shown, copyMsg));
+            const raw = JSON.stringify(log.fields, null, 2);
+            const copyRaw = h("button", { type: "button", textContent: "Kopyala" });
+            copyRaw.addEventListener("click", () => void copyText(raw, copyRaw));
+            const rows = [
+                ["Zaman", log.timestamp],
+                ["İşlem", g.id],
+                ...cfg.detail_fields.map((f) => [f.label, log.fields[f.field] === undefined ? "" : String(log.fields[f.field])]),
+                ["Kaynak", log.source],
+            ];
+            const heading = h("h2", { textContent: `${arrow(t?.direction ?? "")} ${t?.label ?? log.log_type}` });
+            heading.style.color = t?.color ?? "";
+            detail.replaceChildren(heading, h("dl", { class: "fields" }, ...rows.filter(([, v]) => v).flatMap(([k, v]) => [h("dt", { textContent: k }), h("dd", { textContent: v })])), h("div", { class: "bar" }, h("b", { textContent: "Mesaj" }), h("span", { class: "grow" }), fmt("pretty", "Biçimli"), fmt("raw", "Ham"), fmt("merged", chunks.length > 1 ? `Parçaları birleştir (${chunks.length})` : "Parçaları birleştir", chunks.length < 2), copyMsg), h("pre", { class: "code", textContent: shown || "(boş)" }), h("div", { class: "bar" }, h("b", { textContent: "Ham veri" }), h("span", { class: "grow" }), copyRaw), h("pre", { class: "code", textContent: raw }));
+        };
+        drawList();
+        const [groupId, index] = trace.selected.split("\u0000");
+        const group = r.groups.find(g => g.id === groupId);
+        const selected = group?.logs[Number(index)];
+        if (group && selected)
+            drawDetail(group, selected);
+        else
+            detail.replaceChildren(h("p", { class: "muted", textContent: "Detay için bir loga tıklayın." }));
+        count.textContent = `${r.total} log · ${r.groups.length} işlem`;
+        const times = r.groups.flatMap((g) => [g.first, g.last]).map((t) => new Date(t).getTime()).filter((t) => !Number.isNaN(t));
+        const span = times.length ? Math.max(...times) - Math.min(...times) : 0;
+        foot.textContent = `Sorgu: ${r.query} · süre: ${span < 60000 ? `${(span / 1000).toFixed(1)} sn` : `${Math.floor(span / 60000)} dk ${Math.round((span % 60000) / 1000)} sn`}`;
+    };
+    const run = async () => {
+        if (search.disabled)
+            return;
+        const v = value.value.trim();
+        if (!v) {
+            value.focus();
+            return;
+        }
+        Object.assign(trace, { value: v, field: field.value, env: env.value, range: Number(range.value) });
+        search.disabled = true;
+        search.textContent = "Aranıyor…";
+        message.replaceChildren();
+        try {
+            trace.result = await api("/trace/search", {
+                method: "POST",
+                body: JSON.stringify({ value: v, field: field.value, environment: env.value, streams: [...trace.streams], range_seconds: Number(range.value) }),
+            });
+            trace.closed.clear();
+            trace.selected = "";
+            fillRecent(rememberSearch(v));
+            message.replaceChildren(...trace.result.warnings.map((w) => h("p", { class: "warn", textContent: w })));
+            draw();
+        }
+        catch (error) {
+            showError(message, error);
+        }
+        finally {
+            search.disabled = false;
+            search.textContent = "Ara";
+        }
+    };
+    search.addEventListener("click", () => void run());
+    value.addEventListener("keydown", (e) => {
+        if (e.key === "Enter")
+            void run();
+    });
+    target.replaceChildren(h("div", { class: "bar" }, value, recent, field, env, range, streams, search, count), message, filterBar, h("div", { class: "trace-split" }, list, detail), foot);
+    draw();
+    if (!trace.result && !target.hidden)
+        value.focus();
+}
+function createOutputPanel(panel, onClose) {
+    const channels = [["all", "Tümü"], ["deploy", "Deploy"], ["radar", "Radar"], ["jira", "Jira"],
+        ["jenkins", "Jenkins"], ["bitbucket", "Bitbucket"], ["workflow", "Workflow"], ["ted", "TED"]];
+    const picker = h("select", { ariaLabel: "Output kanalı" }, ...channels.map(([value, textContent]) => h("option", { value, textContent })));
+    const latest = h("div", { class: "output-summary", role: "status" });
+    const rows = h("div", { class: "output-rows", tabIndex: 0, ariaLabel: "İşlem geçmişi" });
+    const follow = h("input", { type: "checkbox", checked: true, ariaLabel: "Otomatik kaydır" });
+    const close = h("button", { type: "button", textContent: "Kapat", ariaLabel: "Output kapat" });
+    const refresh = h("button", { type: "button", textContent: "Yenile" });
+    const statusLabels = {
+        running: "Çalışıyor / cevap bekliyor", success: "Tamamlandı", error: "Hata", cancelled: "Durduruldu", waiting: "Beklemede"
+    };
+    let snapshot = { active: [], history: [] };
+    let fingerprint = "";
+    let timer;
+    let pending;
+    let generation = 0;
+    const elapsedLabels = new Map();
+    const clock = (value) => new Date(value).toLocaleTimeString("tr-TR");
+    const duration = (entry) => Math.max(0, (Date.parse(entry.finished_at ?? new Date().toISOString()) - Date.parse(entry.started_at)) / 1000).toFixed(1) + "s";
+    const matches = (entry) => picker.value === "all" || entry.channel === picker.value ||
+        (picker.value === "radar" && ["jira", "jenkins", "bitbucket"].includes(entry.channel));
+    function entryRow(entry) {
+        const elapsed = h("span", { textContent: duration(entry) });
+        if (!entry.finished_at)
+            elapsedLabels.set(entry.id, elapsed);
+        const label = [entry.action + (entry.build != null ? " #" + entry.build : ""), entry.issue, entry.environment].filter(Boolean).join(" · ");
+        return h("div", { class: "output-line output-" + entry.status }, h("time", { textContent: clock(entry.started_at) }), h("span", { textContent: entry.channel.toUpperCase() }), h("strong", { textContent: statusLabels[entry.status] ?? entry.status }), h("span", {}, label + " · ", elapsed, entry.detail ? " · " + entry.detail : ""));
+    }
+    function draw() {
+        const active = snapshot.active.filter(matches);
+        const history = snapshot.history.filter(matches);
+        const last = [...history].reverse().find(e => e.status === "success");
+        latest.replaceChildren(h("span", { textContent: active.length ? active.length + " işlem sürüyor: " + active.map(e => e.action).join(" · ") : "Şu anda çalışan işlem yok." }), h("span", { class: "muted", textContent: last ? "Son başarılı: " + last.action + " · " + clock(last.finished_at ?? last.started_at) : "Bu kanalda henüz başarılı işlem yok." }));
+        const entries = [...history, ...active];
+        const oldScroll = rows.scrollTop;
+        elapsedLabels.clear();
+        rows.replaceChildren(...(entries.length ? entries.map(entryRow) : [h("p", { class: "muted", textContent: "Henüz kayıt yok. TED işlemleri burada görünecek." })]));
+        rows.scrollTop = follow.checked ? rows.scrollHeight : oldScroll;
+    }
+    async function fetchOutput() {
+        if (pending || panel.hidden)
+            return;
+        const controller = new AbortController();
+        pending = controller;
+        const seq = generation;
+        const timeout = window.setTimeout(() => controller.abort(), 3000);
+        try {
+            const data = await api("/output", { signal: controller.signal });
+            if (seq !== generation || panel.hidden)
+                return;
+            const next = JSON.stringify(data);
+            if (next !== fingerprint) {
+                snapshot = data;
+                fingerprint = next;
+                draw();
+            }
+            else {
+                // No large DOM rebuild for unchanged history: update only live durations.
+                for (const entry of data.active) {
+                    const elapsed = elapsedLabels.get(entry.id);
+                    if (elapsed)
+                        elapsed.textContent = duration(entry);
+                }
+            }
+        }
+        catch {
+            if (seq === generation && !panel.hidden) {
+                fingerprint = "";
+                latest.textContent = "Output bilgisi alınamadı. TED bağlantısı yeniden deneniyor.";
+            }
+        }
+        finally {
+            clearTimeout(timeout);
+            if (pending === controller)
+                pending = undefined;
+        }
+    }
+    panel.replaceChildren(h("div", { class: "output-toolbar" }, h("strong", { textContent: "OUTPUT" }), picker, h("label", {}, follow, "Otomatik kaydır"), h("span", { class: "grow" }), refresh, close), latest, rows);
+    picker.addEventListener("change", draw);
+    refresh.addEventListener("click", () => void fetchOutput());
+    close.addEventListener("click", onClose);
+    return open => {
+        generation++;
+        if (timer !== undefined) {
+            clearInterval(timer);
+            timer = undefined;
+        }
+        if (!open) {
+            pending?.abort();
+            pending = undefined;
+            return;
+        }
+        draw();
+        void fetchOutput();
+        timer = window.setInterval(() => void fetchOutput(), 1000);
+    };
+}
 /// <reference path="config-guide.ts" />
 /// <reference path="split-layout.ts" />
+/// <reference path="workspace-shell.ts" />
+/// <reference path="trace-panel.ts" />
+/// <reference path="output-panel.ts" />
 // TED local UI. Talks only to the loopback daemon; every API call carries the
 // session token the daemon printed at start-up.
 class ApiError extends Error {
@@ -536,7 +1092,7 @@ function localDay() {
     return dayOf(new Date());
 }
 const root = document.getElementById("view");
-// Screens draw into `view`; the combined "Hata Takibi" screen points it at a sub-area.
+// Each navigation mounts a distinct view, so stale async results cannot replace another screen.
 let view = root;
 const statusLine = document.getElementById("status");
 const badge = document.getElementById("badge");
@@ -633,6 +1189,9 @@ function morningPanel() {
     return panel;
 }
 async function renderIssues() {
+    if (activeScreen !== 'issues')
+        return;
+    const target = view;
     const filter = h("input", { class: "grow", type: "search", placeholder: "Ara…", title: "Anahtar, başlık veya duruma göre ara", ariaLabel: "İşleri ara" });
     const refresh = h("button", { type: "button", textContent: "Yenile" });
     const sort = h("select", { ariaLabel: "Sıralama" }, ...[
@@ -647,10 +1206,20 @@ async function renderIssues() {
     const note = h("span", { class: "muted" });
     const sprintNote = h("span", { class: "sprint" });
     const closeDetail = h("button", { type: "button", class: "ghost", textContent: "Detayı kapat", hidden: true });
-    const split = adjustableSplit("issues", "split", list, panel, 0.40);
+    const shownCount = h("span", { class: "muted small" });
+    const listPane = h("section", { class: "issue-list-pane" }, h("div", { class: "issue-list-heading" }, h("h2", { textContent: "İşlerim" }), shownCount, refresh), h("div", { class: "bar issue-list-filter" }, filter, sort), h("div", { class: "issue-list-status" }, note, sprintNote), list);
+    const split = adjustableSplit("issues", "split", listPane, panel, 0.32);
+    split.querySelector(".split-tools").append(closeDetail);
+    split.classList.add("no-selection");
+    filter.value = localStorage.getItem("ted.issues.filter") ?? "";
     selectedKey = "";
-    view.replaceChildren(morningPanel(), h("div", { class: "bar" }, filter, sort, refresh, closeDetail, note, sprintNote), split);
+    target.replaceChildren(split);
     closeDetail.addEventListener("click", () => {
+        if (!canLeaveIssue())
+            return;
+        issueTabs.clearSelection();
+        renderIssueTabs();
+        split.classList.add("no-selection");
         selectedKey = "";
         closeDetail.hidden = true;
         panel.replaceChildren(h("p", { class: "muted", textContent: "Detay için bir işe tıklayın." }));
@@ -664,6 +1233,11 @@ async function renderIssues() {
         sprintNote.replaceChildren(...[...seen.values()].map((sp) => h("span", { class: "pill sprint-pill", textContent: sprintLine(sp), title: "Jira sprint bitiş zamanı" })));
     };
     const openIssue = (t) => {
+        if (!canLeaveIssue())
+            return;
+        issueTabs.open(t.key);
+        renderIssueTabs();
+        split.classList.remove("no-selection");
         selectedKey = t.key;
         closeDetail.hidden = false;
         draw();
@@ -673,11 +1247,13 @@ async function renderIssues() {
         const q = filter.value.trim().toLowerCase();
         const shown = sortTasks(tasks.filter((t) => !q || [t.key, t.summary, t.status, t.issue_type].some((v) => v.toLowerCase().includes(q))), sort.value);
         drawSprint();
+        shownCount.textContent = String(shown.length) + " iş";
         if (shown.length === 0) {
             list.replaceChildren(h("p", { class: "muted", textContent: "Gösterilecek iş yok." }));
             return;
         }
-        list.replaceChildren(...shown.map((t) => {
+        let group = "";
+        list.replaceChildren(...shown.flatMap((t) => {
             const row = h("div", { class: `row${t.key === selectedKey ? " selected" : ""}`, tabIndex: 0 }, h("span", { class: "key", textContent: t.key }), h("span", { class: `type ${typeClass(t.issue_type)}`, textContent: t.issue_type || "-", title: t.issue_type }), h("span", { class: "summary", textContent: t.summary || "(başlık yok)" }), pill(t.status, t.status_category), scoreBadge(t.key), t.children.length > 0 &&
                 h("span", {
                     class: "sub",
@@ -689,7 +1265,15 @@ async function renderIssues() {
                 if (e.key === "Enter")
                     open();
             });
-            return row;
+            if (sort.value === "status") {
+                const category = t.status_category || "new";
+                if (category !== group) {
+                    group = category;
+                    const label = category === "indeterminate" ? "Devam eden" : category === "done" ? "Tamamlanan" : "Yapılacak";
+                    return [h("div", { class: "grp", textContent: label }), row];
+                }
+            }
+            return [row];
         }));
     };
     // The last list is shown at once (memory, then this browser's copy); the daemon's cached
@@ -699,6 +1283,8 @@ async function renderIssues() {
         note.textContent = tasks.length > 0 ? "Güncelleniyor…" : "";
         try {
             const got = await api(fresh ? "/issues?refresh=1" : "/issues");
+            if (!target.isConnected)
+                return;
             tasks = got.tasks;
             triage = got.triage ?? null;
             localStorage.setItem(ISSUES_CACHE, JSON.stringify({ tasks }));
@@ -729,7 +1315,7 @@ async function renderIssues() {
     }
     if (tasks.length > 0)
         draw();
-    filter.addEventListener("input", draw);
+    filter.addEventListener("input", () => { localStorage.setItem("ted.issues.filter", filter.value); draw(); });
     sort.addEventListener("change", () => {
         localStorage.setItem("ted.issues.sort", sort.value);
         draw();
@@ -737,7 +1323,7 @@ async function renderIssues() {
     refresh.addEventListener("click", () => void load(true));
     // A pinned/previous session's issue must open even when Jira is unavailable or
     // it no longer matches the current assigned-issues filter.
-    const wanted = requestedIssue;
+    const wanted = requestedIssue || issueTabs.current();
     requestedIssue = "";
     if (wanted) {
         openIssue(tasks.find(t => t.key === wanted) ?? { key: wanted, summary: wanted, status: "Jira durumu bilinmiyor", status_category: "", issue_type: "", priority: "", updated: "", children: [] });
@@ -792,7 +1378,7 @@ async function loadDev(box, task) {
         const report = await api(`/issues/${encodeURIComponent(task.key)}/dev${keys ? `?with=${encodeURIComponent(keys)}` : ""}`);
         if (report.prs.length === 0) {
             box.replaceChildren(h("p", { class: "muted", textContent: "Bu işe bağlı PR yok; geliştirme yapılmamış olabilir." }), ...report.warnings.map((w) => h("p", { class: "warn", textContent: w })));
-            return;
+            return report;
         }
         box.replaceChildren(...report.prs.map((p) => {
             const diffBox = h("div", { class: "prdiff" });
@@ -812,9 +1398,11 @@ async function loadDev(box, task) {
             });
             return h("div", { class: "devpr" }, h("div", { class: "bar" }, pill(p.status, devStatusKind(p.status)), h("span", { class: "key", textContent: `${p.repo || "-"} #${p.id}` }), h("span", { class: "grow", textContent: p.title }), open), h("div", { class: "meta" }, h("span", { class: "mono", textContent: `${p.from || "?"} → ${p.to || "?"}` }), p.author && h("span", { textContent: p.author }), p.updated && h("span", { textContent: p.updated.slice(0, 16).replace("T", " ") }), h("span", { textContent: p.issues.join(", ") }), p.url && h("a", { href: p.url, target: "_blank", rel: "noreferrer", textContent: "Bitbucket'ta aç" })), diffBox);
         }), ...report.warnings.map((w) => h("p", { class: "warn", textContent: w })));
+        return report;
     }
     catch (error) {
         showError(box, error);
+        return null;
     }
 }
 function triageBlock(key) {
@@ -846,7 +1434,8 @@ function jiraTitleLink(label, key, url) {
 async function showDetail(panel, task, back) {
     // What the list already knows is shown immediately; Jira's full detail fills in below.
     const backLink = back ? h("button", { type: "button", textContent: `← ${back.key}` }) : null;
-    backLink?.addEventListener("click", () => void showDetail(panel, back));
+    backLink?.addEventListener("click", () => { if (canLeaveIssue())
+        void showDetail(panel, back); });
     const keyHead = h("span", {}, jiraTitleLink(task.key, task.key, task.browse_url));
     const titleHead = h("h2", {}, jiraTitleLink(task.summary, task.key, task.browse_url));
     const head = [
@@ -856,7 +1445,13 @@ async function showDetail(panel, task, back) {
         h("div", { class: "meta" }, pill(task.status, task.status_category), task.priority && h("span", { textContent: `Öncelik: ${task.priority}` })),
     ];
     const devBox = h("div");
-    const workBox = h("div");
+    const workBox = h("div", { class: "issue-section" });
+    const analysisBox = h("div", { class: "issue-section" });
+    const workSummary = h("div", { class: "issue-work-summary" });
+    const deployBox = h("div");
+    const overview = h("div", { class: "issue-section" });
+    const prSection = h("div", { class: "issue-section" }, devBox);
+    const deploySection = h("div", { class: "issue-section" }, deployBox);
     const focus = h("button", { type: "button", textContent: "Günüm'e sabitle" });
     const focusMsg = h("span", { class: "muted small", role: "status" });
     focus.addEventListener("click", async () => { focus.disabled = true; try {
@@ -870,12 +1465,55 @@ async function showDetail(panel, task, back) {
         focus.disabled = false;
     } });
     const body = h("div", {}, h("p", { class: "muted", textContent: `${task.key} ayrıntıları yükleniyor…` }));
-    panel.replaceChildren(...head, h("div", { class: "bar" }, focus, focusMsg), body, workBox, h("h3", { textContent: "Geliştirme" }), devBox);
-    void drawWork(task.key, workBox);
-    void loadDev(devBox, task);
+    overview.append(workSummary, body);
+    const tabs = h("div", { class: "issue-section-tabs", role: "tablist", ariaLabel: "İş ayrıntıları" });
+    const sections = [
+        ["Özet", overview], ["Analiz / Development", analysisBox], ["PR'lar", prSection], ["Deploy", deploySection], ["Oturumlar", workBox],
+    ];
+    let devRequest = null;
+    const getDev = () => devRequest ?? (devRequest = loadDev(devBox, task).then(report => { if (!report)
+        devRequest = null; return report; }));
+    let deployLoaded = false;
+    const buttons = [];
+    const select = (index) => {
+        sections.forEach(([, section], i) => {
+            section.hidden = i !== index;
+            buttons[i].setAttribute("aria-selected", String(i === index));
+            buttons[i].tabIndex = i === index ? 0 : -1;
+        });
+        if (index === 2)
+            void getDev();
+        if (index === 3 && !deployLoaded) {
+            deployLoaded = true;
+            void drawIssueDeploy(deployBox, getDev, () => { deployLoaded = false; select(3); });
+        }
+    };
+    sections.forEach(([label, section], index) => {
+        const id = "issue-section-" + task.key + "-" + index;
+        section.id = id;
+        section.setAttribute("role", "tabpanel");
+        const button = h("button", { type: "button", role: "tab", textContent: label, id: id + "-tab" });
+        button.setAttribute("aria-controls", id);
+        section.setAttribute("aria-labelledby", button.id);
+        button.addEventListener("click", () => select(index));
+        button.addEventListener("keydown", e => {
+            if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key))
+                return;
+            e.preventDefault();
+            const next = e.key === "Home" ? 0 : e.key === "End" ? buttons.length - 1 : (index + (e.key === "ArrowLeft" ? -1 : 1) + buttons.length) % buttons.length;
+            select(next);
+            buttons[next].focus();
+        });
+        tabs.append(button);
+        buttons.push(button);
+    });
+    const headerActions = h("div", { class: "issue-header-actions" }, focus, focusMsg);
+    panel.replaceChildren(h("div", { class: "issue-detail-head" }, h("div", {}, ...head), headerActions), tabs, ...sections.map(([, section]) => section));
+    select(0);
+    void drawWork(task.key, workBox, analysisBox, workSummary);
     try {
         const d = await api(`/issues/${encodeURIComponent(task.key)}`);
-        if (selectedKey !== (back ?? task).key)
+        if (selectedKey !== (back ?? task).key || !body.isConnected)
             return;
         if (d.browse_url) {
             keyHead.replaceChildren(jiraTitleLink(task.key, task.key, d.browse_url));
@@ -892,6 +1530,8 @@ async function showDetail(panel, task, back) {
                 h("table", {}, ...d.subtasks.map((s) => {
                     const row = h("tr", { class: "clickable", tabIndex: 0, title: "Ayrıntıyı ve PR'ları aç" }, h("td", { class: "key", textContent: s.key + (mine.has(s.key) ? " ★" : "") }), h("td", { textContent: s.summary ?? "" }), h("td", {}, pill(s.status)));
                     const open = () => {
+                        if (!canLeaveIssue())
+                            return;
                         const sub = {
                             key: s.key,
                             browse_url: s.browse_url,
@@ -923,7 +1563,8 @@ async function showDetail(panel, task, back) {
     }
 }
 function workspaceRequest(data) { return api("/workspace", { method: "POST", body: JSON.stringify(data) }); }
-function openWorkspaceIssue(key) { requestedIssue = key; show("issues"); }
+function openWorkspaceIssue(key) { if (activeScreen === "issues" && selectedKey === key && root.querySelector(".issue-section-tabs"))
+    return; requestedIssue = key; show("issues"); }
 function copilotHandoffForm(key, s, reload) {
     const panel = h("details", { class: "session-handoff" });
     const body = h("div", {}), msg = h("p", { class: "small", role: "status" });
@@ -1042,7 +1683,7 @@ function sessionCard(key, s, reload, analysisReady = true) {
             msg.replaceChildren(h("div", { class: "mono", textContent: spec.cwd || "Çalışma dizini bilinmiyor. Aynı ID'yi aşağıdan orijinal klasörle bağlayın." }), h("pre", { class: "code", textContent: [spec.program, ...spec.args].join(" ") }), ...(spec.initial_prompt ? [h("p", { class: "muted small", textContent: "İlk açılış yönergesi: canlı sürüm başlangıç referansını doğrula." }), h("details", {}, h("summary", { textContent: "İlk açılış yönergesi (harici terminal için kopyalanabilir)" }), h("textarea", { readOnly: true, rows: 5, value: spec.initial_prompt, ariaLabel: "İlk açılış yönergesi" }))] : []));
             if (window.__TED_DESKTOP__ && spec.cwd) {
                 msg.append(h("p", { textContent: "TED terminal panelinden oturumu açın." }));
-                window.location.href = "/__ted_terminal?key=" + encodeURIComponent(key) + "&id=" + encodeURIComponent(s.id);
+                openNativeTerminal("/__ted_terminal?key=" + encodeURIComponent(key) + "&id=" + encodeURIComponent(s.id));
             }
             else if (spec.can_launch && confirm(spec.new_session ? "Aynı dizinde yeni, ayrılmış " + provider + " oturumu başlatılsın mı? Özet otomatik gönderilmez." : "Bu " + provider + " oturumu aynı çalışma dizininde bir terminalde açılsın mı? Yeni session oluşturulmaz.")) {
                 const r = await workspaceRequest({ action: "resume", key, id: s.id, confirmed: true });
@@ -1208,7 +1849,7 @@ function analysisPanel(key, work, reload) {
     let draftDirty = () => false;
     const refresh = h("button", { type: "button", textContent: "Analizi yenile" });
     refresh.addEventListener("click", () => { if (draftDirty() && !confirm("Kaydedilmemiş analiz taslağı değişiklikleri var. Yenileyip bu değişiklikleri bırakmak istiyor musun?"))
-        return; reload(); });
+        return; section.dataset.dirty = "false"; reload(); });
     const section = h("section", { class: "analysis-workspace", ariaLabel: "Analiz ve development" }, h("div", { class: "session-head" }, h("h3", { textContent: "Analiz → Development" }), pill(ready ? "Onaylı · r" + state.revision : source ? "Analiz · r" + state.revision : "Analiz bekliyor"), refresh), h("p", { class: "muted small", textContent: "Ayrı Jira analiz işi gerekmiyor. Seçtiğin ajanla iş kurallarını ve kabul kriterlerini birlikte çıkar; sonuçları burada inceleyip onayla." }), h("div", { class: "analysis-steps" }, h("span", { class: ready ? "analysis-step done" : "analysis-step active", textContent: "1  Analiz" }), h("span", { class: ready ? "analysis-step active" : "analysis-step", textContent: "2  Development" })));
     if (!source) {
         const paths = [...new Set(work.sessions.flatMap(s => s.cwd ? [s.cwd] : []))];
@@ -1306,6 +1947,7 @@ function analysisPanel(key, work, reload) {
                 await workspaceRequest({ action: "analysis_save", key, expected_revision: state.revision, draft: draftValue() });
                 if (nextStep !== undefined)
                     view.step = nextStep;
+                section.dataset.dirty = "false";
                 reload();
             }
             catch (e) {
@@ -1323,6 +1965,7 @@ function analysisPanel(key, work, reload) {
         } });
         const update = () => {
             const draft = draftValue(), changed = dirty(), hasQuestions = !!draft.open_questions.trim(), required = !!draft.problem.trim() && !!draft.requirements.trim() && !!draft.acceptance_criteria.trim();
+            section.dataset.dirty = String(changed);
             save.disabled = !changed;
             questionReview.hidden = !hasQuestions;
             approve.disabled = !source || changed || ready || !required || !review.checked || (hasQuestions && (!accept.checked || !reason.value.trim()));
@@ -1358,6 +2001,10 @@ function analysisPanel(key, work, reload) {
         const poll = async () => {
             if (!section.isConnected)
                 return;
+            if (section.closest("[hidden]")) {
+                window.setTimeout(() => void poll(), 4500);
+                return;
+            }
             try {
                 const live = await workspaceRequest({ action: "analysis_get", key });
                 if (!section.isConnected)
@@ -1387,9 +2034,22 @@ function analysisPanel(key, work, reload) {
 }
 const PACKAGE_STATUSES = [["todo", "Yapılacak"], ["doing", "Sürüyor"], ["done", "Bitti"], ["blocked", "Engelli"]];
 /// Plan, work packages and agent sessions of a story (recorded with `ted work ...`).
-async function drawWork(key, box) {
+async function drawWork(key, box, analysisBox, summary) {
+    const reload = () => drawWork(key, box, analysisBox, summary);
     try {
         const { work, plan, events } = await api(`/work/${encodeURIComponent(key)}`);
+        if (!box.isConnected)
+            return;
+        // A session refresh must not replace edits in the other visible section.
+        if (!analysisBox.querySelector("[data-dirty=true]")) {
+            analysisBox.replaceChildren(analysisPanel(key, work, () => void reload()));
+        }
+        const readiness = work.analysis ? analysisReady(work.analysis) ? "Onaylı analiz" : "Analiz sürüyor" : "Analiz bekliyor";
+        const sessionCount = work.sessions.length;
+        const latestSession = [...work.sessions].reverse().find(s => !s.ended_at && s.next_action?.trim());
+        const resumeLatest = h("button", { type: "button", class: "primary", textContent: "Oturumları aç" });
+        resumeLatest.addEventListener("click", () => box.parentElement?.querySelector('[role=tab][aria-controls="' + box.id + '"]')?.click());
+        summary.replaceChildren(latestSession ? h("div", { class: "issue-next-action" }, h("strong", { textContent: "Sıradaki adım" }), h("span", { textContent: latestSession.next_action ?? "" }), h("span", { class: "muted small", textContent: "· " + latestSession.agent + " kaydı" })) : h("div", { class: "issue-next-action muted" }, h("strong", { textContent: "Sıradaki adım" }), h("span", { textContent: "Yerel kayıtta belirtilmedi." })), h("div", { class: "issue-summary-line" }, pill(readiness), h("span", { textContent: `${work.packages.length} iş paketi · ${sessionCount} oturum kaydı` }), sessionCount ? resumeLatest : null), ...(work.packages.length ? [h("table", { class: "issue-package-table" }, h("thead", {}, h("tr", {}, ...["Paket / repo", "Branch", "Durum", "PR"].map(textContent => h("th", { textContent })))), h("tbody", {}, ...work.packages.map(p => h("tr", {}, h("td", {}, h("b", { textContent: p.title }), h("div", { class: "muted small", textContent: p.repo || "Repo kayıtlı değil" })), h("td", { class: "mono", textContent: p.branch || "—" }), h("td", {}, pill(PACKAGE_STATUSES.find(([status]) => status === p.status)?.[1] ?? p.status, p.status === "done" ? "done" : "")), h("td", {}, p.pr_url && /^https?:\/\//i.test(p.pr_url) ? h("a", { href: p.pr_url, target: "_blank", rel: "noopener noreferrer", textContent: "PR" }) : "—")))))] : []));
         const msg = h("div");
         const note = h("input", { type: "text", placeholder: "Not ekle…", ariaLabel: "Not" });
         const addNote = h("button", { type: "button", textContent: "Ekle" });
@@ -1399,7 +2059,7 @@ async function drawWork(key, box) {
             addNote.disabled = true;
             try {
                 await api(`/work/${encodeURIComponent(key)}/notes`, { method: "POST", body: JSON.stringify({ text: note.value }) });
-                await drawWork(key, box);
+                await reload();
             }
             catch (e) {
                 showError(msg, e);
@@ -1413,7 +2073,7 @@ async function drawWork(key, box) {
             attach.disabled = true;
             try {
                 await workspaceRequest({ action: "session_attach", key, external_id: sid.value.trim(), cwd: cwd.value.trim() });
-                await drawWork(key, box);
+                await reload();
             }
             catch (e) {
                 showError(msg, e);
@@ -1427,7 +2087,7 @@ async function drawWork(key, box) {
             copilotAttach.disabled = true;
             try {
                 await workspaceRequest({ action: "copilot_attach", key, external_id: copilotId.value.trim(), cwd: copilotCwd.value.trim() });
-                await drawWork(key, box);
+                await reload();
             }
             catch (e) {
                 showError(msg, e);
@@ -1442,14 +2102,14 @@ async function drawWork(key, box) {
             try {
                 const cwd = newCwd.value.trim();
                 await workspaceRequest({ action: "session_prepare", key, provider: sessionProvider.value, ...(cwd ? { cwd } : {}) });
-                await drawWork(key, box);
+                await reload();
             }
             catch (e) {
                 showError(msg, e);
                 prepareSession.disabled = false;
             }
         });
-        const sessions = h("section", { class: "session-section" }, h("div", { class: "session-head" }, h("h3", { textContent: "Claude ve Copilot oturumları" }), pill(String(work.sessions.filter(s => !s.analysis_session).length) + " kayıt")), h("p", { class: "muted small", textContent: "Sohbet geçmişleri kendi sağlayıcılarında kalır. TED oturum bağlantılarını ve yalnız onayladığın aktarım metnini saklar." }), h("div", { class: "bar" }, sessionProvider, prepareSession), h("details", { class: "session-attach" }, h("summary", { textContent: "Farklı çalışma dizini (isteğe bağlı)" }), newCwd), ...[...work.sessions].reverse().filter(s => !s.analysis_session).map(s => sessionCard(key, s, () => void drawWork(key, box))), h("details", { class: "session-attach" }, h("summary", { textContent: "Mevcut Claude oturumu bağla / eski dizini tamamla" }), h("div", { class: "bar" }, sid, cwd, attach)), h("details", { class: "session-attach" }, h("summary", { textContent: "Mevcut Copilot oturumunu bağla / eski dizini tamamla" }), h("div", { class: "bar" }, copilotId, copilotCwd, copilotAttach)));
+        const sessions = h("section", { class: "session-section" }, h("div", { class: "session-head" }, h("h3", { textContent: "Claude ve Copilot oturumları" }), pill(String(work.sessions.filter(s => !s.analysis_session).length) + " kayıt")), h("p", { class: "muted small", textContent: "Sohbet geçmişleri kendi sağlayıcılarında kalır. TED oturum bağlantılarını ve yalnız onayladığın aktarım metnini saklar." }), h("div", { class: "bar" }, sessionProvider, prepareSession), h("details", { class: "session-attach" }, h("summary", { textContent: "Farklı çalışma dizini (isteğe bağlı)" }), newCwd), ...[...work.sessions].reverse().filter(s => !s.analysis_session).map(s => sessionCard(key, s, () => void reload())), h("details", { class: "session-attach" }, h("summary", { textContent: "Mevcut Claude oturumu bağla / eski dizini tamamla" }), h("div", { class: "bar" }, sid, cwd, attach)), h("details", { class: "session-attach" }, h("summary", { textContent: "Mevcut Copilot oturumunu bağla / eski dizini tamamla" }), h("div", { class: "bar" }, copilotId, copilotCwd, copilotAttach)));
         const advanced = h("details", { class: "adv", open: work.sessions.length > 0 || events.length > 0 || work.packages.length > 0 || Boolean(plan) }, h("summary", { textContent: "Oturumlar, plan ve zaman çizelgesi" }), sessions, h("h3", { textContent: "İş planı ve paketler" }), h("p", { class: "small" }, filesLink(`work/${key}`)), ...(plan ? [h("details", {}, h("summary", { textContent: `Plan${work.plan_updated_at ? ` (${work.plan_updated_at.slice(0, 16).replace("T", " ")})` : ""}` }), h("pre", { class: "mono", textContent: plan }))] : []), ...(work.packages.length
             ? [
                 h("table", {}, ...work.packages.map((p) => {
@@ -1463,10 +2123,13 @@ async function drawWork(key, box) {
             : []), h("section", { class: "work-timeline", ariaLabel: "Zaman çizelgesi" }, h("h4", { textContent: "Zaman çizelgesi" }), h("div", { class: "bar work-timeline-note" }, note, addNote), events.length
             ? h("ol", { class: "work-timeline-list" }, ...[...events].reverse().map((e) => h("li", { class: "work-timeline-row" }, h("div", { class: "work-timeline-meta" }, h("time", { class: "work-timeline-time", dateTime: e.at, textContent: e.at.slice(0, 16).replace("T", " ") }), h("span", { class: "work-timeline-kind", textContent: e.kind })), h("p", { class: "work-timeline-text", textContent: e.text }))))
             : h("p", { class: "muted small", textContent: "Henüz kayıt yok." })));
-        box.replaceChildren(analysisPanel(key, work, () => void drawWork(key, box)), advanced, msg);
+        box.replaceChildren(advanced, msg);
     }
     catch (error) {
         showError(box, error);
+        if (!analysisBox.querySelector("[data-dirty=true]"))
+            showError(analysisBox, error);
+        summary.replaceChildren(h("p", { class: "muted", textContent: "Yerel çalışma kayıtları okunamadı." }));
     }
 }
 // ---------- Worklog ----------
@@ -1694,6 +2357,9 @@ function drawSessions(host, sessions, reload) {
     host.replaceChildren(h("h3", { textContent: "Oturumlar" }), ...(rows.length ? rows : [h("p", { class: "muted small", textContent: "Henüz oturum yok." })]), message);
 }
 async function renderWorklog() {
+    if (activeScreen !== 'worklog')
+        return;
+    const target = view;
     draftApi = null;
     const goto = (date) => {
         worklogDay = date || localDay();
@@ -1739,7 +2405,7 @@ async function renderWorklog() {
         toggle("auto_send", `${statusCache?.run_at ?? ""}'da otomatik gönder`);
         toggle("notify", "Bildirim göster");
     }
-    view.replaceChildren(h("div", { class: "bar" }, prev, day, next, today, h("span", { class: "grow" }), ...toggles), h("div", { class: "wl" }, h("aside", { class: "wl-side" }, timerHost, timelineHost, loggedHost, sessionsHost), body));
+    target.replaceChildren(h("div", { class: "bar" }, prev, day, next, today, h("span", { class: "grow" }), ...toggles), h("div", { class: "wl" }, h("aside", { class: "wl-side" }, timerHost, timelineHost, loggedHost, sessionsHost), body));
     let logged = [];
     let sessions = [];
     const redrawDay = () => {
@@ -1959,8 +2625,11 @@ function drawDraft(body, draft) {
 // ---------- Live versions ----------
 // Same list pist shows under "Canlı sürümler"; radar keeps it in a shared file.
 async function renderLive() {
+    if (activeScreen !== 'live')
+        return;
+    const target = view;
     const body = h("div", {}, h("p", { class: "muted", textContent: "Yükleniyor…" }));
-    view.replaceChildren(body);
+    target.replaceChildren(body);
     const message = h("p", {});
     const save = async (service, reference, button) => {
         button.disabled = true;
@@ -2042,313 +2711,6 @@ async function renderLive() {
         showError(body, error);
     }
 }
-const RANGES = [["15 dk", 900], ["1 saat", 3600], ["6 saat", 21600], ["24 saat", 86400], ["7 gün", 604800], ["30 gün", 2592000], ["60 gün", 5184000]];
-// "All" (no field) searches an id across every field, so it looks back 60 days by default.
-const ALL_RANGE = 5184000;
-const RECENT_KEY = "ted-trace-recent";
-const trace = {
-    config: null,
-    result: null,
-    hidden: new Set(),
-    invert: false,
-    closed: new Set(),
-    selected: "",
-    find: "",
-    format: "pretty",
-    value: "",
-    field: "",
-    env: "",
-    streams: new Set(),
-    range: 0,
-};
-function arrow(direction) {
-    return direction === "in" ? "←" : direction === "out" ? "→" : "•";
-}
-function clock(ts) {
-    const d = new Date(ts);
-    if (Number.isNaN(d.getTime()))
-        return ts;
-    const pad = (n, w = 2) => String(n).padStart(w, "0");
-    return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`;
-}
-function prettyText(text) {
-    const t = text.trim();
-    if (t.startsWith("{") || t.startsWith("[")) {
-        try {
-            return JSON.stringify(JSON.parse(t), null, 2);
-        }
-        catch {
-            return text;
-        }
-    }
-    if (t.startsWith("<")) {
-        let depth = 0;
-        return t
-            .replace(/>\s*</g, ">\n<")
-            .split("\n")
-            .map((line) => {
-            if (/^<\//.test(line))
-                depth = Math.max(0, depth - 1);
-            const out = "  ".repeat(depth) + line;
-            if (/^<[^!?/][^>]*[^/]>$/.test(line) && !/<\/[^>]+>$/.test(line))
-                depth++;
-            return out;
-        })
-            .join("\n");
-    }
-    return text;
-}
-function rememberSearch(value) {
-    const list = JSON.parse(localStorage.getItem(RECENT_KEY) ?? "[]");
-    const next = [value, ...list.filter((v) => v !== value)].slice(0, 10);
-    localStorage.setItem(RECENT_KEY, JSON.stringify(next));
-    return next;
-}
-async function copyText(text, button) {
-    try {
-        await navigator.clipboard.writeText(text);
-        const old = button.textContent;
-        button.textContent = "Kopyalandı";
-        setTimeout(() => (button.textContent = old), 1200);
-    }
-    catch {
-        button.textContent = "Kopyalanamadı";
-    }
-}
-async function renderTrace() {
-    if (!trace.config) {
-        try {
-            trace.config = await api("/trace/config");
-            trace.range = trace.field === "" ? ALL_RANGE : trace.config.range_seconds;
-            trace.env = trace.config.environments[0]?.name ?? "";
-        }
-        catch (error) {
-            showError(view, error);
-            return;
-        }
-    }
-    const cfg = trace.config;
-    const value = h("input", { class: "grow", type: "search", value: trace.value, placeholder: "Correlation / transaction id veya Graylog sorgusu", ariaLabel: "Aranacak değer" });
-    value.setAttribute("list", "trace-recent");
-    const recent = h("datalist", { id: "trace-recent" });
-    const fillRecent = (items) => recent.replaceChildren(...items.map((v) => h("option", { value: v })));
-    fillRecent(JSON.parse(localStorage.getItem(RECENT_KEY) ?? "[]"));
-    const field = h("select", { ariaLabel: "Alan" }, h("option", { value: "", textContent: "All" }), ...cfg.search_fields.map((f) => h("option", { value: f.field, textContent: f.label })));
-    field.value = trace.field;
-    const env = h("select", { ariaLabel: "Ortam" }, ...(cfg.environments.length ? cfg.environments.map((e) => h("option", { value: e.name, textContent: e.name })) : [h("option", { value: "", textContent: "varsayılan" })]));
-    env.value = trace.env;
-    const range = h("select", { ariaLabel: "Zaman aralığı" }, ...RANGES.map(([label, s]) => h("option", { value: String(s), textContent: label })));
-    if (!RANGES.some(([, s]) => s === trace.range))
-        range.prepend(h("option", { value: String(trace.range), textContent: `${Math.round(trace.range / 60)} dk` }));
-    range.value = String(trace.range);
-    field.addEventListener("change", () => {
-        const next = field.value === "" ? ALL_RANGE : cfg.range_seconds;
-        if (!RANGES.some(([, s]) => s === next))
-            return;
-        range.value = String(next);
-        trace.range = next;
-    });
-    const streams = h("details", { class: "streams" });
-    const drawStreams = () => {
-        const current = cfg.environments.find((e) => e.name === env.value)?.streams ?? [];
-        for (const id of [...trace.streams])
-            if (!current.some((s) => s.id === id))
-                trace.streams.delete(id);
-        const summary = h("summary", { textContent: trace.streams.size ? `Stream (${trace.streams.size})` : "Stream (hepsi)" });
-        streams.replaceChildren(summary, h("div", { class: "menu" }, current.length === 0 ? h("p", { class: "muted", textContent: "Ayarlarda stream yok; tümünde aranır." }) : null, ...current.map((s) => {
-            const box = h("input", { type: "checkbox", checked: trace.streams.has(s.id) });
-            box.addEventListener("change", () => {
-                if (box.checked)
-                    trace.streams.add(s.id);
-                else
-                    trace.streams.delete(s.id);
-                summary.textContent = trace.streams.size ? `Stream (${trace.streams.size})` : "Stream (hepsi)";
-            });
-            return h("label", {}, box, ` ${s.label || s.id}`);
-        })));
-    };
-    drawStreams();
-    env.addEventListener("change", drawStreams);
-    const search = h("button", { type: "button", class: "primary", textContent: "Ara" });
-    const count = h("span", { class: "muted small" });
-    const filterBar = h("div", { class: "bar" });
-    const list = h("div", { class: "list lanes" });
-    const detail = h("div", { class: "panel tdet" });
-    const foot = h("p", { class: "muted small" });
-    const message = h("div");
-    const visible = (log) => {
-        if (trace.hidden.has(log.log_type) === !trace.invert)
-            return false;
-        const q = trace.find.trim().toLowerCase();
-        return !q || log.summary.toLowerCase().includes(q) || log.message.toLowerCase().includes(q);
-    };
-    const draw = () => {
-        const r = trace.result;
-        if (!r) {
-            filterBar.replaceChildren();
-            list.replaceChildren(h("p", { class: "muted pad", textContent: "Bir değer girip arayın. Sonuçlar işlem (transaction) gruplarıyla gelir." }));
-            detail.replaceChildren(h("p", { class: "muted", textContent: "Detay için bir loga tıklayın." }));
-            foot.textContent = "";
-            count.textContent = "";
-            return;
-        }
-        const types = new Map(r.types.map((t) => [t.value, t]));
-        const toggleAll = h("button", { type: "button", class: "chip", textContent: trace.closed.size ? "Hepsini aç" : "Hepsini kapat" });
-        toggleAll.addEventListener("click", () => {
-            if (trace.closed.size)
-                trace.closed.clear();
-            else
-                r.groups.forEach((g) => trace.closed.add(g.id));
-            draw();
-        });
-        const find = h("input", { type: "search", value: trace.find, placeholder: "Mesaj veya metot ara", ariaLabel: "Sonuçlarda ara" });
-        find.addEventListener("input", () => {
-            trace.find = find.value;
-            drawList();
-        });
-        const chips = r.types.map((t) => {
-            const off = trace.hidden.has(t.value) !== trace.invert;
-            const chip = h("button", { type: "button", class: `chip${off ? " off" : ""}`, title: t.value }, `${arrow(t.direction)} ${t.label} `, h("span", { class: "muted", textContent: String(t.count) }));
-            if (!off)
-                chip.style.cssText = `border-color:${t.color};color:${t.color}`;
-            chip.addEventListener("click", () => {
-                if (trace.hidden.has(t.value))
-                    trace.hidden.delete(t.value);
-                else
-                    trace.hidden.add(t.value);
-                draw();
-            });
-            return chip;
-        });
-        const invert = h("button", { type: "button", class: `chip${trace.invert ? " on" : ""}`, textContent: "Invert", title: "Seçimi tersine çevir" });
-        invert.addEventListener("click", () => {
-            trace.invert = !trace.invert;
-            draw();
-        });
-        filterBar.replaceChildren(toggleAll, find, ...chips, invert);
-        const drawList = () => {
-            const blocks = r.groups.flatMap((g, i) => {
-                const logs = g.logs.filter(visible);
-                if (logs.length === 0)
-                    return [];
-                const closed = trace.closed.has(g.id);
-                const head = h("div", { class: "tgh", tabIndex: 0 }, h("span", { textContent: closed ? "▶" : "▼" }), h("span", { class: "muted mono small", textContent: `#${i + 1}` }), h("span", { class: "key mono small", textContent: g.id }), h("span", { class: "grow" }), g.error ? pill("ERROR", "failed") : g.complete ? pill("OK Complete", "done") : null, h("span", { class: "muted small", textContent: `${g.logs.length} log` }));
-                const toggle = () => {
-                    if (closed)
-                        trace.closed.delete(g.id);
-                    else
-                        trace.closed.add(g.id);
-                    drawList();
-                };
-                head.addEventListener("click", toggle);
-                head.addEventListener("keydown", (e) => {
-                    if (e.key === "Enter")
-                        toggle();
-                });
-                const rows = closed
-                    ? []
-                    : logs.map((log) => {
-                        const t = types.get(log.log_type);
-                        const key = `${g.id}\u0000${g.logs.indexOf(log)}`;
-                        const row = h("div", { class: `ev${key === trace.selected ? " sel" : ""}${log.error ? " err" : ""}`, tabIndex: 0 }, h("span", { class: "t", textContent: clock(log.timestamp) }), h("span", { class: "s", textContent: `${arrow(t?.direction ?? "")} ${t?.label ?? log.log_type}` }), h("span", { class: "m", textContent: log.summary || log.message.slice(0, 200), title: log.summary }));
-                        row.children[1].style.color = t?.color ?? "";
-                        const open = () => {
-                            trace.selected = key;
-                            trace.format = "pretty";
-                            drawList();
-                            drawDetail(g, log);
-                        };
-                        row.addEventListener("click", open);
-                        row.addEventListener("keydown", (e) => {
-                            if (e.key === "Enter")
-                                open();
-                        });
-                        return row;
-                    });
-                const block = h("div", { class: "tg" }, head, ...rows);
-                block.style.borderLeft = `3px solid ${g.error ? "var(--bad)" : g.complete ? "var(--ok)" : "var(--line)"}`;
-                return [block];
-            });
-            list.replaceChildren(...(blocks.length ? blocks : [h("p", { class: "muted pad", textContent: r.total ? "Filtreye uyan log yok." : "Sonuç yok." })]));
-        };
-        const drawDetail = (g, log) => {
-            const t = types.get(log.log_type);
-            const chunks = log.chunk === null ? [] : g.logs.filter((l) => l.chunk !== null && l.chunk_key === log.chunk_key).sort((a, b) => (a.chunk ?? 0) - (b.chunk ?? 0));
-            const merged = chunks.map((l) => l.message).join("");
-            const shown = trace.format === "merged" ? prettyText(merged) : trace.format === "raw" ? log.message : prettyText(log.message);
-            const fmt = (name, label, disabled = false) => {
-                const b = h("button", { type: "button", class: `chip${trace.format === name ? " on" : ""}`, textContent: label, disabled });
-                b.addEventListener("click", () => {
-                    trace.format = name;
-                    drawDetail(g, log);
-                });
-                return b;
-            };
-            const copyMsg = h("button", { type: "button", textContent: "Kopyala" });
-            copyMsg.addEventListener("click", () => void copyText(shown, copyMsg));
-            const raw = JSON.stringify(log.fields, null, 2);
-            const copyRaw = h("button", { type: "button", textContent: "Kopyala" });
-            copyRaw.addEventListener("click", () => void copyText(raw, copyRaw));
-            const rows = [
-                ["Zaman", log.timestamp],
-                ["İşlem", g.id],
-                ...cfg.detail_fields.map((f) => [f.label, log.fields[f.field] === undefined ? "" : String(log.fields[f.field])]),
-                ["Kaynak", log.source],
-            ];
-            const heading = h("h2", { textContent: `${arrow(t?.direction ?? "")} ${t?.label ?? log.log_type}` });
-            heading.style.color = t?.color ?? "";
-            detail.replaceChildren(heading, h("dl", { class: "fields" }, ...rows.filter(([, v]) => v).flatMap(([k, v]) => [h("dt", { textContent: k }), h("dd", { textContent: v })])), h("div", { class: "bar" }, h("b", { textContent: "Mesaj" }), h("span", { class: "grow" }), fmt("pretty", "Biçimli"), fmt("raw", "Ham"), fmt("merged", chunks.length > 1 ? `Parçaları birleştir (${chunks.length})` : "Parçaları birleştir", chunks.length < 2), copyMsg), h("pre", { class: "code", textContent: shown || "(boş)" }), h("div", { class: "bar" }, h("b", { textContent: "Ham veri" }), h("span", { class: "grow" }), copyRaw), h("pre", { class: "code", textContent: raw }));
-        };
-        drawList();
-        const sel = r.groups.flatMap((g) => g.logs.map((l, i) => [g, l, `${g.id}\u0000${i}`])).find(([, , k]) => k === trace.selected);
-        if (sel)
-            drawDetail(sel[0], sel[1]);
-        else
-            detail.replaceChildren(h("p", { class: "muted", textContent: "Detay için bir loga tıklayın." }));
-        count.textContent = `${r.total} log · ${r.groups.length} işlem`;
-        const times = r.groups.flatMap((g) => [g.first, g.last]).map((t) => new Date(t).getTime()).filter((t) => !Number.isNaN(t));
-        const span = times.length ? Math.max(...times) - Math.min(...times) : 0;
-        foot.textContent = `Sorgu: ${r.query} · süre: ${span < 60000 ? `${(span / 1000).toFixed(1)} sn` : `${Math.floor(span / 60000)} dk ${Math.round((span % 60000) / 1000)} sn`}`;
-    };
-    const run = async () => {
-        const v = value.value.trim();
-        if (!v) {
-            value.focus();
-            return;
-        }
-        Object.assign(trace, { value: v, field: field.value, env: env.value, range: Number(range.value) });
-        search.disabled = true;
-        search.textContent = "Aranıyor…";
-        message.replaceChildren();
-        try {
-            trace.result = await api("/trace/search", {
-                method: "POST",
-                body: JSON.stringify({ value: v, field: field.value, environment: env.value, streams: [...trace.streams], range_seconds: Number(range.value) }),
-            });
-            trace.closed.clear();
-            trace.selected = "";
-            fillRecent(rememberSearch(v));
-            message.replaceChildren(...trace.result.warnings.map((w) => h("p", { class: "warn", textContent: w })));
-            draw();
-        }
-        catch (error) {
-            showError(message, error);
-        }
-        finally {
-            search.disabled = false;
-            search.textContent = "Ara";
-        }
-    };
-    search.addEventListener("click", () => void run());
-    value.addEventListener("keydown", (e) => {
-        if (e.key === "Enter")
-            void run();
-    });
-    view.replaceChildren(h("div", { class: "bar" }, value, recent, field, env, range, streams, search, count), message, filterBar, h("div", { class: "split" }, list, detail), foot);
-    draw();
-    if (!trace.result)
-        value.focus();
-}
 const MASK = "••••••";
 const cmp = {
     tab: "dashboard",
@@ -2371,6 +2733,9 @@ function subTabs(items, current, pick) {
     }));
 }
 async function renderCompare() {
+    if (activeScreen !== 'compare')
+        return;
+    const target = view;
     const body = h("div", {}, h("p", { class: "muted", textContent: "Yükleniyor…" }));
     const tabs = [
         ["story", "Story kontrolü"],
@@ -2380,7 +2745,7 @@ async function renderCompare() {
         ["exclusions", "İstisnalar"],
         ["settings", "Ayarlar"],
     ];
-    view.replaceChildren(subTabs(tabs, cmp.tab, (id) => {
+    target.replaceChildren(subTabs(tabs, cmp.tab, (id) => {
         cmp.tab = id;
         void renderCompare();
     }), body);
@@ -3489,14 +3854,19 @@ function ago(ms) {
     return m < 60 ? `${m} dk` : m < 1440 ? `${Math.round(m / 60)} sa` : `${Math.round(m / 1440)} gün`;
 }
 async function renderPrs() {
+    if (activeScreen !== 'prs')
+        return;
+    const target = view;
     const list = h("div", { class: "list" }, h("p", { class: "muted pad", textContent: "Yükleniyor…" }));
     const panel = h("div", { class: "panel" }, h("p", { class: "muted", textContent: "Detay için bir PR seçin." }));
     const chips = h("span", { class: "bar inline" });
     const find = h("input", { class: "grow", type: "search", value: prState.find, placeholder: "Repo, başlık, Jira veya reviewer ara", ariaLabel: "PR ara" });
     const refresh = h("button", { type: "button", textContent: "Yenile" });
     const gateBox = h("div", {});
+    const split = adjustableSplit("prs", "split", list, panel, 0.40);
+    split.classList.toggle("no-selection", !prState.selected);
     void drawGate(gateBox);
-    view.replaceChildren(gateBox, h("p", { class: "muted small", textContent: "Sonar pipeline'da yalnız release branch'lerinde çalışır: PR için \"geçti\" denmez, hedef release branch'in son analizi bilgi olarak gösterilir." }), h("div", { class: "bar" }, chips, find, refresh), adjustableSplit("prs", "split", list, panel, 0.40));
+    target.replaceChildren(gateBox, h("p", { class: "muted small", textContent: "Sonar pipeline'da yalnız release branch'lerinde çalışır: PR için \"geçti\" denmez, hedef release branch'in son analizi bilgi olarak gösterilir." }), h("div", { class: "bar" }, chips, find, refresh), split);
     const key = (p) => `${p.project}/${p.repo}/${p.id}`;
     const draw = () => {
         const groups = REVIEW_GROUPS;
@@ -3521,6 +3891,7 @@ async function renderPrs() {
             const row = h("div", { class: `row pr-row${key(p) === prState.selected ? " selected" : ""}`, tabIndex: 0 }, h("span", { class: "key", textContent: `#${p.id}` }), h("span", { class: "pr-title", textContent: p.title }), approvalPill(p), h("span", { class: "sub", textContent: `${p.repo} · ${p.author} · ${ago(p.updated)} önce · ${p.from} → ${p.to}` }), h("div", { class: "pr-list-review" }, p.my_review === "approved" ? h("span", { title: myApprovalTitle(p) }, pill(myApprovalText(p), "done")) : null, p.my_review === "needs_work" ? pill("Değişiklik istedin", "failed") : null, h("span", { class: "muted small", textContent: reviewerNames(p) ? `Onaylayan: ${reviewerNames(p)}` : p.reviewers_known ? "Henüz onaylayan yok" : "Review bilgisi yok" })));
             const open = () => {
                 prState.selected = key(p);
+                split.classList.remove("no-selection");
                 draw();
                 void showPr(panel, p, () => load(true));
             };
@@ -3543,10 +3914,13 @@ async function renderPrs() {
             prState.list = await api(fresh ? "/prs?refresh=1" : "/prs");
             draw();
             const sel = prState.list.find((p) => key(p) === prState.selected);
-            if (sel)
+            if (sel) {
+                split.classList.remove("no-selection");
                 void showPr(panel, sel, () => load(true), fresh);
+            }
             else {
                 prState.selected = "";
+                split.classList.add("no-selection");
                 panel.dataset.prRequest = "";
                 panel.replaceChildren(h("p", { class: "muted", textContent: "Detay için bir PR seçin." }));
             }
@@ -3716,7 +4090,7 @@ async function drawDrafts(base, d, box) {
         taskDir = t.dir;
         if (window.__TED_DESKTOP__) {
             const open = h("button", { type: "button", class: "primary", textContent: "Claude’da incele", title: "Bu görevin ayrı Claude oturumu terminal panelinde açılır; başlatmayı orada onayla." });
-            open.addEventListener("click", () => { window.location.href = "/__ted_terminal?review=" + encodeURIComponent(t.id); });
+            open.addEventListener("click", () => { openNativeTerminal("/__ted_terminal?review=" + encodeURIComponent(t.id)); });
             taskButtons.replaceChildren(open, h("span", { class: "muted", textContent: "Aynı göreve özel Claude oturumu; yorumlar yalnız yerel taslak olarak kaydedilir." }));
         }
         else {
@@ -3866,8 +4240,11 @@ function agentRunView(initial, onChange) {
     return box;
 }
 async function renderAgents() {
+    if (activeScreen !== 'agents')
+        return;
+    const target = view;
     const body = h("div", { class: "agents" }, h("p", { class: "muted", textContent: "Yükleniyor…" }));
-    view.replaceChildren(body);
+    target.replaceChildren(body);
     try {
         const st = await api("/agent");
         const list = h("div", { class: "list" });
@@ -3908,15 +4285,37 @@ const PHASES = {
     unknown: ["Doğrulanamadı", "", 5],
     up_to_date: ["Güncel", "done", 6],
 };
+// A PR target can be matched to a monitored deployment branch, but that does
+// not prove that the issue's commit is deployed. No guessed service mapping.
+async function drawIssueDeploy(box, getDev, retry) {
+    box.replaceChildren(h("p", { class: "muted", textContent: "Hedef ortam kanıtı okunuyor…" }));
+    const refresh = h("button", { type: "button", textContent: "Durumu oku" });
+    refresh.addEventListener("click", retry);
+    const go = h("button", { type: "button", textContent: "Deploy ekranını aç" });
+    go.addEventListener("click", () => show("deploy"));
+    try {
+        const [report, data] = await Promise.all([getDev(), api("/deploy")]);
+        const branch = (value) => value.replace(/^refs\/heads\//, "");
+        const matched = report ? data.state.items.filter(i => i.repo && i.branch && report.prs.some(p => (i.repo === p.project + "/" + p.repo) && branch(i.branch) === branch(p.to))) : [];
+        box.replaceChildren(h("div", { class: "bar" }, refresh, go), h("p", { class: "muted small", textContent: "Yalnız PR hedefiyle birebir eşleşen izlenen repo/branch gösterilir. Bu, işin commit'inin deploy edildiğinin kanıtı değildir." }), h("p", { class: "muted small", textContent: data.state.checked_at === null ? "Son doğrulama yok." : "Son önbellek: " + new Date(data.state.checked_at * 1000).toLocaleString("tr-TR") }), ...(matched.length ? [h("table", {}, h("thead", {}, h("tr", {}, ...["Ortam", "Servis / repo", "Hedef branch", "Durum"].map(textContent => h("th", { textContent })))), h("tbody", {}, ...matched.map(i => h("tr", {}, h("td", { textContent: i.env }), h("td", { textContent: i.service + " · " + i.repo }), h("td", { class: "mono", textContent: i.branch || "—" }), h("td", {}, pill(PHASES[i.phase]?.[0] ?? i.phase, PHASES[i.phase]?.[1] ?? ""))))))] : [h("p", { class: "muted", textContent: !report ? "PR kanıtı okunamadı." : !data.enabled ? "Deploy izleme kapalı." : "Bu işe ait doğrulanmış PR hedefiyle eşleşen ortam kaydı yok." })]));
+    }
+    catch (error) {
+        showError(box, error);
+        box.append(h("div", { class: "bar" }, refresh, go));
+    }
+}
 const deployOpen = new Set();
 let deployOnlyAction = false;
 async function renderDeploy() {
+    if (activeScreen !== 'deploy')
+        return;
+    const target = view;
     const body = h("div", {}, h("p", { class: "muted", textContent: "Yükleniyor…" }));
     const info = h("span", { class: "muted small" });
     const refresh = h("button", { type: "button", textContent: "Şimdi kontrol et" });
     const auto = h("input", { type: "checkbox" });
     const only = h("input", { type: "checkbox", checked: deployOnlyAction });
-    view.replaceChildren(h("div", { class: "bar" }, h("label", { class: "toggle" }, auto, " Otomatik deploy"), h("label", { class: "toggle" }, only, " Yalnız aksiyon gerekenler"), h("span", { class: "grow" }), info, refresh), body);
+    target.replaceChildren(h("div", { class: "bar" }, h("label", { class: "toggle" }, auto, " Otomatik deploy"), h("label", { class: "toggle" }, only, " Yalnız aksiyon gerekenler"), h("span", { class: "grow" }), info, refresh), body);
     let data = null;
     const short = (c) => (c ? c.slice(0, 8) : "-");
     const secAgo = (t) => (t ? ago(t * 1000) : "");
@@ -4079,11 +4478,14 @@ const JENKINS_OUTCOMES = {
 const jenkinsOpen = new Set();
 let jenkinsOnlyProblems = false;
 async function renderJenkins() {
+    if (activeScreen !== 'jenkins')
+        return;
+    const target = view;
     const body = h("div", {}, h("p", { class: "muted", textContent: "Yükleniyor…" }));
     const info = h("span", { class: "muted small" });
     const refresh = h("button", { type: "button", textContent: "Şimdi kontrol et" });
     const only = h("input", { type: "checkbox", checked: jenkinsOnlyProblems });
-    view.replaceChildren(h("div", { class: "bar" }, h("label", { class: "toggle" }, only, " Yalnız sorunlular"), h("span", { class: "grow" }), info, refresh), body);
+    target.replaceChildren(h("div", { class: "bar" }, h("label", { class: "toggle" }, only, " Yalnız sorunlular"), h("span", { class: "grow" }), info, refresh), body);
     let data = null;
     const logs = new Map();
     const minutes = (s) => (s >= 60 ? `${Math.floor(s / 60)} dk ${s % 60} sn` : `${s} sn`);
@@ -4174,14 +4576,17 @@ async function renderJenkins() {
     }
 }
 async function renderDay() {
+    if (activeScreen !== 'today')
+        return;
+    const target = view;
     const day = h("div", { class: "daydesk" });
     const focus = h("section", { class: "day-card" });
     const sessions = h("section", { class: "day-card" });
     const signals = h("section", { class: "day-card" });
     const msg = h("p", { class: "muted small", role: "status" });
     const refresh = h("button", { type: "button", textContent: "Yerel durumu yenile" });
-    day.append(h("div", { class: "day-hero" }, h("div", {}, h("p", { class: "muted small", textContent: new Date().toLocaleDateString("tr-TR", { weekday: "long", day: "numeric", month: "long", year: "numeric" }) }), h("h1", { textContent: "Günüm" }), h("p", { class: "muted", textContent: "Üç odak işi. Bekleyen kararlar. Kaldığın yerden devam." })), refresh), h("div", { class: "day-grid" }, focus, h("div", { class: "day-side" }, signals, sessions)), msg);
-    root.replaceChildren(day);
+    day.append(h("div", { class: "day-hero" }, h("div", {}, h("p", { class: "muted small", textContent: new Date().toLocaleDateString("tr-TR", { weekday: "long", day: "numeric", month: "long", year: "numeric" }) }), h("h1", { textContent: "Günüm" }), h("p", { class: "muted", textContent: "Üç odak işi. Bekleyen kararlar. Kaldığın yerden devam." })), refresh), h("div", { class: "day-grid" }, focus, h("div", { class: "day-side" }, signals, sessions)), morningPanel(), msg);
+    target.replaceChildren(day);
     const pin = h("input", { placeholder: "Jira anahtarı (örn. PROJ-123)", ariaLabel: "Odak Jira anahtarı", type: "text" });
     const add = h("button", { type: "button", textContent: "Sabitle", class: "primary" });
     const pick = h("button", { type: "button", textContent: "Jira işlerine git" });
@@ -4267,103 +4672,167 @@ async function renderDay() {
     refresh.addEventListener("click", () => void draw());
     await draw();
 }
+// Primary destinations are one click away; only service/settings tools have sub-navigation.
 const navGroups = {
-    today: [],
-    issues: [["issues", "Jira işleri"], ["prs", "PR'lar"], ["worklog", "Worklog"], ["approvals", "Onaylar"], ["confluence", "Dokümanlar"], ["files", "Dosyalar"]],
-    services: [["deploy", "Deploy"], ["jenkins", "Jenkins"], ["compare", "Karşılaştır"], ["errors", "Hata Takibi"], ["pods", "Pod logları"]],
+    today: [], issues: [], prs: [], worklog: [], approvals: [], confluence: [], files: [],
+    services: [["deploy", "Deploy"], ["jenkins", "Jenkins"], ["compare", "Karşılaştır"], ["errors", "Hata Takibi · Analiz"], ["pods", "Pod logları"]],
     config: [["config", "Ayarlar"], ["live", "Canlı sürümler"], ["agents", "Eski çalışma kayıtları"]],
 };
-function show(name) {
+let activeScreen = "today";
+const issueTabs = new IssueTabHistory();
+const issueTabsElement = document.getElementById("issue-tabs");
+function canLeaveIssue() {
+    return !root.querySelector(".analysis-workspace[data-dirty=true]") || confirm("Kaydedilmemiş analiz değişiklikleri var. Bu işten ayrılmak istiyor musun?");
+}
+function renderIssueTabs() {
+    issueTabsElement.hidden = activeScreen !== "issues" || !issueTabs.entries().length;
+    issueTabsElement.replaceChildren(...issueTabs.entries().map(key => {
+        const selected = key === issueTabs.current();
+        const open = h("button", { type: "button", textContent: key, ariaPressed: String(selected), title: key });
+        open.addEventListener("click", () => openWorkspaceIssue(key));
+        const close = h("button", { type: "button", textContent: "×", ariaLabel: key + " sekmesini kapat" });
+        close.addEventListener("click", () => {
+            if (selected && !canLeaveIssue())
+                return;
+            issueTabs.close(key);
+            if (selected) {
+                requestedIssue = issueTabs.current();
+                show("issues", true);
+            }
+            else
+                renderIssueTabs();
+        });
+        return h("div", { class: "issue-tab" + (selected ? " active" : "") }, open, close);
+    }));
+}
+function show(name, leaveConfirmed = false) {
     if (name === "services")
         name = "deploy";
+    if (!leaveConfirmed && !canLeaveIssue()) {
+        requestedIssue = "";
+        return;
+    }
+    activeScreen = name;
     const group = Object.keys(navGroups).find(k => k === name || navGroups[k].some(([id]) => id === name)) ?? "issues";
-    document.querySelectorAll("button.tab").forEach((b) => b.classList.toggle("active", b.dataset.view === group));
+    document.querySelectorAll("button.tab").forEach(b => {
+        const selected = b.dataset.view === group;
+        b.classList.toggle("active", selected);
+        if (selected)
+            b.setAttribute("aria-current", "page");
+        else
+            b.removeAttribute("aria-current");
+    });
     const secondary = document.getElementById("workspace-nav");
     secondary.replaceChildren(...navGroups[group].map(([id, label]) => {
-        const b = h("button", { type: "button", class: "chip" + (id === name ? " on" : ""), textContent: label });
-        b.addEventListener("click", () => show(id));
-        return b;
+        const btn = h("button", { type: "button", class: "chip" + (id === name ? " on" : ""), textContent: label });
+        btn.addEventListener("click", () => show(id));
+        return btn;
     }));
     secondary.hidden = navGroups[group].length === 0;
-    const views = { today: renderDay, deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, errors: renderErrors, files: renderFiles, approvals: renderApprovals, confluence: renderConfluence, pods: renderPods, compare: renderCompare, prs: renderPrs, agents: renderAgents, config: renderConfig };
-    view = root;
+    renderIssueTabs();
+    const views = { today: renderDay, deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, errors: renderAnalyzer, files: renderFiles, approvals: renderApprovals, confluence: renderConfluence, pods: renderPods, compare: renderCompare, prs: renderPrs, agents: renderAgents, config: renderConfig };
+    view = h("div", { class: "screen-view" });
+    root.replaceChildren(view);
+    root.scrollTop = 0;
     void (views[name] ?? renderIssues)();
 }
-/// Trace (look up one request) and Analiz (scan for error groups) share one "Hata Takibi" tab.
-let errorsTab = localStorage.getItem("ted.errors.tab") === "analyzer" ? "analyzer" : "trace";
-async function renderErrors() {
-    const area = h("div");
-    const bar = subTabs([["trace", "Trace"], ["analyzer", "Analiz"]], errorsTab, (id) => {
-        errorsTab = id;
-        localStorage.setItem("ted.errors.tab", id);
-        void renderErrors();
-    });
-    root.replaceChildren(bar, area);
-    view = area;
-    await (errorsTab === "analyzer" ? renderAnalyzer() : renderTrace());
-}
-document.querySelectorAll("button.tab").forEach((b) => b.addEventListener("click", () => show(b.dataset.view ?? "issues")));
+document.querySelectorAll("button.tab").forEach(b => b.addEventListener("click", () => show(b.dataset.view ?? "issues")));
 const desktopTerminal = document.getElementById("desktop-terminal");
-if (desktopTerminal && window.__TED_DESKTOP__) {
+const isDesktop = Boolean(window.__TED_DESKTOP__);
+function openNativeTerminal(url = "/__ted_terminal") {
+    utilityDock.select(null);
+    window.location.href = url;
+}
+if (isDesktop) {
     desktopTerminal.hidden = false;
-    desktopTerminal.addEventListener("click", () => { window.location.href = "/__ted_terminal"; });
+    desktopTerminal.addEventListener("click", () => openNativeTerminal());
 }
-const outputPanel = document.getElementById("output-panel");
-const outputToggle = document.getElementById("output-toggle");
-if (outputPanel && outputToggle) {
-    const channels = [["all", "Tümü"], ["deploy", "Deploy"], ["radar", "Radar"], ["jira", "Jira"], ["jenkins", "Jenkins"], ["bitbucket", "Bitbucket"], ["workflow", "Workflow"], ["ted", "TED"]];
-    const picker = h("select", { ariaLabel: "Output kanalı" }, ...channels.map(([value, textContent]) => h("option", { value, textContent })));
-    const latest = h("div", { class: "output-summary", role: "status" });
-    const rows = h("div", { class: "output-rows", tabIndex: 0, ariaLabel: "İşlem geçmişi" });
-    const follow = h("input", { type: "checkbox", checked: true, ariaLabel: "Otomatik kaydır" });
-    const close = h("button", { type: "button", textContent: "Kapat", ariaLabel: "Output kapat" });
-    const refresh = h("button", { type: "button", textContent: "Yenile" });
-    let snapshot = { active: [], history: [] };
-    let timer;
-    let busy = false;
-    let generation = 0;
-    const statusLabels = { running: "Çalışıyor / cevap bekliyor", success: "Tamamlandı", error: "Hata", cancelled: "Durduruldu", waiting: "Beklemede" };
-    const clock = (value) => new Date(value).toLocaleTimeString("tr-TR");
-    const duration = (entry) => Math.max(0, (Date.parse(entry.finished_at ?? new Date().toISOString()) - Date.parse(entry.started_at)) / 1000).toFixed(1) + "s";
-    const matches = (entry) => picker.value === "all" || entry.channel === picker.value || (picker.value === "radar" && ["jira", "jenkins", "bitbucket"].includes(entry.channel));
+// Search cached issues and deterministic screen commands, never poll remote systems.
+function setupCommandPalette() {
+    const dialog = document.getElementById("command-palette");
+    const query = document.getElementById("command-query");
+    const results = document.getElementById("command-results");
+    const commands = [
+        ["Günüm", () => show("today")], ["İşler", () => show("issues")], ["PR'lar", () => show("prs")],
+        ["Deploy / Servisler", () => show("deploy")], ["Jenkins", () => show("jenkins")],
+        ["Hata Takibi · Analiz", () => show("errors")], ["Pod logları", () => show("pods")],
+        ["Karşılaştır", () => show("compare")], ["Worklog", () => show("worklog")],
+        ["Onaylar", () => show("approvals")], ["Dokümanlar", () => show("confluence")],
+        ["Dosyalar", () => show("files")], ["Ayarlar", () => show("config")], ["Canlı sürümler", () => show("live")],
+        ["Trace", () => utilityDock.select("trace")], ["Output", () => utilityDock.select("output")],
+        ...(isDesktop ? [["Terminal", () => openNativeTerminal()]] : []),
+    ];
     const draw = () => {
-        const active = snapshot.active.filter(matches), history = snapshot.history.filter(matches);
-        const last = [...history].reverse().find(e => e.status === "success");
-        latest.replaceChildren(h("span", { textContent: active.length ? `${active.length} işlem sürüyor: ${active.map(e => e.action).join(" · ")}` : "Şu anda çalışan işlem yok." }), h("span", { class: "muted", textContent: last ? `Son başarılı: ${last.action} · ${clock(last.finished_at ?? last.started_at)}` : "Bu kanalda henüz başarılı işlem yok." }));
-        const entries = [...history, ...active];
-        rows.replaceChildren(...entries.map(e => h("div", { class: `output-line output-${e.status}` }, h("time", { textContent: clock(e.started_at) }), h("span", { textContent: e.channel.toUpperCase() }), h("strong", { textContent: statusLabels[e.status] ?? e.status }), h("span", { textContent: `${e.action}${e.build != null ? ` #${e.build}` : ""}${e.issue ? ` · ${e.issue}` : ""}${e.environment ? ` · ${e.environment}` : ""} · ${duration(e)}${e.detail ? ` · ${e.detail}` : ""}` }))), ...(entries.length ? [] : [h("p", { class: "muted", textContent: "Henüz kayıt yok. TED işlemleri burada görünecek." })]));
-        if (follow.checked)
-            rows.scrollTop = rows.scrollHeight;
+        const q = query.value.trim().toLocaleLowerCase("tr");
+        let searchable = tasks;
+        if (!searchable.length) {
+            try {
+                searchable = JSON.parse(localStorage.getItem(ISSUES_CACHE) ?? "{}").tasks ?? [];
+            }
+            catch { /* optional cache */ }
+        }
+        const matches = [...commands.filter(([name]) => name.toLocaleLowerCase("tr").includes(q)),
+            ...searchable.filter(t => q && [t.key, t.summary].some(v => v.toLocaleLowerCase("tr").includes(q))).slice(0, 12).map(t => [t.key + " · " + t.summary, () => openWorkspaceIssue(t.key)])];
+        const key = query.value.trim().toUpperCase();
+        if (/^[A-Z][A-Z0-9_-]*-\d+$/.test(key) && !searchable.some(t => t.key === key))
+            matches.unshift([key + " · Jira işini aç", () => openWorkspaceIssue(key)]);
+        results.replaceChildren(...matches.map(([name, action]) => {
+            const btn = h("button", { type: "button", textContent: name });
+            btn.addEventListener("click", () => { dialog.close(); action(); });
+            return btn;
+        }), ...(matches.length ? [] : [h("p", { class: "muted", textContent: "Eşleşme yok." })]));
     };
-    const fetchOutput = async () => { if (busy || outputPanel.hidden)
-        return; busy = true; const seq = generation; try {
-        const data = await api("/output", { signal: AbortSignal.timeout(3000) });
-        if (seq !== generation || outputPanel.hidden)
-            return;
-        snapshot = data;
-        draw();
-    }
-    catch {
-        if (seq === generation && !outputPanel.hidden)
-            latest.textContent = "Output bilgisi alınamadı. TED bağlantısı yeniden deneniyor.";
-    }
-    finally {
-        busy = false;
-    } };
-    const toggle = (open) => { outputPanel.hidden = !open; outputToggle.setAttribute("aria-expanded", String(open)); generation++; if (timer !== undefined) {
-        clearInterval(timer);
-        timer = undefined;
-    } if (open) {
-        draw();
-        void fetchOutput();
-        timer = window.setInterval(() => void fetchOutput(), 1000);
-    } };
-    outputPanel.replaceChildren(h("div", { class: "output-toolbar" }, h("strong", { textContent: "OUTPUT" }), picker, h("label", {}, follow, "Otomatik kaydır"), h("span", { class: "grow" }), refresh, close), latest, rows);
-    picker.addEventListener("change", draw);
-    refresh.addEventListener("click", () => void fetchOutput());
-    close.addEventListener("click", () => toggle(false));
-    outputToggle.addEventListener("click", () => toggle(outputPanel.hidden));
+    const open = () => { if (dialog.open)
+        return; query.value = ""; draw(); dialog.showModal(); query.focus(); };
+    document.getElementById("command-toggle").addEventListener("click", open);
+    document.getElementById("command-close").addEventListener("click", () => dialog.close());
+    query.addEventListener("input", draw);
+    dialog.addEventListener("keydown", e => {
+        if (e.key === "Enter" && document.activeElement === query) {
+            e.preventDefault();
+            results.querySelector("button")?.click();
+        }
+        if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+            const choices = Array.from(results.querySelectorAll("button"));
+            const index = choices.indexOf(document.activeElement);
+            e.preventDefault();
+            const next = index + (e.key === "ArrowDown" ? 1 : -1);
+            if (next < 0)
+                query.focus();
+            else
+                choices[Math.min(next, choices.length - 1)]?.focus();
+        }
+    });
+    document.addEventListener("keydown", e => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        open();
+    } });
 }
+const showOutput = createOutputPanel(document.getElementById("output-panel"), () => utilityDock.select(null));
+let traceMounted = false;
+const tracePanel = document.getElementById("trace-panel");
+const utilityDock = new UtilityDock({
+    showOutput,
+    showTrace: () => {
+        if (traceMounted)
+            return;
+        traceMounted = true;
+        tracePanel.replaceChildren(h("p", { class: "muted", textContent: "Trace ayarları yükleniyor…" }));
+        void renderTrace(tracePanel).then(() => {
+            if (!tracePanel.querySelector("input")) {
+                traceMounted = false;
+                const retry = h("button", { type: "button", textContent: "Trace'i yeniden aç" });
+                retry.addEventListener("click", () => { utilityDock.select(null); utilityDock.select("trace"); });
+                tracePanel.append(retry);
+            }
+        });
+    },
+    hideTerminal: () => { if (isDesktop)
+        window.location.href = "/__ted_terminal?panel=hide"; },
+});
+// Re-docking the native terminal takes the utility slot without touching Trace results.
+window.addEventListener("ted:native-terminal-docked", () => utilityDock.select(null));
+setupCommandPalette();
 void refreshStatus();
 setInterval(() => void refreshStatus(), 60000);
 show("today");
@@ -4409,16 +4878,22 @@ function anDate(ts) {
     return `${pad(d.getDate())}.${pad(d.getMonth() + 1)} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 async function renderAnalyzer() {
+    if (activeScreen !== 'errors')
+        return;
+    const target = view;
     const st = analyzerState;
     if (!st.config) {
         try {
-            st.config = await api("/analyzer/config");
+            const config = await api("/analyzer/config");
+            if (!target.isConnected)
+                return;
+            st.config = config;
             st.query = st.config.queries[0]?.id ?? "";
             st.days = st.config.days;
             st.env = st.config.environments[0]?.name ?? "";
         }
         catch (error) {
-            showError(view, error);
+            showError(target, error);
             return;
         }
     }
@@ -4753,7 +5228,7 @@ async function renderAnalyzer() {
         body.replaceChildren(info, ...notes, bar, h("div", { class: "split" }, list, detail));
     };
     run.disabled = run.disabled || !st.query;
-    view.replaceChildren(h("div", { class: "bar" }, query, addQuery, env, streams, days, from, "–", to, run, cancel, progress, reports), queryInfo, queryForm, body);
+    target.replaceChildren(h("div", { class: "bar" }, query, addQuery, env, streams, days, from, "–", to, run, cancel, progress, reports), queryInfo, queryForm, body);
     drawQueryInfo();
     drawBody();
     void loadReports();
@@ -5184,13 +5659,18 @@ function claudeMcpPanel() {
     return box;
 }
 async function renderConfig() {
-    view.replaceChildren(h("p", { class: "muted", textContent: "Yükleniyor…" }));
+    if (activeScreen !== 'config')
+        return;
+    const target = view;
+    target.replaceChildren(h("p", { class: "muted", textContent: "Yükleniyor…" }));
     let file;
     try {
         file = await api("/config");
+        if (!target.isConnected)
+            return;
     }
     catch (error) {
-        showError(view, error);
+        showError(target, error);
         return;
     }
     let saved = file.text;
@@ -5721,7 +6201,7 @@ async function renderConfig() {
     });
     editor.addEventListener("input", () => { editFailed = false; say(editor.value === saved ? "" : "Kaydedilmemiş değişiklik var."); });
     const hint = h("p", { class: "muted small", textContent: "Yorumlar korunur. Kaydetmeden önce dosya doğrulanır; geçersizse yazılmaz. Önceki hâl config-backups/ klasörüne yedeklenir (son 10). Ctrl+S kaydeder." });
-    view.replaceChildren(h("div", { class: "bar" }, h("strong", { textContent: "ted.toml" }), modeBar, h("span", { class: "muted small", textContent: file.path }), h("span", { class: "grow" }), jump, check, save, saveRestart, reload, support), msg, claudeMcpPanel(), formIntro, formBar, addPanel, formBox, guide, editor, hint, doctorPanel());
+    target.replaceChildren(h("div", { class: "bar" }, h("strong", { textContent: "ted.toml" }), modeBar, h("span", { class: "muted small", textContent: file.path }), h("span", { class: "grow" }), jump, check, save, saveRestart, reload, support), msg, claudeMcpPanel(), formIntro, formBar, addPanel, formBox, guide, editor, hint, doctorPanel());
     const lastMode = localStorage.getItem("ted.config.mode");
     setMode(lastMode === "file" || lastMode === "guide" ? lastMode : "form");
 }
@@ -5849,6 +6329,9 @@ function fileViewer(file) {
 let podsNamespace = "";
 let podsSelected = "";
 async function renderPods() {
+    if (activeScreen !== 'pods')
+        return;
+    const target = view;
     const ns = h("input", { type: "text", placeholder: "namespace (boş: radar varsayılanı)", value: podsNamespace });
     const reload = h("button", { type: "button", textContent: "Pod'ları yükle" });
     const list = h("div", { class: "list" }, h("p", { class: "muted pad", textContent: "Pod'ları yükleyin." }));
@@ -5857,7 +6340,7 @@ async function renderPods() {
     tail.value = "300";
     const logBox = h("pre", { class: "filetext", textContent: "Soldan bir pod seçin." });
     const groups = h("div", {}, h("p", { class: "muted small", textContent: "Exception grupları seçili pod'un servisi için gösterilir." }));
-    view.replaceChildren(h("div", { class: "bar" }, ns, reload, h("span", { class: "grow" }), h("label", { class: "toggle" }, follow, " Canlı takip (3 sn)"), tail), h("div", { class: "files" }, list, h("div", { class: "fileview" }, logBox, h("h3", { textContent: "Exception grupları" }), groups)));
+    target.replaceChildren(h("div", { class: "bar" }, ns, reload, h("span", { class: "grow" }), h("label", { class: "toggle" }, follow, " Canlı takip (3 sn)"), tail), h("div", { class: "files" }, list, h("div", { class: "fileview" }, logBox, h("h3", { textContent: "Exception grupları" }), groups)));
     let timer;
     const q = (extra) => new URLSearchParams({ namespace: ns.value.trim(), ...extra }).toString();
     // Pod names end in <replicaset hash>-<id>; the service is the rest.
@@ -5928,11 +6411,14 @@ async function renderPods() {
         reload.click();
 }
 async function renderApprovals() {
+    if (activeScreen !== 'approvals')
+        return;
+    const target = view;
     const list = h("div", { class: "approvals" });
     const msg = h("p", { class: "muted small", role: "status" });
     const refresh = h("button", { type: "button", textContent: "Yenile" });
     const trigger = h("section", { class: "card", hidden: true });
-    view.replaceChildren(h("div", { class: "bar" }, h("h1", { textContent: "Onaylar" }), h("span", { class: "grow" }), refresh), h("p", { class: "muted", textContent: "İş akışlarının hazırladığı ama henüz göndermediği işler. Sen onaylamadan dışarıya hiçbir şey yazılmaz. Göndermeden önce metni düzenleyebilir, silebilir ya da tümünü reddedebilirsin." }), trigger, msg, list);
+    target.replaceChildren(h("div", { class: "bar" }, h("h1", { textContent: "Onaylar" }), h("span", { class: "grow" }), refresh), h("p", { class: "muted", textContent: "İş akışlarının hazırladığı ama henüz göndermediği işler. Sen onaylamadan dışarıya hiçbir şey yazılmaz. Göndermeden önce metni düzenleyebilir, silebilir ya da tümünü reddedebilirsin." }), trigger, msg, list);
     const risk = { low: "düşük", medium: "orta", high: "yüksek" };
     const action = { comment_only: "yalnız yorum", approve: "onaylanabilir", none: "işlem yok" };
     const statusText = { pending: "Bekliyor", sending: "Gönderiliyor", sent: "Gönderildi", rejected: "Reddedildi", failed: "Hata" };
@@ -6074,6 +6560,9 @@ async function drawTriggers(box, after) {
     }
 }
 async function renderFiles() {
+    if (activeScreen !== 'files')
+        return;
+    const target = view;
     const crumbs = h("nav", { class: "filedesk-crumbs", ariaLabel: "Klasör yolu" });
     const filter = h("input", { type: "search", placeholder: "Bu klasörde filtrele…", ariaLabel: "Dosya adına göre filtrele" });
     const list = h("div", { class: "filedesk-list" });
@@ -6085,7 +6574,7 @@ async function renderFiles() {
     const refresh = h("button", { type: "button", textContent: "Yenile" });
     const open = h("button", { type: "button", textContent: "Klasörü aç", title: "İşletim sisteminin dosya yöneticisinde aç" });
     const desk = h("div", { class: "filedesk" }, h("section", { class: "filedesk-banner" }, h("div", {}, h("p", { class: "filedesk-kicker", textContent: "TED çalışma alanı" }), h("h1", { textContent: "Dosyalar" }), h("p", { class: "muted", textContent: "TED’in oluşturduğu çalışma dosyalarını, inceleme notlarını ve analiz çıktılarını tek yerden aç." })), h("div", { class: "filedesk-actions" }, up, refresh, open)), crumbs, locationInfo, adjustableSplit("files", "filedesk-grid", h("section", { class: "filedesk-card", ariaLabel: "Klasör içeriği" }, h("div", { class: "filedesk-cardhead" }, current, count), h("div", { class: "filedesk-search" }, filter), list), viewer, 0.36));
-    view.replaceChildren(desk);
+    target.replaceChildren(desk);
     let entries = [];
     let timer;
     let dirEpoch = 0;
@@ -6352,9 +6841,12 @@ function cfRenderStorage(storage) {
     return out;
 }
 async function renderConfluence() {
+    if (activeScreen !== 'confluence')
+        return;
+    const target = view;
     const area = h("div", { class: "cf-desk" });
     const tabs = subTabs([["search", "Dokümanlar"], ["tree", "Sayfa ağacı"], ["mirror", "Yerel ayna"], ["graph", "Graf & Wiki"]], cfTab, id => { cfTab = id; void renderConfluence(); });
-    root.replaceChildren(h("section", { class: "cf-head" }, h("div", {}, h("h2", { textContent: "Confluence" }), h("p", { class: "muted", textContent: "Dokümanları bul, Markdown aynanı yönet, Jira ve sayfa bağlantılarını keşfet." })), pill("Radar · Manuel", "indeterminate")), tabs, area);
+    target.replaceChildren(h("section", { class: "cf-head" }, h("div", {}, h("h2", { textContent: "Confluence" }), h("p", { class: "muted", textContent: "Dokümanları bul, Markdown aynanı yönet, Jira ve sayfa bağlantılarını keşfet." })), pill("Radar · Manuel", "indeterminate")), tabs, area);
     let busy = false;
     let latest = 0;
     let config = { mirror_configured: false, mirror_dir: "", allow_push: false };

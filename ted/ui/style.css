@@ -607,10 +607,91 @@ details.adv[open] > summary { margin-bottom: 8px; }
 .cf-d{white-space:pre-wrap;overflow-wrap:anywhere;padding:0 6px}
 .cf-d.add{background:rgba(46,160,67,.18)}.cf-d.del{background:rgba(248,81,73,.18)}
 
-/* Output is a separate, read-only bottom panel; the native terminal stays intact. */
-#output-panel:not([hidden]) {position:fixed;bottom:0;left:0;right:0;z-index:4;background:var(--bg);border-top:2px solid var(--line);height:min(34vh,360px);min-height:140px;display:flex;flex-direction:column;box-shadow:0 -3px 12px #0002}
-body:has(#output-panel:not([hidden])) main {padding-bottom:calc(min(34vh,360px) + 16px)}
-.output-toolbar{display:flex;align-items:center;gap:8px;padding:5px 12px;flex-wrap:wrap;background:var(--soft);border-bottom:1px solid var(--line)}
-.output-toolbar .grow{flex:1}.output-toolbar label{display:flex;align-items:center;gap:4px}.output-summary{padding:5px 12px;display:flex;gap:12px;flex-wrap:wrap;border-bottom:1px solid var(--line);font-size:12px}
-.output-rows{overflow:auto;flex:1;padding:4px 12px;font:12px/1.6 ui-monospace,monospace}.output-line{display:grid;grid-template-columns:75px 90px minmax(105px,auto) minmax(0,1fr);gap:8px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}.output-success strong{color:var(--ok)}.output-running strong,.output-waiting strong{color:var(--warn)}.output-error strong{color:var(--bad)}
-@media(max-width:650px){.output-line{grid-template-columns:65px 75px 1fr}.output-line>span:last-child{grid-column:1/-1}.output-summary{gap:4px}}
+/* Desktop workspace: compact native CSS grid, no extra framework or animation.
+   Dashboard remains the unprivileged webview; terminal stays native and separate. */
+html,body{height:100%;min-width:0}
+body{display:flex;flex-direction:column;overflow:hidden}
+body>header{position:static;flex:none;gap:10px;padding:6px 12px;background:var(--soft)}
+#command-toggle{display:flex;align-items:center;gap:6px;margin-left:auto;min-width:0;max-width:440px;text-align:left;background:var(--bg);color:var(--muted)}
+#command-toggle span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#command-toggle kbd{font-size:11px;white-space:nowrap;padding:1px 4px;border:1px solid var(--line);border-radius:4px}
+#status{max-width:40%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#workspace{display:grid;grid-template-columns:164px minmax(0,1fr);flex:1;min-height:0;min-width:0}
+#sidebar{background:var(--soft);border-right:1px solid var(--line);padding:8px;overflow:auto;min-height:0}
+#sidebar nav{display:grid;gap:2px}
+#sidebar .tab{border:0;border-radius:var(--r-ctl);font-size:13px;display:flex;align-items:center;gap:8px;text-align:left;padding:7px 9px;white-space:nowrap}
+#sidebar .tab:hover{background:var(--bg)}
+#sidebar .tab.active{color:var(--accent);background:color-mix(in srgb,var(--accent) 10%,var(--bg))}
+#sidebar .tab span{width:15px;text-align:center}
+#work-area{display:flex;flex-direction:column;min-height:0;min-width:0;overflow:hidden}
+#workspace-nav{flex:none;padding:6px 10px}
+#view{flex:1;min-height:0;min-width:0;overflow:auto;padding:10px 12px;overscroll-behavior:contain}
+#view .panel{top:0}
+#issue-tabs{display:flex;flex:none;overflow:auto;gap:2px;background:var(--soft);border-bottom:1px solid var(--line);padding:0 6px}
+#issue-tabs[hidden]{display:none}
+.issue-tab{display:flex;flex:none;align-items:center;border-right:1px solid var(--line);border-top:2px solid transparent}
+.issue-tab.active{background:var(--bg);border-top-color:var(--accent)}
+.issue-tab button{border:0;background:none;border-radius:0;padding:5px 8px;font-size:12px}
+.issue-tab.active button:first-child{font-weight:600;color:var(--accent)}
+.issue-tab button:last-child{color:var(--muted);padding-inline:6px}
+.adjustable-shell.no-selection>.adjustable-split{grid-template-columns:minmax(0,1fr)}
+.adjustable-shell.no-selection>.adjustable-split>.split-detail-pane,.adjustable-shell.no-selection>.adjustable-split>.split-handle,.adjustable-shell.no-selection>.split-tools{display:none}
+#view .list>.row{padding-block:6px;gap:4px 8px}
+.issue-section-tabs{display:flex;gap:2px;flex-wrap:wrap;border-bottom:1px solid var(--line);margin:8px 0}
+.issue-section-tabs button{background:none;border:0;border-radius:0;border-bottom:2px solid transparent;padding:7px 10px}
+.issue-section-tabs button[aria-selected=true]{border-color:var(--accent);color:var(--accent);font-weight:600}
+.issue-section[hidden]{display:none}
+#command-palette{width:min(560px,calc(100% - 24px));max-height:70vh;overflow:auto;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:var(--r-card);padding:12px}
+#command-palette::backdrop{background:#0005}
+#command-query{flex:1;min-width:0}
+#command-results{display:grid;gap:3px}
+#command-results button{text-align:left;background:var(--bg);border:0;overflow-wrap:anywhere}
+#command-results button:hover,#command-results button:focus-visible{background:var(--soft)}
+/* Utility dock shares one resizable space; hidden panels keep their input
+   state but Output polling stops. Native terminal retains its own PTY/webview. */
+#utility-dock{flex:none;display:flex;flex-direction:column;min-width:0;background:var(--bg);border-top:1px solid var(--line)}
+#utility-dock.utility-open{height:min(var(--utility-height),70%);min-height:110px}
+#utility-dock.utility-maximized{height:100%;min-height:0}
+#utility-resize{flex:none;height:5px;background:var(--line);cursor:row-resize;touch-action:none}
+#utility-resize:hover,#utility-resize:focus-visible{background:var(--accent)}
+.utility-toolbar{display:flex;align-items:center;gap:2px;background:var(--soft);padding:0 8px;flex:none;border-bottom:1px solid var(--line)}
+.utility-toolbar .grow{flex:1}
+.utility-toolbar button{border:0;border-bottom:2px solid transparent;border-radius:0;background:none;padding:5px 9px;font-size:12px}
+.utility-toolbar button.active{border-bottom-color:var(--accent);color:var(--accent);font-weight:600}
+#output-panel:not([hidden]),#trace-panel:not([hidden]){display:flex;flex-direction:column;flex:1;min-height:0;overflow:auto}
+.output-toolbar{display:flex;align-items:center;gap:8px;padding:5px 10px;flex-wrap:wrap;background:var(--bg);border-bottom:1px solid var(--line)}
+.output-toolbar .grow{flex:1}.output-toolbar label{display:flex;align-items:center;gap:4px}.output-summary{padding:5px 10px;display:flex;gap:12px;flex-wrap:wrap;border-bottom:1px solid var(--line);font-size:12px}
+.output-rows{overflow:auto;flex:1;padding:4px 10px;font:12px/1.6 ui-monospace,monospace}.output-line{display:grid;grid-template-columns:75px 90px minmax(105px,auto) minmax(0,1fr);gap:8px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}.output-success strong{color:var(--ok)}.output-running strong,.output-waiting strong{color:var(--warn)}.output-error strong{color:var(--bad)}
+#trace-panel{padding:8px 10px;min-width:0}
+#trace-panel .bar{gap:5px;margin-bottom:6px}
+#trace-panel .bar .grow{min-width:100px}
+.trace-split{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px;min-height:140px;flex:1}
+.trace-split>.lanes,.trace-split>.tdet{min-height:0;max-height:none;min-width:0;overflow:auto;position:static}
+.trace-split .ev{grid-template-columns:78px minmax(60px,100px) minmax(0,1fr);gap:4px}
+#trace-panel>p{margin:4px 0}
+@media(max-width:900px){#workspace{grid-template-columns:138px minmax(0,1fr)}#sidebar .tab{padding:6px 5px;font-size:12px}}
+@media(max-width:650px){#workspace{display:flex;flex-direction:column}#sidebar{flex:none;border-right:0;border-bottom:1px solid var(--line);padding:3px;overflow-x:auto}#sidebar nav{display:flex;gap:3px}#sidebar .tab{flex:none}#work-area{flex:1}#view{padding:8px}#command-toggle{max-width:45%}#command-toggle kbd{display:none}#command-toggle span{font-size:11px}.output-line{grid-template-columns:65px 75px 1fr}.output-line>span:last-child{grid-column:1/-1}.output-summary{gap:4px}.trace-split{display:block;min-height:0;overflow:auto}.trace-split>.lanes{max-height:220px}.trace-split>.tdet{margin-top:8px}}
+.issue-work-summary{margin:4px 0 10px;min-width:0}
+.issue-summary-line{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--muted);padding:5px 0}
+.issue-package-table{table-layout:fixed;font-size:12px}
+.issue-package-table th,.issue-package-table td{overflow-wrap:anywhere}
+.issue-list-pane{min-width:0}
+.issue-list-heading{display:flex;gap:8px;align-items:center;margin:0 0 8px}
+.issue-list-heading h2{font-size:16px;margin:0}
+.issue-list-heading>button{margin-left:auto;font-size:12px;padding:3px 8px}
+.issue-list-filter{gap:5px;margin:0 0 4px}
+.issue-list-filter input{min-width:100px;flex:1}
+.issue-list-filter select{max-width:100%;font-size:12px}
+.issue-list-status{font-size:11px;display:flex;gap:5px;align-items:center;flex-wrap:wrap;margin-bottom:5px}
+#view .issue-list-pane .row{display:flex;flex-wrap:wrap;gap:4px 7px;padding:8px 10px}
+.issue-list-pane .row .summary{order:4;flex-basis:100%;font-weight:550}
+.issue-list-pane .row .sub{order:5;flex-basis:100%}
+.issue-list-pane .row .pill{margin-left:auto}
+.issue-list-pane .row.selected{border-left:3px solid var(--accent);background:color-mix(in srgb,var(--accent) 6%,var(--bg))}
+.issue-detail-head{display:flex;gap:8px;justify-content:space-between;align-items:flex-start;flex-wrap:wrap}
+.issue-detail-head h2{font-size:20px;margin:4px 0}
+.issue-header-actions{display:flex;gap:5px;align-items:center;flex-wrap:wrap}
+.issue-header-actions button{font-size:12px}
+.issue-next-action{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:8px 10px;background:var(--soft);border:1px solid var(--line);border-radius:var(--r-ctl);font-size:12px}
+.issue-summary-line button{margin-left:auto;padding:3px 8px;font-size:12px}
+@media(max-width:650px){.issue-detail-head h2{font-size:17px}}

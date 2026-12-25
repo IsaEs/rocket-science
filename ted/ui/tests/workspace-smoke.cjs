@@ -80,9 +80,12 @@ const fs = require("node:fs"), path = require("node:path");
   await page.getByText("1/3",{exact:true}).waitFor();
   if(process.env.TED_SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.TED_SCREENSHOT_DIR,"TED-Gunum.png"),fullPage:true});
   await page.getByRole("button",{name:"İşi aç",exact:true}).click();
+  await page.getByRole("tab",{name:"Oturumlar",exact:true}).click();
   await page.getByRole("heading",{name:"Claude ve Copilot oturumları",exact:true}).waitFor();
   // Even though remote Jira detail fails, the local session is usable.
+  await page.getByRole("tab",{name:"Özet",exact:true}).click();
   await page.getByText("Jira unavailable",{exact:false}).waitFor();
+  await page.getByRole("tab",{name:"Oturumlar",exact:true}).click();
   await page.getByRole("button",{name:"Devam et",exact:true}).click();
   await page.getByText("claude --resume "+uuid,{exact:true}).waitFor();
   if(process.env.TED_SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.TED_SCREENSHOT_DIR,"TED-Claude-Oturumlari.png"),fullPage:true});

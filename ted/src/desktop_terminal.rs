@@ -441,6 +441,7 @@ impl TerminalHost {
 #[derive(Debug, PartialEq, Eq)]
 pub enum SelectionRequest {
     Show,
+    Hide,
     Jira { key: String, id: String },
     Review { id: String },
 }
@@ -461,6 +462,9 @@ pub fn selection_url(url: &Url, port: u16) -> Option<SelectionRequest> {
     }
     let mut pairs = url.query_pairs();
     let (k, key) = pairs.next()?;
+    if k == "panel" && key == "hide" && pairs.next().is_none() {
+        return Some(SelectionRequest::Hide);
+    }
     if k == "review" {
         if key.is_empty()
             || key.len() > 160
@@ -563,8 +567,33 @@ pub fn open(
     host: &TerminalHost,
     selection: SelectionRequest,
 ) -> Result<()> {
+    // The dashboard can park the dock while displaying Trace/Output. This
+    // only changes bounds: it cannot close, start or write to any PTY.
+    if selection == SelectionRequest::Hide {
+        {
+            let mut inner = host
+                .inner
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Terminal kilidi"))?;
+            if inner.dock.detached || inner.dock.transitioning {
+                return Ok(());
+            }
+            inner.dock.visible = false;
+            inner.dock.collapsed = false;
+            inner.dock.maximized = false;
+        }
+        let app2 = app.clone();
+        let host2 = host.clone();
+        app.run_on_main_thread(move || {
+            if let Err(e) = layout(&app2, &host2) {
+                eprintln!("TED terminal: {e}");
+            }
+        })?;
+        return Ok(());
+    }
     let result = match selection {
         SelectionRequest::Show => None,
+        SelectionRequest::Hide => unreachable!("handled above"),
         SelectionRequest::Jira { key, id } => Some(host.select(&key, &id)),
         SelectionRequest::Review { id } => Some(host.select_review(&id)),
     };
@@ -653,6 +682,10 @@ fn move_dock(app: &tauri::AppHandle, host: &TerminalHost, detach: bool) -> Resul
     } else {
         secondary.hide()?;
         crate::desktop::show(app, &host.desktop_hidden);
+        // Notify only about native layout. The dashboard still has no PTY IPC.
+        if let Some(main) = app.get_webview(MAIN) {
+            let _ = main.eval("window.dispatchEvent(new Event('ted:native-terminal-docked'))");
+        }
     }
     terminal.set_focus()?;
     Ok(())
@@ -1103,7 +1136,16 @@ mod tests {
                 id: "20261223-082100-svc-7".into()
             })
         );
+        assert_eq!(
+            selection_url(
+                &Url::parse("http://127.0.0.1:7878/__ted_terminal?panel=hide").unwrap(),
+                7878
+            ),
+            Some(SelectionRequest::Hide)
+        );
         for url in [
+            "http://127.0.0.1:7878/__ted_terminal?panel=hide&key=DEMO-1",
+            "http://127.0.0.1:7878/__ted_terminal?panel=close",
             "http://localhost:7878/__ted_terminal?key=DEMO-1&id=s31",
             "http://127.0.0.1:7878/__ted_terminal?key=DEMO-1&id=s31&x=y",
             "http://127.0.0.1:7878/__ted_terminal?key=DEMO-1&id=s31#x",
