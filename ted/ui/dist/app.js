@@ -1091,6 +1091,8 @@ class ProjectExplorer {
         this.editorPane = h("div");
         this.tabs = h("div");
         this.status = h("div");
+        this.identity = h("div");
+        this.editorAction = h("div");
         window.addEventListener("beforeunload", e => {
             if ([...this.buffers.values()].some(b => b.draft !== b.base)) {
                 e.preventDefault();
@@ -1124,9 +1126,16 @@ class ProjectExplorer {
         this.editorPane = h("div", { class: "project-editor-pane" });
         this.tabs = h("div", { class: "project-file-tabs", ariaLabel: "Açık proje dosyaları" });
         this.status = h("div", { class: "project-message", role: "status" });
-        const left = h("section", { class: "project-explorer" }, this.treePane);
-        const right = h("section", { class: "project-detail" }, this.tabs, this.editorPane);
-        target.replaceChildren(this.header, this.status, adjustableSplit("project", "split", left, right, 0.25));
+        this.identity = h("div", { class: "project-identity" });
+        this.editorAction = h("div", { class: "project-editor-action" });
+        const tabbar = h("div", { class: "project-editor-tabbar" }, this.tabs, this.editorAction);
+        const left = h("section", { class: "project-explorer" }, this.header, this.treePane);
+        const right = h("section", { class: "project-detail" }, tabbar, this.editorPane);
+        const split = adjustableSplit("project", "split", left, right, 0.24);
+        const tools = split.querySelector(".split-tools");
+        if (tools)
+            tabbar.append(tools);
+        target.replaceChildren(h("div", { class: "project-workbench" }, split, h("div", { class: "project-statusbar" }, this.identity, this.status)));
         this.drawHeader();
         this.drawTree();
         this.renderEmpty();
@@ -1134,25 +1143,37 @@ class ProjectExplorer {
             void this.loadTrees();
     }
     drawHeader() {
-        const input = h("input", { type: "text", value: this.key, placeholder: "Jira anahtarı", ariaLabel: "Proje Jira anahtarı" });
-        const pick = h("button", { type: "button", textContent: "İşi aç" });
-        const selectIssue = () => {
-            const key = input.value.trim().toUpperCase();
-            if (!/^[A-Z][A-Z0-9]*-\d+$/.test(key)) {
-                this.message("Geçerli Jira anahtarı girin.", true);
-                return;
-            }
-            if (this.target) {
-                this.onIssue(key);
-                this.mount(this.target, key);
-            }
-        };
-        pick.addEventListener("click", selectIssue);
-        input.addEventListener("keydown", e => { if (e.key === "Enter")
-            selectIssue(); });
-        const reload = h("button", { type: "button", textContent: "Yenile", disabled: !this.key });
+        const pick = h("button", { type: "button", class: "project-icon", textContent: "+", ariaLabel: "Jira işi seç", title: "Jira işi seç" });
+        pick.addEventListener("click", () => {
+            const dialog = h("dialog", { class: "project-issue-dialog", ariaLabel: "Jira işi seç" });
+            const input = h("input", { type: "search", value: this.key, placeholder: "Jira anahtarı", ariaLabel: "Proje Jira anahtarı" });
+            const open = h("button", { type: "button", class: "primary", textContent: "İşi aç" });
+            const close = h("button", { type: "button", textContent: "İptal" });
+            const selectIssue = () => {
+                const key = input.value.trim().toUpperCase();
+                if (!/^[A-Z][A-Z0-9]*-\d+$/.test(key)) {
+                    this.message("Geçerli Jira anahtarı girin.", true);
+                    return;
+                }
+                dialog.close();
+                if (this.target) {
+                    this.onIssue(key);
+                    this.mount(this.target, key);
+                }
+            };
+            open.addEventListener("click", selectIssue);
+            close.addEventListener("click", () => dialog.close());
+            input.addEventListener("keydown", e => { if (e.key === "Enter")
+                selectIssue(); });
+            dialog.addEventListener("close", () => dialog.remove(), { once: true });
+            dialog.append(h("h3", { textContent: "Jira işi seç" }), h("div", { class: "bar" }, input, open, close));
+            document.body.append(dialog);
+            dialog.showModal();
+            input.focus();
+        });
+        const reload = h("button", { type: "button", class: "project-icon", textContent: "⟳", ariaLabel: "Yenile", title: "Worktree ve dosyaları yenile", disabled: !this.key });
         reload.addEventListener("click", () => void this.loadTrees());
-        const editor = h("button", { type: "button", textContent: "VS Code'da aç", disabled: !this.selected });
+        const editor = h("button", { type: "button", class: "project-editor-open", textContent: "↗ VS Code", ariaLabel: "VS Code'da aç", title: "Seçili worktree'yi VS Code'da aç", disabled: !this.selected });
         editor.addEventListener("click", async () => {
             const tree = this.selected;
             if (!tree)
@@ -1165,21 +1186,32 @@ class ProjectExplorer {
                 this.message(String(e), true);
             }
         });
+        this.editorAction.replaceChildren(editor);
+        this.header.replaceChildren(h("div", { class: "project-title" }, h("strong", { textContent: "EXPLORER" }), h("span", { class: "grow" }), pick, reload));
+        const select = h("select", { ariaLabel: "Worktree seç", disabled: !this.data?.trees.length }, h("option", { value: "", textContent: this.key ? "Worktree seç…" : "Jira işi seç…" }), ...(this.data?.trees ?? []).map(t => h("option", { value: t.id, textContent: t.service + " · " + t.profile })));
+        select.value = this.selected?.id ?? "";
+        select.addEventListener("change", () => {
+            const tree = this.data?.trees.find(t => t.id === select.value);
+            if (tree)
+                void this.selectTree(tree);
+        });
+        this.header.append(h("div", { class: "project-worktree" }, select));
+        this.drawIdentity();
+    }
+    drawIdentity() {
         const dirty = [...this.buffers.values()].filter(b => b.draft !== b.base).length;
-        this.header.replaceChildren(h("div", { class: "project-title" }, h("h2", { textContent: "Proje çalışma alanı" }), this.key ? pill(this.key) : null, dirty ? h("span", { class: "muted small", textContent: dirty + " kaydedilmemiş dosya (bellekte)" }) : null), h("div", { class: "bar" }, input, pick, reload, h("span", { class: "grow" }), editor));
-        if (this.data?.trees.length) {
-            const select = h("select", { ariaLabel: "Worktree seç" }, h("option", { value: "", textContent: "Worktree seç…" }), ...this.data.trees.map(t => h("option", { value: t.id, textContent: t.profile + " · " + t.service })));
-            select.value = this.selected?.id ?? "";
-            select.addEventListener("change", () => {
-                const tree = this.data?.trees.find(t => t.id === select.value);
-                if (tree)
-                    void this.selectTree(tree);
-            });
-            this.header.append(h("div", { class: "project-worktree" }, select, this.selected ? h("div", { class: "project-identity" }, h("b", { textContent: this.selected.branch }), h("code", { textContent: this.selected.head.slice(0, 12) }), h("span", { class: "path", title: this.selected.path, textContent: this.selected.path })) : h("span", { class: "muted", textContent: "İşe ait worktree'yi seçin." })));
-        }
+        const active = this.selected ? this.buffers.get(this.bufferId(this.selected.id, this.activeFile)) : null;
+        this.identity.replaceChildren(...compact([
+            this.selected ? h("span", { title: this.selected.path, textContent: "⑂ " + this.selected.branch }) : h("span", { textContent: this.key || "İş seçilmedi" }),
+            this.selected ? h("code", { title: this.selected.head, textContent: this.selected.head.slice(0, 10) }) : null,
+            this.selected ? h("span", { class: "project-status-repo", title: this.selected.path, textContent: this.selected.service + " · " + this.selected.profile }) : null,
+            active ? h("span", { textContent: "UTF-8 · " + active.source.line_ending.toUpperCase() }) : null,
+            dirty ? h("span", { class: "project-status-dirty", textContent: "● " + dirty + " kaydedilmemiş" }) : null
+        ]));
     }
     message(text, error = false) {
         this.status.textContent = text;
+        this.status.title = text;
         this.status.classList.toggle("error", error);
     }
     async loadTrees() {
@@ -1370,6 +1402,7 @@ class ProjectExplorer {
             this.lastFiles.set(tree.id, path);
             this.activeFile = path;
             this.drawTabs();
+            this.drawIdentity();
             this.editor?.destroy();
             this.editor = null;
             this.renderEditor(buffer, gen, epoch);
@@ -1393,7 +1426,8 @@ class ProjectExplorer {
         save.addEventListener("click", doSave);
         reload.addEventListener("click", () => { if (!buffer.busy)
             void this.openFile(buffer.path, true); });
-        this.editorPane.replaceChildren(h("div", { class: "bar project-editor-header" }, h("strong", { class: "mono", textContent: buffer.path }), state, h("span", { class: "grow" }), reload, save), h("p", { class: "muted small", textContent: "UTF-8 · " + buffer.source.line_ending.toUpperCase() + " · Commit/push yok. Aynı dosyayı ajan değiştiriyorsa önce durdurun." }), host);
+        this.editorPane.replaceChildren(h("div", { class: "bar project-editor-header" }, h("strong", { class: "mono", textContent: buffer.path }), state, h("span", { class: "grow" }), reload, save), host);
+        save.title = "Yalnız disk dosyasını kaydet; commit/push yok. Aynı dosyayı ajan düzenliyorsa önce durdurun.";
         this.message("");
         void loadProjectEditor().then(module => {
             if (!this.valid(gen) || epoch !== this.editorEpoch)
@@ -1483,6 +1517,7 @@ class ProjectExplorer {
             this.syncEditorState = null;
             this.activeFile = "";
             this.drawTabs();
+            this.drawIdentity();
             const open = h("button", { type: "button", textContent: "Dosyayı aç", disabled: this.inspection?.changes.some(c => c.path === path && c.status.includes("D")) ?? false });
             open.addEventListener("click", () => void this.openFile(path));
             // Plain text nodes, never HTML from repository data. Git diff is bounded.

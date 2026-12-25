@@ -10,7 +10,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   const repo={id:tree,profile:key,service:"booking",path:"C:/work/.worktrees/DEMO-12/booking",branch:"feature/DEMO-12",head:"1".repeat(40)};
   const repo2={...repo,id:tree2,service:"payment",path:"C:/work/.worktrees/DEMO-12/payment"};
   const issue={key,summary:"Fixture story",status:"Open",status_category:"new",issue_type:"Story",priority:"",updated:"",children:[]};
-  let text="class Demo {\r\n  int value = 1;\r\n}\r\n",rev="1".repeat(64),conflict=false;
+  let text="package demo.booking;\r\n\r\npublic class Demo {\r\n  int value = 1;\r\n\r\n  public boolean validate(String reference) {\r\n    if (reference == null || reference.isBlank()) {\r\n      return false;\r\n    }\r\n    return reference.length() >= 6;\r\n  }\r\n\r\n  public String format(String reference) {\r\n    return reference.trim().toUpperCase();\r\n  }\r\n}\r\n",rev="1".repeat(64),conflict=false;
   const filePath="src/Demo.java";
   const read=()=>({path:filePath,text,revision:rev,size:text.length,line_ending:"crlf",editable:true,branch:repo.branch,head:repo.head});
   await page.route("**/*",r=>{
@@ -22,6 +22,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
     return r.fulfill({contentType:asset[1],body:fs.readFileSync(path.join(root,asset[0]))});
    }
    const send=(json,status=200)=>r.fulfill({json,status});
+   if(u.pathname==="/api/output")return send({active:[],history:[]});
    if(u.pathname==="/api/status")return send({today:"2026-12-25",backend:"tempo",run_at:"16:50",auto_send:false,notify:false});
    if(u.pathname==="/api/workspace")return send({focus:[],focus_sessions:[],sessions:[],session_count:0,warnings:[],deploy:{enabled:false,fresh:false,checked_at:null,items:[]}});
    if(u.pathname==="/api/issues")return send({tasks:[issue]});
@@ -32,7 +33,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
     if(req.action==="list")return send({trees:req.key===key?[repo,repo2]:[],configured:true,skipped:0});
     assert.equal(req.key,key);
     assert.ok([tree,tree2].includes(req.tree));
-    if(req.action==="inspect")return send({tree:req.tree===tree?repo:repo2,files:[filePath,"README.md"],changes:[{path:filePath,status:" M",old_path:null}],truncated:false});
+    if(req.action==="inspect")return send({tree:req.tree===tree?repo:repo2,files:[filePath,"src/BookingService.java","src/BookingController.java","src/ReservationValidator.java","src/BookingRepository.java","src/config/BookingConfig.java","src/test/BookingServiceTest.java","pom.xml","README.md",".gitignore"],changes:[{path:filePath,status:" M",old_path:null}],truncated:false});
     if(req.action==="diff")return send({path:req.path,text:"+class Demo {}\n-old\n",kind:"tracked"});
     if(req.action==="read"){assert.equal(req.path,filePath);return send(read());}
     if(req.action==="save"){
@@ -56,6 +57,18 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   await page.getByRole("button",{name:"Dosyayı aç: "+filePath,exact:true}).click();
   const editor=page.locator(".cm-content");
   await editor.waitFor();
+  assert.equal(await page.getByLabel("Proje Jira anahtarı").count(),0,"Jira lookup is not a permanent form");
+  const geometry=()=>page.evaluate(()=>{
+    const rect=s=>document.querySelector(s).getBoundingClientRect();
+    const area=rect("#view"),editor=rect(".project-editor-host"),status=rect(".project-statusbar");
+    return {h:editor.height,max:area.height,bottom:editor.bottom,viewBottom:area.bottom,statusTop:status.top};
+  });
+  const full=await geometry();
+  assert.ok(full.h>full.max*0.65&&full.bottom<=full.statusTop+2&&full.bottom<=full.viewBottom,"editor fills IDE surface without clipping");
+  await button("Output").click();
+  const docked=await geometry();
+  assert.ok(docked.h<full.h&&docked.bottom<=docked.statusTop+2&&docked.bottom<=docked.viewBottom,"editor resizes when shared Output opens");
+  await button("Alt paneli küçült").click();
   assert.ok(await editor.innerText().then(v=>v.includes("int value")));
   assert.equal(calls.filter(c=>c.action==="editor-asset").length,1);
   assert.equal(await page.evaluate(()=>Array.from(document.querySelectorAll("style")).some(style=>style.nonce==="fixture123")||document.adoptedStyleSheets.length>0),true,"CodeMirror uses CSP nonce");

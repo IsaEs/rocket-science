@@ -62,3 +62,10 @@ draft for manual reconciliation. No stage/commit/push/reset/delete/create or
 shell operations are offered. Actual worktree directory access uses
 capability-relative, no-follow file operations (including Windows); CodeMirror
 is only a UI component and never accesses the filesystem.
+
+The approved compact editor layout uses the full work-area height. Issue
+navigation remains in the shared Jira tabs, a single worktree selector lives
+in Explorer, and the manual issue picker is opened only on demand. The editor
+and file tree scroll independently; Output/Trace reduce the available height
+rather than covering the editor. Repository branch, HEAD, encoding, line
+ending, unsaved indicator and operation status appear in the thin bottom bar.

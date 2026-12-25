@@ -696,41 +696,73 @@ body>header{position:static;flex:none;gap:10px;padding:6px 12px;background:var(-
 .issue-summary-line button{margin-left:auto;padding:3px 8px;font-size:12px}
 @media(max-width:650px){.issue-detail-head h2{font-size:17px}}
 
-/* Project workbench: one compact Explorer, one bounded editor, no polling. */
-.project-header{min-width:0;margin-bottom:8px}
-.project-title{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px}
-.project-title h2{font-size:18px;margin:0}
-.project-header .bar{margin-bottom:6px}
-.project-header input{min-width:120px;width:180px;max-width:100%}
-.project-worktree{display:flex;align-items:center;flex-wrap:wrap;gap:8px;border:1px solid var(--line);border-radius:6px;padding:6px 8px}
-.project-worktree select{max-width:100%;min-width:0}
-.project-identity{display:flex;align-items:center;gap:8px;min-width:0;flex:1;flex-wrap:wrap;font-size:12px}
-.project-identity .path{flex:1;min-width:100px}
-.project-message{font-size:12px;margin:4px 0;color:var(--muted);overflow-wrap:anywhere}
-.project-message.error{color:var(--bad)}
-.project-explorer,.project-detail{min-width:0;border:1px solid var(--line);border-radius:6px;overflow:hidden}
-.project-list-toolbar{display:flex;padding:6px;gap:4px;flex-wrap:wrap;background:var(--soft);border-bottom:1px solid var(--line)}
-.project-tree-pane>input{margin:6px;width:calc(100% - 12px)}
-.project-file-list{max-height:58vh;min-height:120px;overflow:auto;padding:4px}
-.project-file{width:100%;display:flex;align-items:center;gap:6px;text-align:left;padding:5px 6px;background:none;border:0;font-size:12px;min-width:0;border-radius:4px}
-.project-file:hover,.project-file.active{background:var(--soft);color:var(--accent)}
+/* Project workspace uses the available desktop surface, like an IDE.
+   The top-level navigation and shared utility dock remain unchanged. */
+#view:has(.project-workbench){padding:0;display:flex;flex-direction:column;overflow:hidden}
+.screen-view:has(.project-workbench){display:flex;flex-direction:column;flex:1;min-height:0;min-width:0}
+.project-workbench{flex:1;display:flex;flex-direction:column;min-height:0;min-width:0}
+.project-workbench>.adjustable-shell{flex:1;min-height:0;display:flex;flex-direction:column}
+.project-workbench .adjustable-split{flex:1;min-height:0;align-items:stretch;grid-template-columns:minmax(0,var(--split-left,.24fr)) 5px minmax(0,var(--split-right,.76fr));gap:0}
+.project-workbench .split-handle{height:100%;min-height:0;background:var(--line);border-radius:0}
+.project-workbench .split-handle::before,.project-workbench .split-handle::after{display:none}
+.project-workbench .adjustable-shell.detail-focused>.adjustable-split{grid-template-columns:minmax(0,1fr)}
+.project-explorer,.project-detail{display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden}
+.project-explorer{background:var(--soft);border:0}
+.project-header{min-width:0;padding:5px 8px 4px;flex:none}
+.project-title{display:flex;align-items:center;gap:2px;font-size:11px;letter-spacing:.06em;color:var(--muted)}
+.project-title .grow{flex:1}
+.project-icon{border:0;background:none;font-size:16px;padding:3px 7px;min-width:25px;color:var(--muted)}
+.project-icon:hover{background:var(--bg);color:var(--accent)}
+.project-worktree{padding-top:4px}
+.project-worktree select{width:100%;min-width:0;max-width:100%;border:1px solid var(--line);border-radius:5px;background:var(--bg);padding:5px 7px;font-size:12px;font-weight:600}
+.project-tree-pane{display:flex;flex-direction:column;min-height:0;flex:1}
+.project-list-toolbar{display:flex;padding:0 8px;gap:8px;border-bottom:1px solid var(--line);flex:none}
+.project-list-toolbar button{background:none;border:0;border-bottom:2px solid transparent;border-radius:0;font-size:12px;padding:6px 4px;color:var(--muted)}
+.project-list-toolbar button.on{background:none;color:var(--accent);border-bottom-color:var(--accent);font-weight:600}
+.project-tree-pane>input{flex:none;margin:7px 8px;width:calc(100% - 16px);font-size:12px;background:var(--bg)}
+.project-file-list{flex:1;min-height:0;max-height:none;overflow:auto;padding:2px 5px}
+.project-file{width:100%;display:flex;align-items:center;gap:6px;text-align:left;padding:5px 7px;background:none;border:0;font-size:12px;min-width:0;border-radius:4px}
+.project-file:hover,.project-file.active{background:color-mix(in srgb,var(--accent) 8%,var(--soft));color:var(--accent)}
 .project-filename{min-width:0;overflow-wrap:anywhere;flex:1}
 .project-change{font-size:10px;color:var(--warn);white-space:nowrap}
 .project-folder summary{padding:5px 6px;font-size:12px;font-weight:600;overflow-wrap:anywhere}
 .project-folder-children{border-left:1px solid var(--line);margin-left:10px;padding-left:4px}
-.project-file-tabs{display:flex;overflow:auto;min-height:31px;background:var(--soft);border-bottom:1px solid var(--line)}
+.project-editor-tabbar{display:flex;align-items:center;min-width:0;flex:none;min-height:32px;background:var(--soft);border-bottom:1px solid var(--line)}
+.project-file-tabs{display:flex;overflow:auto;flex:1;min-width:0;min-height:31px}
 .project-file-tab{display:flex;flex:none;align-items:center;border-right:1px solid var(--line);border-top:2px solid transparent}
 .project-file-tab.active{border-top-color:var(--accent);background:var(--bg)}
-.project-file-tab button{border:0;background:none;border-radius:0;font-size:12px;padding:4px 7px}
-.project-file-tab button:last-child{color:var(--muted)}
-.project-editor-pane{padding:8px;min-width:0}
-.project-editor-header{margin-bottom:4px}
-.project-editor-header strong,.project-editor-header b{overflow-wrap:anywhere}
-.project-editor-host{height:clamp(230px,55vh,680px);overflow:hidden;border:1px solid var(--line);border-radius:5px}
+.project-file-tab button{border:0;background:none;border-radius:0;font-size:12px;padding:6px 9px}
+.project-file-tab button:last-child{color:var(--muted);padding-inline:6px}
+.project-editor-action{flex:none}
+.project-editor-open{font-size:11px;background:transparent;border:0;color:var(--muted);padding:5px 8px}
+.project-workbench .split-tools{flex:none;margin:0;padding:0 3px;gap:2px}
+.project-workbench .split-tool{font-size:11px;padding:3px 5px;border:0;background:transparent}
+.project-editor-pane{flex:1;display:flex;flex-direction:column;min-height:0;min-width:0;overflow:hidden;padding:0}
+.project-editor-header{flex:none;margin:0;padding:5px 8px;border-bottom:1px solid var(--line);gap:6px}
+.project-editor-header strong,.project-editor-header b{overflow-wrap:anywhere;font-size:12px}
+.project-editor-header button{font-size:12px;padding:3px 8px}
+.project-editor-host{flex:1;min-height:0;height:auto;overflow:hidden;border:0;border-radius:0}
 .project-fallback{height:100%;resize:none;margin:0;font:13px/1.5 ui-monospace,monospace}
-.project-empty{display:grid;place-content:center;text-align:center;min-height:180px;padding:12px}
+.project-empty{flex:1;display:grid;place-content:center;text-align:center;min-height:0;padding:12px}
 .project-empty h3{margin:0}.project-empty p{max-width:500px}
-.project-diff{padding:4px;max-height:58vh;overflow:auto;white-space:pre;font:12px/1.5 ui-monospace,monospace;border:1px solid var(--line);margin:0}
+.project-diff{flex:1;min-height:0;max-height:none;overflow:auto;white-space:pre;font:12px/1.5 ui-monospace,monospace;margin:0;padding:5px}
 .project-diff-line.added{background:color-mix(in srgb,var(--ok) 12%,var(--bg))}
 .project-diff-line.removed{background:color-mix(in srgb,var(--bad) 12%,var(--bg))}
 .project-diff-line.hunk{color:var(--accent)}
+.project-statusbar{display:flex;gap:10px;align-items:center;flex:none;min-height:25px;padding:3px 8px;background:var(--soft);border-top:1px solid var(--line);font-size:11px;color:var(--muted);min-width:0}
+.project-identity{display:flex;gap:9px;align-items:center;min-width:0;flex-wrap:wrap}
+.project-identity>span{overflow-wrap:anywhere}
+.project-status-dirty{color:var(--warn)}
+.project-status-repo{color:var(--fg)}
+.project-message{font-size:11px;margin:0 0 0 auto;min-width:0;max-width:46%;white-space:normal;overflow-wrap:anywhere;color:var(--muted)}
+.project-message.error{color:var(--bad);font-weight:600}
+.project-issue-dialog{border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg);width:min(460px,calc(100% - 20px));padding:14px}
+.project-issue-dialog h3{margin-top:0}
+.project-issue-dialog input{min-width:0;flex:1}
+.project-issue-dialog::backdrop{background:#0005}
+@container ted-split (max-width:670px){
+  .project-workbench .adjustable-split:not(.difflayout){grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(105px,30%) minmax(0,1fr);gap:0}
+  .project-workbench .adjustable-shell.detail-focused>.adjustable-split{grid-template-rows:minmax(0,1fr)}
+  .project-editor-tabbar .split-tools{display:none}
+}
+@media(max-width:650px){.project-status-repo{display:none}.project-statusbar{gap:4px}.project-message{max-width:50%}.project-editor-header .muted{font-size:11px}}
