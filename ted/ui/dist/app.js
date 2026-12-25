@@ -5931,10 +5931,11 @@ async function renderApprovals() {
     const list = h("div", { class: "approvals" });
     const msg = h("p", { class: "muted small", role: "status" });
     const refresh = h("button", { type: "button", textContent: "Yenile" });
-    view.replaceChildren(h("div", { class: "bar" }, h("h1", { textContent: "Onaylar" }), h("span", { class: "grow" }), refresh), h("p", { class: "muted", textContent: "İş akışlarının hazırladığı ama henüz göndermediği işler. Sen onaylamadan dışarıya hiçbir şey yazılmaz. Yorumları PR ekranında düzenleyebilirsin." }), msg, list);
+    const trigger = h("section", { class: "card", hidden: true });
+    view.replaceChildren(h("div", { class: "bar" }, h("h1", { textContent: "Onaylar" }), h("span", { class: "grow" }), refresh), h("p", { class: "muted", textContent: "İş akışlarının hazırladığı ama henüz göndermediği işler. Sen onaylamadan dışarıya hiçbir şey yazılmaz. Göndermeden önce metni düzenleyebilir, silebilir ya da tümünü reddedebilirsin." }), trigger, msg, list);
     const risk = { low: "düşük", medium: "orta", high: "yüksek" };
     const action = { comment_only: "yalnız yorum", approve: "onaylanabilir", none: "işlem yok" };
-    const statusText = { pending: "Bekliyor", sent: "Gönderildi", rejected: "Reddedildi", failed: "Hata" };
+    const statusText = { pending: "Bekliyor", sending: "Gönderiliyor", sent: "Gönderildi", rejected: "Reddedildi", failed: "Hata" };
     async function draw() {
         refresh.disabled = true;
         try {
@@ -5947,6 +5948,45 @@ async function renderApprovals() {
                 const held = a.status === "pending" && !!a.send_at;
                 const reject = h("button", { type: "button", textContent: held ? "İptal et" : "Reddet", disabled: !open });
                 const out = h("p", { class: "muted small", role: "status" });
+                const edit = h("button", { type: "button", textContent: "Düzenle", disabled: !open });
+                const body = h("div", { class: "approval-body" });
+                const showBody = () => {
+                    body.replaceChildren(...(a.kind === "jira_comment" && a.text ? [h("p", { class: "small", textContent: a.text })] : []), ...drafts.drafts.map((d) => h("p", { class: d.published ? "muted small" : "small" }, pill(d.severity), ` ${d.path ? `${d.path}:${d.line}` : "PR geneli"} · ${d.text}${d.published ? " (gönderildi)" : ""}`)));
+                };
+                showBody();
+                edit.addEventListener("click", () => {
+                    const fields = [];
+                    const jira = h("textarea", { rows: 5, maxLength: 20000, ariaLabel: "Jira yorumu" });
+                    jira.value = a.text ?? "";
+                    const save = h("button", { type: "button", class: "primary", textContent: "Kaydet" });
+                    const cancel = h("button", { type: "button", textContent: "Vazgeç" });
+                    const rows = a.kind === "jira_comment" ? [jira] : drafts.drafts.flatMap((d, index) => {
+                        if (d.published)
+                            return [];
+                        const area = h("textarea", { rows: 3, maxLength: 20000, ariaLabel: `Yorum: ${d.path || "PR geneli"}` });
+                        area.value = d.text;
+                        const del = h("input", { type: "checkbox", ariaLabel: "Bu yorumu sil" });
+                        fields.push({ index, area, del });
+                        return [h("div", { class: "approval-edit" }, h("p", { class: "muted small", textContent: `${d.severity} · ${d.path ? `${d.path}:${d.line}` : "PR geneli"}` }), area, h("label", { class: "small" }, del, " Sil"))];
+                    });
+                    body.replaceChildren(...rows, h("div", { class: "bar" }, save, cancel));
+                    edit.disabled = send.disabled = reject.disabled = true;
+                    cancel.addEventListener("click", () => { showBody(); edit.disabled = send.disabled = reject.disabled = false; out.textContent = ""; });
+                    save.addEventListener("click", async () => {
+                        save.disabled = true;
+                        const payload = a.kind === "jira_comment"
+                            ? { expected: a.snapshot ?? null, text: jira.value }
+                            : { expected: a.snapshot ?? null, drafts: fields.map((f) => f.del.checked ? { index: f.index, delete: true } : { index: f.index, text: f.area.value }) };
+                        try {
+                            await api(`/approvals/${encodeURIComponent(a.id)}/edit`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) });
+                            await draw();
+                        }
+                        catch (e) {
+                            showError(out, e);
+                            save.disabled = false;
+                        }
+                    });
+                });
                 send.addEventListener("click", async () => {
                     const n = drafts.drafts.filter((d) => !d.published).length;
                     const what = a.kind === "jira_comment" ? `Jira'da ${a.issue} issue'suna yorum eklenecek.` : `${n} yorum Bitbucket'ta ${a.project}/${a.repo} #${a.pr} üzerine eklenecek.`;
@@ -5954,7 +5994,7 @@ async function renderApprovals() {
                         return;
                     send.disabled = reject.disabled = true;
                     try {
-                        await api(`/approvals/${encodeURIComponent(a.id)}/approve`, { method: "POST" });
+                        await api(`/approvals/${encodeURIComponent(a.id)}/approve`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ expected: a.snapshot ?? null }) });
                         await draw();
                     }
                     catch (e) {
@@ -5973,7 +6013,7 @@ async function renderApprovals() {
                         send.disabled = reject.disabled = false;
                     }
                 });
-                return h("section", { class: "card" }, h("div", { class: "bar" }, h("strong", { textContent: a.kind === "jira_comment" ? `Jira yorumu · ${a.issue}` : `${a.project}/${a.repo} #${a.pr}` }), pill(statusText[a.status] ?? a.status, a.status === "failed" ? "bad" : a.status === "pending" ? "warn" : ""), pill(`risk: ${risk[a.risk_level] ?? a.risk_level}`), pill(`öneri: ${action[a.suggested_action] ?? a.suggested_action}`), h("span", { class: "grow" }), send, reject), h("p", { textContent: a.summary }), ...(held ? [h("p", { class: "warn", textContent: `Otomatik gönderilecek: ${new Date(a.send_at).toLocaleTimeString("tr-TR", { hour: "2-digit", minute: "2-digit" })}. Göndermek istemiyorsan önce İptal et.` })] : []), ...(a.kind === "jira_comment" && a.text ? [h("p", { class: "small", textContent: a.text })] : []), ...(a.error ? [h("p", { class: "error", textContent: a.error })] : []), ...drafts.drafts.map((d) => h("p", { class: d.published ? "muted small" : "small" }, pill(d.severity), ` ${d.path ? `${d.path}:${d.line}` : "PR geneli"} · ${d.text}${d.published ? " (gönderildi)" : ""}`)), ...(a.jira_reply_draft ? [h("p", { class: "muted small", textContent: `Jira yanıt taslağı ayrı bir onay olarak kuyrukta: ${a.jira_reply_draft}` })] : []), out);
+                return h("section", { class: "card" }, h("div", { class: "bar" }, h("strong", { textContent: a.kind === "jira_comment" ? `Jira yorumu · ${a.issue}` : `${a.project}/${a.repo} #${a.pr}` }), pill(statusText[a.status] ?? a.status, a.status === "failed" ? "bad" : a.status === "pending" ? "warn" : ""), pill(`risk: ${risk[a.risk_level] ?? a.risk_level}`), pill(`öneri: ${action[a.suggested_action] ?? a.suggested_action}`), h("span", { class: "grow" }), ...(open ? [edit, send, reject] : [])), h("p", { textContent: a.summary }), ...(held ? [h("p", { class: "warn", textContent: `Otomatik gönderilecek: ${new Date(a.send_at).toLocaleTimeString("tr-TR", { hour: "2-digit", minute: "2-digit" })}. Göndermek istemiyorsan önce İptal et.` })] : []), ...(a.error ? [h("p", { class: "error", textContent: a.error })] : []), body, ...(a.jira_reply_draft ? [h("p", { class: "muted small", textContent: `Jira yanıt taslağı ayrı bir onay olarak kuyrukta: ${a.jira_reply_draft}` })] : []), out);
             }));
         }
         catch (e) {
@@ -5984,7 +6024,54 @@ async function renderApprovals() {
         }
     }
     refresh.addEventListener("click", () => void draw());
+    await drawTriggers(trigger, draw);
     await draw();
+}
+/// Start buttons for workflows that have a `manual` trigger (the inputs are a JSON object).
+async function drawTriggers(box, after) {
+    try {
+        const t = await api("/workflow/triggers");
+        if (!t.triggers.length && !t.errors.length)
+            return;
+        box.hidden = false;
+        const result = h("p", { class: "muted small", role: "status" });
+        const inputs = h("textarea", { rows: 3, ariaLabel: "Girdiler (JSON)", placeholder: '{"project":"PRJ","repo":"svc","pr":12}' });
+        inputs.value = "{}";
+        box.replaceChildren(h("h2", { textContent: "Elle başlat" }), ...(t.runner ? [] : [h("p", { class: "warn", textContent: "ted.toml içinde [workflows] runner kapalı; açmadan başlatılamaz." })]), ...t.errors.map((e) => h("p", { class: "error small", textContent: e })), h("p", { class: "muted small", textContent: "Girdiler ${event.alan} olarak iş akışına geçer. Aynı girdiyle ikinci kez başlatırsan aynı çalışma tekrar kullanılır." }), inputs, h("div", { class: "bar" }, ...t.triggers.map((x) => {
+            const b = h("button", { type: "button", textContent: `${x.workflow} · ${x.trigger}`, disabled: !t.runner });
+            b.addEventListener("click", async () => {
+                let parsed;
+                try {
+                    parsed = JSON.parse(inputs.value || "{}");
+                }
+                catch {
+                    result.textContent = "Girdiler geçerli bir JSON değil.";
+                    return;
+                }
+                if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+                    result.textContent = "Girdiler bir JSON nesnesi olmalı.";
+                    return;
+                }
+                b.disabled = true;
+                try {
+                    const r = await api("/workflow/trigger", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ trigger: x.trigger, workflow: x.workflow, inputs: parsed }) });
+                    result.textContent = r.runs.map((run) => `${run.workflow}: ${run.already_ran ? "bu girdi için zaten çalışmıştı" : run.status}${run.waiting_on ? ` (${run.waiting_on} bekleniyor)` : ""}`).join(" · ");
+                    await after();
+                }
+                catch (e) {
+                    showError(result, e);
+                }
+                finally {
+                    b.disabled = false;
+                }
+            });
+            return b;
+        })), result);
+    }
+    catch (e) {
+        box.hidden = false;
+        showError(box, e);
+    }
 }
 async function renderFiles() {
     const crumbs = h("nav", { class: "filedesk-crumbs", ariaLabel: "Klasör yolu" });
