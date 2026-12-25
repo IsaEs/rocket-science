@@ -27,8 +27,15 @@ public class Main {
 }
 "#;
 
-const BUILD: &str = "mkdir -p target/classes && javac -d target/classes Main.java && \
+// Same text for sh and cmd: javac creates the -d directory itself.
+const BUILD: &str = "javac -d target/classes Main.java && \
     jar --create --file target/app.jar --main-class Main -C target/classes .";
+
+// A command that outlives the test's stop request, for sh and cmd alike.
+#[cfg(windows)]
+const SLOW_BUILD: &str = "ping -n 31 127.0.0.1 > nul";
+#[cfg(not(windows))]
+const SLOW_BUILD: &str = "sleep 30";
 
 fn git_in(dir: &Path, args: &[&str]) {
     let ok = Command::new("git")
@@ -36,7 +43,7 @@ fn git_in(dir: &Path, args: &[&str]) {
         .arg(dir)
         .args(["-c", "user.email=t@example.com", "-c", "user.name=t"])
         .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
-        .args(["-c", "core.hooksPath=/dev/null"])
+        .args(["-c", "core.hooksPath=pist-no-hooks"])
         .args(args)
         .status()
         .unwrap()
@@ -108,6 +115,11 @@ fn wait_closed(port: u16) {
 fn tag_is_live_and_worktree_is_feature() {
     let missing = |program: &str| Command::new(program).arg("--version").output().is_err();
     if missing("javac") || missing("git") {
+        // CI images ship both; a silent skip there would hide a broken setup.
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI'da JDK ve git bulunmalı"
+        );
         eprintln!("JDK veya git yok, atlandı");
         return;
     }
@@ -171,7 +183,7 @@ fn tag_is_live_and_worktree_is_feature() {
     live(&runner);
     wait_for(&runner, Phase::Running);
     wait_output(&runner, "v1: hazır jar");
-    assert_eq!(output(&runner).matches("> mkdir").count(), 1);
+    assert_eq!(output(&runner).matches("> javac").count(), 1);
 
     // Sürüm seçilmemişse ana klon diskte nasılsa öyle çalışır.
     runner.stop("app");
@@ -262,9 +274,9 @@ fn tag_is_live_and_worktree_is_feature() {
 
     // Build sürerken durdurulursa servis sonradan açılmaz.
     let mut slow = config.clone();
-    slow.services.get_mut("app").unwrap().build = Some("sleep 30".into());
+    slow.services.get_mut("app").unwrap().build = Some(SLOW_BUILD.into());
     runner.start(slow, &state, "PROJ-1", "app").unwrap();
-    wait_output(&runner, "> sleep 30");
+    wait_output(&runner, &format!("> {SLOW_BUILD}"));
     let started = Instant::now();
     runner.stop("app");
     runner.shutdown();
