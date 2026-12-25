@@ -187,15 +187,24 @@ mod common {
         }
     }
 
+    /// A client that stops reading must not hold the single-connection daemon forever.
+    const CLIENT_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+    async fn write_frame_bounded<W, T>(writer: &mut W, value: &T) -> Result<()>
+    where
+        W: AsyncWrite + Unpin,
+        T: Serialize,
+    {
+        tokio::time::timeout(CLIENT_WRITE_TIMEOUT, write_frame(writer, value))
+            .await
+            .map_err(|_| anyhow::anyhow!("IPC istemcisi yazılan veriyi okumadı"))?
+    }
+
     async fn execute_request<S>(stream: &mut S, request: ExecutionRequest) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        write_frame(stream, &ServerResponse::Accepted).await?;
-        let (mut reader, mut writer) = tokio::io::split(stream);
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-        let guard = crate::output::install_sink(std::sync::Arc::new(IpcOutputSink { sender }))?;
-        let mut task = tokio::spawn(async move {
+        drive(stream, async move {
             crate::execute_request(
                 request.args,
                 request.cwd,
@@ -203,39 +212,56 @@ mod common {
                 request.env_overrides,
             )
             .await
-        });
+        })
+        .await
+    }
 
-        let exit_code = loop {
-            tokio::select! {
-                response = receiver.recv() => {
-                    if let Some(response) = response {
-                        write_frame(&mut writer, &response).await?;
-                    }
-                }
-                result = &mut task => {
-                    drop(guard);
-                    while let Ok(response) = receiver.try_recv() {
-                        write_frame(&mut writer, &response).await?;
-                    }
-                    break result.context("CLI execution task panicked")?;
-                }
-                request = read_frame::<_, ClientRequest>(&mut reader) => {
-                    match request? {
-                        ClientRequest::Cancel => {
-                            task.abort();
-                            let _ = task.await;
-                            drop(guard);
-                            while let Ok(response) = receiver.try_recv() {
-                                write_frame(&mut writer, &response).await?;
-                            }
-                            break 130;
+    /// Runs `work` for one client and relays its output. However this returns (done, cancel,
+    /// client gone, write failure, bad message) the work task is stopped and awaited *before*
+    /// the output sink is released: a dropped `JoinHandle` does not cancel a task, and a task
+    /// that outlives its client would keep writing into the next client's sink.
+    async fn drive<S, F>(stream: &mut S, work: F) -> Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+        F: std::future::Future<Output = i32> + Send + 'static,
+    {
+        write_frame_bounded(stream, &ServerResponse::Accepted).await?;
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let guard = crate::output::install_sink(std::sync::Arc::new(IpcOutputSink { sender }))?;
+        let mut task = tokio::spawn(work);
+
+        let outcome: Result<i32> = async {
+            loop {
+                tokio::select! {
+                    response = receiver.recv() => {
+                        if let Some(response) = response {
+                            write_frame_bounded(&mut writer, &response).await?;
                         }
-                        _ => bail!("Çalışan IPC isteği sırasında geçersiz mesaj alındı"),
+                    }
+                    result = &mut task => {
+                        return result.context("CLI execution task panicked");
+                    }
+                    request = read_frame::<_, ClientRequest>(&mut reader) => {
+                        match request? {
+                            ClientRequest::Cancel => return Ok(130),
+                            _ => bail!("Çalışan IPC isteği sırasında geçersiz mesaj alındı"),
+                        }
                     }
                 }
             }
-        };
-        write_frame(&mut writer, &ServerResponse::Exit(exit_code)).await
+        }
+        .await;
+        if !task.is_finished() {
+            task.abort();
+            let _ = task.await;
+        }
+        drop(guard);
+        let exit_code = outcome?;
+        while let Ok(response) = receiver.try_recv() {
+            write_frame_bounded(&mut writer, &response).await?;
+        }
+        write_frame_bounded(&mut writer, &ServerResponse::Exit(exit_code)).await
     }
 
     pub(super) async fn exchange<T: Transport>(request: ClientRequest) -> Result<ServerResponse> {
@@ -615,6 +641,30 @@ mod common {
             );
         }
 
+        #[tokio::test]
+        async fn work_stops_with_its_client_and_cannot_leak_output_to_the_next_one() {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let ran_on = std::sync::Arc::new(AtomicBool::new(false));
+            let flag = ran_on.clone();
+            let (mut server_side, mut client_side) = tokio::io::duplex(1 << 16);
+            // The client reads the accept frame and then goes away without a cancel message.
+            let client = tokio::spawn(async move {
+                let _: ServerResponse = read_frame(&mut client_side).await.unwrap();
+            });
+            let result = drive(&mut server_side, async move {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                flag.store(true, Ordering::SeqCst);
+                let _ = crate::output::stdout(format_args!("late output"));
+                0
+            })
+            .await;
+            client.await.unwrap();
+            assert!(result.is_err(), "a vanished client is an error");
+            // The slow work was stopped before the sink was released, so it never runs on.
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            assert!(!ran_on.load(Ordering::SeqCst), "work outlived its client");
+        }
+
         #[test]
         fn handshake_requires_matching_protocol_and_binary() {
             let hash = [7_u8; 32];
@@ -881,9 +931,7 @@ mod windows {
         GetTokenInformation, TokenElevation, TokenUser, SECURITY_ATTRIBUTES, TOKEN_ELEVATION,
         TOKEN_QUERY, TOKEN_USER,
     };
-    use windows_sys::Win32::Storage::FileSystem::{
-        FlushFileBuffers, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
-    };
+    use windows_sys::Win32::Storage::FileSystem::{SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT};
     use windows_sys::Win32::System::Console::{
         GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
     };
@@ -1149,15 +1197,16 @@ mod windows {
         (ok != 0).then_some(counters.WorkingSetSize as u64)
     }
 
-    /// Blocks until the client has read everything we wrote, so closing the
-    /// handle cannot drop the last frame.
-    async fn flush_pipe(server: &NamedPipeServer) {
-        let raw = server.as_raw_handle() as usize;
-        let flush = tokio::task::spawn_blocking(move || {
-            // SAFETY: the pipe handle outlives this call; the caller awaits it.
-            unsafe { FlushFileBuffers(raw as HANDLE) }
-        });
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), flush).await;
+    /// Waits (bounded) until the client has read everything we wrote and closed its end, so
+    /// closing our handle cannot drop the last frame. The client closes right after the exit
+    /// frame, which shows here as end-of-file. This replaces a blocking `FlushFileBuffers`
+    /// call: a timeout cannot cancel a syscall running on a blocking thread, and the handle
+    /// could be closed (and its number reused) while that call was still in flight.
+    async fn flush_pipe(server: &mut NamedPipeServer) {
+        use tokio::io::AsyncReadExt;
+        let mut byte = [0_u8; 1];
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_secs(5), server.read(&mut byte)).await;
     }
 
     /// Runs `spawn` with this process's standard handles marked non-inheritable.
@@ -1273,7 +1322,7 @@ mod windows {
                 }
                 Err(error) => Err(error),
             };
-            flush_pipe(&connected).await;
+            flush_pipe(&mut connected).await;
             drop(connected);
             match result {
                 Ok(true) => break,
