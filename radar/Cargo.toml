@@ -45,6 +45,7 @@ keyring = { version = "3.6", default-features = false, features = ["sync-secret-
 nix = { version = "0.29", default-features = false, features = ["socket", "user"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Console", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
 keyring = { version = "3.6", default-features = false, features = ["windows-native"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -52,6 +53,7 @@ keyring = { version = "3.6", default-features = false, features = ["apple-native
 
 [dev-dependencies]
 brotli = "9.1"
+tempfile = "3"
 
 [profile.release]
 opt-level = "z"

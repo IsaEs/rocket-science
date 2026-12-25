@@ -46,6 +46,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: pist
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
       - uses: actions/setup-node@v4
         with:
           node-version: 22
