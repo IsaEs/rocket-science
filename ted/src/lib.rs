@@ -31,6 +31,7 @@ pub mod read_cache;
 pub mod release_inventory;
 pub mod release_notes;
 pub mod releases;
+pub mod review_memory;
 pub mod review_task;
 pub mod selfupdate;
 pub mod sessions;

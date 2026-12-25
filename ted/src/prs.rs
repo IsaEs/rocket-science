@@ -615,6 +615,26 @@ impl DraftStore {
         }
     }
 
+    /// Saves drafts after a publish and records what the person sent (see `review_memory`).
+    /// Memory problems never block the save.
+    pub fn save_published(
+        &self,
+        project: &str,
+        repo: &str,
+        id: u64,
+        before: &Drafts,
+        after: &Drafts,
+    ) -> Result<()> {
+        self.save(project, repo, id, after)?;
+        if let Some(state_dir) = self.dir.parent()
+            && let Err(err) = crate::review_memory::Memory::new(state_dir)
+                .record_publish(project, repo, id, before, after)
+        {
+            eprintln!("Review memory not updated: {err:#}");
+        }
+        Ok(())
+    }
+
     pub fn save(&self, project: &str, repo: &str, id: u64, drafts: &Drafts) -> Result<()> {
         std::fs::create_dir_all(&self.dir)?;
         std::fs::write(

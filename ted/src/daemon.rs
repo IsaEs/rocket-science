@@ -1518,9 +1518,10 @@ async fn publish_pr_drafts(
     let result = async {
         let mut drafts = app.drafts.load(&p, &r, id)?;
         let files = prs::diff(&bridge, &p, &r, id).await?;
+        let before = drafts.clone();
         let errors = prs::publish(&bridge, &p, &r, id, &mut drafts, &body.indexes, &files).await?;
         app.cache.invalidate(&format!("prs:{p}/{r}/{id}"));
-        app.drafts.save(&p, &r, id, &drafts)?;
+        app.drafts.save_published(&p, &r, id, &before, &drafts)?;
         Ok::<_, anyhow::Error>(json!({ "drafts": drafts, "errors": errors }))
     }
     .await;

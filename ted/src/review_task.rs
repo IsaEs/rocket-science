@@ -125,12 +125,13 @@ pub fn check_result(
     problems
 }
 
-fn task_text(id: &str, instructions: &str) -> String {
-    let extra = if instructions.trim().is_empty() {
+fn task_text(id: &str, instructions: &str, memory: &str) -> String {
+    let mut extra = if instructions.trim().is_empty() {
         String::new()
     } else {
         format!("\n## Extra instructions\n\n{}\n", instructions.trim())
     };
+    extra.push_str(memory);
     format!(
         "# PR review run {id}\n\n\
          Review the pull request in `input.json` and write review drafts. Do not comment on the PR, \
@@ -581,7 +582,16 @@ impl Store {
         write_atomic(&dir.join("input.json"), &serde_json::to_vec_pretty(&input)?)?;
         write_atomic(
             &dir.join("TASK.md"),
-            task_text(&id, &cfg.review_instructions).as_bytes(),
+            task_text(
+                &id,
+                &cfg.review_instructions,
+                &self
+                    .root
+                    .parent()
+                    .map(|d| crate::review_memory::Memory::new(d).examples_markdown(12))
+                    .unwrap_or_default(),
+            )
+            .as_bytes(),
         )?;
         let state = RunState {
             id,
@@ -655,6 +665,17 @@ impl Store {
                 .collect(),
         };
         drafts.save(&state.project, &state.repo, state.pr, &saved)?;
+        // Keep the agent's own wording: the screen overwrites drafts when they are edited.
+        if let Some(state_dir) = self.root.parent()
+            && let Err(err) = crate::review_memory::Memory::new(state_dir).record_originals(
+                &state.project,
+                &state.repo,
+                state.pr,
+                &saved.drafts,
+            )
+        {
+            eprintln!("Review memory not updated: {err:#}");
+        }
         state.status = RunStatus::Done;
         state.submitted_at = Some(chrono::Local::now().to_rfc3339());
         state.drafts = saved.drafts.len();
@@ -768,7 +789,7 @@ mod tests {
             r#"{"project":"DEMO","repo":"svc","pr":7,"head":"abc","files":[]}"#,
         )
         .unwrap();
-        fs::write(dir.join("TASK.md"), task_text(&id, "")).unwrap();
+        fs::write(dir.join("TASK.md"), task_text(&id, "", "")).unwrap();
         (store, id, dir)
     }
 
