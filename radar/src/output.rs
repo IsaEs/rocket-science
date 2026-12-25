@@ -21,12 +21,12 @@ fn sink_slot() -> &'static Mutex<Option<Arc<dyn OutputSink>>> {
     OUTPUT_SINK.get_or_init(|| Mutex::new(None))
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub struct OutputGuard {
     previous: Option<Arc<dyn OutputSink>>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 impl Drop for OutputGuard {
     fn drop(&mut self) {
         let mut current = sink_slot()
@@ -36,7 +36,7 @@ impl Drop for OutputGuard {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub fn install_sink(sink: Arc<dyn OutputSink>) -> io::Result<OutputGuard> {
     let mut current = sink_slot()
         .lock()
@@ -85,7 +85,7 @@ pub fn stdout(args: fmt::Arguments<'_>) -> io::Result<()> {
     write(OutputStream::Stdout, args)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub fn stderr(args: fmt::Arguments<'_>) -> io::Result<()> {
     write(OutputStream::Stderr, args)
 }

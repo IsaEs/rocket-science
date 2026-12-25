@@ -2,7 +2,7 @@ mod app;
 mod check;
 mod config;
 mod control;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod e2e;
 mod errlog;
 mod form;

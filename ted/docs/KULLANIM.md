@@ -107,8 +107,9 @@ ted workflow run workflows/context.example.toml --config ted.toml \
 
 PowerShell'de komutu tek satırda yazın. `validate` yalnız yapı ve DAG'ı
 denetler; eylemin uygulanmış olduğunu veya dış sisteme erişimi doğrulamaz.
-Örneğin `pr-review.example.toml` doğrulanabilir ama `review-draft`
-uygulanmadığından çalıştırılamaz.
+`pr-review.example.toml` içindeki `review-draft` adımı bekleyen bir review
+görevi hazırlar (`input.json`, `TASK.md`); sonucu dış ajan yazar ve onay TED'de
+verilir. Bu adım `ted workflow run --config ...` ile çalışır.
 
 Kendi TOML workflow'unuzu oluşturabilirsiniz:
 

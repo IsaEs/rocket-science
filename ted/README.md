@@ -291,7 +291,9 @@ bağımlılık gerektirir; değer string, sayı veya boolean olmalıdır. Eksik 
 veya adım hatası çalışmayı durdurur. Sonuç JSON'u tüm adım çıktılarını içerir;
 hassas veri içerebileceğinden stdout'u uygun şekilde koruyun. İşlem otomatik
 yeniden denenmez veya kalıcı olarak kaydedilmez. `pr-review.example.toml`
-henüz uygulanmamış `review-draft` adımı içerdiği için çalıştırılamaz.
+içindeki `review-draft` adımı PR için bir review görevi (`input.json` + `TASK.md`)
+hazırlar; yalnız `ted workflow run --config` ile çalışır. Taslakları dış ajan
+yazar, TED'de onaylanmadan hiçbir şey gönderilmez.
 Çalışan örnek, issue'nun parent alanını kullanır ve Confluence sayfa ID'sini
 ayrı girdi olarak ister; link keşfi veya kullanıcıya soru sorma henüz yoktur.
 Parent adımı, `jira view` yanıtında `fields.parent` döndüren bir radar
