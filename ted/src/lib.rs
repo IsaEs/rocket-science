@@ -41,5 +41,6 @@ pub mod triage;
 pub mod update;
 pub mod work;
 pub mod workflow;
+pub mod workflow_run;
 pub mod worklog;
 pub mod workspace;

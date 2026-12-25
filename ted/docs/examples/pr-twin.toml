@@ -1,0 +1,43 @@
+# Taslak: yeni tipler (event, extract, policy, agent, enqueue_approval) henüz uygulanmadı.
+version = 1
+id = "pr-twin-review"
+
+[[triggers]]
+type = "event"
+source = "bitbucket.pr.assigned_or_updated"
+interval_seconds = 300
+# idempotensi: (workflow, ${event.project}/${event.repo}/${event.pr}, head sha)
+
+[[steps]]
+id = "pr"
+action = { type = "radar", argv = ["bb", "view-pr", "--project", "${event.project}", "--repo", "${event.repo}", "--pr", "${event.pr}"] }
+
+[[steps]]
+id = "diff"
+action = { type = "radar", argv = ["bb", "diff", "--project", "${event.project}", "--repo", "${event.repo}", "--pr", "${event.pr}"] }
+
+[[steps]]
+id = "issue"
+needs = ["pr"]
+action = { type = "extract", from = "${steps.pr./title}", pattern = "[A-Z][A-Z0-9]+-\\d+" }
+
+[[steps]]
+id = "jira"
+needs = ["issue"]
+action = { type = "radar", argv = ["jira", "view", "${steps.issue./match}"] }
+
+[[steps]]
+id = "gate"
+needs = ["pr", "diff"]
+action = { type = "policy", rule = "pr-review-gate" }
+
+[[steps]]
+id = "analyze"
+needs = ["gate", "diff", "jira"]
+when = "${steps.gate./decision} == 'review'"
+action = { type = "agent", prompt_template = "prompts/pr_review.md", output_schema = "pr_findings" }
+
+[[steps]]
+id = "queue"
+needs = ["analyze"]
+action = { type = "enqueue_approval", kind = "bitbucket_review", mode = "draft", payload = "${steps.analyze}", notify = true }
