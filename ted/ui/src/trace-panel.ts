@@ -365,4 +365,3 @@ async function renderTrace(target: HTMLElement): Promise<void> {
   draw();
   if (!trace.result && !target.hidden) value.focus();
 }
-
