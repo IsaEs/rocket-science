@@ -716,7 +716,12 @@ async fn read_jenkins_log(
     cfg: &DeployConfig,
     url: &str,
 ) -> Result<String> {
-    let (job, number) = exact_build(&cfg.jenkins_base_url, url)?;
+    let stage = radar.progress(crate::output::Channel::Deploy, "Jira build URL doğrulaması");
+    let selected = exact_build(&cfg.jenkins_base_url, url);
+    if let Some(stage) = stage {
+        stage.result(&selected);
+    }
+    let (job, number) = selected?;
     let build = radar
         .read(ReadRequest::JenkinsBuild {
             job: &job,
@@ -724,11 +729,24 @@ async fn read_jenkins_log(
         })
         .await
         .map_err(|e| anyhow::anyhow!("Jenkins build bilgisi okunamadı: {e:#}"))?;
+    let stage = radar.progress(
+        crate::output::Channel::Deploy,
+        "Jenkins build başarı ve URL eşleşmesi",
+    );
     if build["result"] != "SUCCESS"
         || build["building"] != false
         || build["url"].as_str().map(|s| s.trim_end_matches('/')) != Some(url.trim_end_matches('/'))
     {
+        if let Some(stage) = stage {
+            stage.finish(
+                crate::output::Status::Error,
+                Some("Build tamamlanmış SUCCESS değil veya Jira URL ile eşleşmiyor"),
+            );
+        }
         bail!("Jira linkindeki build başarılı ve tamamlanmış olarak doğrulanmadı");
+    }
+    if let Some(stage) = stage {
+        stage.finish(crate::output::Status::Success, None);
     }
     let log = radar
         .read(ReadRequest::JenkinsLog {
@@ -817,6 +835,15 @@ async fn verify_jenkins_tag(
         if evidence.error.is_some()
             && now.saturating_sub(evidence.checked_at) < cfg.jenkins_retry_seconds as i64
         {
+            if let Some(stage) = radar.progress(
+                crate::output::Channel::Deploy,
+                "Jenkins kanıtı tekrar deneme",
+            ) {
+                stage.finish(
+                    crate::output::Status::Waiting,
+                    Some("Hata sonrası ayarlı geri çekilme süresi bekleniyor"),
+                );
+            }
             let message = evidence.error.clone().unwrap_or_default();
             item.jenkins_evidence = Some(evidence);
             bail!("{message} (Jenkins tekrar kontrolü beklemede)");
@@ -828,10 +855,17 @@ async fn verify_jenkins_tag(
                 .map_err(|err| err.to_string());
             jenkins_reads.insert(url.clone(), result);
         }
+        let stage = radar.progress(
+            crate::output::Channel::Deploy,
+            "Logdan görev/repo/ortam deploy tag eşleştirmesi",
+        );
         let tag_result = match &jenkins_reads[&url] {
             Ok(log) => deploy_tag_from_log(log, &item.key, &target, &repo),
             Err(error) => Err(anyhow::anyhow!("{error}")),
         };
+        if let Some(stage) = stage {
+            stage.result(&tag_result);
+        }
         match tag_result {
             Ok(tag) => {
                 evidence.tag = Some(tag);
@@ -845,7 +879,14 @@ async fn verify_jenkins_tag(
         }
     }
     let tag = evidence.tag.clone().context("Jenkins tag bilgisi yok")?;
+    let stage = radar.progress(
+        crate::output::Channel::Deploy,
+        "Deploy tag gerçek Git commit çözümleme",
+    );
     let resolved = resolve_tag(radar, &repo, &tag).await;
+    if let Some(stage) = stage {
+        stage.result(&resolved);
+    }
     match resolved {
         Ok(commit) => {
             if evidence.commit.as_ref().is_some_and(|old| old != &commit) {
@@ -1049,7 +1090,28 @@ async fn observe(
         item.deployed = item.version.as_deref().and_then(|v| cfg.version_commit(v));
     }
     let known = old.and_then(|o| Some((o.repo.as_deref()?, o.branch.as_deref()?)));
-    match find_branch(radar, cfg, key, known).await {
+    let stage = radar
+        .progress(
+            crate::output::Channel::Deploy,
+            "Deployment epic branch eşleştirme",
+        )
+        .map(|op| op.for_deploy(key, env));
+    let branch_result = find_branch(radar, cfg, key, known).await;
+    if let Some(stage) = stage {
+        stage.finish(
+            if matches!(branch_result, Ok(Some(_))) {
+                crate::output::Status::Success
+            } else {
+                crate::output::Status::Error
+            },
+            if matches!(branch_result, Ok(None)) {
+                Some("Ayarlı repolarda eşleşen branch yok")
+            } else {
+                None
+            },
+        );
+    }
+    match branch_result {
         Ok(Some(branch)) => {
             item.head_seen_at = match old {
                 Some(o) if o.head.as_deref() == Some(branch.head.as_str()) => o.head_seen_at,
@@ -1071,7 +1133,17 @@ async fn observe(
         Err(err) => item.error = Some(format!("Branch okunamadı: {err:#}")),
     }
     if item.error.is_none() && item.verification_required && item.build == Build::Success {
-        match verify_jenkins_tag(radar, cfg, &mut item, now, jenkins_reads).await {
+        let stage = radar
+            .progress(
+                crate::output::Channel::Deploy,
+                "Jenkins tag kanıtı doğrulama",
+            )
+            .map(|op| op.for_deploy(key, env));
+        let result = verify_jenkins_tag(radar, cfg, &mut item, now, jenkins_reads).await;
+        if let Some(stage) = stage {
+            stage.result(&result);
+        }
+        match result {
             Ok((tag, commit)) => {
                 item.deploy_tag = Some(tag);
                 item.deployed = Some(commit);
@@ -1079,10 +1151,32 @@ async fn observe(
             Err(err) => item.verification_error = Some(format!("{err}")),
         }
     }
-    if item.error.is_none()
-        && let Err(err) = pending_commits(radar, cfg, &mut item).await
-    {
-        item.error = Some(format!("Commitler okunamadı: {err:#}"));
+    if item.error.is_none() {
+        let stage = radar
+            .progress(
+                crate::output::Channel::Deploy,
+                "Canlı commit ve branch HEAD farkı",
+            )
+            .map(|op| op.for_deploy(key, env));
+        let result = pending_commits(radar, cfg, &mut item).await;
+        if let Some(stage) = stage {
+            let ok = result.is_ok() && item.verification_error.is_none();
+            stage.finish(
+                if ok {
+                    crate::output::Status::Success
+                } else {
+                    crate::output::Status::Error
+                },
+                if ok {
+                    None
+                } else {
+                    Some("Commit farkı doğrulanamadı")
+                },
+            );
+        }
+        if let Err(err) = result {
+            item.error = Some(format!("Commitler okunamadı: {err:#}"));
+        }
     }
     settle_attempt(cfg, &mut item, now, events);
     item.phase = item.phase();

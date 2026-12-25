@@ -559,6 +559,29 @@ async fn terminates_timed_out_process() {
     assert!(start.elapsed() < std::time::Duration::from_secs(3));
 }
 
+#[tokio::test]
+async fn output_records_running_and_timeout_without_raw_arguments() {
+    let cwd = tempfile::tempdir().unwrap();
+    let mut cfg = config();
+    cfg.timeout_seconds = 1;
+    let log = ted::output::OutputLog::default();
+    let bridge = RadarBridge::new(&cfg, cwd.path()).observed(Some(&log));
+    let work = bridge.read(ReadRequest::JiraIssue { key: "SLOW-1" });
+    let observe = async {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let v = serde_json::to_value(log.snapshot()).unwrap();
+        assert_eq!(v["active"][0]["status"], "running");
+        assert!(!v.to_string().contains("SLOW-1"));
+    };
+    let (result, ()) = tokio::join!(work, observe);
+    assert!(result.is_err());
+    let v = serde_json::to_value(log.snapshot()).unwrap();
+    assert_eq!(v["active"], serde_json::json!([]));
+    assert_eq!(v["history"][0]["status"], "error");
+    assert_eq!(v["history"][0]["detail"], "Radar zaman aşımı");
+    assert!(!v.to_string().contains("SLOW-1"));
+}
+
 #[test]
 fn cli_uses_configured_radar_and_cwd() {
     let cwd = tempfile::tempdir().unwrap();
@@ -1700,4 +1723,49 @@ action = { type = "policy", pr = "${steps.pr./pull_request}", diff = "${steps.di
         .await
         .unwrap_err();
     assert!(format!("{err:#}").contains("pr_gate"), "{err:#}");
+}
+
+#[tokio::test]
+async fn output_marks_a_wrongly_shaped_answer_as_error_not_success() {
+    let cwd = tempfile::tempdir().unwrap();
+    let cfg = config();
+    let log = ted::output::OutputLog::default();
+    let bridge = RadarBridge::new(&cfg, cwd.path()).observed(Some(&log));
+    // Exit 0 and valid JSON, but not a pull request answer: the typed read refuses it.
+    let bad = bridge
+        .read(ReadRequest::BitbucketPr {
+            project: "DEMO",
+            repo: "bad",
+            pr: 42,
+        })
+        .await;
+    assert!(bad.is_err());
+    let v = serde_json::to_value(log.snapshot()).unwrap();
+    assert_eq!(v["history"][0]["status"], "error");
+    assert_eq!(
+        v["history"][0]["detail"],
+        "Radar cevabı beklenen biçimde değil"
+    );
+    assert!(
+        !v["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["status"] == "success"),
+        "no last success from a refused answer"
+    );
+    // A well-formed answer is still recorded as a success.
+    bridge
+        .read(ReadRequest::BitbucketPr {
+            project: "DEMO",
+            repo: "coupon-svc",
+            pr: 42,
+        })
+        .await
+        .unwrap();
+    let v = serde_json::to_value(log.snapshot()).unwrap();
+    assert_eq!(
+        v["history"].as_array().unwrap().last().unwrap()["status"],
+        "success"
+    );
 }

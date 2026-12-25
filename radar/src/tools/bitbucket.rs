@@ -202,7 +202,70 @@ impl<'a> BitbucketClient<'a> {
         if let Some(order) = order {
             req = req.query(&[("orderBy", order)]);
         }
-        let mut page = self.http.send_json(req, "Bitbucket").await?;
+        let mut page = match self.http.send_json(req, "Bitbucket").await {
+            Ok(page) => page,
+            Err(error) => {
+                // Some Data Center servers reject a fully-qualified tag as a commits
+                // `until` even when it exists. Resolve the exact tag resource in the
+                // SAME repository, then request the commit history by full SHA.
+                // Never try an unqualified branch name, version suffix or HEAD.
+                let name = filter.and_then(|r| r.strip_prefix("refs/tags/"));
+                if kind != "commits"
+                    || name.is_none()
+                    || !error.to_string().starts_with("Bitbucket HTTP 404")
+                {
+                    return Err(error);
+                }
+                let name = name.unwrap();
+                if name.is_empty() {
+                    return Err(error);
+                }
+                let tag_url = format!(
+                    "{}/projects/{}/repos/{}/tags/{}",
+                    self.api_base,
+                    path_segment(project),
+                    path_segment(repo),
+                    path_segment(name)
+                );
+                let tag = self
+                    .http
+                    .send_json(
+                        self.http.get(&tag_url).bearer_auth(&*self.token),
+                        "Bitbucket",
+                    )
+                    .await
+                    .context("Exact Bitbucket tag lookup failed")?;
+                if tag["id"].as_str() != filter || tag["_radar_cache"]["status"] == "stale" {
+                    anyhow::bail!("Exact Bitbucket tag identity/freshness could not be verified");
+                }
+                // `hash` can be an annotated tag object; only latestCommit is acceptable.
+                let sha = tag["latestCommit"]
+                    .as_str()
+                    .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .context("Exact Bitbucket tag has no full commit SHA")?;
+                let page = self
+                    .http
+                    .send_json(
+                        self.http
+                            .get(&endpoint)
+                            .bearer_auth(&*self.token)
+                            .query(&[("start", start), ("limit", limit.clamp(1, 100))])
+                            .query(&[("until", sha)]),
+                        "Bitbucket",
+                    )
+                    .await
+                    .context("Bitbucket tag commit history failed")?;
+                if page["_radar_cache"]["status"] == "stale"
+                    || (start == 0
+                        && !page["values"][0]["id"]
+                            .as_str()
+                            .is_some_and(|id| id.eq_ignore_ascii_case(sha)))
+                {
+                    anyhow::bail!("Bitbucket tag commit history does not start at verified SHA");
+                }
+                page
+            }
+        };
         if let Some(values) = page["values"].as_array_mut() {
             for value in values {
                 let text = if kind == "commits" {

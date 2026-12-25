@@ -288,11 +288,29 @@ pub fn check_read_command(capabilities: &Value, argv: &[String]) -> Result<Strin
 pub struct RadarBridge<'a> {
     config: &'a RadarConfig,
     cwd: &'a Path,
+    output: Option<&'a crate::output::OutputLog>,
 }
 
 impl<'a> RadarBridge<'a> {
     pub fn new(config: &'a RadarConfig, cwd: &'a Path) -> Self {
-        Self { config, cwd }
+        Self {
+            config,
+            cwd,
+            output: None,
+        }
+    }
+
+    pub fn observed(mut self, output: Option<&'a crate::output::OutputLog>) -> Self {
+        self.output = output;
+        self
+    }
+
+    pub(crate) fn progress(
+        &self,
+        channel: crate::output::Channel,
+        action: &'static str,
+    ) -> Option<crate::output::Operation> {
+        self.output.map(|log| log.start(channel, action, None))
     }
 
     /// `radar capabilities` of the configured radar.
@@ -313,20 +331,21 @@ impl<'a> RadarBridge<'a> {
 
     pub async fn read(&self, request: ReadRequest<'_>) -> Result<Value> {
         let args = request.args()?;
-        let data = self.exec(args).await?;
-        request.validate_response(&data)?;
-        Ok(data)
+        self.exec_checked(args, &[], |data| request.validate_response(data))
+            .await
     }
 
     /// Runs a radar command that changes an external system. Callers must obtain
     /// the user's approval before calling this.
     pub async fn write(&self, request: WriteRequest<'_>) -> Result<Value> {
         let args = request.args()?;
-        let data = self.exec(args).await?;
-        if !data.is_object() {
-            bail!("Radar returned an invalid write result");
-        }
-        Ok(data)
+        self.exec_checked(args, &[], |data| {
+            if !data.is_object() {
+                bail!("Radar returned an invalid write result");
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// Radar's checked approve. Returns its report whether or not the PR was
@@ -337,11 +356,13 @@ impl<'a> RadarBridge<'a> {
             bail!("approve_checked only runs a checked approve");
         }
         let args = request.args()?;
-        let data = self.exec_allowing(args, &[NO_GO_EXIT_CODE]).await?;
-        if !data.is_object() || !data["approved"].is_boolean() {
-            bail!("Radar returned an invalid approve report");
-        }
-        Ok(data)
+        self.exec_checked(args, &[NO_GO_EXIT_CODE], |data| {
+            if !data.is_object() || !data["approved"].is_boolean() {
+                bail!("Radar returned an invalid approve report");
+            }
+            Ok(())
+        })
+        .await
     }
 
     pub(crate) async fn confluence(
@@ -350,19 +371,76 @@ impl<'a> RadarBridge<'a> {
         cfg: &crate::confluence::ConfluenceConfig,
     ) -> Result<Value> {
         let args = request.args(cfg)?;
-        let data = self
-            .exec_allowing(args, request.allowed_exit_codes())
-            .await?;
-        request.validate_response(&data)?;
-        Ok(data)
+        self.exec_checked(args, request.allowed_exit_codes(), |data| {
+            request.validate_response(data)
+        })
+        .await
     }
 
     async fn exec(&self, args: Vec<String>) -> Result<Value> {
-        self.exec_allowing(args, &[]).await
+        self.exec_checked(args, &[], |_| Ok(())).await
     }
 
-    /// Like `exec`, but a listed non-zero exit code with JSON on stdout is a result.
-    async fn exec_allowing(&self, args: Vec<String>, ok_codes: &[i32]) -> Result<Value> {
+    /// Runs radar and validates the answer's shape before the operation is recorded: an
+    /// answer of the wrong shape is an error in the Output panel, never a success.
+    /// A listed non-zero exit code with JSON on stdout counts as a result.
+    async fn exec_checked(
+        &self,
+        args: Vec<String>,
+        ok_codes: &[i32],
+        validate: impl FnOnce(&Value) -> Result<()>,
+    ) -> Result<Value> {
+        let (channel, action, build) = crate::output::radar_action(&args);
+        let operation = self.output.map(|log| log.start(channel, action, build));
+        let mut shape_error = false;
+        let result = match self.exec_inner(args, ok_codes).await {
+            Ok(data) => match validate(&data) {
+                Ok(()) => Ok(data),
+                Err(err) => {
+                    shape_error = true;
+                    Err(err)
+                }
+            },
+            Err(err) => Err(err),
+        };
+        if let Some(op) = operation {
+            let detail = result.as_ref().err().map(|err| {
+                let message = err.to_string();
+                if shape_error {
+                    "Radar cevabı beklenen biçimde değil"
+                } else if message.starts_with("Radar command timed out") {
+                    "Radar zaman aşımı"
+                } else if message.starts_with("Cannot start radar") {
+                    "Radar başlatılamadı"
+                } else if message.starts_with("Radar exited") && message.contains("HTTP 404") {
+                    "HTTP 404: kaynak veya referans bulunamadı"
+                } else if message.starts_with("Radar exited") && message.contains("HTTP 429") {
+                    "HTTP 429: istek sınırı"
+                } else if message.starts_with("Radar exited")
+                    && (message.contains("HTTP 401") || message.contains("HTTP 403"))
+                {
+                    "HTTP 401/403: erişim reddedildi"
+                } else if message.starts_with("Radar exited") {
+                    "Radar sıfır olmayan çıkış kodu"
+                } else if message.starts_with("Radar returned invalid JSON") {
+                    "Radar cevabı geçerli JSON değil"
+                } else {
+                    "Radar işlem hatası"
+                }
+            });
+            op.finish(
+                if result.is_ok() {
+                    crate::output::Status::Success
+                } else {
+                    crate::output::Status::Error
+                },
+                detail,
+            );
+        }
+        result
+    }
+
+    async fn exec_inner(&self, args: Vec<String>, ok_codes: &[i32]) -> Result<Value> {
         self.config.validate()?;
         let mut command =
             crate::background_process::async_command(self.config.resolved_executable());
