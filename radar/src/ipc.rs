@@ -871,7 +871,8 @@ mod windows {
         ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
     };
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, LocalFree, ERROR_PIPE_BUSY, HANDLE,
+        CloseHandle, GetHandleInformation, GetLastError, LocalFree, SetHandleInformation,
+        ERROR_PIPE_BUSY, HANDLE, HANDLE_FLAG_INHERIT,
     };
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -882,6 +883,9 @@ mod windows {
     };
     use windows_sys::Win32::Storage::FileSystem::{
         FlushFileBuffers, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+    };
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
     };
     use windows_sys::Win32::System::Pipes::{
         GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
@@ -1156,6 +1160,37 @@ mod windows {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), flush).await;
     }
 
+    /// Runs `spawn` with this process's standard handles marked non-inheritable.
+    /// `Command` spawns with handle inheritance on, so a detached daemon would
+    /// otherwise keep our stdout/stderr pipes open and hang whoever waits for
+    /// their end-of-file (a shell pipeline, a test harness) until it exits.
+    fn without_inheritable_std_handles<T>(spawn: impl FnOnce() -> T) -> T {
+        let mut saved = Vec::new();
+        for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // SAFETY: plain handle queries on this process's own standard handles.
+            unsafe {
+                let handle = GetStdHandle(id);
+                let mut flags = 0_u32;
+                if !handle.is_null()
+                    && handle as isize != -1
+                    && GetHandleInformation(handle, &mut flags) != 0
+                    && flags & HANDLE_FLAG_INHERIT != 0
+                    && SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) != 0
+                {
+                    saved.push(handle as usize);
+                }
+            }
+        }
+        let result = spawn();
+        for handle in saved {
+            // SAFETY: restores the flag on a handle we just cleared.
+            unsafe {
+                SetHandleInformation(handle as HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)
+            };
+        }
+        result
+    }
+
     pub(super) struct Platform;
 
     impl Transport for Platform {
@@ -1199,7 +1234,8 @@ mod windows {
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-            command.spawn().context("Radar daemon başlatılamadı")?;
+            without_inheritable_std_handles(|| command.spawn())
+                .context("Radar daemon başlatılamadı")?;
             Ok(())
         }
 
