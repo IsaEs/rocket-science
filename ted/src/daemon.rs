@@ -676,8 +676,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/approvals/{id}", get(approval_show))
         .route("/approvals/{id}/approve", post(approval_approve))
         .route("/approvals/{id}/reject", post(approval_reject))
+        .route("/approvals/{id}/edit", post(approval_edit))
         .route("/workflow-runs", get(workflow_runs))
         .route("/workflow/trigger", post(workflow_trigger))
+        .route("/workflow/triggers", get(workflow_triggers))
         .route("/pr-gate", get(gate_state))
         .route("/pr-gate/run", post(gate_run))
         .route("/compare/config", get(compare_config))
@@ -2273,10 +2275,18 @@ async fn approval_show(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>
 }
 
 /// Posts the PR's unpublished drafts as comments (the person pressed approve).
-async fn approval_approve(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+async fn approval_approve(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    body: Option<Json<ApproveBody>>,
+) -> Response {
     let _guard = app.gate_lock.lock().await;
     let store = crate::approvals::Store::new(&app.state_dir);
-    match store.approve(&app.bridge(), &id).await {
+    let expected = body.and_then(|Json(b)| b.expected);
+    match store
+        .approve_checked(&app.bridge(), &id, expected.as_deref())
+        .await
+    {
         Ok(a) => {
             app.cache
                 .invalidate(&format!("prs:{}/{}/{}", a.project, a.repo, a.pr));
@@ -2284,6 +2294,48 @@ async fn approval_approve(State(app): State<Arc<App>>, UrlPath(id): UrlPath<Stri
         }
         Err(err) => failure(err),
     }
+}
+
+#[derive(Deserialize)]
+struct ApproveBody {
+    /// The fingerprint the person saw (`snapshot` of the approval).
+    #[serde(default)]
+    expected: Option<String>,
+}
+
+async fn approval_edit(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Json(edit): Json<crate::approvals::Edit>,
+) -> Response {
+    match crate::approvals::Store::new(&app.state_dir).edit(&id, &edit) {
+        Ok(a) => Json(a).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
+/// Workflows with a `manual` trigger, for the UI's start buttons.
+async fn workflow_triggers(State(app): State<Arc<App>>) -> Response {
+    let d = &app.config.workflows.directory;
+    let dir = if d.is_absolute() {
+        d.clone()
+    } else {
+        app.radar_cwd.join(d)
+    };
+    let (workflows, errors) = crate::workflow_runner::load_all(&dir);
+    let list: Vec<_> = workflows
+        .iter()
+        .flat_map(|(_, w)| {
+            w.triggers.iter().filter_map(move |t| match t {
+                crate::workflow::Trigger::Manual { name } => {
+                    Some(json!({ "workflow": w.id, "trigger": name }))
+                }
+                _ => None,
+            })
+        })
+        .collect();
+    Json(json!({ "runner": app.config.workflows.runner, "triggers": list, "errors": errors }))
+        .into_response()
 }
 
 async fn approval_reject(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
@@ -2296,6 +2348,9 @@ async fn approval_reject(State(app): State<Arc<App>>, UrlPath(id): UrlPath<Strin
 #[derive(Deserialize)]
 struct TriggerBody {
     trigger: String,
+    /// The workflow the person picked; without it every workflow with this trigger runs.
+    #[serde(default)]
+    workflow: Option<String>,
     #[serde(default)]
     inputs: serde_json::Value,
 }
@@ -2323,7 +2378,12 @@ async fn workflow_trigger(State(app): State<Arc<App>>, Json(body): Json<TriggerB
         None,
     );
     let result = runner
-        .fire_observed(&body.trigger, &inputs, Some(&app.output))
+        .fire_observed(
+            &body.trigger,
+            &inputs,
+            body.workflow.as_deref(),
+            Some(&app.output),
+        )
         .await;
     operation.result(&result);
     match result {

@@ -171,5 +171,33 @@ Eklendi (ikinci tur):
   kapanınca ted'e `pist.service_crashed` tetiği gider (yalnız 127.0.0.1, token ile).
   Workflow tarafında `[[triggers]] type = "event" source = "pist.service_crashed"`.
 
-Henüz yok: `auto_with_undo` olmayan eylemler için başka mod, UI'dan manuel tetik düğmesi,
-`jira_reply_draft` için düzenleme ekranı (şimdilik onay dosyasındaki `text` alanı).
+Eklendi (üçüncü tur):
+- Onaylar ekranında **Düzenle**: bekleyen bir PR incelemesinin taslak yorumları (metin değiştir
+  / sil) ya da Jira yorumunun metni gönderilmeden önce düzenlenir
+  (`POST /api/approvals/{id}/edit`). Gönderilmiş taslaklara dokunulmaz; son taslak silinemez
+  (onu **Reddet** ile bırak). Düzenlenen metin hafızaya "düzenlendi" olarak girer.
+- Onaylar ekranının üstünde **Elle başlat**: `type = "manual"` tetikleyicisi olan
+  workflow'lar için düğme + girdi JSON'u (`GET /api/workflow/triggers`,
+  `POST /api/workflow/trigger`).
+- Gönderim radar'a ulaşamazsa (ör. PR diff okunamadı) onay kartı **Hata** olarak kalır ve
+  hata metni kartta görünür; yeniden düzenlenip gönderilebilir.
+
+Güvenlik düzeltmeleri (review sonrası):
+- Her onay kartı gönderilecek şeyin parmak izini (`snapshot`: PR head'i + gönderilmemiş
+  taslaklar, ya da issue + metin) saklar. Gönderim yalnız o parmak izi hâlâ aynıysa olur;
+  taslaklar başka yerden değiştiyse ya da kullanıcının gördüğü parmak izi eskiyse **hiçbir
+  şey yazılmaz**. Düzenleme yeni parmak izi üretir.
+- Gönderim önce kartı kalıcı olarak `sending` durumuna alır (tek seferde bir gönderim /
+  düzenleme / reddetme). Gönderirken PR'ın güncel commit'i kartın head'inden farklıysa
+  `Hata` olur, hiçbir yorum yazılmaz. Belirsiz bir ağ hatasında kendiliğinden yeniden
+  deneme yoktur; `Hata` kartını insan yeniden gönderir (gönderilmiş yorumlar tekrar gitmez).
+- Bir run'ın birden fazla kartı varsa run ancak hepsi bitince `Done` (en az biri gitti) ya da
+  `Skipped` (hepsi reddedildi) olur.
+- "Elle başlat" seçilen workflow'u adıyla gönderir; yalnız o çalışır. pist/olay tetiklerinde
+  aynı ada bakan tüm workflow'lar çalışmaya devam eder.
+- pist'in tetik isteği ted'in kontrolünü geçmek için loopback `Origin` başlığı da yollar
+  (kontrol gevşetilmedi). Graylog olayı mesaj metnini artık hiç saklamaz (kesmek maskeleme
+  değildir); yalnız sorgu, sayı ve pencere.
+- Agent bekleyen bir run devam ederken de `review-draft` adımı için aynı bağlam kullanılır.
+
+Henüz yok: `auto_with_undo` olmayan eylemler için başka mod, başka olay kaynakları.
