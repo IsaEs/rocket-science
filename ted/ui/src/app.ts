@@ -6010,7 +6010,7 @@ async function renderPods(): Promise<void> {
 }
 
 /// Outward actions prepared by workflows wait here until you send or reject them.
-interface ApprovalRow { id: string; kind: string; mode: string; status: string; run_id: string; project: string; repo: string; pr: number; head: string; summary: string; risk_level: string; suggested_action: string; jira_reply_draft?: string | null; send_at?: string | null; drafts: number; created_at: string; error?: string | null }
+interface ApprovalRow { id: string; kind: string; mode: string; status: string; run_id: string; project: string; repo: string; pr: number; head: string; summary: string; risk_level: string; suggested_action: string; jira_reply_draft?: string | null; send_at?: string | null; issue?: string | null; text?: string | null; drafts: number; created_at: string; error?: string | null }
 interface ApprovalDetail { approval: ApprovalRow; drafts: { drafts: { severity: string; path: string; line: number; text: string; published: boolean }[] } }
 async function renderApprovals(): Promise<void> {
   const list = h("div", { class: "approvals" });
@@ -6038,7 +6038,8 @@ async function renderApprovals(): Promise<void> {
         const out = h("p", { class: "muted small", role: "status" });
         send.addEventListener("click", async () => {
           const n = drafts.drafts.filter((d) => !d.published).length;
-          if (!confirm(`${n} yorum Bitbucket'ta ${a.project}/${a.repo} #${a.pr} üzerine eklenecek. Devam edilsin mi?`)) return;
+          const what = a.kind === "jira_comment" ? `Jira'da ${a.issue} issue'suna yorum eklenecek.` : `${n} yorum Bitbucket'ta ${a.project}/${a.repo} #${a.pr} üzerine eklenecek.`;
+          if (!confirm(`${what} Devam edilsin mi?`)) return;
           send.disabled = reject.disabled = true;
           try { await api(`/approvals/${encodeURIComponent(a.id)}/approve`, { method: "POST" }); await draw(); } catch (e) { showError(out, e); send.disabled = reject.disabled = false; }
         });
@@ -6048,15 +6049,16 @@ async function renderApprovals(): Promise<void> {
         });
         return h("section", { class: "card" },
           h("div", { class: "bar" },
-            h("strong", { textContent: `${a.project}/${a.repo} #${a.pr}` }),
+            h("strong", { textContent: a.kind === "jira_comment" ? `Jira yorumu · ${a.issue}` : `${a.project}/${a.repo} #${a.pr}` }),
             pill(statusText[a.status] ?? a.status, a.status === "failed" ? "bad" : a.status === "pending" ? "warn" : ""),
             pill(`risk: ${risk[a.risk_level] ?? a.risk_level}`), pill(`öneri: ${action[a.suggested_action] ?? a.suggested_action}`),
             h("span", { class: "grow" }), send, reject),
           h("p", { textContent: a.summary }),
           ...(held ? [h("p", { class: "warn", textContent: `Otomatik gönderilecek: ${new Date(a.send_at!).toLocaleTimeString("tr-TR", { hour: "2-digit", minute: "2-digit" })}. Göndermek istemiyorsan önce İptal et.` })] : []),
+          ...(a.kind === "jira_comment" && a.text ? [h("p", { class: "small", textContent: a.text })] : []),
           ...(a.error ? [h("p", { class: "error", textContent: a.error })] : []),
           ...drafts.drafts.map((d) => h("p", { class: d.published ? "muted small" : "small" }, pill(d.severity), ` ${d.path ? `${d.path}:${d.line}` : "PR geneli"} · ${d.text}${d.published ? " (gönderildi)" : ""}`)),
-          ...(a.jira_reply_draft ? [h("p", { class: "muted small", textContent: `Jira yanıt taslağı (henüz gönderilmez): ${a.jira_reply_draft}` })] : []),
+          ...(a.jira_reply_draft ? [h("p", { class: "muted small", textContent: `Jira yanıt taslağı ayrı bir onay olarak kuyrukta: ${a.jira_reply_draft}` })] : []),
           out);
       }));
     } catch (e) { showError(list, e); } finally { refresh.disabled = false; }

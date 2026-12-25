@@ -393,6 +393,13 @@ async fn run_inner(
         analyzer_jobs: std::sync::Mutex::new(AnalyzerJobs::default()),
     });
     app.launcher.recover();
+    app.output
+        .start(
+            crate::output::Channel::Ted,
+            "TED ayarları etkinleştirildi",
+            None,
+        )
+        .finish(crate::output::Status::Success, None);
     let listener = match initial_listener {
         Some(listener) => listener,
         None => bind(port).await?,
@@ -879,13 +886,24 @@ async fn validate_config(Json(body): Json<ConfigBody>) -> Response {
 }
 
 async fn put_config(State(app): State<Arc<App>>, Json(body): Json<ConfigBody>) -> Response {
+    let op = app.output.start(
+        crate::output::Channel::Ted,
+        "TED ayar doğrulama ve kaydetme",
+        None,
+    );
     let _guard = app.git_lock.lock().await;
     let config = match TedConfig::parse(&body.text).and_then(|cfg| {
         cfg.validate()?;
         Ok(cfg)
     }) {
         Ok(config) => config,
-        Err(err) => return error(StatusCode::UNPROCESSABLE_ENTITY, &format!("{err:#}")),
+        Err(err) => {
+            op.finish(
+                crate::output::Status::Error,
+                Some("Ayar doğrulaması başarısız"),
+            );
+            return error(StatusCode::UNPROCESSABLE_ENTITY, &format!("{err:#}"));
+        }
     };
     // A new port or state directory requires reopening the whole app; do not
     // kill live agent terminals or silently move their history on a config save.
@@ -893,6 +911,7 @@ async fn put_config(State(app): State<Arc<App>>, Json(body): Json<ConfigBody>) -
         config.daemon.port != app.port || config.daemon.state_dir != app.config.daemon.state_dir;
     match crate::config_edit::save(&app.config_path, &body.text) {
         Ok(backup) => {
+            op.finish(crate::output::Status::Success, None);
             let reloading = body.restart && !identity_changed;
             if reloading {
                 *app.pending_config.lock().await = Some(config);
@@ -908,7 +927,13 @@ async fn put_config(State(app): State<Arc<App>>, Json(body): Json<ConfigBody>) -
             }))
             .into_response()
         }
-        Err(err) => failure(err),
+        Err(err) => {
+            op.finish(
+                crate::output::Status::Error,
+                Some("Ayar dosyası kaydedilemedi"),
+            );
+            failure(err)
+        }
     }
 }
 
@@ -2151,9 +2176,7 @@ async fn approval_show(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>
     let result = (|| {
         let store = crate::approvals::Store::new(&app.state_dir);
         let approval = store.load(&id)?;
-        let drafts = app
-            .drafts
-            .load(&approval.project, &approval.repo, approval.pr)?;
+        let drafts = store.drafts_for(&approval)?;
         Ok::<_, anyhow::Error>(json!({ "approval": approval, "drafts": drafts }))
     })();
     match result {
@@ -2487,6 +2510,10 @@ async fn deploy_now(
     if item.attempt.is_some() {
         return error(StatusCode::CONFLICT, "Bu görev için deploy zaten sürüyor.");
     }
+    let op = app
+        .output
+        .start(crate::output::Channel::Deploy, "Manuel deploy geçişi", None)
+        .for_deploy(&key, &env);
     let result = deploy::trigger(
         &app.bridge(),
         &app.config.deploy,
@@ -2495,6 +2522,7 @@ async fn deploy_now(
         deploy::now(),
     )
     .await;
+    op.result(&result);
     if let Err(err) = app.deploy_store.save(&state) {
         return failure(err);
     }
@@ -2592,7 +2620,17 @@ async fn deploy_cycle(app: &App) -> Result<deploy::State> {
         }
         let item = &mut state.items[index];
         let commits = item.pending_count;
-        match deploy::trigger(&bridge, cfg, item, true, deploy::now()).await {
+        let op = app
+            .output
+            .start(
+                crate::output::Channel::Deploy,
+                "Otomatik deploy geçişi",
+                None,
+            )
+            .for_deploy(&item.key, &item.env);
+        let result = deploy::trigger(&bridge, cfg, item, true, deploy::now()).await;
+        op.result(&result);
+        match result {
             Ok(message) => {
                 println!("Otomatik deploy: {message}");
                 let body = if commits > 0 {

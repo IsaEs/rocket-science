@@ -51,6 +51,21 @@ pub enum Trigger {
         source: String,
         #[serde(default)]
         interval_seconds: Option<u64>,
+        /// `jira.assigned`: JQL (default: my unresolved issues updated in the last day).
+        /// `graylog.error_spike`: the Graylog query to count (required).
+        #[serde(default)]
+        query: Option<String>,
+        /// `graylog.error_spike`: matching messages in the window that make a spike (1-300, default 20).
+        #[serde(default)]
+        threshold: Option<u32>,
+        /// `graylog.error_spike`: window in seconds (default 300).
+        #[serde(default)]
+        range_seconds: Option<u32>,
+        /// `graylog.error_spike`: radar Graylog environment and stream (empty = defaults / all).
+        #[serde(default)]
+        environment: Option<String>,
+        #[serde(default)]
+        stream_id: Option<String>,
     },
     /// Time based, e.g. `at = "08:45"` or `every_seconds = 600`.
     #[serde(rename = "schedule")]
@@ -106,12 +121,25 @@ pub enum Action {
     #[serde(rename = "extract")]
     Extract { from: String, pattern: String },
     /// Deterministic gate: the first rule whose `if` holds decides, else `default`.
-    /// Output: `{"decision", "rule", "reason"}`. Decisions: skip, auto, review.
+    /// Output: `{"decision", "rule", "reason"}`. Decisions: skip, auto, review, blocked.
+    ///
+    /// Alternatively `pr` (+ optional `diff`, `comments`) evaluates the PR against the
+    /// `[pr_gate]` rules of ted.toml (the same first-match rules that auto-approve PRs):
+    /// `pr = "${steps.pr./pull_request}"`, `diff = "${steps.diff}"`,
+    /// `comments = "${steps.comments}"` (output of `bb pr-comments`). Their
+    /// `auto_approve` becomes decision `auto`; a PR the policy blocks becomes `blocked`.
     #[serde(rename = "policy")]
     Policy {
+        #[serde(default)]
         rules: Vec<PolicyRule>,
         #[serde(default = "default_decision")]
         default: String,
+        #[serde(default)]
+        pr: Option<String>,
+        #[serde(default)]
+        diff: Option<String>,
+        #[serde(default)]
+        comments: Option<String>,
     },
     /// Hands the earlier steps' output to an outside agent (headless CLI) and waits
     /// for its `result.json`, validated against `output_schema`. The run is saved
@@ -140,6 +168,10 @@ pub enum Action {
         /// `auto_with_undo`: seconds to wait before sending (default 300, 30 to 3600).
         #[serde(default)]
         hold_seconds: Option<u64>,
+        /// With `jira_reply_draft` in the findings: also queue it as a comment on this
+        /// issue (a reference such as `${steps.issue./match}`), as its own approval.
+        #[serde(default)]
+        jira_issue: Option<String>,
     },
     /// Prepares an approval-gated PR review task (input.json + TASK.md) for an
     /// external agent. Nothing is posted: drafts are submitted and approved
@@ -171,12 +203,14 @@ fn default_decision() -> String {
     "review".into()
 }
 
-const DECISIONS: [&str; 3] = ["skip", "auto", "review"];
+const DECISIONS: [&str; 4] = ["skip", "auto", "review", "blocked"];
 
 /// What a `review-draft` step needs to prepare a review task.
 pub struct ReviewContext<'a> {
     pub store: &'a review_task::Store,
     pub config: &'a PrConfig,
+    /// `[pr_gate]` rules for `policy` steps that evaluate a PR.
+    pub gate: Option<&'a crate::pr_gate::PrGateConfig>,
 }
 
 #[derive(Debug, Serialize)]
@@ -265,7 +299,8 @@ impl Workflow {
                     payload,
                     ..
                 } => {
-                    if !crate::approvals::KINDS.contains(&kind.as_str()) {
+                    // The Jira reply is queued through `jira_issue`, not as a step kind.
+                    if kind != "bitbucket_review" {
                         bail!("Step {}: unknown approval kind {kind:?}", step.id);
                     }
                     if !crate::approvals::MODES.contains(&mode.as_str()) {
@@ -278,9 +313,21 @@ impl Workflow {
                         bail!("Step {}: payload must reference a step output", step.id);
                     }
                 }
-                Action::Policy { rules, default } => {
-                    if rules.is_empty() {
-                        bail!("Policy step {} requires at least one rule", step.id);
+                Action::Policy {
+                    rules,
+                    default,
+                    pr,
+                    diff,
+                    comments,
+                } => {
+                    if pr.is_some() != rules.is_empty() {
+                        bail!(
+                            "Policy step {} needs either inline rules or `pr` (the [pr_gate] rules), not both",
+                            step.id
+                        );
+                    }
+                    if pr.is_none() && (diff.is_some() || comments.is_some()) {
+                        bail!("Policy step {}: diff and comments need `pr`", step.id);
                     }
                     let mut ids = HashSet::new();
                     for rule in rules {
@@ -540,13 +587,27 @@ impl Workflow {
             if let Some(when) = &step.when {
                 refs.extend(condition_refs(when)?);
             }
-            if let Action::Policy { rules, .. } = &step.action {
+            if let Action::Policy {
+                rules,
+                pr,
+                diff,
+                comments,
+                ..
+            } = &step.action
+            {
                 for rule in rules {
                     refs.extend(condition_refs(&rule.condition)?);
                 }
+                refs.extend([pr, diff, comments].into_iter().flatten().cloned());
             }
-            if let Action::EnqueueApproval { payload, .. } = &step.action {
+            if let Action::EnqueueApproval {
+                payload,
+                jira_issue,
+                ..
+            } = &step.action
+            {
                 refs.push(payload.clone());
+                refs.extend(jira_issue.clone());
             }
             for arg in refs.iter().map(String::as_str) {
                 match parse_reference(arg)? {
@@ -728,6 +789,7 @@ impl Workflow {
                     payload,
                     notify,
                     hold_seconds,
+                    jira_issue,
                     ..
                 } => {
                     let ctx = ctx.context("enqueue_approval needs a stored run")?;
@@ -749,6 +811,26 @@ impl Workflow {
                             *hold_seconds,
                         )
                         .with_context(|| format!("Step {} failed", step.id))?;
+                    // The agent's Jira reply becomes its own approval (it is a different target).
+                    let mut jira_approval = None;
+                    if let (Some(issue_ref), Some(reply)) = (jira_issue, &findings.jira_reply_draft)
+                        && !reply.trim().is_empty()
+                    {
+                        let issue = resolve(issue_ref, inputs, &outputs)?;
+                        jira_approval = Some(
+                            crate::approvals::Store::new(ctx.state_dir)
+                                .enqueue_jira_comment(
+                                    ctx.run_id,
+                                    &issue,
+                                    reply,
+                                    &findings,
+                                    mode,
+                                    *hold_seconds,
+                                )
+                                .with_context(|| format!("Step {}: Jira reply", step.id))?
+                                .id,
+                        );
+                    }
                     ctx.store.advance_through(
                         ctx.run_id,
                         RunStatus::AwaitingApproval,
@@ -770,6 +852,7 @@ impl Workflow {
                     }
                     serde_json::json!({
                         "approval": approval.id,
+                        "jira_approval": jira_approval,
                         "status": "pending",
                         "drafts": approval.drafts,
                     })
@@ -782,7 +865,52 @@ impl Workflow {
                     })?;
                     serde_json::json!({ "match": first, "matches": matches })
                 }
-                Action::Policy { rules, default } => {
+                Action::Policy {
+                    pr: Some(pr),
+                    diff,
+                    comments,
+                    ..
+                } => {
+                    let review = review
+                        .and_then(|r| r.gate.map(|g| (g, r.config)))
+                        .with_context(|| {
+                            format!(
+                                "Step {}: policy with `pr` needs the [pr_gate] rules (run through the TED config)",
+                                step.id
+                            )
+                        })?;
+                    let (gate, prs_cfg) = review;
+                    if gate.rules.is_empty() {
+                        bail!("Step {}: [pr_gate] has no rules in ted.toml", step.id);
+                    }
+                    let pr_value = resolve_value(pr, inputs, &outputs)?;
+                    let mut snapshot =
+                        crate::pr_policy::PrSnapshot::from_bitbucket(&pr_value, &prs_cfg.user_slug);
+                    if let Some(diff) = diff {
+                        snapshot.set_change_stats(crate::pr_gate::change_stats(&resolve_value(
+                            diff, inputs, &outputs,
+                        )?));
+                    }
+                    if let Some(comments) = comments {
+                        snapshot.set_comments(crate::pr_gate::comments_since_last_push(
+                            &resolve_value(comments, inputs, &outputs)?,
+                        ));
+                    }
+                    let policy = crate::pr_policy::PrPolicy::from_rules(gate.rules.clone())?;
+                    let eval = policy.evaluate(&snapshot)?;
+                    use crate::pr_policy::Decision;
+                    serde_json::json!({
+                        "decision": match eval.decision {
+                            Decision::Skip => "skip",
+                            Decision::Blocked => "blocked",
+                            Decision::AutoApprove => "auto",
+                            Decision::Review => "review",
+                        },
+                        "rule": eval.rule,
+                        "reason": eval.reason,
+                    })
+                }
+                Action::Policy { rules, default, .. } => {
                     let hit = rules.iter().find_map(|rule| {
                         match eval_condition(&rule.condition, inputs, &outputs) {
                             Ok(true) => Some(Ok(rule)),
@@ -1069,7 +1197,7 @@ fn resolve(
 
 fn check_decision(decision: &str) -> Result<()> {
     if !DECISIONS.contains(&decision) {
-        bail!("Unknown policy decision {decision:?} (use skip, auto or review)");
+        bail!("Unknown policy decision {decision:?} (use skip, auto, review or blocked)");
     }
     Ok(())
 }

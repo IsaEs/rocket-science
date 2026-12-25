@@ -16,6 +16,7 @@ mod ports;
 mod runner;
 mod scan;
 mod selfupdate;
+mod ted_link;
 
 use clap::{Parser, Subcommand};
 use config::name;

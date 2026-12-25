@@ -45,9 +45,10 @@ const CONFIG_GUIDE: ConfigGuideSection[] = [
     fields: {
       directory: "Zorunlu, boş olamaz. Örn. workflows; iş akışı TOML dosyalarının dizini.",
       runner: "Varsayılan false. true ise daemon event/schedule tetikleyicilerini çalıştırır ve ajan sonucu gelen akışları devam ettirir. Dış sisteme yazmaz; yazılacaklar onay kuyruğuna düşer.",
+      event_sources: "Runner'ın yoklayabileceği olay kaynakları. Varsayılan [\"bitbucket.pr.assigned_or_updated\"]; jira.assigned ve graylog.error_spike için buraya eklemeniz gerekir.",
       start_agent: "Varsayılan false. true ve [agent] command tanımlıysa bekleyen ajan adımı için komutu arka planda başlatır (yazma yetkisiz bir komut kullanın).",
     },
-    example: `[workflows]\ndirectory = "workflows"\nrunner = false\nstart_agent = false`,
+    example: `[workflows]\ndirectory = "workflows"\nrunner = false\nstart_agent = false\nevent_sources = ["bitbucket.pr.assigned_or_updated"]`,
   },
   {
     id: "jira", title: "Jira · İşler ekranı",

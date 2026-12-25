@@ -487,6 +487,9 @@ impl Runner {
                 let detail = format!("süreç kapandı ({status})");
                 if self.current(&job) {
                     lock(&sink).note("ERROR", &detail);
+                    if let Some(file) = &job.config.ted.url_file {
+                        crate::ted_link::notify_crash(file, &job.profile, &job.service, &detail);
+                    }
                 }
                 self.set(&job, Phase::Failed, &detail);
             }

@@ -135,6 +135,17 @@ auto = true                  # pencere açılınca yeni sürümü arka planda ku
 Yalnız yayın etiketiyle derlenmiş sürümler kendiliğinden güncellenir; yerel derleme için
 `pist update --force`. İndirme Windows ile gelen `curl.exe` ile yapılır.
 
+## `[ted]`: ted'e haber ver
+
+```toml
+[ted]
+url_file = "C:/work/ted/.ted/daemon.url"   # ted'in durum klasöründeki daemon.url
+```
+
+Ayarlıysa bir servis beklenmedik kapandığında pist, yerel ted'e (yalnız 127.0.0.1) `pist.service_crashed`
+tetiğini gönderir; ted'de bu adı dinleyen bir iş akışı varsa çalışır. Boş bırakılırsa hiçbir şey gönderilmez.
+ted'in `[workflows] runner = true` olması gerekir. Gönderim beklenmez; ted kapalıysa yalnızca stderr'e not düşer.
+
 ## Gruplar ve gizlenen servisler
 
 Bunlar `pist.toml`'a yazılmaz; penceredeki **Grupla / gizle** ile ayarlanır ve `~/.pist/state.json`'da durur.

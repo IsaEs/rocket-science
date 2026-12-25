@@ -1221,6 +1221,7 @@ async fn run(command: Command) -> Result<()> {
             let review = ted::workflow::ReviewContext {
                 store: &store,
                 config: &config.prs,
+                gate: Some(&config.pr_gate),
             };
             if workflow.needs_run_store() {
                 // Agent / approval steps keep a stored run: resumable, once per commit.
@@ -2189,16 +2190,12 @@ async fn run(command: Command) -> Result<()> {
                 ApprovalsCommand::List => emit(&store.summary()?)?,
                 ApprovalsCommand::Show { id } => {
                     let approval = store.load(&id)?;
-                    let drafts = ted::prs::DraftStore::new(&state_dir).load(
-                        &approval.project,
-                        &approval.repo,
-                        approval.pr,
-                    )?;
+                    let drafts = store.drafts_for(&approval)?;
                     emit(&serde_json::json!({ "approval": approval, "drafts": drafts }))?;
                 }
                 ApprovalsCommand::Approve { id, yes } => {
                     if !yes {
-                        bail!("Approving posts PR comments visible to others; add --yes");
+                        bail!("Approving posts comments visible to others; add --yes");
                     }
                     let bridge = RadarBridge::new(&settings.radar, &cwd);
                     emit(&serde_json::to_value(store.approve(&bridge, &id).await?)?)?;

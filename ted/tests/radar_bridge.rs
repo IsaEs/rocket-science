@@ -1037,6 +1037,7 @@ async fn review_draft_step_prepares_a_waiting_review_task() {
     let ctx = ReviewContext {
         store: &store,
         config: &pc,
+        gate: None,
     };
     let workflow = Workflow::parse(
         r#"
@@ -1656,4 +1657,70 @@ action = { type = "enqueue_approval", kind = "bitbucket_review", payload = "${st
             .iter()
             .all(|s| s.id == "gate" || s.skipped)
     );
+}
+
+#[tokio::test]
+async fn policy_step_uses_the_pr_gate_rules_of_ted_toml() {
+    let cwd = tempfile::tempdir().unwrap();
+    let cfg = config();
+    let bridge = RadarBridge::new(&cfg, cwd.path());
+    let ted = ted::config::TedConfig::parse(
+        r#"
+version = 1
+[radar]
+executable = "radar"
+[workflows]
+directory = "workflows"
+[pr_gate]
+enabled = true
+[[pr_gate.rules]]
+id = "any"
+target_pattern = ".*"
+decision = "auto_approve"
+"#,
+    )
+    .unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let store = ted::review_task::Store::new(state.path());
+    let ctx = ted::workflow::ReviewContext {
+        store: &store,
+        config: &ted.prs,
+        gate: Some(&ted.pr_gate),
+    };
+    let workflow = Workflow::parse(
+        r#"
+version = 1
+id = "gate-pr"
+[[triggers]]
+type = "cli"
+command = "run"
+[[steps]]
+id = "pr"
+action = { type = "radar", argv = ["bb", "view-pr", "--project", "DEMO", "--repo", "coupon-svc", "--pr", "42"] }
+[[steps]]
+id = "diff"
+action = { type = "radar", argv = ["bb", "diff", "--project", "DEMO", "--repo", "coupon-svc", "--pr", "42"] }
+[[steps]]
+id = "gate"
+needs = ["pr", "diff"]
+action = { type = "policy", pr = "${steps.pr./pull_request}", diff = "${steps.diff}" }
+"#,
+    )
+    .unwrap();
+    let out = workflow
+        .run_with("run", &serde_json::json!({}), &bridge, Some(&ctx))
+        .await
+        .unwrap();
+    let gate = &out.steps[2].output;
+    assert!(
+        ["auto", "review", "skip", "blocked"].contains(&gate["decision"].as_str().unwrap()),
+        "{gate}"
+    );
+    assert!(gate["reason"].is_string(), "{gate}");
+    // Without the [pr_gate] context the step is rejected, never silently approved.
+    let err = workflow
+        .run("run", &serde_json::json!({}), &bridge)
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("pr_gate"), "{err:#}");
 }
