@@ -113,9 +113,41 @@ collecting → deciding → drafting → awaiting_approval → acting → done`
 - Run/kuyruk `.ted/` yerine mevcut `state_dir` altında.
 - Webhook: daemon token ister; pist tokeni `daemon.url`'den alır.
 
-## Uygulama sırası
-1. Run deposu + idempotensi anahtarı (`workflow_run.rs`) ✔ bu dalda
-2. `${event.*}` bağlama, `when` koşulu, `extract` ve `policy` adımları
-3. `agent` adımı (review_task genelleştirme) + `enqueue_approval` ve kuyruk
-4. Onay UI'ı/bildirim, `auto_with_undo` (geri alınabilir eylemler)
-5. `schedule`/`event`/`webhook` tetikleyicileri (daemon)
+## Hafıza: gerçek review reflekslerini taklit
+Ajan adımı çalışmadan önce `TASK.md`'ye iki şey eklenir (`review_memory.rs`):
+- `<state_dir>/review-memory/checklist.md`: senin yazdığın kontrol listesi (isteğe bağlı)
+- son 12 yayınlanan yorum, ajanın yazdığı ve senin gönderdiğin metinle birlikte
+Önemli bulgu: PR ekranı taslakları düzenlenince üzerine yazıyordu, yani ajanın
+özgün metni kayboluyordu. Artık ajan sonucu kaydedilirken özgün metin
+`review-memory/originals/` altına ayrıca yazılır; taslaklar yayınlandığında her
+biri `as_is` (aynen), `edited` (düzenlenmiş) veya `added` (sen yazdın) olarak
+`feedback.jsonl`'e eklenir. Yayınlanmayan taslaklar kaydedilmez (sonra
+yayınlanabilir). Örnekler bu kayıttan gelir; kayıt şimdiden birikmeye başlar.
+
+## Kullanım
+```toml
+# ted.toml
+[workflows]
+directory = "workflows"
+runner = true        # daemon event/schedule tetikleyicilerini çalıştırır
+start_agent = false  # true: [agent] command bekleyen ajan adımı için başlatılır
+```
+- `ted workflow run <dosya> --config ted.toml --trigger <ad> --inputs in.json`:
+  agent/enqueue_approval içeren akışlar kayıtlı run olarak çalışır
+  (`<state_dir>/runs/<id>/`), ajan bekleyince durur.
+- `ted workflow resume <run> <dosya> --config ted.toml`: result.json yazıldıktan sonra devam.
+- `ted approvals list|show|approve --yes|reject`; daemon: `GET /api/approvals`,
+  `POST /api/approvals/{id}/approve|reject`, `GET /api/workflow-runs`.
+- Agent adımı `<state_dir>/runs/<id>/steps/<adım>.d/{input.json,TASK.md,result.json}`
+  kullanır; geçersiz sonuç `result.rejected.json` + `REJECTED.txt` olarak ayrılır.
+
+## Durum
+Yapıldı: run deposu ve idempotensi, `event`/`schedule`/`manual` tipleri ve
+`${event.*}`, `when`, `extract`, `policy`, `agent`, `enqueue_approval`,
+onay kuyruğu (taslak modu), daemon çalıştırıcı (`bitbucket.pr.assigned_or_updated`
+ve `schedule`), CLI ve API, hafıza kaydı.
+Henüz yok: onay kuyruğu için UI ekranı (yalnızca API/CLI), `auto_with_undo`
+(geri alınabilir eylemler için 5 dk bekletip iptal düğmesi) ve `auto_safe` modları,
+diğer event kaynakları (`jira.assigned`, `graylog.error_spike`, `pist.service_crashed`),
+pist için webhook ucu, `pr_policy`/`pr_gate` kurallarının `policy` adımına bağlanması,
+Jira yorum taslağı onayı (`jira_reply_draft` şimdilik yalnızca kayıtta).

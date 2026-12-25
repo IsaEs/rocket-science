@@ -347,6 +347,16 @@ impl Workflow {
         self.run_inner(trigger, inputs, radar, review, None).await
     }
 
+    /// True when a step needs a stored run (agent or approval queue).
+    pub fn needs_run_store(&self) -> bool {
+        self.steps.iter().any(|s| {
+            matches!(
+                s.action,
+                Action::Agent { .. } | Action::EnqueueApproval { .. }
+            )
+        })
+    }
+
     /// The idempotency key of a run: `(workflow, entity, version)`, or the inputs themselves.
     pub fn idempotency_key(&self, inputs: &Value) -> Result<String> {
         let map = inputs
@@ -1195,6 +1205,18 @@ mod tests {
     fn eval(expr: &str) -> Result<bool> {
         let inputs = serde_json::json!({"n": 3, "s": "a-b"});
         eval_condition(expr, inputs.as_object().unwrap(), &HashMap::new())
+    }
+
+    #[test]
+    fn shipped_pr_twin_example_is_valid() {
+        let w = Workflow::parse(include_str!("../docs/examples/pr-twin.toml")).unwrap();
+        w.validate().unwrap();
+        assert!(w.needs_run_store());
+        let inputs = serde_json::json!({"project":"P","repo":"r","pr":1,"head":"abc"});
+        assert_eq!(
+            w.idempotency_key(&inputs).unwrap(),
+            "pr-twin-review|P/r/1|abc"
+        );
     }
 
     #[test]

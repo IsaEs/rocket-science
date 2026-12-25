@@ -45,5 +45,6 @@ pub mod work;
 pub mod workflow;
 pub mod workflow_agent;
 pub mod workflow_run;
+pub mod workflow_runner;
 pub mod worklog;
 pub mod workspace;

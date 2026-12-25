@@ -435,6 +435,18 @@ async fn run_inner(
     if app.config.deploy.enabled {
         background.push(tokio::spawn(deployer(Arc::clone(&app))));
     }
+    if app.config.workflows.runner {
+        println!(
+            "Workflow runner on ({}); agent start is {}.",
+            app.config.workflows.directory.display(),
+            if app.config.workflows.start_agent {
+                "on"
+            } else {
+                "off"
+            }
+        );
+        background.push(tokio::spawn(workflow_loop(Arc::clone(&app))));
+    }
     if app.config.jenkins.enabled && app.config.jenkins.auto_poll {
         println!(
             "Jenkins is watched read-only every {} s ({} job entries).",
@@ -645,6 +657,11 @@ pub fn router(app: Arc<App>) -> Router {
             post(publish_pr_drafts),
         )
         .route("/prs/{project}/{repo}/{id}/approve", post(approve_pr))
+        .route("/approvals", get(approvals_list))
+        .route("/approvals/{id}", get(approval_show))
+        .route("/approvals/{id}/approve", post(approval_approve))
+        .route("/approvals/{id}/reject", post(approval_reject))
+        .route("/workflow-runs", get(workflow_runs))
         .route("/pr-gate", get(gate_state))
         .route("/pr-gate/run", post(gate_run))
         .route("/compare/config", get(compare_config))
@@ -2070,6 +2087,83 @@ async fn notify_sent(app: &App, draft: &worklog::Draft, before: &[String]) {
         .collect::<Vec<_>>()
         .join(" · ");
     crate::notify::show(summary, body).await;
+}
+
+/// Fires workflow triggers and resumes runs; never writes outside (that needs an approval).
+async fn workflow_loop(app: Arc<App>) {
+    let mut interval = tokio::time::interval(TICK);
+    let mut last_errors: Vec<String> = Vec::new();
+    loop {
+        interval.tick().await;
+        let runner = crate::workflow_runner::Runner {
+            config: &app.config,
+            state_dir: &app.state_dir,
+            radar_cwd: &app.radar_cwd,
+            launcher: Some(&app.launcher),
+        };
+        let report = runner.tick(Local::now()).await;
+        if report.started + report.resumed + report.agents_started > 0 {
+            println!(
+                "Workflows: {} started, {} resumed, {} agents started.",
+                report.started, report.resumed, report.agents_started
+            );
+        }
+        // Print an error only when it is new, so a broken file does not repeat every 30 s.
+        for err in report.errors.iter().filter(|e| !last_errors.contains(e)) {
+            eprintln!("Workflow: {err}");
+        }
+        last_errors = report.errors;
+    }
+}
+
+async fn approvals_list(State(app): State<Arc<App>>) -> Response {
+    match crate::approvals::Store::new(&app.state_dir).summary() {
+        Ok(v) => Json(v).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+async fn approval_show(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+    let result = (|| {
+        let store = crate::approvals::Store::new(&app.state_dir);
+        let approval = store.load(&id)?;
+        let drafts = app
+            .drafts
+            .load(&approval.project, &approval.repo, approval.pr)?;
+        Ok::<_, anyhow::Error>(json!({ "approval": approval, "drafts": drafts }))
+    })();
+    match result {
+        Ok(v) => Json(v).into_response(),
+        Err(err) => error(StatusCode::NOT_FOUND, &format!("{err:#}")),
+    }
+}
+
+/// Posts the PR's unpublished drafts as comments (the person pressed approve).
+async fn approval_approve(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+    let _guard = app.gate_lock.lock().await;
+    let store = crate::approvals::Store::new(&app.state_dir);
+    match store.approve(&app.bridge(), &id).await {
+        Ok(a) => {
+            app.cache
+                .invalidate(&format!("prs:{}/{}/{}", a.project, a.repo, a.pr));
+            Json(a).into_response()
+        }
+        Err(err) => failure(err),
+    }
+}
+
+async fn approval_reject(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+    match crate::approvals::Store::new(&app.state_dir).reject(&id) {
+        Ok(a) => Json(a).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+async fn workflow_runs(State(app): State<Arc<App>>) -> Response {
+    match crate::workflow_run::RunStore::new(&app.state_dir).list() {
+        Ok(runs) => Json(json!({ "runs": runs })).into_response(),
+        Err(err) => failure(err),
+    }
 }
 
 async fn gate_state(State(app): State<Arc<App>>) -> Response {

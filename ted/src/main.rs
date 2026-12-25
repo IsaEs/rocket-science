@@ -187,6 +187,16 @@ enum Command {
         #[command(subcommand)]
         command: ReviewCommand,
     },
+    /// Approval queue of outward actions prepared by workflows.
+    Approvals {
+        #[arg(long)]
+        config: PathBuf,
+        /// Directory from which radar resolves its settings.
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        #[command(subcommand)]
+        command: ApprovalsCommand,
+    },
     /// Run the local UI and the daily worklog draft scheduler (loopback only).
     #[command(
         after_long_help = "Yerel panel: ted daemon --config ted.toml --cwd .\nİlk açılış varsayılan configi oluşturabilir. Otomatik yazma ayarlarını başlatmadan önce kontrol edin."
@@ -639,6 +649,16 @@ enum WorkflowCommand {
     Validate {
         path: PathBuf,
     },
+    /// Continue a stored run once its agent has written result.json.
+    Resume {
+        /// Run id from `ted workflow run`.
+        run: String,
+        path: PathBuf,
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+    },
     /// Run supported read-only steps in dependency order.
     Run {
         path: PathBuf,
@@ -986,6 +1006,22 @@ enum SessionCommand {
 }
 
 #[derive(Subcommand)]
+enum ApprovalsCommand {
+    /// Queued approvals, newest first (JSON).
+    List,
+    /// One approval with its drafts (JSON).
+    Show { id: String },
+    /// Send what the approval holds (PR comments). Visible to others, so `--yes` is required.
+    Approve {
+        id: String,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Drop the approval; nothing is sent.
+    Reject { id: String },
+}
+
+#[derive(Subcommand)]
 enum ReviewCommand {
     /// Write input.json and TASK.md for a PR; prints the run folder.
     Prepare {
@@ -1186,15 +1222,68 @@ async fn run(command: Command) -> Result<()> {
                 store: &store,
                 config: &config.prs,
             };
-            let result = workflow
-                .run_with(
-                    &trigger,
+            if workflow.needs_run_store() {
+                // Agent / approval steps keep a stored run: resumable, once per commit.
+                let runs = ted::workflow_run::RunStore::new(&state_dir);
+                let base = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+                let (state, result) = workflow
+                    .execute(
+                        &trigger,
+                        &inputs,
+                        &RadarBridge::new(&config.radar, &cwd),
+                        Some(&review),
+                        &runs,
+                        &state_dir,
+                        base,
+                    )
+                    .await?;
+                emit(&serde_json::json!({ "run": state, "result": result }))?;
+            } else {
+                let result = workflow
+                    .run_with(
+                        &trigger,
+                        &inputs,
+                        &RadarBridge::new(&config.radar, &cwd),
+                        Some(&review),
+                    )
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            }
+        }
+        Command::Workflow {
+            command:
+                WorkflowCommand::Resume {
+                    run,
+                    path,
+                    config,
+                    cwd,
+                },
+        } => {
+            let workflow = Workflow::parse(&read(&path)?)?;
+            let (settings, state_dir) = load_config(&config)?;
+            let runs = ted::workflow_run::RunStore::new(&state_dir);
+            let state = runs.load(&run)?;
+            if state.workflow != workflow.id {
+                bail!(
+                    "Run {run} belongs to workflow {}, not {}",
+                    state.workflow,
+                    workflow.id
+                );
+            }
+            let inputs = runs.load_inputs(&run)?;
+            let base = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+            let (state, result) = workflow
+                .execute(
+                    &state.trigger,
                     &inputs,
-                    &RadarBridge::new(&config.radar, &cwd),
-                    Some(&review),
+                    &RadarBridge::new(&settings.radar, &cwd),
+                    None,
+                    &runs,
+                    &state_dir,
+                    base,
                 )
                 .await?;
-            println!("{}", serde_json::to_string_pretty(&result)?);
+            emit(&serde_json::json!({ "run": state, "result": result }))?;
         }
         Command::Pr {
             command: PrCommand::Evaluate { policy, snapshot },
@@ -2087,6 +2176,36 @@ async fn run(command: Command) -> Result<()> {
                 WorkCommand::Session {
                     command: SessionCommand::End { key, id, note },
                 } => print(&store.end_session(&key, &id, note.as_deref())?)?,
+            }
+        }
+        Command::Approvals {
+            config,
+            cwd,
+            command,
+        } => {
+            let (settings, state_dir) = load_config(&config)?;
+            let store = ted::approvals::Store::new(&state_dir);
+            match command {
+                ApprovalsCommand::List => emit(&store.summary()?)?,
+                ApprovalsCommand::Show { id } => {
+                    let approval = store.load(&id)?;
+                    let drafts = ted::prs::DraftStore::new(&state_dir).load(
+                        &approval.project,
+                        &approval.repo,
+                        approval.pr,
+                    )?;
+                    emit(&serde_json::json!({ "approval": approval, "drafts": drafts }))?;
+                }
+                ApprovalsCommand::Approve { id, yes } => {
+                    if !yes {
+                        bail!("Approving posts PR comments visible to others; add --yes");
+                    }
+                    let bridge = RadarBridge::new(&settings.radar, &cwd);
+                    emit(&serde_json::to_value(store.approve(&bridge, &id).await?)?)?;
+                }
+                ApprovalsCommand::Reject { id } => {
+                    emit(&serde_json::to_value(store.reject(&id)?)?)?
+                }
             }
         }
         Command::Review {

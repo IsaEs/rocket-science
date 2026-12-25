@@ -1,13 +1,22 @@
-# Taslak: yeni tipler (event, extract, policy, agent, enqueue_approval) henüz uygulanmadı.
+# PR twin: a PR waiting for your review -> context -> deterministic gate -> agent
+# review draft -> approval queue. Nothing is written to Bitbucket/Jira until you approve.
+#
+# Enable in ted.toml:  [workflows] directory = "workflows"  runner = true
+# (start_agent = true also launches the [agent] command; use a command without write access.)
 version = 1
 id = "pr-twin-review"
+
+# The same PR at the same commit never runs twice.
+[idempotency]
+entity = "${event.project}/${event.repo}/${event.pr}"
+version = "${event.head}"
 
 [[triggers]]
 type = "event"
 source = "bitbucket.pr.assigned_or_updated"
 interval_seconds = 300
-# idempotensi: (workflow, ${event.project}/${event.repo}/${event.pr}, head sha)
 
+# 1. Read-only context.
 [[steps]]
 id = "pr"
 action = { type = "radar", argv = ["bb", "view-pr", "--project", "${event.project}", "--repo", "${event.repo}", "--pr", "${event.pr}"] }
@@ -16,28 +25,34 @@ action = { type = "radar", argv = ["bb", "view-pr", "--project", "${event.projec
 id = "diff"
 action = { type = "radar", argv = ["bb", "diff", "--project", "${event.project}", "--repo", "${event.repo}", "--pr", "${event.pr}"] }
 
+# bb view-pr has no issue key field, so take it from the title.
 [[steps]]
 id = "issue"
-needs = ["pr"]
-action = { type = "extract", from = "${steps.pr./title}", pattern = "[A-Z][A-Z0-9]+-\\d+" }
+action = { type = "extract", from = "${event.title}", pattern = "[A-Z][A-Z0-9]+-\\d+" }
 
 [[steps]]
 id = "jira"
 needs = ["issue"]
 action = { type = "radar", argv = ["jira", "view", "${steps.issue./match}"] }
 
+# 2. Deterministic gate: the first matching rule decides; no agent call unless "review".
 [[steps]]
 id = "gate"
-needs = ["pr", "diff"]
-action = { type = "policy", rule = "pr-review-gate" }
+needs = ["pr"]
+action = { type = "policy", default = "review", rules = [
+  { id = "draft", if = "${event.draft} == 'true'", decision = "skip", reason = "draft PR" },
+  { id = "version-bump", if = "${event.title} contains 'bump version'", decision = "skip", reason = "version bump only" },
+] }
 
+# 3. Agent: writes result.json in the step folder (schema pr_findings), TED validates it.
 [[steps]]
 id = "analyze"
 needs = ["gate", "diff", "jira"]
 when = "${steps.gate./decision} == 'review'"
-action = { type = "agent", prompt_template = "prompts/pr_review.md", output_schema = "pr_findings" }
+action = { type = "agent", output_schema = "pr_findings", prompt = "Review the pull request in input.json (context.diff, context.jira). Comment only on real problems: bugs, risks, missing handling, unclear config. Be brief." }
 
+# 4. Queue for approval: findings become PR drafts, you send or edit them in the PR screen.
 [[steps]]
 id = "queue"
 needs = ["analyze"]
-action = { type = "enqueue_approval", kind = "bitbucket_review", mode = "draft", payload = "${steps.analyze}", notify = true }
+action = { type = "enqueue_approval", kind = "bitbucket_review", mode = "draft", payload = "${steps.analyze}", project = "${event.project}", repo = "${event.repo}", pr = "${event.pr}", head = "${event.head}", notify = true }
