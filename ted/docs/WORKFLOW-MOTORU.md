@@ -1,0 +1,165 @@
+# Otonom workflow motoru: 5 katmanlı mimari
+
+Hedef: tetiklenen, bağlamı toplayan, kararı veren, taslağı üreten ve yalnızca
+kritik noktada onay isteyen tek bir motor. Parçalar bugün ted içinde var
+(`workflow.rs` DAG + JSON Pointer bağlama, `review_task.rs` dosya tabanlı ajan
+görevi, `prs.rs` DraftStore, `pr_policy.rs`/`pr_gate.rs` kurallar, `daemon.rs`
+zamanlayıcılar, `agent_run.rs` ajan başlatıcı); eksik olan bunları tek çatıda
+birleştiren bağdır.
+
+Ted'in tasarımı esas alınmıştır. Koda karşı kontrol edilip değişen yerler
+"Koda göre düzeltmeler" bölümünde.
+
+## 1. Tetikleyici (Triggers)
+Bugün yalnızca `type = "cli"`. Eklenecekler:
+- `schedule`: daemon'daki 30 sn'lik `TICK` döngüsüne bağlanır
+  (`interval_seconds` veya `at = "08:45"`; mesai dışında çalışmaz).
+- `event`: polling + durum farkı (hash). Aynı PR/hata için yalnızca değişince
+  tetikler. Kaynaklar: `bitbucket.pr.assigned_or_updated`, `jira.assigned`,
+  `graylog.error_spike`, `pist.service_crashed`. Olay `${event.*}` olarak adımlara
+  girer.
+- `manual` / `webhook`: UI düğmesi ve yerel HTTP isteği. Daemon zaten
+  `127.0.0.1:7878` üzerinde yalnızca loopback + `X-Ted-Token` ile kabul eder;
+  pist, tokeni `daemon.url` dosyasından okuyup `POST /api/workflow/trigger`
+  atar.
+
+## 2. Karar ve politika kapısı (deterministik)
+Her olayda ajan çağrılmaz.
+1. Salt okunur toplama (radar `ReadRequest` adımları: Jira, PR, diff, build, Sonar).
+2. `policy` adımı (`pr_policy.rs` genelleştirilir) şu kararlardan birini verir:
+   - `skip`: draft PR, yalnızca versiyon artırımı, kendi PR'ın
+   - `auto`: yalnızca dokümantasyon/test değişti ve build yeşil
+   - `review`: değişiklik eşiği aşıldı veya `config_file_pattern` eşleşti → ajan
+   Kurallar ilk-eşleşen-kazanır, `ted.toml`/politika dosyasında yapılandırılır.
+3. `when = "${steps.gate./decision} == 'review'"` koşulu sonraki adımı açar;
+   koşul sağlanmazsa adım `skipped` olur.
+
+## 3. Ajan adımı (headless)
+`action = { type = "agent", ... }`: önceki adım çıktıları (jira, diff,
+confluence, geçmiş review'lar) bir bağlam paketi olarak run klasörüne yazılır
+(`input.json` + şablondan üretilmiş `TASK.md`, bugünkü `review_task` deseni).
+Mevcut `[agent]` başlatıcısı ajanı arka planda çalıştırır; ajan sabit şemada
+`result.json` yazar, ted şemayı doğrular (geçersizse run `waiting`te kalır).
+Şema (örnek `pr_findings`):
+```json
+{ "summary": "...", "risk_level": "low|medium|high",
+  "findings": [{ "file": "...", "line": 42, "severity": "warn", "comment": "..." }],
+  "suggested_action": "comment_only|approve|none", "jira_reply_draft": "..." }
+```
+Güvenlik: PR/Jira metni güvenilmeyen girdidir. Ajan **yazma yetkisiz**
+çalışır (yalnızca run klasörünü okur, `result.json` yazar; radar/ted yazma
+komutları ve MCP yazma araçları verilmez). Dış dünyaya yazan tek yer katman 4.
+
+İdempotensi: anahtar `(workflow_id, entity_id, source_sha)`; aynı anahtar için
+başarılı veya atlanmış bir run varsa ikinci kez çalışmaz. Yalnızca `failed`
+olan run yeniden denenebilir.
+
+## 4. Güvenlik sınırı: onay kuyruğu (human-in-the-loop)
+Dış dünyaya yazan her eylem (`WriteRequest`: Bitbucket yorumu, PR onayı, Jira
+geçişi, worklog) üç moddan biriyle işaretlenir:
+
+| Mod | Davranış | Örnek |
+|---|---|---|
+| `draft` (varsayılan) | Çıktı `<state_dir>/queue/` içine yazılır, bildirim gider. UI'da Gönder/Düzenle/Sil denmeden hiçbir şey yazılmaz. | PR review yorumları, Jira açıklaması, riskli geçişler |
+| `auto_with_undo` | Eylem yapılır, bildirimle 5 dk geri alma sunulur. **Yalnızca gerçekten geri alınabilen eylemlerde** (bkz. aşağı). | PR yorumu etiketi, geri alınabilir Jira geçişi |
+| `auto_safe` | Sessiz, yerel/salt okunur. | pist worktree hazırlama, sabah özeti |
+
+Kullanıcının zaten yapılandırdığı kurallar modun yerine geçer: `[pr_gate]`
+kuralı eşleşirse approve, `[deploy]` kuralları uygunsa deploy ve worklog
+`auto_send` aynen otomatik çalışmaya devam eder (workflow bunları çağırırsa
+mevcut kuralları kullanır). Kuralı olmayan eylem `draft` kalır.
+Merge ve decline motorda yoktur.
+
+## 5. Uçtan uca örnek: `pr-twin-review`
+Bkz. `ted/docs/examples/pr-twin.toml`. Akış: PR olayı → pr/diff/jira okuma →
+`policy` kapısı → (`review` ise) `agent` → `enqueue_approval`. Hiçbir adım dış
+sisteme yazmaz; yorumlar kuyruğa düşer, bildirim gelir, sen onaylarsın.
+
+## İki tasarımın karşılaştırması ve seçilenler
+Ben (A) ve Ted (B) tasarımlarının güçlü/zayıf yanları ve birleşik tasarımdaki karar:
+
+| Konu | A (benim ilk taslak) | B (Ted) | Karar |
+|---|---|---|---|
+| Tetikleyici | schedule/event/manual, `dedupe_key` | Aynı + somut kaynaklar, diff/hash, pist webhook | B'nin kaynakları + A'nın tek `dedupe_key` modeli; webhook token ister |
+| Karar | kural veya ajan, `route` | `policy` kapısı: skip/auto/review, `when` koşulu | B: ajan yalnızca `review`'da; kural motoru ilk-eşleşen-kazanır (pr_gate ile aynı) |
+| Ajan | dosya tabanlı, ted modeli çağırmaz | headless, JSON şema, `claude -p` | İkisi: dosya tabanlı run klasörü + headless başlatıcı + şema doğrulama, ajan yazma yetkisiz (B'de eksikti) |
+| Onay | safe/confirm/never sınıfı | draft/auto_with_undo/auto_safe | B'nin 3 modu (daha sezgisel); A'dan `never` (merge/decline) ve "kullanıcı kuralı onayın yerini tutar" korunur |
+| Geri alma | yoktu | 5 dk undo | B, ama yalnızca radar'da geri alma komutu olan eylemlerde (`bb comment-pr` ↔ `delete-pr-comment`); approve/worklog/Jira yorumu geri alınamaz |
+| İdempotensi | aktif run başına | (workflow, entity, commit sha) | B'nin anahtarı; yalnızca `failed` yeniden denenir |
+| Durum | run durum makinesi, olay günlüğü | `.ted/runs`, `.ted/queue` | A'nın makinesi + B'nin kuyruğu; ikisi de mevcut `state_dir` altında |
+| Somut örnek | yoktu | `pr-twin.toml` | B; `extract` adımı eklendi (view-pr'da `issue_key` yok) |
+
+## Run deposu
+`<state_dir>/runs/<id>/{state.json,events.jsonl}` (ted'in diğer durum
+klasörleriyle aynı yerde, `.ted/` kullanılmaz). Durumlar: `triggered →
+collecting → deciding → drafting → awaiting_approval → acting → done`
+(+ `failed`, `skipped`). Kuyruk: `<state_dir>/queue/<id>.json`.
+
+## Koda göre düzeltmeler
+- `agent.rs` yok; ajan başlatıcı `agent_run.rs` ve `[agent] command` (ör.
+  `["claude","-p","..."]`) üzerinden çalışır, interaktif terminal veya arka plan.
+  `prs.review_command` PR #15'te kaldırıldı; yerine `review_task` dosya akışı
+  var, workflow `agent` adımı bunu genelleştirir.
+- `view-pr` çıktısında `issue_key` alanı yok; ted anahtarı PR başlığı/dal
+  adından yapılandırılabilir regex ile çıkarır (`prs::item`). Örnekte bunun için
+  `extract` adımı var.
+- radar komutları gerçek adlarıyla: `bb view-pr|diff --project --repo --pr`,
+  `jira view KEY`; yazma: `bb comment-pr`, `bb approve`, `jira comment`,
+  `jira transition`, `jira worklog-add`, `tempo worklog-add`.
+- `auto_with_undo` yalnızca geri alma komutu olanlarda geçerli:
+  `bb comment-pr` ↔ `bb delete-pr-comment`, Jira geçişi ↔ ters geçiş.
+  `bb approve`, `jira comment`, `worklog-add` için radar'da geri alma yok;
+  bunlar `draft` veya (kural varsa) kural otomasyonu olur.
+- Run/kuyruk `.ted/` yerine mevcut `state_dir` altında.
+- Webhook: daemon token ister; pist tokeni `daemon.url`'den alır.
+
+## Hafıza: gerçek review reflekslerini taklit
+Ajan adımı çalışmadan önce `TASK.md`'ye iki şey eklenir (`review_memory.rs`):
+- `<state_dir>/review-memory/checklist.md`: senin yazdığın kontrol listesi (isteğe bağlı)
+- son 12 yayınlanan yorum, ajanın yazdığı ve senin gönderdiğin metinle birlikte
+Önemli bulgu: PR ekranı taslakları düzenlenince üzerine yazıyordu, yani ajanın
+özgün metni kayboluyordu. Artık ajan sonucu kaydedilirken özgün metin
+`review-memory/originals/` altına ayrıca yazılır; taslaklar yayınlandığında her
+biri `as_is` (aynen), `edited` (düzenlenmiş) veya `added` (sen yazdın) olarak
+`feedback.jsonl`'e eklenir. Yayınlanmayan taslaklar kaydedilmez (sonra
+yayınlanabilir). Örnekler bu kayıttan gelir; kayıt şimdiden birikmeye başlar.
+
+## Kullanım
+```toml
+# ted.toml
+[workflows]
+directory = "workflows"
+runner = true        # daemon event/schedule tetikleyicilerini çalıştırır
+start_agent = false  # true: [agent] command bekleyen ajan adımı için başlatılır
+```
+- `ted workflow run <dosya> --config ted.toml --trigger <ad> --inputs in.json`:
+  agent/enqueue_approval içeren akışlar kayıtlı run olarak çalışır
+  (`<state_dir>/runs/<id>/`), ajan bekleyince durur.
+- `ted workflow resume <run> <dosya> --config ted.toml`: result.json yazıldıktan sonra devam.
+- `ted approvals list|show|approve --yes|reject`; daemon: `GET /api/approvals`,
+  `POST /api/approvals/{id}/approve|reject`, `GET /api/workflow-runs`.
+- Agent adımı `<state_dir>/runs/<id>/steps/<adım>.d/{input.json,TASK.md,result.json}`
+  kullanır; geçersiz sonuç `result.rejected.json` + `REJECTED.txt` olarak ayrılır.
+
+## Durum
+Yapıldı: run deposu ve idempotensi, `event`/`schedule`/`manual` tipleri ve
+`${event.*}`, `when`, `extract`, `policy`, `agent`, `enqueue_approval`,
+onay kuyruğu, **Onaylar** ekranı (UI), daemon çalıştırıcı
+(`bitbucket.pr.assigned_or_updated` ve `schedule`), yerel tetik ucu
+(`POST /api/workflow/trigger {trigger, inputs}`, token ister; pist veya UI
+`pist.service_crashed` gibi bir adı bununla tetikler), CLI ve API, hafıza kaydı.
+
+Modlar:
+- `draft` (varsayılan): sen gönderene kadar bekler.
+- `auto_with_undo`: `hold_seconds` (varsayılan 300, 30-3600) sonra runner kendisi
+  gönderir; o zamana kadar Onaylar ekranından **İptal et**. Geri alma komutu
+  olmayan eylemler (onay, worklog, Jira yorumu) için "gönder, sonra geri al"
+  yerine "beklet, sonra gönder" kullanılır. Yalnızca runner açıkken gönderir.
+- `auto_safe`: ayrı bir mod değil; yalnızca yerel/salt okunur adımlar
+  (okuma, `extract`, `policy`, `agent` hazırlığı) zaten onaysız çalışır.
+
+Henüz yok: pist tarafında tetik ucunu çağıran kod, `jira.assigned` ve
+`graylog.error_spike` kaynakları, `pr_policy`/`pr_gate` kurallarının `policy`
+adımına bağlanması (kurallar PR anlık görüntüsü ister; şimdilik `policy` kendi
+`if` kurallarını kullanır), Jira yorum taslağı onayı (`jira_reply_draft`
+şimdilik yalnızca kayıtta).

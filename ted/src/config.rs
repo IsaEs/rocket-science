@@ -409,6 +409,12 @@ fn default_output_limit() -> usize {
 #[serde(deny_unknown_fields)]
 pub struct WorkflowConfig {
     pub directory: PathBuf,
+    /// The daemon fires `event` / `schedule` triggers of the workflow files and resumes waiting runs.
+    #[serde(default)]
+    pub runner: bool,
+    /// With the runner: start the `[agent] command` in the folder of a waiting agent step.
+    #[serde(default)]
+    pub start_agent: bool,
 }
 
 /// Settings removed in earlier versions: still accepted (and ignored) so an old `ted.toml` keeps loading.

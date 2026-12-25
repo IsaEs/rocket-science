@@ -29,8 +29,9 @@ pub async fn publish_drafts(
         bail!("Taslak {bad} yok (toplam {})", drafts.drafts.len());
     }
     let files = prs::diff(bridge, project, repo, id).await?;
+    let before = drafts.clone();
     let errors = prs::publish(bridge, project, repo, id, &mut drafts, indexes, &files).await?;
-    store.save(project, repo, id, &drafts)?;
+    store.save_published(project, repo, id, &before, &drafts)?;
     Ok(json!({"drafts": drafts, "errors": errors}))
 }
 

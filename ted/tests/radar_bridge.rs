@@ -1450,3 +1450,187 @@ fn ted_workspace_mcp_preserves_existing_claude_session_and_focus() {
         original
     );
 }
+
+#[tokio::test]
+async fn workflow_event_inputs_extract_policy_and_when_skip() {
+    let cwd = tempfile::tempdir().unwrap();
+    let cfg = config();
+    let bridge = RadarBridge::new(&cfg, cwd.path());
+    let workflow = ted::workflow::Workflow::parse(
+        r#"
+version = 1
+id = "gate-demo"
+
+[[triggers]]
+type = "event"
+source = "bitbucket.pr.assigned_or_updated"
+interval_seconds = 300
+
+[[steps]]
+id = "issue"
+action = { type = "extract", from = "${event.title}", pattern = "[A-Z][A-Z0-9]+-\\d+" }
+
+[[steps]]
+id = "gate"
+needs = ["issue"]
+action = { type = "policy", default = "review", rules = [
+  { id = "draft", if = "${event.draft} == 'true'", decision = "skip", reason = "draft PR" },
+  { id = "tiny", if = "${event.files} < 2", decision = "auto", reason = "tiny change" },
+] }
+
+[[steps]]
+id = "analyze"
+needs = ["gate", "issue"]
+when = "${steps.gate./decision} == 'review'"
+action = { type = "extract", from = "${steps.issue./match}", pattern = "[A-Z]+" }
+
+[[steps]]
+id = "queue"
+needs = ["analyze"]
+action = { type = "extract", from = "${steps.analyze./match}", pattern = ".+" }
+"#,
+    )
+    .unwrap();
+    let run = |files: u32, draft: bool| {
+        let workflow = &workflow;
+        let bridge = &bridge;
+        async move {
+            let inputs =
+                serde_json::json!({"title": "PROJ-12 fix retry", "files": files, "draft": draft});
+            let out = workflow
+                .run("bitbucket.pr.assigned_or_updated", &inputs, bridge)
+                .await
+                .unwrap();
+            serde_json::to_value(out).unwrap()
+        }
+    };
+    let big = run(5, false).await;
+    assert_eq!(big["steps"][0]["output"]["match"], "PROJ-12");
+    assert_eq!(big["steps"][1]["output"]["decision"], "review");
+    assert!(big["steps"][2].get("skipped").is_none());
+    assert_eq!(big["steps"][3]["output"]["match"], "PROJ");
+
+    let tiny = run(1, false).await;
+    assert_eq!(tiny["steps"][1]["output"]["rule"], "tiny");
+    assert_eq!(tiny["steps"][2]["skipped"], true);
+    // Dependents of a skipped step are skipped too.
+    assert_eq!(tiny["steps"][3]["skipped"], true);
+
+    let draft = run(9, true).await;
+    assert_eq!(draft["steps"][1]["output"]["reason"], "draft PR");
+}
+
+#[tokio::test]
+async fn workflow_agent_waits_resumes_and_queues_approval_once_per_commit() {
+    use ted::{
+        approvals,
+        prs::DraftStore,
+        workflow_run::{RunStatus, RunStore},
+    };
+    let cwd = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let cfg = config();
+    let bridge = RadarBridge::new(&cfg, cwd.path());
+    let workflow = ted::workflow::Workflow::parse(
+        r#"
+version = 1
+id = "pr-twin"
+
+[idempotency]
+entity = "${event.project}/${event.repo}/${event.pr}"
+version = "${event.head}"
+
+[[triggers]]
+type = "event"
+source = "bitbucket.pr.assigned_or_updated"
+
+[[steps]]
+id = "gate"
+action = { type = "policy", default = "review", rules = [
+  { id = "draft", if = "${event.draft} == 'true'", decision = "skip" },
+] }
+
+[[steps]]
+id = "analyze"
+needs = ["gate"]
+when = "${steps.gate./decision} == 'review'"
+action = { type = "agent", prompt = "Review the PR.", output_schema = "pr_findings" }
+
+[[steps]]
+id = "queue"
+needs = ["analyze"]
+action = { type = "enqueue_approval", kind = "bitbucket_review", payload = "${steps.analyze}", project = "${event.project}", repo = "${event.repo}", pr = "${event.pr}", head = "${event.head}" }
+"#,
+    )
+    .unwrap();
+    let store = RunStore::new(state.path());
+    let go = |inputs: serde_json::Value| {
+        let (workflow, bridge, store) = (&workflow, &bridge, &store);
+        let (state, base) = (state.path(), cwd.path());
+        async move {
+            workflow
+                .execute(
+                    "bitbucket.pr.assigned_or_updated",
+                    &inputs,
+                    bridge,
+                    None,
+                    store,
+                    state,
+                    base,
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let inputs = serde_json::json!({"project":"P","repo":"svc","pr":7,"head":"abc","draft":false});
+
+    // 1. The agent step prepares its folder and the run waits.
+    let (run, out) = go(inputs.clone()).await;
+    let out = out.unwrap();
+    assert_eq!(out.waiting_on.as_deref(), Some("analyze"));
+    let dir = out.agent_dir.unwrap();
+    assert!(dir.join("TASK.md").is_file() && dir.join("input.json").is_file());
+    assert_eq!(run.status, RunStatus::Deciding);
+
+    // 2. A bad result is set aside and the agent is asked again.
+    std::fs::write(dir.join("result.json"), r#"{"summary":"x"}"#).unwrap();
+    let (_, out) = go(inputs.clone()).await;
+    let out = out.unwrap();
+    assert!(out.waiting_error.is_some() && dir.join("result.rejected.json").is_file());
+
+    // 3. A valid result resumes the run and queues the approval.
+    std::fs::write(
+        dir.join("result.json"),
+        r#"{"summary":"Retry added","risk_level":"medium","findings":[{"file":"A.java","line":4,"severity":"warn","comment":"Read the timeout from config."}],"suggested_action":"comment_only"}"#,
+    )
+    .unwrap();
+    let (run, out) = go(inputs.clone()).await;
+    assert!(out.unwrap().waiting_on.is_none());
+    assert_eq!(run.status, RunStatus::AwaitingApproval);
+    let approvals = approvals::Store::new(state.path()).list().unwrap();
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0].status, approvals::Status::Pending);
+    let drafts = DraftStore::new(state.path()).load("P", "svc", 7).unwrap();
+    assert_eq!((drafts.head.as_str(), drafts.drafts.len()), ("abc", 1));
+    assert!(!drafts.drafts[0].published);
+
+    // 4. The same commit never runs again; a new commit does.
+    let (again, out) = go(inputs.clone()).await;
+    assert!(out.is_none() && again.id == run.id);
+    let mut next = inputs.clone();
+    next["head"] = "def".into();
+    let (other, out) = go(next).await;
+    assert_ne!(other.id, run.id);
+    assert!(out.unwrap().waiting_on.is_some());
+
+    // 5. A draft PR is skipped by the policy and never reaches the agent.
+    let draft = serde_json::json!({"project":"P","repo":"svc","pr":8,"head":"abc","draft":true});
+    let (skipped, out) = go(draft).await;
+    assert_eq!(skipped.status, RunStatus::Skipped);
+    assert!(
+        out.unwrap()
+            .steps
+            .iter()
+            .all(|s| s.id == "gate" || s.skipped)
+    );
+}

@@ -42,8 +42,12 @@ const CONFIG_GUIDE: ConfigGuideSection[] = [
   {
     id: "workflows", title: "İş akışları · yerel dosyalar",
     description: "TED CLI'ın tanımlı iş akışı dosyalarını yükleyeceği klasör.",
-    fields: { directory: "Zorunlu, boş olamaz. Örn. workflows; iş akışı YAML dosyalarının dizini." },
-    example: `[workflows]\ndirectory = "workflows"`,
+    fields: {
+      directory: "Zorunlu, boş olamaz. Örn. workflows; iş akışı TOML dosyalarının dizini.",
+      runner: "Varsayılan false. true ise daemon event/schedule tetikleyicilerini çalıştırır ve ajan sonucu gelen akışları devam ettirir. Dış sisteme yazmaz; yazılacaklar onay kuyruğuna düşer.",
+      start_agent: "Varsayılan false. true ve [agent] command tanımlıysa bekleyen ajan adımı için komutu arka planda başlatır (yazma yetkisiz bir komut kullanın).",
+    },
+    example: `[workflows]\ndirectory = "workflows"\nrunner = false\nstart_agent = false`,
   },
   {
     id: "jira", title: "Jira · İşler ekranı",

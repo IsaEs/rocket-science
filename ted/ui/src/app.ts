@@ -4338,7 +4338,7 @@ async function renderDay():Promise<void>{
 
 const navGroups: Record<string,[string,string][]> = {
   today: [],
-  issues: [["issues","Jira işleri"],["prs","PR'lar"],["worklog","Worklog"],["confluence","Dokümanlar"],["files","Dosyalar"]],
+  issues: [["issues","Jira işleri"],["prs","PR'lar"],["worklog","Worklog"],["approvals","Onaylar"],["confluence","Dokümanlar"],["files","Dosyalar"]],
   services: [["deploy","Deploy"],["jenkins","Jenkins"],["compare","Karşılaştır"],["errors","Hata Takibi"],["pods","Pod logları"]],
   config: [["config","Ayarlar"],["live","Canlı sürümler"],["agents","Eski çalışma kayıtları"]],
 };
@@ -4352,7 +4352,7 @@ function show(name: string): void {
     b.addEventListener("click",()=>show(id));return b;
   }));
   secondary.hidden = navGroups[group].length===0;
-  const views: Record<string, () => Promise<void>> = { today:renderDay,deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, errors: renderErrors, files: renderFiles, confluence: renderConfluence, pods: renderPods, compare: renderCompare, prs: renderPrs, agents: renderAgents, config: renderConfig };
+  const views: Record<string, () => Promise<void>> = { today:renderDay,deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, errors: renderErrors, files: renderFiles, approvals: renderApprovals, confluence: renderConfluence, pods: renderPods, compare: renderCompare, prs: renderPrs, agents: renderAgents, config: renderConfig };
   view = root;
   void (views[name] ?? renderIssues)();
 }
@@ -5968,6 +5968,62 @@ async function renderPods(): Promise<void> {
   follow.addEventListener("change", () => void loadLogs());
   tail.addEventListener("change", () => void loadLogs());
   if (podsSelected) reload.click();
+}
+
+/// Outward actions prepared by workflows wait here until you send or reject them.
+interface ApprovalRow { id: string; kind: string; mode: string; status: string; run_id: string; project: string; repo: string; pr: number; head: string; summary: string; risk_level: string; suggested_action: string; jira_reply_draft?: string | null; send_at?: string | null; drafts: number; created_at: string; error?: string | null }
+interface ApprovalDetail { approval: ApprovalRow; drafts: { drafts: { severity: string; path: string; line: number; text: string; published: boolean }[] } }
+async function renderApprovals(): Promise<void> {
+  const list = h("div", { class: "approvals" });
+  const msg = h("p", { class: "muted small", role: "status" });
+  const refresh = h("button", { type: "button", textContent: "Yenile" });
+  view.replaceChildren(
+    h("div", { class: "bar" }, h("h1", { textContent: "Onaylar" }), h("span", { class: "grow" }), refresh),
+    h("p", { class: "muted", textContent: "İş akışlarının hazırladığı ama henüz göndermediği işler. Sen onaylamadan dışarıya hiçbir şey yazılmaz. Yorumları PR ekranında düzenleyebilirsin." }),
+    msg, list,
+  );
+  const risk: Record<string, string> = { low: "düşük", medium: "orta", high: "yüksek" };
+  const action: Record<string, string> = { comment_only: "yalnız yorum", approve: "onaylanabilir", none: "işlem yok" };
+  const statusText: Record<string, string> = { pending: "Bekliyor", sent: "Gönderildi", rejected: "Reddedildi", failed: "Hata" };
+  async function draw(): Promise<void> {
+    refresh.disabled = true;
+    try {
+      const all = await api<{ pending: number; approvals: ApprovalRow[] }>("/approvals");
+      msg.textContent = all.pending ? `${all.pending} onay bekliyor.` : "Bekleyen onay yok.";
+      const details = await Promise.all(all.approvals.slice(0, 30).map((a) => api<ApprovalDetail>(`/approvals/${encodeURIComponent(a.id)}`).catch(() => ({ approval: a, drafts: { drafts: [] } }) as ApprovalDetail)));
+      list.replaceChildren(...details.map(({ approval: a, drafts }) => {
+        const open = a.status === "pending" || a.status === "failed";
+        const send = h("button", { type: "button", class: "primary", textContent: "Gönder", disabled: !open });
+        const held = a.status === "pending" && !!a.send_at;
+        const reject = h("button", { type: "button", textContent: held ? "İptal et" : "Reddet", disabled: !open });
+        const out = h("p", { class: "muted small", role: "status" });
+        send.addEventListener("click", async () => {
+          const n = drafts.drafts.filter((d) => !d.published).length;
+          if (!confirm(`${n} yorum Bitbucket'ta ${a.project}/${a.repo} #${a.pr} üzerine eklenecek. Devam edilsin mi?`)) return;
+          send.disabled = reject.disabled = true;
+          try { await api(`/approvals/${encodeURIComponent(a.id)}/approve`, { method: "POST" }); await draw(); } catch (e) { showError(out, e); send.disabled = reject.disabled = false; }
+        });
+        reject.addEventListener("click", async () => {
+          send.disabled = reject.disabled = true;
+          try { await api(`/approvals/${encodeURIComponent(a.id)}/reject`, { method: "POST" }); await draw(); } catch (e) { showError(out, e); send.disabled = reject.disabled = false; }
+        });
+        return h("section", { class: "card" },
+          h("div", { class: "bar" },
+            h("strong", { textContent: `${a.project}/${a.repo} #${a.pr}` }),
+            pill(statusText[a.status] ?? a.status, a.status === "failed" ? "bad" : a.status === "pending" ? "warn" : ""),
+            pill(`risk: ${risk[a.risk_level] ?? a.risk_level}`), pill(`öneri: ${action[a.suggested_action] ?? a.suggested_action}`),
+            h("span", { class: "grow" }), send, reject),
+          h("p", { textContent: a.summary }),
+          ...(held ? [h("p", { class: "warn", textContent: `Otomatik gönderilecek: ${new Date(a.send_at!).toLocaleTimeString("tr-TR", { hour: "2-digit", minute: "2-digit" })}. Göndermek istemiyorsan önce İptal et.` })] : []),
+          ...(a.error ? [h("p", { class: "error", textContent: a.error })] : []),
+          ...drafts.drafts.map((d) => h("p", { class: d.published ? "muted small" : "small" }, pill(d.severity), ` ${d.path ? `${d.path}:${d.line}` : "PR geneli"} · ${d.text}${d.published ? " (gönderildi)" : ""}`)),
+          ...(a.jira_reply_draft ? [h("p", { class: "muted small", textContent: `Jira yanıt taslağı (henüz gönderilmez): ${a.jira_reply_draft}` })] : []),
+          out);
+      }));
+    } catch (e) { showError(list, e); } finally { refresh.disabled = false; }
+  }
+  refresh.addEventListener("click", () => void draw());
+  await draw();
 }
 
 async function renderFiles(): Promise<void> {
