@@ -46,6 +46,7 @@ function show(id){
     t.button.setAttribute("aria-selected",String(key===id));
   }
   $("empty").hidden=!!id;
+  $("resume").hidden=!(id&&tabs.get(id)?.restored);
   $("close").disabled=!id;
   updateReviewGuide();
   if(id && tabs.has(id)){
@@ -75,20 +76,28 @@ navigator.userAgentData?.getHighEntropyValues?.(["platformVersion"]).then(v=>{
 function measureDims(){
   const pane=document.createElement("div");pane.className="pane";$("panes").append(pane);
   try{
-    const term=new Terminal({fontSize:13,fontFamily:"Consolas, Menlo, monospace",scrollback:3000});
+    const term=new Terminal({fontSize:13,fontFamily:"Consolas, Menlo, monospace",scrollback:10000});
     const fit=new FitAddon.FitAddon();term.loadAddon(fit);term.open(pane);
     const d=fit.proposeDimensions();term.dispose();
     return d&&d.cols>=20&&d.rows>=5?d:null;
   }catch{return null;}finally{pane.remove();}
 }
-function addTab(selection){
+function addTab(selection,restored=false){
   const id=selection.session_id;
   if(tabs.has(id))return tabs.get(id);
   const pane=document.createElement("div");pane.className="pane";pane.hidden=true;$("panes").append(pane);
   const button=document.createElement("button");button.textContent=selection.key+" · "+(selection.program==="copilot"?"Copilot":"Claude");button.setAttribute("aria-selected","false");button.title=selection.cwd;button.addEventListener("click",()=>show(id));$("tabs").append(button);
-  const term=new Terminal({cursorBlink:true,scrollback:3000,fontSize:13,fontFamily:"Consolas, Menlo, monospace",theme:terminalTheme(),minimumContrastRatio:4.5,allowProposedApi:false,windowsPty:windowsPty()});
+  const term=new Terminal({cursorBlink:true,scrollback:10000,fontSize:13,fontFamily:"Consolas, Menlo, monospace",theme:terminalTheme(),minimumContrastRatio:4.5,allowProposedApi:false,windowsPty:windowsPty()});
   const fit=new FitAddon.FitAddon();term.loadAddon(fit);term.open(pane);
-  const t={id,selection,pane,button,term,fit,exited:false,send:Promise.resolve()};
+  const t={id,selection,pane,button,term,fit,exited:restored,restored,send:Promise.resolve()};
+  if(restored){
+    // The process died with the app: show what it printed, offer to resume.
+    button.textContent=selection.key+" · Kapalı";
+    invoke("terminal_history",{sessionId:id}).then(bytes=>{
+      if(bytes.length)term.write(Uint8Array.from(bytes));
+      term.writeln("\r\n[TED yeniden açıldı · Süreç uygulamayla birlikte kapanmıştı. Önceki çıktı yukarıda; 'Oturumu devam ettir' ile aynı oturuma devam edebilirsin.]");
+    }).catch(e=>message(e));
+  }
   // Never interpret terminal output as HTML, never register a URL-opening handler.
   term.onData(data=>{
     if(t.exited||starting)return;
@@ -98,6 +107,12 @@ function addTab(selection){
   tabs.set(id,t);
   return t;
 }
+$("resume").addEventListener("click",async()=>{
+  const id=active;if(starting||!id)return;
+  try{await invoke("terminal_resume",{sessionId:id});await snapshot();
+    if(pending&&pending.session_id===id)$("start").click();}
+  catch(e){message(e);}
+});
 function removeTab(id){
   const t=tabs.get(id);if(!t)return;t.term.dispose();t.pane.remove();t.button.remove();tabs.delete(id);
   if(active===id)show(tabs.keys().next().value||null);
@@ -137,7 +152,7 @@ async function snapshot(){
       $("analysis-start-note").hidden=!pending.initial_prompt;
       $("start").textContent=tabs.has(pending.session_id)&&!tabs.get(pending.session_id).exited?"Açık terminale geç":pending.new_session?(pending.program==="copilot"?"Yeni Copilot oturumunu başlat":"Yeni Claude oturumunu başlat"):"Oturumu devam ettir";
     }
-    for(const tab of s.tabs)addTab(tab.selection);
+    for(const tab of s.tabs)addTab(tab.selection,tab.restored);
     for(const id of [...tabs.keys()])if(!s.tabs.some(t=>t.selection.session_id===id))removeTab(id);
     if(!active&&tabs.size)show(tabs.keys().next().value);
     updateReviewGuide();updateCollapsedCount();
@@ -178,6 +193,7 @@ $("start").addEventListener("click",async()=>{
     const t=addTab(result.selection);
     // The new xterm must match the PTY size before the first output is written.
     if(result.started&&(t.term.cols!==dims.cols||t.term.rows!==dims.rows))t.term.resize(dims.cols,dims.rows);
+    t.restored=false;$("resume").hidden=true;
     t.exited=false;t.sent=dims.cols+"x"+dims.rows;
     t.button.textContent=t.selection.key+" · "+provider;
     pending=null;

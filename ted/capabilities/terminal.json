@@ -4,7 +4,7 @@
   "webviews": ["ted-terminal"],
   "local": true,
   "permissions": [
-    "allow-terminal-snapshot", "allow-terminal-start", "allow-terminal-read",
+    "allow-terminal-snapshot", "allow-terminal-start", "allow-terminal-read", "allow-terminal-history", "allow-terminal-resume",
     "allow-terminal-write", "allow-terminal-resize", "allow-terminal-close", "allow-terminal-dock"
   ]
 }
