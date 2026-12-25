@@ -65,3 +65,101 @@ action = { type = "extract", from = "${event.date}", pattern = "\\d{4}-\\d{2}-\\
     assert_eq!(runner.tick(next).await.started, 1);
     assert_eq!(RunStore::new(&state).list().unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn held_approval_is_sent_after_the_undo_window_unless_cancelled() {
+    use ted::{approvals, workflow_agent::Findings};
+    let tmp = tempfile::tempdir().unwrap();
+    let config = TedConfig::parse(&format!(
+        "version = 1\n[radar]\nexecutable = \"radar-not-needed\"\n[workflows]\ndirectory = {:?}\nrunner = true\n",
+        tmp.path().join("workflows").display().to_string()
+    ))
+    .unwrap();
+    let state = tmp.path().join("state");
+    let store = approvals::Store::new(&state);
+    // No findings, so there is nothing to post and no radar call is needed.
+    let none = Findings {
+        summary: "Looks fine".into(),
+        risk_level: "low".into(),
+        findings: vec![],
+        suggested_action: "none".into(),
+        jira_reply_draft: None,
+    };
+    let sent = store
+        .enqueue_pr_review("r1", "P", "svc", 1, "h", &none, "auto_with_undo", Some(60))
+        .unwrap();
+    let cancelled = store
+        .enqueue_pr_review("r2", "P", "svc", 2, "h", &none, "auto_with_undo", Some(60))
+        .unwrap();
+    let runner = Runner {
+        config: &config,
+        state_dir: &state,
+        radar_cwd: tmp.path(),
+        launcher: None,
+    };
+    // Inside the hold nothing is sent.
+    assert_eq!(runner.tick(chrono::Local::now()).await.sent, 0);
+    store.reject(&cancelled.id).unwrap();
+    let after = chrono::Local::now() + chrono::Duration::seconds(120);
+    assert_eq!(runner.tick(after).await.sent, 1);
+    assert_eq!(
+        store.load(&sent.id).unwrap().status,
+        approvals::Status::Sent
+    );
+    assert_eq!(
+        store.load(&cancelled.id).unwrap().status,
+        approvals::Status::Rejected
+    );
+    assert_eq!(runner.tick(after).await.sent, 0);
+}
+
+#[tokio::test]
+async fn fire_runs_workflows_listening_to_a_trigger_once_per_input() {
+    let tmp = tempfile::tempdir().unwrap();
+    let wf_dir = tmp.path().join("workflows");
+    std::fs::create_dir_all(&wf_dir).unwrap();
+    std::fs::write(
+        wf_dir.join("crash.toml"),
+        r#"
+version = 1
+id = "crash-note"
+
+[[triggers]]
+type = "event"
+source = "pist.service_crashed"
+
+[[steps]]
+id = "name"
+action = { type = "extract", from = "${event.service}", pattern = "[a-z-]+" }
+"#,
+    )
+    .unwrap();
+    let config = TedConfig::parse(&format!(
+        "version = 1\n[radar]\nexecutable = \"radar-not-needed\"\n[workflows]\ndirectory = {:?}\nrunner = true\n",
+        wf_dir.display().to_string()
+    ))
+    .unwrap();
+    let state = tmp.path().join("state");
+    let runner = Runner {
+        config: &config,
+        state_dir: &state,
+        radar_cwd: tmp.path(),
+        launcher: None,
+    };
+    let input = serde_json::json!({"service": "payment-api"});
+    let first = runner.fire("pist.service_crashed", &input).await.unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0]["status"], "done");
+    assert_eq!(first[0]["already_ran"], false);
+    assert_eq!(
+        runner.fire("pist.service_crashed", &input).await.unwrap()[0]["already_ran"],
+        true
+    );
+    assert!(
+        runner
+            .fire("unknown.event", &input)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}

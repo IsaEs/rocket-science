@@ -662,6 +662,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/approvals/{id}/approve", post(approval_approve))
         .route("/approvals/{id}/reject", post(approval_reject))
         .route("/workflow-runs", get(workflow_runs))
+        .route("/workflow/trigger", post(workflow_trigger))
         .route("/pr-gate", get(gate_state))
         .route("/pr-gate/run", post(gate_run))
         .route("/compare/config", get(compare_config))
@@ -2102,10 +2103,10 @@ async fn workflow_loop(app: Arc<App>) {
             launcher: Some(&app.launcher),
         };
         let report = runner.tick(Local::now()).await;
-        if report.started + report.resumed + report.agents_started > 0 {
+        if report.started + report.resumed + report.agents_started + report.sent > 0 {
             println!(
-                "Workflows: {} started, {} resumed, {} agents started.",
-                report.started, report.resumed, report.agents_started
+                "Workflows: {} started, {} resumed, {} agents started, {} held approvals sent.",
+                report.started, report.resumed, report.agents_started, report.sent
             );
         }
         // Print an error only when it is new, so a broken file does not repeat every 30 s.
@@ -2155,6 +2156,39 @@ async fn approval_approve(State(app): State<Arc<App>>, UrlPath(id): UrlPath<Stri
 async fn approval_reject(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
     match crate::approvals::Store::new(&app.state_dir).reject(&id) {
         Ok(a) => Json(a).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct TriggerBody {
+    trigger: String,
+    #[serde(default)]
+    inputs: serde_json::Value,
+}
+
+/// Local trigger from the UI or pist, e.g. `{"trigger":"pist.service_crashed","inputs":{...}}`.
+/// Needs the daemon token like every `/api` call.
+async fn workflow_trigger(State(app): State<Arc<App>>, Json(body): Json<TriggerBody>) -> Response {
+    if !app.config.workflows.runner {
+        return error(StatusCode::CONFLICT, "workflows.runner is off in ted.toml");
+    }
+    let inputs = if body.inputs.is_null() {
+        json!({})
+    } else {
+        body.inputs
+    };
+    let runner = crate::workflow_runner::Runner {
+        config: &app.config,
+        state_dir: &app.state_dir,
+        radar_cwd: &app.radar_cwd,
+        launcher: Some(&app.launcher),
+    };
+    match runner.fire(&body.trigger, &inputs).await {
+        Ok(runs) if runs.is_empty() => {
+            error(StatusCode::NOT_FOUND, "No workflow listens to that trigger")
+        }
+        Ok(runs) => Json(json!({ "runs": runs })).into_response(),
         Err(err) => failure(err),
     }
 }

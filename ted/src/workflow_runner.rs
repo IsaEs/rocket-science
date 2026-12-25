@@ -45,6 +45,8 @@ pub struct Report {
     pub started: usize,
     pub resumed: usize,
     pub agents_started: usize,
+    /// Held approvals sent after their undo window.
+    pub sent: usize,
     pub errors: Vec<String>,
 }
 
@@ -212,6 +214,22 @@ impl Runner<'_> {
             let _ = write_atomic(&self.triggers_path(), &text);
         }
 
+        // `auto_with_undo` approvals whose hold passed without a cancel: send them.
+        // This is the only automatic outward write, and only for workflows the person
+        // configured with that mode.
+        let approvals = crate::approvals::Store::new(self.state_dir);
+        for due in approvals.due(now) {
+            match approvals.approve(&bridge, &due.id).await {
+                Ok(a) if a.status == crate::approvals::Status::Sent => report.sent += 1,
+                Ok(a) => report.errors.push(format!(
+                    "approval {} not sent: {}",
+                    a.id,
+                    a.error.unwrap_or_default()
+                )),
+                Err(e) => report.errors.push(format!("approval {}: {e:#}", due.id)),
+            }
+        }
+
         // Resume runs that wait for an agent.
         for state in store.list().unwrap_or_default() {
             if state.status != RunStatus::Deciding {
@@ -251,6 +269,37 @@ impl Runner<'_> {
             }
         }
         report
+    }
+
+    /// Starts every workflow that lists `trigger` (any trigger type) with these inputs, e.g. a
+    /// local request from pist (`pist.service_crashed`) or the UI. Runs are idempotent per key.
+    pub async fn fire(&self, trigger: &str, inputs: &Value) -> Result<Vec<Value>> {
+        let (workflows, _) = load_all(&self.dir());
+        let store = RunStore::new(self.state_dir);
+        let bridge = RadarBridge::new(&self.config.radar, self.radar_cwd);
+        let mut out = Vec::new();
+        for (path, workflow) in &workflows {
+            if !workflow.triggers.iter().any(|t| t.name() == trigger) {
+                continue;
+            }
+            let base = path.parent().unwrap_or(Path::new("."));
+            let (state, run) = workflow
+                .execute(trigger, inputs, &bridge, None, &store, self.state_dir, base)
+                .await
+                .with_context(|| format!("workflow {}", workflow.id))?;
+            let mut report = Report::default();
+            if let Some(run) = &run {
+                self.after_run(run, &mut report);
+            }
+            out.push(json!({
+                "workflow": workflow.id,
+                "run": state.id,
+                "status": state.status,
+                "already_ran": run.is_none(),
+                "waiting_on": run.as_ref().and_then(|r| r.waiting_on.clone()),
+            }));
+        }
+        Ok(out)
     }
 
     async fn events(&self, source: &str, bridge: &RadarBridge<'_>) -> Result<Vec<Value>> {

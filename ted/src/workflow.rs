@@ -137,6 +137,9 @@ pub enum Action {
         head: String,
         #[serde(default)]
         notify: bool,
+        /// `auto_with_undo`: seconds to wait before sending (default 300, 30 to 3600).
+        #[serde(default)]
+        hold_seconds: Option<u64>,
     },
     /// Prepares an approval-gated PR review task (input.json + TASK.md) for an
     /// external agent. Nothing is posted: drafts are submitted and approved
@@ -267,7 +270,7 @@ impl Workflow {
                     }
                     if !crate::approvals::MODES.contains(&mode.as_str()) {
                         bail!(
-                            "Step {}: approval mode {mode:?} is not available yet (use draft)",
+                            "Step {}: unknown approval mode {mode:?} (use draft or auto_with_undo)",
                             step.id
                         );
                     }
@@ -706,6 +709,7 @@ impl Workflow {
                     mode,
                     payload,
                     notify,
+                    hold_seconds,
                     ..
                 } => {
                     let ctx = ctx.context("enqueue_approval needs a stored run")?;
@@ -717,7 +721,14 @@ impl Workflow {
                     let pr: u64 = args[2].parse().context("PR must be a positive integer")?;
                     let approval = crate::approvals::Store::new(ctx.state_dir)
                         .enqueue_pr_review(
-                            ctx.run_id, &args[0], &args[1], pr, &args[3], &findings, mode,
+                            ctx.run_id,
+                            &args[0],
+                            &args[1],
+                            pr,
+                            &args[3],
+                            &findings,
+                            mode,
+                            *hold_seconds,
                         )
                         .with_context(|| format!("Step {} failed", step.id))?;
                     ctx.store.advance_through(
@@ -728,7 +739,14 @@ impl Workflow {
                     if *notify {
                         crate::notify::show(
                             format!("PR review ready: {}/{} #{pr}", args[0], args[1]),
-                            findings.summary.clone(),
+                            if approval.send_at.is_some() {
+                                format!(
+                                    "Sent automatically unless you cancel: {}",
+                                    findings.summary
+                                )
+                            } else {
+                                findings.summary.clone()
+                            },
                         )
                         .await;
                     }

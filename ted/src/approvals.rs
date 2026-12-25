@@ -47,6 +47,9 @@ pub struct Approval {
     #[serde(default)]
     pub jira_reply_draft: Option<String>,
     pub drafts: usize,
+    /// `auto_with_undo`: when the runner sends it unless it is rejected first.
+    #[serde(default)]
+    pub send_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     #[serde(default)]
@@ -54,7 +57,9 @@ pub struct Approval {
 }
 
 pub const KINDS: [&str; 1] = ["bitbucket_review"];
-pub const MODES: [&str; 1] = ["draft"];
+pub const MODES: [&str; 2] = ["draft", "auto_with_undo"];
+/// `auto_with_undo` holds the send this long; cancel (reject) before then.
+pub const DEFAULT_HOLD_SECONDS: u64 = 300;
 
 pub struct Store {
     root: PathBuf,
@@ -121,9 +126,14 @@ impl Store {
         head: &str,
         findings: &Findings,
         mode: &str,
+        hold_seconds: Option<u64>,
     ) -> Result<Approval> {
         if !MODES.contains(&mode) {
-            bail!("Approval mode {mode:?} is not available yet (supported: draft)");
+            bail!("Unknown approval mode {mode:?} (use draft or auto_with_undo)");
+        }
+        let hold = hold_seconds.unwrap_or(DEFAULT_HOLD_SECONDS);
+        if !(30..=3600).contains(&hold) {
+            bail!("hold_seconds must be between 30 and 3600");
         }
         let drafts = DraftStore::new(&self.state_dir);
         let existing = drafts.load(project, repo, pr)?;
@@ -182,12 +192,32 @@ impl Store {
             suggested_action: findings.suggested_action.clone(),
             jira_reply_draft: findings.jira_reply_draft.clone(),
             drafts: count,
+            send_at: (mode == "auto_with_undo").then(|| {
+                (chrono::Local::now()
+                    + chrono::Duration::seconds(i64::try_from(hold).unwrap_or(300)))
+                .to_rfc3339()
+            }),
             created_at: now.clone(),
             updated_at: now,
             error: None,
         };
         self.save(&a)?;
         Ok(a)
+    }
+
+    /// Pending `auto_with_undo` approvals whose hold has passed.
+    pub fn due(&self, now: chrono::DateTime<chrono::Local>) -> Vec<Approval> {
+        self.list()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|a| a.status == Status::Pending)
+            .filter(|a| {
+                a.send_at
+                    .as_deref()
+                    .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                    .is_some_and(|t| t <= now)
+            })
+            .collect()
     }
 
     pub fn reject(&self, id: &str) -> Result<Approval> {
@@ -289,7 +319,7 @@ mod tests {
             jira_reply_draft: None,
         };
         let a = store
-            .enqueue_pr_review("run", "P", "r", 5, "h1", &f, "draft")
+            .enqueue_pr_review("run", "P", "r", 5, "h1", &f, "draft", None)
             .unwrap();
         assert_eq!(a.status, Status::Pending);
         let drafts = DraftStore::new(tmp.path()).load("P", "r", 5).unwrap();
@@ -298,9 +328,23 @@ mod tests {
         assert_eq!(store.list().unwrap().len(), 1);
         assert!(
             store
-                .enqueue_pr_review("run", "P", "r", 5, "h1", &f, "auto_with_undo")
+                .enqueue_pr_review("run", "P", "r", 5, "h1", &f, "auto", None)
                 .is_err()
         );
+        assert!(
+            store
+                .enqueue_pr_review("run", "P", "r", 5, "h1", &f, "auto_with_undo", Some(5))
+                .is_err()
+        );
+        // A held approval becomes due only after the hold, and not once cancelled.
+        let held = store
+            .enqueue_pr_review("run", "P", "r", 6, "h2", &f, "auto_with_undo", Some(60))
+            .unwrap();
+        assert!(store.due(chrono::Local::now()).is_empty());
+        let later = chrono::Local::now() + chrono::Duration::seconds(61);
+        assert_eq!(store.due(later).len(), 1);
+        store.reject(&held.id).unwrap();
+        assert!(store.due(later).is_empty());
         assert_eq!(store.reject(&a.id).unwrap().status, Status::Rejected);
         assert!(store.reject(&a.id).is_err());
     }

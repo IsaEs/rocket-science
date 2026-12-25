@@ -5874,7 +5874,8 @@ async function renderApprovals() {
             list.replaceChildren(...details.map(({ approval: a, drafts }) => {
                 const open = a.status === "pending" || a.status === "failed";
                 const send = h("button", { type: "button", class: "primary", textContent: "Gönder", disabled: !open });
-                const reject = h("button", { type: "button", textContent: "Reddet", disabled: !open });
+                const held = a.status === "pending" && !!a.send_at;
+                const reject = h("button", { type: "button", textContent: held ? "İptal et" : "Reddet", disabled: !open });
                 const out = h("p", { class: "muted small", role: "status" });
                 send.addEventListener("click", async () => {
                     const n = drafts.drafts.filter((d) => !d.published).length;
@@ -5901,7 +5902,7 @@ async function renderApprovals() {
                         send.disabled = reject.disabled = false;
                     }
                 });
-                return h("section", { class: "card" }, h("div", { class: "bar" }, h("strong", { textContent: `${a.project}/${a.repo} #${a.pr}` }), pill(statusText[a.status] ?? a.status, a.status === "failed" ? "bad" : a.status === "pending" ? "warn" : ""), pill(`risk: ${risk[a.risk_level] ?? a.risk_level}`), pill(`öneri: ${action[a.suggested_action] ?? a.suggested_action}`), h("span", { class: "grow" }), send, reject), h("p", { textContent: a.summary }), ...(a.error ? [h("p", { class: "error", textContent: a.error })] : []), ...drafts.drafts.map((d) => h("p", { class: d.published ? "muted small" : "small" }, pill(d.severity), ` ${d.path ? `${d.path}:${d.line}` : "PR geneli"} · ${d.text}${d.published ? " (gönderildi)" : ""}`)), ...(a.jira_reply_draft ? [h("p", { class: "muted small", textContent: `Jira yanıt taslağı (henüz gönderilmez): ${a.jira_reply_draft}` })] : []), out);
+                return h("section", { class: "card" }, h("div", { class: "bar" }, h("strong", { textContent: `${a.project}/${a.repo} #${a.pr}` }), pill(statusText[a.status] ?? a.status, a.status === "failed" ? "bad" : a.status === "pending" ? "warn" : ""), pill(`risk: ${risk[a.risk_level] ?? a.risk_level}`), pill(`öneri: ${action[a.suggested_action] ?? a.suggested_action}`), h("span", { class: "grow" }), send, reject), h("p", { textContent: a.summary }), ...(held ? [h("p", { class: "warn", textContent: `Otomatik gönderilecek: ${new Date(a.send_at).toLocaleTimeString("tr-TR", { hour: "2-digit", minute: "2-digit" })}. Göndermek istemiyorsan önce İptal et.` })] : []), ...(a.error ? [h("p", { class: "error", textContent: a.error })] : []), ...drafts.drafts.map((d) => h("p", { class: d.published ? "muted small" : "small" }, pill(d.severity), ` ${d.path ? `${d.path}:${d.line}` : "PR geneli"} · ${d.text}${d.published ? " (gönderildi)" : ""}`)), ...(a.jira_reply_draft ? [h("p", { class: "muted small", textContent: `Jira yanıt taslağı (henüz gönderilmez): ${a.jira_reply_draft}` })] : []), out);
             }));
         }
         catch (e) {

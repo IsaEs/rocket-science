@@ -144,10 +144,22 @@ start_agent = false  # true: [agent] command bekleyen ajan adımı için başlat
 ## Durum
 Yapıldı: run deposu ve idempotensi, `event`/`schedule`/`manual` tipleri ve
 `${event.*}`, `when`, `extract`, `policy`, `agent`, `enqueue_approval`,
-onay kuyruğu (taslak modu), daemon çalıştırıcı (`bitbucket.pr.assigned_or_updated`
-ve `schedule`), CLI ve API, hafıza kaydı.
-Henüz yok: onay kuyruğu için UI ekranı (yalnızca API/CLI), `auto_with_undo`
-(geri alınabilir eylemler için 5 dk bekletip iptal düğmesi) ve `auto_safe` modları,
-diğer event kaynakları (`jira.assigned`, `graylog.error_spike`, `pist.service_crashed`),
-pist için webhook ucu, `pr_policy`/`pr_gate` kurallarının `policy` adımına bağlanması,
-Jira yorum taslağı onayı (`jira_reply_draft` şimdilik yalnızca kayıtta).
+onay kuyruğu, **Onaylar** ekranı (UI), daemon çalıştırıcı
+(`bitbucket.pr.assigned_or_updated` ve `schedule`), yerel tetik ucu
+(`POST /api/workflow/trigger {trigger, inputs}`, token ister; pist veya UI
+`pist.service_crashed` gibi bir adı bununla tetikler), CLI ve API, hafıza kaydı.
+
+Modlar:
+- `draft` (varsayılan): sen gönderene kadar bekler.
+- `auto_with_undo`: `hold_seconds` (varsayılan 300, 30-3600) sonra runner kendisi
+  gönderir; o zamana kadar Onaylar ekranından **İptal et**. Geri alma komutu
+  olmayan eylemler (onay, worklog, Jira yorumu) için "gönder, sonra geri al"
+  yerine "beklet, sonra gönder" kullanılır. Yalnızca runner açıkken gönderir.
+- `auto_safe`: ayrı bir mod değil; yalnızca yerel/salt okunur adımlar
+  (okuma, `extract`, `policy`, `agent` hazırlığı) zaten onaysız çalışır.
+
+Henüz yok: pist tarafında tetik ucunu çağıran kod, `jira.assigned` ve
+`graylog.error_spike` kaynakları, `pr_policy`/`pr_gate` kurallarının `policy`
+adımına bağlanması (kurallar PR anlık görüntüsü ister; şimdilik `policy` kendi
+`if` kurallarını kullanır), Jira yorum taslağı onayı (`jira_reply_draft`
+şimdilik yalnızca kayıtta).

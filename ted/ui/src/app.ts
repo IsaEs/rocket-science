@@ -5971,7 +5971,7 @@ async function renderPods(): Promise<void> {
 }
 
 /// Outward actions prepared by workflows wait here until you send or reject them.
-interface ApprovalRow { id: string; kind: string; mode: string; status: string; run_id: string; project: string; repo: string; pr: number; head: string; summary: string; risk_level: string; suggested_action: string; jira_reply_draft?: string | null; drafts: number; created_at: string; error?: string | null }
+interface ApprovalRow { id: string; kind: string; mode: string; status: string; run_id: string; project: string; repo: string; pr: number; head: string; summary: string; risk_level: string; suggested_action: string; jira_reply_draft?: string | null; send_at?: string | null; drafts: number; created_at: string; error?: string | null }
 interface ApprovalDetail { approval: ApprovalRow; drafts: { drafts: { severity: string; path: string; line: number; text: string; published: boolean }[] } }
 async function renderApprovals(): Promise<void> {
   const list = h("div", { class: "approvals" });
@@ -5994,7 +5994,8 @@ async function renderApprovals(): Promise<void> {
       list.replaceChildren(...details.map(({ approval: a, drafts }) => {
         const open = a.status === "pending" || a.status === "failed";
         const send = h("button", { type: "button", class: "primary", textContent: "Gönder", disabled: !open });
-        const reject = h("button", { type: "button", textContent: "Reddet", disabled: !open });
+        const held = a.status === "pending" && !!a.send_at;
+        const reject = h("button", { type: "button", textContent: held ? "İptal et" : "Reddet", disabled: !open });
         const out = h("p", { class: "muted small", role: "status" });
         send.addEventListener("click", async () => {
           const n = drafts.drafts.filter((d) => !d.published).length;
@@ -6013,6 +6014,7 @@ async function renderApprovals(): Promise<void> {
             pill(`risk: ${risk[a.risk_level] ?? a.risk_level}`), pill(`öneri: ${action[a.suggested_action] ?? a.suggested_action}`),
             h("span", { class: "grow" }), send, reject),
           h("p", { textContent: a.summary }),
+          ...(held ? [h("p", { class: "warn", textContent: `Otomatik gönderilecek: ${new Date(a.send_at!).toLocaleTimeString("tr-TR", { hour: "2-digit", minute: "2-digit" })}. Göndermek istemiyorsan önce İptal et.` })] : []),
           ...(a.error ? [h("p", { class: "error", textContent: a.error })] : []),
           ...drafts.drafts.map((d) => h("p", { class: d.published ? "muted small" : "small" }, pill(d.severity), ` ${d.path ? `${d.path}:${d.line}` : "PR geneli"} · ${d.text}${d.published ? " (gönderildi)" : ""}`)),
           ...(a.jira_reply_draft ? [h("p", { class: "muted small", textContent: `Jira yanıt taslağı (henüz gönderilmez): ${a.jira_reply_draft}` })] : []),
