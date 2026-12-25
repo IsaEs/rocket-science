@@ -531,7 +531,7 @@ impl ReadRequest<'_> {
                 ])
             }
             Self::JenkinsLog { job, build, lines } => {
-                if !valid_jenkins_job(job, false) || !(1..=2000).contains(lines) {
+                if !valid_jenkins_job(job, false) || !(1..=2_000_000).contains(lines) {
                     bail!("Invalid Jenkins job name or line count");
                 }
                 Ok(vec![

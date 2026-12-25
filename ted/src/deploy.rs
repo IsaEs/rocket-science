@@ -694,7 +694,19 @@ fn deploy_tag_from_log(log: &str, key: &str, target: &str, repo: &str) -> Result
         }
     }
     if tags.len() != 1 {
-        bail!("Jenkins logunda görev, repo ve ortamla eşleşen tek deploy tag’i bulunamadı");
+        let seen = log
+            .lines()
+            .filter(|l| l.contains("DeployMethods.deploy -->"))
+            .count();
+        bail!(
+            "Jenkins logunda görev ({key}), repo ({repo}) ve ortam ({target}) ile eşleşen tek deploy tag’i bulunamadı: {} eşleşme; logda {seen} 'DeployMethods.deploy -->' satırı var{}",
+            tags.len(),
+            if seen == 0 {
+                " (log biçimi farklı olabilir)"
+            } else {
+                ""
+            }
+        );
     }
     Ok(tags.into_iter().next().unwrap())
 }
@@ -711,7 +723,7 @@ async fn read_jenkins_log(
             build: number,
         })
         .await
-        .map_err(|_| anyhow::anyhow!("Jenkins build bilgisi okunamadı"))?;
+        .map_err(|e| anyhow::anyhow!("Jenkins build bilgisi okunamadı: {e:#}"))?;
     if build["result"] != "SUCCESS"
         || build["building"] != false
         || build["url"].as_str().map(|s| s.trim_end_matches('/')) != Some(url.trim_end_matches('/'))
@@ -722,11 +734,18 @@ async fn read_jenkins_log(
         .read(ReadRequest::JenkinsLog {
             job: &job,
             build: number,
-            lines: 2000,
+            lines: 2_000_000,
         })
         .await
-        .map_err(|_| anyhow::anyhow!("Jenkins build logu okunamadı"))?;
-    Ok(log["log"].as_str().unwrap_or_default().to_string())
+        .map_err(|e| anyhow::anyhow!("Jenkins build logu okunamadı: {e:#}"))?;
+    // Keep only the deploy lines: the console can be huge and is not stored.
+    Ok(log["log"]
+        .as_str()
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains("DeployMethods.deploy -->"))
+        .collect::<Vec<_>>()
+        .join("\n"))
 }
 
 async fn resolve_tag(radar: &RadarBridge<'_>, repo: &str, tag: &str) -> Result<String> {
@@ -740,7 +759,9 @@ async fn resolve_tag(radar: &RadarBridge<'_>, repo: &str, tag: &str) -> Result<S
             limit: 1,
         })
         .await
-        .map_err(|_| anyhow::anyhow!("Deploy tag’i Bitbucket’ta commit’e çözülemedi"))?;
+        .map_err(|e| {
+            anyhow::anyhow!("Deploy tag’i Bitbucket’ta commit’e çözülemedi ({reference}): {e:#}")
+        })?;
     let id = data["values"][0]["id"]
         .as_str()
         .filter(|v| v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -919,7 +940,8 @@ pub async fn refresh(
     if cfg.commit_source == CommitSource::JenkinsTag && cfg.jenkins_base_url.is_empty() {
         match radar.jenkins_endpoint().await {
             Ok(base) if valid_jenkins_base(&base) => resolved.jenkins_base_url = base,
-            _ => state.errors.push("Radar aktif profilinde Jenkins ana adresi doğrulanamadı; Jenkins sorgusu yapılmadı.".into()),
+            Ok(base) => state.errors.push(format!("Radar'ın Jenkins adresi geçersiz ({base}); Jenkins sorgusu yapılmadı.")),
+            Err(err) => state.errors.push(format!("Radar aktif profilinde Jenkins ana adresi alınamadı: {err:#}; Jenkins sorgusu yapılmadı.")),
         }
     }
     let cfg = &resolved;
