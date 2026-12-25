@@ -1450,3 +1450,72 @@ fn ted_workspace_mcp_preserves_existing_claude_session_and_focus() {
         original
     );
 }
+
+#[tokio::test]
+async fn workflow_event_inputs_extract_policy_and_when_skip() {
+    let cwd = tempfile::tempdir().unwrap();
+    let cfg = config();
+    let bridge = RadarBridge::new(&cfg, cwd.path());
+    let workflow = ted::workflow::Workflow::parse(
+        r#"
+version = 1
+id = "gate-demo"
+
+[[triggers]]
+type = "event"
+source = "bitbucket.pr.assigned_or_updated"
+interval_seconds = 300
+
+[[steps]]
+id = "issue"
+action = { type = "extract", from = "${event.title}", pattern = "[A-Z][A-Z0-9]+-\\d+" }
+
+[[steps]]
+id = "gate"
+needs = ["issue"]
+action = { type = "policy", default = "review", rules = [
+  { id = "draft", if = "${event.draft} == 'true'", decision = "skip", reason = "draft PR" },
+  { id = "tiny", if = "${event.files} < 2", decision = "auto", reason = "tiny change" },
+] }
+
+[[steps]]
+id = "analyze"
+needs = ["gate", "issue"]
+when = "${steps.gate./decision} == 'review'"
+action = { type = "extract", from = "${steps.issue./match}", pattern = "[A-Z]+" }
+
+[[steps]]
+id = "queue"
+needs = ["analyze"]
+action = { type = "extract", from = "${steps.analyze./match}", pattern = ".+" }
+"#,
+    )
+    .unwrap();
+    let run = |files: u32, draft: bool| {
+        let workflow = &workflow;
+        let bridge = &bridge;
+        async move {
+            let inputs =
+                serde_json::json!({"title": "PROJ-12 fix retry", "files": files, "draft": draft});
+            let out = workflow
+                .run("bitbucket.pr.assigned_or_updated", &inputs, bridge)
+                .await
+                .unwrap();
+            serde_json::to_value(out).unwrap()
+        }
+    };
+    let big = run(5, false).await;
+    assert_eq!(big["steps"][0]["output"]["match"], "PROJ-12");
+    assert_eq!(big["steps"][1]["output"]["decision"], "review");
+    assert!(big["steps"][2].get("skipped").is_none());
+    assert_eq!(big["steps"][3]["output"]["match"], "PROJ");
+
+    let tiny = run(1, false).await;
+    assert_eq!(tiny["steps"][1]["output"]["rule"], "tiny");
+    assert_eq!(tiny["steps"][2]["skipped"], true);
+    // Dependents of a skipped step are skipped too.
+    assert_eq!(tiny["steps"][3]["skipped"], true);
+
+    let draft = run(9, true).await;
+    assert_eq!(draft["steps"][1]["output"]["reason"], "draft PR");
+}

@@ -23,6 +23,37 @@ pub struct Workflow {
 pub enum Trigger {
     #[serde(rename = "cli")]
     Cli { command: String },
+    /// Fires when polling a source reports a changed entity (daemon wiring comes later).
+    /// `source` is the name `run` is triggered with, e.g. `bitbucket.pr.assigned_or_updated`.
+    #[serde(rename = "event")]
+    Event {
+        source: String,
+        #[serde(default)]
+        interval_seconds: Option<u64>,
+    },
+    /// Time based, e.g. `at = "08:45"` or `every_seconds = 600`.
+    #[serde(rename = "schedule")]
+    Schedule {
+        name: String,
+        #[serde(default)]
+        at: Option<String>,
+        #[serde(default)]
+        every_seconds: Option<u64>,
+    },
+    /// Started from the UI or a local HTTP request.
+    #[serde(rename = "manual")]
+    Manual { name: String },
+}
+
+impl Trigger {
+    /// The name a run is started with.
+    pub fn name(&self) -> &str {
+        match self {
+            Trigger::Cli { command } => command,
+            Trigger::Event { source, .. } => source,
+            Trigger::Schedule { name, .. } | Trigger::Manual { name } => name,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -31,6 +62,10 @@ pub struct Step {
     pub id: String,
     #[serde(default)]
     pub needs: Vec<String>,
+    /// Condition such as `${steps.gate./decision} == 'review'`; a false
+    /// condition (or a skipped dependency) skips the step.
+    #[serde(default)]
+    pub when: Option<String>,
     pub action: Action,
 }
 
@@ -45,6 +80,18 @@ pub enum Action {
         base: String,
         head: String,
     },
+    /// Finds the first match of `pattern` in `from`: `{"match", "matches"}`.
+    /// Fails the step when nothing matches.
+    #[serde(rename = "extract")]
+    Extract { from: String, pattern: String },
+    /// Deterministic gate: the first rule whose `if` holds decides, else `default`.
+    /// Output: `{"decision", "rule", "reason"}`. Decisions: skip, auto, review.
+    #[serde(rename = "policy")]
+    Policy {
+        rules: Vec<PolicyRule>,
+        #[serde(default = "default_decision")]
+        default: String,
+    },
     /// Prepares an approval-gated PR review task (input.json + TASK.md) for an
     /// external agent. Nothing is posted: drafts are submitted and approved
     /// through the review task flow afterwards.
@@ -55,6 +102,23 @@ pub enum Action {
         pr: String,
     },
 }
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyRule {
+    pub id: String,
+    #[serde(rename = "if")]
+    pub condition: String,
+    pub decision: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+fn default_decision() -> String {
+    "review".into()
+}
+
+const DECISIONS: [&str; 3] = ["skip", "auto", "review"];
 
 /// What a `review-draft` step needs to prepare a review task.
 pub struct ReviewContext<'a> {
@@ -73,6 +137,8 @@ pub struct WorkflowRun {
 pub struct StepOutput {
     pub id: String,
     pub output: Value,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub skipped: bool,
 }
 
 impl Workflow {
@@ -89,10 +155,15 @@ impl Workflow {
             bail!("A workflow requires at least one trigger and one step");
         }
         let mut commands = HashSet::new();
-        for Trigger::Cli { command } in &self.triggers {
-            validate_name("CLI command", command)?;
-            if !commands.insert(command) {
-                bail!("Duplicate CLI trigger: {command}");
+        for trigger in &self.triggers {
+            match trigger {
+                Trigger::Cli { command } => validate_name("CLI command", command)?,
+                Trigger::Event { source: name, .. }
+                | Trigger::Schedule { name, .. }
+                | Trigger::Manual { name } => validate_dotted_name("trigger name", name)?,
+            }
+            if !commands.insert(trigger.name()) {
+                bail!("Duplicate trigger: {}", trigger.name());
             }
         }
         let mut steps = HashMap::new();
@@ -100,6 +171,32 @@ impl Workflow {
             validate_name("step id", &step.id)?;
             if steps.insert(step.id.as_str(), step).is_some() {
                 bail!("Duplicate step id: {}", step.id);
+            }
+            if let Some(when) = &step.when {
+                parse_condition(when).with_context(|| format!("Step {} when", step.id))?;
+            }
+            match &step.action {
+                Action::Extract { pattern, .. } => {
+                    regex::Regex::new(pattern)
+                        .with_context(|| format!("Step {}: invalid pattern", step.id))?;
+                }
+                Action::Policy { rules, default } => {
+                    if rules.is_empty() {
+                        bail!("Policy step {} requires at least one rule", step.id);
+                    }
+                    let mut ids = HashSet::new();
+                    for rule in rules {
+                        validate_name("policy rule id", &rule.id)?;
+                        if !ids.insert(rule.id.as_str()) {
+                            bail!("Step {}: duplicate rule id {}", step.id, rule.id);
+                        }
+                        parse_condition(&rule.condition)
+                            .with_context(|| format!("Step {} rule {}", step.id, rule.id))?;
+                        check_decision(&rule.decision)?;
+                    }
+                    check_decision(default)?;
+                }
+                _ => {}
             }
             if let Action::Radar { argv } = &step.action {
                 if argv.is_empty() || argv.iter().any(|arg| arg.is_empty()) {
@@ -153,12 +250,8 @@ impl Workflow {
         review: Option<&ReviewContext<'_>>,
     ) -> Result<WorkflowRun> {
         self.validate()?;
-        if !self
-            .triggers
-            .iter()
-            .any(|Trigger::Cli { command }| command == trigger)
-        {
-            bail!("Unknown CLI trigger: {trigger}");
+        if !self.triggers.iter().any(|t| t.name() == trigger) {
+            bail!("Unknown trigger: {trigger}");
         }
         let inputs = inputs
             .as_object()
@@ -194,6 +287,8 @@ impl Workflow {
                     }
                     vec![repo.as_str(), base.as_str(), head.as_str()]
                 }
+                Action::Extract { from, .. } => vec![from.as_str()],
+                Action::Policy { .. } => Vec::new(),
                 Action::ReviewDraft { project, repo, pr } => {
                     if review.is_none() {
                         bail!(
@@ -204,7 +299,16 @@ impl Workflow {
                     vec![project.as_str(), repo.as_str(), pr.as_str()]
                 }
             };
-            for arg in values {
+            let mut refs: Vec<String> = values.iter().map(|v| (*v).to_owned()).collect();
+            if let Some(when) = &step.when {
+                refs.extend(condition_refs(when)?);
+            }
+            if let Action::Policy { rules, .. } = &step.action {
+                for rule in rules {
+                    refs.extend(condition_refs(&rule.condition)?);
+                }
+            }
+            for arg in refs.iter().map(String::as_str) {
                 match parse_reference(arg)? {
                     Some(Reference::Input(name)) => {
                         let value = inputs
@@ -224,6 +328,7 @@ impl Workflow {
         }
 
         let mut outputs = HashMap::<&str, Value>::new();
+        let mut skipped = HashSet::<&str>::new();
         let mut steps = Vec::with_capacity(self.steps.len());
         while steps.len() < self.steps.len() {
             let step = self
@@ -237,8 +342,34 @@ impl Workflow {
                             .all(|need| outputs.contains_key(need.as_str()))
                 })
                 .context("No runnable workflow step")?;
+            // A false `when`, or a skipped dependency, skips the step (and so its dependents).
+            let skip = if step
+                .needs
+                .iter()
+                .any(|need| skipped.contains(need.as_str()))
+            {
+                true
+            } else if let Some(when) = &step.when {
+                !eval_condition(when, inputs, &outputs)
+                    .with_context(|| format!("Step {} when", step.id))?
+            } else {
+                false
+            };
+            if skip {
+                skipped.insert(&step.id);
+                let output = serde_json::json!({ "skipped": true });
+                outputs.insert(&step.id, output.clone());
+                steps.push(StepOutput {
+                    id: step.id.clone(),
+                    output,
+                    skipped: true,
+                });
+                continue;
+            }
             let values = match &step.action {
                 Action::Radar { argv } => radar_values(argv)?,
+                Action::Extract { from, .. } => vec![from.as_str()],
+                Action::Policy { .. } => Vec::new(),
                 Action::GitDiff { repo, base, head } => {
                     vec![repo.as_str(), base.as_str(), head.as_str()]
                 }
@@ -251,7 +382,10 @@ impl Workflow {
                 .map(|arg| {
                     let value = resolve(arg, inputs, &outputs)?;
                     // A referenced value can never become an option of radar.
-                    if parse_reference(arg)?.is_some() && value.starts_with('-') {
+                    if !matches!(step.action, Action::Extract { .. })
+                        && parse_reference(arg)?.is_some()
+                        && value.starts_with('-')
+                    {
                         bail!("Resolved value {value:?} must not start with '-'");
                     }
                     Ok(value)
@@ -259,6 +393,38 @@ impl Workflow {
                 .collect::<Result<Vec<_>>>()
                 .with_context(|| format!("Step {}: cannot resolve arguments", step.id))?;
             let output = match &step.action {
+                Action::Extract { pattern, .. } => {
+                    let re = regex::Regex::new(pattern)?;
+                    let matches: Vec<&str> = re.find_iter(&args[0]).map(|m| m.as_str()).collect();
+                    let first = matches.first().with_context(|| {
+                        format!("Step {}: pattern {pattern:?} found no match", step.id)
+                    })?;
+                    serde_json::json!({ "match": first, "matches": matches })
+                }
+                Action::Policy { rules, default } => {
+                    let hit = rules.iter().find_map(|rule| {
+                        match eval_condition(&rule.condition, inputs, &outputs) {
+                            Ok(true) => Some(Ok(rule)),
+                            Ok(false) => None,
+                            Err(e) => Some(Err(e)),
+                        }
+                    });
+                    match hit
+                        .transpose()
+                        .with_context(|| format!("Step {}", step.id))?
+                    {
+                        Some(rule) => serde_json::json!({
+                            "decision": rule.decision,
+                            "rule": rule.id,
+                            "reason": rule.reason,
+                        }),
+                        None => serde_json::json!({
+                            "decision": default,
+                            "rule": null,
+                            "reason": "no rule matched",
+                        }),
+                    }
+                }
                 Action::GitDiff { .. } => serde_json::to_value(
                     git_diff::committed_diff(std::path::Path::new(&args[0]), &args[1], &args[2])
                         .await
@@ -316,6 +482,7 @@ impl Workflow {
             steps.push(StepOutput {
                 id: step.id.clone(),
                 output,
+                skipped: false,
             });
         }
         Ok(WorkflowRun {
@@ -371,7 +538,11 @@ fn parse_reference(arg: &str) -> Result<Option<Reference<'_>>> {
         .strip_prefix("${")
         .and_then(|s| s.strip_suffix('}'))
         .context("A variable reference must occupy the entire argument")?;
-    if let Some(name) = inner.strip_prefix("inputs.") {
+    // `${event.x}` reads the trigger payload, which is passed in as the inputs.
+    if let Some(name) = inner
+        .strip_prefix("inputs.")
+        .or_else(|| inner.strip_prefix("event."))
+    {
         validate_name("input name", name)?;
         return Ok(Some(Reference::Input(name)));
     }
@@ -415,6 +586,142 @@ fn resolve(
     }
 }
 
+fn check_decision(decision: &str) -> Result<()> {
+    if !DECISIONS.contains(&decision) {
+        bail!("Unknown policy decision {decision:?} (use skip, auto or review)");
+    }
+    Ok(())
+}
+
+/// Like `validate_name`, but dots are allowed (`bitbucket.pr.assigned`).
+fn validate_dotted_name(kind: &str, name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.starts_with('.')
+        || name.ends_with('.')
+        || !name.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.' || b == b'_'
+        })
+        || !name.as_bytes()[0].is_ascii_lowercase()
+    {
+        bail!(
+            "{kind} must start with a lowercase letter and use only lowercase letters, digits, '-', '_' or '.'"
+        );
+    }
+    Ok(())
+}
+
+enum Operand {
+    Literal(String),
+    Reference(String),
+}
+
+#[derive(Clone, Copy)]
+enum Op {
+    Eq,
+    Ne,
+    Contains,
+    Ge,
+    Le,
+    Gt,
+    Lt,
+}
+
+type Condition = (Operand, Option<(Op, Operand)>);
+
+/// `<operand>` or `<operand> <op> <operand>`; operators: == != contains >= <= > <.
+/// Operands are `${reference}`, a quoted literal or a bare word/number.
+fn parse_condition(expr: &str) -> Result<Condition> {
+    const OPS: [(&str, Op); 7] = [
+        (" == ", Op::Eq),
+        (" != ", Op::Ne),
+        (" contains ", Op::Contains),
+        (" >= ", Op::Ge),
+        (" <= ", Op::Le),
+        (" > ", Op::Gt),
+        (" < ", Op::Lt),
+    ];
+    let mut quote: Option<char> = None;
+    for (i, c) in expr.char_indices() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None => {
+                if let Some((text, op)) = OPS.iter().find(|(t, _)| expr[i..].starts_with(t)) {
+                    let left = parse_operand(&expr[..i])?;
+                    let right = parse_operand(&expr[i + text.len()..])?;
+                    return Ok((left, Some((*op, right))));
+                }
+            }
+        }
+    }
+    Ok((parse_operand(expr)?, None))
+}
+
+fn parse_operand(text: &str) -> Result<Operand> {
+    let text = text.trim();
+    if text.is_empty() {
+        bail!("Empty operand in condition");
+    }
+    if text.contains("${") {
+        parse_reference(text)?;
+        return Ok(Operand::Reference(text.to_owned()));
+    }
+    for q in ['\'', '"'] {
+        if let Some(inner) = text.strip_prefix(q).and_then(|t| t.strip_suffix(q)) {
+            return Ok(Operand::Literal(inner.to_owned()));
+        }
+    }
+    Ok(Operand::Literal(text.to_owned()))
+}
+
+fn condition_refs(expr: &str) -> Result<Vec<String>> {
+    let (left, right) = parse_condition(expr)?;
+    let mut refs = Vec::new();
+    for operand in std::iter::once(left).chain(right.map(|(_, o)| o)) {
+        if let Operand::Reference(r) = operand {
+            refs.push(r);
+        }
+    }
+    Ok(refs)
+}
+
+fn eval_condition(
+    expr: &str,
+    inputs: &serde_json::Map<String, Value>,
+    outputs: &HashMap<&str, Value>,
+) -> Result<bool> {
+    let value = |operand: &Operand| -> Result<String> {
+        match operand {
+            Operand::Literal(text) => Ok(text.clone()),
+            Operand::Reference(r) => resolve(r, inputs, outputs),
+        }
+    };
+    let (left, right) = parse_condition(expr)?;
+    let left = value(&left)?;
+    let Some((op, right)) = right else {
+        return Ok(left == "true");
+    };
+    let right = value(&right)?;
+    let numbers = || -> Result<(f64, f64)> {
+        let parse = |t: &str| {
+            t.trim()
+                .parse::<f64>()
+                .with_context(|| format!("{t:?} is not a number"))
+        };
+        Ok((parse(&left)?, parse(&right)?))
+    };
+    Ok(match op {
+        Op::Eq => left == right,
+        Op::Ne => left != right,
+        Op::Contains => left.contains(&right),
+        Op::Ge => numbers().map(|(a, b)| a >= b)?,
+        Op::Le => numbers().map(|(a, b)| a <= b)?,
+        Op::Gt => numbers().map(|(a, b)| a > b)?,
+        Op::Lt => numbers().map(|(a, b)| a < b)?,
+    })
+}
+
 fn validate_name(kind: &str, name: &str) -> Result<()> {
     if name.is_empty()
         || !name
@@ -447,4 +754,44 @@ fn visit<'a>(
     visiting.remove(id);
     visited.insert(id);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn eval(expr: &str) -> Result<bool> {
+        let inputs = serde_json::json!({"n": 3, "s": "a-b"});
+        eval_condition(expr, inputs.as_object().unwrap(), &HashMap::new())
+    }
+
+    #[test]
+    fn conditions() {
+        assert!(eval("${inputs.n} >= 3").unwrap());
+        assert!(!eval("${event.n} > 3").unwrap());
+        assert!(eval("${event.s} == 'a-b'").unwrap());
+        assert!(eval("${event.s} contains \"-\"").unwrap());
+        assert!(eval("${event.s} != 'x == y'").unwrap());
+        assert!(eval("true").unwrap());
+        assert!(eval("${event.s} > 1").is_err());
+        assert!(parse_condition("${event.n} ==").is_err());
+        assert!(parse_condition("${bad.x} == 1").is_err());
+    }
+
+    #[test]
+    fn validation_rejects_bad_policy_and_pattern() {
+        let base = |action: &str| {
+            format!(
+                "version = 1\nid = \"w\"\n[[triggers]]\ntype = \"manual\"\nname = \"go\"\n[[steps]]\nid = \"s\"\naction = {action}\n"
+            )
+        };
+        let ok = base(r#"{ type = "extract", from = "x", pattern = "a+" }"#);
+        Workflow::parse(&ok).unwrap().validate().unwrap();
+        let bad = base(r#"{ type = "extract", from = "x", pattern = "(" }"#);
+        assert!(Workflow::parse(&bad).unwrap().validate().is_err());
+        let bad = base(
+            r#"{ type = "policy", rules = [{ id = "r", if = "1 == 1", decision = "merge" }] }"#,
+        );
+        assert!(Workflow::parse(&bad).unwrap().validate().is_err());
+    }
 }
