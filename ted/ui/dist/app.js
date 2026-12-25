@@ -31,8 +31,12 @@ const CONFIG_GUIDE = [
     {
         id: "workflows", title: "İş akışları · yerel dosyalar",
         description: "TED CLI'ın tanımlı iş akışı dosyalarını yükleyeceği klasör.",
-        fields: { directory: "Zorunlu, boş olamaz. Örn. workflows; iş akışı YAML dosyalarının dizini." },
-        example: `[workflows]\ndirectory = "workflows"`,
+        fields: {
+            directory: "Zorunlu, boş olamaz. Örn. workflows; iş akışı TOML dosyalarının dizini.",
+            runner: "Varsayılan false. true ise daemon event/schedule tetikleyicilerini çalıştırır ve ajan sonucu gelen akışları devam ettirir. Dış sisteme yazmaz; yazılacaklar onay kuyruğuna düşer.",
+            start_agent: "Varsayılan false. true ve [agent] command tanımlıysa bekleyen ajan adımı için komutu arka planda başlatır (yazma yetkisiz bir komut kullanın).",
+        },
+        example: `[workflows]\ndirectory = "workflows"\nrunner = false\nstart_agent = false`,
     },
     {
         id: "jira", title: "Jira · İşler ekranı",
@@ -4264,7 +4268,7 @@ async function renderDay() {
 }
 const navGroups = {
     today: [],
-    issues: [["issues", "Jira işleri"], ["prs", "PR'lar"], ["worklog", "Worklog"], ["confluence", "Dokümanlar"], ["files", "Dosyalar"]],
+    issues: [["issues", "Jira işleri"], ["prs", "PR'lar"], ["worklog", "Worklog"], ["approvals", "Onaylar"], ["confluence", "Dokümanlar"], ["files", "Dosyalar"]],
     services: [["deploy", "Deploy"], ["jenkins", "Jenkins"], ["compare", "Karşılaştır"], ["errors", "Hata Takibi"], ["pods", "Pod logları"]],
     config: [["config", "Ayarlar"], ["live", "Canlı sürümler"], ["agents", "Eski çalışma kayıtları"]],
 };
@@ -4280,7 +4284,7 @@ function show(name) {
         return b;
     }));
     secondary.hidden = navGroups[group].length === 0;
-    const views = { today: renderDay, deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, errors: renderErrors, files: renderFiles, confluence: renderConfluence, pods: renderPods, compare: renderCompare, prs: renderPrs, agents: renderAgents, config: renderConfig };
+    const views = { today: renderDay, deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, errors: renderErrors, files: renderFiles, approvals: renderApprovals, confluence: renderConfluence, pods: renderPods, compare: renderCompare, prs: renderPrs, agents: renderAgents, config: renderConfig };
     view = root;
     void (views[name] ?? renderIssues)();
 }
@@ -5852,6 +5856,63 @@ async function renderPods() {
     tail.addEventListener("change", () => void loadLogs());
     if (podsSelected)
         reload.click();
+}
+async function renderApprovals() {
+    const list = h("div", { class: "approvals" });
+    const msg = h("p", { class: "muted small", role: "status" });
+    const refresh = h("button", { type: "button", textContent: "Yenile" });
+    view.replaceChildren(h("div", { class: "bar" }, h("h1", { textContent: "Onaylar" }), h("span", { class: "grow" }), refresh), h("p", { class: "muted", textContent: "İş akışlarının hazırladığı ama henüz göndermediği işler. Sen onaylamadan dışarıya hiçbir şey yazılmaz. Yorumları PR ekranında düzenleyebilirsin." }), msg, list);
+    const risk = { low: "düşük", medium: "orta", high: "yüksek" };
+    const action = { comment_only: "yalnız yorum", approve: "onaylanabilir", none: "işlem yok" };
+    const statusText = { pending: "Bekliyor", sent: "Gönderildi", rejected: "Reddedildi", failed: "Hata" };
+    async function draw() {
+        refresh.disabled = true;
+        try {
+            const all = await api("/approvals");
+            msg.textContent = all.pending ? `${all.pending} onay bekliyor.` : "Bekleyen onay yok.";
+            const details = await Promise.all(all.approvals.slice(0, 30).map((a) => api(`/approvals/${encodeURIComponent(a.id)}`).catch(() => ({ approval: a, drafts: { drafts: [] } }))));
+            list.replaceChildren(...details.map(({ approval: a, drafts }) => {
+                const open = a.status === "pending" || a.status === "failed";
+                const send = h("button", { type: "button", class: "primary", textContent: "Gönder", disabled: !open });
+                const reject = h("button", { type: "button", textContent: "Reddet", disabled: !open });
+                const out = h("p", { class: "muted small", role: "status" });
+                send.addEventListener("click", async () => {
+                    const n = drafts.drafts.filter((d) => !d.published).length;
+                    if (!confirm(`${n} yorum Bitbucket'ta ${a.project}/${a.repo} #${a.pr} üzerine eklenecek. Devam edilsin mi?`))
+                        return;
+                    send.disabled = reject.disabled = true;
+                    try {
+                        await api(`/approvals/${encodeURIComponent(a.id)}/approve`, { method: "POST" });
+                        await draw();
+                    }
+                    catch (e) {
+                        showError(out, e);
+                        send.disabled = reject.disabled = false;
+                    }
+                });
+                reject.addEventListener("click", async () => {
+                    send.disabled = reject.disabled = true;
+                    try {
+                        await api(`/approvals/${encodeURIComponent(a.id)}/reject`, { method: "POST" });
+                        await draw();
+                    }
+                    catch (e) {
+                        showError(out, e);
+                        send.disabled = reject.disabled = false;
+                    }
+                });
+                return h("section", { class: "card" }, h("div", { class: "bar" }, h("strong", { textContent: `${a.project}/${a.repo} #${a.pr}` }), pill(statusText[a.status] ?? a.status, a.status === "failed" ? "bad" : a.status === "pending" ? "warn" : ""), pill(`risk: ${risk[a.risk_level] ?? a.risk_level}`), pill(`öneri: ${action[a.suggested_action] ?? a.suggested_action}`), h("span", { class: "grow" }), send, reject), h("p", { textContent: a.summary }), ...(a.error ? [h("p", { class: "error", textContent: a.error })] : []), ...drafts.drafts.map((d) => h("p", { class: d.published ? "muted small" : "small" }, pill(d.severity), ` ${d.path ? `${d.path}:${d.line}` : "PR geneli"} · ${d.text}${d.published ? " (gönderildi)" : ""}`)), ...(a.jira_reply_draft ? [h("p", { class: "muted small", textContent: `Jira yanıt taslağı (henüz gönderilmez): ${a.jira_reply_draft}` })] : []), out);
+            }));
+        }
+        catch (e) {
+            showError(list, e);
+        }
+        finally {
+            refresh.disabled = false;
+        }
+    }
+    refresh.addEventListener("click", () => void draw());
+    await draw();
 }
 async function renderFiles() {
     const crumbs = h("nav", { class: "filedesk-crumbs", ariaLabel: "Klasör yolu" });
