@@ -15,6 +15,8 @@ const PALETTE: [&str; 8] = [
     "#0969da", "#8250df", "#1a7f37", "#bf8700", "#cf222e", "#0a7ea4", "#bc4c00", "#57606a",
 ];
 const STREAM_PARALLELISM: usize = 4;
+/// Upper bound on streams searched one by one in a single request.
+pub const MAX_STREAMS: usize = 200;
 /// Longest relative range a trace search may cover (60 days).
 pub const MAX_RANGE_SECONDS: u32 = 60 * 86400;
 
@@ -316,7 +318,7 @@ pub async fn search(
             None => bail!("Ortam ayarlarda yok: {}", request.environment),
         }
     };
-    if request.streams.len() > 20 || request.streams.iter().any(|s| !valid_token(s)) {
+    if request.streams.len() > MAX_STREAMS || request.streams.iter().any(|s| !valid_token(s)) {
         bail!("Geçersiz stream seçimi");
     }
     // No stream picked: search every stream configured for the environment.
@@ -332,7 +334,7 @@ pub async fn search(
             .map(|e| e.streams.iter().map(|s| s.id.clone()).collect())
             .unwrap_or_default();
         if configured.is_empty()
-            || configured.len() > 20
+            || configured.len() > MAX_STREAMS
             || configured.iter().any(|s| !valid_token(s))
         {
             vec![String::new()]
