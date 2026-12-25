@@ -1,3 +1,4 @@
+use crate::workflow_run::{RunState, RunStatus, RunStore};
 use crate::{
     git_diff,
     prs::PrConfig,
@@ -16,6 +17,26 @@ pub struct Workflow {
     pub id: String,
     pub triggers: Vec<Trigger>,
     pub steps: Vec<Step>,
+    /// Same entity + version never runs twice, e.g. entity `${event.project}/${event.repo}/${event.pr}`,
+    /// version `${event.head}` (the source commit).
+    #[serde(default)]
+    pub idempotency: Option<Idempotency>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Idempotency {
+    pub entity: String,
+    pub version: String,
+}
+
+/// Where a run keeps its state. Required by `agent` and `enqueue_approval` steps.
+pub struct RunContext<'a> {
+    pub store: &'a RunStore,
+    pub run_id: &'a str,
+    pub state_dir: &'a std::path::Path,
+    /// Folder of the workflow file; `prompt_template` paths are relative to it.
+    pub base_dir: &'a std::path::Path,
 }
 
 #[derive(Debug, Deserialize)]
@@ -92,6 +113,31 @@ pub enum Action {
         #[serde(default = "default_decision")]
         default: String,
     },
+    /// Hands the earlier steps' output to an outside agent (headless CLI) and waits
+    /// for its `result.json`, validated against `output_schema`. The run is saved
+    /// and resumed once the file exists. Exactly one of `prompt` or `prompt_template`.
+    #[serde(rename = "agent")]
+    Agent {
+        #[serde(default)]
+        prompt: Option<String>,
+        #[serde(default)]
+        prompt_template: Option<String>,
+        output_schema: String,
+    },
+    /// Queues findings for the person's approval. Nothing is sent until they approve.
+    #[serde(rename = "enqueue_approval")]
+    EnqueueApproval {
+        kind: String,
+        #[serde(default = "default_mode")]
+        mode: String,
+        payload: String,
+        project: String,
+        repo: String,
+        pr: String,
+        head: String,
+        #[serde(default)]
+        notify: bool,
+    },
     /// Prepares an approval-gated PR review task (input.json + TASK.md) for an
     /// external agent. Nothing is posted: drafts are submitted and approved
     /// through the review task flow afterwards.
@@ -114,6 +160,10 @@ pub struct PolicyRule {
     pub reason: Option<String>,
 }
 
+fn default_mode() -> String {
+    "draft".into()
+}
+
 fn default_decision() -> String {
     "review".into()
 }
@@ -131,13 +181,21 @@ pub struct WorkflowRun {
     pub workflow: String,
     pub trigger: String,
     pub steps: Vec<StepOutput>,
+    /// Set when an agent step is waiting for its `result.json`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_on: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_dir: Option<std::path::PathBuf>,
+    /// Why the last `result.json` was rejected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_error: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct StepOutput {
     pub id: String,
     pub output: Value,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skipped: bool,
 }
 
@@ -179,6 +237,43 @@ impl Workflow {
                 Action::Extract { pattern, .. } => {
                     regex::Regex::new(pattern)
                         .with_context(|| format!("Step {}: invalid pattern", step.id))?;
+                }
+                Action::Agent {
+                    prompt,
+                    prompt_template,
+                    output_schema,
+                } => {
+                    if prompt.is_some() == prompt_template.is_some() {
+                        bail!(
+                            "Agent step {} needs exactly one of prompt or prompt_template",
+                            step.id
+                        );
+                    }
+                    if !crate::workflow_agent::SCHEMAS.contains(&output_schema.as_str()) {
+                        bail!(
+                            "Agent step {}: unknown output_schema {output_schema:?}",
+                            step.id
+                        );
+                    }
+                }
+                Action::EnqueueApproval {
+                    kind,
+                    mode,
+                    payload,
+                    ..
+                } => {
+                    if !crate::approvals::KINDS.contains(&kind.as_str()) {
+                        bail!("Step {}: unknown approval kind {kind:?}", step.id);
+                    }
+                    if !crate::approvals::MODES.contains(&mode.as_str()) {
+                        bail!(
+                            "Step {}: approval mode {mode:?} is not available yet (use draft)",
+                            step.id
+                        );
+                    }
+                    if !payload.starts_with("${steps.") {
+                        bail!("Step {}: payload must reference a step output", step.id);
+                    }
                 }
                 Action::Policy { rules, default } => {
                     if rules.is_empty() {
@@ -249,6 +344,111 @@ impl Workflow {
         radar: &RadarBridge<'_>,
         review: Option<&ReviewContext<'_>>,
     ) -> Result<WorkflowRun> {
+        self.run_inner(trigger, inputs, radar, review, None).await
+    }
+
+    /// The idempotency key of a run: `(workflow, entity, version)`, or the inputs themselves.
+    pub fn idempotency_key(&self, inputs: &Value) -> Result<String> {
+        let map = inputs
+            .as_object()
+            .context("Workflow inputs must be a JSON object")?;
+        match &self.idempotency {
+            Some(i) => Ok(RunStore::key(
+                &self.id,
+                &interpolate(&i.entity, map)?,
+                &interpolate(&i.version, map)?,
+            )),
+            None => Ok(RunStore::key(&self.id, &inputs.to_string(), "")),
+        }
+    }
+
+    /// Starts a run (or picks up the one that already covers this key) and executes it
+    /// until it finishes or waits for an agent. A finished or queued run is returned as is.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute(
+        &self,
+        trigger: &str,
+        inputs: &Value,
+        radar: &RadarBridge<'_>,
+        review: Option<&ReviewContext<'_>>,
+        store: &RunStore,
+        state_dir: &std::path::Path,
+        base_dir: &std::path::Path,
+    ) -> Result<(RunState, Option<WorkflowRun>)> {
+        self.validate()?;
+        if !self.triggers.iter().any(|t| t.name() == trigger) {
+            bail!("Unknown trigger: {trigger}");
+        }
+        let key = self.idempotency_key(inputs)?;
+        let (state, fresh) = store.start(&self.id, trigger, &key)?;
+        if fresh {
+            store.save_inputs(&state.id, inputs)?;
+        } else if state.status.is_final() || state.status == RunStatus::AwaitingApproval {
+            return Ok((state, None));
+        }
+        let ctx = RunContext {
+            store,
+            run_id: &state.id,
+            state_dir,
+            base_dir,
+        };
+        let run = self.run_in(trigger, inputs, radar, review, &ctx).await?;
+        Ok((store.load(&state.id)?, Some(run)))
+    }
+
+    /// Runs inside a stored run: finished steps are replayed from disk, and the
+    /// run's status follows the outcome. Any error marks the run failed.
+    pub async fn run_in(
+        &self,
+        trigger: &str,
+        inputs: &Value,
+        radar: &RadarBridge<'_>,
+        review: Option<&ReviewContext<'_>>,
+        ctx: &RunContext<'_>,
+    ) -> Result<WorkflowRun> {
+        ctx.store
+            .advance_through(ctx.run_id, RunStatus::Collecting, "collecting")?;
+        let result = self
+            .run_inner(trigger, inputs, radar, review, Some(ctx))
+            .await;
+        match &result {
+            Err(err) => {
+                let _ = ctx.store.fail(ctx.run_id, &format!("{err:#}"));
+            }
+            Ok(run) if run.waiting_on.is_some() => {
+                let note = format!(
+                    "waiting for agent step {}",
+                    run.waiting_on.as_deref().unwrap_or("")
+                );
+                let _ = ctx
+                    .store
+                    .advance_through(ctx.run_id, RunStatus::Deciding, &note);
+            }
+            Ok(run) => {
+                let state = ctx.store.load(ctx.run_id)?;
+                if state.status != RunStatus::AwaitingApproval {
+                    let skipped = run.steps.iter().any(|s| s.output["decision"] == "skip");
+                    let _ = if skipped {
+                        ctx.store
+                            .advance(ctx.run_id, RunStatus::Skipped, "policy decided to skip")
+                    } else {
+                        ctx.store
+                            .advance_through(ctx.run_id, RunStatus::Done, "finished")
+                    };
+                }
+            }
+        }
+        result
+    }
+
+    async fn run_inner(
+        &self,
+        trigger: &str,
+        inputs: &Value,
+        radar: &RadarBridge<'_>,
+        review: Option<&ReviewContext<'_>>,
+        ctx: Option<&RunContext<'_>>,
+    ) -> Result<WorkflowRun> {
         self.validate()?;
         if !self.triggers.iter().any(|t| t.name() == trigger) {
             bail!("Unknown trigger: {trigger}");
@@ -289,6 +489,30 @@ impl Workflow {
                 }
                 Action::Extract { from, .. } => vec![from.as_str()],
                 Action::Policy { .. } => Vec::new(),
+                Action::Agent { .. } => {
+                    if ctx.is_none() {
+                        bail!(
+                            "Step {}: agent steps need a stored run (use `ted workflow run --config`)",
+                            step.id
+                        );
+                    }
+                    Vec::new()
+                }
+                Action::EnqueueApproval {
+                    project,
+                    repo,
+                    pr,
+                    head,
+                    ..
+                } => {
+                    if ctx.is_none() {
+                        bail!(
+                            "Step {}: enqueue_approval needs a stored run (use `ted workflow run --config`)",
+                            step.id
+                        );
+                    }
+                    vec![project.as_str(), repo.as_str(), pr.as_str(), head.as_str()]
+                }
                 Action::ReviewDraft { project, repo, pr } => {
                     if review.is_none() {
                         bail!(
@@ -307,6 +531,9 @@ impl Workflow {
                 for rule in rules {
                     refs.extend(condition_refs(&rule.condition)?);
                 }
+            }
+            if let Action::EnqueueApproval { payload, .. } = &step.action {
+                refs.push(payload.clone());
             }
             for arg in refs.iter().map(String::as_str) {
                 match parse_reference(arg)? {
@@ -342,6 +569,17 @@ impl Workflow {
                             .all(|need| outputs.contains_key(need.as_str()))
                 })
                 .context("No runnable workflow step")?;
+            if let Some(ctx) = ctx
+                && let Some(saved) = ctx.store.load_output(ctx.run_id, &step.id)?
+            {
+                let done: StepOutput = serde_json::from_value(saved)?;
+                if done.skipped {
+                    skipped.insert(&step.id);
+                }
+                outputs.insert(&step.id, done.output.clone());
+                steps.push(done);
+                continue;
+            }
             // A false `when`, or a skipped dependency, skips the step (and so its dependents).
             let skip = if step
                 .needs
@@ -359,17 +597,29 @@ impl Workflow {
                 skipped.insert(&step.id);
                 let output = serde_json::json!({ "skipped": true });
                 outputs.insert(&step.id, output.clone());
-                steps.push(StepOutput {
+                let done = StepOutput {
                     id: step.id.clone(),
                     output,
                     skipped: true,
-                });
+                };
+                if let Some(ctx) = ctx {
+                    ctx.store
+                        .save_output(ctx.run_id, &serde_json::to_value(&done)?)?;
+                }
+                steps.push(done);
                 continue;
             }
             let values = match &step.action {
                 Action::Radar { argv } => radar_values(argv)?,
                 Action::Extract { from, .. } => vec![from.as_str()],
-                Action::Policy { .. } => Vec::new(),
+                Action::Policy { .. } | Action::Agent { .. } => Vec::new(),
+                Action::EnqueueApproval {
+                    project,
+                    repo,
+                    pr,
+                    head,
+                    ..
+                } => vec![project.as_str(), repo.as_str(), pr.as_str(), head.as_str()],
                 Action::GitDiff { repo, base, head } => {
                     vec![repo.as_str(), base.as_str(), head.as_str()]
                 }
@@ -393,6 +643,91 @@ impl Workflow {
                 .collect::<Result<Vec<_>>>()
                 .with_context(|| format!("Step {}: cannot resolve arguments", step.id))?;
             let output = match &step.action {
+                Action::Agent {
+                    prompt,
+                    prompt_template,
+                    output_schema,
+                } => {
+                    let ctx = ctx.context("agent steps need a stored run")?;
+                    let dir = ctx.store.step_dir(ctx.run_id, &step.id)?;
+                    let mut waiting_error = None;
+                    let mut value = None;
+                    if let Ok(text) = std::fs::read_to_string(dir.join("result.json")) {
+                        match crate::workflow_agent::parse_result(output_schema, &text) {
+                            Ok(v) => value = Some(v),
+                            Err(err) => {
+                                // Keep the bad file aside so the agent can write a better one.
+                                let problems = format!("{err:#}");
+                                let _ = std::fs::rename(
+                                    dir.join("result.json"),
+                                    dir.join("result.rejected.json"),
+                                );
+                                let _ = std::fs::write(dir.join("REJECTED.txt"), &problems);
+                                waiting_error = Some(problems);
+                            }
+                        }
+                    }
+                    match value {
+                        Some(v) => v,
+                        None => {
+                            if !dir.join("TASK.md").exists() {
+                                write_agent_task(
+                                    ctx,
+                                    step,
+                                    prompt.as_deref(),
+                                    prompt_template.as_deref(),
+                                    output_schema,
+                                    inputs,
+                                    &outputs,
+                                )?;
+                            }
+                            return Ok(WorkflowRun {
+                                workflow: self.id.clone(),
+                                trigger: trigger.to_owned(),
+                                steps,
+                                waiting_on: Some(step.id.clone()),
+                                agent_dir: Some(dir),
+                                waiting_error,
+                            });
+                        }
+                    }
+                }
+                Action::EnqueueApproval {
+                    mode,
+                    payload,
+                    notify,
+                    ..
+                } => {
+                    let ctx = ctx.context("enqueue_approval needs a stored run")?;
+                    let findings: crate::workflow_agent::Findings =
+                        serde_json::from_value(resolve_value(payload, inputs, &outputs)?)
+                            .with_context(|| {
+                                format!("Step {}: payload is not pr_findings output", step.id)
+                            })?;
+                    let pr: u64 = args[2].parse().context("PR must be a positive integer")?;
+                    let approval = crate::approvals::Store::new(ctx.state_dir)
+                        .enqueue_pr_review(
+                            ctx.run_id, &args[0], &args[1], pr, &args[3], &findings, mode,
+                        )
+                        .with_context(|| format!("Step {} failed", step.id))?;
+                    ctx.store.advance_through(
+                        ctx.run_id,
+                        RunStatus::AwaitingApproval,
+                        "waiting for approval",
+                    )?;
+                    if *notify {
+                        crate::notify::show(
+                            format!("PR review ready: {}/{} #{pr}", args[0], args[1]),
+                            findings.summary.clone(),
+                        )
+                        .await;
+                    }
+                    serde_json::json!({
+                        "approval": approval.id,
+                        "status": "pending",
+                        "drafts": approval.drafts,
+                    })
+                }
                 Action::Extract { pattern, .. } => {
                     let re = regex::Regex::new(pattern)?;
                     let matches: Vec<&str> = re.find_iter(&args[0]).map(|m| m.as_str()).collect();
@@ -479,16 +814,24 @@ impl Workflow {
                 }
             };
             outputs.insert(&step.id, output.clone());
-            steps.push(StepOutput {
+            let done = StepOutput {
                 id: step.id.clone(),
                 output,
                 skipped: false,
-            });
+            };
+            if let Some(ctx) = ctx {
+                ctx.store
+                    .save_output(ctx.run_id, &serde_json::to_value(&done)?)?;
+            }
+            steps.push(done);
         }
         Ok(WorkflowRun {
             workflow: self.id.clone(),
             trigger: trigger.to_owned(),
             steps,
+            waiting_on: None,
+            agent_dir: None,
+            waiting_error: None,
         })
     }
 }
@@ -547,11 +890,10 @@ fn parse_reference(arg: &str) -> Result<Option<Reference<'_>>> {
         return Ok(Some(Reference::Input(name)));
     }
     if let Some(rest) = inner.strip_prefix("steps.") {
-        let (id, pointer) = rest
-            .split_once('.')
-            .context("Step reference requires a JSON pointer")?;
+        // `${steps.id}` (no pointer) is the whole output; only `payload` uses it.
+        let (id, pointer) = rest.split_once('.').unwrap_or((rest, ""));
         validate_name("referenced step id", id)?;
-        if !pointer.starts_with('/') {
+        if !pointer.is_empty() && !pointer.starts_with('/') {
             bail!("Step reference requires a JSON pointer starting with /");
         }
         return Ok(Some(Reference::Step(id, pointer)));
@@ -565,6 +907,96 @@ fn scalar(value: &Value) -> Result<String> {
         Value::Number(_) | Value::Bool(_) => Ok(value.to_string()),
         _ => bail!("Workflow arguments must resolve to a string, number, or boolean"),
     }
+}
+
+/// Replaces every `${event.x}` / `${inputs.x}` inside a template (step outputs are not allowed).
+fn interpolate(template: &str, inputs: &serde_json::Map<String, Value>) -> Result<String> {
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let end = rest[start..].find('}').context("Unclosed ${ in template")? + start;
+        let token = &rest[start..=end];
+        match parse_reference(token)? {
+            Some(Reference::Input(name)) => out.push_str(&scalar(
+                inputs
+                    .get(name)
+                    .with_context(|| format!("Missing input {name}"))?,
+            )?),
+            _ => bail!("Only ${{event.*}} and ${{inputs.*}} are allowed in {template:?}"),
+        }
+        rest = &rest[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// Like `resolve`, but returns the JSON value (objects included).
+fn resolve_value(
+    arg: &str,
+    inputs: &serde_json::Map<String, Value>,
+    outputs: &HashMap<&str, Value>,
+) -> Result<Value> {
+    match parse_reference(arg)? {
+        Some(Reference::Step(id, pointer)) => Ok(outputs
+            .get(id)
+            .context("Dependency output is missing")?
+            .pointer(pointer)
+            .with_context(|| format!("JSON pointer {pointer} not found in step {id}"))?
+            .clone()),
+        _ => Ok(Value::String(resolve(arg, inputs, outputs)?)),
+    }
+}
+
+/// Writes `input.json` (what earlier steps produced) and `TASK.md` for an outside agent.
+fn write_agent_task(
+    ctx: &RunContext<'_>,
+    step: &Step,
+    prompt: Option<&str>,
+    template: Option<&str>,
+    schema: &str,
+    inputs: &serde_json::Map<String, Value>,
+    outputs: &HashMap<&str, Value>,
+) -> Result<()> {
+    const MAX_BYTES: usize = 400_000;
+    let dir = ctx.store.step_dir(ctx.run_id, &step.id)?;
+    let mut context = serde_json::Map::new();
+    for need in &step.needs {
+        let value = outputs.get(need.as_str()).cloned().unwrap_or(Value::Null);
+        let text = value.to_string();
+        let value = if text.len() > MAX_BYTES {
+            let cut: String = text.chars().take(MAX_BYTES).collect();
+            serde_json::json!({ "truncated": true, "bytes": text.len(), "start": cut })
+        } else {
+            value
+        };
+        context.insert(need.clone(), value);
+    }
+    let input = serde_json::json!({
+        "run": ctx.run_id,
+        "step": step.id,
+        "inputs": inputs,
+        "context": context,
+    });
+    crate::review_task::write_atomic(&dir.join("input.json"), &serde_json::to_vec_pretty(&input)?)?;
+    let prompt = match (prompt, template) {
+        (Some(text), None) => text.to_owned(),
+        (None, Some(path)) => {
+            let path = ctx.base_dir.join(path);
+            std::fs::read_to_string(&path)
+                .with_context(|| format!("Cannot read prompt_template {}", path.display()))?
+        }
+        _ => bail!("Agent step needs exactly one of prompt or prompt_template"),
+    };
+    let memory = if schema == "pr_findings" {
+        crate::review_memory::Memory::new(ctx.state_dir).examples_markdown(12)
+    } else {
+        String::new()
+    };
+    let task =
+        crate::workflow_agent::task_text(ctx.run_id, &step.id, schema, prompt.trim(), &memory);
+    // TASK.md last: its existence marks the folder as prepared.
+    crate::review_task::write_atomic(&dir.join("TASK.md"), task.as_bytes())
 }
 
 fn resolve(

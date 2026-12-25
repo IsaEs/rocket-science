@@ -208,6 +208,88 @@ impl RunStore {
         Ok(state)
     }
 
+    /// Walks forward through the legal states up to `target` (no-op if already there or final).
+    pub fn advance_through(&self, id: &str, target: RunStatus, note: &str) -> Result<RunState> {
+        const ORDER: [RunStatus; 7] = [
+            RunStatus::Triggered,
+            RunStatus::Collecting,
+            RunStatus::Deciding,
+            RunStatus::Drafting,
+            RunStatus::AwaitingApproval,
+            RunStatus::Acting,
+            RunStatus::Done,
+        ];
+        let mut state = self.load(id)?;
+        if state.status.is_final() || matches!(target, RunStatus::Failed | RunStatus::Skipped) {
+            return if state.status.is_final() {
+                Ok(state)
+            } else {
+                self.advance(id, target, note)
+            };
+        }
+        let from = ORDER.iter().position(|s| *s == state.status);
+        let to = ORDER.iter().position(|s| *s == target);
+        if let (Some(from), Some(to)) = (from, to) {
+            for next in &ORDER[from + 1..=to.max(from)] {
+                if to > from {
+                    state = self.advance(id, *next, note)?;
+                }
+            }
+        }
+        Ok(state)
+    }
+
+    fn step_path(&self, id: &str, step: &str, ext: &str) -> Result<PathBuf> {
+        let ok = |v: &str| {
+            !v.is_empty()
+                && v.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        };
+        if !ok(step) {
+            bail!("Invalid step id");
+        }
+        Ok(self.dir(id)?.join("steps").join(format!("{step}.{ext}")))
+    }
+
+    /// Folder of one step (agent input/result files live here).
+    pub fn step_dir(&self, id: &str, step: &str) -> Result<PathBuf> {
+        let dir = self.step_path(id, step, "d")?;
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    /// Saves a finished step so a resumed run does not repeat it.
+    pub fn save_output(&self, id: &str, output: &serde_json::Value) -> Result<()> {
+        let step = output["id"].as_str().context("Step output has no id")?;
+        crate::review_task::write_atomic(
+            &self.step_path(id, step, "json")?,
+            &serde_json::to_vec_pretty(output)?,
+        )
+    }
+
+    pub fn load_output(&self, id: &str, step: &str) -> Result<Option<serde_json::Value>> {
+        match fs::read_to_string(self.step_path(id, step, "json")?) {
+            Ok(t) => Ok(Some(
+                serde_json::from_str(&t).context("Corrupt step output")?,
+            )),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn save_inputs(&self, id: &str, inputs: &serde_json::Value) -> Result<()> {
+        crate::review_task::write_atomic(
+            &self.dir(id)?.join("inputs.json"),
+            &serde_json::to_vec_pretty(inputs)?,
+        )
+    }
+
+    pub fn load_inputs(&self, id: &str) -> Result<serde_json::Value> {
+        let text = fs::read_to_string(self.dir(id)?.join("inputs.json"))
+            .context("Run has no inputs.json")?;
+        serde_json::from_str(&text).context("Corrupt inputs.json")
+    }
+
     pub fn fail(&self, id: &str, error: &str) -> Result<RunState> {
         self.advance(id, RunStatus::Failed, error)
     }

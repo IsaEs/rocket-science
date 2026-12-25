@@ -1,6 +1,7 @@
 pub mod agent_run;
 pub mod analysis_work;
 pub mod analyzer;
+pub mod approvals;
 pub mod background_process;
 pub mod claude_mcp_setup;
 pub mod compare;
@@ -42,6 +43,7 @@ pub mod triage;
 pub mod update;
 pub mod work;
 pub mod workflow;
+pub mod workflow_agent;
 pub mod workflow_run;
 pub mod worklog;
 pub mod workspace;
