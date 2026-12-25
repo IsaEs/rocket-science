@@ -1724,3 +1724,48 @@ action = { type = "policy", pr = "${steps.pr./pull_request}", diff = "${steps.di
         .unwrap_err();
     assert!(format!("{err:#}").contains("pr_gate"), "{err:#}");
 }
+
+#[tokio::test]
+async fn output_marks_a_wrongly_shaped_answer_as_error_not_success() {
+    let cwd = tempfile::tempdir().unwrap();
+    let cfg = config();
+    let log = ted::output::OutputLog::default();
+    let bridge = RadarBridge::new(&cfg, cwd.path()).observed(Some(&log));
+    // Exit 0 and valid JSON, but not a pull request answer: the typed read refuses it.
+    let bad = bridge
+        .read(ReadRequest::BitbucketPr {
+            project: "DEMO",
+            repo: "bad",
+            pr: 42,
+        })
+        .await;
+    assert!(bad.is_err());
+    let v = serde_json::to_value(log.snapshot()).unwrap();
+    assert_eq!(v["history"][0]["status"], "error");
+    assert_eq!(
+        v["history"][0]["detail"],
+        "Radar cevabı beklenen biçimde değil"
+    );
+    assert!(
+        !v["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["status"] == "success"),
+        "no last success from a refused answer"
+    );
+    // A well-formed answer is still recorded as a success.
+    bridge
+        .read(ReadRequest::BitbucketPr {
+            project: "DEMO",
+            repo: "coupon-svc",
+            pr: 42,
+        })
+        .await
+        .unwrap();
+    let v = serde_json::to_value(log.snapshot()).unwrap();
+    assert_eq!(
+        v["history"].as_array().unwrap().last().unwrap()["status"],
+        "success"
+    );
+}
