@@ -580,7 +580,9 @@ pub async fn run(
             .map(|e| e.graylog_environment.clone())
             .with_context(|| format!("Ortam ayarlarda yok: {}", request.environment))?
     };
-    if request.streams.len() > 20 || request.streams.iter().any(|s| !valid_token(s)) {
+    if request.streams.len() > crate::trace::MAX_STREAMS
+        || request.streams.iter().any(|s| !valid_token(s))
+    {
         bail!("Geçersiz stream seçimi");
     }
     let (from, to) = match (&request.from, &request.to) {
@@ -599,10 +601,24 @@ pub async fn run(
         bail!("Zaman aralığı geçersiz (en fazla 31 gün)");
     }
 
-    let streams: Vec<String> = if request.streams.is_empty() {
-        vec![String::new()]
-    } else {
+    // No stream picked: scan each configured stream one by one; an unfiltered
+    // search needs permission on every stream, so it is only the last resort.
+    let streams: Vec<String> = if !request.streams.is_empty() {
         request.streams.clone()
+    } else {
+        let configured: Vec<String> = environments
+            .iter()
+            .find(|e| e.name == request.environment)
+            .map(|e| e.streams.iter().map(|s| s.id.clone()).collect())
+            .unwrap_or_default();
+        if configured.is_empty()
+            || configured.len() > crate::trace::MAX_STREAMS
+            || configured.iter().any(|s| !valid_token(s))
+        {
+            vec![String::new()]
+        } else {
+            configured
+        }
     };
     let started = std::time::Instant::now();
     // Newest window is pushed last, so it is searched first.
