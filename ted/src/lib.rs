@@ -22,6 +22,7 @@ pub mod mcp_compare;
 pub mod mcp_pr;
 pub mod morning;
 pub mod notify;
+pub mod output;
 pub mod pods;
 pub mod pr_gate;
 pub mod pr_ops;

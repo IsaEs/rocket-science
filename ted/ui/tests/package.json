@@ -3,7 +3,7 @@
   "private": true,
   "version": "1.0.0",
   "scripts": {
-    "test": "node workspace-smoke.cjs && node analysis-smoke.cjs && node claude-mcp-setup-smoke.cjs && node settings-add-reload-smoke.cjs && node split-layout-smoke.cjs && node work-timeline-smoke.cjs && node terminal-smoke.cjs && node jira-link-smoke.cjs && node review-session-smoke.cjs && node pr-approval-origin-smoke.cjs && node external-links-smoke.cjs && node confluence-tree-smoke.cjs"
+    "test": "node workspace-smoke.cjs && node analysis-smoke.cjs && node claude-mcp-setup-smoke.cjs && node settings-add-reload-smoke.cjs && node split-layout-smoke.cjs && node work-timeline-smoke.cjs && node terminal-smoke.cjs && node jira-link-smoke.cjs && node review-session-smoke.cjs && node pr-approval-origin-smoke.cjs && node external-links-smoke.cjs && node confluence-tree-smoke.cjs && node output-smoke.cjs"
   },
   "devDependencies": {
     "playwright": "1.56.0"

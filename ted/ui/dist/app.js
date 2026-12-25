@@ -81,7 +81,7 @@ const CONFIG_GUIDE = [
             "environments.transition_fields": "Deploy geçişine gönderilecek Jira alanları; örn. { customfield_10004 = { value = \"app-dev\" } }. Dosya görünümünden düzenleyin.",
         },
         example: `[deploy]\nenabled = true\nauto = false\nrepos = ["PROJ/service-a"]\nversion_field = "customfield_10001"\nbuild_status_field = "customfield_10002"\nbuild_url_field = "customfield_10003"\ncommit_source = "jenkins_tag"\njenkins_base_url = ""\njenkins_retry_seconds = 1800\n\n[[deploy.environments]]\nname = "dev"\nlabel = "DEV"\njenkins_target = "app-dev"\njql = 'project = PROJ AND issuetype = Deployment'\nauto = false`,
-        note: "Form görünümünde Commit kaynağı grubunda commit_source ve build_url_field birlikte uygulanır; Jenkins ana adresi Radar’dan otomatik alınır (eski override isteğe bağlıdır); mevcut ortam bloklarına kendi jenkins_target değerlerini ekleyin. Otomatik deploy kapalıyken doğrulayın. Kanıt eksik/çelişkili veya tag taşınmışsa otomatik deploy yapılmaz. Jenkins ekranının auto_poll ayarı ayrı bir izleyicidir; deploy tag doğrulaması kendi aralığında yeni build kanıtı okur.",
+        note: "Form görünümünde commit_source ve build_url_field Kaydet/Doğrula ile birlikte uygulanır; Jenkins ana adresi Radar’dan otomatik alınır (eski override isteğe bağlıdır); mevcut ortam bloklarına kendi jenkins_target değerlerini ekleyin. Otomatik deploy kapalıyken doğrulayın. Kanıt eksik/çelişkili veya tag taşınmışsa otomatik deploy yapılmaz. Jenkins ekranının auto_poll ayarı ayrı bir izleyicidir; deploy tag doğrulaması kendi aralığında yeni build kanıtı okur.",
     },
     {
         id: "jenkins", title: "Jenkins · düşük sorgu yükü",
@@ -4307,6 +4307,62 @@ if (desktopTerminal && window.__TED_DESKTOP__) {
     desktopTerminal.hidden = false;
     desktopTerminal.addEventListener("click", () => { window.location.href = "/__ted_terminal"; });
 }
+const outputPanel = document.getElementById("output-panel");
+const outputToggle = document.getElementById("output-toggle");
+if (outputPanel && outputToggle) {
+    const channels = [["all", "Tümü"], ["deploy", "Deploy"], ["radar", "Radar"], ["jira", "Jira"], ["jenkins", "Jenkins"], ["bitbucket", "Bitbucket"], ["workflow", "Workflow"], ["ted", "TED"]];
+    const picker = h("select", { ariaLabel: "Output kanalı" }, ...channels.map(([value, textContent]) => h("option", { value, textContent })));
+    const latest = h("div", { class: "output-summary", role: "status" });
+    const rows = h("div", { class: "output-rows", tabIndex: 0, ariaLabel: "İşlem geçmişi" });
+    const follow = h("input", { type: "checkbox", checked: true, ariaLabel: "Otomatik kaydır" });
+    const close = h("button", { type: "button", textContent: "Kapat", ariaLabel: "Output kapat" });
+    const refresh = h("button", { type: "button", textContent: "Yenile" });
+    let snapshot = { active: [], history: [] };
+    let timer;
+    let busy = false;
+    let generation = 0;
+    const statusLabels = { running: "Çalışıyor / cevap bekliyor", success: "Tamamlandı", error: "Hata", cancelled: "Durduruldu", waiting: "Beklemede" };
+    const clock = (value) => new Date(value).toLocaleTimeString("tr-TR");
+    const duration = (entry) => Math.max(0, (Date.parse(entry.finished_at ?? new Date().toISOString()) - Date.parse(entry.started_at)) / 1000).toFixed(1) + "s";
+    const matches = (entry) => picker.value === "all" || entry.channel === picker.value || (picker.value === "radar" && ["jira", "jenkins", "bitbucket"].includes(entry.channel));
+    const draw = () => {
+        const active = snapshot.active.filter(matches), history = snapshot.history.filter(matches);
+        const last = [...history].reverse().find(e => e.status === "success");
+        latest.replaceChildren(h("span", { textContent: active.length ? `${active.length} işlem sürüyor: ${active.map(e => e.action).join(" · ")}` : "Şu anda çalışan işlem yok." }), h("span", { class: "muted", textContent: last ? `Son başarılı: ${last.action} · ${clock(last.finished_at ?? last.started_at)}` : "Bu kanalda henüz başarılı işlem yok." }));
+        const entries = [...history, ...active];
+        rows.replaceChildren(...entries.map(e => h("div", { class: `output-line output-${e.status}` }, h("time", { textContent: clock(e.started_at) }), h("span", { textContent: e.channel.toUpperCase() }), h("strong", { textContent: statusLabels[e.status] ?? e.status }), h("span", { textContent: `${e.action}${e.build != null ? ` #${e.build}` : ""}${e.issue ? ` · ${e.issue}` : ""}${e.environment ? ` · ${e.environment}` : ""} · ${duration(e)}${e.detail ? ` · ${e.detail}` : ""}` }))), ...(entries.length ? [] : [h("p", { class: "muted", textContent: "Henüz kayıt yok. TED işlemleri burada görünecek." })]));
+        if (follow.checked)
+            rows.scrollTop = rows.scrollHeight;
+    };
+    const fetchOutput = async () => { if (busy || outputPanel.hidden)
+        return; busy = true; const seq = generation; try {
+        const data = await api("/output", { signal: AbortSignal.timeout(3000) });
+        if (seq !== generation || outputPanel.hidden)
+            return;
+        snapshot = data;
+        draw();
+    }
+    catch {
+        if (seq === generation && !outputPanel.hidden)
+            latest.textContent = "Output bilgisi alınamadı. TED bağlantısı yeniden deneniyor.";
+    }
+    finally {
+        busy = false;
+    } };
+    const toggle = (open) => { outputPanel.hidden = !open; outputToggle.setAttribute("aria-expanded", String(open)); generation++; if (timer !== undefined) {
+        clearInterval(timer);
+        timer = undefined;
+    } if (open) {
+        draw();
+        void fetchOutput();
+        timer = window.setInterval(() => void fetchOutput(), 1000);
+    } };
+    outputPanel.replaceChildren(h("div", { class: "output-toolbar" }, h("strong", { textContent: "OUTPUT" }), picker, h("label", {}, follow, "Otomatik kaydır"), h("span", { class: "grow" }), refresh, close), latest, rows);
+    picker.addEventListener("change", draw);
+    refresh.addEventListener("click", () => void fetchOutput());
+    close.addEventListener("click", () => toggle(false));
+    outputToggle.addEventListener("click", () => toggle(outputPanel.hidden));
+}
 void refreshStatus();
 setInterval(() => void refreshStatus(), 60000);
 show("today");
@@ -5469,51 +5525,51 @@ async function renderConfig() {
     // look like actual saved inputs; submit the group in one apply transaction.
     const deploySourceKeys = ["commit_source", "build_url_field", "jenkins_base_url"];
     const deploySourceField = (f) => f.section === "deploy" && deploySourceKeys.includes(f.key);
+    // Group draft survives a form redraw/search; never silently discard a selection.
+    let deployDraft = null;
+    const flushDeploySource = async () => {
+        await editQueue;
+        if (editFailed)
+            throw new Error("Önce başarısız form değişikliğini düzeltin.");
+        if (!deployDraft)
+            return;
+        const values = deployDraft;
+        if (values[0] === "jenkins_tag" && !values[1])
+            throw new Error("jenkins_tag için Jira build bağlantısının alan ID’si gerekli.");
+        const r = await api("/config/apply", { method: "POST", body: JSON.stringify({ text: editor.value, changes: deploySourceKeys.map((key, i) => ({ path: ["deploy", key], value: values[i] })) }) });
+        editor.value = r.text;
+        for (const [i, key] of deploySourceKeys.entries()) {
+            const f = formFields.find(f => f.section === "deploy" && f.key === key);
+            if (f) {
+                f.value = values[i];
+                f.default = false;
+            }
+        }
+        if (deployDraft === values)
+            deployDraft = null;
+        say("Kaydedilmemiş değişiklik var.");
+    };
     const deploySourceGroup = () => {
         const value = (key) => {
             const field = formFields.find(f => f.section === "deploy" && f.key === key);
-            return field && !field.default ? String(field.value ?? "") : "";
+            return deployDraft?.[deploySourceKeys.indexOf(key)] ?? (field && !field.default ? String(field.value ?? "") : "");
         };
         const source = h("select", { ariaLabel: "Deploy commit_source" }, h("option", { value: "version_hash", textContent: "version_hash" }), h("option", { value: "jenkins_tag", textContent: "jenkins_tag" }));
         source.value = value("commit_source") || "version_hash";
         const field = h("input", { type: "text", ariaLabel: "Deploy build_url_field", placeholder: "Gerçek Jira alan ID'si", value: value("build_url_field") });
         const base = h("input", { type: "text", ariaLabel: "Deploy jenkins_base_url", placeholder: "Otomatik: Radar aktif profili", value: value("jenkins_base_url") });
-        const apply = h("button", { type: "button", textContent: "Commit kaynağını uygula" });
         const notice = h("p", { class: "small muted", role: "status" });
         const update = () => {
             const tag = source.value === "jenkins_tag";
             field.required = tag;
-            apply.disabled = tag && !field.value.trim();
-            notice.textContent = apply.disabled ? "jenkins_tag için Jira build bağlantısının alan ID’si gerekli." : "Jenkins adresi boşsa Radar’dan alınır. Kaydet ve yeniden başlat ile etkinleştirilir.";
+            notice.textContent = tag && !field.value.trim() ? "jenkins_tag için Jira build bağlantısının alan ID’si gerekli." : "Jenkins adresi boşsa Radar’dan alınır. Kaydet ve yeniden başlat ile etkinleştirilir.";
         };
-        source.addEventListener("change", update);
-        field.addEventListener("input", update);
-        base.addEventListener("input", update);
+        const changed = () => { deployDraft = [source.value, field.value.trim(), base.value.trim()]; update(); say("Kaydedilmemiş değişiklik var."); };
+        source.addEventListener("change", changed);
+        field.addEventListener("input", changed);
+        base.addEventListener("input", changed);
         update();
-        apply.addEventListener("click", async () => {
-            apply.disabled = true;
-            const values = [source.value, field.value.trim(), base.value.trim()];
-            try {
-                if (!await applyChanges(deploySourceKeys.map((key, i) => ({ path: ["deploy", key], value: values[i] })))) {
-                    update();
-                    return;
-                }
-                for (const [i, key] of deploySourceKeys.entries()) {
-                    const f = formFields.find(f => f.section === "deploy" && f.key === key);
-                    if (f) {
-                        f.value = values[i];
-                        f.default = false;
-                    }
-                }
-                say("Commit kaynağı doğrulandı. Kaydedilmemiş değişiklik var.");
-                update();
-            }
-            catch (error) {
-                fail(error);
-                update();
-            }
-        });
-        return h("div", { class: "card", ariaLabel: "Deploy commit kaynağı" }, h("label", { class: "cfgrow" }, h("span", { textContent: "commit_source" }), source), h("label", { class: "cfgrow" }, h("span", { textContent: "build_url_field" }), field), h("details", { open: !!base.value }, h("summary", { textContent: "Eski Jenkins adresi kısıtı (isteğe bağlı)" }), h("label", { class: "cfgrow" }, h("span", { textContent: "jenkins_base_url" }), base)), h("div", { class: "bar" }, apply, notice));
+        return h("div", { class: "card", ariaLabel: "Deploy commit kaynağı" }, h("label", { class: "cfgrow" }, h("span", { textContent: "commit_source" }), source), h("label", { class: "cfgrow" }, h("span", { textContent: "build_url_field" }), field), h("details", { open: !!base.value }, h("summary", { textContent: "Eski Jenkins adresi kısıtı (isteğe bağlı)" }), h("label", { class: "cfgrow" }, h("span", { textContent: "jenkins_base_url" }), base)), notice);
     };
     const drawForm = () => {
         const q = cfgSearchText(formFind.value.trim());
@@ -5542,6 +5598,15 @@ async function renderConfig() {
     };
     const modeBar = h("span", { class: "subtabs" });
     const setMode = (mode) => {
+        if (saving)
+            return;
+        if (mode !== "form" && deployDraft) {
+            saving = true;
+            busy(true);
+            formBox.inert = addPanel.inert = true;
+            void flushDeploySource().then(() => { saving = false; busy(false); formBox.inert = addPanel.inert = false; setMode(mode); }, error => { fail(error); saving = false; busy(false); formBox.inert = addPanel.inert = false; });
+            return;
+        }
         localStorage.setItem("ted.config.mode", mode);
         modeBar.replaceChildren(...[["form", "Form"], ["file", "Dosya"], ["guide", "Kılavuz"]].map(([id, label]) => {
             const b = h("button", { type: "button", class: `chip${id === mode ? " on" : ""}`, textContent: label });
@@ -5576,11 +5641,14 @@ async function renderConfig() {
         }
     });
     check.addEventListener("click", async () => {
+        if (saving)
+            return;
+        saving = true;
         busy(true);
+        formBox.inert = addPanel.inert = true;
+        editor.readOnly = true;
         try {
-            await editQueue;
-            if (editFailed)
-                throw new Error("Önce başarısız form değişikliğini düzeltin.");
+            await flushDeploySource();
             const r = await api("/config/validate", { method: "POST", body: body(false) });
             fillSections(r.sections);
             say("Geçerli.", "ok small");
@@ -5588,7 +5656,10 @@ async function renderConfig() {
         catch (error) {
             fail(error);
         }
+        saving = false;
         busy(false);
+        formBox.inert = addPanel.inert = false;
+        editor.readOnly = false;
     });
     const doSave = async (restart) => {
         if (saving)
@@ -5598,9 +5669,7 @@ async function renderConfig() {
         formBox.inert = addPanel.inert = true;
         editor.readOnly = true;
         try {
-            await editQueue;
-            if (editFailed)
-                throw new Error("Önce başarısız form değişikliğini düzeltin.");
+            await flushDeploySource();
             const text = editor.value;
             const r = await api("/config", { method: "PUT", body: JSON.stringify({ text, restart }) });
             saved = text;
@@ -5645,7 +5714,7 @@ async function renderConfig() {
     save.addEventListener("click", () => void doSave(false));
     saveRestart.addEventListener("click", () => void doSave(true));
     reload.addEventListener("click", () => {
-        if (editor.value !== saved && !confirm("Kaydedilmemiş değişiklikler silinsin mi?"))
+        if ((editor.value !== saved || deployDraft) && !confirm("Kaydedilmemiş değişiklikler silinsin mi?"))
             return;
         void renderConfig();
     });

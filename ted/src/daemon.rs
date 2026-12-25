@@ -37,6 +37,7 @@ const TICK: Duration = Duration::from_secs(30);
 const RETRY_AFTER: Duration = Duration::from_secs(600);
 
 pub struct App {
+    output: crate::output::OutputLog,
     config: TedConfig,
     config_path: PathBuf,
     /// Directory from which radar resolves its settings.
@@ -280,6 +281,7 @@ async fn run_loop(
     let stop = stop.map(|receiver| Arc::new(Mutex::new(receiver)));
     let launcher = Arc::new(crate::agent_run::Launcher::new(&options.state_dir));
     let pending_config = Arc::new(Mutex::new(None));
+    let output = crate::output::OutputLog::default();
     loop {
         let exit = run_inner(
             options.clone(),
@@ -288,6 +290,7 @@ async fn run_loop(
             token.clone(),
             Arc::clone(&launcher),
             Arc::clone(&pending_config),
+            output.clone(),
         )
         .await?;
         if exit != Exit::Reload {
@@ -311,6 +314,7 @@ async fn run_inner(
     token: String,
     launcher: Arc<crate::agent_run::Launcher>,
     pending_config: Arc<Mutex<Option<TedConfig>>>,
+    output: crate::output::OutputLog,
 ) -> Result<Exit> {
     let port = options.config.daemon.port;
     let settings_path = options.state_dir.join("settings.json");
@@ -352,6 +356,7 @@ async fn run_inner(
     let settings = Settings::load(&settings_path, &options.config);
     let cache_ttl = Duration::from_secs(options.config.daemon.cache_seconds);
     let app = Arc::new(App {
+        output,
         settings: Mutex::new(settings),
         settings_path,
         store: worklog::Store::new(&options.state_dir),
@@ -564,6 +569,7 @@ async fn updater(app: Arc<App>) {
 pub fn router(app: Arc<App>) -> Router {
     let api = Router::new()
         .route("/status", get(status))
+        .route("/output", get(output_snapshot))
         .route("/issues", get(list_issues))
         .route("/morning", get(morning_status))
         .route("/workspace", post(workspace_action))
@@ -789,8 +795,12 @@ fn failure(err: anyhow::Error) -> Response {
 
 impl App {
     fn bridge(&self) -> RadarBridge<'_> {
-        RadarBridge::new(&self.config.radar, &self.radar_cwd)
+        RadarBridge::new(&self.config.radar, &self.radar_cwd).observed(Some(&self.output))
     }
+}
+
+async fn output_snapshot(State(app): State<Arc<App>>) -> Json<crate::output::Snapshot> {
+    Json(app.output.snapshot())
 }
 
 async fn local_doctor(State(app): State<Arc<App>>) -> Response {
@@ -2102,7 +2112,20 @@ async fn workflow_loop(app: Arc<App>) {
             radar_cwd: &app.radar_cwd,
             launcher: Some(&app.launcher),
         };
-        let report = runner.tick(Local::now()).await;
+        let operation = app.output.start(
+            crate::output::Channel::Workflow,
+            "Workflow tetikleri ve bekleyen adımlar",
+            None,
+        );
+        let report = runner.tick_observed(Local::now(), Some(&app.output)).await;
+        operation.finish(
+            if report.errors.is_empty() {
+                crate::output::Status::Success
+            } else {
+                crate::output::Status::Error
+            },
+            None,
+        );
         if report.started + report.resumed + report.agents_started + report.sent > 0 {
             println!(
                 "Workflows: {} started, {} resumed, {} agents started, {} held approvals sent.",
@@ -2184,7 +2207,16 @@ async fn workflow_trigger(State(app): State<Arc<App>>, Json(body): Json<TriggerB
         radar_cwd: &app.radar_cwd,
         launcher: Some(&app.launcher),
     };
-    match runner.fire(&body.trigger, &inputs).await {
+    let operation = app.output.start(
+        crate::output::Channel::Workflow,
+        "Workflow yerel tetik",
+        None,
+    );
+    let result = runner
+        .fire_observed(&body.trigger, &inputs, Some(&app.output))
+        .await;
+    operation.result(&result);
+    match result {
         Ok(runs) if runs.is_empty() => {
             error(StatusCode::NOT_FOUND, "No workflow listens to that trigger")
         }
@@ -2490,12 +2522,42 @@ async fn deployer(app: Arc<App>) {
 /// One check: read Jira/Bitbucket, report finished deploys, then start the
 /// automatic deploys that are due (one at a time, each saved before the next).
 async fn deploy_cycle(app: &App) -> Result<deploy::State> {
+    use crate::output::{Channel, Status};
+    let waiting = app
+        .output
+        .start(Channel::Deploy, "Deploy kontrol sırası", None);
     let _guard = app.deploy_lock.lock().await;
+    waiting.finish(Status::Success, None);
     let cfg = &app.config.deploy;
+    let checking = app.output.start(
+        Channel::Deploy,
+        match cfg.commit_source {
+            deploy::CommitSource::JenkinsTag => "Deploy kontrolü: jenkins_tag",
+            deploy::CommitSource::VersionHash => "Deploy kontrolü: version_hash",
+        },
+        None,
+    );
     let previous = app.deploy_store.load();
     let bridge = app.bridge();
     let (mut state, events) = deploy::refresh(&bridge, cfg, &previous, deploy::now()).await;
     app.deploy_store.save(&state)?;
+    let valid = state.errors.is_empty()
+        && state
+            .items
+            .iter()
+            .all(|i| i.error.is_none() && i.verification_error.is_none());
+    checking.finish(
+        if valid {
+            Status::Success
+        } else {
+            Status::Error
+        },
+        if valid {
+            None
+        } else {
+            Some("Bir veya daha fazla görev doğrulanamadı; Deploy ayrıntısına bakın")
+        },
+    );
     for event in events {
         match event {
             deploy::Event::Deployed { env, key, service } => {

@@ -123,11 +123,18 @@ impl Runner<'_> {
 
     /// One pass: fire due triggers, then resume/advance waiting runs.
     pub async fn tick(&self, now: chrono::DateTime<chrono::Local>) -> Report {
+        self.tick_observed(now, None).await
+    }
+    pub async fn tick_observed(
+        &self,
+        now: chrono::DateTime<chrono::Local>,
+        output: Option<&crate::output::OutputLog>,
+    ) -> Report {
         let mut report = Report::default();
         let (workflows, errors) = load_all(&self.dir());
         report.errors.extend(errors);
         let store = RunStore::new(self.state_dir);
-        let bridge = RadarBridge::new(&self.config.radar, self.radar_cwd);
+        let bridge = RadarBridge::new(&self.config.radar, self.radar_cwd).observed(output);
         let mut triggers = self.load_triggers();
         let mut budget = MAX_NEW_RUNS;
 
@@ -274,9 +281,17 @@ impl Runner<'_> {
     /// Starts every workflow that lists `trigger` (any trigger type) with these inputs, e.g. a
     /// local request from pist (`pist.service_crashed`) or the UI. Runs are idempotent per key.
     pub async fn fire(&self, trigger: &str, inputs: &Value) -> Result<Vec<Value>> {
+        self.fire_observed(trigger, inputs, None).await
+    }
+    pub async fn fire_observed(
+        &self,
+        trigger: &str,
+        inputs: &Value,
+        output: Option<&crate::output::OutputLog>,
+    ) -> Result<Vec<Value>> {
         let (workflows, _) = load_all(&self.dir());
         let store = RunStore::new(self.state_dir);
-        let bridge = RadarBridge::new(&self.config.radar, self.radar_cwd);
+        let bridge = RadarBridge::new(&self.config.radar, self.radar_cwd).observed(output);
         let mut out = Vec::new();
         for (path, workflow) in &workflows {
             if !workflow.triggers.iter().any(|t| t.name() == trigger) {

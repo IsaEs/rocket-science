@@ -655,6 +655,18 @@ impl Workflow {
                 })
                 .collect::<Result<Vec<_>>>()
                 .with_context(|| format!("Step {}: cannot resolve arguments", step.id))?;
+            let operation = radar.progress(
+                crate::output::Channel::Workflow,
+                match &step.action {
+                    Action::Agent { .. } => "Workflow ajan sonucu",
+                    Action::EnqueueApproval { .. } => "Workflow onay kuyruğu",
+                    Action::Radar { .. } => "Workflow Radar adımı",
+                    Action::GitDiff { .. } => "Workflow Git diff",
+                    Action::Extract { .. } => "Workflow veri ayıklama",
+                    Action::Policy { .. } => "Workflow kural değerlendirmesi",
+                    Action::ReviewDraft { .. } => "Workflow review taslağı",
+                },
+            );
             let output = match &step.action {
                 Action::Agent {
                     prompt,
@@ -693,6 +705,12 @@ impl Workflow {
                                     inputs,
                                     &outputs,
                                 )?;
+                            }
+                            if let Some(op) = operation {
+                                op.finish(
+                                    crate::output::Status::Waiting,
+                                    Some("Ajanın doğrulanmış result.json çıktısı bekleniyor"),
+                                );
                             }
                             return Ok(WorkflowRun {
                                 workflow: self.id.clone(),
@@ -841,6 +859,9 @@ impl Workflow {
                     })
                 }
             };
+            if let Some(op) = operation {
+                op.finish(crate::output::Status::Success, None);
+            }
             outputs.insert(&step.id, output.clone());
             let done = StepOutput {
                 id: step.id.clone(),
