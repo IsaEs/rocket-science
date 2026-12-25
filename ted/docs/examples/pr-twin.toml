@@ -54,5 +54,6 @@ action = { type = "agent", output_schema = "pr_findings", prompt = "Review the p
 # 4. Queue for approval: findings become PR drafts, you send or edit them in the PR screen.
 [[steps]]
 id = "queue"
-needs = ["analyze"]
-action = { type = "enqueue_approval", kind = "bitbucket_review", mode = "draft", payload = "${steps.analyze}", project = "${event.project}", repo = "${event.repo}", pr = "${event.pr}", head = "${event.head}", notify = true }
+needs = ["analyze", "issue"]
+# jira_issue: the agent's jira_reply_draft is queued as a separate Jira comment approval.
+action = { type = "enqueue_approval", kind = "bitbucket_review", mode = "draft", payload = "${steps.analyze}", jira_issue = "${steps.issue./match}", project = "${event.project}", repo = "${event.repo}", pr = "${event.pr}", head = "${event.head}", notify = true }

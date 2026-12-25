@@ -26,6 +26,10 @@ use std::{
 };
 
 pub const PR_SOURCE: &str = "bitbucket.pr.assigned_or_updated";
+pub const JIRA_SOURCE: &str = "jira.assigned";
+pub const GRAYLOG_SOURCE: &str = "graylog.error_spike";
+const DEFAULT_JIRA_JQL: &str =
+    "assignee = currentUser() AND resolution = Unresolved AND updated >= -1d ORDER BY updated DESC";
 const DEFAULT_INTERVAL: u64 = 300;
 /// New runs started per tick, so a first poll cannot start a hundred agents.
 const MAX_NEW_RUNS: usize = 20;
@@ -83,6 +87,56 @@ pub fn load_all(dir: &Path) -> (Vec<(PathBuf, Workflow)>, Vec<String>) {
     (found, errors)
 }
 
+/// What a polled event source needs besides its name.
+struct EventParams<'a> {
+    query: Option<&'a str>,
+    threshold: Option<u32>,
+    range_seconds: Option<u32>,
+    environment: &'a str,
+    stream_id: &'a str,
+    now: chrono::DateTime<chrono::Local>,
+}
+
+/// Inputs of one Jira issue assigned to me; `updated` makes a changed issue a new event.
+pub fn jira_event(issue: &Value) -> Value {
+    json!({
+        "key": issue["key"],
+        "summary": issue["fields"]["summary"],
+        "status": issue["fields"]["status"]["name"],
+        "type": issue["fields"]["issuetype"]["name"],
+        "updated": issue["fields"]["updated"],
+    })
+}
+
+/// One event when the search returned at least `threshold` messages. `window` is the
+/// number of the time window, so a long spike fires once per window, not every poll.
+fn graylog_event(
+    data: &Value,
+    query: &str,
+    threshold: u32,
+    range: u32,
+    params: &EventParams<'_>,
+) -> Option<Value> {
+    let messages = data["messages"].as_array()?;
+    let count = u32::try_from(messages.len()).unwrap_or(u32::MAX);
+    if count < threshold.clamp(1, 300) {
+        return None;
+    }
+    let sample = messages
+        .first()
+        .and_then(|m| m["message"].as_str().or(m["message"]["message"].as_str()))
+        .unwrap_or_default();
+    Some(json!({
+        "query": query,
+        "count": count,
+        "range_seconds": range,
+        "environment": params.environment,
+        "stream_id": params.stream_id,
+        "window": params.now.timestamp() / i64::from(range.max(1)),
+        "sample": sample.chars().take(500).collect::<String>(),
+    }))
+}
+
 /// Inputs of the PR event for one PR waiting for my review.
 pub fn pr_event(item: &prs::PrItem) -> Value {
     json!({
@@ -110,6 +164,17 @@ impl Runner<'_> {
         }
     }
 
+    fn review<'s>(
+        &'s self,
+        store: &'s crate::review_task::Store,
+    ) -> crate::workflow::ReviewContext<'s> {
+        crate::workflow::ReviewContext {
+            store,
+            config: &self.config.prs,
+            gate: Some(&self.config.pr_gate),
+        }
+    }
+
     fn triggers_path(&self) -> PathBuf {
         self.state_dir.join("workflow-triggers.json")
     }
@@ -128,6 +193,8 @@ impl Runner<'_> {
         report.errors.extend(errors);
         let store = RunStore::new(self.state_dir);
         let bridge = RadarBridge::new(&self.config.radar, self.radar_cwd);
+        let review_store = crate::review_task::Store::new(self.state_dir);
+        let review = self.review(&review_store);
         let mut triggers = self.load_triggers();
         let mut budget = MAX_NEW_RUNS;
 
@@ -141,6 +208,11 @@ impl Runner<'_> {
                     Trigger::Event {
                         source,
                         interval_seconds,
+                        query,
+                        threshold,
+                        range_seconds,
+                        environment,
+                        stream_id,
                     } => {
                         let key = format!("{}|{source}", workflow.id);
                         let every = i64::try_from(interval_seconds.unwrap_or(DEFAULT_INTERVAL))
@@ -150,7 +222,15 @@ impl Runner<'_> {
                             continue;
                         }
                         triggers.polled.insert(key, now.timestamp());
-                        match self.events(source, &bridge).await {
+                        let params = EventParams {
+                            query: query.as_deref(),
+                            threshold: *threshold,
+                            range_seconds: *range_seconds,
+                            environment: environment.as_deref().unwrap_or_default(),
+                            stream_id: stream_id.as_deref().unwrap_or_default(),
+                            now,
+                        };
+                        match self.events(source, &params, &bridge).await {
                             Ok(events) => events.into_iter().map(|e| (source.clone(), e)).collect(),
                             Err(e) => {
                                 report
@@ -195,7 +275,15 @@ impl Runner<'_> {
                     }
                     budget -= 1;
                     match workflow
-                        .execute(&name, &inputs, &bridge, None, &store, self.state_dir, base)
+                        .execute(
+                            &name,
+                            &inputs,
+                            &bridge,
+                            Some(&review),
+                            &store,
+                            self.state_dir,
+                            base,
+                        )
                         .await
                     {
                         Ok((_, Some(run))) => {
@@ -277,6 +365,8 @@ impl Runner<'_> {
         let (workflows, _) = load_all(&self.dir());
         let store = RunStore::new(self.state_dir);
         let bridge = RadarBridge::new(&self.config.radar, self.radar_cwd);
+        let review_store = crate::review_task::Store::new(self.state_dir);
+        let review = self.review(&review_store);
         let mut out = Vec::new();
         for (path, workflow) in &workflows {
             if !workflow.triggers.iter().any(|t| t.name() == trigger) {
@@ -284,7 +374,15 @@ impl Runner<'_> {
             }
             let base = path.parent().unwrap_or(Path::new("."));
             let (state, run) = workflow
-                .execute(trigger, inputs, &bridge, None, &store, self.state_dir, base)
+                .execute(
+                    trigger,
+                    inputs,
+                    &bridge,
+                    Some(&review),
+                    &store,
+                    self.state_dir,
+                    base,
+                )
                 .await
                 .with_context(|| format!("workflow {}", workflow.id))?;
             let mut report = Report::default();
@@ -302,8 +400,59 @@ impl Runner<'_> {
         Ok(out)
     }
 
-    async fn events(&self, source: &str, bridge: &RadarBridge<'_>) -> Result<Vec<Value>> {
+    async fn events(
+        &self,
+        source: &str,
+        params: &EventParams<'_>,
+        bridge: &RadarBridge<'_>,
+    ) -> Result<Vec<Value>> {
+        if !self
+            .config
+            .workflows
+            .event_sources
+            .iter()
+            .any(|s| s == source)
+        {
+            anyhow::bail!(
+                "Event source {source:?} is off; list it in [workflows] event_sources to enable it"
+            );
+        }
         match source {
+            JIRA_SOURCE => {
+                let jql = params.query.unwrap_or(DEFAULT_JIRA_JQL);
+                let data = bridge
+                    .read(crate::radar_bridge::ReadRequest::JiraSearch {
+                        jql,
+                        fields: "summary,status,issuetype,updated",
+                        limit: 50,
+                    })
+                    .await?;
+                Ok(data["issues"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(jira_event)
+                    .collect())
+            }
+            GRAYLOG_SOURCE => {
+                let query = params
+                    .query
+                    .context("graylog.error_spike needs `query` in the trigger")?;
+                let threshold = params.threshold.unwrap_or(20);
+                let range = params.range_seconds.unwrap_or(300);
+                let data = bridge
+                    .read(crate::radar_bridge::ReadRequest::GraylogSearch {
+                        environment: params.environment,
+                        query,
+                        range_seconds: range,
+                        limit: 300,
+                        stream_id: params.stream_id,
+                    })
+                    .await?;
+                Ok(graylog_event(&data, query, threshold, range, params)
+                    .into_iter()
+                    .collect())
+            }
             PR_SOURCE => {
                 let items = prs::list(bridge, &self.config.prs).await?;
                 Ok(items
@@ -417,6 +566,35 @@ mod tests {
         let (a, _) = schedule_slot(None, Some(600), at(9, 0)).unwrap().unwrap();
         let (b, _) = schedule_slot(None, Some(600), at(9, 5)).unwrap().unwrap();
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn jira_and_graylog_events() {
+        let issue = json!({"key":"PROJ-1","fields":{"summary":"S","status":{"name":"Open"},"issuetype":{"name":"Bug"},"updated":"2026-12-25T10:00:00"}});
+        let e = jira_event(&issue);
+        assert_eq!(
+            (e["key"].as_str(), e["status"].as_str()),
+            (Some("PROJ-1"), Some("Open"))
+        );
+        let params = EventParams {
+            query: None,
+            threshold: None,
+            range_seconds: None,
+            environment: "",
+            stream_id: "",
+            now: chrono::Local
+                .with_ymd_and_hms(2026, 12, 25, 9, 0, 0)
+                .unwrap(),
+        };
+        let few = json!({"messages":[{"message":"boom"}]});
+        assert!(graylog_event(&few, "level:3", 2, 300, &params).is_none());
+        let spike = json!({"messages":[{"message":"boom"},{"message":"boom"}]});
+        let e = graylog_event(&spike, "level:3", 2, 300, &params).unwrap();
+        assert_eq!(
+            (e["count"].as_u64(), e["sample"].as_str()),
+            (Some(2), Some("boom"))
+        );
+        assert_eq!(e["window"], params.now.timestamp() / 300);
     }
 
     #[test]

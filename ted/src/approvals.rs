@@ -50,13 +50,18 @@ pub struct Approval {
     /// `auto_with_undo`: when the runner sends it unless it is rejected first.
     #[serde(default)]
     pub send_at: Option<String>,
+    /// `jira_comment`: the issue and the comment text (editable in the file before sending).
+    #[serde(default)]
+    pub issue: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     #[serde(default)]
     pub error: Option<String>,
 }
 
-pub const KINDS: [&str; 1] = ["bitbucket_review"];
+pub const KINDS: [&str; 2] = ["bitbucket_review", "jira_comment"];
 pub const MODES: [&str; 2] = ["draft", "auto_with_undo"];
 /// `auto_with_undo` holds the send this long; cancel (reject) before then.
 pub const DEFAULT_HOLD_SECONDS: u64 = 300;
@@ -197,6 +202,64 @@ impl Store {
                     + chrono::Duration::seconds(i64::try_from(hold).unwrap_or(300)))
                 .to_rfc3339()
             }),
+            issue: None,
+            text: None,
+            created_at: now.clone(),
+            updated_at: now,
+            error: None,
+        };
+        self.save(&a)?;
+        Ok(a)
+    }
+
+    /// Queues the agent's Jira reply as its own approval; sending it comments on `issue`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_jira_comment(
+        &self,
+        run_id: &str,
+        issue: &str,
+        text: &str,
+        findings: &Findings,
+        mode: &str,
+        hold_seconds: Option<u64>,
+    ) -> Result<Approval> {
+        if !MODES.contains(&mode) {
+            bail!("Unknown approval mode {mode:?} (use draft or auto_with_undo)");
+        }
+        let hold = hold_seconds.unwrap_or(DEFAULT_HOLD_SECONDS);
+        if !(30..=3600).contains(&hold) {
+            bail!("hold_seconds must be between 30 and 3600");
+        }
+        if text.trim().is_empty() {
+            bail!("Jira comment text is empty");
+        }
+        let now = chrono::Local::now().to_rfc3339();
+        let a = Approval {
+            id: format!(
+                "{}-{}",
+                chrono::Local::now().format("%Y%m%d-%H%M%S"),
+                &crate::agent_run::new_uuid()[..8]
+            ),
+            kind: "jira_comment".into(),
+            mode: mode.into(),
+            status: Status::Pending,
+            run_id: run_id.into(),
+            project: String::new(),
+            repo: String::new(),
+            pr: 0,
+            head: String::new(),
+            summary: findings.summary.clone(),
+            risk_level: findings.risk_level.clone(),
+            suggested_action: findings.suggested_action.clone(),
+            jira_reply_draft: None,
+            drafts: 0,
+            send_at: (mode == "auto_with_undo").then(|| {
+                (chrono::Local::now()
+                    + chrono::Duration::seconds(i64::try_from(hold).unwrap_or(300)))
+                .to_rfc3339()
+            }),
+            issue: Some(issue.into()),
+            text: Some(text.trim().into()),
             created_at: now.clone(),
             updated_at: now,
             error: None,
@@ -220,6 +283,14 @@ impl Store {
             .collect()
     }
 
+    /// The PR drafts an approval stands for (none for a Jira comment).
+    pub fn drafts_for(&self, a: &Approval) -> Result<Drafts> {
+        if a.kind == "jira_comment" {
+            return Ok(Drafts::default());
+        }
+        DraftStore::new(&self.state_dir).load(&a.project, &a.repo, a.pr)
+    }
+
     pub fn reject(&self, id: &str) -> Result<Approval> {
         let mut a = self.load(id)?;
         if a.status != Status::Pending && a.status != Status::Failed {
@@ -237,6 +308,31 @@ impl Store {
         let mut a = self.load(id)?;
         if a.status != Status::Pending && a.status != Status::Failed {
             bail!("Approval {id} is already {:?}", a.status);
+        }
+        if a.kind == "jira_comment" {
+            let (Some(issue), Some(text)) = (a.issue.clone(), a.text.clone()) else {
+                bail!("Approval {id} has no issue or text");
+            };
+            let result = bridge
+                .write(crate::radar_bridge::WriteRequest::JiraComment {
+                    key: &issue,
+                    text: &text,
+                })
+                .await;
+            a.updated_at = chrono::Local::now().to_rfc3339();
+            match result {
+                Ok(_) => {
+                    a.status = Status::Sent;
+                    a.error = None;
+                }
+                Err(e) => {
+                    a.status = Status::Failed;
+                    a.error = Some(format!("{e:#}"));
+                }
+            }
+            self.save(&a)?;
+            self.finish_run(&a, "jira comment sent", a.status == Status::Sent);
+            return Ok(a);
         }
         let drafts = DraftStore::new(&self.state_dir).load(&a.project, &a.repo, a.pr)?;
         let indexes: Vec<usize> = drafts
@@ -345,6 +441,18 @@ mod tests {
         assert_eq!(store.due(later).len(), 1);
         store.reject(&held.id).unwrap();
         assert!(store.due(later).is_empty());
+        // The Jira reply is its own approval and has no PR drafts.
+        let jira = store
+            .enqueue_jira_comment("run", "PROJ-1", " Thanks, fixed. ", &f, "draft", None)
+            .unwrap();
+        assert_eq!(jira.kind, "jira_comment");
+        assert_eq!(jira.text.as_deref(), Some("Thanks, fixed."));
+        assert!(store.drafts_for(&jira).unwrap().drafts.is_empty());
+        assert!(
+            store
+                .enqueue_jira_comment("run", "PROJ-1", "  ", &f, "draft", None)
+                .is_err()
+        );
         assert_eq!(store.reject(&a.id).unwrap().status, Status::Rejected);
         assert!(store.reject(&a.id).is_err());
     }

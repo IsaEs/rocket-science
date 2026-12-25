@@ -2128,9 +2128,7 @@ async fn approval_show(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>
     let result = (|| {
         let store = crate::approvals::Store::new(&app.state_dir);
         let approval = store.load(&id)?;
-        let drafts = app
-            .drafts
-            .load(&approval.project, &approval.repo, approval.pr)?;
+        let drafts = store.drafts_for(&approval)?;
         Ok::<_, anyhow::Error>(json!({ "approval": approval, "drafts": drafts }))
     })();
     match result {
