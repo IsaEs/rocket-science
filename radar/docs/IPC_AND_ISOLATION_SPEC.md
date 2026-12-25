@@ -2,8 +2,11 @@
 
 **Status:** Linux lifecycle and forwarding are implemented and locally
 validated. The macOS native peer-credential code path is included but could
-not be cross-compiled in this Linux environment; Windows transport remains
-unimplemented and Windows commands continue standalone.
+not be cross-compiled in this Linux environment. The Windows named-pipe
+transport is implemented (protocol, framing and request handling are shared
+with Unix); it is cross-compiled and clippy-checked from Linux and exercised by
+`tests/daemon_ipc.rs` in Windows CI. Manual validation on a real Windows host
+(different-user rejection, elevated vs. normal sessions) is still outstanding.
 
 ## 1. Goals and invariants
 
@@ -46,10 +49,16 @@ directories and sockets.
 ### Windows
 
 Use a named pipe scoped to the user's SID and elevation/integrity boundary.
-The server must apply a DACL granting access only to that SID, set
-`PIPE_REJECT_REMOTE_CLIENTS`, and validate the client PID/token. Until these
-checks are implemented and tested on Windows, daemon mode is unavailable and
-the CLI remains standalone.
+Implemented: the pipe is `\\.\pipe\radar-daemon-<sid>-<e|u>` (`e` elevated,
+`u` normal, so the two integrity levels never share a daemon). The server is
+created with a protected DACL `D:P(A;;GA;;;<sid>)`, `PIPE_REJECT_REMOTE_CLIENTS`
+and `FILE_FLAG_FIRST_PIPE_INSTANCE` (no pre-created pipe squatting). Each side
+resolves the peer process (`GetNamedPipeClientProcessId` /
+`GetNamedPipeServerProcessId`) and requires the same token user SID and
+elevation. The client opens the pipe with `SECURITY_IDENTIFICATION` so the
+server cannot impersonate it. The single-instance lock is a file lock in
+`%LOCALAPPDATA%\radar\daemon-<sid>-<e|u>.lock`. The daemon is started detached
+(`DETACHED_PROCESS | CREATE_NO_WINDOW`).
 
 ## 3. Framing and handshake
 

@@ -1890,10 +1890,12 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "tokio-postgres",
  "tokio-postgres-rustls",
  "toml",
+ "windows-sys 0.61.2",
  "zeroize",
  "zstd",
 ]

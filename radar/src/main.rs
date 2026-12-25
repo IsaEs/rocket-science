@@ -1737,7 +1737,7 @@ async fn execute_daemon_command(
         if action.is_some() {
             anyhow::bail!("Dahili daemon modu alt komut kabul etmez");
         }
-        return ipc::run_daemon().await;
+        return ipc::run_daemon_entry().await;
     }
     match action {
         Some(DaemonAction::Start) => {
@@ -1799,7 +1799,7 @@ async fn execute_daemon_command(
     Ok(())
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) async fn execute_request(
     args: Vec<String>,
     cwd: PathBuf,
