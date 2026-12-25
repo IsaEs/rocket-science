@@ -41,6 +41,7 @@ const fs = require("node:fs"), path = require("node:path");
     await page.goto("http://ted.test/#token=abcdef");
     await page.getByRole("button", { name: "İşler", exact: true }).click();
     await page.getByText("Example story", { exact: true }).first().click();
+    await page.getByRole("tab",{name:"Oturumlar",exact:true}).click();
     const timeline = page.locator(".work-timeline");
     const rows = timeline.locator(".work-timeline-row");
     await rows.first().waitFor();

@@ -9,21 +9,48 @@
 <body>
 <header>
   <strong>TED</strong>
-  <nav>
-    <button type="button" data-view="today" class="tab active">Günüm</button>
-    <button type="button" data-view="issues" class="tab">İşler</button>
-    <button type="button" data-view="services" class="tab">Servisler</button>
-  </nav>
-  <button type="button" id="desktop-terminal" hidden>Terminal</button>
-  <button type="button" id="output-toggle" aria-label="Output" aria-expanded="false">Output</button>
+  <button type="button" id="command-toggle" aria-label="Komut ve iş ara">⌕ <span>Jira, PR, servis veya komut ara</span> <kbd>Ctrl+K</kbd></button>
   <span id="status"></span><span id="badge" hidden>●</span>
   <button type="button" data-view="config" class="tab settings-icon" aria-label="Ayarlar" title="Ayarlar">
     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z"/><path d="m10 2-.5 2.6L7.7 5.7 5.2 4.8 3.2 8.2l2 1.8v2.1l-2 1.8 2 3.4 2.5-.9 1.8 1.1L10 20h4l.5-2.5 1.8-1.1 2.5.9 2-3.4-2-1.8V10l2-1.8-2-3.4-2.5.9-1.8-1.1L14 2z" transform="translate(0 1)"/></svg>
   </button>
 </header>
-<nav id="workspace-nav" aria-label="Çalışma alanı bölümleri"></nav>
-<main id="view"></main>
-<section id="output-panel" aria-label="TED Output" hidden></section>
+<div id="workspace">
+  <aside id="sidebar" aria-label="Çalışma alanı">
+    <nav aria-label="Ana menü">
+      <button type="button" data-view="today" class="tab active"><span aria-hidden="true">◷</span>Günüm</button>
+      <button type="button" data-view="issues" class="tab"><span aria-hidden="true">▤</span>İşler</button>
+      <button type="button" data-view="prs" class="tab"><span aria-hidden="true">⑂</span>PR'lar</button>
+      <button type="button" data-view="services" class="tab"><span aria-hidden="true">◇</span>Servisler</button>
+      <button type="button" data-view="worklog" class="tab"><span aria-hidden="true">◴</span>Worklog</button>
+      <button type="button" data-view="approvals" class="tab"><span aria-hidden="true">✓</span>Onaylar</button>
+      <button type="button" data-view="confluence" class="tab"><span aria-hidden="true">▧</span>Dokümanlar</button>
+      <button type="button" data-view="files" class="tab"><span aria-hidden="true">□</span>Dosyalar</button>
+    </nav>
+  </aside>
+  <div id="work-area">
+    <nav id="workspace-nav" aria-label="Çalışma alanı bölümleri"></nav>
+    <div id="issue-tabs" aria-label="Açık Jira işleri" hidden></div>
+    <main id="view"></main>
+    <section id="utility-dock" aria-label="Alt panel">
+      <div id="utility-resize" role="separator" aria-label="Alt panel yüksekliği" aria-orientation="horizontal" tabindex="0" hidden></div>
+      <div class="utility-toolbar">
+        <button type="button" id="desktop-terminal" hidden>Terminal</button>
+        <button type="button" id="output-toggle" aria-expanded="false" aria-controls="output-panel">Output</button>
+        <button type="button" id="trace-toggle" aria-expanded="false" aria-controls="trace-panel">Trace</button>
+        <span class="grow"></span>
+        <button type="button" id="utility-maximize" aria-label="Alt paneli büyüt" title="Alt paneli büyüt" hidden>⛶</button>
+        <button type="button" id="utility-collapse" aria-label="Alt paneli küçült" title="Alt paneli küçült" hidden>⌄</button>
+      </div>
+      <section id="output-panel" aria-label="TED Output" hidden></section>
+      <section id="trace-panel" aria-label="TED Trace" hidden></section>
+    </section>
+  </div>
+</div>
+<dialog id="command-palette" aria-label="Komut ve iş ara">
+  <div class="bar"><input type="search" id="command-query" aria-label="Jira anahtarı veya ekran ara" placeholder="Jira anahtarı, başlık veya ekran…"><button type="button" id="command-close" aria-label="Aramayı kapat">×</button></div>
+  <div id="command-results"></div>
+</dialog>
 <script src="/app.js"></script>
 </body>
 </html>

@@ -200,6 +200,25 @@ async function connect(target) {
     await wait(async()=>Math.abs(await terminal.eval("innerHeight")-250)<=4,"header button restores retained dock height");
     await wait(async()=>await main.eval("innerHeight")<fullHeight-100,"reopened dock shrinks dashboard");
     assert.equal(await terminal.eval("document.querySelectorAll('#tabs button').length"),2,"hide/reopen preserves both live tabs");
+    // Dashboard utility tabs park the native pane without creating a second
+    // native surface or changing any session. Neither tab gains terminal IPC.
+    await terminal.eval("window.utilityRetainedPane=document.querySelector('.pane');true");
+    await main.eval("document.getElementById('output-toggle').click();true");
+    await wait(async()=>Math.abs(await main.eval("innerHeight")-fullHeight)<=4,"Output parks native terminal");
+    assert.equal(await main.eval("!document.getElementById('output-panel').hidden"),true);
+    const parked=await terminal.eval("window.__TAURI__.core.invoke('terminal_snapshot')");
+    assert.equal(parked.dock.visible,false);
+    assert.equal(parked.dock.collapsed,false);
+    assert.equal(parked.tabs.filter(t=>t.running).length,2);
+    await main.eval("document.getElementById('trace-toggle').click();true");
+    await wait(()=>main.eval("!document.getElementById('trace-panel').hidden && document.getElementById('output-panel').hidden"),"Trace replaces Output");
+    await main.eval("document.getElementById('desktop-terminal').click();true");
+    await wait(async()=>Math.abs(await terminal.eval("innerHeight")-250)<=4,"Terminal restores from Trace");
+    assert.equal(await main.eval("document.getElementById('trace-panel').hidden && document.getElementById('output-panel').hidden"),true);
+    assert.equal(await terminal.eval("window.utilityRetainedPane===document.querySelector('.pane')"),true,"utility switch retains xterm DOM");
+    assert.equal((await terminal.eval("window.__TAURI__.core.invoke('terminal_snapshot')")).tabs.filter(t=>t.running).length,2);
+    console.log("Native utility panel switching retains both live PTYs and terminal DOM");
+
     // Detach and re-dock the *same* webview while two PTYs are still alive
     // and a pending selection is present. The xterm DOM/scrollback survives.
     await main.eval("location.href="+JSON.stringify(origin+"/__ted_terminal?key=DEMO-1&id="+encodeURIComponent(id))+"; true");
@@ -220,10 +239,14 @@ async function connect(target) {
     }
     await terminal.eval("document.getElementById('detach').click(); true");
     await waitPlacement(true);
+    await main.eval("document.getElementById('output-toggle').click();true");
+    await wait(()=>main.eval("!document.getElementById('output-panel').hidden"),"Output visible while terminal detached");
+    await waitPlacement(true);
     await openProbe("detached");
     assert.equal(detachedWindow(),1,"one independent native terminal window");
     await terminal.eval("document.getElementById('detach').click(); true");
     await waitPlacement(false);
+    await wait(()=>main.eval("document.getElementById('output-panel').hidden"),"re-dock closes dashboard utility panel");
     assert.equal(detachedWindow(),0,"re-docking hides independent native window");
     await terminal.eval("document.getElementById('detach').click(); true");
     await waitPlacement(true);

@@ -1,0 +1,94 @@
+// Local diagnostic output: only a bounded daemon snapshot; no remote queries.
+type OutputEntry = {
+  id:number; channel:string; action:string; started_at:string; finished_at:string|null;
+  status:string; detail:string|null; build:number|null; issue?:string|null; environment?:string|null;
+};
+type OutputSnapshot = {active:OutputEntry[]; history:OutputEntry[]};
+
+function createOutputPanel(panel:HTMLElement,onClose:()=>void):(open:boolean)=>void {
+  const channels = [["all","Tümü"],["deploy","Deploy"],["radar","Radar"],["jira","Jira"],
+    ["jenkins","Jenkins"],["bitbucket","Bitbucket"],["workflow","Workflow"],["ted","TED"]];
+  const picker = h("select",{ariaLabel:"Output kanalı"},...channels.map(([value,textContent])=>h("option",{value,textContent})));
+  const latest = h("div",{class:"output-summary",role:"status"});
+  const rows = h("div",{class:"output-rows",tabIndex:0,ariaLabel:"İşlem geçmişi"});
+  const follow = h("input",{type:"checkbox",checked:true,ariaLabel:"Otomatik kaydır"});
+  const close = h("button",{type:"button",textContent:"Kapat",ariaLabel:"Output kapat"});
+  const refresh = h("button",{type:"button",textContent:"Yenile"});
+  const statusLabels:Record<string,string> = {
+    running:"Çalışıyor / cevap bekliyor",success:"Tamamlandı",error:"Hata",cancelled:"Durduruldu",waiting:"Beklemede"
+  };
+  let snapshot:OutputSnapshot = {active:[],history:[]};
+  let fingerprint = "";
+  let timer:number|undefined;
+  let pending:AbortController|undefined;
+  let generation = 0;
+  const elapsedLabels = new Map<number,HTMLElement>();
+  const clock=(value:string)=>new Date(value).toLocaleTimeString("tr-TR");
+  const duration=(entry:OutputEntry)=>Math.max(0,(Date.parse(entry.finished_at??new Date().toISOString())-Date.parse(entry.started_at))/1000).toFixed(1)+"s";
+  const matches=(entry:OutputEntry)=>picker.value==="all"||entry.channel===picker.value||
+    (picker.value==="radar"&&["jira","jenkins","bitbucket"].includes(entry.channel));
+  function entryRow(entry:OutputEntry):HTMLElement {
+    const elapsed=h("span",{textContent:duration(entry)});
+    if(!entry.finished_at)elapsedLabels.set(entry.id,elapsed);
+    const label=[entry.action+(entry.build!=null?" #"+entry.build:""),entry.issue,entry.environment].filter(Boolean).join(" · ");
+    return h("div",{class:"output-line output-"+entry.status},
+      h("time",{textContent:clock(entry.started_at)}),
+      h("span",{textContent:entry.channel.toUpperCase()}),
+      h("strong",{textContent:statusLabels[entry.status]??entry.status}),
+      h("span",{},label+" · ",elapsed,entry.detail?" · "+entry.detail:""));
+  }
+  function draw():void{
+    const active=snapshot.active.filter(matches);
+    const history=snapshot.history.filter(matches);
+    const last=[...history].reverse().find(e=>e.status==="success");
+    latest.replaceChildren(
+      h("span",{textContent:active.length?active.length+" işlem sürüyor: "+active.map(e=>e.action).join(" · "):"Şu anda çalışan işlem yok."}),
+      h("span",{class:"muted",textContent:last?"Son başarılı: "+last.action+" · "+clock(last.finished_at??last.started_at):"Bu kanalda henüz başarılı işlem yok."}));
+    const entries=[...history,...active];
+    const oldScroll=rows.scrollTop;
+    elapsedLabels.clear();
+    rows.replaceChildren(...(entries.length?entries.map(entryRow):[h("p",{class:"muted",textContent:"Henüz kayıt yok. TED işlemleri burada görünecek."})]));
+    rows.scrollTop=follow.checked?rows.scrollHeight:oldScroll;
+  }
+  async function fetchOutput():Promise<void>{
+    if(pending||panel.hidden)return;
+    const controller=new AbortController();
+    pending=controller;
+    const seq=generation;
+    const timeout=window.setTimeout(()=>controller.abort(),3000);
+    try{
+      const data=await api<OutputSnapshot>("/output",{signal:controller.signal});
+      if(seq!==generation||panel.hidden)return;
+      const next=JSON.stringify(data);
+      if(next!==fingerprint){
+        snapshot=data;fingerprint=next;draw();
+      }else{
+        // No large DOM rebuild for unchanged history: update only live durations.
+        for(const entry of data.active){
+          const elapsed=elapsedLabels.get(entry.id);
+          if(elapsed)elapsed.textContent=duration(entry);
+        }
+      }
+    }catch{
+      if(seq===generation&&!panel.hidden){
+        fingerprint="";
+        latest.textContent="Output bilgisi alınamadı. TED bağlantısı yeniden deneniyor.";
+      }
+    }finally{
+      clearTimeout(timeout);
+      if(pending===controller)pending=undefined;
+    }
+  }
+  panel.replaceChildren(
+    h("div",{class:"output-toolbar"},h("strong",{textContent:"OUTPUT"}),picker,
+      h("label",{},follow,"Otomatik kaydır"),h("span",{class:"grow"}),refresh,close),latest,rows);
+  picker.addEventListener("change",draw);
+  refresh.addEventListener("click",()=>void fetchOutput());
+  close.addEventListener("click",onClose);
+  return open=>{
+    generation++;
+    if(timer!==undefined){clearInterval(timer);timer=undefined;}
+    if(!open){pending?.abort();pending=undefined;return;}
+    draw();void fetchOutput();timer=window.setInterval(()=>void fetchOutput(),1000);
+  };
+}
