@@ -458,7 +458,7 @@ action = { type = "radar", argv = ["jira", "view", "${steps.first./key}"] }
         (
             base.replace(
                 "type = \"radar\", argv = [\"jira\", \"view\", \"${steps.first./key}\"]",
-                "type = \"review-draft\"",
+                "type = \"review-draft\", project = \"DEMO\", repo = \"coupon-svc\", pr = \"42\"",
             ),
             serde_json::json!({"issue":"DEMO-1"}),
             "run",
@@ -993,6 +993,57 @@ async fn analyzer_scans_daily_windows_and_groups_exceptions() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn review_draft_step_prepares_a_waiting_review_task() {
+    use ted::{
+        prs::PrConfig,
+        review_task::{RunStatus, Store},
+        workflow::ReviewContext,
+    };
+    let cwd = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let cfg = config();
+    let bridge = RadarBridge::new(&cfg, cwd.path());
+    let pc = PrConfig {
+        user_slug: "me".into(),
+        ..PrConfig::default()
+    };
+    let store = Store::new(state.path());
+    let ctx = ReviewContext {
+        store: &store,
+        config: &pc,
+    };
+    let workflow = Workflow::parse(
+        r#"
+version = 1
+id = "pr-review"
+[[triggers]]
+type = "cli"
+command = "review"
+[[steps]]
+id = "draft"
+action = { type = "review-draft", project = "${inputs.project}", repo = "${inputs.repo}", pr = "${inputs.pr}" }
+"#,
+    )
+    .unwrap();
+    let inputs = serde_json::json!({"project": "DEMO", "repo": "coupon-svc", "pr": 42});
+    // Without a store the step is refused before anything runs.
+    assert!(workflow.run("review", &inputs, &bridge).await.is_err());
+    let result = workflow
+        .run_with("review", &inputs, &bridge, Some(&ctx))
+        .await
+        .unwrap();
+    let out = &result.steps[0].output;
+    assert_eq!(out["status"], "waiting");
+    let run = store.load(out["id"].as_str().unwrap()).unwrap();
+    assert_eq!(run.status, RunStatus::Waiting);
+    assert!(run.dir.join("TASK.md").exists());
+    assert!(run.dir.join("input.json").exists());
+    // Nothing is posted: no result yet, no drafts.
+    assert!(!run.dir.join("result.json").exists());
+    assert_eq!(run.drafts, 0);
 }
 
 #[tokio::test]
