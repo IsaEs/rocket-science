@@ -606,3 +606,11 @@ details.adv[open] > summary { margin-bottom: 8px; }
 .cf-diff{margin:0;max-height:60vh;overflow:auto;font-size:12px;line-height:1.5}
 .cf-d{white-space:pre-wrap;overflow-wrap:anywhere;padding:0 6px}
 .cf-d.add{background:rgba(46,160,67,.18)}.cf-d.del{background:rgba(248,81,73,.18)}
+
+/* Output is a separate, read-only bottom panel; the native terminal stays intact. */
+#output-panel:not([hidden]) {position:fixed;bottom:0;left:0;right:0;z-index:4;background:var(--bg);border-top:2px solid var(--line);height:min(34vh,360px);min-height:140px;display:flex;flex-direction:column;box-shadow:0 -3px 12px #0002}
+body:has(#output-panel:not([hidden])) main {padding-bottom:calc(min(34vh,360px) + 16px)}
+.output-toolbar{display:flex;align-items:center;gap:8px;padding:5px 12px;flex-wrap:wrap;background:var(--soft);border-bottom:1px solid var(--line)}
+.output-toolbar .grow{flex:1}.output-toolbar label{display:flex;align-items:center;gap:4px}.output-summary{padding:5px 12px;display:flex;gap:12px;flex-wrap:wrap;border-bottom:1px solid var(--line);font-size:12px}
+.output-rows{overflow:auto;flex:1;padding:4px 12px;font:12px/1.6 ui-monospace,monospace}.output-line{display:grid;grid-template-columns:75px 90px minmax(105px,auto) minmax(0,1fr);gap:8px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}.output-success strong{color:var(--ok)}.output-running strong,.output-waiting strong{color:var(--warn)}.output-error strong{color:var(--bad)}
+@media(max-width:650px){.output-line{grid-template-columns:65px 75px 1fr}.output-line>span:last-child{grid-column:1/-1}.output-summary{gap:4px}}

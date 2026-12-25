@@ -65,6 +65,13 @@ async fn config_save_reloads_owned_daemon_twice_with_same_token_and_clean_stop()
         .unwrap()
         .unwrap();
     let token = url.split_once("#token=").unwrap().1;
+    assert!(
+        request(port, "invalid", "GET", "/output", None)
+            .await
+            .is_none()
+    );
+    let output = request(port, token, "GET", "/output", None).await.unwrap();
+    assert!(output["active"].is_array() && output["history"].is_array());
     let mut runtime =
         request(port, token, "GET", "/config", None).await.unwrap()["runtime_id"].clone();
     for run_at in ["23:58", "23:57"] {
@@ -93,6 +100,7 @@ async fn config_save_reloads_owned_daemon_twice_with_same_token_and_clean_stop()
         .await
         .unwrap();
         assert_eq!(fresh["run_at"], run_at);
+        assert!(request(port, token, "GET", "/output", None).await.unwrap()["history"].is_array());
         runtime = fresh["runtime_id"].clone();
         assert_eq!(
             std::fs::read_to_string(state.join("daemon.url")).unwrap(),

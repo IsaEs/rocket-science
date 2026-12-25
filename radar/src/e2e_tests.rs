@@ -2272,3 +2272,61 @@ async fn bitbucket_decline_uses_current_version_and_adds_reason() {
     .is_err());
     assert!(!requests.lock().unwrap().iter().any(|(m, _, _)| m == "POST"));
 }
+
+#[tokio::test]
+async fn bitbucket_tag_commit_404_falls_back_to_exact_tag_resource() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const REF: &str = "refs/tags/deployto-demo-5_build_app-dev";
+    for mode in 0..4 {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let http = RadarHttp::with_mock(Arc::new(move |req| {
+            let n = seen.fetch_add(1, Ordering::SeqCst);
+            assert!(req.url().path().contains("/projects/CORE/repos/pay/"));
+            assert_eq!(req.method().as_str(), "GET");
+            match n {
+                0 => {
+                    assert!(req
+                        .url()
+                        .query_pairs()
+                        .any(|(k, v)| k == "until" && v == REF));
+                    (if mode == 3 { 403 } else { 404 }, "not found".into())
+                }
+                1 => {
+                    assert!(req
+                        .url()
+                        .path()
+                        .ends_with("/tags/deployto-demo-5_build_app-dev"));
+                    (200,json!({"id":if mode==1{"refs/tags/other"}else{REF},"latestCommit":SHA,"hash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}).to_string())
+                }
+                2 => {
+                    assert!(req
+                        .url()
+                        .query_pairs()
+                        .any(|(k, v)| k == "until" && v == SHA));
+                    (200,json!({"values":[{"id":if mode==2{"cccccccccccccccccccccccccccccccccccccccc"}else{SHA},"message":"DEMO-5"}]}).to_string())
+                }
+                _ => panic!("unexpected request"),
+            }
+        }));
+        let profile = mock_profile("https://dc.company.local");
+        let bb = BitbucketClient::new(&http, profile.bitbucket.as_ref().unwrap()).unwrap();
+        let result = bb
+            .list_repository_items("CORE", "pay", "commits", Some(REF), 0, 1)
+            .await;
+        if mode == 0 {
+            assert_eq!(result.unwrap()["values"][0]["id"], SHA);
+        } else {
+            assert!(result.is_err());
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            match mode {
+                1 => 2,
+                3 => 1,
+                _ => 3,
+            }
+        );
+    }
+}

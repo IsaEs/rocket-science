@@ -93,7 +93,7 @@ const CONFIG_GUIDE: ConfigGuideSection[] = [
       "environments.transition_fields": "Deploy geçişine gönderilecek Jira alanları; örn. { customfield_10004 = { value = \"app-dev\" } }. Dosya görünümünden düzenleyin.",
     },
     example: `[deploy]\nenabled = true\nauto = false\nrepos = ["PROJ/service-a"]\nversion_field = "customfield_10001"\nbuild_status_field = "customfield_10002"\nbuild_url_field = "customfield_10003"\ncommit_source = "jenkins_tag"\njenkins_base_url = ""\njenkins_retry_seconds = 1800\n\n[[deploy.environments]]\nname = "dev"\nlabel = "DEV"\njenkins_target = "app-dev"\njql = 'project = PROJ AND issuetype = Deployment'\nauto = false`,
-    note: "Form görünümünde Commit kaynağı grubunda commit_source ve build_url_field birlikte uygulanır; Jenkins ana adresi Radar’dan otomatik alınır (eski override isteğe bağlıdır); mevcut ortam bloklarına kendi jenkins_target değerlerini ekleyin. Otomatik deploy kapalıyken doğrulayın. Kanıt eksik/çelişkili veya tag taşınmışsa otomatik deploy yapılmaz. Jenkins ekranının auto_poll ayarı ayrı bir izleyicidir; deploy tag doğrulaması kendi aralığında yeni build kanıtı okur.",
+    note: "Form görünümünde commit_source ve build_url_field Kaydet/Doğrula ile birlikte uygulanır; Jenkins ana adresi Radar’dan otomatik alınır (eski override isteğe bağlıdır); mevcut ortam bloklarına kendi jenkins_target değerlerini ekleyin. Otomatik deploy kapalıyken doğrulayın. Kanıt eksik/çelişkili veya tag taşınmışsa otomatik deploy yapılmaz. Jenkins ekranının auto_poll ayarı ayrı bir izleyicidir; deploy tag doğrulaması kendi aralığında yeni build kanıtı okur.",
   },
   {
     id: "jenkins", title: "Jenkins · düşük sorgu yükü",

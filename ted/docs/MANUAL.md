@@ -103,6 +103,8 @@ bölümünü aşağıdaki alanlarla düzenleyin (diğer gerekli alanları koruyu
     build_url_field = "customfield_10003"
     jenkins_retry_seconds = 1800
 
+Form görünümünde Commit kaynağı grubundaki seçimler Kaydet/Doğrula ile birlikte uygulanır; ayrı uygulama düğmesi yoktur.
+
 Her mevcut [[deploy.environments]] kaydında name, JQL, auto ile kendi hedefi:
 
     name = "dev"
@@ -231,3 +233,7 @@ Yazma (onay ve doğru ortam kontrolü gerekir):
 ### Ayarlar formuna eksik alan ekleme ve yeniden yükleme
 
 Ayarlar → Form → **+ Ayar ekle** ile dosyada olmayan alanı (örn. confluence.mirror_dir) veya yeni PR kuralı/ortam kaydını arayıp seçin. Değer girip Taslağa ekle; örnekler otomatik kaydedilmez. Karmaşık TOML değerleri ve tablo kayıtları doğrulanır. Kaydet ve yeniden başlat, aynı port/state_dir için sunucu ayarlarını yeniden yükler; UI yeni çalışma kimliğini doğrular ve masaüstü terminal oturumları açık kalır. Port veya state_dir değişirse kaydedilir fakat yeni konum/port için TED’i açık oturumları güvenli biçimde sonlandırdıktan sonra kapatıp açmanız gerekir; veri kendiliğinden taşınmaz. Ayrı MCP süreçleri ayrıca yeniden açılmalıdır.
+
+### Output: TED arka plan işlemleri
+
+Terminal düğmesinin yanındaki **Output**, TED daemon’ının son 500 tamamlanan ve en fazla 256 aktif işlemini salt okunur gösterir. Deploy, Jira, Jenkins, Bitbucket, Radar, Workflow ve TED kanalları; başlangıç saati, süre, bekleme/başarı/hata ve son başarılı adım. Radar filtresi Radar üzerinden çalışan Jira/Jenkins/Bitbucket kanallarını da içerir. Açık panel yalnız yerel durum API’sini okur; Jira/Jenkins çağrılarını tetiklemez. Loglar bellektedir; config reload’da korunur, tam süreç kapanınca silinir. Güvenlik için ham komut argümanları, token/parola, URL, şirket verisi ve stdout/stderr gösterilmez. Ayrıntılı doğrulama hataları Deploy ekranında kalır. Jenkins tag çözümlemesi tam refs/tags/ referansına 404 alınırsa aynı repo içinde kesin Tag API kimliği ve tam commit SHA ile yeniden doğrulanır; branch/HEAD veya version_hash tahmini yapılmaz.

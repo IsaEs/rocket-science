@@ -37,6 +37,7 @@ const TICK: Duration = Duration::from_secs(30);
 const RETRY_AFTER: Duration = Duration::from_secs(600);
 
 pub struct App {
+    output: crate::output::OutputLog,
     config: TedConfig,
     config_path: PathBuf,
     /// Directory from which radar resolves its settings.
@@ -280,6 +281,7 @@ async fn run_loop(
     let stop = stop.map(|receiver| Arc::new(Mutex::new(receiver)));
     let launcher = Arc::new(crate::agent_run::Launcher::new(&options.state_dir));
     let pending_config = Arc::new(Mutex::new(None));
+    let output = crate::output::OutputLog::default();
     loop {
         let exit = run_inner(
             options.clone(),
@@ -288,6 +290,7 @@ async fn run_loop(
             token.clone(),
             Arc::clone(&launcher),
             Arc::clone(&pending_config),
+            output.clone(),
         )
         .await?;
         if exit != Exit::Reload {
@@ -311,6 +314,7 @@ async fn run_inner(
     token: String,
     launcher: Arc<crate::agent_run::Launcher>,
     pending_config: Arc<Mutex<Option<TedConfig>>>,
+    output: crate::output::OutputLog,
 ) -> Result<Exit> {
     let port = options.config.daemon.port;
     let settings_path = options.state_dir.join("settings.json");
@@ -352,6 +356,7 @@ async fn run_inner(
     let settings = Settings::load(&settings_path, &options.config);
     let cache_ttl = Duration::from_secs(options.config.daemon.cache_seconds);
     let app = Arc::new(App {
+        output,
         settings: Mutex::new(settings),
         settings_path,
         store: worklog::Store::new(&options.state_dir),
@@ -388,6 +393,13 @@ async fn run_inner(
         analyzer_jobs: std::sync::Mutex::new(AnalyzerJobs::default()),
     });
     app.launcher.recover();
+    app.output
+        .start(
+            crate::output::Channel::Ted,
+            "TED ayarları etkinleştirildi",
+            None,
+        )
+        .finish(crate::output::Status::Success, None);
     let listener = match initial_listener {
         Some(listener) => listener,
         None => bind(port).await?,
@@ -564,6 +576,7 @@ async fn updater(app: Arc<App>) {
 pub fn router(app: Arc<App>) -> Router {
     let api = Router::new()
         .route("/status", get(status))
+        .route("/output", get(output_snapshot))
         .route("/issues", get(list_issues))
         .route("/morning", get(morning_status))
         .route("/workspace", post(workspace_action))
@@ -791,8 +804,12 @@ fn failure(err: anyhow::Error) -> Response {
 
 impl App {
     fn bridge(&self) -> RadarBridge<'_> {
-        RadarBridge::new(&self.config.radar, &self.radar_cwd)
+        RadarBridge::new(&self.config.radar, &self.radar_cwd).observed(Some(&self.output))
     }
+}
+
+async fn output_snapshot(State(app): State<Arc<App>>) -> Json<crate::output::Snapshot> {
+    Json(app.output.snapshot())
 }
 
 async fn local_doctor(State(app): State<Arc<App>>) -> Response {
@@ -871,13 +888,24 @@ async fn validate_config(Json(body): Json<ConfigBody>) -> Response {
 }
 
 async fn put_config(State(app): State<Arc<App>>, Json(body): Json<ConfigBody>) -> Response {
+    let op = app.output.start(
+        crate::output::Channel::Ted,
+        "TED ayar doğrulama ve kaydetme",
+        None,
+    );
     let _guard = app.git_lock.lock().await;
     let config = match TedConfig::parse(&body.text).and_then(|cfg| {
         cfg.validate()?;
         Ok(cfg)
     }) {
         Ok(config) => config,
-        Err(err) => return error(StatusCode::UNPROCESSABLE_ENTITY, &format!("{err:#}")),
+        Err(err) => {
+            op.finish(
+                crate::output::Status::Error,
+                Some("Ayar doğrulaması başarısız"),
+            );
+            return error(StatusCode::UNPROCESSABLE_ENTITY, &format!("{err:#}"));
+        }
     };
     // A new port or state directory requires reopening the whole app; do not
     // kill live agent terminals or silently move their history on a config save.
@@ -885,6 +913,7 @@ async fn put_config(State(app): State<Arc<App>>, Json(body): Json<ConfigBody>) -
         config.daemon.port != app.port || config.daemon.state_dir != app.config.daemon.state_dir;
     match crate::config_edit::save(&app.config_path, &body.text) {
         Ok(backup) => {
+            op.finish(crate::output::Status::Success, None);
             let reloading = body.restart && !identity_changed;
             if reloading {
                 *app.pending_config.lock().await = Some(config);
@@ -900,7 +929,13 @@ async fn put_config(State(app): State<Arc<App>>, Json(body): Json<ConfigBody>) -
             }))
             .into_response()
         }
-        Err(err) => failure(err),
+        Err(err) => {
+            op.finish(
+                crate::output::Status::Error,
+                Some("Ayar dosyası kaydedilemedi"),
+            );
+            failure(err)
+        }
     }
 }
 
@@ -2104,7 +2139,20 @@ async fn workflow_loop(app: Arc<App>) {
             radar_cwd: &app.radar_cwd,
             launcher: Some(&app.launcher),
         };
-        let report = runner.tick(Local::now()).await;
+        let operation = app.output.start(
+            crate::output::Channel::Workflow,
+            "Workflow tetikleri ve bekleyen adımlar",
+            None,
+        );
+        let report = runner.tick_observed(Local::now(), Some(&app.output)).await;
+        operation.finish(
+            if report.errors.is_empty() {
+                crate::output::Status::Success
+            } else {
+                crate::output::Status::Error
+            },
+            None,
+        );
         if report.started + report.resumed + report.agents_started + report.sent > 0 {
             println!(
                 "Workflows: {} started, {} resumed, {} agents started, {} held approvals sent.",
@@ -2237,10 +2285,21 @@ async fn workflow_trigger(State(app): State<Arc<App>>, Json(body): Json<TriggerB
         radar_cwd: &app.radar_cwd,
         launcher: Some(&app.launcher),
     };
-    match runner
-        .fire(&body.trigger, &inputs, body.workflow.as_deref())
-        .await
-    {
+    let operation = app.output.start(
+        crate::output::Channel::Workflow,
+        "Workflow yerel tetik",
+        None,
+    );
+    let result = runner
+        .fire_observed(
+            &body.trigger,
+            &inputs,
+            body.workflow.as_deref(),
+            Some(&app.output),
+        )
+        .await;
+    operation.result(&result);
+    match result {
         Ok(runs) if runs.is_empty() => {
             error(StatusCode::NOT_FOUND, "No workflow listens to that trigger")
         }
@@ -2511,6 +2570,10 @@ async fn deploy_now(
     if item.attempt.is_some() {
         return error(StatusCode::CONFLICT, "Bu görev için deploy zaten sürüyor.");
     }
+    let op = app
+        .output
+        .start(crate::output::Channel::Deploy, "Manuel deploy geçişi", None)
+        .for_deploy(&key, &env);
     let result = deploy::trigger(
         &app.bridge(),
         &app.config.deploy,
@@ -2519,6 +2582,7 @@ async fn deploy_now(
         deploy::now(),
     )
     .await;
+    op.result(&result);
     if let Err(err) = app.deploy_store.save(&state) {
         return failure(err);
     }
@@ -2546,12 +2610,42 @@ async fn deployer(app: Arc<App>) {
 /// One check: read Jira/Bitbucket, report finished deploys, then start the
 /// automatic deploys that are due (one at a time, each saved before the next).
 async fn deploy_cycle(app: &App) -> Result<deploy::State> {
+    use crate::output::{Channel, Status};
+    let waiting = app
+        .output
+        .start(Channel::Deploy, "Deploy kontrol sırası", None);
     let _guard = app.deploy_lock.lock().await;
+    waiting.finish(Status::Success, None);
     let cfg = &app.config.deploy;
+    let checking = app.output.start(
+        Channel::Deploy,
+        match cfg.commit_source {
+            deploy::CommitSource::JenkinsTag => "Deploy kontrolü: jenkins_tag",
+            deploy::CommitSource::VersionHash => "Deploy kontrolü: version_hash",
+        },
+        None,
+    );
     let previous = app.deploy_store.load();
     let bridge = app.bridge();
     let (mut state, events) = deploy::refresh(&bridge, cfg, &previous, deploy::now()).await;
     app.deploy_store.save(&state)?;
+    let valid = state.errors.is_empty()
+        && state
+            .items
+            .iter()
+            .all(|i| i.error.is_none() && i.verification_error.is_none());
+    checking.finish(
+        if valid {
+            Status::Success
+        } else {
+            Status::Error
+        },
+        if valid {
+            None
+        } else {
+            Some("Bir veya daha fazla görev doğrulanamadı; Deploy ayrıntısına bakın")
+        },
+    );
     for event in events {
         match event {
             deploy::Event::Deployed { env, key, service } => {
@@ -2586,7 +2680,17 @@ async fn deploy_cycle(app: &App) -> Result<deploy::State> {
         }
         let item = &mut state.items[index];
         let commits = item.pending_count;
-        match deploy::trigger(&bridge, cfg, item, true, deploy::now()).await {
+        let op = app
+            .output
+            .start(
+                crate::output::Channel::Deploy,
+                "Otomatik deploy geçişi",
+                None,
+            )
+            .for_deploy(&item.key, &item.env);
+        let result = deploy::trigger(&bridge, cfg, item, true, deploy::now()).await;
+        op.result(&result);
+        match result {
             Ok(message) => {
                 println!("Otomatik deploy: {message}");
                 let body = if commits > 0 {

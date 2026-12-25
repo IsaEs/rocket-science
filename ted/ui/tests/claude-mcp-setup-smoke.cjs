@@ -6,7 +6,7 @@ const fs=require("node:fs"),path=require("node:path");
  const browser=await chromium.launch({headless:true,...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE?{executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE}:{})});
  try{
   const page=await browser.newPage({viewport:{width:1280,height:900}});
-  const errors=[],calls=[],configCalls=[];page.on("pageerror",e=>errors.push(e.message));
+  const errors=[],calls=[],configCalls=[],saves=[];let savedText="version = 1",generation="before";page.on("pageerror",e=>errors.push(e.message));
   const shell=path.join(__dirname,"..");
   const rows=[
    {name:"ted",status:"missing",detail:"Kullanıcı kapsamında eklenebilir.",spec:{command:"C:/tools/ted.exe",args:["mcp","--config","C:/settings path/ted.toml","--cwd","C:/work"],env:{}},config_hint:"C:/settings path/ted.toml"},
@@ -22,7 +22,12 @@ const fs=require("node:fs"),path=require("node:path");
    switch(url.pathname){
     case "/api/status":return send({today:"2026-12-23",backend:"tempo",run_at:"16:50",auto_send:false,notify:false});
     case "/api/workspace":return send({focus:[],focus_sessions:[],sessions:[],session_count:0,warnings:[],deploy:{enabled:false,fresh:false,checked_at:null,items:[]}});
-    case "/api/config":return send({path:"C:/settings path/ted.toml",text:"version = 1",sections:[]});
+    case "/api/config":{
+      if(route.request().method()==="PUT"){
+        const req=route.request().postDataJSON();saves.push(req);assert.match(req.text,/commit_source = "jenkins_tag"/);assert.equal(req.restart,true);savedText=req.text;generation="after";return send({saved:true,restarting:true,runtime_id:"before",sections:["deploy"]});
+      }
+      return send({path:"C:/settings path/ted.toml",text:savedText,sections:[],runtime_id:generation});
+    }
     case "/api/config/fields":return send({fields:[
       {path:["deploy","commit_source"],section:"deploy",key:"commit_source",kind:"string",value:"version_hash",default:false,comment:""},
       {path:["deploy","build_url_field"],section:"deploy",key:"build_url_field",kind:"string",value:"customfield_10003",default:true,comment:"example only"},
@@ -76,14 +81,20 @@ const fs=require("node:fs"),path=require("node:path");
   await page.getByLabel("Deploy commit_source").selectOption("jenkins_tag");
   const field=page.getByLabel("Deploy build_url_field");
   const base=page.getByLabel("Deploy jenkins_base_url");
-  const applySource=page.getByRole("button",{name:"Commit kaynağını uygula"});
+  const saveSource=page.getByRole("button",{name:"Kaydet ve yeniden başlat",exact:true});
   assert.equal(await field.inputValue(),"","example is not a saved Jira field");
-  assert.equal(await applySource.isDisabled(),true);
+  await saveSource.click();
+  await page.getByText("jenkins_tag için Jira build bağlantısının alan ID’si gerekli.",{exact:true}).first().waitFor();
+  assert.equal(saves.length,0);
   await field.fill("customfield_20001");
   assert.equal(await base.inputValue(),"","Radar base is automatic");
-  assert.equal(await applySource.isEnabled(),true);
-  await applySource.click();
-  await page.getByText("Commit kaynağı doğrulandı. Kaydedilmemiş değişiklik var.").waitFor();
+  await page.getByRole("searchbox",{name:"Ayarlarda ara"}).fill("nonexistent");
+  await page.getByRole("searchbox",{name:"Ayarlarda ara"}).fill("");
+  assert.equal(await page.getByLabel("Deploy commit_source").inputValue(),"jenkins_tag");
+  assert.equal(await page.getByLabel("Deploy build_url_field").inputValue(),"customfield_20001");
+  await saveSource.click();
+  await page.getByText("Kaydedildi ve TED yeniden yüklendi. Terminal oturumları korunuyor.",{exact:true}).waitFor();
+  assert.equal(saves.length,1);
   assert.equal(configCalls.length,1);
   await page.getByRole("button",{name:"Dosya",exact:true}).click();
   assert.match(await page.locator("textarea").first().inputValue(),/jenkins_tag/);
