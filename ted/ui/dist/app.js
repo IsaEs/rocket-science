@@ -5866,7 +5866,7 @@ async function renderApprovals() {
     view.replaceChildren(h("div", { class: "bar" }, h("h1", { textContent: "Onaylar" }), h("span", { class: "grow" }), refresh), h("p", { class: "muted", textContent: "İş akışlarının hazırladığı ama henüz göndermediği işler. Sen onaylamadan dışarıya hiçbir şey yazılmaz. Göndermeden önce metni düzenleyebilir, silebilir ya da tümünü reddedebilirsin." }), trigger, msg, list);
     const risk = { low: "düşük", medium: "orta", high: "yüksek" };
     const action = { comment_only: "yalnız yorum", approve: "onaylanabilir", none: "işlem yok" };
-    const statusText = { pending: "Bekliyor", sent: "Gönderildi", rejected: "Reddedildi", failed: "Hata" };
+    const statusText = { pending: "Bekliyor", sending: "Gönderiliyor", sent: "Gönderildi", rejected: "Reddedildi", failed: "Hata" };
     async function draw() {
         refresh.disabled = true;
         try {
@@ -5906,8 +5906,8 @@ async function renderApprovals() {
                     save.addEventListener("click", async () => {
                         save.disabled = true;
                         const payload = a.kind === "jira_comment"
-                            ? { text: jira.value }
-                            : { drafts: fields.map((f) => f.del.checked ? { index: f.index, delete: true } : { index: f.index, text: f.area.value }) };
+                            ? { expected: a.snapshot ?? null, text: jira.value }
+                            : { expected: a.snapshot ?? null, drafts: fields.map((f) => f.del.checked ? { index: f.index, delete: true } : { index: f.index, text: f.area.value }) };
                         try {
                             await api(`/approvals/${encodeURIComponent(a.id)}/edit`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) });
                             await draw();
@@ -5925,7 +5925,7 @@ async function renderApprovals() {
                         return;
                     send.disabled = reject.disabled = true;
                     try {
-                        await api(`/approvals/${encodeURIComponent(a.id)}/approve`, { method: "POST" });
+                        await api(`/approvals/${encodeURIComponent(a.id)}/approve`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ expected: a.snapshot ?? null }) });
                         await draw();
                     }
                     catch (e) {
@@ -5985,7 +5985,7 @@ async function drawTriggers(box, after) {
                 }
                 b.disabled = true;
                 try {
-                    const r = await api("/workflow/trigger", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ trigger: x.trigger, inputs: parsed }) });
+                    const r = await api("/workflow/trigger", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ trigger: x.trigger, workflow: x.workflow, inputs: parsed }) });
                     result.textContent = r.runs.map((run) => `${run.workflow}: ${run.already_ran ? "bu girdi için zaten çalışmıştı" : run.status}${run.waiting_on ? ` (${run.waiting_on} bekleniyor)` : ""}`).join(" · ");
                     await after();
                 }

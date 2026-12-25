@@ -147,17 +147,23 @@ action = { type = "extract", from = "${event.service}", pattern = "[a-z-]+" }
         launcher: None,
     };
     let input = serde_json::json!({"service": "payment-api"});
-    let first = runner.fire("pist.service_crashed", &input).await.unwrap();
+    let first = runner
+        .fire("pist.service_crashed", &input, None)
+        .await
+        .unwrap();
     assert_eq!(first.len(), 1);
     assert_eq!(first[0]["status"], "done");
     assert_eq!(first[0]["already_ran"], false);
     assert_eq!(
-        runner.fire("pist.service_crashed", &input).await.unwrap()[0]["already_ran"],
+        runner
+            .fire("pist.service_crashed", &input, None)
+            .await
+            .unwrap()[0]["already_ran"],
         true
     );
     assert!(
         runner
-            .fire("unknown.event", &input)
+            .fire("unknown.event", &input, None)
             .await
             .unwrap()
             .is_empty()
@@ -199,4 +205,114 @@ async fn a_send_that_cannot_reach_radar_stays_on_the_card_as_failed() {
     assert!(out.error.is_some());
     // Still editable and sendable again after the failure.
     assert_eq!(store.load(&a.id).unwrap().drafts, 1);
+}
+
+fn two_manual_workflows(tmp: &std::path::Path) -> TedConfig {
+    let wf_dir = tmp.join("workflows");
+    std::fs::create_dir_all(&wf_dir).unwrap();
+    for id in ["alpha", "beta"] {
+        std::fs::write(
+            wf_dir.join(format!("{id}.toml")),
+            format!(
+                r#"
+version = 1
+id = "{id}"
+
+[[triggers]]
+type = "manual"
+name = "ui.go"
+
+[[steps]]
+id = "n"
+action = {{ type = "extract", from = "${{event.service}}", pattern = "[a-z-]+" }}
+"#
+            ),
+        )
+        .unwrap();
+    }
+    TedConfig::parse(&format!(
+        "version = 1\n[radar]\nexecutable = \"radar-not-needed\"\n[workflows]\ndirectory = {:?}\nrunner = true\n",
+        wf_dir.display().to_string()
+    ))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_manual_start_runs_only_the_selected_workflow() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = two_manual_workflows(tmp.path());
+    let state = tmp.path().join("state");
+    let runner = Runner {
+        config: &config,
+        state_dir: &state,
+        radar_cwd: tmp.path(),
+        launcher: None,
+    };
+    let input = serde_json::json!({"service": "payment-api"});
+    let one = runner.fire("ui.go", &input, Some("alpha")).await.unwrap();
+    assert_eq!(one.len(), 1);
+    assert_eq!(one[0]["workflow"], "alpha");
+    let runs = RunStore::new(&state).list().unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].workflow, "alpha");
+    // A workflow that does not exist, or does not list the trigger, runs nothing.
+    assert!(
+        runner
+            .fire("ui.go", &input, Some("gamma"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        runner
+            .fire("other.trigger", &input, Some("beta"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(RunStore::new(&state).list().unwrap().len(), 1);
+    // Without a selection the trigger still fans out (pist and other event sources).
+    let all = runner.fire("ui.go", &input, None).await.unwrap();
+    assert_eq!(all.len(), 2);
+}
+
+#[test]
+fn a_run_with_two_cards_ends_only_when_both_are_settled() {
+    use ted::{
+        approvals,
+        workflow_agent::{Finding, Findings},
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path();
+    let runs = RunStore::new(state);
+    let (run, _) = runs.start("pr-twin", "event", "k1").unwrap();
+    runs.advance_through(&run.id, RunStatus::AwaitingApproval, "queued")
+        .unwrap();
+    let findings = Findings {
+        summary: "s".into(),
+        risk_level: "low".into(),
+        findings: vec![Finding {
+            file: "a".into(),
+            line: 1,
+            severity: "info".into(),
+            comment: "c".into(),
+        }],
+        suggested_action: "none".into(),
+        jira_reply_draft: None,
+    };
+    let store = approvals::Store::new(state);
+    let pr = store
+        .enqueue_pr_review(&run.id, "P", "svc", 1, "h", &findings, "draft", None)
+        .unwrap();
+    let jira = store
+        .enqueue_jira_comment(&run.id, "K-1", "hello", &findings, "draft", None)
+        .unwrap();
+    store.reject(&pr.id).unwrap();
+    assert_eq!(
+        runs.load(&run.id).unwrap().status,
+        RunStatus::AwaitingApproval,
+        "the Jira card is still waiting"
+    );
+    store.reject(&jira.id).unwrap();
+    assert_eq!(runs.load(&run.id).unwrap().status, RunStatus::Skipped);
 }

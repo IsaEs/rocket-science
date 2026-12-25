@@ -50,7 +50,7 @@ pub fn request(
         json_string(detail),
     );
     format!(
-        "POST /api/workflow/trigger HTTP/1.1\r\nHost: {authority}\r\nX-Ted-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST /api/workflow/trigger HTTP/1.1\r\nHost: {authority}\r\nOrigin: http://{authority}\r\nX-Ted-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
 }
@@ -123,6 +123,8 @@ mod tests {
         let r = request("127.0.0.1:1", "t", "PROJ-1", "svc", "exit \"1\"\nline", 5);
         assert!(r.starts_with("POST /api/workflow/trigger HTTP/1.1\r\n"));
         assert!(r.contains("X-Ted-Token: t\r\n"));
+        // ted refuses a POST whose Origin is not its own loopback authority.
+        assert!(r.contains("Host: 127.0.0.1:1\r\nOrigin: http://127.0.0.1:1\r\n"));
         let body = r.split("\r\n\r\n").nth(1).unwrap();
         let v: serde_json::Value = serde_json::from_str(body).unwrap();
         assert_eq!(v["trigger"], "pist.service_crashed");

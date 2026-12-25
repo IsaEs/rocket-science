@@ -2140,10 +2140,18 @@ async fn approval_show(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>
 }
 
 /// Posts the PR's unpublished drafts as comments (the person pressed approve).
-async fn approval_approve(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+async fn approval_approve(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    body: Option<Json<ApproveBody>>,
+) -> Response {
     let _guard = app.gate_lock.lock().await;
     let store = crate::approvals::Store::new(&app.state_dir);
-    match store.approve(&app.bridge(), &id).await {
+    let expected = body.and_then(|Json(b)| b.expected);
+    match store
+        .approve_checked(&app.bridge(), &id, expected.as_deref())
+        .await
+    {
         Ok(a) => {
             app.cache
                 .invalidate(&format!("prs:{}/{}/{}", a.project, a.repo, a.pr));
@@ -2151,6 +2159,13 @@ async fn approval_approve(State(app): State<Arc<App>>, UrlPath(id): UrlPath<Stri
         }
         Err(err) => failure(err),
     }
+}
+
+#[derive(Deserialize)]
+struct ApproveBody {
+    /// The fingerprint the person saw (`snapshot` of the approval).
+    #[serde(default)]
+    expected: Option<String>,
 }
 
 async fn approval_edit(
@@ -2198,6 +2213,9 @@ async fn approval_reject(State(app): State<Arc<App>>, UrlPath(id): UrlPath<Strin
 #[derive(Deserialize)]
 struct TriggerBody {
     trigger: String,
+    /// The workflow the person picked; without it every workflow with this trigger runs.
+    #[serde(default)]
+    workflow: Option<String>,
     #[serde(default)]
     inputs: serde_json::Value,
 }
@@ -2219,7 +2237,10 @@ async fn workflow_trigger(State(app): State<Arc<App>>, Json(body): Json<TriggerB
         radar_cwd: &app.radar_cwd,
         launcher: Some(&app.launcher),
     };
-    match runner.fire(&body.trigger, &inputs).await {
+    match runner
+        .fire(&body.trigger, &inputs, body.workflow.as_deref())
+        .await
+    {
         Ok(runs) if runs.is_empty() => {
             error(StatusCode::NOT_FOUND, "No workflow listens to that trigger")
         }

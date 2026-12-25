@@ -122,10 +122,8 @@ fn graylog_event(
     if count < threshold.clamp(1, 300) {
         return None;
     }
-    let sample = messages
-        .first()
-        .and_then(|m| m["message"].as_str().or(m["message"]["message"].as_str()))
-        .unwrap_or_default();
+    // No message text: truncating is not redaction, and log lines carry tokens and personal
+    // data that must not land in run inputs or agent prompts. The agent can search Graylog.
     Some(json!({
         "query": query,
         "count": count,
@@ -133,7 +131,6 @@ fn graylog_event(
         "environment": params.environment,
         "stream_id": params.stream_id,
         "window": params.now.timestamp() / i64::from(range.max(1)),
-        "sample": sample.chars().take(500).collect::<String>(),
     }))
 }
 
@@ -331,12 +328,14 @@ impl Runner<'_> {
                 continue;
             };
             let base = path.parent().unwrap_or(Path::new("."));
+            let review_store = crate::review_task::Store::new(self.state_dir);
+            let review = self.review(&review_store);
             match workflow
                 .execute(
                     &state.trigger,
                     &inputs,
                     &bridge,
-                    None,
+                    Some(&review),
                     &store,
                     self.state_dir,
                     base,
@@ -361,7 +360,16 @@ impl Runner<'_> {
 
     /// Starts every workflow that lists `trigger` (any trigger type) with these inputs, e.g. a
     /// local request from pist (`pist.service_crashed`) or the UI. Runs are idempotent per key.
-    pub async fn fire(&self, trigger: &str, inputs: &Value) -> Result<Vec<Value>> {
+    ///
+    /// `workflow` narrows a request to exactly one workflow id (the UI's manual start button):
+    /// only that workflow runs, and only if it really lists the trigger. Without it every
+    /// workflow listening to the trigger runs (event fan-out, e.g. from pist).
+    pub async fn fire(
+        &self,
+        trigger: &str,
+        inputs: &Value,
+        workflow_id: Option<&str>,
+    ) -> Result<Vec<Value>> {
         let (workflows, _) = load_all(&self.dir());
         let store = RunStore::new(self.state_dir);
         let bridge = RadarBridge::new(&self.config.radar, self.radar_cwd);
@@ -369,6 +377,9 @@ impl Runner<'_> {
         let review = self.review(&review_store);
         let mut out = Vec::new();
         for (path, workflow) in &workflows {
+            if workflow_id.is_some_and(|id| id != workflow.id) {
+                continue;
+            }
             if !workflow.triggers.iter().any(|t| t.name() == trigger) {
                 continue;
             }
@@ -588,12 +599,15 @@ mod tests {
         };
         let few = json!({"messages":[{"message":"boom"}]});
         assert!(graylog_event(&few, "level:3", 2, 300, &params).is_none());
-        let spike = json!({"messages":[{"message":"boom"},{"message":"boom"}]});
+        let spike = json!({"messages":[
+            {"message":"token=sk-live-123 user ada@example.com failed"},
+            {"message":"boom"}
+        ]});
         let e = graylog_event(&spike, "level:3", 2, 300, &params).unwrap();
-        assert_eq!(
-            (e["count"].as_u64(), e["sample"].as_str()),
-            (Some(2), Some("boom"))
-        );
+        assert_eq!(e["count"].as_u64(), Some(2));
+        let stored = e.to_string();
+        assert!(!stored.contains("sk-live-123") && !stored.contains("ada@example.com"));
+        assert!(e.get("sample").is_none());
         assert_eq!(e["window"], params.now.timestamp() / 300);
     }
 

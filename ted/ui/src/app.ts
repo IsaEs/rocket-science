@@ -5971,7 +5971,7 @@ async function renderPods(): Promise<void> {
 }
 
 /// Outward actions prepared by workflows wait here until you send or reject them.
-interface ApprovalRow { id: string; kind: string; mode: string; status: string; run_id: string; project: string; repo: string; pr: number; head: string; summary: string; risk_level: string; suggested_action: string; jira_reply_draft?: string | null; send_at?: string | null; issue?: string | null; text?: string | null; drafts: number; created_at: string; error?: string | null }
+interface ApprovalRow { id: string; kind: string; mode: string; status: string; run_id: string; project: string; repo: string; pr: number; head: string; summary: string; risk_level: string; suggested_action: string; jira_reply_draft?: string | null; snapshot?: string | null; send_at?: string | null; issue?: string | null; text?: string | null; drafts: number; created_at: string; error?: string | null }
 interface ApprovalDetail { approval: ApprovalRow; drafts: { drafts: { severity: string; path: string; line: number; text: string; published: boolean }[] } }
 async function renderApprovals(): Promise<void> {
   const list = h("div", { class: "approvals" });
@@ -5985,7 +5985,7 @@ async function renderApprovals(): Promise<void> {
   );
   const risk: Record<string, string> = { low: "düşük", medium: "orta", high: "yüksek" };
   const action: Record<string, string> = { comment_only: "yalnız yorum", approve: "onaylanabilir", none: "işlem yok" };
-  const statusText: Record<string, string> = { pending: "Bekliyor", sent: "Gönderildi", rejected: "Reddedildi", failed: "Hata" };
+  const statusText: Record<string, string> = { pending: "Bekliyor", sending: "Gönderiliyor", sent: "Gönderildi", rejected: "Reddedildi", failed: "Hata" };
   async function draw(): Promise<void> {
     refresh.disabled = true;
     try {
@@ -6026,8 +6026,8 @@ async function renderApprovals(): Promise<void> {
           save.addEventListener("click", async () => {
             save.disabled = true;
             const payload = a.kind === "jira_comment"
-              ? { text: jira.value }
-              : { drafts: fields.map((f) => f.del.checked ? { index: f.index, delete: true } : { index: f.index, text: f.area.value }) };
+              ? { expected: a.snapshot ?? null, text: jira.value }
+              : { expected: a.snapshot ?? null, drafts: fields.map((f) => f.del.checked ? { index: f.index, delete: true } : { index: f.index, text: f.area.value }) };
             try { await api(`/approvals/${encodeURIComponent(a.id)}/edit`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) }); await draw(); }
             catch (e) { showError(out, e); save.disabled = false; }
           });
@@ -6037,7 +6037,7 @@ async function renderApprovals(): Promise<void> {
           const what = a.kind === "jira_comment" ? `Jira'da ${a.issue} issue'suna yorum eklenecek.` : `${n} yorum Bitbucket'ta ${a.project}/${a.repo} #${a.pr} üzerine eklenecek.`;
           if (!confirm(`${what} Devam edilsin mi?`)) return;
           send.disabled = reject.disabled = true;
-          try { await api(`/approvals/${encodeURIComponent(a.id)}/approve`, { method: "POST" }); await draw(); } catch (e) { showError(out, e); send.disabled = reject.disabled = false; }
+          try { await api(`/approvals/${encodeURIComponent(a.id)}/approve`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ expected: a.snapshot ?? null }) }); await draw(); } catch (e) { showError(out, e); send.disabled = reject.disabled = false; }
         });
         reject.addEventListener("click", async () => {
           send.disabled = reject.disabled = true;
@@ -6086,7 +6086,7 @@ async function drawTriggers(box: HTMLElement, after: () => Promise<void>): Promi
           if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) { result.textContent = "Girdiler bir JSON nesnesi olmalı."; return; }
           b.disabled = true;
           try {
-            const r = await api<{ runs: { workflow: string; status: string; already_ran: boolean; waiting_on?: string | null }[] }>("/workflow/trigger", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ trigger: x.trigger, inputs: parsed }) });
+            const r = await api<{ runs: { workflow: string; status: string; already_ran: boolean; waiting_on?: string | null }[] }>("/workflow/trigger", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ trigger: x.trigger, workflow: x.workflow, inputs: parsed }) });
             result.textContent = r.runs.map((run) => `${run.workflow}: ${run.already_ran ? "bu girdi için zaten çalışmıştı" : run.status}${run.waiting_on ? ` (${run.waiting_on} bekleniyor)` : ""}`).join(" · ");
             await after();
           } catch (e) { showError(result, e); } finally { b.disabled = false; }
