@@ -661,8 +661,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/approvals/{id}", get(approval_show))
         .route("/approvals/{id}/approve", post(approval_approve))
         .route("/approvals/{id}/reject", post(approval_reject))
+        .route("/approvals/{id}/edit", post(approval_edit))
         .route("/workflow-runs", get(workflow_runs))
         .route("/workflow/trigger", post(workflow_trigger))
+        .route("/workflow/triggers", get(workflow_triggers))
         .route("/pr-gate", get(gate_state))
         .route("/pr-gate/run", post(gate_run))
         .route("/compare/config", get(compare_config))
@@ -2149,6 +2151,41 @@ async fn approval_approve(State(app): State<Arc<App>>, UrlPath(id): UrlPath<Stri
         }
         Err(err) => failure(err),
     }
+}
+
+async fn approval_edit(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Json(edit): Json<crate::approvals::Edit>,
+) -> Response {
+    match crate::approvals::Store::new(&app.state_dir).edit(&id, &edit) {
+        Ok(a) => Json(a).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
+/// Workflows with a `manual` trigger, for the UI's start buttons.
+async fn workflow_triggers(State(app): State<Arc<App>>) -> Response {
+    let d = &app.config.workflows.directory;
+    let dir = if d.is_absolute() {
+        d.clone()
+    } else {
+        app.radar_cwd.join(d)
+    };
+    let (workflows, errors) = crate::workflow_runner::load_all(&dir);
+    let list: Vec<_> = workflows
+        .iter()
+        .flat_map(|(_, w)| {
+            w.triggers.iter().filter_map(move |t| match t {
+                crate::workflow::Trigger::Manual { name } => {
+                    Some(json!({ "workflow": w.id, "trigger": name }))
+                }
+                _ => None,
+            })
+        })
+        .collect();
+    Json(json!({ "runner": app.config.workflows.runner, "triggers": list, "errors": errors }))
+        .into_response()
 }
 
 async fn approval_reject(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {

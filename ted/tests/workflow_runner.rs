@@ -163,3 +163,40 @@ action = { type = "extract", from = "${event.service}", pattern = "[a-z-]+" }
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn a_send_that_cannot_reach_radar_stays_on_the_card_as_failed() {
+    use ted::{
+        approvals,
+        radar_bridge::RadarBridge,
+        workflow_agent::{Finding, Findings},
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let config = TedConfig::parse(
+        "version = 1\n[radar]\nexecutable = \"radar-not-installed\"\n[workflows]\ndirectory = \"w\"\n",
+    )
+    .unwrap();
+    let state = tmp.path().join("state");
+    let store = approvals::Store::new(&state);
+    let findings = Findings {
+        summary: "s".into(),
+        risk_level: "low".into(),
+        findings: vec![Finding {
+            file: "a.rs".into(),
+            line: 1,
+            severity: "warn".into(),
+            comment: "c".into(),
+        }],
+        suggested_action: "comment_only".into(),
+        jira_reply_draft: None,
+    };
+    let a = store
+        .enqueue_pr_review("r", "P", "svc", 1, "h", &findings, "draft", None)
+        .unwrap();
+    let bridge = RadarBridge::new(&config.radar, tmp.path());
+    let out = store.approve(&bridge, &a.id).await.unwrap();
+    assert_eq!(out.status, approvals::Status::Failed);
+    assert!(out.error.is_some());
+    // Still editable and sendable again after the failure.
+    assert_eq!(store.load(&a.id).unwrap().drafts, 1);
+}

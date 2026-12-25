@@ -61,6 +61,24 @@ pub struct Approval {
     pub error: Option<String>,
 }
 
+/// What the person changed before sending.
+#[derive(Debug, Default, Deserialize)]
+pub struct Edit {
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub drafts: Vec<DraftEdit>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DraftEdit {
+    pub index: usize,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub delete: bool,
+}
+
 pub const KINDS: [&str; 2] = ["bitbucket_review", "jira_comment"];
 pub const MODES: [&str; 2] = ["draft", "auto_with_undo"];
 /// `auto_with_undo` holds the send this long; cancel (reject) before then.
@@ -291,6 +309,61 @@ impl Store {
         DraftStore::new(&self.state_dir).load(&a.project, &a.repo, a.pr)
     }
 
+    /// Edits what a pending approval will send: the Jira comment text, and/or the unpublished PR
+    /// drafts (new text or deletion, by index). Nothing is sent. Published drafts stay as they are.
+    pub fn edit(&self, id: &str, edit: &Edit) -> Result<Approval> {
+        let mut a = self.load(id)?;
+        if a.status != Status::Pending && a.status != Status::Failed {
+            bail!("Approval {id} is already {:?}", a.status);
+        }
+        if let Some(text) = &edit.text {
+            if a.kind != "jira_comment" {
+                bail!("Only a Jira comment has a text; edit the PR drafts instead");
+            }
+            if text.trim().is_empty() {
+                bail!("Jira comment text is empty");
+            }
+            a.text = Some(text.trim().into());
+        }
+        if !edit.drafts.is_empty() {
+            if a.kind == "jira_comment" {
+                bail!("A Jira comment has no PR drafts");
+            }
+            let store = DraftStore::new(&self.state_dir);
+            let mut drafts = store.load(&a.project, &a.repo, a.pr)?;
+            let mut remove = Vec::new();
+            for e in &edit.drafts {
+                let Some(d) = drafts.drafts.get_mut(e.index) else {
+                    bail!("Draft {} does not exist", e.index);
+                };
+                if d.published {
+                    bail!("Draft {} is already published", e.index);
+                }
+                if e.delete {
+                    remove.push(e.index);
+                } else if let Some(text) = &e.text {
+                    if text.trim().is_empty() {
+                        bail!("Draft {} is empty; delete it instead", e.index);
+                    }
+                    d.text = text.trim().into();
+                }
+            }
+            remove.sort_unstable();
+            remove.dedup();
+            for i in remove.into_iter().rev() {
+                drafts.drafts.remove(i);
+            }
+            if drafts.drafts.iter().all(|d| d.published) {
+                bail!("That would delete every draft; reject the approval instead");
+            }
+            store.save(&a.project, &a.repo, a.pr, &drafts)?;
+            a.drafts = drafts.drafts.iter().filter(|d| !d.published).count();
+        }
+        a.updated_at = chrono::Local::now().to_rfc3339();
+        self.save(&a)?;
+        Ok(a)
+    }
+
     pub fn reject(&self, id: &str) -> Result<Approval> {
         let mut a = self.load(id)?;
         if a.status != Status::Pending && a.status != Status::Failed {
@@ -352,13 +425,19 @@ impl Store {
                 a.pr,
                 &indexes,
             )
-            .await?;
-            errors = out["errors"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|e| e.as_str().map(String::from))
-                .collect();
+            .await;
+            // A failure before any comment (e.g. the PR diff cannot be read) is kept on the card.
+            match out {
+                Ok(out) => {
+                    errors = out["errors"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|e| e.as_str().map(String::from))
+                        .collect();
+                }
+                Err(e) => errors.push(format!("{e:#}")),
+            }
         }
         a.updated_at = chrono::Local::now().to_rfc3339();
         if errors.is_empty() {
@@ -397,6 +476,76 @@ impl Store {
 mod tests {
     use super::*;
     use crate::workflow_agent::Finding;
+
+    #[test]
+    fn edit_changes_unsent_text_and_refuses_the_rest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(tmp.path());
+        let f = Findings {
+            summary: "s".into(),
+            risk_level: "low".into(),
+            findings: ["a", "b"]
+                .iter()
+                .map(|c| Finding {
+                    file: "a.rs".into(),
+                    line: 2,
+                    severity: "warn".into(),
+                    comment: (*c).into(),
+                })
+                .collect(),
+            suggested_action: "comment_only".into(),
+            jira_reply_draft: None,
+        };
+        let a = store
+            .enqueue_pr_review("run", "P", "r", 5, "h1", &f, "draft", None)
+            .unwrap();
+        let edit = |index, text: Option<&str>, delete| Edit {
+            text: None,
+            drafts: vec![DraftEdit {
+                index,
+                text: text.map(Into::into),
+                delete,
+            }],
+        };
+        let after = store
+            .edit(&a.id, &edit(0, Some(" better "), false))
+            .unwrap();
+        assert_eq!(after.drafts, 2);
+        let drafts = DraftStore::new(tmp.path()).load("P", "r", 5).unwrap();
+        assert_eq!(drafts.drafts[0].text, "better");
+        assert!(store.edit(&a.id, &edit(0, Some(" "), false)).is_err());
+        assert!(store.edit(&a.id, &edit(9, None, true)).is_err());
+        let after = store.edit(&a.id, &edit(1, None, true)).unwrap();
+        assert_eq!(after.drafts, 1);
+        // The last draft cannot be deleted; rejecting is the way to drop everything.
+        assert!(store.edit(&a.id, &edit(0, None, true)).is_err());
+        // A PR review has no single text, and a rejected approval cannot be edited.
+        let text = Edit {
+            text: Some("x".into()),
+            drafts: vec![],
+        };
+        assert!(store.edit(&a.id, &text).is_err());
+        let jira = store
+            .enqueue_jira_comment("run", "PROJ-1", "hi", &f, "draft", None)
+            .unwrap();
+        assert_eq!(
+            store.edit(&jira.id, &text).unwrap().text.as_deref(),
+            Some("x")
+        );
+        assert!(
+            store
+                .edit(
+                    &jira.id,
+                    &Edit {
+                        text: Some(" ".into()),
+                        drafts: vec![]
+                    }
+                )
+                .is_err()
+        );
+        store.reject(&a.id).unwrap();
+        assert!(store.edit(&a.id, &edit(0, Some("late"), false)).is_err());
+    }
 
     #[test]
     fn enqueue_creates_drafts_and_a_pending_approval() {

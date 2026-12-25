@@ -171,5 +171,15 @@ Eklendi (ikinci tur):
   kapanınca ted'e `pist.service_crashed` tetiği gider (yalnız 127.0.0.1, token ile).
   Workflow tarafında `[[triggers]] type = "event" source = "pist.service_crashed"`.
 
-Henüz yok: `auto_with_undo` olmayan eylemler için başka mod, UI'dan manuel tetik düğmesi,
-`jira_reply_draft` için düzenleme ekranı (şimdilik onay dosyasındaki `text` alanı).
+Eklendi (üçüncü tur):
+- Onaylar ekranında **Düzenle**: bekleyen bir PR incelemesinin taslak yorumları (metin değiştir
+  / sil) ya da Jira yorumunun metni gönderilmeden önce düzenlenir
+  (`POST /api/approvals/{id}/edit`). Gönderilmiş taslaklara dokunulmaz; son taslak silinemez
+  (onu **Reddet** ile bırak). Düzenlenen metin hafızaya "düzenlendi" olarak girer.
+- Onaylar ekranının üstünde **Elle başlat**: `type = "manual"` tetikleyicisi olan
+  workflow'lar için düğme + girdi JSON'u (`GET /api/workflow/triggers`,
+  `POST /api/workflow/trigger`).
+- Gönderim radar'a ulaşamazsa (ör. PR diff okunamadı) onay kartı **Hata** olarak kalır ve
+  hata metni kartta görünür; yeniden düzenlenip gönderilebilir.
+
+Henüz yok: `auto_with_undo` olmayan eylemler için başka mod, başka olay kaynakları.
