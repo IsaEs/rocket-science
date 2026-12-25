@@ -532,6 +532,8 @@ fn run_gui(
             crate::desktop_terminal::terminal_snapshot,
             crate::desktop_terminal::terminal_start,
             crate::desktop_terminal::terminal_read,
+            crate::desktop_terminal::terminal_history,
+            crate::desktop_terminal::terminal_resume,
             crate::desktop_terminal::terminal_write,
             crate::desktop_terminal::terminal_resize,
             crate::desktop_terminal::terminal_close,

@@ -1,7 +1,7 @@
 //! Desktop-only terminal host. Never registered on the HTTP or MCP server.
 use anyhow::{Context, Result};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, VecDeque},
     io::{Read, Write},
@@ -25,15 +25,85 @@ pub const MAIN: &str = "ted-main-ui";
 const MAX_SESSIONS: usize = 8;
 const MAX_BYTES: usize = 65536;
 const MAX_BUFFER: usize = 1024 * 1024;
+/// On-disk output history per terminal: trimmed to the newest `HISTORY_KEEP`
+/// bytes (well over 2000 lines) whenever it grows past `HISTORY_MAX`.
+const HISTORY_MAX: u64 = 6 * 1024 * 1024;
+const HISTORY_KEEP: u64 = 3 * 1024 * 1024;
+const TABS_FILE: &str = "desktop.terminals.json";
+const HISTORY_DIR: &str = "terminal-history";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+/// Session ids become file names: only plain UUID-like ids are accepted.
+fn safe_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 80 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// Appends output to the history file, trimming it to the newest bytes.
+struct History {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+    size: u64,
+}
+impl History {
+    fn open(path: PathBuf) -> Self {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let mut h = Self {
+            path,
+            file: None,
+            size,
+        };
+        h.reopen();
+        h
+    }
+    fn reopen(&mut self) {
+        self.file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .ok();
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        if let Some(f) = self.file.as_mut()
+            && f.write_all(bytes).is_ok()
+        {
+            self.size += bytes.len() as u64;
+        }
+        if self.size > HISTORY_MAX {
+            self.file = None;
+            let tail = read_history(&self.path, HISTORY_KEEP as usize);
+            if std::fs::write(&self.path, &tail).is_ok() {
+                self.size = tail.len() as u64;
+            }
+            self.reopen();
+        }
+    }
+}
+
+/// The newest `limit` bytes of a history file (empty when missing).
+fn read_history(path: &std::path::Path, limit: usize) -> Vec<u8> {
+    use std::io::{Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(limit as u64);
+    let mut out = Vec::new();
+    if f.seek(SeekFrom::Start(start)).is_ok() {
+        let _ = f.read_to_end(&mut out);
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum SelectionKind {
     Jira,
     Review,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Selection {
     kind: SelectionKind,
     key: String,
@@ -50,6 +120,8 @@ struct Selection {
 struct Tab {
     selection: Selection,
     running: bool,
+    /// Restored after an app restart: no process, only the saved output.
+    restored: bool,
 }
 
 #[derive(Serialize)]
@@ -111,7 +183,13 @@ fn size(cols: u16, rows: u16) -> PtySize {
 }
 
 impl Terminal {
-    fn spawn(selection: Selection, command: CommandBuilder, cols: u16, rows: u16) -> Result<Self> {
+    fn spawn(
+        selection: Selection,
+        command: CommandBuilder,
+        cols: u16,
+        rows: u16,
+        history: Option<PathBuf>,
+    ) -> Result<Self> {
         let pair = native_pty_system().openpty(size(cols, rows))?;
         let mut reader = pair.master.try_clone_reader()?;
         let mut writer = pair.master.take_writer()?;
@@ -124,11 +202,20 @@ impl Terminal {
         // in-memory buffer retains recent output and reports dropped bytes.
         let output = Arc::new(Mutex::new(OutputBuffer::default()));
         let sink = Arc::clone(&output);
+        let mut history = history.map(|path| {
+            let mut h = History::open(path);
+            // Marks where this process started in the saved output.
+            h.write(b"\x1b[0m\r\n\x1b[2m[TED \xc2\xb7 yeni s\xc3\xbcre\xc3\xa7 ba\xc5\x9flat\xc4\xb1ld\xc4\xb1]\x1b[0m\r\n");
+            h
+        });
         thread::spawn(move || {
             let mut buf = [0; 8192];
             while let Ok(n) = reader.read(&mut buf) {
                 if n == 0 {
                     break;
+                }
+                if let Some(h) = history.as_mut() {
+                    h.write(&buf[..n]);
                 }
                 if let Ok(mut buffer) = sink.lock() {
                     buffer.push(&buf[..n]);
@@ -238,6 +325,8 @@ impl DockState {
 struct Inner {
     pending: Option<Selection>,
     tabs: BTreeMap<String, Terminal>,
+    /// Tabs of a previous run: no process, only saved selection and output.
+    dormant: BTreeMap<String, Selection>,
     error: Option<String>,
     dock: DockState,
 }
@@ -257,11 +346,44 @@ impl TerminalHost {
     }
 
     pub fn new(state_dir: PathBuf, config_path: PathBuf, desktop_hidden: Arc<AtomicBool>) -> Self {
+        // Tabs that were open when the app closed come back as dormant tabs.
+        let dormant = std::fs::read(state_dir.join(TABS_FILE))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Vec<Selection>>(&b).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| safe_id(&s.session_id))
+            .take(MAX_SESSIONS)
+            .map(|s| (s.session_id.clone(), s))
+            .collect();
         Self {
             state_dir,
             config_path,
             desktop_hidden,
-            inner: Arc::new(Mutex::new(Inner::default())),
+            inner: Arc::new(Mutex::new(Inner {
+                dormant,
+                ..Inner::default()
+            })),
+        }
+    }
+
+    fn history_path(&self, id: &str) -> PathBuf {
+        self.state_dir.join(HISTORY_DIR).join(format!("{id}.log"))
+    }
+
+    /// Saves which tabs exist so the next start can bring them back.
+    fn persist(&self, inner: &Inner) {
+        let mut all: BTreeMap<&String, &Selection> = inner.dormant.iter().collect();
+        for (id, t) in &inner.tabs {
+            all.insert(id, &t.selection);
+        }
+        let list: Vec<&Selection> = all.into_values().collect();
+        if let Ok(json) = serde_json::to_vec(&list) {
+            let path = self.state_dir.join(TABS_FILE);
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
         }
     }
 
@@ -678,7 +800,19 @@ pub fn terminal_snapshot(
             .map(|t| Tab {
                 selection: t.selection.clone(),
                 running: t.exit_code.is_none(),
+                restored: false,
             })
+            .chain(
+                inner
+                    .dormant
+                    .values()
+                    .filter(|s| !inner.tabs.contains_key(&s.session_id))
+                    .map(|s| Tab {
+                        selection: s.clone(),
+                        running: false,
+                        restored: true,
+                    }),
+            )
             .collect(),
     })
 }
@@ -806,11 +940,15 @@ fn start_terminal(
     command.args(args);
     command.cwd(&selection.cwd);
     command.env("TERM", "xterm-256color");
-    let terminal = Terminal::spawn(selection.clone(), command, cols, rows).map_err(error)?;
+    let history = safe_id(&session_id).then(|| host.history_path(&session_id));
+    let terminal =
+        Terminal::spawn(selection.clone(), command, cols, rows, history).map_err(error)?;
+    inner.dormant.remove(&session_id);
     if let Some(old) = inner.tabs.insert(session_id, terminal) {
         thread::spawn(move || drop(old));
     }
     inner.pending = None;
+    host.persist(&inner);
     let mark = launch.map(|(kind, key, id, uuid)| match kind {
         SelectionKind::Jira => {
             ted::workspace::mark_handoff_launched(&host.state_dir, &key, &id, &uuid)
@@ -828,6 +966,44 @@ fn start_terminal(
         started: true,
         selection,
     })
+}
+
+/// Saved output of a tab (newest part), for showing it again after a restart.
+#[tauri::command]
+pub fn terminal_history(
+    window: Webview,
+    host: State<'_, TerminalHost>,
+    session_id: String,
+) -> Result<Vec<u8>, String> {
+    ensure_window(&window)?;
+    if !safe_id(&session_id) {
+        return Err("Geçersiz oturum".into());
+    }
+    Ok(read_history(
+        &host.history_path(&session_id),
+        HISTORY_KEEP as usize,
+    ))
+}
+
+/// Re-selects a restored tab through the authoritative record (never from the
+/// saved file), so the normal start button can resume it.
+#[tauri::command]
+pub fn terminal_resume(
+    window: Webview,
+    host: State<'_, TerminalHost>,
+    session_id: String,
+) -> Result<(), String> {
+    ensure_window(&window)?;
+    let saved = lock(&host)?
+        .dormant
+        .get(&session_id)
+        .cloned()
+        .ok_or("Kayıtlı terminal bulunamadı")?;
+    let result = match saved.kind {
+        SelectionKind::Jira => host.select(&saved.key, &saved.id),
+        SelectionKind::Review => host.select_review(&saved.id),
+    };
+    result.map_err(error)
 }
 
 #[tauri::command]
@@ -890,7 +1066,16 @@ pub fn terminal_close(
     session_id: String,
 ) -> Result<(), String> {
     ensure_window(&window)?;
-    let terminal = lock(&host)?.tabs.remove(&session_id);
+    let terminal = {
+        let mut inner = lock(&host)?;
+        let terminal = inner.tabs.remove(&session_id);
+        inner.dormant.remove(&session_id);
+        host.persist(&inner);
+        terminal
+    };
+    if safe_id(&session_id) {
+        let _ = std::fs::remove_file(host.history_path(&session_id));
+    }
     // The PTY's handles are released outside the state lock and UI thread.
     thread::spawn(move || drop(terminal));
     Ok(())
@@ -973,6 +1158,42 @@ mod tests {
     }
 
     #[test]
+    fn history_is_trimmed_and_tabs_survive_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HISTORY_DIR).join("abc-1.log");
+        let mut h = History::open(path.clone());
+        let chunk = vec![b'a'; 1024 * 1024];
+        for _ in 0..8 {
+            h.write(&chunk);
+        }
+        h.write(b"END");
+        let tail = read_history(&path, HISTORY_KEEP as usize);
+        assert!(tail.ends_with(b"END"));
+        assert!(std::fs::metadata(&path).unwrap().len() <= HISTORY_MAX);
+        assert!(!safe_id("../x") && safe_id("abc-1"));
+
+        let selection = Selection {
+            kind: SelectionKind::Jira,
+            key: "DEMO-1".into(),
+            id: "s1".into(),
+            session_id: "abc-1".into(),
+            program: "claude".into(),
+            cwd: dir.path().into(),
+            new_session: false,
+            initial_prompt: None,
+            review_prompt: None,
+        };
+        let json = serde_json::to_vec(&vec![selection]).unwrap();
+        std::fs::write(dir.path().join(TABS_FILE), json).unwrap();
+        let host = TerminalHost::new(
+            dir.path().into(),
+            dir.path().join("c.toml"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(host.inner.lock().unwrap().dormant.contains_key("abc-1"));
+    }
+
+    #[test]
     fn actual_pty_output_and_exit() {
         let cwd = tempfile::tempdir().unwrap();
         let selection = Selection {
@@ -1004,7 +1225,7 @@ mod tests {
             ]);
         }
         cmd.cwd(cwd.path());
-        let mut t = Terminal::spawn(selection, cmd, 80, 24).unwrap();
+        let mut t = Terminal::spawn(selection, cmd, 80, 24, None).unwrap();
         let mut bytes = Vec::new();
         let mut sent = false;
         let mut cursor_reports = 0;

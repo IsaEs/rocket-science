@@ -11,6 +11,8 @@ fn main() {
             "terminal_snapshot",
             "terminal_start",
             "terminal_read",
+            "terminal_history",
+            "terminal_resume",
             "terminal_write",
             "terminal_resize",
             "terminal_close",
