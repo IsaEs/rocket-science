@@ -55,14 +55,27 @@ function show(id){
 }
 function resize(t){
   if(t.exited||starting||collapsed||window.innerHeight<=32)return;
-  invoke("terminal_resize",{sessionId:t.id,cols:t.term.cols,rows:t.term.rows}).catch(e=>message(e));
+  const cols=t.term.cols,rows=t.term.rows;
+  invoke("terminal_resize",{sessionId:t.id,cols,rows}).then(()=>{t.sent=cols+"x"+rows;}).catch(e=>message(e));
 }
+// The PTY and xterm must always agree on the size, otherwise cursor-up redraws
+// land on the wrong rows. Re-send whenever a skipped or failed resize left them apart.
+setInterval(()=>{const t=tabs.get(active);if(t&&!t.exited&&!starting&&!collapsed&&t.sent!==t.term.cols+"x"+t.term.rows)resize(t);},500);
+// xterm must know which ConPTY it talks to: Windows 10 ConPTY does not reflow
+// and needs xterm's wrapping heuristics, Windows 11 ConPTY reflows itself. A
+// wrong guess makes full-screen CLIs (prompt redraws) leave stale lines.
+let winBuild=19045; // Windows 10 (the older, safer assumption) until detected
+function windowsPty(){return /Windows/i.test(navigator.userAgent)?{backend:"conpty",buildNumber:winBuild}:{};}
+navigator.userAgentData?.getHighEntropyValues?.(["platformVersion"]).then(v=>{
+  winBuild=parseInt(String(v.platformVersion).split(".")[0],10)>=13?22621:19045;
+  for(const t of tabs.values())t.term.options.windowsPty=windowsPty();
+}).catch(()=>{});
 // Measure how many columns/rows the pane really fits, before the PTY exists,
 // so the process starts at the on-screen size instead of a guessed 100x30.
 function measureDims(){
   const pane=document.createElement("div");pane.className="pane";$("panes").append(pane);
   try{
-    const term=new Terminal({fontSize:13,fontFamily:"Consolas, Menlo, monospace",scrollback:0});
+    const term=new Terminal({fontSize:13,fontFamily:"Consolas, Menlo, monospace",scrollback:3000});
     const fit=new FitAddon.FitAddon();term.loadAddon(fit);term.open(pane);
     const d=fit.proposeDimensions();term.dispose();
     return d&&d.cols>=20&&d.rows>=5?d:null;
@@ -73,9 +86,7 @@ function addTab(selection){
   if(tabs.has(id))return tabs.get(id);
   const pane=document.createElement("div");pane.className="pane";pane.hidden=true;$("panes").append(pane);
   const button=document.createElement("button");button.textContent=selection.key+" · "+(selection.program==="copilot"?"Copilot":"Claude");button.setAttribute("aria-selected","false");button.title=selection.cwd;button.addEventListener("click",()=>show(id));$("tabs").append(button);
-  const term=new Terminal({cursorBlink:true,scrollback:3000,fontSize:13,fontFamily:"Consolas, Menlo, monospace",theme:terminalTheme(),minimumContrastRatio:4.5,allowProposedApi:false,
-    // ConPTY reflows lines itself; tell xterm so resizes do not leave duplicated prompt lines.
-    ...(/Windows/i.test(navigator.userAgent)?{windowsPty:{backend:"conpty",buildNumber:22621}}:{})});
+  const term=new Terminal({cursorBlink:true,scrollback:3000,fontSize:13,fontFamily:"Consolas, Menlo, monospace",theme:terminalTheme(),minimumContrastRatio:4.5,allowProposedApi:false,windowsPty:windowsPty()});
   const fit=new FitAddon.FitAddon();term.loadAddon(fit);term.open(pane);
   const t={id,selection,pane,button,term,fit,exited:false,send:Promise.resolve()};
   // Never interpret terminal output as HTML, never register a URL-opening handler.
@@ -167,7 +178,7 @@ $("start").addEventListener("click",async()=>{
     const t=addTab(result.selection);
     // The new xterm must match the PTY size before the first output is written.
     if(result.started&&(t.term.cols!==dims.cols||t.term.rows!==dims.rows))t.term.resize(dims.cols,dims.rows);
-    t.exited=false;
+    t.exited=false;t.sent=dims.cols+"x"+dims.rows;
     t.button.textContent=t.selection.key+" · "+provider;
     pending=null;
     $("pending").hidden=true;
