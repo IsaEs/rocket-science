@@ -702,7 +702,7 @@ fn deploy_tag_from_log(log: &str, key: &str, target: &str, repo: &str) -> Result
             "Jenkins logunda görev ({key}), repo ({repo}) ve ortam ({target}) ile eşleşen tek deploy tag’i bulunamadı: {} eşleşme; logda {seen} 'DeployMethods.deploy -->' satırı var{}",
             tags.len(),
             if seen == 0 {
-                " (ted yalnızca logun son 2000 satırını okur; satır daha önce kalmış olabilir)"
+                " (log biçimi farklı olabilir)"
             } else {
                 ""
             }
@@ -734,11 +734,18 @@ async fn read_jenkins_log(
         .read(ReadRequest::JenkinsLog {
             job: &job,
             build: number,
-            lines: 2000,
+            lines: 2_000_000,
         })
         .await
         .map_err(|e| anyhow::anyhow!("Jenkins build logu okunamadı: {e:#}"))?;
-    Ok(log["log"].as_str().unwrap_or_default().to_string())
+    // Keep only the deploy lines: the console can be huge and is not stored.
+    Ok(log["log"]
+        .as_str()
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains("DeployMethods.deploy -->"))
+        .collect::<Vec<_>>()
+        .join("\n"))
 }
 
 async fn resolve_tag(radar: &RadarBridge<'_>, repo: &str, tag: &str) -> Result<String> {
