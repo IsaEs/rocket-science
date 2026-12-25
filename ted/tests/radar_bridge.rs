@@ -1725,6 +1725,181 @@ action = { type = "policy", pr = "${steps.pr./pull_request}", diff = "${steps.di
     assert!(format!("{err:#}").contains("pr_gate"), "{err:#}");
 }
 
+fn finding() -> ted::workflow_agent::Findings {
+    ted::workflow_agent::Findings {
+        summary: "s".into(),
+        risk_level: "low".into(),
+        findings: vec![ted::workflow_agent::Finding {
+            file: "src/main/resources/application.yml".into(),
+            line: 2,
+            severity: "warn".into(),
+            comment: "Keep the limit in config.".into(),
+        }],
+        suggested_action: "comment_only".into(),
+        jira_reply_draft: None,
+    }
+}
+
+const LIVE_HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+
+#[tokio::test]
+async fn approval_sends_only_what_was_previewed_and_only_once() {
+    use ted::{approvals, prs::DraftStore};
+    let cwd = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let cfg = config();
+    let bridge = RadarBridge::new(&cfg, cwd.path());
+    let store = approvals::Store::new(state.path());
+    let wrote = || cwd.path().join("bb-write").exists();
+
+    // A newer PR commit than the one the drafts were written for: nothing is sent.
+    let old = store
+        .enqueue_pr_review(
+            "r1",
+            "DEMO",
+            "coupon-svc",
+            42,
+            &"a".repeat(40),
+            &finding(),
+            "draft",
+            None,
+        )
+        .unwrap();
+    let out = store.approve(&bridge, &old.id).await.unwrap();
+    assert_eq!(out.status, approvals::Status::Failed);
+    assert!(
+        out.error.as_deref().unwrap().contains("new commit"),
+        "{:?}",
+        out.error
+    );
+    assert!(!wrote(), "stale head must not write");
+    store.reject(&old.id).unwrap();
+
+    // The drafts are edited behind the card's back: refused before anything happens.
+    let a = store
+        .enqueue_pr_review(
+            "r2",
+            "DEMO",
+            "coupon-svc",
+            42,
+            LIVE_HEAD,
+            &finding(),
+            "draft",
+            None,
+        )
+        .unwrap();
+    let drafts = DraftStore::new(state.path());
+    let mut changed = drafts.load("DEMO", "coupon-svc", 42).unwrap();
+    changed.drafts[0].text = "Something else".into();
+    drafts.save("DEMO", "coupon-svc", 42, &changed).unwrap();
+    assert!(store.approve(&bridge, &a.id).await.is_err());
+    assert_eq!(
+        store.load(&a.id).unwrap().status,
+        approvals::Status::Pending
+    );
+    assert!(!wrote());
+
+    // Editing through the store makes a new preview; the old fingerprint no longer matches.
+    let seen = store.load(&a.id).unwrap().snapshot.unwrap();
+    let edited = store
+        .edit(
+            &a.id,
+            &approvals::Edit {
+                drafts: vec![approvals::DraftEdit {
+                    index: 0,
+                    text: Some("Final text".into()),
+                    delete: false,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_ne!(edited.snapshot.as_deref(), Some(seen.as_str()));
+    assert!(
+        store
+            .approve_checked(&bridge, &a.id, Some(&seen))
+            .await
+            .is_err()
+    );
+    assert!(!wrote());
+
+    // The previewed version goes out exactly once, even when two sends race.
+    let fresh = edited.snapshot.clone().unwrap();
+    let (x, y) = tokio::join!(
+        store.approve_checked(&bridge, &a.id, Some(&fresh)),
+        store.approve_checked(&bridge, &a.id, Some(&fresh)),
+    );
+    assert_eq!([x.is_ok(), y.is_ok()].iter().filter(|ok| **ok).count(), 1);
+    assert_eq!(store.load(&a.id).unwrap().status, approvals::Status::Sent);
+    let sent = std::fs::read_to_string(cwd.path().join("bb-write")).unwrap();
+    assert!(sent.contains("Final text"), "{sent}");
+    assert!(store.reject(&a.id).is_err());
+    assert!(store.edit(&a.id, &approvals::Edit::default()).is_err());
+}
+
+#[tokio::test]
+async fn a_waiting_run_with_a_review_draft_step_resumes_after_the_agent_answers() {
+    use ted::{
+        config::TedConfig,
+        workflow_run::{RunStatus, RunStore},
+        workflow_runner::Runner,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let wf_dir = tmp.path().join("workflows");
+    std::fs::create_dir_all(&wf_dir).unwrap();
+    std::fs::write(
+        wf_dir.join("twin.toml"),
+        r#"
+version = 1
+id = "twin"
+[[triggers]]
+type = "manual"
+name = "ui.review"
+[[steps]]
+id = "draft"
+action = { type = "review-draft", project = "${event.project}", repo = "${event.repo}", pr = "${event.pr}" }
+[[steps]]
+id = "analyze"
+needs = ["draft"]
+action = { type = "agent", prompt = "Review the PR.", output_schema = "pr_findings" }
+"#,
+    )
+    .unwrap();
+    let executable = toml::Value::String(fake_radar().to_string_lossy().into_owned());
+    let config = TedConfig::parse(&format!(
+        "version = 1\n[radar]\nexecutable = {executable}\n[workflows]\ndirectory = {:?}\nrunner = true\n",
+        wf_dir.display().to_string()
+    ))
+    .unwrap();
+    let state = tmp.path().join("state");
+    let runner = Runner {
+        config: &config,
+        state_dir: &state,
+        radar_cwd: tmp.path(),
+        launcher: None,
+    };
+    let input = serde_json::json!({"project": "DEMO", "repo": "coupon-svc", "pr": 42});
+    let first = runner
+        .fire("ui.review", &input, Some("twin"))
+        .await
+        .unwrap();
+    assert_eq!(first[0]["waiting_on"], "analyze", "{first:?}");
+    let runs = RunStore::new(&state);
+    let id = first[0]["run"].as_str().unwrap().to_owned();
+    assert_eq!(runs.load(&id).unwrap().status, RunStatus::Deciding);
+    std::fs::write(
+        runs.step_dir(&id, "analyze").unwrap().join("result.json"),
+        r#"{"summary":"ok","risk_level":"low","findings":[],"suggested_action":"none"}"#,
+    )
+    .unwrap();
+    // The daemon's next pass resumes it with the same review context; it must not stop at
+    // "review-draft needs a review task store".
+    let report = runner.tick(chrono::Local::now()).await;
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.resumed, 1);
+    assert_ne!(runs.load(&id).unwrap().status, RunStatus::Deciding);
+}
+
 #[tokio::test]
 async fn output_marks_a_wrongly_shaped_answer_as_error_not_success() {
     let cwd = tempfile::tempdir().unwrap();
