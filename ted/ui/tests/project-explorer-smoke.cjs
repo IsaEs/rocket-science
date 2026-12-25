@@ -61,6 +61,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   assert.equal(await page.evaluate(()=>Array.from(document.querySelectorAll("style")).some(style=>style.nonce==="fixture123")||document.adoptedStyleSheets.length>0),true,"CodeMirror uses CSP nonce");
   await editor.click();await page.keyboard.press("Control+End");await page.keyboard.type("// manual");
   await page.getByText("Kaydedilmemiş değişiklik",{exact:true}).waitFor();
+  if(process.env.TED_SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.TED_SCREENSHOT_DIR,"TED-Proje-Explorer.png")});
   await button("Günüm").click();await button("Proje").click();
   await editor.waitFor();assert.ok((await editor.innerText()).includes("// manual"),"draft preserved across navigation");
   await page.getByLabel("Worktree seç").selectOption(tree2);
