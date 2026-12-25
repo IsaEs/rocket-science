@@ -415,6 +415,13 @@ pub struct WorkflowConfig {
     /// With the runner: start the `[agent] command` in the folder of a waiting agent step.
     #[serde(default)]
     pub start_agent: bool,
+    /// Event sources the runner may poll. Others in a workflow file are ignored until listed here.
+    #[serde(default = "default_event_sources")]
+    pub event_sources: Vec<String>,
+}
+
+fn default_event_sources() -> Vec<String> {
+    vec!["bitbucket.pr.assigned_or_updated".to_string()]
 }
 
 /// Settings removed in earlier versions: still accepted (and ignored) so an old `ted.toml` keeps loading.

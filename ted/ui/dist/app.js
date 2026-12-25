@@ -34,9 +34,10 @@ const CONFIG_GUIDE = [
         fields: {
             directory: "Zorunlu, boş olamaz. Örn. workflows; iş akışı TOML dosyalarının dizini.",
             runner: "Varsayılan false. true ise daemon event/schedule tetikleyicilerini çalıştırır ve ajan sonucu gelen akışları devam ettirir. Dış sisteme yazmaz; yazılacaklar onay kuyruğuna düşer.",
+            event_sources: "Runner'ın yoklayabileceği olay kaynakları. Varsayılan [\"bitbucket.pr.assigned_or_updated\"]; jira.assigned ve graylog.error_spike için buraya eklemeniz gerekir.",
             start_agent: "Varsayılan false. true ve [agent] command tanımlıysa bekleyen ajan adımı için komutu arka planda başlatır (yazma yetkisiz bir komut kullanın).",
         },
-        example: `[workflows]\ndirectory = "workflows"\nrunner = false\nstart_agent = false`,
+        example: `[workflows]\ndirectory = "workflows"\nrunner = false\nstart_agent = false\nevent_sources = ["bitbucket.pr.assigned_or_updated"]`,
     },
     {
         id: "jira", title: "Jira · İşler ekranı",
@@ -5879,7 +5880,8 @@ async function renderApprovals() {
                 const out = h("p", { class: "muted small", role: "status" });
                 send.addEventListener("click", async () => {
                     const n = drafts.drafts.filter((d) => !d.published).length;
-                    if (!confirm(`${n} yorum Bitbucket'ta ${a.project}/${a.repo} #${a.pr} üzerine eklenecek. Devam edilsin mi?`))
+                    const what = a.kind === "jira_comment" ? `Jira'da ${a.issue} issue'suna yorum eklenecek.` : `${n} yorum Bitbucket'ta ${a.project}/${a.repo} #${a.pr} üzerine eklenecek.`;
+                    if (!confirm(`${what} Devam edilsin mi?`))
                         return;
                     send.disabled = reject.disabled = true;
                     try {
@@ -5902,7 +5904,7 @@ async function renderApprovals() {
                         send.disabled = reject.disabled = false;
                     }
                 });
-                return h("section", { class: "card" }, h("div", { class: "bar" }, h("strong", { textContent: `${a.project}/${a.repo} #${a.pr}` }), pill(statusText[a.status] ?? a.status, a.status === "failed" ? "bad" : a.status === "pending" ? "warn" : ""), pill(`risk: ${risk[a.risk_level] ?? a.risk_level}`), pill(`öneri: ${action[a.suggested_action] ?? a.suggested_action}`), h("span", { class: "grow" }), send, reject), h("p", { textContent: a.summary }), ...(held ? [h("p", { class: "warn", textContent: `Otomatik gönderilecek: ${new Date(a.send_at).toLocaleTimeString("tr-TR", { hour: "2-digit", minute: "2-digit" })}. Göndermek istemiyorsan önce İptal et.` })] : []), ...(a.error ? [h("p", { class: "error", textContent: a.error })] : []), ...drafts.drafts.map((d) => h("p", { class: d.published ? "muted small" : "small" }, pill(d.severity), ` ${d.path ? `${d.path}:${d.line}` : "PR geneli"} · ${d.text}${d.published ? " (gönderildi)" : ""}`)), ...(a.jira_reply_draft ? [h("p", { class: "muted small", textContent: `Jira yanıt taslağı (henüz gönderilmez): ${a.jira_reply_draft}` })] : []), out);
+                return h("section", { class: "card" }, h("div", { class: "bar" }, h("strong", { textContent: a.kind === "jira_comment" ? `Jira yorumu · ${a.issue}` : `${a.project}/${a.repo} #${a.pr}` }), pill(statusText[a.status] ?? a.status, a.status === "failed" ? "bad" : a.status === "pending" ? "warn" : ""), pill(`risk: ${risk[a.risk_level] ?? a.risk_level}`), pill(`öneri: ${action[a.suggested_action] ?? a.suggested_action}`), h("span", { class: "grow" }), send, reject), h("p", { textContent: a.summary }), ...(held ? [h("p", { class: "warn", textContent: `Otomatik gönderilecek: ${new Date(a.send_at).toLocaleTimeString("tr-TR", { hour: "2-digit", minute: "2-digit" })}. Göndermek istemiyorsan önce İptal et.` })] : []), ...(a.kind === "jira_comment" && a.text ? [h("p", { class: "small", textContent: a.text })] : []), ...(a.error ? [h("p", { class: "error", textContent: a.error })] : []), ...drafts.drafts.map((d) => h("p", { class: d.published ? "muted small" : "small" }, pill(d.severity), ` ${d.path ? `${d.path}:${d.line}` : "PR geneli"} · ${d.text}${d.published ? " (gönderildi)" : ""}`)), ...(a.jira_reply_draft ? [h("p", { class: "muted small", textContent: `Jira yanıt taslağı ayrı bir onay olarak kuyrukta: ${a.jira_reply_draft}` })] : []), out);
             }));
         }
         catch (e) {

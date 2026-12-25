@@ -100,6 +100,17 @@ pub struct Config {
     pub worktree: Worktree,
     #[serde(default)]
     pub update: Update,
+    #[serde(default)]
+    pub ted: TedLink,
+}
+
+/// Haber verilecek yerel ted (kapalı gelir).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TedLink {
+    /// ted'in durum klasöründeki `daemon.url` dosyası. Ayarlıysa bir servis beklenmedik
+    /// kapandığında ted'e `pist.service_crashed` tetiği gönderilir.
+    pub url_file: Option<PathBuf>,
 }
 
 /// Kendini güncelleme (`pist update` ve pencere açılışındaki otomatik kontrol).

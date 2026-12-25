@@ -158,8 +158,18 @@ Modlar:
 - `auto_safe`: ayrı bir mod değil; yalnızca yerel/salt okunur adımlar
   (okuma, `extract`, `policy`, `agent` hazırlığı) zaten onaysız çalışır.
 
-Henüz yok: pist tarafında tetik ucunu çağıran kod, `jira.assigned` ve
-`graylog.error_spike` kaynakları, `pr_policy`/`pr_gate` kurallarının `policy`
-adımına bağlanması (kurallar PR anlık görüntüsü ister; şimdilik `policy` kendi
-`if` kurallarını kullanır), Jira yorum taslağı onayı (`jira_reply_draft`
-şimdilik yalnızca kayıtta).
+Eklendi (ikinci tur):
+- `policy` adımı `pr = "${steps.pr./pull_request}"` (+ `diff`, `comments`) ile ted.toml'daki
+  `[pr_gate]` kurallarını kullanır (aynı ilk-eşleşen-kazanır kurallar). Çıktı
+  `skip | auto | review | blocked`.
+- Ajanın `jira_reply_draft`'ı `jira_issue = "${steps.issue./match}"` verilince ayrı bir
+  `jira_comment` onayı olur (Onaylar ekranında görünür, `radar jira comment` ile gider).
+- Olay kaynakları `jira.assigned` (trigger `query` = JQL) ve `graylog.error_spike`
+  (`query`, `threshold`, `range_seconds`, `environment`, `stream_id`). Varsayılan kapalı:
+  `[workflows] event_sources` listesine eklenmeden yoklanmaz.
+- pist: `pist.toml`'a `[ted] url_file = ".../daemon.url"` yazılırsa servis beklenmedik
+  kapanınca ted'e `pist.service_crashed` tetiği gider (yalnız 127.0.0.1, token ile).
+  Workflow tarafında `[[triggers]] type = "event" source = "pist.service_crashed"`.
+
+Henüz yok: `auto_with_undo` olmayan eylemler için başka mod, UI'dan manuel tetik düğmesi,
+`jira_reply_draft` için düzenleme ekranı (şimdilik onay dosyasındaki `text` alanı).

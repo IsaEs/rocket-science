@@ -192,6 +192,8 @@ pub enum WriteRequest<'a> {
         transition_id: &'a str,
         fields: Option<&'a Value>,
     },
+    /// Adds a comment to an issue (radar `jira comment`).
+    JiraComment { key: &'a str, text: &'a str },
     /// Creates a sub-task under `parent` (radar `jira create --parent`).
     JiraCreateSubtask {
         project: &'a str,
@@ -1025,6 +1027,17 @@ impl WriteRequest<'_> {
                 }
                 args.push((*key).into());
                 Ok(args)
+            }
+            Self::JiraComment { key, text } => {
+                if !valid_issue_key(key) || text.trim().is_empty() || text.len() > 30_000 {
+                    bail!("Invalid Jira comment");
+                }
+                Ok(vec![
+                    "jira".into(),
+                    "comment".into(),
+                    (*key).into(),
+                    format!("--text={}", text.trim()),
+                ])
             }
             Self::JiraCreateSubtask {
                 project,
