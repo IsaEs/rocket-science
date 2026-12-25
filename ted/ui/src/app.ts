@@ -3,6 +3,7 @@
 /// <reference path="workspace-shell.ts" />
 /// <reference path="trace-panel.ts" />
 /// <reference path="output-panel.ts" />
+/// <reference path="project-explorer.ts" />
 // TED local UI. Talks only to the loopback daemon; every API call carries the
 // session token the daemon printed at start-up.
 
@@ -535,6 +536,7 @@ function jiraTitleLink(label:string,key:string,url?:string|null):HTMLElement {
 }
 
 async function showDetail(panel: HTMLElement, task: MainTask, back?: MainTask): Promise<void> {
+  projectIssueKey=task.key;
   // What the list already knows is shown immediately; Jira's full detail fills in below.
   const backLink = back ? h("button", { type: "button", textContent: `← ${back.key}` }) : null;
   backLink?.addEventListener("click", () => {if(canLeaveIssue())void showDetail(panel, back as MainTask);});
@@ -594,7 +596,9 @@ async function showDetail(panel: HTMLElement, task: MainTask, back?: MainTask): 
     });
     tabs.append(button);buttons.push(button);
   });
-  const headerActions=h("div",{class:"issue-header-actions"},focus,focusMsg);
+  const project=h("button",{type:"button",class:"primary",textContent:"Projeyi aç"});
+  project.addEventListener("click",()=>{if(canLeaveIssue()){projectIssueKey=task.key;show("project",true);}});
+  const headerActions=h("div",{class:"issue-header-actions"},project,focus,focusMsg);
   panel.replaceChildren(h("div",{class:"issue-detail-head"},h("div",{},...head),headerActions),tabs,...sections.map(([,section])=>section));
   select(0);
   void drawWork(task.key,workBox,analysisBox,workSummary);
@@ -4109,27 +4113,29 @@ async function renderDay():Promise<void>{
 
 // Primary destinations are one click away; only service/settings tools have sub-navigation.
 const navGroups: Record<string,[string,string][]> = {
-  today: [], issues: [], prs: [], worklog: [], approvals: [], confluence: [], files: [],
+  today: [], issues: [], project: [], prs: [], worklog: [], approvals: [], confluence: [], files: [],
   services: [["deploy","Deploy"],["jenkins","Jenkins"],["compare","Karşılaştır"],["errors","Hata Takibi · Analiz"],["pods","Pod logları"]],
   config: [["config","Ayarlar"],["live","Canlı sürümler"],["agents","Eski çalışma kayıtları"]],
 };
 let activeScreen = "today";
+let projectIssueKey="";
+const projectExplorer=new ProjectExplorer(key=>{projectIssueKey=key;issueTabs.open(key);renderIssueTabs();});
 const issueTabs = new IssueTabHistory();
 const issueTabsElement = document.getElementById("issue-tabs")!;
 function canLeaveIssue(): boolean {
   return !root.querySelector(".analysis-workspace[data-dirty=true]") || confirm("Kaydedilmemiş analiz değişiklikleri var. Bu işten ayrılmak istiyor musun?");
 }
 function renderIssueTabs(): void {
-  issueTabsElement.hidden = activeScreen !== "issues" || !issueTabs.entries().length;
+  issueTabsElement.hidden = !["issues","project"].includes(activeScreen) || !issueTabs.entries().length;
   issueTabsElement.replaceChildren(...issueTabs.entries().map(key => {
     const selected = key === issueTabs.current();
     const open = h("button", {type:"button",textContent:key, ariaPressed:String(selected),title:key});
-    open.addEventListener("click",()=>openWorkspaceIssue(key));
+    open.addEventListener("click",()=>{if(activeScreen==="project"){projectIssueKey=key;issueTabs.open(key);show("project",true);}else openWorkspaceIssue(key);});
     const close = h("button",{type:"button",textContent:"×",ariaLabel:key+" sekmesini kapat"});
     close.addEventListener("click",()=>{
       if (selected && !canLeaveIssue()) return;
       issueTabs.close(key);
-      if (selected) { requestedIssue=issueTabs.current(); show("issues", true); }
+      if (selected) { if(activeScreen==="project"){projectIssueKey=issueTabs.current();show("project",true);}else{requestedIssue=issueTabs.current();show("issues", true);} }
       else renderIssueTabs();
     });
     return h("div",{class:"issue-tab"+(selected?" active":"")},open,close);
@@ -4138,7 +4144,9 @@ function renderIssueTabs(): void {
 function show(name: string, leaveConfirmed = false): void {
   if (name==="services") name="deploy";
   if (!leaveConfirmed && !canLeaveIssue()) { requestedIssue=""; return; }
+  if(activeScreen==="project")projectExplorer.dispose();
   activeScreen=name;
+  if(name==="project"&&projectIssueKey)issueTabs.open(projectIssueKey);
   const group = Object.keys(navGroups).find(k=>k===name||navGroups[k].some(([id])=>id===name))??"issues";
   document.querySelectorAll<HTMLButtonElement>("button.tab").forEach(b=>{
     const selected=b.dataset.view===group;
@@ -4152,7 +4160,7 @@ function show(name: string, leaveConfirmed = false): void {
   }));
   secondary.hidden=navGroups[group].length===0;
   renderIssueTabs();
-  const views: Record<string, () => Promise<void>> = { today:renderDay,deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, errors:renderAnalyzer, files: renderFiles, approvals: renderApprovals, confluence: renderConfluence, pods: renderPods, compare: renderCompare, prs: renderPrs, agents: renderAgents, config: renderConfig };
+  const views: Record<string, () => Promise<void>> = { project:async()=>projectExplorer.mount(view,projectIssueKey||issueTabs.current()), today:renderDay,deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, errors:renderAnalyzer, files: renderFiles, approvals: renderApprovals, confluence: renderConfluence, pods: renderPods, compare: renderCompare, prs: renderPrs, agents: renderAgents, config: renderConfig };
   view=h("div",{class:"screen-view"});
   root.replaceChildren(view);
   root.scrollTop=0;
@@ -4174,7 +4182,7 @@ function setupCommandPalette(): void {
   const query=document.getElementById("command-query") as HTMLInputElement;
   const results=document.getElementById("command-results")!;
   const commands: [string,()=>void][] = [
-    ["Günüm",()=>show("today")],["İşler",()=>show("issues")],["PR'lar",()=>show("prs")],
+    ["Günüm",()=>show("today")],["İşler",()=>show("issues")],["Proje / Explorer",()=>show("project")],["PR'lar",()=>show("prs")],
     ["Deploy / Servisler",()=>show("deploy")],["Jenkins",()=>show("jenkins")],
     ["Hata Takibi · Analiz",()=>show("errors")],["Pod logları",()=>show("pods")],
     ["Karşılaştır",()=>show("compare")],["Worklog",()=>show("worklog")],

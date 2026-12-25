@@ -1,0 +1,186 @@
+//! Synthetic loopback Explorer regression. No actual company repo, Jira or
+//! credentials. Exercises the authenticated dashboard entry point on Windows.
+use serde_json::{Value, json};
+use std::{path::Path, time::Duration};
+use ted::{
+    config::TedConfig,
+    daemon::{self, Options},
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+fn git(path: &Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+async fn http(port: u16, token: &str, origin: &str, url: &str, body: Option<Value>) -> String {
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let method = if body.is_some() { "POST" } else { "GET" };
+    let body = body.map(|v| v.to_string()).unwrap_or_default();
+    let request = format!(
+        "{method} {url} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nX-Ted-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut bytes = Vec::new();
+    tokio::time::timeout(Duration::from_secs(15), stream.read_to_end(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    String::from_utf8(bytes).unwrap()
+}
+fn parse(response: String) -> Value {
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_http_verifies_scope_origin_and_revision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("workspace");
+    let repo = root.join("repos/service");
+    let tree = root.join(".worktrees/DEMO-12/service");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(tree.parent().unwrap()).unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "user.name", "Fixture"]);
+    git(&repo, &["config", "user.email", "fixture@example.invalid"]);
+    git(&repo, &["config", "core.autocrlf", "false"]);
+    std::fs::write(repo.join("file.txt"), "fixture\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "fixture"]);
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            "feature/DEMO-12",
+            tree.to_str().unwrap(),
+        ],
+    );
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let state = tmp.path().join("state");
+    let cfg_path = tmp.path().join("ted.toml");
+    let config = format!(
+        "version=1\n[radar]\nexecutable='radar'\n[workflows]\ndirectory='workflows'\n[daemon]\nport={port}\nstate_dir='state'\n[worklog]\nnotify=false\nauto_send=false\nrun_at='23:59'\n[update]\nenabled=false\n[agent]\nsession_root={}\n",
+        serde_json::to_string(&root.to_string_lossy()).unwrap()
+    );
+    std::fs::write(&cfg_path, &config).unwrap();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let daemon = tokio::spawn(daemon::run_desktop(
+        Options {
+            config: TedConfig::parse(&config).unwrap(),
+            config_path: cfg_path,
+            radar_cwd: tmp.path().to_path_buf(),
+            state_dir: state,
+            open_browser: false,
+            keep_session: false,
+        },
+        ready_tx,
+        stop_rx,
+    ));
+    let url = tokio::task::spawn_blocking(move || ready_rx.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .unwrap();
+    let token = url.split_once("#token=").unwrap().1;
+    let origin = format!("http://127.0.0.1:{port}");
+    let page = http(port, token, &origin, "/", None).await;
+    let nonce = page
+        .split("name=\"ted-style-nonce\" content=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    assert_eq!(nonce.len(), 32);
+    assert!(page.contains(&format!("'nonce-{nonce}'")));
+    assert!(page.contains("script-src 'self'"));
+    let body = json!({"key":"DEMO-12","action":"list"});
+    assert!(
+        http(port, "bad", &origin, "/api/project", Some(body.clone()))
+            .await
+            .starts_with("HTTP/1.1 401")
+    );
+    assert!(
+        http(
+            port,
+            token,
+            "https://example.invalid",
+            "/api/project",
+            Some(body.clone())
+        )
+        .await
+        .starts_with("HTTP/1.1 403")
+    );
+    let list = parse(http(port, token, &origin, "/api/project", Some(body)).await);
+    assert_eq!(list["trees"].as_array().unwrap().len(), 1);
+    let id = list["trees"][0]["id"].as_str().unwrap();
+    let file = parse(
+        http(
+            port,
+            token,
+            &origin,
+            "/api/project",
+            Some(json!({"key":"DEMO-12","action":"read","tree":id,"path":"file.txt"})),
+        )
+        .await,
+    );
+    let save = json!({"key":"DEMO-12","action":"save","tree":id,"path":"file.txt","expected_revision":file["revision"],"content":"manual\n","confirmed":true});
+    assert!(
+        http(
+            port,
+            token,
+            &origin,
+            "/api/project",
+            Some(json!({"key":"DEMO-123","action":"read","tree":id,"path":"file.txt"}))
+        )
+        .await
+        .starts_with("HTTP/1.1 409")
+    );
+    assert!(
+        http(
+            port,
+            token,
+            &origin,
+            "/api/project",
+            Some(json!({"key":"DEMO-12","action":"read","tree":id,"path":"../outside"}))
+        )
+        .await
+        .starts_with("HTTP/1.1 409")
+    );
+    let saved = parse(http(port, token, &origin, "/api/project", Some(save.clone())).await);
+    assert_ne!(saved["revision"], file["revision"]);
+    assert!(
+        http(port, token, &origin, "/api/project", Some(save))
+            .await
+            .starts_with("HTTP/1.1 409")
+    );
+    assert_eq!(
+        std::fs::read_to_string(tree.join("file.txt")).unwrap(),
+        "manual\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("file.txt")).unwrap(),
+        "fixture\n"
+    );
+    let _ = stop_tx.send(());
+    tokio::time::timeout(Duration::from_secs(10), daemon)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}

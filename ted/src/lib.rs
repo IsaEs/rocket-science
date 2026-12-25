@@ -49,3 +49,5 @@ pub mod workflow_run;
 pub mod workflow_runner;
 pub mod worklog;
 pub mod workspace;
+
+pub mod project_workspace;

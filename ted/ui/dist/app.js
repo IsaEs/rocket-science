@@ -1023,11 +1023,527 @@ function createOutputPanel(panel, onClose) {
         timer = window.setInterval(() => void fetchOutput(), 1000);
     };
 }
+let projectEditorPromise = null;
+function loadProjectEditor() {
+    const host = window;
+    if (host.TedProjectEditor)
+        return Promise.resolve(host.TedProjectEditor);
+    if (!projectEditorPromise) {
+        projectEditorPromise = new Promise((resolve, reject) => {
+            const script = h("script", { src: "/project-editor.js", async: true });
+            script.addEventListener("load", () => host.TedProjectEditor ? resolve(host.TedProjectEditor) : reject(new Error("Editör açılamadı")), { once: true });
+            script.addEventListener("error", () => { script.remove(); reject(new Error("Editör yüklenemedi")); }, { once: true });
+            document.head.append(script);
+        }).catch(e => { projectEditorPromise = null; throw e; });
+    }
+    return projectEditorPromise;
+}
+function fileTrie(paths) {
+    const root = { dirs: new Map(), files: [] };
+    for (const path of paths) {
+        const parts = path.split("/");
+        parts.pop();
+        let node = root;
+        for (const part of parts) {
+            let child = node.dirs.get(part);
+            if (!child) {
+                child = { dirs: new Map(), files: [] };
+                node.dirs.set(part, child);
+            }
+            node = child;
+        }
+        node.files.push(path);
+    }
+    return root;
+}
+function changeLabel(change) {
+    if (change.status === "??")
+        return "Yeni";
+    if (change.status.includes("D"))
+        return "Silindi";
+    if (change.status.includes("R"))
+        return "Taşındı";
+    if (change.status.includes("A"))
+        return "Eklendi";
+    return "Değişti";
+}
+class ProjectExplorer {
+    constructor(onIssue) {
+        this.onIssue = onIssue;
+        this.target = null;
+        this.editor = null;
+        this.syncEditorState = null;
+        this.generation = 0;
+        this.editorEpoch = 0;
+        this.key = "";
+        this.selected = null;
+        this.inspection = null;
+        this.data = null;
+        this.mode = "files";
+        this.filter = "";
+        this.activeFile = "";
+        this.buffers = new Map();
+        this.selectedTrees = new Map();
+        this.lastFiles = new Map();
+        this.expanded = new Map();
+        this.header = h("div");
+        this.treePane = h("div");
+        this.editorPane = h("div");
+        this.tabs = h("div");
+        this.status = h("div");
+        this.identity = h("div");
+        this.editorAction = h("div");
+        window.addEventListener("beforeunload", e => {
+            if ([...this.buffers.values()].some(b => b.draft !== b.base)) {
+                e.preventDefault();
+                e.returnValue = "";
+            }
+        });
+    }
+    dispose() {
+        this.generation++;
+        this.editorEpoch++;
+        this.editor?.destroy();
+        this.editor = null;
+        this.syncEditorState = null;
+        this.target = null;
+    }
+    request(action, key = this.key) {
+        return api("/project", { method: "POST", body: JSON.stringify({ key, ...action }) });
+    }
+    valid(generation) { return generation === this.generation && Boolean(this.target?.isConnected); }
+    mount(target, key) {
+        this.dispose();
+        this.target = target;
+        this.key = key;
+        this.selected = null;
+        this.inspection = null;
+        this.data = null;
+        this.activeFile = "";
+        this.filter = "";
+        this.header = h("div", { class: "project-header" });
+        this.treePane = h("div", { class: "project-tree-pane" });
+        this.editorPane = h("div", { class: "project-editor-pane" });
+        this.tabs = h("div", { class: "project-file-tabs", ariaLabel: "Açık proje dosyaları" });
+        this.status = h("div", { class: "project-message", role: "status" });
+        this.identity = h("div", { class: "project-identity" });
+        this.editorAction = h("div", { class: "project-editor-action" });
+        const tabbar = h("div", { class: "project-editor-tabbar" }, this.tabs, this.editorAction);
+        const left = h("section", { class: "project-explorer" }, this.header, this.treePane);
+        const right = h("section", { class: "project-detail" }, tabbar, this.editorPane);
+        const split = adjustableSplit("project", "split", left, right, 0.24);
+        const tools = split.querySelector(".split-tools");
+        if (tools)
+            tabbar.append(tools);
+        target.replaceChildren(h("div", { class: "project-workbench" }, split, h("div", { class: "project-statusbar" }, this.identity, this.status)));
+        this.drawHeader();
+        this.drawTree();
+        this.renderEmpty();
+        if (key)
+            void this.loadTrees();
+    }
+    drawHeader() {
+        const pick = h("button", { type: "button", class: "project-icon", textContent: "+", ariaLabel: "Jira işi seç", title: "Jira işi seç" });
+        pick.addEventListener("click", () => {
+            const dialog = h("dialog", { class: "project-issue-dialog", ariaLabel: "Jira işi seç" });
+            const input = h("input", { type: "search", value: this.key, placeholder: "Jira anahtarı", ariaLabel: "Proje Jira anahtarı" });
+            const open = h("button", { type: "button", class: "primary", textContent: "İşi aç" });
+            const close = h("button", { type: "button", textContent: "İptal" });
+            const selectIssue = () => {
+                const key = input.value.trim().toUpperCase();
+                if (!/^[A-Z][A-Z0-9]*-\d+$/.test(key)) {
+                    this.message("Geçerli Jira anahtarı girin.", true);
+                    return;
+                }
+                dialog.close();
+                if (this.target) {
+                    this.onIssue(key);
+                    this.mount(this.target, key);
+                }
+            };
+            open.addEventListener("click", selectIssue);
+            close.addEventListener("click", () => dialog.close());
+            input.addEventListener("keydown", e => { if (e.key === "Enter")
+                selectIssue(); });
+            dialog.addEventListener("close", () => dialog.remove(), { once: true });
+            dialog.append(h("h3", { textContent: "Jira işi seç" }), h("div", { class: "bar" }, input, open, close));
+            document.body.append(dialog);
+            dialog.showModal();
+            input.focus();
+        });
+        const reload = h("button", { type: "button", class: "project-icon", textContent: "⟳", ariaLabel: "Yenile", title: "Worktree ve dosyaları yenile", disabled: !this.key });
+        reload.addEventListener("click", () => void this.loadTrees());
+        const editor = h("button", { type: "button", class: "project-editor-open", textContent: "↗ VS Code", ariaLabel: "VS Code'da aç", title: "Seçili worktree'yi VS Code'da aç", disabled: !this.selected });
+        editor.addEventListener("click", async () => {
+            const tree = this.selected;
+            if (!tree)
+                return;
+            try {
+                await this.request({ action: "open_editor", tree: tree.id }, tree.profile);
+                this.message("Doğrulanmış worktree VS Code'a gönderildi.");
+            }
+            catch (e) {
+                this.message(String(e), true);
+            }
+        });
+        this.editorAction.replaceChildren(editor);
+        this.header.replaceChildren(h("div", { class: "project-title" }, h("strong", { textContent: "EXPLORER" }), h("span", { class: "grow" }), pick, reload));
+        const select = h("select", { ariaLabel: "Worktree seç", disabled: !this.data?.trees.length }, h("option", { value: "", textContent: this.key ? "Worktree seç…" : "Jira işi seç…" }), ...(this.data?.trees ?? []).map(t => h("option", { value: t.id, textContent: t.service + " · " + t.profile })));
+        select.value = this.selected?.id ?? "";
+        select.addEventListener("change", () => {
+            const tree = this.data?.trees.find(t => t.id === select.value);
+            if (tree)
+                void this.selectTree(tree);
+        });
+        this.header.append(h("div", { class: "project-worktree" }, select));
+        this.drawIdentity();
+    }
+    drawIdentity() {
+        const dirty = [...this.buffers.values()].filter(b => b.draft !== b.base).length;
+        const active = this.selected ? this.buffers.get(this.bufferId(this.selected.id, this.activeFile)) : null;
+        this.identity.replaceChildren(...compact([
+            this.selected ? h("span", { title: this.selected.path, textContent: "⑂ " + this.selected.branch }) : h("span", { textContent: this.key || "İş seçilmedi" }),
+            this.selected ? h("code", { title: this.selected.head, textContent: this.selected.head.slice(0, 10) }) : null,
+            this.selected ? h("span", { class: "project-status-repo", title: this.selected.path, textContent: this.selected.service + " · " + this.selected.profile }) : null,
+            active ? h("span", { textContent: "UTF-8 · " + active.source.line_ending.toUpperCase() }) : null,
+            dirty ? h("span", { class: "project-status-dirty", textContent: "● " + dirty + " kaydedilmemiş" }) : null
+        ]));
+    }
+    message(text, error = false) {
+        this.status.textContent = text;
+        this.status.title = text;
+        this.status.classList.toggle("error", error);
+    }
+    async loadTrees() {
+        const gen = ++this.generation;
+        this.message("Worktree kayıtları doğrulanıyor…");
+        try {
+            const result = await this.request({ action: "list" });
+            if (!this.valid(gen))
+                return;
+            this.data = result;
+            const wanted = this.selected?.id ?? this.selectedTrees.get(this.key);
+            const tree = result.trees.find(t => t.id === wanted) ?? (result.trees.length === 1 ? result.trees[0] : null);
+            if (tree) {
+                await this.selectTree(tree);
+                return;
+            }
+            this.selected = null;
+            this.inspection = null;
+            this.editor?.destroy();
+            this.editor = null;
+            this.activeFile = "";
+            this.drawHeader();
+            this.drawTree();
+            this.renderEmpty();
+            this.message(!result.configured ? "Ayarlar → agent.session_root veya Pist workspace tanımlayın." : !result.trees.length ? "Bu iş için doğrulanmış worktree yok. Pist'te iş worktree'sini hazırlayın." : "Bir worktree seçin." + (result.skipped ? " Bazı kayıtlar doğrulanamadı." : ""));
+        }
+        catch (e) {
+            if (this.valid(gen))
+                this.message(String(e), true);
+        }
+    }
+    async selectTree(tree) {
+        const gen = ++this.generation;
+        this.editorEpoch++;
+        this.editor?.destroy();
+        this.editor = null;
+        this.selected = tree;
+        this.inspection = null;
+        this.activeFile = "";
+        this.filter = "";
+        this.selectedTrees.set(this.key, tree.id);
+        this.drawHeader();
+        this.drawTree();
+        this.drawTabs();
+        this.renderEmpty();
+        this.message("Dosya ve Git değişiklikleri okunuyor…");
+        try {
+            const result = await this.request({ action: "inspect", tree: tree.id }, tree.profile);
+            if (!this.valid(gen))
+                return;
+            this.selected = result.tree;
+            this.inspection = result;
+            this.drawHeader();
+            this.drawTree();
+            this.drawTabs();
+            this.message(result.truncated ? "Dosya listesi sınırlandı; aradığınız dosya görünmeyebilir." : "Git durumu yerel olarak okundu.");
+            const last = this.lastFiles.get(tree.id);
+            if (last && this.buffers.has(this.bufferId(tree.id, last)))
+                await this.openFile(last);
+        }
+        catch (e) {
+            if (this.valid(gen))
+                this.message(String(e), true);
+        }
+    }
+    drawTree() {
+        const data = this.inspection;
+        if (!data) {
+            this.treePane.replaceChildren(h("p", { class: "muted", textContent: "Worktree seçildiğinde Explorer ve değişiklikler burada görünür." }));
+            return;
+        }
+        const filter = h("input", { type: "search", value: this.filter, placeholder: "Dosya ara…", ariaLabel: "Proje dosyalarında ara" });
+        const files = h("button", { type: "button", class: "chip" + (this.mode === "files" ? " on" : ""), textContent: "Explorer" });
+        const changes = h("button", { type: "button", class: "chip" + (this.mode === "changes" ? " on" : ""), textContent: "Changes (" + data.changes.length + ")" });
+        const content = h("div", { class: "project-file-list" });
+        files.addEventListener("click", () => { this.mode = "files"; this.drawTree(); });
+        changes.addEventListener("click", () => { this.mode = "changes"; this.drawTree(); });
+        filter.addEventListener("input", () => { this.filter = filter.value; drawContent(); });
+        const byPath = new Map(data.changes.map(c => [c.path, c]));
+        const fileButton = (path, full = false) => {
+            const change = byPath.get(path);
+            const button = h("button", { type: "button", class: "project-file" + (path === this.activeFile ? " active" : ""), title: path,
+                ariaLabel: (this.mode === "changes" ? "Farkı aç: " : "Dosyayı aç: ") + path }, h("span", { class: "project-filename", textContent: full ? path : path.split("/").pop() ?? path }), change ? h("span", { class: "project-change", textContent: changeLabel(change), title: change.status }) : null);
+            button.addEventListener("click", () => { if (this.mode === "changes")
+                void this.openDiff(path);
+            else
+                void this.openFile(path); });
+            return button;
+        };
+        const expanded = this.expanded.get(data.tree.id) ?? new Set();
+        this.expanded.set(data.tree.id, expanded);
+        function drawNode(node, prefix = "") {
+            const dirs = [...node.dirs.entries()].sort(([a], [b]) => a.localeCompare(b)).slice(0, 500).map(([name, child]) => {
+                const path = prefix + name;
+                const details = h("details", { class: "project-folder", open: expanded.has(path) }, h("summary", { textContent: name }));
+                const drawChildren = () => { if (details.children.length === 1)
+                    details.append(h("div", { class: "project-folder-children" }, ...drawNode(child, path + "/"))); };
+                if (details.open)
+                    drawChildren();
+                details.addEventListener("toggle", () => { if (details.open) {
+                    expanded.add(path);
+                    drawChildren();
+                }
+                else
+                    expanded.delete(path); });
+                return details;
+            });
+            return [...dirs, ...node.files.sort((a, b) => a.localeCompare(b)).slice(0, 500).map(p => fileButton(p)), ...(node.dirs.size > 500 || node.files.length > 500 ? [h("p", { class: "muted pad", textContent: "Bu klasörde ilk 500 öğe; aramayla daraltın." })] : [])];
+        }
+        const trie = fileTrie(data.files);
+        const drawContent = () => {
+            const q = this.filter.trim().toLowerCase();
+            if (this.mode === "changes") {
+                const shown = data.changes.filter(c => !q || c.path.toLowerCase().includes(q));
+                content.replaceChildren(...shown.slice(0, 500).map(c => fileButton(c.path, true)), ...(!shown.length ? [h("p", { class: "muted pad", textContent: "Değişiklik yok." })] : []), ...(shown.length > 500 ? [h("p", { class: "muted pad", textContent: "İlk 500 değişiklik; filtreyle daraltın." })] : []));
+                return;
+            }
+            if (q) {
+                const shown = data.files.filter(p => p.toLowerCase().includes(q));
+                content.replaceChildren(...shown.slice(0, 250).map(p => fileButton(p, true)), ...(!shown.length ? [h("p", { class: "muted pad", textContent: "Dosya bulunamadı." })] : []), ...(shown.length > 250 ? [h("p", { class: "muted pad", textContent: "İlk 250 eşleşme; aramayı daraltın." })] : []));
+                return;
+            }
+            content.replaceChildren(...(data.files.length ? drawNode(trie) : [h("p", { class: "muted pad", textContent: "Git tarafından görünür dosya yok." })]));
+        };
+        this.treePane.replaceChildren(h("div", { class: "project-list-toolbar" }, files, changes), filter, content);
+        drawContent();
+    }
+    bufferId(tree, path) { return tree + "\u0000" + path; }
+    renderEmpty() {
+        this.syncEditorState = null;
+        this.editorPane.replaceChildren(h("div", { class: "project-empty" }, h("h3", { textContent: "Dosya veya değişiklik seçin" }), h("p", { class: "muted", textContent: "Yalnız seçili Jira işinin doğrulanmış Git worktree'si. Ana klon, Git metadata ve bağlantılı dosyalar düzenlenemez." })));
+    }
+    drawTabs() {
+        const tree = this.selected;
+        if (!tree) {
+            this.tabs.replaceChildren();
+            return;
+        }
+        this.tabs.replaceChildren(...[...this.buffers.values()].filter(b => b.tree === tree.id).map(b => {
+            const open = h("button", { type: "button", textContent: (b.path.split("/").pop() ?? b.path) + (b.draft !== b.base ? " ●" : ""), title: b.path, ariaLabel: "Dosya sekmesi: " + b.path, ariaPressed: String(b.path === this.activeFile) });
+            open.addEventListener("click", () => void this.openFile(b.path));
+            const close = h("button", { type: "button", textContent: "×", ariaLabel: "Dosyayı kapat: " + b.path });
+            close.addEventListener("click", () => {
+                if (b.busy)
+                    return;
+                if (b.draft !== b.base && !confirm("Bu dosyanın kaydedilmemiş değişiklikleri bırakılacak. Kapatılsın mı?"))
+                    return;
+                this.buffers.delete(this.bufferId(b.tree, b.path));
+                if (b.path === this.activeFile) {
+                    this.editorEpoch++;
+                    this.editor?.destroy();
+                    this.editor = null;
+                    this.activeFile = "";
+                    this.renderEmpty();
+                }
+                this.drawTabs();
+                this.drawHeader();
+            });
+            return h("div", { class: "project-file-tab" + (b.path === this.activeFile ? " active" : "") }, open, close);
+        }));
+    }
+    async openFile(path, force = false) {
+        const tree = this.selected;
+        if (!tree)
+            return;
+        const id = this.bufferId(tree.id, path);
+        let buffer = this.buffers.get(id);
+        if (force && buffer?.draft !== buffer?.base && !confirm("Kaydedilmemiş değişiklikler bırakılacak. Diskten yeniden oku?"))
+            return;
+        if (!buffer && this.buffers.size >= 8) {
+            this.message("En fazla 8 dosya sekmesi. Önce bir sekmeyi kapatın.", true);
+            return;
+        }
+        const gen = this.generation;
+        const epoch = ++this.editorEpoch;
+        try {
+            if (!buffer || force) {
+                this.message("Dosya okunuyor…");
+                const source = await this.request({ action: "read", tree: tree.id, path }, tree.profile);
+                if (!this.valid(gen) || epoch !== this.editorEpoch)
+                    return;
+                const base = source.text.replace(/\r\n/g, "\n");
+                buffer = { key: tree.profile, tree: tree.id, path, source, base, draft: base, busy: false };
+                this.buffers.set(id, buffer);
+            }
+            if (!this.valid(gen) || epoch !== this.editorEpoch)
+                return;
+            this.lastFiles.set(tree.id, path);
+            this.activeFile = path;
+            this.drawTabs();
+            this.drawIdentity();
+            this.editor?.destroy();
+            this.editor = null;
+            this.renderEditor(buffer, gen, epoch);
+        }
+        catch (e) {
+            if (this.valid(gen) && epoch === this.editorEpoch)
+                this.message(String(e), true);
+        }
+    }
+    renderEditor(buffer, gen, epoch) {
+        const save = h("button", { type: "button", class: "primary", textContent: "Kaydet", disabled: !buffer.source.editable || buffer.draft === buffer.base || buffer.busy });
+        const reload = h("button", { type: "button", textContent: "Diskten yenile" });
+        const state = h("span", { class: "muted small", textContent: buffer.source.editable ? buffer.draft !== buffer.base ? "Kaydedilmemiş değişiklik" : "Diskteki revizyon" : "Salt okunur dosya" });
+        const host = h("div", { class: "project-editor-host" }, h("p", { class: "muted pad", textContent: "Editör yükleniyor…" }));
+        const update = () => {
+            save.disabled = !buffer.source.editable || buffer.draft === buffer.base || buffer.busy;
+            state.textContent = buffer.busy ? "Kaydediliyor…" : !buffer.source.editable ? "Salt okunur dosya" : buffer.draft === buffer.base ? "Diskteki revizyon" : "Kaydedilmemiş değişiklik";
+        };
+        this.syncEditorState = update;
+        const doSave = () => void this.saveBuffer(buffer, update);
+        save.addEventListener("click", doSave);
+        reload.addEventListener("click", () => { if (!buffer.busy)
+            void this.openFile(buffer.path, true); });
+        this.editorPane.replaceChildren(h("div", { class: "bar project-editor-header" }, h("strong", { class: "mono", textContent: buffer.path }), state, h("span", { class: "grow" }), reload, save), host);
+        save.title = "Yalnız disk dosyasını kaydet; commit/push yok. Aynı dosyayı ajan düzenliyorsa önce durdurun.";
+        this.message("");
+        void loadProjectEditor().then(module => {
+            if (!this.valid(gen) || epoch !== this.editorEpoch)
+                return;
+            host.replaceChildren();
+            this.editor = module.mount(host, { path: buffer.path, text: buffer.draft, readOnly: !buffer.source.editable, nonce: document.querySelector('meta[name="ted-style-nonce"]')?.content ?? "",
+                onChange: text => {
+                    const wasDirty = buffer.draft !== buffer.base;
+                    buffer.draft = text;
+                    update();
+                    if (wasDirty !== (buffer.draft !== buffer.base)) {
+                        this.drawTabs();
+                        this.drawHeader();
+                    }
+                }, onSave: doSave });
+        }).catch(e => {
+            if (!this.valid(gen) || epoch !== this.editorEpoch)
+                return;
+            // A native textarea is a bounded, safe fallback if the lazy bundle fails.
+            const fallback = h("textarea", { value: buffer.draft, readOnly: !buffer.source.editable, ariaLabel: "Dosya editörü", class: "project-fallback" });
+            fallback.addEventListener("input", () => { buffer.draft = fallback.value; update(); this.drawTabs(); });
+            host.replaceChildren(fallback);
+            this.message(String(e) + "; temel metin editörü kullanılıyor.", true);
+        });
+    }
+    async saveBuffer(buffer, update) {
+        if (buffer.busy || !buffer.source.editable || buffer.draft === buffer.base)
+            return;
+        if (!confirm(buffer.path + " dosyasını yalnız " + buffer.key + " worktree'sinde kaydet? Git commit/push yapılmaz."))
+            return;
+        const generation = this.generation;
+        const sent = buffer.draft;
+        buffer.busy = true;
+        update();
+        try {
+            const result = await this.request({ action: "save", tree: buffer.tree, path: buffer.path, expected_revision: buffer.source.revision, content: sent, confirmed: true }, buffer.key);
+            buffer.source = result;
+            buffer.base = result.text.replace(/\r\n/g, "\n");
+            if (buffer.draft === sent)
+                buffer.draft = buffer.base;
+            if (this.valid(generation)) {
+                this.message("Dosya kaydedildi. Commit veya push yapılmadı.");
+                this.drawTabs();
+                this.drawHeader();
+                const tree = this.selected;
+                if (tree?.id === buffer.tree) {
+                    try {
+                        const inspected = await this.request({ action: "inspect", tree: tree.id }, tree.profile);
+                        if (this.valid(generation) && this.selected?.id === tree.id) {
+                            this.inspection = inspected;
+                            this.selected = inspected.tree;
+                            this.drawTree();
+                        }
+                    }
+                    catch { /* save already succeeded; manual refresh remains available */ }
+                }
+            }
+        }
+        catch (e) {
+            if (this.valid(generation))
+                this.message(String(e) + " · Yerel düzenlemen bellekte korunuyor.", true);
+        }
+        finally {
+            buffer.busy = false;
+            update();
+            if (this.target?.isConnected) {
+                if (this.selected?.id === buffer.tree && this.activeFile === buffer.path)
+                    this.syncEditorState?.();
+                this.drawHeader();
+                this.drawTabs();
+            }
+        }
+    }
+    async openDiff(path) {
+        const tree = this.selected;
+        if (!tree)
+            return;
+        const gen = this.generation;
+        const epoch = ++this.editorEpoch;
+        this.message("Git farkı okunuyor…");
+        try {
+            const diff = await this.request({ action: "diff", tree: tree.id, path }, tree.profile);
+            if (!this.valid(gen) || epoch !== this.editorEpoch)
+                return;
+            this.editor?.destroy();
+            this.editor = null;
+            this.syncEditorState = null;
+            this.activeFile = "";
+            this.drawTabs();
+            this.drawIdentity();
+            const open = h("button", { type: "button", textContent: "Dosyayı aç", disabled: this.inspection?.changes.some(c => c.path === path && c.status.includes("D")) ?? false });
+            open.addEventListener("click", () => void this.openFile(path));
+            // Plain text nodes, never HTML from repository data. Git diff is bounded.
+            const pre = h("pre", { class: "project-diff", ariaLabel: "Git diff" });
+            const lines = diff.text.split("\n");
+            for (const line of lines.slice(0, 6000)) {
+                const kind = line.startsWith("+") && !line.startsWith("+++") ? " added" : line.startsWith("-") && !line.startsWith("---") ? " removed" : line.startsWith("@@") ? " hunk" : "";
+                pre.append(h("div", { class: "project-diff-line" + kind, textContent: line || " " }));
+            }
+            if (lines.length > 6000)
+                pre.append(h("p", { class: "muted", textContent: "İlk 6000 satır gösteriliyor. Tam fark için VS Code'u açın." }));
+            this.editorPane.replaceChildren(h("div", { class: "bar project-editor-header" }, h("b", { class: "mono", textContent: path }), pill(diff.kind === "untracked" ? "Yeni dosya" : "HEAD → çalışma ağacı"), h("span", { class: "grow" }), open), pre);
+            this.message("");
+        }
+        catch (e) {
+            if (this.valid(gen) && epoch === this.editorEpoch)
+                this.message(String(e), true);
+        }
+    }
+}
 /// <reference path="config-guide.ts" />
 /// <reference path="split-layout.ts" />
 /// <reference path="workspace-shell.ts" />
 /// <reference path="trace-panel.ts" />
 /// <reference path="output-panel.ts" />
+/// <reference path="project-explorer.ts" />
 // TED local UI. Talks only to the loopback daemon; every API call carries the
 // session token the daemon printed at start-up.
 class ApiError extends Error {
@@ -1432,6 +1948,7 @@ function jiraTitleLink(label, key, url) {
     return h("span", { textContent: label });
 }
 async function showDetail(panel, task, back) {
+    projectIssueKey = task.key;
     // What the list already knows is shown immediately; Jira's full detail fills in below.
     const backLink = back ? h("button", { type: "button", textContent: `← ${back.key}` }) : null;
     backLink?.addEventListener("click", () => { if (canLeaveIssue())
@@ -1507,7 +2024,12 @@ async function showDetail(panel, task, back) {
         tabs.append(button);
         buttons.push(button);
     });
-    const headerActions = h("div", { class: "issue-header-actions" }, focus, focusMsg);
+    const project = h("button", { type: "button", class: "primary", textContent: "Projeyi aç" });
+    project.addEventListener("click", () => { if (canLeaveIssue()) {
+        projectIssueKey = task.key;
+        show("project", true);
+    } });
+    const headerActions = h("div", { class: "issue-header-actions" }, project, focus, focusMsg);
     panel.replaceChildren(h("div", { class: "issue-detail-head" }, h("div", {}, ...head), headerActions), tabs, ...sections.map(([, section]) => section));
     select(0);
     void drawWork(task.key, workBox, analysisBox, workSummary);
@@ -4674,30 +5196,44 @@ async function renderDay() {
 }
 // Primary destinations are one click away; only service/settings tools have sub-navigation.
 const navGroups = {
-    today: [], issues: [], prs: [], worklog: [], approvals: [], confluence: [], files: [],
+    today: [], issues: [], project: [], prs: [], worklog: [], approvals: [], confluence: [], files: [],
     services: [["deploy", "Deploy"], ["jenkins", "Jenkins"], ["compare", "Karşılaştır"], ["errors", "Hata Takibi · Analiz"], ["pods", "Pod logları"]],
     config: [["config", "Ayarlar"], ["live", "Canlı sürümler"], ["agents", "Eski çalışma kayıtları"]],
 };
 let activeScreen = "today";
+let projectIssueKey = "";
+const projectExplorer = new ProjectExplorer(key => { projectIssueKey = key; issueTabs.open(key); renderIssueTabs(); });
 const issueTabs = new IssueTabHistory();
 const issueTabsElement = document.getElementById("issue-tabs");
 function canLeaveIssue() {
     return !root.querySelector(".analysis-workspace[data-dirty=true]") || confirm("Kaydedilmemiş analiz değişiklikleri var. Bu işten ayrılmak istiyor musun?");
 }
 function renderIssueTabs() {
-    issueTabsElement.hidden = activeScreen !== "issues" || !issueTabs.entries().length;
+    issueTabsElement.hidden = !["issues", "project"].includes(activeScreen) || !issueTabs.entries().length;
     issueTabsElement.replaceChildren(...issueTabs.entries().map(key => {
         const selected = key === issueTabs.current();
         const open = h("button", { type: "button", textContent: key, ariaPressed: String(selected), title: key });
-        open.addEventListener("click", () => openWorkspaceIssue(key));
+        open.addEventListener("click", () => { if (activeScreen === "project") {
+            projectIssueKey = key;
+            issueTabs.open(key);
+            show("project", true);
+        }
+        else
+            openWorkspaceIssue(key); });
         const close = h("button", { type: "button", textContent: "×", ariaLabel: key + " sekmesini kapat" });
         close.addEventListener("click", () => {
             if (selected && !canLeaveIssue())
                 return;
             issueTabs.close(key);
             if (selected) {
-                requestedIssue = issueTabs.current();
-                show("issues", true);
+                if (activeScreen === "project") {
+                    projectIssueKey = issueTabs.current();
+                    show("project", true);
+                }
+                else {
+                    requestedIssue = issueTabs.current();
+                    show("issues", true);
+                }
             }
             else
                 renderIssueTabs();
@@ -4712,7 +5248,11 @@ function show(name, leaveConfirmed = false) {
         requestedIssue = "";
         return;
     }
+    if (activeScreen === "project")
+        projectExplorer.dispose();
     activeScreen = name;
+    if (name === "project" && projectIssueKey)
+        issueTabs.open(projectIssueKey);
     const group = Object.keys(navGroups).find(k => k === name || navGroups[k].some(([id]) => id === name)) ?? "issues";
     document.querySelectorAll("button.tab").forEach(b => {
         const selected = b.dataset.view === group;
@@ -4730,7 +5270,7 @@ function show(name, leaveConfirmed = false) {
     }));
     secondary.hidden = navGroups[group].length === 0;
     renderIssueTabs();
-    const views = { today: renderDay, deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, errors: renderAnalyzer, files: renderFiles, approvals: renderApprovals, confluence: renderConfluence, pods: renderPods, compare: renderCompare, prs: renderPrs, agents: renderAgents, config: renderConfig };
+    const views = { project: async () => projectExplorer.mount(view, projectIssueKey || issueTabs.current()), today: renderDay, deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, errors: renderAnalyzer, files: renderFiles, approvals: renderApprovals, confluence: renderConfluence, pods: renderPods, compare: renderCompare, prs: renderPrs, agents: renderAgents, config: renderConfig };
     view = h("div", { class: "screen-view" });
     root.replaceChildren(view);
     root.scrollTop = 0;
@@ -4753,7 +5293,7 @@ function setupCommandPalette() {
     const query = document.getElementById("command-query");
     const results = document.getElementById("command-results");
     const commands = [
-        ["Günüm", () => show("today")], ["İşler", () => show("issues")], ["PR'lar", () => show("prs")],
+        ["Günüm", () => show("today")], ["İşler", () => show("issues")], ["Proje / Explorer", () => show("project")], ["PR'lar", () => show("prs")],
         ["Deploy / Servisler", () => show("deploy")], ["Jenkins", () => show("jenkins")],
         ["Hata Takibi · Analiz", () => show("errors")], ["Pod logları", () => show("pods")],
         ["Karşılaştır", () => show("compare")], ["Worklog", () => show("worklog")],

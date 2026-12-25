@@ -30,6 +30,7 @@ use tokio::sync::Mutex;
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const APP_JS: &str = include_str!("../ui/dist/app.js");
+const PROJECT_EDITOR_JS: &str = include_str!("../ui/dist/project-editor.js");
 const STYLE_CSS: &str = include_str!("../ui/style.css");
 
 /// How often the scheduler wakes up, and how long it waits after a failed prepare.
@@ -580,6 +581,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/issues", get(list_issues))
         .route("/morning", get(morning_status))
         .route("/workspace", post(workspace_action))
+        .route("/project", post(project_action))
         .route("/issues/{key}", get(issue_detail))
         .route("/issues/{key}/dev", get(issue_dev))
         .route("/work/{key}", get(get_work))
@@ -714,13 +716,14 @@ pub fn router(app: Arc<App>) -> Router {
             require_token,
         ));
     Router::new()
-        .route(
-            "/",
-            get(|| async { static_file("text/html; charset=utf-8", INDEX_HTML) }),
-        )
+        .route("/", get(index_page))
         .route(
             "/app.js",
             get(|| async { static_file("text/javascript; charset=utf-8", APP_JS) }),
+        )
+        .route(
+            "/project-editor.js",
+            get(|| async { static_file("text/javascript; charset=utf-8", PROJECT_EDITOR_JS) }),
         )
         .route(
             "/style.css",
@@ -732,6 +735,33 @@ pub fn router(app: Arc<App>) -> Router {
             loopback_only,
         ))
         .with_state(app)
+}
+
+/// CodeMirror mounts styles lazily. A fresh page nonce permits only those
+/// styles; the script, connect and frame policy stays unchanged.
+async fn index_page() -> Response {
+    let mut bytes = [0u8; 16];
+    if getrandom::fill(&mut bytes).is_err() {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "UI nonce üretilemedi");
+    }
+    let nonce = format!("{:032x}", u128::from_le_bytes(bytes));
+    let body = INDEX_HTML.replace(
+        "</head>",
+        &format!("<meta name=\"ted-style-nonce\" content=\"{nonce}\">\n</head>"),
+    );
+    let policy = format!(
+        "default-src 'self'; script-src 'self'; style-src 'self' 'nonce-{nonce}'; connect-src 'self'; frame-ancestors 'none'"
+    );
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        [(header::CONTENT_SECURITY_POLICY, policy)],
+        body,
+    )
+        .into_response()
 }
 
 fn static_file(content_type: &'static str, body: &'static str) -> Response {
@@ -1833,6 +1863,63 @@ async fn save_compare_exclusions(
     match app.compare_store.save_exclusions(list) {
         Ok(list) => Json(list).into_response(),
         Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
+async fn project_action(
+    State(app): State<Arc<App>>,
+    Json(req): Json<crate::project_workspace::Request>,
+) -> Response {
+    use crate::project_workspace::{self, Action};
+    if !crate::radar_bridge::valid_issue_key(&req.key) || req.key.len() > 80 {
+        return error(StatusCode::BAD_REQUEST, "Geçersiz Jira anahtarı");
+    }
+    let mut children = Vec::new();
+    if let Some(detail) = app.cache.peek_fresh(&format!("issue:{}", req.key))
+        && let Some(rows) = detail["subtasks"].as_array()
+    {
+        children.extend(
+            rows.iter()
+                .filter_map(|r| r["key"].as_str().map(str::to_owned)),
+        );
+    }
+    if let Some(list) = app.cache.peek_fresh("issues")
+        && let Some(rows) = list["tasks"].as_array()
+    {
+        for task in rows.iter().filter(|t| t["key"].as_str() == Some(&req.key)) {
+            if let Some(items) = task["children"].as_array() {
+                children.extend(
+                    items
+                        .iter()
+                        .filter_map(|r| r["key"].as_str().map(str::to_owned)),
+                );
+            }
+        }
+    }
+    let result = blocking(&app, {
+        let key = req.key.clone();
+        move |app| {
+            Ok((
+                project_workspace::configured_roots(&app.config.agent.session_root),
+                project_workspace::profiles(&app.work_store, &key, &children)?,
+            ))
+        }
+    })
+    .await;
+    let (roots, profiles) = match result {
+        Ok(v) => v,
+        Err(e) => return error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+    };
+    // Serialize explicit saves within TED; other processes are guarded by
+    // a fresh content/identity/branch revision check, never by a Git reset.
+    let _guard = if matches!(&req.action, Action::Save { .. }) {
+        Some(app.git_lock.lock().await)
+    } else {
+        None
+    };
+    match project_workspace::execute(&app.state_dir, roots, profiles, req.action).await {
+        Ok(value) => Json(value).into_response(),
+        Err(e) => error(StatusCode::CONFLICT, &format!("{e:#}")),
     }
 }
 

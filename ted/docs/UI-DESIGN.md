@@ -30,3 +30,42 @@ PTY capability. Do not grant terminal IPC to the dashboard.
   changes. Test the embedded production bundle in Chromium with synthetic
   fixtures; native terminal behavior in isolated Windows/WebView2 CI. Verify
   narrow and wide windows, keyboard and state preservation.
+
+## Project Explorer
+
+Select a Jira issue and open **Proje**. TED reads the configured `agent.session_root`
+when it contains `.worktrees`; otherwise it uses the standard PIST workspace
+(`PIST_HOME/pist.toml`, or `~/.pist/pist.toml`). Only conventional
+`.worktrees/<exact Jira key>/<service>` directories with a Git-linked worktree
+record and a branch containing that exact issue key are eligible. For a story,
+existing local package subtask mappings and fresh cached Jira children are
+included. If a child is not recorded or cached, select that subtask directly.
+No arbitrary repository scanning or network lookup.
+
+Explorer lists tracked and visible, nonignored untracked Git files; Changes
+uses local Git status and one-file diff. Hidden/sensitive paths, Git metadata,
+symlink/junction traversal, multiple hard links, binaries and oversized files
+are not editable. Files and diff are bounded. The editor is a lazy CodeMirror
+bundle (Java, JS/TS, JSON, XML, YAML syntax highlighting) with a fresh CSP style
+nonce; no editor assets load until a file is opened. Tabs and unsaved drafts
+stay in memory and are never written to browser storage. No watcher/polling.
+The explicit VS Code button launches a fixed local editor with the verified
+worktree path.
+
+Only an explicitly confirmed save of an existing UTF-8 regular file is
+supported. It binds the read revision to worktree/branch/HEAD, file identity
+and content, rechecks immediately before atomic replacement, and preserves
+the original line-ending convention and permissions. TED HTTP and MCP saves
+share a local lock. Ordinary external editors/agents do not honor TED's lock;
+pause an agent before editing the same file. Conflict errors preserve your
+draft for manual reconciliation. No stage/commit/push/reset/delete/create or
+shell operations are offered. Actual worktree directory access uses
+capability-relative, no-follow file operations (including Windows); CodeMirror
+is only a UI component and never accesses the filesystem.
+
+The approved compact editor layout uses the full work-area height. Issue
+navigation remains in the shared Jira tabs, a single worktree selector lives
+in Explorer, and the manual issue picker is opened only on demand. The editor
+and file tree scroll independently; Output/Trace reduce the available height
+rather than covering the editor. Repository branch, HEAD, encoding, line
+ending, unsaved indicator and operation status appear in the thin bottom bar.

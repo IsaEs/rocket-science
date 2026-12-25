@@ -1,6 +1,6 @@
 //! Local STDIO MCP adapter. UI and MCP call the exact same typed Confluence operations.
 use crate::{config::TedConfig, confluence::ConfluenceRequest, radar_bridge::RadarBridge};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::path::Path;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -148,6 +148,7 @@ fn tools() -> Vec<Value> {
     entries.extend(crate::mcp_compare::tools());
     entries.extend(crate::mcp_pr::tools());
     entries.extend(workspace_tools());
+    entries.extend(project_tools());
     entries.extend(review_session_tools());
     entries.push(json!({"name":"ted_claude_mcp_preview","description":"Preview only the three fixed local TED/Radar/Pist Claude Code user-scope MCP registrations. No server health checks, model calls or other config entries returned.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}));
     entries.push(json!({"name":"ted_claude_mcp_configure","description":"Only after the user reviews the exact preview and explicitly authorizes: add missing fixed TED/Radar/Pist user-scope registrations using native Claude Code CLI. Never overwrite or remove any entry; does not start MCP servers. User must reopen Claude to use them.","inputSchema":{"type":"object","properties":{"preview_id":string(),"confirmed":flag()},"required":["preview_id","confirmed"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":false}}));
@@ -391,6 +392,86 @@ fn workspace_tools() -> Vec<Value> {
     );
     entries
 }
+fn project_tools() -> Vec<Value> {
+    let mut tools = Vec::new();
+    for (action, desc, fields, read_only) in [
+        (
+            "list",
+            "List exact local Jira-linked PIST worktrees; no scan outside configured project roots.",
+            vec!["key"],
+            true,
+        ),
+        (
+            "inspect",
+            "List Git-visible file paths and status of an exact verified worktree; no fetch or Git writes.",
+            vec!["key", "tree"],
+            true,
+        ),
+        (
+            "read",
+            "Read a small UTF-8 regular file in a verified worktree; return revision for conflict-safe save.",
+            vec!["key", "tree", "path"],
+            true,
+        ),
+        (
+            "diff",
+            "Read local Git diff for one changed file in a verified worktree.",
+            vec!["key", "tree", "path"],
+            true,
+        ),
+        (
+            "save",
+            "Only with explicit user approval of the specific file and edit; save exact expected revision. Never commit, push, create, delete or modify a different worktree.",
+            vec![
+                "key",
+                "tree",
+                "path",
+                "expected_revision",
+                "content",
+                "confirmed",
+            ],
+            false,
+        ),
+    ] {
+        let props = fields
+            .iter()
+            .map(|&field| {
+                (
+                    field.to_owned(),
+                    json!({"type":if field=="confirmed"{"boolean"}else{"string"}}),
+                )
+            })
+            .collect::<serde_json::Map<_, _>>();
+        tools.push(json!({"name":format!("ted_project_{action}"),"description":desc,
+          "inputSchema":{"type":"object","properties":props,"required":fields,"additionalProperties":false},
+          "annotations":{"readOnlyHint":read_only,"destructiveHint":!read_only,"openWorldHint":false}}));
+    }
+    tools
+}
+async fn call_project(
+    name: &str,
+    mut args: Value,
+    config: &TedConfig,
+    state_dir: &Path,
+) -> Result<Value> {
+    if !project_tools().iter().any(|v| v["name"] == name) {
+        bail!("Bilinmeyen proje aracı")
+    }
+    let object = args.as_object_mut().context("arguments bir nesne olmalı")?;
+    if object.contains_key("action") {
+        bail!("action araç adından belirlenir")
+    }
+    object.insert(
+        "action".into(),
+        json!(name.trim_start_matches("ted_project_")),
+    );
+    let req: crate::project_workspace::Request = serde_json::from_value(args)?;
+    let roots = crate::project_workspace::configured_roots(&config.agent.session_root);
+    let profiles =
+        crate::project_workspace::profiles(&crate::work::Store::new(state_dir), &req.key, &[])?;
+    crate::project_workspace::execute(state_dir, roots, profiles, req.action).await
+}
+
 fn decode_workspace(name: &str, mut args: Value) -> Result<crate::workspace::Request> {
     if !workspace_tools().iter().any(|v| v["name"] == name) {
         bail!("Bilinmeyen TED workspace aracı");
@@ -484,6 +565,9 @@ async fn handle(
                 }
                 if crate::mcp_compare::handles(name) {
                     return crate::mcp_compare::call(name, args, &config.compare).await;
+                }
+                if name.starts_with("ted_project_") {
+                    return call_project(name, args, config, state_dir).await;
                 }
                 if name.starts_with("ted_workspace_") {
                     return crate::workspace::execute(
@@ -825,7 +909,7 @@ mod tests {
     }
     #[test]
     fn tools_are_typed_and_not_overridable() {
-        assert_eq!(tools().len(), 63);
+        assert_eq!(tools().len(), 68);
         assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());
         assert!(
             decode_workspace(
