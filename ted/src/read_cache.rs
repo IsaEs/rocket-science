@@ -60,6 +60,16 @@ impl ReadCache {
         Ok(value)
     }
 
+    /// Only already-cached, fresh evidence. Never starts a remote lookup.
+    pub fn peek_fresh(&self, key: &str) -> Option<Value> {
+        let slot = self.slot(key);
+        let entry = slot.try_lock().ok()?;
+        entry
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < self.ttl)
+            .map(|(_, value)| value.clone())
+    }
+
     /// Forgets every entry whose key starts with `prefix` (after a write).
     pub fn invalidate(&self, prefix: &str) {
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());

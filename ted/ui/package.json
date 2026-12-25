@@ -2,13 +2,24 @@
   "name": "ted-ui",
   "private": true,
   "scripts": {
-    "build": "tsc -p . && node vendor-terminal.cjs",
-    "check": "tsc -p . --noEmit"
+    "build": "tsc -p . && tsc -p editor && esbuild editor/index.ts --bundle --minify --format=iife --global-name=TedProjectEditor --legal-comments=eof --outfile=dist/project-editor.js && node vendor-terminal.cjs",
+    "check": "tsc -p . --noEmit && tsc -p editor"
   },
   "devDependencies": {
+    "esbuild": "0.28.2",
     "typescript": "5.7.3"
   },
   "dependencies": {
+    "@codemirror/commands": "6.11.2",
+    "@codemirror/lang-java": "6.0.3",
+    "@codemirror/lang-javascript": "6.2.5",
+    "@codemirror/lang-json": "6.0.2",
+    "@codemirror/lang-xml": "6.1.0",
+    "@codemirror/lang-yaml": "6.1.4",
+    "@codemirror/language": "6.13.1",
+    "@codemirror/search": "6.7.3",
+    "@codemirror/state": "6.7.6",
+    "@codemirror/view": "6.44.5",
     "@xterm/addon-fit": "0.10.0",
     "@xterm/xterm": "5.5.0"
   }
