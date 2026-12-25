@@ -229,6 +229,11 @@ async function connect(target) {
         const s=await terminal.eval("window.__TAURI__.core.invoke('terminal_snapshot')");
         return s.dock.detached===detached&&!s.dock.transitioning;
       },detached?"actual detach":"actual re-dock");
+      // Native placement and the packaged WebView's 750ms snapshot are
+      // independent. Do not click a disabled/stale control immediately
+      // after a transition; verify that the UI agrees with native state.
+      const label=detached?"Terminali TED'e sabitle":"Terminali ayrı pencerede aç";
+      await wait(()=>terminal.eval("!document.getElementById('detach').disabled && document.getElementById('detach').getAttribute('aria-label')==="+JSON.stringify(label)), "detach control reflects native placement");
       await wait(async()=>detached ? Math.abs(await main.eval("innerHeight")-fullHeight)<=4 : Math.abs(await terminal.eval("innerHeight")-250)<=4,"restored expected panel geometry");
       assert.equal(await terminal.eval("window.retainedTerminalPane===document.querySelector('.pane')"),true,"unchanged live WebView and xterm DOM");
       assert.equal(await terminal.eval("document.querySelectorAll('#tabs button').length"),2,"same two live terminal tabs");
