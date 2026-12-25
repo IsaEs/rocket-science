@@ -1178,12 +1178,21 @@ async fn run(command: Command) -> Result<()> {
                 },
         } => {
             let workflow = Workflow::parse(&read(&path)?)?;
-            let config = TedConfig::parse(&read(&config)?)?;
-            config.validate()?;
+            let (config, state_dir) = load_config(&config)?;
             let inputs =
                 serde_json::from_str(&read(&inputs)?).context("Invalid workflow inputs JSON")?;
+            let store = ted::review_task::Store::new(&state_dir);
+            let review = ted::workflow::ReviewContext {
+                store: &store,
+                config: &config.prs,
+            };
             let result = workflow
-                .run(&trigger, &inputs, &RadarBridge::new(&config.radar, &cwd))
+                .run_with(
+                    &trigger,
+                    &inputs,
+                    &RadarBridge::new(&config.radar, &cwd),
+                    Some(&review),
+                )
                 .await?;
             println!("{}", serde_json::to_string_pretty(&result)?);
         }

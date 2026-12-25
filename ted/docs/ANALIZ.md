@@ -88,8 +88,8 @@ uygulanmamıştır; Node'ın ayrıca dağıtılması varsayılmamalıdır.
 
 ## Workflow tasarımı
 
-[PR review örneği](../workflows/pr-review.example.toml) yalnız yapısal
-doğrulama örneğidir; review taslağı henüz uygulanmadığı için yürütülemez.
+[PR review örneği](../workflows/pr-review.example.toml) çalıştırılabilir:
+`review-draft` adımı onaya tabi bir review görevi hazırlar, ajan çağırmaz.
 [Bağlam workflow'u](../workflows/context.example.toml) CLI ile çalıştırılabilir;
 mevcut executor yalnız Jira issue, Confluence sayfası, Bitbucket PR ayrıntısı,
 aktiviteleri ve diff okur ve yerel commit diff'i üretebilir; adım çıktılarından

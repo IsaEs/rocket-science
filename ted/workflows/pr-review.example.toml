@@ -1,4 +1,7 @@
-# Example schema only; TED does not execute workflows yet.
+# Run: ted workflow run workflows/pr-review.example.toml --config ted.toml \
+#        --inputs inputs.json --trigger review
+# The draft step only prepares a review task (input.json + TASK.md) for an
+# external agent. Drafts are submitted and approved in TED before anything is posted.
 version = 1
 id = "pr-review"
 
@@ -17,4 +20,4 @@ action = { type = "radar", argv = ["jira", "view", "${inputs.issue}"] }
 [[steps]]
 id = "draft"
 needs = ["diff", "jira"]
-action = { type = "review-draft" }
+action = { type = "review-draft", project = "${inputs.project}", repo = "${inputs.repo}", pr = "${inputs.pr}" }

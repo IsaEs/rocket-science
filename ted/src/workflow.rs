@@ -1,6 +1,8 @@
 use crate::{
     git_diff,
+    prs::PrConfig,
     radar_bridge::{RadarBridge, ReadRequest},
+    review_task,
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -43,8 +45,21 @@ pub enum Action {
         base: String,
         head: String,
     },
+    /// Prepares an approval-gated PR review task (input.json + TASK.md) for an
+    /// external agent. Nothing is posted: drafts are submitted and approved
+    /// through the review task flow afterwards.
     #[serde(rename = "review-draft")]
-    ReviewDraft {},
+    ReviewDraft {
+        project: String,
+        repo: String,
+        pr: String,
+    },
+}
+
+/// What a `review-draft` step needs to prepare a review task.
+pub struct ReviewContext<'a> {
+    pub store: &'a review_task::Store,
+    pub config: &'a PrConfig,
 }
 
 #[derive(Debug, Serialize)]
@@ -126,6 +141,17 @@ impl Workflow {
         inputs: &Value,
         radar: &RadarBridge<'_>,
     ) -> Result<WorkflowRun> {
+        self.run_with(trigger, inputs, radar, None).await
+    }
+
+    /// Like `run`, with the review task store that `review-draft` steps need.
+    pub async fn run_with(
+        &self,
+        trigger: &str,
+        inputs: &Value,
+        radar: &RadarBridge<'_>,
+        review: Option<&ReviewContext<'_>>,
+    ) -> Result<WorkflowRun> {
         self.validate()?;
         if !self
             .triggers
@@ -168,8 +194,14 @@ impl Workflow {
                     }
                     vec![repo.as_str(), base.as_str(), head.as_str()]
                 }
-                Action::ReviewDraft {} => {
-                    bail!("Step {}: review-draft is not implemented", step.id)
+                Action::ReviewDraft { project, repo, pr } => {
+                    if review.is_none() {
+                        bail!(
+                            "Step {}: review-draft needs a review task store (run it through the TED config)",
+                            step.id
+                        );
+                    }
+                    vec![project.as_str(), repo.as_str(), pr.as_str()]
                 }
             };
             for arg in values {
@@ -210,8 +242,8 @@ impl Workflow {
                 Action::GitDiff { repo, base, head } => {
                     vec![repo.as_str(), base.as_str(), head.as_str()]
                 }
-                Action::ReviewDraft {} => {
-                    unreachable!("unsupported actions are rejected before execution")
+                Action::ReviewDraft { project, repo, pr } => {
+                    vec![project.as_str(), repo.as_str(), pr.as_str()]
                 }
             };
             let args = values
@@ -261,8 +293,23 @@ impl Workflow {
                         .await
                         .with_context(|| format!("Step {} failed", step.id))?
                 }
-                Action::ReviewDraft {} => {
-                    unreachable!("unsupported actions are rejected before execution")
+                Action::ReviewDraft { .. } => {
+                    let ctx = review.context("review-draft needs a review task store")?;
+                    let pr: u64 = args[2].parse().context("PR must be a positive integer")?;
+                    let run = ctx
+                        .store
+                        .prepare(radar, ctx.config, &args[0], &args[1], pr)
+                        .await
+                        .with_context(|| format!("Step {} failed", step.id))?;
+                    serde_json::json!({
+                        "id": run.id,
+                        "status": run.status,
+                        "head": run.head,
+                        "dir": run.dir,
+                        "task": run.dir.join("TASK.md"),
+                        "input": run.dir.join("input.json"),
+                        "result": run.dir.join("result.json"),
+                    })
                 }
             };
             outputs.insert(&step.id, output.clone());
