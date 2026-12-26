@@ -800,3 +800,14 @@ header .grow{flex:1}
 body.utility-maximized>#statusbar{display:flex}
 .output-split .output-line{grid-template-columns:70px 80px minmax(0,1fr)}.output-split .output-line>span:last-child{grid-column:1/-1}
 .output-split .output-rows{padding:4px 6px}
+
+/* Compact, lazy committed history alongside the unchanged local editor. */
+.project-list-toolbar{flex-wrap:wrap;gap:4px}
+.project-history{display:flex;flex:1;flex-direction:column;min-height:0;min-width:0}
+.project-history-select,.project-history-context{display:flex;align-items:center;gap:6px;padding:5px 8px;min-width:0;flex:none}
+.project-history-select select{flex:1;min-width:0}
+.project-history-context{font-size:11px;color:var(--muted)}
+.project-history>input{margin:3px 8px;min-width:0}
+.project-commit{display:flex;flex-direction:column;width:100%;min-width:0;text-align:left;border:0;background:none;padding:7px 6px;border-bottom:1px solid var(--line);gap:3px}
+.project-commit:hover{background:var(--soft);color:var(--accent)}
+.project-commit-subject{font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}

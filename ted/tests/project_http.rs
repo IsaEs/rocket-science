@@ -199,3 +199,122 @@ async fn project_http_verifies_scope_origin_and_revision() {
         .unwrap()
         .unwrap();
 }
+
+/// The new MCP routes use the same real worktree verification and a child
+/// process only fixture LIVE_VERSIONS_FILE. No machine-wide env or Jira calls.
+#[test]
+fn project_mcp_history_uses_exact_live_ref_and_never_mutates_worktree() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("workspace");
+    let repo = root.join("service");
+    let tree = root.join(".worktrees/DEMO-12/service");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(tree.parent().unwrap()).unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "user.name", "Fixture"]);
+    git(&repo, &["config", "user.email", "fixture@example.invalid"]);
+    git(&repo, &["config", "core.autocrlf", "false"]);
+    git(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://example.invalid/scm/PROJ/service.git",
+        ],
+    );
+    std::fs::write(repo.join("file.txt"), "live\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "live"]);
+    git(&repo, &["tag", "live"]);
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            "feature/DEMO-12",
+            tree.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(tree.join("file.txt"), "committed\n").unwrap();
+    git(&tree, &["add", "file.txt"]);
+    git(&tree, &["commit", "-qm", "change"]);
+    std::fs::write(tree.join("file.txt"), "local\n").unwrap();
+    let live = tmp.path().join("fixture-live.toml");
+    std::fs::write(
+        &live,
+        "version=1\n[services]\nservice='refs/tags/live'\nservice-other='main'\n",
+    )
+    .unwrap();
+    let cfg = tmp.path().join("ted.toml");
+    let config = format!(
+        "version=1\n[radar]\nexecutable='radar'\n[workflows]\ndirectory='workflows'\n[daemon]\nstate_dir='state'\n[agent]\nsession_root={}\n",
+        serde_json::to_string(&root.to_string_lossy()).unwrap()
+    );
+    std::fs::write(&cfg, config).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ted"))
+        .args(["mcp", "--config"])
+        .arg(&cfg)
+        .arg("--cwd")
+        .arg(tmp.path())
+        .env("LIVE_VERSIONS_FILE", &live)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut call = |id: u64, name: &str, args: Value| -> Value {
+        let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}});
+        writeln!(input, "{request}").unwrap();
+        input.flush().unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["id"], id);
+        reply["result"].clone()
+    };
+    let parse = |value: Value| -> Value {
+        assert_eq!(value["isError"], false, "{value}");
+        serde_json::from_str(value["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let listed = parse(call(1, "ted_project_list", json!({"key":"DEMO-12"})));
+    let id = listed["trees"][0]["id"].as_str().unwrap();
+    let baselines = parse(call(
+        2,
+        "ted_project_baselines",
+        json!({"key":"DEMO-12","tree":id}),
+    ));
+    assert_eq!(baselines["baselines"].as_array().unwrap().len(), 1);
+    let history = parse(call(
+        3,
+        "ted_project_history",
+        json!({"key":"DEMO-12","tree":id,"baseline":"service"}),
+    ));
+    assert_eq!(history["commits"].as_array().unwrap().len(), 1);
+    assert_eq!(history["changes"][0]["path"], "file.txt");
+    let args = json!({"key":"DEMO-12","tree":id,"baseline":"service","base_sha":history["base_sha"],"head_sha":history["head_sha"],"path":"file.txt"});
+    let diff = parse(call(4, "ted_project_history_diff", args.clone()));
+    assert!(diff["text"].as_str().unwrap().contains("+committed"));
+    assert!(!diff["text"].as_str().unwrap().contains("+local"));
+    let mut invalid = args.clone();
+    invalid["baseline"] = json!("service-other");
+    assert_eq!(
+        call(5, "ted_project_history_diff", invalid)["isError"],
+        true
+    );
+    let mut stale = args;
+    stale["head_sha"] = json!("0".repeat(40));
+    assert_eq!(call(6, "ted_project_history_diff", stale)["isError"], true);
+    drop(input);
+    drop(output);
+    assert!(child.wait().unwrap().success());
+    assert_eq!(
+        std::fs::read_to_string(tree.join("file.txt")).unwrap(),
+        "local\n"
+    );
+}

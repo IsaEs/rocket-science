@@ -23,14 +23,57 @@ pub async fn publish_drafts(
     if indexes.is_empty() {
         bail!("En az bir taslak numarası gerekli");
     }
+    publish_drafts_checked(
+        bridge,
+        state_dir,
+        project,
+        repo,
+        id,
+        |drafts| {
+            if let Some(bad) = indexes.iter().find(|i| **i >= drafts.drafts.len()) {
+                bail!("Taslak {bad} yok (toplam {})", drafts.drafts.len());
+            }
+            Ok(indexes.to_vec())
+        },
+        |_| Ok(()),
+    )
+    .await
+}
+
+/// The one way drafts are posted. It holds the PR's draft lock for the whole publish, so
+/// the PR screen, the CLI, MCP and an approval never post the same draft twice. `select`
+/// sees the drafts as they are under the lock and returns what to post (or refuses);
+/// `before_post` runs before each post. Each posted draft is saved as published right
+/// after its own post, so a crash part-way never posts again what already went out.
+pub async fn publish_drafts_checked(
+    bridge: &RadarBridge<'_>,
+    state_dir: &Path,
+    project: &str,
+    repo: &str,
+    id: u64,
+    select: impl FnOnce(&prs::Drafts) -> Result<Vec<usize>>,
+    mut before_post: impl FnMut(&prs::Draft) -> Result<()>,
+) -> Result<Value> {
     let store = DraftStore::new(state_dir);
+    let _lock = store
+        .try_lock(project, repo, id)?
+        .ok_or_else(|| anyhow::anyhow!(prs::DRAFTS_BUSY))?;
     let mut drafts = store.load(project, repo, id)?;
-    if let Some(bad) = indexes.iter().find(|i| **i >= drafts.drafts.len()) {
-        bail!("Taslak {bad} yok (toplam {})", drafts.drafts.len());
-    }
+    let indexes = select(&drafts)?;
     let files = prs::diff(bridge, project, repo, id).await?;
     let before = drafts.clone();
-    let errors = prs::publish(bridge, project, repo, id, &mut drafts, indexes, &files).await?;
+    let mut errors = Vec::new();
+    for i in indexes {
+        let Some(draft) = drafts.drafts.get(i) else {
+            continue;
+        };
+        if draft.published {
+            continue;
+        }
+        before_post(draft)?;
+        errors.extend(prs::publish(bridge, project, repo, id, &mut drafts, &[i], &files).await?);
+        store.save(project, repo, id, &drafts)?;
+    }
     store.save_published(project, repo, id, &before, &drafts)?;
     Ok(json!({"drafts": drafts, "errors": errors}))
 }

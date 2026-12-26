@@ -12,6 +12,9 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   const issue={key,summary:"Fixture story",status:"Open",status_category:"new",issue_type:"Story",priority:"",updated:"",children:[]};
   let text="package demo.booking;\r\n\r\npublic class Demo {\r\n  int value = 1;\r\n\r\n  public boolean validate(String reference) {\r\n    if (reference == null || reference.isBlank()) {\r\n      return false;\r\n    }\r\n    return reference.length() >= 6;\r\n  }\r\n\r\n  public String format(String reference) {\r\n    return reference.trim().toUpperCase();\r\n  }\r\n}\r\n",rev="1".repeat(64),conflict=false,skipTrees=false;
   const filePath="src/Demo.java";
+  const baseSha="0".repeat(40),commitSha=repo.head;
+  const baselines=[{key:"booking",reference:"refs/tags/live-1"},{key:"booking-test",reference:"refs/tags/test-1"}];
+  const committed=[{path:"src/Committed.java",status:"M",old_path:null}];
   const read=()=>({path:filePath,text,revision:rev,size:text.length,line_ending:"crlf",editable:true,branch:repo.branch,head:repo.head});
   await page.route("**/*",r=>{
    const u=new URL(r.request().url());if(u.hostname!=="ted.test")return r.abort();
@@ -34,6 +37,18 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
     assert.equal(req.key,key);
     assert.ok([tree,tree2].includes(req.tree));
     if(req.action==="inspect")return send({tree:req.tree===tree?repo:repo2,files:[filePath,"src/BookingService.java","src/BookingController.java","src/ReservationValidator.java","src/BookingRepository.java","src/config/BookingConfig.java","src/test/BookingServiceTest.java","pom.xml","README.md",".gitignore"],changes:[{path:filePath,status:" M",old_path:null}],truncated:false});
+    if(req.action==="baselines")return send({baselines:req.tree===tree?baselines:[]});
+    if(req.action==="history"){
+      assert.ok(baselines.some(b=>b.key===req.baseline));
+      return send({baseline:baselines.find(b=>b.key===req.baseline),base_sha:baseSha,head_sha:repo.head,changes:committed,commits:[{sha:commitSha,author:"Fixture",date:"2026-12-25T12:00:00Z",subject:"Committed change"}],truncated:false,ancestor:true});
+    }
+    if(["history_diff","history_commit","commit_diff"].includes(req.action)){
+      assert.equal(req.baseline,"booking-test");assert.equal(req.base_sha,baseSha);assert.equal(req.head_sha,repo.head);
+      if(req.action!=="history_diff")assert.equal(req.commit,commitSha);
+      if(req.action==="history_commit")return send({commit:commitSha,parent:baseSha,changes:committed});
+      assert.equal(req.path,committed[0].path);
+      return send({path:req.path,text:"+committed value\n-old value\n",kind:"committed"});
+    }
     if(req.action==="diff")return send({path:req.path,text:"+class Demo {}\n-old\n",kind:"tracked"});
     if(req.action==="read"){assert.equal(req.path,filePath);return send(read());}
     if(req.action==="save"){
@@ -90,6 +105,24 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   await button("Changes (1)").click();await page.getByRole("button",{name:"Farkı aç: "+filePath,exact:true}).click();
   await page.locator(".project-diff-line.added").waitFor();assert.ok((await page.locator(".project-diff").innerText()).includes("+class Demo"));
   await button("VS Code'da aç").click();assert.ok(calls.some(c=>c.action==="open_editor"&&c.tree===tree));
+  // Committed history is lazy and requires an explicit choice when two
+  // live records map to the same repository. Local Changes is unaffected.
+  assert.equal(calls.filter(c=>c.action==="baselines").length,0);
+  await button("Canlı fark").click();
+  await page.getByLabel("Canlı sürüm seç").waitFor();
+  assert.equal(calls.filter(c=>c.action==="history").length,0);
+  await page.getByLabel("Canlı sürüm seç").selectOption("booking-test");
+  await page.getByRole("button",{name:"Canlı farkı aç: src/Committed.java",exact:true}).click();
+  await page.getByText("00000000 → 11111111",{exact:true}).waitFor();
+  assert.ok((await page.locator(".project-diff").innerText()).includes("+committed value"));
+  await button("Commitler (1)").click();
+  await page.getByRole("button",{name:"Commit aç: 11111111",exact:true}).click();
+  await page.getByRole("button",{name:"Commit farkını aç: src/Committed.java",exact:true}).click();
+  await page.getByText("Commit 11111111",{exact:true}).waitFor();
+  assert.ok((await page.locator(".project-diff").innerText()).includes("+committed value"));
+  assert.equal(calls.filter(c=>c.action==="save").length,2,"history never writes");
+  await button("Changes (1)").click();
+  await page.getByRole("button",{name:"Farkı aç: "+filePath,exact:true}).waitFor();
   skipTrees=true;
   await page.getByTitle("Worktree ve dosyaları yenile").click();
   await page.getByText(/2 worktree bulundu, ancak Git\/iş branch ilişkisi doğrulanamadı/).waitFor();

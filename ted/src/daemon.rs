@@ -1381,9 +1381,9 @@ async fn save_pr_drafts(
     UrlPath((p, r, id)): PrPath,
     Json(body): Json<prs::Drafts>,
 ) -> Response {
-    match app.drafts.save(&p, &r, id, &body) {
-        Ok(()) => Json(body).into_response(),
-        Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    match app.drafts.save_from_screen(&p, &r, id, &body) {
+        Ok(saved) => Json(saved).into_response(),
+        Err(err) => error(StatusCode::CONFLICT, &format!("{err:#}")),
     }
 }
 
@@ -1600,16 +1600,9 @@ async fn publish_pr_drafts(
     Json(body): Json<PublishBody>,
 ) -> Response {
     let bridge = app.bridge();
-    let result = async {
-        let mut drafts = app.drafts.load(&p, &r, id)?;
-        let files = prs::diff(&bridge, &p, &r, id).await?;
-        let before = drafts.clone();
-        let errors = prs::publish(&bridge, &p, &r, id, &mut drafts, &body.indexes, &files).await?;
-        app.cache.invalidate(&format!("prs:{p}/{r}/{id}"));
-        app.drafts.save_published(&p, &r, id, &before, &drafts)?;
-        Ok::<_, anyhow::Error>(json!({ "drafts": drafts, "errors": errors }))
-    }
-    .await;
+    let result =
+        crate::pr_ops::publish_drafts(&bridge, &app.state_dir, &p, &r, id, &body.indexes).await;
+    app.cache.invalidate(&format!("prs:{p}/{r}/{id}"));
     match result {
         Ok(v) => Json(v).into_response(),
         Err(err) => failure(err),
@@ -1939,7 +1932,15 @@ async fn project_action(
     } else {
         None
     };
-    match project_workspace::execute(&app.state_dir, roots, profiles, req.action).await {
+    match project_workspace::execute_with_releases(
+        &app.state_dir,
+        roots,
+        profiles,
+        req.action,
+        &app.config.releases,
+    )
+    .await
+    {
         Ok(value) => Json(value).into_response(),
         Err(e) => error(StatusCode::CONFLICT, &format!("{e:#}")),
     }

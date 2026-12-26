@@ -47,7 +47,20 @@ There is no arbitrary repository scan or remote Git operation. Missing or
 unverified relationships do not authorize file reads or writes.
 
 Explorer lists tracked and visible, nonignored untracked Git files; Changes
-uses local Git status and one-file diff. Hidden/sensitive paths, Git metadata,
+uses local Git status and one-file diff. **Canlı fark** and **Commitler**
+are lazy, read-only history views. They select a live-version record from
+the shared LIVE_VERSIONS_FILE (default ~/.live-versions.toml), matching the
+worktree's origin project/repo to an explicit releases.repos mapping or the
+exact repository/service name. Multiple eligible live records require an
+explicit selection; no default-branch fallback. Environment aliases require
+an exact releases.repos mapping. The selected ref is resolved to one full
+local Git commit (missing or ambiguous refs fail closed); no fetch is run.
+Canlı fark compares the committed contents of live SHA and branch HEAD,
+separately from uncommitted Changes. Commitler lists up to 100 branch-only
+commits (live..HEAD); each file diff uses the commit's first parent, and
+divergent baselines are labeled. New requests recheck baseline SHA and HEAD;
+historical views exclude sensitive paths, symlinks and submodules, and never
+write files or mutate Git. Hidden/sensitive paths, Git metadata,
 symlink/junction traversal, multiple hard links, binaries and oversized files
 are not editable. Files and diff are bounded. The editor is a lazy CodeMirror
 bundle (Java, JS/TS, JSON, XML, YAML syntax highlighting) with a fresh CSP style
