@@ -651,6 +651,11 @@ komutları gerekir. Bütün kurallar `[deploy]` bölümündedir (örnek:
   `attempt_timeout_minutes` içinde doğrulanmazsa "başarısız" bildirimi çıkar.
 - **Otomatik deploy** (Deploy sekmesindeki anahtar, ortamda `auto = true`):
   daemon `interval_seconds`'ta bir kontrol eder ve şu kurallarla deploy eder:
+  - `poll_window_start = "08:00"`, `poll_window_end = "17:00"` ve
+    `interval_seconds = 3600` ile yerel saatte yalnız 08:00–17:00 arasında saatlik kontrol;
+    iki pencere değeri de boşsa gün boyu. Bitiş saati hariçtir.
+  - **Şimdi kontrol et** mesai dışı dahil her zaman yalnız okuma yapar;
+    otomatik deploy sadece zamanlanmış kontrolde ve açık anahtarla başlar.
   - her branch head'i için **bir kez**; başarısız olan aynı head tekrar
     denenmez, yeni push gelince yeniden denenir,
   - head `settle_seconds` boyunca değişmediyse (art arda push'lar tek deploy olur),

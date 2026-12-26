@@ -398,3 +398,106 @@ async fn jenkins_pretest_stage_uses_canonical_git_tag_and_cached_evidence() {
     assert!(!item.auto_deploy_due(10000, 0));
     assert!(!cwd.path().join("deploy-writes").exists());
 }
+
+/// The live HTTP entry point must not call Radar outside its polling window,
+/// even when an automatic deploy preference is on. Explicit refresh remains
+/// available at any hour and must never execute Jira transitions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outside_window_scheduled_check_is_quiet_manual_refresh_reads_only() {
+    use chrono::Timelike;
+    use std::time::Duration;
+    use ted::{
+        config::TedConfig,
+        daemon::{self, Options},
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut deploy = deploy_config();
+    deploy.auto = true;
+    deploy.interval_seconds = 3600;
+    deploy.settle_seconds = 0;
+    let (start, end) = if chrono::Local::now().hour() < 12 {
+        ("18:00", "19:00")
+    } else {
+        ("06:00", "07:00")
+    };
+    deploy.poll_window_start = start.into();
+    deploy.poll_window_end = end.into();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let config = format!(
+        "version=1\n[radar]\nexecutable={}\nno_daemon=true\n[workflows]\ndirectory='workflows'\n[daemon]\nport={port}\nstate_dir='state'\n[worklog]\nnotify=false\nauto_send=false\nrun_at='23:59'\n[update]\nenabled=false\n",
+        serde_json::to_string(&fake_radar().to_string_lossy()).unwrap()
+    );
+    let mut table: toml::Table = config.parse().unwrap();
+    table.insert("deploy".into(), toml::Value::try_from(&deploy).unwrap());
+    let config = toml::to_string(&table).unwrap();
+    let config_path = dir.path().join("ted.toml");
+    std::fs::write(&config_path, &config).unwrap();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let state_dir = dir.path().join("state");
+    let daemon = tokio::spawn(daemon::run_desktop(
+        Options {
+            config: TedConfig::parse(&config).unwrap(),
+            config_path,
+            radar_cwd: dir.path().to_path_buf(),
+            state_dir: state_dir.clone(),
+            open_browser: false,
+            keep_session: false,
+        },
+        ready_tx,
+        stop_rx,
+    ));
+    let url = tokio::task::spawn_blocking(move || ready_rx.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .unwrap();
+    let token = url.split_once("#token=").unwrap().1;
+    let refresh = || async {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let request = format!(
+            "POST /api/deploy/refresh HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nX-Ted-Token: {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut bytes = Vec::new();
+        tokio::time::timeout(Duration::from_secs(15), stream.read_to_end(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        let response = String::from_utf8(bytes).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+        serde_json::from_str::<serde_json::Value>(response.split_once("\r\n\r\n").unwrap().1)
+            .unwrap()
+    };
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert!(
+        !dir.path().join("executed").exists(),
+        "no scheduled Radar request outside window"
+    );
+    let first = refresh().await;
+    assert_eq!(first["state"]["items"][0]["phase"], "up_to_date");
+    assert_eq!(first["poll_window_start"], start);
+    assert_eq!(first["poll_window_end"], end);
+    std::fs::write(
+        dir.path().join("deploy-head"),
+        "bbbbbbb111111111111111111111111111111111",
+    )
+    .unwrap();
+    let second = refresh().await;
+    assert_eq!(second["state"]["items"][0]["phase"], "pending");
+    assert!(
+        !dir.path().join("deploy-writes").exists(),
+        "manual refresh never triggers a deploy"
+    );
+    let _ = stop_tx.send(());
+    tokio::time::timeout(Duration::from_secs(10), daemon)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}

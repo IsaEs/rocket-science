@@ -2609,6 +2609,8 @@ async fn deploy_view(app: &App, state: &deploy::State) -> Value {
         "enabled": cfg.enabled,
         "auto": app.auto_deploy().await,
         "interval_seconds": cfg.interval_seconds,
+        "poll_window_start": cfg.poll_window_start,
+        "poll_window_end": cfg.poll_window_end,
         "settle_seconds": cfg.settle_seconds,
         "environments": cfg.environments.iter().map(|e| json!({
             "name": e.name,
@@ -2631,7 +2633,7 @@ async fn deploy_refresh(State(app): State<Arc<App>>) -> Response {
             "Deploy takibi kapalı: ted.toml [deploy] enabled = true",
         );
     }
-    match deploy_cycle(&app).await {
+    match deploy_cycle(&app, false).await {
         Ok(state) => Json(deploy_view(&app, &state).await).into_response(),
         Err(err) => failure(err),
     }
@@ -2682,28 +2684,43 @@ async fn deploy_now(
     }
 }
 
-/// Checks deploy tasks every `deploy.interval_seconds`.
+/// Wakes locally to evaluate the configured interval and local-time window.
+/// No external calls occur until a scheduled check is due.
 async fn deployer(app: Arc<App>) {
     tokio::time::sleep(Duration::from_secs(5)).await;
     let every = Duration::from_secs(app.config.deploy.interval_seconds);
     loop {
-        if let Err(err) = deploy_cycle(&app).await {
-            eprintln!("Deploy check failed: {err:#}");
-        }
-        tokio::time::sleep(every).await;
+        // Re-evaluate local wall time and manual refreshes at most once/minute.
+        let delay = match deploy_cycle(&app, true).await {
+            Ok(_) => every.min(Duration::from_secs(60)),
+            Err(err) => {
+                eprintln!("Deploy check failed: {err:#}");
+                every
+            }
+        };
+        tokio::time::sleep(delay).await;
     }
 }
 
-/// One check: read Jira/Bitbucket, report finished deploys, then start the
-/// automatic deploys that are due (one at a time, each saved before the next).
-async fn deploy_cycle(app: &App) -> Result<deploy::State> {
+/// One check. Explicit refresh always reads, never makes Jira transitions.
+/// Scheduled checks are subject to interval and window, then can auto-deploy
+/// only when the user's separate automatic-deploy switch is enabled.
+async fn deploy_cycle(app: &App, scheduled: bool) -> Result<deploy::State> {
     use crate::output::{Channel, Status};
-    let waiting = app
-        .output
-        .start(Channel::Deploy, "Deploy kontrol sırası", None);
+    let waiting = (!scheduled).then(|| {
+        app.output
+            .start(Channel::Deploy, "Deploy kontrol sırası", None)
+    });
     let _guard = app.deploy_lock.lock().await;
-    waiting.finish(Status::Success, None);
+    if let Some(waiting) = waiting {
+        waiting.finish(Status::Success, None);
+    }
     let cfg = &app.config.deploy;
+    let previous = app.deploy_store.load();
+    let now = Local::now();
+    if scheduled && !cfg.polling_due_at(now.time(), now.timestamp(), previous.checked_at) {
+        return Ok(previous);
+    }
     let checking = app.output.start(
         Channel::Deploy,
         match cfg.commit_source {
@@ -2712,7 +2729,6 @@ async fn deploy_cycle(app: &App) -> Result<deploy::State> {
         },
         None,
     );
-    let previous = app.deploy_store.load();
     let bridge = app.bridge();
     let (mut state, events) = deploy::refresh(&bridge, cfg, &previous, deploy::now()).await;
     app.deploy_store.save(&state)?;
@@ -2756,10 +2772,13 @@ async fn deploy_cycle(app: &App) -> Result<deploy::State> {
             }
         }
     }
-    if !app.auto_deploy().await {
+    if !scheduled || !app.auto_deploy().await {
         return Ok(state);
     }
     for index in 0..state.items.len() {
+        if !cfg.polling_allowed_at(Local::now().time()) || !app.auto_deploy().await {
+            break;
+        }
         let item = &state.items[index];
         let env_auto = cfg.environment(&item.env).is_some_and(|e| e.auto);
         if !env_auto || !item.auto_deploy_due(deploy::now(), cfg.settle_seconds) {
