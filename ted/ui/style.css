@@ -797,6 +797,8 @@ header .grow{flex:1}
 #statusbar #status{margin:0;max-width:50%;min-width:0;overflow:hidden;text-overflow:ellipsis;font-size:11px;flex:0 1 auto}
 @media(max-width:650px){#statusbar #sb-panel,#statusbar #status{display:none}}
 body.utility-maximized>#statusbar{display:flex}
+/* Native shell reserves its own non-overlapping 24 DIP status child. */
+html.ted-native-status body>#statusbar{display:none!important}
 .output-split .output-line{grid-template-columns:70px 80px minmax(0,1fr)}.output-split .output-line>span:last-child{grid-column:1/-1}
 .output-split .output-rows{padding:4px 6px}
 

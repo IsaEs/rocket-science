@@ -14,7 +14,8 @@ use std::{
     thread,
 };
 use tauri::{
-    LogicalPosition, LogicalSize, Manager, Rect, State, Url, Webview, WebviewUrl,
+    LogicalPosition, LogicalSize, Manager, PhysicalPosition, PhysicalSize, Rect, State, Url,
+    Webview, WebviewUrl,
     webview::{NewWindowResponse, WebviewBuilder},
 };
 
@@ -323,6 +324,41 @@ impl DockState {
     }
 }
 
+/// Nonoverlapping client-pixel regions. Compute boundaries once so fractional
+/// scaling cannot round each region independently into an overlap or gap.
+#[derive(Debug, PartialEq, Eq)]
+struct FrameLayout {
+    dashboard: u32,
+    dock: u32,
+    status: u32,
+}
+impl FrameLayout {
+    fn new(total: u32, scale: f64, state: DockState) -> Self {
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        let status = (crate::desktop_status::HEIGHT * scale).round().max(1.0) as u32;
+        let status = status.min(total);
+        let content = total - status;
+        let dock = (state.split_height(content as f64 / scale) * scale).round() as u32;
+        let dock = dock.min(content);
+        Self {
+            dashboard: content - dock,
+            dock,
+            status,
+        }
+    }
+}
+
+/// Initial physical extent before the dock is shown; used when creating both
+/// the dashboard and the permanently separate status-only child.
+pub fn initial_status_layout(total: u32, scale: f64) -> (u32, u32) {
+    let frame = FrameLayout::new(total, scale, DockState::default());
+    (frame.dashboard, frame.status)
+}
+
 #[derive(Default)]
 struct Inner {
     pending: Option<Selection>,
@@ -556,23 +592,25 @@ pub fn layout(app: &tauri::AppHandle, host: &TerminalHost) -> Result<()> {
     let window = app.get_window(PARENT).context("TED main window missing")?;
     let main = app.get_webview(MAIN).context("TED dashboard missing")?;
     let terminal = app.get_webview(WINDOW).context("TED dock missing")?;
-    let size = window
-        .inner_size()?
-        .to_logical::<f64>(window.scale_factor()?);
-    let main_valid = size.width > 1.0 && size.height > 1.0;
-    let dock_height = state.split_height(size.height);
-    let top_height = size.height - dock_height;
-    let bounds = |y: f64, height: f64| Rect {
-        position: LogicalPosition::new(0.0, y).into(),
-        size: LogicalSize::new(size.width, height.max(1.0)).into(),
+    let status = app
+        .get_webview(crate::desktop_status::WINDOW)
+        .context("TED status bar missing")?;
+    let size = window.inner_size()?;
+    let main_valid = size.width > 1 && size.height > 1;
+    let frame = FrameLayout::new(size.height, window.scale_factor()?, state);
+    let bounds = |y: u32, height: u32| Rect {
+        position: PhysicalPosition::new(0, y as i32).into(),
+        size: PhysicalSize::new(size.width, height.max(1)).into(),
     };
     if main_valid {
-        if top_height > 0.0 {
-            main.set_bounds(bounds(0.0, top_height))?;
+        if frame.dashboard > 0 {
+            main.set_bounds(bounds(0, frame.dashboard))?;
             main.show()?;
         } else {
             main.hide()?;
         }
+        status.set_bounds(bounds(frame.dashboard + frame.dock, frame.status))?;
+        status.show()?;
     }
     if state.detached {
         // The secondary window may be minimized; do not restore or focus it
@@ -590,8 +628,8 @@ pub fn layout(app: &tauri::AppHandle, host: &TerminalHost) -> Result<()> {
             })?;
         }
         terminal.show()?;
-    } else if main_valid && dock_height > 0.0 {
-        terminal.set_bounds(bounds(top_height, dock_height))?;
+    } else if main_valid && frame.dock > 0 {
+        terminal.set_bounds(bounds(frame.dashboard, frame.dock))?;
         terminal.show()?;
     } else if main_valid {
         terminal.hide()?;
@@ -609,6 +647,13 @@ pub fn layout(app: &tauri::AppHandle, host: &TerminalHost) -> Result<()> {
         "window.__TED_NATIVE_DOCK__={dock_json};window.dispatchEvent(new Event('ted:native-dock-layout'));"
     ));
     Ok(())
+}
+
+pub fn dock_is_maximized(host: &TerminalHost) -> bool {
+    host.inner
+        .lock()
+        .map(|inner| inner.dock.maximized && !inner.dock.detached)
+        .unwrap_or(false)
 }
 
 pub fn open(
@@ -1288,6 +1333,46 @@ mod tests {
         assert_eq!(dock.split_height(560.0), 0.0);
         dock.detached = false;
         assert_eq!(dock.split_height(560.0), 410.0);
+    }
+    #[test]
+    fn status_footer_owns_the_final_physical_pixels_at_every_dock_scale() {
+        for scale in [1.0_f64, 1.25, 1.5, 1.75, 2.0] {
+            for total in [0, 7, 47, 560, 879, 1101, 1759] {
+                let footer = ((24.0 * scale).round() as u32).min(total);
+                for state in [
+                    DockState::default(),
+                    DockState {
+                        visible: true,
+                        height: 250.0,
+                        ..Default::default()
+                    },
+                    DockState {
+                        visible: true,
+                        maximized: true,
+                        ..Default::default()
+                    },
+                    DockState {
+                        collapsed: true,
+                        ..Default::default()
+                    },
+                    DockState {
+                        visible: true,
+                        detached: true,
+                        ..Default::default()
+                    },
+                ] {
+                    let frame = FrameLayout::new(total, scale, state);
+                    assert_eq!(frame.status, footer);
+                    assert_eq!(frame.dashboard + frame.dock, total - footer);
+                    if state.detached || (!state.visible && !state.collapsed) {
+                        assert_eq!(frame.dock, 0);
+                    }
+                    if state.maximized && total > footer + (64.0 * scale) as u32 {
+                        assert_eq!(frame.dashboard, (32.0 * scale).round() as u32);
+                    }
+                }
+            }
+        }
     }
     #[test]
     fn background_output_is_bounded_without_blocking() {

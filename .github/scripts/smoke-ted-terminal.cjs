@@ -58,6 +58,78 @@ public static class DetachedProbe {
   const code=Buffer.from(ps,"utf16le").toString("base64");
   return Number(execFileSync("powershell.exe",["-NoProfile","-NonInteractive","-EncodedCommand",code],{encoding:"utf8",timeout:30000}).trim());
 }
+// Native client coordinates (including fractional DPI), not merely the DOM
+// footer inside the dashboard. Match only the disposable smoke window PID.
+function nativeFooterProbe(css, click=false) {
+  assert.match(desktopPid,/^[0-9]+$/);
+  const h=Math.round(css.height*css.dpr);
+  const x=Math.round(css.x*css.dpr);
+  const y=Math.round(css.y*css.dpr);
+  for(const n of [h,x,y])assert.ok(Number.isInteger(n)&&n>=0);
+  const ps=`$ErrorActionPreference='Stop'
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class FooterProbe {
+  [StructLayout(LayoutKind.Sequential)] struct Rect {public int left,top,right,bottom;}
+  [StructLayout(LayoutKind.Sequential)] struct Point {public int x,y;}
+  delegate bool EnumProc(IntPtr hwnd,IntPtr param);
+  [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr context);
+  [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc callback,IntPtr param);
+  [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr hwnd,EnumProc callback,IntPtr param);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd,out uint pid);
+  [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr hwnd,StringBuilder caption,int count);
+  [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr hwnd,out Rect r);
+  [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd,out Rect r);
+  [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr hwnd,ref Point p);
+  [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point p);
+  [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hwnd,uint flag);
+  [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr hwnd);
+  [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hwnd);
+  [DllImport("user32.dll")] static extern bool SetCursorPos(int x,int y);
+  [DllImport("user32.dll")] static extern bool GetCursorPos(out Point p);
+  [DllImport("user32.dll")] static extern void mouse_event(uint flags,uint x,uint y,uint data,UIntPtr extra);
+  public static string Check(uint pid,int height,int x,int y,bool click) {
+    SetProcessDpiAwarenessContext(new IntPtr(-4));
+    IntPtr owner=IntPtr.Zero;
+    EnumWindows((hwnd,_)=>{
+      uint p;GetWindowThreadProcessId(hwnd,out p);
+      if(p!=pid||!IsWindowVisible(hwnd))return true;
+      var title=new StringBuilder(256);GetWindowText(hwnd,title,title.Capacity);
+      if(title.ToString()=="TED · Rocket Science"){owner=hwnd;return false;}
+      return true;
+    },IntPtr.Zero);
+    if(owner==IntPtr.Zero)throw new Exception("Main TED window missing");
+    Rect client;GetClientRect(owner,out client);
+    Point origin=new Point();ClientToScreen(owner,ref origin);
+    int bottom=origin.y+client.bottom;
+    bool footer=false;
+    EnumChildWindows(owner,(hwnd,_)=>{
+      Rect r;
+      if(IsWindowVisible(hwnd)&&GetWindowRect(hwnd,out r)&&Math.Abs(r.top-(bottom-height))<=2&&Math.Abs(r.bottom-bottom)<=2&&Math.Abs(r.left-origin.x)<=2&&Math.Abs(r.right-(origin.x+client.right))<=2)footer=true;
+      return true;
+    },IntPtr.Zero);
+    if(!footer)throw new Exception("No visible native footer child at the client bottom");
+    if(click){
+      var p=new Point {x=origin.x+x,y=bottom-height+y};
+      if(p.x<origin.x||p.x>=origin.x+client.right||p.y<bottom-height||p.y>=bottom)throw new Exception("Status action outside client footer");
+      BringWindowToTop(owner);SetForegroundWindow(owner);System.Threading.Thread.Sleep(250);
+      if(GetAncestor(WindowFromPoint(p),2)!=owner)throw new Exception("Physical status hit target is not TED");
+      Point before;GetCursorPos(out before);
+      if(!SetCursorPos(p.x,p.y))throw new Exception("Native status pointer failed");
+      mouse_event(2,0,0,0,UIntPtr.Zero);mouse_event(4,0,0,0,UIntPtr.Zero);
+      SetCursorPos(before.x,before.y);
+    }
+    return client.bottom.ToString();
+  }
+}
+'@
+[FooterProbe]::Check(${Number(desktopPid)},${h},${x},${y},$${click})
+`;
+  return Number(execFileSync("powershell.exe",["-NoProfile","-NonInteractive","-EncodedCommand",Buffer.from(ps,"utf16le").toString("base64")],{encoding:"utf8",timeout:30000}).trim());
+}
 async function targets() {
   return (await fetch(debug+"/json/list",{signal:AbortSignal.timeout(1500)})).json();
 }
@@ -99,7 +171,7 @@ async function connect(target) {
   assert.ok(reply2.ok,"second fixture attach");
   const id2=(await reply2.json()).id;assert.ok(id2);
   const main=await wait(async()=>{const t=(await targets()).find(x=>x.url.startsWith(origin+"/"));return t&&connect(t);},"main WebView2");
-  let terminal;
+  let terminal,statusView;
   // Actual OS browser association is exercised only in the disposable hosted
   // Windows runner. The URL always points to this synthetic loopback listener.
   const browserProbe=process.env.GITHUB_ACTIONS==="true" && process.env.RUNNER_ENVIRONMENT==="github-hosted";
@@ -123,8 +195,39 @@ async function connect(target) {
     await sleep(900);
     await wait(()=>main.eval("location.pathname==='/' && window.__TED_DESKTOP__===true"),"dashboard survives external anchor");
   }
+  async function footer(mainOnly,action=null){
+    const selector=action==="approvals"?"#sb-approvals":"#sb-ops";
+    const css=await statusView.eval("(()=>{const r=document.querySelector("+JSON.stringify(selector)+").getBoundingClientRect();return {height:innerHeight,dpr:devicePixelRatio,x:r.x+r.width/2,y:r.y+r.height/2}})()");
+    assert.ok(Math.abs(css.height-24)<=2,"24 DIP status child");
+    assert.equal(await main.eval("getComputedStyle(document.getElementById('statusbar')).display"),"none","only native footer visible");
+    const client=await wait(()=>nativeFooterProbe(css),"native footer at client bottom");
+    const mainHeight=await main.eval("innerHeight");
+    const dockHeight=mainOnly?0:await terminal.eval("innerHeight");
+    assert.ok(Math.abs((mainHeight+dockHeight+css.height)*css.dpr-client)<=5,"native panes tile complete client height");
+    if(action){
+      if(browserProbe)nativeFooterProbe(css,true);
+      else await statusView.eval("document.querySelector("+JSON.stringify(selector)+").click();true");
+    }
+  }
   try {
     await wait(()=>main.eval("window.__TED_DESKTOP__ === true"),"native marker");
+    statusView=await wait(async()=>{const t=(await targets()).find(x=>x.url.endsWith("/statusbar.html"));return t&&connect(t);},"status-only native WebView2");
+    await wait(()=>statusView.eval("document.getElementById('sb-conn')?.textContent.includes('bağlı')"),"native status model connected");
+    assert.equal(await statusView.eval("location.hash==='' && !JSON.stringify(window.__TED_STATUS_MODEL__).includes('token')"),true,"status child receives no credentials");
+    assert.equal(await statusView.eval("(async()=>{try{await window.__TAURI__.core.invoke('terminal_snapshot');return false;}catch{return true;}})()"),true,"status child has no privileged terminal IPC");
+    await footer(true,"output");
+    await wait(()=>main.eval("!document.getElementById('output-panel').hidden"),"native status Output hit target");
+    await main.eval("document.getElementById('utility-collapse').click();true");
+    const approvalsDir=path.join(root,"state","approvals");
+    fs.mkdirSync(approvalsDir,{recursive:true});
+    const fixtureApproval=path.join(approvalsDir,"footer-fixture.json");
+    const now=new Date().toISOString();
+    fs.writeFileSync(fixtureApproval,JSON.stringify({id:"footer-fixture",kind:"jira_comment",mode:"draft",status:"pending",run_id:"fixture",project:"",repo:"",pr:0,head:"",summary:"Native footer fixture",risk_level:"low",suggested_action:"draft",drafts:0,issue:"DEMO-1",text:"synthetic draft only",created_at:now,updated_at:now}));
+    await wait(()=>statusView.eval("!document.getElementById('sb-approvals').hidden"),"pending native approval count");
+    await footer(true,"approvals");
+    await wait(()=>main.eval("document.querySelector('h1')?.textContent==='Onaylar'"),"native status approval hit target");
+    fs.unlinkSync(fixtureApproval);
+    await wait(()=>statusView.eval("document.getElementById('sb-approvals').hidden"),"pending count clears");
     await openProbe("main");
     // A token-bearing destination must never produce a launcher request.
     await main.eval("location.href="+JSON.stringify(origin+"/__ted_open_external?url="+encodeURIComponent("http://127.0.0.1:"+port+"/#token=INVALID_FIXTURE_ONLY"))+"; true");
@@ -149,7 +252,8 @@ async function connect(target) {
     await wait(()=>terminal.eval("document.getElementById('issue')?.textContent.includes('DEMO-1')"),"Jira session shown");
     const dockHeight=await wait(async()=>{const h=await terminal.eval("innerHeight");return h>=200&&h;},"terminal attached below dashboard");
     const reduced=await wait(async()=>{const h=await main.eval("innerHeight");return h<fullHeight-100&&h;},"dashboard shrinks when dock opens");
-    assert.ok(Math.abs(dockHeight+reduced-fullHeight)<=4,"two child webviews share the same window client area");
+    assert.ok(Math.abs(dockHeight+reduced-fullHeight)<=4,"dashboard and terminal share client content above permanent footer");
+    await footer(false);
     await terminal.eval("document.getElementById('start').click();true");
     await wait(()=>terminal.eval("document.querySelector('.xterm-rows')?.innerText.includes('TED_CLAUDE_READY')"),"actual ConPTY stdout");
     // A second session creates a new tab without stopping the first child.
@@ -184,10 +288,18 @@ async function connect(target) {
     await main.eval("document.getElementById('utility-maximize').click();true");
     await wait(async()=>Math.abs(await terminal.eval("innerHeight")-(fullHeight-32))<=4,"maximize leaves same 32px toolbar");
     await wait(()=>main.eval("document.getElementById('utility-maximize').getAttribute('aria-pressed')==='true'"),"common maximize restores icon");
-    await main.eval("document.getElementById('utility-maximize').click(); true");
-    await wait(async()=>await terminal.eval("innerHeight")<fullHeight-100,"restore dock");
+    await footer(false,"output");
+    await wait(()=>main.eval("!document.getElementById('output-panel').hidden"),"status Output remains clickable from maximized terminal");
+    await wait(async()=>Math.abs(await main.eval("innerHeight")-fullHeight)<=4,"status action parks maximized native terminal");
+    assert.equal((await terminal.eval("window.__TAURI__.core.invoke('terminal_snapshot')")).tabs.filter(t=>t.running).length,2);
+    await footer(true);
+    await main.eval("document.getElementById('desktop-terminal').click();true");
+    await wait(async()=>await main.eval("innerHeight")<fullHeight-100,"reopen native terminal via shared strip");
+    await wait(()=>main.eval("document.getElementById('utility-maximize').getAttribute('aria-pressed')==='false'"),"terminal restored after status Output");
+    await footer(false);
     await terminal.eval("window.__TAURI__.core.invoke('terminal_dock',{action:'resize',height:250})");
     await wait(async()=>Math.abs(await terminal.eval("innerHeight")-250)<=4,"resize dock");
+    await footer(false);
     await wait(()=>main.eval("window.__TED_NATIVE_DOCK__?.height===250"),"native height synced to common dock");
     const nativeGeometry=await main.eval("(()=>{const el=document.getElementById('utility-dock'),r=el.getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,height:r.height}})()");
     assert.equal(nativeGeometry.x,0,"shared strip spans full width");
@@ -195,6 +307,7 @@ async function connect(target) {
     assert.equal(await terminal.eval("document.getElementById('hide').hidden && document.getElementById('maximize').hidden"),true,"no duplicate native controls");
     await main.eval("document.getElementById('utility-collapse').click();true");
     await wait(async()=>Math.abs(await main.eval("innerHeight")-fullHeight)<=4,"common collapse parks terminal");
+    await footer(true);
     assert.equal(await main.eval("document.getElementById('utility-dock').getBoundingClientRect().height"),32,"only common tab strip");
     await main.eval("document.getElementById('desktop-terminal').click();true");
     await wait(async()=>Math.abs(await terminal.eval("innerHeight")-250)<=4,"common tab restores retained dock height");
@@ -257,6 +370,7 @@ async function connect(target) {
       const label=detached?"Terminali TED'e sabitle":"Terminali ayrı pencerede aç";
       await wait(()=>terminal.eval("!document.getElementById('detach').disabled && document.getElementById('detach').getAttribute('aria-label')==="+JSON.stringify(label)), "detach control reflects native placement");
       await wait(async()=>detached ? Math.abs(await main.eval("innerHeight")-fullHeight)<=4 : Math.abs(await terminal.eval("innerHeight")-250)<=4,"restored expected panel geometry");
+      await footer(detached);
       assert.equal(await terminal.eval("window.retainedTerminalPane===document.querySelector('.pane')"),true,"unchanged live WebView and xterm DOM");
       assert.equal(await terminal.eval("document.querySelectorAll('#tabs button').length"),2,"same two live terminal tabs");
       assert.equal(await terminal.eval("!document.getElementById('pending').hidden && document.getElementById('issue').textContent.includes('DEMO-1')"),true,"pending session preserved");
@@ -266,8 +380,8 @@ async function connect(target) {
     }
     await terminal.eval("document.getElementById('detach').click(); true");
     await waitPlacement(true);
-    await main.eval("document.getElementById('output-toggle').click();true");
-    await wait(()=>main.eval("!document.getElementById('output-panel').hidden"),"Output visible while terminal detached");
+    await footer(true,"output");
+    await wait(()=>main.eval("!document.getElementById('output-panel').hidden"),"native status Output visible while terminal detached");
     await waitPlacement(true);
     await openProbe("detached");
     assert.equal(detachedWindow(),1,"one independent native terminal window");
@@ -440,6 +554,6 @@ async function connect(target) {
       probeServer.closeAllConnections();
       await new Promise(resolve=>probeServer.close(resolve));
     }
-    main.close();terminal?.close();
+    main.close();terminal?.close();statusView?.close();
   }
 })().catch(e=>{console.error(e);process.exitCode=1;});

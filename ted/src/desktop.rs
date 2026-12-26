@@ -7,7 +7,7 @@ use std::{
     fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 use tauri::{
-    AppHandle, LogicalPosition, LogicalSize, Manager, RunEvent, Url, WebviewUrl, Window,
+    AppHandle, Manager, PhysicalPosition, PhysicalSize, RunEvent, Url, WebviewUrl, Window,
     WindowEvent,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -160,6 +160,7 @@ fn local_window_url(url: &Url, port: u16) -> bool {
 
 const DESKTOP_NAVIGATION: &str = r#"
 window.__TED_DESKTOP__ = true;
+window.__TED_NATIVE_STATUS__ = true;
 // Child WebView2 can suppress target=_blank through popup handling. Use the
 // existing main navigation callback instead; ordinary browser UI is untouched.
 function tedExternalClick(event) {
@@ -452,6 +453,8 @@ pub fn run(
     }
     let (ready_tx, ready_rx) = mpsc::channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let (status_tx, status_rx) =
+        tokio::sync::watch::channel(ted::statusbar::StatusSnapshot::default());
     let done = Arc::new(AtomicBool::new(false));
     let worker_done = WorkerDone(Arc::clone(&done));
     let options = Options {
@@ -470,7 +473,9 @@ pub fn run(
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?
-                .block_on(daemon::run_desktop(options, ready_tx, stop_rx))
+                .block_on(daemon::run_desktop_with_status(
+                    options, ready_tx, stop_rx, status_tx,
+                ))
         })?;
     let hidden = Arc::new(AtomicBool::new(hidden));
     let explicit_quit = Arc::new(AtomicBool::new(false));
@@ -487,6 +492,7 @@ pub fn run(
                 Arc::clone(&hidden),
                 Arc::clone(&done),
                 Arc::clone(&explicit_quit),
+                status_rx,
             ),
             _ => Err(anyhow::anyhow!("Invalid desktop daemon address")),
         },
@@ -512,6 +518,7 @@ pub fn run(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_gui(
     url: Url,
     port: u16,
@@ -520,6 +527,7 @@ fn run_gui(
     hidden: Arc<AtomicBool>,
     worker_done: Arc<AtomicBool>,
     explicit_quit: Arc<AtomicBool>,
+    status_rx: tokio::sync::watch::Receiver<ted::statusbar::StatusSnapshot>,
 ) -> Result<()> {
     let terminal_host = crate::desktop_terminal::TerminalHost::new(
         state_dir.to_path_buf(),
@@ -572,8 +580,17 @@ fn run_gui(
     let worker_host = terminal_host.clone();
     let terminal_stopped = Arc::new(AtomicBool::new(false));
     let stop_terminal = Arc::clone(&terminal_stopped);
+    enum UiAction {
+        Terminal(crate::desktop_terminal::SelectionRequest),
+        Status(crate::desktop_status::Action),
+    }
     let (terminal_tx, terminal_rx) = mpsc::sync_channel(8);
-    // Precreate both webviews outside navigation callbacks. Dispatch selection
+    let status_action_tx = terminal_tx.clone();
+    let panel = Arc::new(Mutex::new(crate::desktop_status::Panel::None));
+    let dashboard_panel = Arc::clone(&panel);
+    let status_ready = Arc::new(AtomicBool::new(false));
+    let status_ready_event = Arc::clone(&status_ready);
+    // Precreate all child webviews outside navigation callbacks. Dispatch selection
     // to a serialized worker to avoid reentrant WebView2 calls and filesystem
     // reads inside navigation handlers.
     thread::spawn(move || {
@@ -583,10 +600,39 @@ fn run_gui(
                     if stop_terminal.load(Ordering::SeqCst) {
                         break;
                     }
-                    if let Err(e) =
-                        crate::desktop_terminal::open(&terminal_app, &worker_host, selection)
-                    {
-                        eprintln!("TED terminal: {e}");
+                    let result = match selection {
+                        UiAction::Terminal(request) => {
+                            crate::desktop_terminal::open(&terminal_app, &worker_host, request)
+                        }
+                        UiAction::Status(action) => {
+                            // Output is a dashboard dock tab. Approvals must
+                            // also reveal the dashboard if terminal maximized.
+                            // Park only geometry, never close a PTY.
+                            if (action == crate::desktop_status::Action::Output
+                                || crate::desktop_terminal::dock_is_maximized(&worker_host))
+                                && let Err(e) = crate::desktop_terminal::open(
+                                    &terminal_app,
+                                    &worker_host,
+                                    crate::desktop_terminal::SelectionRequest::Hide,
+                                )
+                            {
+                                eprintln!("TED status dock: {e}");
+                                continue;
+                            }
+                            let app = terminal_app.clone();
+                            terminal_app
+                                .run_on_main_thread(move || {
+                                    if let Some(main) =
+                                        app.get_webview(crate::desktop_terminal::MAIN)
+                                    {
+                                        let _ = main.eval(action.dashboard_event());
+                                    }
+                                })
+                                .map_err(Into::into)
+                        }
+                    };
+                    if let Err(e) = result {
+                        eprintln!("TED UI action: {e}");
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -598,18 +644,24 @@ fn run_gui(
         .title("TED · Rocket Science")
         .inner_size(1420.0, 880.0)
         .min_inner_size(840.0, 560.0)
-        // Avoid flicker while laying out the two child webviews.
+        // Avoid flicker while laying out the three non-overlapping child webviews.
         .visible(false)
         .build()?;
-    let size = window
-        .inner_size()?
-        .to_logical::<f64>(window.scale_factor()?);
+    let size = window.inner_size()?;
+    let (dashboard_height, status_height) =
+        crate::desktop_terminal::initial_status_layout(size.height, window.scale_factor()?);
     let dashboard = WebviewBuilder::new(crate::desktop_terminal::MAIN, WebviewUrl::External(url))
         .initialization_script(DESKTOP_NAVIGATION)
         .on_navigation(move |url| {
             if let Some(selection) = crate::desktop_terminal::selection_url(url, port) {
-                if let Err(e) = terminal_tx.try_send(selection) {
+                if let Err(e) = terminal_tx.try_send(UiAction::Terminal(selection)) {
                     eprintln!("TED terminal request queue unavailable: {e}");
+                }
+                return false;
+            }
+            if let Some(active) = crate::desktop_status::panel_url(url, port) {
+                if let Ok(mut panel) = dashboard_panel.lock() {
+                    *panel = active;
                 }
                 return false;
             }
@@ -641,15 +693,30 @@ fn run_gui(
         });
     window.add_child(
         dashboard,
-        LogicalPosition::new(0.0, 0.0),
-        LogicalSize::new(size.width, size.height),
+        PhysicalPosition::new(0, 0),
+        PhysicalSize::new(size.width, dashboard_height),
     )?;
     let terminal = window.add_child(
         crate::desktop_terminal::builder(),
-        LogicalPosition::new(0.0, size.height - 1.0),
-        LogicalSize::new(size.width, 1.0),
+        PhysicalPosition::new(0, dashboard_height.saturating_sub(1) as i32),
+        PhysicalSize::new(size.width, 1),
     )?;
     terminal.hide()?;
+    let initial_status = crate::desktop_status::ViewModel {
+        status: status_rx.borrow().clone(),
+        panel: crate::desktop_status::Panel::None,
+    };
+    window.add_child(
+        crate::desktop_status::builder(
+            &initial_status,
+            move |action| {
+                let _ = status_action_tx.try_send(UiAction::Status(action));
+            },
+            move || status_ready_event.store(true, Ordering::SeqCst),
+        ),
+        PhysicalPosition::new(0, dashboard_height as i32),
+        PhysicalSize::new(size.width, status_height),
+    )?;
     // A blank, invisible native window is ready for moving the existing
     // webview. Its close button returns the panel to TED without killing PTYs.
     let secondary = Window::builder(&app, crate::desktop_terminal::DETACHED)
@@ -751,7 +818,20 @@ fn run_gui(
     let watch = thread::spawn(move || {
         let mut ticks = 0u32;
         let mut written: Option<usize> = None;
+        let mut last_model = None;
         while !stop.load(Ordering::SeqCst) {
+            // The already-running daemon supplies only a typed status model.
+            // No webview polls for native status and no tokens cross surfaces.
+            let model = crate::desktop_status::ViewModel {
+                status: status_rx.borrow().clone(),
+                panel: panel.lock().map(|p| *p).unwrap_or_default(),
+            };
+            if status_ready.swap(false, Ordering::SeqCst) || last_model.as_ref() != Some(&model) {
+                last_model = Some(model.clone());
+                let app = handle.clone();
+                let _ =
+                    handle.run_on_main_thread(move || crate::desktop_status::render(&app, &model));
+            }
             // About once a second; lets a newer launch know whether closing this one loses sessions.
             if ticks.is_multiple_of(4) {
                 let open = watch_terminals.open_tabs();

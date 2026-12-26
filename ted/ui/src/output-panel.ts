@@ -5,7 +5,7 @@ type OutputEntry = {
 };
 type OutputSnapshot = {active:OutputEntry[]; history:OutputEntry[]};
 
-function createOutputPanel(panel:HTMLElement,onClose:()=>void):(open:boolean)=>void {
+function createOutputPanel(panel:HTMLElement,onClose:()=>void,onActivity:(active:string[])=>void=()=>{}):(open:boolean)=>void {
   const channels = [["all","Tümü"],["deploy","Deploy"],["radar","Radar"],["jira","Jira"],
     ["jenkins","Jenkins"],["bitbucket","Bitbucket"],["workflow","Workflow"],["ted","TED"]];
   const picker = h("select",{ariaLabel:"Output kanalı"},...channels.map(([value,textContent])=>h("option",{value,textContent})));
@@ -78,6 +78,9 @@ function createOutputPanel(panel:HTMLElement,onClose:()=>void):(open:boolean)=>v
     try{
       const data=await api<OutputSnapshot>("/output",{signal:controller.signal});
       if(seq!==generation||panel.hidden)return;
+      // Browser footer reuses the visible Output snapshot, so it stays fresh
+      // without an extra /activity request or polling a hidden full history.
+      onActivity(data.active.map(e=>e.action).slice(0,8));
       const next=JSON.stringify(data);
       if(next!==fingerprint){
         snapshot=data;fingerprint=next;draw();

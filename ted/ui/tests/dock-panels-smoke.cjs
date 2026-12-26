@@ -95,9 +95,15 @@ const assert = require("node:assert/strict"), fs = require("node:fs"), path = re
     assert.equal(await output.locator('[data-split-scope="output"] .split-handle').count(),1,"Output uses the same split");
     await output.locator(".output-row",{hasText:"Jenkins build"}).click();
     assert.match(await output.getByLabel("İşlem ayrıntısı").innerText(),/Çalışıyor/);
+    assert.match(await page.locator("#sb-ops").innerText(),/Jenkins build/,"running Output updates status");
+    const activityCalls=calls.filter(p=>p==="/api/activity").length;
     outputState="done";
     await page.waitForFunction(()=>/Tamamlandı/.test(document.querySelector(".output-detail").textContent),null,{timeout:4000});
     if(process.env.TED_SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.TED_SCREENSHOT_DIR,"dock-output.png")});
+    assert.equal(await page.locator("#sb-ops").innerText(),"Çalışan işlem yok","completed Output clears stale status");
+    assert.equal(calls.filter(p=>p==="/api/activity").length,activityCalls,"no duplicate summary requests while Output visible");
+    const statusBounds=await page.locator("#statusbar").boundingBox();
+    assert.ok(Math.abs(statusBounds.y+statusBounds.height-(await page.evaluate(()=>innerHeight)))<=2,"browser status bar remains at window bottom");
     assert.match(await page.locator("#sb-panel").innerText(),/Output/);
     const logCalls=()=>calls.filter(p=>p==="/api/pods/logs").length;
     const n=logCalls();await page.waitForTimeout(3500);

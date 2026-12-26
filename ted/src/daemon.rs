@@ -255,7 +255,7 @@ async fn running_daemon(url_file: &std::path::Path, port: u16) -> Option<String>
 }
 
 pub async fn run(options: Options) -> Result<Exit> {
-    run_loop(options, None, None).await
+    run_loop(options, None, None, None).await
 }
 
 /// Owned desktop server: report readiness once, keep the same native window on a config reload,
@@ -265,13 +265,25 @@ pub async fn run_desktop(
     ready: std::sync::mpsc::Sender<String>,
     stop: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<Exit> {
-    run_loop(options, Some(ready), Some(stop)).await
+    run_loop(options, Some(ready), Some(stop), None).await
+}
+
+/// Desktop-only display subscription; no HTTP request, token or IPC is
+/// needed by the separate native status child. Keep it across config reloads.
+pub async fn run_desktop_with_status(
+    options: Options,
+    ready: std::sync::mpsc::Sender<String>,
+    stop: tokio::sync::oneshot::Receiver<()>,
+    status: tokio::sync::watch::Sender<crate::statusbar::StatusSnapshot>,
+) -> Result<Exit> {
+    run_loop(options, Some(ready), Some(stop), Some(status)).await
 }
 
 async fn run_loop(
     mut options: Options,
     mut ready: Option<std::sync::mpsc::Sender<String>>,
     stop: Option<tokio::sync::oneshot::Receiver<()>>,
+    desktop_status: Option<tokio::sync::watch::Sender<crate::statusbar::StatusSnapshot>>,
 ) -> Result<Exit> {
     let url_file = options.state_dir.join("daemon.url");
     let token = options
@@ -292,6 +304,7 @@ async fn run_loop(
             Arc::clone(&launcher),
             Arc::clone(&pending_config),
             output.clone(),
+            desktop_status.clone(),
         )
         .await?;
         if exit != Exit::Reload {
@@ -308,6 +321,7 @@ async fn run_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_inner(
     options: Options,
     ready: Option<std::sync::mpsc::Sender<String>>,
@@ -316,6 +330,7 @@ async fn run_inner(
     launcher: Arc<crate::agent_run::Launcher>,
     pending_config: Arc<Mutex<Option<TedConfig>>>,
     output: crate::output::OutputLog,
+    desktop_status: Option<tokio::sync::watch::Sender<crate::statusbar::StatusSnapshot>>,
 ) -> Result<Exit> {
     let port = options.config.daemon.port;
     let settings_path = options.state_dir.join("settings.json");
@@ -435,6 +450,12 @@ async fn run_inner(
     }
 
     let mut background = vec![tokio::spawn(scheduler(Arc::clone(&app)))];
+    if let Some(tx) = &desktop_status {
+        background.push(tokio::spawn(native_status_loop(
+            Arc::clone(&app),
+            tx.clone(),
+        )));
+    }
     // Günüm is local-first. Avoid speculative Jira/PR/live/git reads at startup;
     // explicitly enabled scheduler/PR/deploy/Jenkins tasks retain their behavior.
     if app.config.pr_gate.has_auto_rules() {
@@ -507,6 +528,9 @@ async fn run_inner(
     }
     for task in background {
         let _ = task.await;
+    }
+    if let Some(tx) = desktop_status {
+        tx.send_replace(crate::statusbar::StatusSnapshot::default());
     }
     served.context("Daemon server failed")?;
     let result = *exit.lock().unwrap();
@@ -1025,16 +1049,68 @@ async fn put_settings(State(app): State<Arc<App>>, Json(body): Json<Settings>) -
     Json(shown).into_response()
 }
 
+fn pending_approval_count(state_dir: &std::path::Path) -> Option<u64> {
+    crate::approvals::Store::new(state_dir)
+        .list()
+        .ok()
+        .map(|cards| {
+            cards
+                .iter()
+                .filter(|a| a.status == crate::approvals::Status::Pending)
+                .count() as u64
+        })
+}
+
+/// The same local sources as /api/status and /api/activity. No duplicate HTTP
+/// polling by the desktop; only active actions (not full Output history).
+async fn native_status_loop(
+    app: Arc<App>,
+    tx: tokio::sync::watch::Sender<crate::statusbar::StatusSnapshot>,
+) {
+    let mut ticker = tokio::time::interval(Duration::from_secs(1));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut next_summary = Instant::now();
+    let mut model = crate::statusbar::StatusSnapshot {
+        connected: true,
+        ..Default::default()
+    };
+    loop {
+        ticker.tick().await;
+        if Instant::now() >= next_summary {
+            next_summary = Instant::now() + Duration::from_secs(5);
+            model.auto_send = app.settings.lock().await.auto_send;
+            model.scheduler_error = app.scheduler.lock().await.last_error.is_some();
+            model.run_at = app.config.worklog.run_at.clone();
+            model.backend = match app.config.worklog.backend {
+                crate::config::WorklogBackend::Tempo => "tempo",
+                crate::config::WorklogBackend::Jira => "jira",
+            };
+            model.version = crate::selfupdate::version().chars().take(80).collect();
+            let state = app.state_dir.clone();
+            model.pending_approvals =
+                tokio::task::spawn_blocking(move || pending_approval_count(&state))
+                    .await
+                    .ok()
+                    .flatten();
+        }
+        model.active = app.output.active_actions();
+        tx.send_if_modified(|last| {
+            if *last == model {
+                false
+            } else {
+                *last = model.clone();
+                true
+            }
+        });
+    }
+}
+
 async fn status(State(app): State<Arc<App>>) -> Response {
     let settings = *app.settings.lock().await;
     let scheduler = app.scheduler.lock().await;
     let today = worklog::today();
     let draft = app.store.load(&today).ok().flatten();
-    let pending_approvals = crate::approvals::Store::new(&app.state_dir)
-        .summary()
-        .ok()
-        .and_then(|v| v["pending"].as_u64())
-        .unwrap_or(0);
+    let pending_approvals = pending_approval_count(&app.state_dir).unwrap_or(0);
     Json(json!({
         "pending_approvals": pending_approvals,
         "version": crate::selfupdate::version(),

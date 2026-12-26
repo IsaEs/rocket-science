@@ -38,6 +38,7 @@ pub mod review_memory;
 pub mod review_task;
 pub mod selfupdate;
 pub mod sessions;
+pub mod statusbar;
 pub mod story;
 pub mod support;
 pub mod trace;
