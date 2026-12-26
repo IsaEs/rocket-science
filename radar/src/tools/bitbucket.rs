@@ -206,60 +206,40 @@ impl<'a> BitbucketClient<'a> {
             Ok(page) => page,
             Err(error) => {
                 // Some Data Center servers reject a fully-qualified tag as a commits
-                // `until` even when it exists. Resolve the exact tag resource in the
-                // SAME repository, then request the commit history by full SHA.
-                // Never try an unqualified branch name, version suffix or HEAD.
-                let name = filter.and_then(|r| r.strip_prefix("refs/tags/"));
+                // `until` even when it exists. The single-tag resource can also be
+                // unavailable; use the repository's paginated tag list instead.
+                // Never guess from a branch, version suffix or tag object hash.
+                let Some(name) = filter.and_then(|r| r.strip_prefix("refs/tags/")) else {
+                    return Err(error);
+                };
                 if kind != "commits"
-                    || name.is_none()
+                    || name.is_empty()
                     || !error.to_string().starts_with("Bitbucket HTTP 404")
                 {
                     return Err(error);
                 }
-                let name = name.unwrap();
-                if name.is_empty() {
-                    return Err(error);
-                }
-                let tag_url = format!(
-                    "{}/projects/{}/repos/{}/tags/{}",
-                    self.api_base,
-                    path_segment(project),
-                    path_segment(repo),
-                    path_segment(name)
-                );
-                let tag = self
-                    .http
+                // Resolve from live data even for a non-fresh CLI caller: a cached
+                // tag may have moved. TED also passes --fresh for all deploy reads.
+                let live = self.http.fresh_copy();
+                let sha = self
+                    .resolve_exact_tag_from_list(&live, project, repo, name)
+                    .await?;
+                let page = live
                     .send_json(
-                        self.http.get(&tag_url).bearer_auth(&*self.token),
-                        "Bitbucket",
-                    )
-                    .await
-                    .context("Exact Bitbucket tag lookup failed")?;
-                if tag["id"].as_str() != filter || tag["_radar_cache"]["status"] == "stale" {
-                    anyhow::bail!("Exact Bitbucket tag identity/freshness could not be verified");
-                }
-                // `hash` can be an annotated tag object; only latestCommit is acceptable.
-                let sha = tag["latestCommit"]
-                    .as_str()
-                    .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-                    .context("Exact Bitbucket tag has no full commit SHA")?;
-                let page = self
-                    .http
-                    .send_json(
-                        self.http
-                            .get(&endpoint)
+                        live.get(&endpoint)
                             .bearer_auth(&*self.token)
                             .query(&[("start", start), ("limit", limit.clamp(1, 100))])
-                            .query(&[("until", sha)]),
+                            .query(&[("until", sha.as_str())]),
                         "Bitbucket",
                     )
                     .await
-                    .context("Bitbucket tag commit history failed")?;
+                    .map_err(|err| anyhow!("Bitbucket tag commit history failed: {err:#}"))?;
                 if page["_radar_cache"]["status"] == "stale"
+                    || page["values"].as_array().is_none()
                     || (start == 0
                         && !page["values"][0]["id"]
                             .as_str()
-                            .is_some_and(|id| id.eq_ignore_ascii_case(sha)))
+                            .is_some_and(|id| id.eq_ignore_ascii_case(&sha)))
                 {
                     anyhow::bail!("Bitbucket tag commit history does not start at verified SHA");
                 }
@@ -280,6 +260,75 @@ impl<'a> BitbucketClient<'a> {
             }
         }
         Ok(page)
+    }
+
+    /// Search only this repository's tag namespace. `filterText` is a substring
+    /// filter, not proof of identity, so compare the fully-qualified ref exactly
+    /// and honor the server's pagination cursor. Bound work if a server ignores
+    /// the filter or has broken pagination; never fall back to a nearby tag.
+    async fn resolve_exact_tag_from_list(
+        &self,
+        live: &RadarHttp,
+        project: &str,
+        repo: &str,
+        name: &str,
+    ) -> Result<String> {
+        const MAX_PAGES: usize = 20;
+        let reference = format!("refs/tags/{name}");
+        let endpoint = format!(
+            "{}/projects/{}/repos/{}/tags",
+            self.api_base,
+            path_segment(project),
+            path_segment(repo)
+        );
+        let mut start = 0_u64;
+        for _ in 0..MAX_PAGES {
+            let page = live
+                .send_json(
+                    live.get(&endpoint)
+                        .bearer_auth(&*self.token)
+                        .query(&[("filterText", name)])
+                        .query(&[("start", start), ("limit", 100)]),
+                    "Bitbucket",
+                )
+                .await
+                .map_err(|err| anyhow!("Bitbucket exact tag list lookup failed: {err:#}"))?;
+            if page["_radar_cache"]["status"] == "stale" {
+                anyhow::bail!("Bitbucket tag list is stale; exact tag cannot be verified");
+            }
+            let values = page["values"]
+                .as_array()
+                .context("Bitbucket tag list has no values array")?;
+            let mut matching = values
+                .iter()
+                .filter(|tag| tag["id"].as_str() == Some(&reference));
+            if let Some(tag) = matching.next() {
+                if matching.next().is_some() {
+                    anyhow::bail!("Bitbucket tag list contains duplicate exact tag refs");
+                }
+                // hash can be an annotated tag object; only latestCommit is acceptable.
+                let sha = tag["latestCommit"]
+                    .as_str()
+                    .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .context("Exact Bitbucket tag has no full commit SHA")?;
+                return Ok(sha.to_ascii_lowercase());
+            }
+            match page["isLastPage"].as_bool() {
+                Some(true) => {
+                    anyhow::bail!("Exact Bitbucket tag not found in repository: {reference}")
+                }
+                Some(false) => {
+                    start = page["nextPageStart"]
+                        .as_u64()
+                        .filter(|next| *next > start)
+                        .context("Bitbucket tag list pagination cursor did not advance")?;
+                }
+                None => anyhow::bail!("Bitbucket tag list pagination metadata missing"),
+            }
+        }
+        anyhow::bail!(
+            "Bitbucket tag list page limit reached before exact tag was found: {reference}"
+        )
     }
 
     pub async fn pr_diff(&self, project: &str, repo: &str, pr_id: u64) -> Result<Value> {

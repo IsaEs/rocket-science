@@ -2274,59 +2274,121 @@ async fn bitbucket_decline_uses_current_version_and_adds_reason() {
 }
 
 #[tokio::test]
-async fn bitbucket_tag_commit_404_falls_back_to_exact_tag_resource() {
+async fn bitbucket_tag_commit_404_uses_exact_filtered_tag_list() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const NAME: &str = "deployto-demo-5_build_app-dev";
     const REF: &str = "refs/tags/deployto-demo-5_build_app-dev";
-    for mode in 0..4 {
+    const TAG_OBJECT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const OTHER_SHA: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    for (mode, expected_calls, error_contains) in [
+        ("exact", 3, None),
+        ("near_only", 2, Some("Exact Bitbucket tag not found")),
+        ("wrong_history", 3, Some("does not start at verified SHA")),
+        ("initial_denied", 1, Some("HTTP 403")),
+        ("paginated", 4, None),
+        ("missing_commit", 2, Some("no full commit SHA")),
+        ("bad_cursor", 2, Some("cursor did not advance")),
+        ("tag_list_denied", 2, Some("HTTP 403")),
+        ("stale_list", 2, Some("tag list is stale")),
+        ("duplicate", 2, Some("duplicate exact tag refs")),
+        ("invalid_page", 2, Some("no values array")),
+        ("no_pagination", 2, Some("pagination metadata missing")),
+        ("history_error", 3, Some("HTTP 404")),
+        ("direct", 1, None),
+        ("bounded", 21, Some("page limit reached")),
+    ] {
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&calls);
         let http = RadarHttp::with_mock(Arc::new(move |req| {
             let n = seen.fetch_add(1, Ordering::SeqCst);
-            assert!(req.url().path().contains("/projects/CORE/repos/pay/"));
+            let path = req.url().path();
+            assert!(path.contains("/projects/CORE/repos/pay/"));
             assert_eq!(req.method().as_str(), "GET");
-            match n {
-                0 => {
-                    assert!(req
-                        .url()
-                        .query_pairs()
-                        .any(|(k, v)| k == "until" && v == REF));
-                    (if mode == 3 { 403 } else { 404 }, "not found".into())
-                }
-                1 => {
-                    assert!(req
-                        .url()
-                        .path()
-                        .ends_with("/tags/deployto-demo-5_build_app-dev"));
-                    (200,json!({"id":if mode==1{"refs/tags/other"}else{REF},"latestCommit":SHA,"hash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}).to_string())
-                }
-                2 => {
-                    assert!(req
-                        .url()
-                        .query_pairs()
-                        .any(|(k, v)| k == "until" && v == SHA));
-                    (200,json!({"values":[{"id":if mode==2{"cccccccccccccccccccccccccccccccccccccccc"}else{SHA},"message":"DEMO-5"}]}).to_string())
-                }
-                _ => panic!("unexpected request"),
+            let query: std::collections::HashMap<_, _> = req.url().query_pairs().collect();
+            let exact = json!({"id":REF,"latestCommit":SHA,"hash":TAG_OBJECT});
+            let similar = json!({"id":format!("{REF}-other"),"latestCommit":OTHER_SHA});
+            if n == 0 {
+                assert!(path.ends_with("/commits"));
+                assert_eq!(query["until"], REF);
+                return match mode {
+                    "initial_denied" => (403, "forbidden".into()),
+                    "direct" => (200, json!({"values":[{"id":SHA}]}).to_string()),
+                    _ => (404, "not found".into()),
+                };
             }
+            if path.ends_with("/tags") {
+                assert_eq!(query["filterText"], NAME);
+                assert_eq!(query["limit"], "100");
+                if mode == "bounded" {
+                    assert_eq!(query["start"], ((n - 1) * 37).to_string());
+                    return (
+                        200,
+                        json!({"values":[similar],"isLastPage":false,"nextPageStart":n*37})
+                            .to_string(),
+                    );
+                }
+                if n == 2 {
+                    assert_eq!(mode, "paginated");
+                    assert_eq!(query["start"], "37");
+                    return (
+                        200,
+                        json!({"values":[similar,exact],"isLastPage":true}).to_string(),
+                    );
+                }
+                assert_eq!(n, 1);
+                assert_eq!(query["start"], "0");
+                if mode == "tag_list_denied" {
+                    return (403, "forbidden".into());
+                }
+                let page = match mode {
+                    "near_only" => {
+                        json!({"values":[similar, {"id":format!("refs/heads/{NAME}"),"latestCommit":SHA}],"isLastPage":true})
+                    }
+                    "paginated" => {
+                        json!({"values":[similar],"isLastPage":false,"nextPageStart":37})
+                    }
+                    "missing_commit" => {
+                        json!({"values":[{"id":REF,"hash":TAG_OBJECT}],"isLastPage":true})
+                    }
+                    "bad_cursor" => {
+                        json!({"values":[similar],"isLastPage":false,"nextPageStart":0})
+                    }
+                    "stale_list" => {
+                        json!({"values":[exact],"isLastPage":true,"_radar_cache":{"status":"stale"}})
+                    }
+                    "duplicate" => {
+                        json!({"values":[exact,{"id":REF,"latestCommit":OTHER_SHA}],"isLastPage":true})
+                    }
+                    "invalid_page" => json!({"isLastPage":true}),
+                    "no_pagination" => json!({"values":[similar]}),
+                    _ => json!({"values":[similar,exact],"isLastPage":true}),
+                };
+                return (200, page.to_string());
+            }
+            assert!(path.ends_with("/commits"));
+            assert_eq!(
+                query["until"], SHA,
+                "must not use tag object hash or near match"
+            );
+            assert_eq!(query["start"], "0");
+            assert_eq!(query["limit"], "1");
+            if mode == "history_error" {
+                return (404, "missing commit".into());
+            }
+            (200,json!({"values":[{"id":if mode=="wrong_history"{OTHER_SHA}else{SHA},"message":"DEMO-5"}]}).to_string())
         }));
         let profile = mock_profile("https://dc.company.local");
         let bb = BitbucketClient::new(&http, profile.bitbucket.as_ref().unwrap()).unwrap();
         let result = bb
             .list_repository_items("CORE", "pay", "commits", Some(REF), 0, 1)
             .await;
-        if mode == 0 {
-            assert_eq!(result.unwrap()["values"][0]["id"], SHA);
+        if let Some(expected) = error_contains {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(expected), "{mode}: {error}");
         } else {
-            assert!(result.is_err());
+            assert_eq!(result.unwrap()["values"][0]["id"], SHA, "{mode}");
         }
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            match mode {
-                1 => 2,
-                3 => 1,
-                _ => 3,
-            }
-        );
+        assert_eq!(calls.load(Ordering::SeqCst), expected_calls, "{mode}");
     }
 }
