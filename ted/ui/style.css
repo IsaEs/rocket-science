@@ -653,7 +653,6 @@ body>header{position:static;flex:none;gap:10px;padding:6px 12px;background:var(-
 #utility-dock{flex:none;display:flex;flex-direction:column;min-width:0;background:var(--bg);height:32px}
 #utility-dock.utility-open:not(.utility-terminal){height:calc(32px + clamp(min(220px,55vh),var(--utility-height),calc(100vh - min(150px,35vh))))}
 #utility-dock.utility-maximized:not(.utility-terminal){height:auto;flex:1;min-height:0}
-#utility-dock.utility-native{height:calc(32px + var(--native-dock-height,0px))}
 body.utility-maximized>header,body.utility-maximized>#workspace{display:none}
 #utility-resize{flex:0 0 7px;height:7px;background:var(--line);cursor:ns-resize;touch-action:none;position:relative}
 #utility-resize::after{content:"";position:absolute;left:calc(50% - 20px);top:3px;width:40px;height:2px;border-radius:2px;background:var(--muted)}

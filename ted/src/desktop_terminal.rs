@@ -299,9 +299,6 @@ impl Default for DockState {
     }
 }
 
-/// Height of the dashboard's bottom status bar (logical pixels).
-const STATUS_BAR_HEIGHT: f64 = 24.0;
-
 impl DockState {
     /// Logical pixels, never allow the drag to collapse either pane. At small
     /// window heights use a proportional minimum instead of overflowing.
@@ -563,20 +560,19 @@ pub fn layout(app: &tauri::AppHandle, host: &TerminalHost) -> Result<()> {
         .inner_size()?
         .to_logical::<f64>(window.scale_factor()?);
     let main_valid = size.width > 1.0 && size.height > 1.0;
-    // The dashboard draws its status bar in the last STATUS_BAR_HEIGHT pixels,
-    // so the native terminal ends just above it.
-    let available = (size.height - STATUS_BAR_HEIGHT).max(1.0);
-    let dock_height = state.split_height(available);
-    let top_height = available - dock_height;
+    let dock_height = state.split_height(size.height);
+    let top_height = size.height - dock_height;
     let bounds = |y: f64, height: f64| Rect {
         position: LogicalPosition::new(0.0, y).into(),
         size: LogicalSize::new(size.width, height.max(1.0)).into(),
     };
     if main_valid {
-        // The dashboard always spans the whole window: its header, tab strip and
-        // status bar stay visible and the terminal covers only its own content area.
-        main.set_bounds(bounds(0.0, size.height))?;
-        main.show()?;
+        if top_height > 0.0 {
+            main.set_bounds(bounds(0.0, top_height))?;
+            main.show()?;
+        } else {
+            main.hide()?;
+        }
     }
     if state.detached {
         // The secondary window may be minimized; do not restore or focus it
@@ -608,8 +604,6 @@ pub fn layout(app: &tauri::AppHandle, host: &TerminalHost) -> Result<()> {
         "detached": state.detached,
         "maximized": state.maximized,
         "height": state.height,
-        // Logical pixels the dashboard must leave for the terminal below its tab strip.
-        "dock_height": if state.detached { 0.0 } else { dock_height },
     });
     let _ = main.eval(format!(
         "window.__TED_NATIVE_DOCK__={dock_json};window.dispatchEvent(new Event('ted:native-dock-layout'));"

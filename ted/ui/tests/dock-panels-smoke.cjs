@@ -108,17 +108,6 @@ const assert = require("node:assert/strict"), fs = require("node:fs"), path = re
     assert.equal(await trace.locator('[data-split-scope="trace"] .split-handle').count(),1,"Trace uses the same split");
     await page.locator("#sb-ops").click();
     assert.match(await page.locator("#sb-panel").innerText(),/Output/);
-    // Native terminal strip: a collapsed pane still reserves its own 32px between toolbar and status bar.
-    const geometry=async dock=>{
-      await page.evaluate(d=>{window.__TED_NATIVE_DOCK__=d;window.dispatchEvent(new Event("ted:native-dock-layout"));},dock);
-      const bar=await page.locator(".utility-toolbar").boundingBox(),sb=await page.locator("#statusbar").boundingBox();
-      return {gap:Math.round(sb.y-(bar.y+bar.height)),end:Math.round(sb.y+sb.height)};
-    };
-    await page.getByRole("button",{name:"Trace",exact:true}).click();await page.getByRole("button",{name:"Trace",exact:true}).click();
-    assert.deepEqual(await geometry({visible:false,collapsed:true,maximized:false,detached:false,height:340,dock_height:32}),{gap:32,end:800},"collapsed native pane keeps its strip");
-    assert.deepEqual(await geometry({visible:true,collapsed:false,maximized:false,detached:false,height:340,dock_height:340}),{gap:340,end:800},"open native pane reserves its height");
-    assert.deepEqual(await geometry({visible:true,collapsed:false,maximized:true,detached:false,height:340,dock_height:744}),{gap:744,end:800},"maximized native pane");
-    assert.deepEqual(await geometry({visible:false,collapsed:false,maximized:false,detached:true,height:340,dock_height:0}),{gap:0,end:800},"detached terminal releases the space");
     assert.deepEqual(errors,[]);
     console.log("Dock panels: Pod logs/Output/Trace share tabs, split and status bar PASS");
   }finally{await browser.close();}
