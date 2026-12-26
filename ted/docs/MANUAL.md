@@ -126,6 +126,8 @@ Diğer deploy alanları: repos PROJECT/repo listesi; branch_pattern
 {key} içeren branch regex'i; service_pattern Jira özeti (ilk grup servis),
 version_field, build_status_field, success_values/running_values/failure_values;
 deploy_transition ve reset_transition Jira statü geçiş regex'leri;
+poll_window_start / poll_window_end (HH:MM yerel saat, ikisi de boşsa gün boyu)
+zamanlanmış kontrolü sınırlar; interval_seconds=3600 saatliktir, manuel kontrol her zaman salt okunurdur;
 transition_fields ortamda gönderilecek Jira alanları; interval_seconds=300,
 settle_seconds=120, attempt_timeout_minutes=60. Otomatik deploy'u açmadan
 önce status ve UI'daki doğrulanmış kanıtı gerçek ortamda kontrol edin.

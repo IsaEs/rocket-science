@@ -253,6 +253,8 @@ interval_hours = 6
 enabled = false
 auto = true                       # default; the switch in the Deploy tab overrides it
 interval_seconds = 300
+poll_window_start = ""           # optional HH:MM local time, e.g. "08:00"
+poll_window_end = ""             # exclusive end, e.g. "17:00"; both empty = all day
 settle_seconds = 120              # several quick pushes become one deploy
 attempt_timeout_minutes = 60      # a deploy Jira has not confirmed by then counts as failed
 repos = ["PROJ/service-a", "PROJ/service-b"]   # where the task branches live

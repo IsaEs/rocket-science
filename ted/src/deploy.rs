@@ -16,6 +16,7 @@
 
 use crate::radar_bridge::{RadarBridge, ReadRequest, WriteRequest};
 use anyhow::{Context, Result, bail};
+use chrono::NaiveTime;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -33,6 +34,9 @@ pub struct DeployConfig {
     pub auto: bool,
     /// How often the daemon checks.
     pub interval_seconds: u64,
+    /// Optional local-time window for scheduled checks (both empty = all day).
+    pub poll_window_start: String,
+    pub poll_window_end: String,
     /// A new branch head must stay unchanged this long before it is deployed.
     pub settle_seconds: u64,
     /// A deploy we started that Jira has not confirmed by then counts as failed.
@@ -77,6 +81,8 @@ impl Default for DeployConfig {
             enabled: false,
             auto: true,
             interval_seconds: 300,
+            poll_window_start: String::new(),
+            poll_window_end: String::new(),
             settle_seconds: 120,
             attempt_timeout_minutes: 60,
             repos: Vec::new(),
@@ -143,6 +149,42 @@ fn valid_field(id: &str) -> bool {
 }
 
 impl DeployConfig {
+    fn poll_window(&self) -> Result<Option<(NaiveTime, NaiveTime)>> {
+        if self.poll_window_start.is_empty() && self.poll_window_end.is_empty() {
+            return Ok(None);
+        }
+        let parse = |value: &str| -> Result<NaiveTime> {
+            let time = NaiveTime::parse_from_str(value, "%H:%M")
+                .context("deploy poll window must use HH:MM (local time)")?;
+            if time.format("%H:%M").to_string() != value {
+                bail!("deploy poll window must use HH:MM (local time)");
+            }
+            Ok(time)
+        };
+        let start = parse(&self.poll_window_start)?;
+        let end = parse(&self.poll_window_end)?;
+        if start >= end {
+            bail!("deploy.poll_window_start must be before poll_window_end");
+        }
+        Ok(Some((start, end)))
+    }
+
+    /// Invalid configuration fails closed; end time is exclusive.
+    pub fn polling_allowed_at(&self, time: NaiveTime) -> bool {
+        match self.poll_window() {
+            Ok(None) => true,
+            Ok(Some((start, end))) => start <= time && time < end,
+            Err(_) => false,
+        }
+    }
+
+    /// A manual refresh also advances checked_at, so restarting or manually
+    /// checking just before the next tick does not repeat remote requests.
+    pub fn polling_due_at(&self, time: NaiveTime, now: i64, checked_at: Option<i64>) -> bool {
+        self.polling_allowed_at(time)
+            && checked_at.is_none_or(|at| now.saturating_sub(at) >= self.interval_seconds as i64)
+    }
+
     pub fn validate(&self) -> Result<()> {
         if !self.enabled {
             return Ok(());
@@ -156,6 +198,7 @@ impl DeployConfig {
                 "deploy: interval_seconds 30..86400, settle_seconds <= 3600, attempt_timeout_minutes 1..1440, max_commits 1..100"
             );
         }
+        self.poll_window()?;
         if self.repos.is_empty() {
             bail!("deploy.repos must list at least one PROJECT/repo");
         }
@@ -1470,6 +1513,33 @@ mod tests {
             },
             ..Item::default()
         }
+    }
+
+    #[test]
+    fn scheduled_polls_respect_window_and_latest_check() {
+        let mut c = cfg();
+        c.interval_seconds = 3600;
+        c.poll_window_start = "08:00".into();
+        c.poll_window_end = "17:00".into();
+        c.validate().unwrap();
+        let time = |h, m| NaiveTime::from_hms_opt(h, m, 0).unwrap();
+        assert!(!c.polling_due_at(time(7, 59), 10_000, None));
+        assert!(c.polling_due_at(time(8, 0), 10_000, None));
+        assert!(!c.polling_due_at(time(9, 0), 10_000, Some(6_401)));
+        assert!(c.polling_due_at(time(9, 0), 10_000, Some(6_400)));
+        assert!(!c.polling_due_at(time(17, 0), 10_000, None));
+        assert!(c.polling_due_at(time(16, 59), 10_000, None));
+        c.poll_window_end = "07:00".into();
+        assert!(c.validate().is_err());
+        assert!(!c.polling_allowed_at(time(9, 0)));
+        c.poll_window_end.clear();
+        assert!(c.validate().is_err());
+        c.poll_window_start.clear();
+        assert!(c.validate().is_ok());
+        assert!(c.polling_due_at(time(23, 59), 10_000, None));
+        c.poll_window_start = "8:00".into();
+        c.poll_window_end = "17:00".into();
+        assert!(c.validate().is_err());
     }
 
     #[test]

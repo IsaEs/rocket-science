@@ -3702,6 +3702,8 @@ type DeployView = {
   enabled: boolean;
   auto: boolean;
   interval_seconds: number;
+  poll_window_start?: string;
+  poll_window_end?: string;
   settle_seconds: number;
   environments: { name: string; label: string; auto: boolean }[];
   state: { checked_at: number | null; items: DeployItem[]; errors: string[] };
@@ -3755,7 +3757,9 @@ async function renderDeploy(): Promise<void> {
   const draw = () => {
     if (!data) return;
     auto.checked = data.auto;
-    info.textContent = data.state.checked_at ? `son kontrol ${secAgo(data.state.checked_at)} önce · ${Math.round(data.interval_seconds / 60)} dk'da bir` : "henüz kontrol edilmedi";
+    const frequency = data.interval_seconds === 3600 ? "saatte bir" : `${Math.round(data.interval_seconds / 60)} dk'da bir`;
+    const window = data.poll_window_start && data.poll_window_end ? ` · ${data.poll_window_start}–${data.poll_window_end}` : "";
+    info.textContent = (data.state.checked_at ? `son kontrol ${secAgo(data.state.checked_at)} önce` : "henüz kontrol edilmedi") + " · " + frequency + window;
     if (!data.enabled) {
       body.replaceChildren(emptyState("Deploy takibi kapalı", "Merge edilen PR'ların hangi ortama gittiğini izlemek için ted.toml içinde [deploy] enabled = true yapın. Örnek: ted.example.toml.", openSettingsButton()));
       return;
