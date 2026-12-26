@@ -1863,81 +1863,17 @@ async fn project_action(
     State(app): State<Arc<App>>,
     Json(req): Json<crate::project_workspace::Request>,
 ) -> Response {
-    use crate::project_workspace::{self, Action};
+    use crate::project_workspace;
     if !crate::radar_bridge::valid_issue_key(&req.key) || req.key.len() > 80 {
         return error(StatusCode::BAD_REQUEST, "Geçersiz Jira anahtarı");
     }
-    let mut children = Vec::new();
-    let detail_key = format!("issue:{}", req.key);
-    let cached_detail = app.cache.peek_fresh(&detail_key);
-    if let Some(detail) = &cached_detail
-        && detail["key"].as_str() == Some(&req.key)
-        && let Some(rows) = detail["subtasks"].as_array()
-    {
-        children.extend(
-            rows.iter()
-                .filter_map(|r| r["key"].as_str().map(str::to_owned)),
-        );
-    }
-    if let Some(list) = app.cache.peek_fresh("issues")
-        && let Some(rows) = list["tasks"].as_array()
-    {
-        for task in rows.iter().filter(|t| t["key"].as_str() == Some(&req.key)) {
-            if let Some(items) = task["children"].as_array() {
-                children.extend(
-                    items
-                        .iter()
-                        .filter_map(|r| r["key"].as_str().map(str::to_owned)),
-                );
-            }
-        }
-    }
-    // Directly opened project tabs may not have loaded Jira details yet.
-    // Reuse the daemon's coalesced read cache. If Jira is unavailable,
-    // exact folder/branch keys and persisted package mappings remain usable.
-    if cached_detail.is_none()
-        && children.is_empty()
-        && let Ok(detail) = app
-            .cache
-            .get(&detail_key, false, || async {
-                issues::detail(&app.bridge(), &req.key).await
-            })
-            .await
-        && detail["key"].as_str() == Some(&req.key)
-        && let Some(rows) = detail["subtasks"].as_array()
-    {
-        children.extend(
-            rows.iter()
-                .filter_map(|r| r["key"].as_str().map(str::to_owned)),
-        );
-    }
-    let result = blocking(&app, {
-        let key = req.key.clone();
-        move |app| {
-            Ok((
-                project_workspace::configured_roots(&app.config.agent.session_root),
-                project_workspace::profiles(&app.work_store, &key, &children)?,
-            ))
-        }
-    })
-    .await;
-    let (roots, profiles) = match result {
-        Ok(v) => v,
-        Err(e) => return error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
-    };
-    // Serialize explicit saves within TED; other processes are guarded by
-    // a fresh content/identity/branch revision check, never by a Git reset.
-    let _guard = if matches!(&req.action, Action::Save { .. }) {
-        Some(app.git_lock.lock().await)
-    } else {
-        None
-    };
-    match project_workspace::execute_with_releases(
+    match project_workspace::execute_request(
+        &app.config,
+        &app.bridge(),
+        &app.cache,
         &app.state_dir,
-        roots,
-        profiles,
-        req.action,
-        &app.config.releases,
+        req,
+        Some(&app.git_lock),
     )
     .await
     {
