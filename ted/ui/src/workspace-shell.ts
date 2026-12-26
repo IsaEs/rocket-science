@@ -1,6 +1,6 @@
 // Typed, dependency-free shell state. Screen renderers own their own data.
 type UtilityPanel = "terminal" | "output" | "trace" | "pods";
-type NativeDockState = { visible: boolean; collapsed: boolean; maximized: boolean; detached: boolean; height: number };
+type NativeDockState = { visible: boolean; collapsed: boolean; maximized: boolean; detached: boolean; height: number; dock_height?: number };
 type UtilityCallbacks = {
   showOutput: (open: boolean) => void; showPods: (open: boolean) => void; showTrace: () => void;
   hideTerminal: () => void; maximizeTerminal: (maximized: boolean) => void;
@@ -11,6 +11,8 @@ class UtilityDock {
   // Content only: the fixed shared toolbar is not included in this height.
   private height = 340;
   private maximized = false;
+  // Space the native terminal webview covers below the tab strip (the host reports it).
+  private nativeHeight = 0;
   private parkingTerminal = false;
   private readonly dock = document.getElementById("utility-dock")!;
   private readonly panels = {
@@ -85,6 +87,7 @@ class UtilityDock {
   }
   // The native host sends layout-only state; there is no PTY IPC on this page.
   nativeChanged(state: NativeDockState): void {
+    this.nativeHeight = state.visible && !state.detached && Number.isFinite(state.dock_height) ? Math.max(0, Math.round(state.dock_height!)) : 0;
     if (state.visible && !state.collapsed && !state.detached) {
       // A stale native resize notification may arrive in flight while
       // Output/Trace is parking the terminal. Do not steal the new tab.
@@ -141,6 +144,8 @@ class UtilityDock {
     this.dock.classList.toggle("utility-maximized", expanded && this.maximized);
     document.body.classList.toggle("utility-maximized", expanded && this.maximized);
     this.dock.style.setProperty("--utility-height", this.height + "px");
+    this.dock.style.setProperty("--native-dock-height", this.nativeHeight + "px");
+    this.dock.classList.toggle("utility-native", this.nativeHeight > 0);
     for (const id of ["terminal", "output", "trace", "pods"] as const) {
       const selected = this.active === id;
       if (id !== "terminal") this.panels[id].hidden = !selected;
