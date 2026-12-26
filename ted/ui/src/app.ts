@@ -5645,7 +5645,6 @@ async function renderConfig(): Promise<void> {
   target.replaceChildren(
     h("div", { class: "bar" }, h("strong", { textContent: "ted.toml" }), modeBar, h("span", { class: "muted small", textContent: file.path }), h("span", { class: "grow" }), jump, check, save, saveRestart, reload, support),
     msg,
-    claudeMcpPanel(),
     formIntro,
     formBar,
     addPanel,
@@ -5653,6 +5652,7 @@ async function renderConfig(): Promise<void> {
     guide,
     editor,
     hint,
+    claudeMcpPanel(),
     doctorPanel(),
   );
   const lastMode = localStorage.getItem("ted.config.mode");

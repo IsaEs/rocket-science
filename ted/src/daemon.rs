@@ -1932,7 +1932,15 @@ async fn project_action(
     } else {
         None
     };
-    match project_workspace::execute(&app.state_dir, roots, profiles, req.action).await {
+    match project_workspace::execute_with_releases(
+        &app.state_dir,
+        roots,
+        profiles,
+        req.action,
+        &app.config.releases,
+    )
+    .await
+    {
         Ok(value) => Json(value).into_response(),
         Err(e) => error(StatusCode::CONFLICT, &format!("{e:#}")),
     }

@@ -58,6 +58,8 @@ const fs=require("node:fs"),path=require("node:path");
   await page.getByRole("button",{name:"Ayarlar",exact:true}).click();
   const panel=page.getByRole("region",{name:"Claude CLI MCP kurulumu"});
   await panel.waitFor();
+  assert.equal(await panel.evaluate(el=>el.nextElementSibling?.querySelector("h2")?.textContent),"Kurulum teşhisi","MCP setup is immediately before diagnostics");
+  assert.ok(await page.getByRole("searchbox",{name:"Ayarlarda ara"}).evaluate(el=>Boolean(el.compareDocumentPosition(document.querySelector(".claude-mcp-setup"))&Node.DOCUMENT_POSITION_FOLLOWING)));
   assert.deepEqual(calls,[],"opening Settings must not read Claude config automatically");
   const apply=panel.getByRole("button",{name:"Eksik MCP’leri yapılandır"});
   assert.equal(await apply.isDisabled(),true);
