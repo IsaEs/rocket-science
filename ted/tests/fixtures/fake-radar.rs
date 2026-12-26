@@ -288,6 +288,12 @@ fn deploy(args: &[String]) -> bool {
     if has("bb") && has("commits") {
         if args.windows(2).any(|p| p[0] == "--ref" && p[1].starts_with("refs/tags/")) {
             fs::write("deploy-tag-read", args.join(" ")).unwrap();
+            let actual_ref = read("deploy-tag-actual-ref", "");
+            let requested_ref = &args.windows(2).find(|p| p[0] == "--ref").unwrap()[1];
+            if !actual_ref.is_empty() && *requested_ref != actual_ref {
+                eprintln!("Error: Exact Bitbucket tag not found in repository: {requested_ref}");
+                std::process::exit(1);
+            }
             if std::path::Path::new("deploy-tag-missing").exists() { println!(r#"{{"values":[]}}"#); }
             else {
                 let commit = read("deploy-tag-commit", base);

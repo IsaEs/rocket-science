@@ -368,6 +368,9 @@ pub struct JenkinsEvidence {
     target: String,
     checked_at: i64,
     tag: Option<String>,
+    /// The exact Git ref spelling, distinct from the Jenkins console evidence.
+    #[serde(default)]
+    resolved_tag: Option<String>,
     commit: Option<String>,
     error: Option<String>,
 }
@@ -787,6 +790,45 @@ async fn resolve_tag(radar: &RadarBridge<'_>, repo: &str, tag: &str) -> Result<S
     Ok(id.to_ascii_lowercase())
 }
 
+/// Some deployment jobs print the stage as `pretest` even though the Git
+/// tag was created with `PRETEST`. Git refs are case sensitive. Try only the
+/// known stage-token spelling, never case-fold the whole tag or pick a
+/// similarly named ref. The original spelling always takes priority.
+async fn resolve_jenkins_tag<F, Fut>(
+    tag: &str,
+    target: &str,
+    mut resolve: F,
+) -> Result<(String, String)>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<String>>,
+{
+    match resolve(tag.to_owned()).await {
+        Ok(commit) => Ok((tag.to_owned(), commit)),
+        Err(error) => {
+            let not_found = format!("Exact Bitbucket tag not found in repository: refs/tags/{tag}");
+            // Do not retry on authorization, networking, malformed evidence,
+            // stale responses or an arbitrary 404. Radar has explicitly
+            // exhausted the exact tag lookup in this repository.
+            if !error.to_string().trim_end().ends_with(&not_found) {
+                return Err(error);
+            }
+            let suffix = format!("-pretest_{target}");
+            let Some(prefix) = tag.strip_suffix(&suffix) else {
+                return Err(error);
+            };
+            if !prefix.starts_with("deployto-") || !valid_tag_part(tag) {
+                return Err(error);
+            }
+            let canonical = format!("{prefix}-PRETEST_{target}");
+            let commit = resolve(canonical.clone()).await.with_context(|| {
+                format!("Jenkins tag {tag} bulunamadı; Git yazımı {canonical} da doğrulanamadı")
+            })?;
+            Ok((canonical, commit))
+        }
+    }
+}
+
 async fn verify_jenkins_tag(
     radar: &RadarBridge<'_>,
     cfg: &DeployConfig,
@@ -828,6 +870,7 @@ async fn verify_jenkins_tag(
             target: target.clone(),
             checked_at: 0,
             tag: None,
+            resolved_tag: None,
             commit: None,
             error: None,
         });
@@ -883,19 +926,29 @@ async fn verify_jenkins_tag(
         crate::output::Channel::Deploy,
         "Deploy tag gerçek Git commit çözümleme",
     );
-    let resolved = resolve_tag(radar, &repo, &tag).await;
+    let resolved = resolve_jenkins_tag(&tag, &target, |candidate| {
+        let repo = &repo;
+        async move { resolve_tag(radar, repo, &candidate).await }
+    })
+    .await;
     if let Some(stage) = stage {
         stage.result(&resolved);
     }
     match resolved {
-        Ok(commit) => {
-            if evidence.commit.as_ref().is_some_and(|old| old != &commit) {
+        Ok((canonical, commit)) => {
+            if evidence.commit.as_ref().is_some_and(|old| old != &commit)
+                || evidence
+                    .resolved_tag
+                    .as_ref()
+                    .is_some_and(|old| old != &canonical)
+            {
                 item.jenkins_evidence = Some(evidence);
                 bail!("Deploy tag’i önceki doğrulamadan sonra değişti; otomatik deploy engellendi");
             }
+            evidence.resolved_tag = Some(canonical.clone());
             evidence.commit = Some(commit.clone());
             item.jenkins_evidence = Some(evidence);
-            Ok((tag, commit))
+            Ok((canonical, commit))
         }
         Err(err) => {
             item.jenkins_evidence = Some(evidence);
@@ -1520,6 +1573,53 @@ mod tests {
         settle_attempt(&c, &mut k, 61 * 60, &mut events);
         assert!(!k.last.unwrap().ok);
     }
+    #[tokio::test]
+    async fn jenkins_pretest_spelling_fallback_is_exact_and_fail_closed() {
+        use std::future::ready;
+        const LOWER: &str = "deployto-abc-123-server-42-pretest_app-dev";
+        const UPPER: &str = "deployto-abc-123-server-42-PRETEST_app-dev";
+        const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let absent = |tag: &str| {
+            anyhow::anyhow!(
+                "Deploy tag not resolved: Radar exited with exit code: 1: Error: Exact Bitbucket tag not found in repository: refs/tags/{tag}"
+            )
+        };
+        for (tag, target, mode, expected, expected_calls) in [
+            (LOWER, "app-dev", "exact", Some(LOWER), vec![LOWER]),
+            (
+                LOWER,
+                "app-dev",
+                "fallback",
+                Some(UPPER),
+                vec![LOWER, UPPER],
+            ),
+            (LOWER, "app-dev", "both_missing", None, vec![LOWER, UPPER]),
+            (LOWER, "app-dev", "denied", None, vec![LOWER]),
+            (LOWER, "app-dev", "stale", None, vec![LOWER]),
+            (LOWER, "app-test", "fallback", None, vec![LOWER]),
+            (UPPER, "app-dev", "exact", Some(UPPER), vec![UPPER]),
+            (UPPER, "app-dev", "both_missing", None, vec![UPPER]),
+        ] {
+            let mut calls = Vec::new();
+            let result = resolve_jenkins_tag(tag, target, |candidate| {
+                calls.push(candidate.clone());
+                ready(match mode {
+                    "exact" => Ok(SHA.to_string()),
+                    "fallback" if candidate == UPPER => Ok(SHA.to_string()),
+                    "denied" => Err(anyhow::anyhow!("Bitbucket HTTP 403")),
+                    "stale" => Err(anyhow::anyhow!("Bitbucket tag list is stale")),
+                    _ => Err(absent(&candidate)),
+                })
+            })
+            .await;
+            assert_eq!(calls, expected_calls, "{mode}");
+            match expected {
+                Some(canonical) => assert_eq!(result.unwrap(), (canonical.into(), SHA.into())),
+                None => assert!(result.is_err(), "{mode}"),
+            }
+        }
+    }
+
     #[test]
     fn exact_jenkins_build_and_deploy_tag_matching() {
         assert_eq!(

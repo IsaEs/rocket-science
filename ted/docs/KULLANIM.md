@@ -630,7 +630,11 @@ komutları gerekir. Bütün kurallar `[deploy]` bölümündedir (örnek:
   **numaralı ve SUCCESS** build'i okur; son 2.000 log satırındaki
   `DeployMethods.deploy --> <branch>: deployto-..._<target>` kaydını görev,
   repo ve hedefle eşleştirir. Tek tag'i Bitbucket'ta `refs/tags/...` ile tam
-  commit'e çözer. Tag'in değişmez bir Git tag'i olması gerekir. Repo veya
+  commit'e çözer. Git tag'lerinde harf duyarlılığı korunur: logun son
+  aşama belirteci `-pretest_<target>` olarak geldiğinde ve tam ref gerçekten
+  bulunamadığında yalnız `-PRETEST_<target>` yazımı aynı repoda denenir.
+  Tam ref ve commit doğrulanmadan otomatik deploy yapılmaz; doğrulanan gerçek
+  tag adı gösterilir. Tag'in değişmez bir Git tag'i olması gerekir. Repo veya
   hedef tutmazsa, log yoksa, birden fazla tag bulunursa ya da branch geçmişi
   belirsizse yanlış commit sayısı üretmez ve otomatik deploy yapmaz.
   Jenkins URL'si radar'ın ayarlı Jenkins sunucusuyla aynı olmalıdır.
