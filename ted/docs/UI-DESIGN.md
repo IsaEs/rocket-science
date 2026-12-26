@@ -37,10 +37,14 @@ Select a Jira issue and open **Proje**. TED reads the configured `agent.session_
 when it contains `.worktrees`; otherwise it uses the standard PIST workspace
 (`PIST_HOME/pist.toml`, or `~/.pist/pist.toml`). Only conventional
 `.worktrees/<exact Jira key>/<service>` directories with a Git-linked worktree
-record and a branch containing that exact issue key are eligible. For a story,
-existing local package subtask mappings and fresh cached Jira children are
-included. If a child is not recorded or cached, select that subtask directly.
-No arbitrary repository scanning or network lookup.
+record and a branch containing that exact issue key are eligible. A parent
+story folder may also contain branches named for its verified development
+subtasks, using existing local package mappings or authenticated Jira child
+records. Child folders still require their own exact branch key. The desktop
+uses its coalesced Jira detail cache and reads the selected issue on demand if
+no fresh child evidence is available; MCP uses persisted package mappings.
+There is no arbitrary repository scan or remote Git operation. Missing or
+unverified relationships do not authorize file reads or writes.
 
 Explorer lists tracked and visible, nonignored untracked Git files; Changes
 uses local Git status and one-file diff. Hidden/sensitive paths, Git metadata,

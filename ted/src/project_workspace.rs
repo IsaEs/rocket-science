@@ -114,7 +114,25 @@ fn bounded_key(key: &str) -> bool {
 
 /// Include only exact Jira children obtained from the existing authenticated
 /// Jira cache and package mappings already persisted in this issue's work.json.
-pub fn profiles(store: &Store, key: &str, cached_children: &[String]) -> Result<BTreeSet<String>> {
+pub struct Profiles {
+    selected: String,
+    keys: BTreeSet<String>,
+}
+
+impl Profiles {
+    fn branch_keys(&self, folder: &str) -> BTreeSet<String> {
+        // PIST may group several service worktrees under the parent task,
+        // while their branches use the individual development task keys.
+        // A child folder still authorizes only its own exact branch key.
+        if folder == self.selected {
+            self.keys.clone()
+        } else {
+            BTreeSet::from([folder.to_owned()])
+        }
+    }
+}
+
+pub fn profiles(store: &Store, key: &str, cached_children: &[String]) -> Result<Profiles> {
     ensure!(bounded_key(key), "Geçersiz Jira anahtarı");
     let mut profiles = BTreeSet::from([key.to_owned()]);
     let work = store.load(key)?;
@@ -130,7 +148,10 @@ pub fn profiles(store: &Store, key: &str, cached_children: &[String]) -> Result<
         profiles.len() <= 128,
         "Çok fazla ilişkili iş; alt görevi doğrudan seçin"
     );
-    Ok(profiles)
+    Ok(Profiles {
+        selected: key.to_owned(),
+        keys: profiles,
+    })
 }
 
 fn component_ok(piece: &str) -> bool {
@@ -212,13 +233,14 @@ fn same_id(a: &Metadata, b: &Metadata) -> bool {
 struct Candidate {
     id: String,
     profile: String,
+    branch_keys: BTreeSet<String>,
     service: String,
     path: PathBuf,
     dir: Dir,
 }
 
 /// No recursive filesystem scan: only configured .worktrees/<exact Jira key>/<service>.
-fn candidates(roots: &[PathBuf], profiles: &BTreeSet<String>) -> Result<Vec<Candidate>> {
+fn candidates(roots: &[PathBuf], profiles: &Profiles) -> Result<Vec<Candidate>> {
     let mut found = Vec::new();
     for root in roots {
         let Ok(canonical) = root.canonicalize() else {
@@ -233,7 +255,7 @@ fn candidates(roots: &[PathBuf], profiles: &BTreeSet<String>) -> Result<Vec<Cand
         let Ok(trees) = base.open_dir_nofollow(".worktrees") else {
             continue;
         };
-        for profile in profiles {
+        for profile in &profiles.keys {
             let Ok(profile_dir) = trees.open_dir_nofollow(profile) else {
                 continue;
             };
@@ -264,6 +286,7 @@ fn candidates(roots: &[PathBuf], profiles: &BTreeSet<String>) -> Result<Vec<Cand
                 found.push(Candidate {
                     id,
                     profile: profile.clone(),
+                    branch_keys: profiles.branch_keys(profile),
                     service,
                     path,
                     dir,
@@ -341,6 +364,7 @@ pub struct Tree {
 }
 struct Verified {
     tree: Tree,
+    branch_keys: BTreeSet<String>,
     dir: Dir,
 }
 
@@ -429,7 +453,10 @@ async fn verify(candidate: Candidate) -> Result<Verified> {
     ensure!(
         matches!(head.len(), 40 | 64)
             && head.bytes().all(|b| b.is_ascii_hexdigit())
-            && branch_mentions(&branch, &candidate.profile),
+            && candidate
+                .branch_keys
+                .iter()
+                .any(|key| branch_mentions(&branch, key)),
         "Branch seçili Jira işiyle birebir ilişkilendirilemedi"
     );
     still_same_dir(&candidate)?;
@@ -442,6 +469,7 @@ async fn verify(candidate: Candidate) -> Result<Verified> {
             branch,
             head,
         },
+        branch_keys: candidate.branch_keys,
         dir: candidate.dir,
     })
 }
@@ -678,6 +706,7 @@ async fn save(
         let candidate = Candidate {
             id: tree.tree.id.clone(),
             profile: tree.tree.profile.clone(),
+            branch_keys: tree.branch_keys.clone(),
             service: tree.tree.service.clone(),
             path: tree.tree.path.clone(),
             dir: tree.dir.try_clone()?,
@@ -753,7 +782,7 @@ fn open_editor(tree: &Tree) -> Result<()> {
 pub async fn execute(
     state_dir: &Path,
     roots: Vec<PathBuf>,
-    profiles: BTreeSet<String>,
+    profiles: Profiles,
     action: Action,
 ) -> Result<Value> {
     let _save_lock = if matches!(
@@ -968,7 +997,7 @@ mod tests {
             execute(
                 &self._tmp.path().join("state"),
                 vec![self.root.clone()],
-                BTreeSet::from(["DEMO-12".to_owned()]),
+                profiles(&Store::new(&self._tmp.path().join("state")), "DEMO-12", &[]).unwrap(),
                 Action::List,
             )
             .await
@@ -978,7 +1007,7 @@ mod tests {
             execute(
                 &self._tmp.path().join("state"),
                 vec![self.root.clone()],
-                BTreeSet::from(["DEMO-12".to_owned()]),
+                profiles(&Store::new(&self._tmp.path().join("state")), "DEMO-12", &[]).unwrap(),
                 action,
             )
             .await
@@ -1135,6 +1164,92 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn parent_folder_accepts_only_verified_child_branch_and_rechecks_writes() {
+        let f = Fixture::new();
+        run(&f.tree, &["switch", "-qc", "feature/DEMO-22-continuation"]);
+        let denied = f.list().await;
+        assert_eq!(denied["trees"].as_array().unwrap().len(), 0);
+        assert_eq!(denied["skipped"], 1);
+        let state = f._tmp.path().join("state");
+        let store = Store::new(&state);
+        let allowed = || profiles(&store, "DEMO-12", &["DEMO-22".into()]).unwrap();
+        let listed = execute(&state, vec![f.root.clone()], allowed(), Action::List)
+            .await
+            .unwrap();
+        assert_eq!(listed["trees"].as_array().unwrap().len(), 1, "{listed:?}");
+        assert_eq!(listed["trees"][0]["profile"], "DEMO-12");
+        assert_eq!(listed["trees"][0]["branch"], "feature/DEMO-22-continuation");
+        let id = listed["trees"][0]["id"].as_str().unwrap().to_owned();
+        let mut read = execute(
+            &state,
+            vec![f.root.clone()],
+            allowed(),
+            Action::Read {
+                tree: id.clone(),
+                path: "code.java".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let revision = read["revision"].as_str().unwrap().to_owned();
+        assert!(
+            f.call(Action::Save {
+                tree: id.clone(),
+                path: "code.java".into(),
+                expected_revision: revision.clone(),
+                content: "must not write".into(),
+                confirmed: true
+            })
+            .await
+            .is_err()
+        );
+        read = execute(
+            &state,
+            vec![f.root.clone()],
+            allowed(),
+            Action::Save {
+                tree: id.clone(),
+                path: "code.java".into(),
+                expected_revision: revision,
+                content: "class Updated {}\n".into(),
+                confirmed: true,
+            },
+        )
+        .await
+        .unwrap();
+        run(&f.tree, &["switch", "-qc", "feature/DEMO-222-unrelated"]);
+        assert!(
+            execute(
+                &state,
+                vec![f.root.clone()],
+                allowed(),
+                Action::Save {
+                    tree: id,
+                    path: "code.java".into(),
+                    expected_revision: read["revision"].as_str().unwrap().into(),
+                    content: "must not write".into(),
+                    confirmed: true
+                }
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            std::fs::read(f.tree.join("code.java")).unwrap(),
+            b"class Updated {}\r\n"
+        );
+        // Even among the parent's verified children, a child folder cannot
+        // point to a sibling's branch.
+        let siblings = profiles(&store, "DEMO-12", &["DEMO-22".into(), "DEMO-123".into()]).unwrap();
+        run(&f.other, &["switch", "-qc", "feature/DEMO-22-wrong-folder"]);
+        let listed = execute(&state, vec![f.root.clone()], siblings, Action::List)
+            .await
+            .unwrap();
+        assert_eq!(listed["trees"].as_array().unwrap().len(), 0);
+        assert_eq!(listed["skipped"], 2);
     }
 
     #[tokio::test]
