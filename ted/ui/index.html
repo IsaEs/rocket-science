@@ -10,7 +10,7 @@
 <header>
   <strong>TED</strong>
   <button type="button" id="command-toggle" aria-label="Komut ve iş ara">⌕ <span>Jira, PR, servis veya komut ara</span> <kbd>Ctrl+K</kbd></button>
-  <span id="status"></span><span id="badge" hidden>●</span>
+  <span class="grow"></span><span id="badge" hidden>●</span>
   <button type="button" data-view="config" class="tab settings-icon" aria-label="Ayarlar" title="Ayarlar">
     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z"/><path d="m10 2-.5 2.6L7.7 5.7 5.2 4.8 3.2 8.2l2 1.8v2.1l-2 1.8 2 3.4 2.5-.9 1.8 1.1L10 20h4l.5-2.5 1.8-1.1 2.5.9 2-3.4-2-1.8V10l2-1.8-2-3.4-2.5.9-1.8-1.1L14 2z" transform="translate(0 1)"/></svg>
   </button>
@@ -40,6 +40,7 @@
     <button type="button" id="desktop-terminal" aria-expanded="false" hidden>Terminal</button>
     <button type="button" id="output-toggle" aria-expanded="false" aria-controls="output-panel">Output</button>
     <button type="button" id="trace-toggle" aria-expanded="false" aria-controls="trace-panel">Trace</button>
+    <button type="button" id="pods-toggle" aria-expanded="false" aria-controls="pods-panel">Pod logları</button>
     <span class="grow"></span>
     <button type="button" id="utility-maximize" aria-label="Alt paneli büyüt" title="Alt paneli büyüt" hidden><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path class="maximize-expand" d="M9 4H4v5m15 0V4h-5M4 15v5h5m6 0h5v-5"/><path class="maximize-restore" d="M4 9h5V4m6 0v5h5M9 20v-5H4m16 0h-5v5"/></svg></button>
     <button type="button" id="utility-collapse" aria-label="Alt paneli küçült" title="Alt paneli küçült" hidden><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
@@ -47,7 +48,16 @@
   <div id="utility-resize" role="separator" aria-label="Alt panel yüksekliği" aria-orientation="horizontal" tabindex="0" hidden></div>
   <section id="output-panel" aria-label="TED Output" hidden></section>
   <section id="trace-panel" aria-label="TED Trace" hidden></section>
+  <section id="pods-panel" aria-label="TED Pod logları" hidden></section>
 </section>
+<footer id="statusbar" aria-label="Durum çubuğu">
+  <span id="sb-conn" class="sb-item" role="status">● Bağlanıyor…</span>
+  <button type="button" id="sb-ops" class="sb-item sb-button" title="Output panelini aç">Çalışan işlem yok</button>
+  <button type="button" id="sb-approvals" class="sb-item sb-button" title="Onaylar" hidden></button>
+  <span id="sb-panel" class="sb-item"></span>
+  <span class="grow"></span>
+  <span id="status"></span>
+</footer>
 <dialog id="command-palette" aria-label="Komut ve iş ara">
   <div class="bar"><input type="search" id="command-query" aria-label="Jira anahtarı veya ekran ara" placeholder="Jira anahtarı, başlık veya ekran…"><button type="button" id="command-close" aria-label="Aramayı kapat">×</button></div>
   <div id="command-results"></div>

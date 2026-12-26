@@ -3890,6 +3890,8 @@ let statusCache: Status | null = null;
 async function refreshStatus(): Promise<void> {
   try {
     statusCache = await api<Status>("/status");
+    setConnection(true);
+    void refreshApprovalCount();
     badge.hidden = !statusCache.draft_unsent;
     statusLine.textContent = statusCache.scheduler_error
       ? `Worklog hatası: ${statusCache.scheduler_error}`
@@ -3910,8 +3912,35 @@ async function refreshStatus(): Promise<void> {
         ? "Oturum anahtarı yok: daemon'ın yazdığı adresi açın."
         : "Daemon'a ulaşılamıyor.";
     statusLine.className = "error";
+    setConnection(false);
   }
 }
+
+// ---------- Status bar ----------
+// Bottom bar: daemon connection, running operations (Output), pending approvals, active dock tab.
+const sbConn = document.getElementById("sb-conn")!;
+const sbOps = document.getElementById("sb-ops")!;
+const sbApprovals = document.getElementById("sb-approvals")!;
+const sbPanel = document.getElementById("sb-panel")!;
+function setConnection(ok: boolean): void {
+  sbConn.textContent = ok ? "● Daemon bağlı" : "● Daemon yok";
+  sbConn.className = "sb-item " + (ok ? "sb-ok" : "sb-bad");
+}
+async function refreshApprovalCount(): Promise<void> {
+  try {
+    const all = await api<{ pending: number }>("/approvals");
+    sbApprovals.hidden = !all.pending;
+    sbApprovals.textContent = `${all.pending} onay bekliyor`;
+  } catch { sbApprovals.hidden = true; }
+}
+async function refreshOps(): Promise<void> {
+  try {
+    const out = await api<{ active: { action: string }[] }>("/output");
+    sbOps.textContent = out.active.length ? `${out.active.length} işlem sürüyor: ${out.active.map(e => e.action).join(" · ")}` : "Çalışan işlem yok";
+    sbOps.classList.toggle("sb-busy", out.active.length > 0);
+  } catch { /* the connection indicator already reports the daemon state */ }
+}
+const panelNames: Record<string, string> = { terminal: "Terminal", output: "Output", trace: "Trace", pods: "Pod logları" };
 
 // ---------- Jenkins ----------
 
@@ -4118,7 +4147,7 @@ async function renderDay():Promise<void>{
 // Primary destinations are one click away; only service/settings tools have sub-navigation.
 const navGroups: Record<string,[string,string][]> = {
   today: [], issues: [], project: [], prs: [], worklog: [], approvals: [], confluence: [], files: [],
-  services: [["deploy","Deploy"],["jenkins","Jenkins"],["compare","Karşılaştır"],["errors","Hata Takibi · Analiz"],["pods","Pod logları"]],
+  services: [["deploy","Deploy"],["jenkins","Jenkins"],["compare","Karşılaştır"],["errors","Hata Takibi · Analiz"]],
   config: [["config","Ayarlar"],["live","Canlı sürümler"],["agents","Eski çalışma kayıtları"]],
 };
 let activeScreen = "today";
@@ -4164,7 +4193,7 @@ function show(name: string, leaveConfirmed = false): void {
   }));
   secondary.hidden=navGroups[group].length===0;
   renderIssueTabs();
-  const views: Record<string, () => Promise<void>> = { project:async()=>projectExplorer.mount(view,projectIssueKey||issueTabs.current()), today:renderDay,deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, errors:renderAnalyzer, files: renderFiles, approvals: renderApprovals, confluence: renderConfluence, pods: renderPods, compare: renderCompare, prs: renderPrs, agents: renderAgents, config: renderConfig };
+  const views: Record<string, () => Promise<void>> = { project:async()=>projectExplorer.mount(view,projectIssueKey||issueTabs.current()), today:renderDay,deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, errors:renderAnalyzer, files: renderFiles, approvals: renderApprovals, confluence: renderConfluence, compare: renderCompare, prs: renderPrs, agents: renderAgents, config: renderConfig };
   view=h("div",{class:"screen-view"});
   root.replaceChildren(view);
   root.scrollTop=0;
@@ -4189,7 +4218,7 @@ function setupCommandPalette(): void {
   const commands: [string,()=>void][] = [
     ["Günüm",()=>show("today")],["İşler",()=>show("issues")],["Proje / Explorer",()=>show("project")],["PR'lar",()=>show("prs")],
     ["Deploy / Servisler",()=>show("deploy")],["Jenkins",()=>show("jenkins")],
-    ["Hata Takibi · Analiz",()=>show("errors")],["Pod logları",()=>show("pods")],
+    ["Hata Takibi · Analiz",()=>show("errors")],["Pod logları",()=>utilityDock.select("pods")],
     ["Karşılaştır",()=>show("compare")],["Worklog",()=>show("worklog")],
     ["Onaylar",()=>show("approvals")],["Dokümanlar",()=>show("confluence")],
     ["Dosyalar",()=>show("files")],["Ayarlar",()=>show("config")],["Canlı sürümler",()=>show("live")],
@@ -4224,10 +4253,11 @@ function setupCommandPalette(): void {
   document.addEventListener("keydown",e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="k"){e.preventDefault();open();}});
 }
 const showOutput=createOutputPanel(document.getElementById("output-panel")!,()=>utilityDock.select(null));
+const showPods=createPodsPanel(document.getElementById("pods-panel")!,()=>utilityDock.select(null));
 let traceMounted=false;
 const tracePanel=document.getElementById("trace-panel")!;
 const utilityDock=new UtilityDock({
-  showOutput,
+  showOutput,showPods,
   showTrace:()=>{
     if(traceMounted)return;
     traceMounted=true;
@@ -4249,6 +4279,11 @@ const nativeDockWindow=window as Window & {__TED_NATIVE_DOCK__?:NativeDockState}
 window.addEventListener("ted:native-dock-layout",()=>{if(nativeDockWindow.__TED_NATIVE_DOCK__)utilityDock.nativeChanged(nativeDockWindow.__TED_NATIVE_DOCK__);});
 if(isDesktop&&nativeDockWindow.__TED_NATIVE_DOCK__)utilityDock.nativeChanged(nativeDockWindow.__TED_NATIVE_DOCK__);
 setupCommandPalette();
+utilityDock.onChange = active => { sbPanel.textContent = active ? "Alt panel: " + panelNames[active] : ""; };
+sbOps.addEventListener("click", () => utilityDock.select("output"));
+sbApprovals.addEventListener("click", () => show("approvals"));
+void refreshOps();
+setInterval(() => void refreshOps(), 5_000);
 void refreshStatus();
 setInterval(() => void refreshStatus(), 60_000);
 show("today");
@@ -5763,98 +5798,6 @@ function fileViewer(file: FileContent): HTMLElement {
     return h("pre", { class: "code filetext", textContent: pretty });
   }
   return raw();
-}
-
-// --- Pod logs: pod list, live tail and exception groups through radar's read-only oc commands.
-type PodRow = { name: string; phase: string; restarts: number };
-type ExceptionGroupRow = { class: string; signature: string; count: number; last: string | null; sources: string[] };
-let podsNamespace = "";
-let podsSelected = "";
-
-async function renderPods(): Promise<void> {
-  if(activeScreen!=='pods')return;
-  const target=view;
-  const ns = h("input", { type: "text", placeholder: "namespace (boş: radar varsayılanı)", value: podsNamespace });
-  const reload = h("button", { type: "button", textContent: "Pod'ları yükle" });
-  const list = h("div", { class: "list" }, h("p", { class: "muted pad", textContent: "Pod'ları yükleyin." }));
-  const follow = h("input", { type: "checkbox", checked: true });
-  const tail = h("select", {}, ...["100", "300", "1000"].map((n) => h("option", { value: n, textContent: `son ${n} satır` })));
-  tail.value = "300";
-  const logBox = h("pre", { class: "filetext", textContent: "Soldan bir pod seçin." });
-  const groups = h("div", {}, h("p", { class: "muted small", textContent: "Exception grupları seçili pod'un servisi için gösterilir." }));
-  target.replaceChildren(
-    h("div", { class: "bar" }, ns, reload, h("span", { class: "grow" }), h("label", { class: "toggle" }, follow, " Canlı takip (3 sn)"), tail),
-    h("div", { class: "files" }, list, h("div", { class: "fileview" }, logBox, h("h3", { textContent: "Exception grupları" }), groups)),
-  );
-  let timer: number | undefined;
-  const q = (extra: Record<string, string>) => new URLSearchParams({ namespace: ns.value.trim(), ...extra }).toString();
-  // Pod names end in <replicaset hash>-<id>; the service is the rest.
-  const serviceOf = (pod: string) => pod.replace(/-[a-z0-9]{6,10}-[a-z0-9]{4,6}$/, "");
-
-  async function loadLogs(): Promise<void> {
-    window.clearTimeout(timer);
-    const pod = podsSelected;
-    if (!pod || !document.contains(logBox)) return;
-    try {
-      const r = await api<{ logs: string }>(`/pods/logs?${q({ pod, tail: tail.value })}`);
-      if (pod !== podsSelected) return;
-      const atEnd = logBox.scrollTop + logBox.clientHeight >= logBox.scrollHeight - 20;
-      logBox.textContent = r.logs || "(boş)";
-      if (atEnd) logBox.scrollTop = logBox.scrollHeight;
-    } catch (e) {
-      logBox.textContent = String(e);
-    }
-    if (follow.checked) timer = window.setTimeout(() => void loadLogs(), 3000);
-  }
-
-  async function loadGroups(): Promise<void> {
-    const pod = podsSelected;
-    if (!pod) return;
-    groups.replaceChildren(h("p", { class: "muted small", textContent: "Taranıyor…" }));
-    try {
-      const r = await api<{ total: number; groups: ExceptionGroupRow[] }>(`/pods/exceptions?${q({ services: serviceOf(pod), tail: "1000" })}`);
-      groups.replaceChildren(
-        h("p", { class: "muted small", textContent: `${serviceOf(pod)}: ${r.total} kayıt, ${r.groups.length} grup` }),
-        ...r.groups.map((g) => h("div", { class: "card" }, h("strong", { textContent: `${g.count}× ${g.class}` }), h("div", { class: "mono small", textContent: g.signature }), h("div", { class: "muted small", textContent: g.last ? `son: ${g.last}` : "" }))),
-      );
-    } catch (e) {
-      showError(groups, e);
-    }
-  }
-
-  function select(pod: string): void {
-    podsSelected = pod;
-    drawList(rows);
-    logBox.textContent = "Yükleniyor…";
-    void loadLogs();
-    void loadGroups();
-  }
-
-  let rows: PodRow[] = [];
-  function drawList(items: PodRow[]): void {
-    rows = items;
-    list.replaceChildren(
-      ...(items.length
-        ? items.map((p) => {
-            const b = h("button", { type: "button", class: `linkish${p.name === podsSelected ? " active" : ""}`, textContent: `${p.name} · ${p.phase}${p.restarts ? ` · ${p.restarts} restart` : ""}` });
-            b.addEventListener("click", () => select(p.name));
-            return b;
-          })
-        : [h("p", { class: "muted pad", textContent: "Pod yok." })]),
-    );
-  }
-
-  reload.addEventListener("click", async () => {
-    podsNamespace = ns.value.trim();
-    try {
-      drawList((await api<{ pods: PodRow[] }>(`/pods?${q({})}`)).pods);
-    } catch (e) {
-      showError(list, e);
-    }
-  });
-  follow.addEventListener("change", () => void loadLogs());
-  tail.addEventListener("change", () => void loadLogs());
-  if (podsSelected) reload.click();
 }
 
 /// Outward actions prepared by workflows wait here until you send or reject them.
