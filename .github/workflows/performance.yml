@@ -1,0 +1,59 @@
+# First establish a Windows baseline; no absolute or relative timing gate yet.
+name: Performance baseline
+on:
+  workflow_dispatch:
+  # New workflow files cannot be manually dispatched until they exist on the
+  # default branch. Run when the benchmark itself is added/changed in a PR.
+  pull_request:
+    paths:
+      - ".github/workflows/performance.yml"
+      - ".github/scripts/performance-baseline.py"
+      - "ted/ui/tests/performance-baseline.cjs"
+      - "ted/ui/tests/package.json"
+
+concurrency:
+  group: performance-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  windows-baseline:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            ted
+            radar
+          cache-on-failure: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: npm ci --prefix ted/ui
+      - run: npm run build --prefix ted/ui
+      - run: git diff --exit-code ted/ui/dist ted/desktop-assets/vendor
+      - run: npm ci --prefix ted/ui/tests
+      - run: npm exec --prefix ted/ui/tests -- playwright install chromium
+      - run: cargo build --release --locked --manifest-path radar/Cargo.toml
+      - run: cargo build --release --locked --manifest-path ted/Cargo.toml
+      - name: Run browser and binary baselines serially (isolated runner)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path perf-results -Force | Out-Null
+          node ted/ui/tests/performance-baseline.cjs > perf-results/ui.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python .github/scripts/performance-baseline.py --radar radar/target/release/radar.exe --ted ted/target/release/ted.exe --isolated-windows-ipc > perf-results/binaries.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-perf-baseline
+          path: perf-results/
+          if-no-files-found: error
