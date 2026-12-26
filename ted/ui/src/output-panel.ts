@@ -64,6 +64,10 @@ function createOutputPanel(panel:HTMLElement,onClose:()=>void):(open:boolean)=>v
     elapsedLabels.clear();
     rows.replaceChildren(...(entries.length?entries.map(entryRow):[h("p",{class:"muted",textContent:"Henüz kayıt yok. TED işlemleri burada görünecek."})]));
     rows.scrollTop=follow.checked?rows.scrollHeight:oldScroll;
+    // The selected row follows the newest snapshot; clear it when it left the list or filter.
+    const current=entries.find(e=>e.id===selectedId);
+    if(current)showDetail(current);
+    else if(selectedId!==-1){selectedId=-1;detail.textContent="Ayrıntı için soldan bir kayıt seçin.";}
   }
   async function fetchOutput():Promise<void>{
     if(pending||panel.hidden)return;
@@ -82,6 +86,7 @@ function createOutputPanel(panel:HTMLElement,onClose:()=>void):(open:boolean)=>v
         for(const entry of data.active){
           const elapsed=elapsedLabels.get(entry.id);
           if(elapsed)elapsed.textContent=duration(entry);
+          if(entry.id===selectedId)showDetail(entry);
         }
       }
     }catch{

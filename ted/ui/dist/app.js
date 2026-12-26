@@ -560,7 +560,8 @@ class UtilityDock {
     }
     // The native host sends layout-only state; there is no PTY IPC on this page.
     nativeChanged(state) {
-        this.nativeHeight = state.visible && !state.detached && Number.isFinite(state.dock_height) ? Math.max(0, Math.round(state.dock_height)) : 0;
+        // A collapsed native pane still occupies its own strip below the toolbar.
+        this.nativeHeight = !state.detached && Number.isFinite(state.dock_height) ? Math.max(0, Math.round(state.dock_height)) : 0;
         if (state.visible && !state.collapsed && !state.detached) {
             // A stale native resize notification may arrive in flight while
             // Output/Trace is parking the terminal. Do not steal the new tab.
@@ -1063,6 +1064,14 @@ function createOutputPanel(panel, onClose) {
         elapsedLabels.clear();
         rows.replaceChildren(...(entries.length ? entries.map(entryRow) : [h("p", { class: "muted", textContent: "Henüz kayıt yok. TED işlemleri burada görünecek." })]));
         rows.scrollTop = follow.checked ? rows.scrollHeight : oldScroll;
+        // The selected row follows the newest snapshot; clear it when it left the list or filter.
+        const current = entries.find(e => e.id === selectedId);
+        if (current)
+            showDetail(current);
+        else if (selectedId !== -1) {
+            selectedId = -1;
+            detail.textContent = "Ayrıntı için soldan bir kayıt seçin.";
+        }
     }
     async function fetchOutput() {
         if (pending || panel.hidden)
@@ -1087,6 +1096,8 @@ function createOutputPanel(panel, onClose) {
                     const elapsed = elapsedLabels.get(entry.id);
                     if (elapsed)
                         elapsed.textContent = duration(entry);
+                    if (entry.id === selectedId)
+                        showDetail(entry);
                 }
             }
         }
@@ -5281,7 +5292,7 @@ async function refreshStatus() {
     try {
         statusCache = await api("/status");
         setConnection(true);
-        void refreshApprovalCount();
+        showPendingApprovals(statusCache.pending_approvals ?? 0);
         badge.hidden = !statusCache.draft_unsent;
         statusLine.textContent = statusCache.scheduler_error
             ? `Worklog hatası: ${statusCache.scheduler_error}`
@@ -5317,23 +5328,30 @@ function setConnection(ok) {
     sbConn.textContent = ok ? "● Daemon bağlı" : "● Daemon yok";
     sbConn.className = "sb-item " + (ok ? "sb-ok" : "sb-bad");
 }
-async function refreshApprovalCount() {
-    try {
-        const all = await api("/approvals");
-        sbApprovals.hidden = !all.pending;
-        sbApprovals.textContent = `${all.pending} onay bekliyor`;
-    }
-    catch {
-        sbApprovals.hidden = true;
-    }
+function showPendingApprovals(pending) {
+    sbApprovals.hidden = !pending;
+    sbApprovals.textContent = `${pending} onay bekliyor`;
 }
+// Names of running operations only (no history). One request at a time, bounded by a timeout,
+// and none while the Output tab shows the same data or the window is hidden.
+let dockActive = null;
+let opsPending = false;
 async function refreshOps() {
+    if (opsPending || dockActive === "output" || document.hidden)
+        return;
+    opsPending = true;
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 3000);
     try {
-        const out = await api("/output");
-        sbOps.textContent = out.active.length ? `${out.active.length} işlem sürüyor: ${out.active.map(e => e.action).join(" · ")}` : "Çalışan işlem yok";
+        const out = await api("/activity", { signal: controller.signal });
+        sbOps.textContent = out.active.length ? `${out.active.length} işlem sürüyor: ${out.active.join(" · ")}` : "Çalışan işlem yok";
         sbOps.classList.toggle("sb-busy", out.active.length > 0);
     }
     catch { /* the connection indicator already reports the daemon state */ }
+    finally {
+        window.clearTimeout(timeout);
+        opsPending = false;
+    }
 }
 const panelNames = { terminal: "Terminal", output: "Output", trace: "Trace", pods: "Pod logları" };
 const JENKINS_OUTCOMES = {
@@ -5729,7 +5747,8 @@ window.addEventListener("ted:native-dock-layout", () => { if (nativeDockWindow._
 if (isDesktop && nativeDockWindow.__TED_NATIVE_DOCK__)
     utilityDock.nativeChanged(nativeDockWindow.__TED_NATIVE_DOCK__);
 setupCommandPalette();
-utilityDock.onChange = active => { sbPanel.textContent = active ? "Alt panel: " + panelNames[active] : ""; };
+utilityDock.onChange = active => { const was = dockActive; dockActive = active; if (was === "output" && active !== "output")
+    void refreshOps(); sbPanel.textContent = active ? "Alt panel: " + panelNames[active] : ""; };
 sbOps.addEventListener("click", () => utilityDock.select("output"));
 sbApprovals.addEventListener("click", () => show("approvals"));
 void refreshOps();
@@ -7912,7 +7931,6 @@ function createPodsPanel(panel, onClose) {
     let selected = "";
     let rows = [];
     let timer;
-    let generation = 0;
     let opened = false;
     const ns = h("input", { type: "text", placeholder: "namespace (boş: radar varsayılanı)", ariaLabel: "Namespace" });
     const reload = h("button", { type: "button", textContent: "Pod'ları yükle" });
@@ -7926,18 +7944,38 @@ function createPodsPanel(panel, onClose) {
     const groups = h("div", { class: "pods-groups" }, h("p", { class: "muted small", textContent: "Exception grupları seçili pod'un servisi için gösterilir." }));
     const detail = h("div", { class: "pods-detail" }, logBox, h("h3", { textContent: "Exception grupları" }), groups);
     const split = adjustableSplit("pods", "pods-split", list, detail, 0.28);
-    const q = (extra) => new URLSearchParams({ namespace: ns.value.trim(), ...extra }).toString();
+    // The namespace field is a draft: requests use `namespace`, set only when it is applied.
+    // Every fetch loop has its own sequence number and AbortController, so a slow answer for an
+    // older pod/tail/namespace can never replace the newest one and only one poll timer exists.
+    let logSeq = 0, groupSeq = 0, podSeq = 0;
+    let logAbort, groupAbort, podAbort;
+    const q = (extra) => new URLSearchParams({ namespace, ...extra }).toString();
     // Pod names end in <replicaset hash>-<id>; the service is the rest.
     const serviceOf = (pod) => pod.replace(/-[a-z0-9]{6,10}-[a-z0-9]{4,6}$/, "");
+    const stale = (e) => e instanceof DOMException && e.name === "AbortError";
+    function stopAll() {
+        window.clearTimeout(timer);
+        timer = undefined;
+        logSeq++;
+        groupSeq++;
+        podSeq++;
+        logAbort?.abort();
+        groupAbort?.abort();
+        podAbort?.abort();
+    }
     async function loadLogs() {
         window.clearTimeout(timer);
+        timer = undefined;
+        logAbort?.abort();
         const pod = selected;
-        const seq = generation;
         if (!pod || !opened)
             return;
+        const seq = ++logSeq;
+        const controller = new AbortController();
+        logAbort = controller;
         try {
-            const r = await api(`/pods/logs?${q({ pod, tail: tail.value })}`);
-            if (pod !== selected || seq !== generation)
+            const r = await api(`/pods/logs?${q({ pod, tail: tail.value })}`, { signal: controller.signal });
+            if (seq !== logSeq)
                 return;
             const atEnd = logBox.scrollTop + logBox.clientHeight >= logBox.scrollHeight - 20;
             logBox.textContent = r.logs || "(boş)";
@@ -7945,25 +7983,31 @@ function createPodsPanel(panel, onClose) {
                 logBox.scrollTop = logBox.scrollHeight;
         }
         catch (e) {
-            if (seq === generation)
-                logBox.textContent = String(e);
+            if (seq !== logSeq || stale(e))
+                return;
+            logBox.textContent = String(e);
         }
-        if (follow.checked && seq === generation && opened)
+        if (follow.checked && seq === logSeq && opened)
             timer = window.setTimeout(() => void loadLogs(), 3000);
     }
     async function loadGroups() {
+        groupAbort?.abort();
         const pod = selected;
         if (!pod)
             return;
+        const seq = ++groupSeq;
+        const controller = new AbortController();
+        groupAbort = controller;
         groups.replaceChildren(h("p", { class: "muted small", textContent: "Taranıyor…" }));
         try {
-            const r = await api(`/pods/exceptions?${q({ services: serviceOf(pod), tail: "1000" })}`);
-            if (pod !== selected)
+            const r = await api(`/pods/exceptions?${q({ services: serviceOf(pod), tail: "1000" })}`, { signal: controller.signal });
+            if (seq !== groupSeq)
                 return;
             groups.replaceChildren(h("p", { class: "muted small", textContent: `${serviceOf(pod)}: ${r.total} kayıt, ${r.groups.length} grup` }), ...r.groups.map((g) => h("div", { class: "card" }, h("strong", { textContent: `${g.count}× ${g.class}` }), h("div", { class: "mono small", textContent: g.signature }), h("div", { class: "muted small", textContent: g.last ? `son: ${g.last}` : "" }))));
         }
         catch (e) {
-            showError(groups, e);
+            if (seq === groupSeq && !stale(e))
+                showError(groups, e);
         }
     }
     function drawList() {
@@ -7985,14 +8029,35 @@ function createPodsPanel(panel, onClose) {
         void loadLogs();
         void loadGroups();
     }
+    // Applying a namespace invalidates the selected pod and every request in flight.
     async function loadPods() {
-        namespace = ns.value.trim();
+        const next = ns.value.trim();
+        if (next !== namespace) {
+            namespace = next;
+            selected = "";
+            logSeq++;
+            groupSeq++;
+            logAbort?.abort();
+            groupAbort?.abort();
+            window.clearTimeout(timer);
+            timer = undefined;
+            logBox.textContent = "Soldan bir pod seçin.";
+            groups.replaceChildren(h("p", { class: "muted small", textContent: "Exception grupları seçili pod'un servisi için gösterilir." }));
+        }
+        podAbort?.abort();
+        const seq = ++podSeq;
+        const controller = new AbortController();
+        podAbort = controller;
         try {
-            rows = (await api(`/pods?${q({})}`)).pods;
+            const r = await api(`/pods?${q({})}`, { signal: controller.signal });
+            if (seq !== podSeq)
+                return;
+            rows = r.pods;
             drawList();
         }
         catch (e) {
-            showError(list, e);
+            if (seq === podSeq && !stale(e))
+                showError(list, e);
         }
     }
     panel.replaceChildren(h("div", { class: "output-toolbar" }, h("strong", { textContent: "POD LOGLARI" }), ns, reload, h("span", { class: "grow" }), h("label", {}, follow, "Canlı takip (3 sn)"), tail, close), summary, split);
@@ -8003,9 +8068,8 @@ function createPodsPanel(panel, onClose) {
     tail.addEventListener("change", () => void loadLogs());
     close.addEventListener("click", onClose);
     return (open) => {
-        generation++;
+        stopAll();
         opened = open;
-        window.clearTimeout(timer);
         if (!open)
             return;
         ns.value = namespace;

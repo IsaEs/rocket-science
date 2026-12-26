@@ -74,6 +74,7 @@ type ReleaseCheck = {
 };
 type Settings = { auto_send: boolean; notify: boolean; pr_gate?: boolean | null; auto_deploy?: boolean };
 type Status = {
+  pending_approvals?: number;
   today: string;
   backend: string;
   run_at: string;
@@ -3905,7 +3906,7 @@ async function refreshStatus(): Promise<void> {
   try {
     statusCache = await api<Status>("/status");
     setConnection(true);
-    void refreshApprovalCount();
+    showPendingApprovals(statusCache.pending_approvals ?? 0);
     badge.hidden = !statusCache.draft_unsent;
     statusLine.textContent = statusCache.scheduler_error
       ? `Worklog hatası: ${statusCache.scheduler_error}`
@@ -3940,19 +3941,25 @@ function setConnection(ok: boolean): void {
   sbConn.textContent = ok ? "● Daemon bağlı" : "● Daemon yok";
   sbConn.className = "sb-item " + (ok ? "sb-ok" : "sb-bad");
 }
-async function refreshApprovalCount(): Promise<void> {
-  try {
-    const all = await api<{ pending: number }>("/approvals");
-    sbApprovals.hidden = !all.pending;
-    sbApprovals.textContent = `${all.pending} onay bekliyor`;
-  } catch { sbApprovals.hidden = true; }
+function showPendingApprovals(pending: number): void {
+  sbApprovals.hidden = !pending;
+  sbApprovals.textContent = `${pending} onay bekliyor`;
 }
+// Names of running operations only (no history). One request at a time, bounded by a timeout,
+// and none while the Output tab shows the same data or the window is hidden.
+let dockActive: string | null = null;
+let opsPending = false;
 async function refreshOps(): Promise<void> {
+  if (opsPending || dockActive === "output" || document.hidden) return;
+  opsPending = true;
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 3000);
   try {
-    const out = await api<{ active: { action: string }[] }>("/output");
-    sbOps.textContent = out.active.length ? `${out.active.length} işlem sürüyor: ${out.active.map(e => e.action).join(" · ")}` : "Çalışan işlem yok";
+    const out = await api<{ active: string[] }>("/activity", { signal: controller.signal });
+    sbOps.textContent = out.active.length ? `${out.active.length} işlem sürüyor: ${out.active.join(" · ")}` : "Çalışan işlem yok";
     sbOps.classList.toggle("sb-busy", out.active.length > 0);
   } catch { /* the connection indicator already reports the daemon state */ }
+  finally { window.clearTimeout(timeout); opsPending = false; }
 }
 const panelNames: Record<string, string> = { terminal: "Terminal", output: "Output", trace: "Trace", pods: "Pod logları" };
 
@@ -4293,7 +4300,7 @@ const nativeDockWindow=window as Window & {__TED_NATIVE_DOCK__?:NativeDockState}
 window.addEventListener("ted:native-dock-layout",()=>{if(nativeDockWindow.__TED_NATIVE_DOCK__)utilityDock.nativeChanged(nativeDockWindow.__TED_NATIVE_DOCK__);});
 if(isDesktop&&nativeDockWindow.__TED_NATIVE_DOCK__)utilityDock.nativeChanged(nativeDockWindow.__TED_NATIVE_DOCK__);
 setupCommandPalette();
-utilityDock.onChange = active => { sbPanel.textContent = active ? "Alt panel: " + panelNames[active] : ""; };
+utilityDock.onChange = active => { const was = dockActive; dockActive = active; if (was === "output" && active !== "output") void refreshOps(); sbPanel.textContent = active ? "Alt panel: " + panelNames[active] : ""; };
 sbOps.addEventListener("click", () => utilityDock.select("output"));
 sbApprovals.addEventListener("click", () => show("approvals"));
 void refreshOps();

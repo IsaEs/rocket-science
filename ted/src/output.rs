@@ -85,6 +85,11 @@ impl OutputLog {
             id: Some(id),
         }
     }
+    /// Bounded, in-memory only: what the status bar shows without fetching history.
+    pub fn active_actions(&self) -> Vec<&'static str> {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.active.values().map(|e| e.action).take(8).collect()
+    }
     pub fn snapshot(&self) -> Snapshot {
         let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         Snapshot {
