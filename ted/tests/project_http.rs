@@ -771,6 +771,18 @@ async fn native_footer_model_tracks_local_actions_and_pending_approvals() {
         jira_reply_draft: None,
     };
     let store = Store::new(&state);
+    // Simulate an interrupted send with no live sender. Merely reading the
+    // status endpoint or sampling the native badge cannot write recovery.
+    let stuck = store
+        .enqueue_jira_comment("fixture", "DEMO-2", "stalled draft", &findings, "draft")
+        .unwrap();
+    let stalled_path = state.join("approvals").join(format!("{}.json", stuck.id));
+    let mut stale = serde_json::to_value(&stuck).unwrap();
+    stale["status"] = json!("sending");
+    stale["in_flight"] = json!("synthetic Jira comment");
+    let stale_bytes = serde_json::to_vec_pretty(&stale).unwrap();
+    std::fs::write(&stalled_path, &stale_bytes).unwrap();
+
     let card = store
         .enqueue_jira_comment(
             "fixture",
@@ -784,6 +796,24 @@ async fn native_footer_model_tracks_local_actions_and_pending_approvals() {
         .await
         .unwrap()
         .unwrap();
+
+    let status = parse(http(port, token, &origin, "/api/status", None).await);
+    assert_eq!(status["pending_approvals"], 1);
+    assert_eq!(std::fs::read(&stalled_path).unwrap(), stale_bytes);
+    assert_eq!(
+        store.load(&stuck.id).unwrap().status,
+        ted::approvals::Status::Sending
+    );
+    // Explicitly open the approval queue: the existing recovery path remains
+    // and must mark the interrupted external write uncertain, not replay it.
+    let recovered = store
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == stuck.id)
+        .unwrap();
+    assert_eq!(recovered.status, ted::approvals::Status::Failed);
+    assert!(recovered.uncertain);
 
     // Same local output ring feeds the authenticated dashboard and status-only
     // child, but the child only sees a static action name, never issue details.

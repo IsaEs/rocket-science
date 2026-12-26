@@ -1050,15 +1050,7 @@ async fn put_settings(State(app): State<Arc<App>>, Json(body): Json<Settings>) -
 }
 
 fn pending_approval_count(state_dir: &std::path::Path) -> Option<u64> {
-    crate::approvals::Store::new(state_dir)
-        .list()
-        .ok()
-        .map(|cards| {
-            cards
-                .iter()
-                .filter(|a| a.status == crate::approvals::Status::Pending)
-                .count() as u64
-        })
+    crate::approvals::Store::new(state_dir).pending_count().ok()
 }
 
 /// The same local sources as /api/status and /api/activity. No duplicate HTTP
@@ -1067,6 +1059,9 @@ async fn native_status_loop(
     app: Arc<App>,
     tx: tokio::sync::watch::Sender<crate::statusbar::StatusSnapshot>,
 ) {
+    // Even an abnormal exit/abort of this publisher invalidates connectivity,
+    // independently of the HTTP daemon/reload worker's clean shutdown path.
+    let publisher = crate::statusbar::StatusPublisher::new(tx);
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut next_summary = Instant::now();
@@ -1094,7 +1089,7 @@ async fn native_status_loop(
                     .flatten();
         }
         model.active = app.output.active_actions();
-        tx.send_if_modified(|last| {
+        publisher.send_if_modified(|last| {
             if *last == model {
                 false
             } else {

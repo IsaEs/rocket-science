@@ -590,7 +590,12 @@ fn run_gui(
     let dashboard_panel = Arc::clone(&panel);
     let status_ready = Arc::new(AtomicBool::new(false));
     let status_ready_event = Arc::clone(&status_ready);
-    // Precreate all child webviews outside navigation callbacks. Dispatch selection
+    let status_created = Arc::new(AtomicBool::new(false));
+    let status_created_worker = Arc::clone(&status_created);
+    let (status_start_tx, status_start_signal) = mpsc::channel();
+    let ui_loop_ready = Arc::new(AtomicBool::new(false));
+    let ui_loop_ready_watch = Arc::clone(&ui_loop_ready);
+    // Precreate dashboard and terminal outside navigation callbacks. Dispatch selection
     // to a serialized worker to avoid reentrant WebView2 calls and filesystem
     // reads inside navigation handlers.
     thread::spawn(move || {
@@ -647,8 +652,9 @@ fn run_gui(
         // Avoid flicker while laying out the three non-overlapping child webviews.
         .visible(false)
         .build()?;
+    println!("TED desktop: native main window created");
     let size = window.inner_size()?;
-    let (dashboard_height, status_height) =
+    let (dashboard_height, _) =
         crate::desktop_terminal::initial_status_layout(size.height, window.scale_factor()?);
     let dashboard = WebviewBuilder::new(crate::desktop_terminal::MAIN, WebviewUrl::External(url))
         .initialization_script(DESKTOP_NAVIGATION)
@@ -696,27 +702,73 @@ fn run_gui(
         PhysicalPosition::new(0, 0),
         PhysicalSize::new(size.width, dashboard_height),
     )?;
+    println!("TED desktop: dashboard view created");
     let terminal = window.add_child(
         crate::desktop_terminal::builder(),
         PhysicalPosition::new(0, dashboard_height.saturating_sub(1) as i32),
         PhysicalSize::new(size.width, 1),
     )?;
     terminal.hide()?;
-    let initial_status = crate::desktop_status::ViewModel {
-        status: status_rx.borrow().clone(),
-        panel: crate::desktop_status::Panel::None,
-    };
-    window.add_child(
-        crate::desktop_status::builder(
-            &initial_status,
-            move |action| {
-                let _ = status_action_tx.try_send(UiAction::Status(action));
-            },
-            move || status_ready_event.store(true, Ordering::SeqCst),
-        ),
-        PhysicalPosition::new(0, dashboard_height as i32),
-        PhysicalSize::new(size.width, status_height),
-    )?;
+    println!("TED desktop: terminal view created");
+    // WebView2 can deadlock when another child is synchronously created
+    // before the native message loop is running. Build the third child from a
+    // distinct worker after RunEvent::Ready; do not block activation or
+    // construct it in an IPC/navigation/event-handler callback.
+    let status_window = window.clone();
+    let status_app = app.handle().clone();
+    let status_host = terminal_host.clone();
+    let status_start_rx = status_rx.clone();
+    let status_done = Arc::clone(&worker_done);
+    thread::spawn(move || {
+        // Hidden/tray-only launches do not need a third WebView2 controller.
+        // The existing watcher signals only after activation and loop readiness;
+        // this worker sleeps without periodic polling until then.
+        if status_start_signal.recv().is_err() || status_done.load(Ordering::SeqCst) {
+            return;
+        }
+        println!("TED desktop: starting status view creation");
+        let result: Result<()> = (|| {
+            let size = status_window.inner_size()?;
+            let (main_height, footer_height) = crate::desktop_terminal::initial_status_layout(
+                size.height,
+                status_window.scale_factor()?,
+            );
+            let initial_status = crate::desktop_status::ViewModel {
+                status: ted::statusbar::StatusSnapshot::from_watch(
+                    &status_start_rx,
+                    status_done.load(Ordering::SeqCst),
+                ),
+                panel: crate::desktop_status::Panel::None,
+            };
+            status_window.add_child(
+                crate::desktop_status::builder(
+                    &initial_status,
+                    move |action| {
+                        let _ = status_action_tx.try_send(UiAction::Status(action));
+                    },
+                    move || status_ready_event.store(true, Ordering::SeqCst),
+                ),
+                PhysicalPosition::new(0, main_height as i32),
+                PhysicalSize::new(size.width, footer_height.max(1)),
+            )?;
+            status_created_worker.store(true, Ordering::SeqCst);
+            println!("TED desktop: status view created");
+            let app = status_app.clone();
+            status_app.run_on_main_thread(move || {
+                if let Err(e) = crate::desktop_terminal::layout(&app, &status_host) {
+                    eprintln!("TED desktop: initial status layout: {e}");
+                }
+            })?;
+            Ok(())
+        })();
+        if let Err(e) = result {
+            eprintln!("TED desktop: cannot create native status view: {e}");
+            // Failed startup is observable and must never silently leave a
+            // half-rendered dashboard with its footer hidden.
+            let app = status_app.clone();
+            let _ = status_app.run_on_main_thread(move || app.exit(1));
+        }
+    });
     // A blank, invisible native window is ready for moving the existing
     // webview. Its close button returns the panel to TED without killing PTYs.
     let secondary = Window::builder(&app, crate::desktop_terminal::DETACHED)
@@ -819,19 +871,8 @@ fn run_gui(
         let mut ticks = 0u32;
         let mut written: Option<usize> = None;
         let mut last_model = None;
+        let mut status_requested = false;
         while !stop.load(Ordering::SeqCst) {
-            // The already-running daemon supplies only a typed status model.
-            // No webview polls for native status and no tokens cross surfaces.
-            let model = crate::desktop_status::ViewModel {
-                status: status_rx.borrow().clone(),
-                panel: panel.lock().map(|p| *p).unwrap_or_default(),
-            };
-            if status_ready.swap(false, Ordering::SeqCst) || last_model.as_ref() != Some(&model) {
-                last_model = Some(model.clone());
-                let app = handle.clone();
-                let _ =
-                    handle.run_on_main_thread(move || crate::desktop_status::render(&app, &model));
-            }
             // About once a second; lets a newer launch know whether closing this one loses sessions.
             if ticks.is_multiple_of(4) {
                 let open = watch_terminals.open_tabs();
@@ -843,11 +884,6 @@ fn run_gui(
             if fs::remove_file(&quit_file).is_ok() {
                 watch_quit.store(true, Ordering::SeqCst);
             }
-            if watch_done.load(Ordering::SeqCst) || watch_quit.load(Ordering::SeqCst) {
-                let app = handle.clone();
-                let _ = handle.run_on_main_thread(move || app.exit(0));
-                break;
-            }
             if fs::remove_file(&activate).is_ok() {
                 let app = handle.clone();
                 let hidden = Arc::clone(&watch_hidden);
@@ -855,10 +891,44 @@ fn run_gui(
                     eprintln!("TED desktop: activation dispatch failed: {error}");
                 }
             }
+            // Never enqueue a status eval ahead of startup/activation or while
+            // the status child is still being constructed.
+            let daemon_done = watch_done.load(Ordering::SeqCst);
+            if !status_requested
+                && !daemon_done
+                && !watch_quit.load(Ordering::SeqCst)
+                && ui_loop_ready_watch.load(Ordering::SeqCst)
+                && !watch_hidden.load(Ordering::SeqCst)
+            {
+                status_requested = true;
+                let _ = status_start_tx.send(());
+            }
+            if status_created.load(Ordering::SeqCst) {
+                let model = crate::desktop_status::ViewModel {
+                    status: ted::statusbar::StatusSnapshot::from_watch(&status_rx, daemon_done),
+                    panel: panel.lock().map(|p| *p).unwrap_or_default(),
+                };
+                if status_ready.swap(false, Ordering::SeqCst) || last_model.as_ref() != Some(&model)
+                {
+                    last_model = Some(model.clone());
+                    let app = handle.clone();
+                    let _ = handle
+                        .run_on_main_thread(move || crate::desktop_status::render(&app, &model));
+                }
+            }
+            if daemon_done || watch_quit.load(Ordering::SeqCst) {
+                let app = handle.clone();
+                let _ = handle.run_on_main_thread(move || app.exit(0));
+                break;
+            }
             thread::sleep(Duration::from_millis(250));
         }
     });
     let exit = app.run_return(move |_, event| {
+        if matches!(event, RunEvent::Ready) {
+            println!("TED desktop: native event loop ready");
+            ui_loop_ready.store(true, Ordering::SeqCst);
+        }
         if matches!(event, RunEvent::ExitRequested { .. }) && !worker_done.load(Ordering::SeqCst) {
             explicit_quit.store(true, Ordering::SeqCst);
         }

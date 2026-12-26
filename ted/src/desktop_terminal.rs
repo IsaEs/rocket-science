@@ -592,9 +592,10 @@ pub fn layout(app: &tauri::AppHandle, host: &TerminalHost) -> Result<()> {
     let window = app.get_window(PARENT).context("TED main window missing")?;
     let main = app.get_webview(MAIN).context("TED dashboard missing")?;
     let terminal = app.get_webview(WINDOW).context("TED dock missing")?;
-    let status = app
-        .get_webview(crate::desktop_status::WINDOW)
-        .context("TED status bar missing")?;
+    // The status-only child is initialized after the native loop starts.
+    // Reserve its pixels immediately; a concurrent resize/activation before
+    // creation is safe, and creation schedules another exact layout.
+    let status = app.get_webview(crate::desktop_status::WINDOW);
     let size = window.inner_size()?;
     let main_valid = size.width > 1 && size.height > 1;
     let frame = FrameLayout::new(size.height, window.scale_factor()?, state);
@@ -609,8 +610,10 @@ pub fn layout(app: &tauri::AppHandle, host: &TerminalHost) -> Result<()> {
         } else {
             main.hide()?;
         }
-        status.set_bounds(bounds(frame.dashboard + frame.dock, frame.status))?;
-        status.show()?;
+        if let Some(status) = status {
+            status.set_bounds(bounds(frame.dashboard + frame.dock, frame.status))?;
+            status.show()?;
+        }
     }
     if state.detached {
         // The secondary window may be minimized; do not restore or focus it

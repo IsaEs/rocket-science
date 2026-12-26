@@ -214,6 +214,9 @@ async function connect(target) {
     statusView=await wait(async()=>{const t=(await targets()).find(x=>x.url.endsWith("/statusbar.html"));return t&&connect(t);},"status-only native WebView2");
     await wait(()=>statusView.eval("document.getElementById('sb-conn')?.textContent.includes('bağlı')"),"native status model connected");
     assert.equal(await statusView.eval("location.hash==='' && !JSON.stringify(window.__TED_STATUS_MODEL__).includes('token')"),true,"status child receives no credentials");
+    // Enforce, not just inspect, the effective status-only CSP. The bundled
+    // JS/CSS are loaded, but injected inline script/style and all fetches fail.
+    assert.equal(await statusView.eval("(async()=>{const s=document.createElement('script');s.textContent='window.__statusCspInline=true';document.head.append(s);const style=document.createElement('style');style.textContent='body{--status-csp-probe: allowed}';document.head.append(style);let blocked=false;try{await fetch(location.href)}catch{blocked=true}return !window.__statusCspInline&&!getComputedStyle(document.body).getPropertyValue('--status-csp-probe')&&blocked})()"),true,"status-only CSP blocks inline code/style and network, including same-origin fetch");
     assert.equal(await statusView.eval("(async()=>{try{await window.__TAURI__.core.invoke('terminal_snapshot');return false;}catch{return true;}})()"),true,"status child has no privileged terminal IPC");
     await footer(true,"output");
     await wait(()=>main.eval("!document.getElementById('output-panel').hidden"),"native status Output hit target");
