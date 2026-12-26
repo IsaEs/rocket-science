@@ -652,3 +652,68 @@ fn project_cli_mcp_history_uses_exact_live_ref_and_never_mutates_worktree() {
         "local\n"
     );
 }
+
+/// A slow Jira lookup must not block unrelated desktop-local Git/config operations.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_parent_lookup_does_not_hold_desktop_git_lock() {
+    use std::sync::Arc;
+    use ted::{
+        project_workspace::{Action, Request},
+        radar_bridge::RadarBridge,
+        read_cache::ReadCache,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("workspace");
+    std::fs::create_dir_all(root.join(".worktrees")).unwrap();
+    let radar = fake_radar(tmp.path());
+    std::fs::write(tmp.path().join("project-parent"), "hold").unwrap();
+    let config = TedConfig::parse(&format!(
+        "version=1\n[radar]\nexecutable={}\n[workflows]\ndirectory='workflows'\n[agent]\nsession_root={}\n",
+        serde_json::to_string(&radar.to_string_lossy()).unwrap(),
+        serde_json::to_string(&root.to_string_lossy()).unwrap(),
+    )).unwrap();
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    let save = {
+        let dir = tmp.path().to_path_buf();
+        let lock = Arc::clone(&lock);
+        tokio::spawn(async move {
+            let cache = ReadCache::new(Duration::from_secs(300));
+            let bridge = RadarBridge::new(&config.radar, &dir);
+            ted::project_workspace::execute_request(
+                &config,
+                &bridge,
+                &cache,
+                &dir.join("state"),
+                Request {
+                    key: "DEMO-12".into(),
+                    action: Action::Save {
+                        tree: "0".repeat(64),
+                        path: "fixture.txt".into(),
+                        expected_revision: "unrelated".into(),
+                        content: "approved".into(),
+                        confirmed: true,
+                    },
+                },
+                Some(&lock),
+            )
+            .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !tmp.path().join("project-parent-reads").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let guard = lock.try_lock();
+    std::fs::write(tmp.path().join("project-parent-release"), "").unwrap();
+    assert!(guard.is_ok(), "Jira lookup held unrelated desktop Git lock");
+    drop(guard);
+    let result = tokio::time::timeout(Duration::from_secs(5), save)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.is_err()); // nonexistent verified tree, no file writes.
+    assert!(!root.join("fixture.txt").exists());
+}

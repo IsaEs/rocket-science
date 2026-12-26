@@ -203,6 +203,7 @@ pub async fn execute_request(
     cache: &ReadCache,
     state_dir: &Path,
     req: Request,
+    desktop_git_lock: Option<&tokio::sync::Mutex<()>>,
 ) -> Result<Value> {
     ensure!(bounded_key(&req.key), "Geçersiz Jira anahtarı");
     let save = matches!(&req.action, Action::Save { .. });
@@ -232,6 +233,12 @@ pub async fn execute_request(
         ))
     })
     .await??;
+    // The desktop's other local Git/config operations must not wait for a
+    // Jira request. Serialize only the local, verified save after discovery.
+    let _desktop_guard = match (save, desktop_git_lock) {
+        (true, Some(lock)) => Some(lock.lock().await),
+        _ => None,
+    };
     execute_with_releases(state_dir, roots, profiles, req.action, &config.releases).await
 }
 

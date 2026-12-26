@@ -1159,6 +1159,7 @@ async fn run(command: Command) -> Result<()> {
                 &cache,
                 &state_dir,
                 request,
+                None,
             )
             .await?;
             emit(&result)?;

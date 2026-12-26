@@ -1863,23 +1863,17 @@ async fn project_action(
     State(app): State<Arc<App>>,
     Json(req): Json<crate::project_workspace::Request>,
 ) -> Response {
-    use crate::project_workspace::{self, Action};
+    use crate::project_workspace;
     if !crate::radar_bridge::valid_issue_key(&req.key) || req.key.len() > 80 {
         return error(StatusCode::BAD_REQUEST, "Geçersiz Jira anahtarı");
     }
-    // Serialize saves with other desktop Git operations; the common use case
-    // also takes the cross-process save lock for CLI/MCP/HTTP.
-    let _guard = if matches!(&req.action, Action::Save { .. }) {
-        Some(app.git_lock.lock().await)
-    } else {
-        None
-    };
     match project_workspace::execute_request(
         &app.config,
         &app.bridge(),
         &app.cache,
         &app.state_dir,
         req,
+        Some(&app.git_lock),
     )
     .await
     {
