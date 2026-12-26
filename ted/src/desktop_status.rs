@@ -101,6 +101,8 @@ pub fn builder(
         .initialization_script(initial.script())
         .on_navigation(move |url| {
             if let Some(action) = action_url(url) {
+                // Static enum only; no URL, token or external data in logs.
+                println!("TED desktop: status action {action:?} accepted");
                 act(action);
                 return false;
             }

@@ -630,7 +630,14 @@ fn run_gui(
                                     if let Some(main) =
                                         app.get_webview(crate::desktop_terminal::MAIN)
                                     {
-                                        let _ = main.eval(action.dashboard_event());
+                                        match main.eval(action.dashboard_event()) {
+                                            Ok(()) => println!(
+                                                "TED desktop: status action {action:?} dispatched"
+                                            ),
+                                            Err(e) => eprintln!(
+                                                "TED desktop: status action dispatch failed: {e}"
+                                            ),
+                                        }
                                     }
                                 })
                                 .map_err(Into::into)
@@ -744,7 +751,9 @@ fn run_gui(
                 crate::desktop_status::builder(
                     &initial_status,
                     move |action| {
-                        let _ = status_action_tx.try_send(UiAction::Status(action));
+                        if let Err(e) = status_action_tx.try_send(UiAction::Status(action)) {
+                            eprintln!("TED desktop: status action queue unavailable: {e}");
+                        }
                     },
                     move || status_ready_event.store(true, Ordering::SeqCst),
                 ),

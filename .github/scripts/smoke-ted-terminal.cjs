@@ -60,7 +60,7 @@ public static class DetachedProbe {
 }
 // Native client coordinates (including fractional DPI), not merely the DOM
 // footer inside the dashboard. Match only the disposable smoke window PID.
-function nativeFooterProbe(css, click=false) {
+function nativeFooterProbe(css, click=false, fit=false) {
   assert.match(desktopPid,/^[0-9]+$/);
   const h=Math.round(css.height*css.dpr);
   const x=Math.round(css.x*css.dpr);
@@ -74,8 +74,11 @@ using System.Text;
 public static class FooterProbe {
   [StructLayout(LayoutKind.Sequential)] struct Rect {public int left,top,right,bottom;}
   [StructLayout(LayoutKind.Sequential)] struct Point {public int x,y;}
+  [StructLayout(LayoutKind.Sequential)] struct MonitorInfo {public uint size; public Rect monitor,work; public uint flags;}
+  [StructLayout(LayoutKind.Sequential)] struct MouseInput {public int dx,dy;public uint mouseData,flags,time;public UIntPtr extra;}
+  [StructLayout(LayoutKind.Sequential)] struct Input {public uint type;public MouseInput mouse;}
   delegate bool EnumProc(IntPtr hwnd,IntPtr param);
-  [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr context);
+  [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
   [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc callback,IntPtr param);
   [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr hwnd,EnumProc callback,IntPtr param);
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
@@ -90,9 +93,21 @@ public static class FooterProbe {
   [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hwnd);
   [DllImport("user32.dll")] static extern bool SetCursorPos(int x,int y);
   [DllImport("user32.dll")] static extern bool GetCursorPos(out Point p);
-  [DllImport("user32.dll")] static extern void mouse_event(uint flags,uint x,uint y,uint data,UIntPtr extra);
-  public static string Check(uint pid,int height,int x,int y,bool click) {
-    SetProcessDpiAwarenessContext(new IntPtr(-4));
+  [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr hwnd,uint flags);
+  [DllImport("user32.dll",CharSet=CharSet.Auto)] static extern bool GetMonitorInfo(IntPtr monitor,ref MonitorInfo info);
+  [DllImport("user32.dll",SetLastError=true)] static extern bool SetWindowPos(IntPtr hwnd,IntPtr after,int x,int y,int w,int h,uint flags);
+  [DllImport("user32.dll",SetLastError=true)] static extern uint SendInput(uint n,Input[] inputs,int size);
+  [DllImport("user32.dll")] static extern IntPtr GetParent(IntPtr hwnd);
+  [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr hwnd,StringBuilder name,int max);
+  static string ClassName(IntPtr hwnd) {var n=new StringBuilder(256);GetClassName(hwnd,n,n.Capacity);return n.ToString();}
+  static void Mouse(uint flags){
+    var input=new Input {type=0,mouse=new MouseInput {flags=flags}};
+    if(SendInput(1,new Input[]{input},Marshal.SizeOf(typeof(Input)))!=1)
+      throw new Exception("SendInput failed: "+Marshal.GetLastWin32Error());
+  }
+  public static string Check(uint pid,int height,int x,int y,bool click,bool fit) {
+    if(SetThreadDpiAwarenessContext(new IntPtr(-4))==IntPtr.Zero)
+      throw new Exception("Could not set physical per-monitor DPI coordinates");
     IntPtr owner=IntPtr.Zero;
     EnumWindows((hwnd,_)=>{
       uint p;GetWindowThreadProcessId(hwnd,out p);
@@ -102,31 +117,70 @@ public static class FooterProbe {
       return true;
     },IntPtr.Zero);
     if(owner==IntPtr.Zero)throw new Exception("Main TED window missing");
+    var info=new MonitorInfo {size=(uint)Marshal.SizeOf(typeof(MonitorInfo))};
+    if(!GetMonitorInfo(MonitorFromWindow(owner,2),ref info))throw new Exception("Native monitor unavailable");
+    Rect outer;GetWindowRect(owner,out outer);
+    if(fit){
+      // CI's default 1420x880 window may extend beyond a small hosted display.
+      // Off-screen HWND coordinates do not mean a real cursor can reach them.
+      // Resize/move only this disposable fixture, using ordinary native layout.
+      var work=info.work;
+      if(outer.left<work.left||outer.top<work.top||outer.right>work.right||outer.bottom>work.bottom){
+        int width=Math.Min(outer.right-outer.left,work.right-work.left);
+        int heightFit=Math.Min(outer.bottom-outer.top,work.bottom-work.top);
+        int left=Math.Max(work.left,Math.Min(outer.left,work.right-width));
+        int top=Math.Max(work.top,Math.Min(outer.top,work.bottom-heightFit));
+        if(!SetWindowPos(owner,IntPtr.Zero,left,top,width,heightFit,0x0014))
+          throw new Exception("Fixture window fit failed: "+Marshal.GetLastWin32Error());
+        Console.Error.WriteLine("Fitted isolated TED fixture to work area "+(work.right-work.left)+"x"+(work.bottom-work.top));
+      }
+      return "1";
+    }
     Rect client;GetClientRect(owner,out client);
     Point origin=new Point();ClientToScreen(owner,ref origin);
     int bottom=origin.y+client.bottom;
-    bool footer=false;
+    var footerHandles=new System.Collections.Generic.HashSet<IntPtr>();
     EnumChildWindows(owner,(hwnd,_)=>{
       Rect r;
-      if(IsWindowVisible(hwnd)&&GetWindowRect(hwnd,out r)&&Math.Abs(r.top-(bottom-height))<=2&&Math.Abs(r.bottom-bottom)<=2&&Math.Abs(r.left-origin.x)<=2&&Math.Abs(r.right-(origin.x+client.right))<=2)footer=true;
+      if(IsWindowVisible(hwnd)&&GetWindowRect(hwnd,out r)&&Math.Abs(r.top-(bottom-height))<=2&&Math.Abs(r.bottom-bottom)<=2&&Math.Abs(r.left-origin.x)<=2&&Math.Abs(r.right-(origin.x+client.right))<=2)footerHandles.Add(hwnd);
       return true;
     },IntPtr.Zero);
-    if(!footer)throw new Exception("No visible native footer child at the client bottom");
+    if(footerHandles.Count==0)throw new Exception("No visible native footer child at the client bottom");
     if(click){
       var p=new Point {x=origin.x+x,y=bottom-height+y};
       if(p.x<origin.x||p.x>=origin.x+client.right||p.y<bottom-height||p.y>=bottom)throw new Exception("Status action outside client footer");
       BringWindowToTop(owner);SetForegroundWindow(owner);System.Threading.Thread.Sleep(250);
-      if(GetAncestor(WindowFromPoint(p),2)!=owner)throw new Exception("Physical status hit target is not TED");
+      if(p.x<info.monitor.left||p.x>=info.monitor.right||p.y<info.monitor.top||p.y>=info.monitor.bottom)
+        throw new Exception("Status action point is off the physical monitor: "+p.x+","+p.y);
+      var hit=WindowFromPoint(p);
+      if(GetAncestor(hit,2)!=owner)throw new Exception("Physical status hit target is not TED: "+ClassName(hit));
+      bool inFooter=false;
+      for(var child=hit;child!=IntPtr.Zero&&child!=owner;child=GetParent(child)){
+        if(footerHandles.Contains(child)){inFooter=true;break;}
+      }
+      if(!inFooter)throw new Exception("Physical hit target is not the exact footer child: "+ClassName(hit));
       Point before;GetCursorPos(out before);
-      if(!SetCursorPos(p.x,p.y))throw new Exception("Native status pointer failed");
-      mouse_event(2,0,0,0,UIntPtr.Zero);mouse_event(4,0,0,0,UIntPtr.Zero);
-      SetCursorPos(before.x,before.y);
+      bool pressed=false;
+      try{
+        if(!SetCursorPos(p.x,p.y))throw new Exception("Native status pointer failed");
+        System.Threading.Thread.Sleep(150);
+        Point actual;GetCursorPos(out actual);
+        if(actual.x!=p.x||actual.y!=p.y)throw new Exception("Native pointer clamped: expected "+p.x+","+p.y+" actual "+actual.x+","+actual.y);
+        // Give WebView2's real input queue a chance to receive movement and
+        // button events before releasing/restoring the global pointer.
+        Mouse(2);pressed=true;System.Threading.Thread.Sleep(100);
+        Mouse(4);pressed=false;System.Threading.Thread.Sleep(250);
+        Console.Error.WriteLine("Native footer hit "+ClassName(hit)+" at physical "+p.x+","+p.y);
+      } finally{
+        try{if(pressed)Mouse(4);}
+        finally{SetCursorPos(before.x,before.y);}
+      }
     }
     return client.bottom.ToString();
   }
 }
 '@
-[FooterProbe]::Check(${Number(desktopPid)},${h},${x},${y},$${click})
+[FooterProbe]::Check(${Number(desktopPid)},${h},${x},${y},$${click},$${fit})
 `;
   return Number(execFileSync("powershell.exe",["-NoProfile","-NonInteractive","-EncodedCommand",Buffer.from(ps,"utf16le").toString("base64")],{encoding:"utf8",timeout:30000}).trim());
 }
@@ -197,18 +251,39 @@ async function connect(target) {
   }
   async function footer(mainOnly,action=null){
     const selector=action==="approvals"?"#sb-approvals":"#sb-ops";
-    const css=await statusView.eval("(()=>{const r=document.querySelector("+JSON.stringify(selector)+").getBoundingClientRect();return {height:innerHeight,dpr:devicePixelRatio,x:r.x+r.width/2,y:r.y+r.height/2}})()");
-    assert.ok(Math.abs(css.height-24)<=2,"24 DIP status child");
+    const metrics=()=>statusView.eval("(()=>{const b=document.querySelector("+JSON.stringify(selector)+"),r=b.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2;return {height:innerHeight,dpr:devicePixelRatio,x,y,target:document.elementFromPoint(x,y)?.closest('button')?.id}})()");
+    // A native resize on a small monitor takes a separate WebView2 layout
+    // turn. Re-read both view sizes and validate actual physical rects together.
+    const {css,client}=await wait(async()=>{
+      const css=await metrics();
+      assert.ok(Math.abs(css.height-24)<=2,"24 DIP status child");
+      const client=nativeFooterProbe(css);
+      const mainHeight=await main.eval("innerHeight");
+      const dockHeight=mainOnly?0:await terminal.eval("innerHeight");
+      assert.ok(Math.abs((mainHeight+dockHeight+css.height)*css.dpr-client)<=5,"native panes tile complete client height");
+      return {css,client};
+    },"native footer at client bottom and all panes tile it");
+    assert.ok(client>0);
     assert.equal(await main.eval("getComputedStyle(document.getElementById('statusbar')).display"),"none","only native footer visible");
-    const client=await wait(()=>nativeFooterProbe(css),"native footer at client bottom");
-    const mainHeight=await main.eval("innerHeight");
-    const dockHeight=mainOnly?0:await terminal.eval("innerHeight");
-    assert.ok(Math.abs((mainHeight+dockHeight+css.height)*css.dpr-client)<=5,"native panes tile complete client height");
     if(action){
-      if(browserProbe)nativeFooterProbe(css,true);
-      else await statusView.eval("document.querySelector("+JSON.stringify(selector)+").click();true");
+      assert.equal(css.target,selector.slice(1),"DOM hit point is exactly the expected footer button");
+      if(browserProbe){
+        // Capture the actual trusted pointer sequence independently from the
+        // navigation bridge. If the bridge fails later, CI can distinguish
+        // bad native input from bad handling of a delivered click.
+        await statusView.eval("(()=>{if(!window.__statusProbeInstalled){window.__statusProbeInstalled=true;for(const kind of ['pointerdown','pointerup','click'])document.addEventListener(kind,e=>window.__statusProbe.push({kind,target:e.target.closest('button')?.id??'',trusted:e.isTrusted,x:e.clientX,y:e.clientY}),true)}window.__statusProbe=[];return true})()");
+        nativeFooterProbe(css,true);
+        const events=await wait(async()=>{
+          const all=await statusView.eval("window.__statusProbe");
+          if(!all.some(e=>e.kind==="click"&&e.target===selector.slice(1)&&e.trusted))throw new Error("Native input received: "+JSON.stringify(all));
+          return all;
+        },"physical footer button receives trusted click");
+        for(const kind of ["pointerdown","pointerup","click"])assert.ok(events.some(e=>e.kind===kind&&e.target===selector.slice(1)&&e.trusted),"trusted native "+kind+" on "+selector);
+        console.log("Verified physical footer action: "+action);
+      }else await statusView.eval("document.querySelector("+JSON.stringify(selector)+").click();true");
     }
   }
+
   try {
     await wait(()=>main.eval("window.__TED_DESKTOP__ === true"),"native marker");
     statusView=await wait(async()=>{const t=(await targets()).find(x=>x.url.endsWith("/statusbar.html"));return t&&connect(t);},"status-only native WebView2");
@@ -218,6 +293,10 @@ async function connect(target) {
     // JS/CSS are loaded, but injected inline script/style and all fetches fail.
     assert.equal(await statusView.eval("(async()=>{const s=document.createElement('script');s.textContent='window.__statusCspInline=true';document.head.append(s);const style=document.createElement('style');style.textContent='body{--status-csp-probe: allowed}';document.head.append(style);let blocked=false;try{await fetch(location.href)}catch{blocked=true}return !window.__statusCspInline&&!getComputedStyle(document.body).getPropertyValue('--status-csp-probe')&&blocked})()"),true,"status-only CSP blocks inline code/style and network, including same-origin fetch");
     assert.equal(await statusView.eval("(async()=>{try{await window.__TAURI__.core.invoke('terminal_snapshot');return false;}catch{return true;}})()"),true,"status child has no privileged terminal IPC");
+    if(browserProbe){
+      const css=await statusView.eval("({height:innerHeight,dpr:devicePixelRatio,x:0,y:0})");
+      nativeFooterProbe(css,false,true);
+    }
     await footer(true,"output");
     await wait(()=>main.eval("!document.getElementById('output-panel').hidden"),"native status Output hit target");
     await main.eval("document.getElementById('utility-collapse').click();true");
