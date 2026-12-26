@@ -24,7 +24,7 @@ async fn send(port: u16, request: String) -> (u16, String) {
         .unwrap();
     stream.write_all(request.as_bytes()).await.unwrap();
     let mut bytes = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut bytes))
+    tokio::time::timeout(Duration::from_secs(8), stream.read_to_end(&mut bytes))
         .await
         .unwrap()
         .unwrap();
@@ -82,7 +82,33 @@ action = { type = "extract", from = "${event.service}", pattern = "[a-z-]+" }
     let body = json!({"trigger":"pist.service_crashed","inputs":{"profile":"dev","service":"payment-api","detail":"exit 1","at":"1"}}).to_string();
     let origin = format!("http://127.0.0.1:{port}");
 
-    let (status, reply) = send(port, pist_request(port, &token, Some(&origin), &body)).await;
+    // An event arriving during a runner tick must wait for the same
+    // process-wide claim rather than get dropped by Pist's one-shot sender.
+    let path = root.path().join("state/workflow-runner.lock");
+    async fn acquire(path: &std::path::Path) -> ted::file_lock::FileLock {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(lock) = ted::file_lock::FileLock::try_acquire(path).unwrap() {
+                    break lock;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+    let lock = acquire(&path).await;
+    let pending = tokio::spawn(send(port, pist_request(port, &token, Some(&origin), &body)));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!pending.is_finished());
+    assert!(
+        ted::workflow_run::RunStore::new(&root.path().join("state"))
+            .list()
+            .unwrap()
+            .is_empty()
+    );
+    drop(lock);
+    let (status, reply) = pending.await.unwrap();
     assert_eq!(status, 200, "{reply}");
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&reply).unwrap()["runs"][0]["already_ran"],
@@ -95,6 +121,22 @@ action = { type = "extract", from = "${event.service}", pattern = "[a-z-]+" }
         serde_json::from_str::<serde_json::Value>(&reply).unwrap()["runs"][0]["already_ran"],
         true
     );
+    assert_eq!(
+        ted::workflow_run::RunStore::new(&root.path().join("state"))
+            .list()
+            .unwrap()
+            .len(),
+        1
+    );
+    // A prolonged lock has a bounded explicit failure; no partial run
+    // and no duplicate hidden delivery after timeout.
+    let lock = acquire(&path).await;
+    let new_event = body.replace("\"at\":\"1\"", "\"at\":\"2\"");
+    assert_ne!(new_event, body);
+    let (status, reply) = send(port, pist_request(port, &token, Some(&origin), &new_event)).await;
+    assert_eq!(status, 502, "{reply}");
+    assert!(reply.contains("Workflow runner busy; retry event delivery"));
+    drop(lock);
     assert_eq!(
         ted::workflow_run::RunStore::new(&root.path().join("state"))
             .list()

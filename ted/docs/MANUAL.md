@@ -171,6 +171,12 @@ yazılır. Ayrıntılar için her komutun --help çıktısını okuyun.
 Yerel:
   ted config validate ted.toml
   ted workflow validate context.toml
+  ted workflow triggers --config ted.toml
+  ted workflow list --config ted.toml
+  ted workflow status <run-id> --config ted.toml
+  ted workflow start --config ted.toml --workflow pr-twin --trigger ui.review --inputs in.json --yes
+  ted workflow resume <run-id> --config ted.toml --yes
+
   ted pr evaluate --policy policy.toml --snapshot snapshot.json
   ted diff --repo ./app --base BASE_SHA --head HEAD_SHA
   ted worktree-diff --repo ./app

@@ -664,11 +664,50 @@ enum WorkflowCommand {
     Validate {
         path: PathBuf,
     },
-    /// Continue a stored run once its agent has written result.json.
-    Resume {
-        /// Run id from `ted workflow run`.
+    /// List manual triggers from the configured workflow directory (JSON).
+    Triggers {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+    },
+    /// List stored workflow runs (JSON).
+    List {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+    },
+    /// Read one exact stored workflow run (JSON).
+    Status {
         run: String,
-        path: PathBuf,
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+    },
+    /// Start exactly one configured manual workflow; may prepare agent/approval tasks.
+    Start {
+        #[arg(long)]
+        workflow: String,
+        #[arg(long)]
+        trigger: String,
+        #[arg(long)]
+        inputs: PathBuf,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+    },
+    /// Continue the exact configured stored run once its agent has written result.json.
+    Resume {
+        run: String,
+        /// Legacy path is accepted only if it identifies the exact configured workflow.
+        path: Option<PathBuf>,
+        #[arg(long)]
+        yes: bool,
         #[arg(long)]
         config: PathBuf,
         #[arg(long, default_value = ".")]
@@ -1274,68 +1313,91 @@ async fn run(command: Command) -> Result<()> {
                 config: &config.prs,
                 gate: Some(&config.pr_gate),
             };
-            if workflow.needs_run_store() {
-                // Agent / approval steps keep a stored run: resumable, once per commit.
-                let runs = ted::workflow_run::RunStore::new(&state_dir);
-                let base = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-                let (state, result) = workflow
-                    .execute(
-                        &trigger,
-                        &inputs,
-                        &RadarBridge::new(&config.radar, &cwd),
-                        Some(&review),
-                        &runs,
-                        &state_dir,
-                        base,
-                    )
-                    .await?;
-                emit(&serde_json::json!({ "run": state, "result": result }))?;
-            } else {
-                let result = workflow
-                    .run_with(
-                        &trigger,
-                        &inputs,
-                        &RadarBridge::new(&config.radar, &cwd),
-                        Some(&review),
-                    )
-                    .await?;
-                println!("{}", serde_json::to_string_pretty(&result)?);
+            workflow.validate()?;
+            if !workflow.triggers.iter().any(
+                |t| matches!(t, ted::workflow::Trigger::Cli { command } if command == &trigger),
+            ) || workflow.needs_run_store()
+            {
+                bail!(
+                    "Standalone workflow run supports only a CLI trigger without agent/approval steps; configure a manual trigger and use workflow start"
+                );
             }
+            let result = workflow
+                .run_with(
+                    &trigger,
+                    &inputs,
+                    &RadarBridge::new(&config.radar, &cwd),
+                    Some(&review),
+                )
+                .await?;
+            emit(&serde_json::to_value(result)?)?;
+        }
+        Command::Workflow {
+            command: WorkflowCommand::Triggers { config, cwd },
+        } => {
+            let (config, state) = load_config(&config)?;
+            emit(&configured_workflow_runner(&config, &state, &cwd).manual_triggers())?;
+        }
+        Command::Workflow {
+            command: WorkflowCommand::List { config, cwd },
+        } => {
+            let (config, state) = load_config(&config)?;
+            emit(
+                &serde_json::json!({"runs": configured_workflow_runner(&config, &state,&cwd).runs()?}),
+            )?;
+        }
+        Command::Workflow {
+            command: WorkflowCommand::Status { run, config, cwd },
+        } => {
+            let (config, state) = load_config(&config)?;
+            emit(&serde_json::to_value(
+                configured_workflow_runner(&config, &state, &cwd).status(&run)?,
+            )?)?;
+        }
+        Command::Workflow {
+            command:
+                WorkflowCommand::Start {
+                    workflow,
+                    trigger,
+                    inputs,
+                    yes,
+                    config,
+                    cwd,
+                },
+        } => {
+            if !yes {
+                bail!("Explicit workflow start approval required (--yes)");
+            }
+            let (config, state) = load_config(&config)?;
+            let inputs =
+                serde_json::from_str(&read(&inputs)?).context("Invalid workflow inputs JSON")?;
+            let runs = configured_workflow_runner(&config, &state, &cwd)
+                .fire(&trigger, &inputs, Some(&workflow))
+                .await?;
+            if runs.is_empty() {
+                bail!("No workflow listens to that trigger");
+            }
+            emit(&serde_json::json!({"runs":runs}))?;
         }
         Command::Workflow {
             command:
                 WorkflowCommand::Resume {
                     run,
                     path,
+                    yes,
                     config,
                     cwd,
                 },
         } => {
-            let workflow = Workflow::parse(&read(&path)?)?;
-            let (settings, state_dir) = load_config(&config)?;
-            let runs = ted::workflow_run::RunStore::new(&state_dir);
-            let state = runs.load(&run)?;
-            if state.workflow != workflow.id {
-                bail!(
-                    "Run {run} belongs to workflow {}, not {}",
-                    state.workflow,
-                    workflow.id
-                );
+            if !yes {
+                bail!("Explicit workflow resume approval required (--yes)");
             }
-            let inputs = runs.load_inputs(&run)?;
-            let base = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-            let (state, result) = workflow
-                .execute(
-                    &state.trigger,
-                    &inputs,
-                    &RadarBridge::new(&settings.radar, &cwd),
-                    None,
-                    &runs,
-                    &state_dir,
-                    base,
-                )
-                .await?;
-            emit(&serde_json::json!({ "run": state, "result": result }))?;
+            let (config, state) = load_config(&config)?;
+            emit(
+                &configured_workflow_runner(&config, &state, &cwd)
+                    .resume(&run, path.as_deref())
+                    .await?,
+            )?;
         }
         Command::Pr {
             command: PrCommand::Evaluate { policy, snapshot },
@@ -2615,6 +2677,22 @@ fn load_config(path: &PathBuf) -> Result<(TedConfig, PathBuf)> {
             .join(&config.daemon.state_dir)
     };
     Ok((config, state_dir))
+}
+
+/// Durable workflow tasks can be created/resumed headlessly. The desktop
+/// daemon alone owns automatic agent-process lifecycle; headless calls never
+/// start a shell/process launcher that would die with the CLI/MCP session.
+fn configured_workflow_runner<'a>(
+    config: &'a TedConfig,
+    state_dir: &'a std::path::Path,
+    cwd: &'a std::path::Path,
+) -> ted::workflow_runner::Runner<'a> {
+    ted::workflow_runner::Runner {
+        config,
+        state_dir,
+        radar_cwd: cwd,
+        launcher: None,
+    }
 }
 
 fn emit(value: &serde_json::Value) -> Result<()> {

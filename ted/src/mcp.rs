@@ -151,6 +151,7 @@ fn tools() -> Vec<Value> {
     entries.extend(crate::mcp_pr::tools());
     entries.extend(workspace_tools());
     entries.extend(project_tools());
+    entries.extend(crate::mcp_workflow::tools());
     entries.extend(review_session_tools());
     entries.push(json!({"name":"ted_claude_mcp_preview","description":"Preview only the three fixed local TED/Radar/Pist Claude Code user-scope MCP registrations. No server health checks, model calls or other config entries returned.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}));
     entries.push(json!({"name":"ted_claude_mcp_configure","description":"Only after the user reviews the exact preview and explicitly authorizes: add missing fixed TED/Radar/Pist user-scope registrations using native Claude Code CLI. Never overwrite or remove any entry; does not start MCP servers. User must reopen Claude to use them.","inputSchema":{"type":"object","properties":{"preview_id":string(),"confirmed":flag()},"required":["preview_id","confirmed"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":false}}));
@@ -611,6 +612,9 @@ async fn handle_with_cache(
                 if crate::mcp_compare::handles(name) {
                     return crate::mcp_compare::call(name, args, &config.compare).await;
                 }
+                if name.starts_with("ted_workflow_") {
+                    return crate::mcp_workflow::call(name, args, config, cwd, state_dir).await;
+                }
                 if name.starts_with("ted_project_") {
                     return call_project(name, args, config, cwd, state_dir, cache).await;
                 }
@@ -969,7 +973,7 @@ mod tests {
     }
     #[test]
     fn tools_are_typed_and_not_overridable() {
-        assert_eq!(tools().len(), 78);
+        assert_eq!(tools().len(), 83);
         assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());
         assert!(
             decode_workspace(
