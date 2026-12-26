@@ -18,8 +18,9 @@ node ted/ui/tests/performance-baseline.cjs
 python .github/scripts/performance-baseline.py --radar radar/target/release/radar.exe --ted ted/target/release/ted.exe
 ```
 
-GitHub Actions içindeki **Performance baseline** manuel workflow'u temiz Windows
-runner'da iki JSON artefakt üretir. Python 3.11+ gereklidir. Unix'te daemon socket'i
+GitHub Actions içindeki **Performance baseline** workflow'u temiz Windows runner'da
+iki JSON artefakt üretir. Benchmark dosyaları değişen PR'larda otomatik çalışır;
+main'e girdikten sonra manuel olarak da başlatılabilir. Python 3.11+ gereklidir. Unix'te daemon socket'i
 özel XDG runtime dizininde tutulur; Windows pipe kullanıcıya özeldir. Windows
 kişisel bilgisayarda IPC ölçümü atlanır. `--isolated-windows-ipc` yalnızca temiz,
 ayrı bir runner hesabında, mevcut Radar daemon yokken kullanılmalıdır. Var olan

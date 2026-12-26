@@ -2,6 +2,18 @@
 name: Performance baseline
 on:
   workflow_dispatch:
+  # New workflow files cannot be manually dispatched until they exist on the
+  # default branch. Run when the benchmark itself is added/changed in a PR.
+  pull_request:
+    paths:
+      - ".github/workflows/performance.yml"
+      - ".github/scripts/performance-baseline.py"
+      - "ted/ui/tests/performance-baseline.cjs"
+      - "ted/ui/tests/package.json"
+
+concurrency:
+  group: performance-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
