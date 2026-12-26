@@ -70,6 +70,9 @@ pub struct Approval {
     /// If ted stops during the send, this is what may or may not have gone out.
     #[serde(default)]
     pub in_flight: Option<String>,
+    /// This card's comments with a confirmed response and saved published flag.
+    #[serde(default)]
+    pub confirmed_writes: usize,
     /// A write may already have gone out. Never retry this card on any surface;
     /// reconcile against the remote system, then reject/review again.
     #[serde(default)]
@@ -196,6 +199,13 @@ fn checked_preview(a: &Approval, drafts: &Drafts) -> Result<String> {
             a.id
         );
     }
+    if a.confirmed_writes > 0 {
+        bail!(
+            "Approval {} already sent {} confirmed comments; reject this card and review the remaining work. This card cannot be sent again.",
+            a.id,
+            a.confirmed_writes
+        );
+    }
     match a.kind.as_str() {
         "bitbucket_review" => {
             if !MODES.contains(&a.mode.as_str())
@@ -300,6 +310,23 @@ impl Store {
         })
     }
 
+    /// Nonblocking form for async workflow enqueue. Never retain the process
+    /// claim while waiting for another process or the PR draft lock.
+    fn try_claim(&self) -> Result<Option<Claim>> {
+        let process = match CLAIM.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+        };
+        let Some(file) = FileLock::try_acquire(&self.root.join(".claim.lock"))? else {
+            return Ok(None);
+        };
+        Ok(Some(Claim {
+            _file: file,
+            _process: process,
+        }))
+    }
+
     /// Held by the process that is sending this approval, from the claim to the last save.
     fn sending_lock(&self, id: &str) -> Result<PathBuf> {
         Ok(self.path(id)?.with_extension("sending.lock"))
@@ -326,6 +353,12 @@ impl Store {
                 a.uncertain = true;
                 a.error = Some(format!(
                     "ted gönderim sırasında kapandı. {what} gönderilmiş olabilir: önce Bitbucket/Jira'da kontrol et; bu kartı reddet ve gerekiyorsa yeni taslak hazırla. Bu kart tekrar gönderilemez."
+                ));
+            }
+            None if a.confirmed_writes > 0 => {
+                a.error = Some(format!(
+                    "ted gönderim sırasında kapandı; {} yorumun gönderimi doğrulandı, kalan yorumlar gönderilmedi. Bu kart tekrar gönderilemez; reddet ve kalan işi yeniden incele.",
+                    a.confirmed_writes
                 ));
             }
             None => {
@@ -369,7 +402,7 @@ impl Store {
 
     /// Stores the agent's findings as PR drafts and queues one approval for them.
     #[allow(clippy::too_many_arguments)]
-    pub fn enqueue_pr_review(
+    pub async fn enqueue_pr_review(
         &self,
         run_id: &str,
         project: &str,
@@ -387,12 +420,43 @@ impl Store {
         if !(30..=3600).contains(&hold) {
             bail!("hold_seconds must be between 30 and 3600");
         }
-        // Same lock order as edit/show; cannot overwrite a card's drafts during a send.
-        let _claim = self.claim()?;
+        let until = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if let Some(approval) =
+                self.try_enqueue_pr_review(run_id, project, repo, pr, head, findings, mode, hold)?
+            {
+                return Ok(approval);
+            }
+            if tokio::time::Instant::now() >= until {
+                bail!(
+                    "{} (enqueue bekleme süresi doldu; yeniden deneyin)",
+                    crate::prs::DRAFTS_BUSY
+                );
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_enqueue_pr_review(
+        &self,
+        run_id: &str,
+        project: &str,
+        repo: &str,
+        pr: u64,
+        head: &str,
+        findings: &Findings,
+        mode: &str,
+        hold: u64,
+    ) -> Result<Option<Approval>> {
+        // Same lock order as edit/show. Release both claims before async wait.
+        let Some(_claim) = self.try_claim()? else {
+            return Ok(None);
+        };
         let drafts = DraftStore::new(&self.state_dir);
-        let _drafts_lock = drafts
-            .try_lock(project, repo, pr)?
-            .ok_or_else(|| anyhow::anyhow!(crate::prs::DRAFTS_BUSY))?;
+        let Some(_drafts_lock) = drafts.try_lock(project, repo, pr)? else {
+            return Ok(None);
+        };
         let existing = drafts.load(project, repo, pr)?;
         // Same head: keep what was already sent; a new head starts fresh.
         let mut all = if existing.head == head {
@@ -461,11 +525,12 @@ impl Store {
             updated_at: now,
             error: None,
             in_flight: None,
+            confirmed_writes: 0,
             uncertain: false,
         };
         self.seal(&mut a)?;
         self.save(&a)?;
-        Ok(a)
+        Ok(Some(a))
     }
 
     /// Queues the agent's Jira reply as its own approval; sending it comments on `issue`.
@@ -515,6 +580,7 @@ impl Store {
             updated_at: now,
             error: None,
             in_flight: None,
+            confirmed_writes: 0,
             uncertain: false,
         };
         self.seal(&mut a)?;
@@ -779,6 +845,10 @@ impl Store {
                     Some(what) => format!(
                         "{what} gönderilmiş olabilir: {e:#}. Uzak sistemi kontrol et; bu kart yeniden gönderilemez."
                     ),
+                    None if a.confirmed_writes > 0 => format!(
+                        "{} yorumun gönderimi doğrulandı; kalan yorumlar gönderilmedi. {e:#}. Bu kart tekrar gönderilemez.",
+                        a.confirmed_writes
+                    ),
                     None => format!("{e:#}"),
                 });
             }
@@ -803,9 +873,26 @@ impl Store {
 
     /// Records what is about to be written, so a send that stops part-way says what.
     fn mark_in_flight(&self, a: &mut Approval, what: String) -> Result<()> {
-        a.in_flight = Some(what);
-        a.updated_at = chrono::Local::now().to_rfc3339();
-        self.save(a)
+        let mut next = a.clone();
+        next.in_flight = Some(what);
+        next.updated_at = chrono::Local::now().to_rfc3339();
+        self.save(&next)?;
+        *a = next;
+        Ok(())
+    }
+
+    /// Called only after Radar returned success and the corresponding
+    /// published flag was persisted. If the receipt save fails, retain the
+    /// attempt marker in memory and on disk: no crash window becomes a retry.
+    fn confirm_pr_write(&self, a: &mut Approval, remaining: usize) -> Result<()> {
+        let mut next = a.clone();
+        next.in_flight = None;
+        next.confirmed_writes += 1;
+        next.drafts = remaining;
+        next.updated_at = chrono::Local::now().to_rfc3339();
+        self.save(&next)?;
+        *a = next;
+        Ok(())
     }
 
     async fn send(&self, bridge: &RadarBridge<'_>, a: &mut Approval) -> Result<()> {
@@ -847,13 +934,18 @@ impl Store {
                     .map(|(i, _)| i)
                     .collect())
             },
-            |d| {
-                let place = if d.path.is_empty() {
-                    "PR geneli".to_string()
-                } else {
-                    format!("{}:{}", d.path, d.line)
-                };
-                self.mark_in_flight(a, format!("PR yorumu ({place})"))
+            |progress| match progress {
+                crate::pr_ops::PublishProgress::Before(d) => {
+                    let place = if d.path.is_empty() {
+                        "PR geneli".to_string()
+                    } else {
+                        format!("{}:{}", d.path, d.line)
+                    };
+                    self.mark_in_flight(a, format!("PR yorumu ({place})"))
+                }
+                crate::pr_ops::PublishProgress::Confirmed { remaining } => {
+                    self.confirm_pr_write(a, remaining)
+                }
             },
         )
         .await?;
@@ -884,7 +976,10 @@ impl Store {
         {
             return;
         }
-        let target = if cards.iter().any(|c| c.status == Status::Sent) {
+        let target = if cards
+            .iter()
+            .any(|c| c.status == Status::Sent || c.confirmed_writes > 0)
+        {
             RunStatus::Done
         } else {
             RunStatus::Skipped
@@ -942,6 +1037,7 @@ mod tests {
         let store = Store::new(tmp.path());
         let a = store
             .enqueue_pr_review("run", "P", "r", 5, HEAD, &one_finding(), "draft", None)
+            .await
             .unwrap();
         let drafts = DraftStore::new(tmp.path());
         let held = drafts.try_lock("P", "r", 5).unwrap().unwrap();
@@ -1091,8 +1187,8 @@ mod tests {
         assert!(!early.uncertain);
     }
 
-    #[test]
-    fn edit_changes_unsent_text_and_refuses_the_rest() {
+    #[tokio::test]
+    async fn edit_changes_unsent_text_and_refuses_the_rest() {
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::new(tmp.path());
         let f = Findings {
@@ -1112,6 +1208,7 @@ mod tests {
         };
         let a = store
             .enqueue_pr_review("run", "P", "r", 5, HEAD, &f, "draft", None)
+            .await
             .unwrap();
         let edit = |index, text: Option<&str>, delete| Edit {
             expected: store.show(&a.id).unwrap().expected.unwrap_or_default(),
@@ -1189,6 +1286,7 @@ mod tests {
                 "auto_with_undo",
                 Some(30),
             )
+            .await
             .unwrap();
         let now = chrono::Local::now() + chrono::Duration::seconds(31);
         let due = store.due(now).pop().unwrap();
@@ -1221,6 +1319,7 @@ mod tests {
                 "auto_with_undo",
                 Some(30),
             )
+            .await
             .unwrap();
         let drafts = store.drafts_for(&a).unwrap();
         a.snapshot = Some(legacy_fingerprint(&a, &drafts));
@@ -1231,8 +1330,127 @@ mod tests {
         assert!(store.approve_due(&bridge, &a, now).await.is_err());
     }
 
-    #[test]
-    fn enqueue_creates_drafts_and_a_pending_approval() {
+    #[tokio::test]
+    async fn enqueue_waits_for_local_claims_and_draft_writer_without_partial_cards() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(tmp.path());
+        let drafts = DraftStore::new(tmp.path());
+        let f = one_finding();
+        // Both cross-process locks are nonblocking for async callers.
+        let global = FileLock::try_acquire(&store.root.join(".claim.lock"))
+            .unwrap()
+            .unwrap();
+        let draft = drafts.try_lock("P", "r", 5).unwrap().unwrap();
+        let enqueue = store.enqueue_pr_review("run", "P", "r", 5, HEAD, &f, "draft", None);
+        tokio::pin!(enqueue);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(75), &mut enqueue)
+                .await
+                .is_err()
+        );
+        assert!(store.list().unwrap().is_empty());
+        drop(global);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(75), &mut enqueue)
+                .await
+                .is_err()
+        );
+        assert!(store.list().unwrap().is_empty());
+        assert!(drafts.load("P", "r", 5).unwrap().drafts.is_empty());
+        // The enqueue wait cannot retain the global claim while the draft is locked.
+        assert!(
+            FileLock::try_acquire(&store.root.join(".claim.lock"))
+                .unwrap()
+                .is_some()
+        );
+        drop(draft);
+        let a = tokio::time::timeout(std::time::Duration::from_secs(1), &mut enqueue)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.list().unwrap().len(), 1);
+        assert_eq!(drafts.load("P", "r", 5).unwrap().drafts.len(), 1);
+        assert_eq!(a.status, Status::Pending);
+
+        let original = drafts.load("P", "r", 5).unwrap();
+        let draft = drafts.try_lock("P", "r", 5).unwrap().unwrap();
+        let err = store
+            .enqueue_pr_review("run2", "P", "r", 5, HEAD, &f, "draft", None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("bekleme süresi doldu"));
+        drop(draft);
+        assert_eq!(store.list().unwrap().len(), 1);
+        assert_eq!(
+            serde_json::to_value(drafts.load("P", "r", 5).unwrap()).unwrap(),
+            serde_json::to_value(original).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn receipt_without_active_attempt_recovers_without_replay() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(tmp.path());
+        let runs = RunStore::new(tmp.path());
+        let (run, _) = runs.start("test", "manual", "idempotency").unwrap();
+        runs.advance_through(&run.id, RunStatus::AwaitingApproval, "queued")
+            .unwrap();
+        let mut a = store
+            .enqueue_pr_review(&run.id, "P", "r", 5, HEAD, &one_finding(), "draft", None)
+            .await
+            .unwrap();
+        a.status = Status::Sending;
+        store.save(&a).unwrap();
+        store
+            .mark_in_flight(&mut a, "PR yorumu (a:1)".into())
+            .unwrap();
+        let drafts = DraftStore::new(tmp.path());
+        let mut saved = drafts.load("P", "r", 5).unwrap();
+        saved.drafts[0].published = true;
+        drafts.save("P", "r", 5, &saved).unwrap();
+        store.confirm_pr_write(&mut a, 0).unwrap();
+        let saved = store.load(&a.id).unwrap();
+        assert!(saved.in_flight.is_none());
+        assert_eq!(saved.confirmed_writes, 1);
+        store.recover_stalled(&a.id).unwrap();
+        let recovered = store.load(&a.id).unwrap();
+        assert_eq!(recovered.status, Status::Failed);
+        assert!(!recovered.uncertain);
+        assert!(
+            recovered
+                .error
+                .unwrap()
+                .contains("1 yorumun gönderimi doğrulandı")
+        );
+        assert!(store.show(&a.id).unwrap().expected.is_none());
+        store.reject(&a.id).unwrap();
+        assert_eq!(runs.load(&run.id).unwrap().status, RunStatus::Done);
+
+        // Crash between published flag persistence and approval receipt:
+        // still uncertain, no replay, even though the draft is published.
+        let mut mid = store
+            .enqueue_pr_review("mid", "P", "r", 6, HEAD, &one_finding(), "draft", None)
+            .await
+            .unwrap();
+        mid.status = Status::Sending;
+        store.save(&mid).unwrap();
+        store
+            .mark_in_flight(&mut mid, "PR yorumu (a:1)".into())
+            .unwrap();
+        let mut d = drafts.load("P", "r", 6).unwrap();
+        d.drafts[0].published = true;
+        drafts.save("P", "r", 6, &d).unwrap();
+        store.recover_stalled(&mid.id).unwrap();
+        let recovered = store.load(&mid.id).unwrap();
+        assert!(recovered.uncertain);
+        assert_eq!(recovered.status, Status::Failed);
+        assert_eq!(recovered.confirmed_writes, 0);
+        assert!(store.show(&mid.id).unwrap().expected.is_none());
+        assert!(drafts.load("P", "r", 6).unwrap().drafts[0].published);
+    }
+
+    #[tokio::test]
+    async fn enqueue_creates_drafts_and_a_pending_approval() {
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::new(tmp.path());
         let f = Findings {
@@ -1249,6 +1467,7 @@ mod tests {
         };
         let a = store
             .enqueue_pr_review("run", "P", "r", 5, HEAD, &f, "draft", None)
+            .await
             .unwrap();
         assert_eq!(a.status, Status::Pending);
         let drafts = DraftStore::new(tmp.path()).load("P", "r", 5).unwrap();
@@ -1258,16 +1477,19 @@ mod tests {
         assert!(
             store
                 .enqueue_pr_review("run", "P", "r", 5, "h1", &f, "auto", None)
+                .await
                 .is_err()
         );
         assert!(
             store
                 .enqueue_pr_review("run", "P", "r", 5, "h1", &f, "auto_with_undo", Some(5))
+                .await
                 .is_err()
         );
         // A held approval becomes due only after the hold, and not once cancelled.
         let held = store
             .enqueue_pr_review("run", "P", "r", 6, "h2", &f, "auto_with_undo", Some(60))
+            .await
             .unwrap();
         assert!(store.due(chrono::Local::now()).is_empty());
         let later = chrono::Local::now() + chrono::Duration::seconds(61);

@@ -199,6 +199,7 @@ async fn exact_preview_crosses_all_surfaces_without_duplicate_or_uncertain_repla
             "draft",
             None,
         )
+        .await
         .unwrap();
     let id = a.id.as_str();
     let path = format!("/approvals/{id}");
@@ -460,6 +461,7 @@ async fn exact_preview_crosses_all_surfaces_without_duplicate_or_uncertain_repla
             "draft",
             None,
         )
+        .await
         .unwrap();
     let before = writes(root).len();
     let exp = store.show(&card.id).unwrap().expected.unwrap();
@@ -501,6 +503,7 @@ async fn exact_preview_crosses_all_surfaces_without_duplicate_or_uncertain_repla
             "draft",
             None,
         )
+        .await
         .unwrap();
     let exp = store.show(&moved.id).unwrap().expected.unwrap();
     let before = writes(root).len();
@@ -516,6 +519,108 @@ async fn exact_preview_crosses_all_surfaces_without_duplicate_or_uncertain_repla
     std::fs::remove_file(root.join("approval-head-after-first")).unwrap();
     store.reject(&moved.id).unwrap();
 
+    // Two confirmed writes, followed by a third comment's preflight failure.
+    // The last attempted marker must be clear and the durable published flags
+    // must survive. Neither the old token nor a freshly loaded preview can
+    // replay the card. Test both a moved head and a failed head read.
+    for mode in ["head", "read"] {
+        let mut f = findings();
+        for i in 0..2 {
+            f.findings.push(Finding {
+                file: format!("fixture-{mode}-{i}.rs"),
+                line: 2 + i,
+                severity: "warn".into(),
+                comment: format!("{mode} third comment {i}"),
+            });
+        }
+        let card = store
+            .enqueue_pr_review("partial", "DEMO", "coupon-svc", 42, HEAD, &f, "draft", None)
+            .await
+            .unwrap();
+        let exp = store.show(&card.id).unwrap().expected.unwrap();
+        let before = writes(root).len();
+        std::fs::write(
+            root.join("approval-preflight-after-writes"),
+            format!("{}:{mode}", before + 2),
+        )
+        .unwrap();
+        let out = ok_json(cli(
+            root,
+            &["approve", &card.id, "--expected", &exp, "--yes"],
+        ));
+        assert_eq!(out["status"], "failed");
+        assert_eq!(out["uncertain"], false);
+        assert_eq!(out["confirmed_writes"], 2);
+        assert_eq!(out["drafts"], 1);
+        assert!(out["in_flight"].is_null());
+        assert!(
+            out["error"]
+                .as_str()
+                .unwrap()
+                .contains("2 yorumun gönderimi doğrulandı")
+        );
+        assert_eq!(writes(root).len(), before + 2);
+        assert!(
+            !writes(root)
+                .iter()
+                .any(|s| s.contains(&format!("{mode} third comment 1")))
+        );
+        let saved = store.drafts_for(&store.load(&card.id).unwrap()).unwrap();
+        assert_eq!(saved.drafts.iter().filter(|d| !d.published).count(), 1);
+        assert!(
+            saved
+                .drafts
+                .iter()
+                .any(|d| d.published && d.text == format!("{mode} third comment 0"))
+        );
+        std::fs::remove_file(root.join("approval-preflight-after-writes")).unwrap();
+        assert!(store.show(&card.id).unwrap().expected.is_none());
+        assert!(
+            !cli(root, &["approve", &card.id, "--expected", &exp, "--yes"])
+                .status
+                .success()
+        );
+        assert_eq!(writes(root).len(), before + 2);
+        store.reject(&card.id).unwrap();
+    }
+
+    // Radar's text-only 403 failure is not reliable proof that a write never
+    // happened, so the exact sealed card is still blocked from retry.
+    let card = store
+        .enqueue_pr_review(
+            "opaque",
+            "DEMO",
+            "coupon-svc",
+            42,
+            HEAD,
+            &findings(),
+            "draft",
+            None,
+        )
+        .await
+        .unwrap();
+    let exp = store.show(&card.id).unwrap().expected.unwrap();
+    let before = writes(root).len();
+    std::fs::write(root.join("approval-write-reject"), "fixture").unwrap();
+    let out = ok_json(cli(
+        root,
+        &["approve", &card.id, "--expected", &exp, "--yes"],
+    ));
+    assert_eq!(out["status"], "failed");
+    assert_eq!(out["uncertain"], true);
+    assert_eq!(out["confirmed_writes"], 0);
+    assert!(out["error"].as_str().unwrap().contains("HTTP 403"));
+    std::fs::remove_file(root.join("approval-write-reject")).unwrap();
+    assert!(store.show(&card.id).unwrap().expected.is_none());
+    assert!(
+        !cli(root, &["approve", &card.id, "--expected", &exp, "--yes"])
+            .status
+            .success()
+    );
+    assert_eq!(writes(root).len(), before + 1);
+    store.reject(&card.id).unwrap();
+
+    let before = writes(root).len();
     // Actual configured hold sends only that exact nonempty snapshot, once.
     let held = store
         .enqueue_pr_review(
@@ -528,6 +633,7 @@ async fn exact_preview_crosses_all_surfaces_without_duplicate_or_uncertain_repla
             "auto_with_undo",
             Some(30),
         )
+        .await
         .unwrap();
     let later = chrono::Local::now() + chrono::Duration::seconds(31);
     assert!(store.due(chrono::Local::now()).is_empty());

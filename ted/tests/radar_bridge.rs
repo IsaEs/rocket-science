@@ -1783,6 +1783,7 @@ async fn approval_sends_only_what_was_previewed_and_only_once() {
             "draft",
             None,
         )
+        .await
         .unwrap();
     let out = store
         .approve(
@@ -1816,6 +1817,7 @@ async fn approval_sends_only_what_was_previewed_and_only_once() {
             "draft",
             None,
         )
+        .await
         .unwrap();
     let drafts = DraftStore::new(state.path());
     let mut changed = drafts.load("DEMO", "coupon-svc", 42).unwrap();
@@ -1871,6 +1873,7 @@ async fn approval_sends_only_what_was_previewed_and_only_once() {
             "draft",
             None,
         )
+        .await
         .unwrap();
     let seen = store.show(&a.id).unwrap().expected.unwrap();
     let edited = store

@@ -133,6 +133,12 @@ fn main() {
             eprintln!("synthetic remote may have accepted comment before response was lost");
             process::exit(1);
         }
+        if std::path::Path::new("approval-write-reject").exists() {
+            // Radar exposes only stderr/exit status, not authenticated typed
+            // evidence of no side effect. A caller must not infer certainty.
+            eprintln!("Bitbucket HTTP 403 Forbidden");
+            process::exit(1);
+        }
         if args.iter().any(|arg| arg == "jira") {
             println!(r#"{{"id":"fixture-jira-comment"}}"#);
             return;
@@ -149,6 +155,17 @@ fn main() {
     if args.iter().any(|arg| arg == "view-pr") && args.windows(2).any(|p| p == ["--repo", "coupon-svc"]) {
         let reviewers = fixture_reviewers(42);
         let mut head = "0123456789abcdef0123456789abcdef01234567";
+        if let Ok(limit) = fs::read_to_string("approval-preflight-after-writes") {
+            let count = fs::read_to_string("approval-writes").unwrap_or_default().lines().count();
+            let (limit, mode) = limit.trim().split_once(':').unwrap();
+            if count >= limit.parse::<usize>().unwrap() {
+                if mode == "read" {
+                    eprintln!("synthetic head read failed");
+                    process::exit(1);
+                }
+                head = "cccccccccccccccccccccccccccccccccccccccc";
+            }
+        }
         if std::path::Path::new("approval-head-after-first").exists() {
             if std::path::Path::new("approval-head-probed").exists() {
                 head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";

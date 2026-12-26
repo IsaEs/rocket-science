@@ -163,6 +163,18 @@ start_agent = false  # true: [agent] command bekleyen ajan adımı için başlat
   HTTP approve gövdesi de `{"expected":"...","confirmed":true}` olmalıdır.
   Eksik/eski token veya onay gönderim yapmaz. `expected=null` olduğunda
   `blocked_reason` oku; kartı gönderme/düzenleme, gerekirse reddet.
+  `--yes`/`confirmed` çağıranın beyanıdır, gerçek insan onayının kriptografik
+  kanıtı değildir. Ajan, exact preview'u kişiye gösterip açık onayını almalıdır.
+  Her PR yorumu başarılı Radar cevabı sonrası atomik published kaydı ve ayrı
+  kart receipt'i ile işaretlenir. Sonraki head/read hatası önceki doğrulanmış
+  yorumları belirsiz yapmaz; kısmi kart tekrar gönderilemez.
+  Radar subprocess hatası typed, doğrulanmış "yazı gerçekleşmedi" kanıtı
+  taşımadığından stderr'deki HTTP 4xx dahil yazı hataları belirsiz kabul edilir.
+  Uzak Jira/Bitbucket'ı kontrol edip kartı reddet; otomatik yeniden gönderim yok.
+  Bitbucket yorum uç noktası exact head için koşullu yazı desteklemediğinden
+  son head kontrolü ile yorum arasında kalan uzak yarış tamamen giderilemez.
+  Workflow enqueue kısa lokal kilit çakışmasında en fazla 2 saniye bekler,
+  kilit açılmazsa açık hata verir; bekleme sırasında diğer kilidi tutmaz.
 - Agent adımı `<state_dir>/runs/<id>/steps/<adım>.d/{input.json,TASK.md,result.json}`
   kullanır; geçersiz sonuç `result.rejected.json` + `REJECTED.txt` olarak ayrılır.
 

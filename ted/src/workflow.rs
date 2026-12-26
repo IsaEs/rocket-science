@@ -810,6 +810,7 @@ impl Workflow {
                             mode,
                             *hold_seconds,
                         )
+                        .await
                         .with_context(|| format!("Step {} failed", step.id))?;
                     // The agent's Jira reply becomes its own approval (it is a different target).
                     let mut jira_approval = None;

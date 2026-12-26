@@ -96,6 +96,7 @@ async fn held_approval_is_sent_after_the_undo_window_unless_cancelled() {
             "auto_with_undo",
             Some(60),
         )
+        .await
         .unwrap();
     let cancelled = store
         .enqueue_pr_review(
@@ -108,6 +109,7 @@ async fn held_approval_is_sent_after_the_undo_window_unless_cancelled() {
             "auto_with_undo",
             Some(60),
         )
+        .await
         .unwrap();
     let runner = Runner {
         config: &config,
@@ -225,6 +227,7 @@ async fn a_send_that_cannot_reach_radar_stays_on_the_card_as_failed() {
             "draft",
             None,
         )
+        .await
         .unwrap();
     let bridge = RadarBridge::new(&config.radar, tmp.path());
     let out = store
@@ -313,8 +316,8 @@ async fn a_manual_start_runs_only_the_selected_workflow() {
     assert_eq!(all.len(), 2);
 }
 
-#[test]
-fn a_run_with_two_cards_ends_only_when_both_are_settled() {
+#[tokio::test]
+async fn a_run_with_two_cards_ends_only_when_both_are_settled() {
     use ted::{
         approvals,
         workflow_agent::{Finding, Findings},
@@ -340,6 +343,7 @@ fn a_run_with_two_cards_ends_only_when_both_are_settled() {
     let store = approvals::Store::new(state);
     let pr = store
         .enqueue_pr_review(&run.id, "P", "svc", 1, "h", &findings, "draft", None)
+        .await
         .unwrap();
     let jira = store
         .enqueue_jira_comment(&run.id, "K-1", "hello", &findings, "draft")
