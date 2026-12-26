@@ -334,3 +334,67 @@ async fn shared_build_read_once_for_multiple_targets_and_retries_are_throttled()
     let (_, _) = deploy::refresh(&bridge, &cfg, &state, 2200).await;
     assert_eq!(count(), 5, "new build gets a single summary and console");
 }
+
+#[tokio::test]
+async fn jenkins_pretest_stage_uses_canonical_git_tag_and_cached_evidence() {
+    let cwd = tempfile::tempdir().unwrap();
+    let file = |name: &str, value: &str| std::fs::write(cwd.path().join(name), value).unwrap();
+    let radar = RadarConfig {
+        executable: fake_radar(),
+        timeout_seconds: 5,
+        max_output_bytes: 64 * 1024,
+        no_daemon: true,
+    };
+    let bridge = RadarBridge::new(&radar, cwd.path());
+    let mut cfg = deploy_config();
+    cfg.commit_source = deploy::CommitSource::JenkinsTag;
+    cfg.build_url_field = "customfield_3".into();
+    cfg.environments[0].jenkins_target = "app-dev".into();
+    const LOWER: &str = "deployto-demo-5-run1-pretest_app-dev";
+    const UPPER: &str = "deployto-demo-5-run1-PRETEST_app-dev";
+    let sha = "b".repeat(40);
+    file("deploy-head", &sha);
+    file("deploy-tag-commit", &sha);
+    file("deploy-build-url", "https://ci.example/job/deploy/123/");
+    file("deploy-tag", LOWER);
+    file("deploy-tag-actual-ref", "refs/tags/unrelated");
+    let (state, _) = deploy::refresh(&bridge, &cfg, &Default::default(), 100).await;
+    assert!(state.items[0].deployed.is_none());
+    assert_eq!(state.items[0].phase, Phase::Unknown);
+    assert!(!state.items[0].auto_deploy_due(10000, 0));
+
+    // Persist a previous failed lookup, then verify without reading Jenkins again.
+    let mut old = serde_json::to_value(&state).unwrap();
+    old["items"][0]["jenkins_evidence"]
+        .as_object_mut()
+        .unwrap()
+        .remove("resolved_tag");
+    let state = serde_json::from_value(old).unwrap();
+    file("deploy-tag-actual-ref", &format!("refs/tags/{UPPER}"));
+    let (state, _) = deploy::refresh(&bridge, &cfg, &state, 200).await;
+    let item = &state.items[0];
+    assert_eq!(item.deploy_tag.as_deref(), Some(UPPER), "{item:?}");
+    assert_eq!(item.deployed.as_deref(), Some(sha.as_str()));
+    assert_eq!(item.phase, Phase::UpToDate);
+    assert_eq!(item.pending_count, 0);
+    assert!(!item.auto_deploy_due(10000, 0));
+    let count = std::fs::read_to_string(cwd.path().join("jenkins-requests"))
+        .unwrap()
+        .lines()
+        .count();
+    assert_eq!(count, 2, "same numbered build must not be fetched again");
+
+    // A new exact lowercase ref must not replace the verified uppercase one,
+    // even if its target SHA happens to be identical.
+    file("deploy-tag-actual-ref", &format!("refs/tags/{LOWER}"));
+    let (state, _) = deploy::refresh(&bridge, &cfg, &state, 300).await;
+    let item = &state.items[0];
+    assert!(
+        item.verification_error
+            .as_deref()
+            .is_some_and(|e| e.contains("değişti"))
+    );
+    assert_eq!(item.phase, Phase::Unknown);
+    assert!(!item.auto_deploy_due(10000, 0));
+    assert!(!cwd.path().join("deploy-writes").exists());
+}
