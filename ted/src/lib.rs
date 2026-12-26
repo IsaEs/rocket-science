@@ -13,6 +13,7 @@ pub mod deploy;
 pub mod deployment;
 mod doctor;
 pub mod errlog;
+pub mod file_lock;
 pub mod files;
 pub mod git_diff;
 pub mod issues;
