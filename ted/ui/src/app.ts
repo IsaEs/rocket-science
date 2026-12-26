@@ -5858,7 +5858,7 @@ async function renderPods(): Promise<void> {
 }
 
 /// Outward actions prepared by workflows wait here until you send or reject them.
-interface ApprovalRow { id: string; kind: string; mode: string; status: string; run_id: string; project: string; repo: string; pr: number; head: string; summary: string; risk_level: string; suggested_action: string; jira_reply_draft?: string | null; snapshot?: string | null; send_at?: string | null; issue?: string | null; text?: string | null; drafts: number; created_at: string; error?: string | null }
+interface ApprovalRow { id: string; kind: string; mode: string; status: string; run_id: string; project: string; repo: string; pr: number; head: string; summary: string; risk_level: string; suggested_action: string; jira_reply_draft?: string | null; snapshot?: string | null; send_at?: string | null; issue?: string | null; text?: string | null; drafts: number; created_at: string; error?: string | null; uncertain?: boolean }
 interface ApprovalDetail { approval: ApprovalRow; drafts: { drafts: { severity: string; path: string; line: number; text: string; published: boolean }[] } }
 async function renderApprovals(): Promise<void> {
   if(activeScreen!=='approvals')return;
@@ -5924,7 +5924,8 @@ async function renderApprovals(): Promise<void> {
         send.addEventListener("click", async () => {
           const n = drafts.drafts.filter((d) => !d.published).length;
           const what = a.kind === "jira_comment" ? `Jira'da ${a.issue} issue'suna yorum eklenecek.` : `${n} yorum Bitbucket'ta ${a.project}/${a.repo} #${a.pr} üzerine eklenecek.`;
-          if (!confirm(`${what} Devam edilsin mi?`)) return;
+          const warn = a.uncertain ? "Önceki gönderim yarıda kaldı ve bir kısmı gitmiş olabilir; önce kontrol ettiğinden emin ol. " : "";
+          if (!confirm(`${warn}${what} Devam edilsin mi?`)) return;
           send.disabled = reject.disabled = true;
           try { await api(`/approvals/${encodeURIComponent(a.id)}/approve`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ expected: a.snapshot ?? null }) }); await draw(); } catch (e) { showError(out, e); send.disabled = reject.disabled = false; }
         });

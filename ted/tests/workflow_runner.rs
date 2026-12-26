@@ -305,7 +305,7 @@ fn a_run_with_two_cards_ends_only_when_both_are_settled() {
         .enqueue_pr_review(&run.id, "P", "svc", 1, "h", &findings, "draft", None)
         .unwrap();
     let jira = store
-        .enqueue_jira_comment(&run.id, "K-1", "hello", &findings, "draft", None)
+        .enqueue_jira_comment(&run.id, "K-1", "hello", &findings, "draft")
         .unwrap();
     store.reject(&pr.id).unwrap();
     assert_eq!(

@@ -7089,7 +7089,8 @@ async function renderApprovals() {
                 send.addEventListener("click", async () => {
                     const n = drafts.drafts.filter((d) => !d.published).length;
                     const what = a.kind === "jira_comment" ? `Jira'da ${a.issue} issue'suna yorum eklenecek.` : `${n} yorum Bitbucket'ta ${a.project}/${a.repo} #${a.pr} üzerine eklenecek.`;
-                    if (!confirm(`${what} Devam edilsin mi?`))
+                    const warn = a.uncertain ? "Önceki gönderim yarıda kaldı ve bir kısmı gitmiş olabilir; önce kontrol ettiğinden emin ol. " : "";
+                    if (!confirm(`${warn}${what} Devam edilsin mi?`))
                         return;
                     send.disabled = reject.disabled = true;
                     try {

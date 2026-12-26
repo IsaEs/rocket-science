@@ -587,6 +587,9 @@ pub struct DraftStore {
     dir: PathBuf,
 }
 
+/// Another writer (PR screen, CLI, MCP or an approval) is sending or saving these drafts.
+pub const DRAFTS_BUSY: &str = "Bu PR'ın taslakları şu an başka bir yerden gönderiliyor ya da kaydediliyor; hiçbir şey gönderilmedi, biraz sonra yeniden deneyin";
+
 impl DraftStore {
     pub fn new(state_dir: &std::path::Path) -> Self {
         Self {
@@ -605,6 +608,49 @@ impl DraftStore {
             bail!("Geçersiz proje veya repo");
         }
         Ok(self.dir.join(format!("{project}__{repo}__{id}.json")))
+    }
+
+    /// Lock for this PR's drafts, held by every publish (PR screen, CLI, MCP, approvals)
+    /// and every save, so no two writers post the same draft or overwrite each other.
+    /// `None` while another holder (any ted process) has it.
+    pub fn try_lock(
+        &self,
+        project: &str,
+        repo: &str,
+        id: u64,
+    ) -> Result<Option<crate::file_lock::FileLock>> {
+        crate::file_lock::FileLock::try_acquire(
+            &self.path(project, repo, id)?.with_extension("lock"),
+        )
+    }
+
+    /// Saves drafts written by the PR screen. A draft that is already published on disk
+    /// stays published, so a screen opened before a send cannot make it go out again.
+    pub fn save_from_screen(
+        &self,
+        project: &str,
+        repo: &str,
+        id: u64,
+        incoming: &Drafts,
+    ) -> Result<Drafts> {
+        let _lock = self
+            .try_lock(project, repo, id)?
+            .ok_or_else(|| anyhow::anyhow!(DRAFTS_BUSY))?;
+        let on_disk = self.load(project, repo, id)?;
+        let mut merged = incoming.clone();
+        for d in &mut merged.drafts {
+            if on_disk.drafts.iter().any(|old| {
+                old.published
+                    && old.severity == d.severity
+                    && old.path == d.path
+                    && old.line == d.line
+                    && old.text == d.text
+            }) {
+                d.published = true;
+            }
+        }
+        self.save(project, repo, id, &merged)?;
+        Ok(merged)
     }
 
     pub fn load(&self, project: &str, repo: &str, id: u64) -> Result<Drafts> {

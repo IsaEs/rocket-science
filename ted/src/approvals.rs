@@ -6,6 +6,7 @@
 //! unpublished drafts as PR comments.
 
 use crate::{
+    file_lock::FileLock,
     prs::{Draft, DraftStore, Drafts},
     radar_bridge::RadarBridge,
     review_memory::Memory,
@@ -65,6 +66,14 @@ pub struct Approval {
     pub updated_at: String,
     #[serde(default)]
     pub error: Option<String>,
+    /// What the running send is writing right now (a draft's place or the Jira issue).
+    /// If ted stops during the send, this is what may or may not have gone out.
+    #[serde(default)]
+    pub in_flight: Option<String>,
+    /// A send stopped part-way and its last write may have gone out. Nothing retries it on
+    /// its own: only the person, after checking, sends it again from the Approvals screen.
+    #[serde(default)]
+    pub uncertain: bool,
 }
 
 /// What the person changed before sending.
@@ -88,11 +97,14 @@ pub struct DraftEdit {
     pub delete: bool,
 }
 
-/// One claim, edit or reject at a time in this process; the `Sending` status covers the write.
+/// One claim, edit or reject at a time in this process; the file lock extends that to
+/// every ted process (desktop, CLI, MCP) on the same state directory. The `Sending`
+/// status, backed by a per-approval lock held for the whole send, covers the write.
 static CLAIM: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn claim_lock() -> std::sync::MutexGuard<'static, ()> {
-    CLAIM.lock().unwrap_or_else(|e| e.into_inner())
+struct Claim {
+    _file: FileLock,
+    _process: std::sync::MutexGuard<'static, ()>,
 }
 
 /// Fingerprint of what sending `a` would write right now.
@@ -160,6 +172,55 @@ impl Store {
         write_atomic(&self.path(&a.id)?, &serde_json::to_vec_pretty(a)?)
     }
 
+    fn claim(&self) -> Result<Claim> {
+        let process = CLAIM.lock().unwrap_or_else(|e| e.into_inner());
+        let file = FileLock::acquire(&self.root.join(".claim.lock"))?;
+        Ok(Claim {
+            _file: file,
+            _process: process,
+        })
+    }
+
+    /// Held by the process that is sending this approval, from the claim to the last save.
+    fn sending_lock(&self, id: &str) -> Result<PathBuf> {
+        Ok(self.path(id)?.with_extension("sending.lock"))
+    }
+
+    /// An approval left in `Sending` by a ted that stopped mid-send (its lock is free) ends
+    /// as `Failed`. If something may have been written, it is marked `uncertain` and says
+    /// what, so it is never sent again without the person checking first.
+    pub fn recover_stalled(&self, id: &str) -> Result<()> {
+        if self.load(id)?.status != Status::Sending {
+            return Ok(());
+        }
+        let Some(_sender_gone) = FileLock::try_acquire(&self.sending_lock(id)?)? else {
+            return Ok(()); // still being sent
+        };
+        let mut a = self.load(id)?;
+        if a.status != Status::Sending {
+            return Ok(());
+        }
+        a.status = Status::Failed;
+        a.updated_at = chrono::Local::now().to_rfc3339();
+        match a.in_flight.take() {
+            Some(what) => {
+                a.uncertain = true;
+                a.error = Some(format!(
+                    "ted gönderim sırasında kapandı. {what} gönderilmiş olabilir: önce Bitbucket/Jira'da kontrol et. Gittiyse onu düzenleyip sil ya da onayı reddet; gitmediyse yeniden gönderebilirsin."
+                ));
+            }
+            None => {
+                a.error = Some(
+                    "ted gönderime başlamadan kapandı; hiçbir şey gönderilmedi. Yeniden gönderebilirsin."
+                        .into(),
+                );
+            }
+        }
+        // Drafts already posted are saved as published, so what is left to send changed.
+        let _ = self.seal(&mut a);
+        self.save(&a)
+    }
+
     pub fn load(&self, id: &str) -> Result<Approval> {
         let path = self.path(id)?;
         let text = fs::read_to_string(&path).with_context(|| format!("Approval {id} not found"))?;
@@ -172,8 +233,14 @@ impl Store {
         if let Ok(entries) = fs::read_dir(&self.root) {
             for e in entries.flatten() {
                 if let Some(id) = e.file_name().to_str().and_then(|n| n.strip_suffix(".json"))
-                    && let Ok(a) = self.load(id)
+                    && let Ok(mut a) = self.load(id)
                 {
+                    if a.status == Status::Sending
+                        && self.recover_stalled(id).is_ok()
+                        && let Ok(fresh) = self.load(id)
+                    {
+                        a = fresh;
+                    }
                     all.push(a);
                 }
             }
@@ -270,6 +337,8 @@ impl Store {
             created_at: now.clone(),
             updated_at: now,
             error: None,
+            in_flight: None,
+            uncertain: false,
         };
         self.seal(&mut a)?;
         self.save(&a)?;
@@ -277,6 +346,7 @@ impl Store {
     }
 
     /// Queues the agent's Jira reply as its own approval; sending it comments on `issue`.
+    /// A Jira comment cannot be taken back, so it always waits for the person (`draft`).
     #[allow(clippy::too_many_arguments)]
     pub fn enqueue_jira_comment(
         &self,
@@ -285,14 +355,11 @@ impl Store {
         text: &str,
         findings: &Findings,
         mode: &str,
-        hold_seconds: Option<u64>,
     ) -> Result<Approval> {
-        if !MODES.contains(&mode) {
-            bail!("Unknown approval mode {mode:?} (use draft or auto_with_undo)");
-        }
-        let hold = hold_seconds.unwrap_or(DEFAULT_HOLD_SECONDS);
-        if !(30..=3600).contains(&hold) {
-            bail!("hold_seconds must be between 30 and 3600");
+        if mode != "draft" {
+            bail!(
+                "A Jira comment cannot be undone, so it is never sent automatically; queue it as draft"
+            );
         }
         if text.trim().is_empty() {
             bail!("Jira comment text is empty");
@@ -317,17 +384,15 @@ impl Store {
             suggested_action: findings.suggested_action.clone(),
             jira_reply_draft: None,
             drafts: 0,
-            send_at: (mode == "auto_with_undo").then(|| {
-                (chrono::Local::now()
-                    + chrono::Duration::seconds(i64::try_from(hold).unwrap_or(300)))
-                .to_rfc3339()
-            }),
+            send_at: None,
             issue: Some(issue.into()),
             text: Some(text.trim().into()),
             snapshot: None,
             created_at: now.clone(),
             updated_at: now,
             error: None,
+            in_flight: None,
+            uncertain: false,
         };
         self.seal(&mut a)?;
         self.save(&a)?;
@@ -346,7 +411,7 @@ impl Store {
         self.list()
             .unwrap_or_default()
             .into_iter()
-            .filter(|a| a.status == Status::Pending)
+            .filter(|a| a.status == Status::Pending && a.kind != "jira_comment")
             .filter(|a| {
                 a.send_at
                     .as_deref()
@@ -367,7 +432,8 @@ impl Store {
     /// Edits what a pending approval will send: the Jira comment text, and/or the unpublished PR
     /// drafts (new text or deletion, by index). Nothing is sent. Published drafts stay as they are.
     pub fn edit(&self, id: &str, edit: &Edit) -> Result<Approval> {
-        let _claim = claim_lock();
+        let _claim = self.claim()?;
+        self.recover_stalled(id)?;
         let mut a = self.load(id)?;
         if a.status != Status::Pending && a.status != Status::Failed {
             bail!("Approval {id} is already {:?}", a.status);
@@ -391,6 +457,9 @@ impl Store {
                 bail!("A Jira comment has no PR drafts");
             }
             let store = DraftStore::new(&self.state_dir);
+            let _drafts_lock = store
+                .try_lock(&a.project, &a.repo, a.pr)?
+                .ok_or_else(|| anyhow::anyhow!(crate::prs::DRAFTS_BUSY))?;
             let mut drafts = store.load(&a.project, &a.repo, a.pr)?;
             let mut remove = Vec::new();
             for e in &edit.drafts {
@@ -428,7 +497,8 @@ impl Store {
     }
 
     pub fn reject(&self, id: &str) -> Result<Approval> {
-        let _claim = claim_lock();
+        let claim = self.claim()?;
+        self.recover_stalled(id)?;
         let mut a = self.load(id)?;
         if a.status == Status::Sending {
             bail!("Approval {id} is being sent right now");
@@ -439,6 +509,7 @@ impl Store {
         a.status = Status::Rejected;
         a.updated_at = chrono::Local::now().to_rfc3339();
         self.save(&a)?;
+        drop(claim);
         self.finish_run(&a, "approval rejected");
         Ok(a)
     }
@@ -459,8 +530,9 @@ impl Store {
         id: &str,
         expected: Option<&str>,
     ) -> Result<Approval> {
-        let mut a = {
-            let _claim = claim_lock();
+        let (mut a, _sending) = {
+            let _claim = self.claim()?;
+            self.recover_stalled(id)?;
             let mut a = self.load(id)?;
             if a.status != Status::Pending && a.status != Status::Failed {
                 bail!("Approval {id} is already {:?}", a.status);
@@ -470,6 +542,12 @@ impl Store {
             {
                 bail!("Approval {id} changed since you opened it; reload and check it again");
             }
+            // A send that stopped part-way is retried only by the person, who saw the warning.
+            if a.uncertain && expected.is_none() {
+                bail!(
+                    "Approval {id} stopped part-way and may have been sent already; check it on the Approvals screen and send it again from there"
+                );
+            }
             let drafts = self.drafts_for(&a)?;
             if let Some(stored) = &a.snapshot
                 && *stored != fingerprint(&a, &drafts)
@@ -478,17 +556,22 @@ impl Store {
                     "Approval {id} changed after it was prepared (drafts edited elsewhere); reload and check it again"
                 );
             }
+            let sending = FileLock::try_acquire(&self.sending_lock(id)?)?
+                .ok_or_else(|| anyhow::anyhow!("Approval {id} is being sent right now"))?;
             a.status = Status::Sending;
+            a.in_flight = None;
             a.updated_at = chrono::Local::now().to_rfc3339();
             self.save(&a)?;
-            a
+            (a, sending)
         };
-        let result = self.send(bridge, &a).await;
+        let result = self.send(bridge, &mut a).await;
+        a.in_flight = None;
         a.updated_at = chrono::Local::now().to_rfc3339();
         match result {
             Ok(()) => {
                 a.status = Status::Sent;
                 a.error = None;
+                a.uncertain = false;
             }
             Err(e) => {
                 a.status = Status::Failed;
@@ -504,7 +587,7 @@ impl Store {
                 .unwrap_or(a.drafts);
         }
         {
-            let _claim = claim_lock();
+            let _claim = self.claim()?;
             if a.status == Status::Failed {
                 // What is left to send changed (some comments went out); a retry checks it anew.
                 let _ = self.seal(&mut a);
@@ -515,25 +598,29 @@ impl Store {
         Ok(a)
     }
 
-    async fn send(&self, bridge: &RadarBridge<'_>, a: &Approval) -> Result<()> {
+    /// Records what is about to be written, so a send that stops part-way says what.
+    fn mark_in_flight(&self, a: &mut Approval, what: String) -> Result<()> {
+        a.in_flight = Some(what);
+        a.updated_at = chrono::Local::now().to_rfc3339();
+        self.save(a)
+    }
+
+    async fn send(&self, bridge: &RadarBridge<'_>, a: &mut Approval) -> Result<()> {
         if a.kind == "jira_comment" {
-            let (Some(issue), Some(text)) = (a.issue.as_deref(), a.text.as_deref()) else {
+            let (Some(issue), Some(text)) = (a.issue.clone(), a.text.clone()) else {
                 bail!("Approval {} has no issue or text", a.id);
             };
+            self.mark_in_flight(a, format!("{issue} için Jira yorumu"))?;
             bridge
-                .write(crate::radar_bridge::WriteRequest::JiraComment { key: issue, text })
+                .write(crate::radar_bridge::WriteRequest::JiraComment {
+                    key: &issue,
+                    text: &text,
+                })
                 .await?;
             return Ok(());
         }
         let drafts = DraftStore::new(&self.state_dir).load(&a.project, &a.repo, a.pr)?;
-        let indexes: Vec<usize> = drafts
-            .drafts
-            .iter()
-            .enumerate()
-            .filter(|(_, d)| !d.published)
-            .map(|(i, _)| i)
-            .collect();
-        if indexes.is_empty() {
+        if drafts.drafts.iter().all(|d| d.published) {
             return Ok(());
         }
         // The drafts were written for one commit; a newer one makes the preview stale.
@@ -557,13 +644,38 @@ impl Store {
                 );
             }
         }
-        let out = crate::pr_ops::publish_drafts(
+        // Under the PR's draft lock, post exactly what was approved: if the drafts changed
+        // since the approval (PR screen, CLI, MCP, another send), nothing is posted.
+        let approved = a.clone();
+        let (project, repo, pr) = (a.project.clone(), a.repo.clone(), a.pr);
+        let out = crate::pr_ops::publish_drafts_checked(
             bridge,
             &self.state_dir,
-            &a.project,
-            &a.repo,
-            a.pr,
-            &indexes,
+            &project,
+            &repo,
+            pr,
+            |drafts| {
+                if approved.snapshot.as_deref() != Some(fingerprint(&approved, drafts).as_str()) {
+                    bail!(
+                        "The PR drafts changed after this approval was prepared; nothing was sent. Reload and check them again."
+                    );
+                }
+                Ok(drafts
+                    .drafts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, d)| !d.published)
+                    .map(|(i, _)| i)
+                    .collect())
+            },
+            |d| {
+                let place = if d.path.is_empty() {
+                    "PR geneli".to_string()
+                } else {
+                    format!("{}:{}", d.path, d.line)
+                };
+                self.mark_in_flight(a, format!("PR yorumu ({place})"))
+            },
         )
         .await?;
         let errors: Vec<String> = out["errors"]
@@ -613,6 +725,184 @@ impl Store {
 mod tests {
     use super::*;
     use crate::workflow_agent::Finding;
+
+    fn one_finding() -> Findings {
+        Findings {
+            summary: "s".into(),
+            risk_level: "low".into(),
+            findings: vec![Finding {
+                file: "a.rs".into(),
+                line: 2,
+                severity: "warn".into(),
+                comment: "c".into(),
+            }],
+            suggested_action: "comment_only".into(),
+            jira_reply_draft: None,
+        }
+    }
+
+    /// A radar that does not exist: any call to it fails, so a test sees if a send reached it.
+    fn no_radar(dir: &Path) -> crate::config::TedConfig {
+        crate::config::TedConfig::parse(&format!(
+            "version = 1\n[radar]\nexecutable = {:?}\n[workflows]\ndirectory = \"w\"\n",
+            dir.join("no-such-radar").display().to_string()
+        ))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_send_never_posts_while_another_writer_holds_the_drafts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(tmp.path());
+        // No head: the send goes straight to the drafts without reading the PR.
+        let a = store
+            .enqueue_pr_review("run", "P", "r", 5, "", &one_finding(), "draft", None)
+            .unwrap();
+        let drafts = DraftStore::new(tmp.path());
+        let held = drafts.try_lock("P", "r", 5).unwrap().unwrap();
+        let config = no_radar(tmp.path());
+        let bridge = RadarBridge::new(&config.radar, tmp.path());
+        let sent = store.approve(&bridge, &a.id).await.unwrap();
+        assert_eq!(sent.status, Status::Failed);
+        assert!(
+            sent.error.as_deref().unwrap().contains("başka bir yerden"),
+            "{sent:?}"
+        );
+        assert!(!sent.uncertain);
+        assert!(
+            drafts
+                .load("P", "r", 5)
+                .unwrap()
+                .drafts
+                .iter()
+                .all(|d| !d.published)
+        );
+        // The PR screen and the CLI take the same lock.
+        let screen = crate::pr_ops::publish_drafts(&bridge, tmp.path(), "P", "r", 5, &[0]).await;
+        assert!(screen.unwrap_err().to_string().contains("başka bir yerden"));
+        assert!(
+            drafts
+                .save_from_screen("P", "r", 5, &Drafts::default())
+                .is_err()
+        );
+        drop(held);
+        assert!(drafts.try_lock("P", "r", 5).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_screen_save_cannot_unpublish_a_sent_draft() {
+        let tmp = tempfile::tempdir().unwrap();
+        let drafts = DraftStore::new(tmp.path());
+        let draft = |published| Draft {
+            severity: "Öneri".into(),
+            path: "a.rs".into(),
+            line: 2,
+            text: "c".into(),
+            published,
+        };
+        drafts
+            .save(
+                "P",
+                "r",
+                5,
+                &Drafts {
+                    head: "h".into(),
+                    drafts: vec![draft(true)],
+                },
+            )
+            .unwrap();
+        // A screen opened before the send still shows it unpublished, plus a new draft.
+        let mut stale = Drafts {
+            head: "h".into(),
+            drafts: vec![draft(false), draft(false)],
+        };
+        stale.drafts[1].text = "new".into();
+        let saved = drafts.save_from_screen("P", "r", 5, &stale).unwrap();
+        assert!(saved.drafts[0].published);
+        assert!(!saved.drafts[1].published);
+        assert!(drafts.load("P", "r", 5).unwrap().drafts[0].published);
+    }
+
+    #[test]
+    fn a_jira_reply_is_never_sent_automatically() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(tmp.path());
+        let f = one_finding();
+        assert!(
+            store
+                .enqueue_jira_comment("run", "PROJ-1", "hi", &f, "auto_with_undo")
+                .is_err()
+        );
+        let mut jira = store
+            .enqueue_jira_comment("run", "PROJ-1", "hi", &f, "draft")
+            .unwrap();
+        assert_eq!(jira.mode, "draft");
+        assert!(jira.send_at.is_none());
+        // Even an old file that says auto_with_undo with a past send time is never due.
+        jira.mode = "auto_with_undo".into();
+        jira.send_at = Some((chrono::Local::now() - chrono::Duration::hours(1)).to_rfc3339());
+        store.save(&jira).unwrap();
+        assert!(store.due(chrono::Local::now()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_send_that_stopped_part_way_is_never_repeated_silently() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(tmp.path());
+        let f = one_finding();
+        let config = no_radar(tmp.path());
+        let bridge = RadarBridge::new(&config.radar, tmp.path());
+
+        // ted stopped while posting the Jira comment.
+        let mut stuck = store
+            .enqueue_jira_comment("run", "PROJ-1", "hi", &f, "draft")
+            .unwrap();
+        stuck.status = Status::Sending;
+        stuck.in_flight = Some("PROJ-1 için Jira yorumu".into());
+        store.save(&stuck).unwrap();
+
+        // While its sender is alive (lock held), it stays Sending and cannot be touched.
+        let alive = FileLock::try_acquire(&store.sending_lock(&stuck.id).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.load(&stuck.id).unwrap().status, Status::Sending);
+        assert!(store.reject(&stuck.id).is_err());
+        drop(alive);
+
+        // The sender is gone: the list shows it failed, saying what may have gone out.
+        let listed = store.list().unwrap();
+        let a = listed.iter().find(|a| a.id == stuck.id).unwrap();
+        assert_eq!(a.status, Status::Failed);
+        assert!(a.uncertain);
+        assert!(
+            a.error
+                .as_deref()
+                .unwrap()
+                .contains("PROJ-1 için Jira yorumu")
+        );
+        // Nothing resends it on its own (runner, CLI): only the person, who saw the warning.
+        assert!(
+            store
+                .due(chrono::Local::now() + chrono::Duration::days(1))
+                .is_empty()
+        );
+        let auto = store.approve(&bridge, &stuck.id).await.unwrap_err();
+        assert!(auto.to_string().contains("stopped part-way"), "{auto:#}");
+        assert_eq!(store.load(&stuck.id).unwrap().status, Status::Failed);
+        // The person can still reject it.
+        assert_eq!(store.reject(&stuck.id).unwrap().status, Status::Rejected);
+
+        // Stopped before anything was written: plain failure, a normal retry is fine.
+        let mut early = store
+            .enqueue_jira_comment("run", "PROJ-2", "hi", &f, "draft")
+            .unwrap();
+        early.status = Status::Sending;
+        store.save(&early).unwrap();
+        store.recover_stalled(&early.id).unwrap();
+        let early = store.load(&early.id).unwrap();
+        assert_eq!(early.status, Status::Failed);
+        assert!(!early.uncertain);
+    }
 
     #[test]
     fn edit_changes_unsent_text_and_refuses_the_rest() {
@@ -665,7 +955,7 @@ mod tests {
         };
         assert!(store.edit(&a.id, &text).is_err());
         let jira = store
-            .enqueue_jira_comment("run", "PROJ-1", "hi", &f, "draft", None)
+            .enqueue_jira_comment("run", "PROJ-1", "hi", &f, "draft")
             .unwrap();
         assert_eq!(
             store.edit(&jira.id, &text).unwrap().text.as_deref(),
@@ -732,14 +1022,14 @@ mod tests {
         assert!(store.due(later).is_empty());
         // The Jira reply is its own approval and has no PR drafts.
         let jira = store
-            .enqueue_jira_comment("run", "PROJ-1", " Thanks, fixed. ", &f, "draft", None)
+            .enqueue_jira_comment("run", "PROJ-1", " Thanks, fixed. ", &f, "draft")
             .unwrap();
         assert_eq!(jira.kind, "jira_comment");
         assert_eq!(jira.text.as_deref(), Some("Thanks, fixed."));
         assert!(store.drafts_for(&jira).unwrap().drafts.is_empty());
         assert!(
             store
-                .enqueue_jira_comment("run", "PROJ-1", "  ", &f, "draft", None)
+                .enqueue_jira_comment("run", "PROJ-1", "  ", &f, "draft")
                 .is_err()
         );
         assert_eq!(store.reject(&a.id).unwrap().status, Status::Rejected);

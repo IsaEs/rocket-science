@@ -68,6 +68,8 @@ Kullanıcının zaten yapılandırdığı kurallar modun yerine geçer: `[pr_gat
 kuralı eşleşirse approve, `[deploy]` kuralları uygunsa deploy ve worklog
 `auto_send` aynen otomatik çalışmaya devam eder (workflow bunları çağırırsa
 mevcut kuralları kullanır). Kuralı olmayan eylem `draft` kalır.
+Ajanın yazdığı Jira cevabı geri alınamadığı için adımın modu ne olursa olsun
+her zaman `draft` olarak kuyruğa girer; onay ekranından gönderilmeden gitmez.
 Merge ve decline motorda yoktur.
 
 ## 5. Uçtan uca örnek: `pr-twin-review`

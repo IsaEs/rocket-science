@@ -819,14 +819,9 @@ impl Workflow {
                         let issue = resolve(issue_ref, inputs, &outputs)?;
                         jira_approval = Some(
                             crate::approvals::Store::new(ctx.state_dir)
-                                .enqueue_jira_comment(
-                                    ctx.run_id,
-                                    &issue,
-                                    reply,
-                                    &findings,
-                                    mode,
-                                    *hold_seconds,
-                                )
+                                // A Jira comment cannot be undone: always a draft the person
+                                // sends, whatever mode the PR review step uses.
+                                .enqueue_jira_comment(ctx.run_id, &issue, reply, &findings, "draft")
                                 .with_context(|| format!("Step {}: Jira reply", step.id))?
                                 .id,
                         );
