@@ -1,0 +1,13 @@
+{
+  "schema": "ted.operation-contract",
+  "schema_version": 1,
+  "group": "configured_workflow",
+  "operations": [
+    {"id":"workflow.triggers","http":"GET /api/workflow/triggers","cli":"workflow triggers","mcp":"ted_workflow_triggers","effect":"read"},
+    {"id":"workflow.list","http":"GET /api/workflow-runs","cli":"workflow list","mcp":"ted_workflow_list","effect":"read"},
+    {"id":"workflow.status","http":"GET /api/workflow-runs/{id}","cli":"workflow status","mcp":"ted_workflow_status","effect":"read"},
+    {"id":"workflow.start","http":"POST /api/workflow/trigger (explicit manual workflow id)","cli":"workflow start","mcp":"ted_workflow_start","effect":"configured_run","confirmation":{"http":"explicit manual start","cli":"--yes","mcp":"confirmed"},"runner_enabled":true},
+    {"id":"workflow.resume","http":"POST /api/workflow-runs/{id}/resume","cli":"workflow resume","mcp":"ted_workflow_resume","effect":"configured_run","confirmation":{"http":"confirmed","cli":"--yes","mcp":"confirmed"},"runner_enabled":true}
+  ],
+  "boundary": "Standalone workflow validate/run (CLI trigger, no stored agent/approval step) is not configured workflow execution. Unselected event HTTP delivery is the existing Pist fan-out, not manual start."
+}

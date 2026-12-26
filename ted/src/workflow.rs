@@ -8,6 +8,7 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Deserialize)]
@@ -435,16 +436,49 @@ impl Workflow {
         state_dir: &std::path::Path,
         base_dir: &std::path::Path,
     ) -> Result<(RunState, Option<WorkflowRun>)> {
+        self.execute_bound(
+            trigger, inputs, radar, review, store, state_dir, base_dir, None,
+        )
+        .await
+    }
+
+    /// The configured runner owns the durable cross-process claim and passes
+    /// the definition fingerprint captured at load time.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn execute_bound(
+        &self,
+        trigger: &str,
+        inputs: &Value,
+        radar: &RadarBridge<'_>,
+        review: Option<&ReviewContext<'_>>,
+        store: &RunStore,
+        state_dir: &std::path::Path,
+        base_dir: &std::path::Path,
+        definition_sha256: Option<&str>,
+    ) -> Result<(RunState, Option<WorkflowRun>)> {
         self.validate()?;
         if !self.triggers.iter().any(|t| t.name() == trigger) {
             bail!("Unknown trigger: {trigger}");
         }
         let key = self.idempotency_key(inputs)?;
-        let (state, fresh) = store.start(&self.id, trigger, &key)?;
+        let inputs_sha256 = format!("{:x}", Sha256::digest(serde_json::to_vec(inputs)?));
+        let (state, fresh) = store.start_bound(
+            &self.id,
+            trigger,
+            &key,
+            definition_sha256,
+            Some(&inputs_sha256),
+        )?;
         if fresh {
             store.save_inputs(&state.id, inputs)?;
         } else if state.status.is_final() || state.status == RunStatus::AwaitingApproval {
             return Ok((state, None));
+        } else if state.definition_sha256.as_deref() != definition_sha256
+            || state.inputs_sha256.as_deref() != Some(inputs_sha256.as_str())
+            || state.trigger != trigger
+            || store.load_inputs(&state.id)? != *inputs
+        {
+            bail!("Stored run definition, trigger or inputs differ; inspect the original run");
         }
         let ctx = RunContext {
             store,
@@ -552,7 +586,7 @@ impl Workflow {
                 Action::Agent { .. } => {
                     if ctx.is_none() {
                         bail!(
-                            "Step {}: agent steps need a stored run (use `ted workflow run --config`)",
+                            "Step {}: agent steps need a stored run (configure a manual trigger and use `ted workflow start`)",
                             step.id
                         );
                     }
@@ -567,7 +601,7 @@ impl Workflow {
                 } => {
                     if ctx.is_none() {
                         bail!(
-                            "Step {}: enqueue_approval needs a stored run (use `ted workflow run --config`)",
+                            "Step {}: enqueue_approval needs a stored run (configure a manual trigger and use `ted workflow start`)",
                             step.id
                         );
                     }

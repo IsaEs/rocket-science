@@ -69,6 +69,13 @@ pub struct RunState {
     pub trigger: String,
     /// See [`RunStore::key`]: `(workflow_id, entity_id, source_sha)`.
     pub dedupe_key: String,
+    /// Immutable configured workflow definition (including resolved templates).
+    /// Older unbound runs can still be inspected but must not auto-resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition_sha256: Option<String>,
+    /// All original event inputs, not only fields used by the idempotency key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs_sha256: Option<String>,
     pub status: RunStatus,
     pub created_at: String,
     pub updated_at: String,
@@ -116,10 +123,16 @@ impl RunStore {
     }
 
     pub fn load(&self, id: &str) -> Result<RunState> {
-        let path = self.dir(id)?.join("state.json");
+        let dir = self.dir(id)?;
+        let path = dir.join("state.json");
         let text = fs::read_to_string(&path)
             .with_context(|| format!("Run {id} not found ({})", path.display()))?;
-        serde_json::from_str(&text).with_context(|| format!("Invalid {}", path.display()))
+        let state: RunState =
+            serde_json::from_str(&text).with_context(|| format!("Invalid {}", path.display()))?;
+        if state.id != id || state.dir != dir {
+            bail!("Stored run identity or directory does not match {id}");
+        }
+        Ok(state)
     }
 
     /// Newest first.
@@ -161,6 +174,17 @@ impl RunStore {
         trigger: &str,
         dedupe_key: &str,
     ) -> Result<(RunState, bool)> {
+        self.start_bound(workflow, trigger, dedupe_key, None, None)
+    }
+
+    pub(crate) fn start_bound(
+        &self,
+        workflow: &str,
+        trigger: &str,
+        dedupe_key: &str,
+        definition_sha256: Option<&str>,
+        inputs_sha256: Option<&str>,
+    ) -> Result<(RunState, bool)> {
         if dedupe_key.is_empty() {
             bail!("dedupe_key must not be empty");
         }
@@ -181,6 +205,8 @@ impl RunStore {
             workflow: workflow.into(),
             trigger: trigger.into(),
             dedupe_key: dedupe_key.into(),
+            definition_sha256: definition_sha256.map(str::to_owned),
+            inputs_sha256: inputs_sha256.map(str::to_owned),
             status: RunStatus::Triggered,
             created_at: now.to_rfc3339(),
             updated_at: now.to_rfc3339(),
@@ -387,5 +413,23 @@ mod tests {
     fn invalid_id_is_rejected() {
         let (_d, s) = store();
         assert!(s.load("../x").is_err());
+    }
+
+    #[test]
+    fn mismatched_run_directory_never_redirects_writes() {
+        let (tmp, store) = store();
+        let (run, _) = store.start("w", "cli", "k").unwrap();
+        let mut state = store.load(&run.id).unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        state.dir = outside.clone();
+        fs::write(
+            run.dir.join("state.json"),
+            serde_json::to_vec(&state).unwrap(),
+        )
+        .unwrap();
+        assert!(store.load(&run.id).is_err());
+        assert!(store.advance(&run.id, Collecting, "bad").is_err());
+        assert!(!outside.join("state.json").exists());
     }
 }

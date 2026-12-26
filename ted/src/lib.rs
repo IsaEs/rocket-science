@@ -22,6 +22,7 @@ pub mod mcp;
 pub mod mcp_approvals;
 pub mod mcp_compare;
 pub mod mcp_pr;
+pub mod mcp_workflow;
 pub mod morning;
 pub mod notify;
 pub mod output;
