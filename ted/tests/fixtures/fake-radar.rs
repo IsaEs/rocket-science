@@ -238,6 +238,10 @@ fn main() {
         }
         return;
     }
+    if key == "DEMO-12" && std::path::Path::new("project-parent").exists() {
+        println!(r#"{{"key":"DEMO-12","fields":{{"subtasks":[{{"key":"DEMO-22","fields":{{"summary":"Development"}}}}]}}}}"#);
+        return;
+    }
     match key {
         "ERROR-1" => { eprintln!("simulated radar error"); process::exit(7); }
         "INVALID-1" => println!("invalid JSON"),

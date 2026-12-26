@@ -1298,7 +1298,7 @@ class ProjectExplorer {
             this.drawHeader();
             this.drawTree();
             this.renderEmpty();
-            this.message(!result.configured ? "Ayarlar → agent.session_root veya Pist workspace tanımlayın." : !result.trees.length ? "Bu iş için doğrulanmış worktree yok. Pist'te iş worktree'sini hazırlayın." : "Bir worktree seçin." + (result.skipped ? " Bazı kayıtlar doğrulanamadı." : ""));
+            this.message(!result.configured ? "Ayarlar → agent.session_root veya Pist workspace tanımlayın." : !result.trees.length ? (result.skipped ? result.skipped + " worktree bulundu, ancak Git/iş branch ilişkisi doğrulanamadı. Jira alt görevlerini ve branch'leri kontrol edin." : "Bu iş için doğrulanmış worktree yok. Pist'te iş worktree'sini hazırlayın.") : "Bir worktree seçin." + (result.skipped ? " Bazı kayıtlar doğrulanamadı." : ""));
         }
         catch (e) {
             if (this.valid(gen))

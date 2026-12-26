@@ -1875,7 +1875,10 @@ async fn project_action(
         return error(StatusCode::BAD_REQUEST, "Geçersiz Jira anahtarı");
     }
     let mut children = Vec::new();
-    if let Some(detail) = app.cache.peek_fresh(&format!("issue:{}", req.key))
+    let detail_key = format!("issue:{}", req.key);
+    let cached_detail = app.cache.peek_fresh(&detail_key);
+    if let Some(detail) = &cached_detail
+        && detail["key"].as_str() == Some(&req.key)
         && let Some(rows) = detail["subtasks"].as_array()
     {
         children.extend(
@@ -1895,6 +1898,25 @@ async fn project_action(
                 );
             }
         }
+    }
+    // Directly opened project tabs may not have loaded Jira details yet.
+    // Reuse the daemon's coalesced read cache. If Jira is unavailable,
+    // exact folder/branch keys and persisted package mappings remain usable.
+    if cached_detail.is_none()
+        && children.is_empty()
+        && let Ok(detail) = app
+            .cache
+            .get(&detail_key, false, || async {
+                issues::detail(&app.bridge(), &req.key).await
+            })
+            .await
+        && detail["key"].as_str() == Some(&req.key)
+        && let Some(rows) = detail["subtasks"].as_array()
+    {
+        children.extend(
+            rows.iter()
+                .filter_map(|r| r["key"].as_str().map(str::to_owned)),
+        );
     }
     let result = blocking(&app, {
         let key = req.key.clone();

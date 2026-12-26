@@ -64,7 +64,7 @@ async fn project_http_verifies_scope_origin_and_revision() {
             "worktree",
             "add",
             "-qb",
-            "feature/DEMO-12",
+            "feature/DEMO-22-continuation",
             tree.to_str().unwrap(),
         ],
     );
@@ -73,8 +73,21 @@ async fn project_http_verifies_scope_origin_and_revision() {
     drop(listener);
     let state = tmp.path().join("state");
     let cfg_path = tmp.path().join("ted.toml");
+    let radar = tmp
+        .path()
+        .join(format!("fake-radar{}", std::env::consts::EXE_SUFFIX));
+    assert!(
+        std::process::Command::new("rustc")
+            .args(["--edition=2021", "tests/fixtures/fake-radar.rs", "-o"])
+            .arg(&radar)
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::write(tmp.path().join("project-parent"), "").unwrap();
     let config = format!(
-        "version=1\n[radar]\nexecutable='radar'\n[workflows]\ndirectory='workflows'\n[daemon]\nport={port}\nstate_dir='state'\n[worklog]\nnotify=false\nauto_send=false\nrun_at='23:59'\n[update]\nenabled=false\n[agent]\nsession_root={}\n",
+        "version=1\n[radar]\nexecutable={}\n[workflows]\ndirectory='workflows'\n[daemon]\nport={port}\nstate_dir='state'\n[worklog]\nnotify=false\nauto_send=false\nrun_at='23:59'\n[update]\nenabled=false\n[agent]\nsession_root={}\n",
+        serde_json::to_string(&radar.to_string_lossy()).unwrap(),
         serde_json::to_string(&root.to_string_lossy()).unwrap()
     );
     std::fs::write(&cfg_path, &config).unwrap();
@@ -128,6 +141,8 @@ async fn project_http_verifies_scope_origin_and_revision() {
     );
     let list = parse(http(port, token, &origin, "/api/project", Some(body)).await);
     assert_eq!(list["trees"].as_array().unwrap().len(), 1);
+    assert_eq!(list["trees"][0]["profile"], "DEMO-12");
+    assert_eq!(list["trees"][0]["branch"], "feature/DEMO-22-continuation");
     let id = list["trees"][0]["id"].as_str().unwrap();
     let file = parse(
         http(

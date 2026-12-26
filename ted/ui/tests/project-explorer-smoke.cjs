@@ -7,10 +7,10 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   page.on("pageerror",e=>errors.push(e.message));
   page.on("console",m=>{if(m.type()==="error"&&m.text().includes("Content Security Policy"))errors.push(m.text());});
   const root=path.join(__dirname,".."),key="DEMO-12",tree="a".repeat(64),tree2="b".repeat(64);
-  const repo={id:tree,profile:key,service:"booking",path:"C:/work/.worktrees/DEMO-12/booking",branch:"feature/DEMO-12",head:"1".repeat(40)};
+  const repo={id:tree,profile:key,service:"booking",path:"C:/work/.worktrees/DEMO-12/booking",branch:"feature/DEMO-22-continuation",head:"1".repeat(40)};
   const repo2={...repo,id:tree2,service:"payment",path:"C:/work/.worktrees/DEMO-12/payment"};
   const issue={key,summary:"Fixture story",status:"Open",status_category:"new",issue_type:"Story",priority:"",updated:"",children:[]};
-  let text="package demo.booking;\r\n\r\npublic class Demo {\r\n  int value = 1;\r\n\r\n  public boolean validate(String reference) {\r\n    if (reference == null || reference.isBlank()) {\r\n      return false;\r\n    }\r\n    return reference.length() >= 6;\r\n  }\r\n\r\n  public String format(String reference) {\r\n    return reference.trim().toUpperCase();\r\n  }\r\n}\r\n",rev="1".repeat(64),conflict=false;
+  let text="package demo.booking;\r\n\r\npublic class Demo {\r\n  int value = 1;\r\n\r\n  public boolean validate(String reference) {\r\n    if (reference == null || reference.isBlank()) {\r\n      return false;\r\n    }\r\n    return reference.length() >= 6;\r\n  }\r\n\r\n  public String format(String reference) {\r\n    return reference.trim().toUpperCase();\r\n  }\r\n}\r\n",rev="1".repeat(64),conflict=false,skipTrees=false;
   const filePath="src/Demo.java";
   const read=()=>({path:filePath,text,revision:rev,size:text.length,line_ending:"crlf",editable:true,branch:repo.branch,head:repo.head});
   await page.route("**/*",r=>{
@@ -30,7 +30,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
    if(u.pathname==="/api/work/"+key)return send({work:{sessions:[],packages:[],plan_updated_at:null},plan:"",events:[]});
    if(u.pathname==="/api/project"){
     const req=r.request().postDataJSON();calls.push(req);
-    if(req.action==="list")return send({trees:req.key===key?[repo,repo2]:[],configured:true,skipped:0});
+    if(req.action==="list")return send({trees:req.key===key&&!skipTrees?[repo,repo2]:[],configured:true,skipped:skipTrees?2:0});
     assert.equal(req.key,key);
     assert.ok([tree,tree2].includes(req.tree));
     if(req.action==="inspect")return send({tree:req.tree===tree?repo:repo2,files:[filePath,"src/BookingService.java","src/BookingController.java","src/ReservationValidator.java","src/BookingRepository.java","src/config/BookingConfig.java","src/test/BookingServiceTest.java","pom.xml","README.md",".gitignore"],changes:[{path:filePath,status:" M",old_path:null}],truncated:false});
@@ -90,6 +90,10 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   await button("Changes (1)").click();await page.getByRole("button",{name:"Farkı aç: "+filePath,exact:true}).click();
   await page.locator(".project-diff-line.added").waitFor();assert.ok((await page.locator(".project-diff").innerText()).includes("+class Demo"));
   await button("VS Code'da aç").click();assert.ok(calls.some(c=>c.action==="open_editor"&&c.tree===tree));
+  skipTrees=true;
+  await page.getByTitle("Worktree ve dosyaları yenile").click();
+  await page.getByText(/2 worktree bulundu, ancak Git\/iş branch ilişkisi doğrulanamadı/).waitFor();
+  assert.ok(await page.getByLabel("Worktree seç").isDisabled());
   await page.setViewportSize({width:390,height:844});
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
   assert.deepEqual(errors,[]);
