@@ -259,10 +259,11 @@ fn deploy(args: &[String]) -> bool {
     let has = |w: &str| args.iter().any(|a| a == w);
     let read = |f: &str, d: &str| fs::read_to_string(f).unwrap_or_else(|_| d.to_string());
     let base = "aaaaaaa000000000000000000000000000000000";
-    if args.windows(2).any(|p| p == ["--jql", "type = Deployment"]) {
+    let test_deploy = args.windows(2).any(|p| p == ["--jql", "type = Deployment AND project = DEMO"]);
+    if test_deploy || args.windows(2).any(|p| p == ["--jql", "type = Deployment"]) {
         let version = read("deploy-version", "app-1.0-aaaaaaa");
         let build = read("deploy-build", "SUCCESS");
-        let build_url = read("deploy-build-url", "");
+        let build_url = if test_deploy { read("deploy-test-build-url", "") } else { read("deploy-build-url", "") };
         println!(
             r#"{{"issues":[{{"key":"DEMO-5","fields":{{"summary":"Payments - [APP_DEV]","status":{{"name":"Open"}},"customfield_1":"{version}","customfield_2":{{"value":"{build}"}},"customfield_3":"{build_url}"}}}}]}}"#
         );
@@ -274,8 +275,10 @@ fn deploy(args: &[String]) -> bool {
         return true;
     }
     if has("jenkins") && (has("build") || has("log")) && std::path::Path::new("deploy-build-url").exists() {
-        let url = read("deploy-build-url", "");
         let number = args.windows(2).find(|p| p[0] == "--build").unwrap()[1].parse::<u64>().unwrap();
+        let test_url = read("deploy-test-build-url", "");
+        let is_test_build = !test_url.is_empty() && test_url.trim_end_matches('/').rsplit('/').next() == Some(number.to_string().as_str());
+        let url = if is_test_build { test_url } else { read("deploy-build-url", "") };
         if has("log") {
             let tag = read("deploy-tag", "deployto-demo-5-run1_app-dev");
             let target = read("deploy-target", "app-dev");
@@ -284,8 +287,10 @@ fn deploy(args: &[String]) -> bool {
             let second = if second_target.is_empty() { String::new() } else { format!(r#"\nDeployMethods.deploy --> <branch>: deployto-demo-5-run2_{second_target}, <repourl>: {repo}, <target>: {second_target}"#) };
             println!(r#"{{"job":"deploy","build":"{number}","log":"DeployMethods.deploy --> <branch>: {tag}, <repourl>: {repo}, <commitId>: unrelated, <target>: {target}, <deployIndex>: 0{second}"}}"#);
         } else {
-            let result = read("jenkins-build-result", "SUCCESS");
-            println!(r#"{{"number":{number},"result":"{result}","building":false,"url":"{url}"}}"#);
+            let result = if is_test_build { read("jenkins-test-build-result", "SUCCESS") } else { read("jenkins-build-result", "SUCCESS") };
+            let building = if is_test_build { read("jenkins-test-build-running", "false") } else { read("jenkins-build-running", "false") };
+            let response_url = read("jenkins-response-url", &url);
+            println!(r#"{{"number":{number},"result":"{result}","building":{building},"url":"{response_url}"}}"#);
         }
         return true;
     }

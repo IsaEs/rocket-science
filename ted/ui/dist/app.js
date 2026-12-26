@@ -4871,6 +4871,13 @@ const PHASES = {
     unknown: ["Doğrulanamadı", "", 5],
     up_to_date: ["Güncel", "done", 6],
 };
+function deployDisplayPhase(i) {
+    const b = i.linked_build;
+    if (i.phase === "building" && b && !b.error && b.building === false && b.result) {
+        return ["Jira / Jenkins uyuşmazlığı", "indeterminate", PHASES.building[2]];
+    }
+    return PHASES[i.phase];
+}
 // A PR target can be matched to a monitored deployment branch, but that does
 // not prove that the issue's commit is deployed. No guessed service mapping.
 async function drawIssueDeploy(box, getDev, retry) {
@@ -4883,7 +4890,7 @@ async function drawIssueDeploy(box, getDev, retry) {
         const [report, data] = await Promise.all([getDev(), api("/deploy")]);
         const branch = (value) => value.replace(/^refs\/heads\//, "");
         const matched = report ? data.state.items.filter(i => i.repo && i.branch && report.prs.some(p => (i.repo === p.project + "/" + p.repo) && branch(i.branch) === branch(p.to))) : [];
-        box.replaceChildren(h("div", { class: "bar" }, refresh, go), h("p", { class: "muted small", textContent: "Yalnız PR hedefiyle birebir eşleşen izlenen repo/branch gösterilir. Bu, işin commit'inin deploy edildiğinin kanıtı değildir." }), h("p", { class: "muted small", textContent: data.state.checked_at === null ? "Son doğrulama yok." : "Son önbellek: " + new Date(data.state.checked_at * 1000).toLocaleString("tr-TR") }), ...(matched.length ? [h("table", {}, h("thead", {}, h("tr", {}, ...["Ortam", "Servis / repo", "Hedef branch", "Durum"].map(textContent => h("th", { textContent })))), h("tbody", {}, ...matched.map(i => h("tr", {}, h("td", { textContent: i.env }), h("td", { textContent: i.service + " · " + i.repo }), h("td", { class: "mono", textContent: i.branch || "—" }), h("td", {}, pill(PHASES[i.phase]?.[0] ?? i.phase, PHASES[i.phase]?.[1] ?? ""))))))] : [h("p", { class: "muted", textContent: !report ? "PR kanıtı okunamadı." : !data.enabled ? "Deploy izleme kapalı." : "Bu işe ait doğrulanmış PR hedefiyle eşleşen ortam kaydı yok." })]));
+        box.replaceChildren(h("div", { class: "bar" }, refresh, go), h("p", { class: "muted small", textContent: "Yalnız PR hedefiyle birebir eşleşen izlenen repo/branch gösterilir. Bu, işin commit'inin deploy edildiğinin kanıtı değildir." }), h("p", { class: "muted small", textContent: data.state.checked_at === null ? "Son doğrulama yok." : "Son önbellek: " + new Date(data.state.checked_at * 1000).toLocaleString("tr-TR") }), ...(matched.length ? [h("table", {}, h("thead", {}, h("tr", {}, ...["Ortam", "Servis / repo", "Hedef branch", "Durum"].map(textContent => h("th", { textContent })))), h("tbody", {}, ...matched.map(i => h("tr", {}, h("td", { textContent: i.env }), h("td", { textContent: i.service + " · " + i.repo }), h("td", { class: "mono", textContent: i.branch || "—" }), h("td", {}, pill(deployDisplayPhase(i)[0], deployDisplayPhase(i)[1]))))))] : [h("p", { class: "muted", textContent: !report ? "PR kanıtı okunamadı." : !data.enabled ? "Deploy izleme kapalı." : "Bu işe ait doğrulanmış PR hedefiyle eşleşen ortam kaydı yok." })]));
     }
     catch (error) {
         showError(box, error);
@@ -4928,7 +4935,7 @@ async function renderDeploy() {
     };
     const card = (i) => {
         const id = `${i.env}/${i.key}`;
-        const [label, kind] = PHASES[i.phase];
+        const [label, kind] = deployDisplayPhase(i);
         const open = deployOpen.has(id);
         const lines = [];
         lines.push(h("div", { class: "sub" }, `${i.key} · ${i.status}${i.repo ? ` · ${i.repo}` : ""}${i.branch ? ` · ⎇ ${i.branch}` : ""}`));
@@ -4938,7 +4945,14 @@ async function renderDeploy() {
             lines.push(h("div", { class: "sub" }, "Jenkins → Git tag: ", h("code", { textContent: i.deploy_tag })));
         if (i.verification_required && i.verification_error)
             lines.push(h("div", { class: "sub warn", textContent: `Doğrulanamadı: ${i.verification_error}. Otomatik deploy kapalı.` }));
-        lines.push(h("div", { class: "sub" }, `Deployed version: ${i.version ?? "—"} · Build: ${i.build_status ?? "—"} `, i.build_url && safeHref(i.build_url) ? h("a", { href: safeHref(i.build_url) ?? "", target: "_blank", rel: "noopener noreferrer", textContent: "build" }) : null));
+        lines.push(h("div", { class: "sub" }, `Deployed version: ${i.version ?? "—"} · Jira build: ${i.build_status ?? "—"} `, i.build_url && safeHref(i.build_url) ? h("a", { href: safeHref(i.build_url) ?? "", target: "_blank", rel: "noopener noreferrer", textContent: "build" }) : null));
+        if (i.linked_build) {
+            const b = i.linked_build;
+            const state = b.error ? `Doğrulanamadı: ${b.error}` : b.building ? "Çalışıyor" : b.result ?? "Bilinmiyor";
+            lines.push(h("div", { class: "sub", textContent: `Jira linkindeki Jenkins #${b.number}: ${state} · kontrol ${secAgo(b.checked_at)} önce` }));
+            if (!b.error && b.building === false && b.result)
+                lines.push(h("div", { class: "sub warn", textContent: "Jira hâlâ build sürüyor diyor. Link önceki build'e ait olabilir; yeni deploy Jira güncellenene kadar engelli." }));
+        }
         if (i.error)
             lines.push(h("div", { class: "sub error", textContent: i.error }));
         if (i.attempt)

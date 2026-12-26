@@ -270,6 +270,8 @@ version_commit_pattern = '(?:^|[-_.+])([0-9a-fA-F]{7,40})$'
 commit_source = "version_hash" # or "jenkins_tag"
 jenkins_base_url = "" # optional legacy override; blank uses Radar active profile
 jenkins_retry_seconds = 1800 # retry failed evidence no sooner than this; successful build evidence is retained
+# In jenkins_tag mode, a running Jira build is checked using only its exact numbered Jenkins link.
+# A finished linked build is displayed separately; Jira remains the deploy gate until it updates.
 success_values = ["success"]
 running_values = ["ongoing", "in progress", "building", "running", "pending"]
 failure_values = ["failure", "failed", "error"]

@@ -22,7 +22,7 @@ const assert = require("node:assert/strict"), fs = require("node:fs"), path = re
       if(/^\/api\/issues\/DEMO-\d$/.test(u.pathname))return reply({...issue(u.pathname.split("/").pop(),"Fixture"),subtasks:[],comments:[],description:"Sample detail"});
       if(/^\/api\/work\/DEMO-\d$/.test(u.pathname))return reply({work:{sessions:[],packages:[{id:"p1",title:"Fixture package",repo:"service-one",branch:"feature/DEMO-1",status:"doing",pr_url:"",note:""}],plan_updated_at:null},plan:"",events:[]});
       if(u.pathname==="/api/issues/DEMO-1/dev")return reply({prs:[{project:"DEMO",repo:"service-one",id:1,title:"Fixture PR",status:"OPEN",author:"Fixture",from:"feature/DEMO-1",to:"epic/DEPLOY-1",updated:"",url:"",issues:["DEMO-1"],can_diff:false}],warnings:[]});
-      if(u.pathname==="/api/deploy")return reply({enabled:true,auto:false,interval_seconds:60,settle_seconds:300,environments:[],state:{checked_at:1766680000,errors:[],items:[{env:"test",repo:"DEMO/service-one",branch:"epic/DEPLOY-1",service:"service-one",key:"DEPLOY-1",phase:"pending"},{env:"unrelated",repo:"DEMO/service-one",branch:"epic/OTHER",service:"service-one",key:"DEPLOY-2",phase:"up_to_date"}]}});
+      if(u.pathname==="/api/deploy")return reply({enabled:true,auto:false,interval_seconds:60,settle_seconds:300,environments:[{name:"test",label:"TEST",auto:false}],state:{checked_at:1766680000,errors:[],items:[{env:"test",repo:"DEMO/service-one",branch:"epic/DEPLOY-1",service:"service-one",key:"DEPLOY-1",phase:"building",status:"Ready",head:"abcdef01",version:"fixture-1",build_status:"Build Ongoing",build_url:"https://ci.example/job/deploy/77/",linked_build:{number:77,checked_at:1766680000,result:"SUCCESS",building:false,error:null},pending:[],pending_count:0},{env:"unrelated",repo:"DEMO/service-one",branch:"epic/OTHER",service:"service-one",key:"DEPLOY-2",phase:"up_to_date"}]}});
       if(u.pathname==="/api/trace/config")return reply({range_seconds:900,search_fields:[{label:"Correlation",field:"correlation"}],detail_fields:[{label:"Correlation",field:"correlation"}],environments:[{name:"test",graylog_environment:"test",streams:[]}]});
       if(u.pathname==="/api/trace/search"){assert.equal(r.request().postDataJSON().value,"fixture-id");return reply(trace);}
       if(u.pathname==="/api/output")return reply({active:[],history:[]});
@@ -116,6 +116,15 @@ const assert = require("node:assert/strict"), fs = require("node:fs"), path = re
     await page.reload();await button("İşler").click();
     await issueTabs.getByRole("button",{name:"DEMO-2",exact:true}).waitFor();
     assert.equal(await issueTabs.getByRole("button",{name:"DEMO-2",exact:true}).getAttribute("aria-pressed"),"true");
+    await page.setViewportSize({width:1440,height:900});
+    await button("Servisler").click();
+    await button("Deploy").click();
+    const row=page.locator(".row.deploy").filter({hasText:"service-one"});
+    await row.getByText("Jira / Jenkins uyuşmazlığı",{exact:true}).waitFor();
+    assert.match(await row.innerText(),/Jira build: Build Ongoing/);
+    assert.match(await row.innerText(),/Jira linkindeki Jenkins #77: SUCCESS/);
+    assert.match(await row.innerText(),/önceki build'e ait olabilir/);
+    assert.equal(await row.getByRole("button",{name:/Deploy/i}).count(),0,"mismatch cannot trigger deploy");
     assert.deepEqual(errors,[]);
     console.log("Workspace: one-click navigation, empty pane, persisted issues, lazy exact PR/deploy evidence, Trace/Output state, resize, command palette, mobile PASS");
   } finally{await browser.close();}
