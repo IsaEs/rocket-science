@@ -4171,10 +4171,11 @@ document.querySelectorAll<HTMLButtonElement>("button.tab").forEach(b=>b.addEvent
 const desktopTerminal = document.getElementById("desktop-terminal")!;
 const isDesktop = Boolean((window as Window & {__TED_DESKTOP__?:boolean}).__TED_DESKTOP__);
 function openNativeTerminal(url = "/__ted_terminal"): void {
-  utilityDock.select(null);
-  window.location.href=url;
+  utilityDock.openTerminal();
+  const height = utilityDock.preferredHeight();
+  window.location.href = url + (url.includes("?") ? "&" : "?panel=show&") + "height=" + height;
 }
-if(isDesktop){desktopTerminal.hidden=false;desktopTerminal.addEventListener("click",()=>openNativeTerminal());}
+if(isDesktop){desktopTerminal.hidden=false;desktopTerminal.addEventListener("click",()=>utilityDock.terminalSelected()?utilityDock.select(null):openNativeTerminal());}
 
 // Search cached issues and deterministic screen commands, never poll remote systems.
 function setupCommandPalette(): void {
@@ -4237,9 +4238,12 @@ const utilityDock=new UtilityDock({
     });
   },
   hideTerminal:()=>{if(isDesktop)window.location.href="/__ted_terminal?panel=hide";},
+  maximizeTerminal:maximized=>{if(isDesktop)window.location.href="/__ted_terminal?panel="+(maximized?"maximize":"restore");},
 });
-// Re-docking the native terminal takes the utility slot without touching Trace results.
-window.addEventListener("ted:native-terminal-docked",()=>utilityDock.select(null));
+// The native host reports layout only, including after same-webview re-docking.
+const nativeDockWindow=window as Window & {__TED_NATIVE_DOCK__?:NativeDockState};
+window.addEventListener("ted:native-dock-layout",()=>{if(nativeDockWindow.__TED_NATIVE_DOCK__)utilityDock.nativeChanged(nativeDockWindow.__TED_NATIVE_DOCK__);});
+if(isDesktop&&nativeDockWindow.__TED_NATIVE_DOCK__)utilityDock.nativeChanged(nativeDockWindow.__TED_NATIVE_DOCK__);
 setupCommandPalette();
 void refreshStatus();
 setInterval(() => void refreshStatus(), 60_000);

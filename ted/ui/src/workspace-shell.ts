@@ -1,17 +1,24 @@
 // Typed, dependency-free shell state. Screen renderers own their own data.
-type UtilityPanel = "output" | "trace";
-type UtilityCallbacks = { showOutput: (open: boolean) => void; showTrace: () => void; hideTerminal: () => void };
+type UtilityPanel = "terminal" | "output" | "trace";
+type NativeDockState = { visible: boolean; collapsed: boolean; maximized: boolean; detached: boolean; height: number };
+type UtilityCallbacks = {
+  showOutput: (open: boolean) => void; showTrace: () => void;
+  hideTerminal: () => void; maximizeTerminal: (maximized: boolean) => void;
+};
 
 class UtilityDock {
   private active: UtilityPanel | null = null;
-  private height = 300;
+  // Content only: the fixed shared toolbar is not included in this height.
+  private height = 340;
   private maximized = false;
+  private parkingTerminal = false;
   private readonly dock = document.getElementById("utility-dock")!;
   private readonly panels = {
     output: document.getElementById("output-panel")!,
     trace: document.getElementById("trace-panel")!,
   };
   private readonly toggles = {
+    terminal: document.getElementById("desktop-terminal")!,
     output: document.getElementById("output-toggle")!,
     trace: document.getElementById("trace-toggle")!,
   };
@@ -21,24 +28,33 @@ class UtilityDock {
 
   constructor(private readonly callbacks: UtilityCallbacks) {
     try {
-      const height = Number(localStorage.getItem("ted.utility.height"));
-      if (height >= 140 && height <= 900) this.height = height;
+      const stored = localStorage.getItem("ted.utility.content-height");
+      const legacy = localStorage.getItem("ted.utility.height");
+      const height = stored !== null ? Number(stored) : legacy !== null ? Number(legacy) - 32 : 340;
+      if (height >= 100 && height <= 900) this.height = Math.round(height);
     } catch { /* optional layout preference */ }
     for (const id of ["output", "trace"] as const) {
       this.toggles[id].addEventListener("click", () => this.select(this.active === id ? null : id));
     }
     this.collapse.addEventListener("click", () => this.select(null));
-    this.maximize.addEventListener("click", () => { this.maximized = !this.maximized; this.apply(); });
+    this.maximize.addEventListener("click", () => {
+      if (this.active === "terminal") {
+        this.callbacks.maximizeTerminal(!this.maximized);
+      } else {
+        this.maximized = !this.maximized;
+        this.apply();
+      }
+    });
     this.handle.addEventListener("keydown", e => {
       if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
       e.preventDefault();
-      this.resize(this.height + (e.key === "ArrowUp" ? 32 : -32));
+      this.resize(this.contentHeight() + (e.key === "ArrowUp" ? 24 : -24));
       this.persist();
     });
     let pointer: { id: number; y: number; height: number } | null = null;
     this.handle.addEventListener("pointerdown", e => {
       if (e.button !== 0) return;
-      pointer = { id: e.pointerId, y: e.clientY, height: this.dock.getBoundingClientRect().height };
+      pointer = { id: e.pointerId, y: e.clientY, height: this.contentHeight() };
       this.handle.setPointerCapture(e.pointerId);
     });
     this.handle.addEventListener("pointermove", e => {
@@ -53,12 +69,48 @@ class UtilityDock {
     this.apply();
   }
 
-  select(next: UtilityPanel | null): void {
+  private contentHeight(): number { return this.dock.getBoundingClientRect().height - 32; }
+  preferredHeight(): number { return this.height; }
+  terminalSelected(): boolean { return this.active === "terminal"; }
+  openTerminal(): void {
+    if (this.active === "output") this.callbacks.showOutput(false);
+    this.active = "terminal";
+    this.parkingTerminal = false;
+    this.maximized = false;
+    this.apply();
+  }
+  // The native host sends layout-only state; there is no PTY IPC on this page.
+  nativeChanged(state: NativeDockState): void {
+    if (state.visible && !state.collapsed && !state.detached) {
+      // A stale native resize notification may arrive in flight while
+      // Output/Trace is parking the terminal. Do not steal the new tab.
+      if (this.parkingTerminal) return;
+      if (this.active === "output") this.callbacks.showOutput(false);
+      this.active = "terminal";
+      this.maximized = state.maximized;
+      if (Number.isFinite(state.height) && state.height >= 100 && state.height <= 900 && this.height !== Math.round(state.height)) {
+        this.height = Math.round(state.height);
+        this.persist();
+      }
+    } else {
+      this.parkingTerminal = false;
+      if (this.active === "terminal") {
+        this.active = null;
+        this.maximized = false;
+      }
+    }
+    this.apply();
+  }
+  select(next: Exclude<UtilityPanel, "terminal"> | null): void {
     const before = this.active;
     if (before === next) return;
     if (before === "output") this.callbacks.showOutput(false);
     this.active = next;
-    if (next && before === null) this.callbacks.hideTerminal();
+    if (before === "terminal") this.parkingTerminal = true;
+    if (before === "terminal" || (next && before === null)) this.callbacks.hideTerminal();
+    // The same restored height is shared, but switching panels leaves
+    // maximized mode so the user can see which screen they are working in.
+    this.maximized = false;
     this.apply();
     if (next === "output") this.callbacks.showOutput(true);
     if (next === "trace") this.callbacks.showTrace();
@@ -66,25 +118,32 @@ class UtilityDock {
 
   private resize(height: number): void {
     this.maximized = false;
-    this.height = Math.round(Math.max(140, Math.min(900, height)));
+    this.height = Math.round(Math.max(100, Math.min(900, height)));
     this.apply();
   }
   private persist(): void {
-    try { localStorage.setItem("ted.utility.height", String(this.height)); } catch { /* optional */ }
+    try { localStorage.setItem("ted.utility.content-height", String(this.height)); } catch { /* optional */ }
   }
   private apply(): void {
-    this.dock.classList.toggle("utility-open", this.active !== null);
-    this.dock.classList.toggle("utility-maximized", this.active !== null && this.maximized);
+    const expanded = this.active !== null;
+    this.dock.classList.toggle("utility-open", expanded);
+    this.dock.classList.toggle("utility-terminal", this.active === "terminal");
+    this.dock.classList.toggle("utility-maximized", expanded && this.maximized);
+    document.body.classList.toggle("utility-maximized", expanded && this.maximized);
     this.dock.style.setProperty("--utility-height", this.height + "px");
-    for (const id of ["output", "trace"] as const) {
+    for (const id of ["terminal", "output", "trace"] as const) {
       const selected = this.active === id;
-      this.panels[id].hidden = !selected;
+      if (id !== "terminal") this.panels[id].hidden = !selected;
       this.toggles[id].setAttribute("aria-expanded", String(selected));
       this.toggles[id].classList.toggle("active", selected);
     }
-    this.handle.hidden = this.maximize.hidden = this.collapse.hidden = this.active === null;
+    // Native Terminal has its own drag surface below the same tab strip.
+    this.handle.hidden = !expanded || this.active === "terminal" || this.maximized;
+    this.maximize.hidden = this.collapse.hidden = !expanded;
     this.maximize.setAttribute("aria-pressed", String(this.maximized));
-    this.maximize.setAttribute("aria-label", this.maximized ? "Alt paneli geri küçült" : "Alt paneli büyüt");
+    const label = this.maximized ? "Alt paneli geri küçült" : "Alt paneli büyüt";
+    this.maximize.setAttribute("aria-label", label);
+    this.maximize.title = label;
   }
 }
 

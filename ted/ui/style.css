@@ -647,17 +647,24 @@ body>header{position:static;flex:none;gap:10px;padding:6px 12px;background:var(-
 #command-results{display:grid;gap:3px}
 #command-results button{text-align:left;background:var(--bg);border:0;overflow-wrap:anywhere}
 #command-results button:hover,#command-results button:focus-visible{background:var(--soft)}
-/* Utility dock shares one resizable space; hidden panels keep their input
-   state but Output polling stops. Native terminal retains its own PTY/webview. */
-#utility-dock{flex:none;display:flex;flex-direction:column;min-width:0;background:var(--bg);border-top:1px solid var(--line)}
-#utility-dock.utility-open{height:min(var(--utility-height),70%);min-height:110px}
-#utility-dock.utility-maximized{height:100%;min-height:0}
-#utility-resize{flex:none;height:5px;background:var(--line);cursor:row-resize;touch-action:none}
-#utility-resize:hover,#utility-resize:focus-visible{background:var(--accent)}
-.utility-toolbar{display:flex;align-items:center;gap:2px;background:var(--soft);padding:0 8px;flex:none;border-bottom:1px solid var(--line)}
+/* Bottom dock spans the full native window. Its 32px tab strip stays in
+   the dashboard even when the private terminal occupies the space below it.
+   All three surfaces share the same content-height bounds and grip design. */
+#utility-dock{flex:none;display:flex;flex-direction:column;min-width:0;background:var(--bg);height:32px}
+#utility-dock.utility-open:not(.utility-terminal){height:calc(32px + clamp(min(220px,55vh),var(--utility-height),calc(100vh - min(150px,35vh))))}
+#utility-dock.utility-maximized:not(.utility-terminal){height:100%}
+body.utility-maximized>header,body.utility-maximized>#workspace{display:none}
+#utility-resize{flex:0 0 7px;height:7px;background:var(--line);cursor:ns-resize;touch-action:none;position:relative}
+#utility-resize::after{content:"";position:absolute;left:calc(50% - 20px);top:3px;width:40px;height:2px;border-radius:2px;background:var(--muted)}
+#utility-resize:hover,#utility-resize:focus-visible{background:var(--accent);outline:none}
+.utility-toolbar{display:flex;align-items:center;gap:2px;background:var(--soft);padding:0 8px;flex:0 0 32px;height:32px;border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
 .utility-toolbar .grow{flex:1}
 .utility-toolbar button{border:0;border-bottom:2px solid transparent;border-radius:0;background:none;padding:5px 9px;font-size:12px}
 .utility-toolbar button.active{border-bottom-color:var(--accent);color:var(--accent);font-weight:600}
+.utility-toolbar button:is(#utility-maximize,#utility-collapse):not([hidden]){display:inline-flex;align-items:center;justify-content:center;width:28px;height:27px;flex:none;padding:0;border:0;border-radius:4px}
+.utility-toolbar button:is(#utility-maximize,#utility-collapse):hover{background:var(--line)}
+.utility-toolbar button:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+#utility-maximize[aria-pressed="true"] .maximize-expand,#utility-maximize[aria-pressed="false"] .maximize-restore{display:none}
 #output-panel:not([hidden]),#trace-panel:not([hidden]){display:flex;flex-direction:column;flex:1;min-height:0;overflow:auto}
 .output-toolbar{display:flex;align-items:center;gap:8px;padding:5px 10px;flex-wrap:wrap;background:var(--bg);border-bottom:1px solid var(--line)}
 .output-toolbar .grow{flex:1}.output-toolbar label{display:flex;align-items:center;gap:4px}.output-summary{padding:5px 10px;display:flex;gap:12px;flex-wrap:wrap;border-bottom:1px solid var(--line);font-size:12px}

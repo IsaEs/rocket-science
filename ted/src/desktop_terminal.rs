@@ -313,7 +313,9 @@ impl DockState {
             return 0.0;
         }
         if self.maximized {
-            return total;
+            // Dashboard owns the common 32px tab strip, including the
+            // restore/collapse controls, even when the terminal is maximized.
+            return (total - 32.0_f64.min(total * 0.5)).max(0.0);
         }
         let min_dock = 220.0_f64.min(total * 0.55);
         let min_main = 150.0_f64.min(total * 0.35);
@@ -441,9 +443,20 @@ impl TerminalHost {
 #[derive(Debug, PartialEq, Eq)]
 pub enum SelectionRequest {
     Show,
+    ShowAtHeight {
+        height: u16,
+    },
     Hide,
-    Jira { key: String, id: String },
-    Review { id: String },
+    SetMaximized(bool),
+    Jira {
+        key: String,
+        id: String,
+        height: Option<u16>,
+    },
+    Review {
+        id: String,
+        height: Option<u16>,
+    },
 }
 // Only accept an exact, app-generated loopback navigation; it never becomes an HTTP request.
 pub fn selection_url(url: &Url, port: u16) -> Option<SelectionRequest> {
@@ -462,28 +475,52 @@ pub fn selection_url(url: &Url, port: u16) -> Option<SelectionRequest> {
     }
     let mut pairs = url.query_pairs();
     let (k, key) = pairs.next()?;
-    if k == "panel" && key == "hide" && pairs.next().is_none() {
-        return Some(SelectionRequest::Hide);
+    // A single bounded numeric argument is layout only. Keep the strict
+    // allowlist: no arbitrary native command, shell action or working directory.
+    let height = |raw: &str| raw.parse::<u16>().ok().filter(|n| (100..=900).contains(n));
+    if k == "panel" {
+        return match key.as_ref() {
+            "hide" if pairs.next().is_none() => Some(SelectionRequest::Hide),
+            "maximize" if pairs.next().is_none() => Some(SelectionRequest::SetMaximized(true)),
+            "restore" if pairs.next().is_none() => Some(SelectionRequest::SetMaximized(false)),
+            "show" => {
+                let (name, raw) = pairs.next()?;
+                if name != "height" || pairs.next().is_some() {
+                    return None;
+                }
+                Some(SelectionRequest::ShowAtHeight {
+                    height: height(&raw)?,
+                })
+            }
+            _ => None,
+        };
     }
+    let optional_height =
+        |tail: Vec<(std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>)>| match tail.as_slice() {
+            [] => Some(None),
+            [(name, raw)] if name == "height" => Some(Some(height(raw)?)),
+            _ => None,
+        };
     if k == "review" {
         if key.is_empty()
             || key.len() > 160
             || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            || pairs.next().is_some()
         {
             return None;
         }
         return Some(SelectionRequest::Review {
             id: key.into_owned(),
+            height: optional_height(pairs.take(2).collect())?,
         });
     }
     let (i, id) = pairs.next()?;
-    if k != "key" || i != "id" || pairs.next().is_some() || key.len() > 128 || id.len() > 128 {
+    if k != "key" || i != "id" || key.len() > 128 || id.len() > 128 {
         return None;
     }
     Some(SelectionRequest::Jira {
         key: key.into_owned(),
         id: id.into_owned(),
+        height: optional_height(pairs.take(2).collect())?,
     })
 }
 
@@ -559,6 +596,18 @@ pub fn layout(app: &tauri::AppHandle, host: &TerminalHost) -> Result<()> {
     } else if main_valid {
         terminal.hide()?;
     }
+    // Layout metadata contains only booleans and a bounded logical height.
+    // The unprivileged dashboard never receives terminal IPC or session data.
+    let dock_json = serde_json::json!({
+        "visible": state.visible,
+        "collapsed": state.collapsed,
+        "detached": state.detached,
+        "maximized": state.maximized,
+        "height": state.height,
+    });
+    let _ = main.eval(format!(
+        "window.__TED_NATIVE_DOCK__={dock_json};window.dispatchEvent(new Event('ted:native-dock-layout'));"
+    ));
     Ok(())
 }
 
@@ -591,11 +640,36 @@ pub fn open(
         })?;
         return Ok(());
     }
-    let result = match selection {
-        SelectionRequest::Show => None,
-        SelectionRequest::Hide => unreachable!("handled above"),
-        SelectionRequest::Jira { key, id } => Some(host.select(&key, &id)),
-        SelectionRequest::Review { id } => Some(host.select_review(&id)),
+    if let SelectionRequest::SetMaximized(maximized) = selection {
+        {
+            let mut inner = host
+                .inner
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Terminal kilidi"))?;
+            if inner.dock.detached
+                || inner.dock.transitioning
+                || inner.dock.collapsed
+                || !inner.dock.visible
+            {
+                return Ok(());
+            }
+            inner.dock.maximized = maximized;
+        }
+        let app2 = app.clone();
+        let host2 = host.clone();
+        app.run_on_main_thread(move || {
+            if let Err(e) = layout(&app2, &host2) {
+                eprintln!("TED terminal: {e}");
+            }
+        })?;
+        return Ok(());
+    }
+    let (height, result) = match selection {
+        SelectionRequest::Show => (None, None),
+        SelectionRequest::ShowAtHeight { height } => (Some(height), None),
+        SelectionRequest::Hide | SelectionRequest::SetMaximized(_) => unreachable!("handled above"),
+        SelectionRequest::Jira { key, id, height } => (height, Some(host.select(&key, &id))),
+        SelectionRequest::Review { id, height } => (height, Some(host.select_review(&id))),
     };
     if let Some(result) = result {
         let mut inner = host
@@ -614,6 +688,10 @@ pub fn open(
             .map_err(|_| anyhow::anyhow!("Terminal kilidi"))?;
         inner.dock.visible = true;
         inner.dock.collapsed = false;
+        if let Some(height) = height {
+            inner.dock.height = f64::from(height);
+            inner.dock.maximized = false;
+        }
     }
     let app2 = app.clone();
     let host2 = host.clone();
@@ -682,10 +760,6 @@ fn move_dock(app: &tauri::AppHandle, host: &TerminalHost, detach: bool) -> Resul
     } else {
         secondary.hide()?;
         crate::desktop::show(app, &host.desktop_hidden);
-        // Notify only about native layout. The dashboard still has no PTY IPC.
-        if let Some(main) = app.get_webview(MAIN) {
-            let _ = main.eval("window.dispatchEvent(new Event('ted:native-terminal-docked'))");
-        }
     }
     terminal.set_focus()?;
     Ok(())
@@ -778,7 +852,7 @@ pub fn terminal_dock(
                 let h = height
                     .filter(|h| h.is_finite())
                     .ok_or("Geçersiz panel yüksekliği")?;
-                inner.dock.height = h.clamp(100.0, 4000.0);
+                inner.dock.height = h.clamp(100.0, 900.0);
                 inner.dock.maximized = false;
             }
             _ => return Err("Bilinmeyen panel işlemi".into()),
@@ -1133,7 +1207,8 @@ mod tests {
                 7878
             ),
             Some(SelectionRequest::Review {
-                id: "20261223-082100-svc-7".into()
+                id: "20261223-082100-svc-7".into(),
+                height: None,
             })
         );
         assert_eq!(
@@ -1143,7 +1218,32 @@ mod tests {
             ),
             Some(SelectionRequest::Hide)
         );
+        for (query, expected) in [
+            (
+                "panel=show&height=250",
+                SelectionRequest::ShowAtHeight { height: 250 },
+            ),
+            ("panel=maximize", SelectionRequest::SetMaximized(true)),
+            ("panel=restore", SelectionRequest::SetMaximized(false)),
+            (
+                "key=DEMO-1&id=s31&height=340",
+                SelectionRequest::Jira {
+                    key: "DEMO-1".into(),
+                    id: "s31".into(),
+                    height: Some(340),
+                },
+            ),
+        ] {
+            let url = Url::parse(&format!("http://127.0.0.1:7878/__ted_terminal?{query}")).unwrap();
+            assert_eq!(selection_url(&url, 7878), Some(expected));
+        }
         for url in [
+            "http://127.0.0.1:7878/__ted_terminal?panel=show&height=901",
+            "http://127.0.0.1:7878/__ted_terminal?panel=show&height=0",
+            "http://127.0.0.1:7878/__ted_terminal?panel=show&height=NaN",
+            "http://127.0.0.1:7878/__ted_terminal?panel=show&height=340&height=340",
+            "http://127.0.0.1:7878/__ted_terminal?panel=maximize&action=write",
+            "http://127.0.0.1:7878/__ted_terminal?review=one&height=340&cwd=other",
             "http://127.0.0.1:7878/__ted_terminal?panel=hide&key=DEMO-1",
             "http://127.0.0.1:7878/__ted_terminal?panel=close",
             "http://localhost:7878/__ted_terminal?key=DEMO-1&id=s31",
@@ -1174,7 +1274,7 @@ mod tests {
         dock.height = 900.0;
         assert_eq!(dock.split_height(560.0), 410.0);
         dock.maximized = true;
-        assert_eq!(dock.split_height(560.0), 560.0);
+        assert_eq!(dock.split_height(560.0), 528.0);
         dock.visible = false;
         dock.collapsed = true;
         assert_eq!(dock.split_height(560.0), 32.0);

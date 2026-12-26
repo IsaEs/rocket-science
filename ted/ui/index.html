@@ -33,21 +33,21 @@
     <nav id="workspace-nav" aria-label="Çalışma alanı bölümleri"></nav>
     <div id="issue-tabs" aria-label="Açık Jira işleri" hidden></div>
     <main id="view"></main>
-    <section id="utility-dock" aria-label="Alt panel">
-      <div id="utility-resize" role="separator" aria-label="Alt panel yüksekliği" aria-orientation="horizontal" tabindex="0" hidden></div>
-      <div class="utility-toolbar">
-        <button type="button" id="desktop-terminal" hidden>Terminal</button>
-        <button type="button" id="output-toggle" aria-expanded="false" aria-controls="output-panel">Output</button>
-        <button type="button" id="trace-toggle" aria-expanded="false" aria-controls="trace-panel">Trace</button>
-        <span class="grow"></span>
-        <button type="button" id="utility-maximize" aria-label="Alt paneli büyüt" title="Alt paneli büyüt" hidden>⛶</button>
-        <button type="button" id="utility-collapse" aria-label="Alt paneli küçült" title="Alt paneli küçült" hidden>⌄</button>
-      </div>
-      <section id="output-panel" aria-label="TED Output" hidden></section>
-      <section id="trace-panel" aria-label="TED Trace" hidden></section>
-    </section>
   </div>
 </div>
+<section id="utility-dock" aria-label="Alt panel">
+  <div class="utility-toolbar">
+    <button type="button" id="desktop-terminal" aria-expanded="false" hidden>Terminal</button>
+    <button type="button" id="output-toggle" aria-expanded="false" aria-controls="output-panel">Output</button>
+    <button type="button" id="trace-toggle" aria-expanded="false" aria-controls="trace-panel">Trace</button>
+    <span class="grow"></span>
+    <button type="button" id="utility-maximize" aria-label="Alt paneli büyüt" title="Alt paneli büyüt" hidden><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path class="maximize-expand" d="M9 4H4v5m15 0V4h-5M4 15v5h5m6 0h5v-5"/><path class="maximize-restore" d="M4 9h5V4m6 0v5h5M9 20v-5H4m16 0h-5v5"/></svg></button>
+    <button type="button" id="utility-collapse" aria-label="Alt paneli küçült" title="Alt paneli küçült" hidden><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
+  </div>
+  <div id="utility-resize" role="separator" aria-label="Alt panel yüksekliği" aria-orientation="horizontal" tabindex="0" hidden></div>
+  <section id="output-panel" aria-label="TED Output" hidden></section>
+  <section id="trace-panel" aria-label="TED Trace" hidden></section>
+</section>
 <dialog id="command-palette" aria-label="Komut ve iş ara">
   <div class="bar"><input type="search" id="command-query" aria-label="Jira anahtarı veya ekran ara" placeholder="Jira anahtarı, başlık veya ekran…"><button type="button" id="command-close" aria-label="Aramayı kapat">×</button></div>
   <div id="command-results"></div>

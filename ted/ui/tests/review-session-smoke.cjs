@@ -54,7 +54,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
    if(desktop){
     await launch.click();
     await page.waitForURL("**/__ted_terminal?review=*");
-    assert.equal(nav,"?review="+run,"only exact generated run ID sent");
+    assert.equal(nav,"?review="+run+"&height=340","only exact generated run ID and bounded panel height sent");
    }else assert.equal(await launch.count(),0,"ordinary browser cannot open private PTY");
    assert.deepEqual(calls,["POST "+base+"/drafts/task"]);
    assert.deepEqual(errors,[]);
