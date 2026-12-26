@@ -713,6 +713,31 @@ impl Store {
         let _ = RunStore::new(&self.state_dir).advance_through(&a.run_id, target, note);
     }
 
+    /// Read-only status badge: do not recover or lock cards just to count.
+    /// Stalled sends are still recovered through the explicit queue listing
+    /// and mutation paths. Never change a card from a status poll.
+    pub fn pending_count(&self) -> Result<u64> {
+        let entries = match fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(err) => return Err(err.into()),
+        };
+        let mut pending = 0u64;
+        for entry in entries.flatten() {
+            if let Some(id) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.strip_suffix(".json"))
+                && self
+                    .load(id)
+                    .is_ok_and(|approval| approval.status == Status::Pending)
+            {
+                pending = pending.saturating_add(1);
+            }
+        }
+        Ok(pending)
+    }
+
     pub fn summary(&self) -> Result<Value> {
         let all = self.list()?;
         Ok(

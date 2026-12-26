@@ -717,3 +717,136 @@ async fn slow_parent_lookup_does_not_hold_desktop_git_lock() {
     assert!(result.is_err()); // nonexistent verified tree, no file writes.
     assert!(!root.join("fixture.txt").exists());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_footer_model_tracks_local_actions_and_pending_approvals() {
+    use ted::{approvals::Store, statusbar::StatusSnapshot, workflow_agent::Findings};
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().join("state");
+    let cfg_path = tmp.path().join("ted.toml");
+    let radar = fake_radar(tmp.path());
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let config = format!(
+        "version=1\n[radar]\nexecutable={}\n[workflows]\ndirectory='workflows'\n[daemon]\nport={port}\nstate_dir='state'\n[worklog]\nnotify=false\nauto_send=false\nrun_at='23:59'\n[update]\nenabled=false\n[deploy]\nenabled=false\n[pr_gate]\nenabled=false\n",
+        serde_json::to_string(&radar.to_string_lossy()).unwrap(),
+    );
+    std::fs::write(&cfg_path, &config).unwrap();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let (status_tx, mut status_rx) = tokio::sync::watch::channel(StatusSnapshot::default());
+    let daemon = tokio::spawn(daemon::run_desktop_with_status(
+        Options {
+            config: TedConfig::parse(&config).unwrap(),
+            config_path: cfg_path,
+            radar_cwd: tmp.path().to_path_buf(),
+            state_dir: state.clone(),
+            open_browser: false,
+            keep_session: false,
+        },
+        ready_tx,
+        stop_rx,
+        status_tx,
+    ));
+    let url = tokio::task::spawn_blocking(move || ready_rx.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .unwrap();
+    let token = url.split_once("#token=").unwrap().1;
+    let origin = format!("http://127.0.0.1:{port}");
+    let wait = Duration::from_secs(12);
+    tokio::time::timeout(
+        wait,
+        status_rx.wait_for(|s| s.connected && s.pending_approvals == Some(0)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let findings = Findings {
+        summary: "Fixture".into(),
+        risk_level: "low".into(),
+        findings: vec![],
+        suggested_action: "draft".into(),
+        jira_reply_draft: None,
+    };
+    let store = Store::new(&state);
+    // Simulate an interrupted send with no live sender. Merely reading the
+    // status endpoint or sampling the native badge cannot write recovery.
+    let stuck = store
+        .enqueue_jira_comment("fixture", "DEMO-2", "stalled draft", &findings, "draft")
+        .unwrap();
+    let stalled_path = state.join("approvals").join(format!("{}.json", stuck.id));
+    let mut stale = serde_json::to_value(&stuck).unwrap();
+    stale["status"] = json!("sending");
+    stale["in_flight"] = json!("synthetic Jira comment");
+    let stale_bytes = serde_json::to_vec_pretty(&stale).unwrap();
+    std::fs::write(&stalled_path, &stale_bytes).unwrap();
+
+    let card = store
+        .enqueue_jira_comment(
+            "fixture",
+            "DEMO-1",
+            "fixture-only secret text",
+            &findings,
+            "draft",
+        )
+        .unwrap();
+    tokio::time::timeout(wait, status_rx.wait_for(|s| s.pending_approvals == Some(1)))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let status = parse(http(port, token, &origin, "/api/status", None).await);
+    assert_eq!(status["pending_approvals"], 1);
+    assert_eq!(std::fs::read(&stalled_path).unwrap(), stale_bytes);
+    assert_eq!(
+        store.load(&stuck.id).unwrap().status,
+        ted::approvals::Status::Sending
+    );
+    // Explicitly open the approval queue: the existing recovery path remains
+    // and must mark the interrupted external write uncertain, not replay it.
+    let recovered = store
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == stuck.id)
+        .unwrap();
+    assert_eq!(recovered.status, ted::approvals::Status::Failed);
+    assert!(recovered.uncertain);
+
+    // Same local output ring feeds the authenticated dashboard and status-only
+    // child, but the child only sees a static action name, never issue details.
+    let request = http(port, token, &origin, "/api/issues/SLOW-1?refresh=1", None);
+    tokio::pin!(request);
+    let active = async {
+        tokio::time::timeout(
+            wait,
+            status_rx.wait_for(|s| s.active.contains(&"Jira kayıt ayrıntısı")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let v = serde_json::to_string(&*status_rx.borrow()).unwrap();
+        for sensitive in [token, "DEMO-1", "SLOW-1", "fixture-only secret text"] {
+            assert!(!v.contains(sensitive));
+        }
+        let output = parse(http(port, token, &origin, "/api/output", None).await);
+        assert!(!output["active"].as_array().unwrap().is_empty());
+    };
+    let (_, _) = tokio::join!(request, active);
+    tokio::time::timeout(
+        wait,
+        status_rx.wait_for(|s| !s.active.contains(&"Jira kayıt ayrıntısı")),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    store.reject(&card.id).unwrap();
+    tokio::time::timeout(wait, status_rx.wait_for(|s| s.pending_approvals == Some(0)))
+        .await
+        .unwrap()
+        .unwrap();
+    stop_tx.send(()).unwrap();
+    daemon.await.unwrap().unwrap();
+}

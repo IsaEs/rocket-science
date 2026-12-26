@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TED durum çubuğu</title>
+<link rel="stylesheet" href="statusbar.css">
+</head>
+<body>
+<footer id="statusbar" aria-label="Durum çubuğu">
+  <span id="sb-conn" role="status">● Bağlanıyor…</span>
+  <button type="button" id="sb-ops" title="Output panelini aç">Çalışan işlem yok</button>
+  <button type="button" id="sb-approvals" title="Onaylar" hidden></button>
+  <span id="sb-panel"></span>
+  <span class="grow"></span>
+  <span id="status"></span>
+</footer>
+<script src="statusbar.js"></script>
+</body>
+</html>

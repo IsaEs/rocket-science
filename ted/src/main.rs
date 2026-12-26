@@ -1,4 +1,5 @@
 mod desktop;
+mod desktop_status;
 mod desktop_terminal;
 mod manual;
 mod project_cli;

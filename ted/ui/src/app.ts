@@ -3937,6 +3937,10 @@ const sbConn = document.getElementById("sb-conn")!;
 const sbOps = document.getElementById("sb-ops")!;
 const sbApprovals = document.getElementById("sb-approvals")!;
 const sbPanel = document.getElementById("sb-panel")!;
+// Browser uses the HTML footer; the actual native shell owns a separate,
+// nonprivileged status child. Simulated desktop/browser pages keep the footer.
+const nativeStatus = Boolean((window as Window & {__TED_NATIVE_STATUS__?:boolean}).__TED_NATIVE_STATUS__);
+document.documentElement.classList.toggle("ted-native-status",nativeStatus);
 function setConnection(ok: boolean): void {
   sbConn.textContent = ok ? "● Daemon bağlı" : "● Daemon yok";
   sbConn.className = "sb-item " + (ok ? "sb-ok" : "sb-bad");
@@ -3949,15 +3953,23 @@ function showPendingApprovals(pending: number): void {
 // and none while the Output tab shows the same data or the window is hidden.
 let dockActive: string | null = null;
 let opsPending = false;
+let opsGeneration = 0;
+function paintOps(active: readonly string[]): void {
+  if(nativeStatus)return;
+  const names=active.slice(0,8);
+  sbOps.textContent = names.length ? `${names.length} işlem sürüyor: ${names.join(" · ")}` : "Çalışan işlem yok";
+  sbOps.classList.toggle("sb-busy",names.length>0);
+}
 async function refreshOps(): Promise<void> {
-  if (opsPending || dockActive === "output" || document.hidden) return;
+  if (nativeStatus || opsPending || dockActive === "output" || document.hidden) return;
+  const seq=opsGeneration;
   opsPending = true;
   const controller = new AbortController();
   const timeout = window.setTimeout(() => controller.abort(), 3000);
   try {
     const out = await api<{ active: string[] }>("/activity", { signal: controller.signal });
-    sbOps.textContent = out.active.length ? `${out.active.length} işlem sürüyor: ${out.active.join(" · ")}` : "Çalışan işlem yok";
-    sbOps.classList.toggle("sb-busy", out.active.length > 0);
+    // A response started before opening Output must not replace its newer data.
+    if(seq===opsGeneration&&dockActive!=="output")paintOps(out.active);
   } catch { /* the connection indicator already reports the daemon state */ }
   finally { window.clearTimeout(timeout); opsPending = false; }
 }
@@ -4273,7 +4285,7 @@ function setupCommandPalette(): void {
   });
   document.addEventListener("keydown",e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="k"){e.preventDefault();open();}});
 }
-const showOutput=createOutputPanel(document.getElementById("output-panel")!,()=>utilityDock.select(null));
+const showOutput=createOutputPanel(document.getElementById("output-panel")!,()=>utilityDock.select(null),paintOps);
 const showPods=createPodsPanel(document.getElementById("pods-panel")!,()=>utilityDock.select(null));
 let traceMounted=false;
 const tracePanel=document.getElementById("trace-panel")!;
@@ -4300,11 +4312,33 @@ const nativeDockWindow=window as Window & {__TED_NATIVE_DOCK__?:NativeDockState}
 window.addEventListener("ted:native-dock-layout",()=>{if(nativeDockWindow.__TED_NATIVE_DOCK__)utilityDock.nativeChanged(nativeDockWindow.__TED_NATIVE_DOCK__);});
 if(isDesktop&&nativeDockWindow.__TED_NATIVE_DOCK__)utilityDock.nativeChanged(nativeDockWindow.__TED_NATIVE_DOCK__);
 setupCommandPalette();
-utilityDock.onChange = active => { const was = dockActive; dockActive = active; if (was === "output" && active !== "output") void refreshOps(); sbPanel.textContent = active ? "Alt panel: " + panelNames[active] : ""; };
+let reportedPanel: string | null = null;
+let panelSignal: number | undefined;
+utilityDock.onChange = active => {
+  const was = dockActive;
+  dockActive = active;
+  if(was!==active)opsGeneration++;
+  if(was==="output"&&active!=="output")void refreshOps();
+  sbPanel.textContent = active ? "Alt panel: " + panelNames[active] : "";
+  if(nativeStatus && active!==reportedPanel) {
+    if(panelSignal!==undefined)window.clearTimeout(panelSignal);
+    // UtilityDock may just have requested a native park; send the bounded
+    // panel enum as a separate deferred navigation, not an overlapping one.
+    panelSignal=window.setTimeout(()=>{
+      reportedPanel=dockActive;
+      window.location.href="/__ted_status_panel?panel="+(dockActive??"none");
+    },50);
+  }
+};
 sbOps.addEventListener("click", () => utilityDock.select("output"));
 sbApprovals.addEventListener("click", () => show("approvals"));
-void refreshOps();
-setInterval(() => void refreshOps(), 5_000);
+if(nativeStatus){
+  window.addEventListener("ted:status-open-output",()=>utilityDock.select("output"));
+  window.addEventListener("ted:status-open-approvals",()=>show("approvals"));
+}else{
+  void refreshOps();
+  setInterval(() => void refreshOps(), 5_000);
+}
 void refreshStatus();
 setInterval(() => void refreshStatus(), 60_000);
 show("today");

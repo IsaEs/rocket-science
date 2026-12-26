@@ -95,9 +95,15 @@ const assert = require("node:assert/strict"), fs = require("node:fs"), path = re
     assert.equal(await output.locator('[data-split-scope="output"] .split-handle').count(),1,"Output uses the same split");
     await output.locator(".output-row",{hasText:"Jenkins build"}).click();
     assert.match(await output.getByLabel("İşlem ayrıntısı").innerText(),/Çalışıyor/);
+    assert.match(await page.locator("#sb-ops").innerText(),/Jenkins build/,"running Output updates status");
+    const activityCalls=calls.filter(p=>p==="/api/activity").length;
     outputState="done";
     await page.waitForFunction(()=>/Tamamlandı/.test(document.querySelector(".output-detail").textContent),null,{timeout:4000});
     if(process.env.TED_SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.TED_SCREENSHOT_DIR,"dock-output.png")});
+    assert.equal(await page.locator("#sb-ops").innerText(),"Çalışan işlem yok","completed Output clears stale status");
+    assert.equal(calls.filter(p=>p==="/api/activity").length,activityCalls,"no duplicate summary requests while Output visible");
+    const statusBounds=await page.locator("#statusbar").boundingBox();
+    assert.ok(Math.abs(statusBounds.y+statusBounds.height-(await page.evaluate(()=>innerHeight)))<=2,"browser status bar remains at window bottom");
     assert.match(await page.locator("#sb-panel").innerText(),/Output/);
     const logCalls=()=>calls.filter(p=>p==="/api/pods/logs").length;
     const n=logCalls();await page.waitForTimeout(3500);
@@ -109,6 +115,36 @@ const assert = require("node:assert/strict"), fs = require("node:fs"), path = re
     await page.locator("#sb-ops").click();
     assert.match(await page.locator("#sb-panel").innerText(),/Output/);
     assert.deepEqual(errors,[]);
+    // Actual bundled footer asset, independent from the normal dashboard
+    // and without relying on Tauri's global (less restrictive) CSP.
+    const statusPage=await browser.newPage({viewport:{width:1120,height:24}});
+    const statusAssets=path.join(root,"..","desktop-assets");
+    const requests=[];
+    await statusPage.route("**/*",r=>{
+      const u=new URL(r.request().url());
+      requests.push(u.pathname+u.search);
+      const types={"statusbar.html":"text/html","statusbar.js":"text/javascript","statusbar.css":"text/css"};
+      const name=u.pathname.slice(1);
+      if(u.hostname!=="status.test"||!types[name])return r.abort();
+      return r.fulfill({contentType:types[name],body:fs.readFileSync(path.join(statusAssets,name))});
+    });
+    await statusPage.goto("http://status.test/statusbar.html");
+    await statusPage.evaluate(()=>{
+      window.__TED_STATUS_MODEL__={status:{connected:true,active:["Jenkins build"],pending_approvals:1,scheduler_error:false,auto_send:false,run_at:"16:50",backend:"jira",version:"1.2.3"},panel:"output"};
+      window.dispatchEvent(new Event("ted:status-model"));
+    });
+    assert.match(await statusPage.locator("#sb-conn").innerText(),/Daemon bağlı/);
+    assert.match(await statusPage.locator("#sb-ops").innerText(),/Jenkins build/);
+    assert.match(await statusPage.locator("#sb-approvals").innerText(),/1 onay bekliyor/);
+    assert.equal(await statusPage.evaluate(async()=>{
+      const s=document.createElement("script");s.textContent="window.__statusInlineProbe=true";document.head.append(s);
+      const style=document.createElement("style");style.textContent="body{--status-probe:allowed}";document.head.append(style);
+      let blocked=false;try{await fetch(location.href)}catch{blocked=true}
+      return !window.__statusInlineProbe&&!getComputedStyle(document.body).getPropertyValue("--status-probe")&&blocked;
+    }),true,"restrictive local asset CSP blocks inline script, styles and fetch");
+    assert.equal(requests.filter(u=>u==="/statusbar.html").length,1,"CSP prevents even same-origin fetch");
+    await statusPage.close();
+
     console.log("Dock panels: Pod logs/Output/Trace share tabs, split and status bar PASS");
   }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exit(1);});

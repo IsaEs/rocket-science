@@ -1000,7 +1000,7 @@ async function renderTrace(target) {
     if (!trace.result && !target.hidden)
         value.focus();
 }
-function createOutputPanel(panel, onClose) {
+function createOutputPanel(panel, onClose, onActivity = () => { }) {
     const channels = [["all", "Tümü"], ["deploy", "Deploy"], ["radar", "Radar"], ["jira", "Jira"],
         ["jenkins", "Jenkins"], ["bitbucket", "Bitbucket"], ["workflow", "Workflow"], ["ted", "TED"]];
     const picker = h("select", { ariaLabel: "Output kanalı" }, ...channels.map(([value, textContent]) => h("option", { value, textContent })));
@@ -1078,6 +1078,9 @@ function createOutputPanel(panel, onClose) {
             const data = await api("/output", { signal: controller.signal });
             if (seq !== generation || panel.hidden)
                 return;
+            // Browser footer reuses the visible Output snapshot, so it stays fresh
+            // without an extra /activity request or polling a hidden full history.
+            onActivity(data.active.map(e => e.action).slice(0, 8));
             const next = JSON.stringify(data);
             if (next !== fingerprint) {
                 snapshot = data;
@@ -5318,6 +5321,10 @@ const sbConn = document.getElementById("sb-conn");
 const sbOps = document.getElementById("sb-ops");
 const sbApprovals = document.getElementById("sb-approvals");
 const sbPanel = document.getElementById("sb-panel");
+// Browser uses the HTML footer; the actual native shell owns a separate,
+// nonprivileged status child. Simulated desktop/browser pages keep the footer.
+const nativeStatus = Boolean(window.__TED_NATIVE_STATUS__);
+document.documentElement.classList.toggle("ted-native-status", nativeStatus);
 function setConnection(ok) {
     sbConn.textContent = ok ? "● Daemon bağlı" : "● Daemon yok";
     sbConn.className = "sb-item " + (ok ? "sb-ok" : "sb-bad");
@@ -5330,16 +5337,26 @@ function showPendingApprovals(pending) {
 // and none while the Output tab shows the same data or the window is hidden.
 let dockActive = null;
 let opsPending = false;
-async function refreshOps() {
-    if (opsPending || dockActive === "output" || document.hidden)
+let opsGeneration = 0;
+function paintOps(active) {
+    if (nativeStatus)
         return;
+    const names = active.slice(0, 8);
+    sbOps.textContent = names.length ? `${names.length} işlem sürüyor: ${names.join(" · ")}` : "Çalışan işlem yok";
+    sbOps.classList.toggle("sb-busy", names.length > 0);
+}
+async function refreshOps() {
+    if (nativeStatus || opsPending || dockActive === "output" || document.hidden)
+        return;
+    const seq = opsGeneration;
     opsPending = true;
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), 3000);
     try {
         const out = await api("/activity", { signal: controller.signal });
-        sbOps.textContent = out.active.length ? `${out.active.length} işlem sürüyor: ${out.active.join(" · ")}` : "Çalışan işlem yok";
-        sbOps.classList.toggle("sb-busy", out.active.length > 0);
+        // A response started before opening Output must not replace its newer data.
+        if (seq === opsGeneration && dockActive !== "output")
+            paintOps(out.active);
     }
     catch { /* the connection indicator already reports the daemon state */ }
     finally {
@@ -5709,7 +5726,7 @@ function setupCommandPalette() {
         open();
     } });
 }
-const showOutput = createOutputPanel(document.getElementById("output-panel"), () => utilityDock.select(null));
+const showOutput = createOutputPanel(document.getElementById("output-panel"), () => utilityDock.select(null), paintOps);
 const showPods = createPodsPanel(document.getElementById("pods-panel"), () => utilityDock.select(null));
 let traceMounted = false;
 const tracePanel = document.getElementById("trace-panel");
@@ -5741,12 +5758,37 @@ window.addEventListener("ted:native-dock-layout", () => { if (nativeDockWindow._
 if (isDesktop && nativeDockWindow.__TED_NATIVE_DOCK__)
     utilityDock.nativeChanged(nativeDockWindow.__TED_NATIVE_DOCK__);
 setupCommandPalette();
-utilityDock.onChange = active => { const was = dockActive; dockActive = active; if (was === "output" && active !== "output")
-    void refreshOps(); sbPanel.textContent = active ? "Alt panel: " + panelNames[active] : ""; };
+let reportedPanel = null;
+let panelSignal;
+utilityDock.onChange = active => {
+    const was = dockActive;
+    dockActive = active;
+    if (was !== active)
+        opsGeneration++;
+    if (was === "output" && active !== "output")
+        void refreshOps();
+    sbPanel.textContent = active ? "Alt panel: " + panelNames[active] : "";
+    if (nativeStatus && active !== reportedPanel) {
+        if (panelSignal !== undefined)
+            window.clearTimeout(panelSignal);
+        // UtilityDock may just have requested a native park; send the bounded
+        // panel enum as a separate deferred navigation, not an overlapping one.
+        panelSignal = window.setTimeout(() => {
+            reportedPanel = dockActive;
+            window.location.href = "/__ted_status_panel?panel=" + (dockActive ?? "none");
+        }, 50);
+    }
+};
 sbOps.addEventListener("click", () => utilityDock.select("output"));
 sbApprovals.addEventListener("click", () => show("approvals"));
-void refreshOps();
-setInterval(() => void refreshOps(), 5000);
+if (nativeStatus) {
+    window.addEventListener("ted:status-open-output", () => utilityDock.select("output"));
+    window.addEventListener("ted:status-open-approvals", () => show("approvals"));
+}
+else {
+    void refreshOps();
+    setInterval(() => void refreshOps(), 5000);
+}
 void refreshStatus();
 setInterval(() => void refreshStatus(), 60000);
 show("today");

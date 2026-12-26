@@ -1,0 +1,14 @@
+:root{color-scheme:light dark;--soft:#f6f8fa;--line:#e1e4e8;--muted:#5a636d;--ok:#1a7f37;--bad:#cf222e;--warn:#9a6700}
+@media(prefers-color-scheme:dark){:root{--soft:#161b22;--line:#30363d;--muted:#959fab;--ok:#3fb950;--bad:#f85149;--warn:#d29922}}
+*{box-sizing:border-box}
+html,body{width:100%;height:100%;margin:0;overflow:hidden;font:11px/1.4 system-ui,sans-serif;background:var(--soft);color:var(--muted)}
+#statusbar{width:100%;height:100%;display:flex;align-items:center;gap:14px;padding:0 10px;border-top:1px solid var(--line);white-space:nowrap;overflow:hidden}
+#statusbar .grow{flex:1;min-width:0}
+#statusbar button{background:none;border:0;padding:0 4px;height:100%;font:inherit;color:inherit;cursor:pointer;max-width:40%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#statusbar button[hidden]{display:none}
+#statusbar button:hover,#statusbar button:focus-visible{background:var(--line);outline:none}
+#statusbar .sb-ok{color:var(--ok)}
+#statusbar .sb-bad{color:var(--bad);font-weight:600}
+#statusbar .sb-busy{color:var(--warn)}
+#statusbar #status{max-width:50%;min-width:0;overflow:hidden;text-overflow:ellipsis}
+@media(max-width:650px){#sb-panel,#status{display:none}}
