@@ -578,6 +578,7 @@ pub fn router(app: Arc<App>) -> Router {
     let api = Router::new()
         .route("/status", get(status))
         .route("/output", get(output_snapshot))
+        .route("/activity", get(activity_summary))
         .route("/issues", get(list_issues))
         .route("/morning", get(morning_status))
         .route("/workspace", post(workspace_action))
@@ -842,6 +843,11 @@ async fn output_snapshot(State(app): State<Arc<App>>) -> Json<crate::output::Sna
     Json(app.output.snapshot())
 }
 
+/// Cheap status-bar summary: running operation names only, no history.
+async fn activity_summary(State(app): State<Arc<App>>) -> Json<serde_json::Value> {
+    Json(json!({ "active": app.output.active_actions() }))
+}
+
 async fn local_doctor(State(app): State<Arc<App>>) -> Response {
     Json(crate::doctor::local(&app.config, &app.config_path, &app.radar_cwd).await).into_response()
 }
@@ -1024,7 +1030,13 @@ async fn status(State(app): State<Arc<App>>) -> Response {
     let scheduler = app.scheduler.lock().await;
     let today = worklog::today();
     let draft = app.store.load(&today).ok().flatten();
+    let pending_approvals = crate::approvals::Store::new(&app.state_dir)
+        .summary()
+        .ok()
+        .and_then(|v| v["pending"].as_u64())
+        .unwrap_or(0);
     Json(json!({
+        "pending_approvals": pending_approvals,
         "version": crate::selfupdate::version(),
         "runtime_id": app.runtime_id,
         "today": today,

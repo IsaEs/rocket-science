@@ -34,6 +34,7 @@ const summarize=a=>{const sorted=[...a].sort((x,y)=>x-y);return {n:a.length,min_
       if(u.pathname==="/api/status")return reply({today:"2026-12-26",backend:"tempo",run_at:"16:50",auto_send:false,notify:false});
       if(u.pathname==="/api/workspace"&&req.postDataJSON().action==="overview")return reply(overview);
       if(u.pathname==="/api/issues")return reply(payload);
+      if(u.pathname==="/api/activity")return reply({active:[]});
       if(u.pathname==="/api/output")return reply({active:[],history:rows});
       if(u.pathname==="/api/releases/check")return reply(null);
       unhandled.push(u.pathname);return r.fulfill({status:404,json:{}});
