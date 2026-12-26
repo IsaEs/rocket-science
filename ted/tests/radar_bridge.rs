@@ -1346,7 +1346,7 @@ fn ted_mcp_confluence_uses_typed_bridge_and_denies_unapproved_operations() {
         .collect();
     assert_eq!(replies.len(), 7);
     let tools = replies[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 73);
+    assert_eq!(tools.len(), 78);
     for name in [
         "list",
         "inspect",
@@ -1784,7 +1784,17 @@ async fn approval_sends_only_what_was_previewed_and_only_once() {
             None,
         )
         .unwrap();
-    let out = store.approve(&bridge, &old.id).await.unwrap();
+    let out = store
+        .approve(
+            &bridge,
+            &old.id,
+            &approvals::Approve {
+                expected: store.show(&old.id).unwrap().expected.unwrap(),
+                confirmed: true,
+            },
+        )
+        .await
+        .unwrap();
     assert_eq!(out.status, approvals::Status::Failed);
     assert!(
         out.error.as_deref().unwrap().contains("new commit"),
@@ -1811,15 +1821,58 @@ async fn approval_sends_only_what_was_previewed_and_only_once() {
     let mut changed = drafts.load("DEMO", "coupon-svc", 42).unwrap();
     changed.drafts[0].text = "Something else".into();
     drafts.save("DEMO", "coupon-svc", 42, &changed).unwrap();
-    assert!(store.approve(&bridge, &a.id).await.is_err());
+    assert!(
+        store
+            .approve(
+                &bridge,
+                &a.id,
+                &approvals::Approve {
+                    expected: a.snapshot.clone().unwrap(),
+                    confirmed: true
+                }
+            )
+            .await
+            .is_err()
+    );
     assert_eq!(
         store.load(&a.id).unwrap().status,
         approvals::Status::Pending
     );
     assert!(!wrote());
 
-    // Editing through the store makes a new preview; the old fingerprint no longer matches.
-    let seen = store.load(&a.id).unwrap().snapshot.unwrap();
+    // Out-of-band changes invalidate the card; editing must not legitimize them.
+    assert!(store.show(&a.id).unwrap().expected.is_none());
+    assert!(
+        store
+            .edit(
+                &a.id,
+                &approvals::Edit {
+                    expected: a.snapshot.clone().unwrap(),
+                    drafts: vec![approvals::DraftEdit {
+                        index: 0,
+                        text: Some("stale".into()),
+                        delete: false
+                    }],
+                    text: None
+                }
+            )
+            .is_err()
+    );
+    store.reject(&a.id).unwrap();
+    // A new review is required. An edit through the queue creates a new preview.
+    let a = store
+        .enqueue_pr_review(
+            "r3",
+            "DEMO",
+            "coupon-svc",
+            42,
+            LIVE_HEAD,
+            &finding(),
+            "draft",
+            None,
+        )
+        .unwrap();
+    let seen = store.show(&a.id).unwrap().expected.unwrap();
     let edited = store
         .edit(
             &a.id,
@@ -1829,14 +1882,22 @@ async fn approval_sends_only_what_was_previewed_and_only_once() {
                     text: Some("Final text".into()),
                     delete: false,
                 }],
-                ..Default::default()
+                expected: seen.clone(),
+                text: None,
             },
         )
         .unwrap();
     assert_ne!(edited.snapshot.as_deref(), Some(seen.as_str()));
     assert!(
         store
-            .approve_checked(&bridge, &a.id, Some(&seen))
+            .approve(
+                &bridge,
+                &a.id,
+                &approvals::Approve {
+                    expected: seen.clone(),
+                    confirmed: true
+                }
+            )
             .await
             .is_err()
     );
@@ -1844,9 +1905,13 @@ async fn approval_sends_only_what_was_previewed_and_only_once() {
 
     // The previewed version goes out exactly once, even when two sends race.
     let fresh = edited.snapshot.clone().unwrap();
+    let request = approvals::Approve {
+        expected: fresh,
+        confirmed: true,
+    };
     let (x, y) = tokio::join!(
-        store.approve_checked(&bridge, &a.id, Some(&fresh)),
-        store.approve_checked(&bridge, &a.id, Some(&fresh)),
+        store.approve(&bridge, &a.id, &request),
+        store.approve(&bridge, &a.id, &request),
     );
     assert_eq!([x.is_ok(), y.is_ok()].iter().filter(|ok| **ok).count(), 1);
     assert_eq!(store.load(&a.id).unwrap().status, approvals::Status::Sent);

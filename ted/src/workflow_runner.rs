@@ -311,7 +311,7 @@ impl Runner<'_> {
         // configured with that mode.
         let approvals = crate::approvals::Store::new(self.state_dir);
         for due in approvals.due(now) {
-            match approvals.approve(&bridge, &due.id).await {
+            match approvals.approve_due(&bridge, &due, now).await {
                 Ok(a) if a.status == crate::approvals::Status::Sent => report.sent += 1,
                 Ok(a) => report.errors.push(format!(
                     "approval {} not sent: {}",
