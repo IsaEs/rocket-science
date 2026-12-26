@@ -135,9 +135,11 @@ async function snapshot(){
     $("detach").title=$("detach").getAttribute("aria-label");
     $("detach").textContent=detached?"↙":"↗";
     $("detach").disabled=transitioning;
-    $("maximize").hidden=detached;
-    $("hide").hidden=detached;
-    $("dock-resize").hidden=detached;
+    // Docked layout actions belong to the dashboard tab strip shared with
+    // Output and Trace. Detached terminals retain their native window controls.
+    $("maximize").hidden=true;
+    $("hide").hidden=true;
+    $("dock-resize").hidden=detached||maximized;
     $("maximize").setAttribute("aria-label",maximized?"Terminali eski boyutuna getir":"Terminal panelini büyüt");
     $("maximize").title=$("maximize").getAttribute("aria-label");
     $("maximize").textContent=maximized?"❐":"⛶";

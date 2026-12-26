@@ -79,14 +79,18 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   assert.equal(await page.locator("#dock-resize").isVisible(),true);
   assert.equal(await page.evaluate(()=>window.fixture.retainedPane===document.querySelector(".pane")),true);
   assert.equal(await page.locator("#issue").textContent(),"DEMO-3 · Claude Code");
-  await page.getByRole("button",{name:"Terminal panelini büyüt"}).click();
-  await page.getByRole("button",{name:"Terminali eski boyutuna getir"}).waitFor();
-  await page.getByRole("button",{name:"Terminali eski boyutuna getir"}).click();
-  await page.getByRole("button",{name:"Terminal panelini büyüt"}).waitFor();
+  assert.equal(await page.locator("#maximize").isVisible(),false,"shared toolbar owns maximize");
+  assert.equal(await page.locator("#hide").isVisible(),false,"shared toolbar owns collapse");
+  // Native commands are still independently exercised with fake IPC. The
+  // real shared toolbar is covered by the native and workspace dock smoke tests.
+  await page.evaluate(()=>window.__TAURI__.core.invoke("terminal_dock",{action:"toggle_maximize"}));
+  await page.waitForFunction(()=>document.getElementById("dock-resize").getAttribute("aria-disabled")==="true");
+  await page.evaluate(()=>window.__TAURI__.core.invoke("terminal_dock",{action:"toggle_maximize"}));
+  await page.waitForFunction(()=>document.getElementById("dock-resize").getAttribute("aria-disabled")==="false");
   await page.locator("#dock-resize").focus();
   await page.keyboard.press("ArrowUp");
   await page.waitForFunction(()=>window.fixture.calls.some(c=>c.name==="terminal_dock"&&c.args.action==="resize"));
-  await page.getByRole("button",{name:"Terminal panelini küçült"}).click();
+  await page.evaluate(()=>window.__TAURI__.core.invoke("terminal_dock",{action:"hide"}));
   await page.waitForFunction(()=>!window.fixture.dock.visible&&window.fixture.dock.collapsed);
   await page.setViewportSize({width:840,height:32});
   const bar=page.getByRole("button",{name:"Terminal panelini geri aç"});

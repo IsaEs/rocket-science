@@ -474,14 +474,17 @@ class UtilityDock {
     constructor(callbacks) {
         this.callbacks = callbacks;
         this.active = null;
-        this.height = 300;
+        // Content only: the fixed shared toolbar is not included in this height.
+        this.height = 340;
         this.maximized = false;
+        this.parkingTerminal = false;
         this.dock = document.getElementById("utility-dock");
         this.panels = {
             output: document.getElementById("output-panel"),
             trace: document.getElementById("trace-panel"),
         };
         this.toggles = {
+            terminal: document.getElementById("desktop-terminal"),
             output: document.getElementById("output-toggle"),
             trace: document.getElementById("trace-toggle"),
         };
@@ -489,28 +492,38 @@ class UtilityDock {
         this.maximize = document.getElementById("utility-maximize");
         this.collapse = document.getElementById("utility-collapse");
         try {
-            const height = Number(localStorage.getItem("ted.utility.height"));
-            if (height >= 140 && height <= 900)
-                this.height = height;
+            const stored = localStorage.getItem("ted.utility.content-height");
+            const legacy = localStorage.getItem("ted.utility.height");
+            const height = stored !== null ? Number(stored) : legacy !== null ? Number(legacy) - 32 : 340;
+            if (height >= 100 && height <= 900)
+                this.height = Math.round(height);
         }
         catch { /* optional layout preference */ }
         for (const id of ["output", "trace"]) {
             this.toggles[id].addEventListener("click", () => this.select(this.active === id ? null : id));
         }
         this.collapse.addEventListener("click", () => this.select(null));
-        this.maximize.addEventListener("click", () => { this.maximized = !this.maximized; this.apply(); });
+        this.maximize.addEventListener("click", () => {
+            if (this.active === "terminal") {
+                this.callbacks.maximizeTerminal(!this.maximized);
+            }
+            else {
+                this.maximized = !this.maximized;
+                this.apply();
+            }
+        });
         this.handle.addEventListener("keydown", e => {
             if (e.key !== "ArrowUp" && e.key !== "ArrowDown")
                 return;
             e.preventDefault();
-            this.resize(this.height + (e.key === "ArrowUp" ? 32 : -32));
+            this.resize(this.contentHeight() + (e.key === "ArrowUp" ? 24 : -24));
             this.persist();
         });
         let pointer = null;
         this.handle.addEventListener("pointerdown", e => {
             if (e.button !== 0)
                 return;
-            pointer = { id: e.pointerId, y: e.clientY, height: this.dock.getBoundingClientRect().height };
+            pointer = { id: e.pointerId, y: e.clientY, height: this.contentHeight() };
             this.handle.setPointerCapture(e.pointerId);
         });
         this.handle.addEventListener("pointermove", e => {
@@ -527,6 +540,42 @@ class UtilityDock {
             this.handle.addEventListener(event, end);
         this.apply();
     }
+    contentHeight() { return this.dock.getBoundingClientRect().height - 32; }
+    preferredHeight() { return this.height; }
+    terminalSelected() { return this.active === "terminal"; }
+    openTerminal() {
+        if (this.active === "output")
+            this.callbacks.showOutput(false);
+        this.active = "terminal";
+        this.parkingTerminal = false;
+        this.maximized = false;
+        this.apply();
+    }
+    // The native host sends layout-only state; there is no PTY IPC on this page.
+    nativeChanged(state) {
+        if (state.visible && !state.collapsed && !state.detached) {
+            // A stale native resize notification may arrive in flight while
+            // Output/Trace is parking the terminal. Do not steal the new tab.
+            if (this.parkingTerminal)
+                return;
+            if (this.active === "output")
+                this.callbacks.showOutput(false);
+            this.active = "terminal";
+            this.maximized = state.maximized;
+            if (Number.isFinite(state.height) && state.height >= 100 && state.height <= 900 && this.height !== Math.round(state.height)) {
+                this.height = Math.round(state.height);
+                this.persist();
+            }
+        }
+        else {
+            this.parkingTerminal = false;
+            if (this.active === "terminal") {
+                this.active = null;
+                this.maximized = false;
+            }
+        }
+        this.apply();
+    }
     select(next) {
         const before = this.active;
         if (before === next)
@@ -534,8 +583,13 @@ class UtilityDock {
         if (before === "output")
             this.callbacks.showOutput(false);
         this.active = next;
-        if (next && before === null)
+        if (before === "terminal")
+            this.parkingTerminal = true;
+        if (before === "terminal" || (next && before === null))
             this.callbacks.hideTerminal();
+        // The same restored height is shared, but switching panels leaves
+        // maximized mode so the user can see which screen they are working in.
+        this.maximized = false;
         this.apply();
         if (next === "output")
             this.callbacks.showOutput(true);
@@ -544,28 +598,36 @@ class UtilityDock {
     }
     resize(height) {
         this.maximized = false;
-        this.height = Math.round(Math.max(140, Math.min(900, height)));
+        this.height = Math.round(Math.max(100, Math.min(900, height)));
         this.apply();
     }
     persist() {
         try {
-            localStorage.setItem("ted.utility.height", String(this.height));
+            localStorage.setItem("ted.utility.content-height", String(this.height));
         }
         catch { /* optional */ }
     }
     apply() {
-        this.dock.classList.toggle("utility-open", this.active !== null);
-        this.dock.classList.toggle("utility-maximized", this.active !== null && this.maximized);
+        const expanded = this.active !== null;
+        this.dock.classList.toggle("utility-open", expanded);
+        this.dock.classList.toggle("utility-terminal", this.active === "terminal");
+        this.dock.classList.toggle("utility-maximized", expanded && this.maximized);
+        document.body.classList.toggle("utility-maximized", expanded && this.maximized);
         this.dock.style.setProperty("--utility-height", this.height + "px");
-        for (const id of ["output", "trace"]) {
+        for (const id of ["terminal", "output", "trace"]) {
             const selected = this.active === id;
-            this.panels[id].hidden = !selected;
+            if (id !== "terminal")
+                this.panels[id].hidden = !selected;
             this.toggles[id].setAttribute("aria-expanded", String(selected));
             this.toggles[id].classList.toggle("active", selected);
         }
-        this.handle.hidden = this.maximize.hidden = this.collapse.hidden = this.active === null;
+        // Native Terminal has its own drag surface below the same tab strip.
+        this.handle.hidden = !expanded || this.active === "terminal" || this.maximized;
+        this.maximize.hidden = this.collapse.hidden = !expanded;
         this.maximize.setAttribute("aria-pressed", String(this.maximized));
-        this.maximize.setAttribute("aria-label", this.maximized ? "Alt paneli geri küçült" : "Alt paneli büyüt");
+        const label = this.maximized ? "Alt paneli geri küçült" : "Alt paneli büyüt";
+        this.maximize.setAttribute("aria-label", label);
+        this.maximize.title = label;
     }
 }
 // Keep only bounded issue identities, not local drafts or server payloads.
@@ -5280,12 +5342,13 @@ document.querySelectorAll("button.tab").forEach(b => b.addEventListener("click",
 const desktopTerminal = document.getElementById("desktop-terminal");
 const isDesktop = Boolean(window.__TED_DESKTOP__);
 function openNativeTerminal(url = "/__ted_terminal") {
-    utilityDock.select(null);
-    window.location.href = url;
+    utilityDock.openTerminal();
+    const height = utilityDock.preferredHeight();
+    window.location.href = url + (url.includes("?") ? "&" : "?panel=show&") + "height=" + height;
 }
 if (isDesktop) {
     desktopTerminal.hidden = false;
-    desktopTerminal.addEventListener("click", () => openNativeTerminal());
+    desktopTerminal.addEventListener("click", () => utilityDock.terminalSelected() ? utilityDock.select(null) : openNativeTerminal());
 }
 // Search cached issues and deterministic screen commands, never poll remote systems.
 function setupCommandPalette() {
@@ -5369,9 +5432,15 @@ const utilityDock = new UtilityDock({
     },
     hideTerminal: () => { if (isDesktop)
         window.location.href = "/__ted_terminal?panel=hide"; },
+    maximizeTerminal: maximized => { if (isDesktop)
+        window.location.href = "/__ted_terminal?panel=" + (maximized ? "maximize" : "restore"); },
 });
-// Re-docking the native terminal takes the utility slot without touching Trace results.
-window.addEventListener("ted:native-terminal-docked", () => utilityDock.select(null));
+// The native host reports layout only, including after same-webview re-docking.
+const nativeDockWindow = window;
+window.addEventListener("ted:native-dock-layout", () => { if (nativeDockWindow.__TED_NATIVE_DOCK__)
+    utilityDock.nativeChanged(nativeDockWindow.__TED_NATIVE_DOCK__); });
+if (isDesktop && nativeDockWindow.__TED_NATIVE_DOCK__)
+    utilityDock.nativeChanged(nativeDockWindow.__TED_NATIVE_DOCK__);
 setupCommandPalette();
 void refreshStatus();
 setInterval(() => void refreshStatus(), 60000);
