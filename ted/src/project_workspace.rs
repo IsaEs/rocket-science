@@ -20,6 +20,8 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+mod history;
+
 const MAX_FILES: usize = 20_000;
 const MAX_TREES: usize = 32;
 const MAX_LIST: usize = 4 * 1024 * 1024;
@@ -50,6 +52,35 @@ pub enum Action {
     },
     OpenEditor {
         tree: String,
+    },
+    Baselines {
+        tree: String,
+    },
+    History {
+        tree: String,
+        baseline: String,
+    },
+    HistoryCommit {
+        tree: String,
+        baseline: String,
+        base_sha: String,
+        head_sha: String,
+        commit: String,
+    },
+    HistoryDiff {
+        tree: String,
+        baseline: String,
+        base_sha: String,
+        head_sha: String,
+        path: String,
+    },
+    CommitDiff {
+        tree: String,
+        baseline: String,
+        base_sha: String,
+        head_sha: String,
+        commit: String,
+        path: String,
     },
 }
 
@@ -335,6 +366,9 @@ async fn git(path: &Path, args: &[&str], limit: usize) -> Result<Vec<u8>> {
         ])
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_LFS_SKIP_SMUDGE", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -785,6 +819,23 @@ pub async fn execute(
     profiles: Profiles,
     action: Action,
 ) -> Result<Value> {
+    execute_with_releases(
+        state_dir,
+        roots,
+        profiles,
+        action,
+        &crate::releases::ReleasesConfig::default(),
+    )
+    .await
+}
+
+pub async fn execute_with_releases(
+    state_dir: &Path,
+    roots: Vec<PathBuf>,
+    profiles: Profiles,
+    action: Action,
+    releases: &crate::releases::ReleasesConfig,
+) -> Result<Value> {
     let _save_lock = if matches!(
         &action,
         Action::Save {
@@ -828,7 +879,12 @@ pub async fn execute(
         | Action::Read { tree, .. }
         | Action::Diff { tree, .. }
         | Action::Save { tree, .. }
-        | Action::OpenEditor { tree } => tree,
+        | Action::OpenEditor { tree }
+        | Action::Baselines { tree }
+        | Action::History { tree, .. }
+        | Action::HistoryCommit { tree, .. }
+        | Action::HistoryDiff { tree, .. }
+        | Action::CommitDiff { tree, .. } => tree,
         Action::List => unreachable!(),
     };
     ensure!(
@@ -918,6 +974,11 @@ pub async fn execute(
             open_editor(&tree.tree)?;
             Ok(json!({"ok":true}))
         }
+        action @ (Action::Baselines { .. }
+        | Action::History { .. }
+        | Action::HistoryCommit { .. }
+        | Action::HistoryDiff { .. }
+        | Action::CommitDiff { .. }) => history::execute(&tree, releases, action).await,
         Action::List => unreachable!(),
     }
 }

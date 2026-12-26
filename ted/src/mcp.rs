@@ -420,6 +420,38 @@ fn project_tools() -> Vec<Value> {
             true,
         ),
         (
+            "baselines",
+            "List configured live refs matched to the exact worktree repository; no fetch.",
+            vec!["key", "tree"],
+            true,
+        ),
+        (
+            "history",
+            "Compare selected configured live reference with branch HEAD; list branch-only commits and committed file changes.",
+            vec!["key", "tree", "baseline"],
+            true,
+        ),
+        (
+            "history_commit",
+            "List regular file changes for a commit proven in the selected live-to-HEAD history; merge commits compared to first parent.",
+            vec!["key", "tree", "baseline", "base_sha", "head_sha", "commit"],
+            true,
+        ),
+        (
+            "history_diff",
+            "Read exact committed live-to-HEAD file diff, with unchanged baseline and HEAD.",
+            vec!["key", "tree", "baseline", "base_sha", "head_sha", "path"],
+            true,
+        ),
+        (
+            "commit_diff",
+            "Read one verified commit's regular file diff.",
+            vec![
+                "key", "tree", "baseline", "base_sha", "head_sha", "commit", "path",
+            ],
+            true,
+        ),
+        (
             "save",
             "Only with explicit user approval of the specific file and edit; save exact expected revision. Never commit, push, create, delete or modify a different worktree.",
             vec![
@@ -469,7 +501,14 @@ async fn call_project(
     let roots = crate::project_workspace::configured_roots(&config.agent.session_root);
     let profiles =
         crate::project_workspace::profiles(&crate::work::Store::new(state_dir), &req.key, &[])?;
-    crate::project_workspace::execute(state_dir, roots, profiles, req.action).await
+    crate::project_workspace::execute_with_releases(
+        state_dir,
+        roots,
+        profiles,
+        req.action,
+        &config.releases,
+    )
+    .await
 }
 
 fn decode_workspace(name: &str, mut args: Value) -> Result<crate::workspace::Request> {
@@ -909,7 +948,7 @@ mod tests {
     }
     #[test]
     fn tools_are_typed_and_not_overridable() {
-        assert_eq!(tools().len(), 68);
+        assert_eq!(tools().len(), 73);
         assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());
         assert!(
             decode_workspace(

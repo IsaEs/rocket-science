@@ -6,6 +6,11 @@ type ProjectInspect={tree:ProjectTree;files:string[];changes:ProjectChange[];tru
 type ProjectRead={path:string;text:string;revision:string;size:number;line_ending:string;editable:boolean;branch:string;head:string};
 type ProjectList={trees:ProjectTree[];skipped:number;configured:boolean};
 type ProjectDiff={path:string;text:string;kind:string};
+type LiveBaseline={key:string;reference:string};
+type HistoryCommit={sha:string;author:string;date:string;subject:string};
+type ProjectHistory={baseline:LiveBaseline;base_sha:string;head_sha:string;commits:HistoryCommit[];truncated:boolean;changes:ProjectChange[];ancestor:boolean};
+type CommitDetail={commit:string;parent:string|null;changes:ProjectChange[]};
+type ProjectMode="files"|"changes"|"live"|"commits";
 type ProjectBuffer={key:string;tree:string;path:string;source:ProjectRead;base:string;draft:string;busy:boolean};
 type ProjectEditorOptions={path:string;text:string;readOnly:boolean;nonce:string;onChange:(text:string)=>void;onSave:()=>void};
 type ProjectEditorHandle={destroy:()=>void;focus:()=>void};
@@ -56,7 +61,14 @@ class ProjectExplorer {
   private selected:ProjectTree|null=null;
   private inspection:ProjectInspect|null=null;
   private data:ProjectList|null=null;
-  private mode:"files"|"changes"="files";
+  private mode:ProjectMode="files";
+  private baselines:LiveBaseline[]|null=null;
+  private history:ProjectHistory|null=null;
+  private commitDetail:CommitDetail|null=null;
+  private historyBusy=false;
+  private historyError="";
+  private historyEpoch=0;
+  private readonly liveSelections=new Map<string,string>();
   private filter="";
   private activeFile="";
   private readonly buffers=new Map<string,ProjectBuffer>();
@@ -77,7 +89,7 @@ class ProjectExplorer {
     });
   }
   dispose():void{
-    this.generation++;this.editorEpoch++;
+    this.generation++;this.editorEpoch++;this.historyEpoch++;
     this.editor?.destroy();this.editor=null;this.syncEditorState=null;this.target=null;
   }
   private request<T>(action:Record<string,unknown>,key=this.key):Promise<T>{
@@ -85,7 +97,7 @@ class ProjectExplorer {
   }
   private valid(generation:number):boolean{return generation===this.generation&&Boolean(this.target?.isConnected);}
   mount(target:HTMLElement,key:string):void{
-    this.dispose();this.target=target;this.key=key;this.selected=null;this.inspection=null;this.data=null;this.activeFile="";this.filter="";
+    this.dispose();this.target=target;this.key=key;this.selected=null;this.inspection=null;this.data=null;this.activeFile="";this.filter="";this.resetHistory();
     this.header=h("div",{class:"project-header"});
     this.treePane=h("div",{class:"project-tree-pane"});
     this.editorPane=h("div",{class:"project-editor-pane"});
@@ -167,7 +179,7 @@ class ProjectExplorer {
       const wanted=this.selected?.id??this.selectedTrees.get(this.key);
       const tree=result.trees.find(t=>t.id===wanted)??(result.trees.length===1?result.trees[0]:null);
       if(tree){await this.selectTree(tree);return;}
-      this.selected=null;this.inspection=null;this.editor?.destroy();this.editor=null;this.activeFile="";
+      this.selected=null;this.inspection=null;this.editor?.destroy();this.editor=null;this.activeFile="";this.resetHistory();
       this.drawHeader();this.drawTree();this.renderEmpty();
       this.message(!result.configured?"Ayarlar → agent.session_root veya Pist workspace tanımlayın.":!result.trees.length?(result.skipped?result.skipped+" worktree bulundu, ancak Git/iş branch ilişkisi doğrulanamadı. Jira alt görevlerini ve branch'leri kontrol edin.":"Bu iş için doğrulanmış worktree yok. Pist'te iş worktree'sini hazırlayın."):"Bir worktree seçin."+(result.skipped?" Bazı kayıtlar doğrulanamadı.":""));
     }catch(e){if(this.valid(gen))this.message(String(e),true);}
@@ -175,7 +187,7 @@ class ProjectExplorer {
   private async selectTree(tree:ProjectTree):Promise<void>{
     const gen=++this.generation;
     this.editorEpoch++;this.editor?.destroy();this.editor=null;
-    this.selected=tree;this.inspection=null;this.activeFile="";this.filter="";
+    this.selected=tree;this.inspection=null;this.activeFile="";this.filter="";this.resetHistory();
     this.selectedTrees.set(this.key,tree.id);
     this.drawHeader();this.drawTree();this.drawTabs();this.renderEmpty();this.message("Dosya ve Git değişiklikleri okunuyor…");
     try{
@@ -184,6 +196,7 @@ class ProjectExplorer {
       this.selected=result.tree;this.inspection=result;
       this.drawHeader();this.drawTree();this.drawTabs();
       this.message(result.truncated?"Dosya listesi sınırlandı; aradığınız dosya görünmeyebilir.":"Git durumu yerel olarak okundu.");
+      if(this.mode==="live"||this.mode==="commits")void this.loadBaselines();
       const last=this.lastFiles.get(tree.id);
       if(last&&this.buffers.has(this.bufferId(tree.id,last)))await this.openFile(last);
     }catch(e){if(this.valid(gen))this.message(String(e),true);}
@@ -194,9 +207,18 @@ class ProjectExplorer {
     const filter=h("input",{type:"search",value:this.filter,placeholder:"Dosya ara…",ariaLabel:"Proje dosyalarında ara"});
     const files=h("button",{type:"button",class:"chip"+(this.mode==="files"?" on":""),textContent:"Explorer"});
     const changes=h("button",{type:"button",class:"chip"+(this.mode==="changes"?" on":""),textContent:"Changes ("+data.changes.length+")"});
+    const live=h("button",{type:"button",class:"chip"+(this.mode==="live"?" on":""),textContent:"Canlı fark"+(this.history?" ("+this.history.changes.length+")":"")});
+    const commits=h("button",{type:"button",class:"chip"+(this.mode==="commits"?" on":""),textContent:"Commitler"+(this.history?" ("+this.history.commits.length+(this.history.truncated?"+":"")+")":"")});
+    const toolbar=h("div",{class:"project-list-toolbar"},files,changes,live,commits);
     const content=h("div",{class:"project-file-list"});
     files.addEventListener("click",()=>{this.mode="files";this.drawTree();});
     changes.addEventListener("click",()=>{this.mode="changes";this.drawTree();});
+    live.addEventListener("click",()=>this.activateHistory("live"));
+    commits.addEventListener("click",()=>this.activateHistory("commits"));
+    if(this.mode==="live"||this.mode==="commits"){
+      this.treePane.replaceChildren(toolbar,this.historyView());
+      return;
+    }
     filter.addEventListener("input",()=>{this.filter=filter.value;drawContent();});
     const byPath=new Map(data.changes.map(c=>[c.path,c]));
     const fileButton=(path:string,full=false)=>{
@@ -236,7 +258,126 @@ class ProjectExplorer {
       }
       content.replaceChildren(...(data.files.length?drawNode(trie):[h("p",{class:"muted pad",textContent:"Git tarafından görünür dosya yok."})]));
     };
-    this.treePane.replaceChildren(h("div",{class:"project-list-toolbar"},files,changes),filter,content);drawContent();
+    this.treePane.replaceChildren(toolbar,filter,content);drawContent();
+  }
+  private resetHistory():void {
+    this.historyEpoch++;this.baselines=null;this.history=null;this.commitDetail=null;this.historyBusy=false;this.historyError="";
+  }
+  private activateHistory(mode:"live"|"commits"):void{
+    this.mode=mode;this.drawTree();
+    if(this.baselines===null&&!this.historyBusy)void this.loadBaselines();
+  }
+  private async loadBaselines():Promise<void>{
+    const tree=this.selected;if(!tree)return;
+    const gen=this.generation,epoch=++this.historyEpoch;
+    this.historyBusy=true;this.historyError="";this.drawTree();
+    try{
+      const result=await this.request<{baselines:LiveBaseline[]}>({action:"baselines",tree:tree.id},tree.profile);
+      if(!this.valid(gen)||epoch!==this.historyEpoch)return;
+      this.baselines=result.baselines;
+      this.historyBusy=false;
+      const preferred=this.liveSelections.get(tree.id);
+      const selection=result.baselines.find(b=>b.key===preferred)??(result.baselines.length===1?result.baselines[0]:null);
+      this.drawTree();
+      if(selection)await this.loadHistory(selection.key);
+    }catch(e){if(this.valid(gen)&&epoch===this.historyEpoch){this.historyError=String(e);this.historyBusy=false;this.drawTree();}}
+  }
+  private async loadHistory(baseline:string):Promise<void>{
+    const tree=this.selected;if(!tree)return;
+    const gen=this.generation,epoch=++this.historyEpoch;
+    this.history=null;this.commitDetail=null;this.historyError="";this.historyBusy=Boolean(baseline);this.editorEpoch++;
+    if(!baseline){this.liveSelections.delete(tree.id);this.drawTree();return;}
+    this.liveSelections.set(tree.id,baseline);this.drawTree();
+    try{
+      const data=await this.request<ProjectHistory>({action:"history",tree:tree.id,baseline},tree.profile);
+      if(!this.valid(gen)||epoch!==this.historyEpoch)return;
+      this.history=data;this.historyBusy=false;this.drawTree();
+    }catch(e){if(this.valid(gen)&&epoch===this.historyEpoch){this.historyError=String(e);this.historyBusy=false;this.drawTree();}}
+  }
+  private historyArgs(history:ProjectHistory):Record<string,string>{
+    return {baseline:history.baseline.key,base_sha:history.base_sha,head_sha:history.head_sha};
+  }
+  private async loadCommit(commit:string):Promise<void>{
+    const tree=this.selected,history=this.history;if(!tree||!history)return;
+    const gen=this.generation,epoch=++this.historyEpoch;
+    this.commitDetail=null;this.historyBusy=true;this.historyError="";this.editorEpoch++;this.drawTree();
+    try{
+      const result=await this.request<CommitDetail>({action:"history_commit",tree:tree.id,...this.historyArgs(history),commit},tree.profile);
+      if(!this.valid(gen)||epoch!==this.historyEpoch)return;
+      this.commitDetail=result;this.historyBusy=false;this.drawTree();
+    }catch(e){if(this.valid(gen)&&epoch===this.historyEpoch){this.historyError=String(e);this.historyBusy=false;this.drawTree();}}
+  }
+  private historyView():HTMLElement{
+    const tree=this.selected,history=this.history;
+    const container=h("div",{class:"project-history"});
+    const selector=h("select",{ariaLabel:"Canlı sürüm seç",disabled:this.historyBusy||!this.baselines?.length},
+      h("option",{value:"",textContent:"Canlı sürüm seç…"}),
+      ...(this.baselines??[]).map(b=>h("option",{value:b.key,textContent:b.key+" · "+b.reference})));
+    selector.value=tree?this.liveSelections.get(tree.id)??"":"";
+    selector.addEventListener("change",()=>void this.loadHistory(selector.value));
+    const reload=h("button",{type:"button",textContent:"⟳",ariaLabel:"Canlı farkı yenile",disabled:this.historyBusy});
+    reload.addEventListener("click",()=>{this.resetHistory();void this.loadBaselines();});
+    container.append(h("div",{class:"project-history-select"},selector,reload));
+    if(this.historyBusy)container.append(h("p",{class:"muted pad",textContent:"Yerel Git kanıtı okunuyor…"}));
+    if(this.historyError)container.append(h("p",{class:"error pad",textContent:this.historyError}));
+    if(!this.historyBusy&&this.baselines?.length===0)container.append(h("p",{class:"muted pad",textContent:"Bu repo için eşleşen canlı sürüm kaydı yok. Ayarlar → Canlı sürümler ve releases.repos eşlemesini kontrol edin."}));
+    if(!history)return container;
+    container.append(h("div",{class:"project-history-context",title:history.base_sha+" → "+history.head_sha},
+      h("code",{textContent:history.base_sha.slice(0,8)}),h("span",{textContent:"→"}),h("code",{textContent:history.head_sha.slice(0,8)})));
+    if(!history.ancestor)container.append(h("p",{class:"warn small pad",textContent:"Canlı commit branch atası değil. Fark iki commit'in içerik karşılaştırmasıdır; commitler yalnız branch tarafındandır."}));
+    const content=h("div",{class:"project-file-list"});
+    const search=h("input",{type:"search",placeholder:"Dosya veya commit ara…",ariaLabel:"Canlı fark ve commitlerde ara"});
+    const draw=()=>{
+      const q=search.value.trim().toLowerCase();
+      const fileRows=(rows:ProjectChange[],commit?:string)=>{
+        const matches=rows.filter(c=>c.path.toLowerCase().includes(q));
+        return [...matches.slice(0,500).map(c=>{
+          const button=h("button",{type:"button",class:"project-file",title:c.path,ariaLabel:(commit?"Commit farkını aç: ":"Canlı farkı aç: ")+c.path},
+            h("span",{class:"project-filename",textContent:c.path}),h("span",{class:"project-change",textContent:changeLabel(c),title:c.status}));
+          button.addEventListener("click",()=>void this.openHistoryDiff(c.path,commit));return button;
+        }),...(matches.length>500?[h("p",{class:"muted pad",textContent:"İlk 500 dosya; filtreyle daraltın."})]:[]),...(!matches.length?[h("p",{class:"muted pad",textContent:"Commit edilmiş fark yok."})]:[])];
+      };
+      if(this.mode==="live"){content.replaceChildren(...fileRows(history.changes));return;}
+      if(this.commitDetail){
+        const detail=this.commitDetail;
+        const back=h("button",{type:"button",textContent:"← Commitler",class:"ghost"});
+        back.addEventListener("click",()=>{this.commitDetail=null;this.historyEpoch++;this.editorEpoch++;this.drawTree();});
+        content.replaceChildren(h("div",{class:"project-history-select"},back,h("code",{textContent:detail.commit.slice(0,8),title:detail.commit})),
+          h("p",{class:"muted small pad",textContent:"İlk parent → commit"+(detail.parent?" · "+detail.parent.slice(0,8):" · kök commit")}),...fileRows(detail.changes,detail.commit));return;
+      }
+      const matches=history.commits.filter(c=>(c.sha+" "+c.subject+" "+c.author).toLowerCase().includes(q));
+      content.replaceChildren(...matches.map(c=>{
+        const button=h("button",{type:"button",class:"project-commit",title:c.sha,ariaLabel:"Commit aç: "+c.sha.slice(0,8)},
+          h("span",{class:"project-commit-subject",textContent:c.subject||"(mesaj yok)"}),
+          h("span",{class:"muted small",textContent:c.sha.slice(0,8)+" · "+c.author+" · "+c.date.slice(0,10)}));
+        button.addEventListener("click",()=>void this.loadCommit(c.sha));return button;
+      }),...(!matches.length?[h("p",{class:"muted pad",textContent:"Branch'e özgü commit yok."})]:[]),
+      ...(history.truncated?[h("p",{class:"muted pad",textContent:"İlk 100 commit gösteriliyor."})]:[]));
+    };
+    search.addEventListener("input",draw);container.append(search,content);draw();return container;
+  }
+  private async openHistoryDiff(path:string,commit?:string):Promise<void>{
+    const tree=this.selected,history=this.history;if(!tree||!history)return;
+    const gen=this.generation,epoch=++this.editorEpoch;
+    this.message("Commit farkı okunuyor…");
+    try{
+      const diff=await this.request<ProjectDiff>({action:commit?"commit_diff":"history_diff",tree:tree.id,...this.historyArgs(history),path,...(commit?{commit}:{})},tree.profile);
+      if(!this.valid(gen)||epoch!==this.editorEpoch||this.history!==history)return;
+      this.renderDiff(diff,commit?"Commit "+commit.slice(0,8):history.base_sha.slice(0,8)+" → "+history.head_sha.slice(0,8));
+    }catch(e){if(this.valid(gen)&&epoch===this.editorEpoch)this.message(String(e),true);}
+  }
+  private renderDiff(diff:ProjectDiff,label:string,open?:HTMLElement):void{
+    this.editor?.destroy();this.editor=null;this.syncEditorState=null;this.activeFile="";this.drawTabs();this.drawIdentity();
+    const pre=h("pre",{class:"project-diff",ariaLabel:"Git diff"});
+    const lines=diff.text.split("\n"),fragment=document.createDocumentFragment();
+    for(const line of lines.slice(0,6000)){
+      const kind=line.startsWith("+")&&!line.startsWith("+++")?" added":line.startsWith("-")&&!line.startsWith("---")?" removed":line.startsWith("@@")?" hunk":"";
+      fragment.append(h("div",{class:"project-diff-line"+kind,textContent:line||" "}));
+    }
+    pre.append(fragment);
+    if(lines.length>6000)pre.append(h("p",{class:"muted",textContent:"İlk 6000 satır gösteriliyor. Tam fark için VS Code'u açın."}));
+    this.editorPane.replaceChildren(h("div",{class:"bar project-editor-header"},h("b",{class:"mono",textContent:diff.path}),pill(label),h("span",{class:"grow"}),open??null),pre);
+    this.message("");
   }
   private bufferId(tree:string,path:string):string{return tree+"\u0000"+path;}
   private renderEmpty():void{
@@ -346,19 +487,9 @@ class ProjectExplorer {
     try{
       const diff=await this.request<ProjectDiff>({action:"diff",tree:tree.id,path},tree.profile);
       if(!this.valid(gen)||epoch!==this.editorEpoch)return;
-      this.editor?.destroy();this.editor=null;this.syncEditorState=null;this.activeFile="";this.drawTabs();this.drawIdentity();
       const open=h("button",{type:"button",textContent:"Dosyayı aç",disabled:this.inspection?.changes.some(c=>c.path===path&&c.status.includes("D"))??false});
       open.addEventListener("click",()=>void this.openFile(path));
-      // Plain text nodes, never HTML from repository data. Git diff is bounded.
-      const pre=h("pre",{class:"project-diff",ariaLabel:"Git diff"});
-      const lines=diff.text.split("\n");
-      for(const line of lines.slice(0,6000)){
-        const kind=line.startsWith("+")&&!line.startsWith("+++")?" added":line.startsWith("-")&&!line.startsWith("---")?" removed":line.startsWith("@@")?" hunk":"";
-        pre.append(h("div",{class:"project-diff-line"+kind,textContent:line||" "}));
-      }
-      if(lines.length>6000)pre.append(h("p",{class:"muted",textContent:"İlk 6000 satır gösteriliyor. Tam fark için VS Code'u açın."}));
-      this.editorPane.replaceChildren(h("div",{class:"bar project-editor-header"},h("b",{class:"mono",textContent:path}),pill(diff.kind==="untracked"?"Yeni dosya":"HEAD → çalışma ağacı"),h("span",{class:"grow"}),open),pre);
-      this.message("");
+      this.renderDiff(diff,diff.kind==="untracked"?"Yeni dosya":"HEAD → çalışma ağacı",open);
     }catch(e){if(this.valid(gen)&&epoch===this.editorEpoch)this.message(String(e),true);}
   }
 }

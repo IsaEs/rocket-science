@@ -1144,6 +1144,13 @@ class ProjectExplorer {
         this.inspection = null;
         this.data = null;
         this.mode = "files";
+        this.baselines = null;
+        this.history = null;
+        this.commitDetail = null;
+        this.historyBusy = false;
+        this.historyError = "";
+        this.historyEpoch = 0;
+        this.liveSelections = new Map();
         this.filter = "";
         this.activeFile = "";
         this.buffers = new Map();
@@ -1167,6 +1174,7 @@ class ProjectExplorer {
     dispose() {
         this.generation++;
         this.editorEpoch++;
+        this.historyEpoch++;
         this.editor?.destroy();
         this.editor = null;
         this.syncEditorState = null;
@@ -1185,6 +1193,7 @@ class ProjectExplorer {
         this.data = null;
         this.activeFile = "";
         this.filter = "";
+        this.resetHistory();
         this.header = h("div", { class: "project-header" });
         this.treePane = h("div", { class: "project-tree-pane" });
         this.editorPane = h("div", { class: "project-editor-pane" });
@@ -1297,6 +1306,7 @@ class ProjectExplorer {
             this.editor?.destroy();
             this.editor = null;
             this.activeFile = "";
+            this.resetHistory();
             this.drawHeader();
             this.drawTree();
             this.renderEmpty();
@@ -1316,6 +1326,7 @@ class ProjectExplorer {
         this.inspection = null;
         this.activeFile = "";
         this.filter = "";
+        this.resetHistory();
         this.selectedTrees.set(this.key, tree.id);
         this.drawHeader();
         this.drawTree();
@@ -1332,6 +1343,8 @@ class ProjectExplorer {
             this.drawTree();
             this.drawTabs();
             this.message(result.truncated ? "Dosya listesi sınırlandı; aradığınız dosya görünmeyebilir." : "Git durumu yerel olarak okundu.");
+            if (this.mode === "live" || this.mode === "commits")
+                void this.loadBaselines();
             const last = this.lastFiles.get(tree.id);
             if (last && this.buffers.has(this.bufferId(tree.id, last)))
                 await this.openFile(last);
@@ -1350,9 +1363,18 @@ class ProjectExplorer {
         const filter = h("input", { type: "search", value: this.filter, placeholder: "Dosya ara…", ariaLabel: "Proje dosyalarında ara" });
         const files = h("button", { type: "button", class: "chip" + (this.mode === "files" ? " on" : ""), textContent: "Explorer" });
         const changes = h("button", { type: "button", class: "chip" + (this.mode === "changes" ? " on" : ""), textContent: "Changes (" + data.changes.length + ")" });
+        const live = h("button", { type: "button", class: "chip" + (this.mode === "live" ? " on" : ""), textContent: "Canlı fark" + (this.history ? " (" + this.history.changes.length + ")" : "") });
+        const commits = h("button", { type: "button", class: "chip" + (this.mode === "commits" ? " on" : ""), textContent: "Commitler" + (this.history ? " (" + this.history.commits.length + (this.history.truncated ? "+" : "") + ")" : "") });
+        const toolbar = h("div", { class: "project-list-toolbar" }, files, changes, live, commits);
         const content = h("div", { class: "project-file-list" });
         files.addEventListener("click", () => { this.mode = "files"; this.drawTree(); });
         changes.addEventListener("click", () => { this.mode = "changes"; this.drawTree(); });
+        live.addEventListener("click", () => this.activateHistory("live"));
+        commits.addEventListener("click", () => this.activateHistory("commits"));
+        if (this.mode === "live" || this.mode === "commits") {
+            this.treePane.replaceChildren(toolbar, this.historyView());
+            return;
+        }
         filter.addEventListener("input", () => { this.filter = filter.value; drawContent(); });
         const byPath = new Map(data.changes.map(c => [c.path, c]));
         const fileButton = (path, full = false) => {
@@ -1400,8 +1422,203 @@ class ProjectExplorer {
             }
             content.replaceChildren(...(data.files.length ? drawNode(trie) : [h("p", { class: "muted pad", textContent: "Git tarafından görünür dosya yok." })]));
         };
-        this.treePane.replaceChildren(h("div", { class: "project-list-toolbar" }, files, changes), filter, content);
+        this.treePane.replaceChildren(toolbar, filter, content);
         drawContent();
+    }
+    resetHistory() {
+        this.historyEpoch++;
+        this.baselines = null;
+        this.history = null;
+        this.commitDetail = null;
+        this.historyBusy = false;
+        this.historyError = "";
+    }
+    activateHistory(mode) {
+        this.mode = mode;
+        this.drawTree();
+        if (this.baselines === null && !this.historyBusy)
+            void this.loadBaselines();
+    }
+    async loadBaselines() {
+        const tree = this.selected;
+        if (!tree)
+            return;
+        const gen = this.generation, epoch = ++this.historyEpoch;
+        this.historyBusy = true;
+        this.historyError = "";
+        this.drawTree();
+        try {
+            const result = await this.request({ action: "baselines", tree: tree.id }, tree.profile);
+            if (!this.valid(gen) || epoch !== this.historyEpoch)
+                return;
+            this.baselines = result.baselines;
+            this.historyBusy = false;
+            const preferred = this.liveSelections.get(tree.id);
+            const selection = result.baselines.find(b => b.key === preferred) ?? (result.baselines.length === 1 ? result.baselines[0] : null);
+            this.drawTree();
+            if (selection)
+                await this.loadHistory(selection.key);
+        }
+        catch (e) {
+            if (this.valid(gen) && epoch === this.historyEpoch) {
+                this.historyError = String(e);
+                this.historyBusy = false;
+                this.drawTree();
+            }
+        }
+    }
+    async loadHistory(baseline) {
+        const tree = this.selected;
+        if (!tree)
+            return;
+        const gen = this.generation, epoch = ++this.historyEpoch;
+        this.history = null;
+        this.commitDetail = null;
+        this.historyError = "";
+        this.historyBusy = Boolean(baseline);
+        this.editorEpoch++;
+        if (!baseline) {
+            this.liveSelections.delete(tree.id);
+            this.drawTree();
+            return;
+        }
+        this.liveSelections.set(tree.id, baseline);
+        this.drawTree();
+        try {
+            const data = await this.request({ action: "history", tree: tree.id, baseline }, tree.profile);
+            if (!this.valid(gen) || epoch !== this.historyEpoch)
+                return;
+            this.history = data;
+            this.historyBusy = false;
+            this.drawTree();
+        }
+        catch (e) {
+            if (this.valid(gen) && epoch === this.historyEpoch) {
+                this.historyError = String(e);
+                this.historyBusy = false;
+                this.drawTree();
+            }
+        }
+    }
+    historyArgs(history) {
+        return { baseline: history.baseline.key, base_sha: history.base_sha, head_sha: history.head_sha };
+    }
+    async loadCommit(commit) {
+        const tree = this.selected, history = this.history;
+        if (!tree || !history)
+            return;
+        const gen = this.generation, epoch = ++this.historyEpoch;
+        this.commitDetail = null;
+        this.historyBusy = true;
+        this.historyError = "";
+        this.editorEpoch++;
+        this.drawTree();
+        try {
+            const result = await this.request({ action: "history_commit", tree: tree.id, ...this.historyArgs(history), commit }, tree.profile);
+            if (!this.valid(gen) || epoch !== this.historyEpoch)
+                return;
+            this.commitDetail = result;
+            this.historyBusy = false;
+            this.drawTree();
+        }
+        catch (e) {
+            if (this.valid(gen) && epoch === this.historyEpoch) {
+                this.historyError = String(e);
+                this.historyBusy = false;
+                this.drawTree();
+            }
+        }
+    }
+    historyView() {
+        const tree = this.selected, history = this.history;
+        const container = h("div", { class: "project-history" });
+        const selector = h("select", { ariaLabel: "Canlı sürüm seç", disabled: this.historyBusy || !this.baselines?.length }, h("option", { value: "", textContent: "Canlı sürüm seç…" }), ...(this.baselines ?? []).map(b => h("option", { value: b.key, textContent: b.key + " · " + b.reference })));
+        selector.value = tree ? this.liveSelections.get(tree.id) ?? "" : "";
+        selector.addEventListener("change", () => void this.loadHistory(selector.value));
+        const reload = h("button", { type: "button", textContent: "⟳", ariaLabel: "Canlı farkı yenile", disabled: this.historyBusy });
+        reload.addEventListener("click", () => { this.resetHistory(); void this.loadBaselines(); });
+        container.append(h("div", { class: "project-history-select" }, selector, reload));
+        if (this.historyBusy)
+            container.append(h("p", { class: "muted pad", textContent: "Yerel Git kanıtı okunuyor…" }));
+        if (this.historyError)
+            container.append(h("p", { class: "error pad", textContent: this.historyError }));
+        if (!this.historyBusy && this.baselines?.length === 0)
+            container.append(h("p", { class: "muted pad", textContent: "Bu repo için eşleşen canlı sürüm kaydı yok. Ayarlar → Canlı sürümler ve releases.repos eşlemesini kontrol edin." }));
+        if (!history)
+            return container;
+        container.append(h("div", { class: "project-history-context", title: history.base_sha + " → " + history.head_sha }, h("code", { textContent: history.base_sha.slice(0, 8) }), h("span", { textContent: "→" }), h("code", { textContent: history.head_sha.slice(0, 8) })));
+        if (!history.ancestor)
+            container.append(h("p", { class: "warn small pad", textContent: "Canlı commit branch atası değil. Fark iki commit'in içerik karşılaştırmasıdır; commitler yalnız branch tarafındandır." }));
+        const content = h("div", { class: "project-file-list" });
+        const search = h("input", { type: "search", placeholder: "Dosya veya commit ara…", ariaLabel: "Canlı fark ve commitlerde ara" });
+        const draw = () => {
+            const q = search.value.trim().toLowerCase();
+            const fileRows = (rows, commit) => {
+                const matches = rows.filter(c => c.path.toLowerCase().includes(q));
+                return [...matches.slice(0, 500).map(c => {
+                        const button = h("button", { type: "button", class: "project-file", title: c.path, ariaLabel: (commit ? "Commit farkını aç: " : "Canlı farkı aç: ") + c.path }, h("span", { class: "project-filename", textContent: c.path }), h("span", { class: "project-change", textContent: changeLabel(c), title: c.status }));
+                        button.addEventListener("click", () => void this.openHistoryDiff(c.path, commit));
+                        return button;
+                    }), ...(matches.length > 500 ? [h("p", { class: "muted pad", textContent: "İlk 500 dosya; filtreyle daraltın." })] : []), ...(!matches.length ? [h("p", { class: "muted pad", textContent: "Commit edilmiş fark yok." })] : [])];
+            };
+            if (this.mode === "live") {
+                content.replaceChildren(...fileRows(history.changes));
+                return;
+            }
+            if (this.commitDetail) {
+                const detail = this.commitDetail;
+                const back = h("button", { type: "button", textContent: "← Commitler", class: "ghost" });
+                back.addEventListener("click", () => { this.commitDetail = null; this.historyEpoch++; this.editorEpoch++; this.drawTree(); });
+                content.replaceChildren(h("div", { class: "project-history-select" }, back, h("code", { textContent: detail.commit.slice(0, 8), title: detail.commit })), h("p", { class: "muted small pad", textContent: "İlk parent → commit" + (detail.parent ? " · " + detail.parent.slice(0, 8) : " · kök commit") }), ...fileRows(detail.changes, detail.commit));
+                return;
+            }
+            const matches = history.commits.filter(c => (c.sha + " " + c.subject + " " + c.author).toLowerCase().includes(q));
+            content.replaceChildren(...matches.map(c => {
+                const button = h("button", { type: "button", class: "project-commit", title: c.sha, ariaLabel: "Commit aç: " + c.sha.slice(0, 8) }, h("span", { class: "project-commit-subject", textContent: c.subject || "(mesaj yok)" }), h("span", { class: "muted small", textContent: c.sha.slice(0, 8) + " · " + c.author + " · " + c.date.slice(0, 10) }));
+                button.addEventListener("click", () => void this.loadCommit(c.sha));
+                return button;
+            }), ...(!matches.length ? [h("p", { class: "muted pad", textContent: "Branch'e özgü commit yok." })] : []), ...(history.truncated ? [h("p", { class: "muted pad", textContent: "İlk 100 commit gösteriliyor." })] : []));
+        };
+        search.addEventListener("input", draw);
+        container.append(search, content);
+        draw();
+        return container;
+    }
+    async openHistoryDiff(path, commit) {
+        const tree = this.selected, history = this.history;
+        if (!tree || !history)
+            return;
+        const gen = this.generation, epoch = ++this.editorEpoch;
+        this.message("Commit farkı okunuyor…");
+        try {
+            const diff = await this.request({ action: commit ? "commit_diff" : "history_diff", tree: tree.id, ...this.historyArgs(history), path, ...(commit ? { commit } : {}) }, tree.profile);
+            if (!this.valid(gen) || epoch !== this.editorEpoch || this.history !== history)
+                return;
+            this.renderDiff(diff, commit ? "Commit " + commit.slice(0, 8) : history.base_sha.slice(0, 8) + " → " + history.head_sha.slice(0, 8));
+        }
+        catch (e) {
+            if (this.valid(gen) && epoch === this.editorEpoch)
+                this.message(String(e), true);
+        }
+    }
+    renderDiff(diff, label, open) {
+        this.editor?.destroy();
+        this.editor = null;
+        this.syncEditorState = null;
+        this.activeFile = "";
+        this.drawTabs();
+        this.drawIdentity();
+        const pre = h("pre", { class: "project-diff", ariaLabel: "Git diff" });
+        const lines = diff.text.split("\n"), fragment = document.createDocumentFragment();
+        for (const line of lines.slice(0, 6000)) {
+            const kind = line.startsWith("+") && !line.startsWith("+++") ? " added" : line.startsWith("-") && !line.startsWith("---") ? " removed" : line.startsWith("@@") ? " hunk" : "";
+            fragment.append(h("div", { class: "project-diff-line" + kind, textContent: line || " " }));
+        }
+        pre.append(fragment);
+        if (lines.length > 6000)
+            pre.append(h("p", { class: "muted", textContent: "İlk 6000 satır gösteriliyor. Tam fark için VS Code'u açın." }));
+        this.editorPane.replaceChildren(h("div", { class: "bar project-editor-header" }, h("b", { class: "mono", textContent: diff.path }), pill(label), h("span", { class: "grow" }), open ?? null), pre);
+        this.message("");
     }
     bufferId(tree, path) { return tree + "\u0000" + path; }
     renderEmpty() {
@@ -1576,25 +1793,9 @@ class ProjectExplorer {
             const diff = await this.request({ action: "diff", tree: tree.id, path }, tree.profile);
             if (!this.valid(gen) || epoch !== this.editorEpoch)
                 return;
-            this.editor?.destroy();
-            this.editor = null;
-            this.syncEditorState = null;
-            this.activeFile = "";
-            this.drawTabs();
-            this.drawIdentity();
             const open = h("button", { type: "button", textContent: "Dosyayı aç", disabled: this.inspection?.changes.some(c => c.path === path && c.status.includes("D")) ?? false });
             open.addEventListener("click", () => void this.openFile(path));
-            // Plain text nodes, never HTML from repository data. Git diff is bounded.
-            const pre = h("pre", { class: "project-diff", ariaLabel: "Git diff" });
-            const lines = diff.text.split("\n");
-            for (const line of lines.slice(0, 6000)) {
-                const kind = line.startsWith("+") && !line.startsWith("+++") ? " added" : line.startsWith("-") && !line.startsWith("---") ? " removed" : line.startsWith("@@") ? " hunk" : "";
-                pre.append(h("div", { class: "project-diff-line" + kind, textContent: line || " " }));
-            }
-            if (lines.length > 6000)
-                pre.append(h("p", { class: "muted", textContent: "İlk 6000 satır gösteriliyor. Tam fark için VS Code'u açın." }));
-            this.editorPane.replaceChildren(h("div", { class: "bar project-editor-header" }, h("b", { class: "mono", textContent: path }), pill(diff.kind === "untracked" ? "Yeni dosya" : "HEAD → çalışma ağacı"), h("span", { class: "grow" }), open), pre);
-            this.message("");
+            this.renderDiff(diff, diff.kind === "untracked" ? "Yeni dosya" : "HEAD → çalışma ağacı", open);
         }
         catch (e) {
             if (this.valid(gen) && epoch === this.editorEpoch)
@@ -6814,7 +7015,7 @@ async function renderConfig() {
     });
     editor.addEventListener("input", () => { editFailed = false; say(editor.value === saved ? "" : "Kaydedilmemiş değişiklik var."); });
     const hint = h("p", { class: "muted small", textContent: "Yorumlar korunur. Kaydetmeden önce dosya doğrulanır; geçersizse yazılmaz. Önceki hâl config-backups/ klasörüne yedeklenir (son 10). Ctrl+S kaydeder." });
-    target.replaceChildren(h("div", { class: "bar" }, h("strong", { textContent: "ted.toml" }), modeBar, h("span", { class: "muted small", textContent: file.path }), h("span", { class: "grow" }), jump, check, save, saveRestart, reload, support), msg, claudeMcpPanel(), formIntro, formBar, addPanel, formBox, guide, editor, hint, doctorPanel());
+    target.replaceChildren(h("div", { class: "bar" }, h("strong", { textContent: "ted.toml" }), modeBar, h("span", { class: "muted small", textContent: file.path }), h("span", { class: "grow" }), jump, check, save, saveRestart, reload, support), msg, formIntro, formBar, addPanel, formBox, guide, editor, hint, claudeMcpPanel(), doctorPanel());
     const lastMode = localStorage.getItem("ted.config.mode");
     setMode(lastMode === "file" || lastMode === "guide" ? lastMode : "form");
 }
