@@ -1,7 +1,13 @@
 //! Local Explorer for an explicitly selected Jira issue. No caller-supplied
-//! absolute path, Git mutation, shell or remote operation. Every operation
+//! absolute path, Git mutation, shell or remote write. Every operation
 //! resolves a conventional PIST worktree under a configured workspace anew.
-use crate::{radar_bridge::valid_issue_key, work::Store};
+use crate::{
+    config::TedConfig,
+    issues,
+    radar_bridge::{RadarBridge, valid_issue_key},
+    read_cache::ReadCache,
+    work::Store,
+};
 use anyhow::{Context, Result, ensure};
 use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
 use cap_std::{
@@ -25,7 +31,7 @@ mod history;
 const MAX_FILES: usize = 20_000;
 const MAX_TREES: usize = 32;
 const MAX_LIST: usize = 4 * 1024 * 1024;
-const MAX_TEXT: usize = 512 * 1024;
+pub const MAX_TEXT: usize = 512 * 1024;
 const MAX_DIFF: usize = 768 * 1024;
 
 #[derive(Debug, Deserialize)]
@@ -183,6 +189,57 @@ pub fn profiles(store: &Store, key: &str, cached_children: &[String]) -> Result<
         selected: key.to_owned(),
         keys: profiles,
     })
+}
+
+/// Single project use case for the HTTP, CLI and MCP adapters. Jira's exact
+/// parent detail is the authoritative remote child list; a failed remote read
+/// does not widen the selection (the existing local parent/package mappings
+/// still work). Read operations coalesce through the caller's bounded-age
+/// cache; a confirmed save must recheck remote child evidence. The downstream
+/// project-save.lock and content revision protect the same file across processes.
+pub async fn execute_request(
+    config: &TedConfig,
+    bridge: &RadarBridge<'_>,
+    cache: &ReadCache,
+    state_dir: &Path,
+    req: Request,
+    desktop_git_lock: Option<&tokio::sync::Mutex<()>>,
+) -> Result<Value> {
+    ensure!(bounded_key(&req.key), "Geçersiz Jira anahtarı");
+    let save = matches!(&req.action, Action::Save { .. });
+    if let Action::Save { confirmed, .. } = &req.action {
+        ensure!(*confirmed, "Dosya kaydı için açık onay gerekli");
+    }
+    let detail = cache
+        .get(&format!("issue:{}", req.key), save, || async {
+            issues::detail(bridge, &req.key).await
+        })
+        .await;
+    let children = detail
+        .ok()
+        .filter(|d| d["key"].as_str() == Some(req.key.as_str()))
+        .and_then(|d| d["subtasks"].as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|row| row["key"].as_str().map(str::to_owned))
+        .collect::<Vec<_>>();
+    let session_root = config.agent.session_root.clone();
+    let state = state_dir.to_owned();
+    let key = req.key;
+    let (roots, profiles) = tokio::task::spawn_blocking(move || {
+        Ok::<_, anyhow::Error>((
+            configured_roots(&session_root),
+            profiles(&Store::new(&state), &key, &children)?,
+        ))
+    })
+    .await??;
+    // The desktop's other local Git/config operations must not wait for a
+    // Jira request. Serialize only the local, verified save after discovery.
+    let _desktop_guard = match (save, desktop_git_lock) {
+        (true, Some(lock)) => Some(lock.lock().await),
+        _ => None,
+    };
+    execute_with_releases(state_dir, roots, profiles, req.action, &config.releases).await
 }
 
 fn component_ok(piece: &str) -> bool {

@@ -1,6 +1,7 @@
 mod desktop;
 mod desktop_terminal;
 mod manual;
+mod project_cli;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -166,6 +167,19 @@ enum Command {
     Agent {
         #[command(subcommand)]
         command: AgentCommand,
+    },
+    /// Jira-linked verified Explorer worktrees, files, revisioned saves and live history (JSON).
+    Project {
+        #[arg(long)]
+        config: PathBuf,
+        /// Directory from which radar resolves its settings.
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        /// Exact selected Jira issue key.
+        #[arg(long)]
+        key: String,
+        #[command(subcommand)]
+        command: project_cli::ProjectCommand,
     },
     /// Per-story plan, work packages and agent session log.
     Work {
@@ -1125,6 +1139,31 @@ async fn run(command: Command) -> Result<()> {
     match command {
         Command::Desktop { .. } => bail!("Desktop must run on the main thread"),
         Command::Manual { topic } => print!("{}", manual::render(topic)),
+        Command::Project {
+            config,
+            cwd,
+            key,
+            command,
+        } => {
+            let (settings, state_dir) = load_config(&config)?;
+            let cache = ted::read_cache::ReadCache::new(std::time::Duration::from_secs(
+                settings.daemon.cache_seconds,
+            ));
+            let request = ted::project_workspace::Request {
+                key,
+                action: command.into_action()?,
+            };
+            let result = ted::project_workspace::execute_request(
+                &settings,
+                &RadarBridge::new(&settings.radar, &cwd),
+                &cache,
+                &state_dir,
+                request,
+                None,
+            )
+            .await?;
+            emit(&result)?;
+        }
         Command::Mcp { config, cwd } => {
             let path = match config {
                 Some(p) => p,

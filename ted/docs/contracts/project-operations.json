@@ -1,0 +1,19 @@
+{
+  "schema": "ted.operation-contract",
+  "schema_version": 1,
+  "group": "project",
+  "http_route": "POST /api/project",
+  "operations": [
+    {"id":"project.list","http_action":"list","cli":"list","mcp":"ted_project_list","effect":"read","confirmation":null},
+    {"id":"project.inspect","http_action":"inspect","cli":"inspect","mcp":"ted_project_inspect","effect":"read","confirmation":null},
+    {"id":"project.read","http_action":"read","cli":"read","mcp":"ted_project_read","effect":"read","confirmation":null},
+    {"id":"project.diff","http_action":"diff","cli":"diff","mcp":"ted_project_diff","effect":"read","confirmation":null},
+    {"id":"project.baselines","http_action":"baselines","cli":"baselines","mcp":"ted_project_baselines","effect":"read","confirmation":null},
+    {"id":"project.history","http_action":"history","cli":"history","mcp":"ted_project_history","effect":"read","confirmation":null},
+    {"id":"project.history_commit","http_action":"history_commit","cli":"history-commit","mcp":"ted_project_history_commit","effect":"read","confirmation":null},
+    {"id":"project.history_diff","http_action":"history_diff","cli":"history-diff","mcp":"ted_project_history_diff","effect":"read","confirmation":null},
+    {"id":"project.commit_diff","http_action":"commit_diff","cli":"commit-diff","mcp":"ted_project_commit_diff","effect":"read","confirmation":null},
+    {"id":"project.save","http_action":"save","cli":"save","mcp":"ted_project_save","effect":"local_write","confirmation":{"http":"confirmed","cli":"--approve","mcp":"confirmed","revision":"expected_revision"}},
+    {"id":"project.open_editor","http_action":"open_editor","cli":null,"mcp":null,"effect":"native_presentation","exception":"Launch fixed OS editor window; file read/edit and worktree data have typed operations."}
+  ]
+}

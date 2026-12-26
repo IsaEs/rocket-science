@@ -239,7 +239,28 @@ fn main() {
         return;
     }
     if key == "DEMO-12" && std::path::Path::new("project-parent").exists() {
-        println!(r#"{{"key":"DEMO-12","fields":{{"subtasks":[{{"key":"DEMO-22","fields":{{"summary":"Development"}}}}]}}}}"#);
+        let mut reads = fs::OpenOptions::new().create(true).append(true).open("project-parent-reads").unwrap();
+        writeln!(reads, "{key}").unwrap();
+        match fs::read_to_string("project-parent").unwrap_or_default().as_str() {
+            "offline" => { eprintln!("fixture: Jira unavailable"); process::exit(1); }
+            "hold" => {
+                for _ in 0..500 {
+                    if std::path::Path::new("project-parent-release").exists() { break; }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                assert!(std::path::Path::new("project-parent-release").exists(), "fixture release missing");
+                println!(r#"{{"key":"DEMO-12","fields":{{"subtasks":[{{"key":"DEMO-22"}}]}}}}"#);
+            }
+
+            "mismatch" => println!(r#"{{"key":"OTHER-12","fields":{{"subtasks":[{{"key":"DEMO-22"}}]}}}}"#),
+            "invalid" => println!(r#"{{"key":"DEMO-12","fields":{{"subtasks":[{{"key":"../DEMO-22"}}]}}}}"#),
+            "removed" => println!(r#"{{"key":"DEMO-12","fields":{{"subtasks":[]}}}}"#),
+            "too-many" => {
+                let children = (1000..1130).map(|n|format!(r#"{{"key":"DEMO-{n}"}}"#)).collect::<Vec<_>>().join(",");
+                println!(r#"{{"key":"DEMO-12","fields":{{"subtasks":[{children}]}}}}"#);
+            }
+            _ => println!(r#"{{"key":"DEMO-12","fields":{{"subtasks":[{{"key":"DEMO-22","fields":{{"summary":"Development"}}}}]}}}}"#),
+        }
         return;
     }
     match key {

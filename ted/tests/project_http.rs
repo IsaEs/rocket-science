@@ -1,7 +1,12 @@
 //! Synthetic loopback Explorer regression. No actual company repo, Jira or
 //! credentials. Exercises the authenticated dashboard entry point on Windows.
 use serde_json::{Value, json};
-use std::{path::Path, time::Duration};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::Duration,
+};
 use ted::{
     config::TedConfig,
     daemon::{self, Options},
@@ -21,6 +26,64 @@ fn git(path: &Path, args: &[&str]) {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+fn fake_radar(dir: &Path) -> PathBuf {
+    let radar = dir.join(format!("fake-radar{}", std::env::consts::EXE_SUFFIX));
+    assert!(
+        Command::new("rustc")
+            .args(["--edition=2021", "tests/fixtures/fake-radar.rs", "-o"])
+            .arg(&radar)
+            .status()
+            .unwrap()
+            .success()
+    );
+    radar
+}
+
+fn cli(cfg: &Path, cwd: &Path, key: &str, args: &[&str]) -> Result<Value, String> {
+    let p = Command::new(env!("CARGO_BIN_EXE_ted"))
+        .args(["project", "--config"])
+        .arg(cfg)
+        .arg("--cwd")
+        .arg(cwd)
+        .args(["--key", key])
+        .args(args)
+        .output()
+        .unwrap();
+    if p.status.success() {
+        Ok(serde_json::from_slice(&p.stdout).unwrap())
+    } else {
+        Err(String::from_utf8_lossy(&p.stderr).into_owned())
+    }
+}
+fn mcp(cfg: &Path, cwd: &Path, name: &str, args: Value) -> Result<Value, String> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ted"))
+        .args(["mcp", "--config"])
+        .arg(cfg)
+        .arg("--cwd")
+        .arg(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}});
+    writeln!(child.stdin.take().unwrap(), "{req}").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let result = &value["result"];
+    let body = result["content"][0]["text"].as_str().unwrap();
+    if result["isError"] == true {
+        Err(body.into())
+    } else {
+        Ok(serde_json::from_str(body).unwrap())
+    }
+}
+
 async fn http(port: u16, token: &str, origin: &str, url: &str, body: Option<Value>) -> String {
     let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
@@ -68,25 +131,28 @@ async fn project_http_verifies_scope_origin_and_revision() {
             tree.to_str().unwrap(),
         ],
     );
+    // A similar-looking but unrelated child key under the same parent folder
+    // is not evidence of a Jira relationship.
+    let unrelated = root.join(".worktrees/DEMO-12/unrelated");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            "feature/DEMO-222",
+            unrelated.to_str().unwrap(),
+        ],
+    );
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
     let state = tmp.path().join("state");
     let cfg_path = tmp.path().join("ted.toml");
-    let radar = tmp
-        .path()
-        .join(format!("fake-radar{}", std::env::consts::EXE_SUFFIX));
-    assert!(
-        std::process::Command::new("rustc")
-            .args(["--edition=2021", "tests/fixtures/fake-radar.rs", "-o"])
-            .arg(&radar)
-            .status()
-            .unwrap()
-            .success()
-    );
+    let radar = fake_radar(tmp.path());
     std::fs::write(tmp.path().join("project-parent"), "").unwrap();
     let config = format!(
-        "version=1\n[radar]\nexecutable={}\n[workflows]\ndirectory='workflows'\n[daemon]\nport={port}\nstate_dir='state'\n[worklog]\nnotify=false\nauto_send=false\nrun_at='23:59'\n[update]\nenabled=false\n[agent]\nsession_root={}\n",
+        "version=1\n[radar]\nexecutable={}\n[workflows]\ndirectory='workflows'\n[daemon]\nport={port}\nstate_dir='state'\ncache_seconds=300\n[worklog]\nnotify=false\nauto_send=false\nrun_at='23:59'\n[update]\nenabled=false\n[agent]\nsession_root={}\n",
         serde_json::to_string(&radar.to_string_lossy()).unwrap(),
         serde_json::to_string(&root.to_string_lossy()).unwrap()
     );
@@ -96,7 +162,7 @@ async fn project_http_verifies_scope_origin_and_revision() {
     let daemon = tokio::spawn(daemon::run_desktop(
         Options {
             config: TedConfig::parse(&config).unwrap(),
-            config_path: cfg_path,
+            config_path: cfg_path.clone(),
             radar_cwd: tmp.path().to_path_buf(),
             state_dir: state,
             open_browser: false,
@@ -143,7 +209,28 @@ async fn project_http_verifies_scope_origin_and_revision() {
     assert_eq!(list["trees"].as_array().unwrap().len(), 1);
     assert_eq!(list["trees"][0]["profile"], "DEMO-12");
     assert_eq!(list["trees"][0]["branch"], "feature/DEMO-22-continuation");
+    assert_eq!(
+        list,
+        cli(&cfg_path, tmp.path(), "DEMO-12", &["list"]).unwrap()
+    );
+    assert_eq!(
+        list,
+        mcp(
+            &cfg_path,
+            tmp.path(),
+            "ted_project_list",
+            json!({"key":"DEMO-12"})
+        )
+        .unwrap()
+    );
     let id = list["trees"][0]["id"].as_str().unwrap();
+    let reads = || {
+        std::fs::read_to_string(tmp.path().join("project-parent-reads"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    let before_cached_read = reads();
     let file = parse(
         http(
             port,
@@ -154,7 +241,107 @@ async fn project_http_verifies_scope_origin_and_revision() {
         )
         .await,
     );
+    assert_eq!(
+        reads(),
+        before_cached_read,
+        "HTTP list/read share fresh exact-parent cache"
+    );
+    let read_args = ["read", "--tree", id, "--path", "file.txt"];
+    assert_eq!(
+        file,
+        cli(&cfg_path, tmp.path(), "DEMO-12", &read_args).unwrap()
+    );
+    assert_eq!(
+        file,
+        mcp(
+            &cfg_path,
+            tmp.path(),
+            "ted_project_read",
+            json!({"key":"DEMO-12","tree":id,"path":"file.txt"})
+        )
+        .unwrap()
+    );
+    let content = tmp.path().join("approved.txt");
+    std::fs::write(&content, "manual\n").unwrap();
+    let requested_revision = file["revision"].as_str().unwrap();
+    let save_args = [
+        "save",
+        "--tree",
+        id,
+        "--path",
+        "file.txt",
+        "--expected-revision",
+        requested_revision,
+        "--content-file",
+        content.to_str().unwrap(),
+    ];
+    let approved_args = save_args
+        .iter()
+        .copied()
+        .chain(["--approve"])
+        .collect::<Vec<_>>();
+    let save_mcp = json!({"key":"DEMO-12","tree":id,"path":"file.txt","expected_revision":file["revision"],"content":"manual\n","confirmed":true});
     let save = json!({"key":"DEMO-12","action":"save","tree":id,"path":"file.txt","expected_revision":file["revision"],"content":"manual\n","confirmed":true});
+    let mut unconfirmed = save.clone();
+    unconfirmed["confirmed"] = json!(false);
+    assert!(cli(&cfg_path, tmp.path(), "DEMO-12", &save_args).is_err());
+    let mut unconfirmed_mcp = save_mcp.clone();
+    unconfirmed_mcp["confirmed"] = json!(false);
+    assert!(mcp(&cfg_path, tmp.path(), "ted_project_save", unconfirmed_mcp).is_err());
+    assert!(
+        http(port, token, &origin, "/api/project", Some(unconfirmed))
+            .await
+            .starts_with("HTTP/1.1 409")
+    );
+    assert!(cli(&cfg_path, tmp.path(), "../DEMO-12", &["list"]).is_err());
+    assert!(
+        mcp(
+            &cfg_path,
+            tmp.path(),
+            "ted_project_list",
+            json!({"key":"../DEMO-12"})
+        )
+        .is_err()
+    );
+    assert!(
+        http(
+            port,
+            token,
+            &origin,
+            "/api/project",
+            Some(json!({"key":"../DEMO-12","action":"list"}))
+        )
+        .await
+        .starts_with("HTTP/1.1 400")
+    );
+    for scenario in ["offline", "mismatch", "invalid", "removed", "too-many"] {
+        std::fs::write(tmp.path().join("project-parent"), scenario).unwrap();
+        assert!(
+            cli(&cfg_path, tmp.path(), "DEMO-12", &approved_args).is_err(),
+            "{scenario}"
+        );
+        assert!(
+            mcp(&cfg_path, tmp.path(), "ted_project_save", save_mcp.clone()).is_err(),
+            "{scenario}"
+        );
+        assert!(
+            http(port, token, &origin, "/api/project", Some(save.clone()))
+                .await
+                .starts_with("HTTP/1.1 409"),
+            "{scenario}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(tree.join("file.txt")).unwrap(),
+            "fixture\n",
+            "{scenario}"
+        );
+    }
+    std::fs::write(tmp.path().join("project-parent"), "").unwrap();
+    // Jira changed since the failed attempt. The normal explicit issue
+    // refresh replaces the cached (too-many-children) observation.
+    let refreshed = parse(http(port, token, &origin, "/api/issues/DEMO-12?refresh=1", None).await);
+    assert_eq!(refreshed["subtasks"][0]["key"], "DEMO-22");
+
     assert!(
         http(
             port,
@@ -177,7 +364,24 @@ async fn project_http_verifies_scope_origin_and_revision() {
         .await
         .starts_with("HTTP/1.1 409")
     );
-    let saved = parse(http(port, token, &origin, "/api/project", Some(save.clone())).await);
+    // Approved CLI is identical to the HTTP file-save use case. A second
+    // attempt through either other adapter cannot replay the old revision.
+    let saved = cli(&cfg_path, tmp.path(), "DEMO-12", &approved_args).unwrap();
+    assert!(mcp(&cfg_path, tmp.path(), "ted_project_save", save_mcp).is_err());
+    assert_eq!(
+        saved["revision"],
+        parse(
+            http(
+                port,
+                token,
+                &origin,
+                "/api/project",
+                Some(json!({"key":"DEMO-12","action":"read","tree":id,"path":"file.txt"}))
+            )
+            .await
+        )["revision"]
+    );
+
     assert_ne!(saved["revision"], file["revision"]);
     assert!(
         http(port, token, &origin, "/api/project", Some(save))
@@ -188,8 +392,34 @@ async fn project_http_verifies_scope_origin_and_revision() {
         std::fs::read_to_string(tree.join("file.txt")).unwrap(),
         "manual\n"
     );
+    // Fresh, separately approved revisions can also be written through
+    // MCP and HTTP; each adapter returns the same revisioned read response.
+    let mcp_saved = mcp(&cfg_path,tmp.path(),"ted_project_save",json!({"key":"DEMO-12","tree":id,"path":"file.txt","expected_revision":saved["revision"],"content":"manual-mcp\n","confirmed":true})).unwrap();
+    assert_eq!(
+        mcp_saved,
+        cli(&cfg_path, tmp.path(), "DEMO-12", &read_args).unwrap()
+    );
+    let http_saved = parse(http(port,token,&origin,"/api/project",Some(json!({"key":"DEMO-12","action":"save","tree":id,"path":"file.txt","expected_revision":mcp_saved["revision"],"content":"manual-http\n","confirmed":true}))).await);
+    assert_eq!(
+        http_saved,
+        mcp(
+            &cfg_path,
+            tmp.path(),
+            "ted_project_read",
+            json!({"key":"DEMO-12","tree":id,"path":"file.txt"})
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        std::fs::read_to_string(tree.join("file.txt")).unwrap(),
+        "manual-http\n"
+    );
     assert_eq!(
         std::fs::read_to_string(repo.join("file.txt")).unwrap(),
+        "fixture\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(unrelated.join("file.txt")).unwrap(),
         "fixture\n"
     );
     let _ = stop_tx.send(());
@@ -203,7 +433,7 @@ async fn project_http_verifies_scope_origin_and_revision() {
 /// The new MCP routes use the same real worktree verification and a child
 /// process only fixture LIVE_VERSIONS_FILE. No machine-wide env or Jira calls.
 #[test]
-fn project_mcp_history_uses_exact_live_ref_and_never_mutates_worktree() {
+fn project_cli_mcp_history_uses_exact_live_ref_and_never_mutates_worktree() {
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Command, Stdio};
     let tmp = tempfile::tempdir().unwrap();
@@ -250,8 +480,10 @@ fn project_mcp_history_uses_exact_live_ref_and_never_mutates_worktree() {
     )
     .unwrap();
     let cfg = tmp.path().join("ted.toml");
+    let radar = fake_radar(tmp.path());
     let config = format!(
-        "version=1\n[radar]\nexecutable='radar'\n[workflows]\ndirectory='workflows'\n[daemon]\nstate_dir='state'\n[agent]\nsession_root={}\n",
+        "version=1\n[radar]\nexecutable={}\n[workflows]\ndirectory='workflows'\n[daemon]\nstate_dir='state'\n[agent]\nsession_root={}\n",
+        serde_json::to_string(&radar.to_string_lossy()).unwrap(),
         serde_json::to_string(&root.to_string_lossy()).unwrap()
     );
     std::fs::write(&cfg, config).unwrap();
@@ -282,6 +514,23 @@ fn project_mcp_history_uses_exact_live_ref_and_never_mutates_worktree() {
         assert_eq!(value["isError"], false, "{value}");
         serde_json::from_str(value["content"][0]["text"].as_str().unwrap()).unwrap()
     };
+    let cli_history = |args: &[&str]| -> Result<Value, String> {
+        let p = Command::new(env!("CARGO_BIN_EXE_ted"))
+            .args(["project", "--config"])
+            .arg(&cfg)
+            .arg("--cwd")
+            .arg(tmp.path())
+            .args(["--key", "DEMO-12"])
+            .args(args)
+            .env("LIVE_VERSIONS_FILE", &live)
+            .output()
+            .unwrap();
+        if p.status.success() {
+            Ok(serde_json::from_slice(&p.stdout).unwrap())
+        } else {
+            Err(String::from_utf8_lossy(&p.stderr).into_owned())
+        }
+    };
     let listed = parse(call(1, "ted_project_list", json!({"key":"DEMO-12"})));
     let id = listed["trees"][0]["id"].as_str().unwrap();
     let baselines = parse(call(
@@ -290,6 +539,10 @@ fn project_mcp_history_uses_exact_live_ref_and_never_mutates_worktree() {
         json!({"key":"DEMO-12","tree":id}),
     ));
     assert_eq!(baselines["baselines"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        baselines,
+        cli_history(&["baselines", "--tree", id]).unwrap()
+    );
     let history = parse(call(
         3,
         "ted_project_history",
@@ -297,10 +550,91 @@ fn project_mcp_history_uses_exact_live_ref_and_never_mutates_worktree() {
     ));
     assert_eq!(history["commits"].as_array().unwrap().len(), 1);
     assert_eq!(history["changes"][0]["path"], "file.txt");
+    assert_eq!(
+        history,
+        cli_history(&["history", "--tree", id, "--baseline", "service"]).unwrap()
+    );
+    let base_sha = history["base_sha"].as_str().unwrap();
+    let head_sha = history["head_sha"].as_str().unwrap();
     let args = json!({"key":"DEMO-12","tree":id,"baseline":"service","base_sha":history["base_sha"],"head_sha":history["head_sha"],"path":"file.txt"});
     let diff = parse(call(4, "ted_project_history_diff", args.clone()));
     assert!(diff["text"].as_str().unwrap().contains("+committed"));
     assert!(!diff["text"].as_str().unwrap().contains("+local"));
+    assert_eq!(
+        diff,
+        cli_history(&[
+            "history-diff",
+            "--tree",
+            id,
+            "--baseline",
+            "service",
+            "--base-sha",
+            base_sha,
+            "--head-sha",
+            head_sha,
+            "--path",
+            "file.txt"
+        ])
+        .unwrap()
+    );
+    let commit_args = json!({"key":"DEMO-12","tree":id,"baseline":"service","base_sha":base_sha,"head_sha":head_sha,"commit":head_sha});
+    let commit = parse(call(7, "ted_project_history_commit", commit_args.clone()));
+    assert_eq!(
+        commit,
+        cli_history(&[
+            "history-commit",
+            "--tree",
+            id,
+            "--baseline",
+            "service",
+            "--base-sha",
+            base_sha,
+            "--head-sha",
+            head_sha,
+            "--commit",
+            head_sha
+        ])
+        .unwrap()
+    );
+    let mut commit_diff_args = commit_args;
+    commit_diff_args["path"] = json!("file.txt");
+    let commit_diff = parse(call(8, "ted_project_commit_diff", commit_diff_args));
+    assert_eq!(
+        commit_diff,
+        cli_history(&[
+            "commit-diff",
+            "--tree",
+            id,
+            "--baseline",
+            "service",
+            "--base-sha",
+            base_sha,
+            "--head-sha",
+            head_sha,
+            "--commit",
+            head_sha,
+            "--path",
+            "file.txt"
+        ])
+        .unwrap()
+    );
+    assert!(
+        cli_history(&[
+            "history-diff",
+            "--tree",
+            id,
+            "--baseline",
+            "service-other",
+            "--base-sha",
+            base_sha,
+            "--head-sha",
+            head_sha,
+            "--path",
+            "file.txt"
+        ])
+        .is_err()
+    );
+
     let mut invalid = args.clone();
     invalid["baseline"] = json!("service-other");
     assert_eq!(
@@ -317,4 +651,69 @@ fn project_mcp_history_uses_exact_live_ref_and_never_mutates_worktree() {
         std::fs::read_to_string(tree.join("file.txt")).unwrap(),
         "local\n"
     );
+}
+
+/// A slow Jira lookup must not block unrelated desktop-local Git/config operations.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_parent_lookup_does_not_hold_desktop_git_lock() {
+    use std::sync::Arc;
+    use ted::{
+        project_workspace::{Action, Request},
+        radar_bridge::RadarBridge,
+        read_cache::ReadCache,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("workspace");
+    std::fs::create_dir_all(root.join(".worktrees")).unwrap();
+    let radar = fake_radar(tmp.path());
+    std::fs::write(tmp.path().join("project-parent"), "hold").unwrap();
+    let config = TedConfig::parse(&format!(
+        "version=1\n[radar]\nexecutable={}\n[workflows]\ndirectory='workflows'\n[agent]\nsession_root={}\n",
+        serde_json::to_string(&radar.to_string_lossy()).unwrap(),
+        serde_json::to_string(&root.to_string_lossy()).unwrap(),
+    )).unwrap();
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    let save = {
+        let dir = tmp.path().to_path_buf();
+        let lock = Arc::clone(&lock);
+        tokio::spawn(async move {
+            let cache = ReadCache::new(Duration::from_secs(300));
+            let bridge = RadarBridge::new(&config.radar, &dir);
+            ted::project_workspace::execute_request(
+                &config,
+                &bridge,
+                &cache,
+                &dir.join("state"),
+                Request {
+                    key: "DEMO-12".into(),
+                    action: Action::Save {
+                        tree: "0".repeat(64),
+                        path: "fixture.txt".into(),
+                        expected_revision: "unrelated".into(),
+                        content: "approved".into(),
+                        confirmed: true,
+                    },
+                },
+                Some(&lock),
+            )
+            .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !tmp.path().join("project-parent-reads").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let guard = lock.try_lock();
+    std::fs::write(tmp.path().join("project-parent-release"), "").unwrap();
+    assert!(guard.is_ok(), "Jira lookup held unrelated desktop Git lock");
+    drop(guard);
+    let result = tokio::time::timeout(Duration::from_secs(5), save)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.is_err()); // nonexistent verified tree, no file writes.
+    assert!(!root.join("fixture.txt").exists());
 }

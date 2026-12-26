@@ -174,6 +174,12 @@ Yerel:
   ted pr evaluate --policy policy.toml --snapshot snapshot.json
   ted diff --repo ./app --base BASE_SHA --head HEAD_SHA
   ted worktree-diff --repo ./app
+  ted project --config ted.toml --key EXAMPLE-12 list
+  ted project --config ted.toml --key EXAMPLE-12 read --tree <tree-id> --path src/App.java
+  ted project --config ted.toml --key EXAMPLE-12 baselines --tree <tree-id>
+  ted project --config ted.toml --key EXAMPLE-12 history --tree <tree-id> --baseline <live-key>
+  ted project --config ted.toml --key EXAMPLE-12 save --tree <tree-id> --path src/App.java --expected-revision <revision> --content-file approved.txt --approve
+
   ted support bundle --days 3 --out support.zip --config ted.toml
 
 Okuma ve görev hazırlığı (Radar'a bağlanabilir):
