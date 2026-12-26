@@ -295,8 +295,9 @@ async fn commits(tree: &Verified, s: &Snapshot) -> Result<(Vec<Commit>, bool)> {
     .await?;
     let mut result = Vec::new();
     let fields: Vec<_> = utf8(&data)?.split_terminator('\0').collect();
-    ensure!(fields.len() % 4 == 0, "Git commit listesi geçersiz");
-    for row in fields.chunks_exact(4) {
+    let (rows, remainder) = fields.as_chunks::<4>();
+    ensure!(remainder.is_empty(), "Git commit listesi geçersiz");
+    for row in rows {
         ensure!(full_sha(row[0]), "Git commit SHA geçersiz");
         result.push(Commit {
             sha: row[0].into(),
