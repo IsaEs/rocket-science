@@ -349,3 +349,30 @@ Kurulum, Windows/macOS/Linux komutları, workflow yazımı ve sorun giderme:
 ## Hata günlüğü
 
 Başarısız komutlar ve panikler radar, ted ve pist için ortak bir klasöre yazılır: `~/.ted-tools/logs/<araç>-YYYY-MM-DD.jsonl` (`TED_TOOLS_LOG_DIR` ile değişir). Her satır bir JSON nesnesidir: `time`, `tool`, `version`, `kind`, `command`, `error` (hata zinciri). Token, parola, Authorization/Cookie değerleri ve URL içindeki kullanıcı:parola yazılmadan önce `***` ile maskelenir. 7 günden eski dosyalar silinir. Paylaşmak için `ted support bundle` hepsini tek zip yapar (ted Ayarlar ekranındaki "Destek paketi oluştur" düğmesi de aynısını yapar).
+
+### Explorer: aynı işlemler CLI ve MCP'de
+
+UI, CLI ve MCP aynı Jira anahtarı / alt görev doğrulamasını ve yerel worktree
+seçimini kullanır. Kesin Jira issue detayındaki alt görevler (ve mevcut kayıtlı
+iş paketi eşlemeleri) kapsamı belirler. Jira erişilemezse yalnız yerel anahtar /
+paket kanıtı kabul edilir. Explorer okuma çağrıları kısa süreli süreç içi cache
+kullanabilir; onaylı dosya kaydı alt görev kanıtını yeniden kontrol eder.
+Her dosya kaydı beklenen içerik revizyonu ve süreçler arası kilitle korunur.
+
+Örnekler:
+
+    ted project --config ted.toml --key EXAMPLE-12 list
+    ted project --config ted.toml --key EXAMPLE-12 read --tree <tree-id> --path src/App.java
+    ted project --config ted.toml --key EXAMPLE-12 baselines --tree <tree-id>
+    ted project --config ted.toml --key EXAMPLE-12 history --tree <tree-id> --baseline <live-key>
+    ted project --config ted.toml --key EXAMPLE-12 save --tree <tree-id> --path src/App.java --expected-revision <revision> --content-file approved.txt --approve
+
+Save yalnız kullanıcının incelediği tam dosya, metin ve revizyon için; hiçbir
+komut ref/başka repo değiştirmez, commit veya push yapmaz. Genel shell veya
+arbitrary Git passthrough yoktur. Yerel editor penceresi açmak UI sunum
+istisnasıdır. MCP karşılıkları ted_project_* araçlarıdır.
+İlk operasyon kontratı docs/contracts/project-operations.json dosyasında,
+gerçek CLI --help/MCP tools/list kontrolü project_contract testinde,
+HTTP/CLI/MCP seçimi ve dosya güvenliği project_http testinde yer alır.
+Yeni project operasyonları için manifest, typed adapter ve negatif regresyon
+testi birlikte güncellenir.

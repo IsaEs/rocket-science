@@ -1,8 +1,9 @@
 //! Local STDIO MCP adapter. UI and MCP call the exact same typed Confluence operations.
+use crate::read_cache::ReadCache;
 use crate::{config::TedConfig, confluence::ConfluenceRequest, radar_bridge::RadarBridge};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::{path::Path, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 fn tools() -> Vec<Value> {
@@ -397,7 +398,7 @@ fn project_tools() -> Vec<Value> {
     for (action, desc, fields, read_only) in [
         (
             "list",
-            "List exact local Jira-linked PIST worktrees; no scan outside configured project roots.",
+            "List exact local Jira-linked PIST worktrees using configured Jira parent detail when needed; no scan outside configured project roots or remote writes.",
             vec!["key"],
             true,
         ),
@@ -453,7 +454,7 @@ fn project_tools() -> Vec<Value> {
         ),
         (
             "save",
-            "Only with explicit user approval of the specific file and edit; save exact expected revision. Never commit, push, create, delete or modify a different worktree.",
+            "Only with explicit user approval of the specific file and edit; recheck exact Jira child evidence and save exact expected revision. Never commit, push, create, delete or modify a different worktree.",
             vec![
                 "key",
                 "tree",
@@ -476,7 +477,7 @@ fn project_tools() -> Vec<Value> {
             .collect::<serde_json::Map<_, _>>();
         tools.push(json!({"name":format!("ted_project_{action}"),"description":desc,
           "inputSchema":{"type":"object","properties":props,"required":fields,"additionalProperties":false},
-          "annotations":{"readOnlyHint":read_only,"destructiveHint":!read_only,"openWorldHint":false}}));
+          "annotations":{"readOnlyHint":read_only,"destructiveHint":!read_only,"openWorldHint":true}}));
     }
     tools
 }
@@ -484,7 +485,9 @@ async fn call_project(
     name: &str,
     mut args: Value,
     config: &TedConfig,
+    cwd: &Path,
     state_dir: &Path,
+    cache: &ReadCache,
 ) -> Result<Value> {
     if !project_tools().iter().any(|v| v["name"] == name) {
         bail!("Bilinmeyen proje aracı")
@@ -498,15 +501,12 @@ async fn call_project(
         json!(name.trim_start_matches("ted_project_")),
     );
     let req: crate::project_workspace::Request = serde_json::from_value(args)?;
-    let roots = crate::project_workspace::configured_roots(&config.agent.session_root);
-    let profiles =
-        crate::project_workspace::profiles(&crate::work::Store::new(state_dir), &req.key, &[])?;
-    crate::project_workspace::execute_with_releases(
+    crate::project_workspace::execute_request(
+        config,
+        &RadarBridge::new(&config.radar, cwd),
+        cache,
         state_dir,
-        roots,
-        profiles,
-        req.action,
-        &config.releases,
+        req,
     )
     .await
 }
@@ -543,12 +543,13 @@ fn decode(name: &str, mut args: Value) -> Result<ConfluenceRequest> {
     );
     Ok(serde_json::from_value(args)?)
 }
-async fn handle(
+async fn handle_with_cache(
     line: &str,
     config: &TedConfig,
     config_path: &Path,
     cwd: &Path,
     state_dir: &Path,
+    cache: &ReadCache,
 ) -> Option<Value> {
     let req: Value = match serde_json::from_str(line) {
         Ok(v) => v,
@@ -606,7 +607,7 @@ async fn handle(
                     return crate::mcp_compare::call(name, args, &config.compare).await;
                 }
                 if name.starts_with("ted_project_") {
-                    return call_project(name, args, config, state_dir).await;
+                    return call_project(name, args, config, cwd, state_dir, cache).await;
                 }
                 if name.starts_with("ted_workspace_") {
                     return crate::workspace::execute(
@@ -647,10 +648,13 @@ pub async fn run(
     cwd: &Path,
     state_dir: &Path,
 ) -> Result<()> {
+    let cache = ReadCache::new(Duration::from_secs(config.daemon.cache_seconds));
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut out = tokio::io::stdout();
     while let Some(line) = lines.next_line().await? {
-        if let Some(response) = handle(&line, config, config_path, cwd, state_dir).await {
+        if let Some(response) =
+            handle_with_cache(&line, config, config_path, cwd, state_dir, &cache).await
+        {
             let mut bytes = serde_json::to_vec(&response)?;
             bytes.push(b'\n');
             out.write_all(&bytes).await?;
@@ -659,6 +663,18 @@ pub async fn run(
     }
     Ok(())
 }
+#[cfg(test)]
+async fn handle(
+    line: &str,
+    config: &TedConfig,
+    config_path: &Path,
+    cwd: &Path,
+    state_dir: &Path,
+) -> Option<Value> {
+    let cache = ReadCache::new(Duration::from_secs(config.daemon.cache_seconds));
+    handle_with_cache(line, config, config_path, cwd, state_dir, &cache).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
