@@ -1,0 +1,19 @@
+{
+  "version": 2,
+  "scope": "workflow approval queue only; direct PR publishing/approval and settings are separate",
+  "operations": [
+    {"action":"list","http":"GET /api/approvals","cli":"ted approvals --config ted.toml list","mcp":"ted_approvals_list","mcp_required":[],"external_write":false},
+    {"action":"show","http":"GET /api/approvals/{id}","cli":"ted approvals --config ted.toml show ID","mcp":"ted_approvals_show","mcp_required":["id"],"external_write":false,"response":["approval","drafts","expected","blocked_reason"]},
+    {"action":"edit","http":"POST /api/approvals/{id}/edit","cli":"ted approvals --config ted.toml edit ID --expected TOKEN --patch-file patch.json","mcp":"ted_approvals_edit","mcp_required":["id","expected"],"external_write":false,"http_required":["expected"],"effect":"One exact preview edited locally. Held auto cards become manual drafts."},
+    {"action":"reject","http":"POST /api/approvals/{id}/reject","cli":"ted approvals --config ted.toml reject ID","mcp":"ted_approvals_reject","mcp_required":["id"],"external_write":false,"effect":"Cancel the identified card, even if stale or uncertain; no remote write."},
+    {"action":"approve","http":"POST /api/approvals/{id}/approve","cli":"ted approvals --config ted.toml approve ID --expected TOKEN --yes","mcp":"ted_approvals_approve","mcp_required":["id","expected","confirmed"],"http_required":["expected","confirmed"],"external_write":true,"effect":"Post only exact confirmed preview. Does not approve the PR or send a separate Jira reply draft."}
+  ],
+  "invariants": [
+    "Read the exact local preview from show; use expected, not the legacy snapshot field.",
+    "Missing, stale, unconfirmed, uncertain, invalid head, missing seal and already sent/rejected card: zero writes.",
+    "A queued Bitbucket comment requires a full matching PR head, current sealed draft contents, shared draft lock and fresh head reads.",
+    "One approval card cannot publish twice; uncertain writes are reconciled externally, then rejected/reviewed afresh.",
+    "Jira replies are always manual drafts. An edited auto-with-undo card becomes a manual draft.",
+    "Only the internal runner can send a pending auto-with-undo card using the exact unchanged due snapshot."
+  ]
+}

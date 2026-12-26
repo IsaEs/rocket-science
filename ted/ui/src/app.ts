@@ -5857,7 +5857,7 @@ function fileViewer(file: FileContent): HTMLElement {
 
 /// Outward actions prepared by workflows wait here until you send or reject them.
 interface ApprovalRow { id: string; kind: string; mode: string; status: string; run_id: string; project: string; repo: string; pr: number; head: string; summary: string; risk_level: string; suggested_action: string; jira_reply_draft?: string | null; snapshot?: string | null; send_at?: string | null; issue?: string | null; text?: string | null; drafts: number; created_at: string; error?: string | null; uncertain?: boolean }
-interface ApprovalDetail { approval: ApprovalRow; drafts: { drafts: { severity: string; path: string; line: number; text: string; published: boolean }[] } }
+interface ApprovalDetail { approval: ApprovalRow; expected: string | null; blocked_reason: string | null; drafts: { head?: string; drafts: { severity: string; path: string; line: number; text: string; published: boolean }[] } }
 async function renderApprovals(): Promise<void> {
   if(activeScreen!=='approvals')return;
   const target=view;
@@ -5867,7 +5867,7 @@ async function renderApprovals(): Promise<void> {
   const trigger = h("section", { class: "card", hidden: true });
   target.replaceChildren(
     h("div", { class: "bar" }, h("h1", { textContent: "Onaylar" }), h("span", { class: "grow" }), refresh),
-    h("p", { class: "muted", textContent: "İş akışlarının hazırladığı ama henüz göndermediği işler. Sen onaylamadan dışarıya hiçbir şey yazılmaz. Göndermeden önce metni düzenleyebilir, silebilir ya da tümünü reddedebilirsin." }),
+    h("p", { class: "muted", textContent: "Manuel kartlar açık onayını bekler. Otomatik kartlar belirtilen süre dolmadan iptal edilebilir; düzenlersen manuel olur. Göndermeden önce tam metni kontrol et." }),
     trigger, msg, list,
   );
   const risk: Record<string, string> = { low: "düşük", medium: "orta", high: "yüksek" };
@@ -5878,14 +5878,16 @@ async function renderApprovals(): Promise<void> {
     try {
       const all = await api<{ pending: number; approvals: ApprovalRow[] }>("/approvals");
       msg.textContent = all.pending ? `${all.pending} onay bekliyor.` : "Bekleyen onay yok.";
-      const details = await Promise.all(all.approvals.slice(0, 30).map((a) => api<ApprovalDetail>(`/approvals/${encodeURIComponent(a.id)}`).catch(() => ({ approval: a, drafts: { drafts: [] } }) as ApprovalDetail)));
-      list.replaceChildren(...details.map(({ approval: a, drafts }) => {
+      const details = await Promise.all(all.approvals.slice(0, 30).map((a) => api<ApprovalDetail>(`/approvals/${encodeURIComponent(a.id)}`).catch(() => ({ approval: a, expected: null, blocked_reason: "Önizleme okunamadı; tekrar yenile.", drafts: { drafts: [] } }) as ApprovalDetail)));
+      list.replaceChildren(...details.map(({ approval: a, drafts, expected, blocked_reason }) => {
         const open = a.status === "pending" || a.status === "failed";
-        const send = h("button", { type: "button", class: "primary", textContent: "Gönder", disabled: !open });
-        const held = a.status === "pending" && !!a.send_at;
+        const actionable = open && !!expected && !a.uncertain;
+        const send = h("button", { type: "button", class: "primary", textContent: "Gönder", disabled: !actionable });
+        const held = a.status === "pending" && !!a.send_at && a.snapshot?.length === 64;
+        const legacyHeld = a.status === "pending" && !!a.send_at && a.snapshot?.length !== 64;
         const reject = h("button", { type: "button", textContent: held ? "İptal et" : "Reddet", disabled: !open });
         const out = h("p", { class: "muted small", role: "status" });
-        const edit = h("button", { type: "button", textContent: "Düzenle", disabled: !open });
+        const edit = h("button", { type: "button", textContent: "Düzenle", disabled: !actionable });
         const body = h("div", { class: "approval-body" });
         const showBody = (): void => {
           body.replaceChildren(
@@ -5894,6 +5896,7 @@ async function renderApprovals(): Promise<void> {
         };
         showBody();
         edit.addEventListener("click", () => {
+          if (!actionable || !expected) return;
           const fields: { index: number; area: HTMLTextAreaElement; del: HTMLInputElement }[] = [];
           const jira = h("textarea", { rows: 5, maxLength: 20000, ariaLabel: "Jira yorumu" }) as HTMLTextAreaElement;
           jira.value = a.text ?? "";
@@ -5913,23 +5916,23 @@ async function renderApprovals(): Promise<void> {
           save.addEventListener("click", async () => {
             save.disabled = true;
             const payload = a.kind === "jira_comment"
-              ? { expected: a.snapshot ?? null, text: jira.value }
-              : { expected: a.snapshot ?? null, drafts: fields.map((f) => f.del.checked ? { index: f.index, delete: true } : { index: f.index, text: f.area.value }) };
+              ? { expected, text: jira.value }
+              : { expected, drafts: fields.map((f) => f.del.checked ? { index: f.index, delete: true } : { index: f.index, text: f.area.value }) };
             try { await api(`/approvals/${encodeURIComponent(a.id)}/edit`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) }); await draw(); }
             catch (e) { showError(out, e); save.disabled = false; }
           });
         });
         send.addEventListener("click", async () => {
+          if (!actionable || !expected) return;
           const n = drafts.drafts.filter((d) => !d.published).length;
-          const what = a.kind === "jira_comment" ? `Jira'da ${a.issue} issue'suna yorum eklenecek.` : `${n} yorum Bitbucket'ta ${a.project}/${a.repo} #${a.pr} üzerine eklenecek.`;
-          const warn = a.uncertain ? "Önceki gönderim yarıda kaldı ve bir kısmı gitmiş olabilir; önce kontrol ettiğinden emin ol. " : "";
-          if (!confirm(`${warn}${what} Devam edilsin mi?`)) return;
+          const what = a.kind === "jira_comment" ? `Jira'da ${a.issue} issue'suna yorum eklenecek.` : `${n} yorum Bitbucket'ta ${a.project}/${a.repo} #${a.pr}, commit ${a.head} üzerine eklenecek.`;
+          if (!confirm(`${what} Görünen önizleme onaylansın mı?`)) return;
           send.disabled = reject.disabled = true;
-          try { await api(`/approvals/${encodeURIComponent(a.id)}/approve`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ expected: a.snapshot ?? null }) }); await draw(); } catch (e) { showError(out, e); send.disabled = reject.disabled = false; }
+          try { await api(`/approvals/${encodeURIComponent(a.id)}/approve`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ expected, confirmed: true }) }); await draw(); } catch (e) { showError(out, e); send.disabled = !actionable; reject.disabled = !open; }
         });
         reject.addEventListener("click", async () => {
           send.disabled = reject.disabled = true;
-          try { await api(`/approvals/${encodeURIComponent(a.id)}/reject`, { method: "POST" }); await draw(); } catch (e) { showError(out, e); send.disabled = reject.disabled = false; }
+          try { await api(`/approvals/${encodeURIComponent(a.id)}/reject`, { method: "POST" }); await draw(); } catch (e) { showError(out, e); send.disabled = !actionable; reject.disabled = !open; }
         });
         return h("section", { class: "card" },
           h("div", { class: "bar" },
@@ -5938,6 +5941,10 @@ async function renderApprovals(): Promise<void> {
             pill(`risk: ${risk[a.risk_level] ?? a.risk_level}`), pill(`öneri: ${action[a.suggested_action] ?? a.suggested_action}`),
             h("span", { class: "grow" }), ...(open ? [edit, send, reject] : [])),
           h("p", { textContent: a.summary }),
+          ...(a.kind === "bitbucket_review" ? [h("p", { class:"muted small", title:a.head, textContent:`Commit: ${a.head || "doğrulanamadı"}` })] : []),
+          ...(expected ? [h("p", { class:"muted small", title:expected, textContent:`Önizleme: ${expected.slice(0,12)}…` })] : []),
+          ...(open && blocked_reason ? [h("p", { class:"warn", textContent:blocked_reason })] : []),
+          ...(legacyHeld ? [h("p", { class:"warn", textContent:"Eski otomatik kart; yalnız açıkça onaylanan geçerli önizlemeyle gönderilir." })] : []),
           ...(held ? [h("p", { class: "warn", textContent: `Otomatik gönderilecek: ${new Date(a.send_at!).toLocaleTimeString("tr-TR", { hour: "2-digit", minute: "2-digit" })}. Göndermek istemiyorsan önce İptal et.` })] : []),
           ...(a.error ? [h("p", { class: "error", textContent: a.error })] : []),
           body,

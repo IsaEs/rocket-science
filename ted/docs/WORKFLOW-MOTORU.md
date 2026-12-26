@@ -138,8 +138,43 @@ start_agent = false  # true: [agent] command bekleyen ajan adımı için başlat
   agent/enqueue_approval içeren akışlar kayıtlı run olarak çalışır
   (`<state_dir>/runs/<id>/`), ajan bekleyince durur.
 - `ted workflow resume <run> <dosya> --config ted.toml`: result.json yazıldıktan sonra devam.
-- `ted approvals list|show|approve --yes|reject`; daemon: `GET /api/approvals`,
-  `POST /api/approvals/{id}/approve|reject`, `GET /api/workflow-runs`.
+- Onay kuyruğu (UI/CLI/MCP sözleşmesi: [approval-queue-contract.json](approval-queue-contract.json)).
+  Daemon: `GET /api/approvals`, `GET /api/approvals/{id}`,
+  `POST /api/approvals/{id}/edit|approve|reject`, `GET /api/workflow-runs`.
+  CLI örneği (aynı config ve çalışma diziniyle):
+
+  ```powershell
+  ted approvals --config ted.toml --cwd . list
+  ted approvals --config ted.toml --cwd . show APPROVAL_ID
+  # show'daki expected değerini tam olarak kopyala; approval.snapshot alanı değil.
+  # İsteğe bağlı yerel edit: patch.json = {"drafts":[{"index":0,"text":"Yeni yorum"}]}
+  # Jira için patch.json = {"text":"Yeni Jira yorumu"}
+  ted approvals --config ted.toml --cwd . edit APPROVAL_ID --expected TOKEN_FROM_SHOW --patch-file patch.json
+  ted approvals --config ted.toml --cwd . show APPROVAL_ID
+  # Yeniden gösterilen metni/head'i kontrol edip açıkça onayladıktan sonra:
+  ted approvals --config ted.toml --cwd . approve APPROVAL_ID --expected NEW_TOKEN --yes
+  ted approvals --config ted.toml --cwd . reject APPROVAL_ID
+  ```
+
+  MCP: `ted_approvals_list`, `ted_approvals_show(id)`,
+  `ted_approvals_edit(id, expected, text/drafts)`, `ted_approvals_reject(id)`,
+  `ted_approvals_approve(id, expected, confirmed)`. Gönderim için
+  `confirmed=true` ve **show** çıktısındaki `expected` zorunludur.
+  HTTP approve gövdesi de `{"expected":"...","confirmed":true}` olmalıdır.
+  Eksik/eski token veya onay gönderim yapmaz. `expected=null` olduğunda
+  `blocked_reason` oku; kartı gönderme/düzenleme, gerekirse reddet.
+  `--yes`/`confirmed` çağıranın beyanıdır, gerçek insan onayının kriptografik
+  kanıtı değildir. Ajan, exact preview'u kişiye gösterip açık onayını almalıdır.
+  Her PR yorumu başarılı Radar cevabı sonrası atomik published kaydı ve ayrı
+  kart receipt'i ile işaretlenir. Sonraki head/read hatası önceki doğrulanmış
+  yorumları belirsiz yapmaz; kısmi kart tekrar gönderilemez.
+  Radar subprocess hatası typed, doğrulanmış "yazı gerçekleşmedi" kanıtı
+  taşımadığından stderr'deki HTTP 4xx dahil yazı hataları belirsiz kabul edilir.
+  Uzak Jira/Bitbucket'ı kontrol edip kartı reddet; otomatik yeniden gönderim yok.
+  Bitbucket yorum uç noktası exact head için koşullu yazı desteklemediğinden
+  son head kontrolü ile yorum arasında kalan uzak yarış tamamen giderilemez.
+  Workflow enqueue kısa lokal kilit çakışmasında en fazla 2 saniye bekler,
+  kilit açılmazsa açık hata verir; bekleme sırasında diğer kilidi tutmaz.
 - Agent adımı `<state_dir>/runs/<id>/steps/<adım>.d/{input.json,TASK.md,result.json}`
   kullanır; geçersiz sonuç `result.rejected.json` + `REJECTED.txt` olarak ayrılır.
 
@@ -182,17 +217,29 @@ Eklendi (üçüncü tur):
   workflow'lar için düğme + girdi JSON'u (`GET /api/workflow/triggers`,
   `POST /api/workflow/trigger`).
 - Gönderim radar'a ulaşamazsa (ör. PR diff okunamadı) onay kartı **Hata** olarak kalır ve
-  hata metni kartta görünür; yeniden düzenlenip gönderilebilir.
+  hata metni kartta görünür. Sadece dışarıya yazmaya hiç başlanmadığı kesin
+  ise ve yeniden okunan önizleme hâlâ geçerliyse yeni açık onayla gönderilebilir.
 
 Güvenlik düzeltmeleri (review sonrası):
-- Her onay kartı gönderilecek şeyin parmak izini (`snapshot`: PR head'i + gönderilmemiş
-  taslaklar, ya da issue + metin) saklar. Gönderim yalnız o parmak izi hâlâ aynıysa olur;
+- Her onay kartı gönderilecek şeyin parmak izini saklar (v2: kart kimliği,
+  hedef, PR head'i, sıralı taslaklar ve yayın durumları, ya da Jira issue + metin
+  ve gönderim modu). CLI/UI/MCP aynı `show` önizlemesini ve 64 haneli
+  `expected` parmak izini kullanır. Gönderim yalnız o parmak izi hâlâ aynıysa olur;
   taslaklar başka yerden değiştiyse ya da kullanıcının gördüğü parmak izi eskiyse **hiçbir
-  şey yazılmaz**. Düzenleme yeni parmak izi üretir.
+  şey yazılmaz**. Düzenleme yeni parmak izi üretir; otomatik bekleyen kart
+  düzenlenince `draft` olur ve yeniden açık onay ister. Eski 32 haneli,
+  geçerli mühürlü kartlar yalnız manuel yeni preview ile kullanılabilir; artık
+  otomatik gönderilmez. Mühürsüz ya da dışarıdan değiştirilmiş kart reddedilip
+  yeni inceleme hazırlanmalıdır.
 - Gönderim önce kartı kalıcı olarak `sending` durumuna alır (tek seferde bir gönderim /
   düzenleme / reddetme). Gönderirken PR'ın güncel commit'i kartın head'inden farklıysa
-  `Hata` olur, hiçbir yorum yazılmaz. Belirsiz bir ağ hatasında kendiliğinden yeniden
-  deneme yoktur; `Hata` kartını insan yeniden gönderir (gönderilmiş yorumlar tekrar gitmez).
+  `Hata` olur, başka yorum yazılmaz. Her yorumdan önce yeni head denetimi
+  yapılır; Bitbucket yorum endpoint'i atomik head precondition sunmadığı için
+  remote head'in kontrol ile yazma arasındaki değişimi tamamen engellenemez.
+  Belirsiz write/network/timeout sonucunda **hiçbir yüzey bu kartı yeniden göndermez**.
+  İlk hatada kalan yorumlar durur. Bitbucket/Jira'da uzlaşma yap, kartı reddet
+  ve yalnız gerçekten eksik kalanlar için yeni inceleme/yorum taslağı hazırla.
+  Başka yerden değiştirilmiş taslaklar eski kartla yeniden mühürlenemez.
 - Bir run'ın birden fazla kartı varsa run ancak hepsi bitince `Done` (en az biri gitti) ya da
   `Skipped` (hepsi reddedildi) olur.
 - "Elle başlat" seçilen workflow'u adıyla gönderir; yalnız o çalışır. pist/olay tetiklerinde

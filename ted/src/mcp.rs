@@ -146,6 +146,7 @@ fn tools() -> Vec<Value> {
         &["id", "preview_sha256", "confirmed"],
         false,
     );
+    entries.extend(crate::mcp_approvals::tools());
     entries.extend(crate::mcp_compare::tools());
     entries.extend(crate::mcp_pr::tools());
     entries.extend(workspace_tools());
@@ -574,6 +575,9 @@ async fn handle_with_cache(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             let result = async {
+                if name.starts_with("ted_approvals_") {
+                    return crate::mcp_approvals::call(name, args, config, cwd, state_dir).await;
+                }
                 if name.starts_with("ted_review_session_") {
                     return review_session_call(name, args, state_dir);
                 }
@@ -965,7 +969,7 @@ mod tests {
     }
     #[test]
     fn tools_are_typed_and_not_overridable() {
-        assert_eq!(tools().len(), 73);
+        assert_eq!(tools().len(), 78);
         assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());
         assert!(
             decode_workspace(

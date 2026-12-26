@@ -2304,12 +2304,7 @@ async fn approvals_list(State(app): State<Arc<App>>) -> Response {
 }
 
 async fn approval_show(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
-    let result = (|| {
-        let store = crate::approvals::Store::new(&app.state_dir);
-        let approval = store.load(&id)?;
-        let drafts = store.drafts_for(&approval)?;
-        Ok::<_, anyhow::Error>(json!({ "approval": approval, "drafts": drafts }))
-    })();
+    let result = crate::approvals::Store::new(&app.state_dir).show(&id);
     match result {
         Ok(v) => Json(v).into_response(),
         Err(err) => error(StatusCode::NOT_FOUND, &format!("{err:#}")),
@@ -2320,15 +2315,11 @@ async fn approval_show(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>
 async fn approval_approve(
     State(app): State<Arc<App>>,
     UrlPath(id): UrlPath<String>,
-    body: Option<Json<ApproveBody>>,
+    Json(body): Json<crate::approvals::Approve>,
 ) -> Response {
     let _guard = app.gate_lock.lock().await;
     let store = crate::approvals::Store::new(&app.state_dir);
-    let expected = body.and_then(|Json(b)| b.expected);
-    match store
-        .approve_checked(&app.bridge(), &id, expected.as_deref())
-        .await
-    {
+    match store.approve(&app.bridge(), &id, &body).await {
         Ok(a) => {
             app.cache
                 .invalidate(&format!("prs:{}/{}/{}", a.project, a.repo, a.pr));
@@ -2336,13 +2327,6 @@ async fn approval_approve(
         }
         Err(err) => failure(err),
     }
-}
-
-#[derive(Deserialize)]
-struct ApproveBody {
-    /// The fingerprint the person saw (`snapshot` of the approval).
-    #[serde(default)]
-    expected: Option<String>,
 }
 
 async fn approval_edit(

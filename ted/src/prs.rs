@@ -682,12 +682,10 @@ impl DraftStore {
     }
 
     pub fn save(&self, project: &str, repo: &str, id: u64, drafts: &Drafts) -> Result<()> {
-        std::fs::create_dir_all(&self.dir)?;
-        std::fs::write(
-            self.path(project, repo, id)?,
-            serde_json::to_vec_pretty(drafts)?,
-        )?;
-        Ok(())
+        crate::review_task::write_atomic(
+            &self.path(project, repo, id)?,
+            &serde_json::to_vec_pretty(drafts)?,
+        )
     }
 }
 

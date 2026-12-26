@@ -1026,9 +1026,20 @@ enum ApprovalsCommand {
     List,
     /// One approval with its drafts (JSON).
     Show { id: String },
-    /// Send what the approval holds (PR comments). Visible to others, so `--yes` is required.
+    /// Edit local approval content, using the exact expected token from show. No remote writes.
+    Edit {
+        id: String,
+        #[arg(long)]
+        expected: String,
+        /// JSON file with text (Jira) or drafts (PR index/text/delete), never an expected token.
+        #[arg(long)]
+        patch_file: PathBuf,
+    },
+    /// Send the reviewed preview (visible to others). Requires its exact expected token and --yes.
     Approve {
         id: String,
+        #[arg(long)]
+        expected: String,
         #[arg(long)]
         yes: bool,
     },
@@ -2228,17 +2239,38 @@ async fn run(command: Command) -> Result<()> {
             let store = ted::approvals::Store::new(&state_dir);
             match command {
                 ApprovalsCommand::List => emit(&store.summary()?)?,
-                ApprovalsCommand::Show { id } => {
-                    let approval = store.load(&id)?;
-                    let drafts = store.drafts_for(&approval)?;
-                    emit(&serde_json::json!({ "approval": approval, "drafts": drafts }))?;
-                }
-                ApprovalsCommand::Approve { id, yes } => {
-                    if !yes {
-                        bail!("Approving posts comments visible to others; add --yes");
+                ApprovalsCommand::Show { id } => emit(&serde_json::to_value(store.show(&id)?)?)?,
+                ApprovalsCommand::Edit {
+                    id,
+                    expected,
+                    patch_file,
+                } => {
+                    #[derive(serde::Deserialize)]
+                    #[serde(deny_unknown_fields)]
+                    struct Patch {
+                        #[serde(default)]
+                        text: Option<String>,
+                        #[serde(default)]
+                        drafts: Vec<ted::approvals::DraftEdit>,
                     }
+                    let patch: Patch =
+                        serde_json::from_str(&std::fs::read_to_string(&patch_file)?)?;
+                    let edit = ted::approvals::Edit {
+                        expected,
+                        text: patch.text,
+                        drafts: patch.drafts,
+                    };
+                    emit(&serde_json::to_value(store.edit(&id, &edit)?)?)?;
+                }
+                ApprovalsCommand::Approve { id, expected, yes } => {
                     let bridge = RadarBridge::new(&settings.radar, &cwd);
-                    emit(&serde_json::to_value(store.approve(&bridge, &id).await?)?)?;
+                    let request = ted::approvals::Approve {
+                        expected,
+                        confirmed: yes,
+                    };
+                    emit(&serde_json::to_value(
+                        store.approve(&bridge, &id, &request).await?,
+                    )?)?;
                 }
                 ApprovalsCommand::Reject { id } => {
                     emit(&serde_json::to_value(store.reject(&id)?)?)?

@@ -29,6 +29,7 @@ pub async fn publish_drafts(
         project,
         repo,
         id,
+        None,
         |drafts| {
             if let Some(bad) = indexes.iter().find(|i| **i >= drafts.drafts.len()) {
                 bail!("Taslak {bad} yok (toplam {})", drafts.drafts.len());
@@ -40,19 +41,26 @@ pub async fn publish_drafts(
     .await
 }
 
-/// The one way drafts are posted. It holds the PR's draft lock for the whole publish, so
-/// the PR screen, the CLI, MCP and an approval never post the same draft twice. `select`
-/// sees the drafts as they are under the lock and returns what to post (or refuses);
-/// `before_post` runs before each post. Each posted draft is saved as published right
-/// after its own post, so a crash part-way never posts again what already went out.
+/// Progress records the attempted comment before the write, and confirmation
+/// only after the corresponding published flag was atomically persisted.
+/// A crash before that receipt remains uncertain; never retry an uncertain write.
+pub enum PublishProgress<'a> {
+    Before(&'a prs::Draft),
+    Confirmed { remaining: usize },
+}
+
+/// The one way drafts are posted. Holds the PR draft lock across selection and
+/// publishing. `select` sees the locked drafts and decides what to post.
+#[allow(clippy::too_many_arguments)]
 pub async fn publish_drafts_checked(
     bridge: &RadarBridge<'_>,
     state_dir: &Path,
     project: &str,
     repo: &str,
     id: u64,
+    expected_head: Option<&str>,
     select: impl FnOnce(&prs::Drafts) -> Result<Vec<usize>>,
-    mut before_post: impl FnMut(&prs::Draft) -> Result<()>,
+    mut progress: impl FnMut(PublishProgress<'_>) -> Result<()>,
 ) -> Result<Value> {
     let store = DraftStore::new(state_dir);
     let _lock = store
@@ -60,6 +68,13 @@ pub async fn publish_drafts_checked(
         .ok_or_else(|| anyhow::anyhow!(prs::DRAFTS_BUSY))?;
     let mut drafts = store.load(project, repo, id)?;
     let indexes = select(&drafts)?;
+    if indexes.is_empty() && expected_head.is_some() {
+        // Exact sealed empty queue review has no outward side effect at all.
+        return Ok(json!({"drafts":drafts,"errors":[]}));
+    }
+    if let Some(head) = expected_head {
+        check_review_head(bridge, project, repo, id, head).await?;
+    }
     let files = prs::diff(bridge, project, repo, id).await?;
     let before = drafts.clone();
     let mut errors = Vec::new();
@@ -70,12 +85,62 @@ pub async fn publish_drafts_checked(
         if draft.published {
             continue;
         }
-        before_post(draft)?;
-        errors.extend(prs::publish(bridge, project, repo, id, &mut drafts, &[i], &files).await?);
+        // Queue sends revalidate the exact head after diff and before every
+        // comment. Bitbucket has no conditional head precondition on this
+        // comment endpoint, so this narrows but cannot eliminate remote races.
+        if let Some(head) = expected_head {
+            check_review_head(bridge, project, repo, id, head).await?;
+        }
+        progress(PublishProgress::Before(draft))?;
+        let found = prs::publish(bridge, project, repo, id, &mut drafts, &[i], &files).await?;
+        let failed = !found.is_empty();
+        errors.extend(found);
+        // First the durable draft receipt; only then clear the attempted
+        // approval marker. If either save fails, uncertainty is kept.
         store.save(project, repo, id, &drafts)?;
+        if !failed && drafts.drafts[i].published {
+            progress(PublishProgress::Confirmed {
+                remaining: drafts.drafts.iter().filter(|d| !d.published).count(),
+            })?;
+        }
+        // An approval queue write failure may mean "sent, response lost".
+        // Stop rather than continue with additional comments. The direct PR
+        // publish surface retains its existing behavior.
+        if failed && expected_head.is_some() {
+            break;
+        }
     }
     store.save_published(project, repo, id, &before, &drafts)?;
     Ok(json!({"drafts": drafts, "errors": errors}))
+}
+
+async fn check_review_head(
+    bridge: &RadarBridge<'_>,
+    project: &str,
+    repo: &str,
+    id: u64,
+    head: &str,
+) -> Result<()> {
+    use anyhow::Context;
+    let pr = bridge
+        .read(crate::radar_bridge::ReadRequest::BitbucketPr {
+            project,
+            repo,
+            pr: id,
+        })
+        .await
+        .context("Cannot read the PR to check its latest commit")?;
+    let live = pr["pull_request"]["fromRef"]["latestCommit"]
+        .as_str()
+        .unwrap_or_default();
+    if live != head {
+        bail!(
+            "The PR has a new commit ({}); these drafts were written for {}. No further comments were sent. Reject this card and review the new commit.",
+            live.get(..8).unwrap_or(live),
+            head.get(..8).unwrap_or(head)
+        );
+    }
+    Ok(())
 }
 
 /// Approves the PR as the configured user and records the manual provenance like the screen.

@@ -124,6 +124,26 @@ fn main() {
         println!(r#"{{"project":"sample","quality_gate":{{"status":"OK"}},"measures":[]}}"#);
         return;
     }
+    if args.iter().any(|arg| arg == "comment-pr")
+        || (args.iter().any(|arg| arg == "jira") && args.iter().any(|arg| arg == "comment")) {
+        use std::io::Write;
+        let mut audit = fs::OpenOptions::new().create(true).append(true).open("approval-writes").unwrap();
+        writeln!(audit, "{}", args.join(" ")).unwrap();
+        if std::path::Path::new("approval-write-fail").exists() {
+            eprintln!("synthetic remote may have accepted comment before response was lost");
+            process::exit(1);
+        }
+        if std::path::Path::new("approval-write-reject").exists() {
+            // Radar exposes only stderr/exit status, not authenticated typed
+            // evidence of no side effect. A caller must not infer certainty.
+            eprintln!("Bitbucket HTTP 403 Forbidden");
+            process::exit(1);
+        }
+        if args.iter().any(|arg| arg == "jira") {
+            println!(r#"{{"id":"fixture-jira-comment"}}"#);
+            return;
+        }
+    }
     if args.iter().any(|arg| arg == "comment-pr" || arg == "review-status") {
         if args.iter().any(|arg| arg == "review-status") && args.windows(2).any(|p| p == ["--status","APPROVED"]) {
             fs::write("review-approved", "yes").unwrap();
@@ -134,7 +154,24 @@ fn main() {
     }
     if args.iter().any(|arg| arg == "view-pr") && args.windows(2).any(|p| p == ["--repo", "coupon-svc"]) {
         let reviewers = fixture_reviewers(42);
-        println!(r#"{{"pull_request":{{"id":42,"state":"OPEN","title":"DEMO-1 add coupon","description":"Adds coupon limit","fromRef":{{"displayId":"feature/DEMO-1-coupon","latestCommit":"0123456789abcdef0123456789abcdef01234567"}},"toRef":{{"displayId":"release/r1","latestCommit":"1111111111111111111111111111111111111111","repository":{{"slug":"coupon-svc","project":{{"key":"DEMO"}}}}}},"reviewers":{reviewers}}},"changes":[{{"type":"MODIFY","path":{{"toString":"src/main/resources/application.yml"}}}}]}}"#);
+        let mut head = "0123456789abcdef0123456789abcdef01234567";
+        if let Ok(limit) = fs::read_to_string("approval-preflight-after-writes") {
+            let count = fs::read_to_string("approval-writes").unwrap_or_default().lines().count();
+            let (limit, mode) = limit.trim().split_once(':').unwrap();
+            if count >= limit.parse::<usize>().unwrap() {
+                if mode == "read" {
+                    eprintln!("synthetic head read failed");
+                    process::exit(1);
+                }
+                head = "cccccccccccccccccccccccccccccccccccccccc";
+            }
+        }
+        if std::path::Path::new("approval-head-after-first").exists() {
+            if std::path::Path::new("approval-head-probed").exists() {
+                head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+            } else { fs::write("approval-head-probed", "yes").unwrap(); }
+        }
+        println!(r#"{{"pull_request":{{"id":42,"state":"OPEN","title":"DEMO-1 add coupon","description":"Adds coupon limit","fromRef":{{"displayId":"feature/DEMO-1-coupon","latestCommit":"{head}"}},"toRef":{{"displayId":"release/r1","latestCommit":"1111111111111111111111111111111111111111","repository":{{"slug":"coupon-svc","project":{{"key":"DEMO"}}}}}},"reviewers":{reviewers}}},"changes":[{{"type":"MODIFY","path":{{"toString":"src/main/resources/application.yml"}}}}]}}"#);
         return;
     }
     if args.iter().any(|arg| arg == "diff") && args.windows(2).any(|p| p == ["--repo", "coupon-svc"]) {

@@ -664,6 +664,11 @@ impl Store {
                 })
                 .collect(),
         };
+        // A review result is another PR draft writer. Respect the approval
+        // queue's shared draft lock and never overwrite an in-flight publish.
+        let _drafts_lock = drafts
+            .try_lock(&state.project, &state.repo, state.pr)?
+            .ok_or_else(|| anyhow::anyhow!(crate::prs::DRAFTS_BUSY))?;
         drafts.save(&state.project, &state.repo, state.pr, &saved)?;
         // Keep the agent's own wording: the screen overwrites drafts when they are edited.
         if let Some(state_dir) = self.root.parent()
