@@ -20,11 +20,56 @@ function updateCollapsedCount(){
   const count=[...tabs.values()].filter(t=>!t.exited).length;
   $("collapsed-count").textContent=count+" çalışan oturum";
 }
+// Split view: two sessions side by side with an adjustable divider, the same
+// behaviour as the dashboard's dock panels (drag, arrows, double click resets).
+let split=false, shown=[], ratio=0.5;
+try{const saved=Number(localStorage.getItem("ted.split.terminal.ratio"));if(saved>=0.2&&saved<=0.8)ratio=saved;}catch{/* optional */}
+function visibleIds(){return split&&shown.length===2?shown:(active?[active]:[]);}
 function fitActive(focus=false){
-  const t=tabs.get(active);
-  if(!collapsed&&window.innerHeight>32&&t?.pane.clientHeight>0){
-    t.fit.fit();if(focus)t.term.focus();
+  if(collapsed||window.innerHeight<=32)return;
+  for(const id of visibleIds()){
+    const t=tabs.get(id);
+    if(t?.pane.clientHeight>0){t.fit.fit();if(focus&&id===active)t.term.focus();}
   }
+}
+function layoutPanes(){
+  const handle=$("split-handle");
+  for(const [key,t] of tabs){
+    const slot=split&&shown.length===2?shown.indexOf(key):-1;
+    t.pane.hidden=!visibleIds().includes(key);
+    t.pane.style.left=t.pane.style.right="";
+    t.pane.classList.toggle("focused",split&&key===active);
+    if(slot===0)t.pane.style.right=`calc(10px + (100% - 20px) * ${1-ratio} + 3px)`;
+    if(slot===1)t.pane.style.left=`calc(10px + (100% - 20px) * ${ratio} + 3px)`;
+  }
+  handle.hidden=!(split&&shown.length===2);
+  handle.style.left=`calc(10px + (100% - 20px) * ${ratio} - 3px)`;
+  handle.setAttribute("aria-valuenow",String(Math.round(ratio*100)));
+  $("split").setAttribute("aria-pressed",String(split));
+  $("split").textContent=split?"▥ Bölmeyi kapat":"▥ Böl";
+  requestAnimationFrame(()=>{fitActive();for(const id of visibleIds()){const t=tabs.get(id);if(t)resize(t);}});
+}
+function setSplit(on){
+  if(on){
+    const other=[...tabs.keys()].find(k=>k!==active);
+    if(!active||!other){message("Bölmek için ikinci bir terminal oturumu gerekir.");return;}
+    shown=[active,other];split=true;
+  }else{split=false;shown=[];}
+  layoutPanes();
+}
+$("split").addEventListener("click",()=>setSplit(!split));
+{
+  const handle=$("split-handle");let drag=null;
+  const set=v=>{ratio=Math.max(0.2,Math.min(0.8,v));layoutPanes();try{localStorage.setItem("ted.split.terminal.ratio",String(ratio));}catch{/* optional */}};
+  handle.addEventListener("pointerdown",e=>{if(e.button!==0)return;drag=e.pointerId;handle.setPointerCapture(e.pointerId);});
+  handle.addEventListener("pointermove",e=>{if(drag!==e.pointerId)return;const r=$("panes").getBoundingClientRect();set((e.clientX-r.left-10)/(r.width-20));});
+  for(const ev of ["pointerup","pointercancel","lostpointercapture"])handle.addEventListener(ev,e=>{if(drag===e.pointerId)drag=null;});
+  handle.addEventListener("dblclick",()=>set(0.5));
+  handle.addEventListener("keydown",e=>{
+    const d={ArrowLeft:-0.025,ArrowRight:0.025}[e.key];
+    if(d===undefined&&e.key!=="Home"&&e.key!=="End")return;
+    e.preventDefault();set(e.key==="Home"?0.2:e.key==="End"?0.8:ratio+d);
+  });
 }
 function updateReviewGuide(){
   const s=pending || tabs.get(active)?.selection;
@@ -38,13 +83,24 @@ $("review-copy").addEventListener("click",async()=>{
   catch{message("Talimat seçildi. Ctrl/Cmd+C ile kopyalayabilirsin.");}
 });
 function show(id){
+  const previous=active;
   active=id;
+  if(split){
+    if(tabs.size<2)split=false,shown=[];
+    else if(id&&!shown.includes(id)){
+      // Replace the slot that does not hold the session we were working in.
+      const keep=shown.includes(previous)?previous:shown.find(x=>tabs.has(x));
+      shown=[keep,id].filter(Boolean);
+      if(shown.length<2)split=false,shown=[];
+    }
+  }
   const selected=tabs.get(id)?.selection;
   $("provider-badge").textContent=selected?.program==="copilot"?"COPILOT CLI":selected?"CLAUDE CLI":"AJAN CLI";
   for(const [key,t] of tabs){
-    t.pane.hidden=key!==id;
     t.button.setAttribute("aria-selected",String(key===id));
+    t.button.classList.toggle("shown",split&&shown.includes(key));
   }
+  layoutPanes();
   $("empty").hidden=!!id;
   $("resume").hidden=!(id&&tabs.get(id)?.restored);
   $("close").disabled=!id;
@@ -61,7 +117,7 @@ function resize(t){
 }
 // The PTY and xterm must always agree on the size, otherwise cursor-up redraws
 // land on the wrong rows. Re-send whenever a skipped or failed resize left them apart.
-setInterval(()=>{const t=tabs.get(active);if(t&&!t.exited&&!starting&&!collapsed&&t.sent!==t.term.cols+"x"+t.term.rows)resize(t);},500);
+setInterval(()=>{for(const id of visibleIds()){const t=tabs.get(id);if(t&&!t.exited&&!starting&&!collapsed&&t.sent!==t.term.cols+"x"+t.term.rows)resize(t);}},500);
 // xterm must know which ConPTY it talks to: Windows 10 ConPTY does not reflow
 // and needs xterm's wrapping heuristics, Windows 11 ConPTY reflows itself. A
 // wrong guess makes full-screen CLIs (prompt redraws) leave stale lines.
@@ -103,7 +159,8 @@ function addTab(selection,restored=false){
     if(t.exited||starting)return;
     t.send=t.send.then(()=>invoke("terminal_write",{sessionId:id,data})).catch(e=>message(e));
   });
-  term.onResize(()=>{if(active===id)resize(t);});
+  term.onResize(()=>{if(visibleIds().includes(id))resize(t);});
+  pane.addEventListener("focusin",()=>{if(split&&active!==id)show(id);});
   tabs.set(id,t);
   return t;
 }
@@ -115,7 +172,8 @@ $("resume").addEventListener("click",async()=>{
 });
 function removeTab(id){
   const t=tabs.get(id);if(!t)return;t.term.dispose();t.pane.remove();t.button.remove();tabs.delete(id);
-  if(active===id)show(tabs.keys().next().value||null);
+  if(split&&shown.includes(id)){split=false;shown=[];}
+  if(active===id)show(tabs.keys().next().value||null);else layoutPanes();
 }
 async function snapshot(){
   if(rendering||starting)return;rendering=true;

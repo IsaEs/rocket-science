@@ -359,7 +359,7 @@ async function renderTrace(target: HTMLElement): Promise<void> {
     h("div", { class: "bar" }, value, recent, field, env, range, streams, search, count),
     message,
     filterBar,
-    h("div", { class: "trace-split" }, list, detail),
+    adjustableSplit("trace", "trace-split", list, detail, 0.5),
     foot,
   );
   draw();

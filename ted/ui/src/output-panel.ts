@@ -11,6 +11,8 @@ function createOutputPanel(panel:HTMLElement,onClose:()=>void):(open:boolean)=>v
   const picker = h("select",{ariaLabel:"Output kanalı"},...channels.map(([value,textContent])=>h("option",{value,textContent})));
   const latest = h("div",{class:"output-summary",role:"status"});
   const rows = h("div",{class:"output-rows",tabIndex:0,ariaLabel:"İşlem geçmişi"});
+  const detail = h("pre",{class:"output-detail",tabIndex:0,ariaLabel:"İşlem ayrıntısı",textContent:"Ayrıntı için soldan bir kayıt seçin."});
+  let selectedId = -1;
   const follow = h("input",{type:"checkbox",checked:true,ariaLabel:"Otomatik kaydır"});
   const close = h("button",{type:"button",textContent:"Kapat",ariaLabel:"Output kapat"});
   const refresh = h("button",{type:"button",textContent:"Yenile"});
@@ -31,11 +33,24 @@ function createOutputPanel(panel:HTMLElement,onClose:()=>void):(open:boolean)=>v
     const elapsed=h("span",{textContent:duration(entry)});
     if(!entry.finished_at)elapsedLabels.set(entry.id,elapsed);
     const label=[entry.action+(entry.build!=null?" #"+entry.build:""),entry.issue,entry.environment].filter(Boolean).join(" · ");
-    return h("div",{class:"output-line output-"+entry.status},
+    const line = h("div",{class:"output-line output-row output-"+entry.status+(entry.id===selectedId?" selected":""),role:"button",tabIndex:0},
       h("time",{textContent:clock(entry.started_at)}),
       h("span",{textContent:entry.channel.toUpperCase()}),
       h("strong",{textContent:statusLabels[entry.status]??entry.status}),
       h("span",{},label+" · ",elapsed,entry.detail?" · "+entry.detail:""));
+    const choose=()=>{selectedId=entry.id;showDetail(entry);rows.querySelectorAll(".output-row.selected").forEach(e=>e.classList.remove("selected"));line.classList.add("selected");};
+    line.addEventListener("click",choose);
+    line.addEventListener("keydown",e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();choose();}});
+    return line;
+  }
+  function showDetail(entry:OutputEntry):void{
+    detail.textContent=[
+      `${entry.channel.toUpperCase()} · ${entry.action}${entry.build!=null?" #"+entry.build:""}`,
+      `Durum: ${statusLabels[entry.status]??entry.status}`,
+      `Başladı: ${clock(entry.started_at)}`,
+      entry.finished_at?`Bitti: ${clock(entry.finished_at)} (${duration(entry)})`:`Süre: ${duration(entry)} (sürüyor)`,
+      entry.issue?`İş: ${entry.issue}`:"",entry.environment?`Ortam: ${entry.environment}`:"",
+      entry.detail?`\n${entry.detail}`:""].filter(Boolean).join("\n");
   }
   function draw():void{
     const active=snapshot.active.filter(matches);
@@ -49,6 +64,10 @@ function createOutputPanel(panel:HTMLElement,onClose:()=>void):(open:boolean)=>v
     elapsedLabels.clear();
     rows.replaceChildren(...(entries.length?entries.map(entryRow):[h("p",{class:"muted",textContent:"Henüz kayıt yok. TED işlemleri burada görünecek."})]));
     rows.scrollTop=follow.checked?rows.scrollHeight:oldScroll;
+    // The selected row follows the newest snapshot; clear it when it left the list or filter.
+    const current=entries.find(e=>e.id===selectedId);
+    if(current)showDetail(current);
+    else if(selectedId!==-1){selectedId=-1;detail.textContent="Ayrıntı için soldan bir kayıt seçin.";}
   }
   async function fetchOutput():Promise<void>{
     if(pending||panel.hidden)return;
@@ -67,6 +86,7 @@ function createOutputPanel(panel:HTMLElement,onClose:()=>void):(open:boolean)=>v
         for(const entry of data.active){
           const elapsed=elapsedLabels.get(entry.id);
           if(elapsed)elapsed.textContent=duration(entry);
+          if(entry.id===selectedId)showDetail(entry);
         }
       }
     }catch{
@@ -81,7 +101,7 @@ function createOutputPanel(panel:HTMLElement,onClose:()=>void):(open:boolean)=>v
   }
   panel.replaceChildren(
     h("div",{class:"output-toolbar"},h("strong",{textContent:"OUTPUT"}),picker,
-      h("label",{},follow,"Otomatik kaydır"),h("span",{class:"grow"}),refresh,close),latest,rows);
+      h("label",{},follow,"Otomatik kaydır"),h("span",{class:"grow"}),refresh,close),latest,adjustableSplit("output","output-split",rows,h("div",{class:"output-detail-pane"},detail),0.62));
   picker.addEventListener("change",draw);
   refresh.addEventListener("click",()=>void fetchOutput());
   close.addEventListener("click",onClose);

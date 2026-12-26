@@ -484,15 +484,19 @@ class UtilityDock {
         this.panels = {
             output: document.getElementById("output-panel"),
             trace: document.getElementById("trace-panel"),
+            pods: document.getElementById("pods-panel"),
         };
         this.toggles = {
             terminal: document.getElementById("desktop-terminal"),
             output: document.getElementById("output-toggle"),
             trace: document.getElementById("trace-toggle"),
+            pods: document.getElementById("pods-toggle"),
         };
         this.handle = document.getElementById("utility-resize");
         this.maximize = document.getElementById("utility-maximize");
         this.collapse = document.getElementById("utility-collapse");
+        // The status bar mirrors the active tab.
+        this.onChange = null;
         try {
             const stored = localStorage.getItem("ted.utility.content-height");
             const legacy = localStorage.getItem("ted.utility.height");
@@ -501,7 +505,7 @@ class UtilityDock {
                 this.height = Math.round(height);
         }
         catch { /* optional layout preference */ }
-        for (const id of ["output", "trace"]) {
+        for (const id of ["output", "trace", "pods"]) {
             this.toggles[id].addEventListener("click", () => this.select(this.active === id ? null : id));
         }
         this.collapse.addEventListener("click", () => this.select(null));
@@ -546,8 +550,7 @@ class UtilityDock {
     preferredHeight() { return this.height; }
     terminalSelected() { return this.active === "terminal"; }
     openTerminal() {
-        if (this.active === "output")
-            this.callbacks.showOutput(false);
+        this.stopPolling(this.active);
         this.active = "terminal";
         this.parkingTerminal = false;
         this.maximized = false;
@@ -560,8 +563,7 @@ class UtilityDock {
             // Output/Trace is parking the terminal. Do not steal the new tab.
             if (this.parkingTerminal)
                 return;
-            if (this.active === "output")
-                this.callbacks.showOutput(false);
+            this.stopPolling(this.active);
             this.active = "terminal";
             this.maximized = state.maximized;
             if (Number.isFinite(state.height) && state.height >= 100 && state.height <= 900 && this.height !== Math.round(state.height)) {
@@ -582,8 +584,7 @@ class UtilityDock {
         const before = this.active;
         if (before === next)
             return;
-        if (before === "output")
-            this.callbacks.showOutput(false);
+        this.stopPolling(before);
         this.active = next;
         if (before === "terminal")
             this.parkingTerminal = true;
@@ -595,8 +596,17 @@ class UtilityDock {
         this.apply();
         if (next === "output")
             this.callbacks.showOutput(true);
+        if (next === "pods")
+            this.callbacks.showPods(true);
         if (next === "trace")
             this.callbacks.showTrace();
+    }
+    // Live panels (Output, Pod logs) poll only while they are the visible tab.
+    stopPolling(panel) {
+        if (panel === "output")
+            this.callbacks.showOutput(false);
+        if (panel === "pods")
+            this.callbacks.showPods(false);
     }
     resize(height) {
         this.maximized = false;
@@ -616,7 +626,7 @@ class UtilityDock {
         this.dock.classList.toggle("utility-maximized", expanded && this.maximized);
         document.body.classList.toggle("utility-maximized", expanded && this.maximized);
         this.dock.style.setProperty("--utility-height", this.height + "px");
-        for (const id of ["terminal", "output", "trace"]) {
+        for (const id of ["terminal", "output", "trace", "pods"]) {
             const selected = this.active === id;
             if (id !== "terminal")
                 this.panels[id].hidden = !selected;
@@ -630,6 +640,7 @@ class UtilityDock {
         const label = this.maximized ? "Alt paneli geri küçült" : "Alt paneli büyüt";
         this.maximize.setAttribute("aria-label", label);
         this.maximize.title = label;
+        this.onChange?.(this.active);
     }
 }
 // Keep only bounded issue identities, not local drafts or server payloads.
@@ -984,7 +995,7 @@ async function renderTrace(target) {
         if (e.key === "Enter")
             void run();
     });
-    target.replaceChildren(h("div", { class: "bar" }, value, recent, field, env, range, streams, search, count), message, filterBar, h("div", { class: "trace-split" }, list, detail), foot);
+    target.replaceChildren(h("div", { class: "bar" }, value, recent, field, env, range, streams, search, count), message, filterBar, adjustableSplit("trace", "trace-split", list, detail, 0.5), foot);
     draw();
     if (!trace.result && !target.hidden)
         value.focus();
@@ -995,6 +1006,8 @@ function createOutputPanel(panel, onClose) {
     const picker = h("select", { ariaLabel: "Output kanalı" }, ...channels.map(([value, textContent]) => h("option", { value, textContent })));
     const latest = h("div", { class: "output-summary", role: "status" });
     const rows = h("div", { class: "output-rows", tabIndex: 0, ariaLabel: "İşlem geçmişi" });
+    const detail = h("pre", { class: "output-detail", tabIndex: 0, ariaLabel: "İşlem ayrıntısı", textContent: "Ayrıntı için soldan bir kayıt seçin." });
+    let selectedId = -1;
     const follow = h("input", { type: "checkbox", checked: true, ariaLabel: "Otomatik kaydır" });
     const close = h("button", { type: "button", textContent: "Kapat", ariaLabel: "Output kapat" });
     const refresh = h("button", { type: "button", textContent: "Yenile" });
@@ -1016,7 +1029,24 @@ function createOutputPanel(panel, onClose) {
         if (!entry.finished_at)
             elapsedLabels.set(entry.id, elapsed);
         const label = [entry.action + (entry.build != null ? " #" + entry.build : ""), entry.issue, entry.environment].filter(Boolean).join(" · ");
-        return h("div", { class: "output-line output-" + entry.status }, h("time", { textContent: clock(entry.started_at) }), h("span", { textContent: entry.channel.toUpperCase() }), h("strong", { textContent: statusLabels[entry.status] ?? entry.status }), h("span", {}, label + " · ", elapsed, entry.detail ? " · " + entry.detail : ""));
+        const line = h("div", { class: "output-line output-row output-" + entry.status + (entry.id === selectedId ? " selected" : ""), role: "button", tabIndex: 0 }, h("time", { textContent: clock(entry.started_at) }), h("span", { textContent: entry.channel.toUpperCase() }), h("strong", { textContent: statusLabels[entry.status] ?? entry.status }), h("span", {}, label + " · ", elapsed, entry.detail ? " · " + entry.detail : ""));
+        const choose = () => { selectedId = entry.id; showDetail(entry); rows.querySelectorAll(".output-row.selected").forEach(e => e.classList.remove("selected")); line.classList.add("selected"); };
+        line.addEventListener("click", choose);
+        line.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            choose();
+        } });
+        return line;
+    }
+    function showDetail(entry) {
+        detail.textContent = [
+            `${entry.channel.toUpperCase()} · ${entry.action}${entry.build != null ? " #" + entry.build : ""}`,
+            `Durum: ${statusLabels[entry.status] ?? entry.status}`,
+            `Başladı: ${clock(entry.started_at)}`,
+            entry.finished_at ? `Bitti: ${clock(entry.finished_at)} (${duration(entry)})` : `Süre: ${duration(entry)} (sürüyor)`,
+            entry.issue ? `İş: ${entry.issue}` : "", entry.environment ? `Ortam: ${entry.environment}` : "",
+            entry.detail ? `\n${entry.detail}` : ""
+        ].filter(Boolean).join("\n");
     }
     function draw() {
         const active = snapshot.active.filter(matches);
@@ -1028,6 +1058,14 @@ function createOutputPanel(panel, onClose) {
         elapsedLabels.clear();
         rows.replaceChildren(...(entries.length ? entries.map(entryRow) : [h("p", { class: "muted", textContent: "Henüz kayıt yok. TED işlemleri burada görünecek." })]));
         rows.scrollTop = follow.checked ? rows.scrollHeight : oldScroll;
+        // The selected row follows the newest snapshot; clear it when it left the list or filter.
+        const current = entries.find(e => e.id === selectedId);
+        if (current)
+            showDetail(current);
+        else if (selectedId !== -1) {
+            selectedId = -1;
+            detail.textContent = "Ayrıntı için soldan bir kayıt seçin.";
+        }
     }
     async function fetchOutput() {
         if (pending || panel.hidden)
@@ -1052,6 +1090,8 @@ function createOutputPanel(panel, onClose) {
                     const elapsed = elapsedLabels.get(entry.id);
                     if (elapsed)
                         elapsed.textContent = duration(entry);
+                    if (entry.id === selectedId)
+                        showDetail(entry);
                 }
             }
         }
@@ -1067,7 +1107,7 @@ function createOutputPanel(panel, onClose) {
                 pending = undefined;
         }
     }
-    panel.replaceChildren(h("div", { class: "output-toolbar" }, h("strong", { textContent: "OUTPUT" }), picker, h("label", {}, follow, "Otomatik kaydır"), h("span", { class: "grow" }), refresh, close), latest, rows);
+    panel.replaceChildren(h("div", { class: "output-toolbar" }, h("strong", { textContent: "OUTPUT" }), picker, h("label", {}, follow, "Otomatik kaydır"), h("span", { class: "grow" }), refresh, close), latest, adjustableSplit("output", "output-split", rows, h("div", { class: "output-detail-pane" }, detail), 0.62));
     picker.addEventListener("change", draw);
     refresh.addEventListener("click", () => void fetchOutput());
     close.addEventListener("click", onClose);
@@ -5245,6 +5285,8 @@ let statusCache = null;
 async function refreshStatus() {
     try {
         statusCache = await api("/status");
+        setConnection(true);
+        showPendingApprovals(statusCache.pending_approvals ?? 0);
         badge.hidden = !statusCache.draft_unsent;
         statusLine.textContent = statusCache.scheduler_error
             ? `Worklog hatası: ${statusCache.scheduler_error}`
@@ -5267,8 +5309,45 @@ async function refreshStatus() {
                 ? "Oturum anahtarı yok: daemon'ın yazdığı adresi açın."
                 : "Daemon'a ulaşılamıyor.";
         statusLine.className = "error";
+        setConnection(false);
     }
 }
+// ---------- Status bar ----------
+// Bottom bar: daemon connection, running operations (Output), pending approvals, active dock tab.
+const sbConn = document.getElementById("sb-conn");
+const sbOps = document.getElementById("sb-ops");
+const sbApprovals = document.getElementById("sb-approvals");
+const sbPanel = document.getElementById("sb-panel");
+function setConnection(ok) {
+    sbConn.textContent = ok ? "● Daemon bağlı" : "● Daemon yok";
+    sbConn.className = "sb-item " + (ok ? "sb-ok" : "sb-bad");
+}
+function showPendingApprovals(pending) {
+    sbApprovals.hidden = !pending;
+    sbApprovals.textContent = `${pending} onay bekliyor`;
+}
+// Names of running operations only (no history). One request at a time, bounded by a timeout,
+// and none while the Output tab shows the same data or the window is hidden.
+let dockActive = null;
+let opsPending = false;
+async function refreshOps() {
+    if (opsPending || dockActive === "output" || document.hidden)
+        return;
+    opsPending = true;
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 3000);
+    try {
+        const out = await api("/activity", { signal: controller.signal });
+        sbOps.textContent = out.active.length ? `${out.active.length} işlem sürüyor: ${out.active.join(" · ")}` : "Çalışan işlem yok";
+        sbOps.classList.toggle("sb-busy", out.active.length > 0);
+    }
+    catch { /* the connection indicator already reports the daemon state */ }
+    finally {
+        window.clearTimeout(timeout);
+        opsPending = false;
+    }
+}
+const panelNames = { terminal: "Terminal", output: "Output", trace: "Trace", pods: "Pod logları" };
 const JENKINS_OUTCOMES = {
     failure: ["Başarısız", "failed", 0],
     unstable: ["Kararsız", "failed", 1],
@@ -5478,7 +5557,7 @@ async function renderDay() {
 // Primary destinations are one click away; only service/settings tools have sub-navigation.
 const navGroups = {
     today: [], issues: [], project: [], prs: [], worklog: [], approvals: [], confluence: [], files: [],
-    services: [["deploy", "Deploy"], ["jenkins", "Jenkins"], ["compare", "Karşılaştır"], ["errors", "Hata Takibi · Analiz"], ["pods", "Pod logları"]],
+    services: [["deploy", "Deploy"], ["jenkins", "Jenkins"], ["compare", "Karşılaştır"], ["errors", "Hata Takibi · Analiz"]],
     config: [["config", "Ayarlar"], ["live", "Canlı sürümler"], ["agents", "Eski çalışma kayıtları"]],
 };
 let activeScreen = "today";
@@ -5551,7 +5630,7 @@ function show(name, leaveConfirmed = false) {
     }));
     secondary.hidden = navGroups[group].length === 0;
     renderIssueTabs();
-    const views = { project: async () => projectExplorer.mount(view, projectIssueKey || issueTabs.current()), today: renderDay, deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, errors: renderAnalyzer, files: renderFiles, approvals: renderApprovals, confluence: renderConfluence, pods: renderPods, compare: renderCompare, prs: renderPrs, agents: renderAgents, config: renderConfig };
+    const views = { project: async () => projectExplorer.mount(view, projectIssueKey || issueTabs.current()), today: renderDay, deploy: renderDeploy, jenkins: renderJenkins, worklog: renderWorklog, live: renderLive, errors: renderAnalyzer, files: renderFiles, approvals: renderApprovals, confluence: renderConfluence, compare: renderCompare, prs: renderPrs, agents: renderAgents, config: renderConfig };
     view = h("div", { class: "screen-view" });
     root.replaceChildren(view);
     root.scrollTop = 0;
@@ -5577,7 +5656,7 @@ function setupCommandPalette() {
     const commands = [
         ["Günüm", () => show("today")], ["İşler", () => show("issues")], ["Proje / Explorer", () => show("project")], ["PR'lar", () => show("prs")],
         ["Deploy / Servisler", () => show("deploy")], ["Jenkins", () => show("jenkins")],
-        ["Hata Takibi · Analiz", () => show("errors")], ["Pod logları", () => show("pods")],
+        ["Hata Takibi · Analiz", () => show("errors")], ["Pod logları", () => utilityDock.select("pods")],
         ["Karşılaştır", () => show("compare")], ["Worklog", () => show("worklog")],
         ["Onaylar", () => show("approvals")], ["Dokümanlar", () => show("confluence")],
         ["Dosyalar", () => show("files")], ["Ayarlar", () => show("config")], ["Canlı sürümler", () => show("live")],
@@ -5631,10 +5710,11 @@ function setupCommandPalette() {
     } });
 }
 const showOutput = createOutputPanel(document.getElementById("output-panel"), () => utilityDock.select(null));
+const showPods = createPodsPanel(document.getElementById("pods-panel"), () => utilityDock.select(null));
 let traceMounted = false;
 const tracePanel = document.getElementById("trace-panel");
 const utilityDock = new UtilityDock({
-    showOutput,
+    showOutput, showPods,
     showTrace: () => {
         if (traceMounted)
             return;
@@ -5661,6 +5741,12 @@ window.addEventListener("ted:native-dock-layout", () => { if (nativeDockWindow._
 if (isDesktop && nativeDockWindow.__TED_NATIVE_DOCK__)
     utilityDock.nativeChanged(nativeDockWindow.__TED_NATIVE_DOCK__);
 setupCommandPalette();
+utilityDock.onChange = active => { const was = dockActive; dockActive = active; if (was === "output" && active !== "output")
+    void refreshOps(); sbPanel.textContent = active ? "Alt panel: " + panelNames[active] : ""; };
+sbOps.addEventListener("click", () => utilityDock.select("output"));
+sbApprovals.addEventListener("click", () => show("approvals"));
+void refreshOps();
+setInterval(() => void refreshOps(), 5000);
 void refreshStatus();
 setInterval(() => void refreshStatus(), 60000);
 show("today");
@@ -7154,90 +7240,6 @@ function fileViewer(file) {
     }
     return raw();
 }
-let podsNamespace = "";
-let podsSelected = "";
-async function renderPods() {
-    if (activeScreen !== 'pods')
-        return;
-    const target = view;
-    const ns = h("input", { type: "text", placeholder: "namespace (boş: radar varsayılanı)", value: podsNamespace });
-    const reload = h("button", { type: "button", textContent: "Pod'ları yükle" });
-    const list = h("div", { class: "list" }, h("p", { class: "muted pad", textContent: "Pod'ları yükleyin." }));
-    const follow = h("input", { type: "checkbox", checked: true });
-    const tail = h("select", {}, ...["100", "300", "1000"].map((n) => h("option", { value: n, textContent: `son ${n} satır` })));
-    tail.value = "300";
-    const logBox = h("pre", { class: "filetext", textContent: "Soldan bir pod seçin." });
-    const groups = h("div", {}, h("p", { class: "muted small", textContent: "Exception grupları seçili pod'un servisi için gösterilir." }));
-    target.replaceChildren(h("div", { class: "bar" }, ns, reload, h("span", { class: "grow" }), h("label", { class: "toggle" }, follow, " Canlı takip (3 sn)"), tail), h("div", { class: "files" }, list, h("div", { class: "fileview" }, logBox, h("h3", { textContent: "Exception grupları" }), groups)));
-    let timer;
-    const q = (extra) => new URLSearchParams({ namespace: ns.value.trim(), ...extra }).toString();
-    // Pod names end in <replicaset hash>-<id>; the service is the rest.
-    const serviceOf = (pod) => pod.replace(/-[a-z0-9]{6,10}-[a-z0-9]{4,6}$/, "");
-    async function loadLogs() {
-        window.clearTimeout(timer);
-        const pod = podsSelected;
-        if (!pod || !document.contains(logBox))
-            return;
-        try {
-            const r = await api(`/pods/logs?${q({ pod, tail: tail.value })}`);
-            if (pod !== podsSelected)
-                return;
-            const atEnd = logBox.scrollTop + logBox.clientHeight >= logBox.scrollHeight - 20;
-            logBox.textContent = r.logs || "(boş)";
-            if (atEnd)
-                logBox.scrollTop = logBox.scrollHeight;
-        }
-        catch (e) {
-            logBox.textContent = String(e);
-        }
-        if (follow.checked)
-            timer = window.setTimeout(() => void loadLogs(), 3000);
-    }
-    async function loadGroups() {
-        const pod = podsSelected;
-        if (!pod)
-            return;
-        groups.replaceChildren(h("p", { class: "muted small", textContent: "Taranıyor…" }));
-        try {
-            const r = await api(`/pods/exceptions?${q({ services: serviceOf(pod), tail: "1000" })}`);
-            groups.replaceChildren(h("p", { class: "muted small", textContent: `${serviceOf(pod)}: ${r.total} kayıt, ${r.groups.length} grup` }), ...r.groups.map((g) => h("div", { class: "card" }, h("strong", { textContent: `${g.count}× ${g.class}` }), h("div", { class: "mono small", textContent: g.signature }), h("div", { class: "muted small", textContent: g.last ? `son: ${g.last}` : "" }))));
-        }
-        catch (e) {
-            showError(groups, e);
-        }
-    }
-    function select(pod) {
-        podsSelected = pod;
-        drawList(rows);
-        logBox.textContent = "Yükleniyor…";
-        void loadLogs();
-        void loadGroups();
-    }
-    let rows = [];
-    function drawList(items) {
-        rows = items;
-        list.replaceChildren(...(items.length
-            ? items.map((p) => {
-                const b = h("button", { type: "button", class: `linkish${p.name === podsSelected ? " active" : ""}`, textContent: `${p.name} · ${p.phase}${p.restarts ? ` · ${p.restarts} restart` : ""}` });
-                b.addEventListener("click", () => select(p.name));
-                return b;
-            })
-            : [h("p", { class: "muted pad", textContent: "Pod yok." })]));
-    }
-    reload.addEventListener("click", async () => {
-        podsNamespace = ns.value.trim();
-        try {
-            drawList((await api(`/pods?${q({})}`)).pods);
-        }
-        catch (e) {
-            showError(list, e);
-        }
-    });
-    follow.addEventListener("change", () => void loadLogs());
-    tail.addEventListener("change", () => void loadLogs());
-    if (podsSelected)
-        reload.click();
-}
 async function renderApprovals() {
     if (activeScreen !== 'approvals')
         return;
@@ -7924,4 +7926,158 @@ async function renderConfluence() {
         const projects = input("Jira proje anahtarları (isteğe bağlı)");
         controls.append(row(projects, button("Grafı oluştur", () => void run({ action: "graph_build", jira_projects: projects.value.split(",").map(x => x.trim().toUpperCase()).filter(Boolean) }, results, data => results.replaceChildren(heading("Graf oluşturuldu"), kpis([["Düğüm", data.nodes], ["Bağlantı", data.edges], ["Aynada olmayan bağlantı", data.broken_links]]), raw(data))), true), button("Yetim sayfalar", () => void run({ action: "graph_orphans" }, results, data => listResult("Yetim sayfalar", cfRows(data.pages), graphNode, data))), button("Kırık / eksik bağlantılar", () => void run({ action: "graph_broken_links" }, results, data => listResult("Aynada olmayan bağlantılar", cfRows(data.links), r => card(cfText(r.from_title), cfText(r.target_title) || cfText(r.target_id), pageButton(cfText(r.from))), data)))), row(from, depth, button("Komşuları bul", () => void run({ action: "graph_neighbors", id: from.value.trim(), depth: Number(depth.value) }, results, data => results.replaceChildren(heading("Komşular"), kpis([["Düğüm", cfRows(data.nodes).length], ["Bağlantı", cfRows(data.edges).length]]), items(cfRows(data.nodes), graphNode), h("h4", { textContent: "Bağlantılar" }), items(cfRows(data.edges), r => card(cfText(r.type), cfText(r.from) + " → " + cfText(r.to))), raw(data)))), to, button("En kısa yol", () => void run({ action: "graph_path", from: from.value.trim(), to: to.value.trim() }, results, data => listResult(data.found ? "En kısa yol" : "Bağlantı yolu yok", cfRows(data.path), graphNode, data)))), row(button("Wiki iskeleti", () => void run({ action: "wiki_init" }, results, data => results.replaceChildren(heading("Wiki iskeleti"), h("p", { textContent: cfText(data.wiki) }), raw(data)))), ...[["wiki_lint", "Wiki denetle"], ["wiki_stale", "Bayat notlar"]].map(([action, label]) => button(label, () => void run({ action }, results, data => results.replaceChildren(heading(label), kpis([["Hata", data.errors], ["Uyarı", data.warnings], ["Bayat", data.stale]]), items(cfRows(data.issues), r => card(cfText(r.note), cfText(r.message) + (r.page_id ? " · kaynak sayfa " + cfText(r.page_id) + ": nottaki sürüm v" + cfText(r.note_version) + ", aynadaki v" + cfText(r.mirror_version) : ""), pill(cfText(r.severity), r.severity === "error" ? "failed" : "indeterminate"), pageButton(cfText(r.page_id))), "Bu kategoride kayıt yok."), raw(data)))))));
     }
+}
+function createPodsPanel(panel, onClose) {
+    let namespace = "";
+    let selected = "";
+    let rows = [];
+    let timer;
+    let opened = false;
+    const ns = h("input", { type: "text", placeholder: "namespace (boş: radar varsayılanı)", ariaLabel: "Namespace" });
+    const reload = h("button", { type: "button", textContent: "Pod'ları yükle" });
+    const follow = h("input", { type: "checkbox", checked: true, ariaLabel: "Canlı takip" });
+    const tail = h("select", { ariaLabel: "Satır sayısı" }, ...["100", "300", "1000"].map((n) => h("option", { value: n, textContent: `son ${n} satır` })));
+    tail.value = "300";
+    const close = h("button", { type: "button", textContent: "Kapat", ariaLabel: "Pod loglarını kapat" });
+    const summary = h("div", { class: "output-summary", role: "status", textContent: "Pod'ları yükleyin." });
+    const list = h("div", { class: "list pods-list", ariaLabel: "Pod listesi" }, h("p", { class: "muted pad", textContent: "Pod'ları yükleyin." }));
+    const logBox = h("pre", { class: "filetext pods-log", tabIndex: 0, ariaLabel: "Pod logu", textContent: "Soldan bir pod seçin." });
+    const groups = h("div", { class: "pods-groups" }, h("p", { class: "muted small", textContent: "Exception grupları seçili pod'un servisi için gösterilir." }));
+    const detail = h("div", { class: "pods-detail" }, logBox, h("h3", { textContent: "Exception grupları" }), groups);
+    const split = adjustableSplit("pods", "pods-split", list, detail, 0.28);
+    // The namespace field is a draft: requests use `namespace`, set only when it is applied.
+    // Every fetch loop has its own sequence number and AbortController, so a slow answer for an
+    // older pod/tail/namespace can never replace the newest one and only one poll timer exists.
+    let logSeq = 0, groupSeq = 0, podSeq = 0;
+    let logAbort, groupAbort, podAbort;
+    const q = (extra) => new URLSearchParams({ namespace, ...extra }).toString();
+    // Pod names end in <replicaset hash>-<id>; the service is the rest.
+    const serviceOf = (pod) => pod.replace(/-[a-z0-9]{6,10}-[a-z0-9]{4,6}$/, "");
+    const stale = (e) => e instanceof DOMException && e.name === "AbortError";
+    function stopAll() {
+        window.clearTimeout(timer);
+        timer = undefined;
+        logSeq++;
+        groupSeq++;
+        podSeq++;
+        logAbort?.abort();
+        groupAbort?.abort();
+        podAbort?.abort();
+    }
+    async function loadLogs() {
+        window.clearTimeout(timer);
+        timer = undefined;
+        logAbort?.abort();
+        const pod = selected;
+        if (!pod || !opened)
+            return;
+        const seq = ++logSeq;
+        const controller = new AbortController();
+        logAbort = controller;
+        try {
+            const r = await api(`/pods/logs?${q({ pod, tail: tail.value })}`, { signal: controller.signal });
+            if (seq !== logSeq)
+                return;
+            const atEnd = logBox.scrollTop + logBox.clientHeight >= logBox.scrollHeight - 20;
+            logBox.textContent = r.logs || "(boş)";
+            if (atEnd)
+                logBox.scrollTop = logBox.scrollHeight;
+        }
+        catch (e) {
+            if (seq !== logSeq || stale(e))
+                return;
+            logBox.textContent = String(e);
+        }
+        if (follow.checked && seq === logSeq && opened)
+            timer = window.setTimeout(() => void loadLogs(), 3000);
+    }
+    async function loadGroups() {
+        groupAbort?.abort();
+        const pod = selected;
+        if (!pod)
+            return;
+        const seq = ++groupSeq;
+        const controller = new AbortController();
+        groupAbort = controller;
+        groups.replaceChildren(h("p", { class: "muted small", textContent: "Taranıyor…" }));
+        try {
+            const r = await api(`/pods/exceptions?${q({ services: serviceOf(pod), tail: "1000" })}`, { signal: controller.signal });
+            if (seq !== groupSeq)
+                return;
+            groups.replaceChildren(h("p", { class: "muted small", textContent: `${serviceOf(pod)}: ${r.total} kayıt, ${r.groups.length} grup` }), ...r.groups.map((g) => h("div", { class: "card" }, h("strong", { textContent: `${g.count}× ${g.class}` }), h("div", { class: "mono small", textContent: g.signature }), h("div", { class: "muted small", textContent: g.last ? `son: ${g.last}` : "" }))));
+        }
+        catch (e) {
+            if (seq === groupSeq && !stale(e))
+                showError(groups, e);
+        }
+    }
+    function drawList() {
+        summary.textContent = rows.length
+            ? `${rows.length} pod · ${rows.filter((p) => p.phase !== "Running").length} Running değil · ${rows.filter((p) => p.restarts > 0).length} restart'lı`
+            : "Pod yok.";
+        list.replaceChildren(...(rows.length
+            ? rows.map((p) => {
+                const b = h("button", { type: "button", class: `linkish${p.name === selected ? " active" : ""}`, textContent: `${p.name} · ${p.phase}${p.restarts ? ` · ${p.restarts} restart` : ""}` });
+                b.addEventListener("click", () => select(p.name));
+                return b;
+            })
+            : [h("p", { class: "muted pad", textContent: "Pod yok." })]));
+    }
+    function select(pod) {
+        selected = pod;
+        drawList();
+        logBox.textContent = "Yükleniyor…";
+        void loadLogs();
+        void loadGroups();
+    }
+    // Applying a namespace invalidates the selected pod and every request in flight.
+    async function loadPods() {
+        const next = ns.value.trim();
+        if (next !== namespace) {
+            namespace = next;
+            selected = "";
+            logSeq++;
+            groupSeq++;
+            logAbort?.abort();
+            groupAbort?.abort();
+            window.clearTimeout(timer);
+            timer = undefined;
+            logBox.textContent = "Soldan bir pod seçin.";
+            groups.replaceChildren(h("p", { class: "muted small", textContent: "Exception grupları seçili pod'un servisi için gösterilir." }));
+        }
+        podAbort?.abort();
+        const seq = ++podSeq;
+        const controller = new AbortController();
+        podAbort = controller;
+        try {
+            const r = await api(`/pods?${q({})}`, { signal: controller.signal });
+            if (seq !== podSeq)
+                return;
+            rows = r.pods;
+            drawList();
+        }
+        catch (e) {
+            if (seq === podSeq && !stale(e))
+                showError(list, e);
+        }
+    }
+    panel.replaceChildren(h("div", { class: "output-toolbar" }, h("strong", { textContent: "POD LOGLARI" }), ns, reload, h("span", { class: "grow" }), h("label", {}, follow, "Canlı takip (3 sn)"), tail, close), summary, split);
+    reload.addEventListener("click", () => void loadPods());
+    ns.addEventListener("keydown", (e) => { if (e.key === "Enter")
+        void loadPods(); });
+    follow.addEventListener("change", () => void loadLogs());
+    tail.addEventListener("change", () => void loadLogs());
+    close.addEventListener("click", onClose);
+    return (open) => {
+        stopAll();
+        opened = open;
+        if (!open)
+            return;
+        ns.value = namespace;
+        if (selected) {
+            if (!rows.length)
+                void loadPods();
+            void loadLogs();
+        }
+    };
 }

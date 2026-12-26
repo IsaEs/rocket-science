@@ -1,8 +1,8 @@
 // Typed, dependency-free shell state. Screen renderers own their own data.
-type UtilityPanel = "terminal" | "output" | "trace";
+type UtilityPanel = "terminal" | "output" | "trace" | "pods";
 type NativeDockState = { visible: boolean; collapsed: boolean; maximized: boolean; detached: boolean; height: number };
 type UtilityCallbacks = {
-  showOutput: (open: boolean) => void; showTrace: () => void;
+  showOutput: (open: boolean) => void; showPods: (open: boolean) => void; showTrace: () => void;
   hideTerminal: () => void; maximizeTerminal: (maximized: boolean) => void;
 };
 
@@ -16,15 +16,19 @@ class UtilityDock {
   private readonly panels = {
     output: document.getElementById("output-panel")!,
     trace: document.getElementById("trace-panel")!,
+    pods: document.getElementById("pods-panel")!,
   };
   private readonly toggles = {
     terminal: document.getElementById("desktop-terminal")!,
     output: document.getElementById("output-toggle")!,
     trace: document.getElementById("trace-toggle")!,
+    pods: document.getElementById("pods-toggle")!,
   };
   private readonly handle = document.getElementById("utility-resize")!;
   private readonly maximize = document.getElementById("utility-maximize")!;
   private readonly collapse = document.getElementById("utility-collapse")!;
+  // The status bar mirrors the active tab.
+  onChange: ((active: UtilityPanel | null) => void) | null = null;
 
   constructor(private readonly callbacks: UtilityCallbacks) {
     try {
@@ -33,7 +37,7 @@ class UtilityDock {
       const height = stored !== null ? Number(stored) : legacy !== null ? Number(legacy) - 32 : 340;
       if (height >= 100 && height <= 900) this.height = Math.round(height);
     } catch { /* optional layout preference */ }
-    for (const id of ["output", "trace"] as const) {
+    for (const id of ["output", "trace", "pods"] as const) {
       this.toggles[id].addEventListener("click", () => this.select(this.active === id ? null : id));
     }
     this.collapse.addEventListener("click", () => this.select(null));
@@ -73,7 +77,7 @@ class UtilityDock {
   preferredHeight(): number { return this.height; }
   terminalSelected(): boolean { return this.active === "terminal"; }
   openTerminal(): void {
-    if (this.active === "output") this.callbacks.showOutput(false);
+    this.stopPolling(this.active);
     this.active = "terminal";
     this.parkingTerminal = false;
     this.maximized = false;
@@ -85,7 +89,7 @@ class UtilityDock {
       // A stale native resize notification may arrive in flight while
       // Output/Trace is parking the terminal. Do not steal the new tab.
       if (this.parkingTerminal) return;
-      if (this.active === "output") this.callbacks.showOutput(false);
+      this.stopPolling(this.active);
       this.active = "terminal";
       this.maximized = state.maximized;
       if (Number.isFinite(state.height) && state.height >= 100 && state.height <= 900 && this.height !== Math.round(state.height)) {
@@ -104,7 +108,7 @@ class UtilityDock {
   select(next: Exclude<UtilityPanel, "terminal"> | null): void {
     const before = this.active;
     if (before === next) return;
-    if (before === "output") this.callbacks.showOutput(false);
+    this.stopPolling(before);
     this.active = next;
     if (before === "terminal") this.parkingTerminal = true;
     if (before === "terminal" || (next && before === null)) this.callbacks.hideTerminal();
@@ -113,7 +117,13 @@ class UtilityDock {
     this.maximized = false;
     this.apply();
     if (next === "output") this.callbacks.showOutput(true);
+    if (next === "pods") this.callbacks.showPods(true);
     if (next === "trace") this.callbacks.showTrace();
+  }
+  // Live panels (Output, Pod logs) poll only while they are the visible tab.
+  private stopPolling(panel: UtilityPanel | null): void {
+    if (panel === "output") this.callbacks.showOutput(false);
+    if (panel === "pods") this.callbacks.showPods(false);
   }
 
   private resize(height: number): void {
@@ -131,7 +141,7 @@ class UtilityDock {
     this.dock.classList.toggle("utility-maximized", expanded && this.maximized);
     document.body.classList.toggle("utility-maximized", expanded && this.maximized);
     this.dock.style.setProperty("--utility-height", this.height + "px");
-    for (const id of ["terminal", "output", "trace"] as const) {
+    for (const id of ["terminal", "output", "trace", "pods"] as const) {
       const selected = this.active === id;
       if (id !== "terminal") this.panels[id].hidden = !selected;
       this.toggles[id].setAttribute("aria-expanded", String(selected));
@@ -144,6 +154,7 @@ class UtilityDock {
     const label = this.maximized ? "Alt paneli geri küçült" : "Alt paneli büyüt";
     this.maximize.setAttribute("aria-label", label);
     this.maximize.title = label;
+    this.onChange?.(this.active);
   }
 }
 

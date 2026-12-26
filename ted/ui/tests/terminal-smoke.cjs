@@ -90,6 +90,19 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   await page.locator("#dock-resize").focus();
   await page.keyboard.press("ArrowUp");
   await page.waitForFunction(()=>window.fixture.calls.some(c=>c.name==="terminal_dock"&&c.args.action==="resize"));
+  // Split view: two sessions side by side with the same adjustable divider as the dashboard dock.
+  await page.getByRole("button",{name:/Böl$/}).click();
+  assert.equal(await page.locator(".pane:not([hidden])").count(),2,"split shows both sessions");
+  const handle=page.getByRole("separator",{name:"Bölme genişliği"});
+  await handle.waitFor();
+  const w0=await handle.getAttribute("aria-valuenow");
+  await handle.focus();await page.keyboard.press("ArrowRight");
+  assert.notEqual(await handle.getAttribute("aria-valuenow"),w0,"split resizes by keyboard");
+  const [pa,pb]=await page.locator(".pane:not([hidden])").evaluateAll(e=>e.map(x=>x.getBoundingClientRect().right-x.getBoundingClientRect().left));
+  assert.ok(pa>100&&pb>100,"both panes have width");
+  await handle.dblclick();assert.equal(await handle.getAttribute("aria-valuenow"),"50");
+  await page.getByRole("button",{name:/Bölmeyi kapat/}).click();
+  assert.equal(await page.locator(".pane:not([hidden])").count(),1,"split off shows one session");
   await page.evaluate(()=>window.__TAURI__.core.invoke("terminal_dock",{action:"hide"}));
   await page.waitForFunction(()=>!window.fixture.dock.visible&&window.fixture.dock.collapsed);
   await page.setViewportSize({width:840,height:32});

@@ -652,7 +652,7 @@ body>header{position:static;flex:none;gap:10px;padding:6px 12px;background:var(-
    All three surfaces share the same content-height bounds and grip design. */
 #utility-dock{flex:none;display:flex;flex-direction:column;min-width:0;background:var(--bg);height:32px}
 #utility-dock.utility-open:not(.utility-terminal){height:calc(32px + clamp(min(220px,55vh),var(--utility-height),calc(100vh - min(150px,35vh))))}
-#utility-dock.utility-maximized:not(.utility-terminal){height:100%}
+#utility-dock.utility-maximized:not(.utility-terminal){height:auto;flex:1;min-height:0}
 body.utility-maximized>header,body.utility-maximized>#workspace{display:none}
 #utility-resize{flex:0 0 7px;height:7px;background:var(--line);cursor:ns-resize;touch-action:none;position:relative}
 #utility-resize::after{content:"";position:absolute;left:calc(50% - 20px);top:3px;width:40px;height:2px;border-radius:2px;background:var(--muted)}
@@ -773,6 +773,32 @@ body.utility-maximized>header,body.utility-maximized>#workspace{display:none}
   .project-editor-tabbar .split-tools{display:none}
 }
 @media(max-width:650px){.project-status-repo{display:none}.project-statusbar{gap:4px}.project-message{max-width:50%}.project-editor-header .muted{font-size:11px}}
+/* Dock panels share one split, toolbar and scroll behaviour (Output, Trace, Pod logs). */
+header .grow{flex:1}
+#output-panel:not([hidden]),#trace-panel:not([hidden]),#pods-panel:not([hidden]){display:flex;flex-direction:column;flex:1;min-height:0;overflow:auto}
+#utility-dock .adjustable-shell{flex:1;min-height:0;display:flex;flex-direction:column;padding:0 10px 6px}
+#utility-dock .adjustable-shell>.adjustable-split{flex:1;min-height:0;align-items:stretch}
+#utility-dock .adjustable-split>.split-list-pane,#utility-dock .adjustable-split>.split-detail-pane{min-height:0;overflow:auto;max-height:none;position:static}
+#utility-dock .split-handle{min-height:0}
+.pods-toolbar input[type=text],#pods-panel .output-toolbar input[type=text]{min-width:180px}
+.pods-log{margin:0 0 8px;max-height:none;min-height:140px;max-width:100%;overflow:auto;white-space:pre;font:12px/1.5 ui-monospace,monospace}
+.pods-list .linkish{display:block;width:100%;text-align:left}
+.pods-list .linkish.active{background:var(--soft);color:var(--accent);font-weight:600}
+.output-row{cursor:pointer}.output-row.selected{background:var(--soft)}
+.output-detail{margin:0;padding:8px;font:12px/1.5 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+/* Status bar: always the last row of the window. */
+#statusbar{flex:none;display:flex;align-items:center;gap:14px;height:24px;padding:0 10px;background:var(--soft);border-top:1px solid var(--line);font-size:11px;color:var(--muted);min-width:0;white-space:nowrap;overflow:hidden}
+#statusbar .grow{flex:1}
+#statusbar .sb-item{flex:none}
+#statusbar .sb-button{border:0;background:none;padding:0 4px;height:100%;font-size:11px;color:inherit;cursor:pointer;border-radius:0;max-width:40%;overflow:hidden;text-overflow:ellipsis}
+#statusbar .sb-button:hover,#statusbar .sb-button:focus-visible{background:var(--line);outline:none}
+#statusbar .sb-ok{color:var(--ok)}#statusbar .sb-bad{color:var(--bad);font-weight:600}
+#statusbar .sb-busy{color:var(--warn)}
+#statusbar #status{margin:0;max-width:50%;min-width:0;overflow:hidden;text-overflow:ellipsis;font-size:11px;flex:0 1 auto}
+@media(max-width:650px){#statusbar #sb-panel,#statusbar #status{display:none}}
+body.utility-maximized>#statusbar{display:flex}
+.output-split .output-line{grid-template-columns:70px 80px minmax(0,1fr)}.output-split .output-line>span:last-child{grid-column:1/-1}
+.output-split .output-rows{padding:4px 6px}
 
 /* Compact, lazy committed history alongside the unchanged local editor. */
 .project-list-toolbar{flex-wrap:wrap;gap:4px}
