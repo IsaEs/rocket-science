@@ -129,7 +129,10 @@ Jenkins (read-only; kesin numaralı build için hafif sorgu):
   radar jenkins build --job team/app --build 42 --summary
   radar jenkins log --job team/app --build 42 --lines 100
 TED'in jenkins_tag deploy modu için exact build ve logdan hedefe göre tag
-okunur; Bitbucket refs/tags/... gerçek source commit'e çözülür.
+okunur; Bitbucket refs/tags/... gerçek source commit'e çözülür. Commit
+sorgusu 404 verirse aynı reponun filtreli, sayfalı tag listesinde tam ref
+eşleşmesi aranır; latestCommit tam SHA olarak tekrar commit geçmişinde
+doğrulanır. Benzer tag, branch veya tag nesnesinin hash'i kabul edilmez.
 Sürüm son ekinin gerçekten Git hash olduğu varsayılmamalıdır.
 
 OpenShift / Graylog:
