@@ -501,3 +501,130 @@ async fn outside_window_scheduled_check_is_quiet_manual_refresh_reads_only() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn linked_jenkins_success_does_not_override_running_jira_or_trigger_deploy() {
+    let cwd = tempfile::tempdir().unwrap();
+    let file = |name: &str, value: &str| std::fs::write(cwd.path().join(name), value).unwrap();
+    let radar = RadarConfig {
+        executable: fake_radar(),
+        timeout_seconds: 5,
+        max_output_bytes: 64 * 1024,
+        no_daemon: true,
+    };
+    let bridge = RadarBridge::new(&radar, cwd.path());
+    let mut cfg = deploy_config();
+    cfg.commit_source = deploy::CommitSource::JenkinsTag;
+    cfg.build_url_field = "customfield_3".into();
+    cfg.environments[0].jenkins_target = "app-dev".into();
+    cfg.running_values.push("Build Ongoing".into());
+    let mut test_env = cfg.environments[0].clone();
+    test_env.name = "test".into();
+    test_env.jenkins_target = "app-test".into();
+    cfg.environments.push(test_env);
+    file("deploy-second-target", "app-test");
+    file("deploy-build", "Build Ongoing");
+    file("deploy-build-url", "https://ci.example/job/deploy/77/");
+    file("jenkins-build-running", "true");
+    let calls = || std::fs::read_to_string(cwd.path().join("jenkins-requests")).unwrap();
+    let (state, _) = deploy::refresh(&bridge, &cfg, &Default::default(), 100).await;
+    assert!(state.items.iter().all(|i| i.phase == Phase::Building));
+    assert_eq!(calls().lines().count(), 1);
+    file("jenkins-build-running", "false");
+    let (mut state, events) = deploy::refresh(&bridge, &cfg, &state, 200).await;
+    assert!(events.is_empty());
+    assert_eq!(calls().lines().count(), 2);
+    assert!(calls().lines().all(|line| line.contains("--summary")));
+    for i in &mut state.items {
+        assert_eq!(i.phase, Phase::Building);
+        assert_eq!(i.build, Build::Running);
+        assert_eq!(i.build_status.as_deref(), Some("Build Ongoing"));
+        let observed = i.linked_build.as_ref().unwrap();
+        assert_eq!(observed.number, 77);
+        assert_eq!(observed.result.as_deref(), Some("SUCCESS"));
+        assert_eq!(observed.building, Some(false));
+        assert!(i.deployed.is_none());
+        assert!(!i.auto_deploy_due(10000, 0));
+        assert!(deploy::trigger(&bridge, &cfg, i, false, 200).await.is_err());
+        assert!(deploy::trigger(&bridge, &cfg, i, true, 200).await.is_err());
+    }
+    assert!(!cwd.path().join("deploy-writes").exists());
+    let persisted = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+    let (state, _) = deploy::refresh(&bridge, &cfg, &persisted, 300).await;
+    assert_eq!(
+        calls().lines().count(),
+        2,
+        "terminal numbered build result is retained"
+    );
+    // A new URL isn't allowed to reuse old success; wrong response identity fails closed.
+    file("deploy-build-url", "https://ci.example/job/deploy/78/");
+    file("jenkins-response-url", "https://ci.example/job/deploy/77/");
+    let (state, _) = deploy::refresh(&bridge, &cfg, &state, 400).await;
+    assert!(state.items.iter().all(|i| i.phase == Phase::Building && i.linked_build.as_ref().unwrap().error.is_some()));
+    assert_eq!(calls().lines().count(), 3);
+    let (state, _) = deploy::refresh(&bridge, &cfg, &state, 500).await;
+    assert_eq!(calls().lines().count(), 3, "failed reads respect backoff");
+    std::fs::remove_file(cwd.path().join("jenkins-response-url")).unwrap();
+    file("jenkins-build-result", "FAILURE");
+    let (state, _) = deploy::refresh(&bridge, &cfg, &state, 2200).await;
+    assert!(state.items.iter().all(|i| i.phase == Phase::Building
+        && i.linked_build.as_ref().unwrap().result.as_deref() == Some("FAILURE")));
+    assert_eq!(calls().lines().count(), 4);
+    // The normal success path must revalidate summary and obtain repository/target tag.
+    file("deploy-build", "SUCCESS");
+    file("jenkins-build-result", "SUCCESS");
+    let (state, _) = deploy::refresh(&bridge, &cfg, &state, 2300).await;
+    assert!(
+        state
+            .items
+            .iter()
+            .all(|i| i.phase == Phase::UpToDate && i.linked_build.is_none())
+    );
+    assert_eq!(calls().lines().count(), 6);
+    assert!(!cwd.path().join("deploy-writes").exists());
+}
+
+#[tokio::test]
+async fn independent_environment_links_get_independent_build_results() {
+    let cwd = tempfile::tempdir().unwrap();
+    let file = |name: &str, value: &str| std::fs::write(cwd.path().join(name), value).unwrap();
+    let radar = RadarConfig {
+        executable: fake_radar(),
+        timeout_seconds: 5,
+        max_output_bytes: 64 * 1024,
+        no_daemon: true,
+    };
+    let bridge = RadarBridge::new(&radar, cwd.path());
+    let mut cfg = deploy_config();
+    cfg.commit_source = deploy::CommitSource::JenkinsTag;
+    cfg.build_url_field = "customfield_3".into();
+    cfg.environments[0].jenkins_target = "app-dev".into();
+    let mut test_env = cfg.environments[0].clone();
+    test_env.name = "test".into();
+    test_env.jql = "type = Deployment AND project = DEMO".into();
+    test_env.jenkins_target = "app-test".into();
+    cfg.environments.push(test_env);
+    file("deploy-build", "Ongoing");
+    file("deploy-build-url", "https://ci.example/job/deploy/71/");
+    file("deploy-test-build-url", "https://ci.example/job/deploy/72/");
+    file("jenkins-test-build-running", "true");
+    let (state, _) = deploy::refresh(&bridge, &cfg, &Default::default(), 100).await;
+    let a = state.items[0].linked_build.as_ref().unwrap();
+    let b = state.items[1].linked_build.as_ref().unwrap();
+    assert_eq!(
+        (a.number, a.building, a.result.as_deref()),
+        (71, Some(false), Some("SUCCESS"))
+    );
+    assert_eq!((b.number, b.building), (72, Some(true)));
+    assert!(
+        state
+            .items
+            .iter()
+            .all(|i| i.build == Build::Running && !i.auto_deploy_due(10000, 0))
+    );
+    let calls = std::fs::read_to_string(cwd.path().join("jenkins-requests")).unwrap();
+    assert_eq!(calls.lines().count(), 2);
+    assert!(calls.contains("--build 71 --summary"));
+    assert!(calls.contains("--build 72 --summary"));
+    assert!(!cwd.path().join("deploy-writes").exists());
+}

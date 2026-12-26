@@ -3686,6 +3686,7 @@ type DeployItem = {
   version: string | null;
   build_status: string | null;
   build_url: string | null;
+  linked_build?: { number: number; checked_at: number; result: string | null; building: boolean | null; error: string | null } | null;
   deployed: string | null;
   deploy_tag?: string | null;
   verification_required?: boolean;
@@ -3718,6 +3719,13 @@ const PHASES: Record<DeployPhase, [string, string, number]> = {
   unknown: ["Doğrulanamadı", "", 5],
   up_to_date: ["Güncel", "done", 6],
 };
+function deployDisplayPhase(i: Pick<DeployItem, "phase" | "linked_build">): [string, string, number] {
+  const b = i.linked_build;
+  if (i.phase === "building" && b && !b.error && b.building === false && b.result) {
+    return ["Jira / Jenkins uyuşmazlığı", "indeterminate", PHASES.building[2]];
+  }
+  return PHASES[i.phase];
+}
 // A PR target can be matched to a monitored deployment branch, but that does
 // not prove that the issue's commit is deployed. No guessed service mapping.
 async function drawIssueDeploy(box:HTMLElement, getDev:()=>Promise<DevReport|null>, retry:()=>void):Promise<void>{
@@ -3731,7 +3739,7 @@ async function drawIssueDeploy(box:HTMLElement, getDev:()=>Promise<DevReport|nul
     box.replaceChildren(h("div",{class:"bar"},refresh,go),
       h("p",{class:"muted small",textContent:"Yalnız PR hedefiyle birebir eşleşen izlenen repo/branch gösterilir. Bu, işin commit'inin deploy edildiğinin kanıtı değildir."}),
       h("p",{class:"muted small",textContent:data.state.checked_at===null?"Son doğrulama yok.":"Son önbellek: "+new Date(data.state.checked_at*1000).toLocaleString("tr-TR")}),
-      ...(matched.length?[h("table",{},h("thead",{},h("tr",{},...["Ortam","Servis / repo","Hedef branch","Durum"].map(textContent=>h("th",{textContent})))),h("tbody",{},...matched.map(i=>h("tr",{},h("td",{textContent:i.env}),h("td",{textContent:i.service+" · "+i.repo}),h("td",{class:"mono",textContent:i.branch||"—"}),h("td",{},pill(PHASES[i.phase]?.[0]??i.phase,PHASES[i.phase]?.[1]??""))))))]:[h("p",{class:"muted",textContent:!report?"PR kanıtı okunamadı.":!data.enabled?"Deploy izleme kapalı.":"Bu işe ait doğrulanmış PR hedefiyle eşleşen ortam kaydı yok."})]));
+      ...(matched.length?[h("table",{},h("thead",{},h("tr",{},...["Ortam","Servis / repo","Hedef branch","Durum"].map(textContent=>h("th",{textContent})))),h("tbody",{},...matched.map(i=>h("tr",{},h("td",{textContent:i.env}),h("td",{textContent:i.service+" · "+i.repo}),h("td",{class:"mono",textContent:i.branch||"—"}),h("td",{},pill(deployDisplayPhase(i)[0],deployDisplayPhase(i)[1]))))))]:[h("p",{class:"muted",textContent:!report?"PR kanıtı okunamadı.":!data.enabled?"Deploy izleme kapalı.":"Bu işe ait doğrulanmış PR hedefiyle eşleşen ortam kaydı yok."})]));
   }catch(error){showError(box,error);box.append(h("div",{class:"bar"},refresh,go));}
 }
 
@@ -3777,7 +3785,7 @@ async function renderDeploy(): Promise<void> {
 
   const card = (i: DeployItem): HTMLElement => {
     const id = `${i.env}/${i.key}`;
-    const [label, kind] = PHASES[i.phase];
+    const [label, kind] = deployDisplayPhase(i);
     const open = deployOpen.has(id);
     const lines: (Node | string)[] = [];
     lines.push(h("div", { class: "sub" }, `${i.key} · ${i.status}${i.repo ? ` · ${i.repo}` : ""}${i.branch ? ` · ⎇ ${i.branch}` : ""}`));
@@ -3788,10 +3796,16 @@ async function renderDeploy(): Promise<void> {
       h(
         "div",
         { class: "sub" },
-        `Deployed version: ${i.version ?? "—"} · Build: ${i.build_status ?? "—"} `,
+        `Deployed version: ${i.version ?? "—"} · Jira build: ${i.build_status ?? "—"} `,
         i.build_url && safeHref(i.build_url) ? h("a", { href: safeHref(i.build_url) ?? "", target: "_blank", rel: "noopener noreferrer", textContent: "build" }) : null,
       ),
     );
+    if (i.linked_build) {
+      const b = i.linked_build;
+      const state = b.error ? `Doğrulanamadı: ${b.error}` : b.building ? "Çalışıyor" : b.result ?? "Bilinmiyor";
+      lines.push(h("div", { class: "sub", textContent: `Jira linkindeki Jenkins #${b.number}: ${state} · kontrol ${secAgo(b.checked_at)} önce` }));
+      if (!b.error && b.building === false && b.result) lines.push(h("div", { class: "sub warn", textContent: "Jira hâlâ build sürüyor diyor. Link önceki build'e ait olabilir; yeni deploy Jira güncellenene kadar engelli." }));
+    }
     if (i.error) lines.push(h("div", { class: "sub error", textContent: i.error }));
     if (i.attempt) lines.push(h("div", { class: "sub warn", textContent: `${i.attempt.auto ? "Otomatik deploy" : "Deploy"} ${secAgo(i.attempt.at)} önce başlatıldı (${short(i.attempt.target)}); Jira bekleniyor` }));
     if (i.last) lines.push(h("div", { class: `sub ${i.last.ok || i.phase === "up_to_date" ? "" : "error"}`, textContent: `${i.phase === "up_to_date" && !i.last.ok ? "Önceki deneme" : "Son deploy"}${i.last.auto ? " (otomatik)" : ""} ${secAgo(i.last.at)} önce · ${short(i.last.target)} · ${i.last.message}` }));

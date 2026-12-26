@@ -418,6 +418,25 @@ pub struct JenkinsEvidence {
     error: Option<String>,
 }
 
+/// Display-only observation of the exact numbered build linked by Jira.
+/// Never substitutes for Jira status or repository/environment tag evidence.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinkedBuildCheck {
+    base: String,
+    url: String,
+    pub checked_at: i64,
+    pub number: u64,
+    pub result: Option<String>,
+    pub building: Option<bool>,
+    pub error: Option<String>,
+}
+
+#[derive(Default)]
+struct JenkinsReads {
+    summaries: HashMap<String, Result<Value, String>>,
+    logs: HashMap<String, Result<String, String>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Item {
     pub env: String,
@@ -436,6 +455,8 @@ pub struct Item {
     pub build_status: Option<String>,
     pub build_url: Option<String>,
     pub build: Build,
+    #[serde(default)]
+    pub linked_build: Option<LinkedBuildCheck>,
     /// Commit of the deployed version, when the last build succeeded.
     pub deployed: Option<String>,
     #[serde(default)]
@@ -477,6 +498,8 @@ impl Item {
         } else if self.attempt.is_some() {
             Phase::Deploying
         } else if self.build == Build::Running {
+            // Keep the Jira gate and persisted phase stable, even on downgrade.
+            // The UI separately displays the exact linked Jenkins result.
             Phase::Building
         } else if self.build == Build::Success && self.deployed.is_some() && !self.needs_deploy() {
             // A verified successful deployment supersedes an older failed trigger.
@@ -757,36 +780,142 @@ fn deploy_tag_from_log(log: &str, key: &str, target: &str, repo: &str) -> Result
     Ok(tags.into_iter().next().unwrap())
 }
 
-async fn read_jenkins_log(
+/// Exact numbered build only, with the same URL identity guard as tag evidence.
+/// At most one HTTP summary per URL per refresh, shared across environments.
+async fn read_jenkins_summary(
     radar: &RadarBridge<'_>,
     cfg: &DeployConfig,
     url: &str,
-) -> Result<String> {
+    reads: &mut JenkinsReads,
+) -> Result<Value> {
     let stage = radar.progress(crate::output::Channel::Deploy, "Jira build URL doğrulaması");
     let selected = exact_build(&cfg.jenkins_base_url, url);
     if let Some(stage) = stage {
         stage.result(&selected);
     }
     let (job, number) = selected?;
-    let build = radar
-        .read(ReadRequest::JenkinsBuild {
-            job: &job,
-            build: number,
-        })
+    if !reads.summaries.contains_key(url) {
+        let result = async {
+            let build = radar
+                .read(ReadRequest::JenkinsBuild {
+                    job: &job,
+                    build: number,
+                })
+                .await?;
+            if build["url"].as_str().map(|s| s.trim_end_matches('/'))
+                != Some(url.trim_end_matches('/'))
+            {
+                bail!("Jenkins build URL, Jira linkiyle eşleşmiyor");
+            }
+            Ok(build)
+        }
+        .await
+        .map_err(|e: anyhow::Error| e.to_string());
+        reads.summaries.insert(url.into(), result);
+    }
+    reads.summaries[url]
+        .clone()
+        .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+async fn inspect_running_build(
+    radar: &RadarBridge<'_>,
+    cfg: &DeployConfig,
+    item: &mut Item,
+    old: Option<&Item>,
+    now: i64,
+    reads: &mut JenkinsReads,
+) {
+    let Some(url) = item.build_url.as_deref().map(|v| v.trim_end_matches('/')) else {
+        return;
+    };
+    // Invalid base or non-numbered URL never causes a network request.
+    let Ok((_, number)) = exact_build(&cfg.jenkins_base_url, url) else {
+        return;
+    };
+    let base = cfg.jenkins_base_url.trim_end_matches('/');
+    if let Some(previous) = old
+        .and_then(|i| i.linked_build.as_ref())
+        .filter(|b| b.url == url && b.base == base && b.number == number)
+        && (previous.building == Some(false)
+            && previous.result.is_some()
+            && previous.error.is_none()
+            || previous.error.is_some()
+                && now.saturating_sub(previous.checked_at) < cfg.jenkins_retry_seconds as i64)
+    {
+        item.linked_build = Some(previous.clone());
+        return;
+    }
+    let stage = radar
+        .progress(
+            crate::output::Channel::Deploy,
+            "Jira/Jenkins build durum karşılaştırması",
+        )
+        .map(|op| op.for_deploy(&item.key, &item.env));
+    let mut check = LinkedBuildCheck {
+        base: base.into(),
+        url: url.into(),
+        checked_at: now,
+        number,
+        result: None,
+        building: None,
+        error: None,
+    };
+    let result = read_jenkins_summary(radar, cfg, url, reads)
+        .await
+        .and_then(|build| {
+            let building = build["building"]
+                .as_bool()
+                .context("Jenkins build durumu geçersiz")?;
+            let result = build["result"].as_str().filter(|r| {
+                matches!(
+                    *r,
+                    "SUCCESS" | "FAILURE" | "UNSTABLE" | "ABORTED" | "NOT_BUILT"
+                )
+            });
+            if !building && result.is_none() {
+                bail!("Jenkins tamamlanmış build sonucu doğrulanamadı");
+            }
+            Ok((building, result.map(str::to_owned)))
+        });
+    if let Some(stage) = stage {
+        match &result {
+            Ok((false, Some(_))) => stage.finish(
+                crate::output::Status::Waiting,
+                Some("Jenkins linkindeki build tamamlandı; Jira hâlâ çalışıyor bildiriyor"),
+            ),
+            _ => stage.result(&result),
+        }
+    }
+    match result {
+        Ok((building, result)) => {
+            check.building = Some(building);
+            check.result = result;
+        }
+        Err(err) => check.error = Some(err.to_string()),
+    }
+    item.linked_build = Some(check);
+}
+
+async fn read_jenkins_log(
+    radar: &RadarBridge<'_>,
+    cfg: &DeployConfig,
+    url: &str,
+    reads: &mut JenkinsReads,
+) -> Result<String> {
+    let (job, number) = exact_build(&cfg.jenkins_base_url, url)?;
+    let build = read_jenkins_summary(radar, cfg, url, reads)
         .await
         .map_err(|e| anyhow::anyhow!("Jenkins build bilgisi okunamadı: {e:#}"))?;
     let stage = radar.progress(
         crate::output::Channel::Deploy,
         "Jenkins build başarı ve URL eşleşmesi",
     );
-    if build["result"] != "SUCCESS"
-        || build["building"] != false
-        || build["url"].as_str().map(|s| s.trim_end_matches('/')) != Some(url.trim_end_matches('/'))
-    {
+    if build["result"] != "SUCCESS" || build["building"] != false {
         if let Some(stage) = stage {
             stage.finish(
                 crate::output::Status::Error,
-                Some("Build tamamlanmış SUCCESS değil veya Jira URL ile eşleşmiyor"),
+                Some("Build tamamlanmış SUCCESS değil"),
             );
         }
         bail!("Jira linkindeki build başarılı ve tamamlanmış olarak doğrulanmadı");
@@ -877,7 +1006,7 @@ async fn verify_jenkins_tag(
     cfg: &DeployConfig,
     item: &mut Item,
     now: i64,
-    jenkins_reads: &mut HashMap<String, Result<String, String>>,
+    jenkins_reads: &mut JenkinsReads,
 ) -> Result<(String, String)> {
     let full_hash = |v: &str| v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit());
     if !item.head.as_deref().is_some_and(full_hash) {
@@ -935,17 +1064,17 @@ async fn verify_jenkins_tag(
             bail!("{message} (Jenkins tekrar kontrolü beklemede)");
         }
         evidence.checked_at = now;
-        if !jenkins_reads.contains_key(&url) {
-            let result = read_jenkins_log(radar, cfg, &url)
+        if !jenkins_reads.logs.contains_key(&url) {
+            let result = read_jenkins_log(radar, cfg, &url, jenkins_reads)
                 .await
                 .map_err(|err| err.to_string());
-            jenkins_reads.insert(url.clone(), result);
+            jenkins_reads.logs.insert(url.clone(), result);
         }
         let stage = radar.progress(
             crate::output::Channel::Deploy,
             "Logdan görev/repo/ortam deploy tag eşleştirmesi",
         );
-        let tag_result = match &jenkins_reads[&url] {
+        let tag_result = match &jenkins_reads.logs[&url] {
             Ok(log) => deploy_tag_from_log(log, &item.key, &target, &repo),
             Err(error) => Err(anyhow::anyhow!("{error}")),
         };
@@ -1085,7 +1214,7 @@ pub async fn refresh(
     let fields = cfg.fields();
     // Temporary per-refresh cache: a shared successful build's console is read
     // once even when multiple tasks/environments refer to it. Never persisted.
-    let mut jenkins_reads = HashMap::new();
+    let mut jenkins_reads = JenkinsReads::default();
     for env in &cfg.environments {
         let found = radar
             .read(ReadRequest::JiraSearch {
@@ -1109,6 +1238,7 @@ pub async fn refresh(
                         .map(|mut i| {
                             // Stale rows must never trigger a deployment.
                             i.error = Some("Jira yenilenemedi; durum eski".into());
+                            i.linked_build = None;
                             if cfg.commit_source == CommitSource::JenkinsTag {
                                 i.verification_required = true;
                                 i.deploy_tag = None;
@@ -1160,7 +1290,7 @@ async fn observe(
     old: Option<&Item>,
     now: i64,
     events: &mut Vec<Event>,
-    jenkins_reads: &mut HashMap<String, Result<String, String>>,
+    jenkins_reads: &mut JenkinsReads,
 ) -> Item {
     let summary = text(&f["summary"]).unwrap_or_default();
     let mut item = Item {
@@ -1182,6 +1312,9 @@ async fn observe(
         ..Item::default()
     };
     item.build = cfg.build_state(item.build_status.as_deref());
+    if item.verification_required && item.build == Build::Running {
+        inspect_running_build(radar, cfg, &mut item, old, now, jenkins_reads).await;
+    }
     if item.build == Build::Success && !item.verification_required {
         item.deployed = item.version.as_deref().and_then(|v| cfg.version_commit(v));
     }
