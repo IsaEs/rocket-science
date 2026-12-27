@@ -12,9 +12,9 @@ pub fn tools() -> Vec<Value> {
     vec![
         json!({"name":"ted_deploy_status","description":"Fresh status of configured deploy environments, including branch/head, deployed commit, pending commits, Jenkins build/tag evidence and errors. Never triggers, saves or notifies. Use sparingly; respect verification errors and stale timestamps.",
             "inputSchema":empty,"annotations":ro}),
-        json!({"name":"ted_jenkins_status","description":"Fresh build status of the configured watched jobs and enabled direct folder children. Includes per-job verified_at and errors; never triggers, saves or notifies.",
+        json!({"name":"ted_jenkins_status","description":"Fresh build status of exact-identity configured watched jobs and verified enabled direct folder children. Unverified or malformed entries do not grant further reads. Includes per-job verified_at and errors; never triggers, saves or notifies.",
             "inputSchema":empty,"annotations":ro}),
-        json!({"name":"ted_jenkins_log","description":"Masked, bounded console tail of one numbered build of a configured watched job (or verified direct enabled folder child). No arbitrary job/URL, no writes. Masking is best effort; logs may contain other sensitive data.",
+        json!({"name":"ted_jenkins_log","description":"Masked, bounded console tail of one numbered build of an exact-metadata-verified configured watched job (or verified direct enabled folder child). No arbitrary job/URL, no writes. Masking is best effort; logs may contain other sensitive data.",
             "inputSchema":{"type":"object","properties":{
                 "job":{"type":"string"},
                 "build":{"type":"integer","minimum":1},

@@ -384,6 +384,62 @@ notify_recovery=false
         "first\npassword=fixture-secret\nBUILD FAILED",
     );
 
+    // Real CLI/MCP status must also fail closed when the configured folder
+    // metadata is not its own, or attempts to grant non-direct descendants.
+    for mode in ["wrong-root", "malformed", "wrong-child"] {
+        write("jenkins-folder-mode", mode);
+        write("jenkins-requests", "");
+        let status = cli(&cfg_path, root, "jenkins", &["status", "--json"]).unwrap();
+        let actual = mcp(&cfg_path, root, "ted_jenkins_status", json!({})).unwrap();
+        assert_eq!(without_times(status), without_times(actual.clone()));
+        let requests = std::fs::read_to_string(root.join("jenkins-requests")).unwrap();
+        if mode == "wrong-root" {
+            assert!(
+                actual["errors"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.as_str().unwrap().contains("different job"))
+            );
+            assert!(!requests.contains("--job team/api"));
+        } else if mode == "wrong-child" {
+            let child = &actual["jobs"][1];
+            assert_eq!(child["name"], "team/api");
+            assert!(child["verified_at"].is_null());
+            assert!(child["error"].is_string());
+            assert_eq!(child["builds"], json!([]));
+        } else {
+            assert!(
+                actual["errors"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.as_str().unwrap().contains("invalid child"))
+            );
+            assert!(!requests.contains("nested/escape"));
+            assert!(!requests.contains("nested\\escape"));
+            assert!(!requests.contains("%2e"));
+            assert!(!requests.contains("team/subfolder/escape"));
+            assert!(!requests.contains("team/old"));
+        }
+        let job = if mode == "malformed" {
+            "team/subfolder"
+        } else {
+            "team/api"
+        };
+        assert!(
+            mcp(
+                &cfg_path,
+                root,
+                "ted_jenkins_log",
+                json!({"job":job,"build":5})
+            )
+            .is_err()
+        );
+        assert_eq!(log_requests(), 0);
+    }
+    std::fs::remove_file(root.join("jenkins-folder-mode")).unwrap();
+
     assert!(!root.join("state/deploy.json").exists());
     assert!(!root.join("state/jenkins.json").exists());
     assert!(

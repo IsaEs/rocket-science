@@ -146,7 +146,11 @@ CLI/MCP durum okumaları izlenen kapsamı anlık kontrol eder, daemon durumunu
 kaydetmez, bildirim ve deploy başlatmaz. MCP: ted_deploy_status,
 ted_jenkins_status ve ted_jenkins_log(job,build,lines?). Log yalnız ayarlı
 job veya doğrulanmış doğrudan etkin çocuk, pozitif build numarası ve
-1–2000 satır için geçerli. Son 64 KiB ile sınırlı, bilinen gizli bilgi
+1–2000 satır için geçerli. Job metadata'sındaki tam fullName ve konsol
+cevabındaki job/build kimliği doğrulanır. Klasörler tek seviye genişler,
+bozuk/kaçış içeren çocuklar alınmaz; yüzde kodlu branch job adı gerekiyorsa
+tam job adıyla açıkça ayarlanır. Kimliği doğrulanamayan eski satırın
+durumu hata ile korunur, konsol metni verilmez. Son 64 KiB ile sınırlı, bilinen gizli bilgi
 kalıpları maskeli; başka hassas bilgi kalabilir. JSON truncated=true
 TED'in ilave kestiğini belirtir. Radar'ın mevcut console indirme yöntemi
 değişmez; çıktı/satır sınırları tüm ağ transferini sınırlama garantisi değildir.

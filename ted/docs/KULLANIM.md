@@ -693,7 +693,13 @@ sırayla, doğrudan belirtilen joblar yalnız bir kez okunur. Build tetiklenmez.
 - MCP: `ted_jenkins_status({})`, `ted_jenkins_log({job,build,lines?})` ve
   `ted_deploy_status({})` (CLI `ted deploy status --json`). CLI/MCP
   durum okumaları daemon durumunu kaydetmez, bildirim ve deploy başlatmaz.
-- Log yalnız ayarlı job veya doğrulanan doğrudan etkin çocuk için okunur.
+- Ayarlı job/klasörün ve her okunan çocuğun Jenkins `fullName` alanı tam
+  eşleşmelidir. Keşif tek doğrudan seviyedir; bozuk/kaçış içeren adlar ve
+  iç içe klasörler izlenmez. Yüzde kodlu gerçek branch job adları gerekirse
+  tam job adıyla açıkça ayarlanır. Kimlik doğrulanamayan eski satırın son
+  durumu hata ile korunur, konsol metni verilmez.
+- Log yalnız tam kimliği doğrulanan ayarlı job veya doğrudan etkin çocuk için okunur;
+  dönen job ve build de istekle eşleşmelidir.
   Pozitif build numarası ve 1–2000 satır sınırı, ek 64 KiB çıktı sınırı
   (`truncated=true` ilave kesme) ve bilinen gizli bilgi kalıplarına maskeleme
   tüm üç girişte uygulanır. Maskeleme diğer hassas içeriği garanti etmez.

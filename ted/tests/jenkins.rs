@@ -176,3 +176,125 @@ async fn manual_default_does_not_download_failure_log() {
         2
     );
 }
+
+#[tokio::test]
+async fn exact_discovery_identity_and_children_fail_closed_without_stale_logs() {
+    let cwd = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| std::fs::write(cwd.path().join(name), text).unwrap();
+    let calls = || std::fs::read_to_string(cwd.path().join("jenkins-requests")).unwrap();
+    let radar = radar();
+    let bridge = RadarBridge::new(&radar, cwd.path());
+    let mut cfg = config(&["team"]);
+    cfg.auto_failure_log = true;
+    let (state, _) = jenkins::refresh(&bridge, &cfg, &Default::default(), 10).await;
+    write("jenkins-number", "6");
+    write("jenkins-result", "FAILURE");
+    let (state, events) = jenkins::refresh(&bridge, &cfg, &state, 20).await;
+    assert!(matches!(&events[..], [Event::Failed { build: 6, .. }]));
+    assert!(state.jobs[0].failure_log.is_some());
+
+    // Wrong parent identity must not grant even the listed child.
+    write("jenkins-requests", "");
+    write("jenkins-folder-mode", "wrong-root");
+    let (stale, events) = jenkins::refresh(&bridge, &cfg, &state, 30).await;
+    assert!(events.is_empty());
+    assert_eq!(stale.jobs[0].name, "team/api");
+    assert_eq!(stale.jobs[0].verified_at, Some(20));
+    assert!(stale.jobs[0].error.is_some());
+    assert!(stale.jobs[0].failure_log.is_none());
+    assert_eq!(calls().lines().count(), 1);
+    assert!(!calls().contains("team/api"));
+    assert!(
+        jenkins::console_tail(&bridge, &cfg, "team/api", 6, 100)
+            .await
+            .is_err()
+    );
+    assert!(!calls().contains("jenkins log"));
+
+    // Only valid direct enabled children may be read; a nested folder's
+    // grandchildren, slash/backslash paths, control and encoded aliases never are.
+    write("jenkins-requests", "");
+    write("jenkins-folder-mode", "malformed");
+    let (bounded, events) = jenkins::refresh(&bridge, &cfg, &state, 40).await;
+    assert!(events.is_empty());
+    assert_eq!(bounded.jobs.len(), 1);
+    assert_eq!(bounded.jobs[0].name, "team/api");
+    assert_eq!(bounded.jobs[0].verified_at, Some(40));
+    assert!(bounded.errors.iter().any(|e| e.contains("invalid child")));
+    assert_eq!(calls().lines().count(), 3);
+    assert!(calls().contains("--job team/subfolder"));
+    for forbidden in [
+        "nested/", "nested\\", "/..", "%2e", "/old", "/escape", "bad",
+    ] {
+        assert!(!calls().contains(forbidden), "{forbidden}: {}", calls());
+    }
+    assert!(
+        jenkins::console_tail(&bridge, &cfg, "team/subfolder", 6, 100)
+            .await
+            .is_err()
+    );
+    assert!(!calls().contains("jenkins log"));
+
+    // Child metadata identifying another job cannot become fresh evidence or
+    // drive a failure log, even if it contains valid build status.
+    write("jenkins-requests", "");
+    write("jenkins-folder-mode", "wrong-child");
+    write("jenkins-number", "7");
+    let (stale, events) = jenkins::refresh(&bridge, &cfg, &state, 50).await;
+    assert!(events.is_empty());
+    assert_eq!(stale.jobs[0].verified_at, Some(20));
+    assert_eq!(stale.jobs[0].builds[0].number, 6);
+    assert!(stale.jobs[0].error.is_some());
+    assert!(stale.jobs[0].failure_log.is_none());
+    assert!(
+        jenkins::console_tail(&bridge, &cfg, "team/api", 7, 100)
+            .await
+            .is_err()
+    );
+    assert!(!calls().contains("jenkins log"));
+}
+
+#[tokio::test]
+async fn automatic_failure_log_verifies_response_identity_and_masks_errors() {
+    let cwd = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| std::fs::write(cwd.path().join(name), text).unwrap();
+    let radar = radar();
+    let bridge = RadarBridge::new(&radar, cwd.path());
+    let mut cfg = config(&["team/app"]);
+    cfg.auto_failure_log = true;
+    let (state, _) = jenkins::refresh(&bridge, &cfg, &Default::default(), 10).await;
+
+    write("jenkins-number", "6");
+    write("jenkins-result", "FAILURE");
+    write("jenkins-wrong-log-identity", "");
+    let (state, events) = jenkins::refresh(&bridge, &cfg, &state, 20).await;
+    assert!(matches!(&events[..], [Event::Failed { build: 6, .. }]));
+    assert!(state.jobs[0].failure_log.is_none());
+    assert!(
+        state
+            .errors
+            .iter()
+            .any(|err| err.contains("different job or build"))
+    );
+
+    write("jenkins-wrong-log-identity", "build");
+    write("jenkins-number", "7");
+    let (state, events) = jenkins::refresh(&bridge, &cfg, &state, 30).await;
+    assert!(matches!(&events[..], [Event::Failed { build: 7, .. }]));
+    assert!(state.jobs[0].failure_log.is_none());
+    assert!(
+        state
+            .errors
+            .iter()
+            .any(|err| err.contains("different job or build"))
+    );
+
+    std::fs::remove_file(cwd.path().join("jenkins-wrong-log-identity")).unwrap();
+    write("jenkins-number", "8");
+    write("jenkins-console-error", "");
+    let (state, events) = jenkins::refresh(&bridge, &cfg, &state, 40).await;
+    assert!(matches!(&events[..], [Event::Failed { build: 8, .. }]));
+    assert!(state.jobs[0].failure_log.is_none());
+    assert!(state.errors.join(" ").contains("password=***"));
+    assert!(!state.errors.join(" ").contains("fixture-secret"));
+}

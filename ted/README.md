@@ -71,7 +71,10 @@ ve `ted_jenkins_log({job,build,lines?})`. Bunlar CLI'daki `ted deploy status --j
 ile aynı yapılandırılmış veriyi döndürür. Durum sorguları anlık gözlemdir;
 hata/son doğrulama zamanını kontrol edin. CLI/MCP daemon durumunu kaydetmez,
 bildirim veya deploy başlatmaz. Jenkins logu yalnız izlenen job veya doğrulanan
-doğrudan etkin klasör çocuğu ve sayısal build için, 1–2000 satır / 64 KiB ile
+doğrudan etkin klasör çocuğu ve sayısal build için, job metadata'sındaki tam
+`fullName` eşleşmesi doğrulandıktan sonra okunur. Klasör keşfinde bozuk/kaçış
+içeren adlar veya iç içe klasörler izlenmez; yüzde kodlu branch adları gerekiyorsa
+tam job adıyla açıkça ayarlanır. Log 1–2000 satır / 64 KiB ile
 sınırlı ve bilinen gizli bilgi kalıpları maskelenerek döner. Maskelenmemiş
 başka hassas veriler barındırabilir. `truncated=true` TED'in ilave kestiğini gösterir.
 [İşlem sözleşmesi](docs/contracts/deploy-jenkins-read.json).

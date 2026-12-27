@@ -69,21 +69,35 @@ fn main() {
         let read = |name: &str, default: &str| {
             fs::read_to_string(name).map(|t| t.trim().to_string()).unwrap_or_else(|_| default.to_string())
         };
+        let requested_job = args.windows(2).find(|p| p[0] == "--job").unwrap()[1].as_str();
+        let mode = read("jenkins-folder-mode", "");
         if args.iter().any(|arg| arg == "log") {
-            let job = args.windows(2).find(|p| p[0] == "--job").unwrap()[1].as_str();
+            if std::path::Path::new("jenkins-console-error").exists() {
+                eprintln!("fixture: password=fixture-secret");
+                process::exit(1);
+            }
             let build = args.windows(2).find(|p| p[0] == "--build").unwrap()[1].as_str();
-            let wrong = std::path::Path::new("jenkins-wrong-log-identity").exists();
-            let job = if wrong { "other" } else { job };
+            let wrong = fs::read_to_string("jenkins-wrong-log-identity").ok();
+            let job = if wrong.as_deref().is_some_and(|mode| mode != "build") { "other" } else { requested_job };
+            let build = if wrong.as_deref() == Some("build") { "99999999" } else { build };
             let log = fs::read_to_string("jenkins-console-fixture").unwrap_or_else(|_| "compile error line\nBUILD FAILED".into());
             println!(r#"{{"job":{job:?},"build":{build:?},"log":{log:?}}}"#);
-        } else if args.windows(2).any(|p| p == ["--job", "team"]) {
-            println!(r#"{{"fullName":"team","jobs":[{{"name":"api","color":"blue"}},{{"name":"old","color":"disabled"}}]}}"#);
+        } else if requested_job == "team" {
+            let name = if mode == "wrong-root" { "other" } else { requested_job };
+            if mode == "malformed" {
+                println!(r#"{{"fullName":{name:?},"jobs":[{{"name":"api","color":"blue"}},{{"name":"old","color":"disabled"}},{{"name":"nested/escape","color":"blue"}},{{"name":"nested\\escape","color":"blue"}},{{"name":"..","color":"blue"}},{{"name":"%2e%2e","color":"blue"}},{{"name":"bad\nname","color":"blue"}},{{"name":" api ","color":"blue"}},{{"name":"subfolder","color":"blue"}}]}}"#);
+            } else {
+                println!(r#"{{"fullName":{name:?},"jobs":[{{"name":"api","color":"blue"}},{{"name":"old","color":"disabled"}}]}}"#);
+            }
+        } else if requested_job == "team/subfolder" {
+            println!(r#"{{"fullName":"team/subfolder","jobs":[{{"name":"escape","color":"blue"}}]}}"#);
         } else {
+            let name = if mode == "wrong-child" && requested_job == "team/api" { "other/app" } else { requested_job };
             let number: u64 = read("jenkins-number", "5").parse().unwrap();
             let result = read("jenkins-result", "SUCCESS");
             let (res, building) = if result == "BUILDING" { ("null".to_string(), true) } else { (format!("\"{result}\""), false) };
             println!(
-                r#"{{"fullName":"x","url":"https://ci.local/job/x/","lastBuild":{{"number":{number},"result":{res},"building":{building},"timestamp":1000000,"duration":61000,"url":"https://ci.local/job/x/{number}/"}}}}"#
+                r#"{{"fullName":{name:?},"url":"https://ci.local/job/x/","lastBuild":{{"number":{number},"result":{res},"building":{building},"timestamp":1000000,"duration":61000,"url":"https://ci.local/job/x/{number}/"}}}}"#
             );
         }
         return;
