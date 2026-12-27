@@ -1391,3 +1391,53 @@ fn opaque_provider_ids_are_legacy_sources_not_unknown_evidence() {
         "no_evidence"
     );
 }
+
+#[test]
+fn concurrent_handoff_creates_commit_once_and_keep_the_generation_fence() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = tree(root, "repo");
+    git_init(&repo);
+    let state = root.join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo)],
+    );
+    let store = ted::work::Store::new(&state);
+    let first = store.handoff_preview("DEMO-1", "s1", Some("one")).unwrap()["approval"]["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let second = store.handoff_preview("DEMO-1", "s1", Some("two")).unwrap()["approval"]["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Eight racing creates: four with the first reviewed text, four with the second.
+    let results: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let (text, token) = if i % 2 == 0 {
+                    ("one", first.clone())
+                } else {
+                    ("two", second.clone())
+                };
+                let state = state.clone();
+                scope.spawn(move || {
+                    ted::work::Store::new(&state)
+                        .handoff_create("DEMO-1", "s1", text, true, &token)
+                        .map(|(_, id)| (text, id))
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let won: Vec<_> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
+    assert!(!won.is_empty());
+    // Exactly one target and one generation bump, whichever text won the race; the loser
+    // text is refused (a different context is not a replay) and never writes.
+    let w = store.load("DEMO-1").unwrap();
+    assert_eq!(w.sessions.len(), 2, "one target only");
+    assert_eq!(w.owner_generation, 1);
+    assert!(won.iter().all(|(t, id)| *t == won[0].0 && *id == won[0].1));
+}
