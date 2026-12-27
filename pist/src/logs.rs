@@ -2,8 +2,9 @@
 
 use regex::Regex;
 use serde::Serialize;
-use std::collections::hash_map::DefaultHasher;
+use std::collections::{hash_map::DefaultHasher, HashMap};
 use std::hash::{Hash, Hasher};
+use std::io::{self, BufRead};
 use std::sync::LazyLock;
 
 macro_rules! re {
@@ -54,52 +55,113 @@ pub struct Event {
     pub lines: Vec<String>,
 }
 
-/// Zaman damgasıyla başlamayan satırlar (stack trace) önceki olaya eklenir.
-pub fn parse(lines: impl IntoIterator<Item = String>) -> Vec<Event> {
-    let mut events: Vec<Event> = Vec::new();
-    for raw in lines {
+// Caps apply to a whole command; a failed scan cannot be mistaken for a
+// complete report. Count line metadata too, not just text (empty lines matter).
+const MAX_EVENT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_EVENT_LINES: usize = 32_768;
+const MAX_GROUPS: usize = 10_000;
+const MAX_GROUP_BYTES: usize = 32 * 1024 * 1024;
+const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Default)]
+struct Parser {
+    current: Option<Event>,
+    bytes: usize,
+}
+
+impl Parser {
+    // Returns only the preceding completed event, retaining one active event.
+    fn push(&mut self, raw: String, bounded: bool) -> io::Result<Option<Event>> {
         let line = ANSI.replace_all(&raw, "").into_owned();
         let time = TIMESTAMP.find(&line).map(|m| m.as_str().to_string());
         let vite = line.contains("[vite]");
         let uncaught = line.starts_with("Exception in thread");
-        // Maven derleme hataları zaman damgasızdır; ardışık [ERROR] satırları tek olaydır.
-        if line.starts_with("[ERROR]") {
-            match events.last_mut() {
-                Some(last) if last.lines[0].starts_with("[ERROR]") => last.lines.push(line),
-                last => {
-                    let time = last.map(|e| e.time.clone()).unwrap_or_default();
-                    events.push(Event {
-                        time,
-                        level: "ERROR".to_string(),
-                        lines: vec![line],
-                    });
-                }
+        let maven = line.starts_with("[ERROR]");
+        let continuation = if maven {
+            self.current
+                .as_ref()
+                .is_some_and(|e| e.lines[0].starts_with("[ERROR]"))
+        } else {
+            self.current.is_some() && time.is_none() && !vite && !uncaught
+        };
+        if continuation {
+            let active = self.current.as_mut().expect("continuation");
+            self.bytes = self.bytes.saturating_add(line.len());
+            if bounded && (self.bytes > MAX_EVENT_BYTES || active.lines.len() >= MAX_EVENT_LINES) {
+                return Err(io::Error::other(
+                    "Log olayı 4 MiB veya 32768 satır sınırını aştı; eksik rapor döndürülmedi",
+                ));
             }
-            continue;
+            active.lines.push(line);
+            return Ok(None);
         }
-        if time.is_none() && !vite && !uncaught {
-            if let Some(last) = events.last_mut() {
-                last.lines.push(line);
-                continue;
-            }
-        }
-        let level = if uncaught || (vite && line.to_lowercase().contains("error")) {
+        let level = if maven || uncaught || (vite && line.to_lowercase().contains("error")) {
             "ERROR"
         } else if time.is_some() {
             LEVEL.find(&line).map_or("INFO", |m| m.as_str())
         } else if vite {
             "INFO"
         } else {
-            // İlk zaman damgasından önceki satırlar (banner, JVM uyarıları).
             ""
         };
-        events.push(Event {
-            time: time.unwrap_or_default(),
+        let time = if maven {
+            self.current
+                .as_ref()
+                .map(|e| e.time.clone())
+                .unwrap_or_default()
+        } else {
+            time.unwrap_or_default()
+        };
+        self.bytes = line.len();
+        if bounded && self.bytes > MAX_EVENT_BYTES {
+            return Err(io::Error::other(
+                "Log olayı 4 MiB sınırını aştı; eksik rapor döndürülmedi",
+            ));
+        }
+        Ok(self.current.replace(Event {
+            time,
             level: level.to_string(),
             lines: vec![line],
-        });
+        }))
     }
+}
+
+/// Runner's existing single-line classification and parser tests use the same
+/// state machine as the recorded-file report.
+pub fn parse(lines: impl IntoIterator<Item = String>) -> Vec<Event> {
+    let mut parser = Parser::default();
+    let mut events = Vec::new();
+    for line in lines {
+        if let Some(event) = parser.push(line, false).expect("unbounded parser") {
+            events.push(event);
+        }
+    }
+    events.extend(parser.current);
     events
+}
+
+/// Bounded forward reader: never read_until into an arbitrarily large Vec.
+/// Snapshot EOF at the caller to avoid following an actively growing file.
+fn next_line(reader: &mut impl BufRead, bytes: &mut Vec<u8>) -> io::Result<bool> {
+    bytes.clear();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(!bytes.is_empty());
+        }
+        let newline = available.iter().position(|&b| b == b'\n');
+        let len = newline.unwrap_or(available.len());
+        if bytes.len().saturating_add(len) > crate::log_tail::MAX_LINE_BYTES {
+            return Err(io::Error::other(
+                "Log satırı 1 MiB sınırını aştı; eksik rapor döndürülmedi",
+            ));
+        }
+        bytes.extend_from_slice(&available[..len]);
+        reader.consume(len + usize::from(newline.is_some()));
+        if newline.is_some() {
+            return Ok(true);
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -137,7 +199,7 @@ fn frame(line: &str) -> Option<&str> {
     line.trim_start().strip_prefix("at ")
 }
 
-fn summarize(service: &str, event: &Event) -> Group {
+fn summarize(service: &str, event: Event) -> Group {
     let header = &event.lines[0];
     let message = if header.starts_with("[ERROR]") {
         let first = event.lines.iter().filter(|l| l.starts_with("[ERROR]"));
@@ -187,17 +249,151 @@ fn summarize(service: &str, event: &Event) -> Group {
         exception,
         root_cause,
         location,
-        stack: event.lines.clone(),
+        stack: event.lines,
     }
 }
 
 /// ERROR/FATAL olayları ve stack trace taşıyan her olay; `warn` ise WARN'lar da.
-pub fn add_errors(groups: &mut Vec<Group>, service: &str, events: &[Event], warn: bool) {
+fn wanted(event: &Event, warn: bool) -> bool {
+    matches!(event.level.as_str(), "ERROR" | "FATAL")
+        || (warn && event.level == "WARN")
+        || event.lines.iter().skip(1).any(|l| frame(l).is_some())
+}
+
+#[derive(Default)]
+pub struct Aggregator {
+    groups: Vec<Group>,
+    indexes: HashMap<String, usize>,
+    retained_bytes: usize,
+}
+
+impl Aggregator {
+    fn add(
+        &mut self,
+        service: &str,
+        event: Event,
+        warn: bool,
+        stack_id: Option<&str>,
+    ) -> io::Result<()> {
+        if !wanted(&event, warn) {
+            return Ok(());
+        }
+        let mut group = summarize(service, event);
+        if let Some(&index) = self.indexes.get(&group.id) {
+            let old = &mut self.groups[index];
+            old.count = old
+                .count
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("Log hata sayısı taşması"))?;
+            // Keep the original traversal-order semantics, including timestamps
+            // out of chronological order; first stack and message never change.
+            self.retained_bytes = self
+                .retained_bytes
+                .saturating_sub(old.last.len())
+                .saturating_add(group.last.len());
+            old.last = group.last;
+        } else {
+            if self.groups.len() >= MAX_GROUPS {
+                return Err(io::Error::other(
+                    "10000 farklı hata grubu sınırı aşıldı; servis veya çalışma seçimini daraltın",
+                ));
+            }
+            if stack_id != Some(&group.id) {
+                group.stack = Vec::new();
+            }
+            let bytes = [
+                Some(group.id.as_str()),
+                Some(group.service.as_str()),
+                Some(group.level.as_str()),
+                Some(group.first.as_str()),
+                Some(group.last.as_str()),
+                Some(group.message.as_str()),
+                group.exception.as_deref(),
+                group.root_cause.as_deref(),
+                group.location.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .map(str::len)
+            .sum::<usize>()
+                + group
+                    .stack
+                    .iter()
+                    .map(|l| l.len() + std::mem::size_of::<String>())
+                    .sum::<usize>();
+            self.retained_bytes = self.retained_bytes.saturating_add(bytes);
+            self.indexes.insert(group.id.clone(), self.groups.len());
+            self.groups.push(group);
+        }
+        if self.retained_bytes > MAX_GROUP_BYTES {
+            return Err(io::Error::other(
+                "Hata grup belleği 32 MiB sınırını aştı; servis veya çalışma seçimini daraltın",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns whether any raw line occurred and whether any event was recognized.
+    pub fn read(
+        &mut self,
+        mut reader: impl BufRead,
+        service: &str,
+        warn: bool,
+        stack_id: Option<&str>,
+    ) -> io::Result<(bool, bool)> {
+        let mut bytes = Vec::new();
+        let mut parser = Parser::default();
+        let mut any = false;
+        let mut recognized = false;
+        while next_line(&mut reader, &mut bytes)? {
+            any = true;
+            let text = String::from_utf8_lossy(&bytes)
+                .trim_end_matches('\r')
+                .to_string();
+            if let Some(event) = parser.push(text, true)? {
+                recognized |= !event.level.is_empty();
+                self.add(service, event, warn, stack_id)?;
+            }
+        }
+        if let Some(event) = parser.current {
+            recognized |= !event.level.is_empty();
+            self.add(service, event, warn, stack_id)?;
+        }
+        Ok((any, recognized))
+    }
+
+    pub fn finish(mut self) -> Vec<Group> {
+        // Stable sort keeps insertion order for equal last timestamps.
+        self.groups.sort_by(|a, b| b.last.cmp(&a.last));
+        self.groups
+    }
+}
+
+// Account for serialized bytes including escaped control characters, without
+// building another large serialization. Limit is applied before emitting output.
+pub fn check_output(value: &impl Serialize) -> io::Result<()> {
+    struct Counter(usize);
+    impl io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            if self.0 > MAX_OUTPUT_BYTES {
+                return Err(io::Error::other(
+                    "Hata sonuç sınırı aşıldı (4 MiB); servis veya limit seçimini daraltın",
+                ));
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(Counter(0), value).map_err(io::Error::other)
+}
+
+#[cfg(test)]
+fn add_errors(groups: &mut Vec<Group>, service: &str, events: Vec<Event>, warn: bool) {
     for event in events {
-        let wanted = matches!(event.level.as_str(), "ERROR" | "FATAL")
-            || (warn && event.level == "WARN")
-            || event.lines.iter().skip(1).any(|l| frame(l).is_some());
-        if !wanted {
+        if !wanted(&event, warn) {
             continue;
         }
         let new = summarize(service, event);
@@ -243,7 +439,7 @@ Caused by: java.net.ConnectException: Connection refused
     fn groups(warn: bool) -> Vec<Group> {
         let mut out = Vec::new();
         let events = parse(SAMPLE.lines().map(str::to_string));
-        add_errors(&mut out, "shopping", &events, warn);
+        add_errors(&mut out, "shopping", events, warn);
         out
     }
 
@@ -278,7 +474,7 @@ Caused by: java.net.ConnectException: Connection refused
         add_errors(
             &mut found,
             "shop",
-            &parse(log.lines().map(str::to_string)),
+            parse(log.lines().map(str::to_string)),
             false,
         );
         assert_eq!(found.len(), 1);
@@ -289,6 +485,27 @@ Caused by: java.net.ConnectException: Connection refused
     #[test]
     fn warnings_only_on_request() {
         assert_eq!(groups(true).len(), 2);
+    }
+
+    #[test]
+    fn aggregate_and_output_budgets_are_explicit() {
+        let mut agg = Aggregator::default();
+        // Model retained bytes near the limit without allocating a giant log.
+        agg.retained_bytes = MAX_GROUP_BYTES - 1;
+        let event = parse(["2026-01-01T00:00:00Z ERROR app : failure".to_string()])
+            .pop()
+            .unwrap();
+        assert!(agg
+            .add("svc", event, false, None)
+            .unwrap_err()
+            .to_string()
+            .contains("32 MiB"));
+        // Escaping is included in the actual serialized-output budget.
+        assert!(check_output(&vec!["\0".repeat(MAX_OUTPUT_BYTES / 6)]).is_ok());
+        assert!(check_output(&vec!["\0".repeat(MAX_OUTPUT_BYTES / 6 + 1)])
+            .unwrap_err()
+            .to_string()
+            .contains("4 MiB"));
     }
 
     #[test]

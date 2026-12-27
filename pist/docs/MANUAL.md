@@ -76,6 +76,10 @@ Yerel tanı:
   Ham log okuyucusu dosyayı sondan okur, son N eşleşmeyi kronolojik sırada
   maskeler. CLI ve MCP logs aynı sonucu verir; 10.000 satır / toplam 4 MiB
   çıktı, tek satır 1 MiB sınırı aşılırsa açık hata verir. Daraltıp tekrar deneyin.
+  errors/show (CLI/MCP) seçilen dosyaları tek geçişte tarar; tek satır
+  1 MiB, olay 4 MiB/32768 satır, 10000 grup, 32 MiB grup içeriği,
+  4 MiB serileştirilmiş sonuç sınırıdır. Sınır aşılırsa eksik rapor
+  döndürülmez. --service, --limit ile daraltın veya --all kullanmayın.
   pist errors canli
 
 Etkili (process/dosya/branch değişikliği):
