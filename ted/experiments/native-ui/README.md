@@ -242,3 +242,5 @@ continuity and rollback; dependency audit; candidate protocol/export
 qualification; any production integration. No company connection attempted.
 Do not mark all roadmap acceptance criteria complete merely because this
 research and developer fixture pass.
+
+**Follow-up:** [Actual pinned offline build attempt](GPUI-BUILD-ATTEMPT.md) reached Metal shader compilation but was blocked by the isolated Xcode toolchain lookup; no runtime timing was obtained. The decision and acceptance protocol are unchanged.
