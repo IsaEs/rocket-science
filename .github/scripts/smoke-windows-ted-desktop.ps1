@@ -133,7 +133,9 @@ function Start-Ted([string[]] $Flags) {
         $value = [Environment]::GetEnvironmentVariable($key)
         if ($value) { $start.Environment[$key] = $value }
     }
-    $start.Environment['PATH'] = Join-Path $env:SystemRoot 'System32'
+    # Handoff approvals bind to a Git snapshot, so Git itself must be reachable; nothing else is.
+    $gitDir = Split-Path -Parent (Get-Command git.exe -ErrorAction Stop).Source
+    $start.Environment['PATH'] = (Join-Path $env:SystemRoot 'System32') + ';' + $gitDir
     foreach ($key in @('HOME', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'XDG_CONFIG_HOME', 'TMP', 'TEMP')) {
         $start.Environment[$key] = $homeDir
     }
