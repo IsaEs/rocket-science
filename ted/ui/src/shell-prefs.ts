@@ -20,6 +20,11 @@ function applyShellTheme(): void {
   const root = document.documentElement;
   root.dataset.theme = effective;
   root.dataset.themePref = pref;
+  // The desktop host mirrors the resolved theme into its native footer and terminal dock.
+  if ((window as Window & { __TED_DESKTOP__?: boolean }).__TED_DESKTOP__ && root.dataset.sentTheme !== effective) {
+    root.dataset.sentTheme = effective;
+    window.location.href = "/__ted_theme?theme=" + effective;
+  }
   const button = document.getElementById("theme-toggle");
   if (button) {
     const name = SHELL_THEMES.find(([id]) => id === pref)?.[1] ?? "";
@@ -50,6 +55,8 @@ function initShellPrefs(): void {
   document.getElementById("sidebar-toggle")?.addEventListener("click", toggleShellSidebar);
   setShellSidebar(shellStored("ted.sidebar") === "collapsed");
   initShellSidebarResize();
+  // Native docks may finish loading after the first report: resend twice.
+  for (const delay of [2000, 6000]) window.setTimeout(() => { delete document.documentElement.dataset.sentTheme; applyShellTheme(); }, delay);
   // Animate layout changes only after the first paint, never the initial restore.
   requestAnimationFrame(() => requestAnimationFrame(() => document.body.classList.add("shell-ready")));
   document.getElementById("zen-exit")?.addEventListener("click", () => setShellZen(false));

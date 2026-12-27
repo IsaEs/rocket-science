@@ -68,6 +68,23 @@ const fs = require("node:fs"), path = require("node:path");
   await page.keyboard.press("Control+Shift+P");
   assert.equal(await q.inputValue(),">");
   await page.keyboard.press("Escape");
+  // Desktop host mirror: theme changes are reported as one literal navigation signal.
+  const dctx=await browser.newContext({viewport:{width:1280,height:800},colorScheme:"dark"});
+  await dctx.addInitScript(()=>{window.__TED_DESKTOP__=true;});
+  const dpage=await dctx.newPage();const sent=[];
+  await dpage.route("**/*",route=>{
+   const url=new URL(route.request().url());
+   if(url.pathname==="/__ted_theme"){sent.push(url.search);return route.fulfill({status:204});}
+   if(url.hostname!=="ted.test")return route.abort();
+   const files={"/":["index.html","text/html"],"/app.js":["dist/app.js","text/javascript"],"/style.css":["style.css","text/css"]};
+   const f=files[url.pathname];if(f)return route.fulfill({contentType:f[1],body:fs.readFileSync(path.join(shell,f[0]))});
+   return route.fulfill({json:{tasks:[],focus:[],focus_sessions:[],sessions:[],deploy:{enabled:false,items:[]}}});
+  });
+  await dpage.goto("http://ted.test/#token=fixture",{waitUntil:"commit"});await dpage.locator("#theme-toggle").waitFor();await dpage.waitForTimeout(300);
+  await dpage.locator("#theme-toggle").click();await dpage.locator("#theme-toggle").click();
+  await dpage.waitForTimeout(100);
+  assert.deepEqual(sent,["?theme=dark","?theme=light","?theme=dark"],"initial + each change is mirrored once");
+  await dctx.close();
   assert.deepEqual(errors,[]);
   console.log("Shell: theme cycle + persistence, sidebar rail, Alt+digit views, Ctrl+J dock PASS");
  }finally{await browser.close();}
