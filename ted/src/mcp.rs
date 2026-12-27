@@ -976,6 +976,9 @@ mod tests {
         let payload = |v: &Value| {
             serde_json::from_str::<Value>(v["content"][0]["text"].as_str().unwrap()).unwrap()
         };
+        // The worktree must not contain the state dir (its lock file is held during create).
+        let repo = dir.join("repo");
+        std::fs::create_dir(&repo).unwrap();
         for args in [
             vec!["init", "-q"],
             vec![
@@ -993,7 +996,7 @@ mod tests {
             assert!(
                 std::process::Command::new("git")
                     .arg("-C")
-                    .arg(dir)
+                    .arg(&repo)
                     .args(args)
                     .output()
                     .unwrap()
@@ -1004,7 +1007,7 @@ mod tests {
         let key = "DEMO-9";
         let linked = invoke(
             "ted_workspace_copilot_attach",
-            json!({"key":key,"cwd":dir,"external_id":"opaque-id"}),
+            json!({"key":key,"cwd":repo,"external_id":"opaque-id"}),
         )
         .await;
         assert_eq!(linked["isError"], false);

@@ -819,8 +819,12 @@ mod tests {
     #[test]
     fn explicitly_selected_legacy_copilot_row_gets_missing_id_without_duplicates() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let store = Store::new(root);
+        // The worktree must not contain the store: its lock file is held (and unreadable on
+        // Windows) while a handoff is created.
+        let root_buf = tmp.path().join("repo");
+        std::fs::create_dir(&root_buf).unwrap();
+        let root = root_buf.as_path();
+        let store = Store::new(&tmp.path().join("state"));
         let key = "DEMO-7";
         let (_, source) = store
             .start_session_with_launch(
