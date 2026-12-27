@@ -86,3 +86,13 @@ Parser fixture sonuçları declaration düzeyinde elle/fixture oracle'ı ile
 kıyaslanır; whitespace, parse error, ambiguity, stale SHA testleri de mevcut
 TED testlerinde var. Bağımlılığı ancak doğruluk, ölçülmüş hız ve Windows/VDI
 bakım maliyeti birlikte kazanıyorsa ayrı incelemeyle ekle.
+
+### #122 sonrasındaki bağımsız aday ölçümü
+
+[Reflex v2.8.4 gerçek sentetik pilot raporu](REFLEX-PILOT.md):
+resmi Mac ARM64 binary + SHA256, izole sandbox, 2.000/20.000 exact path
+oracle, first-50 ve complete ayrı, dirty stale/auto-update doğrulandı.
+20.000 sıcak complete P95 yaklaşık 91 ms; aynı koşu Git path-only
+307–435 ms. Foreground cold index yaklaşık 297 MiB maksimum RSS,
+unique index ~113 MiB. Windows/VDI, process-tree RSS ve kalıcı index
+policy açık; zorunlu dependency/EXE veya gerçek repo indexleme yok.
