@@ -40,7 +40,18 @@ const fs = require("node:fs"), path = require("node:path");
   assert.equal(await page.locator("#output-panel").isVisible(),false);
   await page.keyboard.press("Control+j");await page.locator("#output-panel").waitFor();
   await page.keyboard.press("Control+j");await page.locator("#output-panel").waitFor({state:"hidden"});
-  await page.keyboard.press("Control+,");
+  // Quick pick: fuzzy + command mode + keyboard selection.
+  await page.keyboard.press("Control+k");
+  const q=page.locator("#command-query");
+  await q.fill("ayar");await page.locator("#command-results .pk-item.active").waitFor();
+  assert.ok((await page.locator("#command-results .pk-item.active").textContent()).includes("Ayarlar"));
+  await q.fill(">tema obs");
+  assert.ok((await page.locator("#command-results .pk-item.active").textContent()).includes("Obsidian"));
+  await page.keyboard.press("Enter");
+  assert.equal(await theme(),"obsidian");
+  await page.keyboard.press("Control+Shift+P");
+  assert.equal(await q.inputValue(),">");
+  await page.keyboard.press("Escape");
   assert.deepEqual(errors,[]);
   console.log("Shell: theme cycle + persistence, sidebar rail, Alt+digit views, Ctrl+J dock PASS");
  }finally{await browser.close();}
