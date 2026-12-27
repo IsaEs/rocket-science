@@ -6680,7 +6680,11 @@ function setupCommandPalette() {
     document.getElementById("command-close").addEventListener("click", () => dialog.close());
     query.addEventListener("input", draw);
     dialog.addEventListener("keydown", e => {
-        if (e.key === "Enter") {
+        if (e.key === "Escape") {
+            e.preventDefault();
+            dialog.close();
+        }
+        else if (e.key === "Enter") {
             e.preventDefault();
             options()[Math.max(active, 0)]?.click();
         }

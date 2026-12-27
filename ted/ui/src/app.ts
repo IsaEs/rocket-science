@@ -4650,7 +4650,8 @@ function setupCommandPalette(): void {
   document.getElementById("command-close")!.addEventListener("click",()=>dialog.close());
   query.addEventListener("input",draw);
   dialog.addEventListener("keydown",e=>{
-    if(e.key==="Enter"){e.preventDefault();options()[Math.max(active,0)]?.click();}
+    if(e.key==="Escape"){e.preventDefault();dialog.close();}
+    else if(e.key==="Enter"){e.preventDefault();options()[Math.max(active,0)]?.click();}
     else if(e.key==="ArrowDown"||e.key==="ArrowUp"){
       e.preventDefault();const n=options().length;if(n)setActive(e.key==="ArrowDown"?(active+1)%n:(active-1+n)%n);
     }
