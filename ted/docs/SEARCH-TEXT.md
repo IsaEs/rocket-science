@@ -17,13 +17,23 @@ Sembol/regex/UI yok.
 
 ## Sınırlar ve süre politikası
 
-Tek bütçe (2 sn) envanter + tarama + doğrulamayı kapsar: envanter için Git çağrıları
-bu bütçeyle sınırlıdır (aşılırsa hiçbir şey aranmaz, `partial`, `time`); tarama
-bütçenin 3/4'ünde durur; kalan süre hit doğrulamasına kalır. Bayt: tarama 48 MiB,
-doğrulama için yeniden okuma 16 MiB (toplam <= 64 MiB). En çok 20.000 dosya,
-dosya başına 20 hit, sonuç limiti 1-200, **serileştirilmiş** yanıt <= 128 KiB.
-Son kimlik kontrolü iki küçük Git çağrısıdır (HEAD, branch) ve kendi süre
-sınırına sahiptir; dosya başına Git çağrısı yoktur.
+Tek bütçe (2 sn) envanter + tarama + hit doğrulaması + son kimlik kontrolünü
+kapsar; her aşama yalnız **kalan** süreyi alır: envanter Git çağrıları bütçeyle
+sınırlıdır (aşılırsa hiçbir şey aranmaz, `partial`, `time`), tarama bütçenin
+3/4'ünde durur, son kimlik kontrolü `bütçe - geçen süre` kadar zaman alır ve
+zaman kalmadıysa hit'ler `time` ile reddedilir. Bu **işbirlikçi (cooperative)**
+bir son tarihtir, sert gerçek zamanlı SLA değildir: başlamış bir disk okuması
+veya işletim sistemi duraklaması süreyi aşabilir; ama aşıldıktan sonra tamamlanan
+hiçbir doğrulama güvenilmez ve hit döndürülmez.
+
+Bayt bütçeleri gerçek okunan baytı sayar: tarama 48 MiB, doğrulama için yeniden
+okuma 16 MiB (toplam ≤ 64 MiB). Okuma, kalan bütçeden fazlasını (en çok +1 bayt
+sentinel) asla okumaz; tarama sonrası büyüyen dosyalar da gerçek okunan baytla
+sayılır (`revalidated.bytes`). Diğer sınırlar: en çok 20.000 dosya, dosya başına
+20 hit, sonuç limiti 1-200. **Serileştirilmiş tüm yanıt** (zarf dahil) <= 128 KiB;
+sığmayan sondaki hit'ler atılır (`output`), zarf tek başına sığmazsa hata verilir.
+Son kimlik kontrolü iki küçük Git çağrısıdır (HEAD, branch); dosya başına Git
+çağrısı yoktur.
 
 ## Doğrulama
 

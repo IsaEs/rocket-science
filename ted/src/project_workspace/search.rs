@@ -9,8 +9,7 @@
 //! is checked once more before anything is returned. The whole path is bounded
 //! by one time budget and by byte budgets for scanning and for re-reading.
 use super::{
-    Bytes, MAX_FILES, MAX_TEXT, Tree, Verified, files, git, parent, read_existing, regular,
-    revision, same_id,
+    Bytes, MAX_FILES, MAX_TEXT, Tree, Verified, files, git, parent, regular, revision, same_id,
 };
 use anyhow::{Result, ensure};
 use cap_std::{ambient_authority, fs::Dir};
@@ -48,6 +47,9 @@ pub(super) struct Limits {
     /// Test seam: runs after the scan and before hits are revalidated.
     #[cfg(test)]
     pub(super) before_revalidate: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    /// Test seam: runs before the final identity check.
+    #[cfg(test)]
+    pub(super) before_final: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -60,6 +62,8 @@ impl Default for Limits {
             budget: Duration::from_secs(2),
             #[cfg(test)]
             before_revalidate: None,
+            #[cfg(test)]
+            before_final: None,
         }
     }
 }
@@ -108,37 +112,46 @@ enum Loaded {
     NotRegular,
     TooLarge,
     Changed,
+    /// The file needs more bytes than the remaining budget allows.
+    OverBudget,
 }
 /// Same capability checks as `read_existing`, but keeps the reason apart so
-/// the response can say exactly what was skipped.
-fn load(dir: &Dir, name: &str) -> Loaded {
+/// the response can say exactly what was skipped. Never reads more than
+/// `budget + 1` bytes; returns the bytes really read (also when it fails),
+/// so callers can charge them against their budget.
+fn load(dir: &Dir, name: &str, budget: u64) -> (Loaded, u64) {
     let Ok((mut file, meta)) = regular(dir, name) else {
-        return Loaded::NotRegular;
+        return (Loaded::NotRegular, 0);
     };
     if meta.len() > MAX_TEXT as u64 {
-        return Loaded::TooLarge;
+        return (Loaded::TooLarge, 0);
+    }
+    if meta.len() > budget {
+        return (Loaded::OverBudget, 0);
     }
     let mut bytes = Vec::new();
-    if (&mut file)
-        .take((MAX_TEXT + 1) as u64)
-        .read_to_end(&mut bytes)
-        .is_err()
-    {
-        return Loaded::NotRegular;
+    let cap = (MAX_TEXT as u64 + 1).min(budget.saturating_add(1));
+    let read = (&mut file).take(cap).read_to_end(&mut bytes);
+    let used = bytes.len() as u64;
+    if read.is_err() {
+        return (Loaded::NotRegular, used);
+    }
+    if used > budget {
+        return (Loaded::OverBudget, used);
     }
     let Ok(after) = file.metadata() else {
-        return Loaded::NotRegular;
+        return (Loaded::NotRegular, used);
     };
     if !same_id(&meta, &after)
         || meta.len() != after.len()
         || meta.modified().ok() != after.modified().ok()
     {
-        return Loaded::Changed;
+        return (Loaded::Changed, used);
     }
     if bytes.len() > MAX_TEXT {
-        return Loaded::TooLarge;
+        return (Loaded::TooLarge, used);
     }
-    Loaded::File(Box::new(Bytes { bytes, meta }))
+    (Loaded::File(Box::new(Bytes { bytes, meta })), used)
 }
 
 #[derive(Default)]
@@ -155,7 +168,6 @@ struct Skipped {
 struct Hit {
     path: String,
     revision: String,
-    size: u64,
     json: Value,
 }
 
@@ -167,6 +179,7 @@ struct Scan {
     unverified: (usize, usize),
     skipped: Skipped,
     scanned: (usize, u64),
+    revalidated: (usize, u64),
     inventory_truncated: bool,
 }
 fn note(list: &mut Vec<&'static str>, reason: &'static str) {
@@ -256,6 +269,7 @@ pub(super) async fn search_text(
                 unverified: (0, 0),
                 skipped: Skipped::default(),
                 scanned: (0, 0),
+                revalidated: (0, 0),
                 inventory_truncated: false,
             },
             limit,
@@ -280,24 +294,50 @@ pub(super) async fn search_text(
     .await??;
     // Final identity check, once (no per-file Git): a commit or branch switch
     // that left the matching files untouched must not look current.
-    match still_current(tree, limits.budget).await {
-        Some(true) => {}
-        verdict => {
-            let files: BTreeSet<_> = scan.hits.iter().map(|h| &h.path).collect();
-            scan.stale.0 += files.len();
-            scan.stale.1 += scan.hits.len();
-            scan.hits.clear();
-            note(
-                &mut scan.partial,
-                if verdict.is_none() {
-                    "time"
-                } else {
-                    "tree_changed"
-                },
-            );
+    // The budget is one total: the final check only gets what is left.
+    #[cfg(test)]
+    if let Some(hook) = &limits.before_final {
+        hook();
+    }
+    let remaining = limits.budget.saturating_sub(started.elapsed());
+    let verdict = if remaining.is_zero() {
+        None
+    } else {
+        still_current(tree, remaining).await
+    };
+    if verdict != Some(true) {
+        let files: BTreeSet<_> = scan.hits.iter().map(|h| &h.path).collect();
+        scan.stale.0 += files.len();
+        scan.stale.1 += scan.hits.len();
+        scan.hits.clear();
+        note(
+            &mut scan.partial,
+            if verdict.is_none() {
+                "time"
+            } else {
+                "tree_changed"
+            },
+        );
+    }
+    fit(render(scan, limit), limits.max_output)
+}
+
+/// The whole serialized response is capped, not only the hits: drop trailing
+/// hits until it fits, and fail if even the bare envelope does not.
+fn fit(mut value: Value, max: usize) -> Result<Value> {
+    loop {
+        if serde_json::to_vec(&value)?.len() <= max {
+            return Ok(value);
+        }
+        let dropped = value["matches"].as_array_mut().and_then(Vec::pop);
+        ensure!(dropped.is_some(), "Yanıt zarfı çıktı sınırını aşıyor");
+        value["partial"] = json!(true);
+        value["complete"] = json!(false);
+        let reasons = value["partial_reasons"].as_array_mut().unwrap();
+        if !reasons.contains(&json!("output")) {
+            reasons.push(json!("output"));
         }
     }
-    Ok(render(scan, limit))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -339,7 +379,13 @@ fn scan(
             skipped.not_regular += 1;
             continue;
         };
-        let file = match load(&directory, &name) {
+        let (loaded, used) = load(
+            &directory,
+            &name,
+            limits.max_bytes.saturating_sub(scanned_bytes),
+        );
+        scanned_bytes += used;
+        let file = match loaded {
             Loaded::File(f) => f,
             Loaded::NotRegular => {
                 skipped.not_regular += 1;
@@ -353,12 +399,11 @@ fn scan(
                 skipped.changed_during_read += 1;
                 continue;
             }
+            Loaded::OverBudget => {
+                note(&mut partial, "bytes");
+                break;
+            }
         };
-        if scanned_bytes + file.bytes.len() as u64 > limits.max_bytes {
-            note(&mut partial, "bytes");
-            break;
-        }
-        scanned_bytes += file.bytes.len() as u64;
         scanned_files += 1;
         if file.bytes.contains(&0) {
             skipped.binary += 1;
@@ -400,7 +445,6 @@ fn scan(
             hits.push(Hit {
                 path: path.clone(),
                 revision,
-                size: file.bytes.len() as u64,
                 json,
             });
             in_file += 1;
@@ -419,7 +463,7 @@ fn scan(
     // verified (changed, unreadable, or out of budget) is never returned.
     let (mut stale, mut unverified) = ((0usize, 0usize), (0usize, 0usize));
     let mut checked: Vec<(String, Option<bool>)> = Vec::new();
-    let mut reread = 0u64;
+    let (mut reread_files, mut reread) = (0usize, 0u64);
     hits.retain(|hit| {
         let verdict = match checked.iter().find(|(p, _)| *p == hit.path) {
             Some((_, v)) => *v,
@@ -427,16 +471,26 @@ fn scan(
                 let v = if Instant::now() >= final_deadline {
                     note(&mut partial, "time");
                     None
-                } else if reread + hit.size > limits.max_revalidate_bytes {
-                    note(&mut partial, "bytes");
-                    None
                 } else {
-                    reread += hit.size;
-                    Some(
-                        parent(&dir, &hit.path)
-                            .and_then(|(directory, name)| read_existing(&directory, &name))
-                            .is_ok_and(|file| revision(&tree, &file) == hit.revision),
-                    )
+                    let remaining = limits.max_revalidate_bytes.saturating_sub(reread);
+                    let (loaded, used) = match parent(&dir, &hit.path) {
+                        Ok((directory, name)) => load(&directory, &name, remaining),
+                        Err(_) => (Loaded::NotRegular, 0),
+                    };
+                    reread += used;
+                    reread_files += 1;
+                    // A verdict reached after the deadline is not trusted.
+                    if matches!(loaded, Loaded::OverBudget) {
+                        note(&mut partial, "bytes");
+                        None
+                    } else if Instant::now() >= final_deadline {
+                        note(&mut partial, "time");
+                        None
+                    } else {
+                        Some(
+                            matches!(&loaded, Loaded::File(file) if revision(&tree, file) == hit.revision),
+                        )
+                    }
                 };
                 checked.push((hit.path.clone(), v));
                 match v {
@@ -470,6 +524,7 @@ fn scan(
         unverified,
         skipped,
         scanned: (scanned_files, scanned_bytes),
+        revalidated: (reread_files, reread),
         inventory_truncated,
     })
 }
@@ -506,6 +561,7 @@ fn render(scan: Scan, limit: usize) -> Value {
             "changed_during_read": skipped.changed_during_read
         },
         "scanned": {"files": scan.scanned.0, "bytes": scan.scanned.1},
+        "revalidated": {"files": scan.revalidated.0, "bytes": scan.revalidated.1},
         "inventory_truncated": scan.inventory_truncated
     })
 }
@@ -1224,13 +1280,24 @@ mod tests {
     }
 
     /// Windows junctions must not let the search walk outside the worktree.
+    /// The entry is tracked first, then its directory becomes a junction, so
+    /// Git still lists `linked/Out.java` and the capability parent walk is what
+    /// has to refuse it.
     #[cfg(windows)]
     #[tokio::test]
-    async fn junction_into_outside_directory_is_not_followed() {
+    async fn tracked_entry_behind_a_junction_is_not_followed() {
         let fx = Fx::new(&[("A.java", b"class A { int needle; }\n")]);
         let outside = fx.tmp.path().join("outside-dir");
         std::fs::create_dir(&outside).unwrap();
         std::fs::write(outside.join("Out.java"), "class Out { int needle; }\n").unwrap();
+        std::fs::create_dir(fx.tree.join("linked")).unwrap();
+        std::fs::write(
+            fx.tree.join("linked/Out.java"),
+            "class Out { int needle; }\n",
+        )
+        .unwrap();
+        git(&fx.tree, &["add", "linked/Out.java"]);
+        std::fs::remove_dir_all(fx.tree.join("linked")).unwrap();
         let status = std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J"])
             .arg(fx.tree.join("linked"))
@@ -1240,5 +1307,124 @@ mod tests {
         assert!(status.status.success(), "{status:?}");
         let found = fx.search("needle", None).await.unwrap();
         assert_eq!(paths(&found), ["A.java"], "{found}");
+        assert!(!found.to_string().contains("Out.java"));
+        assert_eq!(found["complete"], false);
+    }
+
+    async fn try_limits(fx: &Fx, query: &str, limits: Limits) -> Result<Value> {
+        let candidate = candidates(std::slice::from_ref(&fx.root), &fx.profiles())
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let verified = verify(candidate).await.unwrap();
+        search_text(&verified, query.into(), None, limits).await
+    }
+
+    #[tokio::test]
+    async fn reread_budget_counts_real_bytes_when_files_grow_after_the_scan() {
+        let names: Vec<String> = (0..6).map(|i| format!("G{i}.java")).collect();
+        let files: Vec<(&str, &[u8])> = names
+            .iter()
+            .map(|n| (n.as_str(), b"class G { int needle; }\n".as_slice()))
+            .collect();
+        let fx = Fx::new(&files);
+        let tree = fx.tree.clone();
+        let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            for i in 0..6 {
+                let mut grown = "class G { int needle; }\n".to_owned();
+                grown.push_str(&"// pad\n".repeat(60_000)); // ~420 KiB, still under the file cap
+                std::fs::write(tree.join(format!("G{i}.java")), grown).unwrap();
+            }
+        });
+        let budget = 700 * 1024;
+        let found = try_limits(
+            &fx,
+            "needle",
+            Limits {
+                max_revalidate_bytes: budget,
+                before_revalidate: Some(hook),
+                ..Limits::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            found["matches"].as_array().unwrap().is_empty(),
+            "grown files are stale or unverified"
+        );
+        let reread = found["revalidated"]["bytes"].as_u64().unwrap();
+        assert!(
+            reread <= budget + 1,
+            "reread {reread} exceeds budget {budget}"
+        );
+        assert!(
+            reasons(&found).contains(&"bytes".to_owned()),
+            "{:?}",
+            reasons(&found)
+        );
+        assert!(found["stale"]["files"].as_u64().unwrap() >= 1);
+        assert!(found["unverified"]["files"].as_u64().unwrap() >= 1);
+    }
+
+    #[tokio::test]
+    async fn final_identity_check_only_gets_the_remaining_budget() {
+        let fx = Fx::new(&[("A.java", b"class A { int needle; }\n")]);
+        let burn: Arc<dyn Fn() + Send + Sync> =
+            Arc::new(|| std::thread::sleep(Duration::from_millis(350)));
+        let started = Instant::now();
+        let found = try_limits(
+            &fx,
+            "needle",
+            Limits {
+                budget: Duration::from_millis(300),
+                before_final: Some(burn),
+                ..Limits::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(found["matches"].as_array().unwrap().is_empty());
+        assert!(reasons(&found).contains(&"time".to_owned()));
+        assert_eq!(found["complete"], false);
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "no fresh budget was granted"
+        );
+    }
+
+    #[tokio::test]
+    async fn whole_serialized_response_is_capped_and_a_too_small_cap_is_a_typed_error() {
+        let body = "int needle = 1;\n".repeat(10);
+        let fx = Fx::new(&[("A.java", body.as_bytes())]);
+        let full = fx.search("needle", None).await.unwrap();
+        let size = serde_json::to_vec(&full).unwrap().len();
+        // Allow the envelope plus roughly two hits: the rest is dropped and reported.
+        let cap = size - 3 * 200;
+        let capped = try_limits(
+            &fx,
+            "needle",
+            Limits {
+                max_output: cap,
+                ..Limits::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(serde_json::to_vec(&capped).unwrap().len() <= cap);
+        assert!(capped["matches"].as_array().unwrap().len() < 10);
+        assert!(reasons(&capped).contains(&"output".to_owned()));
+        assert_eq!(capped["complete"], false);
+        let err = try_limits(
+            &fx,
+            "needle",
+            Limits {
+                max_output: 200,
+                ..Limits::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("zarf"), "{err:#}");
     }
 }
