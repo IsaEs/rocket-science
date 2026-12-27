@@ -945,3 +945,8 @@ html[data-theme="obsidian"] #statusbar .sb-busy { color: var(--warn); }
 #command-results .pk-group { padding: 8px 10px 3px; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
 #command-palette .pk-foot { padding: 6px 12px; font-size: 11px; color: var(--muted); border-top: 1px solid var(--line); background: var(--soft); }
 #command-query::-webkit-search-cancel-button { display: none; }
+/* Editor token palette (used by editor/index.ts) */
+html[data-theme="dark"] { --tok-kw: #569cd6; --tok-str: #ce9178; --tok-num: #b5cea8; --tok-com: #6a9955; --tok-fn: #dcdcaa; --tok-type: #4ec9b0; --tok-var: #9cdcfe; --tok-op: #d4d4d4; }
+html[data-theme="light"] { --tok-kw: #0000ff; --tok-str: #a31515; --tok-num: #098658; --tok-com: #008000; --tok-fn: #795e26; --tok-type: #267f99; --tok-var: #001080; --tok-op: #3b3b3b; }
+html[data-theme="obsidian"] { --tok-kw: #c4a7ff; --tok-str: #9ed8a2; --tok-num: #f0b072; --tok-com: #7d7f87; --tok-fn: #8ab4f8; --tok-type: #7dd3d8; --tok-var: #e8c5ff; --tok-op: #b8b9c0; }
+:root { --tok-kw: #0000ff; --tok-str: #a31515; --tok-num: #098658; --tok-com: #008000; --tok-fn: #795e26; --tok-type: #267f99; --tok-var: #001080; --tok-op: #3b3b3b; }
