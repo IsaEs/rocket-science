@@ -471,6 +471,18 @@ fn project_tools() -> Vec<Value> {
             true,
         ),
         (
+            "review_summary",
+            "Read-only PR review summary for the exact configured live→HEAD committed changes: changed Java/TypeScript symbols per file and name-convention test candidates, from immutable Git blobs. Uncommitted changes excluded. Test candidates are path-name matches, never coverage; no impact or call-graph claim. Check status partial/unknown/not_analyzed and use normal history_diff for details.",
+            vec!["key", "tree", "baseline", "base_sha", "head_sha"],
+            true,
+        ),
+        (
+            "review_commit_summary",
+            "Read-only review summary of one exact verified commit against its first parent; same evidence rules and limits as review_summary.",
+            vec!["key", "tree", "baseline", "base_sha", "head_sha", "commit"],
+            true,
+        ),
+        (
             "save",
             "Only with explicit user approval of the specific file and edit; recheck exact Jira child evidence and save exact expected revision. Never commit, push, create, delete or modify a different worktree.",
             vec![
@@ -516,6 +528,15 @@ fn project_tools() -> Vec<Value> {
           "kind":{"type":"string","enum":["class","interface","enum","record","annotation","type","namespace","method","constructor","function"]},
           "limit":{"type":"integer","minimum":1,"maximum":200}},
         "required":["key","tree","query"],"additionalProperties":false},
+      "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":true}}));
+    tools.push(json!({"name":"ted_project_impact",
+      "description":"Read-only impact and test candidates for one symbol name in the Java/TypeScript/TSX files of an exact verified worktree. Finds the declaration(s) with Tree-sitter, then lists other files that contain the name as a whole word, split into role definition/test/reference, each with evidence (import, word, name_convention), a coarse confidence (medium or low, never high) and lines; no source text. This is name evidence only: not a call graph, not type resolution, not test coverage; a hit can be another symbol, a comment or a string, and callers in other languages, multi-line imports or generated code can be missing. status is unknown when no declaration was found and ambiguous is true when several declarations share the name (all confidence is then low). Check complete, partial and skipped before concluding something is not affected.",
+      "inputSchema":{"type":"object","properties":{
+          "key":{"type":"string"},
+          "tree":{"type":"string"},
+          "symbol":{"type":"string","minLength":1,"maxLength":128},
+          "limit":{"type":"integer","minimum":1,"maximum":200}},
+        "required":["key","tree","symbol"],"additionalProperties":false},
       "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":true}}));
     tools
 }
@@ -1064,7 +1085,7 @@ mod tests {
     }
     #[test]
     fn tools_are_typed_and_not_overridable() {
-        assert_eq!(tools().len(), 94);
+        assert_eq!(tools().len(), 97);
         assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());
         assert!(
             decode_workspace(

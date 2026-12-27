@@ -68,6 +68,13 @@ pub enum Action {
         #[serde(default)]
         limit: Option<usize>,
     },
+    /// Read-only impact and test candidates for one symbol name (name evidence).
+    Impact {
+        tree: String,
+        symbol: String,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
     Save {
         tree: String,
         path: String,
@@ -123,6 +130,22 @@ pub enum Action {
         head_sha: String,
         commit: String,
         path: String,
+    },
+    /// Read-only PR review summary over the whole exact live→HEAD change
+    /// list: changed Java/TypeScript symbols plus name-convention test
+    /// candidates, with explicit partial status.
+    ReviewSummary {
+        tree: String,
+        baseline: String,
+        base_sha: String,
+        head_sha: String,
+    },
+    ReviewCommitSummary {
+        tree: String,
+        baseline: String,
+        base_sha: String,
+        head_sha: String,
+        commit: String,
     },
 }
 
@@ -967,6 +990,7 @@ pub async fn execute_with_releases(
         | Action::Diff { tree, .. }
         | Action::SearchText { tree, .. }
         | Action::SearchSymbols { tree, .. }
+        | Action::Impact { tree, .. }
         | Action::Save { tree, .. }
         | Action::OpenEditor { tree }
         | Action::Baselines { tree }
@@ -975,7 +999,9 @@ pub async fn execute_with_releases(
         | Action::HistoryDiff { tree, .. }
         | Action::CommitDiff { tree, .. }
         | Action::StructuralDiff { tree, .. }
-        | Action::StructuralCommitDiff { tree, .. } => tree,
+        | Action::StructuralCommitDiff { tree, .. }
+        | Action::ReviewSummary { tree, .. }
+        | Action::ReviewCommitSummary { tree, .. } => tree,
         Action::List => unreachable!(),
     };
     ensure!(
@@ -1007,6 +1033,9 @@ pub async fn execute_with_releases(
         Action::SearchSymbols {
             query, kind, limit, ..
         } => symbols::search_symbols(&tree, query, kind, limit, search::Limits::default()).await,
+        Action::Impact { symbol, limit, .. } => {
+            symbols::impact_candidates(&tree, symbol, limit, search::Limits::default()).await
+        }
         Action::Diff { path, .. } => {
             ensure!(safe_path(&path), "Geçersiz dosya yolu");
             let status = changes(&tree).await?;
@@ -1077,7 +1106,9 @@ pub async fn execute_with_releases(
         | Action::HistoryDiff { .. }
         | Action::CommitDiff { .. }
         | Action::StructuralDiff { .. }
-        | Action::StructuralCommitDiff { .. }) => history::execute(&tree, releases, action).await,
+        | Action::StructuralCommitDiff { .. }
+        | Action::ReviewSummary { .. }
+        | Action::ReviewCommitSummary { .. }) => history::execute(&tree, releases, action).await,
         Action::List => unreachable!(),
     }
 }

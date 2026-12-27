@@ -55,6 +55,19 @@ pub enum ProjectCommand {
         #[arg(long)]
         limit: Option<usize>,
     },
+    /// Impact and test candidates for one symbol name: where the name occurs
+    /// besides its declaration, with evidence and confidence. Name evidence
+    /// only, not a call graph or coverage; read-only, no index.
+    Impact {
+        #[arg(long)]
+        tree: String,
+        /// One identifier (letters, digits, `_`, `$`), at most 128 bytes.
+        #[arg(long)]
+        symbol: String,
+        /// Result limit, 1-200 (default 50).
+        #[arg(long)]
+        limit: Option<usize>,
+    },
     /// List exact configured live references matching the worktree repository.
     Baselines {
         #[arg(long)]
@@ -136,6 +149,30 @@ pub enum ProjectCommand {
         #[arg(long)]
         path: String,
     },
+    /// Read-only review summary of the whole live→HEAD change list (changed Java/TypeScript symbols, test candidates).
+    ReviewSummary {
+        #[arg(long)]
+        tree: String,
+        #[arg(long)]
+        baseline: String,
+        #[arg(long)]
+        base_sha: String,
+        #[arg(long)]
+        head_sha: String,
+    },
+    /// Read-only review summary of one exact verified commit against its first parent.
+    ReviewCommitSummary {
+        #[arg(long)]
+        tree: String,
+        #[arg(long)]
+        baseline: String,
+        #[arg(long)]
+        base_sha: String,
+        #[arg(long)]
+        head_sha: String,
+        #[arg(long)]
+        commit: String,
+    },
     /// Save approved replacement text into one exact worktree file; no Git writes.
     Save {
         #[arg(long)]
@@ -171,6 +208,15 @@ impl ProjectCommand {
                 tree,
                 query,
                 kind,
+                limit,
+            },
+            Self::Impact {
+                tree,
+                symbol,
+                limit,
+            } => Action::Impact {
+                tree,
+                symbol,
                 limit,
             },
             Self::Baselines { tree } => Action::Baselines { tree },
@@ -243,6 +289,30 @@ impl ProjectCommand {
                 head_sha,
                 commit,
                 path,
+            },
+            Self::ReviewSummary {
+                tree,
+                baseline,
+                base_sha,
+                head_sha,
+            } => Action::ReviewSummary {
+                tree,
+                baseline,
+                base_sha,
+                head_sha,
+            },
+            Self::ReviewCommitSummary {
+                tree,
+                baseline,
+                base_sha,
+                head_sha,
+                commit,
+            } => Action::ReviewCommitSummary {
+                tree,
+                baseline,
+                base_sha,
+                head_sha,
+                commit,
             },
             Self::Save {
                 tree,

@@ -406,6 +406,46 @@ async fn search_text_is_identical_over_http_cli_and_mcp() {
     .unwrap();
     assert_eq!(sym_http, sym_cli);
     assert_eq!(sym_http, sym_mcp);
+    // Impact candidates: same data over HTTP, CLI and MCP; read-only.
+    let imp_http = parse(
+        http(
+            port,
+            token,
+            &origin,
+            "/api/project",
+            Some(json!({"key":"DEMO-12","action":"impact","tree":id,"symbol":"Demo","limit":10})),
+        )
+        .await,
+    );
+    assert_eq!(imp_http["status"], "candidates");
+    assert_eq!(imp_http["matches"][0]["role"], "definition");
+    let imp_cli = cli(
+        &cfg_path,
+        tmp.path(),
+        "DEMO-12",
+        &["impact", "--tree", id, "--symbol", "Demo", "--limit", "10"],
+    )
+    .unwrap();
+    let imp_mcp = mcp(
+        &cfg_path,
+        tmp.path(),
+        "ted_project_impact",
+        json!({"key":"DEMO-12","tree":id,"symbol":"Demo","limit":10}),
+    )
+    .unwrap();
+    assert_eq!(imp_http, imp_cli);
+    assert_eq!(imp_http, imp_mcp);
+    assert!(
+        !http(
+            port,
+            token,
+            &origin,
+            "/api/project",
+            Some(json!({"key":"DEMO-12","action":"impact","tree":id,"symbol":"a b"}))
+        )
+        .await
+        .starts_with("HTTP/1.1 200")
+    );
     // Unusual-but-valid declaration shapes agree over all three entry points.
     for (query, kind, expect_name, expect_container) in [
         ("iterator", "method", "[Symbol.iterator]", json!("Service")),

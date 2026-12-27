@@ -24,6 +24,9 @@ use std::{
 };
 use tree_sitter::{Node, ParseOptions, Parser};
 
+mod impact;
+pub(super) use impact::impact_candidates;
+
 pub const MAX_QUERY: usize = 128;
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 200;

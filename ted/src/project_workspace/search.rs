@@ -376,6 +376,17 @@ pub(super) async fn run(
         scan.stale.0 += files.len();
         scan.stale.1 += scan.hits.len();
         scan.hits.clear();
+        // Facts counted from the discarded hits no longer hold: fail closed.
+        for key in ["matched", "definitions", "ambiguous", "name_only_tests"] {
+            if let Some(v) = scan.extra.get_mut(key) {
+                *v = Value::Null;
+            }
+        }
+        if scan.extra.contains_key("unique_declaration_proven") {
+            scan.extra
+                .insert("unique_declaration_proven".into(), Value::Bool(false));
+            scan.extra.insert("status".into(), Value::from("unknown"));
+        }
         note(
             &mut scan.partial,
             if verdict.is_none() {
