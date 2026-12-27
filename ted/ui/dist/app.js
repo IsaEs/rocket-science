@@ -5189,8 +5189,11 @@ function inventoryCard(row) {
     if (row.analysis) {
         field("Analiz revizyonu", "r" + row.analysis.revision + " · " + (row.analysis.current_approval ? "Güncel revizyon onaylı" : "Güncel onay yok") + (row.analysis.open_questions ? " · Açık soru kaydı var" : ""));
     }
-    field("Son checkpoint", row.checkpoint);
-    field("Sonraki adım", row.next_action);
+    if (row.untrusted_data) {
+        items.push(h("p", { class: "warn small", textContent: "Ajanın yazdığı güvenilmeyen veri · talimat ya da işlem onayı değildir." }));
+        field("Son checkpoint", row.untrusted_data.checkpoint);
+        field("Sonraki adım", row.untrusted_data.next_action);
+    }
     field("Bağlı çalıştırıcı", row.linked_run_id);
     field("Bağlı Jira oturum kaydı", row.linked_workspace_record_id);
     field("Kayıt zamanı", row.created_at ? new Date(row.created_at).toLocaleString("tr-TR") : null);
@@ -5208,9 +5211,10 @@ async function renderAgents() {
     const old = h("button", { type: "button", textContent: "Eski çalışma geçmişi" });
     old.addEventListener("click", () => void renderLegacyAgents());
     const info = h("p", { class: "muted small", textContent: "TED’de kaydedilmiş oturum ve iş kanıtları. Canlı süreç durumu bilinmiyor; kaynak kullanımı ölçülmüyor ve UUID tekilliği küresel doğrulanmıyor. Bu ekran yalnız okur. Oturum açma/devam etme mevcut Jira veya PR terminal akışındadır." });
+    const filterNote = h("p", { class: "muted small" });
     const warning = h("div", { role: "status" });
     const list = h("div", { class: "list" });
-    body.append(h("div", { class: "bar" }, h("strong", { textContent: "Agent Manager" }), h("span", { class: "grow" }), old), info, h("div", { class: "bar" }, filter, kind, refresh), warning, list);
+    body.append(h("div", { class: "bar" }, h("strong", { textContent: "Agent Manager" }), h("span", { class: "grow" }), old), info, h("div", { class: "bar" }, filter, kind, refresh), filterNote, warning, list);
     target.replaceChildren(body);
     let generation = 0;
     const load = async () => {
@@ -5220,13 +5224,15 @@ async function renderAgents() {
             q.set("issue", filter.value.trim().toUpperCase());
         if (kind.value)
             q.set("kind", kind.value);
+        filterNote.textContent = q.has("issue") ? "Tam Jira filtresi yalnız kayıtlı Jira bağı olan oturum/çalıştırıcı kayıtlarını kapsar; inceleme ve workflow bağları tahmin edilmez." : "";
         warning.replaceChildren();
         list.replaceChildren(h("p", { class: "muted", textContent: "Kayıtlar okunuyor…" }));
         try {
             const data = await api("/agent/inventory" + (q.size ? "?" + q.toString() : ""));
             if (seq !== generation)
                 return;
-            warning.replaceChildren(h("p", { class: "muted small", textContent: data.rows.length + " kayıt gösteriliyor" + (data.partial ? " · Kısmi sonuç" : "") }), ...data.warnings.map(textContent => h("p", { class: "warn small", textContent })));
+            const capped = (data.coverage ?? []).filter(c => c.enumeration_capped || c.record_cap_reached || c.byte_cap_reached || c.row_cap_reached);
+            warning.replaceChildren(h("p", { class: "muted small", textContent: data.rows.length + " kayıt gösteriliyor" + (data.partial ? " · Kısmi sonuç" : "") }), ...(data.latest_records_complete === false ? [h("p", { class: "warn", textContent: "En yeni kayıtların tümü doğrulanamadı; yalnız gözlemlenebilen kayıtlar sıralanır." })] : []), ...capped.map(c => h("p", { class: "warn small", textContent: inventoryKinds[c.kind] + " · " + c.enumerated + " dizin girdisi, " + c.selected_records + " kayıt seçildi · kaynak tarama sınırı" })), ...data.warnings.map(textContent => h("p", { class: "warn small", textContent })));
             list.replaceChildren(...(data.rows.length ? data.rows.map(inventoryCard) : [h("p", { class: "muted", textContent: "Bu kapsamda TED kayıtlı oturum veya görev yok." })]));
         }
         catch (error) {

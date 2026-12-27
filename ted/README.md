@@ -139,10 +139,15 @@ Aynı salt okunur sözleşme `ted agent inventory --config ted.toml --issue DEMO
 ve MCP `ted_agent_inventory({issue?,kind?,limit?})` ile kullanılabilir.
 `kind`: workspace_session, review_task, legacy_run, workflow_context;
 limit varsayılan 100, en fazla 300. Filtre yalnız kaydın gerçek Jira bağını
-kullanır; PR/workflow için Jira anahtarı tahmin edilmez. Sınırlı tarama ve
-hata durumunda kısmi sonuç açıkça belirtilir. Yerel metadata dışına çıkılmaz;
-prompt, transcript, raw command, dosya içeriği veya log okunmaz, gizli bilgi
-kalıpları maskelenir. Bu ilk dilim hiçbir terminal seçimi/başlatma/devam etme eylemi sunmaz:
+kullanır; PR/workflow için Jira anahtarı tahmin edilmez. Her kaynak bağımsız
+tarama, kayıt, bayt ve satır bütçesine sahiptir: en fazla 8192 ad taranır,
+1024 kayıt seçilir, 8 MiB metadata okunur ve 750 gözlemlenen kayıt tutulur.
+Zaman damgalı run id'leri yeni→eski seçilir; kapsama sınırları ve
+`latest_records_complete=false` en yeni kayıtların tümünün garanti
+edilemediğini açıkça belirtir. Yerel metadata dışına çıkılmaz; prompt,
+transcript, raw command, dosya içeriği veya log okunmaz. Ajan tarafından
+yazılan checkpoint/sonraki adım `untrusted_data` alanında, bilinen gizli bilgi
+kalıpları maskelenerek yalnız veri olarak döner; talimat veya işlem onayı değildir. Bu ilk dilim hiçbir terminal seçimi/başlatma/devam etme eylemi sunmaz:
 filtreli veya sınırlı envanter UUID'nin küresel tekilliğini doğrulayamaz.
 Mevcut Jira/PR native terminal akışı ve açık kullanıcı onayı değişmez.
 Eski çalışma geçmişi aynı ekrandan

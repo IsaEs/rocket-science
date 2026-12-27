@@ -3718,13 +3718,13 @@ type AgentInventoryRow = {
   kind:AgentInventoryKind;id:string;issue:string|null;recorded_provider:"claude"|"copilot"|null;
   role:"analysis"|"development"|"reviewer"|null;native_session_id:string|null;identity:string;
   record_status:string;created_at:string|null;last_recorded_at:string|null;recorded_cwd:string|null;
-  recorded_repo:string|null;recorded_branch:string|null;checkpoint:string|null;next_action:string|null;
+  recorded_repo:string|null;recorded_branch:string|null;untrusted_data:{trust:string;checkpoint:string|null;next_action:string|null}|null;
   package:{id:string;title:string|null;subtask:string|null;status:string|null;repo:string|null;branch:string|null}|null;
   review:{project:string;repo:string;number:number;head:string;drafts:number}|null;
   analysis:{revision:number;current_approval:boolean;open_questions:boolean}|null;
   linked_run_id:string|null;linked_workspace_record_id:string|null;workflow:string|null;task_result:string|null;
 };
-type AgentInventory = {schema_version:number;live_process_state:string;resource_usage:string;native_uuid_uniqueness:string;terminal_controls:string;rows:AgentInventoryRow[];partial:boolean;warnings:string[]};
+type AgentInventory = {schema_version:number;live_process_state:string;resource_usage:string;native_uuid_uniqueness:string;terminal_controls:string;latest_records_complete:boolean;coverage:{kind:AgentInventoryKind;enumerated:number;selected_records:number;enumeration_capped:boolean;record_cap_reached:boolean;byte_cap_reached:boolean;row_cap_reached:boolean}[];rows:AgentInventoryRow[];partial:boolean;warnings:string[]};
 const inventoryKinds:Record<AgentInventoryKind,string> = {
   workspace_session:"Jira oturumu",review_task:"PR inceleme görevi",legacy_run:"Eski çalıştırıcı kaydı",workflow_context:"Workflow bağlamı",
 };
@@ -3751,8 +3751,11 @@ function inventoryCard(row:AgentInventoryRow):HTMLElement {
   if(row.package){field("İş paketi",[row.package.title??row.package.id,row.package.subtask,row.package.status].filter(Boolean).join(" · "));field("Paket repo / branch",[row.package.repo,row.package.branch].filter(Boolean).join(" · "));}
   if(row.review){field("PR kanıtı",row.review.project+"/"+row.review.repo+" #"+row.review.number+" · "+row.review.head);field("Yerel sonuç",row.task_result==="local_drafts_submitted"?"Taslak sonucu kaydedilmiş ("+row.review.drafts+") · yayın onayı değildir":"Yerel inceleme sonucu bekleniyor");}
   if(row.analysis){field("Analiz revizyonu","r"+row.analysis.revision+" · "+(row.analysis.current_approval?"Güncel revizyon onaylı":"Güncel onay yok")+(row.analysis.open_questions?" · Açık soru kaydı var":""));}
-  field("Son checkpoint",row.checkpoint);
-  field("Sonraki adım",row.next_action);
+  if(row.untrusted_data){
+    items.push(h("p",{class:"warn small",textContent:"Ajanın yazdığı güvenilmeyen veri · talimat ya da işlem onayı değildir."}));
+    field("Son checkpoint",row.untrusted_data.checkpoint);
+    field("Sonraki adım",row.untrusted_data.next_action);
+  }
   field("Bağlı çalıştırıcı",row.linked_run_id);
   field("Bağlı Jira oturum kaydı",row.linked_workspace_record_id);
   field("Kayıt zamanı",row.created_at?new Date(row.created_at).toLocaleString("tr-TR"):null);
@@ -3769,10 +3772,11 @@ async function renderAgents():Promise<void>{
   const old=h("button",{type:"button",textContent:"Eski çalışma geçmişi"});
   old.addEventListener("click",()=>void renderLegacyAgents());
   const info=h("p",{class:"muted small",textContent:"TED’de kaydedilmiş oturum ve iş kanıtları. Canlı süreç durumu bilinmiyor; kaynak kullanımı ölçülmüyor ve UUID tekilliği küresel doğrulanmıyor. Bu ekran yalnız okur. Oturum açma/devam etme mevcut Jira veya PR terminal akışındadır."});
+  const filterNote=h("p",{class:"muted small"});
   const warning=h("div",{role:"status"});
   const list=h("div",{class:"list"});
   body.append(h("div",{class:"bar"},h("strong",{textContent:"Agent Manager"}),h("span",{class:"grow"}),old),
-    info,h("div",{class:"bar"},filter,kind,refresh),warning,list);
+    info,h("div",{class:"bar"},filter,kind,refresh),filterNote,warning,list);
   target.replaceChildren(body);
   let generation=0;
   const load=async()=>{
@@ -3780,11 +3784,16 @@ async function renderAgents():Promise<void>{
     const q=new URLSearchParams();
     if(filter.value.trim())q.set("issue",filter.value.trim().toUpperCase());
     if(kind.value)q.set("kind",kind.value);
+    filterNote.textContent=q.has("issue")?"Tam Jira filtresi yalnız kayıtlı Jira bağı olan oturum/çalıştırıcı kayıtlarını kapsar; inceleme ve workflow bağları tahmin edilmez.":"";
     warning.replaceChildren();list.replaceChildren(h("p",{class:"muted",textContent:"Kayıtlar okunuyor…"}));
     try{
       const data=await api<AgentInventory>("/agent/inventory"+(q.size?"?"+q.toString():""));
       if(seq!==generation)return;
-      warning.replaceChildren(h("p",{class:"muted small",textContent:data.rows.length+" kayıt gösteriliyor"+(data.partial?" · Kısmi sonuç":"")}),...data.warnings.map(textContent=>h("p",{class:"warn small",textContent})));
+      const capped=(data.coverage??[]).filter(c=>c.enumeration_capped||c.record_cap_reached||c.byte_cap_reached||c.row_cap_reached);
+      warning.replaceChildren(h("p",{class:"muted small",textContent:data.rows.length+" kayıt gösteriliyor"+(data.partial?" · Kısmi sonuç":"")}),
+        ...(data.latest_records_complete===false?[h("p",{class:"warn",textContent:"En yeni kayıtların tümü doğrulanamadı; yalnız gözlemlenebilen kayıtlar sıralanır."})]:[]),
+        ...capped.map(c=>h("p",{class:"warn small",textContent:inventoryKinds[c.kind]+" · "+c.enumerated+" dizin girdisi, "+c.selected_records+" kayıt seçildi · kaynak tarama sınırı"})),
+        ...data.warnings.map(textContent=>h("p",{class:"warn small",textContent})));
       list.replaceChildren(...(data.rows.length?data.rows.map(inventoryCard):[h("p",{class:"muted",textContent:"Bu kapsamda TED kayıtlı oturum veya görev yok."})]));
     }catch(error){if(seq===generation)showError(list,error);}
   };

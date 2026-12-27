@@ -106,6 +106,11 @@ fn fixture(root: &Path) {
         "agent-runs/legacy-oversized.json",
         &json!({"id":"legacy-oversized","name":"legacy","mode":"background","dir":cwd,"command":[],"status":"launched","started_at":timestamp,"story":oversized}),
     );
+    save(
+        &state,
+        "runs/bad-workflow-path/state.json",
+        &json!({"id":"bad-workflow-path","workflow":"wrong-path","trigger":"manual","dedupe_key":"DEDUPE-PRIVATE","status":"done","created_at":timestamp,"updated_at":timestamp,"dir":cwd}),
+    );
     #[cfg(unix)]
     {
         let outside = root.join("outside");
@@ -246,8 +251,14 @@ async fn recorded_agent_inventory_parity_read_only_and_bounded() {
     assert_eq!(a["role"], "analysis");
     assert_eq!(a["record_status"], "prepared");
     assert_eq!(a["package"]["subtask"], "DEMO-2");
-    assert_eq!(a["checkpoint"], "Done password=***");
-    assert_eq!(a["next_action"], "Confirm requirements");
+    assert!(a.get("checkpoint").is_none());
+    assert!(a.get("next_action").is_none());
+    assert_eq!(
+        a["untrusted_data"]["trust"],
+        "agent_authored_untrusted_text"
+    );
+    assert_eq!(a["untrusted_data"]["checkpoint"], "Done password=***");
+    assert_eq!(a["untrusted_data"]["next_action"], "Confirm requirements");
     assert_eq!(a["analysis"]["current_approval"], false);
     assert!(a.get("terminal_target").is_none());
     let copilot = row(&direct, "workspace_session", "s2", Some("DEMO-1"));
@@ -297,6 +308,20 @@ async fn recorded_agent_inventory_parity_read_only_and_bounded() {
     let legacy = row(&direct, "legacy_run", "legacy-run", Some("DEMO-1"));
     assert_eq!(legacy["record_status"], "recorded_launched");
     assert_eq!(legacy["linked_workspace_record_id"], "s2");
+    assert!(
+        direct["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["id"] != "bad-workflow-path")
+    );
+    assert!(
+        direct["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("mismatched workflow identity"))
+    );
     let workflow = row(&direct, "workflow_context", "workflow-run", None);
     assert_eq!(workflow["record_status"], "awaiting_approval");
     assert!(workflow["recorded_provider"].is_null());
@@ -458,4 +483,101 @@ async fn recorded_agent_inventory_parity_read_only_and_bounded() {
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+#[test]
+fn large_legacy_source_prioritizes_recent_records_without_starving_other_sources() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let state = root.join("state");
+    let config = root.join("ted.toml");
+    std::fs::write(
+        &config,
+        "version=1
+[radar]
+executable='unavailable-radar'
+[workflows]
+directory='workflows'
+[daemon]
+state_dir='state'
+",
+    )
+    .unwrap();
+    let base = chrono::NaiveDate::from_ymd_opt(2025, 1, 1)
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap();
+    let updated_old = "20250101-000140-1";
+    for n in 0..1100 {
+        let time = base + chrono::Duration::seconds(n);
+        let id = format!("{}-1", time.format("%Y%m%d-%H%M%S"));
+        // An earlier-created record inside the selected window has the most
+        // recent observed update; source row cap must keep it too.
+        let finished = if id == updated_old {
+            Some("2027-01-01T00:00:00Z")
+        } else {
+            None
+        };
+        save(
+            &state,
+            &format!("agent-runs/{id}.json"),
+            &json!({"id":id,"name":"old","mode":"background","dir":"C:/not-read","command":[],"status":"done","started_at":time.and_utc().to_rfc3339(),"finished_at":finished}),
+        );
+    }
+    let newest = "20261228-120000-1";
+    save(
+        &state,
+        &format!("agent-runs/{newest}.json"),
+        &json!({"id":newest,"name":"newest","mode":"background","dir":"C:/not-read","command":[],"status":"launched","started_at":"2026-12-28T12:00:00Z"}),
+    );
+    save(
+        &state,
+        "work/DEMO-1/work.json",
+        &json!({"key":"DEMO-1","sessions":[{"id":"s1","agent":"Copilot","started_at":"2026-12-27T10:00:00Z"}]}),
+    );
+    save(
+        &state,
+        "runs/20261227-110000-aaaaaaaa/state.json",
+        &json!({"id":"20261227-110000-aaaaaaaa","workflow":"fixture","trigger":"manual","dedupe_key":"opaque","status":"awaiting_approval","created_at":"2026-12-27T11:00:00Z","updated_at":"2026-12-27T11:00:00Z","dir":state.join("runs/20261227-110000-aaaaaaaa")}),
+    );
+    let actual = cli(&config, &[]).unwrap();
+    assert_eq!(actual, mcp(&config, json!({})).unwrap());
+    assert_eq!(actual["rows"][0]["id"], updated_old);
+    assert_eq!(actual["rows"][1]["id"], newest);
+    assert!(
+        actual["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["kind"] == "workspace_session")
+    );
+    assert!(
+        actual["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["kind"] == "workflow_context")
+    );
+    assert_eq!(actual["latest_records_complete"], false);
+    let scope = |kind: &str| {
+        actual["coverage"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["kind"] == kind)
+            .unwrap()
+    };
+    let legacy = scope("legacy_run");
+    assert_eq!(legacy["enumerated"], 1101);
+    assert_eq!(legacy["selected_records"], 1024);
+    assert_eq!(legacy["record_cap_reached"], true);
+    assert_eq!(legacy["row_cap_reached"], true);
+    assert_eq!(legacy["enumeration_capped"], false);
+    assert_eq!(scope("workflow_context")["selected_records"], 1);
+    assert_eq!(scope("workspace_session")["selected_records"], 1);
+    assert!(actual["warnings"].as_array().unwrap().iter().any(|w| {
+        w.as_str()
+            .unwrap()
+            .contains("newest records not guaranteed")
+    }));
 }
