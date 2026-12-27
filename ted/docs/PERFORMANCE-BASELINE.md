@@ -19,7 +19,7 @@ python .github/scripts/performance-baseline.py --radar radar/target/release/rada
 ```
 
 GitHub Actions içindeki **Performance baseline** workflow'u temiz Windows runner'da
-JSON artefaktları üretir. Benchmark dosyaları ve seçili sıcak UI/desktop/daemon yolları değişen PR'larda otomatik çalışır;
+JSON artefaktları üretir. Baseline veya arama benchmark dosyaları değişen PR'larda otomatik çalışır;
 main'e girdikten sonra manuel olarak da başlatılabilir. Python 3.11+ gereklidir. Unix'te daemon socket'i
 özel XDG runtime dizininde tutulur; Windows pipe kullanıcıya özeldir. Windows
 kişisel bilgisayarda IPC ölçümü atlanır. `--isolated-windows-ipc` yalnızca temiz,
@@ -148,16 +148,31 @@ CDP yalnız geçici localhost fixture portunda; normal config ve token kullanıl
 500/2000 Jira satırı özellikle normal Jira list limitini aşan **stress fixture**;
 gerçek Jira limitini/depolamasını veya sunucu performansını temsil etmez.
 
+Ayrı **Native Windows performance** workflow'u (native-performance.yml) yalnız
+kendi workflow/native harness dosyaları değiştiğinde veya manuel dispatch
+ile çalışır. Normal UI, daemon ve SearchText PR'ları ikinci referans derlemesi
+ve ABBA'dan geçmez. Ortak fixture veya runtime değişikliklerini native
+ölçmek için gerektiğinde bu workflow'u ayrıca dispatch edin.
+
 Windows CI'da iki corpus için sırayla A/B/B/A (aynı runner, iki örnek/etiket)
 çalışır. A PR'ın tam base SHA'sından derlenen TED, B aday build'idir.
-Workflow dispatch'te reference_sha boşsa aynı aday iki etikette ölçülerek
+Native workflow dispatch'te reference_sha boşsa aynı aday iki etikette ölçülerek
 tekrarlanabilirlik/gürültü gözlenir; verilirse tam 40 haneli commit için
-referans derlenir. İki tekrar istatistiksel anlamlılık veya kalıcı eşik
+referans derlenir. Eski reference commit, güncel native harness'ın beklediği
+Jira liste/alan şekli, DOM selector'ları veya terminal/dock sözleşmelerini
+desteklemiyorsa karşılaştırma işlevsel uyumsuzlukta durur; bu bir gecikme
+regresyonu değildir. Uyumlu bir reference seçin veya boş bırakarak tek binary
+tekrarlanabilirliğini ölçün. İki tekrar istatistiksel anlamlılık veya kalıcı eşik
 için yeterli değildir. Her test için standart kısa 10 sn idle / 15 sn
 soak kullanılır; extended_native_soak seçilirse adayda ayrıca 60 saniye idle
 ve 30 dakika gerçek terminal + UI soak ölçülür.
 
-- native-01-A.json … native-08-A.json: zaman damgaları, ham örnekler,
+Artefakt adı windows-native-perf, dizini native-perf-results/ (normal
+windows-perf-baseline artefaktından ayrıdır).
+
+- native-01-A.json, native-02-B.json, native-03-B.json, native-04-A.json
+  (500); native-05-A.json, native-06-B.json, native-07-B.json, native-08-A.json
+  (2000): zaman damgaları, ham örnekler,
   p50/p95/raw latency, toplam gerçek fixture eylem sayısı. İlk kullanılabilir
   native görünüm process başlangıcından DOM ve iki rAF gözlemine kadar;
   gerçek OS present/ekran zamanı veya soğuk disk cache değildir. UI liste/filtre
