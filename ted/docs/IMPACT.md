@@ -27,8 +27,19 @@ geçişi), `name_convention` (test dosyasının adı, tanım dosyasının adın�
 `Test/IT/.spec` eki çıkarılmış hâliyle aynı; dosyada sembol geçmese de listelenir,
 `revision` yoktur).
 
-`confidence` yalnız `medium` veya `low`; `high` yoktur. `medium`: tanım bulundu,
-tanım tekil ve (import ya da ad kuralı) kanıtı var. Aksi `low`.
+`confidence` yalnız `medium` veya `low`; `high` yoktur. `medium` yalnız
+`unique_declaration_proven: true` iken: tam olarak **bir** tanım (aynı kapsamdaki
+overload'lar da çoklu sayılır), revalidation'dan sonra hâlâ geçerli, ve sonucu
+gizleyebilecek kesik/ayrıştırılamayan/okunamayan/stale bir şey yok. Üstüne
+(import ya da ad kuralı) kanıtı gerekir. Aksi her aday `low`.
+
+`name_convention` adayları da önce ignore/normal-dosya/symlink/okunabilirlik
+denetiminden geçmiş, içeriği okunmuş ve `revision` ile yeniden doğrulanmış
+dosyalardır; atlanan (ignored, silinmiş, symlink) dosyalar sonuca girmez.
+
+Bellek: tanım başına dosya 20, toplam 400, dosya başına 20 satır, 2.000 aday
+dosya, 5.000 test dosyası ile sınırlıdır; aşılırsa `partial_reasons: candidates`.
+JSON yalnız dönen satırlar için üretilir.
 
 ## Ne yapmaz (açıkça)
 

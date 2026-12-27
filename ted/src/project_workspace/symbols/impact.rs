@@ -35,7 +35,12 @@ const MAX_LIMIT: usize = 200;
 /// Files that mention the name; more than this makes the result partial.
 const MAX_CANDIDATE_FILES: usize = 2000;
 /// Occurrences remembered per file (the rest are only counted).
-const MAX_LINES_KEPT: usize = 200;
+const MAX_LINES_KEPT: usize = 20;
+/// Declarations kept per file and in total (overloads are ambiguous anyway).
+const MAX_DEFS_PER_FILE: usize = 20;
+const MAX_DEFS_TOTAL: usize = 400;
+/// Verified conventionally named test files remembered for name-only hints.
+const MAX_TEST_FILES: usize = 5000;
 /// Lines shown per candidate.
 const SHOWN_LINES: usize = 5;
 const SCOPE: &str = "whole-word name matches in Java/TypeScript/TSX files plus declaration sites; name evidence only, no call graph, no type resolution, no coverage";
@@ -121,11 +126,33 @@ struct FileMention {
     language: &'static str,
     revision: String,
     dirty: Option<bool>,
-    /// `(line, is_import)` of non-declaration occurrences, in order.
+    /// `(line, is_import)` of the first non-declaration occurrences.
     lines: Vec<(usize, bool)>,
-    /// Occurrences beyond `MAX_LINES_KEPT`, counted only.
-    extra: usize,
+    /// All non-declaration occurrences (counted, not stored).
+    occurrences: usize,
     defs: Vec<Found>,
+}
+
+/// A conventionally named test file that was read and verified but does not
+/// mention the symbol.
+struct TestFile {
+    path: String,
+    language: &'static str,
+    revision: String,
+    dirty: Option<bool>,
+}
+
+/// What a result row is built from. JSON is only built for the rows that are
+/// actually returned.
+enum Src {
+    Def(usize, usize),
+    Mention(usize),
+    NameOnly(String, usize),
+}
+struct Row {
+    order: (u8, u8),
+    path: String,
+    src: Src,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -149,8 +176,10 @@ fn scan(
     }
     let mut unsupported = 0usize;
     let mut mentions: Vec<FileMention> = Vec::new();
-    // Test files seen in the inventory, for the file-name convention.
-    let mut test_stems: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // Verified (ignored/regular/readable) test files, for the file-name convention.
+    let mut test_files: BTreeMap<String, Vec<TestFile>> = BTreeMap::new();
+    let mut test_count = 0usize;
+    let mut total_defs = 0usize;
     let (mut scanned_files, mut scanned_bytes) = (0usize, 0u64);
     let mut parser = Parser::new();
     let name = query.raw.as_str();
@@ -164,13 +193,6 @@ fn scan(
             }
             continue;
         };
-        if is_test_path(path) {
-            let (stem, ext) = stem_of(path);
-            test_stems
-                .entry(test_stem(stem, ext).to_owned())
-                .or_default()
-                .push(path.clone());
-        }
         if inventory.ignored.contains(path) {
             skipped.ignored_tracked += 1;
             continue;
@@ -217,19 +239,42 @@ fn scan(
             skipped.non_utf8 += 1;
             continue;
         };
-        if !text.contains(name) {
-            continue;
-        }
-        let mut occurrences: Vec<(usize, bool)> = Vec::new();
-        for (index, line) in text.lines().enumerate() {
-            if !word_hits(line, name).is_empty() {
-                let import = line.trim_start().starts_with("import ");
-                occurrences.push((index + 1, import));
+        let mut kept: Vec<(usize, bool)> = Vec::new();
+        let mut total = 0usize;
+        if text.contains(name) {
+            for (index, line) in text.lines().enumerate() {
+                if !word_hits(line, name).is_empty() {
+                    total += 1;
+                    if kept.len() < MAX_LINES_KEPT + MAX_DEFS_PER_FILE {
+                        kept.push((index + 1, line.trim_start().starts_with("import ")));
+                    }
+                }
             }
         }
-        if occurrences.is_empty() {
+        let dirty = inventory.dirty.as_ref().map(|d| d.contains(path));
+        if total == 0 {
+            // Only files that passed every check above can become a
+            // name-convention candidate; each one carries a content revision.
+            if is_test_path(path) {
+                if test_count == MAX_TEST_FILES {
+                    note(&mut partial, "candidates");
+                } else {
+                    test_count += 1;
+                    let (stem, ext) = stem_of(path);
+                    test_files
+                        .entry(test_stem(stem, ext).to_owned())
+                        .or_default()
+                        .push(TestFile {
+                            path: path.clone(),
+                            language: lang.label(),
+                            revision: revision(&tree, &file),
+                            dirty,
+                        });
+                }
+            }
             continue;
         }
+        let room = MAX_DEFS_PER_FILE.min(MAX_DEFS_TOTAL - total_defs);
         let found = match parse_symbols(
             &mut parser,
             lang,
@@ -237,7 +282,7 @@ fn scan(
             scan_deadline,
             cancel,
             query,
-            MAX_LINES_KEPT,
+            room,
         ) {
             Parsed::Symbols {
                 found,
@@ -246,6 +291,7 @@ fn scan(
             } => {
                 skipped.unresolved += unresolved;
                 if overflow {
+                    // Declarations were cut: uniqueness is not proven.
                     note(&mut partial, "candidates");
                 }
                 found
@@ -264,14 +310,19 @@ fn scan(
             }
         };
         let defs: Vec<Found> = found.into_iter().filter(|f| f.rank == 0).collect();
+        total_defs += defs.len();
         let declared: BTreeSet<usize> = defs.iter().map(|d| d.line).collect();
-        let mut lines: Vec<(usize, bool)> = occurrences
+        let in_declared = declared
+            .iter()
+            .filter(|l| kept.iter().any(|(k, _)| k == *l))
+            .count();
+        let mut lines: Vec<(usize, bool)> = kept
             .into_iter()
             .filter(|(line, _)| !declared.contains(line))
             .collect();
-        let extra = lines.len().saturating_sub(MAX_LINES_KEPT);
         lines.truncate(MAX_LINES_KEPT);
-        if lines.is_empty() && defs.is_empty() {
+        let occurrences = total.saturating_sub(in_declared);
+        if occurrences == 0 && defs.is_empty() {
             continue;
         }
         if mentions.len() == MAX_CANDIDATE_FILES {
@@ -282,119 +333,58 @@ fn scan(
             path: path.clone(),
             language: lang.label(),
             revision: revision(&tree, &file),
-            dirty: inventory.dirty.as_ref().map(|d| d.contains(path)),
+            dirty,
             lines,
-            extra,
+            occurrences,
             defs,
         });
     }
 
-    // Declarations: distinct (file, container) pairs decide ambiguity.
-    let sites: BTreeSet<(&str, &str)> = mentions
-        .iter()
-        .flat_map(|m| {
-            m.defs
-                .iter()
-                .map(|d| (m.path.as_str(), d.container.as_str()))
-        })
-        .collect();
+    // Any two declarations (also overloads in one scope) are ambiguous: without
+    // a type resolver a name cannot be tied to one of them.
     let definitions: usize = mentions.iter().map(|m| m.defs.len()).sum();
-    let ambiguous = sites.len() > 1;
+    let ambiguous = definitions > 1;
     let def_stems: BTreeSet<&str> = mentions
         .iter()
         .filter(|m| !m.defs.is_empty())
         .map(|m| stem_of(&m.path).0)
         .collect();
-    let def_paths: BTreeSet<&str> = mentions
-        .iter()
-        .filter(|m| !m.defs.is_empty())
-        .map(|m| m.path.as_str())
-        .collect();
-    let mentioned: BTreeSet<&str> = mentions.iter().map(|m| m.path.as_str()).collect();
 
-    struct Row {
-        order: (u8, u8),
-        path: String,
-        json: Value,
-        revision: String,
-    }
     let mut rows: Vec<Row> = Vec::new();
-    let shown = |m: &FileMention| -> Vec<Value> {
-        m.lines
-            .iter()
-            .take(SHOWN_LINES)
-            .map(|(line, import)| json!({"line": line, "evidence": if *import {"import"} else {"word"}}))
-            .collect()
-    };
-    for m in &mentions {
-        for d in &m.defs {
+    for (i, m) in mentions.iter().enumerate() {
+        for (j, d) in m.defs.iter().enumerate() {
             rows.push(Row {
                 order: (0, 0),
                 path: m.path.clone(),
-                json: json!({
-                    "role": "definition", "path": m.path, "line": d.line, "end_line": d.end_line,
-                    "kind": d.kind, "container": (!d.container.is_empty()).then(|| d.container.clone()),
-                    "language": m.language, "revision": m.revision, "dirty": m.dirty
-                }),
-                revision: m.revision.clone(),
+                src: Src::Def(i, j),
             });
+            let _ = d;
         }
-        if m.lines.is_empty() {
+        if m.occurrences == 0 {
             continue;
         }
         let test = is_test_path(&m.path);
-        let (stem, ext) = stem_of(&m.path);
-        let convention = test && def_stems.contains(test_stem(stem, ext));
-        let imports = m.lines.iter().any(|(_, import)| *import);
-        let mut evidence: Vec<&str> = Vec::new();
-        if imports {
-            evidence.push("import");
-        }
-        if m.lines.iter().any(|(_, import)| !*import) {
-            evidence.push("word");
-        }
-        if convention {
-            evidence.push("name_convention");
-        }
-        // Medium needs a declaration to compare against, a single candidate
-        // declaration and either an import or a naming convention.
-        let confidence = if definitions == 0 || ambiguous || !(imports || convention) {
-            "low"
-        } else {
-            "medium"
-        };
+        let low = (definitions != 1 || ambiguous)
+            || !(m.lines.iter().any(|(_, import)| *import)
+                || (test && {
+                    let (stem, ext) = stem_of(&m.path);
+                    def_stems.contains(test_stem(stem, ext))
+                }));
         rows.push(Row {
-            order: (if test { 1 } else { 2 }, u8::from(confidence == "low")),
+            order: (if test { 1 } else { 2 }, u8::from(low)),
             path: m.path.clone(),
-            json: json!({
-                "role": if test { "test" } else { "reference" },
-                "path": m.path, "confidence": confidence, "evidence": evidence,
-                "occurrences": m.lines.len() + m.extra,
-                "lines": shown(m),
-                "language": m.language, "revision": m.revision, "dirty": m.dirty
-            }),
-            revision: m.revision.clone(),
+            src: Src::Mention(i),
         });
     }
-    // Conventionally named tests of a declaring file that do not mention the
-    // name at all: listed as a weaker, name-only hint.
     let mut unmentioned = 0usize;
     for stem in &def_stems {
-        for path in test_stems.get(*stem).into_iter().flatten() {
-            if !mentioned.contains(path.as_str()) && !def_paths.contains(path.as_str()) {
-                unmentioned += 1;
-                rows.push(Row {
-                    order: (1, 2),
-                    path: path.clone(),
-                    json: json!({
-                        "role": "test", "path": path, "confidence": "low",
-                        "evidence": ["name_convention"], "occurrences": 0, "lines": [],
-                        "language": Language::from_path(path).map(Language::label),
-                        "revision": null, "dirty": null
-                    }),
-                    revision: String::new(),
-                });
-            }
+        for (k, t) in test_files.get(*stem).into_iter().flatten().enumerate() {
+            unmentioned += 1;
+            rows.push(Row {
+                order: (1, 2),
+                path: t.path.clone(),
+                src: Src::NameOnly((*stem).to_owned(), k),
+            });
         }
     }
     rows.sort_by(|a, b| (a.order, &a.path).cmp(&(b.order, &b.path)));
@@ -403,39 +393,104 @@ fn scan(
         rows.truncate(limit);
         note(&mut partial, "limit");
     }
-    let mut hits: Vec<Hit> = rows
-        .into_iter()
-        .map(|r| Hit {
-            json: r.json,
+    let mut hits: Vec<Hit> = Vec::with_capacity(rows.len());
+    for r in rows {
+        let (json, revision) = match r.src {
+            Src::Def(i, j) => {
+                let (m, d) = (&mentions[i], &mentions[i].defs[j]);
+                (
+                    json!({
+                        "role": "definition", "path": m.path, "line": d.line, "end_line": d.end_line,
+                        "kind": d.kind, "container": (!d.container.is_empty()).then(|| d.container.clone()),
+                        "language": m.language, "revision": m.revision, "dirty": m.dirty
+                    }),
+                    m.revision.clone(),
+                )
+            }
+            Src::Mention(i) => {
+                let m = &mentions[i];
+                let test = is_test_path(&m.path);
+                let (stem, ext) = stem_of(&m.path);
+                let convention = test && def_stems.contains(test_stem(stem, ext));
+                let imports = m.lines.iter().any(|(_, import)| *import);
+                let mut evidence: Vec<&str> = Vec::new();
+                if imports {
+                    evidence.push("import");
+                }
+                if m.lines.iter().any(|(_, import)| !*import) || m.occurrences > m.lines.len() {
+                    evidence.push("word");
+                }
+                if convention {
+                    evidence.push("name_convention");
+                }
+                let confidence = if definitions != 1 || !(imports || convention) {
+                    "low"
+                } else {
+                    "medium"
+                };
+                (
+                    json!({
+                        "role": if test { "test" } else { "reference" },
+                        "path": m.path, "confidence": confidence, "evidence": evidence,
+                        "occurrences": m.occurrences,
+                        "lines": m.lines.iter().take(SHOWN_LINES)
+                            .map(|(line, import)| json!({"line": line, "evidence": if *import {"import"} else {"word"}}))
+                            .collect::<Vec<_>>(),
+                        "language": m.language, "revision": m.revision, "dirty": m.dirty
+                    }),
+                    m.revision.clone(),
+                )
+            }
+            Src::NameOnly(stem, k) => {
+                let t = &test_files[&stem][k];
+                (
+                    json!({
+                        "role": "test", "path": t.path, "confidence": "low",
+                        "evidence": ["name_convention"], "occurrences": 0, "lines": [],
+                        "language": t.language, "revision": t.revision, "dirty": t.dirty
+                    }),
+                    t.revision.clone(),
+                )
+            }
+        };
+        hits.push(Hit {
+            json,
             path: r.path,
-            revision: r.revision,
-        })
-        .collect();
-    // Convention-only rows were never read, so they carry no revision to
-    // verify; keep them aside from the revalidated list.
-    let (mut verified, name_only): (Vec<Hit>, Vec<Hit>) =
-        hits.drain(..).partition(|h| !h.revision.is_empty());
+            revision,
+        });
+    }
     #[cfg(test)]
     if let Some(hook) = &limits.before_revalidate {
         hook();
     }
-    let (stale, unverified, reread_files, reread) = revalidate(
-        &tree,
-        &dir,
-        &mut verified,
-        limits,
-        final_deadline,
-        &mut partial,
-    );
-    verified.extend(name_only);
-    verified.sort_by_key(|h| {
-        let order = match h.json["role"].as_str() {
-            Some("definition") => 0,
-            Some("test") => 1,
-            _ => 2,
-        };
-        (order, h.json["confidence"] == "low", h.path.clone())
-    });
+    let (stale, unverified, reread_files, reread) =
+        revalidate(&tree, &dir, &mut hits, limits, final_deadline, &mut partial);
+    // Uniqueness must hold *after* verification: exactly one declaration that
+    // survived revalidation, and nothing that could hide another one (cut
+    // scan, unparsable or unreadable files, stale or unverified hits).
+    let survived = hits
+        .iter()
+        .filter(|h| h.json["role"] == "definition")
+        .count();
+    let sound = skipped.parse_error
+        + skipped.unresolved
+        + skipped.not_regular
+        + skipped.too_large
+        + skipped.binary
+        + skipped.non_utf8
+        + skipped.changed_during_read
+        + stale.1
+        + unverified.1
+        == 0
+        && partial.iter().all(|r| *r == "limit");
+    let unique_proven = definitions == 1 && survived == 1 && sound;
+    if !unique_proven {
+        for h in &mut hits {
+            if h.json["role"] != "definition" {
+                h.json["confidence"] = json!("low");
+            }
+        }
+    }
     let mut extra = serde_json::Map::new();
     extra.insert("symbol".into(), json!(query.raw));
     extra.insert("languages".into(), json!(super::LANGUAGES));
@@ -444,9 +499,10 @@ fn scan(
     extra.insert("matched".into(), json!(total_rows));
     extra.insert("definitions".into(), json!(definitions));
     extra.insert("ambiguous".into(), json!(ambiguous));
+    extra.insert("unique_declaration_proven".into(), json!(unique_proven));
     extra.insert(
         "status".into(),
-        json!(if definitions == 0 {
+        json!(if definitions == 0 || survived == 0 {
             "unknown"
         } else {
             "candidates"
@@ -464,7 +520,7 @@ fn scan(
     );
     Ok(Scan {
         tree,
-        hits: verified,
+        hits,
         partial,
         stale,
         unverified,
@@ -514,6 +570,7 @@ pub(in crate::project_workspace) async fn impact_candidates(
     fallback.insert("matched".into(), Value::Null);
     fallback.insert("definitions".into(), Value::Null);
     fallback.insert("ambiguous".into(), Value::Null);
+    fallback.insert("unique_declaration_proven".into(), json!(false));
     fallback.insert("status".into(), json!("unknown"));
     fallback.insert("name_only_tests".into(), Value::Null);
     fallback.insert(
@@ -672,6 +729,152 @@ public class OrderServiceTest {\n\
             let err = impact(&fx, bad).await.unwrap_err().to_string();
             assert!(!err.contains(bad) || bad.is_empty(), "{err}");
         }
+    }
+
+    fn gitc(path: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+    }
+    async fn with_limits(fx: &Fx, symbol: &str, limit: usize, limits: Limits) -> Value {
+        let candidate =
+            crate::project_workspace::candidates(std::slice::from_ref(&fx.root), &fx.profiles())
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap();
+        let verified = crate::project_workspace::verify(candidate).await.unwrap();
+        impact_candidates(&verified, symbol.into(), Some(limit), limits)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn name_only_tests_must_pass_ignore_regular_and_symlink_checks() {
+        let fx = Fx::new(&[
+            ("src/Service.java", b"class Service {}\n"),
+            ("src/test/ServiceTest.java", b"class ServiceTest {}\n"),
+            (
+                "src/test/deleted/ServiceTest.java",
+                b"class ServiceTest {}\n",
+            ),
+            (
+                "src/test/linked/ServiceTest.java",
+                b"class ServiceTest {}\n",
+            ),
+        ]);
+        std::fs::create_dir_all(fx.tree.join("build")).unwrap();
+        std::fs::write(
+            fx.tree.join("build/ServiceTest.java"),
+            "class ServiceTest {}\n",
+        )
+        .unwrap();
+        gitc(&fx.tree, &["add", "-f", "build/ServiceTest.java"]);
+        std::fs::remove_file(fx.tree.join("src/test/deleted/ServiceTest.java")).unwrap();
+        #[cfg(unix)]
+        {
+            let outside = fx.tmp.path().join("outside.java");
+            std::fs::write(&outside, "class Outside {}\n").unwrap();
+            let link = fx.tree.join("src/test/linked/ServiceTest.java");
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+        }
+        let v = impact(&fx, "Service").await.unwrap();
+        let paths: Vec<&str> = v["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["path"].as_str().unwrap())
+            .collect();
+        assert!(paths.contains(&"src/test/ServiceTest.java"), "{paths:?}");
+        for bad in [
+            "build/ServiceTest.java",
+            "src/test/deleted/ServiceTest.java",
+            "src/test/linked/ServiceTest.java",
+        ] {
+            assert!(!paths.contains(&bad), "{bad} leaked: {paths:?}");
+        }
+        assert_eq!(v["skipped"]["ignored_tracked"], 1);
+        assert_eq!(v["complete"], false);
+        let ok = row(&v, "src/test/ServiceTest.java");
+        assert!(ok["revision"].is_string());
+    }
+
+    #[tokio::test]
+    async fn same_scope_overloads_are_ambiguous_and_never_medium() {
+        let fx = Fx::new(&[
+            (
+                "a/Service.java",
+                b"class Service { void pay(int x) {} void pay(String x) {} }\n",
+            ),
+            ("b/Use.java", b"import fixture.pay;\nclass Use { }\n"),
+        ]);
+        let v = impact(&fx, "pay").await.unwrap();
+        assert_eq!(v["definitions"], 2);
+        assert_eq!(v["ambiguous"], true);
+        assert_eq!(v["unique_declaration_proven"], false);
+        assert_eq!(row(&v, "b/Use.java")["confidence"], "low");
+        // Positive control: one real declaration plus an import stays medium.
+        let fx = Fx::new(&[
+            ("a/Service.java", b"class Service { void pay(int x) {} }\n"),
+            ("b/Use.java", b"import fixture.pay;\nclass Use { }\n"),
+        ]);
+        let v = impact(&fx, "pay").await.unwrap();
+        assert_eq!(v["unique_declaration_proven"], true);
+        assert_eq!(row(&v, "b/Use.java")["confidence"], "medium");
+    }
+
+    #[tokio::test]
+    async fn stale_definition_downgrades_confidence_after_revalidation() {
+        let fx = Fx::new(&[
+            ("a/Service.java", b"class Service {}\n"),
+            (
+                "b/Use.java",
+                b"import x.Service;\nclass Use { Service s; }\n",
+            ),
+        ]);
+        let def = fx.tree.join("a/Service.java");
+        let mut limits = Limits::default();
+        limits.before_revalidate = Some(Arc::new(move || {
+            std::fs::write(&def, "class Service { int changed; }\n").unwrap();
+        }));
+        let v = with_limits(&fx, "Service", 50, limits).await;
+        assert_eq!(v["status"], "unknown", "{v}");
+        assert_eq!(v["unique_declaration_proven"], false);
+        assert_eq!(row(&v, "b/Use.java")["confidence"], "low");
+        assert!(
+            v["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| m["role"] != "definition")
+        );
+    }
+
+    #[tokio::test]
+    async fn many_overloads_are_bounded_and_partial() {
+        let overloads: String = (0..300)
+            .map(|i| format!("void run(int a{i}) {{}}\n"))
+            .collect();
+        let class = format!("class Big {{\n{overloads}}}\n");
+        let files: Vec<(String, Vec<u8>)> = (0..30)
+            .map(|i| (format!("p/Big{i}.java"), class.clone().into_bytes()))
+            .collect();
+        let refs: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_slice()))
+            .collect();
+        let fx = Fx::new(&refs);
+        let v = with_limits(&fx, "run", 5, Limits::default()).await;
+        assert!(v["matches"].as_array().unwrap().len() <= 5);
+        assert_eq!(v["partial"], true);
+        assert!(v["partial_reasons"].to_string().contains("candidates"));
+        assert_eq!(v["ambiguous"], true);
+        assert!(serde_json::to_vec(&v).unwrap().len() <= 128 * 1024);
     }
 
     #[test]
