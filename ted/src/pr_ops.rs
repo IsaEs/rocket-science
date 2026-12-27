@@ -320,7 +320,8 @@ async fn check_review_head(
     Ok(())
 }
 
-/// Approves the PR as the configured user and records the manual provenance like the screen.
+/// Exact direct approve preview and explicit apply. Automatic and manual
+/// share the cross-process gate claim and durable receipt ledger.
 pub async fn approve_pr(
     bridge: &RadarBridge<'_>,
     config: &TedConfig,
@@ -328,12 +329,47 @@ pub async fn approve_pr(
     project: &str,
     repo: &str,
     id: u64,
+    request: &crate::pr_approval::ApproveRequest,
 ) -> Result<Value> {
-    let result = prs::approve(bridge, &config.prs, project, repo, id).await?;
-    if let Err(err) =
-        pr_gate::Store::new(state_dir).record_manual(project, repo, id, &config.prs.user_slug)
-    {
-        eprintln!("Manual PR approval provenance could not be recorded: {err:#}");
+    ensure!(
+        request.confirmed,
+        "Açık kullanıcı onayı gerekli: confirmed=true"
+    );
+    ensure!(
+        request.expected.len() == 64 && request.expected.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Exact approval preview token required"
+    );
+    let _claim = crate::pr_approval::claim(state_dir)?;
+    let identity =
+        crate::pr_approval::Identity::fresh(bridge, project, repo, id, &config.prs.user_slug)
+            .await?;
+    let preview = crate::pr_approval::preview(bridge, identity, true).await?;
+    ensure!(
+        preview.expected == request.expected,
+        "PR or actor/checks changed; review a new approval preview"
+    );
+    ensure!(preview.eligible, "Manual approval preflight denied");
+    if preview.already_approved {
+        return Ok(
+            json!({"approved":false,"observed":true,"revision_verified":preview.revision_verified,
+            "message":"Already approved in Bitbucket; no TED write or provenance"}),
+        );
+    }
+    let mut result =
+        crate::pr_approval::apply_locked(bridge, &_claim, &preview.identity, true).await?;
+    if result["dispatched"] == true {
+        // Dispatch confirmed, not proof of target-conditional atomicity.
+        // Missing remote source evidence is never labelled current manual approval.
+        let recorded = pr_gate::Store::new(state_dir)
+            .record_manual(&preview.identity, result["revision_verified"] == true);
+        if let Err(err) = &recorded {
+            eprintln!("Manual PR approval provenance could not be recorded: {err:#}");
+        }
+        result["provenance_recorded"] = json!(recorded.is_ok());
+    }
+    if result["dispatched"] == false && result["approved"] == true {
+        result["observed"] = json!(true);
+        result["approved"] = json!(false);
     }
     Ok(result)
 }

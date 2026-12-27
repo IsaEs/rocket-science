@@ -184,3 +184,17 @@ Her araç için gerçek read/write sınıfı capabilities çıktısında bulunur
 
 ### MCP çalışma dizini
 `radar mcp --cwd "C:/work/tools"` mevcut mutlak çalışma dizinini sabitler. Bu dizindeki settings.json önceliklidir; yoksa olağan kullanıcı ayar yolu kullanılır. Sunucu yalnız STDIO olarak çalışır; --cwd verilmezse eski davranış değişmez.
+
+### TED exact approval protocol
+
+TED invokes `radar --json --fresh bb approve --project P --repo svc --pr 42
+--user-slug me --exact-mode manual --expected-source FULL_SHA
+--expected-target FULL_SHA --expected-from feature/x --expected-to main`
+(with `--dry-run` for the read-only preview). `automatic` retains checked
+build/merge policy; manual exposes those checks as facts, but both require
+the authenticated token owner, assigned reviewer, open non-draft PR,
+other author and exact revisions. No `--force` for exact mode. The final
+fresh PR read precedes the nonconditional participant PUT. `dispatched`
+and `revision_verified` distinguish a verified write receipt and available
+lastReviewedCommit evidence from observation. Ordinary Radar callers
+without exact mode retain their existing contract.

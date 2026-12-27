@@ -4817,17 +4817,29 @@ async function showPr(panel, p, refreshList, fresh = false) {
     const approve = h("button", { type: "button", textContent: "Onayla" });
     approve.hidden = !d.can_approve;
     approve.addEventListener("click", async () => {
-        if (!confirm(`#${p.id} Bitbucket'ta onaylansın mı?`))
-            return;
         approve.disabled = true;
         try {
-            await api(`${base}/approve`, { method: "POST" });
-            approve.textContent = "Onaylandı";
-            // The server invalidates both cached list and detail on approval.
+            const preview = await api(`${base}/approve-preview`);
+            if (panel.dataset.prRequest !== request)
+                return;
+            if (!preview.eligible)
+                throw new Error("PR kimliği veya manuel onay koşulları doğrulanamadı");
+            if (preview.already_approved) {
+                note.textContent = "Bitbucket onayı gözlemlendi; yeni onay gönderilmedi.";
+                return;
+            }
+            const i = preview.identity;
+            const checks = (preview.validation.checks ?? []).map(c => `${c.name}: ${c.status} · ${c.detail}`).join("\n");
+            if (!confirm(`Bitbucket manuel onay (merge yok)\n${i.project}/${i.repo} #${i.pr} · ${i.actor}\n${i.from}: ${i.source}\n${i.to}: ${i.target}\n${checks}\nBu kesin revizyonu onaylıyor musun?`))
+                return;
+            const result = await api(`${base}/approve`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ expected: preview.expected, confirmed: true }) });
+            note.textContent = result.dispatched === true ? (result.revision_verified ? "Onay gönderildi" : "Onay gönderimi doğrulandı; revizyon kanıtı eksik") : result.message ?? "Yeni onay gönderilmedi";
             await refreshList();
         }
         catch (error) {
             showError(note, error);
+        }
+        finally {
             approve.disabled = false;
         }
     });

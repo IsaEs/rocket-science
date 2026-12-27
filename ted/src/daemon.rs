@@ -702,6 +702,10 @@ pub fn router(app: Arc<App>) -> Router {
             "/prs/{project}/{repo}/{id}/drafts/publish",
             post(publish_pr_drafts),
         )
+        .route(
+            "/prs/{project}/{repo}/{id}/approve-preview",
+            get(approve_pr_preview),
+        )
         .route("/prs/{project}/{repo}/{id}/approve", post(approve_pr))
         .route("/approvals", get(approvals_list))
         .route("/approvals/{id}", get(approval_show))
@@ -1720,18 +1724,36 @@ async fn publish_pr_drafts(
     }
 }
 
-async fn approve_pr(State(app): State<Arc<App>>, UrlPath((p, r, id)): PrPath) -> Response {
-    let _guard = app.gate_lock.lock().await;
-    let approved = prs::approve(&app.bridge(), &app.config.prs, &p, &r, id).await;
-    if approved.is_ok()
-        && let Err(err) = app
-            .gate_store
-            .record_manual(&p, &r, id, &app.config.prs.user_slug)
+async fn approve_pr_preview(State(app): State<Arc<App>>, UrlPath((p, r, id)): PrPath) -> Response {
+    match crate::pr_approval::manual_preview(
+        &app.bridge(),
+        &app.state_dir,
+        &p,
+        &r,
+        id,
+        &app.config.prs.user_slug,
+    )
+    .await
     {
-        // Approval already succeeded; never encourage retry because a local label write failed.
-        eprintln!("Manual PR approval provenance could not be recorded: {err:#}");
+        Ok(v) => Json(v).into_response(),
+        Err(err) => failure(err),
     }
-    // Prefix invalidation refreshes both the PR list and all cached details.
+}
+async fn approve_pr(
+    State(app): State<Arc<App>>,
+    UrlPath((p, r, id)): PrPath,
+    Json(body): Json<crate::pr_approval::ApproveRequest>,
+) -> Response {
+    let approved = crate::pr_ops::approve_pr(
+        &app.bridge(),
+        &app.config,
+        &app.state_dir,
+        &p,
+        &r,
+        id,
+        &body,
+    )
+    .await;
     app.cache.invalidate("prs");
     match approved {
         Ok(v) => Json(v).into_response(),

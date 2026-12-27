@@ -10,11 +10,11 @@
 use crate::pr_policy::{
     ChangeStats, Comment, Decision, PrPolicy, PrSnapshot, RuleDecision, RuleSpec,
 };
-use crate::radar_bridge::{RadarBridge, ReadRequest, WriteRequest};
+use crate::radar_bridge::{RadarBridge, ReadRequest};
 use anyhow::{Context, Result, bail};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 const HISTORY: usize = 100;
@@ -129,6 +129,8 @@ pub struct HistoryEntry {
     pub commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_commit: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
@@ -157,28 +159,46 @@ impl Store {
             .unwrap_or_default()
     }
 
-    /// A manual successful click supersedes auto-origin evidence for this PR.
-    /// The manual write returns no checked source commit, so never fabricate it.
-    pub fn record_manual(&self, project: &str, repo: &str, id: u64, reviewer: &str) -> Result<()> {
-        let mut state = self.load();
+    /// Caller holds the common cross-process claim; no concurrent gate save.
+    pub fn record_manual(
+        &self,
+        identity: &crate::pr_approval::Identity,
+        verified: bool,
+    ) -> Result<()> {
+        let mut state = self.load_strict()?;
         state.history.insert(
             0,
             HistoryEntry {
                 at: Local::now().to_rfc3339(),
-                project: project.into(),
-                repo: repo.into(),
-                id,
+                project: identity.project.clone(),
+                repo: identity.repo.clone(),
+                id: identity.pr,
                 title: String::new(),
-                to: String::new(),
-                approved: true,
-                message: "TED manuel onay".into(),
-                source: Some("manual".into()),
-                commit: None,
-                reviewer: Some(reviewer.into()),
+                to: identity.to.clone(),
+                approved: verified,
+                message: if verified {
+                    "TED manuel onay"
+                } else {
+                    "TED manuel gönderim; commit kanıtı yok"
+                }
+                .into(),
+                source: Some(if verified { "manual" } else { "unverified" }.into()),
+                commit: verified.then(|| identity.source.clone()),
+                reviewer: Some(identity.actor.clone()),
+                target_commit: verified.then(|| identity.target.clone()),
             },
         );
         state.history.truncate(HISTORY);
         self.save(&state)
+    }
+
+    fn load_strict(&self) -> Result<GateState> {
+        crate::pr_approval::regular_or_missing(&self.path)?;
+        match std::fs::read_to_string(&self.path) {
+            Ok(s) => Ok(serde_json::from_str(&s)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(GateState::default()),
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub fn save(&self, state: &GateState) -> Result<()> {
@@ -187,6 +207,8 @@ impl Store {
                 .with_context(|| format!("Cannot create {}", dir.display()))?;
         }
         let tmp = self.path.with_extension("json.tmp");
+        crate::pr_approval::regular_or_missing(&self.path)?;
+        crate::pr_approval::regular_or_missing(&tmp)?;
         std::fs::write(&tmp, serde_json::to_vec_pretty(state)?)
             .with_context(|| format!("Cannot write {}", tmp.display()))?;
         std::fs::rename(&tmp, &self.path)
@@ -209,6 +231,8 @@ fn text(v: &Value) -> String {
 /// was already approved. Only its actual write receipt proves a TED action.
 fn performed_auto_approval(report: &Value) -> bool {
     report["approved"] == true
+        && report["dispatched"] == true
+        && report["revision_verified"] == true
         && report["validation"]["already_approved"] == false
         && report.get("result").is_some()
 }
@@ -334,6 +358,11 @@ pub async fn run(
     store: &Store,
     dry_run: bool,
 ) -> Result<(GateState, Outcome)> {
+    let state_dir = store
+        .path
+        .parent()
+        .context("Missing gate state directory")?;
+    let _claim = crate::pr_approval::claim(state_dir)?;
     let policy = PrPolicy::from_rules(cfg.rules.clone())?;
     let data = bridge
         .read(ReadRequest::BitbucketDashboardPrs {
@@ -341,7 +370,7 @@ pub async fn run(
             limit: cfg.limit,
         })
         .await?;
-    let before = store.load();
+    let before = store.load_strict()?;
     let mut history = before.history.clone();
     let mut outcome = Outcome::default();
     let mut items = Vec::new();
@@ -378,9 +407,31 @@ pub async fn run(
         }
         let key = item.key();
         let old = before.items.iter().find(|o| o.key() == key);
-        item.approved_at = old
-            .filter(|o| o.commit == item.commit)
-            .and_then(|o| o.approved_at.clone());
+        item.approved_at = before
+            .history
+            .iter()
+            .find(|h| {
+                h.approved
+                    && h.source.as_deref() == Some("automatic")
+                    && h.project.eq_ignore_ascii_case(&item.project)
+                    && h.repo.eq_ignore_ascii_case(&item.repo)
+                    && h.id == item.id
+                    && h.reviewer
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(me))
+                    && h.commit.as_deref() == Some(item.commit.as_str())
+                    && h.target_commit.as_deref().is_some()
+                    && h.target_commit.as_deref() == pr["toRef"]["latestCommit"].as_str()
+                    && pr["reviewers"].as_array().into_iter().flatten().any(|r| {
+                        r["user"]["slug"]
+                            .as_str()
+                            .or_else(|| r["user"]["name"].as_str())
+                            .is_some_and(|s| s.eq_ignore_ascii_case(me))
+                            && r["status"] == "APPROVED"
+                            && r["lastReviewedCommit"].as_str() == Some(item.commit.as_str())
+                    })
+            })
+            .map(|h| h.at.clone());
         // Comments and diff are read only when a rule for these branches needs them.
         let (needs_comments, needs_stats) = policy.needs(&item.from, &item.to);
         let open = pr["state"].as_str().unwrap_or("OPEN") == "OPEN";
@@ -428,26 +479,69 @@ pub async fn run(
             Decision::Skip | Decision::Blocked => item.status = ItemStatus::Skipped,
             Decision::Review => item.status = ItemStatus::Review,
             Decision::AutoApprove => {
-                let done_before = old
-                    .is_some_and(|o| o.status == ItemStatus::Approved && o.commit == item.commit);
-                if approved_by(pr, me) || done_before {
+                let historical_attempt = before.history.iter().any(|h| {
+                    h.approved
+                        && h.source.as_deref() == Some("automatic")
+                        && h.project.eq_ignore_ascii_case(&item.project)
+                        && h.repo.eq_ignore_ascii_case(&item.repo)
+                        && h.id == item.id
+                        && h.reviewer
+                            .as_deref()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(me))
+                        && h.commit.as_deref() == Some(item.commit.as_str())
+                });
+                if approved_by(pr, me) {
                     item.status = ItemStatus::Approved;
-                    item.message = "Onaylı".into();
+                    item.message =
+                        "Bitbucket onayı gözlemlendi; revizyon kanıtı ayrıca gerekir".into();
+                } else if historical_attempt {
+                    item.status = ItemStatus::Skipped;
+                    item.message =
+                        "Bu kaynak commit için geçmiş onay kaydı var; otomatik tekrar yok".into();
                 } else if dry_run {
-                    item.status = ItemStatus::WouldApprove;
-                    item.message = "Kurala uyuyor; onaylanacak (deneme)".into();
+                    let preflight = async {
+                        let identity = crate::pr_approval::Identity::from_pr(
+                            &item.project,
+                            &item.repo,
+                            item.id,
+                            me,
+                            pr,
+                        )?;
+                        crate::pr_approval::permit_locked(&_claim, &identity)?;
+                        crate::pr_approval::preview(bridge, identity, false).await
+                    }
+                    .await;
+                    match preflight {
+                        Ok(p) if p.eligible && !p.already_approved => {
+                            item.status = ItemStatus::WouldApprove;
+                            item.message =
+                                "Kurala ve exact kontrole uyuyor (deneme; işlem yok)".into();
+                        }
+                        Ok(_) => {
+                            item.status = ItemStatus::Waiting;
+                            item.message = "Exact onay ön kontrolü gönderime uygun değil".into();
+                        }
+                        Err(err) => {
+                            item.status = ItemStatus::Failed;
+                            item.message = format!("{err:#}");
+                        }
+                    }
                 } else {
-                    let report = bridge
-                        .approve_checked(WriteRequest::BitbucketApproveChecked {
-                            project: &item.project,
-                            repo: &item.repo,
-                            pr: item.id,
-                            user_slug: me,
-                        })
-                        .await;
+                    let report = async {
+                        let identity=crate::pr_approval::Identity::from_pr(&item.project,&item.repo,item.id,me,pr)?;
+                        let preflight=crate::pr_approval::preview(bridge,identity.clone(),false).await?;
+                        if !preflight.eligible || preflight.already_approved {
+                            return Ok(json!({"approved":preflight.already_approved,"dispatched":false,
+                                "validation":preflight.validation,"revision_verified":preflight.revision_verified,
+                                "message":"Approval observed or blocked by preflight"}));
+                        }
+                        crate::pr_approval::apply_locked(bridge,&_claim,&identity,false).await
+                    }.await;
                     let label = format!("{} #{}: {}", item.repo, item.id, item.title);
                     let mut actual_auto = false;
+                    let mut unverified_send = false;
                     let mut checked_commit = None;
+                    let mut checked_target = None;
                     match report {
                         Ok(report) if report["approved"] == true => {
                             item.status = ItemStatus::Approved;
@@ -458,11 +552,17 @@ pub async fn run(
                             // A checked API may report success simply because the account
                             // had already approved. That is observation, not a TED write.
                             actual_auto = performed_auto_approval(&report);
+                            unverified_send = report["dispatched"] == true && !actual_auto;
+                            if unverified_send {
+                                item.message = "TED onay gönderdi; revizyon kanıtı eksik".into();
+                            }
                             if actual_auto {
                                 checked_commit = report["source_commit"]
                                     .as_str()
                                     .filter(|v| !v.is_empty())
                                     .map(str::to_string);
+                                checked_target =
+                                    report["target_commit"].as_str().map(str::to_string);
                                 item.approved_at = Some(now());
                                 outcome.approved.push(label.clone());
                             }
@@ -470,6 +570,12 @@ pub async fn run(
                         Ok(report) => {
                             item.status = ItemStatus::Waiting;
                             item.message = failed_checks(&report);
+                            if item.message.is_empty() {
+                                item.message = report["message"]
+                                    .as_str()
+                                    .unwrap_or("Exact approval denied")
+                                    .into();
+                            }
                         }
                         Err(err) => {
                             item.status = ItemStatus::Failed;
@@ -496,6 +602,8 @@ pub async fn run(
                                 source: Some(
                                     if actual_auto {
                                         "automatic"
+                                    } else if unverified_send {
+                                        "unverified"
                                     } else if item.status == ItemStatus::Approved {
                                         "observed"
                                     } else {
@@ -505,6 +613,7 @@ pub async fn run(
                                 ),
                                 commit: checked_commit,
                                 reviewer: Some(me.into()),
+                                target_commit: checked_target,
                             },
                         );
                     }
@@ -529,7 +638,6 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     fn cfg() -> PrGateConfig {
         toml::from_str(
@@ -668,7 +776,7 @@ decision = "review"
         ));
         assert!(!performed_auto_approval(&json!({"approved":true})));
         assert!(performed_auto_approval(
-            &json!({"approved":true,"validation":{"already_approved":false},"result":{"status":"APPROVED"},"source_commit":"abc"})
+            &json!({"approved":true,"dispatched":true,"revision_verified":true,"validation":{"already_approved":false},"result":{"status":"APPROVED"},"source_commit":"abc"})
         ));
     }
 

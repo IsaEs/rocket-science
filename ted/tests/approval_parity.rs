@@ -1367,3 +1367,398 @@ async fn local_ledger_failure_before_dispatch_does_not_mislabel_queue_write() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_pr_approval_preview_lock_and_replay_across_surfaces() {
+    use chrono::Datelike;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let fake = radar(root);
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let other_day = (chrono::Local::now().weekday().num_days_from_monday() + 3) % 7 + 1;
+    let cfg = format!(
+        "version=1\n[radar]\nexecutable={}\n[daemon]\nport={port}\nstate_dir='state'\n[workflows]\ndirectory='workflows'\nrunner=false\n[worklog]\nworkdays=[{other_day}]\nauto_send=false\nnotify=false\n[update]\nenabled=false\n[deploy]\nenabled=false\n[prs]\nuser_slug='me'\n[pr_gate]\nenabled=false\n[[pr_gate.rules]]\nid='fixture'\ntarget_pattern='^release/'\ndecision='auto_approve'\nlimits={{max_files=100,max_changed_lines=100}}\n[jenkins]\nenabled=false\n",
+        toml::Value::String(fake.to_string_lossy().into_owned())
+    );
+    let cfg_path = root.join("ted.toml");
+    std::fs::write(&cfg_path, &cfg).unwrap();
+    let state = root.join("state");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(daemon::run_desktop(
+        Options {
+            config: TedConfig::parse(&cfg).unwrap(),
+            config_path: cfg_path.clone(),
+            radar_cwd: root.to_owned(),
+            state_dir: state.clone(),
+            open_browser: false,
+            keep_session: false,
+        },
+        tx,
+        stop_rx,
+    ));
+    let url = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .unwrap();
+    let token = url.split_once("#token=").unwrap().1;
+    let target = json!({"project":"DEMO","repo":"coupon-svc","pr":42});
+    let path = "/prs/DEMO/coupon-svc/42";
+    let preview_path = format!("{path}/approve-preview");
+    let apply_path = format!("{path}/approve");
+    let preview = || {
+        ok_json(pr_cli(
+            root,
+            &["approve-preview", "DEMO", "coupon-svc", "42"],
+        ))
+    };
+    let writes = || {
+        std::fs::read_to_string(root.join("pr-approve-writes"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let set = |s: &str| std::fs::write(root.join(s), "yes").unwrap();
+    let remove = |s: &str| std::fs::remove_file(root.join(s)).unwrap();
+    let contract: Value =
+        serde_json::from_str(include_str!("../docs/contracts/pr-approval.json")).unwrap();
+    let tools = rpc(root, "tools/list", json!({}));
+    for operation in contract["operations"].as_array().unwrap() {
+        let tool = tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == operation["mcp"])
+            .unwrap();
+        assert_eq!(tool["inputSchema"]["required"], operation["mcp_required"]);
+    }
+    assert!(
+        String::from_utf8_lossy(
+            &ted(root)
+                .args(["pr", "approve", "--help"])
+                .output()
+                .unwrap()
+                .stdout
+        )
+        .contains("--expected")
+    );
+    let first = preview();
+    let exp = expected(&first);
+    assert_eq!(
+        first,
+        tool_ok(rpc(root, "ted_pr_approve_preview", target.clone()))
+    );
+    assert_eq!(
+        (200, first.clone()),
+        http(port, token, &preview_path, None).await
+    );
+    assert_eq!(first["identity"]["source"], HEAD);
+    assert_eq!(first["identity"]["actor"], "me");
+    assert_eq!(first["eligible"], true);
+    assert_eq!(writes(), 0);
+    assert!(
+        !pr_cli(root, &["approve", "DEMO", "coupon-svc", "42", "--yes"])
+            .status
+            .success()
+    );
+    assert!(
+        !pr_cli(
+            root,
+            &["approve", "DEMO", "coupon-svc", "42", "--expected", &exp]
+        )
+        .status
+        .success()
+    );
+    assert!(http(port, token, &apply_path, Some(json!({}))).await.0 >= 400);
+    for args in [
+        json!({"project":"DEMO","repo":"coupon-svc","pr":42,"confirmed":true}),
+        json!({"project":"DEMO","repo":"coupon-svc","pr":42,"confirmed":false,"expected":exp}),
+    ] {
+        assert_eq!(rpc(root, "ted_pr_approve", args)["isError"], true);
+    }
+    for marker in [
+        "pr-approve-source-moved",
+        "approval-target-moved",
+        "pr-approve-wrong-actor",
+        "pr-approve-old-radar",
+        "pr-approve-blocked",
+    ] {
+        set(marker);
+        assert!(
+            !pr_cli(
+                root,
+                &[
+                    "approve",
+                    "DEMO",
+                    "coupon-svc",
+                    "42",
+                    "--expected",
+                    &exp,
+                    "--yes"
+                ]
+            )
+            .status
+            .success(),
+            "{marker}"
+        );
+        remove(marker);
+    }
+    assert_eq!(writes(), 0);
+    // Already approved, without reviewed-commit evidence, is observation, not TED provenance.
+    set("review-approved");
+    let seen = preview();
+    assert_eq!(seen["already_approved"], true);
+    let observed = ok_json(pr_cli(
+        root,
+        &[
+            "approve",
+            "DEMO",
+            "coupon-svc",
+            "42",
+            "--expected",
+            &expected(&seen),
+            "--yes",
+        ],
+    ));
+    assert_eq!(observed["observed"], true);
+    assert_eq!(observed["revision_verified"], false);
+    remove("review-approved");
+    assert_eq!(writes(), 0);
+    // No force or build bypass in automatic mode, but manual human review is allowed.
+    set("pr-approve-build-failed");
+    let built = preview();
+    assert_eq!(built["eligible"], true);
+    assert_eq!(built["validation"]["checks"][0]["status"], "fail");
+    let gate = ted(root)
+        .args(["pr", "gate", "--config"])
+        .arg(&cfg_path)
+        .arg("--cwd")
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(
+        gate.status.success(),
+        "{}",
+        String::from_utf8_lossy(&gate.stderr)
+    );
+    assert_eq!(writes(), 0);
+    // Final pre-dispatch rejection is typed; no receipt uncertainty or write.
+    set("pr-approve-final-moved");
+    let denied = ok_json(pr_cli(
+        root,
+        &[
+            "approve",
+            "DEMO",
+            "coupon-svc",
+            "42",
+            "--expected",
+            &expected(&built),
+            "--yes",
+        ],
+    ));
+    assert_eq!(denied["dispatched"], false);
+    assert_eq!(writes(), 0);
+    remove("pr-approve-final-moved");
+    // Hold the shared lock as a different CLI process would while the daemon and MCP refuse.
+    let claim = ted::pr_approval::claim(&state).unwrap();
+    assert!(
+        http(
+            port,
+            token,
+            &apply_path,
+            Some(json!({"expected":expected(&built),"confirmed":true}))
+        )
+        .await
+        .0 >= 400
+    );
+    assert_eq!(
+        rpc(
+            root,
+            "ted_pr_approve",
+            json!({"project":"DEMO","repo":"coupon-svc","pr":42,"expected":expected(&built),"confirmed":true})
+        )["isError"],
+        true
+    );
+    let gate = ted(root)
+        .args(["pr", "gate", "--config"])
+        .arg(&cfg_path)
+        .arg("--cwd")
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(!gate.status.success());
+    assert_eq!(writes(), 0);
+    drop(claim);
+    // Explicit HTTP apply, manual before build succeeds. While the actual
+    // fake upstream dispatch is in progress, a separate CLI gate must refuse.
+    set("pr-approve-slow");
+    let token2 = token.to_owned();
+    let apply_path2 = apply_path.clone();
+    let body = json!({"expected":expected(&built),"confirmed":true});
+    let running = tokio::spawn(async move { http(port, &token2, &apply_path2, Some(body)).await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while writes() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let gate = ted(root)
+        .args(["pr", "gate", "--config"])
+        .arg(&cfg_path)
+        .arg("--cwd")
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(!gate.status.success());
+    assert_eq!(writes(), 1);
+    let (code, sent) = running.await.unwrap();
+    remove("pr-approve-slow");
+    assert_eq!(code, 200);
+    assert_eq!(sent["dispatched"], true);
+    assert_eq!(sent["revision_verified"], true);
+    assert_eq!(writes(), 1);
+    let history = ted::pr_gate::Store::new(&state).load().history;
+    assert_eq!(history[0].source.as_deref(), Some("manual"));
+    assert_eq!(history[0].commit.as_deref(), Some(HEAD));
+    // Unapproving out of band does not reopen the same source via auto, CLI or case alias.
+    remove("review-approved");
+    remove("pr-approve-build-failed");
+    assert_eq!(
+        rpc(
+            root,
+            "ted_pr_approve_preview",
+            json!({"project":"demo","repo":"coupon-svc","pr":42})
+        )["isError"],
+        true
+    );
+    assert!(
+        !pr_cli(
+            root,
+            &[
+                "approve",
+                "DEMO",
+                "coupon-svc",
+                "42",
+                "--expected",
+                &exp,
+                "--yes"
+            ]
+        )
+        .status
+        .success()
+    );
+    let gate = ted(root)
+        .args(["pr", "gate", "--config"])
+        .arg(&cfg_path)
+        .arg("--cwd")
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(gate.status.success());
+    assert_eq!(writes(), 1);
+    // A fresh changed source may be explicitly reviewed, but a lost response blocks all future heads.
+    set("pr-approve-source-moved");
+    let new = preview();
+    set("pr-approve-lost");
+    assert_eq!(
+        rpc(
+            root,
+            "ted_pr_approve",
+            json!({"project":"DEMO","repo":"coupon-svc","pr":42,"expected":expected(&new),"confirmed":true})
+        )["isError"],
+        true
+    );
+    assert_eq!(writes(), 2);
+    remove("pr-approve-lost");
+    remove("review-approved");
+    remove("pr-approve-source-moved");
+    assert_eq!(rpc(root, "ted_pr_approve_preview", target)["isError"], true);
+    assert!(
+        !pr_cli(
+            root,
+            &[
+                "approve",
+                "DEMO",
+                "coupon-svc",
+                "42",
+                "--expected",
+                &exp,
+                "--yes"
+            ]
+        )
+        .status
+        .success()
+    );
+    assert_eq!(writes(), 2);
+    let _ = stop_tx.send(());
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn automatic_exact_gate_receipt_blocks_manual_retry_and_lost_auto() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let fake = radar(root);
+    let config = root.join("ted.toml");
+    let text = format!(
+        "version=1\n[radar]\nexecutable={}\n[daemon]\nstate_dir='state'\n[workflows]\ndirectory='workflows'\n[prs]\nuser_slug='me'\n[pr_gate]\nenabled=false\n[[pr_gate.rules]]\nid='fixture'\ntarget_pattern='^release/'\ndecision='auto_approve'\nlimits={{max_files=100,max_changed_lines=100}}\n",
+        toml::Value::String(fake.to_string_lossy().into_owned())
+    );
+    std::fs::write(&config, text).unwrap();
+    let gate = || {
+        ted(root)
+            .args(["pr", "gate", "--config"])
+            .arg(&config)
+            .arg("--cwd")
+            .arg(root)
+            .output()
+            .unwrap()
+    };
+    let writes = || {
+        std::fs::read_to_string(root.join("pr-approve-writes"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let out = gate();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let state = root.join("state");
+    let g = ted::pr_gate::Store::new(&state).load();
+    assert_eq!(
+        writes(),
+        1,
+        "gate output: {} state: {:?}",
+        String::from_utf8_lossy(&out.stdout),
+        g
+    );
+    assert_eq!(g.history[0].source.as_deref(), Some("automatic"));
+    assert_eq!(g.history[0].commit.as_deref(), Some(HEAD));
+    std::fs::remove_file(root.join("review-approved")).unwrap();
+    assert!(
+        !pr_cli(root, &["approve-preview", "demo", "coupon-svc", "42"])
+            .status
+            .success()
+    );
+    assert!(gate().status.success());
+    assert_eq!(writes(), 1);
+    std::fs::write(root.join("pr-approve-source-moved"), "yes").unwrap();
+    std::fs::write(root.join("pr-approve-lost"), "yes").unwrap();
+    assert!(gate().status.success());
+    assert_eq!(writes(), 2);
+    std::fs::remove_file(root.join("review-approved")).unwrap();
+    std::fs::remove_file(root.join("pr-approve-lost")).unwrap();
+    assert!(gate().status.success());
+    assert!(
+        !pr_cli(root, &["approve-preview", "DEMO", "coupon-svc", "42"])
+            .status
+            .success()
+    );
+    assert_eq!(writes(), 2);
+}

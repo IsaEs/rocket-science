@@ -1093,6 +1093,17 @@ enum BitbucketAction {
         force: bool,
         #[arg(long)]
         dry_run: bool,
+        /// Exact TED contract: manual or automatic, with all expected refs.
+        #[arg(long, value_parser = ["manual", "automatic"], requires_all = ["expected_source", "expected_target", "expected_from", "expected_to", "user_slug"], conflicts_with = "force")]
+        exact_mode: Option<String>,
+        #[arg(long, requires = "exact_mode")]
+        expected_source: Option<String>,
+        #[arg(long, requires = "exact_mode")]
+        expected_target: Option<String>,
+        #[arg(long, requires = "exact_mode")]
+        expected_from: Option<String>,
+        #[arg(long, requires = "exact_mode")]
+        expected_to: Option<String>,
     },
     /// Açık pull request'i reddeder (decline)
     Decline {
@@ -2927,6 +2938,11 @@ async fn execute_cli(
                     user_slug,
                     force,
                     dry_run,
+                    exact_mode,
+                    expected_source,
+                    expected_target,
+                    expected_from,
+                    expected_to,
                 } => {
                     let data = bb
                         .approve_pr(&tools::bitbucket::ApprovePullRequest {
@@ -2936,6 +2952,15 @@ async fn execute_cli(
                             user_slug: user_slug.as_deref(),
                             force,
                             dry_run,
+                            exact: exact_mode.as_deref().map(|mode| {
+                                tools::bitbucket::ExactApproval {
+                                    source: expected_source.as_deref().unwrap_or_default(),
+                                    target: expected_target.as_deref().unwrap_or_default(),
+                                    from: expected_from.as_deref().unwrap_or_default(),
+                                    to: expected_to.as_deref().unwrap_or_default(),
+                                    manual: mode == "manual",
+                                }
+                            }),
                         })
                         .await?;
                     print_json(&data)?;

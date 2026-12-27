@@ -1,0 +1,50 @@
+# PR manuel onay: aynı UI, CLI ve MCP kontratı
+
+Eski yalnız `--yes` / `confirmed=true` onayı ve boş HTTP POST artık
+kabul edilmez. Yeni Radar birlikte kurulmalıdır; eski Radar'a veya
+`bb review-status` komutuna fallback yoktur.
+
+```sh
+ted pr approve-preview --config ted.toml DEMO coupon-svc 42
+ted pr approve --config ted.toml DEMO coupon-svc 42 --expected TOKEN_FROM_PREVIEW --yes
+```
+
+MCP araçları `ted_pr_approve_preview` (project/repo/pr), `ted_pr_approve`
+(aynı hedef + expected + confirmed=true); HTTP GET /approve-preview ve
+POST /approve (expected, confirmed) da aynı kodu kullanır. Gösterilen
+kimlik: proje/repo/PR numarası, kimliği doğrulanmış reviewer, kaynak ve
+hedef branch ve tam commit, kontroller. `--yes` / confirmed çağıranın
+insan onayı aldığına dair beyanıdır; insan varlığının kanıtı değildir.
+
+Manuel review, build/conflict durumunu bir bilgi olarak gösterir ve
+insanın bunları değerlendirip onaylamasını sağlar; otomatik onay
+kuralları ise build/conflict kontrollerinde başarısız olduğunda göndermez.
+Her iki yolda açık PR, tanımlı reviewer'ın gerçek Radar token sahibi
+olması, reviewer üyeliği, kendi PR'ı olmaması, draft olmaması ve tam
+kaynak/hedef kimliği şarttır. Radar göndermeden hemen önce tekrar okur.
+Bitbucket participant PUT işleminin kaynak/hedef commit koşullu atomik
+precondition'ı olmadığı için son okuma ile PUT arasındaki uzak yarış
+tamamen önlenemez. TED merge yapmaz.
+
+`pr-gate.lock` aynı state_dir kullanan daemon, CLI, MCP ve otomatik
+gate arasında tek süreçlerarası claim'dir; ağ işlemi boyunca tutulur,
+diğer çağrılar beklemez, açıklayıcı busy hatası alır. Kalıcı
+`pr-approval-receipts.json` PUT öncesi attempted kaydını atomik yazar;
+yanıt kaybı, hatalı kimlikli cevap, işlem çökmesi veya receipt yazma
+hatası belirsiz kalır ve aynı PR/canonical actor için yeni source dahil
+tekrar gönderime izin verilmez. Yalnız Radar'ın exact typed
+`dispatched=false` cevabı güvenilir pre-write reddidir. Başarı cevabı
+authenticated participant/status ile eşleşmeli; aynı kaynak commit için
+tekrar gönderim engellenir, hedef branch hareketi bu engeli kaldırmaz.
+Kayıtlar budanmaz; 10.000 kayıt/8 MiB dolarsa yeni gönderim fail-closed.
+Manuel “gitmedi” sıfırlama yoktur. Eski Radar hata metinlerinden kesin
+başarısızlık çıkarılmaz; Bitbucket'ta kontrol edin.
+
+`APPROVED` durumunu görmek TED'in onay gönderdiğini kanıtlamaz. Kaynak
+commit kanıtı için participant `lastReviewedCommit` eşleşmesi gerekir;
+eksikse bilinmeyen, eski otomatik kanıt ise tarihsel gösterilir. TED
+yalnız kesin gönderim + eşleşen kaynak kanıtı ve gözlemlenen hedef
+commit'ini birlikte kaydeder. Hedef commit, uzak PUT için atomik garanti
+değil, preflight kanıtıdır. Yeni ledger yalnız bu sürümden sonraki
+gönderimleri kapsar; eski otomatik aynı commit başarı kayıtlarından
+otomatik tekrar yapılmaz.

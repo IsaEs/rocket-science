@@ -91,6 +91,8 @@ pub struct PrItem {
     /// None when the configured identity or its review status cannot be determined.
     pub my_review: Option<ReviewStatus>,
     pub source_commit: String,
+    pub target_commit: String,
+    pub reviewed_commit: Option<String>,
     pub approval_source: Option<ApprovalSource>,
     pub url: String,
 }
@@ -132,7 +134,10 @@ pub fn annotate_approval(item: &mut PrItem, gate: &crate::pr_gate::GateState, me
         return;
     }
     for event in &gate.history {
-        if event.project != item.project || event.repo != item.repo || event.id != item.id {
+        if !event.project.eq_ignore_ascii_case(&item.project)
+            || !event.repo.eq_ignore_ascii_case(&item.repo)
+            || event.id != item.id
+        {
             continue;
         }
         if event
@@ -142,8 +147,22 @@ pub fn annotate_approval(item: &mut PrItem, gate: &crate::pr_gate::GateState, me
         {
             continue;
         }
+        if event.source.as_deref() == Some("unverified") {
+            return;
+        }
+        let exact = event
+            .reviewer
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case(me))
+            && !item.source_commit.is_empty()
+            && !item.target_commit.is_empty()
+            && event.commit.as_deref() == Some(item.source_commit.as_str())
+            && event.target_commit.as_deref() == Some(item.target_commit.as_str())
+            && item.reviewed_commit.as_deref() == Some(item.source_commit.as_str());
         if event.source.as_deref() == Some("manual") && event.approved {
-            item.approval_source = Some(ApprovalSource::Manual);
+            if exact {
+                item.approval_source = Some(ApprovalSource::Manual);
+            }
             return;
         }
         if !event.approved
@@ -152,14 +171,7 @@ pub fn annotate_approval(item: &mut PrItem, gate: &crate::pr_gate::GateState, me
         {
             continue;
         }
-        if event.source.as_deref() == Some("automatic")
-            && event
-                .reviewer
-                .as_deref()
-                .is_some_and(|v| v.eq_ignore_ascii_case(me))
-            && !item.source_commit.is_empty()
-            && event.commit.as_deref() == Some(item.source_commit.as_str())
-        {
+        if event.source.as_deref() == Some("automatic") && exact {
             item.approval_source = Some(ApprovalSource::Automatic);
         } else {
             item.approval_source = Some(ApprovalSource::HistoricalAutomatic);
@@ -277,6 +289,14 @@ pub fn item(group: &str, pr: &Value, key: &Regex, me: &str) -> PrItem {
         review_people: people,
         my_review,
         source_commit: s(&pr["fromRef"]["latestCommit"]),
+        target_commit: s(&pr["toRef"]["latestCommit"]),
+        reviewed_commit: pr["reviewers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|r| is_me(&r["user"], me))
+            .and_then(|r| r["lastReviewedCommit"].as_str())
+            .map(str::to_string),
         approval_source: None,
         url: s(&pr["links"]["self"][0]["href"]),
     }
@@ -832,34 +852,13 @@ pub async fn publish(
     Ok(errors)
 }
 
-pub async fn approve(
-    bridge: &RadarBridge<'_>,
-    cfg: &PrConfig,
-    project: &str,
-    repo: &str,
-    id: u64,
-) -> Result<Value> {
-    if cfg.user_slug.is_empty() {
-        bail!("prs.user_slug ayarlı değil");
-    }
-    bridge
-        .write(WriteRequest::BitbucketApprove {
-            project,
-            repo,
-            pr: id,
-            user_slug: &cfg.user_slug,
-        })
-        .await?;
-    Ok(json!({ "approved": true }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn automatic_badge_requires_successful_current_revision_and_matching_user() {
-        let raw = json!({"id":7,"fromRef":{"displayId":"feature/x","latestCommit":"head-one"},"toRef":{"repository":{"project":{"key":"D"},"slug":"svc"}},"reviewers":[{"user":{"slug":"me"},"status":"APPROVED"}]});
+        let raw = json!({"id":7,"fromRef":{"displayId":"feature/x","latestCommit":"head-one"},"toRef":{"latestCommit":"target-one","repository":{"project":{"key":"D"},"slug":"svc"}},"reviewers":[{"user":{"slug":"me"},"status":"APPROVED","lastReviewedCommit":"head-one"}]});
         let mut row = item(APPROVED, &raw, &Regex::new("DEMO-[0-9]+").unwrap(), "me");
         let evidence = |source: Option<&str>, commit: Option<&str>, reviewer: Option<&str>| {
             crate::pr_gate::HistoryEntry {
@@ -874,6 +873,7 @@ mod tests {
                 source: source.map(str::to_string),
                 commit: commit.map(str::to_string),
                 reviewer: reviewer.map(str::to_string),
+                target_commit: Some("target-one".into()),
             }
         };
         let mut gate = crate::pr_gate::GateState {
@@ -891,7 +891,14 @@ mod tests {
         gate.history
             .insert(0, evidence(Some("manual"), None, Some("me")));
         annotate_approval(&mut row, &gate, "me");
+        assert_eq!(row.approval_source, Some(ApprovalSource::Unknown));
+        row.source_commit = "head-one".into();
+        gate.history[0].commit = Some("head-one".into());
+        annotate_approval(&mut row, &gate, "me");
         assert_eq!(row.approval_source, Some(ApprovalSource::Manual));
+        row.target_commit = "target-two".into();
+        annotate_approval(&mut row, &gate, "me");
+        assert_eq!(row.approval_source, Some(ApprovalSource::Unknown));
         gate.history = vec![evidence(
             Some("automatic"),
             Some("head-two"),

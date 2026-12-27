@@ -47,8 +47,9 @@ pub fn tools() -> Vec<Value> {
             "inputSchema":pr_schema(json!({"indexes":{"type":"array","items":{"type":"integer","minimum":0},"minItems":1,"maxItems":100}}),&["indexes"]),"annotations":ro}),
         json!({"name":"ted_pr_publish","description":"Only after showing the exact publish preview and obtaining user's explicit approval: post those exact comments. Requires preview expected token and selected indexes. Never retry uncertain sends.",
             "inputSchema":pr_schema(json!({"indexes":{"type":"array","items":{"type":"integer","minimum":0},"minItems":1,"maxItems":100},"expected":{"type":"string","minLength":64,"maxLength":64},"confirmed":{"type":"boolean"}}),&["indexes","expected","confirmed"]),"annotations":write}),
-        json!({"name":"ted_pr_approve","description":"Only after the user explicitly asked to approve this exact PR: approve it as the configured user. Never merges.",
-            "inputSchema":pr_schema(json!({"confirmed":{"type":"boolean"}}),&["confirmed"]),"annotations":write}),
+        json!({"name":"ted_pr_approve_preview","description":"Read-only exact PR source/target and authenticated reviewer approval preview. Present the details to the user.","inputSchema":pr_schema(json!({}),&[]),"annotations":ro}),
+        json!({"name":"ted_pr_approve","description":"Only after the user approves exact actor and revisions shown by preview. Requires expected and confirmed. Never merges or retries uncertainty.",
+            "inputSchema":pr_schema(json!({"expected":{"type":"string","minLength":64,"maxLength":64},"confirmed":{"type":"boolean"}}),&["expected","confirmed"]),"annotations":write}),
         json!({"name":"ted_pods_list","description":"Pods of a namespace with phase and restart counts. Read-only.",
             "inputSchema":pod_schema(json!({}),&[]),"annotations":ro}),
         json!({"name":"ted_pods_logs","description":"Last lines of one pod's log. Read-only.",
@@ -117,12 +118,15 @@ pub async fn call(
         }
         return pr_ops::list(&bridge, config, state_dir).await;
     }
-    if name != "ted_pr_publish" && args.get("expected").is_some() {
+    if !matches!(name, "ted_pr_publish" | "ted_pr_approve") && args.get("expected").is_some() {
         bail!("This tool does not accept expected");
     }
-    if name == "ted_pr_publish_preview" && args.get("confirmed").is_some() {
+    if matches!(name, "ted_pr_publish_preview" | "ted_pr_approve_preview")
+        && args.get("confirmed").is_some()
+    {
         bail!("Preview accepts only target and indexes");
     }
+    let has_indexes = args.get("indexes").is_some();
     let t: Target = serde_json::from_value(args)?;
     let (p, r, id) = (t.project.as_str(), t.repo.as_str(), t.pr);
     let writes = matches!(name, "ted_pr_publish" | "ted_pr_approve");
@@ -140,8 +144,8 @@ pub async fn call(
     if !writes && (t.confirmed || !t.indexes.is_empty() || t.expected.is_some()) {
         bail!("Bu araç confirmed/indexes/expected kabul etmez");
     }
-    if name == "ted_pr_approve" && t.expected.is_some() {
-        bail!("Bu araç expected kabul etmez");
+    if matches!(name, "ted_pr_approve" | "ted_pr_approve_preview") && has_indexes {
+        bail!("This tool does not accept indexes");
     }
     match name {
         "ted_pr_detail" => pr_ops::detail(&bridge, config, state_dir, p, r, id).await,
@@ -168,7 +172,27 @@ pub async fn call(
             )
             .await
         }
-        "ted_pr_approve" => pr_ops::approve_pr(&bridge, config, state_dir, p, r, id).await,
+        "ted_pr_approve_preview" => Ok(serde_json::to_value(
+            crate::pr_approval::manual_preview(&bridge, state_dir, p, r, id, &config.prs.user_slug)
+                .await?,
+        )?),
+        "ted_pr_approve" => {
+            pr_ops::approve_pr(
+                &bridge,
+                config,
+                state_dir,
+                p,
+                r,
+                id,
+                &crate::pr_approval::ApproveRequest {
+                    expected: t
+                        .expected
+                        .ok_or_else(|| anyhow::anyhow!("Exact approval preview token required"))?,
+                    confirmed: t.confirmed,
+                },
+            )
+            .await
+        }
         _ => bail!("Bilinmeyen TED PR aracı"),
     }
 }
@@ -182,7 +206,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(names.len(), 10);
+        assert_eq!(names.len(), 11);
         assert!(names.iter().all(|n| !n.contains("merge")));
         for t in tools() {
             assert_eq!(t["inputSchema"]["additionalProperties"], false);

@@ -823,7 +823,17 @@ enum PrCommand {
         #[arg(long)]
         yes: bool,
     },
-    /// Approve one PR as the configured user. Needs `--yes`; never merges.
+    /// Read-only exact actor/source/target approval preview.
+    ApprovePreview {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        project: String,
+        repo: String,
+        pr: u64,
+    },
+    /// Approve the exact preview as the authenticated configured user; never merges.
     Approve {
         #[arg(long)]
         config: PathBuf,
@@ -832,6 +842,8 @@ enum PrCommand {
         project: String,
         repo: String,
         pr: u64,
+        #[arg(long)]
+        expected: String,
         #[arg(long)]
         yes: bool,
     },
@@ -1561,23 +1573,56 @@ async fn run(command: Command) -> Result<()> {
         }
         Command::Pr {
             command:
+                PrCommand::ApprovePreview {
+                    config,
+                    cwd,
+                    project,
+                    repo,
+                    pr,
+                },
+        } => {
+            let (settings, state_dir) = load_config(&config)?;
+            let bridge = RadarBridge::new(&settings.radar, &cwd);
+            emit(&serde_json::to_value(
+                ted::pr_approval::manual_preview(
+                    &bridge,
+                    &state_dir,
+                    &project,
+                    &repo,
+                    pr,
+                    &settings.prs.user_slug,
+                )
+                .await?,
+            )?)?;
+        }
+        Command::Pr {
+            command:
                 PrCommand::Approve {
                     config,
                     cwd,
                     project,
                     repo,
                     pr,
+                    expected,
                     yes,
                 },
         } => {
-            if !yes {
-                bail!("PR'ı onaylamak için --yes ekleyin");
-            }
             let (settings, state_dir) = load_config(&config)?;
             let bridge = RadarBridge::new(&settings.radar, &cwd);
             emit(
-                &ted::pr_ops::approve_pr(&bridge, &settings, &state_dir, &project, &repo, pr)
-                    .await?,
+                &ted::pr_ops::approve_pr(
+                    &bridge,
+                    &settings,
+                    &state_dir,
+                    &project,
+                    &repo,
+                    pr,
+                    &ted::pr_approval::ApproveRequest {
+                        expected,
+                        confirmed: yes,
+                    },
+                )
+                .await?,
             )?;
         }
         Command::Pods { command } => {

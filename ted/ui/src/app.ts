@@ -3359,17 +3359,25 @@ async function showPr(panel: HTMLElement, p: PrItem, refreshList: () => Promise<
   const approve = h("button", { type: "button", textContent: "Onayla" });
   approve.hidden = !d.can_approve;
   approve.addEventListener("click", async () => {
-    if (!confirm(`#${p.id} Bitbucket'ta onaylansın mı?`)) return;
     approve.disabled = true;
     try {
-      await api(`${base}/approve`, { method: "POST" });
-      approve.textContent = "Onaylandı";
-      // The server invalidates both cached list and detail on approval.
+      const preview = await api<{
+        identity:{project:string;repo:string;pr:number;actor:string;from:string;to:string;source:string;target:string};
+        validation:{checks?:{name:string;status:string;detail:string}[]};
+        eligible:boolean;already_approved:boolean;revision_verified:boolean;expected:string
+      }>(`${base}/approve-preview`);
+      if (panel.dataset.prRequest !== request) return;
+      if (!preview.eligible) throw new Error("PR kimliği veya manuel onay koşulları doğrulanamadı");
+      if (preview.already_approved) { note.textContent="Bitbucket onayı gözlemlendi; yeni onay gönderilmedi."; return; }
+      const i = preview.identity;
+      const checks=(preview.validation.checks??[]).map(c=>`${c.name}: ${c.status} · ${c.detail}`).join("\n");
+      if (!confirm(`Bitbucket manuel onay (merge yok)\n${i.project}/${i.repo} #${i.pr} · ${i.actor}\n${i.from}: ${i.source}\n${i.to}: ${i.target}\n${checks}\nBu kesin revizyonu onaylıyor musun?`)) return;
+      const result=await api<{approved:boolean;dispatched?:boolean;revision_verified?:boolean;message?:string}>(`${base}/approve`, { method: "POST", headers:{"content-type":"application/json"},body:JSON.stringify({expected:preview.expected,confirmed:true}) });
+      note.textContent=result.dispatched===true ? (result.revision_verified?"Onay gönderildi":"Onay gönderimi doğrulandı; revizyon kanıtı eksik") : result.message??"Yeni onay gönderilmedi";
       await refreshList();
     } catch (error) {
       showError(note, error);
-      approve.disabled = false;
-    }
+    } finally { approve.disabled = false; }
   });
   panel.replaceChildren(
     ...compact([
