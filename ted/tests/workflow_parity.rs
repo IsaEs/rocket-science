@@ -588,6 +588,258 @@ action={type="agent",prompt="x",output_schema="pr_findings"}
     f.close().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn obsolete_pre_action_run_can_be_abandoned_but_linked_or_uncertain_approval_blocks() {
+    let f = Fixture::new(true).await;
+    let input = json!({"project":"DEMO","repo":"coupon-svc","pr":42,"head":"0123456789abcdef0123456789abcdef01234567"});
+    let input_file = f.inputs(input.clone());
+    let start_args = start_args("reviewer", "ui.review", &input_file);
+    let old = f.cli(&start_args).unwrap();
+    let id = first_run(&old).to_owned();
+    let store = f.store();
+    let old_state = store.load(&id).unwrap();
+    assert_eq!(old_state.status, RunStatus::Deciding);
+
+    // Current definitions must use resume, not recovery.
+    assert!(
+        f.cli(&["abandon", &id, "--yes"])
+            .unwrap_err()
+            .contains("resume it")
+    );
+    std::fs::write(
+        f.root.join("workflows/prompt.md"),
+        "Changed workflow prompt.",
+    )
+    .unwrap();
+    assert!(f.cli(&["resume", &id, "--yes"]).is_err());
+    assert!(f.cli(&["abandon", &id]).is_err());
+    assert!(
+        f.mcp("ted_workflow_abandon", json!({"run":id,"confirmed":false}))
+            .is_err()
+    );
+    let url = format!("/api/workflow-runs/{id}/abandon");
+    assert!(
+        f.http(&url, Some(json!({"confirmed":false})))
+            .await
+            .is_err()
+    );
+    assert_eq!(store.load(&id).unwrap().status, RunStatus::Deciding);
+
+    let out = f
+        .mcp("ted_workflow_abandon", json!({"run":id,"confirmed":true}))
+        .unwrap();
+    assert_eq!(out["status"], "abandoned");
+    assert!(old_state.dir.join("steps/agent.d/TASK.md").exists());
+    assert_eq!(store.load_inputs(&id).unwrap(), input);
+    // A late result remains evidence only; cannot be replayed by the old run.
+    std::fs::write(
+        old_state.dir.join("steps/agent.d/result.json"),
+        r#"{"summary":"late","risk_level":"low","findings":[],"suggested_action":"skip"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        f.cli(&["resume", &id, "--yes"]).unwrap()["status"],
+        "abandoned"
+    );
+    let replacement = f
+        .http(
+            "/api/workflow/trigger",
+            Some(json!({"workflow":"reviewer","trigger":"ui.review","inputs":input})),
+        )
+        .await
+        .unwrap();
+    let replacement_id = first_run(&replacement);
+    assert_ne!(replacement_id, id);
+    assert_eq!(
+        store.load(replacement_id).unwrap().dedupe_key,
+        old_state.dedupe_key
+    );
+    assert_eq!(first_run(&f.cli(&start_args).unwrap()), replacement_id);
+    assert_eq!(store.list().unwrap().len(), 2);
+
+    // Legacy pending run with exact key and no linked card: same recovery.
+    let mut legacy_input = input.clone();
+    legacy_input["pr"] = json!(43);
+    let workflow = ted::workflow::Workflow::parse(
+        &std::fs::read_to_string(f.root.join("workflows/reviewer.toml")).unwrap(),
+    )
+    .unwrap();
+    let (legacy, _) = store
+        .start(
+            "reviewer",
+            "ui.review",
+            &workflow.idempotency_key(&legacy_input).unwrap(),
+        )
+        .unwrap();
+    store.save_inputs(&legacy.id, &legacy_input).unwrap();
+    store
+        .advance_through(&legacy.id, RunStatus::Deciding, "legacy")
+        .unwrap();
+    let abandoned = f
+        .http(
+            &format!("/api/workflow-runs/{}/abandon", legacy.id),
+            Some(json!({"confirmed":true})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(abandoned["status"], "abandoned");
+    let started=f.mcp("ted_workflow_start",json!({"workflow":"reviewer","trigger":"ui.review","inputs":legacy_input,"confirmed":true})).unwrap();
+    assert_ne!(first_run(&started), legacy.id);
+
+    // A linked approval blocks even a legacy Deciding state. A persisted
+    // uncertain failure is still a linked card; no replay on any surface.
+    let mut blocked_input = input.clone();
+    blocked_input["pr"] = json!(44);
+    let (blocked, _) = store
+        .start(
+            "reviewer",
+            "ui.review",
+            &workflow.idempotency_key(&blocked_input).unwrap(),
+        )
+        .unwrap();
+    store.save_inputs(&blocked.id, &blocked_input).unwrap();
+    store
+        .advance_through(&blocked.id, RunStatus::Deciding, "legacy")
+        .unwrap();
+    let findings = ted::workflow_agent::Findings {
+        summary: "s".into(),
+        risk_level: "low".into(),
+        findings: vec![],
+        suggested_action: "comment_only".into(),
+        jira_reply_draft: None,
+    };
+    let approvals = ted::approvals::Store::new(&f.state);
+    let card = approvals
+        .enqueue_jira_comment(&blocked.id, "DEMO-44", "needs review", &findings, "draft")
+        .unwrap();
+    assert!(
+        f.cli(&["abandon", &blocked.id, "--yes"])
+            .unwrap_err()
+            .contains("linked approval")
+    );
+    let mut card = card;
+    card.status = ted::approvals::Status::Failed;
+    card.uncertain = true;
+    std::fs::write(
+        f.state.join(format!("approvals/{}.json", card.id)),
+        serde_json::to_vec(&card).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        f.mcp(
+            "ted_workflow_abandon",
+            json!({"run":blocked.id,"confirmed":true})
+        )
+        .unwrap_err()
+        .contains("linked approval")
+    );
+    assert!(
+        f.http(
+            &format!("/api/workflow-runs/{}/abandon", blocked.id),
+            Some(json!({"confirmed":true}))
+        )
+        .await
+        .unwrap_err()
+        .contains("linked approval")
+    );
+    assert_eq!(store.load(&blocked.id).unwrap().status, RunStatus::Deciding);
+    let reused=f.mcp("ted_workflow_start",json!({"workflow":"reviewer","trigger":"ui.review","inputs":blocked_input,"confirmed":true})).unwrap();
+    assert_eq!(first_run(&reused), blocked.id);
+    assert_eq!(approvals.list().unwrap().len(), 1);
+    f.no_external_writes();
+    f.close().await;
+}
+
+#[tokio::test]
+async fn queued_event_with_failed_historical_run_is_not_replayed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("workflows")).unwrap();
+    let raw = simple("crash", "pist.service_crashed", "event");
+    std::fs::write(root.join("workflows/crash.toml"), &raw).unwrap();
+    let cfg=TedConfig::parse("version=1\n[radar]\nexecutable='must-not-run'\n[workflows]\ndirectory='workflows'\nrunner=true\n").unwrap();
+    let state = root.join("state");
+    let runner = ted::workflow_runner::Runner {
+        config: &cfg,
+        state_dir: &state,
+        radar_cwd: root,
+        launcher: None,
+    };
+    let input = json!({"service":"test","at":"1"});
+    let queued = runner
+        .enqueue_event("pist.service_crashed", &input)
+        .await
+        .unwrap()
+        .unwrap();
+    let store = RunStore::new(&state);
+    let w = ted::workflow::Workflow::parse(&raw).unwrap();
+    // Crash after the run was durably allocated, before inbox receipt.
+    let (old, _) = store
+        .start(
+            "crash",
+            "pist.service_crashed",
+            &w.idempotency_key(&input).unwrap(),
+        )
+        .unwrap();
+    store
+        .fail(&old.id, "uncertain outcome; do not retry")
+        .unwrap();
+    let report = runner.tick(chrono::Local::now()).await;
+    assert_eq!(report.started, 0);
+    assert_eq!(store.list().unwrap().len(), 1);
+    assert_eq!(store.load(&old.id).unwrap().status, RunStatus::Failed);
+    let reopened = ted::workflow_runner::Runner {
+        config: &cfg,
+        state_dir: &state,
+        radar_cwd: root,
+        launcher: None,
+    };
+    let duplicate = reopened
+        .enqueue_event("pist.service_crashed", &input)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(duplicate["event"], queued["event"]);
+    assert_eq!(duplicate["status"], "blocked");
+    assert_eq!(duplicate["duplicate"], true);
+    assert_eq!(duplicate["results"][0]["run"], old.id);
+    assert_eq!(reopened.tick(chrono::Local::now()).await.started, 0);
+    assert_eq!(store.list().unwrap().len(), 1);
+
+    // Simulate a receipt disk failure AFTER the next successful run. The
+    // pending record survives; the run history prevents a second execution.
+    let input2 = json!({"service":"other","at":"2"});
+    let second = reopened
+        .enqueue_event("pist.service_crashed", &input2)
+        .await
+        .unwrap()
+        .unwrap();
+    let second_id = second["event"].as_str().unwrap();
+    let receipt_dir = state.join("workflow-events/receipts");
+    let obstruction = receipt_dir.join(format!("{second_id}.tmp"));
+    std::fs::create_dir(&obstruction).unwrap();
+    let report = reopened.tick(chrono::Local::now()).await;
+    assert_eq!(report.started, 1);
+    assert!(!report.errors.is_empty());
+    assert_eq!(store.list().unwrap().len(), 2);
+    assert!(
+        state
+            .join(format!("workflow-events/pending/{second_id}.json"))
+            .exists()
+    );
+    std::fs::remove_dir(obstruction).unwrap();
+    assert_eq!(reopened.tick(chrono::Local::now()).await.started, 0);
+    assert_eq!(store.list().unwrap().len(), 2);
+    assert_eq!(
+        reopened
+            .enqueue_event("pist.service_crashed", &input2)
+            .await
+            .unwrap()
+            .unwrap()["status"],
+        "delivered"
+    );
+}
+
 #[test]
 fn workflow_contract_matches_cli_help_and_mcp_tools_list() {
     use std::collections::BTreeSet;
@@ -661,7 +913,11 @@ fn workflow_contract_matches_cli_help_and_mcp_tools_list() {
         .filter(|n| n.starts_with("ted_workflow_"))
         .collect();
     assert_eq!(actual, expected_mcp);
-    for name in ["ted_workflow_start", "ted_workflow_resume"] {
+    for name in [
+        "ted_workflow_start",
+        "ted_workflow_resume",
+        "ted_workflow_abandon",
+    ] {
         let tool = tools.iter().find(|t| t["name"] == name).unwrap();
         assert!(
             tool["inputSchema"]["required"]

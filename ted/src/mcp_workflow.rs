@@ -12,6 +12,7 @@ pub fn tools() -> Vec<Value> {
         ("list", "List recorded workflow run statuses, newest first.", json!({}), vec![], true),
         ("status", "Read one exact stored workflow run.", json!({"run":{"type":"string"}}), vec!["run"], true),
         ("start", "After explicit user approval start only the selected configured manual workflow. May prepare waiting agent/approval tasks; the configured auto_with_undo policy can send later through the enabled daemon. No approval send or automatic agent process in MCP.", json!({"workflow":{"type":"string"},"trigger":{"type":"string"},"inputs":{"type":"object"},"confirmed":{"type":"boolean"}}), vec!["workflow","trigger","inputs","confirmed"], false),
+        ("abandon", "After explicit user approval and stopping/reconciling any external agent, abandon a stale pre-action run only if no linked approval/action exists; preserves artifacts and permits a separate explicit manual start. Does not stop a provider process.", json!({"run":{"type":"string"},"confirmed":{"type":"boolean"}}), vec!["run","confirmed"], false),
         ("resume", "After explicit user approval resume the exact configured stored workflow and inputs; unchanged definition/review configuration only. May queue the configured approval policy; no approval send or agent launch in MCP.", json!({"run":{"type":"string"},"confirmed":{"type":"boolean"}}), vec!["run","confirmed"], false),
     ].into_iter().map(|(name,desc,props,required,ro)| json!({
         "name":format!("ted_workflow_{name}"),"description":desc,
@@ -78,6 +79,14 @@ pub async fn call(
                 .await?;
             ensure!(!runs.is_empty(), "No workflow listens to that trigger");
             Ok(json!({"runs":runs}))
+        }
+        "ted_workflow_abandon" => {
+            let request: Resume = serde_json::from_value(args)?;
+            ensure!(
+                request.confirmed,
+                "Explicit pre-action abandon approval required; stop/reconcile the agent first"
+            );
+            Ok(serde_json::to_value(runner.abandon(&request.run)?)?)
         }
         "ted_workflow_resume" => {
             let request: Resume = serde_json::from_value(args)?;

@@ -279,23 +279,6 @@ impl Runner<'_> {
         FileLock::try_acquire(&self.state_dir.join("workflow-runner.lock"))
     }
 
-    /// Pist sends events once with a 10-second HTTP read timeout. Let a
-    /// concurrent daemon tick release its claim without dropping the event
-    /// at startup. Keep this bounded (no waiting thread or indefinite lock).
-    async fn claim_event(&self) -> Result<FileLock> {
-        let until = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            if let Some(lock) = self.claim()? {
-                return Ok(lock);
-            }
-            ensure!(
-                tokio::time::Instant::now() < until,
-                "Workflow runner busy; retry event delivery"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
-    }
-
     /// List exactly the manual triggers that this configured runner can start.
     pub fn manual_triggers(&self) -> Value {
         let (workflows, errors) = load_all(&self.dir());
@@ -326,14 +309,210 @@ impl Runner<'_> {
         // fingerprint is persisted, never config contents or credentials.
         let mut hash = Sha256::new();
         hash_field(&mut hash, loaded.definition.as_bytes());
-        hash_field(&mut hash, &serde_json::to_vec(&self.config.prs)?);
-        hash_field(&mut hash, &serde_json::to_vec(&self.config.pr_gate)?);
+        hash_field(
+            &mut hash,
+            &serde_json::to_vec(&crate::workflow_events::canonical_json(
+                &serde_json::to_value(&self.config.prs)?,
+            ))?,
+        );
+        hash_field(
+            &mut hash,
+            &serde_json::to_vec(&crate::workflow_events::canonical_json(
+                &serde_json::to_value(&self.config.pr_gate)?,
+            ))?,
+        );
         Ok(format!("{:x}", hash.finalize()))
     }
 
     fn summary(state: &RunState, result: Option<&WorkflowRun>, reused: bool) -> Value {
         json!({"workflow":state.workflow,"run":state.id,"status":state.status,
             "already_ran":reused,"waiting_on":result.and_then(|r|r.waiting_on.clone())})
+    }
+
+    /// Freeze subscribed target identities before acknowledging a local
+    /// authenticated event. This never waits for the long-running tick.
+    pub async fn enqueue_event(&self, trigger: &str, inputs: &Value) -> Result<Option<Value>> {
+        self.enabled()?;
+        let (workflows, _) = load_all(&self.dir());
+        let mut targets = Vec::new();
+        for w in &workflows {
+            if w.workflow
+                .triggers
+                .iter()
+                .any(|t| matches!(t, Trigger::Event { source, .. } if source == trigger))
+            {
+                targets.push(crate::workflow_events::Target {
+                    workflow: w.workflow.id.clone(),
+                    key: w.workflow.idempotency_key(inputs)?,
+                    revision: self.revision(w)?,
+                });
+            }
+        }
+        crate::workflow_events::Inbox::new(self.state_dir)
+            .accept(trigger, inputs, targets)
+            .await
+    }
+
+    async fn drain_events(
+        &self,
+        workflows: &[LoadedWorkflow],
+        store: &RunStore,
+        bridge: &RadarBridge<'_>,
+        review: &crate::workflow::ReviewContext<'_>,
+        report: &mut Report,
+        budget: &mut usize,
+    ) -> Result<()> {
+        let inbox = crate::workflow_events::Inbox::new(self.state_dir);
+        for event in inbox.pending()? {
+            if event.targets.len() > *budget {
+                break;
+            }
+            let mut results = Vec::new();
+            let mut blocked = false;
+            for target in &event.targets {
+                // Any historical run with the key is a delivery receipt,
+                // including Failed/Abandoned. Never retry uncertain actions.
+                if let Some(run) = store
+                    .list_strict()?
+                    .into_iter()
+                    .find(|r| r.dedupe_key == target.key)
+                {
+                    if matches!(run.status, RunStatus::Failed | RunStatus::Abandoned) {
+                        blocked = true;
+                    }
+                    results.push(json!({"workflow":target.workflow,"run":run.id,"status":run.status,"already_ran":true}));
+                    continue;
+                }
+                let loaded = workflows.iter().find(|w| w.workflow.id == target.workflow);
+                let valid = match loaded {
+                    Some(w) => self.revision(w)? == target.revision
+                        && w.workflow.idempotency_key(&event.inputs)? == target.key
+                        && w.workflow.triggers.iter().any(
+                            |t| matches!(t, Trigger::Event {source,..} if source == &event.trigger),
+                        ),
+                    None => false,
+                };
+                if !valid {
+                    blocked = true;
+                    let why = format!(
+                        "Queued event {}: {} definition changed; inspect receipt",
+                        event.id, target.workflow
+                    );
+                    report.errors.push(why.clone());
+                    results.push(json!({"workflow":target.workflow,"error":why}));
+                    continue;
+                }
+                let w = loaded.expect("valid target");
+                *budget -= 1;
+                match w
+                    .workflow
+                    .execute_bound(
+                        &event.trigger,
+                        &event.inputs,
+                        bridge,
+                        Some(review),
+                        store,
+                        self.state_dir,
+                        w.path.parent().unwrap_or(Path::new(".")),
+                        Some(&target.revision),
+                    )
+                    .await
+                {
+                    Ok((state, result)) => {
+                        if let Some(run) = &result {
+                            report.started += 1;
+                            self.after_run(run, report);
+                        }
+                        results.push(Self::summary(&state, result.as_ref(), result.is_none()));
+                    }
+                    Err(e) => {
+                        blocked = true;
+                        let why = format!("Queued event {}: {}: {e:#}", event.id, target.workflow);
+                        let safe: String = why.chars().take(1000).collect();
+                        report.errors.push(safe.clone());
+                        results.push(json!({"workflow":target.workflow,"error":safe}));
+                    }
+                }
+            }
+            inbox.complete(
+                &event,
+                &crate::workflow_events::Receipt {
+                    event: event.id.clone(),
+                    status: if blocked { "blocked" } else { "delivered" }.into(),
+                    results,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Explicit recovery of an obsolete pre-action run. The caller must
+    /// have stopped/reconciled its external agent, if one was launched.
+    pub fn abandon(&self, id: &str) -> Result<RunState> {
+        let _claim = self.claim()?.context("Workflow runner busy; retry")?;
+        let store = RunStore::new(self.state_dir);
+        let state = store.load(id)?;
+        ensure!(
+            state.status == RunStatus::Deciding,
+            "Only pre-action Deciding runs can be abandoned"
+        );
+        let (workflows, _) = load_all(&self.dir());
+        let current = workflows.iter().find(|w| w.workflow.id == state.workflow);
+        let changed = match current {
+            Some(w) => state.definition_sha256.as_deref() != Some(self.revision(w)?.as_str()),
+            None => true,
+        };
+        ensure!(
+            changed || state.inputs_sha256.is_none(),
+            "Run still has its configured definition; resume it instead"
+        );
+        let events = store.events(id)?;
+        ensure!(
+            !events.is_empty()
+                && events
+                    .last()
+                    .is_some_and(|e| e.status == RunStatus::Deciding)
+                && events.iter().all(|e| matches!(
+                    e.status,
+                    RunStatus::Triggered | RunStatus::Collecting | RunStatus::Deciding
+                )),
+            "Cannot prove this run stayed pre-action; reconcile manually"
+        );
+        // Never clear a key if another historical run may already have
+        // written outward. This deliberately makes uncertainty fail closed.
+        ensure!(
+            store.list_strict()?.iter().all(|r| r.id == id
+                || r.dedupe_key != state.dedupe_key
+                || r.status == RunStatus::Abandoned),
+            "Another run covers this key; reconcile before recovery"
+        );
+        // A known running provider is not a recovery candidate. This is
+        // not cancellation and never promises to stop an untracked agent.
+        match std::fs::read_dir(self.state_dir.join("agent-runs")) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry?;
+                    if entry.path().extension().is_some_and(|ext| ext == "json") {
+                        let agent: crate::agent_run::Run =
+                            serde_json::from_slice(&std::fs::read(entry.path())?)?;
+                        ensure!(
+                            !agent.dir.starts_with(&state.dir)
+                                || agent.status != crate::agent_run::RunStatus::Running,
+                            "A TED-managed agent is still running; stop and reconcile it before abandoning"
+                        );
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        crate::approvals::Store::new(self.state_dir).without_linked_approval(id, || {
+            store.advance(
+                id,
+                RunStatus::Abandoned,
+                "Explicitly abandoned pre-action; artifacts preserved; late agent results ignored",
+            )
+        })
     }
 
     /// Advance one exact configured run using the saved definition and inputs.
@@ -393,7 +572,7 @@ impl Runner<'_> {
         let revision = self.revision(loaded)?;
         ensure!(
             state.definition_sha256.as_deref() == Some(revision.as_str()),
-            "Workflow/review configuration changed or legacy run is unbound; inspect original run before starting a new one"
+            "Workflow definition/review-policy fingerprint changed or legacy run is unbound; inspect original run and use explicit abandon only if pre-action"
         );
         let inputs = store.load_inputs(&state.id)?;
         let key = loaded.workflow.idempotency_key(&inputs)?;
@@ -467,6 +646,19 @@ impl Runner<'_> {
         let review = self.review(&review_store);
         let mut triggers = self.load_triggers();
         let mut budget = MAX_NEW_RUNS;
+        if let Err(err) = self
+            .drain_events(
+                &workflows,
+                &store,
+                &bridge,
+                &review,
+                &mut report,
+                &mut budget,
+            )
+            .await
+        {
+            report.errors.push(format!("Workflow event inbox: {err:#}"));
+        }
 
         for loaded in &workflows {
             let workflow = &loaded.workflow;
@@ -492,6 +684,10 @@ impl Runner<'_> {
                         environment,
                         stream_id,
                     } => {
+                        // Pist is push-only. Never poll it through Radar.
+                        if source == "pist.service_crashed" {
+                            continue;
+                        }
                         let key = format!("{}|{source}", workflow.id);
                         let every = i64::try_from(interval_seconds.unwrap_or(DEFAULT_INTERVAL))
                             .unwrap_or(300);
@@ -645,11 +841,7 @@ impl Runner<'_> {
     ) -> Result<Vec<Value>> {
         self.enabled()?;
         ensure!(inputs.is_object(), "Workflow inputs must be a JSON object");
-        let _claim = if workflow_id.is_none() {
-            self.claim_event().await?
-        } else {
-            self.claim()?.context("Workflow runner busy; retry")?
-        };
+        let _claim = self.claim()?.context("Workflow runner busy; retry")?;
         let (workflows, _) = load_all(&self.dir());
         let store = RunStore::new(self.state_dir);
         let bridge = RadarBridge::new(&self.config.radar, self.radar_cwd).observed(output);
@@ -673,7 +865,15 @@ impl Runner<'_> {
             }
             // Start never implicitly resumes an existing waiting run.
             let key = workflow.idempotency_key(inputs)?;
-            if let Some(state) = store.existing_for(&key)? {
+            let existing = if workflow_id.is_none() {
+                store
+                    .list_strict()?
+                    .into_iter()
+                    .find(|r| r.dedupe_key == key)
+            } else {
+                store.existing_for(&key)?
+            };
+            if let Some(state) = existing {
                 out.push(Self::summary(&state, None, true));
                 continue;
             }

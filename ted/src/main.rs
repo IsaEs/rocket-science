@@ -701,6 +701,16 @@ enum WorkflowCommand {
         #[arg(long, default_value = ".")]
         cwd: PathBuf,
     },
+    /// Abandon a stale pre-action run after stopping/reconciling its agent; preserve files.
+    Abandon {
+        run: String,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+    },
     /// Continue the exact configured stored run once its agent has written result.json.
     Resume {
         run: String,
@@ -1378,6 +1388,25 @@ async fn run(command: Command) -> Result<()> {
                 bail!("No workflow listens to that trigger");
             }
             emit(&serde_json::json!({"runs":runs}))?;
+        }
+        Command::Workflow {
+            command:
+                WorkflowCommand::Abandon {
+                    run,
+                    yes,
+                    config,
+                    cwd,
+                },
+        } => {
+            if !yes {
+                bail!(
+                    "Explicit pre-action abandon approval required (--yes); stop/reconcile the agent first"
+                );
+            }
+            let (config, state) = load_config(&config)?;
+            emit(&serde_json::to_value(
+                configured_workflow_runner(&config, &state, &cwd).abandon(&run)?,
+            )?)?;
         }
         Command::Workflow {
             command:

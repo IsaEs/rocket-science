@@ -49,6 +49,7 @@ pub mod update;
 pub mod work;
 pub mod workflow;
 pub mod workflow_agent;
+mod workflow_events;
 pub mod workflow_run;
 pub mod workflow_runner;
 pub mod worklog;

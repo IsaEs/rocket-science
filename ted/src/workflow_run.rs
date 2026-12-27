@@ -30,17 +30,25 @@ pub enum RunStatus {
     Done,
     Failed,
     Skipped,
+    /// Explicitly abandoned before any workflow-controlled outward action.
+    Abandoned,
 }
 
 impl RunStatus {
     pub fn is_final(self) -> bool {
-        matches!(self, Self::Done | Self::Failed | Self::Skipped)
+        matches!(
+            self,
+            Self::Done | Self::Failed | Self::Skipped | Self::Abandoned
+        )
     }
 
     pub fn can_move_to(self, next: Self) -> bool {
         use RunStatus::*;
         if self.is_final() {
             return false;
+        }
+        if next == Abandoned {
+            return self == Deciding;
         }
         // Any running state may fail or be skipped.
         if matches!(next, Failed | Skipped) {
@@ -152,13 +160,38 @@ impl RunStore {
         Ok(runs)
     }
 
-    /// The run that already covers this key, if any. Only a failed run may be
-    /// retried; active, done and skipped runs block a second run.
+    pub(crate) fn list_strict(&self) -> Result<Vec<RunState>> {
+        let entries = match fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut runs = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_symlink() {
+                bail!("Unverified run directory link; reconcile state before execution");
+            }
+            if kind.is_dir() {
+                let id = entry
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("Invalid run directory"))?;
+                runs.push(self.load(&id)?);
+            }
+        }
+        runs.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
+        Ok(runs)
+    }
+
+    /// The run that covers this key. A failed or explicitly abandoned run
+    /// may be retried; active, done and skipped runs block a second run.
     pub fn existing_for(&self, dedupe_key: &str) -> Result<Option<RunState>> {
-        Ok(self
-            .list()?
-            .into_iter()
-            .find(|r| r.dedupe_key == dedupe_key && r.status != RunStatus::Failed))
+        Ok(self.list_strict()?.into_iter().find(|r| {
+            r.dedupe_key == dedupe_key
+                && !matches!(r.status, RunStatus::Failed | RunStatus::Abandoned)
+        }))
     }
 
     /// Idempotency key: the same workflow never runs twice for the same entity
@@ -246,7 +279,12 @@ impl RunStore {
             RunStatus::Done,
         ];
         let mut state = self.load(id)?;
-        if state.status.is_final() || matches!(target, RunStatus::Failed | RunStatus::Skipped) {
+        if state.status.is_final()
+            || matches!(
+                target,
+                RunStatus::Failed | RunStatus::Skipped | RunStatus::Abandoned
+            )
+        {
             return if state.status.is_final() {
                 Ok(state)
             } else {

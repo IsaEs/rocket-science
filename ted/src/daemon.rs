@@ -71,6 +71,7 @@ pub struct App {
     jenkins_store: jenkins::Store,
     /// Serializes Jenkins checks so events are never reported twice.
     jenkins_lock: Mutex<()>,
+    workflow_wake: tokio::sync::Notify,
     /// Signalled after a self-update replaced ted.exe; the server stops and restarts.
     restart: tokio::sync::Notify,
     /// Ordinary config saves restart only the owned HTTP service, not native PTYs.
@@ -399,6 +400,7 @@ async fn run_inner(
         port,
         worklog_lock: Mutex::new(()),
         scheduler: Mutex::new(SchedulerState::default()),
+        workflow_wake: tokio::sync::Notify::new(),
         restart: tokio::sync::Notify::new(),
         reload: tokio::sync::Notify::new(),
         pending_config,
@@ -705,6 +707,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/workflow-runs", get(workflow_runs))
         .route("/workflow-runs/{id}", get(workflow_status))
         .route("/workflow-runs/{id}/resume", post(workflow_resume))
+        .route("/workflow-runs/{id}/abandon", post(workflow_abandon))
         .route("/workflow/trigger", post(workflow_trigger))
         .route("/workflow/triggers", get(workflow_triggers))
         .route("/pr-gate", get(gate_state))
@@ -2263,7 +2266,7 @@ async fn workflow_loop(app: Arc<App>) {
     let mut interval = tokio::time::interval(TICK);
     let mut last_errors: Vec<String> = Vec::new();
     loop {
-        interval.tick().await;
+        tokio::select! { _ = interval.tick() => {}, _ = app.workflow_wake.notified() => {} }
         let runner = crate::workflow_runner::Runner {
             config: &app.config,
             state_dir: &app.state_dir,
@@ -2390,6 +2393,18 @@ async fn workflow_trigger(State(app): State<Arc<App>>, Json(body): Json<TriggerB
         "Workflow yerel tetik",
         None,
     );
+    if body.workflow.is_none() {
+        let result = runner.enqueue_event(&body.trigger, &inputs).await;
+        operation.result(&result);
+        return match result {
+            Ok(Some(queued)) => {
+                app.workflow_wake.notify_one();
+                (StatusCode::ACCEPTED, Json(queued)).into_response()
+            }
+            Ok(None) => error(StatusCode::NOT_FOUND, "No workflow listens to that event"),
+            Err(err) => failure(err),
+        };
+    }
     let result = runner
         .fire_observed(
             &body.trigger,
@@ -2449,6 +2464,23 @@ async fn workflow_resume(
         .await;
     operation.result(&result);
     match result {
+        Ok(run) => Json(run).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+async fn workflow_abandon(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<ConfirmResume>,
+) -> Response {
+    if !body.confirmed {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Explicit pre-action abandon approval required; stop/reconcile the agent first",
+        );
+    }
+    match workflow_runner(&app).abandon(&id) {
         Ok(run) => Json(run).into_response(),
         Err(err) => failure(err),
     }

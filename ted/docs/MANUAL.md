@@ -176,6 +176,7 @@ Yerel:
   ted workflow status <run-id> --config ted.toml
   ted workflow start --config ted.toml --workflow pr-twin --trigger ui.review --inputs in.json --yes
   ted workflow resume <run-id> --config ted.toml --yes
+  ted workflow abandon <run-id> --config ted.toml --yes  # stale/pre-action only; stop/reconcile agent
 
   ted pr evaluate --policy policy.toml --snapshot snapshot.json
   ted diff --repo ./app --base BASE_SHA --head HEAD_SHA

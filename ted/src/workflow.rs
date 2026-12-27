@@ -419,7 +419,11 @@ impl Workflow {
                 &interpolate(&i.entity, map)?,
                 &interpolate(&i.version, map)?,
             )),
-            None => Ok(RunStore::key(&self.id, &inputs.to_string(), "")),
+            None => Ok(RunStore::key(
+                &self.id,
+                &crate::workflow_events::canonical_json(inputs).to_string(),
+                "",
+            )),
         }
     }
 
@@ -461,7 +465,12 @@ impl Workflow {
             bail!("Unknown trigger: {trigger}");
         }
         let key = self.idempotency_key(inputs)?;
-        let inputs_sha256 = format!("{:x}", Sha256::digest(serde_json::to_vec(inputs)?));
+        let inputs_sha256 = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(
+                &crate::workflow_events::canonical_json(inputs)
+            )?)
+        );
         let (state, fresh) = store.start_bound(
             &self.id,
             trigger,
