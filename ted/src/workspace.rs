@@ -374,15 +374,18 @@ pub enum Request {
     HandoffPreview {
         key: String,
         source_id: String,
+        /// The edited final text under review; returns the exact approval token for it.
+        #[serde(default)]
+        context: Option<String>,
     },
     HandoffCreate {
         key: String,
         source_id: String,
         context: String,
         confirmed: bool,
-        /// Exact `snapshot.hash` from `handoff_preview`; a changed worktree/source refuses.
+        /// Exact `approval.token` from `handoff_preview` for this very context; any change refuses.
         #[serde(default)]
-        snapshot: String,
+        approval: String,
     },
     HandoffRetry {
         key: String,
@@ -572,16 +575,20 @@ pub async fn execute(
                 store.attach_copilot(&key, &external_id, &cwd, record_id.as_deref())?;
             Ok(json!({"id":id,"work":work}))
         }
-        HandoffPreview { key, source_id } => store.handoff_preview(&key, &source_id),
+        HandoffPreview {
+            key,
+            source_id,
+            context,
+        } => store.handoff_preview(&key, &source_id, context.as_deref()),
         HandoffCreate {
             key,
             source_id,
             context,
             confirmed,
-            snapshot,
+            approval,
         } => {
             let (work, id) =
-                store.handoff_create(&key, &source_id, &context, confirmed, &snapshot)?;
+                store.handoff_create(&key, &source_id, &context, confirmed, &approval)?;
             Ok(json!({"id":id,"work":work}))
         }
         HandoffRetry {
@@ -865,7 +872,7 @@ mod tests {
         assert_eq!(id, source);
         assert_eq!(store.load(key).unwrap().sessions.len(), 2);
         git_repo(root);
-        let hash = snap(&store, key, &source);
+        let hash = snap(&store, key, &source, "Reviewed summary");
         assert!(
             store
                 .handoff_create(key, &source, "Reviewed summary", true, &hash)
@@ -898,11 +905,64 @@ mod tests {
             "init",
         ]);
     }
-    fn snap(store: &Store, key: &str, source: &str) -> String {
-        store.handoff_preview(key, source).unwrap()["snapshot"]["hash"]
+    fn snap(store: &Store, key: &str, source: &str, context: &str) -> String {
+        store.handoff_preview(key, source, Some(context)).unwrap()["approval"]["token"]
             .as_str()
             .expect("snapshot must be known")
             .to_string()
+    }
+    #[test]
+    fn handoff_approval_binds_staged_blobs_and_the_exact_reviewed_context() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("work tree");
+        std::fs::create_dir(&cwd).unwrap();
+        git_repo(&cwd);
+        let git = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&cwd)
+                    .args(args)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        };
+        let store = Store::new(tmp.path());
+        let key = "DEMO-5";
+        let (_, id) = store
+            .start_session(key, "GitHub Copilot", "opaque", "", "", "note")
+            .unwrap();
+        store.attach_copilot(key, "opaque", &cwd, None).unwrap();
+        // Staged content A while the disk shows "same".
+        std::fs::write(cwd.join("note.txt"), "A").unwrap();
+        git(&["add", "note.txt"]);
+        std::fs::write(cwd.join("note.txt"), "same").unwrap();
+        let context = "Reviewed context";
+        let old = snap(&store, key, &id, context);
+        // Staged content B, then the disk is restored to identical bytes: the status text
+        // (`AM`) is unchanged, but the staged blob differs, so the old approval is stale.
+        std::fs::write(cwd.join("note.txt"), "B").unwrap();
+        git(&["add", "note.txt"]);
+        std::fs::write(cwd.join("note.txt"), "same").unwrap();
+        let path = store.dir(key).unwrap().join("work.json");
+        let before = std::fs::read(&path).unwrap();
+        assert!(store.handoff_create(key, &id, context, true, &old).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        // A token for one text never authorizes another text.
+        let token = snap(&store, key, &id, context);
+        assert!(
+            store
+                .handoff_create(key, &id, "A completely different payload", true, &token)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(
+            store
+                .handoff_create(key, &id, context, true, &token)
+                .is_ok()
+        );
     }
     #[test]
     fn copilot_handoff_preserves_source_and_uses_distinct_uuid_and_exact_cwd() {
@@ -917,7 +977,7 @@ mod tests {
             .unwrap();
         let path = store.dir(key).unwrap().join("work.json");
         let before_preview = std::fs::read(&path).unwrap();
-        let preview = store.handoff_preview(key, &source_id).unwrap();
+        let preview = store.handoff_preview(key, &source_id, None).unwrap();
         assert!(
             preview["suggested_context"]
                 .as_str()
@@ -947,7 +1007,7 @@ mod tests {
         let source = store.load(key).unwrap().sessions[0].clone();
         let context = "Reviewed fixture summary: kararlar;\nnext: tests.";
         // Not a Git worktree yet: the snapshot is unknown and can never be approved.
-        let unknown = store.handoff_preview(key, &source_id).unwrap();
+        let unknown = store.handoff_preview(key, &source_id, None).unwrap();
         assert!(unknown["snapshot"]["hash"].is_null());
         assert!(
             store
@@ -955,7 +1015,7 @@ mod tests {
                 .is_err()
         );
         git_repo(&work_cwd);
-        let hash = snap(&store, key, &source_id);
+        let hash = snap(&store, key, &source_id, context);
         assert!(
             store
                 .handoff_create(key, &source_id, context, false, &hash)
@@ -977,9 +1037,9 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), before);
         // Same status, different bytes: an untracked file changes the fingerprint.
         std::fs::write(work_cwd.join("note.txt"), "one").unwrap();
-        let first = snap(&store, key, &source_id);
+        let first = snap(&store, key, &source_id, context);
         std::fs::write(work_cwd.join("note.txt"), "two").unwrap();
-        let second = snap(&store, key, &source_id);
+        let second = snap(&store, key, &source_id, context);
         assert_ne!(first, second);
         assert_ne!(first, hash);
         assert!(
@@ -988,7 +1048,7 @@ mod tests {
                 .is_err()
         );
         std::fs::remove_file(work_cwd.join("note.txt")).unwrap();
-        let hash = snap(&store, key, &source_id);
+        let hash = snap(&store, key, &source_id, context);
         assert_eq!(store.load(key).unwrap().owner_generation, 0);
         let (w, target_id) = store
             .handoff_create(key, &source_id, context, true, &hash)

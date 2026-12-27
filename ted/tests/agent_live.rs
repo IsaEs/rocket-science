@@ -389,11 +389,10 @@ fn evidence_is_verified_against_the_os_and_never_trusts_a_stale_identity() {
         ("s7", "uncontrolled", "not_claimed"),
         ("s11", "uncontrolled", "not_claimed"),
     ] {
-        assert_eq!(
-            own(id, "DEMO-1"),
-            [control, writer, "none", "no_evidence"],
-            "{id}"
-        );
+        let o = own(id, "DEMO-1");
+        assert_eq!((o[0].as_str(), o[1].as_str()), (control, writer), "{id}");
+        assert_eq!(o[2], "none", "{id}");
+        assert!(o[3] == "no_evidence" || o[3] == "contested", "{id}: {o:?}");
     }
     // Only the verified rows carry an observation time and pid evidence.
     assert!(live(&inv, "DEMO-1", "s1")["observed_at"].is_string());
@@ -747,6 +746,17 @@ fn linked_state_root_is_refused_and_unsafe_directory_is_unknown() {
     child.wait().unwrap();
 }
 
+/// No positive claim: nothing owned, nothing released, handoff basis only `no_evidence`
+/// or `contested` (unverifiable directory or another managed claim on the worktree).
+fn assert_conservative(o: &[String], what: &str) {
+    assert_eq!(o[1], "not_claimed", "{what}: {o:?}");
+    assert_eq!(o[2], "none", "{what}: {o:?}");
+    assert!(
+        o[3] == "no_evidence" || o[3] == "contested",
+        "{what}: {o:?}"
+    );
+}
+
 fn own_of(state: &Path, issue: &str, id: &str) -> Vec<String> {
     let inv = serde_json::to_value(
         ted::agent_inventory::inventory(state, &ted::agent_inventory::Request::default()).unwrap(),
@@ -873,7 +883,6 @@ fn ownership_positive_evidence_needs_os_exit_and_an_uncontested_directory() {
 
 #[test]
 fn ownership_never_promotes_duplicate_tampered_or_capped_evidence() {
-    let none = ["not_claimed", "none", "no_evidence"];
     // (a) A second UUID claims the same live pid/token while it carries a forged end.
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -884,7 +893,7 @@ fn ownership_never_promotes_duplicate_tampered_or_capped_evidence() {
     copy_evidence(&state, U_LIVE, U_DUP, "s2", &w2, true);
     for id in ["s1", "s2"] {
         let o = own_of(&state, "DEMO-1", id);
-        assert_eq!(o[1..], none, "{id}: {o:?}");
+        assert_conservative(&o, id);
     }
     for child in children {
         kill(child);
@@ -901,7 +910,7 @@ fn ownership_never_promotes_duplicate_tampered_or_capped_evidence() {
     kill(children.remove(one));
     for id in ["s1", "s2"] {
         let o = own_of(&state, "DEMO-1", id);
-        assert_eq!(o[1..], none, "{id}: {o:?}");
+        assert_conservative(&o, id);
     }
 
     // (c) A live pid whose stored token was edited reads as reuse: observation only.
@@ -915,7 +924,7 @@ fn ownership_never_promotes_duplicate_tampered_or_capped_evidence() {
     let mut saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     saved["process_token"] = json!(saved["process_token"].as_u64().unwrap().wrapping_add(1));
     std::fs::write(&path, saved.to_string()).unwrap();
-    assert_eq!(own_of(&state, "DEMO-1", "s1")[1..], none);
+    assert_conservative(&own_of(&state, "DEMO-1", "s1"), "tampered token");
     for child in children {
         kill(child);
     }
@@ -934,10 +943,10 @@ fn ownership_never_promotes_duplicate_tampered_or_capped_evidence() {
     assert!(agent_live::mark_ended(&state, &handle).unwrap());
     for id in ["s1", "s2"] {
         let o = own_of(&state, "DEMO-1", id);
-        assert_eq!(o[1..], none, "{id}: {o:?}");
+        assert_conservative(&o, id);
     }
     // After the second process really exits, the first is a verified single claim again
-    // and the second is released.
+    // and the second has exit proof but its worktree is still used by the first (contested).
     kill(second);
     assert_eq!(
         own_of(&state, "DEMO-1", "s1"),
@@ -945,7 +954,7 @@ fn ownership_never_promotes_duplicate_tampered_or_capped_evidence() {
     );
     assert_eq!(
         own_of(&state, "DEMO-1", "s2")[2..],
-        ["os_process_absent", "released_evidence"]
+        ["os_process_absent", "contested"]
     );
     for child in children {
         kill(child);
@@ -972,7 +981,7 @@ fn ownership_never_promotes_duplicate_tampered_or_capped_evidence() {
     }
     for id in ["s1", "s2"] {
         let o = own_of(&state, "DEMO-1", id);
-        assert_eq!(o[1..], none, "{id}: {o:?}");
+        assert_conservative(&o, id);
     }
     for child in live {
         kill(child);
@@ -1025,8 +1034,10 @@ fn handoff_refuses_a_verified_live_source_and_binds_approval_to_the_snapshot() {
     let child = sleeper();
     agent_live::register(&state, &spec, child.id()).unwrap();
 
-    let preview = store.handoff_preview("DEMO-1", "s1").unwrap();
-    let hash = preview["snapshot"]["hash"].as_str().unwrap().to_string();
+    let preview = store
+        .handoff_preview("DEMO-1", "s1", Some("summary"))
+        .unwrap();
+    let hash = preview["approval"]["token"].as_str().unwrap().to_string();
     assert_eq!(
         preview["snapshot"]["source"]["ownership"]["handoff_basis"],
         "live_owner"
@@ -1050,12 +1061,14 @@ fn handoff_refuses_a_verified_live_source_and_binds_approval_to_the_snapshot() {
             .is_err()
     );
     assert_eq!(std::fs::read(&path).unwrap(), before);
-    let fresh = store.handoff_preview("DEMO-1", "s1").unwrap();
+    let fresh = store
+        .handoff_preview("DEMO-1", "s1", Some("summary"))
+        .unwrap();
     assert_eq!(
         fresh["snapshot"]["source"]["ownership"]["handoff_basis"],
         "released_evidence"
     );
-    let hash = fresh["snapshot"]["hash"].as_str().unwrap().to_string();
+    let hash = fresh["approval"]["token"].as_str().unwrap().to_string();
     let (work, id) = store
         .handoff_create("DEMO-1", "s1", "summary", true, &hash)
         .unwrap();
@@ -1067,4 +1080,64 @@ fn handoff_refuses_a_verified_live_source_and_binds_approval_to_the_snapshot() {
     assert_eq!((same, again.owner_generation), (id, 1));
     // The source record is kept as it was: not ended by the handoff.
     assert!(work.sessions[0].ended_at.is_none());
+}
+
+#[test]
+fn handoff_refuses_a_worktree_another_managed_claim_still_uses() {
+    // The source itself has no evidence (legacy) or has exited; either way another live
+    // managed claim on the same worktree makes a same-cwd handoff unsafe.
+    for exited_source in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let w1 = tree(root, "w1");
+        git_init(&w1);
+        let state = root.join("state");
+        save(
+            &state,
+            "DEMO-1",
+            vec![
+                session("s1", "GitHub Copilot", U_LIVE, &w1),
+                session("s2", "Claude", U_DUP, &w1),
+            ],
+        );
+        let store = ted::work::Store::new(&state);
+        let mut children = Vec::new();
+        start(&mut children, &state, U_DUP, "DEMO-1", "s2", &w1);
+        if exited_source {
+            let mut spec = spec(U_LIVE, "DEMO-1", "s1", &w1);
+            spec.provider = "copilot".into();
+            let child = sleeper();
+            agent_live::register(&state, &spec, child.id()).unwrap();
+            kill(child);
+        }
+        let preview = store
+            .handoff_preview("DEMO-1", "s1", Some("summary"))
+            .unwrap();
+        assert_eq!(
+            preview["snapshot"]["source"]["ownership"]["handoff_basis"], "contested",
+            "exited_source={exited_source}"
+        );
+        let token = preview["approval"]["token"].as_str().unwrap().to_string();
+        let path = state.join("work").join("DEMO-1").join("work.json");
+        let before = std::fs::read(&path).unwrap();
+        assert!(
+            store
+                .handoff_create("DEMO-1", "s1", "summary", true, &token)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        // When that other process really exits the same source can be handed off.
+        for child in children {
+            kill(child);
+        }
+        let fresh = store
+            .handoff_preview("DEMO-1", "s1", Some("summary"))
+            .unwrap();
+        let token = fresh["approval"]["token"].as_str().unwrap().to_string();
+        assert!(
+            store
+                .handoff_create("DEMO-1", "s1", "summary", true, &token)
+                .is_ok()
+        );
+    }
 }

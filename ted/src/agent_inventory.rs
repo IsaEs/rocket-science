@@ -201,8 +201,10 @@ pub struct Ownership {
     /// no other evidence file claims it; otherwise `none`. `ended_at` and pid/token
     /// mismatch alone are never release evidence (local evidence is editable).
     pub release_evidence: &'static str,
-    /// `live_owner`, `released_evidence`, or `no_evidence`. Handoff needs `released_evidence`;
-    /// `no_evidence` means use a separate worktree, never a forced takeover.
+    /// `live_owner`, `contested` (another managed claim on this worktree or an unverifiable
+    /// evidence directory), `released_evidence`, or `no_evidence`. Handoff into the same
+    /// worktree is refused for `live_owner` and `contested`; `no_evidence` is a legacy source
+    /// TED cannot verify (Ted's decision 2026-12-27: allowed with a visible warning).
     pub handoff_basis: &'static str,
 }
 
@@ -227,6 +229,9 @@ impl Ownership {
             release_evidence: if exited { "os_process_absent" } else { "none" },
             handoff_basis: if live && l.sole_claim {
                 "live_owner"
+            } else if managed && l.cwd_contested {
+                // Another managed claim (or an unverifiable directory) is on this worktree.
+                "contested"
             } else if exited {
                 "released_evidence"
             } else {
@@ -973,8 +978,19 @@ pub fn source_ownership(
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned()),
     };
+    let own_native = claim.native_session_id.clone();
+    let cwd = claim.cwd.clone();
     let liveness = agent_live::assess(state_dir, &[claim]).remove(0);
-    Ownership::from_liveness(&liveness)
+    let mut ownership = Ownership::from_liveness(&liveness);
+    // A source with no evidence of its own can still share its worktree with a live managed claim.
+    if ownership.handoff_basis != "live_owner"
+        && cwd
+            .as_deref()
+            .is_some_and(|c| agent_live::worktree_contested(state_dir, c, own_native.as_deref()))
+    {
+        ownership.handoff_basis = "contested";
+    }
+    ownership
 }
 
 pub fn tool() -> serde_json::Value {

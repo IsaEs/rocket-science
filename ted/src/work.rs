@@ -135,6 +135,9 @@ pub struct Work {
     pub owner_generation: u64,
 }
 
+/// What an approved handoff creates; part of the exact approval token.
+const HANDOFF_TARGET: &str = "claude_new_session_same_cwd";
+
 fn is_zero(n: &u64) -> bool {
     *n == 0
 }
@@ -943,7 +946,12 @@ impl Store {
     }
 
     /// Only read local work metadata; never scan provider files or fetch Jira.
-    pub fn handoff_preview(&self, key: &str, source_id: &str) -> Result<serde_json::Value> {
+    pub fn handoff_preview(
+        &self,
+        key: &str,
+        source_id: &str,
+        reviewed_context: Option<&str>,
+    ) -> Result<serde_json::Value> {
         let w = self.load(key)?;
         let s = w
             .sessions
@@ -1001,8 +1009,17 @@ impl Store {
         }
         let snapshot =
             crate::handoff_snapshot::compute(&self.state_dir(), key, s, w.owner_generation);
+        // The final approval is bound to the exact reviewed payload, not only the source state.
+        let approval = match (&snapshot.hash, reviewed_context) {
+            (Some(hash), Some(context)) => Some(json!({
+                "token": crate::handoff_snapshot::approval_token(hash, context, &s.repo, &s.branch, HANDOFF_TARGET),
+                "target": HANDOFF_TARGET, "repo": s.repo, "branch": s.branch,
+                "context_bytes": context.len(),
+            })),
+            _ => None,
+        };
         Ok(
-            json!({"source_id": s.id, "source_external_id":s.external_id, "cwd":s.cwd, "snapshot": snapshot,
+            json!({"source_id": s.id, "source_external_id":s.external_id, "cwd":s.cwd, "snapshot": snapshot, "approval": approval,
             "suggested_context": existing.and_then(|r|r.handoff.as_ref()).map_or(proposed, |h|h.context.clone()),
             "existing_claude_id":existing.map(|r| &r.id), "existing_claude_uuid":existing.map(|r| &r.external_id)}),
         )
@@ -1015,7 +1032,7 @@ impl Store {
         source_id: &str,
         context: &str,
         confirmed: bool,
-        snapshot: &str,
+        approval: &str,
     ) -> Result<(Work, String)> {
         if !confirmed {
             bail!("Aktarım metni için açık onay gerekli");
@@ -1053,7 +1070,7 @@ impl Store {
             if existing
                 .handoff
                 .as_ref()
-                .is_some_and(|h| h.context == context && h.approved_snapshot == snapshot)
+                .is_some_and(|h| h.context == context && h.approved_snapshot == approval)
             {
                 return Ok((w.clone(), existing.id.clone()));
             }
@@ -1071,15 +1088,26 @@ impl Store {
                 current.unknown_reason.unwrap_or("unknown")
             );
         };
-        if snapshot.is_empty() || snapshot != hash {
+        let expected = crate::handoff_snapshot::approval_token(
+            hash,
+            context,
+            &source.repo,
+            &source.branch,
+            HANDOFF_TARGET,
+        );
+        if approval.is_empty() || approval != expected {
             bail!(
-                "Onaylanan anlık görüntü bayat; HEAD, değişiklikler, checkpoint veya sahiplik değişti. Yeni önizleme ve yeniden onay gerekli"
+                "Onay bayat veya bu metne ait değil; HEAD, değişiklikler (staged dahil), checkpoint, sahiplik, depo/dal veya metin değişti. Yeni önizleme ve yeniden onay gerekli"
             );
         }
-        if current.source.ownership.handoff_basis == "live_owner" {
-            bail!(
-                "Kaynak oturum doğrulanmış şekilde canlı; önce çıkış kanıtı olmadan devir yapılmaz"
-            );
+        match current.source.ownership.handoff_basis {
+            "live_owner" => bail!(
+                "Kaynak oturum doğrulanmış şekilde canlı; çıkış kanıtı olmadan devir yapılmaz"
+            ),
+            "contested" => bail!(
+                "Aynı çalışma dizininde başka bir yönetilen oturum canlı veya kanıt dizini doğrulanamıyor; ayrı worktree kullanın"
+            ),
+            _ => {}
         }
         let id = next_id("s", w.sessions.iter().map(|x| x.id.clone()));
         let external_id = loop {
@@ -1114,7 +1142,7 @@ impl Store {
                 source_external_id: source.external_id,
                 context: context.into(),
                 launched: false,
-                approved_snapshot: snapshot.into(),
+                approved_snapshot: approval.into(),
             }),
             analysis_session: None,
             cli_prepared: None,

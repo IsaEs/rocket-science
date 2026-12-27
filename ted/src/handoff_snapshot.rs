@@ -43,16 +43,46 @@ fn hex(bytes: impl AsRef<[u8]>) -> String {
         .collect()
 }
 
+const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const MAX_GIT_OUTPUT: u64 = 8 * 1024 * 1024;
+
+/// Read-only git call with a hard time and output budget; failure or overrun is `None`.
 fn git(cwd: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let out = Command::new("git")
+    let mut child = Command::new("git")
         .arg("-C")
         .arg(cwd)
         .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
         .ok()?;
-    out.status.success().then_some(out.stdout)
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let ok = (&mut stdout)
+            .take(MAX_GIT_OUTPUT + 1)
+            .read_to_end(&mut out)
+            .is_ok()
+            && out.len() as u64 <= MAX_GIT_OUTPUT;
+        ok.then_some(out)
+    });
+    let deadline = std::time::Instant::now() + GIT_TIMEOUT;
+    let status = loop {
+        match child.try_wait().ok()? {
+            Some(status) => break status,
+            None if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+    };
+    let out = reader.join().ok()??;
+    status.success().then_some(out)
 }
 
 /// Path + status code + exact content hash of every changed or untracked file.
@@ -69,6 +99,19 @@ fn dirty_fingerprint(cwd: &Path) -> Option<(String, usize)> {
         ],
     )?;
     let mut hasher = Sha256::new();
+    // Exact staged index entries (mode, blob id, stage, path): the same worktree bytes with a
+    // different staged blob must differ. Any unmerged stage (non-zero) cannot be approved.
+    let staged = git(cwd, &["ls-files", "-s", "-z"])?;
+    for entry in staged.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let meta = entry.split(|b| *b == b'\t').next()?;
+        let mut parts = meta.split(|b| *b == b' ');
+        let (_mode, _blob, stage) = (parts.next()?, parts.next()?, parts.next()?);
+        if stage != b"0" {
+            return None;
+        }
+    }
+    hasher.update(b"S");
+    hasher.update(&staged);
     let mut files = 0usize;
     let mut total = 0u64;
     for entry in status.split(|b| *b == 0).filter(|e| !e.is_empty()) {
@@ -92,15 +135,30 @@ fn dirty_fingerprint(cwd: &Path) -> Option<(String, usize)> {
                 if total > MAX_TOTAL_BYTES {
                     return None;
                 }
-                let mut file = std::fs::File::open(&path).ok()?;
+                let file = std::fs::File::open(&path).ok()?;
+                // The opened handle must still be the regular file that was checked.
+                if !file.metadata().ok()?.is_file() {
+                    return None;
+                }
+                let before = total - m.len();
+                let mut limited = file.take(MAX_TOTAL_BYTES.saturating_sub(before) + 1);
                 let mut buf = [0u8; 64 * 1024];
                 let mut h = Sha256::new();
+                let mut read = 0u64;
                 loop {
-                    let n = file.read(&mut buf).ok()?;
+                    let n = limited.read(&mut buf).ok()?;
                     if n == 0 {
                         break;
                     }
+                    read += n as u64;
+                    if before + read > MAX_TOTAL_BYTES {
+                        return None;
+                    }
                     h.update(&buf[..n]);
+                }
+                if read != m.len() {
+                    // The file changed while it was read.
+                    return None;
                 }
                 hasher.update(b"F");
                 hasher.update(h.finalize());
@@ -135,12 +193,22 @@ pub fn compute(
         .map(|s| s.trim().to_string())
         .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()));
     let dirty = cwd.and_then(dirty_fingerprint);
+    let text = |args: &[&str]| {
+        cwd.and_then(|p| git(p, args))
+            .and_then(|b| String::from_utf8(b).ok())
+            .map(|s| s.trim().to_string())
+    };
+    let toplevel = text(&["rev-parse", "--show-toplevel"]);
+    // Detached HEAD has no symbolic ref; that is a stable, explicit state.
+    let branch = text(&["symbolic-ref", "-q", "HEAD"]).unwrap_or_default();
     let ownership = crate::agent_inventory::source_ownership(state_dir, key, source);
     let checkpoint_hash = hex(format!("{}\0{}", source.checkpoint, source.next_action));
     let unknown_reason = if cwd.is_none() {
         Some("worktree_unreadable")
     } else if head.is_none() {
         Some("head_unknown")
+    } else if toplevel.as_deref().is_none_or(str::is_empty) {
+        Some("repository_identity_unknown")
     } else if dirty.is_none() {
         Some("dirty_fingerprint_unknown")
     } else {
@@ -152,7 +220,7 @@ pub fn compute(
     };
     let hash = unknown_reason.is_none().then(|| {
         hex(format!(
-            "ted-handoff-snapshot-v1\0{key}\0{}\0{}\0{}\0{}\0{}\0{}\0{owner_generation}\0{:?}",
+            "ted-handoff-snapshot-v1\0{key}\0{}\0{}\0{}\0{}\0{}\0{}\0{owner_generation}\0{}\0{branch}\0{:?}",
             source.id,
             source.external_id,
             source
@@ -163,6 +231,7 @@ pub fn compute(
             head.as_deref().unwrap_or(""),
             dirty_fingerprint.as_deref().unwrap_or(""),
             checkpoint_hash,
+            toplevel.as_deref().unwrap_or(""),
             ownership,
         ))
     });
@@ -184,4 +253,19 @@ pub fn compute(
             ownership,
         },
     }
+}
+
+/// Final approval token: the source snapshot plus the exact reviewed payload (context
+/// text, repo, branch) and the target intent. A token for one context never authorizes another.
+pub fn approval_token(
+    snapshot_hash: &str,
+    context: &str,
+    repo: &str,
+    branch: &str,
+    target: &str,
+) -> String {
+    hex(format!(
+        "ted-handoff-approval-v1\0{snapshot_hash}\0{}\0{repo}\0{branch}\0{target}",
+        hex(context)
+    ))
 }

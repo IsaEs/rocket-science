@@ -593,6 +593,10 @@ pub struct Liveness {
     /// Exactly one evidence file (ended or not) claims this pid, directory complete.
     #[serde(skip)]
     pub sole_claim: bool,
+    /// Another live (or ended-but-live) managed claim shares this recorded worktree, or the
+    /// directory could not be fully verified. Never serialized; blocks handoff.
+    #[serde(skip)]
+    pub cwd_contested: bool,
 }
 
 impl Liveness {
@@ -604,6 +608,7 @@ impl Liveness {
             evidence: None,
             exit_verified: false,
             sole_claim: false,
+            cwd_contested: false,
         }
     }
     fn unknown(reason: &'static str) -> Self {
@@ -662,8 +667,17 @@ fn assess_one(store: &Store, index: &Index, observed: &str, claim: &Claim) -> Li
         && !index.has_bad
         && index.pids.get(&evidence.pid).copied() == Some(1)
         && !index.ended_live_trees.contains_key(&evidence.cwd);
+    let self_live = matches!(&probed, Some(Probe::Present(t)) if *t == evidence.process_token);
+    let live_in_cwd = index.trees.get(&evidence.cwd).copied().unwrap_or(0)
+        + index
+            .ended_live_trees
+            .get(&evidence.cwd)
+            .copied()
+            .unwrap_or(0);
+    let contested = !index.complete || index.has_bad || live_in_cwd > usize::from(self_live);
     if evidence.ended_at.is_some() {
         let mut l = with(Liveness::recorded("ended_by_ted"));
+        l.cwd_contested = contested;
         l.sole_claim = sole;
         l.exit_verified = sole && matches!(probed, Some(Probe::Absent));
         return l;
@@ -704,6 +718,7 @@ fn assess_one(store: &Store, index: &Index, observed: &str, claim: &Claim) -> Li
         result.observed_at = Some(observed.to_string());
     }
     result.evidence = Some(view);
+    result.cwd_contested = contested;
     result.sole_claim = sole;
     result.exit_verified = sole && matches!(probed, Probe::Absent);
     result
@@ -714,6 +729,25 @@ impl Liveness {
         self.state = LiveState::Live;
         self
     }
+}
+
+/// True when another live managed claim (or an ended-but-live one) shares `cwd`, or the
+/// evidence directory could not be fully verified. `own_native` is this session's UUID,
+/// so its own live claim does not count. Independent of whether the session has evidence.
+pub fn worktree_contested(state_dir: &Path, cwd: &str, own_native: Option<&str>) -> bool {
+    let index = Index::build(&open(state_dir));
+    if !index.complete || index.has_bad {
+        return true;
+    }
+    let count = index.trees.get(cwd).copied().unwrap_or(0)
+        + index.ended_live_trees.get(cwd).copied().unwrap_or(0);
+    let own = own_native
+        .and_then(|n| index.snaps.get(&n.to_ascii_lowercase()))
+        .is_some_and(|snap| match snap {
+            Snap::Good(e, Some(Probe::Present(t))) => e.cwd == cwd && *t == e.process_token,
+            _ => false,
+        });
+    count > usize::from(own)
 }
 
 pub fn assess(state_dir: &Path, claims: &[Claim]) -> Vec<Liveness> {

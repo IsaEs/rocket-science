@@ -292,16 +292,16 @@ fn workspace_tools() -> Vec<Value> {
     );
     tool(
         "handoff_preview",
-        "Preview suggested handoff context from local work metadata only; review/edit before copying to Claude. Never fetch provider transcripts or start Claude.",
-        json!({"key":strg(),"source_id":strg()}),
+        "Preview suggested handoff context from local work metadata only; review/edit before copying to Claude. Pass the final reviewed context to get approval.token bound to that exact text, repo, branch, target and source snapshot. Never fetch provider transcripts or start Claude.",
+        json!({"key":strg(),"source_id":strg(),"context":strg()}),
         &["key", "source_id"],
         true,
     );
     tool(
         "handoff_create",
-        "After explicit user review and approval of one exact preview, save handoff context and a separate fresh Claude UUID in the Copilot working directory. snapshot must be the preview's snapshot.hash; it is re-verified under the store lock and any change (HEAD, dirty bytes, checkpoint, owner generation, source evidence) writes nothing. confirmed is the caller's declaration, not proof of human approval. A verified-live source is refused. Does not launch an agent or transmit context; use TED desktop terminal or local command. Keep secrets out of summary.",
-        json!({"key":strg(),"source_id":strg(),"context":strg(),"confirmed":flag(),"snapshot":strg()}),
-        &["key", "source_id", "context", "confirmed", "snapshot"],
+        "After explicit user review and approval of one exact preview, save handoff context and a separate fresh Claude UUID in the Copilot working directory. approval must be the approval.token from a preview of this exact context; it is re-verified under the store lock and any change (text, repo/branch, HEAD, staged or dirty bytes, checkpoint, owner generation, source evidence) writes nothing. confirmed is the caller's declaration, not proof of human approval. A verified-live source or a worktree shared with another live managed claim is refused. Does not launch an agent or transmit context; use TED desktop terminal or local command. Keep secrets out of summary.",
+        json!({"key":strg(),"source_id":strg(),"context":strg(),"confirmed":flag(),"approval":strg()}),
+        &["key", "source_id", "context", "confirmed", "approval"],
         false,
     );
     tool(
@@ -1016,25 +1016,30 @@ mod tests {
         .await;
         assert_eq!(preview["isError"], false);
         assert_eq!(payload(&preview)["source_external_id"], "opaque-id");
-        let snapshot = payload(&preview)["snapshot"]["hash"]
+        let reviewed = invoke(
+            "ted_workspace_handoff_preview",
+            json!({"key":key,"source_id":source,"context":"fixture summary"}),
+        )
+        .await;
+        let snapshot = payload(&reviewed)["approval"]["token"]
             .as_str()
             .unwrap()
             .to_string();
         let denied = invoke(
             "ted_workspace_handoff_create",
-            json!({"key":key,"source_id":source,"context":"fixture summary","confirmed":false,"snapshot":snapshot}),
+            json!({"key":key,"source_id":source,"context":"fixture summary","confirmed":false,"approval":snapshot}),
         )
         .await;
         assert_eq!(denied["isError"], true);
         let stale = invoke(
             "ted_workspace_handoff_create",
-            json!({"key":key,"source_id":source,"context":"fixture summary","confirmed":true,"snapshot":"0"}),
+            json!({"key":key,"source_id":source,"context":"fixture summary","confirmed":true,"approval":"0"}),
         )
         .await;
         assert_eq!(stale["isError"], true);
         let created = invoke(
             "ted_workspace_handoff_create",
-            json!({"key":key,"source_id":source,"context":"fixture summary","confirmed":true,"snapshot":snapshot}),
+            json!({"key":key,"source_id":source,"context":"fixture summary","confirmed":true,"approval":snapshot}),
         )
         .await;
         assert_eq!(created["isError"], false);
@@ -1110,7 +1115,7 @@ mod tests {
         assert!(
             decode_workspace(
                 "ted_workspace_handoff_create",
-                json!({"key":"DEMO-1","source_id":"s1","context":"summary","confirmed":true,"snapshot":"x"})
+                json!({"key":"DEMO-1","source_id":"s1","context":"summary","confirmed":true,"approval":"x"})
             )
             .is_ok()
         );

@@ -2758,16 +2758,40 @@ function copilotHandoffForm(key, s, reload) {
             const summary = h("textarea", { rows: 9, maxLength: 20000, ariaLabel: "Claude aktarım metni" });
             summary.value = draft.suggested_context;
             const reviewed = h("input", { type: "checkbox" });
-            const snap = draft.snapshot || { hash: null, unknown_reason: "yok", worktree_head: null, dirty_files: 0, owner_generation: 0, source: { ownership: { control: "uncontrolled", handoff_basis: "no_evidence" } } }, snapshotHash = snap.hash;
-            const live = snap.source.ownership.handoff_basis === "live_owner";
+            const state = h("p", { class: "muted small", role: "status" });
+            let token = null, blocked = true;
+            const describe = (d) => {
+                const snap = d.snapshot, basis = snap?.source.ownership.handoff_basis;
+                blocked = !snap?.hash || basis === "live_owner" || basis === "contested";
+                state.textContent = !snap?.hash ? "Anlık görüntü doğrulanamadı (" + (snap?.unknown_reason || "bilinmiyor") + "); onay verilemez." :
+                    "Onay bu duruma ve bu metne bağlı: HEAD " + (snap.worktree_head || "").slice(0, 12) + ", " + snap.dirty_files + " değişen dosya. Kaynak: " + (basis === "live_owner" ? "doğrulanmış canlı, devir yapılamaz" : basis === "contested" ? "aynı dizinde başka yönetilen oturum var, ayrı worktree kullanın" : basis === "released_evidence" ? "çıkış kanıtı var" : "çıkış kanıtı yok, harici yazıcı dışlanamaz") + ". Bir şey değişirse yeni onay gerekir.";
+            };
+            describe(draft);
             const save = h("button", { type: "button", class: "primary", textContent: "Yeni Claude kaydı oluştur", disabled: true });
-            const check = () => { save.disabled = !snapshotHash || live || !reviewed.checked || !summary.value.trim() || new TextEncoder().encode(summary.value).length > 20000; };
-            reviewed.addEventListener("change", check);
-            summary.addEventListener("input", () => { reviewed.checked = false; check(); });
+            const check = () => { save.disabled = blocked || !token || !reviewed.checked || !summary.value.trim() || new TextEncoder().encode(summary.value).length > 20000; };
+            // The approval token is fetched when the person ticks the box, for exactly the shown text and state.
+            reviewed.addEventListener("change", async () => {
+                token = null;
+                if (reviewed.checked) {
+                    try {
+                        const d = await workspaceRequest({ action: "handoff_preview", key, source_id: s.id, context: summary.value });
+                        describe(d);
+                        token = d.approval?.token || null;
+                        if (!token)
+                            reviewed.checked = false;
+                    }
+                    catch (e) {
+                        reviewed.checked = false;
+                        showError(msg, e);
+                    }
+                }
+                check();
+            });
+            summary.addEventListener("input", () => { reviewed.checked = false; token = null; check(); });
             save.addEventListener("click", async () => {
                 save.disabled = true;
                 try {
-                    await workspaceRequest({ action: "handoff_create", key, source_id: s.id, context: summary.value, confirmed: reviewed.checked, snapshot: snapshotHash });
+                    await workspaceRequest({ action: "handoff_create", key, source_id: s.id, context: summary.value, confirmed: reviewed.checked, approval: token });
                     reload();
                 }
                 catch (e) {
@@ -2775,7 +2799,7 @@ function copilotHandoffForm(key, s, reload) {
                     check();
                 }
             });
-            body.replaceChildren(h("p", { class: "muted small session-path", textContent: "Çalışma dizini: " + draft.cwd }), h("p", { class: "muted small", textContent: "Copilot ile Claude farklı oturumlardır. Yerel kayıt önerisini düzenle, istersen Copilot’un özetini buraya yapıştır. Gizli bilgileri çıkar. TED bu metni hiçbir servise otomatik göndermez." }), h("p", { class: "muted small", textContent: snapshotHash ? "Onay bu anlık görüntüye bağlı: HEAD " + (snap.worktree_head || "").slice(0, 12) + ", " + snap.dirty_files + " değişen dosya. Kaynak: " + (live ? "doğrulanmış canlı, devir yapılamaz" : snap.source.ownership.handoff_basis === "released_evidence" ? "çıkış kanıtı var" : "çıkış kanıtı yok, harici yazıcı dışlanamaz") + ". Bir şey değişirse yeni önizleme gerekir." : "Anlık görüntü doğrulanamadı (" + (snap.unknown_reason || "bilinmiyor") + "); onay verilemez." }), summary, h("label", { class: "handoff-check" }, reviewed, h("span", { textContent: "Metni ve dizini gözden geçirdim; yeni bir Claude UUID’si oluşturulsun." })), save);
+            body.replaceChildren(h("p", { class: "muted small session-path", textContent: "Çalışma dizini: " + draft.cwd }), h("p", { class: "muted small", textContent: "Copilot ile Claude farklı oturumlardır. Yerel kayıt önerisini düzenle, istersen Copilot’un özetini buraya yapıştır. Gizli bilgileri çıkar. TED bu metni hiçbir servise otomatik göndermez." }), state, summary, h("label", { class: "handoff-check" }, reviewed, h("span", { textContent: "Metni ve dizini gözden geçirdim; yeni bir Claude UUID’si oluşturulsun." })), save);
         }
         catch (e) {
             showError(msg, e);

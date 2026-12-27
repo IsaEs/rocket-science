@@ -47,9 +47,9 @@ const fs = require("node:fs"), path = require("node:path");
         case "handoff_preview": {
           const source=sessions.find(s=>s.id===req.source_id);assert.equal(source.agent,"Copilot");
           if(source===copilot)handoffRequests.push(req.action);
-          return respond({source_id:source.id,source_external_id:source.external_id,cwd:source.cwd,suggested_context:source.note,snapshot:{hash:"a".repeat(64),unknown_reason:null,worktree_head:"b".repeat(40),dirty_files:0,owner_generation:0,source:{ownership:{control:"uncontrolled",handoff_basis:"no_evidence"}}},existing_claude_id:source===copilot&&sessions.includes(linked)?linked.id:null});
+          return respond({source_id:source.id,source_external_id:source.external_id,cwd:source.cwd,suggested_context:source.note,approval:req.context?{token:"t".repeat(64)}:null,snapshot:{hash:"a".repeat(64),unknown_reason:null,worktree_head:"b".repeat(40),dirty_files:0,owner_generation:0,source:{ownership:{control:"uncontrolled",handoff_basis:"no_evidence"}}},existing_claude_id:source===copilot&&sessions.includes(linked)?linked.id:null});
         }
-        case "handoff_create":assert.equal(req.source_id,copilot.id);assert.equal(req.confirmed,true);assert.equal(req.snapshot,"a".repeat(64));assert.equal(req.context,"Reviewed synthetic context – no credentials");handoffRequests.push(req.action);linked.handoff={source_provider:"copilot",source_record_id:copilot.id,source_external_id:copilot.external_id,context:req.context,launched:false};sessions.push(linked);return respond({id:linked.id});
+        case "handoff_create":assert.equal(req.source_id,copilot.id);assert.equal(req.confirmed,true);assert.equal(req.approval,"t".repeat(64));assert.equal(req.context,"Reviewed synthetic context – no credentials");handoffRequests.push(req.action);linked.handoff={source_provider:"copilot",source_record_id:copilot.id,source_external_id:copilot.external_id,context:req.context,launched:false};sessions.push(linked);return respond({id:linked.id});
         case "session_attach":assert.equal(req.external_id,uuid);assert.equal(req.cwd,"C:/fixture/repo");return respond({id:"s7"});
         case "session_end":row.ended_at="2026-12-22T15:00:00+03:00";return respond({sessions:[row]});
         default:return respond({error:"unsupported fixture"},400);
@@ -110,17 +110,20 @@ const fs = require("node:fs"), path = require("node:path");
   const create=sourceCard.getByRole("button",{name:"Yeni Claude kaydı oluştur"});
   assert.equal(await create.isDisabled(),true);
   await sourceCard.getByRole("checkbox").check();
+  // The approval token is fetched asynchronously when the box is ticked.
+  for(let i=0;i<50&&await create.isDisabled();i++)await page.waitForTimeout(100);
   assert.equal(await create.isEnabled(),true);
   await summary.fill("Reviewed synthetic context – no credentials");
   assert.equal(await create.isDisabled(),true,"editing invalidates earlier review approval");
   await sourceCard.getByRole("checkbox").check();
+  for(let i=0;i<50&&await create.isDisabled();i++)await page.waitForTimeout(100);
   await create.click();
   const linkedCard=page.locator(".session-card").filter({hasText:"Claude · s9"});
   await linkedCard.waitFor();
   assert.equal(await linkedCard.getByRole("textbox",{name:"Onaylanan aktarım metni"}).inputValue(),linked.handoff.context);
   await linkedCard.getByRole("button",{name:"Claude’da aç",exact:true}).click();
   await linkedCard.getByText("claude --session-id "+claudeHandoffUuid,{exact:true}).waitFor();
-  assert.deepEqual(handoffRequests,["handoff_preview","handoff_create"]);
+  assert.deepEqual(handoffRequests,["handoff_preview","handoff_preview","handoff_preview","handoff_create"]);
   assert.equal(await sourceCard.count(),1,"source is preserved");
   const legacyCard=page.locator(".session-card").filter({has:page.getByText("Copilot · s6",{exact:true})});
   await legacyCard.getByText("Claude’a aktar",{exact:true}).click();
