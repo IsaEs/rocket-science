@@ -239,19 +239,7 @@ async fn pod_events_with_limits(
     let items = pods["items"]
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("OpenShift pod listesi geçersiz"))?;
-    let mut partial_reasons = BTreeSet::new();
-    if pods["metadata"]["continue"]
-        .as_str()
-        .is_some_and(|v| !v.is_empty())
-        || pods["metadata"]["remainingItemCount"]
-            .as_u64()
-            .is_some_and(|v| v > 0)
-    {
-        partial_reasons.insert("pod_list_partial");
-    }
-    if pods["_radar_cache"]["status"] == "stale" {
-        partial_reasons.insert("pod_list_stale");
-    }
+    let mut partial_reasons = inventory_partial_reasons(&pods);
     let filter = opts.pod_filter.as_deref().map(str::to_ascii_lowercase);
     let mut names = BTreeSet::new();
     for pod in items {
@@ -263,13 +251,7 @@ async fn pod_events_with_limits(
                 continue;
             }
         }
-        let Some(name) = pod["metadata"]["name"].as_str().filter(|name| {
-            !name.is_empty()
-                && name.len() <= 253
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
-        }) else {
+        let Some(name) = valid_pod_name(pod) else {
             partial_reasons.insert("pod_list_entry_invalid");
             continue;
         };
@@ -291,109 +273,63 @@ async fn pod_events_with_limits(
     // Stable order for selected pods and deterministic budget allocation,
     // independently of HTTP completion order.
     let names: Vec<_> = names.into_iter().take(MAX_PODS).collect();
-    let mut attempted = 0;
     let mut succeeded = 0;
     let mut event_bytes = 0;
     let mut events = Vec::new();
     let mut failed = Vec::new();
     let mut matched_pods = Vec::new();
 
-    // Only four tasks/results exist per batch. A slow early pod cannot cause
-    // an unbounded reorder buffer. JoinSet aborts unfinished tasks on drop.
-    for batch in names.chunks(MAX_CONCURRENT_PODS) {
-        if Instant::now() >= deadline {
-            break;
-        }
-        let mut tasks = JoinSet::new();
-        let mut task_indexes = HashMap::new();
-        for (index, name) in batch.iter().cloned().enumerate() {
-            let http = http.clone();
-            let cfg = cfg.clone();
-            let namespace = namespace.clone();
-            let id = id.to_string();
-            let tail = opts.tail;
-            let request_deadline = deadline.min(Instant::now() + limits.request);
-            let handle = tasks.spawn(async move {
-                let result = timeout_at(request_deadline, async {
-                    let client = OpenShiftClient::new(&http, &cfg)?;
-                    client
-                        .pod_logs_timestamped(&name, Some(&namespace), tail)
-                        .await
-                })
-                .await;
-                match result {
-                    Ok(Ok(text)) => matching_events(&name, &text, &id, Some(request_deadline)),
-                    Ok(Err(err)) => Err(PodFailure::new(
-                        if err.downcast_ref::<BoundedBodyError>().is_some() {
-                            "pod_log_limit"
-                        } else {
-                            "pod_read_error"
-                        },
-                        err.to_string(),
-                    )),
-                    Err(_) => Err(PodFailure::new(
-                        "pod_timeout",
-                        "Pod log isteği zaman sınırını aştı",
-                    )),
-                }
-            });
-            task_indexes.insert(handle.id(), index);
-            attempted += 1;
-        }
-        let mut completed = BTreeMap::<usize, PodScanResult>::new();
-        while let Some(joined) = tasks.join_next_with_id().await {
-            match joined {
-                Ok((task_id, result)) => {
-                    if let Some(index) = task_indexes.remove(&task_id) {
-                        completed.insert(index, result);
-                    }
-                }
-                Err(err) => {
-                    if let Some(index) = task_indexes.remove(&err.id()) {
-                        completed.insert(
-                            index,
-                            Err(PodFailure::new(
-                                "pod_task_failed",
-                                "Pod log görevi tamamlanamadı",
-                            )),
-                        );
-                    }
-                }
+    // Refill each freed slot immediately. The indexed reorder buffer is
+    // bounded by MAX_PODS * MAX_EVENT_BYTES_PER_POD (rather than by time
+    // or response size); aggregate admission is still in pod-name order.
+    let (attempted_count, mut completed) = scan_pod_results(
+        http,
+        &cfg,
+        &namespace,
+        &names,
+        opts.tail,
+        (deadline, limits.request),
+        {
+            let id = id.to_owned();
+            move |pod, text, request_deadline| {
+                matching_events(pod, text, &id, Some(request_deadline))
             }
-        }
-        for (index, pod) in batch.iter().enumerate() {
-            let result = completed.remove(&index).unwrap_or_else(|| {
+        },
+    )
+    .await;
+    let attempted = attempted_count;
+    for (index, pod) in names.iter().take(attempted).enumerate() {
+        let result = completed.remove(&index).unwrap_or_else(|| {
+            Err(PodFailure::new(
+                "pod_task_failed",
+                "Pod log sonucu alınamadı",
+            ))
+        });
+        let result = result.and_then(|matched| {
+            if matched.events.len() > MAX_POD_MATCHES.saturating_sub(events.len())
+                || matched.encoded_bytes > MAX_POD_EVENT_BYTES.saturating_sub(event_bytes)
+            {
+                // Never present a truncated pod as a successful scan.
                 Err(PodFailure::new(
-                    "pod_task_failed",
-                    "Pod log sonucu alınamadı",
+                    "trace_match_limit",
+                    "Trace pod eşleşmeleri toplam sınırı aştı; pod filtresini daraltın",
                 ))
-            });
-            let result = result.and_then(|matched| {
-                if matched.events.len() > MAX_POD_MATCHES.saturating_sub(events.len())
-                    || matched.encoded_bytes > MAX_POD_EVENT_BYTES.saturating_sub(event_bytes)
-                {
-                    // Never present a truncated pod as a successful scan.
-                    Err(PodFailure::new(
-                        "trace_match_limit",
-                        "Trace pod eşleşmeleri toplam sınırı aştı; pod filtresini daraltın",
-                    ))
-                } else {
-                    Ok(matched)
+            } else {
+                Ok(matched)
+            }
+        });
+        match result {
+            Ok(matched) => {
+                succeeded += 1;
+                if !matched.events.is_empty() {
+                    matched_pods.push(pod.clone());
                 }
-            });
-            match result {
-                Ok(matched) => {
-                    succeeded += 1;
-                    if !matched.events.is_empty() {
-                        matched_pods.push(pod.clone());
-                    }
-                    event_bytes += matched.encoded_bytes;
-                    events.extend(matched.events);
-                }
-                Err(failure) => {
-                    partial_reasons.insert(failure.reason);
-                    failed.push(json!({"pod": pod, "error": failure.message, "reason": failure.reason, "attempted": true}));
-                }
+                event_bytes += matched.encoded_bytes;
+                events.extend(matched.events);
+            }
+            Err(failure) => {
+                partial_reasons.insert(failure.reason);
+                failed.push(json!({"pod": pod, "error": failure.message, "reason": failure.reason, "attempted": true}));
             }
         }
     }
@@ -421,6 +357,277 @@ async fn pod_events_with_limits(
         }),
         events,
     ))
+}
+
+fn inventory_partial_reasons(pods: &Value) -> BTreeSet<&'static str> {
+    let mut partial_reasons = BTreeSet::new();
+    if pods["metadata"]["continue"]
+        .as_str()
+        .is_some_and(|v| !v.is_empty())
+        || pods["metadata"]["remainingItemCount"]
+            .as_u64()
+            .is_some_and(|v| v > 0)
+    {
+        partial_reasons.insert("pod_list_partial");
+    }
+    if pods["_radar_cache"]["status"] == "stale" {
+        partial_reasons.insert("pod_list_stale");
+    }
+    partial_reasons
+}
+
+fn valid_pod_name(pod: &Value) -> Option<&str> {
+    pod["metadata"]["name"].as_str().filter(|name| {
+        !name.is_empty()
+            && name.len() <= 253
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    })
+}
+
+/// Shared streaming fan-out for bounded pod consumers. Each consumer must
+/// bound its own result size because completed results wait for ordered admission.
+type IndexedPodResults<T> = (usize, BTreeMap<usize, std::result::Result<T, PodFailure>>);
+
+async fn scan_pod_results<T: Send + 'static>(
+    http: &RadarHttp,
+    cfg: &ServiceEndpoint,
+    namespace: &str,
+    names: &[String],
+    tail: u32,
+    deadlines: (Instant, Duration),
+    consume: impl Fn(&str, &str, Instant) -> std::result::Result<T, PodFailure> + Clone + Send + 'static,
+) -> IndexedPodResults<T> {
+    let (deadline, request_budget) = deadlines;
+    let mut attempted = 0;
+    let mut tasks = JoinSet::new();
+    let mut task_indexes = HashMap::new();
+    let mut completed = BTreeMap::new();
+    loop {
+        while tasks.len() < MAX_CONCURRENT_PODS
+            && attempted < names.len()
+            && Instant::now() < deadline
+        {
+            let index = attempted;
+            let name = names[index].clone();
+            let http = http.clone();
+            let cfg = cfg.clone();
+            let namespace = namespace.to_owned();
+            let consume = consume.clone();
+            let request_deadline = deadline.min(Instant::now() + request_budget);
+            let handle = tasks.spawn(async move {
+                let result = timeout_at(request_deadline, async {
+                    let client = OpenShiftClient::new(&http, &cfg)?;
+                    client
+                        .pod_logs_timestamped(&name, Some(&namespace), tail)
+                        .await
+                })
+                .await;
+                match result {
+                    Ok(Ok(text)) => consume(&name, &text, request_deadline),
+                    Ok(Err(err)) => Err(PodFailure::new(
+                        if err.downcast_ref::<BoundedBodyError>().is_some() {
+                            "pod_log_limit"
+                        } else {
+                            "pod_read_error"
+                        },
+                        err.to_string(),
+                    )),
+                    Err(_) => Err(PodFailure::new(
+                        "pod_timeout",
+                        "Pod log isteği zaman sınırını aştı",
+                    )),
+                }
+            });
+            task_indexes.insert(handle.id(), index);
+            attempted += 1;
+        }
+        let Some(joined) = tasks.join_next_with_id().await else {
+            break;
+        };
+        match joined {
+            Ok((task_id, result)) => {
+                if let Some(index) = task_indexes.remove(&task_id) {
+                    completed.insert(index, result);
+                }
+            }
+            Err(err) => {
+                if let Some(index) = task_indexes.remove(&err.id()) {
+                    completed.insert(
+                        index,
+                        Err(PodFailure::new(
+                            "pod_task_failed",
+                            "Pod log görevi tamamlanamadı",
+                        )),
+                    );
+                }
+            }
+        }
+    }
+    (attempted, completed)
+}
+
+/// Existing exceptions command scans all prefix-matching pods (including
+/// non-Running pods). Keep that selection and group semantics while bounding
+/// inventory, log fetches, retained exception lines and deadline.
+pub async fn pod_exceptions(
+    http: &RadarHttp,
+    cfg: &ServiceEndpoint,
+    namespace: Option<&str>,
+    services: &[String],
+    tail: u32,
+    grep: Option<&str>,
+) -> Result<(Value, crate::exceptions::Grouper)> {
+    let deadline = Instant::now() + POD_LIMITS.scan;
+    let client = OpenShiftClient::new(http, cfg)?;
+    let namespace = client.resolve_namespace(namespace).to_owned();
+    let pods = timeout_at(deadline, client.list_pods_for_trace(&namespace))
+        .await
+        .map_err(|_| anyhow::anyhow!("OpenShift pod listesi zaman sınırını aştı"))??;
+    let items = pods["items"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("OpenShift pod listesi geçersiz"))?;
+    let mut partial = inventory_partial_reasons(&pods);
+    let mut selected = BTreeMap::<String, String>::new();
+    for pod in items {
+        let Some(name) = valid_pod_name(pod) else {
+            partial.insert("pod_list_entry_invalid");
+            continue;
+        };
+        let Some(svc) = services.iter().find(|s| name.starts_with(s.as_str())) else {
+            continue;
+        };
+        if selected.insert(name.to_owned(), svc.clone()).is_some() {
+            partial.insert("duplicate_pod_name");
+        }
+    }
+    let candidate_count = selected.len();
+    let truncated = candidate_count > MAX_PODS;
+    if truncated {
+        partial.insert("pod_limit");
+    }
+    let names: Vec<_> = selected.keys().take(MAX_PODS).cloned().collect();
+    let grep_owned = grep.map(str::to_lowercase).filter(|g| !g.trim().is_empty());
+    let service_names = std::sync::Arc::new(
+        selected
+            .into_iter()
+            .take(MAX_PODS)
+            .collect::<BTreeMap<_, _>>(),
+    );
+    let (attempted, mut completed) = scan_pod_results(
+        http,
+        cfg,
+        &namespace,
+        &names,
+        tail,
+        (deadline, POD_LIMITS.request),
+        move |pod, text, deadline| {
+            exception_groups(&service_names[pod], text, grep_owned.as_deref(), deadline)
+        },
+    )
+    .await;
+    let mut grouper = crate::exceptions::Grouper::new(grep);
+    let mut succeeded = 0;
+    let mut accepted_lines = 0;
+    let mut accepted_bytes = 0;
+    let mut failed = Vec::new();
+    for (index, pod) in names.iter().enumerate() {
+        let attempted_pod = index < attempted;
+        let result = if attempted_pod {
+            completed.remove(&index).unwrap_or_else(|| {
+                Err(PodFailure::new(
+                    "pod_task_failed",
+                    "Pod log sonucu alınamadı",
+                ))
+            })
+        } else {
+            Err(PodFailure::new(
+                "trace_deadline",
+                "Pod tarama zaman bütçesi doldu; istek gönderilmedi",
+            ))
+        };
+        let result = result.and_then(|(groups, lines, bytes)| {
+            if lines > MAX_POD_MATCHES.saturating_sub(accepted_lines)
+                || bytes > MAX_POD_EVENT_BYTES.saturating_sub(accepted_bytes)
+            {
+                return Err(PodFailure::new(
+                    "exception_match_limit",
+                    "Exception kayıtları toplam sınırı aştı; pod filtresini daraltın",
+                ));
+            }
+            Ok((groups, lines, bytes))
+        });
+        match result {
+            Ok((groups, lines, bytes)) => {
+                succeeded += 1;
+                accepted_lines += lines;
+                accepted_bytes += bytes;
+                grouper.merge_from(groups);
+            }
+            Err(failure) => {
+                partial.insert(failure.reason);
+                failed.push(json!({"pod":pod, "error":failure.message, "reason":failure.reason, "attempted":attempted_pod}));
+            }
+        }
+    }
+    Ok((
+        json!({
+            "namespace":namespace, "pods_scanned":attempted, "pods_attempted":attempted,
+            "pods_selected":names.len(), "pods_succeeded":succeeded, "pods_unattempted":names.len()-attempted,
+            "pods_candidates":candidate_count, "truncated":truncated, "complete":partial.is_empty(),
+            "partial_reasons":partial, "failed_pods":failed,
+        }),
+        grouper,
+    ))
+}
+
+/// Group only complete matching exception lines, capped before admitting.
+fn exception_groups(
+    source: &str,
+    text: &str,
+    grep: Option<&str>,
+    deadline: Instant,
+) -> std::result::Result<(crate::exceptions::Grouper, usize, usize), PodFailure> {
+    let mut groups = crate::exceptions::Grouper::new(None);
+    let mut lines = 0;
+    let mut bytes: usize = 0;
+    for line in text.lines() {
+        if Instant::now() >= deadline {
+            return Err(PodFailure::new(
+                "pod_timeout",
+                "Pod log eşleşme süresi sınırı aşıldı",
+            ));
+        }
+        let (ts, rest) = match line.split_once(' ') {
+            Some((t, r)) if t.len() >= 20 && t.as_bytes()[4] == b'-' && t.contains('T') => {
+                (Some(t), r)
+            }
+            _ => (None, line),
+        };
+        if grep.is_some_and(|g| !rest.to_lowercase().contains(g)) {
+            continue;
+        }
+        let Some((class, msg)) = crate::exceptions::find_exception(rest) else {
+            continue;
+        };
+        bytes = bytes.saturating_add(line.len());
+        if lines >= MAX_MATCHES_PER_POD || bytes > MAX_EVENT_BYTES_PER_POD {
+            return Err(PodFailure::new(
+                "pod_match_limit",
+                "Pod exception kayıtları sınırı aştı; tail değerini azaltın",
+            ));
+        }
+        groups.add_parsed(source, ts, class, msg);
+        lines += 1;
+    }
+    if Instant::now() >= deadline {
+        return Err(PodFailure::new(
+            "pod_timeout",
+            "Pod log eşleşme süresi sınırı aşıldı",
+        ));
+    }
+    Ok((groups, lines, bytes))
 }
 
 /// `timestamps=true` ile gelen satırlardan id'yi içerenleri ayırır.
@@ -713,6 +920,94 @@ mod tests {
         assert!(!summary.to_string().contains("private-error-fixture"));
         server.abort();
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn a_slow_first_pod_does_not_block_refill_before_total_deadline() {
+        // The old batch barrier waits for pod-00 until the total deadline;
+        // now the other slots visit every remaining fast pod before that.
+        let names = std::iter::once("pod-00-late".to_owned())
+            .chain((1..10).map(|i| format!("pod-{i:02}-fast")))
+            .collect();
+        let (url, peak, calls, server) = trace_fixture(names).await;
+        let (summary, events) = pod_events_with_limits(
+            &fixture_http(),
+            fixture_cfg(&url),
+            "id-42",
+            &fixture_options(),
+            PodScanLimits {
+                scan: Duration::from_millis(900),
+                request: Duration::from_secs(2),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(summary["pods_attempted"], 10);
+        assert_eq!(summary["pods_succeeded"], 9);
+        assert_eq!(summary["pods_unattempted"], 0);
+        assert_eq!(summary["failed_pods"][0]["reason"], "pod_timeout");
+        assert_eq!(
+            events
+                .iter()
+                .map(|e| e["source"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            (1..10)
+                .map(|i| format!("pod-{i:02}-fast"))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(calls.lock().unwrap().len(), 10);
+        assert!(peak.load(Ordering::SeqCst) <= MAX_CONCURRENT_PODS);
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[test]
+    fn exception_groups_match_legacy_and_reject_whole_oversize_pod() {
+        let log = "2026-12-15T07:00:01.000Z java.lang.IllegalStateException: güzel 42\n2026-12-15T07:00:02.000Z java.lang.IllegalStateException: güzel 43\nother line";
+        let mut legacy = crate::exceptions::Grouper::new(Some("GÜZEL"));
+        legacy.add_log_text("service", log);
+        let (group, lines, _) = exception_groups(
+            "service",
+            log,
+            Some("güzel"),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(lines, 2);
+        assert_eq!(group.to_json(20), legacy.to_json(20));
+        let (g1, _, _) = exception_groups("a", log, None, Instant::now() + Duration::from_secs(1))
+            .ok()
+            .unwrap();
+        let (g2, _, _) = exception_groups("b", log, None, Instant::now() + Duration::from_secs(1))
+            .ok()
+            .unwrap();
+        let mut sequential = crate::exceptions::Grouper::new(None);
+        sequential.add_log_text("a", log);
+        sequential.add_log_text("b", log);
+        let mut combined = g1;
+        combined.merge_from(g2);
+        assert_eq!(combined.to_json(20), sequential.to_json(20));
+        let large = "IllegalStateException: a\n".repeat(MAX_MATCHES_PER_POD + 1);
+        assert_eq!(
+            exception_groups(
+                "service",
+                &large,
+                None,
+                Instant::now() + Duration::from_secs(5)
+            )
+            .err()
+            .unwrap()
+            .reason,
+            "pod_match_limit"
+        );
+        assert_eq!(
+            exception_groups("service", log, None, Instant::now())
+                .err()
+                .unwrap()
+                .reason,
+            "pod_timeout"
+        );
     }
 
     #[tokio::test]
