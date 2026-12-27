@@ -23,6 +23,8 @@ pub const DEFAULT_LIMIT: usize = 30;
 pub const MAX_LIMIT: usize = 100;
 const MAX_WORK_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_HISTORY_BYTES: u64 = 256 * 1024;
+// A single immediate second observation, never an unbounded retry loop.
+const MAX_READ_ATTEMPTS: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -353,7 +355,11 @@ fn regular(dir: &Dir, name: &str) -> Result<(File, Metadata), SourceState> {
         .open_with(name, &opts)
         .map_err(|_| SourceState::Unavailable)?;
     let meta = file.metadata().map_err(|_| SourceState::Unavailable)?;
-    if !meta.is_file() || meta.nlink() != 1 || !same(&before, &meta) {
+    if !meta.is_file() || meta.nlink() > 1 || before.modified().is_err() || meta.modified().is_err()
+    {
+        return Err(SourceState::Unavailable);
+    }
+    if meta.nlink() == 0 || !same(&before, &meta) {
         return Err(SourceState::Changed);
     }
     Ok((file, meta))
@@ -367,21 +373,57 @@ fn same(a: &Metadata, b: &Metadata) -> bool {
             .zip(b.modified().ok())
             .is_some_and(|(a, b)| a == b)
 }
-fn stable(dir: &Dir, name: &str, before: &Metadata, file: &File) -> bool {
-    file.metadata()
-        .ok()
-        .zip(dir.symlink_metadata(name).ok())
-        .is_some_and(|(a, b)| {
-            a.nlink() == 1
-                && b.nlink() == 1
-                && b.is_file()
-                && !b.file_type().is_symlink()
-                && same(before, &a)
-                && same(before, &b)
-        })
+/// Distinguish true concurrent changes from unsafe paths. Only a changed
+/// observation is retryable; linked/unreadable objects never are.
+fn stability(dir: &Dir, name: &str, before: &Metadata, file: &File) -> SourceState {
+    let Ok(actual) = file.metadata() else {
+        return SourceState::Unavailable;
+    };
+    let current = match dir.symlink_metadata(name) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return SourceState::Changed,
+        Err(_) => return SourceState::Unavailable,
+    };
+    if actual.nlink() > 1
+        || current.nlink() != 1
+        || !actual.is_file()
+        || !current.is_file()
+        || current.file_type().is_symlink()
+        || before.modified().is_err()
+        || actual.modified().is_err()
+        || current.modified().is_err()
+    {
+        return SourceState::Unavailable;
+    }
+    if actual.nlink() == 1 && same(before, &actual) && same(before, &current) {
+        SourceState::Recorded
+    } else {
+        SourceState::Changed
+    }
+}
+
+fn retry_changed<T>(mut read: impl FnMut() -> Source<T>) -> Source<T> {
+    let mut latest = read();
+    for _ in 1..MAX_READ_ATTEMPTS {
+        if latest.state != SourceState::Changed {
+            break;
+        }
+        // No cross-attempt merging: only the final observation is returned.
+        latest = read();
+    }
+    latest
 }
 
 fn read_work(dir: &Dir, key: &str, limit: usize) -> Source<WorkIndex> {
+    retry_changed(|| read_work_once(dir, key, limit, || {}))
+}
+
+fn read_work_once(
+    dir: &Dir,
+    key: &str,
+    limit: usize,
+    after_read: impl FnOnce(),
+) -> Source<WorkIndex> {
     let name = "work.json";
     let (mut file, meta) = match regular(dir, name) {
         Ok(v) => v,
@@ -398,11 +440,11 @@ fn read_work(dir: &Dir, key: &str, limit: usize) -> Source<WorkIndex> {
     {
         return Source::absent(name, SourceState::Unavailable);
     }
-    let state = if bytes.len() as u64 != meta.len() || !stable(dir, name, &meta, &file) {
-        SourceState::Changed
-    } else {
-        SourceState::Recorded
-    };
+    after_read();
+    let mut state = stability(dir, name, &meta, &file);
+    if state == SourceState::Recorded && bytes.len() as u64 != meta.len() {
+        state = SourceState::Changed;
+    }
     let data = if state == SourceState::Recorded {
         make_index(key, &bytes, limit).ok()
     } else {
@@ -421,6 +463,10 @@ fn read_work(dir: &Dir, key: &str, limit: usize) -> Source<WorkIndex> {
 }
 
 fn read_history(dir: &Dir, limit: usize) -> Source<History> {
+    retry_changed(|| read_history_once(dir, limit, || {}))
+}
+
+fn read_history_once(dir: &Dir, limit: usize, after_read: impl FnOnce()) -> Source<History> {
     let name = "events.jsonl";
     let (mut file, meta) = match regular(dir, name) {
         Ok(v) => v,
@@ -439,9 +485,14 @@ fn read_history(dir: &Dir, limit: usize) -> Source<History> {
     {
         return Source::absent(name, SourceState::Unavailable);
     }
-    if raw.len() as u64 != meta.len() - read_from || !stable(dir, name, &meta, &file) {
+    after_read();
+    let mut state = stability(dir, name, &meta, &file);
+    if state == SourceState::Recorded && raw.len() as u64 != meta.len() - read_from {
+        state = SourceState::Changed;
+    }
+    if state != SourceState::Recorded {
         return Source {
-            state: SourceState::Changed,
+            state,
             file: name,
             bytes_read: raw.len(),
             data: None,
@@ -551,4 +602,141 @@ pub fn snapshot(state_dir: &Path, key: &str, limit: usize) -> Result<Snapshot> {
         work,
         history,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn append(path: &Path, kind: &str) {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        writeln!(
+            f,
+            "{{\"at\":\"2027-01-01T00:00:00Z\",\"kind\":\"{kind}\",\"text\":\"private\"}}"
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn one_retry_observes_complete_append_without_merging_stale_data() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = Dir::open_ambient_dir(temp.path(), ambient_authority()).unwrap();
+        let path = temp.path().join("events.jsonl");
+        append(&path, "note");
+        let old_len = std::fs::metadata(&path).unwrap().len();
+        let mut attempts = 0;
+        let result = retry_changed(|| {
+            read_history_once(&dir, 10, || {
+                attempts += 1;
+                if attempts == 1 {
+                    append(&path, "analysis");
+                }
+            })
+        });
+        assert_eq!(attempts, 2);
+        assert_eq!(result.state, SourceState::Recorded);
+        let history = result.data.unwrap();
+        assert_eq!(history.events.len(), 2);
+        assert_eq!(history.events[0].kind, "analysis");
+        assert_eq!(history.events[0].byte_offset, old_len);
+        assert_eq!(history.events[1].kind, "note");
+        assert_eq!(
+            history.window_sha256,
+            format!("{:x}", Sha256::digest(std::fs::read(path).unwrap()))
+        );
+    }
+
+    #[test]
+    fn repeated_changes_are_bounded_and_return_no_obsolete_data() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = Dir::open_ambient_dir(temp.path(), ambient_authority()).unwrap();
+        let path = temp.path().join("events.jsonl");
+        append(&path, "note");
+        let mut attempts = 0;
+        let result = retry_changed(|| {
+            read_history_once(&dir, 10, || {
+                attempts += 1;
+                append(&path, "analysis");
+            })
+        });
+        assert_eq!(attempts, MAX_READ_ATTEMPTS);
+        assert_eq!(result.state, SourceState::Changed);
+        assert!(result.data.is_none());
+    }
+
+    #[test]
+    fn concurrent_work_change_only_returns_new_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = Dir::open_ambient_dir(temp.path(), ambient_authority()).unwrap();
+        let path = temp.path().join("work.json");
+        std::fs::write(&path, r#"{"key":"DEMO-1","packages":[],"sessions":[]}"#).unwrap();
+        let old = std::fs::read(&path).unwrap();
+        let mut attempts = 0;
+        let result = retry_changed(|| {
+            read_work_once(&dir, "DEMO-1", 10, || {
+                attempts += 1;
+                if attempts == 1 {
+                    // Length change is deterministic even on coarse-mtime filesystems.
+                    std::fs::write(
+                        &path,
+                        r#"{"key":"DEMO-1","packages":[],"sessions":[],"plan":"new private plan"}"#,
+                    )
+                    .unwrap();
+                }
+            })
+        });
+        assert_eq!(attempts, 2);
+        assert_eq!(result.state, SourceState::Recorded);
+        let record = result.data.unwrap();
+        assert_ne!(record.record_sha256, format!("{:x}", Sha256::digest(old)));
+        assert_eq!(
+            record.record_sha256,
+            format!("{:x}", Sha256::digest(std::fs::read(path).unwrap()))
+        );
+    }
+
+    #[test]
+    fn invalid_missing_unavailable_and_oversized_are_not_retried() {
+        for status in [
+            SourceState::Invalid,
+            SourceState::Missing,
+            SourceState::Unavailable,
+            SourceState::Oversized,
+        ] {
+            let mut attempts = 0;
+            let result = retry_changed(|| {
+                attempts += 1;
+                Source::<History>::absent("events.jsonl", status)
+            });
+            assert_eq!(attempts, 1);
+            assert_eq!(result.state, status);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_replacement_after_read_is_unavailable_not_retried() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = Dir::open_ambient_dir(temp.path(), ambient_authority()).unwrap();
+        let path = temp.path().join("events.jsonl");
+        let external = temp.path().join("secret.jsonl");
+        append(&path, "note");
+        append(&external, "analysis");
+        let mut attempts = 0;
+        let result = retry_changed(|| {
+            read_history_once(&dir, 10, || {
+                attempts += 1;
+                std::fs::rename(&path, temp.path().join("old.jsonl")).unwrap();
+                std::os::unix::fs::symlink(&external, &path).unwrap();
+            })
+        });
+        assert_eq!(attempts, 1);
+        assert_eq!(result.state, SourceState::Unavailable);
+        assert!(result.data.is_none());
+    }
 }
