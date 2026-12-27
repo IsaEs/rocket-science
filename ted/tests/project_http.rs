@@ -459,7 +459,7 @@ fn project_cli_mcp_history_uses_exact_live_ref_and_never_mutates_worktree() {
     std::fs::create_dir_all(repo.join("src")).unwrap();
     std::fs::write(
         repo.join("src/A.java"),
-        "class A { int pay(int n) { return 1; } void deletedTest() {} }\n",
+        "class A { int pay(int n) { return 1; } void deletedTest() {} int previousName(){return 7;} }\n",
     )
     .unwrap();
     std::fs::write(repo.join("src/Gone.java"), "class Gone {}\n").unwrap();
@@ -480,7 +480,7 @@ fn project_cli_mcp_history_uses_exact_live_ref_and_never_mutates_worktree() {
     std::fs::write(tree.join("file.txt"), "committed\n").unwrap();
     std::fs::write(
         tree.join("src/A.java"),
-        "class A { int pay(int n) { return 2; } void addedTest() {} }\n",
+        "class A { int pay(int n) { return 2; } void addedTest() {} int currentName(){return 7;} }\n",
     )
     .unwrap();
     std::fs::remove_file(tree.join("src/Gone.java")).unwrap();
@@ -691,9 +691,24 @@ fn project_cli_mcp_history_uses_exact_live_ref_and_never_mutates_worktree() {
         );
         assert_eq!(!result["before_blob"].is_null(), before);
         assert_eq!(!result["after_blob"].is_null(), after);
+        assert_eq!(result["rename_candidates"], json!([]));
+        assert_eq!(result["rename_candidate_status"], "unavailable");
     }
     assert_eq!(structural["from_sha"], base_sha);
     assert_eq!(structural["to_sha"], head_sha);
+    let candidates = structural["rename_candidates"].as_array().unwrap();
+    assert_eq!(structural["rename_candidate_status"], "checked");
+    assert_eq!(candidates.len(), 1);
+    let pair = &candidates[0];
+    assert_eq!(pair["before"]["name"], "A.previousName");
+    assert_eq!(pair["after"]["name"], "A.currentName");
+    assert_eq!(pair["before"]["revision"], base_sha);
+    assert_eq!(pair["after"]["revision"], head_sha);
+    assert_eq!(pair["before"]["path"], "src/A.java");
+    assert_eq!(pair["after"]["path"], "src/A.java");
+    assert_eq!(pair["from_sha"], base_sha);
+    assert_eq!(pair["to_sha"], head_sha);
+    assert_eq!(pair["confidence"], "low");
     assert!(!structural.to_string().contains("uncommittedFixture"));
     assert!(
         structural["changes"]

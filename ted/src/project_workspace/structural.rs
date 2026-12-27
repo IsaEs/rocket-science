@@ -1,6 +1,6 @@
 //! Bounded syntax comparison of exact, immutable Git source blobs.
 //! Tree-sitter parses Java and TypeScript, but this is not a compiler, type
-//! checker, rename detector or proof of behavioral equivalence.
+//! checker, general rename detector or proof of behavioral equivalence.
 use super::{MAX_TEXT, hash};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -15,6 +15,7 @@ use tree_sitter::{Node, ParseOptions, Parser};
 const MAX_NODES: usize = 250_000;
 const MAX_DEPTH: usize = 128;
 const MAX_SYMBOLS: usize = 512;
+const MAX_RENAME_CANDIDATES: usize = 20;
 const DEADLINE: Duration = Duration::from_millis(850);
 
 #[derive(Clone, Copy)]
@@ -279,6 +280,9 @@ struct Symbol {
     at: Location,
     scope: String,
     digest: String,
+    // Exact declaration bytes excluding only the name token. Internal
+    // evidence, never returned as raw source or as a fingerprint.
+    name_excluded_digest: Option<String>,
     position: usize,
 }
 struct Parsed {
@@ -337,10 +341,11 @@ impl Collector<'_, '_, '_> {
             }
             return Ok(());
         }
-        let Some(name) = node
-            .child_by_field_name("name")
-            .and_then(|n| identifier(n, self.bytes))
-        else {
+        let Some(name_node) = node.child_by_field_name("name") else {
+            self.unsupported_shape = true;
+            return Ok(());
+        };
+        let Some(name) = identifier(name_node, self.bytes) else {
             self.unsupported_shape = true;
             return Ok(());
         };
@@ -377,6 +382,31 @@ impl Collector<'_, '_, '_> {
             },
             scope: scope.into(),
             digest: digest(node, self.bytes, &BTreeSet::new(), self.budget)?,
+            // Only concrete, nontrivial function/method declarations. A
+            // constructor, signature, empty body or comment-only body is
+            // insufficient evidence. Nested function bodies are not collected,
+            // so the added hashing is bounded by immutable blob size.
+            name_excluded_digest: if callable
+                && matches!(
+                    kind,
+                    "function_declaration"
+                        | "generator_function_declaration"
+                        | "method_declaration"
+                        | "method_definition"
+                )
+                && name != "constructor"
+                && node.child_by_field_name("body").is_some_and(|body| {
+                    (0..body.named_child_count())
+                        .filter_map(|i| body.named_child(i))
+                        .any(|child| !child.kind().contains("comment"))
+                }) {
+                Some(hash(&[
+                    &self.bytes[node.start_byte()..name_node.start_byte()],
+                    &self.bytes[name_node.end_byte()..node.end_byte()],
+                ]))
+            } else {
+                None
+            },
             position: node.start_byte(),
         };
         self.count += 1;
@@ -488,6 +518,63 @@ fn ranks(symbols: &BTreeMap<String, Symbol>, common: &BTreeSet<String>) -> BTree
         .collect()
 }
 
+/// Pair only unique same-scope concrete callables whose declaration is
+/// byte-identical except for the name token. A matching unchanged declaration
+/// disqualifies the group too: identical bodies do not establish identity.
+/// Keep original added/removed rows; this is low-confidence advisory evidence.
+fn rename_candidates(
+    before: &Parsed,
+    after: &Parsed,
+    common: &BTreeSet<String>,
+) -> (Vec<Value>, &'static str) {
+    type Fingerprint<'a> = (&'a str, &'a str, &'a str);
+    fn groups(parsed: &Parsed) -> BTreeMap<Fingerprint<'_>, Vec<&Symbol>> {
+        let mut groups = BTreeMap::<Fingerprint<'_>, Vec<&Symbol>>::new();
+        for symbol in parsed.symbols.values() {
+            if let Some(digest) = &symbol.name_excluded_digest {
+                groups
+                    .entry((&symbol.scope, &symbol.at.kind, digest))
+                    .or_default()
+                    .push(symbol);
+            }
+        }
+        groups
+    }
+    let previous = groups(before);
+    let following = groups(after);
+    let mut pairs = Vec::new();
+    for (key, old) in previous {
+        if let ([a], Some([b])) = (old.as_slice(), following.get(&key).map(Vec::as_slice))
+            && a.at.name != b.at.name
+            && !common.contains(&a.at.id)
+            && !common.contains(&b.at.id)
+        {
+            pairs.push((*a, *b));
+        }
+    }
+    pairs.sort_by(|(a, b), (c, d)| {
+        (a.at.line, b.at.line, &a.at.id, &b.at.id).cmp(&(c.at.line, d.at.line, &c.at.id, &d.at.id))
+    });
+    let status = if pairs.len() > MAX_RENAME_CANDIDATES {
+        "truncated"
+    } else {
+        "checked"
+    };
+    let rows = pairs
+        .into_iter()
+        .take(MAX_RENAME_CANDIDATES)
+        .map(|(before, after)| {
+            json!({
+                "evidence": "unique_same_scope_exact_declaration_except_name",
+                "confidence": "low",
+                "before": before.at,
+                "after": after.at,
+            })
+        })
+        .collect();
+    (rows, status)
+}
+
 pub(super) fn compare(
     path: &str,
     before: Option<&[u8]>,
@@ -562,7 +649,14 @@ pub(super) fn compare(
     } else {
         "compared"
     };
+    let (rename_candidates, rename_candidate_status) =
+        if partial || before.is_none() || after.is_none() || budget.expired() {
+            (Vec::new(), "unavailable")
+        } else {
+            rename_candidates(&a, &b, &common)
+        };
     json!({"status":status,"language":lang.label(),"changes":changes,
+        "rename_candidates":rename_candidates,"rename_candidate_status":rename_candidate_status,
         "ambiguous_symbols":ambiguous.len(),"unsupported_symbol_shape":a.unsupported_shape||b.unsupported_shape,
         "unclassified_syntax_changes":a.outside!=b.outside||(!same_syntax&&status=="compared"&&changes.is_empty()),
         "source_presence":{"before":before.is_some(),"after":after.is_some()}})
@@ -589,6 +683,93 @@ mod tests {
             })
             .cloned()
             .collect()
+    }
+    #[test]
+    fn unique_same_scope_callable_rename_is_advisory_and_source_free() {
+        let old = r#"class A { String previous(int n) { return "synthetic private literal"; } }"#;
+        let new = old.replace("previous", "current");
+        let r = diff("A.java", old, &new);
+        assert_eq!(r["rename_candidate_status"], "checked", "{r}");
+        let pair = &r["rename_candidates"][0];
+        assert_eq!(r["rename_candidates"].as_array().unwrap().len(), 1);
+        assert_eq!(pair["before"]["name"], "A.previous");
+        assert_eq!(pair["after"]["name"], "A.current");
+        assert_eq!(pair["confidence"], "low");
+        assert_eq!(
+            pair["evidence"],
+            "unique_same_scope_exact_declaration_except_name"
+        );
+        assert_eq!(rows(&r, "A.previous", "removed").len(), 1);
+        assert_eq!(rows(&r, "A.current", "added").len(), 1);
+        assert!(!r.to_string().contains("synthetic private literal"));
+        let ts = diff(
+            "app.ts",
+            "export function previous(x:number){return x+1}",
+            "export function current(x:number){return x+1}",
+        );
+        assert_eq!(ts["rename_candidates"].as_array().unwrap().len(), 1, "{ts}");
+    }
+    #[test]
+    fn rename_candidates_reject_ambiguity_empty_moved_or_changed_body() {
+        for (a, b) in [
+            (
+                "class A { int previous(){return 1;} int existing(){return 1;} }",
+                "class A { int current(){return 1;} int existing(){return 1;} }",
+            ),
+            (
+                "class A { int previous(){return 1;} }",
+                "class A { int current(){return 1;} int duplicate(){return 1;} }",
+            ),
+            (
+                "class A { void previous(){} }",
+                "class A { void current(){} }",
+            ),
+            (
+                "class A { void previous(){/* x */} }",
+                "class A { void current(){/* x */} }",
+            ),
+            (
+                "class A { int previous(){return 1;} } class B {}",
+                "class A {} class B {int current(){return 1;}}",
+            ),
+            (
+                "class A { int previous(){return 1;} }",
+                "class A { int current(){return 2;} }",
+            ),
+            (
+                "class A { int previous(){return 1;} }",
+                "class A { int current() { return 1; } }",
+            ),
+        ] {
+            let r = diff("A.java", a, b);
+            assert_eq!(r["rename_candidates"], json!([]), "{r}");
+        }
+        let partial = diff(
+            "A.java",
+            "class A { int old(){return 1;} int same(){return 2;} int same(){return 3;} }",
+            "class A { int newName(){return 1;} int same(){return 2;} int same(){return 3;} }",
+        );
+        assert_eq!(partial["rename_candidate_status"], "unavailable");
+        assert_eq!(partial["rename_candidates"], json!([]));
+    }
+    #[test]
+    fn rename_candidates_are_bounded_and_deterministic() {
+        let source = |prefix: &str| {
+            let methods = (0..25)
+                .map(|i| format!("int {prefix}{i}(){{return {i};}}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!("class A {{\n{methods}\n}}")
+        };
+        let r = diff("A.java", &source("old"), &source("newName"));
+        assert_eq!(r["rename_candidate_status"], "truncated", "{r}");
+        assert_eq!(
+            r["rename_candidates"].as_array().unwrap().len(),
+            MAX_RENAME_CANDIDATES
+        );
+        assert_eq!(r["rename_candidates"][0]["before"]["name"], "A.old0");
+        assert_eq!(r["rename_candidates"][19]["after"]["name"], "A.newName19");
+        assert_eq!(r["changes"].as_array().unwrap().len(), 51);
     }
     #[test]
     fn java_layout_and_literals_are_distinguished_without_source_leak() {

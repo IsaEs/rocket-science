@@ -2045,7 +2045,19 @@ class ProjectExplorer {
                     return h("p", { class: "warn", textContent: "Eksik sembol kanıtı" });
                 return h("div", { class: "project-structural-row" }, pill(changeNames[change.kind] ?? change.kind), h("div", {}, h("b", { class: "mono", textContent: at.name }), h("div", { class: "muted small", textContent: at.kind + (at.arity === null ? "" : " · " + at.arity + " parametre") + " · " + at.id.slice(0, 8) })), loc(change.before), loc(change.after));
             });
-            content.replaceChildren(...notes, ...rows, ...(rows.length ? [] : [h("p", { class: "muted", textContent: result.status === "compared" ? "Desteklenen sembollerde sınıflandırılmış değişiklik yok; Git diff'i inceleyin." : "Git diff ile satır farklarını inceleyebilirsiniz." })]));
+            const candidates = result.rename_candidates ?? [];
+            if (candidates.length && (candidates.length > 20 || result.status !== "compared" || !result.source_presence?.before || !result.source_presence?.after || !result.from_sha || !["checked", "truncated"].includes(result.rename_candidate_status ?? "")))
+                throw new Error("Yeniden adlandırma adayının Git kanıtı geçersiz.");
+            const renameRows = candidates.map(pair => {
+                const matches = (at, kind) => result.changes.some(c => c.kind === kind && (() => { const loc = kind === "removed" ? c.before : c.after; return loc?.id === at.id && loc.name === at.name && loc.kind === at.kind && loc.line === at.line && loc.end_line === at.end_line && loc.arity === at.arity && loc.path === at.path && loc.revision === at.revision; })());
+                if (!pair.before || !pair.after || pair.before.path !== diff.path || pair.after.path !== diff.path || pair.before.revision !== result.from_sha || pair.after.revision !== result.to_sha || pair.confidence !== "low" || pair.evidence !== "unique_same_scope_exact_declaration_except_name" || !matches(pair.before, "removed") || !matches(pair.after, "added"))
+                    throw new Error("Yeniden adlandırma adayının Git kanıtı geçersiz.");
+                return h("div", { class: "project-structural-row" }, pill("Olası ad değişimi"), h("div", {}, h("b", { class: "mono", textContent: pair.before.name + " → " + pair.after.name }), h("div", { class: "muted small", textContent: "Düşük güven · ad dışındaki bildirim baytları aynı" })), loc(pair.before), loc(pair.after));
+            });
+            const renameNotes = renameRows.length ? [h("p", { class: "warn small", textContent: "Yalnız aynı kapsamdaki tekil, değişmemiş gövdeli ad değişimi adayları; silinen/eklenen satırlar korunur. Davranışsal eşdeğerlik veya kesin rename kanıtı değildir." })] : [];
+            if (result.rename_candidate_status === "truncated")
+                renameNotes.push(h("p", { class: "warn small", textContent: "Ad değişimi adayı sınırı aşıldı; yalnız ilk adaylar gösteriliyor." }));
+            content.replaceChildren(...notes, ...renameNotes, ...renameRows, ...rows, ...(rows.length ? [] : [h("p", { class: "muted", textContent: result.status === "compared" ? "Desteklenen sembollerde sınıflandırılmış değişiklik yok; Git diff'i inceleyin." : "Git diff ile satır farklarını inceleyebilirsiniz." })]));
         }
         catch (e) {
             if (this.valid(gen) && epoch === this.editorEpoch) {
