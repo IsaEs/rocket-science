@@ -431,6 +431,8 @@ açın; adres `<state_dir>/daemon.url` dosyasına da yazılır.
   dizini gerçek ve bağlantısız olmalıdır (symlink/junction kabul edilmez);
   gönderimde dizin ve kilit kimliği tekrar doğrulanır. Radar kesin gönderimde
   HTTP yönlendirmelerini takip etmez, ham payload tokenini bağımsız doğrular.
+  Jira kaydında güncel issue key eşleşmesi ve sayısal ID doğrulanır; POST
+  değişebilen issue key yerine doğrulanmış ID üzerinden yapılır.
   Ayrı
   state_dir, yerel state dosyalarını dışarıdan silme/değiştirme veya doğrudan
   dış istemci için global exactly-once garantisi yoktur.

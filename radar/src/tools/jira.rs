@@ -587,7 +587,8 @@ impl<'a> JiraClient<'a> {
             )
             .await;
         let issue_id = match issue {
-            Ok(data) if data["key"] == worklog.key => positive_id(&data["id"]),
+            Ok(data) if data["key"] == worklog.key => positive_id(&data["id"])
+                .filter(|id| id.parse::<u64>().is_ok_and(|n| n.to_string() == *id)),
             _ => None,
         };
         let Some(issue_id) = issue_id else {
@@ -597,7 +598,10 @@ impl<'a> JiraClient<'a> {
                 "Exact Jira issue identity unavailable",
             ));
         };
-        match exact.add_worklog(worklog).await {
+        // The reviewed key is a mutable alias. Dispatch to the exact numeric
+        // issue ID from the fresh identity check, while the confirmation and
+        // returned receipt still refer to the reviewed key.
+        match exact.add_worklog_to(&issue_id, worklog).await {
             Ok(data) => {
                 actor_fact(&data, "author", &binding.context.actor)?;
                 actor_fact(&data, "worker", &binding.context.actor)?;
@@ -621,10 +625,18 @@ impl<'a> JiraClient<'a> {
     }
 
     pub async fn add_worklog(&self, worklog: &AddWorklogRequest<'_>) -> Result<Value> {
+        self.add_worklog_to(worklog.key, worklog).await
+    }
+
+    async fn add_worklog_to(
+        &self,
+        issue_identity: &str,
+        worklog: &AddWorklogRequest<'_>,
+    ) -> Result<Value> {
         let endpoint = format!(
             "{}/issue/{}/worklog?adjustEstimate=leave",
             self.api_base,
-            path_segment(worklog.key)
+            path_segment(issue_identity)
         );
         let mut body = json!({
             "started": worklog.started,

@@ -84,6 +84,8 @@ async fn run(backend: &str, scenario: &str) -> (Option<Value>, usize) {
     let cmd_scenario = scenario.clone();
     let writes = Arc::new(AtomicUsize::new(0));
     let seen = writes.clone();
+    let alias_posts = Arc::new(AtomicUsize::new(0));
+    let aliases = alias_posts.clone();
     let server = tokio::spawn(async move {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
@@ -134,11 +136,17 @@ async fn run(backend: &str, scenario: &str) -> (Option<Value>, usize) {
                     json!([{"key":"_Account_","id":1}])
                 }
             } else if method == "GET" && path.contains("/issue/") {
-                json!({"id":"42","key":if scenario=="wrong_issue"{"OTHER-1"}else{"DEMO-1"}})
+                assert_eq!(path, "/rest/api/2/issue/DEMO-1?fields=summary");
+                json!({"id":if scenario=="noncanonical_id"{"+42"}else{"42"},"key":if scenario=="wrong_issue"{"OTHER-1"}else{"DEMO-1"}})
             } else if method == "POST"
                 && (path.contains("/worklog?") || path.ends_with("/worklogs"))
             {
                 seen.fetch_add(1, Ordering::SeqCst);
+                if path.contains("/worklog?")
+                    && path != "/rest/api/2/issue/42/worklog?adjustEstimate=leave"
+                {
+                    aliases.fetch_add(1, Ordering::SeqCst);
+                }
                 let _: Value = serde_json::from_slice(&body).unwrap();
                 match scenario.as_str() {
                     "429" => {
@@ -181,6 +189,13 @@ async fn run(backend: &str, scenario: &str) -> (Option<Value>, usize) {
                         json!([{"tempoWorklogId":17,"issue":{"key":"OTHER-1"}}])
                     }
                     "wrong_receipt_issue" => json!({"id":"17","issueId":"99"}),
+                    // Server has reassigned the original key after the fresh
+                    // preflight. It would accept POST to the old alias on a
+                    // different issue; only ID-addressed transport is safe.
+                    "renamed_alias" if !path.contains("/issue/42/") => {
+                        json!({"id":"17","issueId":"99"})
+                    }
+                    "renamed_alias" => json!({"id":"17","issueId":"42","issue":{"key":"DEMO-1"}}),
                     "malformed" => json!({}),
                     "lost" => {
                         drop(w);
@@ -249,6 +264,11 @@ async fn run(backend: &str, scenario: &str) -> (Option<Value>, usize) {
     .unwrap()
     .unwrap();
     server.abort();
+    assert_eq!(
+        alias_posts.load(Ordering::SeqCst),
+        0,
+        "exact Jira POST must use verified numeric ID, never alias"
+    );
     let result = if out.status.success() {
         Some(serde_json::from_slice(&out.stdout).unwrap())
     } else {
@@ -320,4 +340,19 @@ async fn exact_actual_http_receipt_and_429_not_error_text() {
     let (result, writes) = run("tempo", "exact_marker").await;
     assert_eq!(writes, 0);
     assert_eq!(result.unwrap()["outcome"], "observed");
+}
+
+#[tokio::test]
+async fn exact_jira_uses_verified_numeric_issue_id_not_mutable_key() {
+    let (result, writes) = run("jira", "renamed_alias").await;
+    assert_eq!(writes, 1);
+    let result = result.unwrap();
+    assert_eq!(result["outcome"], "confirmed");
+    assert_eq!(result["issue"], "DEMO-1"); // immutable reviewed key in receipt
+    assert_eq!(result["receipt_id"], "17");
+    for scenario in ["wrong_issue", "noncanonical_id"] {
+        let (result, writes) = run("jira", scenario).await;
+        assert_eq!(writes, 0);
+        assert_eq!(result.unwrap()["outcome"], "not_dispatched");
+    }
 }
