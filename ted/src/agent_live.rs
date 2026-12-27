@@ -771,13 +771,15 @@ pub fn worktree_contested(state_dir: &Path, cwd: &str, own_native: Option<&str>)
         }
         match std::fs::canonicalize(&e.cwd) {
             Ok(other) if other == mine => true,
-            // Nested directories (a worktree under another checkout's folder) are only the
-            // same working tree when both resolve to the same Git checkout root.
-            Ok(other) if other.starts_with(&mine) || mine.starts_with(&other) => {
-                let theirs = crate::handoff_snapshot::canonical_toplevel(&other);
-                match (&my_top, &theirs) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => true,
+            // Inside this worktree: always the same working tree. An ancestor folder is the
+            // same working tree only when it resolves to the very same Git checkout root
+            // (a plain folder, or another checkout that merely holds this worktree, is not).
+            Ok(other) if other.starts_with(&mine) => true,
+            Ok(other) if mine.starts_with(&other) => {
+                match (&my_top, crate::handoff_snapshot::canonical_toplevel(&other)) {
+                    (Some(a), Some(b)) => *a == b,
+                    (None, _) => true,
+                    (Some(_), None) => false,
                 }
             }
             Ok(_) => false,
