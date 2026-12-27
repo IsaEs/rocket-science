@@ -357,6 +357,63 @@ fn evidence_is_verified_against_the_os_and_never_trusts_a_stale_identity() {
     expect("DEMO-1", "s14", "unknown", "process_claimed_twice");
     expect("DEMO-1", "s15", "live", "process_verified");
     expect("DEMO-1", "s16", "unknown", "evidence_unreadable");
+    // Ownership is derived evidence: only verified/ended TED sessions are managed,
+    // only real exit evidence supports handoff, nothing unproven does.
+    let own = |id: &str, issue: &str| -> Vec<String> {
+        let row = inv["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["kind"] == "workspace_session" && r["issue"] == issue && r["id"] == id)
+            .unwrap();
+        [
+            "control",
+            "writer_exclusivity",
+            "release_evidence",
+            "handoff_basis",
+        ]
+        .iter()
+        .map(|k| row["ownership"][*k].as_str().unwrap().to_string())
+        .collect()
+    };
+    assert_eq!(
+        own("s1", "DEMO-1"),
+        ["managed", "single_managed_writer", "none", "live_owner"]
+    );
+    assert_eq!(
+        own("s9", "DEMO-1"),
+        ["managed", "shared_worktree", "none", "live_owner"]
+    );
+    assert_eq!(
+        own("s2", "DEMO-1"),
+        [
+            "managed",
+            "not_claimed",
+            "os_process_absent",
+            "released_evidence"
+        ]
+    );
+    assert_eq!(
+        own("s3", "DEMO-1"),
+        ["managed", "not_claimed", "pid_reused", "released_evidence"]
+    );
+    assert_eq!(
+        own("s5", "DEMO-1"),
+        [
+            "managed",
+            "not_claimed",
+            "ted_end_record",
+            "released_evidence"
+        ]
+    );
+    // No evidence (external CLI / old record) and contradictory evidence: never a handoff basis.
+    for id in ["s12", "s4", "s7", "s11"] {
+        assert_eq!(
+            own(id, "DEMO-1"),
+            ["uncontrolled", "not_claimed", "none", "no_evidence"],
+            "{id}"
+        );
+    }
     // Only the verified rows carry an observation time and pid evidence.
     assert!(live(&inv, "DEMO-1", "s1")["observed_at"].is_string());
     assert!(live(&inv, "DEMO-1", "s1")["evidence"]["pid"].is_u64());
