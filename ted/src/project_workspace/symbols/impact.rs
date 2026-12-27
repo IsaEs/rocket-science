@@ -791,11 +791,15 @@ public class OrderServiceTest {\n\
             .map(|m| m["path"].as_str().unwrap())
             .collect();
         assert!(paths.contains(&"src/test/ServiceTest.java"), "{paths:?}");
-        for bad in [
+        let mut bad = vec![
             "build/ServiceTest.java",
             "src/test/deleted/ServiceTest.java",
-            "src/test/linked/ServiceTest.java",
-        ] {
+        ];
+        // The symlink case only exists where the fixture could create one.
+        if cfg!(unix) {
+            bad.push("src/test/linked/ServiceTest.java");
+        }
+        for bad in bad {
             assert!(!paths.contains(&bad), "{bad} leaked: {paths:?}");
         }
         assert_eq!(v["skipped"]["ignored_tracked"], 1);
