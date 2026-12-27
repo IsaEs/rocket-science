@@ -192,6 +192,17 @@ Yerel:
 
   ted support bundle --days 3 --out support.zip --config ted.toml
 
+Yerel Agent Manager (salt okunur):
+  ted agent inventory --config ted.toml
+  ted agent inventory --config ted.toml --issue EXAMPLE-12 --kind workspace_session --limit 50
+  MCP: ted_agent_inventory(issue?,kind?,limit?)
+Kayıtlı provider/UUID, rol, paket, repo/branch ve cwd, checkpoint, sonraki
+adım, yerel review sonucu ve workflow bağlamı; canlı süreç ve kaynak ölçümü
+bilinmiyor. Kayıtlı dizin worktree doğrulaması değildir. Yeni işlem ya da
+onay yok; masaüstü terminal seçimi mevcut açık kullanıcı başlatma onayına
+bağlıdır. Legacy history korunur. Maskelenmiş kayıt özeti başka hassas bilgi
+barındırabilir; istem dışı paylaşmayın.
+
 Okuma ve görev hazırlığı (Radar'a bağlanabilir):
   ted issues --config ted.toml
   ted morning --config ted.toml --json

@@ -125,6 +125,30 @@ veya ID'siz --continue sonrası güncel UUID açıkça verilmelidir. Tam sohbeti
 token veya şirket verisini başka yere kopyalamayın; kurumun Claude/MCP
 politikası geçerlidir. Worklog zamanlayıcı kayıtları bu oturumlarla karıştırılmaz.
 
+**Agent Manager (ilk salt okunur dilim).** Ayarlar → Agent Manager, araç
+sağlayıcısından bağımsız kaydedilmiş Jira oturumları, PR inceleme görevleri,
+eski çalıştırıcı kayıtları ve ayrı workflow bağlamını gösterir. Gerçek sağlayıcı
+UUID'si yalnız geçerli kayıtlı kimlikten, rol yalnız mevcut analiz/development
+veya review metadata'sından gelir; repo/branch/dizin kayıtlı bağlamdır, worktree
+doğrulaması veya canlı süreç kanıtı değildir. Checkpoint, sonraki adım, paket,
+Jira alt görev, analiz revizyon onayı ve yerel review sonucu (yayın onayı
+değil) mevcut olduğunda gösterilir. Canlı process, kaynak kullanımı ve
+tanımlanmamış roller bilinmiyor. Workflow kaydı tek başına bir ajan değildir.
+
+Aynı salt okunur sözleşme `ted agent inventory --config ted.toml --issue DEMO-1`
+ve MCP `ted_agent_inventory({issue?,kind?,limit?})` ile kullanılabilir.
+`kind`: workspace_session, review_task, legacy_run, workflow_context;
+limit varsayılan 100, en fazla 300. Filtre yalnız kaydın gerçek Jira bağını
+kullanır; PR/workflow için Jira anahtarı tahmin edilmez. Sınırlı tarama ve
+hata durumunda kısmi sonuç açıkça belirtilir. Yerel metadata dışına çıkılmaz;
+prompt, transcript, raw command, dosya içeriği veya log okunmaz, gizli bilgi
+kalıpları maskelenir. Masaüstünde yalnız kullanıcının seçtiği uygun kayıttan
+mevcut native terminal seçilebilir; ayrı başlatma onayı ve mevcut
+analiz/review güvenlik kontrolleri korunur. Eski çalışma geçmişi aynı ekrandan
+erişilebilir. Bu sürüm yeni runtime, dış provider keşfi, canlı süreç izleme,
+otomatik görev başlatma veya resource ölçümü getirmez.
+[İşlem sözleşmesi](docs/contracts/agent-inventory.json).
+
 **Claude + Copilot CLI yönetimi.** İşler → Jira işi → Claude ve Copilot oturumları: sağlayıcıyı seçip yeni oturum hazırla, ardından TED alt terminalinde açıkça başlat. Mevcut Copilot kaydı tam UUID ve özgün dizinle devam eder; yeni kayıt kendi UUID'sini alır. Windows'ta native PATH veya resmi npm @github/copilot paketi içindeki Node.js npm-loader.js doğrudan kullanılır; .cmd, shell interpolasyonu, otomatik güven/izin açma ve kurumsal MCP politikasını değiştirme yoktur. Copilot kendi hesabı ve izinlerine bağlıdır. MCP: ted_workspace_session_prepare(key,provider,cwd?), ted_workspace_session_retry(key,id,external_id,confirmed), ted_workspace_resume_info(key,id), ted_workspace_resume(key,id,confirmed), ted_workspace_session_checkpoint(key,provider?,external_id?,summary,next_action); Copilot checkpoint'te tam ID açıkça verilir. Eksik/legacy opaque ID kayıtları aktarım için korunur, tahmini oturum açılmaz.
 
 **Analiz → Development.** İşler → herhangi bir Jira işi → Analiz ve development.

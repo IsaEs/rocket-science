@@ -935,6 +935,18 @@ enum RadarCommand {
 
 #[derive(Subcommand)]
 enum AgentCommand {
+    /// Read bounded, provider-neutral recorded agent/session inventory (JSON; no launch).
+    Inventory {
+        #[arg(long)]
+        config: PathBuf,
+        /// Exact Jira issue filter (only records storing this issue).
+        #[arg(long)]
+        issue: Option<String>,
+        #[arg(long, value_enum)]
+        kind: Option<ted::agent_inventory::RecordKind>,
+        #[arg(long, default_value_t = ted::agent_inventory::DEFAULT_LIMIT)]
+        limit: usize,
+    },
     /// List the tasks that wait for an agent, with the folder and submit command of each.
     Tasks {
         #[arg(long)]
@@ -2151,6 +2163,24 @@ async fn run(command: Command) -> Result<()> {
                 .read(request)
                 .await?;
             println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        Command::Agent {
+            command:
+                AgentCommand::Inventory {
+                    config,
+                    issue,
+                    kind,
+                    limit,
+                },
+        } => {
+            let (_, state_dir) = load_config(&config)?;
+            let request = ted::agent_inventory::Request { issue, kind, limit };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&ted::agent_inventory::inventory(
+                    &state_dir, &request
+                )?)?
+            );
         }
         Command::Agent {
             command: AgentCommand::Tasks { config },

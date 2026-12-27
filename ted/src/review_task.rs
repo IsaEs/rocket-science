@@ -228,7 +228,7 @@ fn review_slug(repo: &str) -> String {
         .collect()
 }
 
-fn generated_id_matches(id: &str, repo: &str, pr: u64) -> bool {
+pub(crate) fn generated_id_matches(id: &str, repo: &str, pr: u64) -> bool {
     if id.len() > 160 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return false;
     }
@@ -245,7 +245,7 @@ fn generated_id_matches(id: &str, repo: &str, pr: u64) -> bool {
         })
 }
 
-fn check_binding(run: &RunState, binding: &ClaudeSession) -> Result<()> {
+pub(crate) fn check_binding(run: &RunState, binding: &ClaudeSession) -> Result<()> {
     if binding.run != run.id
         || binding.project != run.project
         || binding.repo != run.repo
