@@ -977,6 +977,9 @@ impl ReadRequest<'_> {
 }
 
 impl WriteRequest<'_> {
+    pub(crate) fn validate(&self) -> Result<()> {
+        self.args().map(|_| ())
+    }
     fn args(&self) -> Result<Vec<String>> {
         match self {
             Self::BitbucketComment {

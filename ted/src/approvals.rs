@@ -436,6 +436,61 @@ impl Store {
         action()
     }
 
+    /// Same claim order as workflow approval/edit: queue claim, then PR
+    /// draft claim. Release the queue claim before remote reads/writes.
+    /// Legacy uncertain cards may predate the shared per-comment ledger;
+    /// direct publication must not use a new preview to bypass them.
+    pub(crate) fn claim_direct_drafts(
+        &self,
+        project: &str,
+        repo: &str,
+        pr: u64,
+    ) -> Result<FileLock> {
+        let _claim = self.try_claim()?.context("Approval queue busy; retry")?;
+        let drafts = DraftStore::new(&self.state_dir);
+        let lock = drafts
+            .try_lock(project, repo, pr)?
+            .context(crate::prs::DRAFTS_BUSY)?;
+        let current = drafts.load(project, repo, pr)?;
+        let ledger = crate::pr_publication::Ledger::load(&drafts, project, repo, pr)?;
+        let entries = match fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(lock),
+            Err(e) => return Err(e.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            if entry.path().extension().is_some_and(|ext| ext == "json") {
+                ensure!(entry.file_type()?.is_file(), "Invalid approval record");
+                let name = entry
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("Unreadable approval identity"))?;
+                let id = name
+                    .strip_suffix(".json")
+                    .context("Invalid approval identity")?;
+                let a = self.load(id)?;
+                ensure!(a.id == id, "Approval identity mismatch");
+                if a.kind == "bitbucket_review"
+                    && a.project.eq_ignore_ascii_case(project)
+                    && a.repo.eq_ignore_ascii_case(repo)
+                    && a.pr == pr
+                {
+                    ensure!(
+                        a.status != Status::Sending,
+                        "Approval queue is sending this PR; retry later"
+                    );
+                    ensure!(
+                        !(a.head == current.head && a.uncertain)
+                            || (a.status == Status::Rejected && ledger.covers_approval(&a.id)),
+                        "An approval for this PR/head may already have sent a comment; reconcile remotely and reject the card before direct publication (legacy uncertainty remains blocked)"
+                    );
+                }
+            }
+        }
+        Ok(lock)
+    }
+
     /// Stores the agent's findings as PR drafts and queues one approval for them.
     #[allow(clippy::too_many_arguments)]
     pub async fn enqueue_pr_review(
@@ -957,6 +1012,7 @@ impl Store {
             &repo,
             pr,
             Some(&approved.head),
+            &approved.id,
             |drafts| {
                 if approved.snapshot.as_deref() != Some(fingerprint(&approved, drafts).as_str()) {
                     bail!(
@@ -1120,7 +1176,8 @@ mod tests {
                 .all(|d| !d.published)
         );
         // The PR screen and the CLI take the same lock.
-        let screen = crate::pr_ops::publish_drafts(&bridge, tmp.path(), "P", "r", 5, &[0]).await;
+        let screen =
+            crate::pr_ops::preview_publication(&bridge, tmp.path(), "P", "r", 5, &[0]).await;
         assert!(screen.unwrap_err().to_string().contains("başka bir yerden"));
         assert!(
             drafts

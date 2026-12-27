@@ -695,6 +695,10 @@ pub fn router(app: Arc<App>) -> Router {
             get(pr_draft_task).post(request_pr_drafts),
         )
         .route(
+            "/prs/{project}/{repo}/{id}/drafts/publish-preview",
+            post(preview_pr_drafts),
+        )
+        .route(
             "/prs/{project}/{repo}/{id}/drafts/publish",
             post(publish_pr_drafts),
         )
@@ -1678,18 +1682,37 @@ async fn agent_stop(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -
 }
 
 #[derive(Deserialize)]
-struct PublishBody {
+#[serde(deny_unknown_fields)]
+struct PreviewPublishBody {
     indexes: Vec<usize>,
+}
+async fn preview_pr_drafts(
+    State(app): State<Arc<App>>,
+    UrlPath((p, r, id)): PrPath,
+    Json(body): Json<PreviewPublishBody>,
+) -> Response {
+    match crate::pr_ops::preview_publication(
+        &app.bridge(),
+        &app.state_dir,
+        &p,
+        &r,
+        id,
+        &body.indexes,
+    )
+    .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(err) => failure(err),
+    }
 }
 
 async fn publish_pr_drafts(
     State(app): State<Arc<App>>,
     UrlPath((p, r, id)): PrPath,
-    Json(body): Json<PublishBody>,
+    Json(body): Json<crate::pr_ops::PublishRequest>,
 ) -> Response {
     let bridge = app.bridge();
-    let result =
-        crate::pr_ops::publish_drafts(&bridge, &app.state_dir, &p, &r, id, &body.indexes).await;
+    let result = crate::pr_ops::publish_drafts(&bridge, &app.state_dir, &p, &r, id, &body).await;
     app.cache.invalidate(&format!("prs:{p}/{r}/{id}"));
     match result {
         Ok(v) => Json(v).into_response(),

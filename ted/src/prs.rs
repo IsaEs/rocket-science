@@ -607,6 +607,14 @@ impl DraftStore {
         if !ok(project) || !ok(repo) {
             bail!("Geçersiz proje veya repo");
         }
+        match std::fs::symlink_metadata(&self.dir) {
+            Ok(meta) if !meta.is_dir() => {
+                bail!("Invalid review draft directory (link or non-directory)")
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
         Ok(self.dir.join(format!("{project}__{repo}__{id}.json")))
     }
 
@@ -619,9 +627,37 @@ impl DraftStore {
         repo: &str,
         id: u64,
     ) -> Result<Option<crate::file_lock::FileLock>> {
-        crate::file_lock::FileLock::try_acquire(
-            &self.path(project, repo, id)?.with_extension("lock"),
-        )
+        // Bitbucket project/repo names are case-insensitive; aliases must
+        // share the same cross-process send/edit claim, even on Unix.
+        let path = self
+            .path(
+                &project.to_ascii_lowercase(),
+                &repo.to_ascii_lowercase(),
+                id,
+            )?
+            .with_extension("lock");
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_file() => bail!("Invalid draft claim file (link or non-file)"),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        crate::file_lock::FileLock::try_acquire(&path)
+    }
+
+    pub(crate) fn publication_ledger_path(
+        &self,
+        project: &str,
+        repo: &str,
+        id: u64,
+    ) -> Result<PathBuf> {
+        Ok(self
+            .path(
+                &project.to_ascii_lowercase(),
+                &repo.to_ascii_lowercase(),
+                id,
+            )?
+            .with_extension("publication.json"))
     }
 
     /// Saves drafts written by the PR screen. A draft that is already published on disk
@@ -649,12 +685,34 @@ impl DraftStore {
                 d.published = true;
             }
         }
+        // An older same-head screen may omit a comment already sent by
+        // another client. Preserve that durable confirmed evidence.
+        if on_disk.head == merged.head {
+            for old in on_disk.drafts.into_iter().filter(|d| d.published) {
+                if !merged.drafts.iter().any(|d| {
+                    d.published
+                        && d.severity == old.severity
+                        && d.path == old.path
+                        && d.line == old.line
+                        && d.text == old.text
+                }) {
+                    merged.drafts.push(old);
+                }
+            }
+        }
         self.save(project, repo, id, &merged)?;
         Ok(merged)
     }
 
     pub fn load(&self, project: &str, repo: &str, id: u64) -> Result<Drafts> {
-        match std::fs::read_to_string(self.path(project, repo, id)?) {
+        let path = self.path(project, repo, id)?;
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_file() => bail!("Invalid review draft file (link or non-file)"),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Drafts::default()),
+            Err(e) => return Err(e.into()),
+        }
+        match std::fs::read_to_string(path) {
             Ok(t) => serde_json::from_str(&t).context("Taslak dosyası bozuk"),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Drafts::default()),
             Err(e) => Err(e.into()),
@@ -682,10 +740,59 @@ impl DraftStore {
     }
 
     pub fn save(&self, project: &str, repo: &str, id: u64, drafts: &Drafts) -> Result<()> {
-        crate::review_task::write_atomic(
-            &self.path(project, repo, id)?,
-            &serde_json::to_vec_pretty(drafts)?,
-        )
+        let path = self.path(project, repo, id)?;
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_file() => bail!("Invalid review draft file (link or non-file)"),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        match std::fs::symlink_metadata(path.with_extension("tmp")) {
+            Ok(meta) if !meta.is_file() => bail!("Invalid review draft temporary file"),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        crate::review_task::write_atomic(&path, &serde_json::to_vec_pretty(drafts)?)
+    }
+}
+
+/// The exact text and effective anchor sent to Bitbucket, also shown in
+/// direct publication previews. Both paths use this single transformation.
+#[derive(Debug, Clone, Serialize)]
+pub struct CommentPayload {
+    pub text: String,
+    pub path: String,
+    pub line: u32,
+    pub line_type: String,
+}
+
+pub(crate) fn comment_payload(d: &Draft, diff: &[FileDiff]) -> CommentPayload {
+    let line_type = diff
+        .iter()
+        .find(|f| f.path == d.path)
+        .and_then(|f| {
+            f.hunks
+                .iter()
+                .flatten()
+                .find(|l| l.line == d.line && l.kind != "-")
+        })
+        .map(|l| if l.kind == "+" { "ADDED" } else { "CONTEXT" });
+    let in_diff = diff.iter().any(|f| f.path == d.path);
+    let text = if d.severity == "Önemli" || d.severity == "Öneri" {
+        format!("**{}**: {}", d.severity, d.text)
+    } else {
+        d.text.clone()
+    };
+    CommentPayload {
+        text,
+        path: if in_diff {
+            d.path.clone()
+        } else {
+            String::new()
+        },
+        line: if line_type.is_some() { d.line } else { 0 },
+        line_type: line_type.unwrap_or("").into(),
     }
 }
 
@@ -707,31 +814,15 @@ pub async fn publish(
         if d.published {
             continue;
         }
-        // Anchor to the line only if that line is in the diff.
-        let line_type = diff
-            .iter()
-            .find(|f| f.path == d.path)
-            .and_then(|f| {
-                f.hunks
-                    .iter()
-                    .flatten()
-                    .find(|l| l.line == d.line && l.kind != "-")
-            })
-            .map(|l| if l.kind == "+" { "ADDED" } else { "CONTEXT" });
-        let in_diff = diff.iter().any(|f| f.path == d.path);
-        let text = if d.severity == "Önemli" || d.severity == "Öneri" {
-            format!("**{}**: {}", d.severity, d.text)
-        } else {
-            d.text.clone()
-        };
+        let payload = comment_payload(&d, diff);
         let request = WriteRequest::BitbucketComment {
             project,
             repo,
             pr: id,
-            text: &text,
-            path: if in_diff { &d.path } else { "" },
-            line: if line_type.is_some() { d.line } else { 0 },
-            line_type: line_type.unwrap_or(""),
+            text: &payload.text,
+            path: &payload.path,
+            line: payload.line,
+            line_type: &payload.line_type,
         };
         match bridge.write(request).await {
             Ok(_) => drafts.drafts[i].published = true,

@@ -129,6 +129,13 @@ fn main() {
         use std::io::Write;
         let mut audit = fs::OpenOptions::new().create(true).append(true).open("approval-writes").unwrap();
         writeln!(audit, "{}", args.join(" ")).unwrap();
+        if let Ok(limit) = fs::read_to_string("approval-write-fail-after") {
+            let count = fs::read_to_string("approval-writes").unwrap_or_default().lines().count();
+            if count >= limit.trim().parse::<usize>().unwrap() {
+                eprintln!("synthetic remote may have accepted comment before response was lost");
+                process::exit(1);
+            }
+        }
         if std::path::Path::new("approval-write-fail").exists() {
             eprintln!("synthetic remote may have accepted comment before response was lost");
             process::exit(1);
@@ -171,7 +178,8 @@ fn main() {
                 head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
             } else { fs::write("approval-head-probed", "yes").unwrap(); }
         }
-        println!(r#"{{"pull_request":{{"id":42,"state":"OPEN","title":"DEMO-1 add coupon","description":"Adds coupon limit","fromRef":{{"displayId":"feature/DEMO-1-coupon","latestCommit":"{head}"}},"toRef":{{"displayId":"release/r1","latestCommit":"1111111111111111111111111111111111111111","repository":{{"slug":"coupon-svc","project":{{"key":"DEMO"}}}}}},"reviewers":{reviewers}}},"changes":[{{"type":"MODIFY","path":{{"toString":"src/main/resources/application.yml"}}}}]}}"#);
+        let target = if std::path::Path::new("approval-target-moved").exists() { "2222222222222222222222222222222222222222" } else { "1111111111111111111111111111111111111111" };
+        println!(r#"{{"pull_request":{{"id":42,"state":"OPEN","title":"DEMO-1 add coupon","description":"Adds coupon limit","fromRef":{{"displayId":"feature/DEMO-1-coupon","latestCommit":"{head}"}},"toRef":{{"displayId":"release/r1","latestCommit":"{target}","repository":{{"slug":"coupon-svc","project":{{"key":"DEMO"}}}}}},"reviewers":{reviewers}}},"changes":[{{"type":"MODIFY","path":{{"toString":"src/main/resources/application.yml"}}}}]}}"#);
         return;
     }
     if args.iter().any(|arg| arg == "diff") && args.windows(2).any(|p| p == ["--repo", "coupon-svc"]) {
