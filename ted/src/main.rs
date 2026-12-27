@@ -2340,7 +2340,7 @@ async fn run(command: Command) -> Result<()> {
                 if bytes.len() > 20_000 {
                     bail!("Handoff text is larger than 20000 bytes");
                 }
-                Ok(String::from_utf8(bytes).context("Handoff text must be UTF-8")?)
+                String::from_utf8(bytes).context("Handoff text must be UTF-8")
             }
             match command {
                 HandoffCommand::Preview {
