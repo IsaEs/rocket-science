@@ -275,7 +275,10 @@ TED_TEST_RADAR_BIN=/absolute/path/to/radar cargo test --test radar_bridge -- --i
 kontrol etmez. `mock-radar`, argümanlara bakarak bir işlem gerçekleştirmez;
 verilen JSON dosyasını döndürür ve hiçbir süreç başlatmaz.
 
-`workflow run`, yerel `git-diff` ve radar adımlarını sırayla çalıştırır.
+Yapılandırılmış workflow işlemleri UI, CLI ve MCP'de ortaktır.
+[Workflow yaşam döngüsü ve geçiş](docs/WORKFLOW-LIFECYCLE.md).
+Standalone `workflow run`, sadece CLI trigger ve kalıcı agent/approval adımı
+olmayan akışlarda yerel `git-diff` ve radar adımlarını sırayla çalıştırır.
 `jira view`, `confluence read`, `bb diff`, `bb view-pr` ve `bb pr-comments`
 yanıtı doğrulanan tipli adımlardır. Diğer radar komutları (ör.
 `["jira", "search", "--jql", "${inputs.jql}", "--all"]`) yalnız
@@ -292,7 +295,8 @@ veya adım hatası çalışmayı durdurur. Sonuç JSON'u tüm adım çıktılar�
 hassas veri içerebileceğinden stdout'u uygun şekilde koruyun. İşlem otomatik
 yeniden denenmez veya kalıcı olarak kaydedilmez. `pr-review.example.toml`
 içindeki `review-draft` adımı PR için bir review görevi (`input.json` + `TASK.md`)
-hazırlar; yalnız `ted workflow run --config` ile çalışır. Taslakları dış ajan
+hazırlar; CLI trigger için standalone `ted workflow run --config`, manual trigger
+için yapılandırılmış `ted workflow start` kullanılır. Taslakları dış ajan
 yazar, TED'de onaylanmadan hiçbir şey gönderilmez.
 Çalışan örnek, issue'nun parent alanını kullanır ve Confluence sayfa ID'sini
 ayrı girdi olarak ister; link keşfi veya kullanıcıya soru sorma henüz yoktur.

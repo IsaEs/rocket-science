@@ -311,9 +311,11 @@ async fn a_manual_start_runs_only_the_selected_workflow() {
             .is_empty()
     );
     assert_eq!(RunStore::new(&state).list().unwrap().len(), 1);
-    // Without a selection the trigger still fans out (pist and other event sources).
+    // Manual triggers must select exactly one configured identity.
+    // Unselected event delivery is preserved by the crash test above.
     let all = runner.fire("ui.go", &input, None).await.unwrap();
-    assert_eq!(all.len(), 2);
+    assert!(all.is_empty());
+    assert_eq!(RunStore::new(&state).list().unwrap().len(), 1);
 }
 
 #[tokio::test]
