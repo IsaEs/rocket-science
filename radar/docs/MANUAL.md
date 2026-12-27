@@ -205,3 +205,11 @@ bilinmeyen durum fail-closed). TED koşullu otomatik review için
 `radar --json --fresh bb pr-comments --project P --repo svc --pr 42 --complete`
 tam ve güncel faaliyet kanıtı döndürür; eksik sayfalarda hata verir.
 Eski `pr-comments`/normal Radar approve çağrılarının davranışı değişmez.
+
+Exact automatic approval requires a nonempty complete all-SUCCESSFUL
+build list. It re-reads merge and complete build facts just before the
+final exact PR GET and denies any changed/failed/unknown fact. Exact
+manual review still shows missing build facts without imposing the
+automatic restriction. A Radar-provable pre-PUT read/check error is
+an identity-bound `dispatched=false` report, not a write failure;
+post-PUT/process/response ambiguity is never treated as no dispatch.

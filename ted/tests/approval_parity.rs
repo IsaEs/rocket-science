@@ -1561,6 +1561,28 @@ async fn direct_pr_approval_preview_lock_and_replay_across_surfaces() {
     assert_eq!(denied["dispatched"], false);
     assert_eq!(writes(), 0);
     remove("pr-approve-final-moved");
+    // Radar knows a final read 503 occurred before any PUT: typed exact
+    // no-dispatch does not poison the ledger. A new explicit preview can retry.
+    set("pr-approve-final-read-5xx");
+    let denied = ok_json(pr_cli(
+        root,
+        &[
+            "approve",
+            "DEMO",
+            "coupon-svc",
+            "42",
+            "--expected",
+            &expected(&built),
+            "--yes",
+        ],
+    ));
+    assert_eq!(denied["eligible"], false);
+    assert_eq!(denied["dispatched"], false);
+    assert!(denied["message"].as_str().unwrap().contains("503"));
+    assert_eq!(writes(), 0);
+    remove("pr-approve-final-read-5xx");
+    let built = preview();
+    assert_eq!(built["eligible"], true);
     // Hold the shared lock as a different CLI process would while the daemon and MCP refuse.
     let claim = ted::pr_approval::claim(&state).unwrap();
     assert!(

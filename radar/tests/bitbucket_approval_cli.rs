@@ -26,6 +26,8 @@ async fn check(mode: &str, scenario: &str, dry: bool) -> (Option<Value>, usize) 
     let seen = writes.clone();
     let server = tokio::spawn(async move {
         let mut reads = 0;
+        let mut build_scans = 0;
+        let mut merge_reads = 0;
         loop {
             let (stream, _) = listener.accept().await.unwrap();
             let (r, mut w) = stream.into_split();
@@ -45,6 +47,7 @@ async fn check(mode: &str, scenario: &str, dry: bool) -> (Option<Value>, usize) 
             let mut parts = first.split_whitespace();
             let method = parts.next().unwrap();
             let path = parts.next().unwrap();
+            let mut status = "200 OK";
             let payload = if path.ends_with("/whoami") {
                 if scenario == "actor" {
                     "other".to_owned()
@@ -52,7 +55,12 @@ async fn check(mode: &str, scenario: &str, dry: bool) -> (Option<Value>, usize) 
                     "me".to_owned()
                 }
             } else if path.ends_with("/merge") {
-                json!({"conflicted":scenario=="conflict"}).to_string()
+                merge_reads += 1;
+                if scenario == "late_merge_5xx" && merge_reads > 1 {
+                    status = "503 Service Unavailable";
+                }
+                json!({"conflicted":scenario=="conflict"||scenario=="late_conflict"&&merge_reads>1})
+                    .to_string()
             } else if path.contains("/activities") {
                 let url = reqwest::Url::parse(&format!("http://fixture{path}")).unwrap();
                 let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
@@ -76,8 +84,21 @@ async fn check(mode: &str, scenario: &str, dry: bool) -> (Option<Value>, usize) 
                     .get("start")
                     .map(|n| n.parse::<u64>().unwrap())
                     .unwrap_or_default();
-                let mut page = json!({"values":[{"key":format!("build-{start}"),"state":if scenario=="build" || scenario=="page2_failed" && start==7 {"FAILED"}else if scenario=="unknown_state"{"UNKNOWN"}else{"SUCCESSFUL"}}],
+                if start == 0 {
+                    build_scans += 1;
+                }
+                if scenario == "late_build_5xx" && build_scans > 1 {
+                    status = "503 Service Unavailable";
+                }
+                let mut page = json!({"values":[{"key":format!("build-{start}"),"state":if scenario=="build" || scenario=="page2_failed" && start==7 || scenario=="late_build_failed"&&build_scans>1 {"FAILED"}else if scenario=="unknown_state"{"UNKNOWN"}else{"SUCCESSFUL"}}],
                     "start":start,"size":1,"limit":100,"isLastPage":true});
+                if scenario == "empty_builds" || scenario == "late_empty" && build_scans > 1 {
+                    page["size"] = json!(0);
+                    page["values"] = json!([]);
+                }
+                if scenario == "late_build_changed" && build_scans > 1 {
+                    page["values"][0]["name"] = json!("new build fact");
+                }
                 match scenario.as_str() {
                     "page2_failed" | "page2_pass" | "duplicate" if start == 0 => {
                         page["isLastPage"] = json!(false);
@@ -127,12 +148,15 @@ async fn check(mode: &str, scenario: &str, dry: bool) -> (Option<Value>, usize) 
             } else {
                 assert!(path.ends_with("/pull-requests/42"), "{path}");
                 reads += 1;
+                if scenario == "final_get_5xx" && reads > 1 || scenario == "initial_get_5xx" {
+                    status = "503 Service Unavailable";
+                }
                 json!({"id":42,"state":if scenario=="closed"{"MERGED"}else{"OPEN"},"draft":scenario=="draft","author":{"user":{"slug":if scenario=="own"{"me"}else{"dev"}}},
                  "fromRef":{"displayId":"feature/x","latestCommit":if scenario=="head"||scenario=="late_head"&&reads>1{TARGET}else{HEAD}},
                  "toRef":{"displayId":"main","latestCommit":if scenario=="target"||scenario=="late_target"&&reads>1{HEAD}else{TARGET},"repository":{"project":{"key":"CORE"},"slug":"svc"}},
                  "reviewers":[{"user":{"slug":if scenario=="not_reviewer"{"other"}else{"me"}},"status":if scenario=="already"{"APPROVED"}else{"UNAPPROVED"}}]}).to_string()
             };
-            w.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",payload.len()).as_bytes()).await.unwrap();
+            w.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",payload.len()).as_bytes()).await.unwrap();
             w.shutdown().await.unwrap();
         }
     });
@@ -294,4 +318,62 @@ async fn exact_activity_paging_is_complete_and_legacy_mode_unchanged() {
     let r = r.unwrap();
     assert!(r.get("exact_complete").is_none());
     assert_eq!(r["activities"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn exact_automatic_rechecks_nonempty_green_builds_and_merge_and_preserves_known_no_dispatch()
+{
+    for scenario in [
+        "late_conflict",
+        "late_merge_5xx",
+        "late_build_failed",
+        "late_build_5xx",
+        "late_empty",
+        "late_build_changed",
+        "final_get_5xx",
+    ] {
+        let (preview, n) = check("automatic", scenario, true).await;
+        assert_eq!(n, 0);
+        assert_eq!(preview.unwrap()["eligible"], true, "{scenario} preview");
+        let (result, n) = check("automatic", scenario, false).await;
+        let result =
+            result.unwrap_or_else(|| panic!("{scenario} lacks exact typed no-dispatch report"));
+        assert_eq!(n, 0, "{scenario}");
+        assert_eq!(result["exact_contract"], 1);
+        assert_eq!(result["source_commit"], HEAD);
+        assert_eq!(result["target_commit"], TARGET);
+        assert_eq!(result["user_slug"], "me");
+        assert_eq!(result["eligible"], false, "{scenario}");
+        assert_eq!(result["dispatched"], false);
+        assert!(result.get("result").is_none());
+    }
+    for scenario in ["initial_get_5xx", "final_get_5xx"] {
+        let (result, n) = check("manual", scenario, false).await;
+        let r = result.unwrap();
+        assert_eq!(n, 0);
+        assert_eq!(r["eligible"], false);
+        assert_eq!(r["dispatched"], false);
+        assert!(r.get("result").is_none());
+    }
+    let (r, n) = check("automatic", "empty_builds", false).await;
+    assert_eq!(n, 0);
+    let r = r.unwrap();
+    assert_eq!(r["eligible"], false);
+    assert!(r["validation"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["name"] == "builds_required" && c["status"] == "fail"));
+    let (r, n) = check("manual", "empty_builds", false).await;
+    assert_eq!(n, 1);
+    let r = r.unwrap();
+    assert_eq!(r["dispatched"], true);
+    assert!(r["validation"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["name"] == "builds" && c["status"] == "warn"));
+    let (r, n) = check("automatic", "page2_pass", false).await;
+    assert_eq!(n, 1);
+    assert_eq!(r.unwrap()["dispatched"], true);
 }

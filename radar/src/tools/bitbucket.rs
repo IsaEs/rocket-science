@@ -769,7 +769,7 @@ impl<'a> BitbucketClient<'a> {
     }
 
     async fn exact_approval_builds(&self, live: &RadarHttp, endpoint: &str) -> Result<Value> {
-        let values = self
+        let mut values = self
             .exact_pages(live, endpoint, "Bitbucket Build Status", |row| {
                 let key = row["key"]
                     .as_str()
@@ -785,6 +785,7 @@ impl<'a> BitbucketClient<'a> {
                 Ok(key.to_owned())
             })
             .await?;
+        values.sort_by(|a, b| a["key"].as_str().cmp(&b["key"].as_str()));
         Ok(json!({"values":values,"exact_complete":true}))
     }
 
@@ -816,20 +817,55 @@ impl<'a> BitbucketClient<'a> {
         }
         let user_slug = match input.user_slug.map(str::trim) {
             Some(slug) if !slug.is_empty() => slug.to_string(),
+            _ if input.exact.is_some() => {
+                anyhow::bail!("Exact approval requires configured reviewer")
+            }
             _ => self.current_user_slug().await?,
         };
         let live = self.http.fresh_copy();
         let base = self.pr_base(input.project, input.repo, input.pr_id);
-        if input.exact.is_some() {
-            let actor = self.current_user_slug().await?;
-            anyhow::ensure!(
-                actor.eq_ignore_ascii_case(&user_slug),
-                "Configured reviewer is not authenticated Bitbucket token owner"
-            );
+        if let Some(exact) = &input.exact {
+            match self.current_user_slug().await {
+                Ok(actor) if actor.eq_ignore_ascii_case(&user_slug) => {}
+                Ok(_) => {
+                    return Ok(exact_read_denied(
+                        input,
+                        exact,
+                        &user_slug,
+                        "reviewer",
+                        "Configured reviewer is not authenticated Bitbucket token owner".into(),
+                    ))
+                }
+                Err(err) => {
+                    return Ok(exact_read_denied(
+                        input,
+                        exact,
+                        &user_slug,
+                        "reviewer",
+                        format!("Token owner read failed: {err:#}"),
+                    ))
+                }
+            }
         }
-        let pr = live
+        let pr = match live
             .send_json(self.http.get(&base).bearer_auth(&*self.token), "Bitbucket")
-            .await?;
+            .await
+        {
+            Ok(pr) => pr,
+            Err(err) => {
+                if let Some(exact) = &input.exact {
+                    return Ok(exact_read_denied(
+                        input,
+                        exact,
+                        &user_slug,
+                        "pr",
+                        format!("PR read failed: {err:#}"),
+                    ));
+                } else {
+                    return Err(err);
+                }
+            }
+        };
         let merge = if pr["state"] == "OPEN" {
             live.send_json(
                 self.http
@@ -866,40 +902,95 @@ impl<'a> BitbucketClient<'a> {
         if let Some(exact) = &input.exact {
             let identity = |v: &Value| exact_approval_identity(v, input, exact, &user_slug);
             let identity_ok = identity(&pr);
-            let automatic_checks = validation["ok"] == true
-                && merge["conflicted"] == false
-                && merge["_radar_cache"]["status"] != "stale"
-                && builds["exact_complete"] == true
-                && builds["values"].is_array()
-                && builds["_radar_cache"]["status"] != "stale"
-                && builds["values"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .all(|b| b["state"] == "SUCCESSFUL");
-            let eligible = identity_ok && (exact.manual || automatic_checks);
+            let validation = if exact.manual {
+                validation
+            } else {
+                exact_auto_validation(&pr, &merge, &builds, &user_slug)
+            };
+            let eligible = identity_ok
+                && (exact.manual || automatic_approval_checks(&validation, &merge, &builds));
             let already = identity_ok && validation["already_approved"] == true;
-            let mut report = json!({
-                "exact_contract": 1, "project": input.project, "repo": input.repo,
-                "pr": input.pr_id, "user_slug": user_slug,
-                "source_commit": exact.source, "target_commit": exact.target,
-                "from": exact.from, "to": exact.to,
-                "mode": if exact.manual { "manual" } else { "automatic" },
-                "validation": validation, "eligible": eligible,
-                "approved": already, "dispatched": false, "dry_run": input.dry_run,
-                "revision_verified": already && reviewed_commit(&pr, &user_slug) == Some(exact.source),
-                "message": if already { "Already approved; observation only" }
-                  else if eligible { "Exact approval preflight passed" }
-                  else { "Exact PR identity/reviewer or approval checks failed; no approval sent" },
+            let mut report = exact_report(input, exact, &user_slug, validation);
+            report["eligible"] = json!(eligible);
+            report["approved"] = json!(already);
+            report["revision_verified"] =
+                json!(already && reviewed_commit(&pr, &user_slug) == Some(exact.source));
+            report["message"] = json!(if already {
+                "Already approved; observation only"
+            } else if eligible {
+                "Exact approval preflight passed"
+            } else {
+                "Exact PR identity/reviewer or approval checks failed; no approval sent"
             });
             if !eligible || already || input.dry_run {
                 return Ok(report);
             }
+            // Automatic approval's build/merge conditions are mutable even
+            // with unchanged refs. Re-read complete fresh facts immediately
+            // before the final PR GET. Any changed or unknown fact is no-write.
+            if !exact.manual {
+                let final_merge = match live
+                    .send_json(
+                        self.http
+                            .get(&format!("{base}/merge"))
+                            .bearer_auth(&*self.token),
+                        "Bitbucket Merge",
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(err) => {
+                        return Ok(reject_before_dispatch(
+                            report,
+                            "merge_recheck",
+                            format!("Final merge read failed: {err:#}"),
+                        ))
+                    }
+                };
+                let endpoint = format!(
+                    "{}/rest/build-status/1.0/commits/{}",
+                    self.root_url,
+                    path_segment(exact.source)
+                );
+                let final_builds = match self.exact_approval_builds(&live, &endpoint).await {
+                    Ok(v) => v,
+                    Err(err) => {
+                        return Ok(reject_before_dispatch(
+                            report,
+                            "builds_recheck",
+                            format!("Final build evidence unavailable: {err:#}"),
+                        ))
+                    }
+                };
+                let final_validation =
+                    exact_auto_validation(&pr, &final_merge, &final_builds, &user_slug);
+                if !automatic_approval_checks(&final_validation, &final_merge, &final_builds)
+                    || final_merge != merge
+                    || final_builds != builds
+                {
+                    report["validation"] = final_validation;
+                    return Ok(reject_before_dispatch(
+                        report,
+                        "automatic_recheck",
+                        "Build or merge facts changed or failed".into(),
+                    ));
+                }
+            }
             // The last fresh GET revalidates exact refs/actor/state immediately
             // before the non-conditional participant PUT. No fallback to raw status.
-            let current = live
+            let current = match live
                 .send_json(self.http.get(&base).bearer_auth(&*self.token), "Bitbucket")
-                .await?;
+                .await
+            {
+                Ok(v) => v,
+                Err(err) => {
+                    return Ok(reject_before_dispatch(
+                        report,
+                        "pr_recheck",
+                        format!("Final PR read failed: {err:#}"),
+                    ))
+                }
+            };
             if !identity(&current) {
                 report["eligible"] = json!(false);
                 report["message"] = json!("PR identity changed before dispatch; no approval sent");
@@ -1632,6 +1723,75 @@ fn reviewed_commit<'a>(pr: &'a Value, slug: &str) -> Option<&'a str> {
         .iter()
         .find(|r| reviewer_matches(&r["user"], slug))?["lastReviewedCommit"]
         .as_str()
+}
+
+fn exact_report(
+    input: &ApprovePullRequest<'_>,
+    exact: &ExactApproval<'_>,
+    actor: &str,
+    validation: Value,
+) -> Value {
+    json!({"exact_contract":1,"project":input.project,"repo":input.repo,"pr":input.pr_id,
+        "user_slug":actor,"source_commit":exact.source,"target_commit":exact.target,"from":exact.from,"to":exact.to,
+        "mode":if exact.manual{"manual"}else{"automatic"},"validation":validation,
+        "eligible":false,"approved":false,"dispatched":false,"dry_run":input.dry_run,"revision_verified":false,
+        "message":"Exact approval preflight denied; no approval sent"})
+}
+
+/// This helper is called only in pre-dispatch control flow, never after
+/// invoking set_pr_status. It proves no participant PUT was attempted.
+fn reject_before_dispatch(mut report: Value, check: &str, detail: String) -> Value {
+    report["eligible"] = json!(false);
+    report["approved"] = json!(false);
+    report["revision_verified"] = json!(false);
+    report["validation"]["ok"] = json!(false);
+    report["validation"]["already_approved"] = json!(false);
+    if let Some(checks) = report["validation"]["checks"].as_array_mut() {
+        checks.push(json!({"name":check,"status":"fail","detail":detail}));
+    }
+    report["message"] = json!(format!("{check}: {detail}; no approval sent"));
+    report
+}
+
+fn exact_read_denied(
+    input: &ApprovePullRequest<'_>,
+    exact: &ExactApproval<'_>,
+    actor: &str,
+    check: &str,
+    detail: String,
+) -> Value {
+    reject_before_dispatch(
+        exact_report(
+            input,
+            exact,
+            actor,
+            json!({"ok":false,"already_approved":false,"checks":[]}),
+        ),
+        check,
+        detail,
+    )
+}
+
+fn automatic_approval_checks(validation: &Value, merge: &Value, builds: &Value) -> bool {
+    validation["ok"] == true
+        && merge["conflicted"] == false
+        && merge["_radar_cache"]["status"] != "stale"
+        && builds["exact_complete"] == true
+        && builds["_radar_cache"]["status"] != "stale"
+        && builds["values"].as_array().is_some_and(|rows| {
+            !rows.is_empty() && rows.iter().all(|row| row["state"] == "SUCCESSFUL")
+        })
+}
+
+fn exact_auto_validation(pr: &Value, merge: &Value, builds: &Value, actor: &str) -> Value {
+    let mut validation = evaluate_approval(pr, merge, builds, actor);
+    if builds["exact_complete"] == true && builds["values"].as_array().is_some_and(Vec::is_empty) {
+        validation["ok"] = json!(false);
+        if let Some(checks) = validation["checks"].as_array_mut() {
+            checks.push(json!({"name":"builds_required","status":"fail","detail":"Automatic approval requires at least one successful build"}));
+        }
+    }
+    validation
 }
 
 fn review_is_approved(pr: &Value, slug: &str) -> bool {

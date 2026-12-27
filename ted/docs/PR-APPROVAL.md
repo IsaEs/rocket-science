@@ -65,3 +65,15 @@ sonrasında aynı PR kimliği, kaynak/hedef ve koşul kanıtı yeniden okunup
 aynı kural/karar kontrol edilir. Kanıt değiştiyse onay gönderilmez.
 Uzak sistemde kontrol ile koşulsuz PUT arasındaki son yarış tamamen
 ortadan kalkmaz; insan onayı yolu değişmez.
+
+Otomatik onayda eksiksiz build listesi boş olamaz: en az bir
+`SUCCESSFUL` ve tüm build'ler başarılı olmalıdır. Bu, eski boş-listede
+uyarı davranışından bilinçli bir otomatik fail-closed değişikliktir;
+insan onayı aynı eksik build bilgisini görür ve elle karar verebilir.
+Radar otomatik gönderimden hemen önce merge ve tam build kanıtını
+tekrar okur; kanıt değişirse / başarısızsa / bilinmiyorsa son PUT yoktur.
+Ardından kesin PR kimliğini son kez okur. Radar'ın PUT çağrısından **önce**
+kanıtladığı okuma hatası (ör. final PR GET 503) kimliğe bağlı
+`dispatched=false` olarak döner: yeni açık onay/önizleme ile tekrar
+mümkündür. İşlem çıkışı, yanıt kaybı, PUT hatası veya anlaşılmaz yazma
+yanıtı bu sınıfa girmez ve kalıcı belirsizlik korunur.
