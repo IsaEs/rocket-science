@@ -862,6 +862,31 @@ public class OrderServiceTest {\n\
     }
 
     #[tokio::test]
+    async fn final_identity_change_fails_closed() {
+        let fx = Fx::new(&[
+            ("a/Service.java", b"class Service {}\n"),
+            (
+                "b/Use.java",
+                b"import x.Service;\nclass Use { Service s; }\n",
+            ),
+        ]);
+        let tree = fx.tree.clone();
+        let limits = Limits {
+            before_final: Some(Arc::new(move || {
+                gitc(&tree, &["commit", "-q", "--allow-empty", "-m", "moved"]);
+            })),
+            ..Limits::default()
+        };
+        let v = with_limits(&fx, "Service", 50, limits).await;
+        assert_eq!(v["matches"].as_array().unwrap().len(), 0);
+        assert_eq!(v["status"], "unknown", "{v}");
+        assert_eq!(v["unique_declaration_proven"], false);
+        assert!(v["definitions"].is_null() && v["matched"].is_null());
+        assert_eq!(v["complete"], false);
+        assert!(v["partial_reasons"].to_string().contains("tree_changed"));
+    }
+
+    #[tokio::test]
     async fn many_overloads_are_bounded_and_partial() {
         let overloads: String = (0..300)
             .map(|i| format!("void run(int a{i}) {{}}\n"))
