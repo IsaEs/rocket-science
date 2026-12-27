@@ -536,7 +536,9 @@ header nav .tab {flex-shrink:0;white-space:nowrap;}
 .analysis-wizard-steps{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
 .analysis-wizard-step{font-size:.85em;white-space:normal;text-align:left}
 .analysis-wizard-step.active{border-color:var(--accent);font-weight:650;color:var(--fg)}
-.analysis-fields label[hidden]{display:none}
+.analysis-fields label[hidden],.analysis-conflict-actions[hidden],.analysis-conflict-actions textarea[hidden]{display:none}
+.analysis-conflict-actions{padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--soft)}
+.analysis-conflict-actions p{margin:0 0 6px}
 .analysis-save-status{display:inline-block;font-size:12px;margin-inline-start:8px;padding:1px 7px;border-radius:99px;border:1px solid var(--line);color:var(--muted);max-width:100%;white-space:normal}
 .analysis-save-status[data-state="saved"]{color:var(--ok);border-color:var(--ok)}
 .analysis-save-status[data-state="dirty"],.analysis-save-status[data-state="conflict"]{color:var(--warn);border-color:var(--warn)}

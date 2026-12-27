@@ -3079,7 +3079,7 @@ function analysisPanel(key, work, reload) {
     let draftDirty = () => false;
     const refresh = h("button", { type: "button", textContent: "Analizi yenile" });
     refresh.addEventListener("click", () => { if (draftDirty() && !confirm("Kaydedilmemiş analiz taslağı değişiklikleri var. Yenileyip bu değişiklikleri bırakmak istiyor musun?"))
-        return; section.dataset.dirty = "false"; reload(); });
+        return; reload(true); });
     const section = h("section", { class: "analysis-workspace", ariaLabel: "Analiz ve development" }, h("div", { class: "session-head" }, h("h3", { textContent: "Analiz → Development" }), pill(ready ? "Onaylı · r" + state.revision : source ? "Analiz · r" + state.revision : "Analiz bekliyor"), refresh), h("p", { class: "muted small", textContent: "Ayrı Jira analiz işi gerekmiyor. Seçtiğin ajanla iş kurallarını ve kabul kriterlerini birlikte çıkar; sonuçları burada inceleyip onayla." }), h("div", { class: "analysis-steps" }, h("span", { class: ready ? "analysis-step done" : "analysis-step active", textContent: "1  Analiz" }), h("span", { class: ready ? "analysis-step active" : "analysis-step", textContent: "2  Development" })));
     if (!source) {
         const paths = [...new Set(work.sessions.flatMap(s => s.cwd ? [s.cwd] : []))];
@@ -3115,6 +3115,9 @@ function analysisPanel(key, work, reload) {
         const stepInfo = h("span", { class: "muted small", ariaLive: "polite" });
         const saveStatus = h("span", { class: "analysis-save-status", role: "status", ariaLabel: "Analiz kayıt durumu" });
         let saving = false, remoteChanged = false;
+        const copyLocal = h("button", { type: "button", textContent: "Yerel taslağı kopyala" });
+        const localExport = h("textarea", { rows: 8, readOnly: true, hidden: true, ariaLabel: "Kaydedilmemiş yerel taslak kopyası" });
+        const conflictActions = h("div", { class: "analysis-conflict-actions", hidden: true }, h("p", { class: "muted small", textContent: "Yenilemeden önce kendi düzenlemelerini kopyalayabilir, güncel taslakla karşılaştırabilirsin." }), copyLocal, localExport);
         const prev = h("button", { type: "button", textContent: "Önceki adım" });
         const next = h("button", { type: "button", class: "primary", textContent: "Sonraki adım" });
         const stepBtns = [];
@@ -3147,6 +3150,22 @@ function analysisPanel(key, work, reload) {
         const draftValue = () => Object.fromEntries([...fields].map(([k, f]) => [k, f.value]));
         const dirty = () => ANALYSIS_FIELDS.some(([k]) => draftValue()[k] !== state.draft[k]);
         draftDirty = dirty;
+        copyLocal.addEventListener("click", async () => {
+            const draft = draftValue();
+            localExport.value = ANALYSIS_FIELDS.map(([key, label]) => label + ":\n" + draft[key]).join("\n\n");
+            localExport.hidden = false;
+            try {
+                if (!navigator.clipboard)
+                    throw new Error("Pano kullanılamıyor");
+                await navigator.clipboard.writeText(localExport.value);
+                msg.textContent = "Yerel taslak kopyalandı. Güncel revizyonu yenileyip karşılaştırabilirsin.";
+            }
+            catch {
+                localExport.focus();
+                localExport.select();
+                msg.textContent = "Yerel taslak seçildi. Ctrl+C ile kopyalayıp saklayabilirsin.";
+            }
+        });
         function renderStep() {
             const draft = draftValue();
             labels.forEach((label, i) => label.hidden = i !== view.step);
@@ -3164,8 +3183,8 @@ function analysisPanel(key, work, reload) {
             const filled = ANALYSIS_FIELDS.filter(([k]) => draft[k].trim()).length;
             stepInfo.textContent = "Adım " + (view.step + 1) + "/" + labels.length + " · " + filled + "/" + labels.length + " dolu";
             prev.disabled = saving || view.step === 0;
-            next.disabled = saving || remoteChanged || view.step === labels.length - 1;
-            next.textContent = dirty() ? "Kaydet ve ilerle" : "Sonraki adım";
+            next.disabled = saving || view.step === labels.length - 1;
+            next.textContent = dirty() && !remoteChanged ? "Kaydet ve ilerle" : "Sonraki adım";
         }
         prev.addEventListener("click", () => { if (!saving && view.step > 0) {
             view.step--;
@@ -3174,23 +3193,35 @@ function analysisPanel(key, work, reload) {
         const saveDraft = async (nextStep) => {
             if (saving || remoteChanged || !dirty())
                 return;
+            const submitted = draftValue();
             saving = true;
             update();
             try {
-                await workspaceRequest({ action: "analysis_save", key, expected_revision: state.revision, draft: draftValue() });
+                const saved = await workspaceRequest({ action: "analysis_save", key, expected_revision: state.revision, draft: submitted });
+                if (!saved.analysis || saved.analysis.revision !== state.revision + 1 || ANALYSIS_FIELDS.some(([k]) => saved.analysis.draft[k] !== submitted[k]))
+                    throw new Error("Kaydetme yanıtı doğrulanamadı; yerel taslağı saklayıp Analizi yenile ile kontrol et.");
+                if (!section.isConnected)
+                    return;
                 if (nextStep !== undefined)
                     view.step = nextStep;
-                section.dataset.dirty = "false";
+                // The acknowledged write is authoritative: show the new revision without
+                // waiting for the additional workspace GET. A later GET failure cannot
+                // leave controls locked or resurrect the previous approval.
+                section.replaceWith(analysisPanel(key, saved, reload));
                 reload();
             }
             catch (e) {
+                if (section.isConnected)
+                    showError(msg, e);
+            }
+            finally {
                 saving = false;
-                showError(msg, e);
-                update();
+                if (section.isConnected)
+                    update();
             }
         };
-        next.addEventListener("click", () => { if (!saving && !remoteChanged && view.step < labels.length - 1) {
-            if (dirty())
+        next.addEventListener("click", () => { if (!saving && view.step < labels.length - 1) {
+            if (dirty() && !remoteChanged)
                 void saveDraft(view.step + 1);
             else {
                 view.step++;
@@ -3209,7 +3240,10 @@ function analysisPanel(key, work, reload) {
             save.disabled = saving || remoteChanged || !changed;
             refresh.disabled = saving;
             for (const field of fields.values())
-                field.disabled = saving;
+                field.readOnly = saving;
+            conflictActions.hidden = !remoteChanged;
+            if (!remoteChanged)
+                localExport.hidden = true;
             questionReview.hidden = !hasQuestions;
             approve.disabled = saving || remoteChanged || !source || changed || ready || !required || !review.checked || (hasQuestions && (!accept.checked || !reason.value.trim()));
             hint.textContent = changed ? "Onaylamadan önce değişiklikleri kaydet." : !required ? "Amaç, gereksinimler ve kabul kriterleri gerekli." : ready ? "Bu revizyon onaylandı." : "Development’a geçmeden önce güncel taslağı incele.";
@@ -3232,7 +3266,7 @@ function analysisPanel(key, work, reload) {
                 update();
             }
         });
-        details.append(h("div", { class: "bar analysis-wizard-controls" }, prev, next, h("span", { class: "analysis-action-spacer" }), save));
+        details.append(conflictActions, h("div", { class: "bar analysis-wizard-controls" }, prev, next, h("span", { class: "analysis-action-spacer" }), save));
         section.append(details);
         if (state.approval) {
             section.append(h("div", { class: "analysis-review-summary" }, h("strong", { textContent: (ready ? "Onaylı analiz" : "Önceki onay · geçersiz") + " · r" + state.approval.revision }), h("p", { class: "muted small", textContent: state.approval.reviewed_at }), state.approval.accepted_questions ? h("p", { textContent: "Açık soru kabul gerekçesi: " + state.approval.question_reason }) : null));
@@ -3280,15 +3314,15 @@ function analysisPanel(key, work, reload) {
 }
 const PACKAGE_STATUSES = [["todo", "Yapılacak"], ["doing", "Sürüyor"], ["done", "Bitti"], ["blocked", "Engelli"]];
 /// Plan, work packages and agent sessions of a story (recorded with `ted work ...`).
-async function drawWork(key, box, analysisBox, summary) {
-    const reload = () => drawWork(key, box, analysisBox, summary);
+async function drawWork(key, box, analysisBox, summary, discardAnalysisDraft = false) {
+    const reload = (discardDraft = false) => drawWork(key, box, analysisBox, summary, discardDraft);
     try {
         const { work, plan, events } = await api(`/work/${encodeURIComponent(key)}`);
         if (!box.isConnected)
             return;
         // A session refresh must not replace edits in the other visible section.
-        if (!analysisBox.querySelector("[data-dirty=true]")) {
-            analysisBox.replaceChildren(analysisPanel(key, work, () => void reload()));
+        if (discardAnalysisDraft || !analysisBox.querySelector("[data-dirty=true]")) {
+            analysisBox.replaceChildren(analysisPanel(key, work, discard => void reload(discard)));
         }
         const readiness = work.analysis ? analysisReady(work.analysis) ? "Onaylı analiz" : "Analiz sürüyor" : "Analiz bekliyor";
         const sessionCount = work.sessions.length;
@@ -3373,7 +3407,17 @@ async function drawWork(key, box, analysisBox, summary) {
     }
     catch (error) {
         showError(box, error);
-        if (!analysisBox.querySelector("[data-dirty=true]"))
+        const existingAnalysis = analysisBox.querySelector(".analysis-workspace");
+        if (existingAnalysis) {
+            // A failed refresh must preserve the last acknowledged worksheet or local draft.
+            let warning = existingAnalysis.querySelector(".analysis-refresh-error");
+            if (!warning) {
+                warning = h("p", { class: "small error analysis-refresh-error", role: "status" });
+                existingAnalysis.append(warning);
+            }
+            warning.textContent = "Analiz ekranı yenilenemedi; mevcut taslak korunuyor. Analizi yenile ile tekrar deneyin.";
+        }
+        else
             showError(analysisBox, error);
         summary.replaceChildren(h("p", { class: "muted", textContent: "Yerel çalışma kayıtları okunamadı." }));
     }
