@@ -632,6 +632,10 @@ fn assess_one(store: &Store, index: &Index, observed: &str, claim: &Claim) -> Li
         // Not part of the snapshot: absent, or it appeared/changed after the
         // enumeration. Never promoted to live from a second read.
         None => {
+            // A provider id that is not a UUID (opaque Copilot ids) can never name TED evidence.
+            if file_name(native).is_err() {
+                return Liveness::recorded("no_process_evidence");
+            }
             return match store {
                 Store::Dir(dir) if !matches!(load(Some(dir), native), Loaded::Missing) => {
                     Liveness::unknown("evidence_changed")
