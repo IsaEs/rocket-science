@@ -163,7 +163,7 @@ Süreç çıkmış, TED kapatmış, PID başka sürece geçmiş veya kanıt yoks
 `recorded`; kanıt okunamıyor, eşleşmiyor, aynı süreç iki oturuma bağlıysa ya da kanıt
 klasörü tam taranamıyorsa (1024 dosya sınırı) `unknown`. Çakışma ve ortak
 worktree tespiti sayfa/filtreden bağımsızdır: gösterilen satırlara değil kanıt
-klasörünün tamamına bakılır. Süreç kimliği: Linux boot id + başlangıç tick'i,
+klasörünün tamamına bakılır. Durum klasörünün kendisi link olamaz (üst dizinler işletim sistemi yoluyla bir kez çözülür ve güvenilir kabul edilir); bağlantılı/okunamayan kanıt klasörü `unknown`, yalnız gerçekten yoksa `recorded`. Süreç kimliği: Linux boot id + başlangıç tick'i,
 macOS çekirdek proc_pidinfo mikro-saniye başlangıcı (harici komut yok), Windows
 oluşturma zamanı + sıfır süreli bekleme; doğrulanamayan her şey `unknown`. Aynı worktree'de birden fazla canlı
 oturum `live_shared_worktree` ile işaretlenir. Süreç başlatma/durdurma, bellek,

@@ -258,28 +258,59 @@ fn validate(mut e: Evidence, native_id: &str) -> Option<Evidence> {
     Some(e)
 }
 
-/// Pinned directory capability for `<state>/agent-live`. The directory itself
-/// is opened without following links; nothing below uses a lexical path.
-fn pinned(state_dir: &Path, create: bool) -> Result<Dir> {
-    let root = Dir::open_ambient_dir(state_dir, ambient_authority())
-        .or_else(|e| {
-            if create && e.kind() == ErrorKind::NotFound {
-                std::fs::create_dir_all(state_dir)?;
-                Dir::open_ambient_dir(state_dir, ambient_authority())
-            } else {
-                Err(e)
-            }
-        })
-        .context("state directory")?;
+/// State root: the configured directory itself must not be a link. Its
+/// ancestors are resolved once per call and trusted as the operating system's
+/// own path (system aliases such as `/var` -> `/private/var` stay usable);
+/// nothing below the state root is ever followed.
+fn state_root(state_dir: &Path, create: bool) -> std::io::Result<Dir> {
+    let invalid = || std::io::Error::new(ErrorKind::InvalidInput, "state directory has no name");
+    let name = state_dir.file_name().ok_or_else(invalid)?;
+    let parent = match state_dir.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let parent = Dir::open_ambient_dir(std::fs::canonicalize(parent)?, ambient_authority())?;
+    if create {
+        match parent.create_dir(name) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    parent.open_dir_nofollow(name)
+}
+
+fn evidence_dir(state_dir: &Path, create: bool) -> std::io::Result<Dir> {
+    let root = state_root(state_dir, create)?;
     if create {
         match root.create_dir(DIR) {
             Ok(()) => {}
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e).context("agent-live directory"),
+            Err(e) => return Err(e),
         }
     }
     root.open_dir_nofollow(DIR)
-        .context("agent-live directory is missing, linked or unreadable")
+}
+
+/// Pinned directory capability for `<state>/agent-live` (write paths).
+fn pinned(state_dir: &Path, create: bool) -> Result<Dir> {
+    evidence_dir(state_dir, create).context("agent-live directory is missing, linked or unreadable")
+}
+
+/// Truly absent evidence is `recorded`; an existing but linked, invalid or
+/// unreadable location is unsafe and makes dependent rows `unknown`.
+enum Store {
+    Absent,
+    Unsafe,
+    Dir(Dir),
+}
+
+fn open(state_dir: &Path) -> Store {
+    match evidence_dir(state_dir, false) {
+        Ok(dir) => Store::Dir(dir),
+        Err(e) if e.kind() == ErrorKind::NotFound => Store::Absent,
+        Err(_) => Store::Unsafe,
+    }
 }
 
 /// Serializes read-modify-write of evidence across tabs and processes.
@@ -386,10 +417,6 @@ pub fn mark_ended(state_dir: &Path, registration: &Registration) -> Result<bool>
     Ok(true)
 }
 
-fn open(state_dir: &Path) -> Option<Dir> {
-    pinned(state_dir, false).ok()
-}
-
 enum Loaded {
     Missing,
     Bad,
@@ -440,22 +467,29 @@ const MAX_INDEXED: usize = 1024;
 /// filter, limit or page: a process claimed twice or a shared worktree is a
 /// fact about the evidence directory, not about the rows being displayed.
 struct Index {
-    probes: BTreeMap<String, Probe>,
+    /// One immutable snapshot per UUID: the evidence that was read together
+    /// with the process answer that was observed for it.
+    snaps: BTreeMap<String, Snap>,
     procs: BTreeMap<(u32, u64), usize>,
     trees: BTreeMap<String, usize>,
-    /// False when the directory held more files than were inspected.
+    /// False when the directory could not be fully and safely inspected.
     complete: bool,
 }
 
+enum Snap {
+    Good(Box<Evidence>, Option<Probe>),
+    Bad,
+}
+
 impl Index {
-    fn build(dir: Option<&Dir>) -> Self {
+    fn build(store: &Store) -> Self {
         let mut index = Self {
-            probes: BTreeMap::new(),
+            snaps: BTreeMap::new(),
             procs: BTreeMap::new(),
             trees: BTreeMap::new(),
-            complete: true,
+            complete: !matches!(store, Store::Unsafe),
         };
-        let Some(dir) = dir else {
+        let Store::Dir(dir) = store else {
             return index;
         };
         let Ok(entries) = dir.entries() else {
@@ -468,6 +502,7 @@ impl Index {
                 break;
             }
             let Some(name) = entry.ok().and_then(|e| e.file_name().into_string().ok()) else {
+                index.complete = false;
                 continue;
             };
             let Some(id) = name
@@ -476,21 +511,28 @@ impl Index {
             else {
                 continue; // lock, temp or foreign names are not evidence
             };
-            let evidence = match load(Some(dir), id) {
-                Loaded::Found(e) if e.ended_at.is_none() => *e,
-                Loaded::Found(_) => continue,
+            let key = id.to_ascii_lowercase();
+            match load(Some(dir), id) {
+                Loaded::Found(e) if e.ended_at.is_some() => {
+                    index.snaps.insert(key, Snap::Good(e, None));
+                }
+                Loaded::Found(e) => {
+                    let probe = probe(e.pid);
+                    if let Probe::Present(token) = probe
+                        && token == e.process_token
+                    {
+                        *index.procs.entry((e.pid, token)).or_default() += 1;
+                        *index.trees.entry(e.cwd.clone()).or_default() += 1;
+                    }
+                    index.snaps.insert(key, Snap::Good(e, Some(probe)));
+                }
                 // An unreadable file cannot establish a claim; its own row is
                 // reported `unknown`, it does not demote unrelated sessions.
-                Loaded::Missing | Loaded::Bad => continue,
-            };
-            let probe = probe(evidence.pid);
-            if let Probe::Present(token) = probe
-                && token == evidence.process_token
-            {
-                *index.procs.entry((evidence.pid, token)).or_default() += 1;
-                *index.trees.entry(evidence.cwd.clone()).or_default() += 1;
+                Loaded::Bad => {
+                    index.snaps.insert(key, Snap::Bad);
+                }
+                Loaded::Missing => {}
             }
-            index.probes.insert(id.to_ascii_lowercase(), probe);
         }
         index
     }
@@ -541,14 +583,26 @@ impl Liveness {
     }
 }
 
-fn assess_one(dir: Option<&Dir>, index: &Index, observed: &str, claim: &Claim) -> Liveness {
+fn assess_one(store: &Store, index: &Index, observed: &str, claim: &Claim) -> Liveness {
     let Some(native) = claim.native_session_id.as_deref() else {
         return Liveness::recorded("no_process_evidence");
     };
-    let evidence = match load(dir, native) {
-        Loaded::Missing => return Liveness::recorded("no_process_evidence"),
-        Loaded::Bad => return Liveness::unknown("evidence_unreadable"),
-        Loaded::Found(e) => *e,
+    if matches!(store, Store::Unsafe) {
+        return Liveness::unknown("evidence_directory_unsafe");
+    }
+    let (evidence, probed) = match index.snaps.get(&native.to_ascii_lowercase()) {
+        Some(Snap::Good(e, probed)) => ((**e).clone(), *probed),
+        Some(Snap::Bad) => return Liveness::unknown("evidence_unreadable"),
+        // Not part of the snapshot: absent, or it appeared/changed after the
+        // enumeration. Never promoted to live from a second read.
+        None => {
+            return match store {
+                Store::Dir(dir) if !matches!(load(Some(dir), native), Loaded::Missing) => {
+                    Liveness::unknown("evidence_changed")
+                }
+                _ => Liveness::recorded("no_process_evidence"),
+            };
+        }
     };
     let view = EvidenceView {
         pid: evidence.pid,
@@ -574,11 +628,9 @@ fn assess_one(dir: Option<&Dir>, index: &Index, observed: &str, claim: &Claim) -
     if evidence.ended_at.is_some() {
         return with(Liveness::recorded("ended_by_ted"));
     }
-    let probed = index
-        .probes
-        .get(&native.to_ascii_lowercase())
-        .copied()
-        .unwrap_or_else(|| probe(evidence.pid));
+    let Some(probed) = probed else {
+        return with(Liveness::unknown("evidence_changed"));
+    };
     let mut result = with(match probed {
         Probe::Absent => Liveness::recorded("process_not_found"),
         Probe::Unavailable => Liveness::unknown("probe_unavailable"),
@@ -623,12 +675,12 @@ impl Liveness {
 }
 
 pub fn assess(state_dir: &Path, claims: &[Claim]) -> Vec<Liveness> {
-    let dir = open(state_dir);
-    let index = Index::build(dir.as_ref());
+    let store = open(state_dir);
+    let index = Index::build(&store);
     let observed = now();
     claims
         .iter()
-        .map(|claim| assess_one(dir.as_ref(), &index, &observed, claim))
+        .map(|claim| assess_one(&store, &index, &observed, claim))
         .collect()
 }
 

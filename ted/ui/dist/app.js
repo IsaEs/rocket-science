@@ -5427,6 +5427,8 @@ const liveReasons = {
     evidence_unreadable: "Kanıt dosyası okunamadı veya geçersiz",
     process_claimed_twice: "Aynı süreç iki oturuma bağlanmış · canlı sayılmaz",
     probe_unavailable: "İşletim sistemi süreci doğrulayamadı",
+    evidence_directory_unsafe: "Kanıt klasörü bağlantılı veya okunamıyor · canlı sayılmaz",
+    evidence_changed: "Kanıt okuma sırasında değişti · canlı sayılmaz",
     uniqueness_unverified: "Kanıt klasörü tam taranamadı · çakışma dışlanamadığı için canlı sayılmaz",
 };
 const inventoryStatus = {

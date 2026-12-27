@@ -671,3 +671,40 @@ fn oversized_evidence_directory_fails_closed() {
     child.kill().unwrap();
     child.wait().unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn linked_state_root_is_refused_and_unsafe_directory_is_unknown() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let cwd = root.join("w");
+    let outside = root.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let mut child = sleeper();
+    // The state directory itself is a link: nothing is created behind it.
+    let alias = root.join("state-alias");
+    symlink(&outside, &alias).unwrap();
+    assert!(agent_live::register(&alias, &spec(U_LIVE, "DEMO-1", "s1", &cwd), child.id()).is_err());
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+
+    // A linked evidence directory is unsafe (unknown), not "no evidence".
+    let state = root.join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "Claude", U_LIVE, &cwd)],
+    );
+    let (config, _) = config(root, 1);
+    let absent = &cli(&config, &[]).unwrap()["rows"][0]["liveness"];
+    assert_eq!(absent["reason"], "no_process_evidence");
+    symlink(&outside, state.join(agent_live::DIR)).unwrap();
+    let unsafe_dir = &cli(&config, &[]).unwrap()["rows"][0]["liveness"];
+    assert_eq!(
+        (unsafe_dir["state"].as_str(), unsafe_dir["reason"].as_str()),
+        (Some("unknown"), Some("evidence_directory_unsafe"))
+    );
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
