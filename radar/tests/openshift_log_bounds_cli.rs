@@ -44,7 +44,7 @@ async fn respond(socket: TcpStream) {
     let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
     if query.contains_key("timestamps") {
         assert_eq!(query["timestamps"], "true");
-        assert_eq!(query["tailLines"], "2000");
+        assert!(matches!(&*query["tailLines"], "2000" | "7"));
     } else {
         assert_eq!(query["tailLines"], "7");
         assert_eq!(query["container"], "container-a");
@@ -64,8 +64,13 @@ async fn respond(socket: TcpStream) {
                 .await
                 .unwrap();
             // Split a UTF-8 code unit across two HTTP chunks.
-            let split = LOG.find('ü').unwrap() + 1;
-            for bytes in [&LOG.as_bytes()[..split], &LOG.as_bytes()[split..]] {
+            let log = if query.contains_key("timestamps") && query["tailLines"] == "7" {
+                "2026-12-27T10:00:00.000Z IllegalStateException: Türkçe 42\n"
+            } else {
+                LOG
+            };
+            let split = log.find('ü').unwrap() + 1;
+            for bytes in [&log.as_bytes()[..split], &log.as_bytes()[split..]] {
                 writer
                     .write_all(format!("{:x}\r\n", bytes.len()).as_bytes())
                     .await
@@ -177,10 +182,10 @@ async fn cli_and_mcp_keep_exact_small_logs_and_explicit_bounded_partial_trace() 
         "network":{"accept_invalid_certs":false,"timeout_seconds":5,"bypass_proxy":true},
         "cache":{"enabled":false}
     }).to_string()).unwrap();
-    // Four log scenarios twice + three trace calls with list and two pod reads.
+    // Four log scenarios twice + five aggregate calls with list and two pod reads.
     let server = tokio::spawn(async move {
         let mut handlers = JoinSet::new();
-        for _ in 0..17 {
+        for _ in 0..23 {
             let (sock, _) = listener.accept().await.unwrap();
             handlers.spawn(respond(sock));
         }
@@ -263,6 +268,67 @@ async fn cli_and_mcp_keep_exact_small_logs_and_explicit_bounded_partial_trace() 
     assert!(text.contains("eşleşme olmadığı doğrulanamadı"), "{text}");
     assert!(!text.contains("private-body"));
     assert!(!text.contains("Eşleşen kayıt yok."));
+    // Exceptions is CLI-only today and its existing grouping stays intact.
+    let out = timeout(
+        Duration::from_secs(20),
+        command(fixture.path())
+            .args([
+                "--json",
+                "oc",
+                "exceptions",
+                "small",
+                "forbidden",
+                "--tail",
+                "7",
+            ])
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["total"], 1);
+    assert_eq!(report["groups_total"], 1);
+    assert_eq!(report["groups"][0]["class"], "IllegalStateException");
+    assert_eq!(report["groups"][0]["sources"], json!(["small"]));
+    assert_eq!(report["pods_succeeded"], 1);
+    assert_eq!(report["pods_attempted"], 2);
+    assert_eq!(report["complete"], false);
+    assert!(report["failed_pods"][0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("403"));
+    assert!(!report.to_string().contains("private-body"));
+    let out = timeout(
+        Duration::from_secs(20),
+        command(fixture.path())
+            .args([
+                "oc",
+                "exceptions",
+                "small",
+                "forbidden",
+                "--tail",
+                "7",
+                "--grep",
+                "no-match",
+            ])
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains("Kısmi kanıt"), "{text}");
+    assert!(text.contains("exception olmadığı doğrulanamadı"), "{text}");
+    assert!(stderr.contains("403"), "{stderr}");
+    assert!(!stderr.contains("private-body"));
     timeout(Duration::from_secs(5), server)
         .await
         .unwrap()

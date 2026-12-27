@@ -235,8 +235,8 @@ parametreleri alır.
   sınırlıdır; liste sınırı aşılırsa pod kaynağı hata verir. Trace OpenShift
   aşaması (liste dahil) 45 saniye; tek pod 15 saniye ile
   sınırlıdır (daha kısa network timeout yine geçerli). Her trace için en
-  çok 4 eşzamanlı log isteği, max 40 pod; tamamlanan batch sonuçları pod
-  adına göre birleştirilir. Pod başına en çok 2.000 eşleşme ve 1 MiB, toplam
+  çok 4 eşzamanlı log isteği, max 40 pod; boşalan istek yuvası beklemeden
+  doldurulur, sonuçlar pod adına göre birleştirilir. Pod başına en çok 2.000 eşleşme ve 1 MiB, toplam
   pod olayları en çok 10.000 eşleşme ve 6 MiB JSON event baytı. Bu sınırı
   aşan pod'un eşleşmeleri tam kanıt olmadığından bütünüyle reddedilir;
   diğer pod'ların ve Graylog'un sonucu korunur.
@@ -248,6 +248,15 @@ parametreleri alır.
   `truncated` 40 pod seçimi sınırını ifade eder. Bekleme bütçesi dolunca
   başlanmayan pod'lar da `failed_pods` içinde `attempted: false` görünür.
   Liste kısmi veya bir satır geçersizse eksik kanıt belirtilir.
+- `oc exceptions` aynı canlı liste/istek/zaman ve pod sayısı sınırlarını
+  kullanır. Önceden olduğu gibi servis öneki eşleşen pod'ları (Running
+  olmayan dahil) gruplar. Pod başına 2.000 eşleşen satır/1 MiB; toplam
+  10.000 satır/6 MiB kabul edilir. Bir pod sınırı aşarsa o pod'un tüm
+  kayıtları reddedilir ve neden açıkça raporlanır. Gruplama sayıları/örnekleri
+  korunur, pod adı sırasıyla deterministiktir; JSON `complete`, `partial_reasons`,
+  `failed_pods[]` ve `pods_*` kapsam sayıları eklenir. Kısmi sıfır sonuç
+  terminalde exception olmadığının doğrulanmadığını belirtir. Bu komut
+  mevcut CLI yüzeyidir; bu değişiklik yeni MCP aracı eklemez.
   Tam eşleşme yok iddiası ancak ilgili kaynak kanıtı tamamlandıysa yapılabilir.
   Graylog kendi ayrı arama semantiği ve sınırlarıyla çalışır.
 

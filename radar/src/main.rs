@@ -3083,31 +3083,40 @@ async fn execute_cli(
                     grep,
                     top,
                 } => {
-                    let pods = oc.list_pods(namespace.as_deref()).await?;
-                    let mut grouper = exceptions::Grouper::new(grep.as_deref());
-                    let mut scanned = 0usize;
-                    for pod in pods["items"].as_array().into_iter().flatten() {
-                        let name = pod["metadata"]["name"].as_str().unwrap_or("");
-                        let Some(svc) = services.iter().find(|s| name.starts_with(s.as_str()))
-                        else {
-                            continue;
-                        };
-                        scanned += 1;
-                        match oc
-                            .pod_logs_timestamped(name, namespace.as_deref(), tail)
-                            .await
-                        {
-                            Ok(logs) => grouper.add_log_text(svc, &logs),
-                            Err(e) => eprintln!("{name}: log alınamadı: {e}"),
-                        }
-                    }
+                    let (summary, grouper) = trace::pod_exceptions(
+                        &http,
+                        cfg,
+                        namespace.as_deref(),
+                        &services,
+                        tail,
+                        grep.as_deref(),
+                    )
+                    .await?;
                     if cli.json {
                         let mut v = grouper.to_json(top);
-                        v["pods_scanned"] = serde_json::json!(scanned);
+                        v.as_object_mut()
+                            .unwrap()
+                            .extend(summary.as_object().unwrap().clone());
                         print_json(&v)?;
                     } else {
-                        println!("{scanned} pod tarandı");
+                        println!(
+                            "{} pod tarandı",
+                            summary["pods_scanned"].as_u64().unwrap_or(0)
+                        );
+                        if summary["complete"] == false {
+                            println!("Kısmi kanıt: {}", summary["partial_reasons"]);
+                            for failure in summary["failed_pods"].as_array().into_iter().flatten() {
+                                eprintln!(
+                                    "{}: {}",
+                                    failure["pod"].as_str().unwrap_or("-"),
+                                    failure["error"].as_str().unwrap_or("-")
+                                );
+                            }
+                        }
                         grouper.print_text(top);
+                        if summary["complete"] == false && grouper.total() == 0 {
+                            println!("Tam kaynak kanıtı yok; exception olmadığı doğrulanamadı.");
+                        }
                     }
                 }
                 OpenShiftAction::RolloutRestart {
