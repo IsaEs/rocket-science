@@ -70,7 +70,7 @@ const fs = require("node:fs"), path = require("node:path");
   await page.keyboard.press("Escape");
   // Desktop host mirror: theme changes are reported as one literal navigation signal.
   const dctx=await browser.newContext({viewport:{width:1280,height:800},colorScheme:"dark"});
-  await dctx.addInitScript(()=>{window.__TED_DESKTOP__=true;});
+  await dctx.addInitScript(()=>{window.__TED_NATIVE_STATUS__=true;});
   const dpage=await dctx.newPage();const sent=[];
   await dpage.route("**/*",route=>{
    const url=new URL(route.request().url());

@@ -21,7 +21,7 @@ function applyShellTheme(): void {
   root.dataset.theme = effective;
   root.dataset.themePref = pref;
   // The desktop host mirrors the resolved theme into its native footer and terminal dock.
-  if ((window as Window & { __TED_DESKTOP__?: boolean }).__TED_DESKTOP__ && root.dataset.sentTheme !== effective) {
+  if ((window as Window & { __TED_NATIVE_STATUS__?: boolean }).__TED_NATIVE_STATUS__ && root.dataset.sentTheme !== effective) {
     root.dataset.sentTheme = effective;
     window.location.href = "/__ted_theme?theme=" + effective;
   }
