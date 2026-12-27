@@ -14,6 +14,7 @@ on:
       - "ted/ui/tests/package.json"
       - "ted/tests/project_search_perf.rs"
       - "ted/src/project_workspace/search.rs"
+      - "ted/src/project_workspace/symbols.rs"
 
 concurrency:
   group: performance-${{ github.event_name }}-${{ github.ref }}
@@ -63,7 +64,14 @@ jobs:
         env:
           TED_SEARCH_PERF_OUT: ${{ github.workspace }}/perf-results/search-text.json
         run: |
-          cargo test --release --locked --manifest-path ted/Cargo.toml --test project_search_perf -- --ignored --nocapture
+          cargo test --release --locked --manifest-path ted/Cargo.toml --test project_search_perf report_search_text_timings -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: project search-symbols synthetic corpus (report-only, no gate)
+        shell: pwsh
+        env:
+          TED_SYMBOL_PERF_OUT: ${{ github.workspace }}/perf-results/search-symbols.json
+        run: |
+          cargo test --release --locked --manifest-path ted/Cargo.toml --test project_search_perf report_search_symbols_timings -- --ignored --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:

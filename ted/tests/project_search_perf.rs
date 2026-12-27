@@ -117,10 +117,14 @@ fn build(files: usize) -> (tempfile::TempDir, std::path::PathBuf) {
                 "    private int field{j} = compute({j}, {i}); // synthetic filler line\n"
             ));
         }
+        text.push_str(&format!("    void handle{i}() {{}}\n"));
         if i % 200 == 0 {
             text.push_str("    int zzRareNeedle = 1;\n");
         }
         text.push_str("}\n");
+        if i % 200 == 0 {
+            text.push_str(&format!("class ZzRareSymbol{i} {{}}\n"));
+        }
         std::fs::write(dir.join(format!("Type{i}.java")), text).unwrap();
     }
     git(&repo, &["add", "."]);
@@ -138,7 +142,7 @@ fn build(files: usize) -> (tempfile::TempDir, std::path::PathBuf) {
     (tmp, root)
 }
 
-async fn measure(files: usize) -> Value {
+async fn measure(files: usize, symbols: bool) -> Value {
     let (tmp, root) = build(files);
     let state = tmp.path().join("state");
     let profiles_for = || profiles(&Store::new(&state), "DEMO-12", &[]).unwrap();
@@ -147,20 +151,38 @@ async fn measure(files: usize) -> Value {
         .unwrap();
     let tree = list["trees"][0]["id"].as_str().unwrap().to_owned();
     let mut scenarios = Vec::new();
-    for (name, query) in [
-        ("rare", "zzRareNeedle"),
-        ("common", "compute(3,"),
-        ("miss", "no_such_text_anywhere"),
-    ] {
+    let scenario_list: [(&str, &str); 3] = if symbols {
+        [
+            ("rare", "ZzRareSymbol"),
+            ("common", "handle"),
+            ("miss", "NoSuchSymbolAnywhere"),
+        ]
+    } else {
+        [
+            ("rare", "zzRareNeedle"),
+            ("common", "compute(3,"),
+            ("miss", "no_such_text_anywhere"),
+        ]
+    };
+    for (name, query) in scenario_list {
         let run = || {
             execute(
                 &state,
                 vec![root.clone()],
                 profiles_for(),
-                Action::SearchText {
-                    tree: tree.clone(),
-                    query: query.into(),
-                    limit: None,
+                if symbols {
+                    Action::SearchSymbols {
+                        tree: tree.clone(),
+                        query: query.into(),
+                        kind: None,
+                        limit: None,
+                    }
+                } else {
+                    Action::SearchText {
+                        tree: tree.clone(),
+                        query: query.into(),
+                        limit: None,
+                    }
                 },
             )
         };
@@ -230,7 +252,7 @@ async fn measure(files: usize) -> Value {
 async fn report_search_text_timings() {
     let mut sizes = Vec::new();
     for files in [500, 2000, 20000] {
-        sizes.push(measure(files).await);
+        sizes.push(measure(files, false).await);
     }
     let report = json!({
         "schema": "ted.search-text-perf",
@@ -242,6 +264,29 @@ async fn report_search_text_timings() {
     let text = serde_json::to_string_pretty(&report).unwrap();
     println!("{text}");
     if let Some(out) = std::env::var_os("TED_SEARCH_PERF_OUT") {
+        std::fs::write(out, &text).unwrap();
+    }
+}
+
+/// Same synthetic corpus, symbol search. Tree-sitter parses every file whose
+/// text contains the name, so "common" (every file) is the worst case.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "report-only measurement; run explicitly with --ignored"]
+async fn report_search_symbols_timings() {
+    let mut sizes = Vec::new();
+    for files in [500, 2000, 20000] {
+        sizes.push(measure(files, true).await);
+    }
+    let report = json!({
+        "schema": "ted.search-symbols-perf",
+        "os": std::env::consts::OS,
+        "profile": if cfg!(debug_assertions) { "debug" } else { "release" },
+        "targets": {"gate": false, "note": "report-only; 2 s budget makes huge scans partial, never wrong"},
+        "sizes": sizes,
+    });
+    let text = serde_json::to_string_pretty(&report).unwrap();
+    println!("{text}");
+    if let Some(out) = std::env::var_os("TED_SYMBOL_PERF_OUT") {
         std::fs::write(out, &text).unwrap();
     }
 }

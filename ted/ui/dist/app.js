@@ -1130,9 +1130,11 @@ function createOutputPanel(panel, onClose, onActivity = () => { }) {
         timer = window.setInterval(() => void fetchOutput(), 1000);
     };
 }
+const SYMBOL_KINDS = { class: "sınıf", interface: "arayüz", enum: "enum", record: "record", annotation: "annotation", type: "tip", namespace: "namespace", method: "metot", constructor: "yapıcı", function: "fonksiyon" };
+const SYMBOL_MAX = 128;
 const SEARCH_MIN = 2, SEARCH_MAX = 256, SEARCH_DEBOUNCE = 300, SEARCH_LIMIT = 100;
-const SEARCH_REASONS = { time: "süre doldu", bytes: "bayt sınırı doldu", limit: "sonuç sınırı (" + SEARCH_LIMIT + ")", output: "yanıt sınırı", inventory: "dosya sınırı", per_file: "dosya başına hit sınırı" };
-const SEARCH_SKIPPED = { not_regular: "normal olmayan dosya", too_large: "büyük dosya", binary: "ikili dosya", non_utf8: "UTF-8 olmayan dosya", changed_during_read: "okunurken değişen dosya" };
+const SEARCH_REASONS = { candidates: "aday sınırı", time: "süre doldu", bytes: "bayt sınırı doldu", limit: "sonuç sınırı (" + SEARCH_LIMIT + ")", output: "yanıt sınırı", inventory: "dosya sınırı", per_file: "dosya başına hit sınırı" };
+const SEARCH_SKIPPED = { not_regular: "normal olmayan dosya", too_large: "büyük dosya", binary: "ikili dosya", non_utf8: "UTF-8 olmayan dosya", changed_during_read: "okunurken değişen dosya", parse_error: "sözdizimi hatalı dosya" };
 function safeHitPath(path) {
     return path.length > 0 && !path.startsWith("/") && !/[\\\u0000:]/.test(path) && !path.split("/").some(p => p === "" || p === "." || p === "..");
 }
@@ -1202,6 +1204,9 @@ class ProjectExplorer {
         this.liveSelections = new Map();
         this.filter = "";
         this.searchQuery = "";
+        this.searchSymbolMode = false;
+        this.symbolKind = "";
+        this.symbolResult = null;
         this.searchResult = null;
         this.searchBusy = false;
         this.searchError = "";
@@ -1499,6 +1504,7 @@ class ProjectExplorer {
         this.searchAbort?.abort();
         this.searchAbort = null;
         this.searchResult = null;
+        this.symbolResult = null;
         this.searchBusy = false;
         this.searchError = "";
         this.searchBody = null;
@@ -1506,7 +1512,16 @@ class ProjectExplorer {
             this.searchQuery = "";
     }
     searchView() {
-        const input = h("input", { type: "search", value: this.searchQuery, placeholder: "Kodda ara (birebir, büyük/küçük harf duyarlı)…", ariaLabel: "Proje kodunda ara" });
+        const symbol = this.searchSymbolMode;
+        const input = h("input", { type: "search", value: this.searchQuery, placeholder: symbol ? "Sembol adı (sınıf, metot, fonksiyon)…" : "Kodda ara (birebir, büyük/küçük harf duyarlı)…", ariaLabel: symbol ? "Projede sembol ara" : "Proje kodunda ara" });
+        const textChip = h("button", { type: "button", class: "chip" + (symbol ? "" : " on"), textContent: "Metin" });
+        const symbolChip = h("button", { type: "button", class: "chip" + (symbol ? " on" : ""), textContent: "Sembol" });
+        const switchTo = (next) => { if (this.searchSymbolMode === next)
+            return; this.searchSymbolMode = next; this.resetSearch(); this.drawTree(); };
+        textChip.addEventListener("click", () => switchTo(false));
+        symbolChip.addEventListener("click", () => switchTo(true));
+        const kind = h("select", { ariaLabel: "Sembol türü" }, h("option", { value: "", textContent: "Tüm türler" }), ...Object.entries(SYMBOL_KINDS).map(([k, v]) => h("option", { value: k, textContent: v, selected: k === this.symbolKind })));
+        kind.addEventListener("change", () => { this.symbolKind = kind.value; this.scheduleSearch(0); });
         const body = h("div", { class: "project-file-list project-search-results", role: "region", ariaLabel: "Kod arama sonuçları" });
         this.searchBody = body;
         input.addEventListener("input", () => { this.searchQuery = input.value; this.scheduleSearch(); });
@@ -1518,11 +1533,18 @@ class ProjectExplorer {
             this.scheduleSearch(0);
         else
             this.drawSearch();
-        return h("div", { class: "project-search" }, input, body);
+        return h("div", { class: "project-search" }, h("div", { class: "project-list-toolbar" }, textChip, symbolChip, ...(symbol ? [kind] : [])), input, body);
     }
     searchValid(q) {
         if (!q.trim())
             return "";
+        if (this.searchSymbolMode) {
+            if (/[\u0000-\u001f\u007f\s]/.test(q.trim()))
+                return "Sembol adı boşluk veya kontrol karakteri içeremez.";
+            if (new TextEncoder().encode(q.trim()).length > SYMBOL_MAX)
+                return "Sembol adı en çok " + SYMBOL_MAX + " UTF-8 bayt olabilir.";
+            return "";
+        }
         if (/[\u0000-\u001f\u007f]/.test(q))
             return "Arama metni tek satır olmalı; kontrol karakteri içeremez.";
         if (new TextEncoder().encode(q).length > SEARCH_MAX)
@@ -1539,6 +1561,7 @@ class ProjectExplorer {
         this.searchAbort = null;
         const q = this.searchQuery, problem = this.searchValid(q);
         this.searchResult = null;
+        this.symbolResult = null;
         this.searchError = problem;
         this.searchBusy = !problem && Boolean(q.trim());
         this.drawSearch();
@@ -1554,6 +1577,23 @@ class ProjectExplorer {
         const gen = this.generation, abort = new AbortController();
         this.searchAbort = abort;
         try {
+            if (this.searchSymbolMode) {
+                const body = { action: "search_symbols", tree: tree.id, query: q.trim(), limit: SEARCH_LIMIT };
+                if (this.symbolKind)
+                    body.kind = this.symbolKind;
+                const found = await this.request(body, tree.profile, abort.signal);
+                if (!this.valid(gen) || epoch !== this.searchEpoch || this.selected?.id !== tree.id)
+                    return;
+                if (found.tree?.id !== tree.id)
+                    throw new Error("Arama başka bir worktree için döndü; sonuç atıldı.");
+                const matches = found.matches.filter(m => safeHitPath(m.path) && Number.isInteger(m.line) && m.line > 0 && typeof m.revision === "string" && typeof m.name === "string");
+                const invalid = found.matches.length - matches.length;
+                this.symbolResult = { ...found, matches, invalid, complete: found.complete && invalid === 0 };
+                this.searchBusy = false;
+                this.searchError = "";
+                this.drawSearch();
+                return;
+            }
             const result = await this.request({ action: "search_text", tree: tree.id, query: q, limit: SEARCH_LIMIT }, tree.profile, abort.signal);
             if (!this.valid(gen) || epoch !== this.searchEpoch || this.selected?.id !== tree.id)
                 return;
@@ -1579,6 +1619,10 @@ class ProjectExplorer {
         const body = this.searchBody;
         if (!body)
             return;
+        if (this.searchSymbolMode) {
+            this.drawSymbols(body);
+            return;
+        }
         const result = this.searchResult, parts = [];
         if (!this.searchQuery.trim())
             parts.push(h("p", { class: "muted pad", textContent: "Yalnız .java, .rs, .ts, .tsx dosyalarında, seçili worktree'de aranır. Secret benzeri satırlar gizlenir." }));
@@ -1619,6 +1663,45 @@ class ProjectExplorer {
                     parts.push(h("div", { class: "project-search-file", title: hit.path, textContent: hit.path }));
                 }
                 const row = h("button", { type: "button", class: "project-search-hit" + (hit.masked ? " masked" : ""), title: hit.path + ":" + hit.line, ariaLabel: "Satırı aç: " + hit.path + ":" + hit.line }, h("span", { class: "project-search-line", textContent: String(hit.line) }), h("span", { class: "project-search-text", textContent: hit.masked ? "satır gizlendi (secret benzeri)" : hit.text.trim() }));
+                row.addEventListener("click", () => { if (tree && this.selected?.id === tree.id)
+                    void this.openFile(hit.path, false, { line: hit.line, revision: hit.revision }); });
+                parts.push(row);
+            }
+        }
+        body.replaceChildren(...parts);
+    }
+    drawSymbols(body) {
+        const result = this.symbolResult, parts = [];
+        if (!this.searchQuery.trim())
+            parts.push(h("p", { class: "muted pad", textContent: "Java, TypeScript ve TSX dosyalarındaki sınıf, arayüz, enum, metot ve fonksiyon tanımları aranır (referans değil). Sonuçta kaynak metin yoktur." }));
+        if (this.searchBusy)
+            parts.push(h("p", { class: "muted pad", role: "status", textContent: "Aranıyor…" }));
+        if (this.searchError)
+            parts.push(h("p", { class: "error pad", role: "alert", textContent: this.searchError }));
+        if (result) {
+            const reasons = result.partial_reasons.map(r => SEARCH_REASONS[r] ?? r);
+            const skipped = Object.entries(result.skipped).filter(([k, v]) => v > 0 && k in SEARCH_SKIPPED).map(([k, v]) => v + " " + SEARCH_SKIPPED[k]);
+            const stale = result.stale.hits + result.unverified.hits;
+            const badges = [pill(result.complete ? "Tam" : "Kısmi", result.complete ? "done" : "warn")];
+            if (result.invalid)
+                badges.push(pill(result.invalid + " geçersiz sonuç atıldı", "warn"));
+            if (stale)
+                badges.push(pill(stale + " eski/doğrulanamayan sonuç atıldı", "warn"));
+            if (result.unsupported_language_files)
+                badges.push(pill(result.unsupported_language_files + " desteklenmeyen dil dosyası", "warn"));
+            parts.push(h("div", { class: "project-search-summary" }, h("span", { textContent: result.matches.length + " sembol" }), ...badges));
+            if (!result.complete)
+                parts.push(h("p", { class: "warn small pad", textContent: "Arama tamamlanmadı" + (reasons.length ? ": " + reasons.join(", ") : "") + ". " + (result.matches.length ? "" : "Sonuç yok ama bu 'sembol yok' demek değildir. ") + "Aramayı daraltın." }));
+            if (skipped.length)
+                parts.push(h("p", { class: "warn small pad", textContent: "Atlanan: " + skipped.join(", ") + "." }));
+            if (result.unsupported_language_files)
+                parts.push(h("p", { class: "muted small pad", textContent: "Yalnız Java/TypeScript/TSX taranır; diğer dillerdeki tanımlar bu sonuçta yoktur." }));
+            if (!result.matches.length && result.complete)
+                parts.push(h("p", { class: "muted pad", textContent: "Sembol bulunamadı." }));
+            const tree = this.selected;
+            for (const hit of result.matches) {
+                const label = SYMBOL_KINDS[hit.kind] ?? hit.kind;
+                const row = h("button", { type: "button", class: "project-search-hit", title: hit.path + ":" + hit.line, ariaLabel: "Sembolü aç: " + hit.name + " " + hit.path + ":" + hit.line }, h("span", { class: "project-search-line", textContent: label }), h("span", { class: "project-search-text", textContent: (hit.container ? hit.container + "." : "") + hit.name + "  " + hit.path + ":" + hit.line + (hit.dirty ? "  (değişmiş)" : "") }));
                 row.addEventListener("click", () => { if (tree && this.selected?.id === tree.id)
                     void this.openFile(hit.path, false, { line: hit.line, revision: hit.revision }); });
                 parts.push(row);
