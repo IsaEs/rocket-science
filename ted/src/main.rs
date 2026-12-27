@@ -650,10 +650,19 @@ enum WorklogCommand {
         #[arg(long)]
         date: Option<String>,
     },
-    /// Send the draft's unsent entries. This writes to Tempo or Jira.
+    /// Preview the exact worklog payload; no writes.
+    Preview {
+        #[arg(long)]
+        date: Option<String>,
+    },
+    /// Send only an explicitly confirmed exact preview.
     Send {
         #[arg(long)]
         date: Option<String>,
+        #[arg(long)]
+        expected: String,
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -959,6 +968,9 @@ enum AgentCommand {
         issue: Option<String>,
         #[arg(long, value_enum)]
         kind: Option<ted::agent_inventory::RecordKind>,
+        /// Keep rows with this verified live state (live, recorded, unknown).
+        #[arg(long, value_enum)]
+        state: Option<ted::agent_live::LiveState>,
         #[arg(long, default_value_t = ted::agent_inventory::DEFAULT_LIMIT)]
         limit: usize,
     },
@@ -2143,10 +2155,11 @@ async fn run(command: Command) -> Result<()> {
             match command {
                 WorklogCommand::Prepare { date, force } => {
                     let date = date.unwrap_or_else(worklog::today);
-                    if let Some(existing) = store.load(&date)? {
+                    let claim = store.claim(&date)?;
+                    if let Some(existing) = store.load_claimed(&date, &claim)? {
                         if existing.has_sent_entries() {
                             bail!(
-                                "Some entries for {date} were already sent; edit the draft instead"
+                                "Draft for {date} contains previous send attempts; cannot rebuild"
                             );
                         }
                         if !force {
@@ -2156,7 +2169,7 @@ async fn run(command: Command) -> Result<()> {
                     let draft =
                         worklog::prepare(&bridge, &settings.worklog, &store.commit_cache(), &date)
                             .await?;
-                    store.save(&draft)?;
+                    store.save_claimed(&draft, &claim)?;
                     print_draft(&draft);
                 }
                 WorklogCommand::Show { date } => {
@@ -2166,19 +2179,50 @@ async fn run(command: Command) -> Result<()> {
                         .with_context(|| format!("No draft for {date}"))?;
                     print_draft(&draft);
                 }
-                WorklogCommand::Send { date } => {
+                WorklogCommand::Preview { date } => {
                     let date = date.unwrap_or_else(worklog::today);
+                    let claim = store.claim(&date)?;
+                    let draft = store
+                        .load_claimed(&date, &claim)?
+                        .context("No worklog draft")?;
+                    let preview = worklog::preview(&bridge, &settings.worklog, &draft).await?;
+                    println!("{}", serde_json::to_string_pretty(&preview)?);
+                }
+                WorklogCommand::Send {
+                    date,
+                    expected,
+                    yes,
+                } => {
+                    if !yes {
+                        bail!("Explicit --yes and exact --expected preview token required");
+                    }
+
+                    let date = date.unwrap_or_else(worklog::today);
+                    let claim = store.claim(&date)?;
                     let mut draft = store
-                        .load(&date)?
+                        .load_claimed(&date, &claim)?
                         .with_context(|| format!("No draft for {date}"))?;
-                    worklog::send(&bridge, &settings.worklog, &store, &mut draft).await?;
+                    worklog::send(
+                        &bridge,
+                        &settings.worklog,
+                        &store,
+                        &mut draft,
+                        &expected,
+                        &claim,
+                    )
+                    .await?;
                     print_draft(&draft);
-                    if draft
-                        .entries
-                        .iter()
-                        .any(|e| e.status == worklog::EntryStatus::Failed)
-                    {
-                        bail!("Some worklog entries failed; fix them and run send again");
+                    if draft.entries.iter().any(|e| {
+                        matches!(
+                            e.status,
+                            worklog::EntryStatus::Failed
+                                | worklog::EntryStatus::Blocked
+                                | worklog::EntryStatus::Uncertain
+                        )
+                    }) {
+                        bail!(
+                            "Some worklog entries were not confirmed; inspect saved receipts before retrying"
+                        );
                     }
                 }
             }
@@ -2222,11 +2266,17 @@ async fn run(command: Command) -> Result<()> {
                     config,
                     issue,
                     kind,
+                    state,
                     limit,
                 },
         } => {
             let (_, state_dir) = load_config(&config)?;
-            let request = ted::agent_inventory::Request { issue, kind, limit };
+            let request = ted::agent_inventory::Request {
+                issue,
+                kind,
+                state,
+                limit,
+            };
             println!(
                 "{}",
                 serde_json::to_string_pretty(&ted::agent_inventory::inventory(
@@ -2901,6 +2951,8 @@ fn print_draft(draft: &worklog::Draft) {
             worklog::EntryStatus::Draft => "draft",
             worklog::EntryStatus::Sent => "sent",
             worklog::EntryStatus::Failed => "FAILED",
+            worklog::EntryStatus::Uncertain => "UNCERTAIN — DO NOT RETRY",
+            worklog::EntryStatus::Blocked => "PREFLIGHT BLOCKED — RECHECK EXACT ONLY",
         };
         println!(
             "  {:<12} {:>4}m  {:<6} {}",

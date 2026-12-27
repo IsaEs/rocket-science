@@ -1130,9 +1130,11 @@ function createOutputPanel(panel, onClose, onActivity = () => { }) {
         timer = window.setInterval(() => void fetchOutput(), 1000);
     };
 }
+const SYMBOL_KINDS = { class: "sınıf", interface: "arayüz", enum: "enum", record: "record", annotation: "annotation", type: "tip", namespace: "namespace", method: "metot", constructor: "yapıcı", function: "fonksiyon" };
+const SYMBOL_MAX = 128;
 const SEARCH_MIN = 2, SEARCH_MAX = 256, SEARCH_DEBOUNCE = 300, SEARCH_LIMIT = 100;
-const SEARCH_REASONS = { time: "süre doldu", bytes: "bayt sınırı doldu", limit: "sonuç sınırı (" + SEARCH_LIMIT + ")", output: "yanıt sınırı", inventory: "dosya sınırı", per_file: "dosya başına hit sınırı" };
-const SEARCH_SKIPPED = { not_regular: "normal olmayan dosya", too_large: "büyük dosya", binary: "ikili dosya", non_utf8: "UTF-8 olmayan dosya", changed_during_read: "okunurken değişen dosya" };
+const SEARCH_REASONS = { candidates: "aday sınırı", time: "süre doldu", bytes: "bayt sınırı doldu", limit: "sonuç sınırı (" + SEARCH_LIMIT + ")", output: "yanıt sınırı", inventory: "dosya sınırı", per_file: "dosya başına hit sınırı" };
+const SEARCH_SKIPPED = { not_regular: "normal olmayan dosya", too_large: "büyük dosya", binary: "ikili dosya", non_utf8: "UTF-8 olmayan dosya", changed_during_read: "okunurken değişen dosya", parse_error: "sözdizimi hatalı dosya", unresolved: "çözülemeyen tanım/dosya" };
 function safeHitPath(path) {
     return path.length > 0 && !path.startsWith("/") && !/[\\\u0000:]/.test(path) && !path.split("/").some(p => p === "" || p === "." || p === "..");
 }
@@ -1202,6 +1204,9 @@ class ProjectExplorer {
         this.liveSelections = new Map();
         this.filter = "";
         this.searchQuery = "";
+        this.searchSymbolMode = false;
+        this.symbolKind = "";
+        this.symbolResult = null;
         this.searchResult = null;
         this.searchBusy = false;
         this.searchError = "";
@@ -1499,6 +1504,7 @@ class ProjectExplorer {
         this.searchAbort?.abort();
         this.searchAbort = null;
         this.searchResult = null;
+        this.symbolResult = null;
         this.searchBusy = false;
         this.searchError = "";
         this.searchBody = null;
@@ -1506,7 +1512,16 @@ class ProjectExplorer {
             this.searchQuery = "";
     }
     searchView() {
-        const input = h("input", { type: "search", value: this.searchQuery, placeholder: "Kodda ara (birebir, büyük/küçük harf duyarlı)…", ariaLabel: "Proje kodunda ara" });
+        const symbol = this.searchSymbolMode;
+        const input = h("input", { type: "search", value: this.searchQuery, placeholder: symbol ? "Sembol adı (sınıf, metot, fonksiyon)…" : "Kodda ara (birebir, büyük/küçük harf duyarlı)…", ariaLabel: symbol ? "Projede sembol ara" : "Proje kodunda ara" });
+        const textChip = h("button", { type: "button", class: "chip" + (symbol ? "" : " on"), textContent: "Metin" });
+        const symbolChip = h("button", { type: "button", class: "chip" + (symbol ? " on" : ""), textContent: "Sembol" });
+        const switchTo = (next) => { if (this.searchSymbolMode === next)
+            return; this.searchSymbolMode = next; this.resetSearch(); this.drawTree(); };
+        textChip.addEventListener("click", () => switchTo(false));
+        symbolChip.addEventListener("click", () => switchTo(true));
+        const kind = h("select", { ariaLabel: "Sembol türü" }, h("option", { value: "", textContent: "Tüm türler" }), ...Object.entries(SYMBOL_KINDS).map(([k, v]) => h("option", { value: k, textContent: v, selected: k === this.symbolKind })));
+        kind.addEventListener("change", () => { this.symbolKind = kind.value; this.scheduleSearch(0); });
         const body = h("div", { class: "project-file-list project-search-results", role: "region", ariaLabel: "Kod arama sonuçları" });
         this.searchBody = body;
         input.addEventListener("input", () => { this.searchQuery = input.value; this.scheduleSearch(); });
@@ -1514,15 +1529,22 @@ class ProjectExplorer {
             e.preventDefault();
             this.scheduleSearch(0);
         } });
-        if (this.searchQuery.trim() && !this.searchResult && !this.searchBusy)
+        if (this.searchQuery.trim() && !(symbol ? this.symbolResult : this.searchResult) && !this.searchBusy)
             this.scheduleSearch(0);
         else
             this.drawSearch();
-        return h("div", { class: "project-search" }, input, body);
+        return h("div", { class: "project-search" }, h("div", { class: "project-list-toolbar" }, textChip, symbolChip, ...(symbol ? [kind] : [])), input, body);
     }
     searchValid(q) {
         if (!q.trim())
             return "";
+        if (this.searchSymbolMode) {
+            if (/[\u0000-\u001f\u007f\s]/.test(q.trim()))
+                return "Sembol adı boşluk veya kontrol karakteri içeremez.";
+            if (new TextEncoder().encode(q.trim()).length > SYMBOL_MAX)
+                return "Sembol adı en çok " + SYMBOL_MAX + " UTF-8 bayt olabilir.";
+            return "";
+        }
         if (/[\u0000-\u001f\u007f]/.test(q))
             return "Arama metni tek satır olmalı; kontrol karakteri içeremez.";
         if (new TextEncoder().encode(q).length > SEARCH_MAX)
@@ -1539,6 +1561,7 @@ class ProjectExplorer {
         this.searchAbort = null;
         const q = this.searchQuery, problem = this.searchValid(q);
         this.searchResult = null;
+        this.symbolResult = null;
         this.searchError = problem;
         this.searchBusy = !problem && Boolean(q.trim());
         this.drawSearch();
@@ -1554,6 +1577,23 @@ class ProjectExplorer {
         const gen = this.generation, abort = new AbortController();
         this.searchAbort = abort;
         try {
+            if (this.searchSymbolMode) {
+                const body = { action: "search_symbols", tree: tree.id, query: q.trim(), limit: SEARCH_LIMIT };
+                if (this.symbolKind)
+                    body.kind = this.symbolKind;
+                const found = await this.request(body, tree.profile, abort.signal);
+                if (!this.valid(gen) || epoch !== this.searchEpoch || this.selected?.id !== tree.id)
+                    return;
+                if (found.tree?.id !== tree.id)
+                    throw new Error("Arama başka bir worktree için döndü; sonuç atıldı.");
+                const matches = found.matches.filter(m => safeHitPath(m.path) && Number.isInteger(m.line) && m.line > 0 && typeof m.revision === "string" && typeof m.name === "string");
+                const invalid = found.matches.length - matches.length;
+                this.symbolResult = { ...found, matches, invalid, complete: found.complete && invalid === 0 };
+                this.searchBusy = false;
+                this.searchError = "";
+                this.drawSearch();
+                return;
+            }
             const result = await this.request({ action: "search_text", tree: tree.id, query: q, limit: SEARCH_LIMIT }, tree.profile, abort.signal);
             if (!this.valid(gen) || epoch !== this.searchEpoch || this.selected?.id !== tree.id)
                 return;
@@ -1579,6 +1619,10 @@ class ProjectExplorer {
         const body = this.searchBody;
         if (!body)
             return;
+        if (this.searchSymbolMode) {
+            this.drawSymbols(body);
+            return;
+        }
         const result = this.searchResult, parts = [];
         if (!this.searchQuery.trim())
             parts.push(h("p", { class: "muted pad", textContent: "Yalnız .java, .rs, .ts, .tsx dosyalarında, seçili worktree'de aranır. Secret benzeri satırlar gizlenir." }));
@@ -1619,6 +1663,45 @@ class ProjectExplorer {
                     parts.push(h("div", { class: "project-search-file", title: hit.path, textContent: hit.path }));
                 }
                 const row = h("button", { type: "button", class: "project-search-hit" + (hit.masked ? " masked" : ""), title: hit.path + ":" + hit.line, ariaLabel: "Satırı aç: " + hit.path + ":" + hit.line }, h("span", { class: "project-search-line", textContent: String(hit.line) }), h("span", { class: "project-search-text", textContent: hit.masked ? "satır gizlendi (secret benzeri)" : hit.text.trim() }));
+                row.addEventListener("click", () => { if (tree && this.selected?.id === tree.id)
+                    void this.openFile(hit.path, false, { line: hit.line, revision: hit.revision }); });
+                parts.push(row);
+            }
+        }
+        body.replaceChildren(...parts);
+    }
+    drawSymbols(body) {
+        const result = this.symbolResult, parts = [];
+        if (!this.searchQuery.trim())
+            parts.push(h("p", { class: "muted pad", textContent: "Java, TypeScript ve TSX dosyalarındaki sınıf, arayüz, enum, metot ve fonksiyon tanımları aranır (referans değil). Sonuçta kaynak metin yoktur." }));
+        if (this.searchBusy)
+            parts.push(h("p", { class: "muted pad", role: "status", textContent: "Aranıyor…" }));
+        if (this.searchError)
+            parts.push(h("p", { class: "error pad", role: "alert", textContent: this.searchError }));
+        if (result) {
+            const reasons = result.partial_reasons.map(r => SEARCH_REASONS[r] ?? r);
+            const skipped = Object.entries(result.skipped).filter(([k, v]) => v > 0 && k in SEARCH_SKIPPED).map(([k, v]) => v + " " + SEARCH_SKIPPED[k]);
+            const stale = result.stale.hits + result.unverified.hits;
+            const badges = [pill(result.complete ? "Tam" : "Kısmi", result.complete ? "done" : "warn")];
+            if (result.invalid)
+                badges.push(pill(result.invalid + " geçersiz sonuç atıldı", "warn"));
+            if (stale)
+                badges.push(pill(stale + " eski/doğrulanamayan sonuç atıldı", "warn"));
+            if (result.unsupported_language_files)
+                badges.push(pill(result.unsupported_language_files + " desteklenmeyen dil dosyası", "warn"));
+            parts.push(h("div", { class: "project-search-summary" }, h("span", { textContent: result.matches.length + " sembol" }), ...badges));
+            if (!result.complete)
+                parts.push(h("p", { class: "warn small pad", textContent: "Arama tamamlanmadı" + (reasons.length ? ": " + reasons.join(", ") : "") + ". " + (result.matches.length ? "" : "Sonuç yok ama bu 'sembol yok' demek değildir. ") + "Aramayı daraltın." }));
+            if (skipped.length)
+                parts.push(h("p", { class: "warn small pad", textContent: "Atlanan: " + skipped.join(", ") + "." }));
+            if (result.unsupported_language_files)
+                parts.push(h("p", { class: "muted small pad", textContent: "Yalnız Java/TypeScript/TSX taranır; diğer dillerdeki tanımlar bu sonuçta yoktur." }));
+            if (!result.matches.length && result.complete)
+                parts.push(h("p", { class: "muted pad", textContent: "Sembol bulunamadı." }));
+            const tree = this.selected;
+            for (const hit of result.matches) {
+                const label = SYMBOL_KINDS[hit.kind] ?? hit.kind;
+                const row = h("button", { type: "button", class: "project-search-hit", title: hit.path + ":" + hit.line, ariaLabel: "Sembolü aç: " + hit.name + " " + hit.path + ":" + hit.line }, h("span", { class: "project-search-line", textContent: label }), h("span", { class: "project-search-text", textContent: (hit.container ? hit.container + "." : "") + hit.name + "  " + hit.path + ":" + hit.line + (hit.dirty ? "  (değişmiş)" : "") }));
                 row.addEventListener("click", () => { if (tree && this.selected?.id === tree.id)
                     void this.openFile(hit.path, false, { line: hit.line, revision: hit.revision }); });
                 parts.push(row);
@@ -3556,6 +3639,20 @@ async function prepareDraft(body, button) {
         showError(body, error);
     }
 }
+function confirmWorklogPreview(detail, observeOnly = false) {
+    return new Promise(resolve => {
+        const dialog = h("dialog", { class: "worklog-preview-dialog", ariaLabel: "Kesin worklog önizlemesi" });
+        const cancel = h("button", { type: "button", textContent: "İptal" });
+        const apply = h("button", { type: "button", class: "primary", textContent: observeOnly ? "Sadece mevcut kaydı doğrula" : "Bu kayıtları onayla ve gönder" });
+        cancel.addEventListener("click", () => dialog.close("cancel"));
+        apply.addEventListener("click", () => dialog.close("confirmed"));
+        dialog.addEventListener("close", () => { const ok = dialog.returnValue === "confirmed"; dialog.remove(); resolve(ok); }, { once: true });
+        dialog.append(h("h3", { textContent: "Kesin worklog önizlemesi" }), h("pre", { textContent: detail }), h("div", { class: "bar" }, cancel, apply));
+        document.body.append(dialog);
+        dialog.showModal();
+        cancel.focus();
+    });
+}
 function drawDraft(body, draft) {
     const rows = [];
     const total = h("span", { class: "total" });
@@ -3568,7 +3665,7 @@ function drawDraft(body, draft) {
         total.className = `total ${logged === draft.target_minutes ? "" : "warn"}`;
     };
     const addRow = (entry) => {
-        const locked = entry.status === "sent";
+        const locked = entry.status !== "draft";
         const minutes = h("input", { class: "min", type: "number", min: "0", step: "15", value: String(entry.minutes), disabled: locked });
         const comment = h("input", { class: "comment", value: entry.comment, disabled: locked, maxLength: 4000 });
         const record = { entry, minutes, comment, removed: false };
@@ -3579,7 +3676,7 @@ function drawDraft(body, draft) {
             textContent: [entry.issue_type, entry.parent ? `${entry.parent} ${entry.parent_summary ?? ""}`.trim() : "", entry.commits ? `${entry.commits} commit` : ""]
                 .filter(Boolean)
                 .join(" · "),
-        })), h("td", {}, minutes), h("td", {}, comment, entry.error ? h("div", { class: "error", textContent: entry.error }) : null, entry.note ? h("div", { class: "muted", textContent: entry.note }) : null), h("td", {}, pill(entry.status === "sent" ? "gönderildi" : entry.status === "failed" ? "hata" : "taslak", entry.status)), h("td", {}, remove));
+        })), h("td", {}, minutes), h("td", {}, comment, entry.error ? h("div", { class: "error", textContent: entry.error }) : null, entry.note ? h("div", { class: "muted", textContent: entry.note }) : null), h("td", {}, pill(entry.status === "sent" ? "gönderildi" : entry.status === "failed" ? "hata" : entry.status === "uncertain" ? "belirsiz; tekrar gönderme" : entry.status === "blocked" ? "ön kontrol engeli; POST yok" : "taslak", entry.status)), h("td", {}, remove));
         remove.addEventListener("click", () => {
             record.removed = true;
             tr.remove();
@@ -3614,16 +3711,19 @@ function drawDraft(body, draft) {
         .filter((r) => !r.removed)
         .map((r) => ({ key: r.entry.key, minutes: Number(r.minutes.value) || 0, comment: r.comment.value }));
     const save = h("button", { type: "button", textContent: "Kaydet" });
-    const send = h("button", { type: "button", class: "primary", textContent: draft.entries.some(e => e.status === "failed") ? "Kalanları gönder" : "Gönder" });
-    const hasSent = draft.entries.some((e) => e.status === "sent");
+    const hasBlocked = draft.entries.some(e => e.status === "blocked");
+    const send = h("button", { type: "button", class: "primary", textContent: hasBlocked ? "Engelli kaydı yeniden kontrol et" : draft.entries.some(e => e.status === "failed") ? "Kalanları gönder" : "Gönder" });
+    const hasSent = draft.entries.some((e) => e.status !== "draft");
+    const hasUncertain = draft.entries.some(e => e.status === "uncertain");
     const rebuild = h("button", { type: "button", textContent: "Yeniden hazırla", disabled: hasSent });
     const cooldown = () => Math.max(0, (draft.retry_not_before ?? 0) * 1000 - Date.now());
     let isBusy = false;
+    let unresolvedSend = false;
     const busy = (on) => {
         isBusy = on;
         save.disabled = add.disabled = on;
-        send.disabled = on || cooldown() > 0;
-        rebuild.disabled = on || hasSent || cooldown() > 0;
+        send.disabled = on || hasUncertain || unresolvedSend || cooldown() > 0;
+        rebuild.disabled = on || hasSent || unresolvedSend || cooldown() > 0;
     };
     const remaining = draft.entries.filter(e => e.status !== "sent" && e.minutes > 0).length;
     const cooldownNote = h("p", { class: "wl-cooldown warn", hidden: !cooldown() });
@@ -3632,7 +3732,7 @@ function drawDraft(body, draft) {
         cooldownNote.hidden = ms === 0;
         if (ms > 0) {
             const dt = new Date((draft.retry_not_before ?? 0) * 1000);
-            cooldownNote.textContent = `Tempo istek sınırı (429). ${remaining} kayıt gönderilmeyi bekliyor. Yeniden deneme: ${Number.isFinite(dt.getTime()) ? dt.toLocaleString("tr-TR") : "sunucunun bekleme süresi sonunda"}. Gönderilen kayıtlar tekrarlanmayacak.`;
+            cooldownNote.textContent = `Sunucu istek sınırı (429). ${remaining} kayıt gönderilmeyi bekliyor. Yeniden deneme: ${Number.isFinite(dt.getTime()) ? dt.toLocaleString("tr-TR") : "sunucunun bekleme süresi sonunda"}. Gönderilen kayıtlar tekrarlanmayacak.`;
             setTimeout(() => { if (body.contains(send)) {
                 updateCooldown();
                 busy(isBusy);
@@ -3640,8 +3740,16 @@ function drawDraft(body, draft) {
         }
     };
     updateCooldown();
+    if (hasUncertain) {
+        message.className = "error";
+        message.textContent = "Önceki gönderimin sonucu belirsiz. Bu günün tüm yeni gönderimleri, Jira/Tempo kaydı güvenli biçimde uzlaştırılana kadar durduruldu. Tekrar gönderme veya taslağı silme.";
+    }
+    if (hasBlocked && !hasUncertain) {
+        message.className = "warn";
+        message.textContent = "Ön kontrolde gönderim yapılmadı. Yalnız engelli kaydın aynı içeriği yeniden kontrol edilebilir; önceki çelişkili marker için yeni kayıt açılamaz. Diğer kayıtlar bekler.";
+    }
     busy(false);
-    const persist = () => api(`/worklog/${draft.date}`, { method: "PUT", body: JSON.stringify({ entries: edits() }) });
+    const persist = () => api(`/worklog/${draft.date}`, { method: "PUT", body: JSON.stringify({ entries: edits(), revision: draft.revision }) });
     save.addEventListener("click", async () => {
         busy(true);
         try {
@@ -3662,16 +3770,31 @@ function drawDraft(body, draft) {
             message.textContent = "Gönderilecek kayıt yok.";
             return;
         }
-        const minutes = pending.reduce((n, e) => n + e.minutes, 0);
-        if (!confirm(`${draft.date} için ${pending.length} kayıt (${duration(minutes)}) ${statusCache?.backend ?? ""} üzerine yazılacak. Devam edilsin mi?`))
-            return;
         busy(true);
+        let dispatching = false;
         try {
-            await persist();
-            drawDraft(body, await api(`/worklog/${draft.date}/send`, { method: "POST" }));
+            const saved = await persist();
+            const preview = await api(`/worklog/${draft.date}/preview`);
+            const detail = preview.entries.map(e => `${e.backend} · ${e.context.profile} · ${e.context.actor} · ${e.context.site}\n${e.issue} · ${e.date} ${e.start} ${e.utc_offset || "(sunucu yerel saati)"} · ${e.minutes} dk\n${e.comment} ${e.marker}\n${JSON.stringify(e.attributes)}`).join("\n\n");
+            if (!preview.entries.length || !await confirmWorklogPreview(preview.observe_only ? "Sadece mevcut marker doğrulanacak; yeni kayıt gönderilmeyecek.\n\n" + detail : detail, preview.observe_only)) {
+                drawDraft(body, saved);
+                return;
+            }
+            dispatching = true;
+            drawDraft(body, await api(`/worklog/${draft.date}/send`, { method: "POST", body: JSON.stringify({ expected: preview.expected, confirmed: true }) }));
             void refreshStatus();
         }
         catch (error) {
+            if (dispatching) {
+                unresolvedSend = true;
+                try {
+                    const latest = await api(`/worklog/${draft.date}`);
+                    drawDraft(body, latest);
+                    body.prepend(h("p", { class: "error", textContent: String(error.message) }));
+                    return;
+                }
+                catch { /* show original failure; stale revision cannot authorize another send */ }
+            }
             message.className = "error";
             message.textContent = String(error.message);
             busy(false);
@@ -3684,8 +3807,8 @@ function drawDraft(body, draft) {
         add: async (key, minutes) => {
             const existing = rows.find((r) => !r.removed && r.entry.key === key);
             if (existing) {
-                if (existing.entry.status === "sent")
-                    throw new Error(`${key} zaten gönderilmiş, satır kilitli.`);
+                if (existing.entry.status !== "draft")
+                    throw new Error(`${key} daha önce gönderilmeye çalışılmış; satır kilitli.`);
                 existing.minutes.value = String((Number(existing.minutes.value) || 0) + minutes);
             }
             else {
@@ -5415,6 +5538,22 @@ async function renderLegacyAgents() {
 const inventoryKinds = {
     workspace_session: "Jira oturumu", review_task: "PR inceleme görevi", legacy_run: "Eski çalıştırıcı kaydı", workflow_context: "Workflow bağlamı",
 };
+const liveStates = { live: "Canlı (doğrulandı)", recorded: "Yalnız kayıt", unknown: "Bilinmiyor" };
+const liveReasons = {
+    process_verified: "İşletim sistemi süreci ve başlangıç zamanını TED kaydıyla doğruladı",
+    live_shared_worktree: "Doğrulandı · aynı worktree’de birden fazla canlı oturum var",
+    no_process_evidence: "Bu kayıt için süreç kanıtı yok",
+    ended_by_ted: "TED süreci bitirdi",
+    process_not_found: "Kayıtlı süreç artık çalışmıyor",
+    pid_reused: "PID başka bir süreç tarafından kullanılıyor · eski kayıt canlı sayılmaz",
+    evidence_mismatch: "Kanıt bu kayıtla (sağlayıcı/iş/worktree/UUID) eşleşmiyor",
+    evidence_unreadable: "Kanıt dosyası okunamadı veya geçersiz",
+    process_claimed_twice: "Aynı süreç iki oturuma bağlanmış · canlı sayılmaz",
+    probe_unavailable: "İşletim sistemi süreci doğrulayamadı",
+    evidence_directory_unsafe: "Kanıt klasörü bağlantılı veya okunamıyor · canlı sayılmaz",
+    evidence_changed: "Kanıt okuma sırasında değişti · canlı sayılmaz",
+    uniqueness_unverified: "Kanıt klasörü tam taranamadı · çakışma dışlanamadığı için canlı sayılmaz",
+};
 const inventoryStatus = {
     record_closed: "Kayıt kapalı", record_open: "Kayıt açık", record_conflict: "Çelişkili açılış kaydı", prepared: "Ayrılmış / hazırlanmış",
     launch_recorded: "Başlatma kaydedilmiş", review_task_record: "İnceleme kaydı",
@@ -5427,10 +5566,13 @@ function inventoryCard(row) {
     const provider = row.recorded_provider === "claude" ? "Claude" : row.recorded_provider === "copilot" ? "Copilot" : "Bilinmiyor";
     const role = row.role === "analysis" ? "Analiz" : row.role === "development" ? "Development" : row.role === "reviewer" ? "Reviewer" : "Tanımlı değil";
     const identity = row.identity === "ambiguous_native_uuid" ? "Aynı UUID birden fazla gözlemlenen kayıtta" : row.native_session_id ? "Kayıtlı native UUID" : row.identity === "not_bound" ? "Oturum bağlı değil" : row.identity === "opaque_or_unsupported" ? "Eski / desteklenmeyen kimlik" : row.identity === "unverified_binding" ? "Bağlama doğrulanamadı" : "Native kimlik bilinmiyor";
-    const head = h("summary", {}, inventoryKinds[row.kind] + " · " + (row.issue ?? (row.review ? row.review.repo + " PR #" + row.review.number : row.workflow ?? row.id)) + " · ", pill(inventoryStatus[row.record_status] ?? row.record_status, "indeterminate"));
+    const head = h("summary", {}, inventoryKinds[row.kind] + " · " + (row.issue ?? (row.review ? row.review.repo + " PR #" + row.review.number : row.workflow ?? row.id)) + " · ", pill(liveStates[row.liveness.state] ?? row.liveness.state, row.liveness.state === "live" ? "done" : row.liveness.state === "unknown" ? "warn" : ""), pill(inventoryStatus[row.record_status] ?? row.record_status, "indeterminate"));
     const items = [];
     const field = (label, value) => { if (value)
         items.push(h("div", { class: "sub" }, h("strong", { textContent: label + ": " }), h("span", { textContent: value }))); };
+    field("Canlı durum kanıtı", liveReasons[row.liveness.reason] ?? row.liveness.reason);
+    if (row.liveness.evidence)
+        field("Süreç / son gözlem", "PID " + row.liveness.evidence.pid + " · " + (row.liveness.observed_at ? new Date(row.liveness.observed_at).toLocaleString("tr-TR") : "gözlenmedi"));
     field("Kayıt kimliği", row.id);
     field("Kayıtlı sağlayıcı / rol", provider + " / " + role);
     field("Oturum kimliği", identity + (row.native_session_id ? " · " + row.native_session_id : ""));
@@ -5464,15 +5606,16 @@ async function renderAgents() {
     const target = view;
     const body = h("div", { class: "agents" });
     const filter = h("input", { type: "search", placeholder: "Tam Jira anahtarı (örn. DEMO-1)", ariaLabel: "Jira iş filtresi" });
+    const live = h("select", { ariaLabel: "Canlı durum" }, h("option", { value: "", textContent: "Tüm durumlar" }), ...Object.entries(liveStates).map(([value, textContent]) => h("option", { value, textContent })));
     const kind = h("select", { ariaLabel: "Kayıt kaynağı" }, h("option", { value: "", textContent: "Tüm kayıt kaynakları" }), ...Object.entries(inventoryKinds).map(([value, textContent]) => h("option", { value, textContent })));
     const refresh = h("button", { type: "button", textContent: "Yenile / filtrele" });
     const old = h("button", { type: "button", textContent: "Eski çalışma geçmişi" });
     old.addEventListener("click", () => void renderLegacyAgents());
-    const info = h("p", { class: "muted small", textContent: "TED’de kaydedilmiş oturum ve iş kanıtları. Canlı süreç durumu bilinmiyor; kaynak kullanımı ölçülmüyor ve UUID tekilliği küresel doğrulanmıyor. Bu ekran yalnız okur. Oturum açma/devam etme mevcut Jira veya PR terminal akışındadır." });
+    const info = h("p", { class: "muted small", textContent: "TED’de kaydedilmiş oturum ve iş kanıtları. “Canlı” yalnız TED’in başlattığı native oturumun işletim sisteminde şu an doğrulanmış süreci demektir (PID + süreç başlangıç zamanı); eski PID/UUID veya başka işe ait kanıt canlı sayılmaz. Kaynak kullanımı ölçülmüyor ve UUID tekilliği küresel doğrulanmıyor. Bu ekran yalnız okur. Oturum açma/devam etme mevcut Jira veya PR terminal akışındadır." });
     const filterNote = h("p", { class: "muted small" });
     const warning = h("div", { role: "status" });
     const list = h("div", { class: "list" });
-    body.append(h("div", { class: "bar" }, h("strong", { textContent: "Agent Manager" }), h("span", { class: "grow" }), old), info, h("div", { class: "bar" }, filter, kind, refresh), filterNote, warning, list);
+    body.append(h("div", { class: "bar" }, h("strong", { textContent: "Agent Manager" }), h("span", { class: "grow" }), old), info, h("div", { class: "bar" }, filter, kind, live, refresh), filterNote, warning, list);
     target.replaceChildren(body);
     let generation = 0;
     const load = async () => {
@@ -5482,6 +5625,8 @@ async function renderAgents() {
             q.set("issue", filter.value.trim().toUpperCase());
         if (kind.value)
             q.set("kind", kind.value);
+        if (live.value)
+            q.set("state", live.value);
         filterNote.textContent = q.has("issue") ? "Tam Jira filtresi yalnız kayıtlı Jira bağı olan oturum/çalıştırıcı kayıtlarını kapsar; inceleme ve workflow bağları tahmin edilmez." : "";
         warning.replaceChildren();
         list.replaceChildren(h("p", { class: "muted", textContent: "Kayıtlar okunuyor…" }));
@@ -5502,6 +5647,7 @@ async function renderAgents() {
     filter.addEventListener("keydown", event => { if (event.key === "Enter")
         void load(); });
     kind.addEventListener("change", () => void load());
+    live.addEventListener("change", () => void load());
     await load();
 }
 const PHASES = {

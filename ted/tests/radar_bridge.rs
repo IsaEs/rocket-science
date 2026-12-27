@@ -808,7 +808,7 @@ async fn worklog_prepare_and_send_use_radar_and_never_duplicate_sent_entries() {
         ..WorklogConfig::default()
     };
     let state = tempfile::tempdir().unwrap();
-    let cache = worklog::Store::new(state.path()).commit_cache();
+    let cache = worklog::Store::new(&state.path().canonicalize().unwrap()).commit_cache();
     let mut draft = worklog::prepare(&bridge, &wl, &cache, "2026-12-15")
         .await
         .unwrap();
@@ -834,18 +834,26 @@ async fn worklog_prepare_and_send_use_radar_and_never_duplicate_sent_entries() {
     assert!(draft.entries.iter().all(|e| e.status == EntryStatus::Draft));
 
     let state = tempfile::tempdir().unwrap();
-    let store = Store::new(state.path());
-    worklog::send(&bridge, &wl, &store, &mut draft)
+    let store = Store::new(&state.path().canonicalize().unwrap());
+    let claim = store.claim(&draft.date).unwrap();
+    store.save_claimed(&draft, &claim).unwrap();
+    let preview = worklog::preview(&bridge, &wl, &draft).await.unwrap();
+    worklog::send(&bridge, &wl, &store, &mut draft, &preview.expected, &claim)
         .await
         .unwrap();
+    drop(claim);
     assert!(draft.entries.iter().all(|e| e.status == EntryStatus::Sent));
     let sent = std::fs::read_to_string(cwd.path().join("worklog-add")).unwrap();
     assert!(sent.contains("[ted:2026-12-15:"));
 
     std::fs::remove_file(cwd.path().join("worklog-add")).unwrap();
-    worklog::send(&bridge, &wl, &store, &mut draft)
+    let claim = store.claim(&draft.date).unwrap();
+    store.save_claimed(&draft, &claim).unwrap();
+    let preview = worklog::preview(&bridge, &wl, &draft).await.unwrap();
+    worklog::send(&bridge, &wl, &store, &mut draft, &preview.expected, &claim)
         .await
         .unwrap();
+    drop(claim);
     assert!(
         !cwd.path().join("worklog-add").exists(),
         "sent entries are not resent"
@@ -1242,7 +1250,7 @@ async fn worklog_429_retries_same_marker_then_pauses_batch_and_preserves_sent_ro
     let cwd = tempfile::tempdir().unwrap();
     let cfg = config();
     let bridge = RadarBridge::new(&cfg, cwd.path());
-    let store = Store::new(cwd.path());
+    let store = Store::new(&cwd.path().canonicalize().unwrap());
     let mut draft: Draft = serde_json::from_value(serde_json::json!({
         "date":"2026-12-15","prepared_at":"","target_minutes":180,"already_logged_minutes":0,
         "entries":[{"key":"DEMO-1","minutes":60,"comment":"first","status":"draft"},
@@ -1255,9 +1263,13 @@ async fn worklog_429_retries_same_marker_then_pauses_batch_and_preserves_sent_ro
     std::fs::write(cwd.path().join("worklog-429-once"), "DEMO-1").unwrap();
     std::fs::write(cwd.path().join("worklog-429-long"), "DEMO-2").unwrap();
     let wl = WorklogConfig::default();
-    worklog::send(&bridge, &wl, &store, &mut draft)
+    let claim = store.claim(&draft.date).unwrap();
+    store.save_claimed(&draft, &claim).unwrap();
+    let preview = worklog::preview(&bridge, &wl, &draft).await.unwrap();
+    worklog::send(&bridge, &wl, &store, &mut draft, &preview.expected, &claim)
         .await
         .unwrap();
+    drop(claim);
     assert_eq!(draft.entries[0].status, EntryStatus::Sent);
     assert_eq!(draft.entries[1].status, EntryStatus::Failed);
     assert_eq!(draft.entries[2].status, EntryStatus::Draft);
@@ -1270,9 +1282,14 @@ async fn worklog_429_retries_same_marker_then_pauses_batch_and_preserves_sent_ro
         "same idempotency key/start on the only retry"
     );
     assert!(entries[0].contains("[ted:2026-12-15:DEMO-1]"));
-    worklog::send(&bridge, &wl, &store, &mut draft)
+    let claim = store.claim(&draft.date).unwrap();
+    store.save_claimed(&draft, &claim).unwrap();
+    let preview = worklog::preview(&bridge, &wl, &draft).await.unwrap();
+    let error = worklog::send(&bridge, &wl, &store, &mut draft, &preview.expected, &claim)
         .await
-        .unwrap();
+        .unwrap_err();
+    assert!(error.to_string().contains("cooldown active"));
+    drop(claim);
     assert_eq!(
         attempts,
         std::fs::read_to_string(cwd.path().join("worklog-attempts")).unwrap(),
@@ -1301,9 +1318,13 @@ async fn worklog_429_retries_same_marker_then_pauses_batch_and_preserves_sent_ro
     assert_eq!(draft.entries[1].status, EntryStatus::Failed);
     std::fs::remove_file(cwd.path().join("worklog-429-long")).unwrap();
     draft.retry_not_before = Some(0);
-    worklog::send(&bridge, &wl, &store, &mut draft)
+    let claim = store.claim(&draft.date).unwrap();
+    store.save_claimed(&draft, &claim).unwrap();
+    let preview = worklog::preview(&bridge, &wl, &draft).await.unwrap();
+    worklog::send(&bridge, &wl, &store, &mut draft, &preview.expected, &claim)
         .await
         .unwrap();
+    drop(claim);
     let attempts = std::fs::read_to_string(cwd.path().join("worklog-attempts")).unwrap();
     assert_eq!(attempts.lines().count(), 4);
     assert!(attempts.lines().last().unwrap().contains("--start 09:00"));
@@ -1364,7 +1385,7 @@ fn ted_mcp_confluence_uses_typed_bridge_and_denies_unapproved_operations() {
         .collect();
     assert_eq!(replies.len(), 7);
     let tools = replies[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 93);
+    assert_eq!(tools.len(), 94);
     for name in [
         "list",
         "inspect",

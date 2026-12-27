@@ -230,7 +230,16 @@ async fn recorded_agent_inventory_parity_read_only_and_bounded() {
     assert_eq!(inventory_tool["inputSchema"]["additionalProperties"], false);
     let direct = cli(&config, &[]).unwrap();
     assert_eq!(direct, mcp(&config, json!({})).unwrap());
-    assert_eq!(direct["live_process_state"], "unknown");
+    assert_eq!(direct["live_process_state"], "verified_per_row");
+    assert!(
+        direct["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["liveness"]["state"] != "live"
+                && r["liveness"]["evidence"].is_null()
+                && r["liveness"]["observed_at"].is_null())
+    );
     assert_eq!(direct["resource_usage"], "unavailable");
     assert_eq!(direct["native_uuid_uniqueness"], "not_globally_verified");
     assert_eq!(direct["terminal_controls"], "unavailable_in_inventory");

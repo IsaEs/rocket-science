@@ -617,6 +617,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/worklog/{date}", get(get_draft).put(save_draft))
         .route("/worklog/{date}/logged", get(logged_worklogs))
         .route("/worklog/{date}/prepare", post(prepare_draft))
+        .route("/worklog/{date}/preview", get(preview_worklog))
         .route("/worklog/{date}/send", post(send_draft))
         .route("/sessions/{date}", get(list_sessions).post(add_session))
         .route(
@@ -2162,7 +2163,7 @@ async fn add_work_note(
 
 async fn get_draft(State(app): State<Arc<App>>, UrlPath(date): UrlPath<String>) -> Response {
     match app.store.load(&date) {
-        Ok(Some(draft)) => Json(draft).into_response(),
+        Ok(Some(draft)) => worklog_view(draft),
         Ok(None) => error(StatusCode::NOT_FOUND, "No draft for this day"),
         Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
     }
@@ -2180,11 +2181,15 @@ async fn logged_worklogs(State(app): State<Arc<App>>, UrlPath(date): UrlPath<Str
 
 async fn prepare_draft(State(app): State<Arc<App>>, UrlPath(date): UrlPath<String>) -> Response {
     let _guard = app.worklog_lock.lock().await;
-    match app.store.load(&date) {
+    let claim = match app.store.claim(&date) {
+        Ok(claim) => claim,
+        Err(err) => return error(StatusCode::CONFLICT, &format!("{err:#}")),
+    };
+    match app.store.load_claimed(&date, &claim) {
         Ok(Some(existing)) if existing.has_sent_entries() => {
             return error(
                 StatusCode::CONFLICT,
-                "Some entries for this day were already sent; edit the draft instead",
+                "This draft contains previous send attempts and cannot be rebuilt",
             );
         }
         Err(err) => return error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
@@ -2201,8 +2206,8 @@ async fn prepare_draft(State(app): State<Arc<App>>, UrlPath(date): UrlPath<Strin
         Ok(draft) => draft,
         Err(err) => return failure(err),
     };
-    match app.store.save(&draft) {
-        Ok(()) => Json(draft).into_response(),
+    match app.store.save_claimed(&draft, &claim) {
+        Ok(()) => worklog_view(draft),
         Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{err:#}")),
     }
 }
@@ -2213,11 +2218,23 @@ async fn save_draft(
     Json(body): Json<Value>,
 ) -> Response {
     let _guard = app.worklog_lock.lock().await;
-    let mut draft = match app.store.load(&date) {
+    let claim = match app.store.claim(&date) {
+        Ok(claim) => claim,
+        Err(err) => return error(StatusCode::CONFLICT, &format!("{err:#}")),
+    };
+    let mut draft = match app.store.load_claimed(&date, &claim) {
         Ok(Some(draft)) => draft,
         Ok(None) => return error(StatusCode::NOT_FOUND, "No draft for this day"),
         Err(err) => return error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
     };
+    if draft.revision().ok().as_deref() != body["revision"].as_str()
+        || body["revision"].as_str().is_none()
+    {
+        return error(
+            StatusCode::CONFLICT,
+            "Worklog draft changed; reload before editing",
+        );
+    }
     let edits: Vec<worklog::EntryEdit> = match serde_json::from_value(body["entries"].clone()) {
         Ok(edits) => edits,
         Err(err) => return error(StatusCode::BAD_REQUEST, &format!("Invalid entries: {err}")),
@@ -2225,27 +2242,79 @@ async fn save_draft(
     if let Err(err) = worklog::apply_edits(&mut draft, edits) {
         return error(StatusCode::BAD_REQUEST, &format!("{err:#}"));
     }
-    match app.store.save(&draft) {
-        Ok(()) => Json(draft).into_response(),
+    match app.store.save_claimed(&draft, &claim) {
+        Ok(()) => worklog_view(draft),
         Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{err:#}")),
     }
 }
 
-async fn send_draft(State(app): State<Arc<App>>, UrlPath(date): UrlPath<String>) -> Response {
+fn worklog_view(draft: worklog::Draft) -> Response {
+    match (draft.revision(), serde_json::to_value(&draft)) {
+        (Ok(revision), Ok(mut view)) => {
+            view["revision"] = json!(revision);
+            Json(view).into_response()
+        }
+        _ => error(StatusCode::INTERNAL_SERVER_ERROR, "Invalid worklog draft"),
+    }
+}
+async fn preview_worklog(State(app): State<Arc<App>>, UrlPath(date): UrlPath<String>) -> Response {
+    let claim = match app.store.claim(&date) {
+        Ok(claim) => claim,
+        Err(err) => return error(StatusCode::CONFLICT, &format!("{err:#}")),
+    };
+    let draft = match app.store.load_claimed(&date, &claim) {
+        Ok(Some(draft)) => draft,
+        Ok(None) => return error(StatusCode::NOT_FOUND, "No draft for this day"),
+        Err(err) => return failure(err),
+    };
+    match worklog::preview(&app.bridge(), &app.config.worklog, &draft).await {
+        Ok(preview) => Json(preview).into_response(),
+        Err(err) => failure(err),
+    }
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorklogSend {
+    expected: String,
+    confirmed: bool,
+}
+async fn send_draft(
+    State(app): State<Arc<App>>,
+    UrlPath(date): UrlPath<String>,
+    Json(body): Json<WorklogSend>,
+) -> Response {
+    if !body.confirmed {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Explicit worklog preview confirmation required",
+        );
+    }
+
     let _guard = app.worklog_lock.lock().await;
-    let mut draft = match app.store.load(&date) {
+    let claim = match app.store.claim(&date) {
+        Ok(claim) => claim,
+        Err(err) => return error(StatusCode::CONFLICT, &format!("{err:#}")),
+    };
+    let mut draft = match app.store.load_claimed(&date, &claim) {
         Ok(Some(draft)) => draft,
         Ok(None) => return error(StatusCode::NOT_FOUND, "No draft for this day"),
         Err(err) => return error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
     };
     let before = sent_keys(&draft);
-    if let Err(err) =
-        worklog::send(&app.bridge(), &app.config.worklog, &app.store, &mut draft).await
+    if let Err(err) = worklog::send(
+        &app.bridge(),
+        &app.config.worklog,
+        &app.store,
+        &mut draft,
+        &body.expected,
+        &claim,
+    )
+    .await
     {
         return failure(err);
     }
     notify_sent(&app, &draft, &before).await;
-    Json(draft).into_response()
+    worklog_view(draft)
 }
 
 fn sessions_reply(result: anyhow::Result<Vec<sessions::Session>>) -> Response {
@@ -2303,7 +2372,14 @@ async fn notify_sent(app: &App, draft: &worklog::Draft, before: &[String]) {
     let failed = draft
         .entries
         .iter()
-        .filter(|e| e.status == worklog::EntryStatus::Failed)
+        .filter(|e| {
+            matches!(
+                e.status,
+                worklog::EntryStatus::Failed
+                    | worklog::EntryStatus::Blocked
+                    | worklog::EntryStatus::Uncertain
+            )
+        })
         .count();
     if new.is_empty() && failed == 0 {
         return;
@@ -2646,8 +2722,9 @@ async fn scheduler(app: Arc<App>) {
         let needs_send = auto_send
             && match &existing {
                 Ok(Some(draft)) => {
-                    !draft.auto_send_attempted
-                        || draft.auto_rate_retry_due(chrono::Utc::now().timestamp())
+                    !draft.manual_recheck_required()
+                        && (!draft.auto_send_attempted
+                            || draft.auto_rate_retry_due(chrono::Utc::now().timestamp()))
                 }
                 Ok(None) => true,
                 Err(_) => false,
@@ -2690,7 +2767,8 @@ async fn scheduler(app: Arc<App>) {
 
 /// Prepares the day's draft if missing and, with `auto_send`, sends it once.
 async fn run_day(app: &App, today: &str, auto_send: bool) -> Result<String> {
-    let mut draft = match app.store.load(today)? {
+    let claim = app.store.claim(today)?;
+    let mut draft = match app.store.load_claimed(today, &claim)? {
         Some(draft) => draft,
         None => {
             let draft = worklog::prepare(
@@ -2700,10 +2778,15 @@ async fn run_day(app: &App, today: &str, auto_send: bool) -> Result<String> {
                 today,
             )
             .await?;
-            app.store.save(&draft)?;
+            app.store.save_claimed(&draft, &claim)?;
             draft
         }
     };
+    if draft.manual_recheck_required() {
+        return Ok(format!(
+            "{today}: manual worklog recheck/reconciliation required; automatic send paused"
+        ));
+    }
     let deferred_retry = draft.auto_rate_retry_due(chrono::Utc::now().timestamp());
     if !auto_send || (draft.auto_send_attempted && !deferred_retry) {
         return Ok(format!(
@@ -2716,9 +2799,18 @@ async fn run_day(app: &App, today: &str, auto_send: bool) -> Result<String> {
         draft.auto_rate_retries = draft.auto_rate_retries.saturating_add(1);
     }
     draft.auto_send_attempted = true;
-    app.store.save(&draft)?;
+    app.store.save_claimed(&draft, &claim)?;
     let before = sent_keys(&draft);
-    worklog::send(&app.bridge(), &app.config.worklog, &app.store, &mut draft).await?;
+    let preview = worklog::preview(&app.bridge(), &app.config.worklog, &draft).await?;
+    worklog::send(
+        &app.bridge(),
+        &app.config.worklog,
+        &app.store,
+        &mut draft,
+        &preview.expected,
+        &claim,
+    )
+    .await?;
     notify_sent(app, &draft, &before).await;
     Ok(format!(
         "{today} worklog sent: {}",

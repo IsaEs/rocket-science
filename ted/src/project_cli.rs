@@ -39,6 +39,22 @@ pub enum ProjectCommand {
         #[arg(long)]
         limit: Option<usize>,
     },
+    /// Find classes, interfaces, enums, records, methods and functions by name
+    /// (case-insensitive substring; Java, TypeScript, TSX); read-only, no index.
+    SearchSymbols {
+        #[arg(long)]
+        tree: String,
+        /// Symbol name (or part of it), at most 128 bytes, no whitespace.
+        #[arg(long)]
+        query: String,
+        /// Only one kind: class, interface, enum, record, annotation, type,
+        /// namespace, method, constructor, function.
+        #[arg(long)]
+        kind: Option<String>,
+        /// Result limit, 1-200 (default 50).
+        #[arg(long)]
+        limit: Option<usize>,
+    },
     /// List exact configured live references matching the worktree repository.
     Baselines {
         #[arg(long)]
@@ -146,6 +162,17 @@ impl ProjectCommand {
             Self::Read { tree, path } => Action::Read { tree, path },
             Self::Diff { tree, path } => Action::Diff { tree, path },
             Self::SearchText { tree, query, limit } => Action::SearchText { tree, query, limit },
+            Self::SearchSymbols {
+                tree,
+                query,
+                kind,
+                limit,
+            } => Action::SearchSymbols {
+                tree,
+                query,
+                kind,
+                limit,
+            },
             Self::Baselines { tree } => Action::Baselines { tree },
             Self::History { tree, baseline } => Action::History { tree, baseline },
             Self::HistoryCommit {

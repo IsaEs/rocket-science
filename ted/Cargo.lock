@@ -3941,6 +3941,7 @@ dependencies = [
  "fs2",
  "futures-util",
  "getrandom 0.3.4",
+ "libc",
  "notify-rust",
  "portable-pty",
  "regex",
@@ -3957,6 +3958,7 @@ dependencies = [
  "tree-sitter",
  "tree-sitter-java",
  "tree-sitter-typescript",
+ "windows-sys 0.61.2",
  "zip",
 ]
 

@@ -15,6 +15,20 @@ const MAX_CONCURRENT_REQUESTS: usize = 16;
 const MAX_RATE_LIMIT_RETRIES: u32 = 3;
 const MAX_RETRY_WAIT_SECS: u64 = 30;
 
+/// Trusted HTTP status from the transport, not text found in response bodies.
+#[derive(Debug)]
+pub(crate) struct HttpStatusError {
+    pub status: u16,
+    pub retry_after: Option<String>,
+    message: String,
+}
+impl std::fmt::Display for HttpStatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for HttpStatusError {}
+
 #[cfg(test)]
 pub type MockHandler = Arc<dyn Fn(&reqwest::Request) -> (u16, String) + Send + Sync>;
 
@@ -123,6 +137,15 @@ impl RadarHttp {
         let mut copy = self.clone();
         copy.fresh = true;
         copy
+    }
+
+    /// Exact worklog calls must never follow redirects or read stale cache.
+    /// Keep the configured TLS/proxy/timeout behavior and shared request limit.
+    pub(crate) fn exact_worklog_copy(&self) -> Result<Self> {
+        let mut copy = self.fresh_copy();
+        copy.client = build_reqwest_client_policy(&self.network, false)?;
+        copy.cache = None;
+        Ok(copy)
     }
 
     pub(crate) fn network_config(&self) -> &NetworkConfig {
@@ -380,10 +403,12 @@ impl RadarHttp {
                 return Ok((String::new(), Some(backoff(attempt, None))));
             }
             if !(200..300).contains(&status_code) {
-                return Err(anyhow!(
-                    "{service} HTTP {status_code}: {}",
-                    short_error_body(&body)
-                ));
+                return Err(HttpStatusError {
+                    status: status_code,
+                    retry_after: None,
+                    message: format!("{service} HTTP {status_code}: {}", short_error_body(&body)),
+                }
+                .into());
             }
             return Ok((body, None));
         }
@@ -428,15 +453,18 @@ impl RadarHttp {
         if !status.is_success() {
             let wait = if status.as_u16() == 429 {
                 retry_header
+                    .as_ref()
                     .map(|v| format!(" [Retry-After: {v}]"))
                     .unwrap_or_default()
             } else {
                 String::new()
             };
-            return Err(anyhow!(
-                "{service} HTTP {status}: {}{wait}",
-                short_error_body(&body)
-            ));
+            return Err(HttpStatusError {
+                status: status.as_u16(),
+                retry_after: retry_header,
+                message: format!("{service} HTTP {status}: {}{wait}", short_error_body(&body)),
+            }
+            .into());
         }
 
         Ok((body, None))
@@ -505,6 +533,10 @@ impl HttpClientPool {
 }
 
 fn build_reqwest_client(net: &NetworkConfig) -> Result<Client> {
+    build_reqwest_client_policy(net, true)
+}
+
+fn build_reqwest_client_policy(net: &NetworkConfig, redirects: bool) -> Result<Client> {
     let mut builder = Client::builder()
         .timeout(Duration::from_secs(net.timeout_seconds))
         .danger_accept_invalid_certs(net.accept_invalid_certs)
@@ -514,6 +546,9 @@ fn build_reqwest_client(net: &NetworkConfig) -> Result<Client> {
         .brotli(true)
         .user_agent(concat!("radar-cli/", env!("CARGO_PKG_VERSION")));
 
+    if !redirects {
+        builder = builder.redirect(reqwest::redirect::Policy::none());
+    }
     if net.bypass_proxy {
         builder = builder.no_proxy();
     }
