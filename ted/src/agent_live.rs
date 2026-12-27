@@ -731,23 +731,36 @@ impl Liveness {
     }
 }
 
-/// True when another live managed claim (or an ended-but-live one) shares `cwd`, or the
-/// evidence directory could not be fully verified. `own_native` is this session's UUID,
-/// so its own live claim does not count. Independent of whether the session has evidence.
+/// True when another live managed claim (or an ended-but-live one) uses the same or an
+/// overlapping directory, or the evidence directory could not be fully verified. Claims are
+/// compared by resolved directory identity (symlinks, junctions, drive aliases, case), never
+/// by spelling; a directory that cannot be resolved is contested. `own_native` is this
+/// session's UUID and is passed only when its evidence positively matched the claim, so a
+/// contradictory record with the same UUID still counts as another claim.
 pub fn worktree_contested(state_dir: &Path, cwd: &str, own_native: Option<&str>) -> bool {
     let index = Index::build(&open(state_dir));
     if !index.complete || index.has_bad {
         return true;
     }
-    let count = index.trees.get(cwd).copied().unwrap_or(0)
-        + index.ended_live_trees.get(cwd).copied().unwrap_or(0);
-    let own = own_native
-        .and_then(|n| index.snaps.get(&n.to_ascii_lowercase()))
-        .is_some_and(|snap| match snap {
-            Snap::Good(e, Some(Probe::Present(t))) => e.cwd == cwd && *t == e.process_token,
-            _ => false,
-        });
-    count > usize::from(own)
+    let Ok(mine) = std::fs::canonicalize(cwd) else {
+        return true;
+    };
+    let own = own_native.map(str::to_ascii_lowercase);
+    index.snaps.iter().any(|(key, snap)| {
+        if own.as_deref() == Some(key.as_str()) {
+            return false;
+        }
+        let Snap::Good(e, Some(Probe::Present(t))) = snap else {
+            return false;
+        };
+        if *t != e.process_token {
+            return false;
+        }
+        match std::fs::canonicalize(&e.cwd) {
+            Ok(other) => other.starts_with(&mine) || mine.starts_with(&other),
+            Err(_) => true,
+        }
+    })
 }
 
 pub fn assess(state_dir: &Path, claims: &[Claim]) -> Vec<Liveness> {

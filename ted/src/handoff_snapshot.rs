@@ -199,8 +199,9 @@ pub fn compute(
             .map(|s| s.trim().to_string())
     };
     let toplevel = text(&["rev-parse", "--show-toplevel"]);
-    // Detached HEAD has no symbolic ref; that is a stable, explicit state.
-    let branch = text(&["symbolic-ref", "-q", "HEAD"]).unwrap_or_default();
+    // `branch --show-current` succeeds with empty output on a detached HEAD (a stable,
+    // explicit state); a failing command is unknown, never silently "detached".
+    let branch = text(&["branch", "--show-current"]);
     let ownership = crate::agent_inventory::source_ownership(state_dir, key, source);
     let checkpoint_hash = hex(format!("{}\0{}", source.checkpoint, source.next_action));
     let unknown_reason = if cwd.is_none() {
@@ -209,6 +210,8 @@ pub fn compute(
         Some("head_unknown")
     } else if toplevel.as_deref().is_none_or(str::is_empty) {
         Some("repository_identity_unknown")
+    } else if branch.is_none() {
+        Some("branch_unknown")
     } else if dirty.is_none() {
         Some("dirty_fingerprint_unknown")
     } else {
@@ -220,7 +223,7 @@ pub fn compute(
     };
     let hash = unknown_reason.is_none().then(|| {
         hex(format!(
-            "ted-handoff-snapshot-v1\0{key}\0{}\0{}\0{}\0{}\0{}\0{}\0{owner_generation}\0{}\0{branch}\0{:?}",
+            "ted-handoff-snapshot-v1\0{key}\0{}\0{}\0{}\0{}\0{}\0{}\0{owner_generation}\0{}\0{}\0{:?}",
             source.id,
             source.external_id,
             source
@@ -232,6 +235,7 @@ pub fn compute(
             dirty_fingerprint.as_deref().unwrap_or(""),
             checkpoint_hash,
             toplevel.as_deref().unwrap_or(""),
+            branch.as_deref().unwrap_or(""),
             ownership,
         ))
     });

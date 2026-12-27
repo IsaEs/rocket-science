@@ -2770,11 +2770,27 @@ function copilotHandoffForm(key, s, reload) {
             const save = h("button", { type: "button", class: "primary", textContent: "Yeni Claude kaydı oluştur", disabled: true });
             const check = () => { save.disabled = blocked || !token || !reviewed.checked || !summary.value.trim() || new TextEncoder().encode(summary.value).length > 20000; };
             // The approval token is fetched when the person ticks the box, for exactly the shown text and state.
+            // The token is only ever issued for the facts the person saw: if the fresh preview differs from the
+            // displayed one, show the new facts, clear the box and require a new explicit review.
+            let shown = draft, seq = 0;
+            const same = (a, b) => a.snapshot?.hash === b.snapshot?.hash && a.snapshot?.source.ownership.handoff_basis === b.snapshot?.source.ownership.handoff_basis && a.snapshot?.source.ownership.control === b.snapshot?.source.ownership.control;
             reviewed.addEventListener("change", async () => {
                 token = null;
+                const mine = ++seq;
                 if (reviewed.checked) {
                     try {
                         const d = await workspaceRequest({ action: "handoff_preview", key, source_id: s.id, context: summary.value });
+                        if (mine !== seq) {
+                            return;
+                        }
+                        if (!same(shown, d)) {
+                            describe(d);
+                            shown = d;
+                            reviewed.checked = false;
+                            msg.textContent = "Durum değişti; yeni bilgileri gözden geçirip kutuyu tekrar işaretle.";
+                            check();
+                            return;
+                        }
                         describe(d);
                         token = d.approval?.token || null;
                         if (!token)
@@ -2787,7 +2803,7 @@ function copilotHandoffForm(key, s, reload) {
                 }
                 check();
             });
-            summary.addEventListener("input", () => { reviewed.checked = false; token = null; check(); });
+            summary.addEventListener("input", () => { seq++; reviewed.checked = false; token = null; check(); });
             save.addEventListener("click", async () => {
                 save.disabled = true;
                 try {

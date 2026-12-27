@@ -1141,3 +1141,89 @@ fn handoff_refuses_a_worktree_another_managed_claim_still_uses() {
         );
     }
 }
+
+#[test]
+fn handoff_refuses_contradictory_evidence_with_the_same_native_id() {
+    // Evidence for the same UUID but another provider/record is not "no evidence": it is a
+    // contradictory live claim and must contest the handoff with zero writes.
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let w1 = tree(root, "w1");
+    git_init(&w1);
+    let state = root.join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &w1)],
+    );
+    let store = ted::work::Store::new(&state);
+    let mut children = Vec::new();
+    start(&mut children, &state, U_LIVE, "DEMO-1", "s2", &w1);
+    let preview = store
+        .handoff_preview("DEMO-1", "s1", Some("summary"))
+        .unwrap();
+    assert_eq!(
+        preview["snapshot"]["source"]["ownership"]["handoff_basis"],
+        "contested"
+    );
+    let token = preview["approval"]["token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let path = state.join("work").join("DEMO-1").join("work.json");
+    let before = std::fs::read(&path).unwrap();
+    assert!(
+        store
+            .handoff_create("DEMO-1", "s1", "summary", true, &token)
+            .is_err()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    for child in children {
+        kill(child);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn handoff_refuses_a_worktree_reached_through_a_symlink_alias() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let w1 = tree(root, "w1");
+    git_init(&w1);
+    let alias = root.join("alias");
+    std::os::unix::fs::symlink(&w1, &alias).unwrap();
+    let state = root.join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![
+            session("s1", "GitHub Copilot", U_LIVE, &w1),
+            session("s2", "Claude", U_DUP, &alias),
+        ],
+    );
+    let store = ted::work::Store::new(&state);
+    let mut children = Vec::new();
+    start(&mut children, &state, U_DUP, "DEMO-1", "s2", &alias);
+    let preview = store
+        .handoff_preview("DEMO-1", "s1", Some("summary"))
+        .unwrap();
+    assert_eq!(
+        preview["snapshot"]["source"]["ownership"]["handoff_basis"],
+        "contested"
+    );
+    let token = preview["approval"]["token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let path = state.join("work").join("DEMO-1").join("work.json");
+    let before = std::fs::read(&path).unwrap();
+    assert!(
+        store
+            .handoff_create("DEMO-1", "s1", "summary", true, &token)
+            .is_err()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    for child in children {
+        kill(child);
+    }
+}

@@ -982,11 +982,18 @@ pub fn source_ownership(
     let cwd = claim.cwd.clone();
     let liveness = agent_live::assess(state_dir, &[claim]).remove(0);
     let mut ownership = Ownership::from_liveness(&liveness);
-    // A source with no evidence of its own can still share its worktree with a live managed claim.
+    // Absent proof (no evidence) may be handed off with a warning; contradictory or
+    // unverifiable proof (mismatch, unreadable, probe unknown, unsafe directory) may not.
+    let matched = liveness.evidence.is_some() && liveness.reason != "evidence_mismatch";
     if ownership.handoff_basis != "live_owner"
-        && cwd
-            .as_deref()
-            .is_some_and(|c| agent_live::worktree_contested(state_dir, c, own_native.as_deref()))
+        && (matches!(liveness.state, agent_live::LiveState::Unknown)
+            || cwd.as_deref().is_none_or(|c| {
+                agent_live::worktree_contested(
+                    state_dir,
+                    c,
+                    own_native.as_deref().filter(|_| matched),
+                )
+            }))
     {
         ownership.handoff_basis = "contested";
     }
