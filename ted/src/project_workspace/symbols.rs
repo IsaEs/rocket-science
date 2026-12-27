@@ -10,14 +10,18 @@
 //! nothing to redact. Files that do not parse cleanly are counted, never
 //! guessed at.
 use super::search::{Hit, Inventory, Limits, Loaded, Scan, Skipped, load, note, revalidate, run};
-use super::structural::{Language, identifier};
+use super::structural::Language;
 use super::{Tree, Verified, parent, revision};
 use anyhow::{Result, ensure};
 use cap_std::fs::Dir;
 use serde_json::{Value, json};
-#[cfg(test)]
-use std::time::Duration;
-use std::time::Instant;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 use tree_sitter::{Node, ParseOptions, Parser};
 
 pub const MAX_QUERY: usize = 128;
@@ -115,6 +119,24 @@ struct Found {
     container: String,
     line: usize,
     end_line: usize,
+    rank: u8,
+}
+
+/// Names come from the grammar's `name` field, so any non-empty, short,
+/// control-free text is a legitimate name: identifiers (also with combining
+/// marks), quoted TypeScript members (`"pay-now"`) and computed ones
+/// (`[Symbol.iterator]`). Anything else is counted as unresolved, never skipped
+/// silently.
+const MAX_NAME: usize = 128;
+/// A longer qualified container is not carried around: the declaration and
+/// everything inside it are counted as unresolved instead.
+const MAX_CONTAINER: usize = 512;
+
+enum Stop {
+    /// Too many nodes or too deep: the file is counted as unresolved.
+    Complex,
+    /// Deadline passed or the request was cancelled.
+    Time,
 }
 
 /// Declaration kinds. `true` = may contain more declarations.
@@ -127,7 +149,7 @@ fn classify(lang: Language, kind: &str) -> Option<(&'static str, bool)> {
             "record_declaration" => ("record", true),
             "annotation_type_declaration" => ("annotation", true),
             "method_declaration" => ("method", false),
-            "constructor_declaration" => ("constructor", false),
+            "constructor_declaration" | "compact_constructor_declaration" => ("constructor", false),
             _ => return None,
         }),
         _ => Some(match kind {
@@ -172,48 +194,99 @@ struct Walk<'a> {
     bytes: &'a [u8],
     nodes: usize,
     deadline: Instant,
+    cancel: &'a AtomicBool,
+    query: &'a Query,
+    /// Matches still accepted; filtering happens here, so nothing but matches
+    /// (at most the candidate cap) is ever kept in memory.
+    room: usize,
+    overflow: bool,
+    unresolved: usize,
     found: Vec<Found>,
 }
 impl Walk<'_> {
-    fn push(&mut self, name_node: Node<'_>, decl: Node<'_>, kind: &'static str, container: &str) {
-        if let Some(name) = identifier(name_node, self.bytes) {
-            self.found.push(Found {
-                name,
-                kind,
-                container: container.to_owned(),
-                line: name_node.start_position().row + 1,
-                end_line: decl.end_position().row + 1,
-            });
-        }
+    fn name_of(&self, node: Node<'_>) -> Option<String> {
+        let text = node.utf8_text(self.bytes).ok()?;
+        let text = if node.kind() == "string" {
+            text.get(1..text.len().checked_sub(1)?)?
+        } else {
+            text
+        };
+        (!text.is_empty() && text.len() <= MAX_NAME && !text.chars().any(char::is_control))
+            .then(|| text.to_owned())
     }
-    fn visit(&mut self, node: Node<'_>, container: &str, depth: usize) -> Result<(), &'static str> {
+    fn record(
+        &mut self,
+        name: String,
+        decl: Node<'_>,
+        name_node: Node<'_>,
+        kind: &'static str,
+        container: &str,
+    ) {
+        if self.query.kind.as_deref().is_some_and(|k| k != kind) {
+            return;
+        }
+        let Some(rank) = self.query.rank(&name, container) else {
+            return;
+        };
+        if self.found.len() >= self.room {
+            self.overflow = true;
+            return;
+        }
+        self.found.push(Found {
+            name,
+            kind,
+            container: container.to_owned(),
+            line: name_node.start_position().row + 1,
+            end_line: decl.end_position().row + 1,
+            rank,
+        });
+    }
+    fn visit(&mut self, node: Node<'_>, container: &str, depth: usize) -> Result<(), Stop> {
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
             self.nodes += 1;
-            if self.nodes > MAX_NODES || depth > MAX_DEPTH || Instant::now() >= self.deadline {
-                return Err("limit");
+            if self.nodes > MAX_NODES || depth > MAX_DEPTH {
+                return Err(Stop::Complex);
+            }
+            if Instant::now() >= self.deadline || self.cancel.load(Ordering::Relaxed) {
+                return Err(Stop::Time);
             }
             let kind = child.kind();
             if let Some((symbol, nested)) = classify(self.lang, kind) {
-                let name_node = child.child_by_field_name("name");
+                let Some(name_node) = child.child_by_field_name("name") else {
+                    self.unresolved += 1;
+                    continue;
+                };
+                let Some(name) = self.name_of(name_node) else {
+                    // An unnamed container hides its members: never promote
+                    // them to the enclosing scope.
+                    self.unresolved += 1;
+                    continue;
+                };
                 let mut symbol = symbol;
                 if symbol == "method"
-                    && name_node.is_some_and(|n| n.utf8_text(self.bytes) == Ok("constructor"))
+                    && name == "constructor"
                     && !matches!(self.lang, Language::Java)
                 {
                     symbol = "constructor";
                 }
-                if let Some(name_node) = name_node {
-                    self.push(name_node, child, symbol, container);
-                    if nested && let Some(body) = child.child_by_field_name("body") {
-                        let name = identifier(name_node, self.bytes).unwrap_or_default();
-                        let qualified = if container.is_empty() {
-                            name
-                        } else {
-                            format!("{container}.{name}")
-                        };
-                        self.visit(body, &qualified, depth + 1)?;
+                let qualified = if nested {
+                    let q = if container.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{container}.{name}")
+                    };
+                    if q.len() > MAX_CONTAINER {
+                        self.unresolved += 1;
+                        continue;
                     }
+                    Some(q)
+                } else {
+                    None
+                };
+                self.record(name, child, name_node, symbol, container);
+                if let (Some(q), Some(body)) = (qualified, child.child_by_field_name("body")) {
+                    self.visit(body, &q, depth + 1)?;
                 }
             } else if !matches!(self.lang, Language::Java) {
                 match kind {
@@ -224,9 +297,8 @@ impl Walk<'_> {
                                 && declarator
                                     .child_by_field_name("value")
                                     .is_some_and(|v| is_function_value(v.kind()))
-                                && let Some(name_node) = declarator.child_by_field_name("name")
                             {
-                                self.push(name_node, declarator, "function", container);
+                                self.field(declarator, "function", container);
                             }
                         }
                     }
@@ -234,9 +306,8 @@ impl Walk<'_> {
                         if child
                             .child_by_field_name("value")
                             .is_some_and(|v| is_function_value(v.kind()))
-                            && let Some(name_node) = child.child_by_field_name("name")
                         {
-                            self.push(name_node, child, "method", container);
+                            self.field(child, "method", container);
                         }
                     }
                     _ if passthrough(kind) => self.visit(child, container, depth + 1)?,
@@ -248,18 +319,41 @@ impl Walk<'_> {
         }
         Ok(())
     }
+    fn field(&mut self, decl: Node<'_>, kind: &'static str, container: &str) {
+        match decl
+            .child_by_field_name("name")
+            .and_then(|n| self.name_of(n).map(|name| (n, name)))
+        {
+            Some((name_node, name)) => self.record(name, decl, name_node, kind, container),
+            None => self.unresolved += 1,
+        }
+    }
 }
 
 enum Parsed {
-    Symbols(Vec<Found>),
+    Symbols {
+        found: Vec<Found>,
+        unresolved: usize,
+        overflow: bool,
+    },
     SyntaxError,
+    TooComplex,
     TimedOut,
 }
-fn parse_symbols(parser: &mut Parser, lang: Language, bytes: &[u8], deadline: Instant) -> Parsed {
+fn parse_symbols(
+    parser: &mut Parser,
+    lang: Language,
+    bytes: &[u8],
+    deadline: Instant,
+    cancel: &AtomicBool,
+    query: &Query,
+    room: usize,
+) -> Parsed {
     if parser.set_language(&lang.grammar()).is_err() {
         return Parsed::SyntaxError;
     }
-    let mut progress = |_: &tree_sitter::ParseState| Instant::now() >= deadline;
+    let mut progress =
+        |_: &tree_sitter::ParseState| Instant::now() >= deadline || cancel.load(Ordering::Relaxed);
     let mut input = |offset: usize, _: tree_sitter::Point| bytes.get(offset..).unwrap_or_default();
     let tree = parser.parse_with_options(
         &mut input,
@@ -279,14 +373,30 @@ fn parse_symbols(parser: &mut Parser, lang: Language, bytes: &[u8], deadline: In
         bytes,
         nodes: 0,
         deadline,
+        cancel,
+        query,
+        room,
+        overflow: false,
+        unresolved: 0,
         found: Vec::new(),
     };
     // The root (`program`) is itself a wrapper whose children are declarations.
     match walk.visit(root, "", 0) {
-        Ok(()) => Parsed::Symbols(walk.found),
-        Err(_) => Parsed::TimedOut,
+        Ok(()) => Parsed::Symbols {
+            found: walk.found,
+            unresolved: walk.unresolved,
+            overflow: walk.overflow,
+        },
+        Err(Stop::Complex) => Parsed::TooComplex,
+        Err(Stop::Time) => Parsed::TimedOut,
     }
 }
+
+const LANGUAGES: [&str; 3] = ["java", "typescript", "tsx"];
+const SCOPE: &str = "declarations outside function bodies; no references, no type resolution";
+/// Concurrent symbol scans (each parses on a blocking thread).
+static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
 const MATCHES: [&str; 4] = ["exact", "exact_ignore_case", "prefix", "substring"];
 
 struct Candidate {
@@ -298,6 +408,7 @@ struct Candidate {
     dirty: Option<bool>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan(
     tree: Tree,
     dir: Dir,
@@ -306,6 +417,7 @@ fn scan(
     limit: usize,
     limits: &Limits,
     started: Instant,
+    cancel: &AtomicBool,
 ) -> Result<Scan> {
     let scan_deadline = started + limits.budget * 3 / 4;
     let final_deadline = started + limits.budget;
@@ -333,7 +445,7 @@ fn scan(
             skipped.ignored_tracked += 1;
             continue;
         }
-        if Instant::now() >= scan_deadline {
+        if Instant::now() >= scan_deadline || cancel.load(Ordering::Relaxed) {
             note(&mut partial, "time");
             break;
         }
@@ -380,10 +492,30 @@ fn scan(
         if !query.fold(text).contains(needle) {
             continue;
         }
-        let found = match parse_symbols(&mut parser, lang, &file.bytes, scan_deadline) {
-            Parsed::Symbols(found) => found,
+        let room = MAX_CANDIDATES - candidates.len();
+        let (found, overflow) = match parse_symbols(
+            &mut parser,
+            lang,
+            &file.bytes,
+            scan_deadline,
+            cancel,
+            query,
+            room,
+        ) {
+            Parsed::Symbols {
+                found,
+                unresolved,
+                overflow,
+            } => {
+                skipped.unresolved += unresolved;
+                (found, overflow)
+            }
             Parsed::SyntaxError => {
                 skipped.parse_error += 1;
+                continue;
+            }
+            Parsed::TooComplex => {
+                skipped.unresolved += 1;
                 continue;
             }
             Parsed::TimedOut => {
@@ -391,27 +523,20 @@ fn scan(
                 break;
             }
         };
-        let mut rev: Option<String> = None;
+        let rev = (!found.is_empty()).then(|| revision(&tree, &file));
         for symbol in found {
-            if query.kind.as_deref().is_some_and(|k| k != symbol.kind) {
-                continue;
-            }
-            let Some(rank) = query.rank(&symbol.name, &symbol.container) else {
-                continue;
-            };
-            if candidates.len() == MAX_CANDIDATES {
-                note(&mut partial, "candidates");
-                break 'files;
-            }
-            let revision = rev.get_or_insert_with(|| revision(&tree, &file)).clone();
             candidates.push(Candidate {
-                rank,
+                rank: symbol.rank,
                 path: path.clone(),
                 found: symbol,
                 language: lang.label(),
-                revision,
+                revision: rev.clone().unwrap_or_default(),
                 dirty: inventory.dirty.as_ref().map(|d| d.contains(path)),
             });
+        }
+        if overflow {
+            note(&mut partial, "candidates");
+            break 'files;
         }
     }
     let matched = candidates.len();
@@ -448,11 +573,8 @@ fn scan(
         revalidate(&tree, &dir, &mut hits, limits, final_deadline, &mut partial);
     let mut extra = serde_json::Map::new();
     extra.insert("kind".into(), json!(query.kind));
-    extra.insert("languages".into(), json!(["java", "typescript", "tsx"]));
-    extra.insert(
-        "scope".into(),
-        json!("declarations outside function bodies; no references, no type resolution"),
-    );
+    extra.insert("languages".into(), json!(LANGUAGES));
+    extra.insert("scope".into(), json!(SCOPE));
     extra.insert("unsupported_language_files".into(), json!(unsupported));
     extra.insert("matched".into(), json!(matched));
     extra.insert(
@@ -498,13 +620,43 @@ pub(super) async fn search_symbols(
         raw: query,
         kind,
     };
+    // Parsing is CPU work: only a few searches may run at once, and a request
+    // that is dropped (client gone, aborted) stops its scan at the next file.
+    let permit = tokio::time::timeout(Duration::from_secs(2), SLOTS.acquire())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| {
+            anyhow::anyhow!("Başka sembol aramaları sürüyor; birazdan tekrar deneyin")
+        })?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    struct Cancel(Arc<AtomicBool>);
+    impl Drop for Cancel {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let _guard = Cancel(cancel.clone());
+    let mut fallback = serde_json::Map::new();
+    fallback.insert("kind".into(), json!(q.kind));
+    fallback.insert("languages".into(), json!(LANGUAGES));
+    fallback.insert("scope".into(), json!(SCOPE));
+    fallback.insert("unsupported_language_files".into(), Value::Null);
+    fallback.insert("matched".into(), Value::Null);
+    fallback.insert(
+        "snapshot".into(),
+        json!({"head": tree.tree.head, "branch": tree.tree.branch, "dirty_known": false, "dirty_files": null}),
+    );
     run(
         tree,
         limit,
         limits,
         true,
+        fallback,
         Box::new(move |info, dir, inv, limits, started| {
-            scan(info, dir, inv, &q, limit, limits, started)
+            let result = scan(info, dir, inv, &q, limit, limits, started, &cancel);
+            drop(permit);
+            result
         }),
     )
     .await
@@ -836,6 +988,167 @@ namespace Orders { export function build() {} }\n";
         .await;
         assert_eq!(few["inventory_truncated"], true);
         assert_eq!(few["complete"], false);
+    }
+
+    #[tokio::test]
+    async fn quoted_computed_compact_constructor_and_unicode_names_are_found_with_containers() {
+        let fx = Fx::new(&[
+            (
+                "Service.ts",
+                "class Service { \"pay-now\"() {} [Symbol.iterator]() {} #hidden() {} }\n".as_bytes(),
+            ),
+            (
+                "Order.java",
+                b"record Order(int id) { Order { if (id < 0) throw new IllegalArgumentException(); } void ship() {} }\n",
+            ),
+            (
+                "Cafe.java",
+                "class Cafe\u{301} { void pay() {} }\n".as_bytes(),
+            ),
+        ]);
+        let m = find(&fx, "iterator", Some("method"), None).await.unwrap();
+        assert_eq!(names(&m), ["Service.ts:method:[Symbol.iterator]"]);
+        assert_eq!(m["matches"][0]["container"], "Service");
+        assert_eq!(m["complete"], true);
+        let q = find(&fx, "pay-now", None, None).await.unwrap();
+        assert_eq!(names(&q), ["Service.ts:method:pay-now"]);
+        assert_eq!(
+            names(&find(&fx, "#hidden", None, None).await.unwrap()),
+            ["Service.ts:method:#hidden"]
+        );
+        let c = find(&fx, "Order", Some("constructor"), None).await.unwrap();
+        assert_eq!(names(&c), ["Order.java:constructor:Order"]);
+        assert_eq!(c["matches"][0]["container"], "Order");
+        let u = find(&fx, "pay", None, None).await.unwrap();
+        let cafe = u["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["path"] == "Cafe.java")
+            .unwrap();
+        assert_eq!(
+            cafe["container"], "Cafe\u{301}",
+            "never promoted to top level"
+        );
+        let class = find(&fx, "Cafe", Some("class"), None).await.unwrap();
+        assert_eq!(names(&class), ["Cafe.java:class:Cafe\u{301}"]);
+    }
+
+    #[tokio::test]
+    async fn unresolvable_scopes_are_counted_and_never_promoted_to_top_level() {
+        // 6 nested classes with 120-char names: the qualified scope passes the
+        // cap, so everything inside is reported as unresolved, not as top-level.
+        let mut src = String::new();
+        for i in 0..6 {
+            src.push_str(&format!("class N{i}{} {{\n", "x".repeat(118)));
+        }
+        src.push_str("void deep() {}\n");
+        src.push_str(&"}\n".repeat(6));
+        let fx = Fx::new(&[("Deep.java", src.as_bytes())]);
+        let found = find(&fx, "deep", None, None).await.unwrap();
+        assert!(found["matches"].as_array().unwrap().is_empty());
+        assert_eq!(found["complete"], false);
+        assert!(found["skipped"]["unresolved"].as_u64().unwrap() >= 1);
+    }
+
+    #[tokio::test]
+    async fn walk_keeps_only_bounded_matches_in_memory() {
+        // ~500 KiB of valid Java: 60 nested classes and 24 000 methods.
+        let mut src = String::new();
+        for i in 0..60 {
+            src.push_str(&format!("class C{i} {{\n"));
+        }
+        for i in 0..24_000 {
+            src.push_str(&format!("void m{i}() {{}}\n"));
+        }
+        src.push_str(&"}\n".repeat(60));
+        assert!(src.len() < 512 * 1024);
+        let query = |text: &str| Query {
+            raw: text.into(),
+            folded: text.to_ascii_lowercase(),
+            ascii: true,
+            kind: None,
+            qualified: false,
+        };
+        let cancel = AtomicBool::new(false);
+        let mut parser = Parser::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let miss = parse_symbols(
+            &mut parser,
+            Language::Java,
+            src.as_bytes(),
+            deadline,
+            &cancel,
+            &query("zzz"),
+            50,
+        );
+        match miss {
+            Parsed::Symbols {
+                found, overflow, ..
+            } => assert!(found.is_empty() && !overflow),
+            _ => panic!("valid source"),
+        }
+        let all = parse_symbols(
+            &mut parser,
+            Language::Java,
+            src.as_bytes(),
+            deadline,
+            &cancel,
+            &query("m"),
+            50,
+        );
+        match all {
+            Parsed::Symbols {
+                found, overflow, ..
+            } => {
+                assert_eq!(found.len(), 50, "bounded by the room, not by the file");
+                assert!(overflow);
+                // Containers stay short even at depth 60.
+                assert!(found.iter().all(|f| f.container.len() <= MAX_CONTAINER));
+            }
+            _ => panic!("valid source"),
+        }
+        // A cancelled request stops at the next node.
+        cancel.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            parse_symbols(
+                &mut parser,
+                Language::Java,
+                src.as_bytes(),
+                deadline,
+                &cancel,
+                &query("m"),
+                50
+            ),
+            Parsed::TimedOut
+        ));
+    }
+
+    #[tokio::test]
+    async fn inventory_timeout_keeps_the_symbol_schema_with_explicit_unknowns() {
+        let fx = Fx::new(&[("A.java", b"class Needle {}\n")]);
+        let cut = with_limits(
+            &fx,
+            "needle",
+            Limits {
+                budget: Duration::ZERO,
+                ..Limits::default()
+            },
+        )
+        .await;
+        for key in [
+            "snapshot",
+            "kind",
+            "languages",
+            "scope",
+            "unsupported_language_files",
+            "matched",
+        ] {
+            assert!(cut.get(key).is_some(), "{key}");
+        }
+        assert_eq!(cut["snapshot"]["dirty_known"], false);
+        assert!(cut["matched"].is_null());
+        assert!(cut["skipped"].get("unresolved").is_some());
     }
 
     #[tokio::test]

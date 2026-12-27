@@ -24,7 +24,7 @@ const SYMBOL_KINDS:Record<string,string>={class:"sınıf",interface:"arayüz",en
 const SYMBOL_MAX=128;
 const SEARCH_MIN=2,SEARCH_MAX=256,SEARCH_DEBOUNCE=300,SEARCH_LIMIT=100;
 const SEARCH_REASONS:Record<string,string>={candidates:"aday sınırı",time:"süre doldu",bytes:"bayt sınırı doldu",limit:"sonuç sınırı ("+SEARCH_LIMIT+")",output:"yanıt sınırı",inventory:"dosya sınırı",per_file:"dosya başına hit sınırı"};
-const SEARCH_SKIPPED:Record<string,string>={not_regular:"normal olmayan dosya",too_large:"büyük dosya",binary:"ikili dosya",non_utf8:"UTF-8 olmayan dosya",changed_during_read:"okunurken değişen dosya",parse_error:"sözdizimi hatalı dosya"};
+const SEARCH_SKIPPED:Record<string,string>={not_regular:"normal olmayan dosya",too_large:"büyük dosya",binary:"ikili dosya",non_utf8:"UTF-8 olmayan dosya",changed_during_read:"okunurken değişen dosya",parse_error:"sözdizimi hatalı dosya",unresolved:"çözülemeyen tanım/dosya"};
 function safeHitPath(path:string):boolean{
   return path.length>0&&!path.startsWith("/")&&!/[\\\u0000:]/.test(path)&&!path.split("/").some(p=>p===""||p==="."||p==="..");
 }
@@ -314,7 +314,7 @@ class ProjectExplorer {
     this.searchBody=body;
     input.addEventListener("input",()=>{this.searchQuery=input.value;this.scheduleSearch();});
     input.addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();this.scheduleSearch(0);}});
-    if(this.searchQuery.trim()&&!this.searchResult&&!this.searchBusy)this.scheduleSearch(0);
+    if(this.searchQuery.trim()&&!(symbol?this.symbolResult:this.searchResult)&&!this.searchBusy)this.scheduleSearch(0);
     else this.drawSearch();
     return h("div",{class:"project-search"},h("div",{class:"project-list-toolbar"},textChip,symbolChip,...(symbol?[kind]:[])),input,body);
   }

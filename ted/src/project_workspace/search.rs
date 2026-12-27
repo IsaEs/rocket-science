@@ -165,6 +165,9 @@ pub(super) struct Skipped {
     pub(super) changed_during_read: usize,
     /// Symbol search only: files tree-sitter could not parse cleanly.
     pub(super) parse_error: usize,
+    /// Symbol search: declarations or files that could not be resolved
+    /// (unnameable, over-long scope, too complex); counted, never dropped.
+    pub(super) unresolved: usize,
 }
 
 pub(super) struct Hit {
@@ -296,6 +299,7 @@ pub(super) async fn search_text(
         limit,
         limits,
         false,
+        serde_json::Map::new(),
         Box::new(move |info, dir, inv, limits, started| {
             scan(
                 info,
@@ -319,6 +323,9 @@ pub(super) async fn run(
     limit: usize,
     limits: Limits,
     symbols: bool,
+    // Response fields for the case that the inventory itself ran out of time:
+    // the schema stays the same, unknown values are explicit `null`s.
+    fallback: serde_json::Map<String, Value>,
     scanner: Scanner,
 ) -> Result<Value> {
     let started = Instant::now();
@@ -336,7 +343,7 @@ pub(super) async fn run(
                     scanned: (0, 0),
                     revalidated: (0, 0),
                     inventory_truncated: false,
-                    extra: serde_json::Map::new(),
+                    extra: fallback,
                     symbols,
                 },
                 limit,
@@ -617,6 +624,7 @@ fn render(scan: Scan, limit: usize) -> Value {
             + skipped.non_utf8
             + skipped.changed_during_read
             + skipped.parse_error
+            + skipped.unresolved
             == 0;
     let mut value = json!({
         "tree": scan.tree,
@@ -642,6 +650,7 @@ fn render(scan: Scan, limit: usize) -> Value {
     });
     if scan.symbols {
         value["skipped"]["parse_error"] = json!(skipped.parse_error);
+        value["skipped"]["unresolved"] = json!(skipped.unresolved);
         for (key, extra) in scan.extra {
             value[key] = extra;
         }

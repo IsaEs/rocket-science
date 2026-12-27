@@ -21,8 +21,13 @@ ted project --config ted.toml --key EXAMPLE-12 search-symbols --tree <tree-id> -
 - Kapsam: dosya/sınıf/namespace düzeyindeki tanımlar. Metot/fonksiyon
   gövdelerine girilmez (yerel sınıflar, iç fonksiyonlar yok). TypeScript'te
   `const f = () => …` fonksiyon, sınıf alanındaki ok fonksiyonu metot sayılır.
-- Yanıtta kaynak metin yoktur; yalnız ad, tür, kapsayıcı, konum. Bu yüzden
-  secret maskeleme gerekmez.
+- Adlar dilbilgisinin `name` alanından gelir: kimlik, birleştirici Unicode
+  işaretli ad, tırnaklı TypeScript üyesi (`"pay-now"`), hesaplanan üye
+  (`[Symbol.iterator]`), `#özel`. Java record'un kompakt yapıcısı yapıcı sayılır.
+- Yanıtta kaynak satırı/gövdesi yoktur; yalnız ad, tür, kapsayıcı, konum. Bu
+  yüzden satır maskeleme uygulanmaz. Ancak sembol, kapsayıcı ve dosya adları
+  da hassas olabilir; sonuçlar kullanıcının bağladığı ajana gider, TED bunu
+  süzmez.
 
 ## Her sonuçta
 
@@ -41,6 +46,9 @@ dosya yok. Aksi halde sonucu "yoktur" kanıtı saymayın.
 - `skipped.parse_error`: adı geçen ama sözdizimi hatalı (tree-sitter kurtarmak
   zorunda kaldığı) dosyalar. Tahmin edilmez, `complete` false olur. Adı hiç
   içermeyen dosyalar ayrıştırılmaz ve sayılmaz (kesin ön süzgeç).
+- `skipped.unresolved`: adı çözülemeyen, kapsayıcısı 512 baytı aşan ya da çok
+  karmaşık (250.000 düğüm / 64 seviye) tanımlar ve dosyalar. Bunların içindeki
+  üyeler üst düzeyde gösterilmez; yoklukları sayılır ve `complete` false olur.
 - `unsupported_language_files`: Java/TS/TSX dışında bilinen kaynak dilleri
   (Rust, Kotlin, Python, Go, JS …); bu dosyalardaki tanımlar sonuçta yoktur.
   `complete`'i değiştirmez; dil kapsamı sınırıdır, hata değil.
@@ -55,8 +63,12 @@ tracked dosyalar dışarıda, capability `Dir` ile symlink/junction izlemeyen
 tek-linkli normal dosya, dosya başına 512 KiB, 20.000 dosya, tarama 48 MiB,
 her hit için yeniden okuma + revision karşılaştırması (16 MiB), son
 dizin/HEAD/branch kontrolü, tek 2 sn bütçe, serileştirilmiş yanıt ≤ 128 KiB.
-Ek: dosya başına en çok 250.000 düğüm ve 64 iç içe seviye; ayrıştırma bütçe
-dolunca iptal edilir. Sorgu 1-128 bayt, boşluk/kontrol karakteri yok, `kind`
+Ek: dosya başına en çok 250.000 düğüm ve 64 iç içe seviye. Ad süzgeci ve tür
+süzgeci ağaç gezilirken uygulanır; belleğe yalnız eşleşenler (en çok 2.000
+aday, her biri kısa ad ve ≤512 bayt kapsayıcı) alınır. Ayrıştırma bütçe
+dolunca ya da istek düşünce (istemci gitti/iptal) bir sonraki düğümde durur.
+Aynı anda en çok 2 sembol taraması çalışır; diğerleri en çok 2 sn bekler,
+sonra "meşgul" hatası verir. Sorgu 1-128 bayt, boşluk/kontrol karakteri yok, `kind`
 ve `limit` (1-200, varsayılan 50) doğrulanır; hata mesajları sorguyu yazmaz.
 Arama hiçbir şey yazmaz ve indeks/önbellek tutmaz; yeni bağımlılık yoktur
 (Tree-sitter ve grammar'lar structural-diff ile ortaktır).
@@ -99,3 +111,12 @@ baseline** workflow'unun `search-symbols.json` artefaktındadır.
 
 Ayrıştırma yalnız adı içeren dosyalarda yapılır; en pahalı durum adın her
 dosyada geçmesidir ve 2.000 adayda kısmi olarak açıkça işaretlenir.
+
+## Anlık görüntü anlamı
+
+`dirty` ve `snapshot.dirty_*` taramanın **başındaki** Git durumudur; ignore
+kuralları da aynı anda okunur. Sonradan yalnız dosya baytları (revision), HEAD
+ve branch yeniden doğrulanır. Taramadan sonra ignore/index/dirty durumu değişir
+ve dosya baytları aynı kalırsa bu yakalanmaz; ignore'u güvenlik politikası
+olarak kullanmayın. Envanter süresi dolarsa yanıt aynı şemayı taşır, bilinmeyen
+değerler (`matched`, `unsupported_language_files`) açıkça `null` olur.

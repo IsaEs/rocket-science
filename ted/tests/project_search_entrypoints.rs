@@ -123,6 +123,21 @@ async fn search_text_is_identical_over_http_cli_and_mcp() {
         "class Demo {\n  int needle;\n  void findDemo() {}\n}\n",
     )
     .unwrap();
+    std::fs::write(
+        repo.join("Service.ts"),
+        "class Service { \"pay-now\"() {} [Symbol.iterator]() {} }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("Order.java"),
+        "record Order(int id) { Order { if (id < 0) throw new IllegalStateException(); } }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("Cafe.java"),
+        "class Cafe\u{301} { void pay() {} }\n",
+    )
+    .unwrap();
     std::fs::write(repo.join("lib.rs"), "fn needle() {}\n").unwrap();
     std::fs::write(repo.join(".env"), "needle=1\n").unwrap();
     git(&repo, &["add", "."]);
@@ -381,6 +396,51 @@ async fn search_text_is_identical_over_http_cli_and_mcp() {
     .unwrap();
     assert_eq!(sym_http, sym_cli);
     assert_eq!(sym_http, sym_mcp);
+    // Unusual-but-valid declaration shapes agree over all three entry points.
+    for (query, kind, expect_name, expect_container) in [
+        ("iterator", "method", "[Symbol.iterator]", json!("Service")),
+        ("pay-now", "method", "pay-now", json!("Service")),
+        ("Order", "constructor", "Order", json!("Order")),
+        ("pay", "method", "pay", json!("Cafe\u{301}")),
+    ] {
+        let over_http = parse(
+            http(
+                port,
+                token,
+                &origin,
+                "/api/project",
+                Some(json!({"key":"DEMO-12","action":"search_symbols","tree":id,"query":query,"kind":kind})),
+            )
+            .await,
+        );
+        let over_cli = cli(
+            &cfg_path,
+            tmp.path(),
+            "DEMO-12",
+            &[
+                "search-symbols",
+                "--tree",
+                id,
+                "--query",
+                query,
+                "--kind",
+                kind,
+            ],
+        )
+        .unwrap();
+        let over_mcp = mcp(
+            &cfg_path,
+            tmp.path(),
+            "ted_project_search_symbols",
+            json!({"key":"DEMO-12","tree":id,"query":query,"kind":kind}),
+        )
+        .unwrap();
+        assert_eq!(over_http, over_cli);
+        assert_eq!(over_http, over_mcp);
+        let hit = &over_http["matches"][0];
+        assert_eq!(hit["name"], expect_name, "{query}");
+        assert_eq!(hit["container"], expect_container, "{query}");
+    }
     let dirty = parse(
         http(
             port,
