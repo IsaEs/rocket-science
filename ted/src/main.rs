@@ -958,6 +958,48 @@ enum RadarCommand {
 }
 
 #[derive(Subcommand)]
+enum HandoffCommand {
+    /// Local preview; with --context-file the output carries the approval token for that exact text.
+    Preview {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        issue: String,
+        /// Recorded Copilot session record id.
+        #[arg(long)]
+        source: String,
+        /// File with the reviewed handoff text (UTF-8, up to 20000 bytes).
+        #[arg(long)]
+        context_file: Option<PathBuf>,
+    },
+    /// Create the Claude record. Needs the token from `preview` for the exact same text, plus --yes.
+    Create {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        issue: String,
+        #[arg(long)]
+        source: String,
+        #[arg(long)]
+        context_file: PathBuf,
+        #[arg(long)]
+        approval: String,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Show the exact resume/first-launch command for a handoff record (re-validates it; no launch).
+    ResumeInfo {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        issue: String,
+        /// Record id of the Claude handoff target.
+        #[arg(long)]
+        id: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum AgentCommand {
     /// Read bounded, provider-neutral recorded agent/session inventory (JSON; no launch).
     Inventory {
@@ -973,6 +1015,11 @@ enum AgentCommand {
         state: Option<ted::agent_live::LiveState>,
         #[arg(long, default_value_t = ted::agent_inventory::DEFAULT_LIMIT)]
         limit: usize,
+    },
+    /// Copilot → Claude handoff with the same gates as the UI/HTTP/MCP (nothing is launched).
+    Handoff {
+        #[command(subcommand)]
+        command: HandoffCommand,
     },
     /// List the tasks that wait for an agent, with the folder and submit command of each.
     Tasks {
@@ -2283,6 +2330,54 @@ async fn run(command: Command) -> Result<()> {
                     &state_dir, &request
                 )?)?
             );
+        }
+        Command::Agent {
+            command: AgentCommand::Handoff { command },
+        } => {
+            fn read_context(path: &std::path::Path) -> Result<String> {
+                let bytes = std::fs::read(path)
+                    .with_context(|| format!("Cannot read {}", path.display()))?;
+                if bytes.len() > 20_000 {
+                    bail!("Handoff text is larger than 20000 bytes");
+                }
+                Ok(String::from_utf8(bytes).context("Handoff text must be UTF-8")?)
+            }
+            match command {
+                HandoffCommand::Preview {
+                    config,
+                    issue,
+                    source,
+                    context_file,
+                } => {
+                    let (_, state_dir) = load_config(&config)?;
+                    let context = context_file.as_deref().map(read_context).transpose()?;
+                    let preview = ted::work::Store::new(&state_dir).handoff_preview(
+                        &issue,
+                        &source,
+                        context.as_deref(),
+                    )?;
+                    println!("{}", serde_json::to_string_pretty(&preview)?);
+                }
+                HandoffCommand::Create {
+                    config,
+                    issue,
+                    source,
+                    context_file,
+                    approval,
+                    yes,
+                } => {
+                    let (_, state_dir) = load_config(&config)?;
+                    let context = read_context(&context_file)?;
+                    let (_, id) = ted::work::Store::new(&state_dir)
+                        .handoff_create(&issue, &source, &context, yes, &approval)?;
+                    println!("{}", serde_json::json!({"id": id, "launched": false}));
+                }
+                HandoffCommand::ResumeInfo { config, issue, id } => {
+                    let (_, state_dir) = load_config(&config)?;
+                    let spec = ted::workspace::resume_spec(&state_dir, &issue, &id)?;
+                    println!("{}", serde_json::to_string_pretty(&spec)?);
+                }
+            }
         }
         Command::Agent {
             command: AgentCommand::Tasks { config },

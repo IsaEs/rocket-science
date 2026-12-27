@@ -215,6 +215,14 @@ Yerel Agent Manager (salt okunur):
   ted agent inventory --config ted.toml --issue EXAMPLE-12 --kind workspace_session --limit 50
   ted agent inventory --config ted.toml --state live
   MCP: ted_agent_inventory(issue?,kind?,state?,limit?)
+
+Copilot → Claude aktarımı (CLI, UI/HTTP/MCP ile aynı kapılar; hiçbir süreç başlatmaz):
+  ted agent handoff preview --config ted.toml --issue EXAMPLE-12 --source s1 --context-file reviewed.txt
+  ted agent handoff create --config ted.toml --issue EXAMPLE-12 --source s1 --context-file reviewed.txt --approval TOKEN_FROM_PREVIEW --yes
+  ted agent handoff resume-info --config ted.toml --issue EXAMPLE-12 --id s2
+Onay belirteci tam metne, depo/dala ve kaynak anlık görüntüsüne bağlıdır; metin veya
+çalışma dizini değişirse create hiçbir şey yazmaz. resume-info, ilk açılıştan önce
+kaynağın onaylanan durumda olduğunu yeniden doğrular.
 Her satırda liveness.state (live/recorded/unknown) ve reason bulunur; live yalnız TED'in
 başlattığı native sürecin PID + süreç oluşturma jetonu işletim sisteminde şimdi
 doğrulandığında ve sağlayıcı/kayıt/iş/worktree/UUID eşleştiğinde olur.

@@ -1296,3 +1296,69 @@ fn nested_directories_contest_only_within_one_git_checkout() {
         "no_evidence"
     );
 }
+
+fn handoff_cli(config: &Path, sub: &str, args: &[&str]) -> Result<Value, String> {
+    let out = Command::new(env!("CARGO_BIN_EXE_ted"))
+        .args(["agent", "handoff", sub, "--config"])
+        .arg(config)
+        .args(args)
+        .env(
+            "TED_TOOLS_LOG_DIR",
+            config.parent().unwrap().join("error-logs"),
+        )
+        .output()
+        .unwrap();
+    if out.status.success() {
+        Ok(serde_json::from_slice(&out.stdout).unwrap())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+}
+
+#[test]
+fn typed_handoff_cli_uses_the_same_gates_as_the_other_entry_points() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = tree(root, "repo");
+    git_init(&repo);
+    let (cfg, _) = config(root, 45999);
+    let state = root.join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo)],
+    );
+    let text = root.join("reviewed.txt");
+    std::fs::write(&text, "Reviewed summary").unwrap();
+    let text_arg = text.to_str().unwrap();
+    let base = ["--issue", "DEMO-1", "--source", "s1"];
+    let with_text: Vec<&str> = base
+        .iter()
+        .copied()
+        .chain(["--context-file", text_arg])
+        .collect();
+    let preview = handoff_cli(&cfg, "preview", &with_text).unwrap();
+    let token = preview["approval"]["token"].as_str().unwrap().to_string();
+    assert_eq!(token.len(), 64);
+    let path = state.join("work").join("DEMO-1").join("work.json");
+    let before = std::fs::read(&path).unwrap();
+    let create = |token: &str, yes: bool| {
+        let mut args: Vec<&str> = with_text.clone();
+        args.extend(["--approval", token]);
+        if yes {
+            args.push("--yes");
+        }
+        handoff_cli(&cfg, "create", &args)
+    };
+    assert!(create(&token, false).is_err(), "no --yes");
+    assert!(create(&"0".repeat(64), true).is_err(), "wrong token");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let created = create(&token, true).unwrap();
+    assert_eq!(created["launched"], false);
+    let id = created["id"].as_str().unwrap().to_string();
+    let info = handoff_cli(&cfg, "resume-info", &["--issue", "DEMO-1", "--id", &id]).unwrap();
+    assert_eq!(info["new_session"], true);
+    // Drift after approval stops the launch information, as on every other entry point.
+    std::fs::write(repo.join("late.txt"), "changed").unwrap();
+    assert!(handoff_cli(&cfg, "resume-info", &["--issue", "DEMO-1", "--id", &id]).is_err());
+}
