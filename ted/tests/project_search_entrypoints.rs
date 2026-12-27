@@ -143,6 +143,11 @@ async fn search_text_is_identical_over_http_cli_and_mcp() {
         "class Test {\n  [lookup(\"SYNTHETIC_PRIVATE_LITERAL_A\")]() { return 1 }\n}\nconst {hidden = \"SYNTHETIC_PRIVATE_LITERAL_C\"} = () => 1;\n",
     )
     .unwrap();
+    std::fs::write(
+        repo.join("Trivia.ts"),
+        "class Service {\n  [Symbol /* SYNTHETIC_PRIVATE_COMMENT */ .iterator]() {}\n}\n",
+    )
+    .unwrap();
     std::fs::write(repo.join("lib.rs"), "fn needle() {}\n").unwrap();
     std::fs::write(repo.join(".env"), "needle=1\n").unwrap();
     git(&repo, &["add", "."]);
@@ -447,7 +452,7 @@ async fn search_text_is_identical_over_http_cli_and_mcp() {
         assert_eq!(hit["container"], expect_container, "{query}");
     }
     // Dynamic names: no source fragment on any entry point, explicitly unresolved.
-    for query in ["lookup", "hidden"] {
+    for query in ["lookup", "hidden", "iterator", "SYNTHETIC_PRIVATE_COMMENT"] {
         let over_http = http(
             port,
             token,
@@ -471,10 +476,26 @@ async fn search_text_is_identical_over_http_cli_and_mcp() {
         )
         .unwrap();
         for body in [over_http, over_cli.to_string(), over_mcp.to_string()] {
-            assert!(!body.contains("SYNTHETIC_PRIVATE_LITERAL"), "{query}");
+            assert!(
+                !body.contains("SYNTHETIC_PRIVATE_LITERAL")
+                    && !body.contains("SYNTHETIC_PRIVATE_COMMENT"),
+                "{query}"
+            );
         }
-        assert_eq!(over_cli["complete"], false);
-        assert!(over_cli["skipped"]["unresolved"].as_u64().unwrap() >= 1);
+        match query {
+            "lookup" | "hidden" => {
+                assert_eq!(over_cli["complete"], false);
+                assert!(over_cli["skipped"]["unresolved"].as_u64().unwrap() >= 1);
+                assert!(over_cli["matches"].as_array().unwrap().is_empty());
+            }
+            // Comment text is no symbol; the computed name is rebuilt canonically.
+            "iterator" => {
+                for m in over_cli["matches"].as_array().unwrap() {
+                    assert_eq!(m["name"], "[Symbol.iterator]");
+                }
+            }
+            _ => assert!(over_cli["matches"].as_array().unwrap().is_empty()),
+        }
     }
     let dirty = parse(
         http(

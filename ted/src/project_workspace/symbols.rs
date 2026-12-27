@@ -210,6 +210,9 @@ impl Walk<'_> {
     /// patterns, defaults) is refused so no arbitrary source text, and no
     /// literal inside it, ever reaches a response.
     fn name_of(&self, node: Node<'_>) -> Option<String> {
+        if node.end_byte() - node.start_byte() > 4 * MAX_NAME {
+            return None;
+        }
         let text = node.utf8_text(self.bytes).ok()?;
         let text = match node.kind() {
             "identifier"
@@ -222,29 +225,45 @@ impl Walk<'_> {
                 let mut cursor = node.walk();
                 let mut inner = node.named_children(&mut cursor);
                 let only = inner.next()?;
-                if inner.next().is_some() || !Self::static_member(only) {
+                if inner.next().is_some() {
                     return None;
                 }
-                text
+                // Rebuilt from the allowed atoms only: comments or other
+                // trivia between them never reach the response.
+                return Some(format!("[{}]", self.canonical(only, 0)?))
+                    .filter(|name| name.len() <= MAX_NAME);
             }
             _ => return None,
         };
         (!text.is_empty() && text.len() <= MAX_NAME && !text.chars().any(char::is_control))
             .then(|| text.to_owned())
     }
-    fn static_member(node: Node<'_>) -> bool {
-        match node.kind() {
-            "identifier" | "property_identifier" | "string" | "number" => true,
-            "member_expression" => {
-                node.child_by_field_name("object").is_some_and(Self::static_member)
-                    && node
-                        .child_by_field_name("property")
-                        .is_some_and(|p| p.kind() == "property_identifier")
-                    // `a?.b` is an optional chain, not a plain member.
-                    && node.child_by_field_name("optional_chain").is_none()
-            }
-            _ => false,
+    /// `a.b.c` chains of identifiers, static strings and numbers, bounded in
+    /// size and depth; `None` for anything else (calls, `a?.b`, templates ...).
+    fn canonical(&self, node: Node<'_>, depth: usize) -> Option<String> {
+        if depth > 8 || node.end_byte() - node.start_byte() > 4 * MAX_NAME {
+            return None;
         }
+        let atom = |n: Node<'_>| n.utf8_text(self.bytes).ok().map(str::to_owned);
+        let text = match node.kind() {
+            "identifier" | "property_identifier" | "string" | "number" => atom(node)?,
+            "member_expression" => {
+                let property = node.child_by_field_name("property")?;
+                // `a?.b` is an optional chain, not a plain member.
+                if property.kind() != "property_identifier"
+                    || node.child_by_field_name("optional_chain").is_some()
+                {
+                    return None;
+                }
+                format!(
+                    "{}.{}",
+                    self.canonical(node.child_by_field_name("object")?, depth + 1)?,
+                    atom(property)?
+                )
+            }
+            _ => return None,
+        };
+        (text.len() <= MAX_NAME && !text.chars().any(char::is_control)).then_some(text)
     }
     fn record(
         &mut self,
@@ -1205,6 +1224,25 @@ namespace Orders { export function build() {} }\n";
         }
         let safe = find(&fx, "iterator", None, None).await.unwrap();
         assert_eq!(names(&safe), ["Test.ts:method:[Symbol.iterator]"]);
+    }
+
+    #[tokio::test]
+    async fn computed_names_are_rebuilt_without_comments_or_trivia() {
+        let fx = Fx::new(&[(
+            "Service.ts",
+            b"class Service {\n  [Symbol /* SYNTHETIC_PRIVATE_COMMENT */ .iterator]() {}\n  [a.b.c.d.e.f.g.h.i.j.k.l]() {}\n}\n",
+        )]);
+        let found = find(&fx, "iterator", None, None).await.unwrap();
+        assert_eq!(names(&found), ["Service.ts:method:[Symbol.iterator]"]);
+        assert!(!found.to_string().contains("SYNTHETIC_PRIVATE_COMMENT"));
+        let comment = find(&fx, "SYNTHETIC_PRIVATE_COMMENT", None, None)
+            .await
+            .unwrap();
+        assert!(comment["matches"].as_array().unwrap().is_empty());
+        assert!(!comment.to_string().contains("SYNTHETIC_PRIVATE_COMMENT"));
+        // Over-deep member chains are unresolved, not walked without bound.
+        let deep = find(&fx, "l", Some("method"), None).await.unwrap();
+        assert!(deep["skipped"]["unresolved"].as_u64().unwrap() >= 1);
     }
 
     #[tokio::test]
