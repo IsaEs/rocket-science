@@ -426,15 +426,27 @@ açın; adres `<state_dir>/daemon.url` dosyasına da yazılır.
   durur. Belirsiz satırı Jira/Tempo üzerinde inceleyin; yerel dosyayı silip
   yeniden denemeyin. Yalnız Radar'ın gerçek HTTP 429 olarak doğruladığı
   sonuç aynı payload ile sınırlı yeniden denenir. Doğrulanmış no-dispatch
-  için yeniden önizleme ve onay gerekir. İşletim sistemi gün kilidi aynı
+  için **yalnız aynı exact payload ile** yeniden önizleme ve onay gerekir.
+  Kanıtlı no-dispatch satırını başka payload ile değiştirmek için ayrı
+  denetlenebilir düzeltme akışı gerekir; bu sürümde otomatik reset yoktur.
+  Tempo araması, Jira issue sorgusu ve öznitelik katalog okumalarında
+  POST öncesi doğrulanmış hatalar no-dispatch
+  olarak döner; belirsiz marker/eşleşme farklıdır ve günü bloke eder.
+  Onaylı uzak cevap sonrası yerel receipt kaydı geçici hata alırsa sadece
+  pinli claim altında aynı attempted revizyonunun kaydı kısa ve sınırlı
+  tekrar denenir; uzak POST asla tekrar edilmez. Kalıcı disk hatası/çökme
+  halinde attempted fence korunur; yalnız pozitif uzak kanıtla gelecekteki
+  salt okunur uzlaştırma planı ayrıdır, güvenli reset/Abandoned sunulmaz.
+  Windows süreç çökmesi güvenliği test edilir; güç kesintisi garantisi değildir.
+  Önceki attempted/gönderilmiş satırların başlangıcını kaydıran süre düzenlemeleri
+  kaydetmeden reddedilir. İşletim sistemi gün kilidi aynı
   state_dir kullanan CLI/daemon/scheduler işlemlerini koordine eder. State
   dizini gerçek ve bağlantısız olmalıdır (symlink/junction kabul edilmez);
   gönderimde dizin ve kilit kimliği tekrar doğrulanır. Radar kesin gönderimde
   HTTP yönlendirmelerini takip etmez, ham payload tokenini bağımsız doğrular.
   Jira kaydında güncel issue key eşleşmesi ve sayısal ID doğrulanır; POST
   değişebilen issue key yerine doğrulanmış ID üzerinden yapılır.
-  Ayrı
-  state_dir, yerel state dosyalarını dışarıdan silme/değiştirme veya doğrudan
+  Ayrı state_dir, yerel state dosyalarını dışarıdan silme/değiştirme veya doğrudan
   dış istemci için global exactly-once garantisi yoktur.
   Otomatik gönderim yalnız önceden yapılandırılmış auto_send yetkisiyle çalışır.
 

@@ -47,6 +47,13 @@ pub struct AddTempoWorklog<'a> {
     pub dry_run: bool,
 }
 
+// Everything before Ready is read-only validation. Dispatch is a distinct
+// boundary so exact callers can distinguish a verified preflight failure.
+enum PreparedWorklog {
+    Complete(Value),
+    Ready { issue_id: String, body: Value },
+}
+
 impl<'a> TempoClient<'a> {
     pub fn new(http: &'a RadarHttp, jira: &ServiceEndpoint) -> Result<Self> {
         let base = jira.base_url("Jira")?;
@@ -210,7 +217,16 @@ impl<'a> TempoClient<'a> {
             attributes: &attributes,
             marker,
         })?;
-        let live = self.http.exact_worklog_copy()?;
+        let live = match self.http.exact_worklog_copy() {
+            Ok(live) => live,
+            Err(_) => {
+                return Ok(binding.no_dispatch(
+                    "tempo",
+                    req.issue,
+                    "Exact Tempo transport unavailable before dispatch",
+                ))
+            }
+        };
         let client = TempoClient {
             http: &live,
             site: self.site.clone(),
@@ -231,7 +247,21 @@ impl<'a> TempoClient<'a> {
             idempotency_key: req.idempotency_key,
             dry_run: false,
         };
-        match client.add_worklog_inner(&exact, true).await {
+        let prepared = match client.prepare_worklog(&exact, true).await {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                // A typed 429 during read-only preflight is equally safe to retry.
+                // No other transport/process error is classified from its text.
+                if err
+                    .downcast_ref::<crate::client::HttpStatusError>()
+                    .is_some_and(|e| e.status == 429)
+                {
+                    return binding.rate_limit("tempo", req.issue, err);
+                }
+                return Ok(binding.no_dispatch("tempo", req.issue, &err.to_string()));
+            }
+        };
+        match client.dispatch_worklog(&exact, prepared, true).await {
             Ok(data) if data["blocked"] == true => {
                 let mut out = binding.report("tempo", req.issue, "blocked");
                 out["message"] = json!("Ambiguous Tempo search rows; no dispatch");
@@ -324,9 +354,14 @@ impl<'a> TempoClient<'a> {
     }
 
     pub async fn add_worklog(&self, req: &AddTempoWorklog<'_>) -> Result<Value> {
-        self.add_worklog_inner(req, false).await
+        let prepared = self.prepare_worklog(req, false).await?;
+        self.dispatch_worklog(req, prepared, false).await
     }
-    async fn add_worklog_inner(&self, req: &AddTempoWorklog<'_>, exact: bool) -> Result<Value> {
+    async fn prepare_worklog(
+        &self,
+        req: &AddTempoWorklog<'_>,
+        exact: bool,
+    ) -> Result<PreparedWorklog> {
         let started = tempo_started(req.date, req.start)?;
         let worker = match req.worker {
             Some(worker) => worker.to_string(),
@@ -345,7 +380,12 @@ impl<'a> TempoClient<'a> {
                     issues: vec![req.issue.to_string()],
                     projects: Vec::new(),
                 })
-                .await?;
+                .await;
+            let existing = if exact {
+                existing.context("Tempo worklog search failed before dispatch")
+            } else {
+                existing
+            }?;
             if exact {
                 let rows = existing["worklogs"]
                     .as_array()
@@ -360,7 +400,7 @@ impl<'a> TempoClient<'a> {
                                 || s.starts_with(&format!("{} ", req.date))
                         })
                 }) {
-                    return Ok(json!({"blocked":true}));
+                    return Ok(PreparedWorklog::Complete(json!({"blocked":true})));
                 }
             }
             let duplicates: Vec<&Value> = existing["worklogs"]
@@ -374,7 +414,7 @@ impl<'a> TempoClient<'a> {
                 if exact {
                     report["duplicate_count"] = json!(duplicates.len());
                 }
-                return Ok(report);
+                return Ok(PreparedWorklog::Complete(report));
             }
         }
         let issue = self
@@ -382,7 +422,12 @@ impl<'a> TempoClient<'a> {
                 "/rest/api/2/issue/{}?fields=summary",
                 path_segment(req.issue)
             ))
-            .await?;
+            .await;
+        let issue = if exact {
+            issue.context("Exact Jira issue lookup failed before dispatch")
+        } else {
+            issue
+        }?;
         if exact && issue["key"] != req.issue {
             bail!("Jira returned a different or missing issue key; no worklog dispatched");
         }
@@ -401,6 +446,12 @@ impl<'a> TempoClient<'a> {
             }
             comment.push_str(marker);
         }
+        let attributes = self.resolve_attributes(&req.attributes, exact).await;
+        let attributes = if exact {
+            attributes.context("Tempo attribute lookup failed before dispatch")
+        } else {
+            attributes
+        }?;
         let body = json!({
             "worker": worker,
             "originTaskId": issue_id,
@@ -408,18 +459,31 @@ impl<'a> TempoClient<'a> {
             "timeSpentSeconds": req.time_spent_seconds,
             "comment": comment,
             "includeNonWorkingDays": false,
-            "attributes": self.resolve_attributes(&req.attributes, exact).await?,
+            "attributes": attributes,
         });
         let path = "/rest/tempo-timesheets/4/worklogs";
         if req.dry_run {
-            return Ok(json!({
+            return Ok(PreparedWorklog::Complete(json!({
                 "dry_run": true,
                 "method": "POST",
                 "path": format!("{}{path}", self.site),
                 "issue": req.issue,
                 "body": body
-            }));
+            })));
         }
+        Ok(PreparedWorklog::Ready { issue_id, body })
+    }
+    async fn dispatch_worklog(
+        &self,
+        req: &AddTempoWorklog<'_>,
+        prepared: PreparedWorklog,
+        exact: bool,
+    ) -> Result<Value> {
+        let (issue_id, body) = match prepared {
+            PreparedWorklog::Complete(result) => return Ok(result),
+            PreparedWorklog::Ready { issue_id, body } => (issue_id, body),
+        };
+        let path = "/rest/tempo-timesheets/4/worklogs";
         let created = self.post(path, &body).await?;
         let mut result = json!({"issue":req.issue,"created":created});
         if exact {

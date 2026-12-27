@@ -503,6 +503,49 @@ impl Store {
             || claim.validate(self, &draft.date),
         )
     }
+    /// Persist the result of exactly one already-dispatched attempt. If a
+    /// rename succeeded but sync/reporting failed, recognize the same durable
+    /// result instead of rewriting or redispatching. Revalidate the pinned
+    /// claim and exact attempted revision before every local replacement.
+    fn complete_attempt(
+        &self,
+        draft: &Draft,
+        claim: &DayClaim,
+        attempted_revision: &str,
+    ) -> Result<()> {
+        claim.validate(self, &draft.date)?;
+        let desired = draft.revision()?;
+        let found = self
+            .load_claimed(&draft.date, claim)?
+            .context("Missing attempted worklog receipt")?
+            .revision()?;
+        if found == desired {
+            #[cfg(unix)]
+            claim.dir.try_clone()?.into_std_file().sync_all()?;
+            return Ok(());
+        }
+        ensure!(
+            found == attempted_revision,
+            "Worklog attempted receipt changed after dispatch; reconcile"
+        );
+        atomic_write(
+            &claim.dir,
+            &format!("{}.json", draft.date),
+            &serde_json::to_vec_pretty(draft)?,
+            || {
+                let found = self
+                    .load_claimed(&draft.date, claim)?
+                    .context("Missing attempted worklog receipt")?
+                    .revision()?;
+                ensure!(
+                    found == attempted_revision,
+                    "Worklog attempted receipt changed before result persistence; reconcile"
+                );
+                Ok(())
+            },
+        )
+    }
+
     /// For independent local draft initialization. All existing production
     /// lifecycle operations take a claim and use save_claimed instead.
     pub fn save(&self, draft: &Draft) -> Result<()> {
@@ -1130,6 +1173,25 @@ pub fn apply_edits(draft: &mut Draft, edits: Vec<EntryEdit>) -> Result<()> {
         }
     }
     ordered.extend(entries);
+    let mut previous_starts = std::collections::HashMap::new();
+    let mut offset = 0u64;
+    for entry in &draft.entries {
+        if entry.status != EntryStatus::Draft || entry.receipt.is_some() {
+            previous_starts.insert(entry.key.as_str(), offset);
+        }
+        offset += u64::from(entry.minutes);
+    }
+    offset = 0;
+    for entry in &ordered {
+        if let Some(previous) = previous_starts.get(entry.key.as_str()) {
+            ensure!(
+                *previous == offset,
+                "Edit would shift a previously attempted worklog start time: {}",
+                entry.key
+            );
+        }
+        offset += u64::from(entry.minutes);
+    }
     if (draft.auto_send_attempted || draft.retry_not_before.is_some())
         && digest(&draft.entries)? != digest(&ordered)?
     {
@@ -1283,6 +1345,29 @@ pub async fn preview(
     })
 }
 
+/// Only local state persistence is retried; the closure cannot run Radar.
+async fn retry_local_receipt(mut save: impl FnMut() -> Result<()>) -> Result<()> {
+    for delay in [0, 75, 150, 300] {
+        if delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
+        match save(){
+            Ok(())=>return Ok(()),
+            Err(err) if delay==300 => return Err(err).context("Worklog result could not be persisted; durable attempted fence remains where available. Do not retry the remote write"),
+            Err(_)=>{}
+        }
+    }
+    unreachable!()
+}
+async fn persist_attempt_result(
+    store: &Store,
+    draft: &Draft,
+    claim: &DayClaim,
+    attempted_revision: &str,
+) -> Result<()> {
+    retry_local_receipt(|| store.complete_attempt(draft, claim, attempted_revision)).await
+}
+
 /// Recomputes identity and immutable preview under caller's cross-process day lock.
 /// Before *every* dispatch, persist an uncertain receipt; a crash cannot reopen it.
 pub async fn send(
@@ -1300,12 +1385,23 @@ pub async fn send(
     if saved.revision()? != draft.revision()? {
         bail!("Worklog draft changed; reload before sending");
     }
+    let now = chrono::Utc::now().timestamp();
+    if let Some(until) = draft.retry_not_before.filter(|t| *t > now) {
+        bail!(
+            "Worklog rate-limit cooldown active; retry after {} (no worklog dispatched)",
+            chrono::DateTime::from_timestamp(until, 0)
+                .map(|t| t.to_rfc3339())
+                .unwrap_or_else(|| until.to_string())
+        );
+    }
     let plan = preview(bridge, cfg, draft).await?;
     if plan.expected != expected {
         bail!("Worklog preview changed; preview and confirm again");
     }
-    let now = chrono::Utc::now().timestamp();
-    if draft.retry_not_before.is_some_and(|t| t > now) {
+    if plan.entries.is_empty() {
+        if draft.retry_not_before.take().is_some() {
+            store.save_claimed(draft, claim)?;
+        }
         return Ok(());
     }
     draft.retry_not_before = None;
@@ -1343,14 +1439,6 @@ pub async fn send(
                 "Worklog attempted receipt changed before dispatch"
             );
             let result = bridge.write(payload.request(&context, &token)).await;
-            ensure!(
-                store
-                    .load_claimed(&draft.date, claim)?
-                    .context("Missing attempted worklog receipt")?
-                    .revision()?
-                    == attempted_revision,
-                "Worklog attempted receipt changed after dispatch; reconcile"
-            );
             let entry = &mut draft.entries[index];
             let receipt = entry.receipt.as_mut().unwrap();
             let data = match result {
@@ -1367,12 +1455,12 @@ pub async fn send(
                     entry.error = Some(
                         "Invalid exact worklog receipt; remote write may have happened".into(),
                     );
-                    store.save_claimed(draft, claim)?;
+                    persist_attempt_result(store, draft, claim, &attempted_revision).await?;
                     return Ok(());
                 }
                 Err(err) => {
                     entry.error = Some(format!("Uncertain worklog outcome: {err:#}"));
-                    store.save_claimed(draft, claim)?;
+                    persist_attempt_result(store, draft, claim, &attempted_revision).await?;
                     return Ok(());
                 }
             };
@@ -1383,12 +1471,13 @@ pub async fn send(
                         .is_some_and(|s| s.parse::<u64>().is_ok_and(|n| n > 0)) =>
                 {
                     receipt.outcome = outcome.into();
-                    receipt.id = data["receipt_id"].as_str().map(str::to_owned);
+                    let confirmed_id = data["receipt_id"].as_str().unwrap();
+                    receipt.id = Some(confirmed_id.to_owned());
                     entry.status = EntryStatus::Sent;
                     entry.error = None;
                     entry.note = (outcome == "observed")
                         .then(|| "Verified existing worklog; not written again".into());
-                    store.save_claimed(draft, claim)?;
+                    persist_attempt_result(store, draft, claim, &attempted_revision).await.with_context(||format!("Radar evidence: {} {} remote receipt ID {confirmed_id}; local persistence not confirmed. Do not resend; reconcile",payload.backend,payload.issue))?;
                     break;
                 }
                 Some("rate_limited")
@@ -1413,7 +1502,7 @@ pub async fn send(
                             .timestamp()
                             .saturating_add(i64::try_from(wait).unwrap_or(i64::MAX)),
                     );
-                    store.save_claimed(draft, claim)?;
+                    persist_attempt_result(store, draft, claim, &attempted_revision).await?;
                     if !retry {
                         return Ok(());
                     }
@@ -1424,8 +1513,19 @@ pub async fn send(
                 Some("not_dispatched") => {
                     receipt.outcome = "not_dispatched".into();
                     entry.status = EntryStatus::Failed;
-                    entry.error = Some("Verified no dispatch; preview again".into());
-                    store.save_claimed(draft, claim)?;
+                    entry.error = Some(match data["message"].as_str() {
+                        Some(message) => format!(
+                            "Verified no dispatch; preview again: {}",
+                            message.chars().take(300).collect::<String>()
+                        ),
+                        None => "Verified no dispatch; preview again".into(),
+                    });
+                    persist_attempt_result(store, draft, claim, &attempted_revision).await?;
+                    return Ok(());
+                }
+                Some("blocked") => {
+                    entry.error=Some("Remote state ambiguous before dispatch; no new write sent. Entire day blocked until reconciliation".into());
+                    persist_attempt_result(store, draft, claim, &attempted_revision).await?;
                     return Ok(());
                 }
                 _ => {
@@ -1433,13 +1533,12 @@ pub async fn send(
                         "Worklog response does not prove a confirmed write; reconcile manually"
                             .into(),
                     );
-                    store.save_claimed(draft, claim)?;
+                    persist_attempt_result(store, draft, claim, &attempted_revision).await?;
                     return Ok(());
                 }
             }
         }
     }
-    store.save_claimed(draft, claim)?;
     Ok(())
 }
 
@@ -1869,5 +1968,101 @@ mod tests {
             };
             assert_eq!(digest(&payload).unwrap(), token);
         }
+    }
+    #[tokio::test]
+    async fn worklog_local_result_retry_never_replays_and_identical_durable_is_accepted() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(&root.path().canonicalize().unwrap());
+        let mut draft:Draft=serde_json::from_value(serde_json::json!({"date":"2026-12-15","prepared_at":"","target_minutes":60,"already_logged_minutes":0,"entries":[{"key":"DEMO-1","minutes":60,"status":"uncertain"}]})).unwrap();
+        let payload = Payload {
+            backend: "jira".into(),
+            context: Identity {
+                profile: "fixture".into(),
+                site: "https://jira.example/rest/api/2".into(),
+                actor: "me".into(),
+            },
+            issue: "DEMO-1".into(),
+            date: draft.date.clone(),
+            start: "09:00".into(),
+            utc_offset: "+00:00".into(),
+            minutes: 60,
+            comment: String::new(),
+            attributes: vec![],
+            marker: String::new(),
+        };
+        draft.entries[0].receipt = Some(Receipt {
+            token: digest(&payload).unwrap(),
+            payload,
+            outcome: "attempted".into(),
+            id: None,
+        });
+        store.save(&draft).unwrap();
+        let claim = store.claim(&draft.date).unwrap();
+        let attempted = draft.revision().unwrap();
+        let mut confirmed = draft.clone();
+        confirmed.entries[0].status = EntryStatus::Sent;
+        let receipt = confirmed.entries[0].receipt.as_mut().unwrap();
+        receipt.outcome = "confirmed".into();
+        receipt.id = Some("17".into());
+        // Simulated local disk errors after exactly one confirmed external
+        // result. Exhaustion keeps the durable attempted revision intact.
+        let mut saves = 0;
+        let failed = retry_local_receipt(|| {
+            saves += 1;
+            bail!("synthetic persistence failure")
+        })
+        .await;
+        assert!(failed.is_err());
+        assert_eq!(saves, 4);
+        assert_eq!(
+            store
+                .load_claimed(&draft.date, &claim)
+                .unwrap()
+                .unwrap()
+                .revision()
+                .unwrap(),
+            attempted
+        );
+        saves = 0;
+        retry_local_receipt(|| {
+            saves += 1;
+            if saves < 3 {
+                bail!("synthetic transient persistence failure")
+            }
+            store.complete_attempt(&confirmed, &claim, &attempted)
+        })
+        .await
+        .unwrap();
+        assert_eq!(saves, 3);
+        let durable = store.load_claimed(&draft.date, &claim).unwrap().unwrap();
+        assert_eq!(durable.entries[0].status, EntryStatus::Sent);
+        assert_eq!(
+            durable.entries[0].receipt.as_ref().unwrap().id.as_deref(),
+            Some("17")
+        );
+        // Handles a completed rename followed by failed fsync/report without
+        // replacing or accepting a different result.
+        store
+            .complete_attempt(&confirmed, &claim, &attempted)
+            .unwrap();
+        confirmed.entries[0].receipt.as_mut().unwrap().id = Some("18".into());
+        assert!(
+            store
+                .complete_attempt(&confirmed, &claim, &attempted)
+                .is_err()
+        );
+        assert_eq!(
+            store
+                .load_claimed(&draft.date, &claim)
+                .unwrap()
+                .unwrap()
+                .entries[0]
+                .receipt
+                .as_ref()
+                .unwrap()
+                .id
+                .as_deref(),
+            Some("17")
+        );
     }
 }

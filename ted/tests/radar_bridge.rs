@@ -1285,9 +1285,10 @@ async fn worklog_429_retries_same_marker_then_pauses_batch_and_preserves_sent_ro
     let claim = store.claim(&draft.date).unwrap();
     store.save_claimed(&draft, &claim).unwrap();
     let preview = worklog::preview(&bridge, &wl, &draft).await.unwrap();
-    worklog::send(&bridge, &wl, &store, &mut draft, &preview.expected, &claim)
+    let error = worklog::send(&bridge, &wl, &store, &mut draft, &preview.expected, &claim)
         .await
-        .unwrap();
+        .unwrap_err();
+    assert!(error.to_string().contains("cooldown active"));
     drop(claim);
     assert_eq!(
         attempts,

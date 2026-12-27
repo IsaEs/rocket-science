@@ -1601,11 +1601,12 @@ function drawDraft(body: HTMLElement, draft: Draft): void {
   const rebuild = h("button", { type: "button", textContent: "Yeniden hazırla", disabled: hasSent });
   const cooldown = () => Math.max(0, (draft.retry_not_before ?? 0) * 1000 - Date.now());
   let isBusy = false;
+  let unresolvedSend = false;
   const busy = (on: boolean) => {
     isBusy = on;
     save.disabled = add.disabled = on;
-    send.disabled = on || hasUncertain || cooldown() > 0;
-    rebuild.disabled = on || hasSent || cooldown() > 0;
+    send.disabled = on || hasUncertain || unresolvedSend || cooldown() > 0;
+    rebuild.disabled = on || hasSent || unresolvedSend || cooldown() > 0;
   };
   const remaining = draft.entries.filter(e => e.status !== "sent" && e.minutes > 0).length;
   const cooldownNote = h("p", { class: "wl-cooldown warn", hidden: !cooldown() });
@@ -1619,7 +1620,7 @@ function drawDraft(body: HTMLElement, draft: Draft): void {
     }
   };
   updateCooldown();
-  if (hasUncertain) { message.className = "error"; message.textContent = "Önceki gönderimin sonucu belirsiz. Jira/Tempo kaydını doğrulamadan tekrar gönderilemez."; }
+  if (hasUncertain) { message.className = "error"; message.textContent = "Önceki gönderimin sonucu belirsiz. Bu günün tüm yeni gönderimleri, Jira/Tempo kaydı güvenli biçimde uzlaştırılana kadar durduruldu. Tekrar gönderme veya taslağı silme."; }
   busy(false);
 
   const persist = () => api<Draft>(`/worklog/${draft.date}`, { method: "PUT", body: JSON.stringify({ entries: edits(), revision: draft.revision }) });
@@ -1643,14 +1644,25 @@ function drawDraft(body: HTMLElement, draft: Draft): void {
       return;
     }
     busy(true);
+    let dispatching = false;
     try {
       const saved = await persist();
       const preview = await api<{expected: string; entries: {backend: string; context: {profile: string; site: string; actor: string}; issue: string; date: string; start: string; utc_offset: string; minutes: number; comment: string; attributes: [string,string][]; marker: string}[]}>(`/worklog/${draft.date}/preview`);
       const detail = preview.entries.map(e => `${e.backend} · ${e.context.profile} · ${e.context.actor} · ${e.context.site}\n${e.issue} · ${e.date} ${e.start} ${e.utc_offset || "(sunucu yerel saati)"} · ${e.minutes} dk\n${e.comment} ${e.marker}\n${JSON.stringify(e.attributes)}`).join("\n\n");
       if (!preview.entries.length || !await confirmWorklogPreview(detail)) { drawDraft(body, saved); return; }
+      dispatching = true;
       drawDraft(body, await api<Draft>(`/worklog/${draft.date}/send`, { method: "POST", body: JSON.stringify({expected: preview.expected, confirmed: true}) }));
       void refreshStatus();
     } catch (error) {
+      if (dispatching) {
+        unresolvedSend = true;
+        try {
+          const latest = await api<Draft>(`/worklog/${draft.date}`);
+          drawDraft(body, latest);
+          body.prepend(h("p", {class: "error", textContent: String((error as Error).message)}));
+          return;
+        } catch { /* show original failure; stale revision cannot authorize another send */ }
+      }
       message.className = "error";
       message.textContent = String((error as Error).message);
       busy(false);
@@ -1664,7 +1676,7 @@ function drawDraft(body: HTMLElement, draft: Draft): void {
     add: async (key, minutes) => {
       const existing = rows.find((r) => !r.removed && r.entry.key === key);
       if (existing) {
-        if (existing.entry.status === "sent") throw new Error(`${key} zaten gönderilmiş, satır kilitli.`);
+        if (existing.entry.status !== "draft") throw new Error(`${key} daha önce gönderilmeye çalışılmış; satır kilitli.`);
         existing.minutes.value = String((Number(existing.minutes.value) || 0) + minutes);
       } else {
         addRow({ key, summary: "", minutes, comment: "", commits: 0, from_jira: false, status: "draft" });

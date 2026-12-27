@@ -24,7 +24,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
     if(u.pathname.endsWith("/preview"))return json({expected:token,entries:[{backend:"tempo",context:{profile:"fixture",site:"https://jira.example/rest/api/2",actor:"me"},issue:"DEMO-1",date,start:"08:00",utc_offset:"",minutes:60,comment:draft.entries[0].comment,attributes:[["_Account_","a"]],marker:"[ted:2026-12-15:DEMO-1]"}]});
     if(u.pathname.endsWith("/send")){
      sends.push(req.postDataJSON());assert.deepEqual(sends.at(-1),{expected:token,confirmed:true});
-     draft.entries[0].status="uncertain";draft.revision="three";return json(draft);
+     draft.entries[0].status="uncertain";draft.revision="three";return route.fulfill({status:500,json:{error:"Worklog result could not be persisted; do not retry"}});
     }
     if(req.method()==="PUT"){const body=req.postDataJSON();assert.equal(body.revision,draft.revision);draft.entries[0].comment=body.entries[0].comment;draft.revision="two";return json(draft);}
     return json(draft);
@@ -42,6 +42,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   assert.equal(sends.length,0);
   await open.click();await modal.getByRole("button",{name:"Bu kayıtları onayla ve gönder"}).click();
   await page.getByText("belirsiz; tekrar gönderme",{exact:true}).waitFor();
+  await page.getByText("Bu günün tüm yeni gönderimleri",{exact:false}).waitFor();
   assert.equal(sends.length,1);
   assert.ok(await open.isDisabled());
   assert.ok(await page.getByRole("button",{name:"Yeniden hazırla",exact:true}).isDisabled());

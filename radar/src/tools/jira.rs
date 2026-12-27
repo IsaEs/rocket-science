@@ -565,7 +565,16 @@ impl<'a> JiraClient<'a> {
             attributes: &[],
             marker: "",
         })?;
-        let live = self.http.exact_worklog_copy()?;
+        let live = match self.http.exact_worklog_copy() {
+            Ok(live) => live,
+            Err(_) => {
+                return Ok(binding.no_dispatch(
+                    "jira",
+                    worklog.key,
+                    "Exact Jira transport unavailable before dispatch",
+                ))
+            }
+        };
         let exact = JiraClient {
             http: &live,
             api_base: self.api_base.clone(),

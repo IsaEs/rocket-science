@@ -388,3 +388,103 @@ async fn worklog_parent_retarget_during_sender_preflight_never_dispatches() {
     std::fs::rename(&pinned, &dir).unwrap();
     f.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worklog_ambiguous_preflight_blocks_whole_day_and_edit_cannot_shift_attempted_start() {
+    let f = Fixture::new("tempo").await;
+    let (_, draft) = f.http("GET", "", Value::Null).await;
+    let (status,_)=f.http("PUT","",json!({"revision":draft["revision"],"entries":[{"key":"DEMO-1","minutes":0,"comment":"zero"},{"key":"DEMO-2","minutes":60,"comment":"second"}]})).await;
+    assert!(status.contains("200"));
+    let (_, preview) = f.http("GET", "/preview", Value::Null).await;
+    std::fs::write(f.root.join("worklog-blocked"), "").unwrap();
+    let (_, draft) = f
+        .http(
+            "POST",
+            "/send",
+            json!({"expected":preview["expected"],"confirmed":true}),
+        )
+        .await;
+    assert_eq!(draft["entries"][0]["status"], "draft");
+    assert_eq!(draft["entries"][1]["status"], "uncertain");
+    assert_eq!(f.attempts(), 0);
+    std::fs::remove_file(f.root.join("worklog-blocked")).unwrap();
+    assert!(!f.cli(&["preview"]).status.success());
+    let (status,_)=f.http("PUT","",json!({"revision":draft["revision"],"entries":[{"key":"DEMO-1","minutes":30,"comment":"shift"},{"key":"DEMO-2","minutes":60,"comment":"second"}]})).await;
+    assert!(!status.contains("200"));
+    let (_, same) = f.http("GET", "", Value::Null).await;
+    assert_eq!(same["revision"], draft["revision"]);
+    assert_eq!(same["entries"][0]["minutes"], 0);
+    assert_eq!(f.attempts(), 0);
+    f.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worklog_confirmed_post_local_persistence_failure_retries_only_local_file() {
+    use std::os::unix::fs::PermissionsExt;
+    for permanent in [false, true] {
+        let f = Fixture::new("jira").await;
+        let (_, draft) = f.http("GET", "", Value::Null).await;
+        let (status,_)=f.http("PUT","",json!({"revision":draft["revision"],"entries":[{"key":"DEMO-1","minutes":60,"comment":"single"}]})).await;
+        assert!(status.contains("200"));
+        let (_, preview) = f.http("GET", "/preview", Value::Null).await;
+        let expected = preview["expected"].as_str().unwrap();
+        std::fs::write(f.root.join("worklog-response-gate"), "").unwrap();
+        let mut child = f
+            .cli_command(&["send", "--expected", expected, "--yes"])
+            .spawn()
+            .unwrap();
+        for _ in 0..300 {
+            if f.root.join("worklog-response-ready").exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(f.root.join("worklog-response-ready").exists());
+        assert_eq!(f.attempts(), 1);
+        let dir = f.state.join("worklog");
+        let old = std::fs::metadata(&dir).unwrap().permissions();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let denied = std::fs::write(dir.join("permission-probe"), "").is_err();
+        std::fs::write(f.root.join("worklog-response-release"), "").unwrap();
+        if !denied {
+            // Privileged Unix runners may bypass discretionary permissions;
+            // portable unit test above independently injects local save errors.
+            std::fs::set_permissions(&dir, old).unwrap();
+            child.wait().unwrap();
+            f.close().await;
+            continue;
+        }
+        let result = if permanent {
+            let result = child.wait().unwrap();
+            std::fs::set_permissions(&dir, old).unwrap();
+            result
+        } else {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            std::fs::set_permissions(&dir, old).unwrap();
+            child.wait().unwrap()
+        };
+        assert_eq!(result.success(), !permanent);
+        let stored = Store::new(&f.state).load(DATE).unwrap().unwrap();
+        assert_eq!(
+            stored.entries[0].status,
+            if permanent {
+                ted::worklog::EntryStatus::Uncertain
+            } else {
+                ted::worklog::EntryStatus::Sent
+            }
+        );
+        assert_eq!(
+            f.attempts(),
+            1,
+            "local receipt retries must never dispatch again"
+        );
+        assert!(
+            !f.cli(&["send", "--expected", expected, "--yes"])
+                .status
+                .success()
+        );
+        assert_eq!(f.attempts(), 1);
+        f.close().await;
+    }
+}

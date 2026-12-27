@@ -326,6 +326,10 @@ fn main() {
             println!(r#"{{"exact_worklog":1,"context":{},"token":"{}","backend":"{backend}","issue":"{key}","outcome":"not_dispatched"}}"#,option("--exact-context"),option("--exact-token"));
             return;
         }
+        if std::path::Path::new("worklog-blocked").exists() {
+            println!(r#"{{"exact_worklog":1,"context":{},"token":"{}","backend":"{backend}","issue":"{key}","outcome":"blocked"}}"#,option("--exact-context"),option("--exact-token"));
+            return;
+        }
         fs::write("worklog-add",args.join(" ")).unwrap();
         let mut out=fs::OpenOptions::new().create(true).append(true).open("worklog-attempts").unwrap();
         writeln!(out,"{}",args.join(" ")).unwrap();
@@ -335,6 +339,13 @@ fn main() {
         }
         if std::path::Path::new("worklog-malformed").exists() { println!("{{}}"); return; }
         if std::path::Path::new("worklog-delay").exists() { thread::sleep(Duration::from_secs(2)); }
+        if std::path::Path::new("worklog-response-gate").exists() {
+            fs::write("worklog-response-ready","").unwrap();
+            for _ in 0..500 {
+                if std::path::Path::new("worklog-response-release").exists(){break}
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
         let (outcome, extra) = if fs::read_to_string("worklog-429-once").ok().as_deref()==Some(key) {
             fs::remove_file("worklog-429-once").unwrap(); ("rate_limited",r#","retry_after":"1""#)
         } else if fs::read_to_string("worklog-429-long").ok().as_deref()==Some(key) {

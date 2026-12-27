@@ -51,7 +51,12 @@ fn token(backend: &str, url: &str, scenario: &str) -> String {
         comment: "fixture",
         attributes: if matches!(
             scenario,
-            "attrs" | "wrong_attr" | "duplicate_attr" | "trim_attr" | "catalog_duplicate"
+            "attrs"
+                | "wrong_attr"
+                | "duplicate_attr"
+                | "trim_attr"
+                | "catalog_duplicate"
+                | "retry_catalog"
         ) {
             vec![("_Account_", "a")]
         } else {
@@ -84,9 +89,11 @@ async fn run(backend: &str, scenario: &str) -> (Option<Value>, usize) {
     let cmd_scenario = scenario.clone();
     let writes = Arc::new(AtomicUsize::new(0));
     let seen = writes.clone();
+    let first_writes = writes.clone();
     let alias_posts = Arc::new(AtomicUsize::new(0));
     let aliases = alias_posts.clone();
     let server = tokio::spawn(async move {
+        let mut failed = false;
         loop {
             let (stream, _) = listener.accept().await.unwrap();
             let (r, mut w) = stream.into_split();
@@ -117,7 +124,15 @@ async fn run(backend: &str, scenario: &str) -> (Option<Value>, usize) {
                 }
                 json!({"key":if scenario=="actor"{"other"}else{"me"}})
             } else if path.contains("/worklogs/search") {
-                if matches!(
+                if matches!(scenario.as_str(), "retry_search" | "retry_read_429") && !failed {
+                    failed = true;
+                    status = if scenario == "retry_read_429" {
+                        "429 Too Many Requests"
+                    } else {
+                        "503 Service Unavailable"
+                    };
+                    json!({"message":"Synthetic preflight only"})
+                } else if matches!(
                     scenario.as_str(),
                     "marker" | "exact_marker" | "wrong_worker"
                 ) {
@@ -130,13 +145,21 @@ async fn run(backend: &str, scenario: &str) -> (Option<Value>, usize) {
                     json!([])
                 }
             } else if method == "GET" && path.ends_with("/work-attribute") {
-                if scenario == "catalog_duplicate" {
+                if scenario == "retry_catalog" && !failed {
+                    failed = true;
+                    status = "503 Service Unavailable";
+                    json!({"message":"Synthetic catalog read failure"})
+                } else if scenario == "catalog_duplicate" {
                     json!([{"key":"_Account_","id":1},{"key":"_Account_","id":2}])
                 } else {
                     json!([{"key":"_Account_","id":1}])
                 }
             } else if method == "GET" && path.contains("/issue/") {
                 assert_eq!(path, "/rest/api/2/issue/DEMO-1?fields=summary");
+                if scenario == "retry_issue" && !failed {
+                    failed = true;
+                    status = "503 Service Unavailable";
+                }
                 json!({"id":if scenario=="noncanonical_id"{"+42"}else{"42"},"key":if scenario=="wrong_issue"{"OTHER-1"}else{"DEMO-1"}})
             } else if method == "POST"
                 && (path.contains("/worklog?") || path.ends_with("/worklogs"))
@@ -240,7 +263,7 @@ async fn run(backend: &str, scenario: &str) -> (Option<Value>, usize) {
             if backend == "tempo" {
                 c.args(["--idempotency-key", "[ted:2026-12-15:DEMO-1]"]);
                 match cmd_scenario.as_str() {
-                    "attrs" | "catalog_duplicate" => {
+                    "attrs" | "catalog_duplicate" | "retry_catalog" => {
                         c.args(["--attr", "_Account_=a"]);
                     }
                     "wrong_attr" => {
@@ -257,7 +280,32 @@ async fn run(backend: &str, scenario: &str) -> (Option<Value>, usize) {
             } else {
                 c.args(["--utc-offset", "+00:00"]);
             }
-            c.arg("DEMO-1").output().unwrap()
+            c.arg("DEMO-1");
+            let first = c.output().unwrap();
+            if cmd_scenario.starts_with("retry_") {
+                assert!(
+                    first.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&first.stderr)
+                );
+                let report: Value = serde_json::from_slice(&first.stdout).unwrap();
+                assert_eq!(
+                    report["outcome"],
+                    if cmd_scenario == "retry_read_429" {
+                        "rate_limited"
+                    } else {
+                        "not_dispatched"
+                    }
+                );
+                assert_eq!(
+                    first_writes.load(Ordering::SeqCst),
+                    0,
+                    "preflight failure must send no outward POST"
+                );
+                c.output().unwrap()
+            } else {
+                first
+            }
         }),
     )
     .await
@@ -318,16 +366,14 @@ async fn exact_actual_http_receipt_and_429_not_error_text() {
         assert_eq!(writes, 0);
         assert_eq!(result.unwrap()["outcome"], "blocked");
     }
-    for scenario in [
-        "wrong_attr",
-        "trim_attr",
-        "duplicate_attr",
-        "catalog_duplicate",
-    ] {
+    for scenario in ["wrong_attr", "trim_attr", "duplicate_attr"] {
         let (result, writes) = run("tempo", scenario).await;
         assert_eq!(writes, 0);
         assert!(result.is_none());
     }
+    let (result, writes) = run("tempo", "catalog_duplicate").await;
+    assert_eq!(writes, 0);
+    assert_eq!(result.unwrap()["outcome"], "not_dispatched");
     let (result, writes) = run("tempo", "attrs").await;
     assert_eq!(writes, 1);
     assert_eq!(result.unwrap()["outcome"], "confirmed");
@@ -354,5 +400,19 @@ async fn exact_jira_uses_verified_numeric_issue_id_not_mutable_key() {
         let (result, writes) = run("jira", scenario).await;
         assert_eq!(writes, 0);
         assert_eq!(result.unwrap()["outcome"], "not_dispatched");
+    }
+}
+
+#[tokio::test]
+async fn tempo_preflight_read_failures_prove_no_dispatch_and_same_token_retry() {
+    for scenario in [
+        "retry_search",
+        "retry_issue",
+        "retry_catalog",
+        "retry_read_429",
+    ] {
+        let (result, writes) = run("tempo", scenario).await;
+        assert_eq!(writes, 1, "{scenario}");
+        assert_eq!(result.unwrap()["outcome"], "confirmed");
     }
 }
