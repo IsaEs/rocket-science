@@ -69,7 +69,12 @@ def execute(repo, ref, scratch, target):
         archive.unlink()
         p = source / SOURCE
         original = p.read_text(encoding="utf-8")
-        report = {"commit": ref, "source_sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
+        identity = lambda suffix: subprocess.check_output(
+            ["git", "-C", str(repo), "rev-parse", ref + suffix], text=True).strip()
+        report = {"commit": ref, "tree": identity("^{tree}"),
+                  "source_git_blob": identity(":" + SOURCE.as_posix()),
+                  "source_sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
+                  "source_normalized_sha256": hashlib.sha256(original.encode("utf-8")).hexdigest(),
                   "test": TEST, "report_only": True, "baseline": run_test(source, target), "mutants": []}
         if report["baseline"]["outcome"] != "baseline_pass":
             return report
@@ -87,6 +92,16 @@ def execute(repo, ref, scratch, target):
         return report
 
 
+def exit_status(report):
+    if report.get("baseline", {}).get("outcome") != "baseline_pass" or report.get("restored_baseline", {}).get("outcome") != "baseline_pass":
+        return 2
+    # This optional workflow is not configured as a required merge check. But
+    # a successful run must mean the exact two targeted guards were evaluated
+    # and caught; missing/invalid evidence or a surviving guard is visible red.
+    observed = [(m.get("id"), m.get("outcome")) for m in report.get("mutants", [])]
+    return 0 if observed == [(m[0], "caught") for m in MUTATIONS] else 3
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--repo", type=Path, default=Path.cwd())
@@ -100,10 +115,7 @@ def main():
     result = execute(a.repo.resolve(), a.ref, a.scratch.resolve(), a.target.resolve())
     a.out.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(result))
-    if result["baseline"]["outcome"] != "baseline_pass" or result.get("restored_baseline", {}).get("outcome") != "baseline_pass":
-        return 2
-    # Report-only: a survivor or unresolved mutation is a finding, not a clean result.
-    return 0
+    return exit_status(result)
 
 
 if __name__ == "__main__":
