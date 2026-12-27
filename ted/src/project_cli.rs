@@ -55,6 +55,19 @@ pub enum ProjectCommand {
         #[arg(long)]
         limit: Option<usize>,
     },
+    /// Impact and test candidates for one symbol name: where the name occurs
+    /// besides its declaration, with evidence and confidence. Name evidence
+    /// only, not a call graph or coverage; read-only, no index.
+    Impact {
+        #[arg(long)]
+        tree: String,
+        /// One identifier (letters, digits, `_`, `$`), at most 128 bytes.
+        #[arg(long)]
+        symbol: String,
+        /// Result limit, 1-200 (default 50).
+        #[arg(long)]
+        limit: Option<usize>,
+    },
     /// List exact configured live references matching the worktree repository.
     Baselines {
         #[arg(long)]
@@ -195,6 +208,15 @@ impl ProjectCommand {
                 tree,
                 query,
                 kind,
+                limit,
+            },
+            Self::Impact {
+                tree,
+                symbol,
+                limit,
+            } => Action::Impact {
+                tree,
+                symbol,
                 limit,
             },
             Self::Baselines { tree } => Action::Baselines { tree },

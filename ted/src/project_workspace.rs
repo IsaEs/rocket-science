@@ -68,6 +68,13 @@ pub enum Action {
         #[serde(default)]
         limit: Option<usize>,
     },
+    /// Read-only impact and test candidates for one symbol name (name evidence).
+    Impact {
+        tree: String,
+        symbol: String,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
     Save {
         tree: String,
         path: String,
@@ -983,6 +990,7 @@ pub async fn execute_with_releases(
         | Action::Diff { tree, .. }
         | Action::SearchText { tree, .. }
         | Action::SearchSymbols { tree, .. }
+        | Action::Impact { tree, .. }
         | Action::Save { tree, .. }
         | Action::OpenEditor { tree }
         | Action::Baselines { tree }
@@ -1025,6 +1033,9 @@ pub async fn execute_with_releases(
         Action::SearchSymbols {
             query, kind, limit, ..
         } => symbols::search_symbols(&tree, query, kind, limit, search::Limits::default()).await,
+        Action::Impact { symbol, limit, .. } => {
+            symbols::impact_candidates(&tree, symbol, limit, search::Limits::default()).await
+        }
         Action::Diff { path, .. } => {
             ensure!(safe_path(&path), "Geçersiz dosya yolu");
             let status = changes(&tree).await?;
