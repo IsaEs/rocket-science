@@ -517,7 +517,7 @@ async function connect(target) {
     fs.appendFileSync(path.join(root3,".git","info","exclude"),"expected-uuid\nexpected-mode\nclaude-fixture-proof\n");
     const workspace=async body=>{
       const r=await fetch(origin+"/api/workspace",{method:"POST",headers:{"Content-Type":"application/json","X-Ted-Token":token,"Origin":origin},body:JSON.stringify(body)});
-      assert.ok(r.ok,"workspace action "+body.action+" returned "+r.status);
+      if(!r.ok){const detail=await r.text().catch(()=>"");assert.fail("workspace action "+body.action+" returned "+r.status+": "+detail.slice(0,400));}
       return r.json();
     };
     const {id:sourceId}=await workspace({action:"copilot_attach",key:"DEMO-3",external_id:"copilot-opaque-fixture",cwd:root3});
