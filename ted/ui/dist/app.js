@@ -2,7 +2,7 @@
 const CONFIG_GUIDE = [
     {
         id: "genel", title: "Genel · ilk kurulum",
-        description: "TED, Radar üzerinden kaynak sistemleri okur; erişim bilgileri Radar'ın kendi config dosyasındadır. OpenShift token yenileme: Radar settings.json içinde username ve openshift_oauth.authorize_url / password_ref; statik tokenı kaldırın. ENV veya KEYRING referansı kullanın, TED’i yeniden başlatın. Örnek: radar manual ayarlar. TED config'i iş kurallarını ve yerel çalışma biçimini belirler.",
+        description: "TED, Radar üzerinden kaynak sistemleri okur; erişim bilgileri Radar'ın kendi config dosyasındadır. OpenShift pod listesi giriş hatası verirse Radar ayarını kontrol edin. Çalışan kullanıcı adı/parola ayarını değiştirmek gerekmez: HTTP Basic challenge desteklenen cluster’larda username ve openshift_oauth.authorize_url / password_ref ile otomatik yenileme, statik token ile ayrı bir seçenektir. Statik token kullanıyorsanız (ör. SSO/MFA nedeniyle kurumun izin verdiği yöntemle alınmış token), Radar settings.json içinde token: ENV:... veya KEYRING:... referansı tanımlayın; aynı kayıtta openshift_oauth kullanmayın. OAuth 403 ise kurumun yetkili giriş yöntemini doğrulayın. TED’i ilgili ENV değerini görecek şekilde yeniden başlatın. Örnek: radar manual ayarlar. TED config'i iş kurallarını ve yerel çalışma biçimini belirler.",
         fields: { version: "Config şema sürümü. Zorunlu: 1. Uygulama sürümüyle karıştırmayın." },
         example: `version = 1\n[radar]\nexecutable = "radar"\n[workflows]\ndirectory = "workflows"`,
         note: "Önce Radar ve TED aynı sürümden mi, Kurulum teşhisi'nden kontrol edin. Token ve parolayı örneklere veya destek metnine eklemeyin.",
@@ -8588,6 +8588,10 @@ function createPodsPanel(panel, onClose) {
     let namespace = "";
     let selected = "";
     let rows = [];
+    let warnings = [];
+    let partial = false;
+    let listError = "";
+    let listRequested = false, listPending = false, logPending = false, groupPending = false;
     let timer;
     let opened = false;
     const ns = h("input", { type: "text", placeholder: "namespace (boş: radar varsayılanı)", ariaLabel: "Namespace" });
@@ -8595,6 +8599,8 @@ function createPodsPanel(panel, onClose) {
     const follow = h("input", { type: "checkbox", checked: true, ariaLabel: "Canlı takip" });
     const tail = h("select", { ariaLabel: "Satır sayısı" }, ...["100", "300", "1000"].map((n) => h("option", { value: n, textContent: `son ${n} satır` })));
     tail.value = "300";
+    const containerSelect = h("select", { ariaLabel: "Container", disabled: true }, h("option", { value: "", textContent: "Container (varsayılan)" }));
+    const retryLog = h("button", { type: "button", textContent: "Logu yenile", disabled: true });
     const close = h("button", { type: "button", textContent: "Kapat", ariaLabel: "Pod loglarını kapat" });
     const summary = h("div", { class: "output-summary", role: "status", textContent: "Pod'ları yükleyin." });
     const list = h("div", { class: "list pods-list", ariaLabel: "Pod listesi" }, h("p", { class: "muted pad", textContent: "Pod'ları yükleyin." }));
@@ -8611,30 +8617,69 @@ function createPodsPanel(panel, onClose) {
     // Pod names end in <replicaset hash>-<id>; the service is the rest.
     const serviceOf = (pod) => pod.replace(/-[a-z0-9]{6,10}-[a-z0-9]{4,6}$/, "");
     const stale = (e) => e instanceof DOMException && e.name === "AbortError";
-    function stopAll() {
+    function stopSelected() {
         window.clearTimeout(timer);
         timer = undefined;
         logSeq++;
         groupSeq++;
-        podSeq++;
         logAbort?.abort();
         groupAbort?.abort();
+    }
+    function stopAll() {
+        stopSelected();
+        podSeq++;
         podAbort?.abort();
+    }
+    const noGroup = () => h("p", { class: "muted small", textContent: "Exception grupları seçili pod'un servisi için gösterilir." });
+    const selectedRow = () => rows.find(p => p.name === selected);
+    const containersOf = (p) => [...p.containers, ...(p.optional_containers ?? [])];
+    function configureContainers(row, preferred) {
+        const regular = row?.containers ?? [];
+        const optional = row?.optional_containers ?? [];
+        containerSelect.replaceChildren(h("option", { value: "", textContent: row ? "Container seçin" : "Container (varsayılan)" }), ...regular.map(name => h("option", { value: name, textContent: name })), ...optional.map(name => h("option", { value: name, textContent: `${name} (init/ephemeral)` })));
+        // Initial selection: a sole regular container is unambiguous even with init/ephemeral.
+        // Refresh: retain an explicitly selected container only if it still exists; never
+        // silently switch the destination of a previously selected or pending log.
+        const available = [...regular, ...optional];
+        containerSelect.value = preferred !== undefined
+            ? (available.includes(preferred) ? preferred : "")
+            : regular.length === 1 ? regular[0] : "";
+        containerSelect.disabled = available.length === 0;
+        retryLog.disabled = !containerSelect.value;
+    }
+    function clearSelection() {
+        stopSelected();
+        selected = "";
+        logPending = false;
+        groupPending = false;
+        configureContainers(undefined);
+        logBox.textContent = "Soldan bir pod seçin.";
+        groups.replaceChildren(noGroup());
     }
     async function loadLogs() {
         window.clearTimeout(timer);
         timer = undefined;
         logAbort?.abort();
         const pod = selected;
-        if (!pod || !opened)
+        const row = selectedRow();
+        if (!pod || !row || !opened)
             return;
         const seq = ++logSeq;
+        const container = containerSelect.value;
+        retryLog.disabled = !container;
+        if (!container || !containersOf(row).includes(container)) {
+            logPending = false;
+            logBox.textContent = "Logları görmek için container seçin.";
+            return;
+        }
+        logPending = true;
         const controller = new AbortController();
         logAbort = controller;
         try {
-            const r = await api(`/pods/logs?${q({ pod, tail: tail.value })}`, { signal: controller.signal });
+            const r = await api(`/pods/logs?${q({ pod, tail: tail.value, ...(container ? { container } : {}) })}`, { signal: controller.signal });
             if (seq !== logSeq)
                 return;
+            logPending = false;
             const atEnd = logBox.scrollTop + logBox.clientHeight >= logBox.scrollHeight - 20;
             logBox.textContent = r.logs || "(boş)";
             if (atEnd)
@@ -8643,7 +8688,11 @@ function createPodsPanel(panel, onClose) {
         catch (e) {
             if (seq !== logSeq || stale(e))
                 return;
-            logBox.textContent = String(e);
+            logPending = false;
+            follow.checked = false;
+            logBox.textContent = `Canlı takip durduruldu. Düzeltip Logu yenile ile tekrar deneyin veya Canlı takip'i yeniden açın.
+${String(e)}`;
+            return;
         }
         if (follow.checked && seq === logSeq && opened)
             timer = window.setTimeout(() => void loadLogs(), 3000);
@@ -8651,9 +8700,10 @@ function createPodsPanel(panel, onClose) {
     async function loadGroups() {
         groupAbort?.abort();
         const pod = selected;
-        if (!pod)
+        if (!pod || !opened)
             return;
         const seq = ++groupSeq;
+        groupPending = true;
         const controller = new AbortController();
         groupAbort = controller;
         groups.replaceChildren(h("p", { class: "muted small", textContent: "Taranıyor…" }));
@@ -8661,47 +8711,64 @@ function createPodsPanel(panel, onClose) {
             const r = await api(`/pods/exceptions?${q({ services: serviceOf(pod), tail: "1000" })}`, { signal: controller.signal });
             if (seq !== groupSeq)
                 return;
+            groupPending = false;
             groups.replaceChildren(h("p", { class: "muted small", textContent: `${serviceOf(pod)}: ${r.total} kayıt, ${r.groups.length} grup` }), ...r.groups.map((g) => h("div", { class: "card" }, h("strong", { textContent: `${g.count}× ${g.class}` }), h("div", { class: "mono small", textContent: g.signature }), h("div", { class: "muted small", textContent: g.last ? `son: ${g.last}` : "" }))));
         }
         catch (e) {
-            if (seq === groupSeq && !stale(e))
+            if (seq === groupSeq && !stale(e)) {
+                groupPending = false;
                 showError(groups, e);
+            }
         }
     }
     function drawList() {
-        summary.textContent = rows.length
-            ? `${rows.length} pod · ${rows.filter((p) => p.phase !== "Running").length} Running değil · ${rows.filter((p) => p.restarts > 0).length} restart'lı`
-            : "Pod yok.";
+        const counts = rows.length
+            ? `${rows.length} pod · ${rows.filter((p) => p.phase !== "Running").length} Running değil · ${rows.filter((p) => (p.restarts ?? 0) > 0).length} restart'lı`
+            : partial || listError || listPending ? "Tam pod listesi henüz doğrulanmadı." : "Pod yok.";
+        summary.textContent = [
+            listPending ? "Pod'lar yükleniyor…" : "",
+            counts,
+            listError ? `Pod listesi alınamadı; önceki liste güncel olmayabilir. ${listError}` : "",
+            partial ? `Kısmi liste: ${warnings.join(" ") || "Bazı kayıtlar doğrulanamadı."}` : "",
+        ].filter(Boolean).join(" · ");
         list.replaceChildren(...(rows.length
             ? rows.map((p) => {
-                const b = h("button", { type: "button", class: `linkish${p.name === selected ? " active" : ""}`, textContent: `${p.name} · ${p.phase}${p.restarts ? ` · ${p.restarts} restart` : ""}` });
+                const restarts = p.restarts === null ? " · restart bilinmiyor" : p.restarts ? ` · ${p.restarts} restart` : "";
+                const b = h("button", { type: "button", class: `linkish${p.name === selected ? " active" : ""}`, textContent: `${p.name} · ${p.phase}${restarts}` });
                 b.addEventListener("click", () => select(p.name));
                 return b;
             })
-            : [h("p", { class: "muted pad", textContent: "Pod yok." })]));
+            : [h("p", { class: "muted pad", textContent: listPending ? "Pod'lar yükleniyor…" : listError ? "Pod listesi alınamadı." : partial ? "Doğrulanabilen pod yok; liste eksik." : "Pod yok." })]));
     }
     function select(pod) {
+        const row = rows.find(p => p.name === pod);
+        if (!row)
+            return;
+        const previous = selected === pod ? containerSelect.value : undefined;
         selected = pod;
+        configureContainers(row, previous);
         drawList();
         logBox.textContent = "Yükleniyor…";
         void loadLogs();
         void loadGroups();
     }
-    // Applying a namespace invalidates the selected pod and every request in flight.
+    // Only a namespace CHANGE invalidates the old list and details immediately.
+    // A refresh of the same namespace keeps the visible data and active polling until
+    // the new list is verified. The currently selected pod (not a captured old one)
+    // is reconciled with that list, preserving selection and logs when possible.
     async function loadPods() {
         const next = ns.value.trim();
         if (next !== namespace) {
             namespace = next;
-            selected = "";
-            logSeq++;
-            groupSeq++;
-            logAbort?.abort();
-            groupAbort?.abort();
-            window.clearTimeout(timer);
-            timer = undefined;
-            logBox.textContent = "Soldan bir pod seçin.";
-            groups.replaceChildren(h("p", { class: "muted small", textContent: "Exception grupları seçili pod'un servisi için gösterilir." }));
+            clearSelection();
+            rows = [];
+            warnings = [];
+            partial = false;
         }
+        listError = "";
+        listRequested = true;
+        listPending = true;
+        drawList();
         podAbort?.abort();
         const seq = ++podSeq;
         const controller = new AbortController();
@@ -8711,19 +8778,54 @@ function createPodsPanel(panel, onClose) {
             if (seq !== podSeq)
                 return;
             rows = r.pods;
+            warnings = r.warnings ?? [];
+            partial = r.complete === false || warnings.length > 0;
+            listPending = false;
+            const row = selectedRow();
+            if (selected && !row) {
+                clearSelection();
+            }
+            else if (row) {
+                const previous = containerSelect.value;
+                configureContainers(row, previous);
+                if (previous && !containerSelect.value) {
+                    // Invalidate old log data and in-flight responses, not the pod or service groups.
+                    window.clearTimeout(timer);
+                    timer = undefined;
+                    logSeq++;
+                    logAbort?.abort();
+                    logPending = false;
+                    logBox.textContent = "Seçilen container artık listede yok. Yeniden container seçin.";
+                }
+            }
             drawList();
         }
         catch (e) {
-            if (seq === podSeq && !stale(e))
-                showError(list, e);
+            if (seq === podSeq && !stale(e)) {
+                listPending = false;
+                listError = String(e);
+                drawList();
+            }
         }
     }
-    panel.replaceChildren(h("div", { class: "output-toolbar" }, h("strong", { textContent: "POD LOGLARI" }), ns, reload, h("span", { class: "grow" }), h("label", {}, follow, "Canlı takip (3 sn)"), tail, close), summary, split);
+    panel.replaceChildren(h("div", { class: "output-toolbar" }, h("strong", { textContent: "POD LOGLARI" }), ns, reload, h("span", { class: "grow" }), h("label", {}, follow, "Canlı takip (3 sn)"), containerSelect, tail, retryLog, close), summary, split);
     reload.addEventListener("click", () => void loadPods());
     ns.addEventListener("keydown", (e) => { if (e.key === "Enter")
         void loadPods(); });
-    follow.addEventListener("change", () => void loadLogs());
+    follow.addEventListener("change", () => {
+        if (follow.checked)
+            void loadLogs();
+        else {
+            window.clearTimeout(timer);
+            timer = undefined;
+        }
+    });
     tail.addEventListener("change", () => void loadLogs());
+    retryLog.addEventListener("click", () => void loadLogs());
+    containerSelect.addEventListener("change", () => {
+        logBox.textContent = "Yükleniyor…";
+        void loadLogs();
+    });
     close.addEventListener("click", onClose);
     return (open) => {
         stopAll();
@@ -8731,10 +8833,11 @@ function createPodsPanel(panel, onClose) {
         if (!open)
             return;
         ns.value = namespace;
-        if (selected) {
-            if (!rows.length)
-                void loadPods();
+        if (listPending || (listRequested && !rows.length))
+            void loadPods();
+        if (selected && (follow.checked || logPending))
             void loadLogs();
-        }
+        if (selected && groupPending)
+            void loadGroups();
     };
 }

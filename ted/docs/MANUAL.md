@@ -46,11 +46,33 @@ TED ayar dosyası TOML, version = 1. Windows yollarında C:/tools/radar.exe
 veya tek tırnaklı TOML dizeleri kullanın. Canlı token/parola TED config'ine
 yazılmaz; Radar settings.json içinde ENV: veya KEYRING: referansları tanımlanır.
 Mevcut [blok] içine alanları ekleyin, aynı tabloyu tekrar açmayın.
-OpenShift otomatik token yenileme için Radar settings.json'da her cluster'ın
-username ve openshift_oauth.authorize_url / password_ref alanlarını tanımlayın;
-statik token alanını kaldırın. Örnek ve kısıtlar: radar manual ayarlar.
-TED'i ENV değişkenini görecek şekilde yeniden başlatın; TED config'e parola yazmayın.
-Windows'ta OS keyring ve kurumun OAuth Basic challenge desteği gereklidir.
+OpenShift için kurumunuzun izin verdiği oturum açma/token yöntemini kullanın;
+mevcut çalışan kullanıcı adı/parola ayarını değiştirmek gerekmez.
+Ayrı statik token seçeneği kullanıldığında (örneğin SSO/MFA gerektiren cluster'da),
+Radar settings.json içine, aktif profilin
+openshift_clusters altındaki doğru cluster kaydına `api_url`,
+`default_namespace` ve `token: "ENV:RADAR_OCP_TEST_TOKEN"` ekleyin;
+parola giriş modu (`openshift_oauth`) aynı kayıtta olmamalı.
+Yalnız OAuth Basic challenge destekleyen ve kurum tarafından izin verilen
+cluster'larda otomatik token yenileme için username ve
+openshift_oauth.authorize_url / password_ref alanlarını tanımlayın, statik
+token alanını kaldırın. OAuth girişinde HTTP 403 varsa bu bir pod logu
+hatası değil; cluster yöneticisiyle giriş yöntemini doğrulayın. API 403 ise
+rol/yetkiyi doğrulayın. Örnek ve kısıtlar: radar manual ayarlar.
+TED'i ENV değişkenini görecek şekilde yeniden başlatın; TED config'e parola
+veya token yazmayın.
+
+Pod erişimini aynı Radar profili ve varsayılan cluster ile salt okunur komutlarla
+kontrol edin (`test`, `app-test`, `app-pod`, `app` örnektir):
+    radar --json --fresh --cluster test oc pods -n app-test
+    radar --json --fresh --cluster test oc logs app-pod -n app-test --tail 100 --container app
+TED Pod logları Radar'ın varsayılan cluster'ını kullanır. Panelde namespace
+uygulayın, pod'u ve gerekiyorsa container'ı seçin. Tek normal container otomatik
+seçilir; init/ephemeral seçenekleri ayrı ve isteğe bağlıdır. Log isteği hata
+verirse canlı takip durur, Logu yenile düğmesiyle tekrar deneyebilirsiniz.
+Kısmi pod listesi, atlanan kayıtları açıkça bildirir. Aynı container seçimini
+`ted pods logs --config ted.toml --namespace app-test --container app app-pod`
+ve MCP `ted_pods_logs` aracının `container` alanı ile de kullanabilirsiniz.
 
 - [radar] executable (Radar yolu), timeout_seconds, max_output_bytes,
   no_daemon (IPC atlama); [workflows] directory (workflow dosyaları).
