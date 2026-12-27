@@ -1,8 +1,7 @@
 # ADR 0001 · Agent Manager yaşam döngüsü ve görev devri (#106 E)
 
 Durum: **Öneri (tasarım kabulü bekliyor)**. Bu belge yalnız tasarımdır; süreç kontrolü,
-dış sistem yazması veya yeni kod içermez. Taban: `origin/main` `05635cf`.
-Okunan ek kanıt: PR #103 (`82dd4b2`, henüz main'de değil, dalına dokunulmadı).
+dış sistem yazması veya yeni kod içermez. Taban: `origin/main` `0f9f019` (#100/#103/#104 PR #105 ile main'de; canlılık kanıtı `agent_live` mevcut).
 
 ## 1. Bağlam
 
@@ -44,7 +43,7 @@ Hedef oluşturulması/başlatılması kaynağı `ended` yapmaz. Sıra:
 1. **Preview** (salt okunur, güvenilir kanıtla ayrıştırılmış): exact repo/worktree, kaynak ve hedef için immutable kimlik (TED kayıt id + sağlayıcı UUID), worktree tam HEAD SHA, dirty parmak izi (hash), checkpoint revision/hash, kaynak liveness kanıtı.
 2. **Onay snapshot'ı**: yukarıdaki alanların hash'i. `confirmed=true` yalnız çağıranın beyanıdır ve tek başına yetmez; approval kuyruğundaki gibi **exact snapshot** eşleşmeli. SHA/dirty/checkpoint değiştiyse onay kullanılamaz: **sıfır yazı**, yeni preview + açık yeniden onay.
 3. **Cross-process claim** (`state_dir` kilidi, workflow'daki gibi): aynı kaynak + aynı immutable onay en fazla **bir** hedef üretir; eşzamanlı iki create'ten biri mevcut sonucu döndürür.
-4. **Kaynak sahipliğinin bırakılması**: yalnız (a) TED'in yönettiği kaynakta kanıtlı OS exit veya (b) kaynağın TED lease'ini **açıkça** bırakması. Harici/unknown kaynak için sahiplik bırakılmış sayılmaz; devir yerine ayrı worktree.
+4. **Kaynak sahipliğinin bırakılması**: aynı worktree devri yalnız (a) kaynağın **gerçek OS exit** kanıtı veya (b) güvenilir quiescence kanıtı ile mümkündür. TED lease'ini bırakmak yalnız TED'in **enforce ettiği** kayıt/işlem yazma yetkisini bırakır; native PTY'de canlı bir CLI worktree'ye doğrudan dosya yazabildiği sürece aynı worktree devri için **yetmez** → ayrı worktree. Lease release, doğrulanmış actor + registration + owner generation ister; keyfi CLI/MCP çağrısı lease sahibi adına release yapamaz (çağıranın kimliği lease'in kayıtlı actor/registration'ıyla eşleşmeli). Harici/unknown kaynak için sahiplik bırakılmış sayılmaz.
 5. **Owner generation** artışı tek atomik adımda: `owner_generation: N → N+1`, hedef `prepared`.
 6. Hedef durumları: `prepared → waiting → active`, ya da `failed` / `unknown`. Hedef başlamadı diye kaynak geri alınmaz; generation değişmişse eski yazıcı (stale owner) kayıtlara yazamaz (generation uyuşmazlığı = ret).
 
@@ -54,12 +53,13 @@ Zorunlu fixture senaryoları (E2 kabul koşulu): iki eşzamanlı create; launch 
 
 Yön: önce mevcut **Copilot→Claude** ve **aynı sağlayıcı** senaryoları. Ters yön yalnız sağlayıcı capability kontrolü + ayrı sağlayıcı oturumu + ayrı testle eklenir. Taşınan: onaylı metin + TED kimlikleri; transkript/prompt/log taşınmaz.
 
-### 2.3 Checkpoint
+### 2.3 Checkpoint ve parmak izi
 
-- Yazar ajan (MCP `ted_*` aracı) veya insan. Her checkpoint: `{summary, next_action, worktree_head, written_at}`; son 1 değer + devir anındaki dondurulmuş kopya saklanır (geçmiş yok).
-- **Worktree HEAD/dirty parmak izi checkpoint'tekiyle uyuşmazsa checkpoint "stale"dir**: yalnız uyarı değil; devir için yeni preview + açık yeniden onay gerekir, eski onay kullanılamaz.
-- Checkpoint untrusted veridir; limit ve maskeleme uygulanır; döküm/prompt otomatik taşınmaz.
-- Sır maskeleme `errlog::mask` ile (mevcut).
+- Yazar ajan (MCP `ted_*` aracı) veya insan. Şema: `{summary, next_action, checkpoint_revision, content_hash, worktree_head (tam SHA), dirty_fingerprint, written_at}`; son 1 değer + devir anındaki dondurulmuş kopya saklanır (geçmiş yok).
+- **`dirty_fingerprint`**: yalnız `git status` metni **yetmez**. Sınırlı, exact içerik parmak izi: değişen/izlenmeyen dosya listesi (yol + mod) + her dosyanın bayt hash'i, dosya sayısı/bayt/süre bütçesiyle. Fixture: *status aynı, bayt değişti* → parmak izi değişir. Parse hatası, bütçe aşımı veya okunamayan yol → parmak izi `unknown` → **onay yok**.
+- HEAD/dirty parmak izi checkpoint'tekiyle uyuşmazsa checkpoint **stale**dir: yeni preview + açık yeniden onay; eski onay kullanılamaz.
+- **Onay anı**: parmak izi, owner generation ve kaynak kanıtı claim (`state_dir` kilidi) **altında** yeniden doğrulanır; **launch/resume öncesinde** de yeniden doğrulanır, HEAD/dirty/owner kanıtı değiştiyse yeni preview gerekir.
+- Checkpoint untrusted veridir; limit ve maskeleme (`errlog::mask`) uygulanır; döküm/prompt otomatik taşınmaz.
 
 ### 2.4 Event bekleme / uyandırma
 
@@ -72,7 +72,7 @@ TED ajanı **uyandırmaz** (AI çağırmaz kuralı; süreç başlatma yetkisi ya
 ### 2.5 Yeniden başlatma
 
 - TED/daemon yeniden başlarsa: run'lar `state.json`'dan devam eder (mevcut). Oturumlar için tek iş: inventory yeniden `liveness` hesaplar; PID yeniden kullanımı jetonla yakalanır (#103).
-- Sağlayıcı oturumu ölmüşse `resume_spec` (mevcut) ile aynı UUID'de `--resume` önerilir; TED kendi başına başlatmaz (Windows'ta kullanıcı onaylı terminal).
+- Sağlayıcı oturumu ölmüşse `resume_spec` (mevcut) ile aynı UUID'de `--resume` önerilir; TED kendi başına başlatmaz (Windows'ta kullanıcı onaylı terminal). Resume/launch, kayıtlı **owner generation** ve **exact onay snapshot'ı** ile eşleşmeden reddedilir (§2.3: HEAD/dirty/owner değiştiyse yeni preview).
 - Süreç sonlandırma bu ADR'de **kapsam dışı**.
 
 ### 2.6 Yetki matrisi
@@ -114,7 +114,8 @@ Yeni crate yok. Tahmin: türetilmiş "ownership" alanı + preview genişletmesi 
 
 ## 6. Rollback
 
-Tüm yeni alanlar `serde(default)` opsiyonel; PR geri alınınca eski kayıtlar okunur. Oluşturulmuş handoff hedef satırı zararsızdır (kaynak korunur, `ended_at` elle silinebilir).
+- **E1** (salt okunur türetim): PR geri alınır, kalıcı veri yok.
+- **E2 sonrası** (kalıcı alanlar, owner generation): geri alma otomatik değildir. `serde(default)` ile eski okuyucu alanları yok sayar ama **eski yazıcı güvenli olmaz** (generation'ı bilmez). Rollback = açık recovery/migration: generation **düşürülmez**, yeni hedef otomatik başlatılmaz, stale sahip geri yetkilendirilmez; yarım `prepared` hedefler listelenir, elle ve onaylı kapatılır. Kaynak oturum kaydı korunur. E2 PR'ı bu migration'ı ve fixture'ını içermelidir.
 
 ## 7. Uygulama dilimleri (ADR kabulünden sonra, ayrı PR'lar)
 
