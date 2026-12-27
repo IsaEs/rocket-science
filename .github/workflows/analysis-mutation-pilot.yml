@@ -6,6 +6,7 @@ on:
       - ".github/workflows/analysis-mutation-pilot.yml"
       - ".github/scripts/analysis-mutation-pilot.py"
       - ".github/scripts/test_analysis_mutation_pilot.py"
+      - "ted/src/analysis_work.rs"
 permissions:
   contents: read
 concurrency:

@@ -20,6 +20,18 @@ class MutationClassification(unittest.TestCase):
                      m.TEST+" ... FAILED\ntest result: FAILED. 0 passed; 1 failed;\nother panic"]:
             self.assertEqual(m.classify(subprocess.CompletedProcess([], 101, text), "guard assertion"), "unresolved")
 
+    def test_only_both_exact_caught_mutants_make_a_successful_report(self):
+        report = {"baseline": {"outcome": "baseline_pass"},
+                  "restored_baseline": {"outcome": "baseline_pass"},
+                  "mutants": [{"id": name, "outcome": "caught"} for name, *_ in m.MUTATIONS]}
+        self.assertEqual(m.exit_status(report), 0)
+        for outcome in ["survived", "unresolved", "recipe_not_applicable", "timeout"]:
+            with self.subTest(outcome=outcome):
+                changed = {**report, "mutants": [report["mutants"][0], {**report["mutants"][1], "outcome": outcome}]}
+                self.assertEqual(m.exit_status(changed), 3)
+        self.assertEqual(m.exit_status({**report, "mutants": []}), 3)
+        self.assertEqual(m.exit_status({**report, "restored_baseline": {}}), 2)
+
     def test_exact_failing_test_and_assertion_is_caught(self):
         text=m.TEST+" ... FAILED\nassertion failed: guard assertion\ntest result: FAILED. 0 passed; 1 failed;"
         self.assertEqual(m.classify(subprocess.CompletedProcess([], 101, text), "guard assertion"), "caught")
