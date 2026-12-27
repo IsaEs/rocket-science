@@ -446,16 +446,19 @@ class ProjectExplorer {
     }
     body.replaceChildren(...parts);
   }
+  /** Any change of history identity (tree, baseline, reload, commit, mode)
+   * drops a shown summary and cancels its in-flight request, so its rows can
+   * never open evidence from a different snapshot. */
+  private invalidateReview():void{
+    this.editorEpoch++;
+    if(this.reviewShown){this.reviewShown=false;this.editorPane.replaceChildren();this.message("");}
+  }
   private resetHistory():void {
+    this.invalidateReview();
     this.historyEpoch++;this.baselines=null;this.history=null;this.commitDetail=null;this.historyBusy=false;this.historyError="";
   }
   private activateHistory(mode:"live"|"commits"):void{
-    if(this.mode!==mode){
-      // A summary belongs to one history context; never leave it (or its
-      // in-flight request) visible under the other one.
-      this.editorEpoch++;
-      if(this.reviewShown){this.reviewShown=false;this.editorPane.replaceChildren();this.message("");}
-    }
+    if(this.mode!==mode)this.invalidateReview();
     this.mode=mode;this.drawTree();
     if(this.baselines===null&&!this.historyBusy)void this.loadBaselines();
   }
@@ -477,6 +480,7 @@ class ProjectExplorer {
   private async loadHistory(baseline:string):Promise<void>{
     const tree=this.selected;if(!tree)return;
     const gen=this.generation,epoch=++this.historyEpoch;
+    this.invalidateReview();
     this.history=null;this.commitDetail=null;this.historyError="";this.historyBusy=Boolean(baseline);this.editorEpoch++;
     if(!baseline){this.liveSelections.delete(tree.id);this.drawTree();return;}
     this.liveSelections.set(tree.id,baseline);this.drawTree();
@@ -492,6 +496,7 @@ class ProjectExplorer {
   private async loadCommit(commit:string):Promise<void>{
     const tree=this.selected,history=this.history;if(!tree||!history)return;
     const gen=this.generation,epoch=++this.historyEpoch;
+    this.invalidateReview();
     this.commitDetail=null;this.historyBusy=true;this.historyError="";this.editorEpoch++;this.drawTree();
     try{
       const result=await this.request<CommitDetail>({action:"history_commit",tree:tree.id,...this.historyArgs(history),commit},tree.profile);
@@ -535,7 +540,7 @@ class ProjectExplorer {
       if(this.commitDetail){
         const detail=this.commitDetail;
         const back=h("button",{type:"button",textContent:"← Commitler",class:"ghost"});
-        back.addEventListener("click",()=>{this.commitDetail=null;this.historyEpoch++;this.editorEpoch++;this.drawTree();});
+        back.addEventListener("click",()=>{this.invalidateReview();this.commitDetail=null;this.historyEpoch++;this.editorEpoch++;this.drawTree();});
         content.replaceChildren(h("div",{class:"project-history-select"},back,h("code",{textContent:detail.commit.slice(0,8),title:detail.commit})),
           h("p",{class:"muted small pad",textContent:"İlk parent → commit"+(detail.parent?" · "+detail.parent.slice(0,8):" · kök commit")}),...fileRows(detail.changes,detail.commit));return;
       }
@@ -583,7 +588,7 @@ class ProjectExplorer {
         ...(result.status==="partial"?[h("p",{class:"warn",textContent:"Kısmi sonuç: "+result.partial_reasons.map(r=>reasons[r]??r).join(", ")})]:[])];
       const rows=result.files.map(f=>{
         const open=h("button",{type:"button",class:"project-file",title:f.path,ariaLabel:"Git farkını aç: "+f.path},h("span",{class:"project-filename",textContent:f.path}),h("span",{class:"project-change",textContent:f.git_status+(f.is_test?" · test":"")+(f.status!=="compared"?" · "+f.status+(f.reason?" ("+f.reason+")":""):"")}));
-        open.addEventListener("click",()=>void this.openHistoryDiff(f.path,commit));
+        open.addEventListener("click",()=>{if(this.history!==history||this.selected?.id!==tree.id||(commit!==undefined&&this.commitDetail?.commit!==commit))return;void this.openHistoryDiff(f.path,commit);});
         const symbols=f.symbols.map(sym=>{const at=sym.after??sym.before;return h("div",{class:"project-structural-row"},pill(names[sym.change]??sym.change),h("b",{class:"mono",textContent:at?at.name:"?"}),h("span",{class:"muted small",textContent:at?at.kind+" · L"+at.line+(at.end_line!==at.line?"–"+at.end_line:""):""}));});
         const tests=f.test_candidates.map(c=>h("div",{class:"muted small mono",textContent:"test adayı (ad eşleşmesi): "+c.path+" · "+(c.evidence==="changed_in_diff"?"farkta "+(c.git_status??"")+(c.to_sha?" · "+c.to_sha.slice(0,8):""):"bu revizyonda var · "+(c.revision??"").slice(0,8))}));
         const lookup=f.test_lookup==="incomplete"?[h("div",{class:"warn small",textContent:"Test adayı araması tamamlanamadı; yokluk anlamına gelmez."})]:[];

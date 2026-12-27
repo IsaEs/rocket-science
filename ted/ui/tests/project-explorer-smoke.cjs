@@ -40,7 +40,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
     if(req.action==="baselines")return send({baselines:req.tree===tree?baselines:[]});
     if(req.action==="history"){
       assert.ok(baselines.some(b=>b.key===req.baseline));
-      return send({baseline:baselines.find(b=>b.key===req.baseline),base_sha:baseSha,head_sha:repo.head,changes:committed,commits:[{sha:commitSha,author:"Fixture",date:"2026-12-25T12:00:00Z",subject:"Committed change"}],truncated:false,ancestor:true});
+      return send({baseline:baselines.find(b=>b.key===req.baseline),base_sha:req.baseline==="booking"?"2".repeat(40):baseSha,head_sha:repo.head,changes:committed,commits:[{sha:commitSha,author:"Fixture",date:"2026-12-25T12:00:00Z",subject:"Committed change"}],truncated:false,ancestor:true});
     }
     if(["structural_diff","structural_commit_diff"].includes(req.action)){
       assert.equal(req.baseline,"booking-test");assert.equal(req.base_sha,baseSha);assert.equal(req.head_sha,repo.head);assert.equal(req.path,committed[0].path);
@@ -50,11 +50,12 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
       return send(req.action==="structural_commit_diff"?{...evidence,status:"unknown",reason:"parse_error",side:"after",line:4,changes:[]}:{...evidence,status:"compared",changes:[{kind:"added",before:null,after:{...at,revision:commitSha}}],unclassified_syntax_changes:true});
     }
     if(["review_summary","review_commit_summary"].includes(req.action)){
-      assert.equal(req.baseline,"booking-test");assert.equal(req.base_sha,baseSha);assert.equal(req.head_sha,repo.head);
+      const expectedBase=req.baseline==="booking"?"2".repeat(40):baseSha;
+      assert.ok(baselines.some(b=>b.key===req.baseline));assert.equal(req.base_sha,expectedBase);assert.equal(req.head_sha,repo.head);
       if(req.action==="review_commit_summary")assert.equal(req.commit,commitSha);else assert.equal(req.commit,undefined);
       assert.equal(req.path,undefined);
       const loc={name:"Fixture.pay",kind:"method_declaration",line:3,end_line:5};
-      return send({schema:"ted.review_summary.v1",status:"partial",partial_reasons:["incomplete_files"],tree:req.tree,base_sha:baseSha,head_sha:repo.head,from_sha:baseSha,to_sha:req.commit??repo.head,commit:req.commit??null,uncommitted_excluded:true,
+      return send({schema:"ted.review_summary.v1",status:"partial",partial_reasons:["incomplete_files"],tree:req.tree,base_sha:expectedBase,head_sha:repo.head,from_sha:expectedBase,to_sha:req.commit??repo.head,commit:req.commit??null,uncommitted_excluded:true,
         totals:{files:2,listed_files:2,analyzed_files:2,tests_changed_in_diff:0,symbols:{added:1,removed:0,changed:0,reordered:0}},
         files:[{path:committed[0].path,git_status:"added",language:"java",is_test:false,status:"compared",symbols:[{change:"added",before:null,after:loc}],hints:["no_conventional_test_changed_in_diff"],test_candidates:[{path:"src/CommittedTest.java",basis:"name_convention",rule:"java_same_dir_suffix",evidence:"exists_at_to_revision",revision:req.commit??repo.head}]},
           {path:"src/Broken.java",git_status:"modified",language:"java",is_test:false,status:"unknown",reason:"parse_error",symbols:[],hints:[],test_candidates:[]}]});
@@ -196,6 +197,25 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   await page.getByRole("button",{name:"Git farkını aç: src/Committed.java",exact:true}).click();
   await page.getByText("Commit 11111111",{exact:true}).waitFor();
   assert.ok((await page.locator(".project-diff").innerText()).includes("+committed value"));
+  // Baseline change inside one mode: the old summary and its rows must vanish
+  // and the next summary must carry the new baseline and its different SHA.
+  await button("Canlı fark (1)").click();
+  await page.getByRole("button",{name:"PR inceleme özetini aç",exact:true}).click();
+  await page.getByRole("button",{name:"Git farkını aç: src/Committed.java",exact:true}).waitFor();
+  const diffCalls=()=>calls.filter(c=>["history_diff","commit_diff"].includes(c.action)).length;
+  const diffsBefore=diffCalls();
+  await page.getByLabel("Canlı sürüm seç").selectOption("booking");
+  await page.locator(".project-history-context").filter({hasText:"22222222"}).waitFor();
+  assert.equal(await page.getByRole("button",{name:"Git farkını aç: src/Committed.java",exact:true}).count(),0);
+  assert.equal(await page.getByText(/Kısmi sonuç: bazı dosyalar/).count(),0);
+  assert.equal(diffCalls(),diffsBefore,"stale summary rows never open a diff");
+  await page.getByRole("button",{name:"PR inceleme özetini aç",exact:true}).click();
+  await page.getByText(/Kısmi sonuç: bazı dosyalar çözümlenemedi/).waitFor();
+  const lastReview=calls.filter(c=>c.action==="review_summary").at(-1);
+  assert.equal(lastReview.baseline,"booking");assert.equal(lastReview.base_sha,"2".repeat(40));
+  await page.getByLabel("Canlı sürüm seç").selectOption("booking-test");
+  await page.locator(".project-history-context").filter({hasText:"00000000"}).waitFor();
+  assert.equal(await page.getByText(/Kısmi sonuç: bazı dosyalar/).count(),0);
   assert.equal(calls.filter(c=>c.action==="save").length,2,"history never writes");
   await button("Changes (1)").click();
   await page.getByRole("button",{name:"Farkı aç: "+filePath,exact:true}).waitFor();
