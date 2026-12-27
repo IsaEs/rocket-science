@@ -46,6 +46,17 @@ fn hex(bytes: impl AsRef<[u8]>) -> String {
 const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const MAX_GIT_OUTPUT: u64 = 8 * 1024 * 1024;
 
+/// Canonical repository root of `cwd` (symlinks, junctions, drive aliases and case resolved),
+/// or `None` when it is not a verifiable Git checkout.
+pub fn canonical_toplevel(cwd: &Path) -> Option<PathBuf> {
+    let raw = git(cwd, &["rev-parse", "--show-toplevel"])?;
+    let text = String::from_utf8(raw).ok()?;
+    let text = text.trim();
+    (!text.is_empty())
+        .then(|| std::fs::canonicalize(text).ok())
+        .flatten()
+}
+
 /// Read-only git call with a hard time and output budget; failure or overrun is `None`.
 fn git(cwd: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let mut child = Command::new("git")
