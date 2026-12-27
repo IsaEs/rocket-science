@@ -12,6 +12,8 @@ pub fn tools() -> Vec<Value> {
     vec![
         json!({"name":"ted_deploy_status","description":"Fresh status of configured deploy environments, including branch/head, deployed commit, pending commits, Jenkins build/tag evidence and errors. Never triggers, saves or notifies. Use sparingly; respect verification errors and stale timestamps.",
             "inputSchema":empty,"annotations":ro}),
+        json!({"name":"ted_deploy_check","description":"Verify only one exact deployment-task key in the selected configured environment. Fresh Jira membership, branch/head, deployed commit and build/tag evidence; never triggers, saves or notifies.",
+            "inputSchema":{"type":"object","properties":{"env":{"type":"string"},"key":{"type":"string"}},"required":["env","key"],"additionalProperties":false},"annotations":ro}),
         json!({"name":"ted_jenkins_status","description":"Fresh build status of exact-identity configured watched jobs and verified enabled direct folder children. Unverified or malformed entries do not grant further reads. Includes per-job verified_at and errors; never triggers, saves or notifies.",
             "inputSchema":empty,"annotations":ro}),
         json!({"name":"ted_jenkins_log","description":"Masked, bounded console tail of one numbered build of an exact-metadata-verified configured watched job (or verified direct enabled folder child). No arbitrary job/URL, no writes. Masking is best effort; logs may contain other sensitive data.",
@@ -26,13 +28,20 @@ pub fn tools() -> Vec<Value> {
 pub fn handles(name: &str) -> bool {
     matches!(
         name,
-        "ted_deploy_status" | "ted_jenkins_status" | "ted_jenkins_log"
+        "ted_deploy_status" | "ted_deploy_check" | "ted_jenkins_status" | "ted_jenkins_log"
     )
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Empty {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeployCheck {
+    env: String,
+    key: String,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -62,6 +71,21 @@ pub async fn call(
             let _: Empty = serde_json::from_value(args)?;
             let previous = deploy::Store::new(state_dir).load();
             serde_json::to_value(deploy::read_status(&bridge, &config.deploy, &previous).await?)?
+        }
+        "ted_deploy_check" => {
+            let request: DeployCheck = serde_json::from_value(args)?;
+            let previous = deploy::Store::new(state_dir).load();
+            serde_json::to_value(
+                deploy::read_task_status(
+                    &bridge,
+                    &config.deploy,
+                    &previous,
+                    &request.env,
+                    &request.key,
+                    deploy::now(),
+                )
+                .await?,
+            )?
         }
         "ted_jenkins_status" => {
             let _: Empty = serde_json::from_value(args)?;
