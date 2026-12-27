@@ -359,17 +359,8 @@ impl Store {
     }
 
     // A shared OS lock serializes read-modify-write across daemon, CLI and MCP.
-    pub(crate) fn lock(&self, key: &str) -> Result<std::fs::File> {
-        let dir = self.dir(key)?;
-        std::fs::create_dir_all(&dir)?;
-        let f = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(dir.join(".work.lock"))?;
-        fs2::FileExt::lock_exclusive(&f)?;
-        Ok(f)
+    pub(crate) fn lock(&self, key: &str) -> Result<crate::file_lock::FileLock> {
+        crate::file_lock::FileLock::acquire(&self.dir(key)?.join(".work.lock"))
     }
 
     pub(crate) fn save(&self, work: &Work) -> Result<()> {

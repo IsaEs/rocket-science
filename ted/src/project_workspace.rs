@@ -908,16 +908,10 @@ pub async fn execute_with_releases(
             ..
         }
     ) {
-        std::fs::create_dir_all(state_dir)?;
-        let lock = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(state_dir.join("project-save.lock"))?;
-        fs2::FileExt::try_lock_exclusive(&lock)
-            .map_err(|_| anyhow::anyhow!("Başka bir TED dosya kaydı çalışıyor"))?;
-        Some(lock)
+        Some(
+            crate::file_lock::FileLock::try_acquire(&state_dir.join("project-save.lock"))?
+                .context("Başka bir TED dosya kaydı çalışıyor")?,
+        )
     } else {
         None
     };

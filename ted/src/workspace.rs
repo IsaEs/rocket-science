@@ -52,14 +52,7 @@ fn focus_edit(state_dir: &Path, key: &str, add: bool) -> Result<Value> {
     if !valid_issue_key(key) {
         bail!("Geçersiz Jira anahtarı");
     }
-    std::fs::create_dir_all(state_dir)?;
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(state_dir.join("workspace-focus.lock"))?;
-    fs2::FileExt::lock_exclusive(&lock)?;
+    let _lock = crate::file_lock::FileLock::acquire(&state_dir.join("workspace-focus.lock"))?;
     let mut f = load_focus(state_dir)?;
     if add && !f.keys.iter().any(|k| k == key) {
         if f.keys.len() == 3 {
