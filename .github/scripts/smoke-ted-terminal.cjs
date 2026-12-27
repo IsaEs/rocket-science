@@ -510,6 +510,11 @@ async function connect(target) {
     const root3=path.join(root,"handoff-workspace");
     fs.mkdirSync(root3);
     fs.writeFileSync(path.join(root3,"claude-fixture-root"),"fixture-3");
+    // An approved handoff is bound to an exact Git snapshot, so the fixture is a real repository.
+    const git3=(...args)=>execFileSync("git",["-C",root3,"-c","user.name=fixture","-c","user.email=fixture@example.invalid",...args],{encoding:"utf8",timeout:30000,windowsHide:true});
+    git3("init","-q");git3("add","claude-fixture-root");git3("commit","-q","-m","fixture");
+    // Harness control files change after approval by design; keep them out of the reviewed state.
+    fs.appendFileSync(path.join(root3,".git","info","exclude"),"expected-uuid\nexpected-mode\nclaude-fixture-proof\n");
     const workspace=async body=>{
       const r=await fetch(origin+"/api/workspace",{method:"POST",headers:{"Content-Type":"application/json","X-Ted-Token":token,"Origin":origin},body:JSON.stringify(body)});
       assert.ok(r.ok,"workspace action "+body.action+" returned "+r.status);
@@ -518,7 +523,9 @@ async function connect(target) {
     const {id:sourceId}=await workspace({action:"copilot_attach",key:"DEMO-3",external_id:"copilot-opaque-fixture",cwd:root3});
     const preview=await workspace({action:"handoff_preview",key:"DEMO-3",source_id:sourceId});
     assert.equal(preview.source_external_id,"copilot-opaque-fixture");
-    const {id:handoffId}=await workspace({action:"handoff_create",key:"DEMO-3",source_id:sourceId,context:"Reviewed synthetic summary",confirmed:true});
+    const reviewed=await workspace({action:"handoff_preview",key:"DEMO-3",source_id:sourceId,context:"Reviewed synthetic summary"});
+    assert.match(reviewed.approval?.token||"",/^[0-9a-f]{64}$/);
+    const {id:handoffId}=await workspace({action:"handoff_create",key:"DEMO-3",source_id:sourceId,context:"Reviewed synthetic summary",confirmed:true,approval:reviewed.approval.token});
     const spec=await workspace({action:"resume_info",key:"DEMO-3",id:handoffId});
     assert.equal(spec.new_session,true);assert.equal(spec.args[0],"--session-id");
     const newUuid=spec.args[1];assert.match(newUuid,/^[0-9a-f-]{36}$/i);
