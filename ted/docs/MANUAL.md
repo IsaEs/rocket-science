@@ -148,8 +148,11 @@ ted_jenkins_status ve ted_jenkins_log(job,build,lines?). Log yalnız ayarlı
 job veya doğrulanmış doğrudan etkin çocuk, pozitif build numarası ve
 1–2000 satır için geçerli. Job metadata'sındaki tam fullName ve konsol
 cevabındaki job/build kimliği doğrulanır. Klasörler tek seviye genişler,
-bozuk/kaçış içeren çocuklar alınmaz; yüzde kodlu branch job adı gerekiyorsa
-tam job adıyla açıkça ayarlanır. Kimliği doğrulanamayan eski satırın
+bozuk/kaçış içeren veya tekrarlanan çocuklar alınmaz. Keşfedilen job için
+hem listede hem tam job kaydında Jenkins temel build rengi (blue/red/yellow/
+aborted/notbuilt, isteğe bağlı _anime) gerekir; grey/disabled, eksik veya
+bilinmeyen renk keşif yetkisi vermez. Yüzde kodlu branch veya farklı/eksik
+renkli job adı gerekiyorsa tam job adıyla açıkça ayarlanır. Kimliği doğrulanamayan eski satırın
 durumu hata ile korunur, konsol metni verilmez. Son 64 KiB ile sınırlı, bilinen gizli bilgi
 kalıpları maskeli; başka hassas bilgi kalabilir. JSON truncated=true
 TED'in ilave kestiğini belirtir. Radar'ın mevcut console indirme yöntemi

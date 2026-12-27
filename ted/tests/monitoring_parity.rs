@@ -386,7 +386,7 @@ notify_recovery=false
 
     // Real CLI/MCP status must also fail closed when the configured folder
     // metadata is not its own, or attempts to grant non-direct descendants.
-    for mode in ["wrong-root", "malformed", "wrong-child"] {
+    for mode in ["wrong-root", "malformed", "wrong-child", "ambiguous-colors"] {
         write("jenkins-folder-mode", mode);
         write("jenkins-requests", "");
         let status = cli(&cfg_path, root, "jenkins", &["status", "--json"]).unwrap();
@@ -408,6 +408,18 @@ notify_recovery=false
             assert!(child["verified_at"].is_null());
             assert!(child["error"].is_string());
             assert_eq!(child["builds"], json!([]));
+        } else if mode == "ambiguous-colors" {
+            assert_eq!(actual["jobs"][1]["name"], "team/good");
+            assert!(
+                actual["errors"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.as_str().unwrap().contains("duplicate"))
+            );
+            for invalid in ["api", "dup", "nocolor", "empty", "odd", "grey"] {
+                assert!(!requests.contains(&format!("--job team/{invalid}")));
+            }
         } else {
             assert!(
                 actual["errors"]

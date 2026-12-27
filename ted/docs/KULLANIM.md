@@ -695,8 +695,11 @@ sırayla, doğrudan belirtilen joblar yalnız bir kez okunur. Build tetiklenmez.
   durum okumaları daemon durumunu kaydetmez, bildirim ve deploy başlatmaz.
 - Ayarlı job/klasörün ve her okunan çocuğun Jenkins `fullName` alanı tam
   eşleşmelidir. Keşif tek doğrudan seviyedir; bozuk/kaçış içeren adlar ve
-  iç içe klasörler izlenmez. Yüzde kodlu gerçek branch job adları gerekirse
-  tam job adıyla açıkça ayarlanır. Kimlik doğrulanamayan eski satırın son
+  iç içe klasörler izlenmez. Tekil çocuk adının hem listede hem tam job
+  kaydında Jenkins temel build rengi (blue, red, yellow, aborted,
+  notbuilt; isteğe bağlı _anime) doğrulanır; tekrar, grey/disabled, eksik/bilinmeyen
+  renk keşif yetkisi vermez. Yüzde kodlu gerçek branch job adları veya
+  farklı/eksik renkli joblar gerekirse tam job adıyla açıkça ayarlanır. Kimlik doğrulanamayan eski satırın son
   durumu hata ile korunur, konsol metni verilmez.
 - Log yalnız tam kimliği doğrulanan ayarlı job veya doğrudan etkin çocuk için okunur;
   dönen job ve build de istekle eşleşmelidir.

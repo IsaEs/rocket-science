@@ -73,8 +73,11 @@ hata/son doğrulama zamanını kontrol edin. CLI/MCP daemon durumunu kaydetmez,
 bildirim veya deploy başlatmaz. Jenkins logu yalnız izlenen job veya doğrulanan
 doğrudan etkin klasör çocuğu ve sayısal build için, job metadata'sındaki tam
 `fullName` eşleşmesi doğrulandıktan sonra okunur. Klasör keşfinde bozuk/kaçış
-içeren adlar veya iç içe klasörler izlenmez; yüzde kodlu branch adları gerekiyorsa
-tam job adıyla açıkça ayarlanır. Log 1–2000 satır / 64 KiB ile
+içeren/tekrarlanan adlar veya iç içe klasörler izlenmez. Keşfedilen çocuğun
+liste ve tam job kaydında Jenkins temel build rengi (blue/red/yellow/
+aborted/notbuilt, isteğe bağlı _anime) açık olmalıdır; eski grey/disabled renkleri yetki vermez. Yüzde kodlu branch
+adları veya farklı/eksik renkli joblar gerekiyorsa tam job adıyla açıkça
+ayarlanır. Log 1–2000 satır / 64 KiB ile
 sınırlı ve bilinen gizli bilgi kalıpları maskelenerek döner. Maskelenmemiş
 başka hassas veriler barındırabilir. `truncated=true` TED'in ilave kestiğini gösterir.
 [İşlem sözleşmesi](docs/contracts/deploy-jenkins-read.json).

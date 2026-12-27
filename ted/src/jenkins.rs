@@ -283,10 +283,50 @@ fn valid_discovered_child(name: &str) -> bool {
     valid_segment(name) && !name.contains('%')
 }
 
-fn is_disabled(doc: &Value) -> bool {
-    doc["color"]
-        .as_str()
-        .is_some_and(|c| c.starts_with("disabled"))
+fn has_enabled_build_color(doc: &Value) -> bool {
+    // Jenkins core BallColor values, with the optional running-build suffix.
+    // Legacy GREY is described as Disabled by core BallColor, so it and
+    // DISABLED do not establish that a child is enabled.
+    // Colorless folders and unknown/plugin-specific colors do not establish
+    // that a discovered child is an enabled build job. Explicit configuration
+    // can still watch such a leaf, but automatic folder expansion cannot.
+    doc["color"].as_str().is_some_and(|color| {
+        matches!(
+            color.strip_suffix("_anime").unwrap_or(color),
+            "blue" | "red" | "yellow" | "aborted" | "notbuilt"
+        )
+    })
+}
+
+/// A discovery grant is valid only for a unique, safe direct child name with
+/// an explicit enabled build color. Any duplicate denies that name, including
+/// a positive/disabled pair. Use the exact same grant for status and logs.
+fn folder_children(doc: &Value) -> Option<(BTreeSet<String>, bool)> {
+    let list = doc["jobs"].as_array()?;
+    let mut seen = BTreeMap::new();
+    let mut malformed = false;
+    for child in list {
+        let Some(name) = child["name"]
+            .as_str()
+            .filter(|name| valid_discovered_child(name))
+        else {
+            malformed = true;
+            continue;
+        };
+        if seen
+            .insert(name.to_owned(), has_enabled_build_color(child))
+            .is_some()
+        {
+            seen.insert(name.to_owned(), false);
+            malformed = true;
+        }
+    }
+    Some((
+        seen.into_iter()
+            .filter_map(|(name, enabled)| enabled.then_some(name))
+            .collect(),
+        malformed,
+    ))
 }
 
 fn safe_radar_error(err: anyhow::Error) -> anyhow::Error {
@@ -373,16 +413,12 @@ pub async fn console_tail(
             return Err(UnwatchedJob.into());
         }
         let doc = read_job_exact(bridge, parent).await?;
-        if !doc["jobs"].as_array().is_some_and(|items| {
-            items
-                .iter()
-                .any(|item| item["name"].as_str() == Some(child) && !is_disabled(item))
-        }) {
+        if !folder_children(&doc).is_some_and(|(children, _)| children.contains(child)) {
             return Err(UnwatchedJob.into());
         }
     }
     let doc = read_job_exact(bridge, job).await?;
-    if doc["jobs"].is_array() || (from_folder && is_disabled(&doc)) {
+    if doc["jobs"].is_array() || (from_folder && !has_enabled_build_color(&doc)) {
         return Err(UnwatchedJob.into());
     }
     read_console_exact(bridge, job, build, lines).await
@@ -488,26 +524,12 @@ async fn fetch_jobs(
     for job in &sources {
         match read_job_exact(bridge, job).await {
             Ok(doc) => {
-                if let Some(list) = doc["jobs"].as_array() {
-                    let mut malformed = false;
-                    for child in list {
-                        if is_disabled(child) {
-                            continue;
-                        }
-                        match child["name"]
-                            .as_str()
-                            .filter(|name| valid_discovered_child(name))
-                        {
-                            Some(name) => {
-                                children.insert(format!("{job}/{name}"));
-                            }
-                            None => malformed = true,
-                        }
-                    }
+                if let Some((enabled, malformed)) = folder_children(&doc) {
+                    children.extend(enabled.into_iter().map(|name| format!("{job}/{name}")));
                     if malformed {
                         errors.push((
                             job.clone(),
-                            "Jenkins folder returned an invalid child job name; ignored".into(),
+                            "Jenkins folder returned an invalid child job name or duplicate entries; ignored".into(),
                         ));
                     }
                 } else {
@@ -519,8 +541,16 @@ async fn fetch_jobs(
     }
     for job in children.difference(&sources) {
         match read_job_exact(bridge, job).await {
-            Ok(doc) if doc["jobs"].is_array() || is_disabled(&doc) => {
-                // Do not recurse into nested folders or read disabled children.
+            Ok(doc) if doc["jobs"].is_array() => {
+                // Do not recurse into nested folders.
+            }
+            Ok(doc) if !has_enabled_build_color(&doc) => {
+                docs.insert(
+                    job.clone(),
+                    Err(anyhow::anyhow!(
+                        "Jenkins child is disabled or has an unverified build color"
+                    )),
+                );
             }
             result => {
                 docs.insert(job.clone(), result);

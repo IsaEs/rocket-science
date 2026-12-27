@@ -86,6 +86,8 @@ fn main() {
             let name = if mode == "wrong-root" { "other" } else { requested_job };
             if mode == "malformed" {
                 println!(r#"{{"fullName":{name:?},"jobs":[{{"name":"api","color":"blue"}},{{"name":"old","color":"disabled"}},{{"name":"nested/escape","color":"blue"}},{{"name":"nested\\escape","color":"blue"}},{{"name":"..","color":"blue"}},{{"name":"%2e%2e","color":"blue"}},{{"name":"bad\nname","color":"blue"}},{{"name":" api ","color":"blue"}},{{"name":"subfolder","color":"blue"}}]}}"#);
+            } else if mode == "ambiguous-colors" {
+                println!(r#"{{"fullName":{name:?},"jobs":[{{"name":"api","color":"blue"}},{{"name":"api","color":"disabled"}},{{"name":"dup","color":"red"}},{{"name":"dup","color":"blue"}},{{"name":"nocolor"}},{{"name":"empty","color":""}},{{"name":"odd","color":"plugin-unknown"}},{{"name":"grey","color":"grey"}},{{"name":"good","color":"yellow_anime"}}]}}"#);
             } else {
                 println!(r#"{{"fullName":{name:?},"jobs":[{{"name":"api","color":"blue"}},{{"name":"old","color":"disabled"}}]}}"#);
             }
@@ -96,8 +98,15 @@ fn main() {
             let number: u64 = read("jenkins-number", "5").parse().unwrap();
             let result = read("jenkins-result", "SUCCESS");
             let (res, building) = if result == "BUILDING" { ("null".to_string(), true) } else { (format!("\"{result}\""), false) };
+            let color = match mode.as_str() {
+                "leaf-missing-color" if requested_job == "team/api" => "",
+                "leaf-disabled-color" if requested_job == "team/api" => r#""color":"disabled","#,
+                "leaf-unknown-color" if requested_job == "team/api" => r#""color":"plugin-unknown","#,
+                "leaf-grey-color" if requested_job == "team/api" => r#""color":"grey","#,
+                _ => r#""color":"blue","#,
+            };
             println!(
-                r#"{{"fullName":{name:?},"url":"https://ci.local/job/x/","lastBuild":{{"number":{number},"result":{res},"building":{building},"timestamp":1000000,"duration":61000,"url":"https://ci.local/job/x/{number}/"}}}}"#
+                r#"{{"fullName":{name:?},{color}"url":"https://ci.local/job/x/","lastBuild":{{"number":{number},"result":{res},"building":{building},"timestamp":1000000,"duration":61000,"url":"https://ci.local/job/x/{number}/"}}}}"#
             );
         }
         return;
