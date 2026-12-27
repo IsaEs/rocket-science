@@ -1385,7 +1385,7 @@ fn ted_mcp_confluence_uses_typed_bridge_and_denies_unapproved_operations() {
         .collect();
     assert_eq!(replies.len(), 7);
     let tools = replies[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 95);
+    assert_eq!(tools.len(), 97);
     for name in [
         "list",
         "inspect",
@@ -1399,6 +1399,8 @@ fn ted_mcp_confluence_uses_typed_bridge_and_denies_unapproved_operations() {
         "commit_diff",
         "structural_diff",
         "structural_commit_diff",
+        "review_summary",
+        "review_commit_summary",
     ] {
         assert!(
             tools

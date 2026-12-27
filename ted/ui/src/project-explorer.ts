@@ -10,6 +10,10 @@ type StructuralLocation={id:string;kind:string;name:string;line:number;end_line:
 type StructuralChange={kind:"added"|"removed"|"changed"|"reordered";before:StructuralLocation|null;after:StructuralLocation|null};
 type StructuralResult={tree:string;path:string;base_sha:string;head_sha:string;from_sha:string|null;to_sha:string;uncommitted_excluded:boolean;source_presence:{before:boolean;after:boolean};language:string|null;status:string;reason?:string;side?:string;line?:number|null;changes:StructuralChange[];ambiguous_symbols?:number;unsupported_symbol_shape?:boolean;unclassified_syntax_changes?:boolean};
 
+type ReviewSymbol={change:"added"|"removed"|"changed"|"reordered";before:{name:string;kind:string;line:number;end_line:number}|null;after:{name:string;kind:string;line:number;end_line:number}|null};
+type ReviewCandidate={path:string;basis:string;rule:string;evidence:"changed_in_diff"|"exists_at_to_revision";git_status?:string;revision?:string;from_sha?:string|null;to_sha?:string};
+type ReviewFile={path:string;git_status:string;language:string|null;is_test:boolean;status:string;reason?:string;symbols:ReviewSymbol[];symbols_truncated?:number;hints:string[];test_candidates:ReviewCandidate[];test_lookup?:"incomplete"};
+type ReviewSummary={schema:string;status:"complete"|"partial";partial_reasons:string[];tree:string;base_sha:string;head_sha:string;to_sha:string;commit:string|null;uncommitted_excluded:boolean;totals:{files:number;listed_files:number;analyzed_files:number;tests_changed_in_diff:number;symbols:Record<string,number>};files:ReviewFile[]};
 type LiveBaseline={key:string;reference:string};
 type HistoryCommit={sha:string;author:string;date:string;subject:string};
 type ProjectHistory={baseline:LiveBaseline;base_sha:string;head_sha:string;commits:HistoryCommit[];truncated:boolean;changes:ProjectChange[];ancestor:boolean};
@@ -74,6 +78,7 @@ class ProjectExplorer {
   private syncEditorState:(()=>void)|null=null;
   private generation=0;
   private editorEpoch=0;
+  private reviewShown=false;
   private key="";
   private selected:ProjectTree|null=null;
   private inspection:ProjectInspect|null=null;
@@ -441,10 +446,19 @@ class ProjectExplorer {
     }
     body.replaceChildren(...parts);
   }
+  /** Any change of history identity (tree, baseline, reload, commit, mode)
+   * drops a shown summary and cancels its in-flight request, so its rows can
+   * never open evidence from a different snapshot. */
+  private invalidateReview():void{
+    this.editorEpoch++;
+    if(this.reviewShown){this.reviewShown=false;this.editorPane.replaceChildren();this.message("");}
+  }
   private resetHistory():void {
+    this.invalidateReview();
     this.historyEpoch++;this.baselines=null;this.history=null;this.commitDetail=null;this.historyBusy=false;this.historyError="";
   }
   private activateHistory(mode:"live"|"commits"):void{
+    if(this.mode!==mode)this.invalidateReview();
     this.mode=mode;this.drawTree();
     if(this.baselines===null&&!this.historyBusy)void this.loadBaselines();
   }
@@ -466,6 +480,7 @@ class ProjectExplorer {
   private async loadHistory(baseline:string):Promise<void>{
     const tree=this.selected;if(!tree)return;
     const gen=this.generation,epoch=++this.historyEpoch;
+    this.invalidateReview();
     this.history=null;this.commitDetail=null;this.historyError="";this.historyBusy=Boolean(baseline);this.editorEpoch++;
     if(!baseline){this.liveSelections.delete(tree.id);this.drawTree();return;}
     this.liveSelections.set(tree.id,baseline);this.drawTree();
@@ -481,6 +496,7 @@ class ProjectExplorer {
   private async loadCommit(commit:string):Promise<void>{
     const tree=this.selected,history=this.history;if(!tree||!history)return;
     const gen=this.generation,epoch=++this.historyEpoch;
+    this.invalidateReview();
     this.commitDetail=null;this.historyBusy=true;this.historyError="";this.editorEpoch++;this.drawTree();
     try{
       const result=await this.request<CommitDetail>({action:"history_commit",tree:tree.id,...this.historyArgs(history),commit},tree.profile);
@@ -498,7 +514,9 @@ class ProjectExplorer {
     selector.addEventListener("change",()=>void this.loadHistory(selector.value));
     const reload=h("button",{type:"button",textContent:"⟳",ariaLabel:"Canlı farkı yenile",disabled:this.historyBusy});
     reload.addEventListener("click",()=>{this.resetHistory();void this.loadBaselines();});
-    container.append(h("div",{class:"project-history-select"},selector,reload));
+    const reviewButton=h("button",{type:"button",textContent:"İnceleme özeti",ariaLabel:"PR inceleme özetini aç",disabled:this.historyBusy||!this.history});
+    reviewButton.addEventListener("click",()=>void this.openReviewSummary(this.mode==="commits"?this.commitDetail?.commit:undefined));
+    container.append(h("div",{class:"project-history-select"},selector,reload,reviewButton));
     if(this.historyBusy)container.append(h("p",{class:"muted pad",textContent:"Yerel Git kanıtı okunuyor…"}));
     if(this.historyError)container.append(h("p",{class:"error pad",textContent:this.historyError}));
     if(!this.historyBusy&&this.baselines?.length===0)container.append(h("p",{class:"muted pad",textContent:"Bu repo için eşleşen canlı sürüm kaydı yok. Ayarlar → Canlı sürümler ve releases.repos eşlemesini kontrol edin."}));
@@ -522,7 +540,7 @@ class ProjectExplorer {
       if(this.commitDetail){
         const detail=this.commitDetail;
         const back=h("button",{type:"button",textContent:"← Commitler",class:"ghost"});
-        back.addEventListener("click",()=>{this.commitDetail=null;this.historyEpoch++;this.editorEpoch++;this.drawTree();});
+        back.addEventListener("click",()=>{this.invalidateReview();this.commitDetail=null;this.historyEpoch++;this.editorEpoch++;this.drawTree();});
         content.replaceChildren(h("div",{class:"project-history-select"},back,h("code",{textContent:detail.commit.slice(0,8),title:detail.commit})),
           h("p",{class:"muted small pad",textContent:"İlk parent → commit"+(detail.parent?" · "+detail.parent.slice(0,8):" · kök commit")}),...fileRows(detail.changes,detail.commit));return;
       }
@@ -540,13 +558,48 @@ class ProjectExplorer {
   private async openHistoryDiff(path:string,commit?:string):Promise<void>{
     const tree=this.selected,history=this.history;if(!tree||!history)return;
     const gen=this.generation,epoch=++this.editorEpoch;
+    // The summary DOM is replaced right now by a history-bound placeholder
+    // (still cleared by invalidateReview) so a pending diff can never leave
+    // old summary rows visible under a changed baseline/commit.
+    this.reviewShown=true;this.editorPane.replaceChildren(h("p",{class:"muted pad",textContent:"Commit farkı okunuyor…"}));
     this.message("Commit farkı okunuyor…");
     try{
       const diff=await this.request<ProjectDiff>({action:commit?"commit_diff":"history_diff",tree:tree.id,...this.historyArgs(history),path,...(commit?{commit}:{})},tree.profile);
       if(!this.valid(gen)||epoch!==this.editorEpoch||this.history!==history)return;
       const label=commit?"Commit "+commit.slice(0,8):history.base_sha.slice(0,8)+" → "+history.head_sha.slice(0,8);
       this.renderDiff(diff,label,undefined,()=>void this.openStructuralDiff(tree,history,diff,label,commit));
-    }catch(e){if(this.valid(gen)&&epoch===this.editorEpoch)this.message(String(e),true);}
+    }catch(e){if(this.valid(gen)&&epoch===this.editorEpoch){this.reviewShown=false;this.editorPane.replaceChildren();this.message(String(e),true);}}
+  }
+  private async openReviewSummary(commit?:string):Promise<void>{
+    const tree=this.selected,history=this.history;if(!tree||!history)return;
+    const gen=this.generation,epoch=++this.editorEpoch;
+    this.reviewShown=true;
+    const header=h("div",{class:"bar project-editor-header"},h("b",{textContent:"İnceleme özeti"}),pill(commit?"Commit "+commit.slice(0,8):"Canlı → HEAD"),h("span",{class:"grow"}));
+    const content=h("div",{class:"project-structural",ariaLabel:"İnceleme özeti"},h("p",{class:"muted",textContent:"Değişmez Git kayıtları okunuyor…"}));
+    this.editorPane.replaceChildren(header,content);this.message("");
+    try{
+      const result=await this.request<ReviewSummary>({action:commit?"review_commit_summary":"review_summary",tree:tree.id,...this.historyArgs(history),...(commit?{commit}:{})},tree.profile);
+      if(!this.valid(gen)||epoch!==this.editorEpoch||this.history!==history||this.selected?.id!==tree.id)return;
+      if(result.schema!=="ted.review_summary.v1"||result.tree!==tree.id||result.base_sha!==history.base_sha||result.head_sha!==history.head_sha||result.to_sha!==(commit??history.head_sha)||!result.uncommitted_excluded)throw new Error("İnceleme özetinin Git kanıtı değişti; yenileyin.");
+      const reasons:Record<string,string>={file_limit:"dosya sınırı",time_limit:"süre sınırı",symbol_limit:"sembol sınırı",incomplete_files:"bazı dosyalar çözümlenemedi",lookup_limit:"test arama sınırı",lookup_failed:"bazı test aramaları doğrulanamadı",file_list_limit:"liste sınırı"};
+      const names:Record<string,string>={added:"Eklendi",removed:"Silindi",changed:"Değişti",reordered:"Sırası değişti"};
+      const hintNames:Record<string,string>={symbols_removed:"Silinen sembol var",symbols_changed:"İmza/gövde değişti",unclassified_syntax_changes:"Sembol dışı değişiklik",no_conventional_test_changed_in_diff:"Adına uyan test bu farkta değişmedi"};
+      const t=result.totals,sy=t.symbols;
+      const notes=[
+        h("p",{class:"muted small",textContent:"Yalnız commit edilmiş Git kayıtları · yalnız sözdizimi sembolleri. Test adayları dosya adı eşleşmesidir; kapsama veya etki kanıtı değildir. Ayrıntı için normal Git diff."}),
+        h("p",{class:"mono small",textContent:t.files+" dosya · "+t.analyzed_files+" çözümlendi · +"+sy.added+" −"+sy.removed+" ~"+sy.changed+" ↕"+sy.reordered+" · farkta değişen test dosyası: "+t.tests_changed_in_diff}),
+        ...(result.status==="partial"?[h("p",{class:"warn",textContent:"Kısmi sonuç: "+result.partial_reasons.map(r=>reasons[r]??r).join(", ")})]:[])];
+      const rows=result.files.map(f=>{
+        const open=h("button",{type:"button",class:"project-file",title:f.path,ariaLabel:"Git farkını aç: "+f.path},h("span",{class:"project-filename",textContent:f.path}),h("span",{class:"project-change",textContent:f.git_status+(f.is_test?" · test":"")+(f.status!=="compared"?" · "+f.status+(f.reason?" ("+f.reason+")":""):"")}));
+        open.addEventListener("click",()=>{if(this.history!==history||this.selected?.id!==tree.id||(commit!==undefined&&this.commitDetail?.commit!==commit))return;void this.openHistoryDiff(f.path,commit);});
+        const symbols=f.symbols.map(sym=>{const at=sym.after??sym.before;return h("div",{class:"project-structural-row"},pill(names[sym.change]??sym.change),h("b",{class:"mono",textContent:at?at.name:"?"}),h("span",{class:"muted small",textContent:at?at.kind+" · L"+at.line+(at.end_line!==at.line?"–"+at.end_line:""):""}));});
+        const tests=f.test_candidates.map(c=>h("div",{class:"muted small mono",textContent:"test adayı (ad eşleşmesi): "+c.path+" · "+(c.evidence==="changed_in_diff"?"farkta "+(c.git_status??"")+(c.to_sha?" · "+c.to_sha.slice(0,8):""):"bu revizyonda var · "+(c.revision??"").slice(0,8))}));
+        const lookup=f.test_lookup==="incomplete"?[h("div",{class:"warn small",textContent:"Test adayı araması tamamlanamadı; yokluk anlamına gelmez."})]:[];
+        const hints=f.hints.length?[h("div",{class:"warn small",textContent:f.hints.map(x=>hintNames[x]??x).join(" · ")})]:[];
+        return h("div",{},open,...lookup,...hints,...symbols,...(f.symbols_truncated?[h("div",{class:"muted small",textContent:"+"+f.symbols_truncated+" sembol daha (sınır)"})]:[]),...tests);
+      });
+      content.replaceChildren(...notes,...rows,...(t.files>t.listed_files?[h("p",{class:"muted small",textContent:"İlk "+t.listed_files+" dosya listelendi."})]:[]));
+    }catch(e){if(this.valid(gen)&&epoch===this.editorEpoch){content.replaceChildren(h("p",{class:"error",textContent:String(e)}),h("p",{class:"muted",textContent:"Normal Git diff kullanılabilir."}));}}
   }
   private async openStructuralDiff(tree:ProjectTree,history:ProjectHistory,diff:ProjectDiff,label:string,commit?:string):Promise<void>{
     const gen=this.generation,epoch=++this.editorEpoch;
@@ -593,6 +646,7 @@ class ProjectExplorer {
     }catch(e){if(this.valid(gen)&&epoch===this.editorEpoch){content.replaceChildren(h("p",{class:"error",textContent:String(e)}),h("p",{class:"muted",textContent:"Normal Git diff kullanılabilir."}));}}
   }
   private renderDiff(diff:ProjectDiff,label:string,open?:HTMLElement,structural?:()=>void):void{
+    this.reviewShown=false;
     this.editor?.destroy();this.editor=null;this.syncEditorState=null;this.activeFile="";this.drawTabs();this.drawIdentity();
     const pre=h("pre",{class:"project-diff",ariaLabel:"Git diff"});
     const lines=diff.text.split("\n"),fragment=document.createDocumentFragment();

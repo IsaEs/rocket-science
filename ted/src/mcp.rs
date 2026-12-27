@@ -471,6 +471,18 @@ fn project_tools() -> Vec<Value> {
             true,
         ),
         (
+            "review_summary",
+            "Read-only PR review summary for the exact configured live→HEAD committed changes: changed Java/TypeScript symbols per file and name-convention test candidates, from immutable Git blobs. Uncommitted changes excluded. Test candidates are path-name matches, never coverage; no impact or call-graph claim. Check status partial/unknown/not_analyzed and use normal history_diff for details.",
+            vec!["key", "tree", "baseline", "base_sha", "head_sha"],
+            true,
+        ),
+        (
+            "review_commit_summary",
+            "Read-only review summary of one exact verified commit against its first parent; same evidence rules and limits as review_summary.",
+            vec!["key", "tree", "baseline", "base_sha", "head_sha", "commit"],
+            true,
+        ),
+        (
             "save",
             "Only with explicit user approval of the specific file and edit; recheck exact Jira child evidence and save exact expected revision. Never commit, push, create, delete or modify a different worktree.",
             vec![
@@ -1030,7 +1042,7 @@ mod tests {
     }
     #[test]
     fn tools_are_typed_and_not_overridable() {
-        assert_eq!(tools().len(), 95);
+        assert_eq!(tools().len(), 97);
         assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());
         assert!(
             decode_workspace(
