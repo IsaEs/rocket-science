@@ -838,10 +838,12 @@ public class OrderServiceTest {\n\
             ),
         ]);
         let def = fx.tree.join("a/Service.java");
-        let mut limits = Limits::default();
-        limits.before_revalidate = Some(Arc::new(move || {
-            std::fs::write(&def, "class Service { int changed; }\n").unwrap();
-        }));
+        let limits = Limits {
+            before_revalidate: Some(Arc::new(move || {
+                std::fs::write(&def, "class Service { int changed; }\n").unwrap();
+            })),
+            ..Limits::default()
+        };
         let v = with_limits(&fx, "Service", 50, limits).await;
         assert_eq!(v["status"], "unknown", "{v}");
         assert_eq!(v["unique_declaration_proven"], false);
