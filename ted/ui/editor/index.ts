@@ -16,6 +16,7 @@ export interface Options {
   text: string;
   readOnly: boolean;
   nonce: string;
+  line?: number;
   onChange: (text: string) => void;
   onSave: () => void;
 }
@@ -49,5 +50,9 @@ export function mount(parent:HTMLElement, options: Options):{destroy:()=>void;fo
   ];
   if(options.nonce)extensions.push(EditorView.cspNonce.of(options.nonce));
   const view=new EditorView({parent,state:EditorState.create({doc:options.text,extensions})});
+  if(options.line){
+    const doc=view.state.doc,pos=doc.line(Math.min(Math.max(1,options.line),doc.lines)).from;
+    view.dispatch({selection:{anchor:pos},effects:EditorView.scrollIntoView(pos,{y:"center"})});
+  }
   return {destroy:()=>view.destroy(),focus:()=>view.focus()};
 }

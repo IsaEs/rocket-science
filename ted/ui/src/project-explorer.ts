@@ -10,9 +10,18 @@ type LiveBaseline={key:string;reference:string};
 type HistoryCommit={sha:string;author:string;date:string;subject:string};
 type ProjectHistory={baseline:LiveBaseline;base_sha:string;head_sha:string;commits:HistoryCommit[];truncated:boolean;changes:ProjectChange[];ancestor:boolean};
 type CommitDetail={commit:string;parent:string|null;changes:ProjectChange[]};
-type ProjectMode="files"|"changes"|"live"|"commits";
+type ProjectMode="files"|"changes"|"live"|"commits"|"search";
+type SearchHit={path:string;line:number;col:number;text:string;masked:boolean;revision:string};
+type SearchCount={files:number;hits:number};
+type SearchResult={invalid?:number;tree:{id:string;head:string};limit:number;matches:SearchHit[];complete:boolean;partial:boolean;partial_reasons:string[];stale:SearchCount;unverified:SearchCount;skipped:Record<string,number>;inventory_truncated:boolean};
+const SEARCH_MIN=2,SEARCH_MAX=256,SEARCH_DEBOUNCE=300,SEARCH_LIMIT=100;
+const SEARCH_REASONS:Record<string,string>={time:"süre doldu",bytes:"bayt sınırı doldu",limit:"sonuç sınırı ("+SEARCH_LIMIT+")",output:"yanıt sınırı",inventory:"dosya sınırı",per_file:"dosya başına hit sınırı"};
+const SEARCH_SKIPPED:Record<string,string>={not_regular:"normal olmayan dosya",too_large:"büyük dosya",binary:"ikili dosya",non_utf8:"UTF-8 olmayan dosya",changed_during_read:"okunurken değişen dosya"};
+function safeHitPath(path:string):boolean{
+  return path.length>0&&!path.startsWith("/")&&!/[\\\u0000:]/.test(path)&&!path.split("/").some(p=>p===""||p==="."||p==="..");
+}
 type ProjectBuffer={key:string;tree:string;path:string;source:ProjectRead;base:string;draft:string;busy:boolean};
-type ProjectEditorOptions={path:string;text:string;readOnly:boolean;nonce:string;onChange:(text:string)=>void;onSave:()=>void};
+type ProjectEditorOptions={path:string;text:string;readOnly:boolean;nonce:string;line?:number;onChange:(text:string)=>void;onSave:()=>void};
 type ProjectEditorHandle={destroy:()=>void;focus:()=>void};
 type ProjectEditorModule={mount:(parent:HTMLElement,options:ProjectEditorOptions)=>ProjectEditorHandle};
 
@@ -70,6 +79,14 @@ class ProjectExplorer {
   private historyEpoch=0;
   private readonly liveSelections=new Map<string,string>();
   private filter="";
+  private searchQuery="";
+  private searchResult:SearchResult|null=null;
+  private searchBusy=false;
+  private searchError="";
+  private searchEpoch=0;
+  private searchTimer=0;
+  private searchAbort:AbortController|null=null;
+  private searchBody:HTMLElement|null=null;
   private activeFile="";
   private readonly buffers=new Map<string,ProjectBuffer>();
   private readonly selectedTrees=new Map<string,string>();
@@ -89,15 +106,15 @@ class ProjectExplorer {
     });
   }
   dispose():void{
-    this.generation++;this.editorEpoch++;this.historyEpoch++;
+    this.generation++;this.editorEpoch++;this.historyEpoch++;this.resetSearch();
     this.editor?.destroy();this.editor=null;this.syncEditorState=null;this.target=null;
   }
-  private request<T>(action:Record<string,unknown>,key=this.key):Promise<T>{
-    return api<T>("/project",{method:"POST",body:JSON.stringify({key,...action})});
+  private request<T>(action:Record<string,unknown>,key=this.key,signal?:AbortSignal):Promise<T>{
+    return api<T>("/project",{method:"POST",body:JSON.stringify({key,...action}),signal});
   }
   private valid(generation:number):boolean{return generation===this.generation&&Boolean(this.target?.isConnected);}
   mount(target:HTMLElement,key:string):void{
-    this.dispose();this.target=target;this.key=key;this.selected=null;this.inspection=null;this.data=null;this.activeFile="";this.filter="";this.resetHistory();
+    this.dispose();this.target=target;this.key=key;this.selected=null;this.inspection=null;this.data=null;this.activeFile="";this.filter="";this.resetHistory();this.resetSearch(true);
     this.header=h("div",{class:"project-header"});
     this.treePane=h("div",{class:"project-tree-pane"});
     this.editorPane=h("div",{class:"project-editor-pane"});
@@ -187,7 +204,7 @@ class ProjectExplorer {
   private async selectTree(tree:ProjectTree):Promise<void>{
     const gen=++this.generation;
     this.editorEpoch++;this.editor?.destroy();this.editor=null;
-    this.selected=tree;this.inspection=null;this.activeFile="";this.filter="";this.resetHistory();
+    this.selected=tree;this.inspection=null;this.activeFile="";this.filter="";this.resetHistory();this.resetSearch(true);
     this.selectedTrees.set(this.key,tree.id);
     this.drawHeader();this.drawTree();this.drawTabs();this.renderEmpty();this.message("Dosya ve Git değişiklikleri okunuyor…");
     try{
@@ -209,12 +226,19 @@ class ProjectExplorer {
     const changes=h("button",{type:"button",class:"chip"+(this.mode==="changes"?" on":""),textContent:"Changes ("+data.changes.length+")"});
     const live=h("button",{type:"button",class:"chip"+(this.mode==="live"?" on":""),textContent:"Canlı fark"+(this.history?" ("+this.history.changes.length+")":"")});
     const commits=h("button",{type:"button",class:"chip"+(this.mode==="commits"?" on":""),textContent:"Commitler"+(this.history?" ("+this.history.commits.length+(this.history.truncated?"+":"")+")":"")});
-    const toolbar=h("div",{class:"project-list-toolbar"},files,changes,live,commits);
+    const find=h("button",{type:"button",class:"chip"+(this.mode==="search"?" on":""),textContent:"Kod ara"});
+    const toolbar=h("div",{class:"project-list-toolbar"},files,changes,find,live,commits);
+    find.addEventListener("click",()=>{this.mode="search";this.drawTree();});
     const content=h("div",{class:"project-file-list"});
     files.addEventListener("click",()=>{this.mode="files";this.drawTree();});
     changes.addEventListener("click",()=>{this.mode="changes";this.drawTree();});
     live.addEventListener("click",()=>this.activateHistory("live"));
     commits.addEventListener("click",()=>this.activateHistory("commits"));
+    if(this.mode!=="search")this.resetSearch();
+    if(this.mode==="search"){
+      this.treePane.replaceChildren(toolbar,this.searchView());
+      return;
+    }
     if(this.mode==="live"||this.mode==="commits"){
       this.treePane.replaceChildren(toolbar,this.historyView());
       return;
@@ -259,6 +283,96 @@ class ProjectExplorer {
       content.replaceChildren(...(data.files.length?drawNode(trie):[h("p",{class:"muted pad",textContent:"Git tarafından görünür dosya yok."})]));
     };
     this.treePane.replaceChildren(toolbar,filter,content);drawContent();
+  }
+  private resetSearch(clearQuery=false):void{
+    this.searchEpoch++;window.clearTimeout(this.searchTimer);this.searchAbort?.abort();this.searchAbort=null;
+    this.searchResult=null;this.searchBusy=false;this.searchError="";this.searchBody=null;
+    if(clearQuery)this.searchQuery="";
+  }
+  private searchView():HTMLElement{
+    const input=h("input",{type:"search",value:this.searchQuery,placeholder:"Kodda ara (birebir, büyük/küçük harf duyarlı)…",ariaLabel:"Proje kodunda ara"});
+    const body=h("div",{class:"project-file-list project-search-results",role:"region",ariaLabel:"Kod arama sonuçları"});
+    this.searchBody=body;
+    input.addEventListener("input",()=>{this.searchQuery=input.value;this.scheduleSearch();});
+    input.addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();this.scheduleSearch(0);}});
+    if(this.searchQuery.trim()&&!this.searchResult&&!this.searchBusy)this.scheduleSearch(0);
+    else this.drawSearch();
+    return h("div",{class:"project-search"},input,body);
+  }
+  private searchValid(q:string):string{
+    if(!q.trim())return "";
+    if(/[\u0000-\u001f\u007f]/.test(q))return "Arama metni tek satır olmalı; kontrol karakteri içeremez.";
+    if(new TextEncoder().encode(q).length>SEARCH_MAX)return "Arama metni en çok "+SEARCH_MAX+" UTF-8 bayt olabilir.";
+    if(q.trim().length<SEARCH_MIN)return "En az "+SEARCH_MIN+" karakter yazın.";
+    return "";
+  }
+  private scheduleSearch(delay=SEARCH_DEBOUNCE):void{
+    // A new keystroke invalidates every earlier request: abort + epoch.
+    this.searchEpoch++;window.clearTimeout(this.searchTimer);this.searchAbort?.abort();this.searchAbort=null;
+    const q=this.searchQuery,problem=this.searchValid(q);
+    this.searchResult=null;this.searchError=problem;this.searchBusy=!problem&&Boolean(q.trim());
+    this.drawSearch();
+    if(!this.searchBusy)return;
+    const epoch=this.searchEpoch;
+    this.searchTimer=window.setTimeout(()=>void this.runSearch(q,epoch),delay);
+  }
+  private async runSearch(q:string,epoch:number):Promise<void>{
+    const tree=this.selected;if(!tree||epoch!==this.searchEpoch)return;
+    const gen=this.generation,abort=new AbortController();this.searchAbort=abort;
+    try{
+      const result=await this.request<SearchResult>({action:"search_text",tree:tree.id,query:q,limit:SEARCH_LIMIT},tree.profile,abort.signal);
+      if(!this.valid(gen)||epoch!==this.searchEpoch||this.selected?.id!==tree.id)return;
+      if(result.tree?.id!==tree.id)throw new Error("Arama başka bir worktree için döndü; sonuç atıldı.");
+      const matches=result.matches.filter(m=>safeHitPath(m.path)&&Number.isInteger(m.line)&&m.line>0&&typeof m.revision==="string");
+      const invalid=result.matches.length-matches.length;
+      // A filtered answer is never presented as complete.
+      this.searchResult={...result,matches,invalid,complete:result.complete&&invalid===0};
+      this.searchBusy=false;this.searchError="";
+    }catch(e){
+      if(abort.signal.aborted||!this.valid(gen)||epoch!==this.searchEpoch)return;
+      this.searchBusy=false;this.searchResult=null;this.searchError=String(e);
+    }
+    this.drawSearch();
+  }
+  private drawSearch():void{
+    const body=this.searchBody;if(!body)return;
+    const result=this.searchResult,parts:HTMLElement[]=[];
+    if(!this.searchQuery.trim())parts.push(h("p",{class:"muted pad",textContent:"Yalnız .java, .rs, .ts, .tsx dosyalarında, seçili worktree'de aranır. Secret benzeri satırlar gizlenir."}));
+    if(this.searchBusy)parts.push(h("p",{class:"muted pad",role:"status",textContent:"Aranıyor…"}));
+    if(this.searchError)parts.push(h("p",{class:"error pad",role:"alert",textContent:this.searchError}));
+    if(result){
+      const notes:string[]=[];
+      const reasons=result.partial_reasons.map(r=>SEARCH_REASONS[r]??r);
+      const skipped=Object.entries(result.skipped).filter(([k,v])=>v>0&&k in SEARCH_SKIPPED).map(([k,v])=>v+" "+SEARCH_SKIPPED[k]);
+      const stale=result.stale.hits+result.unverified.hits;
+      const badges=[pill(result.complete?"Tam":"Kısmi",result.complete?"done":"warn")];
+      if(result.invalid)badges.push(pill(result.invalid+" geçersiz sonuç atıldı","warn"));
+      if(stale)badges.push(pill(stale+" eski/doğrulanamayan sonuç atıldı","warn"));
+      const skippedTotal=Object.entries(result.skipped).filter(([k])=>k in SEARCH_SKIPPED).reduce((a,[,v])=>a+v,0);
+      if(skippedTotal)badges.push(pill(skippedTotal+" dosya atlandı","warn"));
+      parts.push(h("div",{class:"project-search-summary"},h("span",{textContent:result.matches.length+" sonuç"}),...badges));
+      if(!result.complete){
+        notes.push("Arama tamamlanmadı"+(reasons.length?": "+reasons.join(", "):"")+". "+(result.matches.length?"":"Sonuç yok ama bu 'kodda yok' demek değildir. ")+"Aramayı daraltın.");
+      }
+      if(skipped.length)notes.push("Atlanan: "+skipped.join(", ")+".");
+      if(result.stale.files||result.unverified.files)notes.push("Taramadan sonra değişen dosyalardaki sonuçlar gösterilmedi.");
+      for(const n of notes)parts.push(h("p",{class:"warn small pad",textContent:n}));
+      if(!result.matches.length&&result.complete)parts.push(h("p",{class:"muted pad",textContent:"Sonuç bulunamadı."}));
+      const tree=this.selected;
+      let current="";
+      for(const hit of result.matches){
+        if(hit.path!==current){
+          current=hit.path;
+          parts.push(h("div",{class:"project-search-file",title:hit.path,textContent:hit.path}));
+        }
+        const row=h("button",{type:"button",class:"project-search-hit"+(hit.masked?" masked":""),title:hit.path+":"+hit.line,ariaLabel:"Satırı aç: "+hit.path+":"+hit.line},
+          h("span",{class:"project-search-line",textContent:String(hit.line)}),
+          h("span",{class:"project-search-text",textContent:hit.masked?"satır gizlendi (secret benzeri)":hit.text.trim()}));
+        row.addEventListener("click",()=>{if(tree&&this.selected?.id===tree.id)void this.openFile(hit.path,false,{line:hit.line,revision:hit.revision});});
+        parts.push(row);
+      }
+    }
+    body.replaceChildren(...parts);
   }
   private resetHistory():void {
     this.historyEpoch++;this.baselines=null;this.history=null;this.commitDetail=null;this.historyBusy=false;this.historyError="";
@@ -402,30 +516,46 @@ class ProjectExplorer {
       return h("div",{class:"project-file-tab"+(b.path===this.activeFile?" active":"")},open,close);
     }));
   }
-  private async openFile(path:string,force=false):Promise<void>{
+  private async openFile(path:string,force=false,at?:{line:number;revision:string}):Promise<void>{
     const tree=this.selected;if(!tree)return;
     const id=this.bufferId(tree.id,path);
     let buffer=this.buffers.get(id);
+    // A search hit is only trusted after a fresh read of a clean buffer; dirty or busy buffers are kept and never jumped.
+    const protectedBuffer=Boolean(buffer&&(buffer.busy||buffer.draft!==buffer.base));
+    if(at&&buffer&&!protectedBuffer)force=true;
     if(force&&buffer?.draft!==buffer?.base&&!confirm("Kaydedilmemiş değişiklikler bırakılacak. Diskten yeniden oku?"))return;
     if(!buffer&&this.buffers.size>=8){this.message("En fazla 8 dosya sekmesi. Önce bir sekmeyi kapatın.",true);return;}
     const gen=this.generation;const epoch=++this.editorEpoch;
+    const before=buffer,beforeDraft=buffer?.draft,beforeBase=buffer?.base,beforeSource=buffer?.source;
+    let raced=false;
     try{
       if(!buffer||force){
         this.message("Dosya okunuyor…");
         const source=await this.request<ProjectRead>({action:"read",tree:tree.id,path},tree.profile);
         if(!this.valid(gen)||epoch!==this.editorEpoch)return;
-        const base=source.text.replace(/\r\n/g,"\n");
-        buffer={key:tree.profile,tree:tree.id,path,source,base,draft:base,busy:false};
-        this.buffers.set(id,buffer);
+        // While the read was in flight the user may have typed or started a save: never overwrite that buffer.
+        const now=this.buffers.get(id);
+        if(now!==before||(now&&(now.busy||now.draft!==beforeDraft||now.base!==beforeBase||now.source!==beforeSource))){
+          raced=true;buffer=now;
+          if(!now){this.message("Dosya okuma sırasında kapatıldı.",true);return;}
+          if(this.activeFile===path&&this.editor){this.message("Dosya okunurken düzenleme başladı; düzenleme korundu, satır gösterilmedi.",true);return;}
+        }else{
+          const base=source.text.replace(/\r\n/g,"\n");
+          buffer={key:tree.profile,tree:tree.id,path,source,base,draft:base,busy:false};
+          this.buffers.set(id,buffer);
+        }
       }
       if(!this.valid(gen)||epoch!==this.editorEpoch)return;
+      if(!buffer)return;
       this.lastFiles.set(tree.id,path);
       this.activeFile=path;this.drawTabs();this.drawIdentity();
       this.editor?.destroy();this.editor=null;
-      this.renderEditor(buffer,gen,epoch);
+      const exact=Boolean(at)&&!raced&&!protectedBuffer&&!buffer.busy&&buffer.draft===buffer.base&&buffer.source.revision===at?.revision;
+      this.renderEditor(buffer,gen,epoch,exact?at?.line:undefined);
+      if(at&&!exact)this.message(protectedBuffer||raced?"Açık düzenleme korundu; satır gösterilmedi (disk revizyonu farklı olabilir).":"Dosya arama sonrası değişti; satır gösterilmedi. Aramayı yenileyin.",true);
     }catch(e){if(this.valid(gen)&&epoch===this.editorEpoch)this.message(String(e),true);}
   }
-  private renderEditor(buffer:ProjectBuffer,gen:number,epoch:number):void{
+  private renderEditor(buffer:ProjectBuffer,gen:number,epoch:number,line?:number):void{
     const save=h("button",{type:"button",class:"primary",textContent:"Kaydet",disabled:!buffer.source.editable||buffer.draft===buffer.base||buffer.busy});
     const reload=h("button",{type:"button",textContent:"Diskten yenile"});
     const state=h("span",{class:"muted small",textContent:buffer.source.editable?buffer.draft!==buffer.base?"Kaydedilmemiş değişiklik":"Diskteki revizyon":"Salt okunur dosya"});
@@ -444,7 +574,7 @@ class ProjectExplorer {
     void loadProjectEditor().then(module=>{
       if(!this.valid(gen)||epoch!==this.editorEpoch)return;
       host.replaceChildren();
-      this.editor=module.mount(host,{path:buffer.path,text:buffer.draft,readOnly:!buffer.source.editable,nonce:document.querySelector<HTMLMetaElement>('meta[name="ted-style-nonce"]')?.content??"",
+      this.editor=module.mount(host,{path:buffer.path,text:buffer.draft,readOnly:!buffer.source.editable,line,nonce:document.querySelector<HTMLMetaElement>('meta[name="ted-style-nonce"]')?.content??"",
         onChange:text=>{
           const wasDirty=buffer.draft!==buffer.base;
           buffer.draft=text;update();

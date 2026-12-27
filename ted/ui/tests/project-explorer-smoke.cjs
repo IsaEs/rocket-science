@@ -11,12 +11,12 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   const repo2={...repo,id:tree2,service:"payment",path:"C:/work/.worktrees/DEMO-12/payment"};
   const issue={key,summary:"Fixture story",status:"Open",status_category:"new",issue_type:"Story",priority:"",updated:"",children:[]};
   let text="package demo.booking;\r\n\r\npublic class Demo {\r\n  int value = 1;\r\n\r\n  public boolean validate(String reference) {\r\n    if (reference == null || reference.isBlank()) {\r\n      return false;\r\n    }\r\n    return reference.length() >= 6;\r\n  }\r\n\r\n  public String format(String reference) {\r\n    return reference.trim().toUpperCase();\r\n  }\r\n}\r\n",rev="1".repeat(64),conflict=false,skipTrees=false;
-  const filePath="src/Demo.java";
+  const filePath="src/Demo.java",searchCalls=[];let readDelay=0;
   const baseSha="0".repeat(40),commitSha=repo.head;
   const baselines=[{key:"booking",reference:"refs/tags/live-1"},{key:"booking-test",reference:"refs/tags/test-1"}];
   const committed=[{path:"src/Committed.java",status:"M",old_path:null}];
   const read=()=>({path:filePath,text,revision:rev,size:text.length,line_ending:"crlf",editable:true,branch:repo.branch,head:repo.head});
-  await page.route("**/*",r=>{
+  await page.route("**/*",async r=>{
    const u=new URL(r.request().url());if(u.hostname!=="ted.test")return r.abort();
    const asset=({"/":["index.html","text/html"],"/app.js":["dist/app.js","text/javascript"],"/style.css":["style.css","text/css"],"/project-editor.js":["dist/project-editor.js","text/javascript"]})[u.pathname];
    if(asset){
@@ -50,7 +50,18 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
       return send({path:req.path,text:"+committed value\n-old value\n",kind:"committed"});
     }
     if(req.action==="diff")return send({path:req.path,text:"+class Demo {}\n-old\n",kind:"tracked"});
-    if(req.action==="read"){assert.equal(req.path,filePath);return send(read());}
+    if(req.action==="search_text"){
+     assert.equal(req.tree,tree);assert.equal(req.limit,100);assert.deepEqual(Object.keys(req).sort(),["action","key","limit","query","tree"]);
+     searchCalls.push(req.query);
+     const base={tree:{id:tree,head:repo.head},limit:100,stale:{files:0,hits:0},unverified:{files:0,hits:0},skipped:{},inventory_truncated:false,partial:false,partial_reasons:[],complete:true};
+     const hit=(line,text,extra={})=>({path:filePath,line,col:1,text,masked:false,revision:rev,...extra});
+     if(req.query==="slowq"){await new Promise(x=>setTimeout(x,700));return send({...base,matches:[hit(1,"OLDHIT")]}).catch(()=>{});}
+     if(req.query==="badhit")return send({...base,matches:[hit(6,"ok line"),{...hit(2,"evil"),path:"../outside.java"}]});
+     if(req.query==="nonexist")return send({...base,matches:[],complete:false,partial:true,partial_reasons:["time"]});
+     return send({...base,complete:false,partial:true,partial_reasons:["time"],skipped:{non_utf8:1},stale:{files:1,hits:2},
+      matches:[hit(6,"public boolean validate(String reference) {"),hit(3,"[satır gizlendi: secret benzeri içerik]",{masked:true}),hit(10,"return reference.length() >= 6;",{revision:"f".repeat(64)})]});
+    }
+    if(req.action==="read"){assert.equal(req.path,filePath);const snapshot=read();if(readDelay)await new Promise(x=>setTimeout(x,readDelay));return send(snapshot);}
     if(req.action==="save"){
       assert.equal(req.confirmed,true);assert.equal(req.tree,tree);assert.equal(req.path,filePath);
       if(conflict||req.expected_revision!==rev)return send({error:"Dosya veya iş branch'i değişti"},409);
@@ -123,6 +134,96 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   assert.equal(calls.filter(c=>c.action==="save").length,2,"history never writes");
   await button("Changes (1)").click();
   await page.getByRole("button",{name:"Farkı aç: "+filePath,exact:true}).waitFor();
+  // Code search: existing search_text API only, debounced, abortable, race-safe.
+  await button("Kod ara").click();
+  const box=page.getByLabel("Proje kodunda ara");
+  await box.fill("B");await page.waitForTimeout(450);
+  assert.deepEqual(searchCalls,[],"below minimum length no request");
+  await box.fill("Bo");await box.fill("Booking");
+  await page.getByText("3 sonuç",{exact:true}).waitFor();
+  assert.deepEqual(searchCalls,["Booking"],"debounce sends only the last query");
+  assert.ok(await page.getByText("Kısmi",{exact:true}).isVisible());
+  await page.getByText(/süre doldu/).waitFor();
+  await page.getByText("1 dosya atlandı",{exact:true}).waitFor();
+  await page.getByText("2 eski/doğrulanamayan sonuç atıldı",{exact:true}).waitFor();
+  const results=page.getByRole("region",{name:"Kod arama sonuçları"});
+  assert.ok((await results.innerText()).includes("src/Demo.java"),"file name shown");
+  assert.equal(await results.getByText("satır gizlendi (secret benzeri)").count(),1);
+  assert.equal(await results.getByText("[satır gizlendi: secret benzeri içerik]").count(),0,"raw masked marker is not shown");
+  await page.getByRole("button",{name:"Satırı aç: src/Demo.java:6",exact:true}).click();
+  await editor.waitFor();
+  await page.locator(".cm-activeLineGutter").filter({hasText:"6"}).waitFor();
+  assert.equal((await page.locator(".cm-activeLineGutter").innerText()).trim(),"6","editor jumps to the hit line");
+  await button("Kod ara").click();
+  await page.getByRole("button",{name:"Satırı aç: src/Demo.java:10",exact:true}).click();
+  await page.getByText(/Dosya arama sonrası değişti; satır gösterilmedi/).waitFor();
+  // A slow older request must never overwrite a newer one.
+  await box.fill("slowq");await page.waitForTimeout(450);
+  await box.fill("fastq");
+  await page.getByText("3 sonuç",{exact:true}).waitFor();
+  await page.waitForTimeout(900);
+  assert.equal(await page.getByText("OLDHIT").count(),0,"stale response discarded");
+  await box.fill("nonexist");
+  await page.getByText(/kodda yok' demek değildir/).waitFor();
+  assert.equal(await page.getByText("Sonuç bulunamadı.",{exact:true}).count(),0,"incomplete empty result is not 'not found'");
+  // Fresh-read rule: clean buffer is re-read; disk changed after the result -> no stale jump.
+  await box.fill("Booking");await page.getByText("3 sonuç",{exact:true}).waitFor();
+  const staleRev=rev;rev="3".repeat(64);text="// disk edit\r\n// disk edit\r\n"+text;
+  const readsBefore=calls.filter(c=>c.action==="read").length;
+  await page.getByRole("button",{name:"Satırı aç: src/Demo.java:6",exact:true}).click();
+  await page.getByText(/Dosya arama sonrası değişti; satır gösterilmedi/).waitFor();
+  assert.equal(calls.filter(c=>c.action==="read").length,readsBefore+1,"clean buffer always re-read");
+  assert.notEqual((await page.locator(".cm-activeLineGutter").innerText()).trim(),"6","no jump to a stale line");
+  assert.notEqual(staleRev,rev);
+  // Dirty buffer is preserved and never jumped.
+  await button("Kod ara").click();
+  await box.fill("Booking2");await page.getByText("3 sonuç",{exact:true}).waitFor();
+  await page.getByRole("button",{name:"Satırı aç: src/Demo.java:6",exact:true}).click();
+  await editor.waitFor();
+  await editor.click();await page.keyboard.press("Control+Home");await page.keyboard.type("// dirty\n");
+  await page.getByText("Kaydedilmemiş değişiklik",{exact:true}).waitFor();
+  await button("Kod ara").click();
+  await box.fill("Booking3");await page.getByText("3 sonuç",{exact:true}).waitFor();
+  const readsDirty=calls.filter(c=>c.action==="read").length;
+  await page.getByRole("button",{name:"Satırı aç: src/Demo.java:6",exact:true}).click();
+  await page.getByText(/Açık düzenleme korundu; satır gösterilmedi/).waitFor();
+  assert.equal(calls.filter(c=>c.action==="read").length,readsDirty,"dirty buffer is not re-read");
+  assert.ok((await editor.innerText()).includes("// dirty"),"draft preserved");
+  assert.notEqual((await page.locator(".cm-activeLineGutter").innerText()).trim(),"6");
+  // Leaving the tab during debounce cancels the pending search.
+  await button("Kod ara").click();
+  const before=searchCalls.length;
+  await page.getByLabel("Proje kodunda ara").fill("leaving");await button("Changes (1)").click();await page.waitForTimeout(700);
+  assert.equal(searchCalls.length,before,"pending search cancelled when tab is left");
+  await button("Kod ara").click();
+  // 256 UTF-8 bytes, not characters.
+  await page.waitForTimeout(100);
+  const callsBeforeBytes=searchCalls.length;
+  await page.getByLabel("Proje kodunda ara").fill("é".repeat(129));
+  await page.getByText(/en çok 256 UTF-8 bayt/).waitFor();await page.waitForTimeout(450);
+  assert.equal(searchCalls.length,callsBeforeBytes,"over-long query is never sent");
+  // Invalid backend hits are dropped and the answer is not shown as complete.
+  await page.getByLabel("Proje kodunda ara").fill("badhit");
+  await page.getByText("1 geçersiz sonuç atıldı",{exact:true}).waitFor();
+  assert.equal(await page.getByText("Tam",{exact:true}).count(),0);
+  assert.equal(await page.getByText("1 sonuç",{exact:true}).count(),1);
+  // Race: user edits while the fresh read for a search hit is in flight -> draft kept, no jump.
+  page.once("dialog",d=>d.accept());await button("Kaydet").click();
+  await page.getByText("Dosya kaydedildi. Commit veya push yapılmadı.",{exact:true}).waitFor();
+  assert.equal(await button("Kaydet").isDisabled(),true,"buffer is clean before the race");
+  await page.getByLabel("Proje kodunda ara").fill("Booking4");
+  await page.getByText("3 sonuç",{exact:true}).waitFor();
+  readDelay=900;
+  const readsRace=calls.filter(c=>c.action==="read").length;
+  await page.getByRole("button",{name:"Satırı aç: src/Demo.java:6",exact:true}).click();
+  await editor.click();await page.keyboard.press("Control+End");await page.keyboard.type("// typed during read");
+  await page.getByText(/Dosya okunurken düzenleme başladı/).waitFor();
+  readDelay=0;
+  assert.equal(calls.filter(c=>c.action==="read").length,readsRace+1);
+  assert.ok((await editor.innerText()).includes("// typed during read"),"draft not overwritten by the late read");
+  assert.notEqual((await page.locator(".cm-activeLineGutter").innerText()).trim(),"6","no jump after race");
+  await page.getByText("Kaydedilmemiş değişiklik",{exact:true}).waitFor();
+  await button("Changes (1)").click();
   skipTrees=true;
   await page.getByTitle("Worktree ve dosyaları yenile").click();
   await page.getByText(/2 worktree bulundu, ancak Git\/iş branch ilişkisi doğrulanamadı/).waitFor();
@@ -130,6 +231,6 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   await page.setViewportSize({width:390,height:844});
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
   assert.deepEqual(errors,[]);
-  console.log("Explorer: issue scope, lazy Monaco-free CodeMirror + CSP nonce, tree, Changes, draft survival, conflict gate, explicit save, VS Code and responsive PASS");
+  console.log("Explorer: issue scope, lazy Monaco-free CodeMirror + CSP nonce, tree, Changes, draft survival, conflict gate, explicit save, VS Code, code search (debounce/race/masked/partial/line jump) and responsive PASS");
  }finally{await browser.close();}
 })().catch(error=>{console.error(error);process.exitCode=1;});
