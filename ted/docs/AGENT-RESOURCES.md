@@ -1,0 +1,11 @@
+# Agent Manager — local resource evidence
+
+Same existing read-only inventory contract: `ted agent inventory --config ted.toml --issue DEMO-1`, MCP `ted_agent_inventory`, authenticated `GET /api/agent/inventory?issue=DEMO-1`, and Settings → Agent Manager. No new operation, polling, separate executable, provider API or state schema. Resource samples are produced only after filtering and limiting (maximum 300 output rows; one attempt per eligible row).
+
+`resources.status`: `sampled` (both counters), `partial` (one), `unverified_process` (no uncontested verified native process), `identity_changed_or_unavailable` (identity or evidence cannot be revalidated), or `counters_unavailable` (neither OS counter available). Unavailable fields and observation time are null, never fake zeros. Valid zero cumulative CPU time is possible.
+
+`cpu_time_ms` is total user + kernel CPU time for this single OS process, not instantaneous utilization. `resident_bytes` is resident memory or Windows working set (not private allocation or whole tree). These are independently sampled, not simultaneous accounting, and not token, model cost, GPU, terminal or child process usage.
+
+macOS uses bounded kernel task info; Linux reads bounded /proc stat/status for this PID, with clock ticks converted to ms; Windows queries cumulative process time and attempts working-set info through a limited-information + synchronize handle. It never requests PROCESS_VM_READ or retries with broader permissions. On restricted Windows environments working set may be unavailable. Other platforms have no supported live proof and no counters. Each metric is optional; not a claim of Windows/VDI measurement.
+
+A matching native registration and uncontested evidence are mandatory. The exact registration file is rechecked before and after sampling; PID creation token is rechecked before and after sampling (Windows also verifies the same handle). A reused PID, ended/mismatched record, unreadable or contradictory evidence never produces metrics. No user-supplied PID query, arbitrary process enumeration, command line, transcript, provider history or memory-content read. This is observational only; it does not confer authorization, change handoff or release evidence, or initiate or stop any process.

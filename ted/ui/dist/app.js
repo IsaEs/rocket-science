@@ -5793,6 +5793,16 @@ function inventoryCard(row) {
     field("Canlı durum kanıtı", liveReasons[row.liveness.reason] ?? row.liveness.reason);
     if (row.liveness.evidence)
         field("Süreç / son gözlem", "PID " + row.liveness.evidence.pid + " · " + (row.liveness.observed_at ? new Date(row.liveness.observed_at).toLocaleString("tr-TR") : "gözlenmedi"));
+    const sample = row.resources;
+    if (row.liveness.state === "live" && sample?.observed_at) {
+        field("Süreç kaynakları (tek PID)", [
+            "Toplam CPU: " + (sample.cpu_time_ms == null ? "Bilinmiyor" : (sample.cpu_time_ms / 1000).toLocaleString("tr-TR", { maximumFractionDigits: 3 }) + " sn"),
+            "RAM (resident): " + (sample.resident_bytes == null ? "Bilinmiyor" : (sample.resident_bytes / 1048576).toLocaleString("tr-TR", { maximumFractionDigits: 1 }) + " MiB"),
+            new Date(sample.observed_at).toLocaleString("tr-TR")
+        ].join(" · "));
+    }
+    else
+        field("Süreç kaynakları", "Bilinmiyor · doğrulanmış ölçüm yok");
     field("Kayıt kimliği", row.id);
     field("Kayıtlı sağlayıcı / rol", provider + " / " + role);
     field("Oturum kimliği", identity + (row.native_session_id ? " · " + row.native_session_id : ""));
@@ -5831,7 +5841,7 @@ async function renderAgents() {
     const refresh = h("button", { type: "button", textContent: "Yenile / filtrele" });
     const old = h("button", { type: "button", textContent: "Eski çalışma geçmişi" });
     old.addEventListener("click", () => void renderLegacyAgents());
-    const info = h("p", { class: "muted small", textContent: "TED’de kaydedilmiş oturum ve iş kanıtları. “Canlı” yalnız TED’in başlattığı native oturumun işletim sisteminde şu an doğrulanmış süreci demektir (PID + süreç başlangıç zamanı); eski PID/UUID veya başka işe ait kanıt canlı sayılmaz. Kaynak kullanımı ölçülmüyor ve UUID tekilliği küresel doğrulanmıyor. Bu ekran yalnız okur. Oturum açma/devam etme mevcut Jira veya PR terminal akışındadır." });
+    const info = h("p", { class: "muted small", textContent: "TED’de kaydedilmiş oturum ve iş kanıtları. “Canlı” yalnız TED’in başlattığı native oturumun işletim sisteminde şu an doğrulanmış süreci demektir (PID + süreç başlangıç zamanı); eski PID/UUID veya başka işe ait kanıt canlı sayılmaz. Yalnız doğrulanmış tek PID için anlık RAM ve birikimli CPU zamanı okunabilir; çocuk süreçler, CPU yüzdesi ve token maliyeti ölçülmez. UUID tekilliği küresel doğrulanmıyor. Bu ekran yalnız okur. Oturum açma/devam etme mevcut Jira veya PR terminal akışındadır." });
     const filterNote = h("p", { class: "muted small" });
     const warning = h("div", { role: "status" });
     const list = h("div", { class: "list" });
