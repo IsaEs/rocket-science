@@ -1668,8 +1668,21 @@ class ProjectExplorer {
                 h("p", { class: "mono small", textContent: (result.from_sha ?? "Yok") + " → " + result.to_sha }),
                 h("p", { class: result.status === "unknown" || result.status === "partial" || result.status === "unsupported" ? "warn" : "", textContent: statuses[result.status] ?? "Bilinmeyen sonuç" })
             ];
-            if (result.reason)
-                notes.push(h("p", { class: "muted small", textContent: result.reason + (result.side ? " · " + result.side : "") + (result.line ? " · satır " + result.line : "") }));
+            if (result.source_presence?.before === false)
+                notes.push(h("p", { class: "warn small", textContent: "Önce (" + (result.from_sha?.slice(0, 8) ?? "parent yok") + "): Bu revizyonda dosya yok." }));
+            if (result.source_presence?.after === false)
+                notes.push(h("p", { class: "warn small", textContent: "Sonra (" + result.to_sha.slice(0, 8) + "): Bu revizyonda dosya yok." }));
+            notes.push(h("p", { class: "muted small", textContent: "Alanlar, başlangıç blokları ve bazı iç içe/enum sabit gövdeleri ayrı sembol satırı olmayabilir. Üst sınıf veya enum satırını ve Git diff'i inceleyin." }));
+            if (result.reason) {
+                const reasons = {
+                    unsupported_language: "Desteklenmeyen dil", source_limit: "Dosya boyutu sınırı aşıldı", binary_or_non_utf8: "Dosya ikili veya UTF-8 değil",
+                    parse_error: "Sözdizimi ayrıştırılamadı", grammar_unavailable: "Dil ayrıştırıcısı kullanılamıyor", parse_time_limit: "Ayrıştırma emniyet süresi aşıldı",
+                    node_depth_or_time_limit: "Düğüm, derinlik veya emniyet süresi sınırı aşıldı", symbol_limit: "Sembol sayısı sınırı aşıldı",
+                    unclassified_tokens: "Bazı sözdizimi parçaları güvenle sınıflandırılamadı", invalid_tree: "Sözdizimi ağacı geçersiz", parser_busy: "Ayrıştırıcı meşgul; yeniden deneyin"
+                };
+                const side = result.side === "before" ? "Önce" : result.side === "after" ? "Sonra" : "";
+                notes.push(h("p", { class: "muted small", title: result.reason, textContent: (reasons[result.reason] ?? "Bilinmeyen ayrıştırma nedeni") + (side ? " · " + side : "") + (result.line ? " · satır " + result.line : "") }));
+            }
             if (result.ambiguous_symbols || result.unsupported_symbol_shape)
                 notes.push(h("p", { class: "warn small", textContent: "Belirsiz veya desteklenmeyen imzalar atlandı; Git diff ile inceleyin." }));
             if (result.unclassified_syntax_changes)

@@ -462,6 +462,7 @@ fn project_cli_mcp_history_uses_exact_live_ref_and_never_mutates_worktree() {
         "class A { int pay(int n) { return 1; } void deletedTest() {} }\n",
     )
     .unwrap();
+    std::fs::write(repo.join("src/Gone.java"), "class Gone {}\n").unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-qm", "live"]);
     git(&repo, &["tag", "live"]);
@@ -481,7 +482,11 @@ fn project_cli_mcp_history_uses_exact_live_ref_and_never_mutates_worktree() {
         "class A { int pay(int n) { return 2; } void addedTest() {} }\n",
     )
     .unwrap();
-    git(&tree, &["add", "file.txt", "src/A.java"]);
+    std::fs::remove_file(tree.join("src/Gone.java")).unwrap();
+    std::fs::write(tree.join("src/New.java"), "class New {}\n").unwrap();
+    std::fs::write(tree.join("src/Broken.java"), "class Broken { void f( {\n").unwrap();
+    std::fs::write(tree.join("src/New.txt"), "not parser source\n").unwrap();
+    git(&tree, &["add", "-A"]);
     git(&tree, &["commit", "-qm", "change"]);
     std::fs::write(tree.join("file.txt"), "local\n").unwrap();
     let dirty_java = "class A { void uncommittedFixture() {} }\n";
@@ -664,6 +669,27 @@ fn project_cli_mcp_history_uses_exact_live_ref_and_never_mutates_worktree() {
         json!({"project":"proj","repo":"service"})
     );
     assert_eq!(structural["uncommitted_excluded"], true);
+    assert_eq!(
+        structural["source_presence"],
+        json!({"before":true,"after":true})
+    );
+    for (i, path, status, before, after) in [
+        (15, "src/New.java", "compared", false, true),
+        (16, "src/Gone.java", "compared", true, false),
+        (17, "src/Broken.java", "unknown", false, true),
+        (18, "src/New.txt", "unsupported", false, true),
+    ] {
+        let mut request = structural_args.clone();
+        request["path"] = json!(path);
+        let result = parse(call(i, "ted_project_structural_diff", request));
+        assert_eq!(result["status"], status, "{result}");
+        assert_eq!(
+            result["source_presence"],
+            json!({"before":before,"after":after})
+        );
+        assert_eq!(!result["before_blob"].is_null(), before);
+        assert_eq!(!result["after_blob"].is_null(), after);
+    }
     assert_eq!(structural["from_sha"], base_sha);
     assert_eq!(structural["to_sha"], head_sha);
     assert!(!structural.to_string().contains("uncommittedFixture"));

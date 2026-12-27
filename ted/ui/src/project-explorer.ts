@@ -8,7 +8,7 @@ type ProjectList={trees:ProjectTree[];skipped:number;configured:boolean};
 type ProjectDiff={path:string;text:string;kind:string};
 type StructuralLocation={id:string;kind:string;name:string;line:number;end_line:number;arity:number|null;path:string;revision:string};
 type StructuralChange={kind:"added"|"removed"|"changed"|"reordered";before:StructuralLocation|null;after:StructuralLocation|null};
-type StructuralResult={tree:string;path:string;base_sha:string;head_sha:string;from_sha:string|null;to_sha:string;uncommitted_excluded:boolean;language:string|null;status:string;reason?:string;side?:string;line?:number|null;changes:StructuralChange[];ambiguous_symbols?:number;unsupported_symbol_shape?:boolean;unclassified_syntax_changes?:boolean};
+type StructuralResult={tree:string;path:string;base_sha:string;head_sha:string;from_sha:string|null;to_sha:string;uncommitted_excluded:boolean;source_presence:{before:boolean;after:boolean};language:string|null;status:string;reason?:string;side?:string;line?:number|null;changes:StructuralChange[];ambiguous_symbols?:number;unsupported_symbol_shape?:boolean;unclassified_syntax_changes?:boolean};
 
 type LiveBaseline={key:string;reference:string};
 type HistoryCommit={sha:string;author:string;date:string;subject:string};
@@ -389,7 +389,19 @@ class ProjectExplorer {
         h("p",{class:"muted small",textContent:"Yalnız commit edilmiş Git kayıtları · çalışma ağacındaki kaydedilmiş/kaydedilmemiş düzenlemeler dahil değil. Davranış veya anlamsal eşdeğerlik kanıtı değildir."}),
         h("p",{class:"mono small",textContent:(result.from_sha??"Yok")+" → "+result.to_sha}),
         h("p",{class:result.status==="unknown"||result.status==="partial"||result.status==="unsupported"?"warn":"",textContent:statuses[result.status]??"Bilinmeyen sonuç"})];
-      if(result.reason)notes.push(h("p",{class:"muted small",textContent:result.reason+(result.side?" · "+result.side:"")+(result.line?" · satır "+result.line:"")}));
+      if(result.source_presence?.before===false)notes.push(h("p",{class:"warn small",textContent:"Önce ("+(result.from_sha?.slice(0,8)??"parent yok")+"): Bu revizyonda dosya yok."}));
+      if(result.source_presence?.after===false)notes.push(h("p",{class:"warn small",textContent:"Sonra ("+result.to_sha.slice(0,8)+"): Bu revizyonda dosya yok."}));
+      notes.push(h("p",{class:"muted small",textContent:"Alanlar, başlangıç blokları ve bazı iç içe/enum sabit gövdeleri ayrı sembol satırı olmayabilir. Üst sınıf veya enum satırını ve Git diff'i inceleyin."}));
+      if(result.reason){
+        const reasons:Record<string,string>={
+          unsupported_language:"Desteklenmeyen dil",source_limit:"Dosya boyutu sınırı aşıldı",binary_or_non_utf8:"Dosya ikili veya UTF-8 değil",
+          parse_error:"Sözdizimi ayrıştırılamadı",grammar_unavailable:"Dil ayrıştırıcısı kullanılamıyor",parse_time_limit:"Ayrıştırma emniyet süresi aşıldı",
+          node_depth_or_time_limit:"Düğüm, derinlik veya emniyet süresi sınırı aşıldı",symbol_limit:"Sembol sayısı sınırı aşıldı",
+          unclassified_tokens:"Bazı sözdizimi parçaları güvenle sınıflandırılamadı",invalid_tree:"Sözdizimi ağacı geçersiz",parser_busy:"Ayrıştırıcı meşgul; yeniden deneyin"
+        };
+        const side=result.side==="before"?"Önce":result.side==="after"?"Sonra":"";
+        notes.push(h("p",{class:"muted small",title:result.reason,textContent:(reasons[result.reason]??"Bilinmeyen ayrıştırma nedeni")+(side?" · "+side:"")+(result.line?" · satır "+result.line:"")}));
+      }
       if(result.ambiguous_symbols||result.unsupported_symbol_shape)notes.push(h("p",{class:"warn small",textContent:"Belirsiz veya desteklenmeyen imzalar atlandı; Git diff ile inceleyin."}));
       if(result.unclassified_syntax_changes)notes.push(h("p",{class:"warn small",textContent:"Semboller dışında sözdizimi değişiklikleri var; Git diff ile inceleyin."}));
       const loc=(at:StructuralLocation|null)=>at?h("span",{class:"mono small",title:at.revision+":"+at.path+":"+at.line,textContent:"L"+at.line+(at.end_line!==at.line?"–"+at.end_line:"")+" · "+at.revision.slice(0,8)}):h("span",{class:"muted small",textContent:"—"});

@@ -580,6 +580,12 @@ async fn structural_diff(
     evidence.insert("to_sha".into(), json!(head));
     evidence.insert("before_blob".into(), json!(before_id));
     evidence.insert("after_blob".into(), json!(after_id));
+    // Presence is Git object evidence, not a parser inference. It remains
+    // factual for unsupported, busy, too-large and malformed sources.
+    evidence.insert(
+        "source_presence".into(),
+        json!({"before":before_id.is_some(),"after":after_id.is_some()}),
+    );
     evidence.insert("uncommitted_excluded".into(), json!(true));
     // Attach the exact immutable revision and path to every location as well
     // as the response envelope so agents cannot lose its evidence.

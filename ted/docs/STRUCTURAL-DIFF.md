@@ -14,16 +14,25 @@ karşılaştırılmaz; sadece Git'teki değişmez, doğrulanmış commit blob'la
   sonuç kısmi gösterilir. İsim/başka sınıfa taşıma silme+ekleme olarak
   gösterilir; otomatik rename/move çıkarımı yoktur. Sadece aynı sözdizimine
   sahip eşleşmiş sembollerin birbirlerine göre sıra değişimi `reordered` olur.
-- Sınıf satırı altındaki metot değişikliğini de temsil edebilir; metot
-  satırları ayrıntıdır. Sembol dışı değişiklikleri (ör. import veya üst düzey
-  değişkenler) ayrıca uyarı olarak gösterir.
+- Sınıf satırı altındaki değişikliği de temsil edebilir; desteklenen metot
+  satırları ayrıntıdır. Java alanları, başlangıç blokları ve enum sabitlerinin
+  gövdesindeki bazı metotlar ayrı satır olmayabilir: üst sınıf/enum satırı
+  değişir. Sembol dışı değişiklikler (ör. import veya üst düzey değişkenler)
+  ayrıca uyarı olarak gösterilir. Tüm ayrıntılar için normal Git diff.
+- Yeni/silinen yolda Git blob'u bulunmayan taraf `source_presence` ile
+  açıkça gösterilir; dosya rename/move çıkarımı yapılmaz. Bu bilgi
+  desteklenmeyen veya parse edilemeyen dosyalarda da doğrulanmış Git
+  kanıtından gelir.
 - `layout_only`: AST yapısı ve tüm yaprak token baytları aynı, yalnız token
   arası boşluklar farklıdır. Yorum ve literal değişiklikleri bu kategoriye
   girmez. Bu, **anlamsal/davranışsal eşdeğerlik garantisi değildir**.
 - Desteklenmeyen dil, parse hatası, UTF-8/binary veya boyut/derinlik/zaman
   sınırı açık bildirilir. Sınır: her blob 512 KiB, 512 sembol, 250.000 AST
   düğüm ziyareti, 128 derinlik, 850 ms parser/karşılaştırma bütçesi ve süreç başına 2 eşzamanlı parser işçisi. Doluysa parser_busy döner.
-  Parse hatasında tahmini sonuç dönmez; normal Git diff kullanılır.
+  Düğüm/derinlik/simge sınırları sabittir; duvar saati emniyet sınırı
+  sistem yüküne göre aynı SHA çifti için `unknown` üretebilir, aynı
+  çıktıyı her koşulda garanti etmez. Parse hatasında tahmini sonuç
+  dönmez; normal Git diff kullanılır. UI neden kodlarını Türkçe gösterir.
 
 ## CLI / MCP / HTTP
 
