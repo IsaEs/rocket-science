@@ -111,12 +111,19 @@ async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
   headers.set("X-Ted-Token", token);
   if (init.body) headers.set("Content-Type", "application/json");
-  const response = await fetch(`/api${path}`, { ...init, headers });
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new ApiError(String(body.error ?? response.statusText), response.status);
+  // Background polling stays out of the progress line.
+  const tracked = !/^\/(status|activity)(\?|\/|$)/.test(path);
+  if (tracked) shellBusy(1);
+  try {
+    const response = await fetch(`/api${path}`, { ...init, headers });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new ApiError(String(body.error ?? response.statusText), response.status);
+    }
+    return body as T;
+  } finally {
+    if (tracked) shellBusy(-1);
   }
-  return body as T;
 }
 
 type Child_ = Node | string | null | undefined | false;
@@ -4514,8 +4521,6 @@ function show(name: string, leaveConfirmed = false): void {
     b.classList.toggle("active",selected);
     if(selected)b.setAttribute("aria-current","page");else b.removeAttribute("aria-current");
   });
-  const screenLabel = navGroups[group].find(([id])=>id===name)?.[1] ?? document.querySelector(`#sidebar [data-view="${group}"] .lbl`)?.textContent ?? "";
-  document.title = screenLabel ? screenLabel + " · TED" : "TED";
   const secondary = document.getElementById("workspace-nav")!;
   secondary.replaceChildren(...navGroups[group].map(([id,label])=>{
     const btn=h("button",{type:"button",class:"chip"+(id===name?" on":""),textContent:label});

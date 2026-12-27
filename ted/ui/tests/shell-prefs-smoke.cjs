@@ -45,7 +45,6 @@ const fs = require("node:fs"), path = require("node:path");
   await page.locator("#sidebar [data-view=approvals] .tab-badge").waitFor();
   assert.equal(await page.locator("#sidebar [data-view=approvals] .tab-badge").textContent(),"3");
   assert.ok(await page.getByRole("button",{name:"Onaylar",exact:true}).count()>=1,"badge does not change the accessible name");
-  assert.ok((await page.title()).endsWith("· TED"));
   // Sidebar drag + keyboard + reset.
   const box=await page.locator("#sidebar-resize").boundingBox();
   await page.mouse.move(box.x+3,box.y+200);await page.mouse.down();await page.mouse.move(box.x+103,box.y+200,{steps:5});await page.mouse.up();

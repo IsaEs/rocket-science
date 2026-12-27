@@ -97,3 +97,16 @@ function setShellZen(on: boolean): void {
   if (exit) exit.hidden = !on;
 }
 function toggleShellZen(): void { setShellZen(!document.body.classList.contains("zen")); }
+
+// Thin progress line while a user-visible request is in flight. Quick calls never flash it.
+let shellBusyCount = 0;
+let shellBusyTimer: number | undefined;
+function shellBusy(delta: 1 | -1): void {
+  shellBusyCount = Math.max(0, shellBusyCount + delta);
+  if (shellBusyCount === 0) {
+    window.clearTimeout(shellBusyTimer); shellBusyTimer = undefined;
+    document.body.classList.remove("busy");
+  } else if (shellBusyTimer === undefined) {
+    shellBusyTimer = window.setTimeout(() => { shellBusyTimer = undefined; if (shellBusyCount > 0) document.body.classList.add("busy"); }, 250);
+  }
+}

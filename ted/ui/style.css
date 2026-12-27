@@ -849,9 +849,9 @@ html.ted-native-status body>#statusbar{display:none!important}
    Themes are resolved in shell-prefs.ts into html[data-theme] = light | dark | obsidian.
    Everything below only re-skins; layout hooks and ids used by the smoke tests are unchanged. */
 :root { --font-ui: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", sans-serif; --font-mono: "Cascadia Code", "Cascadia Mono", Consolas, "SF Mono", ui-monospace, monospace; --sel: color-mix(in srgb, var(--accent) 16%, var(--bg)); --hover: color-mix(in srgb, var(--fg) 7%, transparent); --sb-bg: var(--soft); --sb-fg: var(--muted); --rail: var(--soft); --ease: 120ms ease; }
-html[data-theme="dark"] { color-scheme: dark; --bg: #1e1e1e; --fg: #cccccc; --muted: #9d9d9d; --line: #3c3c3c; --soft: #252526; --rail: #2b2b2c; --accent: #4da3ff; --on-accent: #0b0b0b; --ok: #4ec9b0; --warn: #e2b340; --bad: #f47067; --purple: #c586c0; --sb-bg: #007acc; --sb-fg: #fff; }
-html[data-theme="light"] { color-scheme: light; --bg: #ffffff; --fg: #2b2b2b; --muted: #616161; --line: #dcdcdc; --soft: #f3f3f3; --rail: #ececec; --accent: #0063b1; --on-accent: #fff; --ok: #1a7f37; --warn: #8a5a00; --bad: #c4262e; --purple: #7c4dcc; --sb-bg: #007acc; --sb-fg: #fff; }
-html[data-theme="obsidian"] { color-scheme: dark; --bg: #1f1f23; --fg: #dcddde; --muted: #999aa0; --line: #34343a; --soft: #26262b; --rail: #18181c; --accent: #a78bfa; --on-accent: #17102b; --ok: #6bd49c; --warn: #e6b450; --bad: #f2777a; --purple: #c4a7ff; --sb-bg: #18181c; --sb-fg: #999aa0; }
+html[data-theme="dark"] { color-scheme: dark; --bg: #1e1e1e; --fg: #cccccc; --muted: #9d9d9d; --line: #3c3c3c; --soft: #252526; --rail: #2b2b2c; --accent: #4da3ff; --on-accent: #0b0b0b; --ok: #4ec9b0; --warn: #e2b340; --bad: #f47067; --purple: #c586c0; --sb-bg: var(--soft); --sb-fg: var(--muted); }
+html[data-theme="light"] { color-scheme: light; --bg: #ffffff; --fg: #2b2b2b; --muted: #616161; --line: #dcdcdc; --soft: #f3f3f3; --rail: #ececec; --accent: #0063b1; --on-accent: #fff; --ok: #1a7f37; --warn: #8a5a00; --bad: #c4262e; --purple: #7c4dcc; --sb-bg: var(--soft); --sb-fg: var(--muted); }
+html[data-theme="obsidian"] { color-scheme: dark; --bg: #1f1f23; --fg: #dcddde; --muted: #999aa0; --line: #34343a; --soft: #26262b; --rail: #18181c; --accent: #a78bfa; --on-accent: #17102b; --ok: #6bd49c; --warn: #e6b450; --bad: #f2777a; --purple: #c4a7ff; --sb-bg: var(--soft); --sb-fg: var(--muted); }
 body { font-family: var(--font-ui); font-size: 13px; -webkit-font-smoothing: antialiased; }
 code, pre, .mono, kbd { font-family: var(--font-mono); }
 ::selection { background: color-mix(in srgb, var(--accent) 35%, transparent); }
@@ -917,14 +917,12 @@ body.sb-collapsed #sidebar .tab .lbl { display: none; }
 .utility-toolbar button:hover { color: var(--fg); background: none; }
 .utility-toolbar button.active { border-bottom-color: var(--accent); color: var(--fg); font-weight: 600; }
 .utility-toolbar button:is(#utility-maximize,#utility-collapse):hover { background: var(--hover); }
-#statusbar { background: var(--sb-bg); color: var(--sb-fg); border-top: 1px solid var(--line); height: 22px; font-size: 12px; gap: 4px; padding: 0 6px; }
-#statusbar .sb-item { padding: 0 6px; line-height: 22px; }
-#statusbar .sb-button:hover, #statusbar .sb-button:focus-visible { background: color-mix(in srgb, var(--sb-fg) 18%, transparent); }
-#statusbar .sb-ok { color: inherit; }
-#statusbar .sb-bad { background: #c72e2e; color: #fff; }
-#statusbar .sb-busy { color: inherit; font-weight: 600; }
-html[data-theme="obsidian"] #statusbar .sb-ok { color: var(--ok); }
-html[data-theme="obsidian"] #statusbar .sb-busy { color: var(--warn); }
+#statusbar { background: var(--sb-bg); color: var(--sb-fg); border-top: 1px solid var(--line); height: 24px; font-size: 12px; gap: 4px; padding: 0 6px; }
+#statusbar .sb-item { padding: 0 6px; line-height: 24px; }
+#statusbar .sb-button:hover, #statusbar .sb-button:focus-visible { background: var(--line); }
+#statusbar .sb-ok { color: var(--ok); }
+#statusbar .sb-bad { color: var(--bad); font-weight: 600; }
+#statusbar .sb-busy { color: var(--warn); }
 /* Quick pick */
 #command-palette { padding: 0; border-radius: 8px; box-shadow: 0 14px 44px #0008; top: 12vh; margin-top: 0; overflow: hidden; }
 #command-palette::backdrop { background: #0006; }
@@ -971,3 +969,12 @@ body.zen #view { max-width: 1100px; margin: 0 auto; width: 100%; }
 #zen-exit:hover, #zen-exit:focus-visible { opacity: 1; }
 #zen-exit[hidden] { display: none; }
 #zen-exit kbd { font-size: 11px; color: var(--muted); }
+@media (max-width: 650px) { #sidebar-toggle { display: none; } body > header > strong { display: none; } }
+/* Progress line and calmer empty / error states */
+#work-area { position: relative; }
+#work-area::before { content: ""; position: absolute; z-index: 5; left: 0; top: 0; height: 2px; width: 30%; background: var(--accent); opacity: 0; pointer-events: none; }
+body.busy #work-area::before { opacity: 1; animation: ted-progress 1.1s ease-in-out infinite; }
+@keyframes ted-progress { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+@media (prefers-reduced-motion: reduce) { body.busy #work-area::before { animation: none; width: 100%; opacity: .6; } }
+p.error[role="alert"] { padding: 10px 14px; border: 1px solid color-mix(in srgb, var(--bad) 35%, var(--line)); border-left: 3px solid var(--bad); border-radius: 6px; background: color-mix(in srgb, var(--bad) 7%, var(--bg)); margin: 8px 0; }
+.list > p.muted { padding: 28px 16px; text-align: center; margin: 0; }

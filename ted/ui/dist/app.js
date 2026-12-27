@@ -793,6 +793,21 @@ function setShellZen(on) {
         exit.hidden = !on;
 }
 function toggleShellZen() { setShellZen(!document.body.classList.contains("zen")); }
+// Thin progress line while a user-visible request is in flight. Quick calls never flash it.
+let shellBusyCount = 0;
+let shellBusyTimer;
+function shellBusy(delta) {
+    shellBusyCount = Math.max(0, shellBusyCount + delta);
+    if (shellBusyCount === 0) {
+        window.clearTimeout(shellBusyTimer);
+        shellBusyTimer = undefined;
+        document.body.classList.remove("busy");
+    }
+    else if (shellBusyTimer === undefined) {
+        shellBusyTimer = window.setTimeout(() => { shellBusyTimer = undefined; if (shellBusyCount > 0)
+            document.body.classList.add("busy"); }, 250);
+    }
+}
 // Existing Trace query and detail UI, mounted independently from the workspace.
 // ---------- Trace ----------
 const RANGES = [["15 dk", 900], ["1 saat", 3600], ["6 saat", 21600], ["24 saat", 86400], ["7 gün", 604800], ["30 gün", 2592000], ["60 gün", 5184000]];
@@ -2388,12 +2403,22 @@ async function api(path, init = {}) {
     headers.set("X-Ted-Token", token);
     if (init.body)
         headers.set("Content-Type", "application/json");
-    const response = await fetch(`/api${path}`, { ...init, headers });
-    const body = await response.json().catch(() => ({}));
-    if (!response.ok) {
-        throw new ApiError(String(body.error ?? response.statusText), response.status);
+    // Background polling stays out of the progress line.
+    const tracked = !/^\/(status|activity)(\?|\/|$)/.test(path);
+    if (tracked)
+        shellBusy(1);
+    try {
+        const response = await fetch(`/api${path}`, { ...init, headers });
+        const body = await response.json().catch(() => ({}));
+        if (!response.ok) {
+            throw new ApiError(String(body.error ?? response.statusText), response.status);
+        }
+        return body;
     }
-    return body;
+    finally {
+        if (tracked)
+            shellBusy(-1);
+    }
 }
 function h(tag, props = {}, ...children) {
     const el = document.createElement(tag);
@@ -6519,8 +6544,6 @@ function show(name, leaveConfirmed = false) {
         else
             b.removeAttribute("aria-current");
     });
-    const screenLabel = navGroups[group].find(([id]) => id === name)?.[1] ?? document.querySelector(`#sidebar [data-view="${group}"] .lbl`)?.textContent ?? "";
-    document.title = screenLabel ? screenLabel + " · TED" : "TED";
     const secondary = document.getElementById("workspace-nav");
     secondary.replaceChildren(...navGroups[group].map(([id, label]) => {
         const btn = h("button", { type: "button", class: "chip" + (id === name ? " on" : ""), textContent: label });
