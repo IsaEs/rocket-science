@@ -1296,3 +1296,32 @@ fn nested_directories_contest_only_within_one_git_checkout() {
         "no_evidence"
     );
 }
+
+#[test]
+fn opaque_provider_ids_are_legacy_sources_not_unknown_evidence() {
+    // Copilot ids are opaque, not UUIDs: no TED evidence can exist for them, which is
+    // the explicit legacy `no_evidence` case, never `contested`/unknown.
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = tree(root, "repo");
+    git_init(&repo);
+    let state = root.join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session(
+            "s1",
+            "GitHub Copilot",
+            "copilot-opaque-fixture",
+            &repo,
+        )],
+    );
+    let store = ted::work::Store::new(&state);
+    let preview = store
+        .handoff_preview("DEMO-1", "s1", Some("summary"))
+        .unwrap();
+    assert_eq!(
+        preview["snapshot"]["source"]["ownership"]["handoff_basis"],
+        "no_evidence"
+    );
+}
