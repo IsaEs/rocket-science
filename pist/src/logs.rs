@@ -489,9 +489,11 @@ Caused by: java.net.ConnectException: Connection refused
 
     #[test]
     fn aggregate_and_output_budgets_are_explicit() {
-        let mut agg = Aggregator::default();
         // Model retained bytes near the limit without allocating a giant log.
-        agg.retained_bytes = MAX_GROUP_BYTES - 1;
+        let mut agg = Aggregator {
+            retained_bytes: MAX_GROUP_BYTES - 1,
+            ..Aggregator::default()
+        };
         let event = parse(["2026-01-01T00:00:00Z ERROR app : failure".to_string()])
             .pop()
             .unwrap();
