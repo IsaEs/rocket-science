@@ -731,6 +731,16 @@ impl Liveness {
     }
 }
 
+/// Only a verified exit or a verified different process (pid reuse) clears another claim;
+/// an unavailable or missing process answer is unknown and keeps it contesting.
+fn other_claim_cleared(token: &u64, probed: Option<&Probe>) -> bool {
+    match probed {
+        Some(Probe::Absent) => true,
+        Some(Probe::Present(t)) => t != token,
+        Some(Probe::Unavailable) | None => false,
+    }
+}
+
 /// True when another live managed claim (or an ended-but-live one) uses the same or an
 /// overlapping directory, or the evidence directory could not be fully verified. Claims are
 /// compared by resolved directory identity (symlinks, junctions, drive aliases, case), never
@@ -750,10 +760,12 @@ pub fn worktree_contested(state_dir: &Path, cwd: &str, own_native: Option<&str>)
         if own.as_deref() == Some(key.as_str()) {
             return false;
         }
-        let Snap::Good(e, Some(Probe::Present(t))) = snap else {
+        let Snap::Good(e, probed) = snap else {
             return false;
         };
-        if *t != e.process_token {
+        // Only a verified exit or a verified different process (pid reuse) clears another
+        // claim. An unavailable or missing answer is unknown, which contests the worktree.
+        if other_claim_cleared(&e.process_token, probed.as_ref()) {
             return false;
         }
         match std::fs::canonicalize(&e.cwd) {
@@ -790,6 +802,15 @@ mod tests {
         cmd.stdout(std::process::Stdio::null())
             .spawn()
             .expect("sleeper")
+    }
+
+    #[test]
+    fn other_claims_clear_only_on_verified_exit_or_reuse() {
+        assert!(other_claim_cleared(&7, Some(&Probe::Absent)));
+        assert!(other_claim_cleared(&7, Some(&Probe::Present(8))));
+        assert!(!other_claim_cleared(&7, Some(&Probe::Present(7))));
+        assert!(!other_claim_cleared(&7, Some(&Probe::Unavailable)));
+        assert!(!other_claim_cleared(&7, None));
     }
 
     #[test]
