@@ -737,7 +737,62 @@ function initShellPrefs() {
     document.getElementById("theme-toggle")?.addEventListener("click", cycleShellTheme);
     document.getElementById("sidebar-toggle")?.addEventListener("click", toggleShellSidebar);
     setShellSidebar(shellStored("ted.sidebar") === "collapsed");
+    initShellSidebarResize();
+    // Animate layout changes only after the first paint, never the initial restore.
+    requestAnimationFrame(() => requestAnimationFrame(() => document.body.classList.add("shell-ready")));
+    document.getElementById("zen-exit")?.addEventListener("click", () => setShellZen(false));
 }
+// Sidebar width (drag the right edge, arrows when focused, double click resets).
+const SHELL_SIDEBAR_MIN = 150, SHELL_SIDEBAR_MAX = 360, SHELL_SIDEBAR_DEFAULT = 188;
+function setShellSidebarWidth(width, persist) {
+    const clamped = Math.round(Math.max(SHELL_SIDEBAR_MIN, Math.min(SHELL_SIDEBAR_MAX, width)));
+    document.body.style.setProperty("--sb-w", clamped + "px");
+    if (persist)
+        shellStore("ted.sidebar.width", String(clamped));
+}
+function initShellSidebarResize() {
+    const handle = document.getElementById("sidebar-resize");
+    if (!handle)
+        return;
+    const saved = Number(shellStored("ted.sidebar.width"));
+    if (saved >= SHELL_SIDEBAR_MIN && saved <= SHELL_SIDEBAR_MAX)
+        setShellSidebarWidth(saved, false);
+    const current = () => Math.round(document.getElementById("sidebar").getBoundingClientRect().width);
+    let drag = null;
+    handle.addEventListener("pointerdown", e => {
+        if (e.button !== 0)
+            return;
+        drag = { id: e.pointerId, x: e.clientX, width: current() };
+        handle.setPointerCapture(e.pointerId);
+        document.body.classList.add("sb-resizing");
+    });
+    handle.addEventListener("pointermove", e => { if (drag && drag.id === e.pointerId)
+        setShellSidebarWidth(drag.width + e.clientX - drag.x, false); });
+    const end = (e) => {
+        if (!drag || drag.id !== e.pointerId)
+            return;
+        drag = null;
+        document.body.classList.remove("sb-resizing");
+        setShellSidebarWidth(current(), true);
+    };
+    handle.addEventListener("pointerup", end);
+    handle.addEventListener("pointercancel", end);
+    handle.addEventListener("dblclick", () => { setShellSidebarWidth(SHELL_SIDEBAR_DEFAULT, true); });
+    handle.addEventListener("keydown", e => {
+        if (e.key !== "ArrowLeft" && e.key !== "ArrowRight")
+            return;
+        e.preventDefault();
+        setShellSidebarWidth(current() + (e.key === "ArrowRight" ? 16 : -16), true);
+    });
+}
+// Focus mode hides the title bar, sidebar, tab strip and status bar; the bottom dock stays put.
+function setShellZen(on) {
+    document.body.classList.toggle("zen", on);
+    const exit = document.getElementById("zen-exit");
+    if (exit)
+        exit.hidden = !on;
+}
+function toggleShellZen() { setShellZen(!document.body.classList.contains("zen")); }
 // Existing Trace query and detail UI, mounted independently from the workspace.
 // ---------- Trace ----------
 const RANGES = [["15 dk", 900], ["1 saat", 3600], ["6 saat", 21600], ["24 saat", 86400], ["7 gün", 604800], ["30 gün", 2592000], ["60 gün", 5184000]];
@@ -6142,6 +6197,13 @@ function setConnection(ok) {
 function showPendingApprovals(pending) {
     sbApprovals.hidden = !pending;
     sbApprovals.textContent = `${pending} onay bekliyor`;
+    // Activity-bar style badge on the sidebar entry (hidden from the accessible name).
+    const tab = document.querySelector('#sidebar [data-view="approvals"]');
+    if (tab) {
+        tab.querySelector(".tab-badge")?.remove();
+        if (pending > 0)
+            tab.append(h("span", { class: "tab-badge", ariaHidden: "true", textContent: pending > 99 ? "99+" : String(pending) }));
+    }
 }
 // Names of running operations only (no history). One request at a time, bounded by a timeout,
 // and none while the Output tab shows the same data or the window is hidden.
@@ -6425,7 +6487,15 @@ function renderIssueTabs() {
             else
                 renderIssueTabs();
         });
-        return h("div", { class: "issue-tab" + (selected ? " active" : "") }, open, close);
+        const tabElement = h("div", { class: "issue-tab" + (selected ? " active" : "") }, open, close);
+        // Middle click closes a tab, like an editor.
+        tabElement.addEventListener("mousedown", e => { if (e.button === 1)
+            e.preventDefault(); });
+        tabElement.addEventListener("auxclick", e => { if (e.button === 1) {
+            e.preventDefault();
+            close.click();
+        } });
+        return tabElement;
     }));
 }
 function show(name, leaveConfirmed = false) {
@@ -6449,6 +6519,8 @@ function show(name, leaveConfirmed = false) {
         else
             b.removeAttribute("aria-current");
     });
+    const screenLabel = navGroups[group].find(([id]) => id === name)?.[1] ?? document.querySelector(`#sidebar [data-view="${group}"] .lbl`)?.textContent ?? "";
+    document.title = screenLabel ? screenLabel + " · TED" : "TED";
     const secondary = document.getElementById("workspace-nav");
     secondary.replaceChildren(...navGroups[group].map(([id, label]) => {
         const btn = h("button", { type: "button", class: "chip" + (id === name ? " on" : ""), textContent: label });
@@ -6538,6 +6610,7 @@ function setupCommandPalette() {
     const commandItems = [
         { label: "Kenar çubuğunu aç/kapat", group: "Komutlar", hint: "Ctrl+B", run: toggleShellSidebar },
         { label: "Alt paneli aç/kapat", group: "Komutlar", hint: "Ctrl+J", run: () => utilityDock.select(utilityDock.activePanel() === null ? lastDockPanel : null) },
+        { label: "Odak modu (Zen) aç/kapat", group: "Komutlar", hint: "Ctrl+Alt+Z", run: toggleShellZen },
         { label: "Tema: sıradakine geç", group: "Komutlar", run: cycleShellTheme },
         ...SHELL_THEMES.map(([id, name]) => ({ label: "Tema: " + name, group: "Komutlar", run: () => setShellTheme(id) })),
     ];
@@ -6694,6 +6767,12 @@ document.addEventListener("keydown", e => {
         else if (active === null)
             utilityDock.select(lastDockPanel);
     }
+    else if (mod && e.altKey && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        toggleShellZen();
+    }
+    else if (e.key === "Escape" && document.body.classList.contains("zen") && !document.querySelector("dialog[open]"))
+        setShellZen(false);
     else if (mod && !e.altKey && e.key === ",") {
         e.preventDefault();
         show("config");

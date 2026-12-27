@@ -4233,6 +4233,12 @@ function setConnection(ok: boolean): void {
 function showPendingApprovals(pending: number): void {
   sbApprovals.hidden = !pending;
   sbApprovals.textContent = `${pending} onay bekliyor`;
+  // Activity-bar style badge on the sidebar entry (hidden from the accessible name).
+  const tab = document.querySelector<HTMLElement>('#sidebar [data-view="approvals"]');
+  if (tab) {
+    tab.querySelector(".tab-badge")?.remove();
+    if (pending > 0) tab.append(h("span", { class: "tab-badge", ariaHidden: "true", textContent: pending > 99 ? "99+" : String(pending) }));
+  }
 }
 // Names of running operations only (no history). One request at a time, bounded by a timeout,
 // and none while the Output tab shows the same data or the window is hidden.
@@ -4489,7 +4495,11 @@ function renderIssueTabs(): void {
       if (selected) { if(activeScreen==="project"){projectIssueKey=issueTabs.current();show("project",true);}else{requestedIssue=issueTabs.current();show("issues", true);} }
       else renderIssueTabs();
     });
-    return h("div",{class:"issue-tab"+(selected?" active":"")},open,close);
+    const tabElement = h("div",{class:"issue-tab"+(selected?" active":"")},open,close);
+    // Middle click closes a tab, like an editor.
+    tabElement.addEventListener("mousedown",e=>{if(e.button===1)e.preventDefault();});
+    tabElement.addEventListener("auxclick",e=>{if(e.button===1){e.preventDefault();close.click();}});
+    return tabElement;
   }));
 }
 function show(name: string, leaveConfirmed = false): void {
@@ -4504,6 +4514,8 @@ function show(name: string, leaveConfirmed = false): void {
     b.classList.toggle("active",selected);
     if(selected)b.setAttribute("aria-current","page");else b.removeAttribute("aria-current");
   });
+  const screenLabel = navGroups[group].find(([id])=>id===name)?.[1] ?? document.querySelector(`#sidebar [data-view="${group}"] .lbl`)?.textContent ?? "";
+  document.title = screenLabel ? screenLabel + " · TED" : "TED";
   const secondary = document.getElementById("workspace-nav")!;
   secondary.replaceChildren(...navGroups[group].map(([id,label])=>{
     const btn=h("button",{type:"button",class:"chip"+(id===name?" on":""),textContent:label});
@@ -4584,6 +4596,7 @@ function setupCommandPalette(): void {
   const commandItems: PaletteItem[] = [
     {label:"Kenar çubuğunu aç/kapat",group:"Komutlar",hint:"Ctrl+B",run:toggleShellSidebar},
     {label:"Alt paneli aç/kapat",group:"Komutlar",hint:"Ctrl+J",run:()=>utilityDock.select(utilityDock.activePanel()===null?lastDockPanel:null)},
+    {label:"Odak modu (Zen) aç/kapat",group:"Komutlar",hint:"Ctrl+Alt+Z",run:toggleShellZen},
     {label:"Tema: sıradakine geç",group:"Komutlar",run:cycleShellTheme},
     ...SHELL_THEMES.map(([id,name])=>({label:"Tema: "+name,group:"Komutlar",run:()=>setShellTheme(id)})),
   ];
@@ -4693,6 +4706,8 @@ document.addEventListener("keydown", e => {
     if (active === "output" || active === "trace" || active === "pods") { lastDockPanel = active; utilityDock.select(null); }
     else if (active === null) utilityDock.select(lastDockPanel);
   }
+  else if (mod && e.altKey && e.key.toLowerCase() === "z") { e.preventDefault(); toggleShellZen(); }
+  else if (e.key === "Escape" && document.body.classList.contains("zen") && !document.querySelector("dialog[open]")) setShellZen(false);
   else if (mod && !e.altKey && e.key === ",") { e.preventDefault(); show("config"); }
   else if (e.altKey && !mod && /^[1-9]$/.test(e.key) && shellViewOrder[Number(e.key) - 1]) { e.preventDefault(); show(shellViewOrder[Number(e.key) - 1]); }
 });

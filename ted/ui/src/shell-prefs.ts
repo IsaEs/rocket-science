@@ -49,4 +49,51 @@ function initShellPrefs(): void {
   document.getElementById("theme-toggle")?.addEventListener("click", cycleShellTheme);
   document.getElementById("sidebar-toggle")?.addEventListener("click", toggleShellSidebar);
   setShellSidebar(shellStored("ted.sidebar") === "collapsed");
+  initShellSidebarResize();
+  // Animate layout changes only after the first paint, never the initial restore.
+  requestAnimationFrame(() => requestAnimationFrame(() => document.body.classList.add("shell-ready")));
+  document.getElementById("zen-exit")?.addEventListener("click", () => setShellZen(false));
 }
+
+// Sidebar width (drag the right edge, arrows when focused, double click resets).
+const SHELL_SIDEBAR_MIN = 150, SHELL_SIDEBAR_MAX = 360, SHELL_SIDEBAR_DEFAULT = 188;
+function setShellSidebarWidth(width: number, persist: boolean): void {
+  const clamped = Math.round(Math.max(SHELL_SIDEBAR_MIN, Math.min(SHELL_SIDEBAR_MAX, width)));
+  document.body.style.setProperty("--sb-w", clamped + "px");
+  if (persist) shellStore("ted.sidebar.width", String(clamped));
+}
+function initShellSidebarResize(): void {
+  const handle = document.getElementById("sidebar-resize");
+  if (!handle) return;
+  const saved = Number(shellStored("ted.sidebar.width"));
+  if (saved >= SHELL_SIDEBAR_MIN && saved <= SHELL_SIDEBAR_MAX) setShellSidebarWidth(saved, false);
+  const current = () => Math.round(document.getElementById("sidebar")!.getBoundingClientRect().width);
+  let drag: { id: number; x: number; width: number } | null = null;
+  handle.addEventListener("pointerdown", e => {
+    if (e.button !== 0) return;
+    drag = { id: e.pointerId, x: e.clientX, width: current() };
+    handle.setPointerCapture(e.pointerId);
+    document.body.classList.add("sb-resizing");
+  });
+  handle.addEventListener("pointermove", e => { if (drag && drag.id === e.pointerId) setShellSidebarWidth(drag.width + e.clientX - drag.x, false); });
+  const end = (e: PointerEvent) => {
+    if (!drag || drag.id !== e.pointerId) return;
+    drag = null; document.body.classList.remove("sb-resizing");
+    setShellSidebarWidth(current(), true);
+  };
+  handle.addEventListener("pointerup", end);
+  handle.addEventListener("pointercancel", end);
+  handle.addEventListener("dblclick", () => { setShellSidebarWidth(SHELL_SIDEBAR_DEFAULT, true); });
+  handle.addEventListener("keydown", e => {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    e.preventDefault();
+    setShellSidebarWidth(current() + (e.key === "ArrowRight" ? 16 : -16), true);
+  });
+}
+// Focus mode hides the title bar, sidebar, tab strip and status bar; the bottom dock stays put.
+function setShellZen(on: boolean): void {
+  document.body.classList.toggle("zen", on);
+  const exit = document.getElementById("zen-exit");
+  if (exit) exit.hidden = !on;
+}
+function toggleShellZen(): void { setShellZen(!document.body.classList.contains("zen")); }

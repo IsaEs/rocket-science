@@ -30,6 +30,7 @@
       <button type="button" data-view="confluence" class="tab" title="Dokümanlar"><svg class="ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4.5A1.5 1.5 0 0 1 6.5 3H19v15H6.5A1.5 1.5 0 0 0 5 19.5z"/><path d="M5 19.5A1.5 1.5 0 0 0 6.5 21H19v-3M9 7h6"/></svg><span class="lbl">Dokümanlar</span></button>
       <button type="button" data-view="files" class="tab" title="Dosyalar"><svg class="ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h6"/></svg><span class="lbl">Dosyalar</span></button>
     </nav>
+  <div id="sidebar-resize" role="separator" aria-orientation="vertical" aria-label="Kenar çubuğu genişliği" tabindex="0" title="Sürükle (çift tık: sıfırla)"></div>
   </aside>
   <div id="work-area">
     <nav id="workspace-nav" aria-label="Çalışma alanı bölümleri"></nav>
@@ -52,6 +53,7 @@
   <section id="trace-panel" aria-label="TED Trace" hidden></section>
   <section id="pods-panel" aria-label="TED Pod logları" hidden></section>
 </section>
+<button type="button" id="zen-exit" hidden>Odak modundan çık <kbd>Ctrl+Alt+Z</kbd></button>
 <footer id="statusbar" aria-label="Durum çubuğu">
   <span id="sb-conn" class="sb-item" role="status">● Bağlanıyor…</span>
   <button type="button" id="sb-ops" class="sb-item sb-button" title="Output panelini aç">Çalışan işlem yok</button>

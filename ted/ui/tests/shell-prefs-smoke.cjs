@@ -13,6 +13,7 @@ const fs = require("node:fs"), path = require("node:path");
    const files={"/":["index.html","text/html"],"/app.js":["dist/app.js","text/javascript"],"/style.css":["style.css","text/css"]};
    const f=files[url.pathname];if(f)return route.fulfill({contentType:f[1],body:fs.readFileSync(path.join(shell,f[0]))});
    if(url.pathname==="/api/workspace")return route.fulfill({json:{focus:[],focus_sessions:[],sessions:[],session_count:0,warnings:[],deploy:{enabled:false,fresh:false,checked_at:null,items:[]}}});
+   if(url.pathname==="/api/status")return route.fulfill({json:{today:"2026-12-27",backend:"tempo",run_at:"16:50",auto_send:false,notify:false,pending_approvals:3}});
    if(url.pathname==="/api/issues")return route.fulfill({json:{tasks:[]}});
    return route.fulfill({json:{}});
   });
@@ -40,6 +41,22 @@ const fs = require("node:fs"), path = require("node:path");
   assert.equal(await page.locator("#output-panel").isVisible(),false);
   await page.keyboard.press("Control+j");await page.locator("#output-panel").waitFor();
   await page.keyboard.press("Control+j");await page.locator("#output-panel").waitFor({state:"hidden"});
+  // Approvals badge is visual only; the accessible name stays "Onaylar".
+  await page.locator("#sidebar [data-view=approvals] .tab-badge").waitFor();
+  assert.equal(await page.locator("#sidebar [data-view=approvals] .tab-badge").textContent(),"3");
+  assert.ok(await page.getByRole("button",{name:"Onaylar",exact:true}).count()>=1,"badge does not change the accessible name");
+  assert.ok((await page.title()).endsWith("· TED"));
+  // Sidebar drag + keyboard + reset.
+  const box=await page.locator("#sidebar-resize").boundingBox();
+  await page.mouse.move(box.x+3,box.y+200);await page.mouse.down();await page.mouse.move(box.x+103,box.y+200,{steps:5});await page.mouse.up();
+  assert.ok(await width()>=280&&await width()<=300,"drag widened sidebar: "+await width());
+  await page.reload();assert.ok(await width()>=280,"width is remembered: "+await width());
+  await page.locator("#sidebar-resize").dblclick();await page.waitForTimeout(300);assert.equal(await width(),188);
+  await page.locator("#sidebar-resize").focus();await page.keyboard.press("ArrowRight");await page.waitForTimeout(300);assert.equal(await width(),204);
+  // Focus mode.
+  await page.keyboard.press("Control+Alt+z");
+  assert.equal(await page.locator("#sidebar").isVisible(),false);assert.equal(await page.locator("#zen-exit").isVisible(),true);
+  await page.keyboard.press("Escape");assert.equal(await page.locator("#sidebar").isVisible(),true);
   // Quick pick: fuzzy + command mode + keyboard selection.
   await page.keyboard.press("Control+k");
   const q=page.locator("#command-query");

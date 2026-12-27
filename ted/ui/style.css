@@ -950,3 +950,24 @@ html[data-theme="dark"] { --tok-kw: #569cd6; --tok-str: #ce9178; --tok-num: #b5c
 html[data-theme="light"] { --tok-kw: #0000ff; --tok-str: #a31515; --tok-num: #098658; --tok-com: #008000; --tok-fn: #795e26; --tok-type: #267f99; --tok-var: #001080; --tok-op: #3b3b3b; }
 html[data-theme="obsidian"] { --tok-kw: #c4a7ff; --tok-str: #9ed8a2; --tok-num: #f0b072; --tok-com: #7d7f87; --tok-fn: #8ab4f8; --tok-type: #7dd3d8; --tok-var: #e8c5ff; --tok-op: #b8b9c0; }
 :root { --tok-kw: #0000ff; --tok-str: #a31515; --tok-num: #098658; --tok-com: #008000; --tok-fn: #795e26; --tok-type: #267f99; --tok-var: #001080; --tok-op: #3b3b3b; }
+/* Resizable sidebar, badge, focus mode */
+#workspace { grid-template-columns: var(--sb-w, 188px) minmax(0, 1fr); transition: none; }
+body.shell-ready #workspace { transition: grid-template-columns 140ms ease; }
+body.sb-collapsed #workspace { grid-template-columns: 46px minmax(0, 1fr); }
+#sidebar { position: relative; }
+#sidebar-resize { position: absolute; z-index: 3; top: 0; bottom: 0; right: 0; width: 6px; cursor: col-resize; touch-action: none; }
+#sidebar-resize::after { content: ""; position: absolute; right: 0; top: 0; bottom: 0; width: 2px; background: transparent; transition: background-color var(--ease); }
+#sidebar-resize:hover::after, #sidebar-resize:focus-visible::after, body.sb-resizing #sidebar-resize::after { background: var(--accent); }
+body.sb-collapsed #sidebar-resize { display: none; }
+body.sb-resizing { cursor: col-resize; user-select: none; }
+body.sb-resizing #workspace { transition: none; }
+@media (max-width: 650px) { #sidebar-resize { display: none; } }
+#sidebar .tab-badge { margin-left: auto; min-width: 18px; padding: 0 5px; border-radius: 9px; background: var(--accent); color: var(--on-accent); font-size: 11px; font-weight: 700; line-height: 18px; text-align: center; }
+body.sb-collapsed #sidebar .tab-badge { position: absolute; top: 3px; right: 5px; margin: 0; min-width: 16px; line-height: 16px; font-size: 10px; padding: 0 3px; }
+body.zen > header, body.zen #sidebar, body.zen #workspace-nav, body.zen #statusbar { display: none; }
+body.zen #workspace { grid-template-columns: minmax(0, 1fr); }
+body.zen #view { max-width: 1100px; margin: 0 auto; width: 100%; }
+#zen-exit { position: fixed; z-index: 20; top: 8px; right: 12px; opacity: .55; font-size: 12px; box-shadow: 0 2px 10px #0005; }
+#zen-exit:hover, #zen-exit:focus-visible { opacity: 1; }
+#zen-exit[hidden] { display: none; }
+#zen-exit kbd { font-size: 11px; color: var(--muted); }
