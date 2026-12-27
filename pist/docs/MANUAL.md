@@ -73,6 +73,9 @@ Yerel tanı:
   pist errors PROJ-123 --all --warn
   pist show PROJ-123 ERROR_ID
   pist logs PROJ-123 --service shopping --grep Couchbase -n 50
+  Ham log okuyucusu dosyayı sondan okur, son N eşleşmeyi kronolojik sırada
+  maskeler. CLI ve MCP logs aynı sonucu verir; 10.000 satır / toplam 4 MiB
+  çıktı, tek satır 1 MiB sınırı aşılırsa açık hata verir. Daraltıp tekrar deneyin.
   pist errors canli
 
 Etkili (process/dosya/branch değişikliği):

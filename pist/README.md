@@ -35,6 +35,17 @@ veya klavyeyle açıp kapatabilirsin. Arama eşleşen satırları doğrudan gös
 katlanmış blokların içeriği dahil son 3000 görüntülenen (filtreye uyan) satırı panoya alır;
 diskteki log dosyasını değiştirmez.
 
+`pist logs` ve MCP `logs` diskteki son çalıştırmanın son N **eşleşen** satırını
+sondan bloklar halinde arar (dosyayı baştan belleğe almaz). Arama literal ve
+büyük/küçük harfe duyarlıdır; eşleşmeler kronolojik sırada ve maskelenerek döner. Çok
+seyrek veya hiç eşleşme yoksa tüm dosya taranabilir, ancak bellek kullanımı log
+dosyası boyutuyla büyümez. Bir sorgu en fazla 10.000 satır / toplam 4 MiB metin
+(başlık ve satır ayırıcı dahil) ve tek satır en fazla 1 MiB kabul eder; sınır
+aşılırsa eksik sonucu başarılı göstermeden hata verir (arama metni en fazla
+4096 bayt). `--service`, `--grep`
+veya `-n` ile daraltın. Bu iyileştirme diskteki ham logun CLI/MCP okuyucusuna
+aittir; canlı UI tamponu ve `pist errors`/`show` gruplama davranışı değişmedi.
+
 ## Canlı ve feature
 
 - **Canlı, sürüm seçilmemiş:** ana klon diskte nasılsa (commit'lenmemiş değişiklikler ve yerel
