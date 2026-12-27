@@ -246,8 +246,11 @@ Her satırda liveness.state (live/recorded/unknown) ve reason bulunur; live yaln
 başlattığı native sürecin PID + süreç oluşturma jetonu işletim sisteminde şimdi
 doğrulandığında ve sağlayıcı/kayıt/iş/worktree/UUID eşleştiğinde olur.
 Kayıtlı provider/UUID, rol, paket, repo/branch ve cwd, checkpoint, sonraki
-adım, yerel review sonucu ve workflow bağlamı; kaynak ölçümü
-bilinmiyor; canlı durum yukarıdaki kanıtla satır bazında doğrulanır. Kayıtlı dizin worktree doğrulaması değildir; UUID tekilliği
+adım, yerel review sonucu ve workflow bağlamı; `resources` yalnız doğrulanmış
+ve çakışmasız kaydın PID’si için birikimli CPU ms ve anlık resident/working-set
+byte örneği taşır. Ölçülemeyen alan null (bilinmiyor); çocuk süreç, CPU yüzdesi,
+GPU veya token kullanımı değildir. Ayrıntı: AGENT-RESOURCES.md.
+Canlı durum yukarıdaki kanıtla satır bazında doğrulanır. Kayıtlı dizin worktree doğrulaması değildir; UUID tekilliği
 küresel doğrulanmaz. Envanterde hiçbir terminal seçimi, başlatma/devam etme
 veya onay işlemi yok. Mevcut Jira/PR native terminal akışı ve legacy
 history korunur. Her kaynak bağımsız 8192 giriş/1024 kayıt/8 MiB/750 satır
