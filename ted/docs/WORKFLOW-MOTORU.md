@@ -134,10 +134,12 @@ directory = "workflows"
 runner = true        # daemon event/schedule tetikleyicilerini çalıştırır
 start_agent = false  # true: [agent] command bekleyen ajan adımı için başlatılır
 ```
-- `ted workflow run <dosya> --config ted.toml --trigger <ad> --inputs in.json`:
-  agent/enqueue_approval içeren akışlar kayıtlı run olarak çalışır
-  (`<state_dir>/runs/<id>/`), ajan bekleyince durur.
-- `ted workflow resume <run> <dosya> --config ted.toml`: result.json yazıldıktan sonra devam.
+- Yapılandırılmış agent/enqueue_approval akışları için manual trigger tanımlayın ve
+  `ted workflow start --config ted.toml --workflow <id> --trigger <ad> --inputs in.json --yes` kullanın.
+- `ted workflow resume <run> --config ted.toml --yes`: result.json yazıldıktan sonra,
+  aynı yapılandırılmış workflow ve kayıtlı girdilerle devam. Eski dosya temelli
+  çalıştırma yalnız read-only CLI trigger örneklerinde kalır.
+- [Ortak UI/CLI/MCP lifecycle ve eski CLI geçişi](WORKFLOW-LIFECYCLE.md).
 - Onay kuyruğu (UI/CLI/MCP sözleşmesi: [approval-queue-contract.json](approval-queue-contract.json)).
   Daemon: `GET /api/approvals`, `GET /api/approvals/{id}`,
   `POST /api/approvals/{id}/edit|approve|reject`, `GET /api/workflow-runs`.

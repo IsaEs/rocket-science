@@ -26,6 +26,17 @@ kişisel bilgisayarda IPC ölçümü atlanır. `--isolated-windows-ipc` yalnızc
 ayrı bir runner hesabında, mevcut Radar daemon yokken kullanılmalıdır. Var olan
 daemon'ı değiştirmeyin. Script yalnız kendi fixture sürecini durdurur.
 
+Hot-cache koşullarında her warm-up/ölçüm öncesi aynı transport üzerinden
+ayrı bir fresh prime yapılır: prime tam 1 fixture upstream isteği,
+ölçülen cache-hit tam 0 istek yapmalıdır. Prime süresi ölçüme dahil değildir;
+ölçüm dışı aralıklardaki fazladan istekler de toplam assertion ile reddedilir.
+Jira issue cache'in Operational TTL'i 20 saniyedir. Bu ayrım, yavaş CI'da
+uzun bir ölçüm batch'inin meşru TTL expiry'sini cache regresyonu sanmayı
+önler; Radar'ın TTL/depolama davranışı değişmez. Fresh senaryo ayrı kalır.
+30 örnek + 3 warm-up ve JSON metrik şeması aynı. Aşağıdaki eski başlangıç
+tablosu toplu cache-hit yöntemiyle ölçüldü; hot-cache karşılaştırmalarında
+yeni yöntemle tekrar baseline alın.
+
 ## İlk ölçüm: 26 Aralık 2026, main fe65a17
 
 Mac ARM64, macOS 15.8.5; release Radar/TED, sıcak işletim sistemi dosya cache'i,

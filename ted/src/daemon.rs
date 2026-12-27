@@ -71,6 +71,7 @@ pub struct App {
     jenkins_store: jenkins::Store,
     /// Serializes Jenkins checks so events are never reported twice.
     jenkins_lock: Mutex<()>,
+    workflow_wake: tokio::sync::Notify,
     /// Signalled after a self-update replaced ted.exe; the server stops and restarts.
     restart: tokio::sync::Notify,
     /// Ordinary config saves restart only the owned HTTP service, not native PTYs.
@@ -399,6 +400,7 @@ async fn run_inner(
         port,
         worklog_lock: Mutex::new(()),
         scheduler: Mutex::new(SchedulerState::default()),
+        workflow_wake: tokio::sync::Notify::new(),
         restart: tokio::sync::Notify::new(),
         reload: tokio::sync::Notify::new(),
         pending_config,
@@ -703,6 +705,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/approvals/{id}/reject", post(approval_reject))
         .route("/approvals/{id}/edit", post(approval_edit))
         .route("/workflow-runs", get(workflow_runs))
+        .route("/workflow-runs/{id}", get(workflow_status))
+        .route("/workflow-runs/{id}/resume", post(workflow_resume))
+        .route("/workflow-runs/{id}/abandon", post(workflow_abandon))
         .route("/workflow/trigger", post(workflow_trigger))
         .route("/workflow/triggers", get(workflow_triggers))
         .route("/pr-gate", get(gate_state))
@@ -2261,7 +2266,7 @@ async fn workflow_loop(app: Arc<App>) {
     let mut interval = tokio::time::interval(TICK);
     let mut last_errors: Vec<String> = Vec::new();
     loop {
-        interval.tick().await;
+        tokio::select! { _ = interval.tick() => {}, _ = app.workflow_wake.notified() => {} }
         let runner = crate::workflow_runner::Runner {
             config: &app.config,
             state_dir: &app.state_dir,
@@ -2340,28 +2345,18 @@ async fn approval_edit(
     }
 }
 
-/// Workflows with a `manual` trigger, for the UI's start buttons.
+/// Workflows with a manual trigger, using the same configured catalog as CLI/MCP.
 async fn workflow_triggers(State(app): State<Arc<App>>) -> Response {
-    let d = &app.config.workflows.directory;
-    let dir = if d.is_absolute() {
-        d.clone()
-    } else {
-        app.radar_cwd.join(d)
-    };
-    let (workflows, errors) = crate::workflow_runner::load_all(&dir);
-    let list: Vec<_> = workflows
-        .iter()
-        .flat_map(|(_, w)| {
-            w.triggers.iter().filter_map(move |t| match t {
-                crate::workflow::Trigger::Manual { name } => {
-                    Some(json!({ "workflow": w.id, "trigger": name }))
-                }
-                _ => None,
-            })
-        })
-        .collect();
-    Json(json!({ "runner": app.config.workflows.runner, "triggers": list, "errors": errors }))
-        .into_response()
+    Json(workflow_runner(&app).manual_triggers()).into_response()
+}
+
+fn workflow_runner(app: &App) -> crate::workflow_runner::Runner<'_> {
+    crate::workflow_runner::Runner {
+        config: &app.config,
+        state_dir: &app.state_dir,
+        radar_cwd: &app.radar_cwd,
+        launcher: Some(&app.launcher),
+    }
 }
 
 async fn approval_reject(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
@@ -2374,7 +2369,7 @@ async fn approval_reject(State(app): State<Arc<App>>, UrlPath(id): UrlPath<Strin
 #[derive(Deserialize)]
 struct TriggerBody {
     trigger: String,
-    /// The workflow the person picked; without it every workflow with this trigger runs.
+    /// The selected manual workflow. Without it only configured event subscriptions run.
     #[serde(default)]
     workflow: Option<String>,
     #[serde(default)]
@@ -2392,17 +2387,24 @@ async fn workflow_trigger(State(app): State<Arc<App>>, Json(body): Json<TriggerB
     } else {
         body.inputs
     };
-    let runner = crate::workflow_runner::Runner {
-        config: &app.config,
-        state_dir: &app.state_dir,
-        radar_cwd: &app.radar_cwd,
-        launcher: Some(&app.launcher),
-    };
+    let runner = workflow_runner(&app);
     let operation = app.output.start(
         crate::output::Channel::Workflow,
         "Workflow yerel tetik",
         None,
     );
+    if body.workflow.is_none() {
+        let result = runner.enqueue_event(&body.trigger, &inputs).await;
+        operation.result(&result);
+        return match result {
+            Ok(Some(queued)) => {
+                app.workflow_wake.notify_one();
+                (StatusCode::ACCEPTED, Json(queued)).into_response()
+            }
+            Ok(None) => error(StatusCode::NOT_FOUND, "No workflow listens to that event"),
+            Err(err) => failure(err),
+        };
+    }
     let result = runner
         .fire_observed(
             &body.trigger,
@@ -2422,8 +2424,64 @@ async fn workflow_trigger(State(app): State<Arc<App>>, Json(body): Json<TriggerB
 }
 
 async fn workflow_runs(State(app): State<Arc<App>>) -> Response {
-    match crate::workflow_run::RunStore::new(&app.state_dir).list() {
-        Ok(runs) => Json(json!({ "runs": runs })).into_response(),
+    match workflow_runner(&app).runs() {
+        Ok(runs) => Json(json!({"runs":runs})).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+async fn workflow_status(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+    match workflow_runner(&app).status(&id) {
+        Ok(run) => Json(run).into_response(),
+        Err(err) => error(StatusCode::NOT_FOUND, &format!("{err:#}")),
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfirmResume {
+    confirmed: bool,
+}
+
+async fn workflow_resume(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<ConfirmResume>,
+) -> Response {
+    if !body.confirmed {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Explicit workflow resume approval required",
+        );
+    }
+    if !app.config.workflows.runner {
+        return error(StatusCode::CONFLICT, "workflows.runner is off in ted.toml");
+    }
+    let operation = app
+        .output
+        .start(crate::output::Channel::Workflow, "Workflow resume", None);
+    let result = workflow_runner(&app)
+        .resume_observed(&id, None, Some(&app.output))
+        .await;
+    operation.result(&result);
+    match result {
+        Ok(run) => Json(run).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+async fn workflow_abandon(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<ConfirmResume>,
+) -> Response {
+    if !body.confirmed {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Explicit pre-action abandon approval required; stop/reconcile the agent first",
+        );
+    }
+    match workflow_runner(&app).abandon(&id) {
+        Ok(run) => Json(run).into_response(),
         Err(err) => failure(err),
     }
 }

@@ -260,20 +260,23 @@ pub(super) async fn search_text(
     let started = Instant::now();
     let Ok(listed) = tokio::time::timeout(limits.budget, inventory(tree)).await else {
         // Inventory (Git) did not finish inside the budget: nothing was searched.
-        return Ok(render(
-            Scan {
-                tree: tree.tree.clone(),
-                hits: Vec::new(),
-                partial: vec!["time"],
-                stale: (0, 0),
-                unverified: (0, 0),
-                skipped: Skipped::default(),
-                scanned: (0, 0),
-                revalidated: (0, 0),
-                inventory_truncated: false,
-            },
-            limit,
-        ));
+        return fit(
+            render(
+                Scan {
+                    tree: tree.tree.clone(),
+                    hits: Vec::new(),
+                    partial: vec!["time"],
+                    stale: (0, 0),
+                    unverified: (0, 0),
+                    skipped: Skipped::default(),
+                    scanned: (0, 0),
+                    revalidated: (0, 0),
+                    inventory_truncated: false,
+                },
+                limit,
+            ),
+            limits.max_output,
+        );
     };
     let (inventory, ignored) = listed?;
     let dir = tree.dir.try_clone()?;

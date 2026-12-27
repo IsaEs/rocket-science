@@ -8,6 +8,8 @@ on:
     paths:
       - ".github/workflows/performance.yml"
       - ".github/scripts/performance-baseline.py"
+      - ".github/scripts/performance_cache.py"
+      - ".github/scripts/test_performance_cache.py"
       - "ted/ui/tests/performance-baseline.cjs"
       - "ted/ui/tests/package.json"
       - "ted/tests/project_search_perf.rs"
@@ -44,6 +46,8 @@ jobs:
       - run: git diff --exit-code ted/ui/dist ted/desktop-assets/vendor
       - run: npm ci --prefix ted/ui/tests
       - run: npm exec --prefix ted/ui/tests -- playwright install chromium
+      - name: Verify hot-cache fixture invariants
+        run: python -m unittest discover -s .github/scripts -p test_performance_cache.py
       - run: cargo build --release --locked --manifest-path radar/Cargo.toml
       - run: cargo build --release --locked --manifest-path ted/Cargo.toml
       - name: Run browser and binary baselines serially (isolated runner)

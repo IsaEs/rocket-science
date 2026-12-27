@@ -14,7 +14,7 @@ use crate::{
     workflow_agent::Findings,
     workflow_run::{RunStatus, RunStore},
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -400,6 +400,42 @@ impl Store {
         Ok(all)
     }
 
+    /// Fail closed on any linked approval or unreadable approval record.
+    /// Hold the same claim as enqueue/approve/edit while the caller marks
+    /// a pre-action workflow abandoned. No external write is performed.
+    pub(crate) fn without_linked_approval<T>(
+        &self,
+        run_id: &str,
+        action: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let _claim = self.try_claim()?.context("Approval queue busy; retry")?;
+        let entries = match fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return action(),
+            Err(e) => return Err(e.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            if entry.path().extension().is_some_and(|ext| ext == "json") {
+                ensure!(entry.file_type()?.is_file(), "Invalid approval record");
+                let id = entry
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("Unreadable approval identity"))?;
+                let id = id
+                    .strip_suffix(".json")
+                    .context("Invalid approval identity")?;
+                let a = self.load(id)?;
+                ensure!(a.id == id, "Approval identity mismatch");
+                ensure!(
+                    a.run_id != run_id,
+                    "Run has a linked approval; reconcile manually, do not replay"
+                );
+            }
+        }
+        action()
+    }
+
     /// Stores the agent's findings as PR drafts and queues one approval for them.
     #[allow(clippy::too_many_arguments)]
     pub async fn enqueue_pr_review(
@@ -552,6 +588,7 @@ impl Store {
         if text.trim().is_empty() {
             bail!("Jira comment text is empty");
         }
+        let _claim = self.claim()?;
         let now = chrono::Local::now().to_rfc3339();
         let mut a = Approval {
             id: format!(
