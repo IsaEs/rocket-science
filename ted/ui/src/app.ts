@@ -4392,13 +4392,25 @@ async function renderJenkins(): Promise<void> {
 
 type DaySession={key:string;id:string;agent:string;external_id:string;last_seen_at:string;ended_at:string|null;checkpoint?:string;next_action?:string;repo?:string;branch?:string;analysis_stage?:"analysis"|"development"};
 type DayState={focus:string[];focus_sessions:DaySession[];sessions:DaySession[];session_count:number;warnings:string[];deploy:{enabled:boolean;fresh:boolean;checked_at:number|null;items:{env:string;key:string;service:string;phase:string;detail?:string|null}[]}};
+function daySignal(title: string, badge: HTMLElement, action: HTMLElement | null, detail?: string | null, subtitle?: string): HTMLElement {
+  return h("article",{class:"day-signal"},
+    h("div",{class:"day-signal-head"},
+      h("div",{class:"day-signal-title"},h("strong",{textContent:title}),subtitle?h("span",{class:"muted small",textContent:subtitle}):null),
+      h("div",{class:"day-signal-actions"},badge,action)),
+    detail?h("p",{class:"small day-signal-detail",textContent:detail}):null);
+}
+function dayDeployBadge(phase: string): HTMLElement {
+  // Share the Deploy screen vocabulary, including its fail-closed unknown label.
+  const [label,kind]=Object.prototype.hasOwnProperty.call(PHASES,phase)?PHASES[phase as DeployPhase]:PHASES.unknown;
+  return pill(label,kind);
+}
 async function renderDay():Promise<void>{
   if(activeScreen!=='today')return;
   const target=view;
   const day=h("div",{class:"daydesk"});
   const focus=h("section",{class:"day-card"});
   const sessions=h("section",{class:"day-card"});
-  const signals=h("section",{class:"day-card"});
+  const signals=h("section",{class:"day-card",ariaLabel:"Bekleyen kararlar"});
   const msg=h("p",{class:"muted small",role:"status"});
   const refresh=h("button",{type:"button",textContent:"Yerel durumu yenile"});
   day.append(h("div",{class:"day-hero"},h("div",{},h("p",{class:"muted small",textContent:new Date().toLocaleDateString("tr-TR",{weekday:"long",day:"numeric",month:"long",year:"numeric"})}),h("h1",{textContent:"Günüm"}),h("p",{class:"muted",textContent:"Üç odak işi. Bekleyen kararlar. Kaldığın yerden devam."})),refresh),
@@ -4417,7 +4429,7 @@ async function renderDay():Promise<void>{
       if(!document.contains(day))return;
       // Keep sources with required actions or unavailable evidence, not clear Jira task rows.
       const rows=r.decision_rows.filter(x=>x.state!=="clear"&&(x.source!=="Jira"||x.state==="unavailable"||x.state==="stale"));
-      result.replaceChildren(...rows.slice(0,8).map(x=>h("div",{class:"day-signal"},h("strong",{textContent:x.title}),pill(x.state==="action"?"Takip et":"Veri doğrulanmadı",x.state==="action"?"indeterminate":""),h("p",{class:"small",textContent:x.blocker}),h("p",{class:"muted small",textContent:x.source+" · "+x.next_action}),x.url&&/^https?:\/\//i.test(x.url)?h("a",{href:x.url,target:"_blank",rel:"noopener noreferrer",textContent:"Kaynağı aç"}):null)));
+      result.replaceChildren(...rows.slice(0,8).map(x=>daySignal(x.title,pill(x.state==="action"?"Takip et":"Veri doğrulanmadı",x.state==="action"?"indeterminate":""),x.url&&/^https?:\/\//i.test(x.url)?h("a",{href:x.url,target:"_blank",rel:"noopener noreferrer",class:"day-signal-action",textContent:"Kaynağı aç"}):null,x.blocker,x.source+" · "+x.next_action)));
       signalMsg.textContent=rows.length?rows.length+" sinyal · "+new Date().toLocaleTimeString("tr-TR"):"Kaynakların döndürdüğü acil sinyal yok.";
     }catch(e){signalMsg.textContent=String(e);}finally{fetchSignals.disabled=false;}
   });
@@ -4450,9 +4462,12 @@ async function renderDay():Promise<void>{
       const dep=data.deploy;
       signals.replaceChildren(h("div",{class:"day-title"},h("h2",{textContent:"Bekleyen kararlar"}),pill("Manuel","indeterminate")),
        h("h3",{textContent:"Deploy önbelleği"}),
-       h("p",{class:"muted small",textContent:!dep.enabled?"Deploy izleme kapalı.":!dep.fresh?"Güncel deploy kanıtı yok; Servisler'den doğrula.":"Son kontrol: "+new Date((dep.checked_at||0)*1000).toLocaleTimeString("tr-TR")}),
-       ...(dep.fresh?dep.items.map(r=>h("div",{class:"day-signal"},h("strong",{textContent:r.env+" · "+r.service}),pill(r.phase,"indeterminate"),r.detail?h("p",{class:"small",textContent:r.detail}):null,open(r.key))):[]),
-       ...(dep.fresh&&!dep.items.length?[h("p",{class:"muted small",textContent:"Son önbellekte aksiyon gerektiren deploy yok."})]:[]),
+       h("p",{class:"muted small day-signal-meta",textContent:!dep.enabled?"Deploy izleme kapalı.":!dep.fresh?"Güncel deploy kanıtı yok; Servisler'den doğrula.":dep.checked_at&&Number.isFinite(dep.checked_at)?"Son kontrol: "+new Date(dep.checked_at*1000).toLocaleString("tr-TR",{dateStyle:"short",timeStyle:"medium"}):"Son kontrol zamanı bilinmiyor."}),
+       ...(dep.enabled&&dep.fresh?dep.items.map(r=>{
+         const action=open(r.key);action.classList.add("day-signal-action");action.setAttribute("aria-label","İşi aç: "+r.key);
+         return daySignal(r.env+" · "+r.service,dayDeployBadge(r.phase),action,r.detail,r.key);
+       }):[]),
+       ...(dep.enabled&&dep.fresh&&!dep.items.length?[h("p",{class:"muted small",textContent:"Son önbellekte aksiyon gerektiren deploy yok."})]:[]),
        h("h3",{textContent:"Review / Build"}), fetchSignals,signalMsg,result);
       msg.textContent=data.warnings.join(" · ");
     }catch(e){showError(msg,e);}finally{refreshing=false;refresh.disabled=false;}
