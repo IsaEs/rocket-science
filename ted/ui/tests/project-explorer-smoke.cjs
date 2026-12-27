@@ -317,12 +317,21 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   // Symbol search: same tab, separate mode, own API action; never shows source text.
   await page.getByRole("button",{name:"Sembol",exact:true}).click();
   const sbox=page.getByLabel("Projede sembol ara");
+  // Mode changes retain the previous query and schedule an immediate search.
+  // Observe that valid request/result before exercising invalid input; otherwise
+  // the carried-over "badhit" can race the next fill on a busy browser.
+  assert.equal(await sbox.inputValue(),"badhit","switching mode preserves the query");
+  await page.getByText("2 sembol",{exact:true}).waitFor();
+  assert.deepEqual(symbolCalls,[{query:"badhit",kind:undefined}]);
   await sbox.fill("two words");
-  await page.getByText(/boşluk veya kontrol karakteri içeremez/).waitFor();await page.waitForTimeout(450);
-  assert.deepEqual(symbolCalls,[],"invalid symbol name is never sent");
+  await page.getByText(/boşluk veya kontrol karakteri içeremez/).waitFor();
+  await sbox.press("Enter"); // Explicit submission must also reject invalid input.
+  await page.getByText(/boşluk veya kontrol karakteri içeremez/).waitFor();
+  await page.waitForTimeout(450); // Beyond the 300ms input debounce.
+  assert.deepEqual(symbolCalls,[{query:"badhit",kind:undefined}],"invalid symbol name is never sent");
   await sbox.fill("Demo");
   await page.getByText("2 sembol",{exact:true}).waitFor();
-  assert.deepEqual(symbolCalls,[{query:"Demo",kind:undefined}]);
+  assert.deepEqual(symbolCalls,[{query:"badhit",kind:undefined},{query:"Demo",kind:undefined}]);
   assert.ok(await page.getByText("Tam",{exact:true}).isVisible());
   const symbols=page.getByRole("region",{name:"Kod arama sonuçları"});
   assert.ok((await symbols.innerText()).includes("Demo.validate"),"container shown");
