@@ -10,6 +10,8 @@ on:
       - ".github/scripts/performance-baseline.py"
       - "ted/ui/tests/performance-baseline.cjs"
       - "ted/ui/tests/package.json"
+      - "ted/tests/project_search_perf.rs"
+      - "ted/src/project_workspace/search.rs"
 
 concurrency:
   group: performance-${{ github.event_name }}-${{ github.ref }}
@@ -51,6 +53,13 @@ jobs:
           node ted/ui/tests/performance-baseline.cjs > perf-results/ui.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python .github/scripts/performance-baseline.py --radar radar/target/release/radar.exe --ted ted/target/release/ted.exe --isolated-windows-ipc > perf-results/binaries.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: project search-text synthetic corpus (report-only, no gate)
+        shell: pwsh
+        env:
+          TED_SEARCH_PERF_OUT: ${{ github.workspace }}/perf-results/search-text.json
+        run: |
+          cargo test --release --locked --manifest-path ted/Cargo.toml --test project_search_perf -- --ignored --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:

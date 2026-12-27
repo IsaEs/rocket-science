@@ -28,6 +28,17 @@ pub enum ProjectCommand {
         #[arg(long)]
         path: String,
     },
+    /// Literal text search (case-sensitive, one line, at most 256 bytes) in the
+    /// Java/Rust/TypeScript files of a verified worktree; read-only, no index.
+    SearchText {
+        #[arg(long)]
+        tree: String,
+        #[arg(long)]
+        query: String,
+        /// Result limit, 1-200 (default 50).
+        #[arg(long)]
+        limit: Option<usize>,
+    },
     /// List exact configured live references matching the worktree repository.
     Baselines {
         #[arg(long)]
@@ -106,6 +117,7 @@ impl ProjectCommand {
             Self::Inspect { tree } => Action::Inspect { tree },
             Self::Read { tree, path } => Action::Read { tree, path },
             Self::Diff { tree, path } => Action::Diff { tree, path },
+            Self::SearchText { tree, query, limit } => Action::SearchText { tree, query, limit },
             Self::Baselines { tree } => Action::Baselines { tree },
             Self::History { tree, baseline } => Action::History { tree, baseline },
             Self::HistoryCommit {
