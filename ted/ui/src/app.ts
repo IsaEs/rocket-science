@@ -700,7 +700,7 @@ function copilotHandoffForm(key:string,s:AgentSession,reload:()=>void):HTMLEleme
     }
     const summary=h("textarea",{rows:9,maxLength:20000,ariaLabel:"Claude aktarım metni"});summary.value=draft.suggested_context;
     const reviewed=h("input",{type:"checkbox"});
-    const snap=draft.snapshot,snapshotHash=snap.hash;
+    const snap=draft.snapshot||{hash:null,unknown_reason:"yok",worktree_head:null,dirty_files:0,owner_generation:0,source:{ownership:{control:"uncontrolled",handoff_basis:"no_evidence"}}},snapshotHash=snap.hash;
     const live=snap.source.ownership.handoff_basis==="live_owner";
     const save=h("button",{type:"button",class:"primary",textContent:"Yeni Claude kaydı oluştur",disabled:true});
     const check=()=>{save.disabled=!snapshotHash||live||!reviewed.checked||!summary.value.trim()||new TextEncoder().encode(summary.value).length>20000;};
