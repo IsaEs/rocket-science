@@ -118,7 +118,36 @@ async fn search_text_is_identical_over_http_cli_and_mcp() {
     git(&repo, &["config", "user.name", "Fixture"]);
     git(&repo, &["config", "user.email", "fixture@example.invalid"]);
     git(&repo, &["config", "core.autocrlf", "false"]);
-    std::fs::write(repo.join("Demo.java"), "class Demo {\n  int needle;\n}\n").unwrap();
+    std::fs::write(
+        repo.join("Demo.java"),
+        "class Demo {\n  int needle;\n  void findDemo() {}\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("Service.ts"),
+        "class Service { \"pay-now\"() {} [Symbol.iterator]() {} }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("Order.java"),
+        "record Order(int id) { Order { if (id < 0) throw new IllegalStateException(); } }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("Cafe.java"),
+        "class Cafe\u{301} { void pay() {} }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("Dynamic.ts"),
+        "class Test {\n  [lookup(\"SYNTHETIC_PRIVATE_LITERAL_A\")]() { return 1 }\n}\nconst {hidden = \"SYNTHETIC_PRIVATE_LITERAL_C\"} = () => 1;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("Trivia.ts"),
+        "class Service {\n  [Symbol /* SYNTHETIC_PRIVATE_COMMENT */ .iterator]() {}\n}\n",
+    )
+    .unwrap();
     std::fs::write(repo.join("lib.rs"), "fn needle() {}\n").unwrap();
     std::fs::write(repo.join(".env"), "needle=1\n").unwrap();
     git(&repo, &["add", "."]);
@@ -326,6 +355,186 @@ async fn search_text_is_identical_over_http_cli_and_mcp() {
         !http(port, token, &origin, "/api/project", Some(json!({"key":"DEMO-12","action":"search_text","tree":id,"query":"needle","path":"/etc"})))
             .await
             .starts_with("HTTP/1.1 200")
+    );
+    // SearchSymbols: same data over HTTP, CLI and MCP; dirty file flagged.
+    let sym_http = parse(
+        http(
+            port,
+            token,
+            &origin,
+            "/api/project",
+            Some(json!({"key":"DEMO-12","action":"search_symbols","tree":id,"query":"demo","kind":"class","limit":10})),
+        )
+        .await,
+    );
+    let names: Vec<_> = sym_http["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            (
+                m["name"].as_str().unwrap(),
+                m["kind"].as_str().unwrap(),
+                m["dirty"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(names, [("Demo", "class", json!(false))]);
+    let sym_cli = cli(
+        &cfg_path,
+        tmp.path(),
+        "DEMO-12",
+        &[
+            "search-symbols",
+            "--tree",
+            id,
+            "--query",
+            "demo",
+            "--kind",
+            "class",
+            "--limit",
+            "10",
+        ],
+    )
+    .unwrap();
+    let sym_mcp = mcp(
+        &cfg_path,
+        tmp.path(),
+        "ted_project_search_symbols",
+        json!({"key":"DEMO-12","tree":id,"query":"demo","kind":"class","limit":10}),
+    )
+    .unwrap();
+    assert_eq!(sym_http, sym_cli);
+    assert_eq!(sym_http, sym_mcp);
+    // Unusual-but-valid declaration shapes agree over all three entry points.
+    for (query, kind, expect_name, expect_container) in [
+        ("iterator", "method", "[Symbol.iterator]", json!("Service")),
+        ("pay-now", "method", "pay-now", json!("Service")),
+        ("Order", "constructor", "Order", json!("Order")),
+        ("pay", "method", "pay", json!("Cafe\u{301}")),
+    ] {
+        let over_http = parse(
+            http(
+                port,
+                token,
+                &origin,
+                "/api/project",
+                Some(json!({"key":"DEMO-12","action":"search_symbols","tree":id,"query":query,"kind":kind})),
+            )
+            .await,
+        );
+        let over_cli = cli(
+            &cfg_path,
+            tmp.path(),
+            "DEMO-12",
+            &[
+                "search-symbols",
+                "--tree",
+                id,
+                "--query",
+                query,
+                "--kind",
+                kind,
+            ],
+        )
+        .unwrap();
+        let over_mcp = mcp(
+            &cfg_path,
+            tmp.path(),
+            "ted_project_search_symbols",
+            json!({"key":"DEMO-12","tree":id,"query":query,"kind":kind}),
+        )
+        .unwrap();
+        assert_eq!(over_http, over_cli);
+        assert_eq!(over_http, over_mcp);
+        let hit = &over_http["matches"][0];
+        assert_eq!(hit["name"], expect_name, "{query}");
+        assert_eq!(hit["container"], expect_container, "{query}");
+    }
+    // Dynamic names: no source fragment on any entry point, explicitly unresolved.
+    for query in ["lookup", "hidden", "iterator", "SYNTHETIC_PRIVATE_COMMENT"] {
+        let over_http = http(
+            port,
+            token,
+            &origin,
+            "/api/project",
+            Some(json!({"key":"DEMO-12","action":"search_symbols","tree":id,"query":query})),
+        )
+        .await;
+        let over_cli = cli(
+            &cfg_path,
+            tmp.path(),
+            "DEMO-12",
+            &["search-symbols", "--tree", id, "--query", query],
+        )
+        .unwrap();
+        let over_mcp = mcp(
+            &cfg_path,
+            tmp.path(),
+            "ted_project_search_symbols",
+            json!({"key":"DEMO-12","tree":id,"query":query}),
+        )
+        .unwrap();
+        for body in [over_http, over_cli.to_string(), over_mcp.to_string()] {
+            assert!(
+                !body.contains("SYNTHETIC_PRIVATE_LITERAL")
+                    && !body.contains("SYNTHETIC_PRIVATE_COMMENT"),
+                "{query}"
+            );
+        }
+        match query {
+            "lookup" | "hidden" => {
+                assert_eq!(over_cli["complete"], false);
+                assert!(over_cli["skipped"]["unresolved"].as_u64().unwrap() >= 1);
+                assert!(over_cli["matches"].as_array().unwrap().is_empty());
+            }
+            // Comment text is no symbol; the computed name is rebuilt canonically.
+            "iterator" => {
+                for m in over_cli["matches"].as_array().unwrap() {
+                    assert_eq!(m["name"], "[Symbol.iterator]");
+                }
+            }
+            _ => assert!(over_cli["matches"].as_array().unwrap().is_empty()),
+        }
+    }
+    let dirty = parse(
+        http(
+            port,
+            token,
+            &origin,
+            "/api/project",
+            Some(json!({"key":"DEMO-12","action":"search_symbols","tree":id,"query":"needle"})),
+        )
+        .await,
+    );
+    assert!(
+        dirty["matches"].as_array().unwrap().is_empty(),
+        "a const is not a function symbol"
+    );
+    assert_eq!(dirty["snapshot"]["dirty_known"], true);
+    assert_eq!(
+        dirty["unsupported_language_files"], 1,
+        "lib.rs is counted, not hidden"
+    );
+    for bad in [
+        json!({"key":"DEMO-12","action":"search_symbols","tree":id,"query":"two words"}),
+        json!({"key":"DEMO-12","action":"search_symbols","tree":id,"query":"x","kind":"struct"}),
+        json!({"key":"DEMO-12","action":"search_symbols","tree":id,"query":"x","path":"/etc"}),
+    ] {
+        assert!(
+            !http(port, token, &origin, "/api/project", Some(bad))
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+    }
+    assert!(
+        mcp(
+            &cfg_path,
+            tmp.path(),
+            "ted_project_search_symbols",
+            json!({"key":"DEMO-12","tree":id,"query":"x","path":"/etc"})
+        )
+        .is_err()
     );
     stop_tx.send(()).ok();
     let _ = tokio::time::timeout(Duration::from_secs(10), daemon).await;

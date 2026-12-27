@@ -162,3 +162,16 @@ Ayrıntı ve sınırlar: `docs/SEARCH-TEXT.md`.
 doğrulama öncesidir; yeni sayılar CI artefaktındadır). Windows sayıları CI'daki
 **Performance baseline** workflow'unun `search-text.json` artefaktındadır;
 Defender'lı gerçek makinede ayrıca ölçülmelidir.
+
+## `project search-symbols` (report-only)
+
+Aynı sentetik corpus (500 / 2000 / 20000 Java dosyası; her dosyada bir sınıf ve
+bir metot), aynı ölçüm düzeni. Kapı yoktur. Çalıştırma:
+
+```powershell
+cargo test --release --manifest-path ted/Cargo.toml --test project_search_perf report_search_symbols_timings -- --ignored --nocapture --test-threads=1
+# TED_SYMBOL_PERF_OUT=sonuc.json ile JSON da yazılır
+```
+
+Linux bulut ölçümü ve yorum: `docs/SEARCH-SYMBOLS.md`. Windows sayıları CI
+artefaktı `search-symbols.json` içindedir.
