@@ -92,6 +92,34 @@ pub enum ProjectCommand {
         #[arg(long)]
         path: String,
     },
+    /// Syntax-symbol comparison of immutable live→HEAD blobs (Java/TypeScript only).
+    StructuralDiff {
+        #[arg(long)]
+        tree: String,
+        #[arg(long)]
+        baseline: String,
+        #[arg(long)]
+        base_sha: String,
+        #[arg(long)]
+        head_sha: String,
+        #[arg(long)]
+        path: String,
+    },
+    /// Syntax-symbol comparison of an exact verified commit; no working-tree edits.
+    StructuralCommitDiff {
+        #[arg(long)]
+        tree: String,
+        #[arg(long)]
+        baseline: String,
+        #[arg(long)]
+        base_sha: String,
+        #[arg(long)]
+        head_sha: String,
+        #[arg(long)]
+        commit: String,
+        #[arg(long)]
+        path: String,
+    },
     /// Save approved replacement text into one exact worktree file; no Git writes.
     Save {
         #[arg(long)]
@@ -154,6 +182,34 @@ impl ProjectCommand {
                 commit,
                 path,
             } => Action::CommitDiff {
+                tree,
+                baseline,
+                base_sha,
+                head_sha,
+                commit,
+                path,
+            },
+            Self::StructuralDiff {
+                tree,
+                baseline,
+                base_sha,
+                head_sha,
+                path,
+            } => Action::StructuralDiff {
+                tree,
+                baseline,
+                base_sha,
+                head_sha,
+                path,
+            },
+            Self::StructuralCommitDiff {
+                tree,
+                baseline,
+                base_sha,
+                head_sha,
+                commit,
+                path,
+            } => Action::StructuralCommitDiff {
                 tree,
                 baseline,
                 base_sha,

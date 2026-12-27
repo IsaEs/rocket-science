@@ -14,7 +14,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   const filePath="src/Demo.java",searchCalls=[];let readDelay=0;
   const baseSha="0".repeat(40),commitSha=repo.head;
   const baselines=[{key:"booking",reference:"refs/tags/live-1"},{key:"booking-test",reference:"refs/tags/test-1"}];
-  const committed=[{path:"src/Committed.java",status:"M",old_path:null}];
+  const committed=[{path:"src/Committed.java",status:"A",old_path:null}];
   const read=()=>({path:filePath,text,revision:rev,size:text.length,line_ending:"crlf",editable:true,branch:repo.branch,head:repo.head});
   await page.route("**/*",async r=>{
    const u=new URL(r.request().url());if(u.hostname!=="ted.test")return r.abort();
@@ -42,12 +42,19 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
       assert.ok(baselines.some(b=>b.key===req.baseline));
       return send({baseline:baselines.find(b=>b.key===req.baseline),base_sha:baseSha,head_sha:repo.head,changes:committed,commits:[{sha:commitSha,author:"Fixture",date:"2026-12-25T12:00:00Z",subject:"Committed change"}],truncated:false,ancestor:true});
     }
+    if(["structural_diff","structural_commit_diff"].includes(req.action)){
+      assert.equal(req.baseline,"booking-test");assert.equal(req.base_sha,baseSha);assert.equal(req.head_sha,repo.head);assert.equal(req.path,committed[0].path);
+      if(req.action==="structural_commit_diff")assert.equal(req.commit,commitSha);
+      const at={id:"abc1234567",kind:"method_declaration",name:"Fixture.pay",line:3,end_line:5,arity:1,path:req.path};
+      const evidence={tree:req.tree,path:req.path,base_sha:baseSha,head_sha:repo.head,from_sha:baseSha,to_sha:commitSha,uncommitted_excluded:true,source_presence:{before:false,after:true},language:"java"};
+      return send(req.action==="structural_commit_diff"?{...evidence,status:"unknown",reason:"parse_error",side:"after",line:4,changes:[]}:{...evidence,status:"compared",changes:[{kind:"added",before:null,after:{...at,revision:commitSha}}],unclassified_syntax_changes:true});
+    }
     if(["history_diff","history_commit","commit_diff"].includes(req.action)){
       assert.equal(req.baseline,"booking-test");assert.equal(req.base_sha,baseSha);assert.equal(req.head_sha,repo.head);
       if(req.action!=="history_diff")assert.equal(req.commit,commitSha);
       if(req.action==="history_commit")return send({commit:commitSha,parent:baseSha,changes:committed});
       assert.equal(req.path,committed[0].path);
-      return send({path:req.path,text:"+committed value\n-old value\n",kind:"committed"});
+      return send({path:req.path,text:"+committed value\n",kind:"committed"});
     }
     if(req.action==="diff")return send({path:req.path,text:"+class Demo {}\n-old\n",kind:"tracked"});
     if(req.action==="search_text"){
@@ -126,10 +133,26 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   await page.getByRole("button",{name:"Canlı farkı aç: src/Committed.java",exact:true}).click();
   await page.getByText("00000000 → 11111111",{exact:true}).waitFor();
   assert.ok((await page.locator(".project-diff").innerText()).includes("+committed value"));
+  assert.equal(calls.filter(c=>c.action==="structural_diff").length,0,"structural parsing is optional");
+  await button("Yapısal fark").click();
+  await page.getByText("Fixture.pay",{exact:true}).waitFor();
+  await page.getByText("Önce (00000000): Bu revizyonda dosya yok.",{exact:true}).waitFor();
+  await page.getByText(/Alanlar, başlangıç blokları/).waitFor();
+  await page.getByText(/Semboller dışında sözdizimi/).waitFor();
+  await page.getByText(/çalışma ağacındaki kaydedilmiş\/kaydedilmemiş düzenlemeler dahil değil/).waitFor();
+  assert.ok((await page.getByLabel("Yapısal fark sonucu").innerText()).includes("L3–5"));
+  await button("Git diff").click();
+  assert.ok((await page.locator(".project-diff").innerText()).includes("+committed value"));
   await button("Commitler (1)").click();
   await page.getByRole("button",{name:"Commit aç: 11111111",exact:true}).click();
   await page.getByRole("button",{name:"Commit farkını aç: src/Committed.java",exact:true}).click();
   await page.getByText("Commit 11111111",{exact:true}).waitFor();
+  assert.ok((await page.locator(".project-diff").innerText()).includes("+committed value"));
+  await button("Yapısal fark").click();
+  await page.getByText("Sözdizimi güvenle karşılaştırılamadı",{exact:true}).waitFor();
+  await page.getByText("Sözdizimi ayrıştırılamadı · Sonra · satır 4",{exact:true}).waitFor();
+  await page.getByText("Önce (00000000): Bu revizyonda dosya yok.",{exact:true}).waitFor();
+  await button("Git diff").click();
   assert.ok((await page.locator(".project-diff").innerText()).includes("+committed value"));
   assert.equal(calls.filter(c=>c.action==="save").length,2,"history never writes");
   await button("Changes (1)").click();

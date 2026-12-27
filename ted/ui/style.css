@@ -756,6 +756,12 @@ body.utility-maximized>header,body.utility-maximized>#workspace{display:none}
 .project-diff-line.added{background:color-mix(in srgb,var(--ok) 12%,var(--bg))}
 .project-diff-line.removed{background:color-mix(in srgb,var(--bad) 12%,var(--bg))}
 .project-diff-line.hunk{color:var(--accent)}
+/* Optional immutable syntax diff, same editor pane and restrained layout. */
+.project-structural{flex:1;min-height:0;overflow:auto;padding:8px 12px}
+.project-structural p{margin:4px 0;overflow-wrap:anywhere}
+.project-structural-row{display:grid;grid-template-columns:100px minmax(120px,1fr) minmax(80px,auto) minmax(80px,auto);gap:8px;align-items:start;border-top:1px solid var(--line);padding:7px 0;overflow-wrap:anywhere}
+@media(max-width:650px){.project-structural-row{grid-template-columns:1fr 1fr}.project-structural-row>div{grid-column:1/-1}}
+
 .project-statusbar{display:flex;gap:10px;align-items:center;flex:none;min-height:25px;padding:3px 8px;background:var(--soft);border-top:1px solid var(--line);font-size:11px;color:var(--muted);min-width:0}
 .project-identity{display:flex;gap:9px;align-items:center;min-width:0;flex-wrap:wrap}
 .project-identity>span{overflow-wrap:anywhere}
