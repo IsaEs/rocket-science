@@ -1227,3 +1227,72 @@ fn handoff_refuses_a_worktree_reached_through_a_symlink_alias() {
         kill(child);
     }
 }
+
+/// Handoff basis for source `s1` (Copilot, no own evidence) whose worktree is `source_cwd`
+/// while a live managed claim runs in `other_cwd`.
+fn basis_with_other_claim(root: &Path, source_cwd: &Path, other_cwd: &Path) -> String {
+    let state = root.join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![
+            session("s1", "GitHub Copilot", U_LIVE, source_cwd),
+            session("s2", "Claude", U_DUP, other_cwd),
+        ],
+    );
+    let store = ted::work::Store::new(&state);
+    let mut children = Vec::new();
+    start(&mut children, &state, U_DUP, "DEMO-1", "s2", other_cwd);
+    let preview = store
+        .handoff_preview("DEMO-1", "s1", Some("summary"))
+        .unwrap();
+    let basis = preview["snapshot"]["source"]["ownership"]["handoff_basis"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for child in children {
+        kill(child);
+    }
+    basis
+}
+
+#[test]
+fn nested_directories_contest_only_within_one_git_checkout() {
+    // Descendant of the source worktree: the same working tree, contested.
+    let temp = tempfile::tempdir().unwrap();
+    let repo = tree(temp.path(), "repo");
+    git_init(&repo);
+    let inner = tree(&repo, "pkg");
+    assert_eq!(
+        basis_with_other_claim(temp.path(), &repo, &inner),
+        "contested"
+    );
+
+    // Source inside a subdirectory, other claim at the checkout root: same checkout.
+    let temp = tempfile::tempdir().unwrap();
+    let repo = tree(temp.path(), "repo");
+    git_init(&repo);
+    let sub = tree(&repo, "pkg");
+    assert_eq!(
+        basis_with_other_claim(temp.path(), &sub, &repo),
+        "contested"
+    );
+
+    // A sibling worktree/checkout is a different working tree: allowed (positive control).
+    let temp = tempfile::tempdir().unwrap();
+    let a = tree(temp.path(), "a");
+    let b = tree(temp.path(), "b");
+    git_init(&a);
+    git_init(&b);
+    assert_eq!(basis_with_other_claim(temp.path(), &a, &b), "no_evidence");
+
+    // A plain (non-Git) ancestor folder holding the repo is not the same working tree.
+    let temp = tempfile::tempdir().unwrap();
+    let repo = tree(temp.path(), "plain/repo");
+    git_init(&repo);
+    let plain = temp.path().join("plain");
+    assert_eq!(
+        basis_with_other_claim(temp.path(), &repo, &plain),
+        "no_evidence"
+    );
+}
