@@ -126,16 +126,39 @@ async fn pod_container_and_namespace_are_consistent_and_auth_errors_are_visible(
     let token = url.split_once("#token=").unwrap().1;
     let origin = format!("http://127.0.0.1:{port}");
     let list = parse(http(port, token, &origin, "/api/pods?namespace=demo", None).await);
+    assert_eq!(list["pods"][0]["containers"], json!(["app", "sidecar"]));
     assert_eq!(
-        list["pods"][0]["containers"],
-        json!(["app", "sidecar", "init"])
+        list["pods"][0]["optional_containers"],
+        json!(["init", "debugger"])
     );
+    assert_eq!(list["complete"], true);
+    assert_eq!(list["warnings"], json!([]));
     assert_eq!(
         list,
         cli(&cfg_path, tmp.path(), &["list", "--namespace", "demo"]).unwrap()
     );
     assert_eq!(
         list,
+        mcp(
+            &cfg_path,
+            tmp.path(),
+            "ted_pods_list",
+            json!({"namespace":"demo"})
+        )
+        .unwrap()
+    );
+
+    std::fs::write(tmp.path().join("pod-partial-list"), "").unwrap();
+    let partial = parse(http(port, token, &origin, "/api/pods?namespace=demo", None).await);
+    assert_eq!(partial["complete"], false);
+    assert_eq!(partial["pods"], list["pods"]);
+    assert_eq!(partial["warnings"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        partial,
+        cli(&cfg_path, tmp.path(), &["list", "--namespace", "demo"]).unwrap()
+    );
+    assert_eq!(
+        partial,
         mcp(
             &cfg_path,
             tmp.path(),
@@ -181,8 +204,58 @@ async fn pod_container_and_namespace_are_consistent_and_auth_errors_are_visible(
         parse(http(port, token, &origin, base, None).await)["logs"],
         "DEFAULT"
     );
+    let optional = parse(
+        http(
+            port,
+            token,
+            &origin,
+            &format!("{base}&container=init"),
+            None,
+        )
+        .await,
+    );
+    assert_eq!(optional["logs"], "INIT");
+    assert_eq!(
+        optional,
+        cli(
+            &cfg_path,
+            tmp.path(),
+            &[
+                "logs",
+                "demo-pod",
+                "--namespace",
+                "demo",
+                "--tail",
+                "100",
+                "--container",
+                "init"
+            ]
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        optional,
+        mcp(
+            &cfg_path,
+            tmp.path(),
+            "ted_pods_logs",
+            json!({"namespace":"demo","tail":100,"pod":"demo-pod","container":"init"})
+        )
+        .unwrap()
+    );
+
     let path = tmp.path().join("pod-requests");
     let before = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        http(port, "invalid-token", &origin, &selected, None)
+            .await
+            .starts_with("HTTP/1.1 401")
+    );
+    assert!(
+        http(port, token, "https://fixture.invalid", &selected, None)
+            .await
+            .starts_with("HTTP/1.1 403")
+    );
     assert_eq!(
         before
             .lines()
@@ -221,6 +294,34 @@ async fn pod_container_and_namespace_are_consistent_and_auth_errors_are_visible(
             tmp.path(),
             "ted_pods_logs",
             json!({"namespace":"demo","tail":100,"pod":"demo-pod","container":"--tail"})
+        )
+        .is_err()
+    );
+    assert!(
+        http(
+            port,
+            token,
+            &origin,
+            "/api/pods/logs?namespace=demo&tail=100&pod=bad..pod",
+            None
+        )
+        .await
+        .starts_with("HTTP/1.1 400")
+    );
+    assert!(
+        cli(
+            &cfg_path,
+            tmp.path(),
+            &["logs", "bad..pod", "--namespace", "demo", "--tail", "100"]
+        )
+        .is_err()
+    );
+    assert!(
+        mcp(
+            &cfg_path,
+            tmp.path(),
+            "ted_pods_logs",
+            json!({"namespace":"demo","tail":100,"pod":"bad..pod"})
         )
         .is_err()
     );

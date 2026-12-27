@@ -5,7 +5,7 @@ const assert = require("node:assert/strict"), fs = require("node:fs"), path = re
   const browser=await chromium.launch({headless:true,...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE?{executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE}:{})});
   try{
     const page=await browser.newPage({viewport:{width:1280,height:800}});
-    const errors=[],calls=[];const podLogs=[];let outputState="running";let delayTail300=0;let delayNamespace=0;let namespaceFailure=false;let logFailure=false;page.on("pageerror",e=>errors.push(e.message));
+    const errors=[],calls=[];const podLogs=[];let outputState="running";let delayTail300=0;let delayNamespace=0;let namespaceFailure=false;let logFailure=false;let partialList=false;let removeOptional=false;page.on("pageerror",e=>errors.push(e.message));
     const root=path.join(__dirname,"..");
     const entry={id:1,channel:"deploy",action:"Deploy kontrolü",started_at:"2026-12-26T10:00:00Z",finished_at:"2026-12-26T10:00:02Z",status:"success",detail:"fixture detail",build:7,issue:"DEMO-1",environment:"test"};
     const running={...entry,id:2,action:"Jenkins build",channel:"jenkins",finished_at:null,status:"running",detail:null};
@@ -18,7 +18,7 @@ const assert = require("node:assert/strict"), fs = require("node:fs"), path = re
       if(u.pathname==="/api/activity")return reply({active:["Jenkins build"]});
       if(u.pathname==="/api/output")return outputState==="running"?reply({active:[running],history:[entry]}):reply({active:[],history:[entry,{...running,finished_at:"2026-12-26T10:00:09Z",status:"success"}]});
       if(u.pathname==="/api/pods"){
-        const response=()=>namespaceFailure?r.fulfill({status:400,json:{error:"OpenShift OAuth denied (HTTP 403 Forbidden); SSO/MFA"}}):reply({pods:[{name:"svc-a-7d9f8b6c5-abcde",phase:"Running",restarts:0,containers:["app","sidecar"]},{name:"svc-b-6c5d4e3f2-xyz12",phase:"CrashLoopBackOff",restarts:4,containers:["app"]}]});
+        const response=()=>namespaceFailure?r.fulfill({status:400,json:{error:"OpenShift OAuth denied (HTTP 403 Forbidden); SSO/MFA"}}):reply({complete:!partialList,warnings:partialList?["1 geçersiz pod kaydı atlandı."]:[],pods:[{name:"svc-a-7d9f8b6c5-abcde",phase:"Running",restarts:0,containers:["app","sidecar"]},{name:"svc-b-6c5d4e3f2-xyz12",phase:"CrashLoopBackOff",restarts:4,containers:["app"],optional_containers:removeOptional?[]:["init","debugger"]}]});
         return delayNamespace?new Promise(res=>setTimeout(()=>res(response()),delayNamespace)):response();
       }
       if(u.pathname==="/api/pods/logs"){
@@ -57,6 +57,39 @@ const assert = require("node:assert/strict"), fs = require("node:fs"), path = re
     assert.equal(podLogs.at(-1).container,"sidecar");
     await pods.getByText(/svc-b.*CrashLoopBackOff · 4 restart/).click();
     await pods.getByText(/line two/).waitFor();
+    assert.equal(podLogs.at(-1).container,"app","single regular container auto-selects despite optional containers");
+    await pods.getByLabel("Container").selectOption("init");
+    await pods.getByText(/line two/).waitFor();
+    assert.equal(podLogs.at(-1).container,"init","init container remains explicitly selectable");
+    // Same namespace refresh keeps the selected container, visible log and follow setting.
+    await pods.getByLabel("Canlı takip").uncheck();
+    const nRefresh=podLogs.length;
+    delayNamespace=800;partialList=true;
+    await pods.getByRole("button",{name:"Pod'ları yükle"}).click();
+    assert.match(await pods.getByLabel("Pod logu").innerText(),/line two/);
+    assert.equal(await pods.getByLabel("Container").inputValue(),"init");
+    await pods.getByText(/Kısmi liste: 1 geçersiz pod kaydı atlandı/).waitFor();
+    assert.equal(await pods.getByLabel("Container").inputValue(),"init");
+    assert.equal(await pods.getByLabel("Canlı takip").isChecked(),false);
+    assert.equal(podLogs.length,nRefresh,"refresh does not reset or re-fetch a paused log");
+    delayNamespace=0;partialList=false;
+    removeOptional=true;await pods.getByRole("button",{name:"Pod'ları yükle"}).click();
+    await pods.getByText(/Seçilen container artık listede yok/).waitFor();
+    assert.equal(await pods.getByLabel("Container").inputValue(),"","removed container must not silently switch targets");
+    assert.equal(podLogs.length,nRefresh);
+    removeOptional=false;
+    await pods.getByLabel("Container").selectOption("app");
+    await pods.getByText(/line two/).waitFor();
+    await pods.getByLabel("Canlı takip").check();
+    const nFollowing=podLogs.length;
+    delayNamespace=500;
+    await pods.getByRole("button",{name:"Pod'ları yükle"}).click();
+    await pods.locator(".output-summary").filter({hasNotText:"yükleniyor"}).waitFor();
+    delayNamespace=0;
+    assert.equal(await pods.getByLabel("Canlı takip").isChecked(),true);
+    assert.equal(await pods.getByLabel("Container").inputValue(),"app");
+    await page.waitForTimeout(3300);
+    assert.ok(podLogs.slice(nFollowing).length>=1&&podLogs.slice(nFollowing).every(c=>c.container==="app"&&c.pod.startsWith("svc-b")),"same namespace refresh preserves active follow");
     await pods.getByText(/4×|3× NullPointerException/).waitFor();
     assert.match(await page.locator("#sb-panel").innerText(),/Pod logları/);
     for(const scope of ["pods"]){
@@ -87,7 +120,7 @@ const assert = require("node:assert/strict"), fs = require("node:fs"), path = re
     await pods.getByRole("button",{name:"Pod'ları yükle"}).click();
     await pods.getByText("Soldan bir pod seçin.").waitFor();
     assert.equal(await pods.getByText(/svc-b.*CrashLoopBackOff/).count(),0,"old namespace rows removed before response");
-    await pods.getByText(/Pod listesi alınamadı/).waitFor();
+    await pods.locator(".output-summary").filter({hasText:/Pod listesi alınamadı/}).waitFor();
     assert.equal(await pods.getByText(/svc-b.*CrashLoopBackOff/).count(),0,"failed namespace never retains old rows");
     delayNamespace=0; namespaceFailure=false;
     const nApplied=podLogs.length;await page.waitForTimeout(3600);
@@ -97,11 +130,30 @@ const assert = require("node:assert/strict"), fs = require("node:fs"), path = re
     logFailure=true;
     await pods.getByLabel("Satır sayısı").selectOption("300");
     await pods.getByText(/403 Forbidden/).waitFor();
+    assert.match(await pods.getByLabel("Pod logu").innerText(),/Canlı takip durduruldu.*Logu yenile/);
     assert.equal(await pods.getByLabel("Canlı takip").isChecked(),false,"permission failure stops polling");
     const failed=podLogs.length;await page.waitForTimeout(3600);
     assert.equal(podLogs.length,failed,"failed logs are not polled");
     logFailure=false;
+    await pods.getByRole("button",{name:"Logu yenile"}).click();
+    await pods.getByText(/line two/).waitFor();
+    assert.equal(await pods.getByLabel("Canlı takip").isChecked(),false,"manual retry does not enable polling");
     await pods.getByLabel("Canlı takip").check();await pods.getByText(/line two/).waitFor();
+    // Close during an in-flight namespace change; reopening must resume the list read,
+    // without ever dispatching old namespace's selected pod.
+    delayNamespace=1000;
+    await pods.getByLabel("Namespace").fill("demo-c");
+    await pods.getByRole("button",{name:"Pod'ları yükle"}).click();
+    await pods.getByText("Soldan bir pod seçin.").waitFor();
+    await page.getByRole("button",{name:"Pod logları",exact:true}).click();
+    const nClosed=podLogs.length;
+    delayNamespace=0;
+    await page.getByRole("button",{name:"Pod logları",exact:true}).click();
+    await pods.getByText(/svc-b.*CrashLoopBackOff/).waitFor();
+    assert.equal(podLogs.length,nClosed,"reopening new namespace does not reuse old selection");
+    await pods.getByText(/svc-b.*CrashLoopBackOff/).click();
+    await pods.getByText(/line two/).waitFor();
+    assert.equal(podLogs.at(-1).ns,"demo-c");
     // Close/reopen: a single poll timer, none while hidden.
     await page.getByRole("button",{name:"Pod logları",exact:true}).click();
     const nHidden=podLogs.length;await page.waitForTimeout(3600);
