@@ -1061,6 +1061,14 @@ mod tests {
             .handoff_create(key, &source_id, context, true, &hash)
             .unwrap();
         assert_eq!(w.owner_generation, 1);
+        // Exact pre-handoff bytes were preserved before the first bump and never overwritten.
+        let pre = tmp
+            .path()
+            .join("work")
+            .join(key)
+            .join("work.pre-handoff.json");
+        let pre_bytes = std::fs::read(&pre).unwrap();
+        assert!(!String::from_utf8_lossy(&pre_bytes).contains("owner_generation"));
         assert_eq!(w.sessions.len(), 2);
         assert_eq!(w.sessions[0], source);
         let target = &w.sessions[1];

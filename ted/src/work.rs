@@ -1158,6 +1158,12 @@ impl Store {
             analysis_session: None,
             cli_prepared: None,
         });
+        // Rollback point (ADR 0001 §6): exact bytes before the first owner-generation bump.
+        // create_new + fsync; an existing file is never overwritten. A crash before `save`
+        // leaves only this copy and an unchanged work.json, so a retry is safe.
+        if w.owner_generation == 0 {
+            self.preserve_pre_handoff(key)?;
+        }
         w.owner_generation += 1;
         self.save(&w)?;
         self.log(
@@ -1166,6 +1172,27 @@ impl Store {
             &format!("Copilot {source_id} → Claude {id} aktarımı hazır; henüz başlatılmadı"),
         );
         Ok((w, id))
+    }
+
+    fn preserve_pre_handoff(&self, key: &str) -> Result<()> {
+        use std::io::Write;
+        let dir = self.dir(key)?;
+        let source = dir.join("work.json");
+        let backup = dir.join("work.pre-handoff.json");
+        if !source.is_file() || backup.exists() {
+            return Ok(());
+        }
+        let bytes = std::fs::read(&source)?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&backup)?;
+        if let Err(e) = file.write_all(&bytes).and_then(|_| file.sync_all()) {
+            drop(file);
+            let _ = std::fs::remove_file(&backup);
+            return Err(e.into());
+        }
+        Ok(())
     }
 
     /// Before the first launch (or a retry of it) of an approved handoff target: the source
