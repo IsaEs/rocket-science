@@ -14,6 +14,64 @@ use tokio::{
     time::timeout,
 };
 
+#[derive(serde::Serialize)]
+struct Context<'a> {
+    profile: &'a str,
+    site: &'a str,
+    actor: &'a str,
+}
+#[derive(serde::Serialize)]
+struct Payload<'a> {
+    backend: &'a str,
+    context: Context<'a>,
+    issue: &'a str,
+    date: &'a str,
+    start: &'a str,
+    utc_offset: &'a str,
+    minutes: u64,
+    comment: &'a str,
+    attributes: Vec<(&'a str, &'a str)>,
+    marker: &'a str,
+}
+fn token(backend: &str, url: &str, scenario: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let site = format!("{url}/rest/api/2");
+    let payload = Payload {
+        backend,
+        context: Context {
+            profile: "fixture",
+            site: &site,
+            actor: "me",
+        },
+        issue: "DEMO-1",
+        date: "2026-12-15",
+        start: "09:00",
+        utc_offset: if backend == "jira" { "+00:00" } else { "" },
+        minutes: 60,
+        comment: "fixture",
+        attributes: if matches!(
+            scenario,
+            "attrs" | "wrong_attr" | "duplicate_attr" | "trim_attr" | "catalog_duplicate"
+        ) {
+            vec![("_Account_", "a")]
+        } else {
+            vec![]
+        },
+        marker: if backend == "tempo" {
+            "[ted:2026-12-15:DEMO-1]"
+        } else {
+            ""
+        },
+    };
+    if scenario == "wrong_token" {
+        "a".repeat(64)
+    } else {
+        format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&payload).unwrap())
+        )
+    }
+}
 async fn run(backend: &str, scenario: &str) -> (Option<Value>, usize) {
     let temp = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -21,7 +79,9 @@ async fn run(backend: &str, scenario: &str) -> (Option<Value>, usize) {
     let settings = temp.path().join("settings.json");
     std::fs::write(&settings,json!({"active_profile":"fixture","profiles":{"fixture":{"jira":{"url":url,"token":"synthetic"}}},"network":{"accept_invalid_certs":false,"timeout_seconds":3,"bypass_proxy":true},"cache":{"enabled":false}}).to_string()).unwrap();
     let context = json!({"profile":"fixture","site":format!("{url}/rest/api/2"),"actor":"me"});
+    let token = token(backend, &url, scenario);
     let scenario = scenario.to_owned();
+    let cmd_scenario = scenario.clone();
     let writes = Arc::new(AtomicUsize::new(0));
     let seen = writes.clone();
     let server = tokio::spawn(async move {
@@ -49,6 +109,10 @@ async fn run(backend: &str, scenario: &str) -> (Option<Value>, usize) {
             let mut status = "200 OK";
             let mut extra = "";
             let data = if path.ends_with("/myself") {
+                if scenario == "redirect_read" && !path.starts_with("/other/") {
+                    status = "307 Temporary Redirect";
+                    extra = "Location: /other/rest/api/2/myself\r\n";
+                }
                 json!({"key":if scenario=="actor"{"other"}else{"me"}})
             } else if path.contains("/worklogs/search") {
                 if matches!(
@@ -56,11 +120,21 @@ async fn run(backend: &str, scenario: &str) -> (Option<Value>, usize) {
                     "marker" | "exact_marker" | "wrong_worker"
                 ) {
                     json!([{"issue":{"key":"DEMO-1"},"comment":if scenario=="marker"{"wrong\n\n[ted:2026-12-15:DEMO-1]"}else{"fixture\n\n[ted:2026-12-15:DEMO-1]"},"worker":if scenario=="wrong_worker"{"other"}else{"me"},"attributes":{},"tempoWorklogId":9,"started":"2026-12-15T09:00:00.000","timeSpentSeconds":3600}])
+                } else if scenario == "missing_comment" {
+                    json!([{"worker":"me","issue":{"key":"DEMO-1"},"started":"2026-12-15T09:00:00.000"}])
+                } else if scenario == "bad_comment" {
+                    json!([{"worker":"me","issue":{"key":"DEMO-1"},"started":"2026-12-15T09:00:00.000","comment":42}])
                 } else {
                     json!([])
                 }
+            } else if method == "GET" && path.ends_with("/work-attribute") {
+                if scenario == "catalog_duplicate" {
+                    json!([{"key":"_Account_","id":1},{"key":"_Account_","id":2}])
+                } else {
+                    json!([{"key":"_Account_","id":1}])
+                }
             } else if method == "GET" && path.contains("/issue/") {
-                json!({"id":"42","key":"DEMO-1"})
+                json!({"id":"42","key":if scenario=="wrong_issue"{"OTHER-1"}else{"DEMO-1"}})
             } else if method == "POST"
                 && (path.contains("/worklog?") || path.ends_with("/worklogs"))
             {
@@ -76,6 +150,37 @@ async fn run(backend: &str, scenario: &str) -> (Option<Value>, usize) {
                         status = "500 Internal Server Error";
                         json!({"message":"HTTP 429 [Retry-After: 1]"})
                     }
+                    "redirect_write" | "redirect_308" if !path.starts_with("/other/") => {
+                        status = if scenario == "redirect_write" {
+                            "307 Temporary Redirect"
+                        } else {
+                            "308 Permanent Redirect"
+                        };
+                        extra = if path.ends_with("/worklogs") {
+                            "Location: /other/rest/tempo-timesheets/4/worklogs\r\n"
+                        } else {
+                            "Location: /other/rest/api/2/issue/DEMO-1/worklog?adjustEstimate=leave\r\n"
+                        };
+                        json!({})
+                    }
+                    "contradictory" if path.ends_with("/worklogs") => {
+                        json!([{"tempoWorklogId":17,"worker":"other","timeSpentSeconds":3600}])
+                    }
+                    "contradictory" => {
+                        json!({"id":"17","author":{"key":"other"},"timeSpentSeconds":3600})
+                    }
+                    "wrong_seconds" if path.ends_with("/worklogs") => {
+                        json!([{"tempoWorklogId":17,"timeSpentSeconds":999}])
+                    }
+                    "wrong_seconds" => json!({"id":"17","timeSpentSeconds":999}),
+                    "wrong_started" if path.ends_with("/worklogs") => {
+                        json!([{"tempoWorklogId":17,"started":"2026-12-15T10:00:00.000"}])
+                    }
+                    "wrong_started" => json!({"id":"17","started":"2026-12-15T10:00:00.000+0000"}),
+                    "wrong_receipt_issue" if path.ends_with("/worklogs") => {
+                        json!([{"tempoWorklogId":17,"issue":{"key":"OTHER-1"}}])
+                    }
+                    "wrong_receipt_issue" => json!({"id":"17","issueId":"99"}),
                     "malformed" => json!({}),
                     "lost" => {
                         drop(w);
@@ -115,10 +220,25 @@ async fn run(backend: &str, scenario: &str) -> (Option<Value>, usize) {
                     "--exact-context",
                     &context.to_string(),
                     "--exact-token",
-                    &"a".repeat(64),
+                    &token,
                 ]);
             if backend == "tempo" {
                 c.args(["--idempotency-key", "[ted:2026-12-15:DEMO-1]"]);
+                match cmd_scenario.as_str() {
+                    "attrs" | "catalog_duplicate" => {
+                        c.args(["--attr", "_Account_=a"]);
+                    }
+                    "wrong_attr" => {
+                        c.args(["--attr", "_Account_=b"]);
+                    }
+                    "trim_attr" => {
+                        c.args(["--attr", " _Account_=a"]);
+                    }
+                    "duplicate_attr" => {
+                        c.args(["--attr", "_Account_=a", "--attr", "_Account_=a"]);
+                    }
+                    _ => {}
+                }
             } else {
                 c.args(["--utc-offset", "+00:00"]);
             }
@@ -147,6 +267,14 @@ async fn exact_actual_http_receipt_and_429_not_error_text() {
             ("malformed", None, 1),
             ("lost", None, 1),
             ("actor", Some("not_dispatched"), 0),
+            ("wrong_token", None, 0),
+            ("redirect_read", Some("not_dispatched"), 0),
+            ("redirect_write", None, 1),
+            ("redirect_308", None, 1),
+            ("contradictory", None, 1),
+            ("wrong_seconds", None, 1),
+            ("wrong_started", None, 1),
+            ("wrong_receipt_issue", None, 1),
         ] {
             let (result, writes) = run(backend, case).await;
             assert_eq!(writes, count, "{backend}/{case}");
@@ -160,6 +288,29 @@ async fn exact_actual_http_receipt_and_429_not_error_text() {
             }
         }
     }
+    let (result, writes) = run("jira", "wrong_issue").await;
+    assert_eq!(writes, 0);
+    assert_eq!(result.unwrap()["outcome"], "not_dispatched");
+    let (_, writes) = run("tempo", "wrong_issue").await;
+    assert_eq!(writes, 0);
+    for scenario in ["missing_comment", "bad_comment"] {
+        let (result, writes) = run("tempo", scenario).await;
+        assert_eq!(writes, 0);
+        assert_eq!(result.unwrap()["outcome"], "blocked");
+    }
+    for scenario in [
+        "wrong_attr",
+        "trim_attr",
+        "duplicate_attr",
+        "catalog_duplicate",
+    ] {
+        let (result, writes) = run("tempo", scenario).await;
+        assert_eq!(writes, 0);
+        assert!(result.is_none());
+    }
+    let (result, writes) = run("tempo", "attrs").await;
+    assert_eq!(writes, 1);
+    assert_eq!(result.unwrap()["outcome"], "confirmed");
     let (result, writes) = run("tempo", "marker").await;
     assert_eq!(writes, 0);
     assert_eq!(result.unwrap()["outcome"], "blocked");

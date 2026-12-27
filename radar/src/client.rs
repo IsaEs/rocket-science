@@ -139,6 +139,15 @@ impl RadarHttp {
         copy
     }
 
+    /// Exact worklog calls must never follow redirects or read stale cache.
+    /// Keep the configured TLS/proxy/timeout behavior and shared request limit.
+    pub(crate) fn exact_worklog_copy(&self) -> Result<Self> {
+        let mut copy = self.fresh_copy();
+        copy.client = build_reqwest_client_policy(&self.network, false)?;
+        copy.cache = None;
+        Ok(copy)
+    }
+
     pub(crate) fn network_config(&self) -> &NetworkConfig {
         &self.network
     }
@@ -524,6 +533,10 @@ impl HttpClientPool {
 }
 
 fn build_reqwest_client(net: &NetworkConfig) -> Result<Client> {
+    build_reqwest_client_policy(net, true)
+}
+
+fn build_reqwest_client_policy(net: &NetworkConfig, redirects: bool) -> Result<Client> {
     let mut builder = Client::builder()
         .timeout(Duration::from_secs(net.timeout_seconds))
         .danger_accept_invalid_certs(net.accept_invalid_certs)
@@ -533,6 +546,9 @@ fn build_reqwest_client(net: &NetworkConfig) -> Result<Client> {
         .brotli(true)
         .user_agent(concat!("radar-cli/", env!("CARGO_PKG_VERSION")));
 
+    if !redirects {
+        builder = builder.redirect(reqwest::redirect::Policy::none());
+    }
     if net.bypass_proxy {
         builder = builder.no_proxy();
     }

@@ -25,7 +25,7 @@ const DATE: &str = "2026-12-15";
 impl Fixture {
     async fn new(backend: &str) -> Self {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().to_owned();
+        let root = temp.path().canonicalize().unwrap();
         let radar = root.join(format!("fake-radar{}", std::env::consts::EXE_SUFFIX));
         assert!(
             Command::new("rustc")
@@ -345,5 +345,46 @@ async fn killed_sender_keeps_durable_attempt_fence_after_lock_release() {
     );
     assert!(!f.cli(&["prepare", "--force"]).status.success());
     assert_eq!(f.attempts(), 1);
+    f.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worklog_parent_retarget_during_sender_preflight_never_dispatches() {
+    let f = Fixture::new("jira").await;
+    let (_, preview) = f.http("GET", "/preview", Value::Null).await;
+    let expected = preview["expected"].as_str().unwrap();
+    std::fs::write(f.root.join("worklog-context-delay"), "").unwrap();
+    let mut child = f
+        .cli_command(&["send", "--expected", expected, "--yes"])
+        .spawn()
+        .unwrap();
+    for _ in 0..300 {
+        if f.root.join("worklog-context-waiting").exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(f.root.join("worklog-context-waiting").exists());
+    let dir = f.state.join("worklog");
+    let pinned = f.state.join("pinned-worklog");
+    let other = f.state.join("other-worklog");
+    std::fs::rename(&dir, &pinned).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    std::fs::copy(
+        pinned.join(format!("{DATE}.json")),
+        other.join(format!("{DATE}.json")),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&other, &dir).unwrap();
+    assert!(!child.wait().unwrap().success());
+    assert_eq!(f.attempts(), 0);
+    assert!(!other.join(format!("{DATE}.lock")).exists());
+    assert_eq!(
+        std::fs::read(pinned.join(format!("{DATE}.json"))).unwrap(),
+        std::fs::read(other.join(format!("{DATE}.json"))).unwrap()
+    );
+    std::fs::remove_file(&dir).unwrap();
+    std::fs::rename(&pinned, &dir).unwrap();
     f.close().await;
 }

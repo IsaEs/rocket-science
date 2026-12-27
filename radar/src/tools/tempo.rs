@@ -133,7 +133,7 @@ impl<'a> TempoClient<'a> {
     }
 
     /// İsteğe bağlı öznitelikleri Tempo'nun beklediği nesneye çevirir; bilinmeyen anahtarı reddeder.
-    async fn resolve_attributes(&self, pairs: &[(String, String)]) -> Result<Value> {
+    async fn resolve_attributes(&self, pairs: &[(String, String)], exact: bool) -> Result<Value> {
         if pairs.is_empty() {
             return Ok(json!({}));
         }
@@ -141,6 +141,9 @@ impl<'a> TempoClient<'a> {
         let catalog = catalog.as_array().cloned().unwrap_or_default();
         let mut out = Map::new();
         for (key, value) in pairs {
+            if exact && catalog.iter().filter(|a| a["key"] == *key).count() != 1 {
+                bail!("Ambiguous/missing exact Tempo attribute catalog key");
+            }
             let found = catalog
                 .iter()
                 .find(|attr| attr["key"].as_str() == Some(key.as_str()))
@@ -164,7 +167,7 @@ impl<'a> TempoClient<'a> {
     }
 
     pub async fn worklog_context(&self) -> Result<super::worklog_contract::ContextIdentity> {
-        let live = self.http.fresh_copy();
+        let live = self.http.exact_worklog_copy()?;
         let api = format!("{}/rest/api/2", self.site);
         let user = live
             .send_json(
@@ -184,10 +187,39 @@ impl<'a> TempoClient<'a> {
             !req.dry_run && req.worker.is_none(),
             "Exact worklog requires authenticated worker and TED preview"
         );
-        if let Some(out) = binding.check_context(self.worklog_context().await, "tempo", req.issue) {
+        use super::worklog_contract::{actor_fact, fact, issue_fact, Payload};
+        let marker = req.idempotency_key.context("Exact Tempo marker required")?;
+        anyhow::ensure!(
+            req.time_spent_seconds.is_multiple_of(60)
+                && super::worktime::validate_date(req.date)? == req.date
+                && super::worktime::validate_clock(req.start)? == req.start
+                && marker == format!("[ted:{}:{}]", req.date, req.issue),
+            "Invalid exact Tempo payload"
+        );
+        let mut attributes = req.attributes.clone();
+        attributes.sort();
+        binding.verify(&Payload {
+            backend: "tempo",
+            context: &binding.context,
+            issue: req.issue,
+            date: req.date,
+            start: req.start,
+            utc_offset: "",
+            minutes: req.time_spent_seconds / 60,
+            comment: req.comment.unwrap_or(""),
+            attributes: &attributes,
+            marker,
+        })?;
+        let live = self.http.exact_worklog_copy()?;
+        let client = TempoClient {
+            http: &live,
+            site: self.site.clone(),
+            token: self.token.clone(),
+        };
+        if let Some(out) = binding.check_context(client.worklog_context().await, "tempo", req.issue)
+        {
             return Ok(out);
         }
-        let marker = req.idempotency_key.context("Exact Tempo marker required")?;
         let exact = AddTempoWorklog {
             issue: req.issue,
             date: req.date,
@@ -199,7 +231,12 @@ impl<'a> TempoClient<'a> {
             idempotency_key: req.idempotency_key,
             dry_run: false,
         };
-        match self.add_worklog_inner(&exact, true).await {
+        match client.add_worklog_inner(&exact, true).await {
+            Ok(data) if data["blocked"] == true => {
+                let mut out = binding.report("tempo", req.issue, "blocked");
+                out["message"] = json!("Ambiguous Tempo search rows; no dispatch");
+                Ok(out)
+            }
             Ok(data) if data["skipped"] == true => {
                 // Search is scoped to exact current worker/issue/date. Mere
                 // marker occurrence is not proof of identical submitted facts.
@@ -249,7 +286,34 @@ impl<'a> TempoClient<'a> {
                     .as_array()
                     .filter(|rows| rows.len() == 1)
                     .context("Tempo response not one created record; reconcile")?;
-                let id = super::worklog_contract::positive_id(&rows[0]["tempoWorklogId"])
+                let row = &rows[0];
+                actor_fact(row, "worker", &binding.context.actor)?;
+                actor_fact(row, "author", &binding.context.actor)?;
+                issue_fact(
+                    row,
+                    req.issue,
+                    data["issue_id"]
+                        .as_str()
+                        .context("Missing exact issue ID")?,
+                )?;
+                fact(row, "timeSpentSeconds", &json!(req.time_spent_seconds))?;
+                fact(row, "started", &json!(tempo_started(req.date, req.start)?))?;
+                let comment = if req.comment.unwrap_or("").is_empty() {
+                    marker.to_owned()
+                } else {
+                    format!("{}\n\n{marker}", req.comment.unwrap())
+                };
+                fact(row, "comment", &json!(comment))?;
+                if let Some(attrs) = row.get("attributes") {
+                    anyhow::ensure!(
+                        attrs
+                            .as_object()
+                            .is_some_and(|a| a.len() == req.attributes.len())
+                            && req.attributes.iter().all(|(k, v)| attrs[k]["value"] == *v),
+                        "Contradictory Tempo attributes"
+                    );
+                }
+                let id = super::worklog_contract::positive_id(&row["tempoWorklogId"])
                     .context("Tempo response lacks positive receipt ID; reconcile")?;
                 let mut out = binding.report("tempo", req.issue, "confirmed");
                 out["receipt_id"] = json!(id);
@@ -282,6 +346,23 @@ impl<'a> TempoClient<'a> {
                     projects: Vec::new(),
                 })
                 .await?;
+            if exact {
+                let rows = existing["worklogs"]
+                    .as_array()
+                    .context("Unreadable exact Tempo search")?;
+                // Unknown comment or ownership/scope must not hide a prior marker.
+                if !rows.iter().all(|log| {
+                    log["comment"].is_string()
+                        && super::worklog_contract::actor(&log["worker"]) == Some(worker.as_str())
+                        && log["issue"]["key"] == req.issue
+                        && log["started"].as_str().is_some_and(|s| {
+                            s.starts_with(&format!("{}T", req.date))
+                                || s.starts_with(&format!("{} ", req.date))
+                        })
+                }) {
+                    return Ok(json!({"blocked":true}));
+                }
+            }
             let duplicates: Vec<&Value> = existing["worklogs"]
                 .as_array()
                 .into_iter()
@@ -310,6 +391,9 @@ impl<'a> TempoClient<'a> {
             .map(str::to_string)
             .or_else(|| issue["id"].as_u64().map(|id| id.to_string()))
             .ok_or_else(|| anyhow!("Jira issue kimliği okunamadı: {}", req.issue))?;
+        if exact && issue_id.parse::<u64>().ok().filter(|n| *n > 0).is_none() {
+            bail!("Invalid exact Jira issue ID");
+        }
         let mut comment = req.comment.unwrap_or("").trim().to_string();
         if let Some(marker) = marker {
             if !comment.is_empty() {
@@ -324,7 +408,7 @@ impl<'a> TempoClient<'a> {
             "timeSpentSeconds": req.time_spent_seconds,
             "comment": comment,
             "includeNonWorkingDays": false,
-            "attributes": self.resolve_attributes(&req.attributes).await?,
+            "attributes": self.resolve_attributes(&req.attributes, exact).await?,
         });
         let path = "/rest/tempo-timesheets/4/worklogs";
         if req.dry_run {
@@ -337,7 +421,11 @@ impl<'a> TempoClient<'a> {
             }));
         }
         let created = self.post(path, &body).await?;
-        Ok(json!({ "issue": req.issue, "created": created }))
+        let mut result = json!({"issue":req.issue,"created":created});
+        if exact {
+            result["issue_id"] = json!(issue_id);
+        }
+        Ok(result)
     }
 }
 

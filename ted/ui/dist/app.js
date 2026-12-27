@@ -3685,7 +3685,7 @@ function drawDraft(body, draft) {
         try {
             const saved = await persist();
             const preview = await api(`/worklog/${draft.date}/preview`);
-            const detail = preview.entries.map(e => `${e.backend} · ${e.context.profile} · ${e.context.actor} · ${e.context.site}\n${e.issue} · ${e.date} ${e.start} ${e.utc_offset} · ${e.minutes} dk\n${e.comment} ${e.marker}\n${JSON.stringify(e.attributes)}`).join("\n\n");
+            const detail = preview.entries.map(e => `${e.backend} · ${e.context.profile} · ${e.context.actor} · ${e.context.site}\n${e.issue} · ${e.date} ${e.start} ${e.utc_offset || "(sunucu yerel saati)"} · ${e.minutes} dk\n${e.comment} ${e.marker}\n${JSON.stringify(e.attributes)}`).join("\n\n");
             if (!preview.entries.length || !await confirmWorklogPreview(detail)) {
                 drawDraft(body, saved);
                 return;

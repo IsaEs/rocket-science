@@ -3341,6 +3341,17 @@ async fn execute_cli(
                     exact_token,
                 } => {
                     let seconds = parse_duration_seconds(&time)?;
+                    if exact_context.is_some() || exact_token.is_some() {
+                        let raw: Vec<(String, String)> = attributes
+                            .iter()
+                            .map(|v| {
+                                v.split_once('=')
+                                    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                                    .context("Invalid exact Tempo attribute")
+                            })
+                            .collect::<Result<_>>()?;
+                        tools::worklog_contract::canonical_attributes(&raw)?;
+                    }
                     let request = AddTempoWorklog {
                         issue: &issue,
                         date: &date,

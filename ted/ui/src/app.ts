@@ -1646,7 +1646,7 @@ function drawDraft(body: HTMLElement, draft: Draft): void {
     try {
       const saved = await persist();
       const preview = await api<{expected: string; entries: {backend: string; context: {profile: string; site: string; actor: string}; issue: string; date: string; start: string; utc_offset: string; minutes: number; comment: string; attributes: [string,string][]; marker: string}[]}>(`/worklog/${draft.date}/preview`);
-      const detail = preview.entries.map(e => `${e.backend} · ${e.context.profile} · ${e.context.actor} · ${e.context.site}\n${e.issue} · ${e.date} ${e.start} ${e.utc_offset} · ${e.minutes} dk\n${e.comment} ${e.marker}\n${JSON.stringify(e.attributes)}`).join("\n\n");
+      const detail = preview.entries.map(e => `${e.backend} · ${e.context.profile} · ${e.context.actor} · ${e.context.site}\n${e.issue} · ${e.date} ${e.start} ${e.utc_offset || "(sunucu yerel saati)"} · ${e.minutes} dk\n${e.comment} ${e.marker}\n${JSON.stringify(e.attributes)}`).join("\n\n");
       if (!preview.entries.length || !await confirmWorklogPreview(detail)) { drawDraft(body, saved); return; }
       drawDraft(body, await api<Draft>(`/worklog/${draft.date}/send`, { method: "POST", body: JSON.stringify({expected: preview.expected, confirmed: true}) }));
       void refreshStatus();

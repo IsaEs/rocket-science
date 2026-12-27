@@ -427,8 +427,13 @@ açın; adres `<state_dir>/daemon.url` dosyasına da yazılır.
   yeniden denemeyin. Yalnız Radar'ın gerçek HTTP 429 olarak doğruladığı
   sonuç aynı payload ile sınırlı yeniden denenir. Doğrulanmış no-dispatch
   için yeniden önizleme ve onay gerekir. İşletim sistemi gün kilidi aynı
-  state_dir kullanan CLI/daemon/scheduler işlemlerini koordine eder; ayrı
-  state_dir veya doğrudan dış istemci için global exactly-once garantisi yoktur.
+  state_dir kullanan CLI/daemon/scheduler işlemlerini koordine eder. State
+  dizini gerçek ve bağlantısız olmalıdır (symlink/junction kabul edilmez);
+  gönderimde dizin ve kilit kimliği tekrar doğrulanır. Radar kesin gönderimde
+  HTTP yönlendirmelerini takip etmez, ham payload tokenini bağımsız doğrular.
+  Ayrı
+  state_dir, yerel state dosyalarını dışarıdan silme/değiştirme veya doğrudan
+  dış istemci için global exactly-once garantisi yoktur.
   Otomatik gönderim yalnız önceden yapılandırılmış auto_send yetkisiyle çalışır.
 
 Terminalden aynı işler:

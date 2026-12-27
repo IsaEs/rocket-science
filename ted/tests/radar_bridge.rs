@@ -808,7 +808,7 @@ async fn worklog_prepare_and_send_use_radar_and_never_duplicate_sent_entries() {
         ..WorklogConfig::default()
     };
     let state = tempfile::tempdir().unwrap();
-    let cache = worklog::Store::new(state.path()).commit_cache();
+    let cache = worklog::Store::new(&state.path().canonicalize().unwrap()).commit_cache();
     let mut draft = worklog::prepare(&bridge, &wl, &cache, "2026-12-15")
         .await
         .unwrap();
@@ -834,9 +834,9 @@ async fn worklog_prepare_and_send_use_radar_and_never_duplicate_sent_entries() {
     assert!(draft.entries.iter().all(|e| e.status == EntryStatus::Draft));
 
     let state = tempfile::tempdir().unwrap();
-    let store = Store::new(state.path());
+    let store = Store::new(&state.path().canonicalize().unwrap());
     let claim = store.claim(&draft.date).unwrap();
-    store.save(&draft).unwrap();
+    store.save_claimed(&draft, &claim).unwrap();
     let preview = worklog::preview(&bridge, &wl, &draft).await.unwrap();
     worklog::send(&bridge, &wl, &store, &mut draft, &preview.expected, &claim)
         .await
@@ -848,7 +848,7 @@ async fn worklog_prepare_and_send_use_radar_and_never_duplicate_sent_entries() {
 
     std::fs::remove_file(cwd.path().join("worklog-add")).unwrap();
     let claim = store.claim(&draft.date).unwrap();
-    store.save(&draft).unwrap();
+    store.save_claimed(&draft, &claim).unwrap();
     let preview = worklog::preview(&bridge, &wl, &draft).await.unwrap();
     worklog::send(&bridge, &wl, &store, &mut draft, &preview.expected, &claim)
         .await
@@ -1250,7 +1250,7 @@ async fn worklog_429_retries_same_marker_then_pauses_batch_and_preserves_sent_ro
     let cwd = tempfile::tempdir().unwrap();
     let cfg = config();
     let bridge = RadarBridge::new(&cfg, cwd.path());
-    let store = Store::new(cwd.path());
+    let store = Store::new(&cwd.path().canonicalize().unwrap());
     let mut draft: Draft = serde_json::from_value(serde_json::json!({
         "date":"2026-12-15","prepared_at":"","target_minutes":180,"already_logged_minutes":0,
         "entries":[{"key":"DEMO-1","minutes":60,"comment":"first","status":"draft"},
@@ -1264,7 +1264,7 @@ async fn worklog_429_retries_same_marker_then_pauses_batch_and_preserves_sent_ro
     std::fs::write(cwd.path().join("worklog-429-long"), "DEMO-2").unwrap();
     let wl = WorklogConfig::default();
     let claim = store.claim(&draft.date).unwrap();
-    store.save(&draft).unwrap();
+    store.save_claimed(&draft, &claim).unwrap();
     let preview = worklog::preview(&bridge, &wl, &draft).await.unwrap();
     worklog::send(&bridge, &wl, &store, &mut draft, &preview.expected, &claim)
         .await
@@ -1283,7 +1283,7 @@ async fn worklog_429_retries_same_marker_then_pauses_batch_and_preserves_sent_ro
     );
     assert!(entries[0].contains("[ted:2026-12-15:DEMO-1]"));
     let claim = store.claim(&draft.date).unwrap();
-    store.save(&draft).unwrap();
+    store.save_claimed(&draft, &claim).unwrap();
     let preview = worklog::preview(&bridge, &wl, &draft).await.unwrap();
     worklog::send(&bridge, &wl, &store, &mut draft, &preview.expected, &claim)
         .await
@@ -1318,7 +1318,7 @@ async fn worklog_429_retries_same_marker_then_pauses_batch_and_preserves_sent_ro
     std::fs::remove_file(cwd.path().join("worklog-429-long")).unwrap();
     draft.retry_not_before = Some(0);
     let claim = store.claim(&draft.date).unwrap();
-    store.save(&draft).unwrap();
+    store.save_claimed(&draft, &claim).unwrap();
     let preview = worklog::preview(&bridge, &wl, &draft).await.unwrap();
     worklog::send(&bridge, &wl, &store, &mut draft, &preview.expected, &claim)
         .await

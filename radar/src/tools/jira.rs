@@ -520,7 +520,7 @@ impl<'a> JiraClient<'a> {
 
     /// Jira'ya yerel worklog ekler. Kalan tahmin değiştirilmez (`adjustEstimate=leave`).
     pub async fn worklog_context(&self) -> Result<super::worklog_contract::ContextIdentity> {
-        let live = self.http.fresh_copy();
+        let live = self.http.exact_worklog_copy()?;
         let user = live
             .send_json(
                 live.get(&format!("{}/myself", self.api_base))
@@ -536,13 +536,80 @@ impl<'a> JiraClient<'a> {
         worklog: &AddWorklogRequest<'_>,
         binding: &super::worklog_contract::Binding,
     ) -> Result<Value> {
-        anyhow::ensure!(!worklog.dry_run, "Use the TED exact preview");
-        if let Some(out) = binding.check_context(self.worklog_context().await, "jira", worklog.key)
+        use super::worklog_contract::{actor_fact, fact, issue_fact, positive_id, Payload};
+        anyhow::ensure!(
+            !worklog.dry_run && worklog.time_spent_seconds.is_multiple_of(60),
+            "Use the TED exact preview"
+        );
+        let started = worklog.started;
+        let date = started.get(..10).context("Exact Jira date")?;
+        let start = started.get(11..16).context("Exact Jira start")?;
+        let offset = format!(
+            "{}:{}",
+            started.get(23..26).context("Exact Jira offset")?,
+            started.get(26..28).context("Exact Jira offset")?
+        );
+        anyhow::ensure!(
+            super::worktime::jira_started(date, start, &offset)? == started,
+            "Invalid exact Jira start"
+        );
+        binding.verify(&Payload {
+            backend: "jira",
+            context: &binding.context,
+            issue: worklog.key,
+            date,
+            start,
+            utc_offset: &offset,
+            minutes: worklog.time_spent_seconds / 60,
+            comment: worklog.comment.unwrap_or(""),
+            attributes: &[],
+            marker: "",
+        })?;
+        let live = self.http.exact_worklog_copy()?;
+        let exact = JiraClient {
+            http: &live,
+            api_base: self.api_base.clone(),
+            token: self.token.clone(),
+        };
+        if let Some(out) = binding.check_context(exact.worklog_context().await, "jira", worklog.key)
         {
             return Ok(out);
         }
-        match self.add_worklog(worklog).await {
+        let issue = live
+            .send_json(
+                live.get(&format!(
+                    "{}/issue/{}?fields=summary",
+                    self.api_base,
+                    path_segment(worklog.key)
+                ))
+                .bearer_auth(&*self.token),
+                "Jira",
+            )
+            .await;
+        let issue_id = match issue {
+            Ok(data) if data["key"] == worklog.key => positive_id(&data["id"]),
+            _ => None,
+        };
+        let Some(issue_id) = issue_id else {
+            return Ok(binding.no_dispatch(
+                "jira",
+                worklog.key,
+                "Exact Jira issue identity unavailable",
+            ));
+        };
+        match exact.add_worklog(worklog).await {
             Ok(data) => {
+                actor_fact(&data, "author", &binding.context.actor)?;
+                actor_fact(&data, "worker", &binding.context.actor)?;
+                issue_fact(&data, worklog.key, &issue_id)?;
+                fact(
+                    &data,
+                    "timeSpentSeconds",
+                    &json!(worklog.time_spent_seconds),
+                )?;
+                fact(&data, "started", &json!(worklog.started))?;
+                fact(&data, "comment", &json!(worklog.comment.unwrap_or("")))?;
+
                 let id = super::worklog_contract::positive_id(&data["id"])
                     .context("Jira worklog response lacks a positive receipt ID; reconcile")?;
                 let mut out = binding.report("jira", worklog.key, "confirmed");

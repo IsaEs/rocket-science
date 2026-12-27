@@ -2152,8 +2152,8 @@ async fn run(command: Command) -> Result<()> {
             match command {
                 WorklogCommand::Prepare { date, force } => {
                     let date = date.unwrap_or_else(worklog::today);
-                    let _claim = store.claim(&date)?;
-                    if let Some(existing) = store.load(&date)? {
+                    let claim = store.claim(&date)?;
+                    if let Some(existing) = store.load_claimed(&date, &claim)? {
                         if existing.has_sent_entries() {
                             bail!(
                                 "Draft for {date} contains previous send attempts; cannot rebuild"
@@ -2166,7 +2166,7 @@ async fn run(command: Command) -> Result<()> {
                     let draft =
                         worklog::prepare(&bridge, &settings.worklog, &store.commit_cache(), &date)
                             .await?;
-                    store.save(&draft)?;
+                    store.save_claimed(&draft, &claim)?;
                     print_draft(&draft);
                 }
                 WorklogCommand::Show { date } => {
@@ -2178,8 +2178,10 @@ async fn run(command: Command) -> Result<()> {
                 }
                 WorklogCommand::Preview { date } => {
                     let date = date.unwrap_or_else(worklog::today);
-                    let _claim = store.claim(&date)?;
-                    let draft = store.load(&date)?.context("No worklog draft")?;
+                    let claim = store.claim(&date)?;
+                    let draft = store
+                        .load_claimed(&date, &claim)?
+                        .context("No worklog draft")?;
                     let preview = worklog::preview(&bridge, &settings.worklog, &draft).await?;
                     println!("{}", serde_json::to_string_pretty(&preview)?);
                 }
@@ -2195,7 +2197,7 @@ async fn run(command: Command) -> Result<()> {
                     let date = date.unwrap_or_else(worklog::today);
                     let claim = store.claim(&date)?;
                     let mut draft = store
-                        .load(&date)?
+                        .load_claimed(&date, &claim)?
                         .with_context(|| format!("No draft for {date}"))?;
                     worklog::send(
                         &bridge,

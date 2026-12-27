@@ -21,7 +21,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
    if(u.pathname.startsWith("/api/sessions/"))return json({sessions:[]});
    if(u.pathname.endsWith("/logged"))return json({logged:[]});
    if(u.pathname.startsWith("/api/worklog/")){
-    if(u.pathname.endsWith("/preview"))return json({expected:token,entries:[{backend:"tempo",context:{profile:"fixture",site:"https://jira.example/rest/api/2",actor:"me"},issue:"DEMO-1",date,start:"08:00",utc_offset:"+03:00",minutes:60,comment:draft.entries[0].comment,attributes:[["_Account_","a"]],marker:"[ted:2026-12-15:DEMO-1]"}]});
+    if(u.pathname.endsWith("/preview"))return json({expected:token,entries:[{backend:"tempo",context:{profile:"fixture",site:"https://jira.example/rest/api/2",actor:"me"},issue:"DEMO-1",date,start:"08:00",utc_offset:"",minutes:60,comment:draft.entries[0].comment,attributes:[["_Account_","a"]],marker:"[ted:2026-12-15:DEMO-1]"}]});
     if(u.pathname.endsWith("/send")){
      sends.push(req.postDataJSON());assert.deepEqual(sends.at(-1),{expected:token,confirmed:true});
      draft.entries[0].status="uncertain";draft.revision="three";return json(draft);
@@ -36,7 +36,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   const open=page.getByRole("button",{name:"Gönder",exact:true}),modal=page.getByRole("dialog",{name:"Kesin worklog önizlemesi"});
   await open.click();await modal.waitFor();
   const detail=await modal.locator("pre").textContent();
-  for(const fact of ["fixture","https://jira.example","me","DEMO-1","08:00","+03:00",long,"_Account_","[ted:2026-12-15:DEMO-1]"])assert.ok(detail.includes(fact),fact);
+  for(const fact of ["fixture","https://jira.example","me","DEMO-1","08:00","(sunucu yerel saati)",long,"_Account_","[ted:2026-12-15:DEMO-1]"])assert.ok(detail.includes(fact),fact);
   assert.equal(sends.length,0);await modal.getByRole("button",{name:"İptal"}).click();
   await modal.waitFor({state:"detached"});
   assert.equal(sends.length,0);

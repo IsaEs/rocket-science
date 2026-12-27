@@ -7,11 +7,17 @@
 use crate::config::{WorklogBackend, WorklogConfig};
 use crate::git_diff::git;
 use crate::radar_bridge::{RadarBridge, ReadRequest, WriteRequest, valid_date, valid_issue_key};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
+use cap_std::{
+    ambient_authority,
+    fs::{Dir, File, Metadata, OpenOptions},
+};
 use chrono::{Local, NaiveDate, NaiveTime, TimeZone};
 use futures_util::StreamExt;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 const COMMIT_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
@@ -162,7 +168,168 @@ pub struct Store {
 }
 pub struct DayClaim {
     _lock: crate::file_lock::FileLock,
-    path: PathBuf,
+    dir: Dir,
+    lock_name: String,
+    lock_identity: (u64, u64),
+}
+fn identity(metadata: &Metadata) -> (u64, u64) {
+    (metadata.dev(), metadata.ino())
+}
+fn not_link(meta: &Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        if cap_std::fs::MetadataExt::file_attributes(meta) & 0x400 != 0 {
+            return false;
+        }
+    }
+    true
+}
+fn normal_file(file: &File) -> Result<Metadata> {
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && not_link(&meta) && meta.nlink() == 1,
+        "Worklog state must be a single-link regular file"
+    );
+    Ok(meta)
+}
+/// Walk from OS root using directory handles; never follow a symlink or junction.
+fn open_tree(path: &Path, create: bool) -> Result<Dir> {
+    use std::path::Component;
+    let path = if path.is_absolute() {
+        path.to_owned()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut root = PathBuf::new();
+    let mut names = vec![];
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => root.push(component.as_os_str()),
+            Component::Normal(name) => names.push(name.to_owned()),
+            Component::CurDir => {}
+            Component::ParentDir => bail!("Worklog state path must not contain parent traversal"),
+        }
+    }
+    let mut dir = Dir::open_ambient_dir(root, ambient_authority())?;
+    for name in names {
+        match dir.symlink_metadata(&name) {
+            Ok(meta) => ensure!(
+                meta.is_dir() && not_link(&meta),
+                "Worklog directory link/reparse point denied"
+            ),
+            Err(err) if create && err.kind() == std::io::ErrorKind::NotFound => {
+                match dir.create_dir(&name) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(err) => return Err(err.into()),
+                }
+                let meta = dir.symlink_metadata(&name)?;
+                ensure!(
+                    meta.is_dir() && not_link(&meta),
+                    "Worklog directory link/reparse point denied"
+                );
+            }
+            Err(err) => return Err(err.into()),
+        }
+        let next = dir.open_dir_nofollow(&name)?;
+        let meta = next.dir_metadata()?;
+        ensure!(
+            meta.is_dir() && not_link(&meta),
+            "Worklog opened directory link/reparse point denied"
+        );
+        dir = next;
+    }
+    Ok(dir)
+}
+fn open_regular(dir: &Dir, name: &str) -> Result<File> {
+    let metadata = dir.symlink_metadata(name)?;
+    ensure!(
+        metadata.is_file() && not_link(&metadata),
+        "Worklog state link/non-regular file"
+    );
+    let mut opts = OpenOptions::new();
+    opts.read(true).follow(FollowSymlinks::No);
+    let file = dir.open_with(name, &opts)?;
+    normal_file(&file)?;
+    Ok(file)
+}
+fn optional_regular(dir: &Dir, name: &str) -> Result<Option<File>> {
+    match open_regular(dir, name) {
+        Ok(file) => Ok(Some(file)),
+        Err(err)
+            if err
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+fn read_regular(dir: &Dir, name: &str) -> Result<Option<String>> {
+    let Some(mut file) = optional_regular(dir, name)? else {
+        return Ok(None);
+    };
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(Some(text))
+}
+fn atomic_write(dir: &Dir, name: &str, data: &[u8], verify: impl Fn() -> Result<()>) -> Result<()> {
+    // Refuse linked destination and never open a predictable temp for truncation.
+    optional_regular(dir, name)?;
+    let mut random = [0u8; 16];
+    getrandom::fill(&mut random)
+        .map_err(|_| anyhow::anyhow!("Cannot allocate worklog temp name"))?;
+    let tmp = format!(".ted-worklog-{:032x}", u128::from_le_bytes(random));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true).follow(FollowSymlinks::No);
+    let mut file = dir.open_with(&tmp, &opts)?;
+    let result = (|| {
+        file.write_all(data)?;
+        file.sync_all()?;
+        let before = normal_file(&file)?;
+        drop(file);
+        verify()?;
+        let current = open_regular(dir, &tmp)?;
+        ensure!(
+            identity(&before) == identity(&normal_file(&current)?),
+            "Worklog temporary file changed"
+        );
+        drop(current);
+        optional_regular(dir, name)?;
+        dir.rename(&tmp, dir, name)?;
+        #[cfg(unix)]
+        {
+            dir.try_clone()?.into_std_file().sync_all()?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = dir.remove_file(&tmp);
+    }
+    result
+}
+impl DayClaim {
+    fn validate(&self, store: &Store, date: &str) -> Result<()> {
+        ensure!(
+            self.lock_name == format!("{date}.lock"),
+            "Wrong worklog date claim"
+        );
+        let current = open_tree(&store.dir, false)?;
+        ensure!(
+            identity(&self.dir.dir_metadata()?) == identity(&current.dir_metadata()?),
+            "Worklog state directory moved/replaced"
+        );
+        let lock = open_regular(&current, &self.lock_name)?;
+        ensure!(
+            identity(&normal_file(&lock)?) == self.lock_identity,
+            "Worklog lock replaced"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -177,33 +344,41 @@ pub struct CommitCache {
 }
 
 impl CommitCache {
+    #[cfg(test)]
     fn path(&self, date: &str) -> PathBuf {
         self.dir.join(format!("commits-{date}.json"))
     }
 
-    /// A missing or damaged file is just an empty cache.
+    /// A missing or damaged file is just an empty cache; never follow a link.
     fn load(&self, date: &str) -> std::collections::HashMap<String, CachedLookup> {
-        std::fs::read_to_string(self.path(date))
+        let name = format!("commits-{date}.json");
+        open_tree(&self.dir, false)
+            .and_then(|dir| read_regular(&dir, &name))
             .ok()
+            .flatten()
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default()
     }
-
     fn save(
         &self,
         date: &str,
         lookups: &std::collections::HashMap<String, CachedLookup>,
     ) -> Result<()> {
-        if !valid_date(date) {
-            bail!("Date must be a valid YYYY-MM-DD day");
-        }
-        std::fs::create_dir_all(&self.dir)
-            .with_context(|| format!("Cannot create {}", self.dir.display()))?;
-        let path = self.path(date);
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec(lookups)?)
-            .with_context(|| format!("Cannot write {}", tmp.display()))?;
-        std::fs::rename(&tmp, &path).with_context(|| format!("Cannot write {}", path.display()))
+        ensure!(valid_date(date), "Invalid worklog cache date");
+        let dir = open_tree(&self.dir, true)?;
+        atomic_write(
+            &dir,
+            &format!("commits-{date}.json"),
+            &serde_json::to_vec(lookups)?,
+            || {
+                ensure!(
+                    identity(&dir.dir_metadata()?)
+                        == identity(&open_tree(&self.dir, false)?.dir_metadata()?),
+                    "Worklog cache directory moved"
+                );
+                Ok(())
+            },
+        )
     }
 }
 
@@ -228,18 +403,58 @@ impl Store {
     }
 
     pub fn claim(&self, date: &str) -> Result<DayClaim> {
-        let path = self.path(date)?.with_extension("lock");
-        crate::pr_approval::regular_or_missing(&path)?;
-        let lock = crate::file_lock::FileLock::try_acquire(&path)?
+        self.path(date)?;
+        let dir = open_tree(&self.dir, true)?;
+        let lock_name = format!("{date}.lock");
+        match dir.symlink_metadata(&lock_name) {
+            Ok(meta) => ensure!(
+                meta.is_file() && not_link(&meta),
+                "Worklog lock link/reparse point denied"
+            ),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        let mut opts = OpenOptions::new();
+        opts.read(true)
+            .write(true)
+            .create(true)
+            .follow(FollowSymlinks::No);
+        let file = dir.open_with(&lock_name, &opts)?;
+        let lock_identity = identity(&normal_file(&file)?);
+        let lock = crate::file_lock::FileLock::try_from_file(file.into_std())?
             .context("Worklog day busy; try again after current operation")?;
-        Ok(DayClaim { _lock: lock, path })
+        let claim = DayClaim {
+            _lock: lock,
+            dir,
+            lock_name,
+            lock_identity,
+        };
+        claim.validate(self, date)?;
+        Ok(claim)
     }
-
     pub fn load(&self, date: &str) -> Result<Option<Draft>> {
+        self.path(date)?;
+        let dir = match open_tree(&self.dir, false) {
+            Ok(dir) => dir,
+            Err(err)
+                if err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+        self.load_from(&dir, date)
+    }
+    pub fn load_claimed(&self, date: &str, claim: &DayClaim) -> Result<Option<Draft>> {
+        claim.validate(self, date)?;
+        self.load_from(&claim.dir, date)
+    }
+    fn load_from(&self, dir: &Dir, date: &str) -> Result<Option<Draft>> {
         let path = self.path(date)?;
-        crate::pr_approval::regular_or_missing(&path)?;
-        match std::fs::read_to_string(&path) {
-            Ok(text) => {
+        match read_regular(dir, &format!("{date}.json"))? {
+            Some(text) => {
                 let mut draft: Draft = serde_json::from_str(&text)
                     .with_context(|| format!("Invalid draft file {}", path.display()))?;
                 if draft.date != date {
@@ -274,28 +489,25 @@ impl Store {
                 }
                 Ok(Some(draft))
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error).with_context(|| format!("Cannot read {}", path.display())),
+            None => Ok(None),
         }
     }
 
-    /// Writes atomically so a crash never leaves a half-written draft.
+    /// Atomically writes through the pinned same-directory claim.
+    pub fn save_claimed(&self, draft: &Draft, claim: &DayClaim) -> Result<()> {
+        claim.validate(self, &draft.date)?;
+        atomic_write(
+            &claim.dir,
+            &format!("{}.json", draft.date),
+            &serde_json::to_vec_pretty(draft)?,
+            || claim.validate(self, &draft.date),
+        )
+    }
+    /// For independent local draft initialization. All existing production
+    /// lifecycle operations take a claim and use save_claimed instead.
     pub fn save(&self, draft: &Draft) -> Result<()> {
-        let path = self.path(&draft.date)?;
-        std::fs::create_dir_all(&self.dir)
-            .with_context(|| format!("Cannot create {}", self.dir.display()))?;
-        use std::io::Write;
-        crate::pr_approval::regular_or_missing(&path)?;
-        let tmp = path.with_extension("json.tmp");
-        crate::pr_approval::regular_or_missing(&tmp)?;
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(&serde_json::to_vec_pretty(draft)?)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp, &path)?;
-        #[cfg(unix)]
-        std::fs::File::open(&self.dir)?.sync_all()?;
-        Ok(())
+        let claim = self.claim(&draft.date)?;
+        self.save_claimed(draft, &claim)
     }
 }
 
@@ -997,6 +1209,19 @@ pub async fn preview(
     let mut cursor = NaiveTime::parse_from_str(&cfg.start, "%H:%M")?;
     let mut attributes: Vec<_> = cfg.attributes.clone().into_iter().collect();
     attributes.sort();
+    if cfg.backend == WorklogBackend::Tempo
+        && attributes.iter().any(|(k, v)| {
+            k.is_empty()
+                || v.is_empty()
+                || k.trim() != k
+                || v.trim() != v
+                || k.contains('=')
+                || k.chars().any(char::is_control)
+                || v.chars().any(char::is_control)
+        })
+    {
+        bail!("Ambiguous/noncanonical Tempo attributes");
+    }
     let mut entries = Vec::new();
     for e in &draft.entries {
         let start = cursor.format("%H:%M").to_string();
@@ -1020,9 +1245,13 @@ pub async fn preview(
             issue: e.key.clone(),
             date: draft.date.clone(),
             start: start.clone(),
-            utc_offset: local_offset(day, &start),
+            utc_offset: if cfg.backend == WorklogBackend::Jira {
+                local_offset(day, &start)
+            } else {
+                String::new()
+            },
             minutes: e.minutes,
-            comment: e.comment.clone(),
+            comment: e.comment.trim().to_owned(),
             attributes: if cfg.backend == WorklogBackend::Tempo {
                 attributes.clone()
             } else {
@@ -1064,10 +1293,10 @@ pub async fn send(
     expected: &str,
     claim: &DayClaim,
 ) -> Result<()> {
-    if claim.path != store.path(&draft.date)?.with_extension("lock") {
-        bail!("Wrong worklog day claim");
-    }
-    let saved = store.load(&draft.date)?.context("No saved worklog draft")?;
+    claim.validate(store, &draft.date)?;
+    let saved = store
+        .load_claimed(&draft.date, claim)?
+        .context("No saved worklog draft")?;
     if saved.revision()? != draft.revision()? {
         bail!("Worklog draft changed; reload before sending");
     }
@@ -1102,8 +1331,26 @@ pub async fn send(
                 outcome: "attempted".into(),
                 id: None,
             });
-            store.save(draft)?;
+            store.save_claimed(draft, claim)?;
+            claim.validate(store, &draft.date)?;
+            let attempted_revision = draft.revision()?;
+            ensure!(
+                store
+                    .load_claimed(&draft.date, claim)?
+                    .context("Missing attempted worklog receipt")?
+                    .revision()?
+                    == attempted_revision,
+                "Worklog attempted receipt changed before dispatch"
+            );
             let result = bridge.write(payload.request(&context, &token)).await;
+            ensure!(
+                store
+                    .load_claimed(&draft.date, claim)?
+                    .context("Missing attempted worklog receipt")?
+                    .revision()?
+                    == attempted_revision,
+                "Worklog attempted receipt changed after dispatch; reconcile"
+            );
             let entry = &mut draft.entries[index];
             let receipt = entry.receipt.as_mut().unwrap();
             let data = match result {
@@ -1120,12 +1367,12 @@ pub async fn send(
                     entry.error = Some(
                         "Invalid exact worklog receipt; remote write may have happened".into(),
                     );
-                    store.save(draft)?;
+                    store.save_claimed(draft, claim)?;
                     return Ok(());
                 }
                 Err(err) => {
                     entry.error = Some(format!("Uncertain worklog outcome: {err:#}"));
-                    store.save(draft)?;
+                    store.save_claimed(draft, claim)?;
                     return Ok(());
                 }
             };
@@ -1141,7 +1388,7 @@ pub async fn send(
                     entry.error = None;
                     entry.note = (outcome == "observed")
                         .then(|| "Verified existing worklog; not written again".into());
-                    store.save(draft)?;
+                    store.save_claimed(draft, claim)?;
                     break;
                 }
                 Some("rate_limited")
@@ -1166,7 +1413,7 @@ pub async fn send(
                             .timestamp()
                             .saturating_add(i64::try_from(wait).unwrap_or(i64::MAX)),
                     );
-                    store.save(draft)?;
+                    store.save_claimed(draft, claim)?;
                     if !retry {
                         return Ok(());
                     }
@@ -1178,7 +1425,7 @@ pub async fn send(
                     receipt.outcome = "not_dispatched".into();
                     entry.status = EntryStatus::Failed;
                     entry.error = Some("Verified no dispatch; preview again".into());
-                    store.save(draft)?;
+                    store.save_claimed(draft, claim)?;
                     return Ok(());
                 }
                 _ => {
@@ -1186,13 +1433,13 @@ pub async fn send(
                         "Worklog response does not prove a confirmed write; reconcile manually"
                             .into(),
                     );
-                    store.save(draft)?;
+                    store.save_claimed(draft, claim)?;
                     return Ok(());
                 }
             }
         }
     }
-    store.save(draft)?;
+    store.save_claimed(draft, claim)?;
     Ok(())
 }
 
@@ -1498,7 +1745,10 @@ mod tests {
 
     #[test]
     fn commit_cache_roundtrips_and_ignores_damaged_files() {
-        let dir = std::env::temp_dir().join(format!("ted-commit-cache-{}", std::process::id()));
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("ted-commit-cache-{}", std::process::id()));
         let cache = Store::new(&dir).commit_cache();
         assert!(cache.load("2026-12-15").is_empty());
         let mut lookups = std::collections::HashMap::new();
@@ -1522,5 +1772,102 @@ mod tests {
         assert_eq!(rate_wait(Some("Thu, 01 Jan 1970 00:02:00 GMT"), 0, 0), 120);
         assert_eq!(rate_wait(None, 1, 0), 10);
         assert_eq!(rate_wait(Some("invalid"), 0, 0), 60);
+    }
+    #[test]
+    fn worklog_claim_pins_directory_and_refuses_linked_destination() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let store = Store::new(&root.join("state"));
+        let draft:Draft=serde_json::from_value(serde_json::json!({"date":"2026-12-15","prepared_at":"","target_minutes":60,"already_logged_minutes":0,"entries":[{"key":"DEMO-1","minutes":60,"status":"draft"}]})).unwrap();
+        store.save(&draft).unwrap();
+        let sentinel = root.join("sentinel");
+        std::fs::write(&sentinel, "untouched").unwrap();
+        let old_tmp = store.dir.join("2026-12-15.json.tmp");
+        std::fs::hard_link(&sentinel, &old_tmp).unwrap();
+        store.save(&draft).unwrap();
+        assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "untouched");
+        let date_path = store.path(&draft.date).unwrap();
+        std::fs::remove_file(&date_path).unwrap();
+        std::fs::hard_link(&sentinel, &date_path).unwrap();
+        assert!(store.save(&draft).is_err());
+        assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "untouched");
+        std::fs::remove_file(&date_path).unwrap();
+        store.save(&draft).unwrap();
+        let claim = store.claim(&draft.date).unwrap();
+        // On Windows cap directory handles may prevent rename outright; that
+        // is equally fail-closed. If rename is possible, replacement must fail.
+        let renamed = root.join("old-worklog");
+        if std::fs::rename(&store.dir, &renamed).is_ok() {
+            std::fs::create_dir(&store.dir).unwrap();
+            assert!(store.save_claimed(&draft, &claim).is_err());
+            assert!(store.load_claimed(&draft.date, &claim).is_err());
+            assert!(!date_path.exists());
+        }
+    }
+
+    #[test]
+    fn worklog_parent_link_rejected_without_creating_external_state() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let real = root.join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = root.join("linked");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        #[cfg(windows)]
+        {
+            let result = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&real)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "junction fixture creation failed");
+        }
+        let store = Store::new(&link.join("nested"));
+        assert!(store.claim("2026-12-15").is_err());
+        assert!(!real.join("nested").exists());
+        #[cfg(windows)]
+        std::fs::remove_dir(&link).unwrap();
+    }
+    #[test]
+    fn exact_wire_payload_golden_vectors_match_radar_contract() {
+        for (backend, token) in [
+            (
+                "jira",
+                "b170c69ddf7ae7d6bc6a7f0bef9452c300bb31e0a37edbb60d24f34bf16c567f",
+            ),
+            (
+                "tempo",
+                "99a84bd08f9c8a5e43ebd53e3a6b9c90005dd932ab54df56bc9a9e2be6d44917",
+            ),
+        ] {
+            let payload = Payload {
+                backend: backend.into(),
+                context: Identity {
+                    profile: "fixture".into(),
+                    site: "https://jira.example/rest/api/2".into(),
+                    actor: "me".into(),
+                },
+                issue: "DEMO-1".into(),
+                date: "2026-12-15".into(),
+                start: "09:00".into(),
+                utc_offset: if backend == "jira" { "+00:00" } else { "" }.into(),
+                minutes: 60,
+                comment: "fixture".into(),
+                attributes: if backend == "tempo" {
+                    vec![("_Account_".into(), "a".into())]
+                } else {
+                    vec![]
+                },
+                marker: if backend == "tempo" {
+                    "[ted:2026-12-15:DEMO-1]"
+                } else {
+                    ""
+                }
+                .into(),
+            };
+            assert_eq!(digest(&payload).unwrap(), token);
+        }
     }
 }

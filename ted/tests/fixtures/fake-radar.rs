@@ -310,6 +310,10 @@ fn main() {
         return;
     }
     if args.iter().any(|arg| arg == "worklog-context") {
+        if std::path::Path::new("worklog-context-delay").exists() {
+            fs::write("worklog-context-waiting","").unwrap();
+            thread::sleep(Duration::from_secs(2));
+        }
         let actor = fs::read_to_string("worklog-actor").unwrap_or_else(|_|"fixture".into());
         println!(r#"{{"profile":"fixture","site":"https://jira.example/rest/api/2","actor":"{}"}}"#,actor.trim());
         return;
