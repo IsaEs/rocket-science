@@ -472,6 +472,13 @@ struct Index {
     snaps: BTreeMap<String, Snap>,
     procs: BTreeMap<(u32, u64), usize>,
     trees: BTreeMap<String, usize>,
+    /// Worktrees where an *ended* record still matches a live process exactly: the end
+    /// timestamp is editable history, so that claim still contests the worktree.
+    ended_live_trees: BTreeMap<String, usize>,
+    /// Every readable evidence file (ended or not) per recorded pid.
+    pids: BTreeMap<u32, usize>,
+    /// An unreadable evidence file could claim anything, so nothing is "sole".
+    has_bad: bool,
     /// False when the directory could not be fully and safely inspected.
     complete: bool,
 }
@@ -487,6 +494,9 @@ impl Index {
             snaps: BTreeMap::new(),
             procs: BTreeMap::new(),
             trees: BTreeMap::new(),
+            ended_live_trees: BTreeMap::new(),
+            pids: BTreeMap::new(),
+            has_bad: false,
             complete: !matches!(store, Store::Unsafe),
         };
         let Store::Dir(dir) = store else {
@@ -514,9 +524,19 @@ impl Index {
             let key = id.to_ascii_lowercase();
             match load(Some(dir), id) {
                 Loaded::Found(e) if e.ended_at.is_some() => {
-                    index.snaps.insert(key, Snap::Good(e, None));
+                    // An end record is history: the exact pid is still probed so
+                    // ownership never trusts a timestamp over the OS.
+                    *index.pids.entry(e.pid).or_default() += 1;
+                    let probe = probe(e.pid);
+                    if let Probe::Present(token) = probe
+                        && token == e.process_token
+                    {
+                        *index.ended_live_trees.entry(e.cwd.clone()).or_default() += 1;
+                    }
+                    index.snaps.insert(key, Snap::Good(e, Some(probe)));
                 }
                 Loaded::Found(e) => {
+                    *index.pids.entry(e.pid).or_default() += 1;
                     let probe = probe(e.pid);
                     if let Probe::Present(token) = probe
                         && token == e.process_token
@@ -529,6 +549,7 @@ impl Index {
                 // An unreadable file cannot establish a claim; its own row is
                 // reported `unknown`, it does not demote unrelated sessions.
                 Loaded::Bad => {
+                    index.has_bad = true;
                     index.snaps.insert(key, Snap::Bad);
                 }
                 Loaded::Missing => {}
@@ -564,6 +585,14 @@ pub struct Liveness {
     /// When the OS was asked; absent when no process was probed.
     pub observed_at: Option<String>,
     pub evidence: Option<EvidenceView>,
+    /// Read-only ownership inputs, never serialized. `exit_verified`: the OS
+    /// answered that the exact recorded pid is absent now, on a complete and
+    /// uncontested evidence directory. An end record alone never sets it.
+    #[serde(skip)]
+    pub exit_verified: bool,
+    /// Exactly one evidence file (ended or not) claims this pid, directory complete.
+    #[serde(skip)]
+    pub sole_claim: bool,
 }
 
 impl Liveness {
@@ -573,6 +602,8 @@ impl Liveness {
             reason,
             observed_at: None,
             evidence: None,
+            exit_verified: false,
+            sole_claim: false,
         }
     }
     fn unknown(reason: &'static str) -> Self {
@@ -625,8 +656,17 @@ fn assess_one(store: &Store, index: &Index, observed: &str, claim: &Claim) -> Li
     if !matches {
         return with(Liveness::unknown("evidence_mismatch"));
     }
+    // An ended record whose exact process is still alive in this worktree is a second
+    // (contradictory) claim: no sole-writer evidence for the worktree while it runs.
+    let sole = index.complete
+        && !index.has_bad
+        && index.pids.get(&evidence.pid).copied() == Some(1)
+        && !index.ended_live_trees.contains_key(&evidence.cwd);
     if evidence.ended_at.is_some() {
-        return with(Liveness::recorded("ended_by_ted"));
+        let mut l = with(Liveness::recorded("ended_by_ted"));
+        l.sole_claim = sole;
+        l.exit_verified = sole && matches!(probed, Some(Probe::Absent));
+        return l;
     }
     let Some(probed) = probed else {
         return with(Liveness::unknown("evidence_changed"));
@@ -664,6 +704,8 @@ fn assess_one(store: &Store, index: &Index, observed: &str, claim: &Claim) -> Li
         result.observed_at = Some(observed.to_string());
     }
     result.evidence = Some(view);
+    result.sole_claim = sole;
+    result.exit_verified = sole && matches!(probed, Probe::Absent);
     result
 }
 
