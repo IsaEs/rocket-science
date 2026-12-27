@@ -519,6 +519,16 @@ fn project_tools() -> Vec<Value> {
           "limit":{"type":"integer","minimum":1,"maximum":200}},
         "required":["key","tree","query"],"additionalProperties":false},
       "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":true}}));
+    tools.push(json!({"name":"ted_project_search_symbols",
+      "description":"Read-only symbol search (class, interface, enum, record, method, constructor, function, type, namespace) by name in the Java/TypeScript/TSX files of an exact verified worktree. Case-insensitive substring, exact matches first; declarations only (no references, no type resolution, function bodies not entered). Each hit carries path, line, end_line, kind, container, language, dirty and the revision `read` also returns; no source text. Unparsable files and unsupported languages are counted, not guessed: check complete, partial, skipped and unsupported_language_files before concluding a symbol does not exist.",
+      "inputSchema":{"type":"object","properties":{
+          "key":{"type":"string"},
+          "tree":{"type":"string"},
+          "query":{"type":"string","minLength":1,"maxLength":128},
+          "kind":{"type":"string","enum":["class","interface","enum","record","annotation","type","namespace","method","constructor","function"]},
+          "limit":{"type":"integer","minimum":1,"maximum":200}},
+        "required":["key","tree","query"],"additionalProperties":false},
+      "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":true}}));
     tools
 }
 async fn call_project(
@@ -1023,7 +1033,7 @@ mod tests {
     }
     #[test]
     fn tools_are_typed_and_not_overridable() {
-        assert_eq!(tools().len(), 95);
+        assert_eq!(tools().len(), 96);
         assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());
         assert!(
             decode_workspace(

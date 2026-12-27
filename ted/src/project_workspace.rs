@@ -29,6 +29,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 mod history;
 mod search;
 mod structural;
+mod symbols;
 
 const MAX_FILES: usize = 20_000;
 const MAX_TREES: usize = 32;
@@ -55,6 +56,15 @@ pub enum Action {
     SearchText {
         tree: String,
         query: String,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    /// Read-only symbol (class/method/function) search over the verified worktree.
+    SearchSymbols {
+        tree: String,
+        query: String,
+        #[serde(default)]
+        kind: Option<String>,
         #[serde(default)]
         limit: Option<usize>,
     },
@@ -972,6 +982,7 @@ pub async fn execute_with_releases(
         | Action::Read { tree, .. }
         | Action::Diff { tree, .. }
         | Action::SearchText { tree, .. }
+        | Action::SearchSymbols { tree, .. }
         | Action::Save { tree, .. }
         | Action::OpenEditor { tree }
         | Action::Baselines { tree }
@@ -1011,6 +1022,9 @@ pub async fn execute_with_releases(
         Action::SearchText { query, limit, .. } => {
             search::search_text(&tree, query, limit, search::Limits::default()).await
         }
+        Action::SearchSymbols {
+            query, kind, limit, ..
+        } => symbols::search_symbols(&tree, query, kind, limit, search::Limits::default()).await,
         Action::Diff { path, .. } => {
             ensure!(safe_path(&path), "Geçersiz dosya yolu");
             let status = changes(&tree).await?;

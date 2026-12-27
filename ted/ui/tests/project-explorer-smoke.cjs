@@ -11,7 +11,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   const repo2={...repo,id:tree2,service:"payment",path:"C:/work/.worktrees/DEMO-12/payment"};
   const issue={key,summary:"Fixture story",status:"Open",status_category:"new",issue_type:"Story",priority:"",updated:"",children:[]};
   let text="package demo.booking;\r\n\r\npublic class Demo {\r\n  int value = 1;\r\n\r\n  public boolean validate(String reference) {\r\n    if (reference == null || reference.isBlank()) {\r\n      return false;\r\n    }\r\n    return reference.length() >= 6;\r\n  }\r\n\r\n  public String format(String reference) {\r\n    return reference.trim().toUpperCase();\r\n  }\r\n}\r\n",rev="1".repeat(64),conflict=false,skipTrees=false;
-  const filePath="src/Demo.java",searchCalls=[];let readDelay=0;
+  const filePath="src/Demo.java",searchCalls=[],symbolCalls=[];let readDelay=0;
   const baseSha="0".repeat(40),commitSha=repo.head;
   const baselines=[{key:"booking",reference:"refs/tags/live-1"},{key:"booking-test",reference:"refs/tags/test-1"}];
   const committed=[{path:"src/Committed.java",status:"A",old_path:null}];
@@ -67,6 +67,17 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
       return send({path:req.path,text:"+committed value\n",kind:"committed"});
     }
     if(req.action==="diff")return send({path:req.path,text:"+class Demo {}\n-old\n",kind:"tracked"});
+    if(req.action==="search_symbols"){
+     assert.equal(req.tree,tree);assert.equal(req.limit,100);
+     assert.ok(Object.keys(req).every(k=>["action","key","limit","query","tree","kind"].includes(k)),"only contract fields");
+     symbolCalls.push({query:req.query,kind:req.kind});
+     const base={tree:{id:tree,head:repo.head},limit:100,stale:{files:0,hits:0},unverified:{files:0,hits:0},skipped:{},inventory_truncated:false,partial:false,partial_reasons:[],complete:true,unsupported_language_files:0,snapshot:{dirty_known:true,dirty_files:0},languages:["java","typescript","tsx"]};
+     const sym=(line,name,kind,extra={})=>({path:filePath,line,end_line:line+2,name,kind,container:null,language:"java",match:"prefix",revision:rev,dirty:false,...extra});
+     if(req.query==="gone")return send({...base,matches:[],complete:false,partial:true,partial_reasons:["time"],skipped:{parse_error:2},unsupported_language_files:3});
+     if(req.query==="evil")return send({...base,matches:[sym(2,"Evil","class"),{...sym(2,"Bad","class"),path:"../outside.java"}]});
+     if(req.kind==="method")return send({...base,matches:[sym(6,"validate","method",{container:"Demo"})]});
+     return send({...base,matches:[sym(3,"Demo","class",{dirty:true}),sym(6,"validate","method",{container:"Demo"})]});
+    }
     if(req.action==="search_text"){
      assert.equal(req.tree,tree);assert.equal(req.limit,100);assert.deepEqual(Object.keys(req).sort(),["action","key","limit","query","tree"]);
      searchCalls.push(req.query);
@@ -249,6 +260,40 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   await page.getByText("1 geçersiz sonuç atıldı",{exact:true}).waitFor();
   assert.equal(await page.getByText("Tam",{exact:true}).count(),0);
   assert.equal(await page.getByText("1 sonuç",{exact:true}).count(),1);
+  // Symbol search: same tab, separate mode, own API action; never shows source text.
+  await page.getByRole("button",{name:"Sembol",exact:true}).click();
+  const sbox=page.getByLabel("Projede sembol ara");
+  await sbox.fill("two words");
+  await page.getByText(/boşluk veya kontrol karakteri içeremez/).waitFor();await page.waitForTimeout(450);
+  assert.deepEqual(symbolCalls,[],"invalid symbol name is never sent");
+  await sbox.fill("Demo");
+  await page.getByText("2 sembol",{exact:true}).waitFor();
+  assert.deepEqual(symbolCalls,[{query:"Demo",kind:undefined}]);
+  assert.ok(await page.getByText("Tam",{exact:true}).isVisible());
+  const symbols=page.getByRole("region",{name:"Kod arama sonuçları"});
+  assert.ok((await symbols.innerText()).includes("Demo.validate"),"container shown");
+  assert.ok((await symbols.innerText()).includes("(değişmiş)"),"dirty hit marked");
+  await page.getByLabel("Sembol türü").selectOption("method");
+  await page.getByText("1 sembol",{exact:true}).waitFor();
+  assert.deepEqual(symbolCalls.at(-1),{query:"Demo",kind:"method"});
+  await sbox.fill("gone");
+  await page.getByText(/'sembol yok' demek değildir/).waitFor();
+  await page.getByText("2 sözdizimi hatalı dosya").waitFor();
+  await page.getByText("3 desteklenmeyen dil dosyası",{exact:true}).waitFor();
+  assert.equal(await page.getByText("Sembol bulunamadı.",{exact:true}).count(),0,"incomplete empty result is not 'not found'");
+  await sbox.fill("evil");
+  await page.getByText("1 geçersiz sonuç atıldı",{exact:true}).waitFor();
+  assert.equal(await page.getByText("Tam",{exact:true}).count(),0);
+  await page.getByLabel("Sembol türü").selectOption("");
+  await sbox.fill("Demo");await page.getByText("2 sembol",{exact:true}).waitFor();
+  // The draft from the earlier test is still unsaved: a symbol hit follows the same fresh-read rule and never jumps over it.
+  const readsSymbol=calls.filter(c=>c.action==="read").length;
+  await page.getByRole("button",{name:/Sembolü aç: validate/}).click();
+  await page.getByText(/Açık düzenleme korundu; satır gösterilmedi/).waitFor();
+  assert.equal(calls.filter(c=>c.action==="read").length,readsSymbol,"dirty buffer is not re-read by a symbol hit");
+  await button("Kod ara").click();
+  await page.getByRole("button",{name:"Metin",exact:true}).click();
+  await page.getByLabel("Proje kodunda ara").waitFor();
   // Race: user edits while the fresh read for a search hit is in flight -> draft kept, no jump.
   page.once("dialog",d=>d.accept());await button("Kaydet").click();
   await page.getByText("Dosya kaydedildi. Commit veya push yapılmadı.",{exact:true}).waitFor();
