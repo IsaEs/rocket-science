@@ -1873,17 +1873,37 @@ class ProjectExplorer {
         }
         const gen = this.generation;
         const epoch = ++this.editorEpoch;
+        const before = buffer, beforeDraft = buffer?.draft, beforeBase = buffer?.base, beforeSource = buffer?.source;
+        let raced = false;
         try {
             if (!buffer || force) {
                 this.message("Dosya okunuyor…");
                 const source = await this.request({ action: "read", tree: tree.id, path }, tree.profile);
                 if (!this.valid(gen) || epoch !== this.editorEpoch)
                     return;
-                const base = source.text.replace(/\r\n/g, "\n");
-                buffer = { key: tree.profile, tree: tree.id, path, source, base, draft: base, busy: false };
-                this.buffers.set(id, buffer);
+                // While the read was in flight the user may have typed or started a save: never overwrite that buffer.
+                const now = this.buffers.get(id);
+                if (now !== before || (now && (now.busy || now.draft !== beforeDraft || now.base !== beforeBase || now.source !== beforeSource))) {
+                    raced = true;
+                    buffer = now;
+                    if (!now) {
+                        this.message("Dosya okuma sırasında kapatıldı.", true);
+                        return;
+                    }
+                    if (this.activeFile === path && this.editor) {
+                        this.message("Dosya okunurken düzenleme başladı; düzenleme korundu, satır gösterilmedi.", true);
+                        return;
+                    }
+                }
+                else {
+                    const base = source.text.replace(/\r\n/g, "\n");
+                    buffer = { key: tree.profile, tree: tree.id, path, source, base, draft: base, busy: false };
+                    this.buffers.set(id, buffer);
+                }
             }
             if (!this.valid(gen) || epoch !== this.editorEpoch)
+                return;
+            if (!buffer)
                 return;
             this.lastFiles.set(tree.id, path);
             this.activeFile = path;
@@ -1891,10 +1911,10 @@ class ProjectExplorer {
             this.drawIdentity();
             this.editor?.destroy();
             this.editor = null;
-            const exact = Boolean(at) && !protectedBuffer && buffer.draft === buffer.base && buffer.source.revision === at?.revision;
+            const exact = Boolean(at) && !raced && !protectedBuffer && !buffer.busy && buffer.draft === buffer.base && buffer.source.revision === at?.revision;
             this.renderEditor(buffer, gen, epoch, exact ? at?.line : undefined);
             if (at && !exact)
-                this.message(protectedBuffer ? "Açık düzenleme korundu; satır gösterilmedi (disk revizyonu farklı olabilir)." : "Dosya arama sonrası değişti; satır gösterilmedi. Aramayı yenileyin.", true);
+                this.message(protectedBuffer || raced ? "Açık düzenleme korundu; satır gösterilmedi (disk revizyonu farklı olabilir)." : "Dosya arama sonrası değişti; satır gösterilmedi. Aramayı yenileyin.", true);
         }
         catch (e) {
             if (this.valid(gen) && epoch === this.editorEpoch)

@@ -11,7 +11,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   const repo2={...repo,id:tree2,service:"payment",path:"C:/work/.worktrees/DEMO-12/payment"};
   const issue={key,summary:"Fixture story",status:"Open",status_category:"new",issue_type:"Story",priority:"",updated:"",children:[]};
   let text="package demo.booking;\r\n\r\npublic class Demo {\r\n  int value = 1;\r\n\r\n  public boolean validate(String reference) {\r\n    if (reference == null || reference.isBlank()) {\r\n      return false;\r\n    }\r\n    return reference.length() >= 6;\r\n  }\r\n\r\n  public String format(String reference) {\r\n    return reference.trim().toUpperCase();\r\n  }\r\n}\r\n",rev="1".repeat(64),conflict=false,skipTrees=false;
-  const filePath="src/Demo.java",searchCalls=[];
+  const filePath="src/Demo.java",searchCalls=[];let readDelay=0;
   const baseSha="0".repeat(40),commitSha=repo.head;
   const baselines=[{key:"booking",reference:"refs/tags/live-1"},{key:"booking-test",reference:"refs/tags/test-1"}];
   const committed=[{path:"src/Committed.java",status:"M",old_path:null}];
@@ -61,7 +61,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
      return send({...base,complete:false,partial:true,partial_reasons:["time"],skipped:{non_utf8:1},stale:{files:1,hits:2},
       matches:[hit(6,"public boolean validate(String reference) {"),hit(3,"[satır gizlendi: secret benzeri içerik]",{masked:true}),hit(10,"return reference.length() >= 6;",{revision:"f".repeat(64)})]});
     }
-    if(req.action==="read"){assert.equal(req.path,filePath);return send(read());}
+    if(req.action==="read"){assert.equal(req.path,filePath);const snapshot=read();if(readDelay)await new Promise(x=>setTimeout(x,readDelay));return send(snapshot);}
     if(req.action==="save"){
       assert.equal(req.confirmed,true);assert.equal(req.tree,tree);assert.equal(req.path,filePath);
       if(conflict||req.expected_revision!==rev)return send({error:"Dosya veya iş branch'i değişti"},409);
@@ -207,6 +207,22 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   await page.getByText("1 geçersiz sonuç atıldı",{exact:true}).waitFor();
   assert.equal(await page.getByText("Tam",{exact:true}).count(),0);
   assert.equal(await page.getByText("1 sonuç",{exact:true}).count(),1);
+  // Race: user edits while the fresh read for a search hit is in flight -> draft kept, no jump.
+  page.once("dialog",d=>d.accept());await button("Kaydet").click();
+  await page.getByText("Dosya kaydedildi. Commit veya push yapılmadı.",{exact:true}).waitFor();
+  assert.equal(await button("Kaydet").isDisabled(),true,"buffer is clean before the race");
+  await page.getByLabel("Proje kodunda ara").fill("Booking4");
+  await page.getByText("3 sonuç",{exact:true}).waitFor();
+  readDelay=900;
+  const readsRace=calls.filter(c=>c.action==="read").length;
+  await page.getByRole("button",{name:"Satırı aç: src/Demo.java:6",exact:true}).click();
+  await editor.click();await page.keyboard.press("Control+End");await page.keyboard.type("// typed during read");
+  await page.getByText(/Dosya okunurken düzenleme başladı/).waitFor();
+  readDelay=0;
+  assert.equal(calls.filter(c=>c.action==="read").length,readsRace+1);
+  assert.ok((await editor.innerText()).includes("// typed during read"),"draft not overwritten by the late read");
+  assert.notEqual((await page.locator(".cm-activeLineGutter").innerText()).trim(),"6","no jump after race");
+  await page.getByText("Kaydedilmemiş değişiklik",{exact:true}).waitFor();
   await button("Changes (1)").click();
   skipTrees=true;
   await page.getByTitle("Worktree ve dosyaları yenile").click();
