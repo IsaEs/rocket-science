@@ -1192,6 +1192,12 @@ impl Store {
             let _ = std::fs::remove_file(&backup);
             return Err(e.into());
         }
+        drop(file);
+        // The recovery point counts only if it reads back as exactly the bytes it protects.
+        if std::fs::read(&backup).ok().as_deref() != Some(bytes.as_slice()) {
+            let _ = std::fs::remove_file(&backup);
+            bail!("Geri dönüş kaydı doğrulanamadı; aktarım yazılmadı");
+        }
         Ok(())
     }
 

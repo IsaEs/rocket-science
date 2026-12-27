@@ -221,6 +221,8 @@ pub fn resume_spec(state_dir: &Path, key: &str, id: &str) -> Result<Resume> {
 /// Called only after an actual Claude process starts; no transcript is read.
 pub fn mark_handoff_launched(state_dir: &Path, key: &str, id: &str, uuid: &str) -> Result<()> {
     let store = Store::new(state_dir);
+    // The launched flag is only set after the same gate that guarded the launch itself.
+    store.handoff_preflight(key, id)?;
     let w = store.load(key)?;
     let session = w
         .sessions
@@ -240,6 +242,8 @@ fn resume(state_dir: &Path, key: &str, id: &str, confirmed: bool) -> Result<Valu
     if !confirmed {
         bail!("Oturumu açmak için açık onay gerekli");
     }
+    // Re-validate at the launch boundary, not only when the spec was read.
+    Store::new(state_dir).handoff_preflight(key, id)?;
     // A resume is the only interactive command here. Never launch arbitrary recorded commands.
     #[cfg(windows)]
     if spec.can_launch {
@@ -1110,6 +1114,9 @@ mod tests {
                 .is_err()
         );
         assert!(mark_handoff_launched(tmp.path(), key, &target_id, external).is_err());
+        std::fs::write(work_cwd.join("late.txt"), "drift before launched flag").unwrap();
+        assert!(mark_handoff_launched(tmp.path(), key, &target_id, &uuid).is_err());
+        std::fs::remove_file(work_cwd.join("late.txt")).unwrap();
         mark_handoff_launched(tmp.path(), key, &target_id, &uuid).unwrap();
         let spec = resume_spec(tmp.path(), key, &target_id).unwrap();
         assert!(!spec.new_session);
