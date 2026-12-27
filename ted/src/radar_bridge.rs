@@ -146,6 +146,9 @@ pub enum ReadRequest<'a> {
 /// Radar commands that change external systems.
 pub enum WriteRequest<'a> {
     TempoWorklogAdd {
+        observe_only: bool,
+        exact_context: &'a str,
+        exact_token: &'a str,
         issue: &'a str,
         date: &'a str,
         start: &'a str,
@@ -155,6 +158,8 @@ pub enum WriteRequest<'a> {
         idempotency_key: &'a str,
     },
     JiraWorklogAdd {
+        exact_context: &'a str,
+        exact_token: &'a str,
         issue: &'a str,
         date: &'a str,
         start: &'a str,
@@ -330,6 +335,11 @@ impl<'a> RadarBridge<'a> {
             .context("Radar Jenkins ana adresi bulunamadı")
     }
 
+    pub async fn worklog_context(&self) -> Result<Value> {
+        self.exec(vec!["jira".into(), "worklog-context".into()])
+            .await
+    }
+
     pub async fn read(&self, request: ReadRequest<'_>) -> Result<Value> {
         let args = request.args()?;
         self.exec_checked(args, &[], |data| request.validate_response(data))
@@ -500,7 +510,7 @@ impl ReadRequest<'_> {
         self.args().map(|_| ())
     }
 
-    fn args(&self) -> Result<Vec<String>> {
+    pub(crate) fn args(&self) -> Result<Vec<String>> {
         match self {
             Self::Raw { argv } => {
                 if argv.is_empty() || argv.iter().any(|a| a.is_empty() || a.contains('\n')) {
@@ -993,7 +1003,7 @@ impl WriteRequest<'_> {
     pub(crate) fn validate(&self) -> Result<()> {
         self.args().map(|_| ())
     }
-    fn args(&self) -> Result<Vec<String>> {
+    pub(crate) fn args(&self) -> Result<Vec<String>> {
         match self {
             Self::BitbucketComment {
                 project,
@@ -1181,6 +1191,9 @@ impl WriteRequest<'_> {
                 ])
             }
             Self::TempoWorklogAdd {
+                observe_only,
+                exact_context,
+                exact_token,
                 issue,
                 date,
                 start,
@@ -1220,10 +1233,21 @@ impl WriteRequest<'_> {
                     args.push("--attr".into());
                     args.push(format!("{key}={value}"));
                 }
+                args.extend([
+                    "--exact-context".into(),
+                    (*exact_context).into(),
+                    "--exact-token".into(),
+                    (*exact_token).into(),
+                ]);
+                if *observe_only {
+                    args.push("--exact-observe-only".into());
+                }
                 args.push((*issue).into());
                 Ok(args)
             }
             Self::JiraWorklogAdd {
+                exact_context,
+                exact_token,
                 issue,
                 date,
                 start,
@@ -1259,6 +1283,12 @@ impl WriteRequest<'_> {
                     args.push("--comment".into());
                     args.push((*comment).into());
                 }
+                args.extend([
+                    "--exact-context".into(),
+                    (*exact_context).into(),
+                    "--exact-token".into(),
+                    (*exact_token).into(),
+                ]);
                 args.push((*issue).into());
                 Ok(args)
             }

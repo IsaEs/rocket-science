@@ -1,0 +1,68 @@
+// Actual shipped UI, local synthetic API only.
+const {chromium}=require(process.env.TED_PLAYWRIGHT_MODULE||"playwright");
+const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("node:path");
+(async()=>{
+ const browser=await chromium.launch({headless:true,...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE?{executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE}:{})});
+ try {
+  let observeMode=false;
+  const page=await browser.newPage({viewport:{width:1100,height:800}});
+  const root=path.join(__dirname,".."),errors=[],sends=[];
+  page.on("pageerror",e=>errors.push(e.message));
+  const date="2026-12-15",token="a".repeat(64),long="long worklog text ".repeat(180);
+  let draft={date,revision:"one",prepared_at:"",target_minutes:60,already_logged_minutes:0,warnings:[],entries:[{key:"DEMO-1",summary:"Fixture",minutes:60,comment:long,commits:0,from_jira:false,status:"draft"}]};
+  await page.route("**/*",route=>{
+   const req=route.request(),u=new URL(req.url());
+   if(u.hostname!=="ted.test")return route.abort();
+   const f=({"/":["index.html","text/html"],"/app.js":["dist/app.js","text/javascript"],"/style.css":["style.css","text/css"]})[u.pathname];
+   if(f)return route.fulfill({contentType:f[1],body:fs.readFileSync(path.join(root,f[0]))});
+   const json=v=>route.fulfill({json:v});
+   if(u.pathname==="/api/workspace")return json({focus:[],focus_sessions:[],sessions:[],session_count:0,warnings:[],deploy:{enabled:false,fresh:false,checked_at:null,items:[]}});
+   if(u.pathname==="/api/status")return json({today:date,backend:"tempo",run_at:"16:50",auto_send:false,notify:false});
+   if(u.pathname==="/api/issues")return json({tasks:[]});
+   if(u.pathname.startsWith("/api/sessions/"))return json({sessions:[]});
+   if(u.pathname.endsWith("/logged"))return json({logged:[]});
+   if(u.pathname.startsWith("/api/worklog/")){
+    if(u.pathname.endsWith("/preview"))return json({expected:token,observe_only:observeMode,entries:[{backend:"tempo",context:{profile:"fixture",site:"https://jira.example/rest/api/2",actor:"me"},issue:"DEMO-1",date,start:"08:00",utc_offset:"",minutes:60,comment:draft.entries[0].comment,attributes:[["_Account_","a"]],marker:"[ted:2026-12-15:DEMO-1]"}]});
+    if(u.pathname.endsWith("/send")){
+     sends.push(req.postDataJSON());assert.deepEqual(sends.at(-1),{expected:token,confirmed:true});
+     if(observeMode){draft.entries[0].status="sent";draft.revision="four";draft.entries[0].note="Verified existing worklog; not written again";return json(draft);}
+     draft.entries[0].status="uncertain";draft.revision="three";return route.fulfill({status:500,json:{error:"Worklog result could not be persisted; do not retry"}});
+    }
+    if(req.method()==="PUT"){const body=req.postDataJSON();assert.equal(body.revision,draft.revision);draft.entries[0].comment=body.entries[0].comment;draft.revision="two";return json(draft);}
+    return json(draft);
+   }
+   return route.fulfill({status:404,json:{}});
+  });
+  await page.goto("http://ted.test/#token=fixture");
+  await page.getByRole("button",{name:"Worklog",exact:true}).click();
+  const open=page.getByRole("button",{name:"Gönder",exact:true}),modal=page.getByRole("dialog",{name:"Kesin worklog önizlemesi"});
+  await open.click();await modal.waitFor();
+  const detail=await modal.locator("pre").textContent();
+  for(const fact of ["fixture","https://jira.example","me","DEMO-1","08:00","(sunucu yerel saati)",long,"_Account_","[ted:2026-12-15:DEMO-1]"])assert.ok(detail.includes(fact),fact);
+  assert.equal(sends.length,0);await modal.getByRole("button",{name:"İptal"}).click();
+  await modal.waitFor({state:"detached"});
+  assert.equal(sends.length,0);
+  await open.click();await modal.getByRole("button",{name:"Bu kayıtları onayla ve gönder"}).click();
+  await page.getByText("belirsiz; tekrar gönderme",{exact:true}).waitFor();
+  await page.getByText("Bu günün tüm yeni gönderimleri",{exact:false}).waitFor();
+  assert.equal(sends.length,1);
+  assert.ok(await open.isDisabled());
+  assert.ok(await page.getByRole("button",{name:"Yeniden hazırla",exact:true}).isDisabled());
+  // Reload a separate synthetic blocked draft (not an actual reset).
+  observeMode=true;draft.entries[0].status="blocked";draft.entries[0].note="";draft.revision="blocked-fixture";
+  await page.reload();
+  await page.getByRole("button",{name:"Worklog",exact:true}).click();
+  await page.getByText("ön kontrol engeli; POST yok",{exact:true}).waitFor();
+  const recheck=page.getByRole("button",{name:"Engelli kaydı yeniden kontrol et",exact:true});
+  assert.ok(await recheck.isEnabled());
+  assert.ok(await page.getByRole("button",{name:"Yeniden hazırla",exact:true}).isDisabled());
+  await recheck.click();
+  await modal.getByText("Sadece mevcut marker doğrulanacak",{exact:false}).waitFor();
+  assert.equal(await modal.getByRole("button",{name:"Bu kayıtları onayla ve gönder"}).count(),0);
+  await modal.getByRole("button",{name:"Sadece mevcut kaydı doğrula"}).click();
+  await page.getByText("Verified existing worklog; not written again",{exact:true}).waitFor();
+  assert.equal(sends.length,2);
+  assert.deepEqual(errors,[]);
+  console.log("Worklog exact visible scrollable preview, cancel, revision token and uncertain lock PASS");
+ }finally{await browser.close();}
+})().catch(e=>{console.error(e);process.exitCode=1;});
