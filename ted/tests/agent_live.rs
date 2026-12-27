@@ -920,6 +920,37 @@ fn ownership_never_promotes_duplicate_tampered_or_capped_evidence() {
         kill(child);
     }
 
+    // (e) Two distinct live processes share one cwd and only the second has a forged end:
+    // the end timestamp cannot hide it, so the first is no single writer either.
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let w1 = tree(root, "w1");
+    let state = clean(root, &[("s1", U_LIVE, &w1), ("s2", U_DUP, &w1)]);
+    let mut children = Vec::new();
+    start(&mut children, &state, U_LIVE, "DEMO-1", "s1", &w1);
+    let second = sleeper();
+    let handle =
+        agent_live::register(&state, &spec(U_DUP, "DEMO-1", "s2", &w1), second.id()).unwrap();
+    assert!(agent_live::mark_ended(&state, &handle).unwrap());
+    for id in ["s1", "s2"] {
+        let o = own_of(&state, "DEMO-1", id);
+        assert_eq!(o[1..], none, "{id}: {o:?}");
+    }
+    // After the second process really exits, the first is a verified single claim again
+    // and the second is released.
+    kill(second);
+    assert_eq!(
+        own_of(&state, "DEMO-1", "s1"),
+        ["managed", "single_managed_writer", "none", "live_owner"]
+    );
+    assert_eq!(
+        own_of(&state, "DEMO-1", "s2")[2..],
+        ["os_process_absent", "released_evidence"]
+    );
+    for child in children {
+        kill(child);
+    }
+
     // (d) Incomplete coverage (more evidence names than the index reads): nothing
     // positive, neither an exited process nor a live single claim.
     let temp = tempfile::tempdir().unwrap();
