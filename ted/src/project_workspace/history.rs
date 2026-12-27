@@ -344,15 +344,22 @@ async fn parent_for_commit(tree: &Verified, s: &Snapshot, commit: &str) -> Resul
 /// A literal Git pathspec still includes descendants if the path became a
 /// directory on either side. Refuse that case so a file diff cannot expose
 /// sibling/secret content. Only ordinary blobs or absence are allowed.
-async fn exact_regular_or_absent(
+#[derive(PartialEq, Eq)]
+struct ExactEntry {
+    oid: String,
+    executable: bool,
+}
+async fn exact_regular_entry(
     tree: &Verified,
     commit: &str,
     path: &str,
-) -> Result<Option<String>> {
+) -> Result<Option<ExactEntry>> {
     let out = git(
         &tree.tree.path,
         &["ls-tree", "-z", commit, "--", path],
-        MAX_LIST,
+        // A validated path is at most 2048 bytes; allow one exact normal
+        // record and reject unexpectedly large pathspec output.
+        4096,
     )
     .await?;
     if out.is_empty() {
@@ -364,10 +371,11 @@ async fn exact_regular_or_absent(
         .and_then(|record| record.split_once('\t'))
         .context("Git dosya kaydı geçersiz")?;
     let mut meta = meta.split_ascii_whitespace();
+    let mode = meta.next();
     ensure!(
         records.next().is_none()
             && name == path
-            && matches!(meta.next(), Some("100644" | "100755"))
+            && matches!(mode, Some("100644" | "100755"))
             && meta.next() == Some("blob"),
         "Diff yolu her iki commit'te de normal dosya olmalı; klasör/bağlantı diff'i engellendi"
     );
@@ -376,20 +384,60 @@ async fn exact_regular_or_absent(
         full_sha(oid) && meta.next().is_none(),
         "Git blob SHA geçersiz"
     );
-    Ok(Some(oid.to_owned()))
+    Ok(Some(ExactEntry {
+        oid: oid.to_owned(),
+        executable: mode == Some("100755"),
+    }))
+}
+
+async fn exact_regular_or_absent(
+    tree: &Verified,
+    commit: &str,
+    path: &str,
+) -> Result<Option<String>> {
+    Ok(exact_regular_entry(tree, commit, path)
+        .await?
+        .map(|entry| entry.oid))
+}
+
+/// Prove that the exact literal path changed, without enumerating unrelated
+/// files. For regular files, absence/presence is A/D; a different blob ID or
+/// executable bit is M (including the old --no-renames delete/add behavior).
+/// Directory/symlink/submodule/type changes are rejected by exact tree checks.
+/// This is immutable SHA and path evidence, not a mutable worktree cache.
+async fn exact_changed_entries(
+    tree: &Verified,
+    base: Option<&str>,
+    head: &str,
+    path: &str,
+) -> Result<(Option<String>, Option<String>)> {
+    ensure!(safe_path(path), "Geçersiz veya hassas dosya yolu");
+    ensure_structural_directory(tree)?;
+    let before = async {
+        if let Some(base) = base {
+            exact_regular_entry(tree, base, path).await
+        } else {
+            Ok(None)
+        }
+    };
+    let (before, after) = tokio::try_join!(before, exact_regular_entry(tree, head, path))?;
+    ensure!(
+        before != after,
+        "Dosya doğrulanmış commit değişikliği arasında değil"
+    );
+    Ok((before.map(|e| e.oid), after.map(|e| e.oid)))
 }
 
 async fn diff(tree: &Verified, base: Option<&str>, head: &str, path: &str) -> Result<Value> {
-    ensure!(safe_path(path), "Geçersiz veya hassas dosya yolu");
-    let changes = list_changes(tree, base, head).await?;
-    ensure!(
-        changes.iter().any(|c| c.path == path),
-        "Dosya doğrulanmış commit değişikliği arasında değil"
-    );
-    if let Some(base) = base {
-        exact_regular_or_absent(tree, base, path).await?;
-    }
-    exact_regular_or_absent(tree, head, path).await?;
+    exact_changed_entries(tree, base, head, path).await?;
+    render_patch(tree, base, head, path).await
+}
+async fn render_patch(
+    tree: &Verified,
+    base: Option<&str>,
+    head: &str,
+    path: &str,
+) -> Result<Value> {
     let args = if let Some(base) = base {
         vec![
             "diff",
@@ -472,24 +520,28 @@ async fn check_structural_snapshot(
     repository: &(String, String),
 ) -> Result<()> {
     ensure_structural_directory(tree)?;
-    let current_head = git(
-        &tree.tree.path,
-        &["rev-parse", "--verify", "HEAD^{commit}"],
-        128,
-    )
-    .await?;
+    // The three read-only checks are independent. Keep all exact evidence
+    // checks (including a fresh configured live-ref lookup) on every request.
+    let (current_head, current_branch, current) = tokio::try_join!(
+        git(
+            &tree.tree.path,
+            &["rev-parse", "--verify", "HEAD^{commit}"],
+            128
+        ),
+        git(&tree.tree.path, &["symbolic-ref", "--quiet", "HEAD"], 4096),
+        snapshot(tree, cfg, baseline),
+    )?;
+    ensure_structural_directory(tree)?;
     ensure!(
         utf8(&current_head)?.trim() == expected_head,
         "Branch HEAD değişti; karşılaştırmayı yenileyin"
     );
-    let current_branch = git(&tree.tree.path, &["symbolic-ref", "--quiet", "HEAD"], 4096).await?;
     ensure!(
         utf8(&current_branch)?.trim() == format!("refs/heads/{}", tree.tree.branch),
         "Worktree branch değişti; karşılaştırmayı yenileyin"
     );
     // Re-read the exact configured live baseline and repository mapping, not
     // an arbitrary ref provided by the caller.
-    let current = snapshot(tree, cfg, baseline).await?;
     ensure!(
         &current.repository == repository,
         "Worktree origin repo kimliği değişti"
@@ -526,28 +578,17 @@ async fn structural_diff_with(
     known_changes: Option<&[Change]>,
 ) -> Result<Value> {
     ensure!(safe_path(path), "Geçersiz veya hassas dosya yolu");
-    // The caller just checked the initial exact base/head/repository. Check
-    // directory identity before reading, and revalidate all evidence after.
+    // The caller just checked the initial exact base/head/repository.
+    // Exact file evidence checks directory identity, then we revalidate the
+    // snapshot after reading (the outer summary does that when present).
     let repository = &s.repository;
-    ensure_structural_directory(tree)?;
-    let listed;
-    let changes = match known_changes {
-        Some(c) => c,
-        None => {
-            listed = list_changes(tree, base, head).await?;
-            &listed
-        }
-    };
-    ensure!(
-        changes.iter().any(|c| c.path == path),
-        "Dosya doğrulanmış commit değişikliği arasında değil"
-    );
-    let before_id = if let Some(base) = base {
-        exact_regular_or_absent(tree, base, path).await?
-    } else {
-        None
-    };
-    let after_id = exact_regular_or_absent(tree, head, path).await?;
+    if let Some(changes) = known_changes {
+        ensure!(
+            changes.iter().any(|c| c.path == path),
+            "Dosya doğrulanmış commit değişikliği arasında değil"
+        );
+    }
+    let (before_id, after_id) = exact_changed_entries(tree, base, head, path).await?;
     // Unsupported language is explicit; don't even read its contents.
     static PARSE_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
     let mut result = if let Some(language) = super::structural::supported_language(path) {
@@ -649,15 +690,15 @@ pub(super) async fn execute(
         Action::Baselines { .. } => Ok(json!({"baselines":baselines(tree,cfg).await?})),
         Action::History { baseline, .. } => {
             let s = snapshot(tree, cfg, &baseline).await?;
-            let (commits, truncated) = commits(tree, &s).await?;
-            let changes = list_changes(tree, Some(&s.base), &s.head).await?;
-            let ancestor = git(
-                &tree.tree.path,
-                &["merge-base", "--is-ancestor", &s.base, &s.head],
-                128,
-            )
-            .await
-            .is_ok();
+            let ancestor_args = ["merge-base", "--is-ancestor", &s.base, &s.head];
+            let (commit_result, changes, ancestor) = tokio::join!(
+                commits(tree, &s),
+                list_changes(tree, Some(&s.base), &s.head),
+                git(&tree.tree.path, &ancestor_args, 128)
+            );
+            let (commits, truncated) = commit_result?;
+            let changes = changes?;
+            let ancestor = ancestor.is_ok();
             Ok(
                 json!({"baseline":s.baseline,"base_sha":s.base,"head_sha":s.head,"commits":commits,"truncated":truncated,"changes":changes,"ancestor":ancestor}),
             )
@@ -684,7 +725,10 @@ pub(super) async fn execute(
         } => {
             let s = snapshot(tree, cfg, &baseline).await?;
             s.check(&base_sha, &head_sha)?;
-            diff(tree, Some(&s.base), &s.head, &path).await
+            let result = diff(tree, Some(&s.base), &s.head, &path).await?;
+            check_structural_snapshot(tree, cfg, &s.baseline.key, &s.base, &s.head, &s.repository)
+                .await?;
+            Ok(result)
         }
         Action::CommitDiff {
             baseline,
@@ -697,7 +741,10 @@ pub(super) async fn execute(
             let s = snapshot(tree, cfg, &baseline).await?;
             s.check(&base_sha, &head_sha)?;
             let parent = parent_for_commit(tree, &s, &commit).await?;
-            diff(tree, parent.as_deref(), &commit, &path).await
+            let result = diff(tree, parent.as_deref(), &commit, &path).await?;
+            check_structural_snapshot(tree, cfg, &s.baseline.key, &s.base, &s.head, &s.repository)
+                .await?;
+            Ok(result)
         }
         Action::StructuralDiff {
             baseline,
@@ -839,6 +886,11 @@ mod tests {
         );
         std::fs::write(repo.join("code.txt"), "live\n").unwrap();
         std::fs::write(repo.join("old.txt"), "old\n").unwrap();
+        std::fs::write(repo.join("unchanged.txt"), "unchanged-fixture\n").unwrap();
+        std::fs::write(repo.join("renamed-from.txt"), "renamed-fixture\n").unwrap();
+        std::fs::write(repo.join("literal[1].txt"), "literal-old\n").unwrap();
+        std::fs::write(repo.join("literal1.txt"), "NEIGHBOR_FIXTURE\n").unwrap();
+        std::fs::write(repo.join("mode.sh"), "mode-only\n").unwrap();
         std::fs::write(repo.join(".env"), "sensitive-fixture\n").unwrap();
         run(&repo, &["add", "."]);
         run(&repo, &["commit", "-qm", "live"]);
@@ -857,7 +909,10 @@ mod tests {
         std::fs::write(path.join("code.txt"), "committed\n").unwrap();
         std::fs::remove_file(path.join("old.txt")).unwrap();
         std::fs::write(path.join(".env"), "changed-fixture-secret\n").unwrap();
+        std::fs::rename(path.join("renamed-from.txt"), path.join("renamed-to.txt")).unwrap();
+        std::fs::write(path.join("literal[1].txt"), "literal-new\n").unwrap();
         run(&path, &["add", "-A"]);
+        run(&path, &["update-index", "--chmod=+x", "mode.sh"]);
         run(&path, &["commit", "-qm", "first"]);
         let first = run(&path, &["rev-parse", "HEAD"]);
         std::fs::write(path.join("new.txt"), "second\n").unwrap();
@@ -901,13 +956,64 @@ mod tests {
         let changed = list_changes(&work, Some(&base), &head).await.unwrap();
         assert_eq!(
             changed.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(),
-            vec!["code.txt", "new.txt", "old.txt"]
+            vec![
+                "code.txt",
+                "literal[1].txt",
+                "mode.sh",
+                "new.txt",
+                "old.txt",
+                "renamed-from.txt",
+                "renamed-to.txt"
+            ]
         );
         let view = diff(&work, Some(&base), &head, "code.txt").await.unwrap();
+        assert_eq!(
+            view,
+            diff(&work, Some(&base), &head, "code.txt").await.unwrap()
+        );
         let text = view["text"].as_str().unwrap();
         assert!(text.contains("+committed"));
         assert!(!text.contains("uncommitted"));
-        assert!(diff(&work, Some(&base), &head, ".env").await.is_err());
+        for disallowed in [
+            ".env",
+            "unchanged.txt",
+            "missing.txt",
+            "../code.txt",
+            ":(glob)*.txt",
+            "*.txt",
+            "literal1.txt",
+        ] {
+            assert!(
+                diff(&work, Some(&base), &head, disallowed).await.is_err(),
+                "{disallowed}"
+            );
+        }
+        for change in &changed {
+            assert!(
+                diff(&work, Some(&base), &head, &change.path).await.is_ok(),
+                "{}",
+                change.path
+            );
+        }
+        let literal = diff(&work, Some(&base), &head, "literal[1].txt")
+            .await
+            .unwrap();
+        assert!(literal["text"].as_str().unwrap().contains("+literal-new"));
+        assert!(
+            !literal["text"]
+                .as_str()
+                .unwrap()
+                .contains("NEIGHBOR_FIXTURE")
+        );
+        let mode = diff(&work, Some(&base), &head, "mode.sh").await.unwrap();
+        assert!(mode["text"].as_str().unwrap().contains("new mode 100755"));
+        let root_diff = diff(&work, None, &base, "unchanged.txt").await.unwrap();
+        assert!(
+            root_diff["text"]
+                .as_str()
+                .unwrap()
+                .contains("+unchanged-fixture")
+        );
         assert!(parent_for_commit(&work, &s, &base).await.is_err());
         assert_eq!(
             parent_for_commit(&work, &s, &head).await.unwrap(),
@@ -916,6 +1022,40 @@ mod tests {
         let deleted = diff(&work, Some(&base), &first, "old.txt").await.unwrap();
         assert!(deleted["text"].as_str().unwrap().contains("-old"));
         assert!(s.check(&base, &first).is_err());
+        // Same exact commits in a differently linked worktree are read
+        // using its own freshly verified directory, never cached evidence.
+        let sibling = root.join(".worktrees/DEMO-2/service");
+        std::fs::create_dir_all(sibling.parent().unwrap()).unwrap();
+        run(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-qb",
+                "feature/DEMO-2",
+                sibling.to_str().unwrap(),
+                &head,
+            ],
+        );
+        let sibling_profiles = Profiles {
+            selected: "DEMO-2".into(),
+            keys: BTreeSet::from(["DEMO-2".into()]),
+        };
+        let sibling_work = verify(
+            candidates(&[root.to_owned()], &sibling_profiles)
+                .unwrap()
+                .pop()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_ne!(sibling_work.tree.id, work.tree.id);
+        assert_eq!(
+            view,
+            diff(&sibling_work, Some(&base), &head, "code.txt")
+                .await
+                .unwrap()
+        );
         assert_eq!(
             std::fs::read_to_string(path.join("code.txt")).unwrap(),
             "uncommitted\n"
@@ -931,5 +1071,134 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+    #[tokio::test]
+    async fn exact_path_diff_is_bounded_even_when_full_history_exceeds_file_cap() {
+        // Construct large immutable trees with shared blobs, not 20K physical
+        // files. The worktree is registered without checkout. This regression
+        // is fast enough for CI and makes no source/remote requests.
+        fn git_input(repo: &Path, args: &[&str], input: &[u8]) -> String {
+            let mut child = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(input).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let repo = root.join("repo");
+        let path = root.join(".worktrees/DEMO-9/service");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let run = |args: &[&str]| git_input(&repo, args, b"");
+        run(&["init", "-q"]);
+        run(&["config", "user.name", "Fixture"]);
+        run(&["config", "user.email", "fixture@example.invalid"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        run(&[
+            "remote",
+            "add",
+            "origin",
+            "https://example.invalid/scm/PROJ/service.git",
+        ]);
+        let old = git_input(&repo, &["hash-object", "-w", "--stdin"], b"old-fixture\n");
+        let new = git_input(&repo, &["hash-object", "-w", "--stdin"], b"new-fixture\n");
+        let records = |blob: &str| {
+            let mut data = String::new();
+            for i in 0..=MAX_FILES {
+                data.push_str(&format!("100644 blob {blob}\tfile{i:05}.txt\n"));
+            }
+            data.push_str(&format!("100644 blob {old}\tunchanged.txt\n"));
+            data.push_str(&format!("100644 blob {old}\t.env\n"));
+            data
+        };
+        let mut before = records(&old);
+        before.push_str(&format!("100644 blob {old}\ttype-change.txt\n"));
+        let before_tree = git_input(&repo, &["mktree"], before.as_bytes());
+        let base = run(&["commit-tree", &before_tree, "-m", "fixture base"]);
+        let mut after = records(&new);
+        after.push_str(&format!("120000 blob {new}\ttype-change.txt\n"));
+        after.push_str(&format!("120000 blob {new}\tlink.txt\n"));
+        after.push_str(&format!("160000 commit {base}\tmodule\n"));
+        let after_tree = git_input(&repo, &["mktree"], after.as_bytes());
+        let head = run(&[
+            "commit-tree",
+            &after_tree,
+            "-p",
+            &base,
+            "-m",
+            "fixture head",
+        ]);
+        run(&["update-ref", "refs/heads/main", &base]);
+        run(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+        run(&[
+            "worktree",
+            "add",
+            "--no-checkout",
+            "-qb",
+            "feature/DEMO-9",
+            path.to_str().unwrap(),
+            &head,
+        ]);
+        let profiles = Profiles {
+            selected: "DEMO-9".into(),
+            keys: BTreeSet::from(["DEMO-9".into()]),
+        };
+        let verified = verify(
+            candidates(&[root.to_owned()], &profiles)
+                .unwrap()
+                .pop()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            list_changes(&verified, Some(&base), &head)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("listesi sınırı")
+        );
+        let value = diff(&verified, Some(&base), &head, "file20000.txt")
+            .await
+            .unwrap();
+        assert!(value["text"].as_str().unwrap().contains("+new-fixture"));
+        for path in [
+            "unchanged.txt",
+            "missing.txt",
+            ".env",
+            "type-change.txt",
+            "link.txt",
+            "module",
+        ] {
+            assert!(
+                diff(&verified, Some(&base), &head, path).await.is_err(),
+                "{path}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let moved = root.join("moved-worktree");
+            std::fs::rename(&path, moved).unwrap();
+            std::fs::create_dir_all(&path).unwrap();
+            assert!(
+                diff(&verified, Some(&base), &head, "file20000.txt")
+                    .await
+                    .is_err()
+            );
+        }
     }
 }
