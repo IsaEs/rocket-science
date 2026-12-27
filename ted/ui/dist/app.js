@@ -1433,6 +1433,8 @@ class ProjectExplorer {
         changes.addEventListener("click", () => { this.mode = "changes"; this.drawTree(); });
         live.addEventListener("click", () => this.activateHistory("live"));
         commits.addEventListener("click", () => this.activateHistory("commits"));
+        if (this.mode !== "search")
+            this.resetSearch();
         if (this.mode === "search") {
             this.treePane.replaceChildren(toolbar, this.searchView());
             return;
@@ -1504,7 +1506,7 @@ class ProjectExplorer {
             this.searchQuery = "";
     }
     searchView() {
-        const input = h("input", { type: "search", value: this.searchQuery, placeholder: "Kodda ara (birebir, büyük/küçük harf duyarlı)…", ariaLabel: "Proje kodunda ara", maxLength: SEARCH_MAX });
+        const input = h("input", { type: "search", value: this.searchQuery, placeholder: "Kodda ara (birebir, büyük/küçük harf duyarlı)…", ariaLabel: "Proje kodunda ara" });
         const body = h("div", { class: "project-file-list project-search-results", role: "region", ariaLabel: "Kod arama sonuçları" });
         this.searchBody = body;
         input.addEventListener("input", () => { this.searchQuery = input.value; this.scheduleSearch(); });
@@ -1512,7 +1514,10 @@ class ProjectExplorer {
             e.preventDefault();
             this.scheduleSearch(0);
         } });
-        this.drawSearch();
+        if (this.searchQuery.trim() && !this.searchResult && !this.searchBusy)
+            this.scheduleSearch(0);
+        else
+            this.drawSearch();
         return h("div", { class: "project-search" }, input, body);
     }
     searchValid(q) {
@@ -1520,6 +1525,8 @@ class ProjectExplorer {
             return "";
         if (/[\u0000-\u001f\u007f]/.test(q))
             return "Arama metni tek satır olmalı; kontrol karakteri içeremez.";
+        if (new TextEncoder().encode(q).length > SEARCH_MAX)
+            return "Arama metni en çok " + SEARCH_MAX + " UTF-8 bayt olabilir.";
         if (q.trim().length < SEARCH_MIN)
             return "En az " + SEARCH_MIN + " karakter yazın.";
         return "";
@@ -1552,7 +1559,10 @@ class ProjectExplorer {
                 return;
             if (result.tree?.id !== tree.id)
                 throw new Error("Arama başka bir worktree için döndü; sonuç atıldı.");
-            this.searchResult = { ...result, matches: result.matches.filter(m => safeHitPath(m.path) && Number.isInteger(m.line) && m.line > 0) };
+            const matches = result.matches.filter(m => safeHitPath(m.path) && Number.isInteger(m.line) && m.line > 0 && typeof m.revision === "string");
+            const invalid = result.matches.length - matches.length;
+            // A filtered answer is never presented as complete.
+            this.searchResult = { ...result, matches, invalid, complete: result.complete && invalid === 0 };
             this.searchBusy = false;
             this.searchError = "";
         }
@@ -1582,6 +1592,8 @@ class ProjectExplorer {
             const skipped = Object.entries(result.skipped).filter(([k, v]) => v > 0 && k in SEARCH_SKIPPED).map(([k, v]) => v + " " + SEARCH_SKIPPED[k]);
             const stale = result.stale.hits + result.unverified.hits;
             const badges = [pill(result.complete ? "Tam" : "Kısmi", result.complete ? "done" : "warn")];
+            if (result.invalid)
+                badges.push(pill(result.invalid + " geçersiz sonuç atıldı", "warn"));
             if (stale)
                 badges.push(pill(stale + " eski/doğrulanamayan sonuç atıldı", "warn"));
             const skippedTotal = Object.entries(result.skipped).filter(([k]) => k in SEARCH_SKIPPED).reduce((a, [, v]) => a + v, 0);
@@ -1849,8 +1861,9 @@ class ProjectExplorer {
             return;
         const id = this.bufferId(tree.id, path);
         let buffer = this.buffers.get(id);
-        // A hit from an older revision must not be shown at its old line: reload a clean buffer first.
-        if (at && buffer && buffer.source.revision !== at.revision && buffer.draft === buffer.base)
+        // A search hit is only trusted after a fresh read of a clean buffer; dirty or busy buffers are kept and never jumped.
+        const protectedBuffer = Boolean(buffer && (buffer.busy || buffer.draft !== buffer.base));
+        if (at && buffer && !protectedBuffer)
             force = true;
         if (force && buffer?.draft !== buffer?.base && !confirm("Kaydedilmemiş değişiklikler bırakılacak. Diskten yeniden oku?"))
             return;
@@ -1878,12 +1891,10 @@ class ProjectExplorer {
             this.drawIdentity();
             this.editor?.destroy();
             this.editor = null;
-            const exact = Boolean(at) && buffer.source.revision === at?.revision;
+            const exact = Boolean(at) && !protectedBuffer && buffer.draft === buffer.base && buffer.source.revision === at?.revision;
             this.renderEditor(buffer, gen, epoch, exact ? at?.line : undefined);
             if (at && !exact)
-                this.message("Dosya arama sonrası değişti; satır gösterilmedi. Aramayı yenileyin.", true);
-            else if (at && buffer.draft !== buffer.base)
-                this.message("Kaydedilmemiş düzenleme var; satır numarası kayabilir.", true);
+                this.message(protectedBuffer ? "Açık düzenleme korundu; satır gösterilmedi (disk revizyonu farklı olabilir)." : "Dosya arama sonrası değişti; satır gösterilmedi. Aramayı yenileyin.", true);
         }
         catch (e) {
             if (this.valid(gen) && epoch === this.editorEpoch)

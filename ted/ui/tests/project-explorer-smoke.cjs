@@ -56,6 +56,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
      const base={tree:{id:tree,head:repo.head},limit:100,stale:{files:0,hits:0},unverified:{files:0,hits:0},skipped:{},inventory_truncated:false,partial:false,partial_reasons:[],complete:true};
      const hit=(line,text,extra={})=>({path:filePath,line,col:1,text,masked:false,revision:rev,...extra});
      if(req.query==="slowq"){await new Promise(x=>setTimeout(x,700));return send({...base,matches:[hit(1,"OLDHIT")]}).catch(()=>{});}
+     if(req.query==="badhit")return send({...base,matches:[hit(6,"ok line"),{...hit(2,"evil"),path:"../outside.java"}]});
      if(req.query==="nonexist")return send({...base,matches:[],complete:false,partial:true,partial_reasons:["time"]});
      return send({...base,complete:false,partial:true,partial_reasons:["time"],skipped:{non_utf8:1},stale:{files:1,hits:2},
       matches:[hit(6,"public boolean validate(String reference) {"),hit(3,"[satır gizlendi: secret benzeri içerik]",{masked:true}),hit(10,"return reference.length() >= 6;",{revision:"f".repeat(64)})]});
@@ -165,6 +166,47 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   await box.fill("nonexist");
   await page.getByText(/kodda yok' demek değildir/).waitFor();
   assert.equal(await page.getByText("Sonuç bulunamadı.",{exact:true}).count(),0,"incomplete empty result is not 'not found'");
+  // Fresh-read rule: clean buffer is re-read; disk changed after the result -> no stale jump.
+  await box.fill("Booking");await page.getByText("3 sonuç",{exact:true}).waitFor();
+  const staleRev=rev;rev="3".repeat(64);text="// disk edit\r\n// disk edit\r\n"+text;
+  const readsBefore=calls.filter(c=>c.action==="read").length;
+  await page.getByRole("button",{name:"Satırı aç: src/Demo.java:6",exact:true}).click();
+  await page.getByText(/Dosya arama sonrası değişti; satır gösterilmedi/).waitFor();
+  assert.equal(calls.filter(c=>c.action==="read").length,readsBefore+1,"clean buffer always re-read");
+  assert.notEqual((await page.locator(".cm-activeLineGutter").innerText()).trim(),"6","no jump to a stale line");
+  assert.notEqual(staleRev,rev);
+  // Dirty buffer is preserved and never jumped.
+  await button("Kod ara").click();
+  await box.fill("Booking2");await page.getByText("3 sonuç",{exact:true}).waitFor();
+  await page.getByRole("button",{name:"Satırı aç: src/Demo.java:6",exact:true}).click();
+  await editor.waitFor();
+  await editor.click();await page.keyboard.press("Control+Home");await page.keyboard.type("// dirty\n");
+  await page.getByText("Kaydedilmemiş değişiklik",{exact:true}).waitFor();
+  await button("Kod ara").click();
+  await box.fill("Booking3");await page.getByText("3 sonuç",{exact:true}).waitFor();
+  const readsDirty=calls.filter(c=>c.action==="read").length;
+  await page.getByRole("button",{name:"Satırı aç: src/Demo.java:6",exact:true}).click();
+  await page.getByText(/Açık düzenleme korundu; satır gösterilmedi/).waitFor();
+  assert.equal(calls.filter(c=>c.action==="read").length,readsDirty,"dirty buffer is not re-read");
+  assert.ok((await editor.innerText()).includes("// dirty"),"draft preserved");
+  assert.notEqual((await page.locator(".cm-activeLineGutter").innerText()).trim(),"6");
+  // Leaving the tab during debounce cancels the pending search.
+  await button("Kod ara").click();
+  const before=searchCalls.length;
+  await page.getByLabel("Proje kodunda ara").fill("leaving");await button("Changes (1)").click();await page.waitForTimeout(700);
+  assert.equal(searchCalls.length,before,"pending search cancelled when tab is left");
+  await button("Kod ara").click();
+  // 256 UTF-8 bytes, not characters.
+  await page.waitForTimeout(100);
+  const callsBeforeBytes=searchCalls.length;
+  await page.getByLabel("Proje kodunda ara").fill("é".repeat(129));
+  await page.getByText(/en çok 256 UTF-8 bayt/).waitFor();await page.waitForTimeout(450);
+  assert.equal(searchCalls.length,callsBeforeBytes,"over-long query is never sent");
+  // Invalid backend hits are dropped and the answer is not shown as complete.
+  await page.getByLabel("Proje kodunda ara").fill("badhit");
+  await page.getByText("1 geçersiz sonuç atıldı",{exact:true}).waitFor();
+  assert.equal(await page.getByText("Tam",{exact:true}).count(),0);
+  assert.equal(await page.getByText("1 sonuç",{exact:true}).count(),1);
   await button("Changes (1)").click();
   skipTrees=true;
   await page.getByTitle("Worktree ve dosyaları yenile").click();
