@@ -77,6 +77,7 @@ pub enum Probe {
 }
 
 /// FNV-1a; only used to fold identity parts into one opaque comparison token.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn fold(parts: &[&str]) -> u64 {
     let mut hash = 0xcbf29ce484222325u64;
     for part in parts {
