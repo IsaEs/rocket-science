@@ -1177,7 +1177,12 @@ impl Store {
     }
 
     pub fn context(&self, key: &str) -> Result<serde_json::Value> {
-        Ok(json!({"work": self.load(key)?, "plan":self.plan(key)?, "events":self.timeline(key)?}))
+        let work = self.load(key)?;
+        let (development_ready, development_error) =
+            crate::analysis_work::development_status(&work);
+        Ok(
+            json!({"work": work, "plan":self.plan(key)?, "events":self.timeline(key)?, "development_ready":development_ready, "development_error":development_error}),
+        )
     }
 
     pub fn end_session(&self, key: &str, id: &str, note: Option<&str>) -> Result<Work> {

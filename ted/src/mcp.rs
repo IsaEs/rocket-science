@@ -334,8 +334,8 @@ fn workspace_tools() -> Vec<Value> {
     );
     tool(
         "analysis_approve",
-        "Only after the user reviews the exact current analysis and explicitly approves development: save approval and prepare a linked Claude or Copilot development UUID in the same cwd. If unresolved questions remain, user must explicitly accept them with their reason. Never launch or transition Jira.",
-        json!({"key":strg(),"expected_revision":{"type":"integer","minimum":0},"confirmed":flag(),"accept_questions":flag(),"question_reason":strg(),"provider":{"type":"string","enum":["claude","copilot"]}}),
+        "Only after the user reviews the exact current analysis and explicitly approves development: save approval and prepare manual development instructions. mode same_session reuses the exact analysis record (same provider, default when compatible); new_session reserves a distinct UUID in the original cwd, required for different providers. Existing choice is retained. If unresolved questions remain, user must explicitly accept them with their reason. Never launch or transition Jira.",
+        json!({"key":strg(),"expected_revision":{"type":"integer","minimum":0},"confirmed":flag(),"accept_questions":flag(),"question_reason":strg(),"provider":{"type":"string","enum":["claude","copilot"]},"mode":{"type":"string","enum":["same_session","new_session"]}}),
         &["key", "expected_revision", "confirmed"],
         false,
     );
@@ -945,7 +945,7 @@ mod tests {
         )
         .await;
         assert_eq!(denied["isError"], true);
-        let accepted=invoke("ted_workspace_analysis_approve",json!({"key":key,"expected_revision":1,"confirmed":true,"accept_questions":true,"question_reason":"fixture accepted"})).await;
+        let accepted=invoke("ted_workspace_analysis_approve",json!({"key":key,"expected_revision":1,"confirmed":true,"accept_questions":true,"question_reason":"fixture accepted","mode":"new_session"})).await;
         assert_eq!(accepted["isError"], false);
         let dev_id = data(&accepted)["id"].clone();
         assert_ne!(start_id, dev_id);
