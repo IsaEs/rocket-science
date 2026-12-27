@@ -1,0 +1,11 @@
+{
+  "schema": "ted.operation-contract",
+  "schema_version": 1,
+  "group": "deploy_jenkins_read",
+  "operations": [
+    {"id":"deploy.status","http":"POST /api/deploy/refresh","cli":"deploy status --json","mcp":"ted_deploy_status","mcp_required":[],"effect":"read","confirmation":null},
+    {"id":"jenkins.status","http":"POST /api/jenkins/refresh","cli":"jenkins status --json","mcp":"ted_jenkins_status","mcp_required":[],"effect":"read","confirmation":null},
+    {"id":"jenkins.log","http":"GET /api/jenkins/log?job={job}&build={build}&lines={lines}","cli":"jenkins log <job> <build> --lines <n> --json","mcp":"ted_jenkins_log","mcp_required":["job","build"],"effect":"read","confirmation":null}
+  ],
+  "boundary":"CLI/MCP status refreshes are ephemeral (no state save, notification, automatic deploy or Jira transition); existing authenticated UI refresh retains its local watcher state/notifications. Status returns observation timestamps and errors. Log scope: configured job or verified enabled immediate child, numbered build only, 1-2000 lines, up to 64 KiB, best-effort secret masking. No arbitrary URL, shell, deploy trigger or configuration mutation."
+}

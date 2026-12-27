@@ -2955,9 +2955,11 @@ async fn jenkins_refresh(State(app): State<Arc<App>>) -> Response {
 }
 
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct JenkinsLogQuery {
     job: String,
     build: u64,
+    lines: Option<u32>,
 }
 
 /// Console tail of a watched job's build, read on demand.
@@ -2965,22 +2967,29 @@ async fn jenkins_log(
     State(app): State<Arc<App>>,
     Query(query): Query<JenkinsLogQuery>,
 ) -> Response {
-    let watched = app
-        .jenkins_store
-        .load()
-        .jobs
-        .iter()
-        .any(|j| j.name == query.job);
-    if !watched {
-        return error(StatusCode::NOT_FOUND, "Bu job izlenmiyor.");
+    let cfg = &app.config.jenkins;
+    let lines = query.lines.unwrap_or(cfg.log_lines.max(200));
+    if !cfg.enabled || query.build == 0 || !(1..=jenkins::MAX_CONSOLE_LINES).contains(&lines) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Jenkins izleme kapalı veya build/satır sayısı geçersiz.",
+        );
     }
-    let request = ReadRequest::JenkinsLog {
-        job: &query.job,
-        build: query.build,
-        lines: app.config.jenkins.log_lines.max(200),
-    };
-    match app.bridge().read(request).await {
-        Ok(log) => Json(json!({ "log": log["log"] })).into_response(),
+    match jenkins::console_tail(&app.bridge(), cfg, &query.job, query.build, lines).await {
+        Ok(log) => Json(log).into_response(),
+        Err(err) if err.downcast_ref::<jenkins::UnwatchedJob>().is_some() => {
+            error(StatusCode::NOT_FOUND, "Bu job izlenmiyor.")
+        }
+        Err(err)
+            if err
+                .downcast_ref::<jenkins::InvalidConsoleRequest>()
+                .is_some() =>
+        {
+            error(
+                StatusCode::BAD_REQUEST,
+                "Jenkins job, build veya satır sayısı geçersiz.",
+            )
+        }
         Err(err) => failure(err),
     }
 }

@@ -70,7 +70,12 @@ fn main() {
             fs::read_to_string(name).map(|t| t.trim().to_string()).unwrap_or_else(|_| default.to_string())
         };
         if args.iter().any(|arg| arg == "log") {
-            println!(r#"{{"job":"x","build":"x","log":"compile error line\nBUILD FAILED"}}"#);
+            let job = args.windows(2).find(|p| p[0] == "--job").unwrap()[1].as_str();
+            let build = args.windows(2).find(|p| p[0] == "--build").unwrap()[1].as_str();
+            let wrong = std::path::Path::new("jenkins-wrong-log-identity").exists();
+            let job = if wrong { "other" } else { job };
+            let log = fs::read_to_string("jenkins-console-fixture").unwrap_or_else(|_| "compile error line\nBUILD FAILED".into());
+            println!(r#"{{"job":{job:?},"build":{build:?},"log":{log:?}}}"#);
         } else if args.windows(2).any(|p| p == ["--job", "team"]) {
             println!(r#"{{"fullName":"team","jobs":[{{"name":"api","color":"blue"}},{{"name":"old","color":"disabled"}}]}}"#);
         } else {
@@ -348,7 +353,7 @@ fn deploy(args: &[String]) -> bool {
         println!(r#"{{"values":[{{"displayId":"epic/DEMO-5_dev","latestCommit":"{head}"}}],"isLastPage":true}}"#);
         return true;
     }
-    if has("jenkins") && (has("build") || has("log")) && std::path::Path::new("deploy-build-url").exists() {
+    if has("jenkins") && (has("build") || has("log")) && args.windows(2).any(|p| p == ["--job", "deploy"]) && std::path::Path::new("deploy-build-url").exists() {
         let number = args.windows(2).find(|p| p[0] == "--build").unwrap()[1].parse::<u64>().unwrap();
         let test_url = read("deploy-test-build-url", "");
         let is_test_build = !test_url.is_empty() && test_url.trim_end_matches('/').rsplit('/').next() == Some(number.to_string().as_str());

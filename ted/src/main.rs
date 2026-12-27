@@ -603,12 +603,15 @@ enum JenkinsCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Console tail of a build.
+    /// Masked console tail of a numbered build from a watched job.
     Log {
         job: String,
         build: u64,
-        #[arg(long, default_value_t = 100)]
+        #[arg(long, default_value_t = ted::jenkins::DEFAULT_CONSOLE_LINES, value_parser = clap::value_parser!(u32).range(1..=2000))]
         lines: u32,
+        /// Return the same JSON result as MCP and HTTP.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1781,10 +1784,9 @@ async fn run(command: Command) -> Result<()> {
             let bridge = RadarBridge::new(&settings.radar, &cwd);
             let store = ted::deploy::Store::new(&state_dir);
             let previous = store.load();
-            let (mut state, _) =
-                ted::deploy::refresh(&bridge, cfg, &previous, ted::deploy::now()).await;
             match command.unwrap_or(DeployCommand::Status { json: false }) {
                 DeployCommand::Status { json } => {
+                    let state = ted::deploy::read_status(&bridge, cfg, &previous).await?;
                     if json {
                         println!("{}", serde_json::to_string_pretty(&state)?);
                     } else {
@@ -1821,6 +1823,8 @@ async fn run(command: Command) -> Result<()> {
                     if !yes {
                         bail!("Starting a deploy changes Jira; repeat with --yes");
                     }
+                    let (mut state, _) =
+                        ted::deploy::refresh(&bridge, cfg, &previous, ted::deploy::now()).await;
                     let item = state
                         .items
                         .iter_mut()
@@ -1851,10 +1855,7 @@ async fn run(command: Command) -> Result<()> {
                 JenkinsCommand::Status { json } => {
                     let store = ted::jenkins::Store::new(&state_dir);
                     let previous = store.load();
-                    let (state, events) =
-                        ted::jenkins::refresh(&bridge, cfg, &previous, ted::jenkins::now()).await;
-                    // The daemon owns the saved state; the CLI only reads fresh data.
-                    drop(events);
+                    let state = ted::jenkins::read_status(&bridge, cfg, &previous).await?;
                     if json {
                         println!("{}", serde_json::to_string_pretty(&state)?);
                     } else {
@@ -1876,15 +1877,21 @@ async fn run(command: Command) -> Result<()> {
                         }
                     }
                 }
-                JenkinsCommand::Log { job, build, lines } => {
-                    let log = bridge
-                        .read(ReadRequest::JenkinsLog {
-                            job: &job,
-                            build,
-                            lines,
-                        })
-                        .await?;
-                    println!("{}", log["log"].as_str().unwrap_or_default());
+                JenkinsCommand::Log {
+                    job,
+                    build,
+                    lines,
+                    json,
+                } => {
+                    let log = ted::jenkins::console_tail(&bridge, cfg, &job, build, lines).await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&log)?);
+                    } else {
+                        if log.truncated {
+                            eprintln!("TED: console tail additionally truncated");
+                        }
+                        println!("{}", log.log);
+                    }
                 }
             }
         }

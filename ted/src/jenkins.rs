@@ -2,7 +2,7 @@
 //! `jenkins.json` and reports finished builds. It never triggers or stops anything.
 
 use crate::radar_bridge::{RadarBridge, ReadRequest};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -167,10 +167,18 @@ impl Store {
     }
 
     pub fn load(&self) -> State {
-        std::fs::read_to_string(&self.path)
+        let mut state: State = std::fs::read_to_string(&self.path)
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // Older daemon versions saved unmasked console tails. Never return
+        // those raw to the UI, CLI or MCP, and do not rewrite state on reads.
+        for job in &mut state.jobs {
+            if let Some(log) = &mut job.failure_log {
+                log.lines = bounded_console(&log.lines, MAX_CONSOLE_LINES).log;
+            }
+        }
+        state
     }
 
     pub fn save(&self, state: &State) -> Result<()> {
@@ -183,6 +191,134 @@ impl Store {
         std::fs::rename(&tmp, &self.path)
             .with_context(|| format!("Cannot write {}", self.path.display()))
     }
+}
+
+/// Read fresh status without saving, consuming events, or notifying.
+pub async fn read_status(
+    bridge: &RadarBridge<'_>,
+    cfg: &JenkinsConfig,
+    previous: &State,
+) -> Result<State> {
+    if !cfg.enabled {
+        bail!("Jenkins watching is off: set [jenkins] enabled = true");
+    }
+    let (state, _) = refresh(bridge, cfg, previous, now()).await;
+    Ok(state)
+}
+
+/// The manual console tail is deliberately more restrictive than Radar's
+/// internal deploy-tag scanner, which needs full build evidence.
+pub const MAX_CONSOLE_LINES: u32 = 2000;
+const MAX_CONSOLE_BYTES: usize = 64 * 1024;
+pub const DEFAULT_CONSOLE_LINES: u32 = 100;
+
+#[derive(Debug, Serialize)]
+pub struct ConsoleTail {
+    pub log: String,
+    /// True when TED removed additional lines/bytes from Radar's reply.
+    pub truncated: bool,
+}
+
+fn bounded_console(text: &str, lines: u32) -> ConsoleTail {
+    // Mask before truncating, so a cut cannot expose a partial credential.
+    let masked = crate::errlog::mask(text);
+    let tail: Vec<_> = masked.lines().collect();
+    let start = tail.len().saturating_sub(lines as usize);
+    let mut end = tail.len();
+    let mut used = 0usize;
+    while end > start {
+        let next = tail[end - 1].len() + usize::from(end < tail.len());
+        if used + next > MAX_CONSOLE_BYTES {
+            break;
+        }
+        used += next;
+        end -= 1;
+    }
+    ConsoleTail {
+        log: tail[end..].join("\n"),
+        truncated: end > 0,
+    }
+}
+
+#[derive(Debug)]
+pub struct UnwatchedJob;
+
+impl std::fmt::Display for UnwatchedJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Jenkins job is not watched")
+    }
+}
+
+impl std::error::Error for UnwatchedJob {}
+
+#[derive(Debug)]
+pub struct InvalidConsoleRequest;
+
+impl std::fmt::Display for InvalidConsoleRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Invalid Jenkins job, build number or line count (1-2000)")
+    }
+}
+
+impl std::error::Error for InvalidConsoleRequest {}
+
+/// Watch scope is exact, never a prefix grant. A configured folder expands only
+/// to currently enabled direct children, the same policy as the status watcher.
+/// Resolve folder membership at read time (CLI/MCP do not own the saved state).
+pub async fn console_tail(
+    bridge: &RadarBridge<'_>,
+    cfg: &JenkinsConfig,
+    job: &str,
+    build: u64,
+    lines: u32,
+) -> Result<ConsoleTail> {
+    if !cfg.enabled {
+        bail!("Jenkins watching is off: set [jenkins] enabled = true");
+    }
+    if build == 0 || !(1..=MAX_CONSOLE_LINES).contains(&lines) || job.contains('\\') {
+        return Err(InvalidConsoleRequest.into());
+    }
+    let request = ReadRequest::JenkinsLog { job, build, lines };
+    request.validate().map_err(|_| InvalidConsoleRequest)?;
+    if !cfg.jobs.iter().any(|name| name == job) {
+        let Some((parent, child)) = job.rsplit_once('/') else {
+            return Err(UnwatchedJob.into());
+        };
+        if !cfg.jobs.iter().any(|name| name == parent) {
+            return Err(UnwatchedJob.into());
+        }
+        let doc = bridge
+            .read(ReadRequest::JenkinsJob { job: parent })
+            .await
+            .map_err(|err| anyhow::anyhow!(crate::errlog::mask(&format!("{err:#}"))))?;
+        if doc["fullName"].as_str() != Some(parent)
+            || !doc["lastBuild"].is_null()
+            || !doc["jobs"].as_array().is_some_and(|items| {
+                items.iter().any(|item| {
+                    item["name"].as_str() == Some(child)
+                        && !item["color"]
+                            .as_str()
+                            .is_some_and(|c| c.starts_with("disabled"))
+                })
+            })
+        {
+            return Err(UnwatchedJob.into());
+        }
+    }
+    let result = bridge
+        .read(request)
+        .await
+        .map_err(|err| anyhow::anyhow!(crate::errlog::mask(&format!("{err:#}"))))?;
+    if result["job"].as_str() != Some(job)
+        || !(result["build"].as_u64() == Some(build)
+            || result["build"].as_str() == Some(build.to_string().as_str()))
+    {
+        bail!("Radar returned a Jenkins log for a different job or build");
+    }
+    Ok(bounded_console(
+        result["log"].as_str().unwrap_or_default(),
+        lines,
+    ))
 }
 
 pub fn now() -> i64 {
@@ -366,7 +502,11 @@ pub async fn refresh(
                         Ok(log) => {
                             state.failure_log = Some(FailureLog {
                                 build: *build,
-                                lines: log["log"].as_str().unwrap_or_default().to_string(),
+                                lines: bounded_console(
+                                    log["log"].as_str().unwrap_or_default(),
+                                    cfg.log_lines,
+                                )
+                                .log,
                             });
                         }
                         Err(err) => errors.push(format!("{name}: console log: {err:#}")),
@@ -405,6 +545,11 @@ pub async fn refresh(
             }
             kept.error = Some(error.clone());
             jobs.push(kept);
+        }
+    }
+    for job in &mut jobs {
+        if let Some(log) = &mut job.failure_log {
+            log.lines = bounded_console(&log.lines, cfg.log_lines).log;
         }
     }
     jobs.sort_by(|a, b| a.name.cmp(&b.name));

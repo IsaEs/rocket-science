@@ -1,0 +1,532 @@
+//! The actual CLI, stdio MCP and authenticated HTTP entry points share the
+//! configured read-only Deploy/Jenkins semantics. Everything is synthetic.
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeSet,
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::Duration,
+};
+use ted::{
+    config::TedConfig,
+    daemon::{self, Options},
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+fn fake_radar(dir: &Path) -> PathBuf {
+    let binary = dir.join(format!("fake-radar{}", std::env::consts::EXE_SUFFIX));
+    assert!(
+        Command::new("rustc")
+            .args(["--edition=2021", "tests/fixtures/fake-radar.rs", "-o"])
+            .arg(&binary)
+            .status()
+            .unwrap()
+            .success()
+    );
+    binary
+}
+
+fn cli(config: &Path, cwd: &Path, group: &str, args: &[&str]) -> Result<Value, String> {
+    let out = Command::new(env!("CARGO_BIN_EXE_ted"))
+        .arg(group)
+        .arg("--config")
+        .arg(config)
+        .arg("--cwd")
+        .arg(cwd)
+        .env("TED_TOOLS_LOG_DIR", cwd.join("error-logs"))
+        .args(args)
+        .output()
+        .unwrap();
+    if out.status.success() {
+        Ok(serde_json::from_slice(&out.stdout).unwrap())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+}
+
+fn rpc(config: &Path, cwd: &Path, request: Value) -> Value {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ted"))
+        .arg("mcp")
+        .arg("--config")
+        .arg(config)
+        .arg("--cwd")
+        .arg(cwd)
+        .env("TED_TOOLS_LOG_DIR", cwd.join("error-logs"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.take().unwrap(), "{request}").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice::<Value>(&output.stdout).unwrap()["result"].clone()
+}
+
+fn mcp(config: &Path, cwd: &Path, name: &str, args: Value) -> Result<Value, String> {
+    let result = rpc(
+        config,
+        cwd,
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}}),
+    );
+    let payload = result["content"][0]["text"].as_str().unwrap();
+    if result["isError"] == true {
+        Err(payload.to_string())
+    } else {
+        Ok(serde_json::from_str(payload).unwrap())
+    }
+}
+
+async fn http(port: u16, token: &str, origin: &str, method: &str, uri: &str) -> String {
+    let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let req = format!(
+        "{method} {uri} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nX-Ted-Token: {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    socket.write_all(req.as_bytes()).await.unwrap();
+    let mut bytes = Vec::new();
+    tokio::time::timeout(Duration::from_secs(15), socket.read_to_end(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    String::from_utf8(bytes).unwrap()
+}
+fn body(response: String) -> Value {
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+}
+
+// Timestamp differences between independent fresh observations are expected.
+fn without_times(mut value: Value) -> Value {
+    fn strip(v: &mut Value) {
+        match v {
+            Value::Object(map) => {
+                for name in ["checked_at", "verified_at", "head_seen_at"] {
+                    map.remove(name);
+                }
+                for v in map.values_mut() {
+                    strip(v);
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    strip(&mut value);
+    value
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn configured_read_contract_across_entrypoints() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let radar = fake_radar(root);
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let cfg_path = root.join("ted.toml");
+    let config = format!(
+        r#"version=1
+[radar]
+executable={}
+no_daemon=true
+timeout_seconds=10
+[workflows]
+directory="workflows"
+[daemon]
+port={port}
+state_dir="state"
+[worklog]
+notify=false
+auto_send=false
+run_at="23:59"
+[update]
+enabled=false
+[deploy]
+enabled=true
+auto=true
+settle_seconds=0
+repos=["DEMO/payments"]
+version_field="customfield_1"
+build_status_field="customfield_2"
+build_url_field="customfield_3"
+commit_source="jenkins_tag"
+[[deploy.environments]]
+name="dev"
+label="DEV"
+jql="type = Deployment"
+auto=true
+jenkins_target="app-dev"
+[jenkins]
+enabled=true
+jobs=["team","known/app"]
+auto_poll=false
+notify_failure=false
+notify_recovery=false
+"#,
+        serde_json::to_string(&radar.to_string_lossy()).unwrap()
+    );
+    std::fs::write(&cfg_path, &config).unwrap();
+    let write = |name: &str, contents: &str| std::fs::write(root.join(name), contents).unwrap();
+    let deployed = "aaaaaaa000000000000000000000000000000000";
+    let head = "bbbbbbb111111111111111111111111111111111";
+    write("deploy-head", head);
+    write("deploy-version", "app-1.2-deadbee");
+    write("deploy-build-url", "https://ci.example/job/deploy/123/");
+    write("deploy-tag-commit", deployed);
+    write("jenkins-result", "BUILDING");
+    // Deliberately include extra lines; fake Radar may return too much.
+    write(
+        "jenkins-console-fixture",
+        "first\npassword=fixture-secret\nBUILD FAILED",
+    );
+
+    let contract: Value =
+        serde_json::from_str(include_str!("../docs/contracts/deploy-jenkins-read.json")).unwrap();
+    let tools = rpc(
+        &cfg_path,
+        root,
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+    );
+    let all = tools["tools"].as_array().unwrap();
+    let actual: BTreeSet<_> = all
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .filter(|s| s.starts_with("ted_deploy_") || s.starts_with("ted_jenkins_"))
+        .collect();
+    let expected: BTreeSet<_> = contract["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|op| op["mcp"].as_str().unwrap())
+        .collect();
+    assert_eq!(actual, expected);
+    for tool in all
+        .iter()
+        .filter(|t| expected.contains(t["name"].as_str().unwrap()))
+    {
+        assert_eq!(tool["annotations"]["readOnlyHint"], true);
+        assert_eq!(tool["annotations"]["destructiveHint"], false);
+        assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+        let op = contract["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|op| op["mcp"] == tool["name"])
+            .unwrap();
+        assert_eq!(
+            tool["inputSchema"]
+                .get("required")
+                .cloned()
+                .unwrap_or_else(|| json!([])),
+            op["mcp_required"]
+        );
+    }
+
+    let deploy_cli = cli(&cfg_path, root, "deploy", &["status", "--json"]).unwrap();
+    let deploy_mcp = mcp(&cfg_path, root, "ted_deploy_status", json!({})).unwrap();
+    assert_eq!(
+        without_times(deploy_cli.clone()),
+        without_times(deploy_mcp.clone())
+    );
+    let item = &deploy_mcp["items"][0];
+    assert_eq!(item["phase"], "pending");
+    assert_eq!(item["deployed"], deployed);
+    assert_eq!(item["head"], head);
+    assert_eq!(item["deploy_tag"], "deployto-demo-5-run1_app-dev");
+    assert_eq!(
+        item["jenkins_evidence"]["url"],
+        "https://ci.example/job/deploy/123"
+    );
+    assert_eq!(item["jenkins_evidence"]["commit"], deployed);
+    write("deploy-build", "In Progress");
+    let running = mcp(&cfg_path, root, "ted_deploy_status", json!({})).unwrap();
+    assert_eq!(running["items"][0]["linked_build"]["number"], 123);
+    assert_eq!(running["items"][0]["linked_build"]["result"], "SUCCESS");
+    assert_ne!(running["items"][0]["phase"], "up_to_date");
+    write("deploy-build", "SUCCESS");
+
+    let jenkins_cli = cli(&cfg_path, root, "jenkins", &["status", "--json"]).unwrap();
+    let jenkins_mcp = mcp(&cfg_path, root, "ted_jenkins_status", json!({})).unwrap();
+    assert_eq!(
+        without_times(jenkins_cli.clone()),
+        without_times(jenkins_mcp.clone())
+    );
+    assert_eq!(jenkins_mcp["jobs"][1]["name"], "team/api");
+    assert_eq!(jenkins_mcp["jobs"][1]["builds"][0]["outcome"], "building");
+    assert!(jenkins_mcp["jobs"][1]["verified_at"].is_number());
+
+    let log_cli = cli(
+        &cfg_path,
+        root,
+        "jenkins",
+        &["log", "team/api", "5", "--lines", "2", "--json"],
+    )
+    .unwrap();
+    let log_mcp = mcp(
+        &cfg_path,
+        root,
+        "ted_jenkins_log",
+        json!({"job":"team/api","build":5,"lines":2}),
+    )
+    .unwrap();
+    assert_eq!(log_cli, log_mcp);
+    assert_eq!(log_mcp["log"], "password=***\nBUILD FAILED");
+    assert_eq!(log_mcp["truncated"], true);
+    assert_eq!(
+        mcp(
+            &cfg_path,
+            root,
+            "ted_jenkins_log",
+            json!({"job":"known/app","build":5,"lines":2})
+        )
+        .unwrap(),
+        log_mcp
+    );
+    let log_requests = || {
+        std::fs::read_to_string(root.join("jenkins-requests"))
+            .unwrap()
+            .lines()
+            .filter(|l| l.contains("jenkins log"))
+            .count()
+    };
+    let before = log_requests();
+    for (name, args) in [
+        ("ted_jenkins_status", json!({"refresh":true})),
+        ("ted_deploy_status", json!({"auto":true})),
+        ("ted_deploy_status", json!([])),
+        ("ted_deploy_run", json!({})),
+        ("ted_jenkins_log", json!({"job":"team/old","build":5})),
+        ("ted_jenkins_log", json!({"job":"team/unknown","build":5})),
+        ("ted_jenkins_log", json!({"job":"other/app","build":5})),
+        (
+            "ted_jenkins_log",
+            json!({"job":"team/api/branch","build":5}),
+        ),
+        ("ted_jenkins_log", json!({"job":"team/../api","build":5})),
+        ("ted_jenkins_log", json!({"job":"team\\api","build":5})),
+        ("ted_jenkins_log", json!({"job":"team/%2e%2e","build":5})),
+        ("ted_jenkins_log", json!({"job":"team/api","build":0})),
+        (
+            "ted_jenkins_log",
+            json!({"job":"team/api","build":5,"lines":0}),
+        ),
+        (
+            "ted_jenkins_log",
+            json!({"job":"team/api","build":5,"lines":2001}),
+        ),
+        (
+            "ted_jenkins_log",
+            json!({"job":"team/api","build":5,"url":"https://elsewhere.invalid"}),
+        ),
+    ] {
+        assert!(
+            mcp(&cfg_path, root, name, args.clone()).is_err(),
+            "{name} {args}"
+        );
+    }
+    assert_eq!(
+        log_requests(),
+        before,
+        "invalid or out-of-scope inputs never reach console endpoint"
+    );
+    assert!(
+        cli(
+            &cfg_path,
+            root,
+            "jenkins",
+            &["log", "other/app", "5", "--json"]
+        )
+        .is_err()
+    );
+    assert!(
+        cli(
+            &cfg_path,
+            root,
+            "jenkins",
+            &["log", "team/api", "5", "--lines", "2001", "--json"]
+        )
+        .is_err()
+    );
+
+    write("jenkins-wrong-log-identity", "");
+    assert!(
+        mcp(
+            &cfg_path,
+            root,
+            "ted_jenkins_log",
+            json!({"job":"known/app","build":5})
+        )
+        .is_err()
+    );
+    std::fs::remove_file(root.join("jenkins-wrong-log-identity")).unwrap();
+    write(
+        "jenkins-console-fixture",
+        &format!("{}\nlast line", "x".repeat(70 * 1024)),
+    );
+    let bounded = mcp(
+        &cfg_path,
+        root,
+        "ted_jenkins_log",
+        json!({"job":"known/app","build":5}),
+    )
+    .unwrap();
+    assert_eq!(bounded["log"], "last line");
+    assert_eq!(bounded["truncated"], true);
+    write(
+        "jenkins-console-fixture",
+        "first\npassword=fixture-secret\nBUILD FAILED",
+    );
+
+    assert!(!root.join("state/deploy.json").exists());
+    assert!(!root.join("state/jenkins.json").exists());
+    assert!(
+        !root.join("deploy-writes").exists(),
+        "even with auto=true, fresh status never triggers"
+    );
+
+    // Pre-existing persisted tails must not leak or be rewritten by status.
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    let mut old_state = jenkins_cli.clone();
+    old_state["jobs"][0]["failure_log"] = json!({"build":4,"lines":"password=legacy-secret"});
+    let saved = serde_json::to_string(&old_state).unwrap();
+    std::fs::write(root.join("state/jenkins.json"), &saved).unwrap();
+    let refreshed = mcp(&cfg_path, root, "ted_jenkins_status", json!({})).unwrap();
+    assert_eq!(refreshed["jobs"][0]["failure_log"]["lines"], "password=***");
+    assert_eq!(
+        std::fs::read_to_string(root.join("state/jenkins.json")).unwrap(),
+        saved
+    );
+    std::fs::remove_file(root.join("state/jenkins.json")).unwrap();
+
+    // Disabled monitoring refuses reads, including logs; no Radar process.
+    let disabled = root.join("disabled.toml");
+    std::fs::write(&disabled, config.replace("enabled=true", "enabled=false")).unwrap();
+    std::fs::remove_file(root.join("executed")).unwrap();
+    assert!(mcp(&disabled, root, "ted_deploy_status", json!({})).is_err());
+    assert!(mcp(&disabled, root, "ted_jenkins_status", json!({})).is_err());
+    assert!(
+        mcp(
+            &disabled,
+            root,
+            "ted_jenkins_log",
+            json!({"job":"known/app","build":5})
+        )
+        .is_err()
+    );
+    assert!(!root.join("executed").exists());
+
+    // The real authenticated daemon refreshes state intentionally. Disable
+    // scheduled auto-deploy before starting it, and compare the observation.
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let mut daemon_cfg = TedConfig::parse(&config).unwrap();
+    daemon_cfg.deploy.auto = false;
+    let daemon = tokio::spawn(daemon::run_desktop(
+        Options {
+            config: daemon_cfg,
+            config_path: cfg_path.clone(),
+            radar_cwd: root.to_path_buf(),
+            state_dir: root.join("state"),
+            open_browser: false,
+            keep_session: false,
+        },
+        ready_tx,
+        stop_rx,
+    ));
+    let url = tokio::task::spawn_blocking(move || ready_rx.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .unwrap();
+    let token = url.split_once("#token=").unwrap().1;
+    let origin = format!("http://127.0.0.1:{port}");
+    assert!(
+        http(
+            port,
+            "bad",
+            &origin,
+            "GET",
+            "/api/jenkins/log?job=known%2Fapp&build=5"
+        )
+        .await
+        .starts_with("HTTP/1.1 401")
+    );
+    assert!(
+        http(
+            port,
+            token,
+            "https://wrong.invalid",
+            "POST",
+            "/api/deploy/refresh"
+        )
+        .await
+        .starts_with("HTTP/1.1 403")
+    );
+    let deploy_http = body(http(port, token, &origin, "POST", "/api/deploy/refresh").await);
+    assert_eq!(
+        without_times(deploy_http["state"].clone()),
+        without_times(deploy_mcp)
+    );
+    let jenkins_http = body(http(port, token, &origin, "POST", "/api/jenkins/refresh").await);
+    assert_eq!(
+        without_times(jenkins_http["state"].clone()),
+        without_times(jenkins_mcp)
+    );
+    let log_http = body(
+        http(
+            port,
+            token,
+            &origin,
+            "GET",
+            "/api/jenkins/log?job=team%2Fapi&build=5&lines=2",
+        )
+        .await,
+    );
+    assert_eq!(log_http, log_mcp);
+    assert!(
+        http(
+            port,
+            token,
+            &origin,
+            "GET",
+            "/api/jenkins/log?job=other%2Fapp&build=5"
+        )
+        .await
+        .starts_with("HTTP/1.1 404")
+    );
+    assert!(
+        http(
+            port,
+            token,
+            &origin,
+            "GET",
+            "/api/jenkins/log?job=team%2Fapi&build=5&lines=2001"
+        )
+        .await
+        .starts_with("HTTP/1.1 400")
+    );
+    assert!(
+        http(
+            port,
+            token,
+            &origin,
+            "GET",
+            "/api/jenkins/log?job=team%2F..%2Fapi&build=5"
+        )
+        .await
+        .starts_with("HTTP/1.1 400")
+    );
+    assert!(!root.join("deploy-writes").exists());
+    stop_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), daemon)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}

@@ -689,7 +689,15 @@ sırayla, doğrudan belirtilen joblar yalnız bir kez okunur. Build tetiklenmez.
   `auto_failure_log = true` ile otomatik okuma ve yerel saklama açılabilir.
 - UI'da Jenkins sekmesi: son durum ve yerelde gözlemlenmiş build geçmişi; ayrıntıda
   konsol sonu. Jenkins'ten toplu build geçmişi çekilmez.
-- CLI: `ted jenkins --config ted.toml [status --json | log JOB BUILD]`.
+- CLI: `ted jenkins --config ted.toml status --json`, `ted jenkins --config ted.toml log JOB BUILD --lines 100 --json`.
+- MCP: `ted_jenkins_status({})`, `ted_jenkins_log({job,build,lines?})` ve
+  `ted_deploy_status({})` (CLI `ted deploy status --json`). CLI/MCP
+  durum okumaları daemon durumunu kaydetmez, bildirim ve deploy başlatmaz.
+- Log yalnız ayarlı job veya doğrulanan doğrudan etkin çocuk için okunur.
+  Pozitif build numarası ve 1–2000 satır sınırı, ek 64 KiB çıktı sınırı
+  (`truncated=true` ilave kesme) ve bilinen gizli bilgi kalıplarına maskeleme
+  tüm üç girişte uygulanır. Maskeleme diğer hassas içeriği garanti etmez.
+  Radar mevcut console aktarım yöntemini kullanır; çok sık çağırmayın.
 
 ## 17. PR otomatik onay
 
