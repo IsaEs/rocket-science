@@ -27,6 +27,7 @@ use std::{
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 mod history;
+mod search;
 
 const MAX_FILES: usize = 20_000;
 const MAX_TREES: usize = 32;
@@ -48,6 +49,13 @@ pub enum Action {
     Diff {
         tree: String,
         path: String,
+    },
+    /// Read-only literal search over the verified worktree's allowlisted source files.
+    SearchText {
+        tree: String,
+        query: String,
+        #[serde(default)]
+        limit: Option<usize>,
     },
     Save {
         tree: String,
@@ -935,6 +943,7 @@ pub async fn execute_with_releases(
         Action::Inspect { tree }
         | Action::Read { tree, .. }
         | Action::Diff { tree, .. }
+        | Action::SearchText { tree, .. }
         | Action::Save { tree, .. }
         | Action::OpenEditor { tree }
         | Action::Baselines { tree }
@@ -966,6 +975,9 @@ pub async fn execute_with_releases(
             require_member(&tree, &path).await?;
             let (dir, name) = parent(&tree.dir, &path)?;
             read_response(&tree.tree, &path, read_existing(&dir, &name)?)
+        }
+        Action::SearchText { query, limit, .. } => {
+            search::search_text(&tree, query, limit, search::Limits::default()).await
         }
         Action::Diff { path, .. } => {
             ensure!(safe_path(&path), "Geçersiz dosya yolu");
