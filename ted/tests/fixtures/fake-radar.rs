@@ -46,6 +46,10 @@ fn main() {
         return;
     }
     fs::write("executed", "yes").unwrap();
+    if std::path::Path::new("deploy-task-requests").exists() {
+        let mut out = fs::OpenOptions::new().append(true).open("deploy-task-requests").unwrap();
+        writeln!(out,"{}",args.join(" ")).unwrap();
+    }
     if args.ends_with(&["jenkins".into(),"endpoint".into()]) {
         if std::path::Path::new("jenkins-endpoint-unavailable").exists() { process::exit(1); }
         let base=fs::read_to_string("jenkins-endpoint").unwrap_or_else(|_|"https://ci.example".into());
@@ -447,8 +451,20 @@ fn deploy(args: &[String]) -> bool {
     let has = |w: &str| args.iter().any(|a| a == w);
     let read = |f: &str, d: &str| fs::read_to_string(f).unwrap_or_else(|_| d.to_string());
     let base = "aaaaaaa000000000000000000000000000000000";
+    let targeted = args.windows(2).any(|p| p == ["--jql", r#"(type = Deployment OR summary ~ "ORDER BY") AND key = "DEMO-5""#]);
+    if targeted {
+        assert!(args.windows(2).any(|p| p == ["--limit","2"]));
+        match read("deploy-task-mode", "").as_str() {
+            "missing" => { println!(r#"{{"issues":[],"total":0}}"#); return true; }
+            "wrong-key" => { println!(r#"{{"issues":[{{"key":"DEMO-9","fields":{{}}}}]}}"#); return true; }
+            "duplicate" => { println!(r#"{{"issues":[{{"key":"DEMO-5","fields":{{}}}},{{"key":"DEMO-5","fields":{{}}}}]}}"#); return true; }
+            "bad-fields" => { println!(r#"{{"issues":[{{"key":"DEMO-5","fields":null}}]}}"#); return true; }
+            "failure" => { eprintln!("fixture Jira unavailable"); process::exit(1); }
+            _ => {}
+        }
+    }
     let test_deploy = args.windows(2).any(|p| p == ["--jql", "type = Deployment AND project = DEMO"]);
-    if test_deploy || args.windows(2).any(|p| p == ["--jql", "type = Deployment"]) {
+    if targeted || test_deploy || args.windows(2).any(|p| p == ["--jql", "type = Deployment"]) {
         let version = read("deploy-version", "app-1.0-aaaaaaa");
         let build = read("deploy-build", "SUCCESS");
         let build_url = if test_deploy { read("deploy-test-build-url", "") } else { read("deploy-build-url", "") };

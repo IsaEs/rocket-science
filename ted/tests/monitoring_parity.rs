@@ -598,3 +598,265 @@ notify_recovery=false
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_deploy_task_checked_across_entrypoints_without_touching_other_tasks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let radar = fake_radar(root);
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let cfg_path = root.join("ted.toml");
+    let config = format!(
+        r#"version=1
+[radar]
+executable={}
+no_daemon=true
+timeout_seconds=10
+[workflows]
+directory="workflows"
+[daemon]
+port={port}
+state_dir="state"
+[worklog]
+notify=false
+auto_send=false
+run_at="23:59"
+[update]
+enabled=false
+[deploy]
+enabled=true
+auto=true
+interval_seconds=86400
+settle_seconds=0
+repos=["DEMO/payments"]
+version_field="customfield_1"
+build_status_field="customfield_2"
+build_url_field="customfield_3"
+commit_source="jenkins_tag"
+[[deploy.environments]]
+name="dev"
+jenkins_target="app-dev"
+jql='type = Deployment OR summary ~ "ORDER BY" ORDER BY updated DESC'
+[[deploy.environments]]
+name="test"
+jql="type = Deployment AND project = DEMO"
+"#,
+        serde_json::to_string(&radar.to_string_lossy()).unwrap()
+    );
+    std::fs::write(&cfg_path, &config).unwrap();
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    let store = ted::deploy::Store::new(&root.join("state"));
+    let baseline = ted::deploy::now() - 10;
+    let old = |env: &str, key: &str| ted::deploy::Item {
+        env: env.into(),
+        key: key.into(),
+        service: "old".into(),
+        checked_at: Some(baseline),
+        ..Default::default()
+    };
+    let prior = ted::deploy::State {
+        checked_at: Some(baseline),
+        errors: vec!["old full scan warning".into()],
+        items: vec![
+            old("dev", "DEMO-5"),
+            old("test", "DEMO-5"),
+            old("dev", "DEMO-9"),
+        ],
+    };
+    store.save(&prior).unwrap();
+    let state_path = root.join("state/deploy.json");
+    let initial_state_bytes = std::fs::read(&state_path).unwrap();
+    let request_log_path = root.join("deploy-task-requests");
+    let requests = || std::fs::read_to_string(&request_log_path).unwrap();
+    let reset = || std::fs::write(&request_log_path, "").unwrap();
+    let assert_one_search = || {
+        let log = requests();
+        let searches: Vec<_> = log.lines().filter(|l| l.contains("jira search")).collect();
+        assert_eq!(searches.len(), 1, "{log}");
+        assert!(
+            searches[0]
+                .contains(r#"(type = Deployment OR summary ~ "ORDER BY") AND key = "DEMO-5""#)
+        );
+        assert!(
+            !log.contains("DEMO-9") && !log.contains("jira transition"),
+            "{log}"
+        );
+        assert!(!root.join("deploy-writes").exists());
+    };
+    std::fs::write(
+        root.join("deploy-head"),
+        "bbbbbbb111111111111111111111111111111111",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("deploy-build-url"),
+        "https://ci.example/job/deploy/123/",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("deploy-tag-commit"),
+        "aaaaaaa000000000000000000000000000000000",
+    )
+    .unwrap();
+    reset();
+    let cli_value = cli(
+        &cfg_path,
+        root,
+        "deploy",
+        &["check", "dev", "DEMO-5", "--json"],
+    )
+    .unwrap();
+    assert_eq!(cli_value["items"].as_array().unwrap().len(), 1);
+    assert_eq!(cli_value["items"][0]["env"], "dev");
+    assert_eq!(cli_value["items"][0]["key"], "DEMO-5");
+    assert_eq!(cli_value["items"][0]["phase"], "pending");
+    assert_eq!(
+        cli_value["items"][0]["deploy_tag"],
+        "deployto-demo-5-run1_app-dev"
+    );
+    assert_eq!(
+        cli_value["items"][0]["deployed"],
+        "aaaaaaa000000000000000000000000000000000"
+    );
+    assert_one_search();
+    reset();
+    let mcp_value = mcp(
+        &cfg_path,
+        root,
+        "ted_deploy_check",
+        json!({"env":"dev","key":"DEMO-5"}),
+    )
+    .unwrap();
+    assert_eq!(without_times(cli_value), without_times(mcp_value.clone()));
+    assert_one_search();
+    assert_eq!(std::fs::read(&state_path).unwrap(), initial_state_bytes);
+    reset();
+    assert!(
+        cli(
+            &cfg_path,
+            root,
+            "deploy",
+            &["check", "missing", "DEMO-5", "--json"]
+        )
+        .is_err()
+    );
+    assert!(
+        mcp(
+            &cfg_path,
+            root,
+            "ted_deploy_check",
+            json!({"env":"dev","key":"DEMO-5 OR project = DEMO"})
+        )
+        .is_err()
+    );
+    assert!(
+        mcp(
+            &cfg_path,
+            root,
+            "ted_deploy_check",
+            json!({"env":"dev","key":"DEMO-5","auto":true})
+        )
+        .is_err()
+    );
+    assert_eq!(requests(), "");
+
+    for mode in ["missing", "wrong-key", "duplicate", "bad-fields", "failure"] {
+        std::fs::write(root.join("deploy-task-mode"), mode).unwrap();
+        reset();
+        let failed = mcp(
+            &cfg_path,
+            root,
+            "ted_deploy_check",
+            json!({"env":"dev","key":"DEMO-5"}),
+        )
+        .unwrap();
+        assert!(!failed["errors"].as_array().unwrap().is_empty(), "{mode}");
+        assert_eq!(failed["items"][0]["phase"], "error");
+        assert!(failed["items"][0]["head"].is_null());
+        assert_one_search();
+        assert!(
+            !requests().contains("bb ") && !requests().contains("jenkins "),
+            "{mode}"
+        );
+        assert_eq!(std::fs::read(&state_path).unwrap(), initial_state_bytes);
+    }
+    std::fs::remove_file(root.join("deploy-task-mode")).unwrap();
+
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let daemon = tokio::spawn(daemon::run_desktop(
+        Options {
+            config: TedConfig::parse(&config).unwrap(),
+            config_path: cfg_path.clone(),
+            radar_cwd: root.to_path_buf(),
+            state_dir: root.join("state"),
+            open_browser: false,
+            keep_session: false,
+        },
+        ready_tx,
+        stop_rx,
+    ));
+    let url = tokio::task::spawn_blocking(move || ready_rx.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .unwrap();
+    let token = url.split_once("#token=").unwrap().1;
+    let origin = format!("http://127.0.0.1:{port}");
+    let uri = "/api/deploy/dev/DEMO-5/check";
+    reset();
+    assert!(
+        http(port, "bad", &origin, "POST", uri)
+            .await
+            .starts_with("HTTP/1.1 401")
+    );
+    assert!(
+        http(port, token, "https://wrong.invalid", "POST", uri)
+            .await
+            .starts_with("HTTP/1.1 403")
+    );
+    assert!(
+        http(
+            port,
+            token,
+            &origin,
+            "POST",
+            "/api/deploy/missing/DEMO-5/check"
+        )
+        .await
+        .starts_with("HTTP/1.1 400")
+    );
+    assert_eq!(requests(), "");
+    let scoped = body(http(port, token, &origin, "POST", uri).await);
+    assert_eq!(
+        without_times(scoped["checked"].clone()),
+        without_times(mcp_value)
+    );
+    assert_one_search();
+    let saved = serde_json::to_value(store.load()).unwrap();
+    let original = serde_json::to_value(&prior).unwrap();
+    assert_eq!(saved["checked_at"], original["checked_at"]);
+    assert_eq!(saved["errors"], original["errors"]);
+    assert_eq!(saved["items"][1], original["items"][1]);
+    assert_eq!(saved["items"][2], original["items"][2]);
+    assert_eq!(saved["items"][0], scoped["checked"]["items"][0]);
+    // A missing/nonmember task is not a stale successful observation.
+    std::fs::write(root.join("deploy-task-mode"), "missing").unwrap();
+    reset();
+    let failed = body(http(port, token, &origin, "POST", uri).await);
+    assert_eq!(failed["checked"]["items"][0]["phase"], "error");
+    assert!(failed["checked"]["items"][0]["head"].is_null());
+    assert_eq!(failed["state"]["checked_at"], original["checked_at"]);
+    assert_eq!(failed["state"]["items"][1], original["items"][1]);
+    assert_eq!(failed["state"]["items"][2], original["items"][2]);
+    assert_eq!(store.load().items[0].phase, ted::deploy::Phase::Error);
+    assert_one_search();
+    assert!(!requests().contains("bb ") && !requests().contains("jenkins "));
+    stop_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), daemon)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}

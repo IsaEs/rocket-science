@@ -623,6 +623,15 @@ enum DeployCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Check just one configured deployment task; never sends a Jira transition.
+    Check {
+        /// Environment name from `[[deploy.environments]]`.
+        env: String,
+        /// Exact Jira deployment-task key.
+        key: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Start a deploy of a task now through the configured Jira transitions.
     Run {
         /// Environment name from `[[deploy.environments]]`.
@@ -1885,6 +1894,41 @@ async fn run(command: Command) -> Result<()> {
                                     .map(|e| format!(" ({e})"))
                                     .unwrap_or_default()
                             );
+                        }
+                    }
+                }
+                DeployCommand::Check { env, key, json } => {
+                    let state = ted::deploy::read_task_status(
+                        &bridge,
+                        cfg,
+                        &previous,
+                        &env,
+                        &key,
+                        ted::deploy::now(),
+                    )
+                    .await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&state)?);
+                    } else {
+                        for error in &state.errors {
+                            eprintln!("{error}");
+                        }
+                        for item in &state.items {
+                            println!(
+                                "{} {} {} {:?}: {} -> {}",
+                                item.env,
+                                item.key,
+                                item.service,
+                                item.phase,
+                                item.deployed.as_deref().unwrap_or("-"),
+                                item.head.as_deref().unwrap_or("-")
+                            );
+                            for error in [&item.error, &item.verification_error]
+                                .into_iter()
+                                .flatten()
+                            {
+                                eprintln!("{error}");
+                            }
                         }
                     }
                 }

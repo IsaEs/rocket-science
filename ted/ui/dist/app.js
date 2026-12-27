@@ -5721,6 +5721,7 @@ async function renderAgents() {
     live.addEventListener("change", () => void load());
     await load();
 }
+const checkDeployTask = (i) => api(`/deploy/${encodeURIComponent(i.env)}/${encodeURIComponent(i.key)}/check`, { method: "POST" });
 const PHASES = {
     failed: ["Başarısız", "failed", 0],
     error: ["Hata", "failed", 1],
@@ -5746,10 +5747,42 @@ async function drawIssueDeploy(box, getDev, retry) {
     const go = h("button", { type: "button", textContent: "Deploy ekranını aç" });
     go.addEventListener("click", () => show("deploy"));
     try {
-        const [report, data] = await Promise.all([getDev(), api("/deploy")]);
+        const [report, initial] = await Promise.all([getDev(), api("/deploy")]);
+        let data = initial;
+        let checking = null;
+        let message = "";
         const branch = (value) => value.replace(/^refs\/heads\//, "");
-        const matched = report ? data.state.items.filter(i => i.repo && i.branch && report.prs.some(p => (i.repo === p.project + "/" + p.repo) && branch(i.branch) === branch(p.to))) : [];
-        box.replaceChildren(h("div", { class: "bar" }, refresh, go), h("p", { class: "muted small", textContent: "Yalnız PR hedefiyle birebir eşleşen izlenen repo/branch gösterilir. Bu, işin commit'inin deploy edildiğinin kanıtı değildir." }), h("p", { class: "muted small", textContent: data.state.checked_at === null ? "Son doğrulama yok." : "Son önbellek: " + new Date(data.state.checked_at * 1000).toLocaleString("tr-TR") }), ...(matched.length ? [h("table", {}, h("thead", {}, h("tr", {}, ...["Ortam", "Servis / repo", "Hedef branch", "Durum"].map(textContent => h("th", { textContent })))), h("tbody", {}, ...matched.map(i => h("tr", {}, h("td", { textContent: i.env }), h("td", { textContent: i.service + " · " + i.repo }), h("td", { class: "mono", textContent: i.branch || "—" }), h("td", {}, pill(deployDisplayPhase(i)[0], deployDisplayPhase(i)[1]))))))] : [h("p", { class: "muted", textContent: !report ? "PR kanıtı okunamadı." : !data.enabled ? "Deploy izleme kapalı." : "Bu işe ait doğrulanmış PR hedefiyle eşleşen ortam kaydı yok." })]));
+        const paint = () => {
+            if (!box.isConnected)
+                return;
+            const matched = report ? data.state.items.filter(i => i.repo && i.branch && report.prs.some(p => (i.repo === p.project + "/" + p.repo) && branch(i.branch) === branch(p.to))) : [];
+            const rows = matched.map(i => {
+                const id = i.env + "/" + i.key;
+                const check = h("button", { type: "button", disabled: checking !== null || !data.enabled, textContent: checking === id ? "Kontrol ediliyor…" : "Görevi kontrol et" });
+                check.addEventListener("click", async () => {
+                    if (checking !== null)
+                        return;
+                    checking = id;
+                    message = "";
+                    paint();
+                    try {
+                        data = await checkDeployTask(i);
+                        message = data.checked?.errors.join("\n") ?? "";
+                    }
+                    catch (error) {
+                        message = error instanceof Error ? error.message : String(error);
+                    }
+                    finally {
+                        checking = null;
+                        paint();
+                    }
+                });
+                return h("tr", {}, h("td", { textContent: i.env }), h("td", { textContent: i.service + " · " + i.repo + " · " + i.key }), h("td", { class: "mono", textContent: i.branch || "—" }), h("td", {}, pill(deployDisplayPhase(i)[0], deployDisplayPhase(i)[1]), i.checked_at ? h("div", { class: "muted small", textContent: new Date(i.checked_at * 1000).toLocaleString("tr-TR") }) : null, i.error ? h("div", { class: "error small", textContent: i.error }) : null), h("td", {}, check));
+            });
+            refresh.disabled = checking !== null;
+            box.replaceChildren(h("div", { class: "bar" }, refresh, go), h("p", { class: "muted small", textContent: "Yalnız PR hedefiyle birebir eşleşen izlenen repo/branch gösterilir. Bu, işin commit'inin deploy edildiğinin kanıtı değildir." }), h("p", { class: "muted small", textContent: data.state.checked_at === null ? "Toplu doğrulama yok." : "Son toplu doğrulama: " + new Date(data.state.checked_at * 1000).toLocaleString("tr-TR") }), ...(message ? [h("p", { class: "error", textContent: message })] : []), ...(matched.length ? [h("table", {}, h("thead", {}, h("tr", {}, ...["Ortam", "Servis / repo", "Hedef branch", "Durum", "Kontrol"].map(textContent => h("th", { textContent })))), h("tbody", {}, ...rows))] : [h("p", { class: "muted", textContent: !report ? "PR kanıtı okunamadı." : !data.enabled ? "Deploy izleme kapalı." : "Bu işe ait doğrulanmış PR hedefiyle eşleşen ortam kaydı yok." })]));
+        };
+        paint();
     }
     catch (error) {
         showError(box, error);
@@ -5769,6 +5802,10 @@ async function renderDeploy() {
     const only = h("input", { type: "checkbox", checked: deployOnlyAction });
     target.replaceChildren(h("div", { class: "bar" }, h("label", { class: "toggle" }, auto, " Otomatik deploy"), h("label", { class: "toggle" }, only, " Yalnız aksiyon gerekenler"), h("span", { class: "grow" }), info, refresh), body);
     let data = null;
+    let checkingId = null;
+    let fullBusy = false;
+    let deploying = false;
+    const busy = () => fullBusy || checkingId !== null || deploying;
     const short = (c) => (c ? c.slice(0, 8) : "-");
     const secAgo = (t) => (t ? ago(t * 1000) : "");
     const draw = () => {
@@ -5777,7 +5814,8 @@ async function renderDeploy() {
         auto.checked = data.auto;
         const frequency = data.interval_seconds === 3600 ? "saatte bir" : `${Math.round(data.interval_seconds / 60)} dk'da bir`;
         const window = data.poll_window_start && data.poll_window_end ? ` · ${data.poll_window_start}–${data.poll_window_end}` : "";
-        info.textContent = (data.state.checked_at ? `son kontrol ${secAgo(data.state.checked_at)} önce` : "henüz kontrol edilmedi") + " · " + frequency + window;
+        refresh.disabled = busy();
+        info.textContent = deploying ? "deploy başlatılıyor…" : fullBusy ? "kontrol ediliyor…" : (data.state.checked_at ? `son toplu kontrol ${secAgo(data.state.checked_at)} önce` : "henüz toplu kontrol edilmedi") + " · " + frequency + window;
         if (!data.enabled) {
             body.replaceChildren(emptyState("Deploy takibi kapalı", "Merge edilen PR'ların hangi ortama gittiğini izlemek için ted.toml içinde [deploy] enabled = true yapın. Örnek: ted.example.toml.", openSettingsButton()));
             return;
@@ -5797,7 +5835,7 @@ async function renderDeploy() {
         const [label, kind] = deployDisplayPhase(i);
         const open = deployOpen.has(id);
         const lines = [];
-        lines.push(h("div", { class: "sub" }, `${i.key} · ${i.status}${i.repo ? ` · ${i.repo}` : ""}${i.branch ? ` · ⎇ ${i.branch}` : ""}`));
+        lines.push(h("div", { class: "sub" }, `${i.key} · ${i.status}${i.repo ? ` · ${i.repo}` : ""}${i.branch ? ` · ⎇ ${i.branch}` : ""}${i.checked_at ? ` · görev kontrolü ${secAgo(i.checked_at)} önce` : ""}`));
         if (i.head)
             lines.push(h("div", { class: "sub" }, `${i.verification_required ? "Doğrulanan commit" : "deploy"}: ${short(i.deployed)} → branch: ${short(i.head)}${i.pending_count ? ` · ${i.pending_count}${i.pending_more ? "+" : ""} commit bekliyor` : ""}`));
         if (i.deploy_tag)
@@ -5822,6 +5860,29 @@ async function renderDeploy() {
             lines.push(h("ul", { class: "sub" }, ...i.pending.map((c) => h("li", {}, h("code", { textContent: short(c.id) }), ` ${c.message} `, h("span", { class: "muted", textContent: `${c.author}${c.time ? ` · ${ago(c.time)} önce` : ""}` })))));
         }
         const actions = [];
+        const check = h("button", { type: "button", class: "ghost", disabled: busy(), textContent: checkingId === id ? "Kontrol ediliyor…" : "Görevi kontrol et" });
+        check.addEventListener("click", async () => {
+            if (busy())
+                return;
+            checkingId = id;
+            draw();
+            let failure = null;
+            try {
+                data = await checkDeployTask(i);
+                if (data.checked?.errors.length)
+                    failure = new Error(data.checked.errors.join("\n"));
+            }
+            catch (error) {
+                failure = error;
+            }
+            finally {
+                checkingId = null;
+                draw();
+                if (failure)
+                    alertError(failure);
+            }
+        });
+        actions.push(check);
         if (i.pending.length) {
             const b = h("button", { type: "button", class: "ghost", textContent: open ? "Commitleri gizle" : "Commitler" });
             b.addEventListener("click", () => {
@@ -5835,24 +5896,32 @@ async function renderDeploy() {
         }
         if (i.head && !i.attempt && i.phase !== "building" && !i.error) {
             const needs = i.phase === "pending" || i.phase === "failed" || i.phase === "unknown";
-            const b = h("button", { type: "button", class: needs ? "" : "ghost", textContent: i.pending_count ? `Deploy (${i.pending_count})` : needs ? "Deploy" : "Yeniden deploy" });
-            b.addEventListener("click", () => void deployNow(i, b));
+            const b = h("button", { type: "button", class: needs ? "" : "ghost", disabled: busy(), textContent: i.pending_count ? `Deploy (${i.pending_count})` : needs ? "Deploy" : "Yeniden deploy" });
+            b.addEventListener("click", () => void deployNow(i));
             actions.push(b);
         }
         return h("div", { class: "row deploy" }, h("span", { class: "key", textContent: i.service }), pill(label, kind), h("span", { class: "actions" }, ...actions), ...lines);
     };
-    const deployNow = async (i, button) => {
+    const deployNow = async (i) => {
+        if (busy())
+            return;
         const list = i.pending.slice(0, 8).map((c) => `• ${c.message}`).join("\n");
         if (!confirm(`${i.service} · ${i.env} deploy edilsin mi?\n\nJira ${i.key} üzerinden deploy geçişi tetiklenecek.${i.verification_required && (!i.deployed || i.verification_error) ? "\nUyarı: Mevcut deploy doğrulanamadı; bu elle tetiklenen bir deploy olacak." : ""}\n${i.branch ?? ""} @ ${short(i.head)}${list ? `\n\n${list}` : ""}`))
             return;
-        button.disabled = true;
+        deploying = true;
+        draw();
+        let failure = null;
         try {
             data = await api(`/deploy/${encodeURIComponent(i.env)}/${encodeURIComponent(i.key)}`, { method: "POST" });
-            draw();
         }
         catch (error) {
-            button.disabled = false;
-            alertError(error);
+            failure = error;
+        }
+        finally {
+            deploying = false;
+            draw();
+            if (failure)
+                alertError(failure);
         }
     };
     const alertError = (error) => {
@@ -5878,17 +5947,23 @@ async function renderDeploy() {
         draw();
     });
     refresh.addEventListener("click", async () => {
-        refresh.disabled = true;
-        info.textContent = "kontrol ediliyor…";
+        if (!data || busy())
+            return;
+        fullBusy = true;
+        draw();
+        let failure = null;
         try {
             data = await api("/deploy/refresh", { method: "POST" });
-            draw();
         }
         catch (error) {
-            draw();
-            alertError(error);
+            failure = error;
         }
-        refresh.disabled = false;
+        finally {
+            fullBusy = false;
+            draw();
+            if (failure)
+                alertError(failure);
+        }
     });
     try {
         data = await api("/deploy");
