@@ -31,6 +31,8 @@ Mac ARM64, offline zizmor 1.33.1. Source unchanged apart from this PR's workflow
 
 Total 36 → 6; this is a scoped offline scanner result, not a claim of no vulnerabilities. Existing release asset verification, formats, tests, and native smoke remain unchanged. Each mutable third-party action ref was resolved to its official repository commit; the Rust toolchain action explicitly receives `toolchain: stable` so pinning the action implementation does not change the requested channel. Checkout credentials are no longer persisted. Existing release creation continues to use the job-scoped token only for the authorized draft creation step.
 
+**Pin maintenance:** these SHAs resolve the reviewed upstream refs at the date of this pilot and are not self-updating. Periodically inspect official release/security notes, resolve the intended upstream tag to its full commit SHA, verify the action input contract, rerun offline audit and representative Windows/native smoke on the updated exact head. Do not silently follow mutable refs or enable automated dependency PRs without a separate decision.
+
 The tests run real scanner against temporary synthetic workflow mutations: a mutable action ref and missing credential opt-out produce findings; their protected variants are clear for those rules. Malformed results are rejected and summary output does not echo findings' raw text. No synthetic unsafe workflow is added to the actual CI directory.
 
 ## Further quality decision
