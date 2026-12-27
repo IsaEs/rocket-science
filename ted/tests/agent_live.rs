@@ -1500,3 +1500,41 @@ fn handoff_rollback_restores_exact_bytes_keeps_the_new_record_and_is_fenced() {
     assert!(args("1", true).is_err());
     assert_eq!(std::fs::read(&kept).unwrap(), after);
 }
+
+#[test]
+fn interrupted_handoff_leaves_a_recovery_point_but_no_writer_authority() {
+    // Crash window: the recovery point exists but work.json was never advanced.
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = tree(root, "repo");
+    git_init(&repo);
+    let state = root.join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo)],
+    );
+    let path = state.join("work").join("DEMO-1").join("work.json");
+    let pre = path.with_file_name("work.pre-handoff.json");
+    std::fs::copy(&path, &pre).unwrap();
+    let original = std::fs::read(&path).unwrap();
+    let store = ted::work::Store::new(&state);
+    // The leftover recovery point grants nothing: no target, generation still 0, and the
+    // old owner can still be previewed (no half-applied transition is visible).
+    let w = store.load("DEMO-1").unwrap();
+    assert_eq!(w.owner_generation, 0);
+    assert_eq!(w.sessions.len(), 1);
+    // A later retry commits normally and leaves the existing recovery point untouched.
+    let token = store.handoff_preview("DEMO-1", "s1", Some("text")).unwrap()["approval"]["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    store
+        .handoff_create("DEMO-1", "s1", "text", true, &token)
+        .unwrap();
+    assert_eq!(std::fs::read(&pre).unwrap(), original);
+    assert_eq!(store.load("DEMO-1").unwrap().owner_generation, 1);
+    // A stale temp file from an interrupted atomic write is not a record.
+    std::fs::write(path.with_extension("tmp"), b"{ truncated").unwrap();
+    assert_eq!(store.load("DEMO-1").unwrap().owner_generation, 1);
+}
