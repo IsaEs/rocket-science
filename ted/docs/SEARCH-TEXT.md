@@ -3,7 +3,7 @@
 Doğrulanmış tek worktree içinde **literal, büyük/küçük harf duyarlı** metin arama.
 Salt okunur, indekssiz; HTTP (`POST /api/project`, `action: search_text`),
 `ted project search-text` ve MCP `ted_project_search_text` aynı işlemdir.
-Sembol/regex/UI yok.
+Sembol/regex yok. Explorer'ın "Kod ara" sekmesi aynı API'yi kullanır (sonuç satırına tıklayınca editör o satırda açılır; kısmi/atlanan/eski durumları gösterilir).
 
 ## Ne taranır
 

@@ -11,12 +11,12 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   const repo2={...repo,id:tree2,service:"payment",path:"C:/work/.worktrees/DEMO-12/payment"};
   const issue={key,summary:"Fixture story",status:"Open",status_category:"new",issue_type:"Story",priority:"",updated:"",children:[]};
   let text="package demo.booking;\r\n\r\npublic class Demo {\r\n  int value = 1;\r\n\r\n  public boolean validate(String reference) {\r\n    if (reference == null || reference.isBlank()) {\r\n      return false;\r\n    }\r\n    return reference.length() >= 6;\r\n  }\r\n\r\n  public String format(String reference) {\r\n    return reference.trim().toUpperCase();\r\n  }\r\n}\r\n",rev="1".repeat(64),conflict=false,skipTrees=false;
-  const filePath="src/Demo.java";
+  const filePath="src/Demo.java",searchCalls=[];
   const baseSha="0".repeat(40),commitSha=repo.head;
   const baselines=[{key:"booking",reference:"refs/tags/live-1"},{key:"booking-test",reference:"refs/tags/test-1"}];
   const committed=[{path:"src/Committed.java",status:"M",old_path:null}];
   const read=()=>({path:filePath,text,revision:rev,size:text.length,line_ending:"crlf",editable:true,branch:repo.branch,head:repo.head});
-  await page.route("**/*",r=>{
+  await page.route("**/*",async r=>{
    const u=new URL(r.request().url());if(u.hostname!=="ted.test")return r.abort();
    const asset=({"/":["index.html","text/html"],"/app.js":["dist/app.js","text/javascript"],"/style.css":["style.css","text/css"],"/project-editor.js":["dist/project-editor.js","text/javascript"]})[u.pathname];
    if(asset){
@@ -50,6 +50,16 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
       return send({path:req.path,text:"+committed value\n-old value\n",kind:"committed"});
     }
     if(req.action==="diff")return send({path:req.path,text:"+class Demo {}\n-old\n",kind:"tracked"});
+    if(req.action==="search_text"){
+     assert.equal(req.tree,tree);assert.equal(req.limit,100);assert.deepEqual(Object.keys(req).sort(),["action","key","limit","query","tree"]);
+     searchCalls.push(req.query);
+     const base={tree:{id:tree,head:repo.head},limit:100,stale:{files:0,hits:0},unverified:{files:0,hits:0},skipped:{},inventory_truncated:false,partial:false,partial_reasons:[],complete:true};
+     const hit=(line,text,extra={})=>({path:filePath,line,col:1,text,masked:false,revision:rev,...extra});
+     if(req.query==="slowq"){await new Promise(x=>setTimeout(x,700));return send({...base,matches:[hit(1,"OLDHIT")]}).catch(()=>{});}
+     if(req.query==="nonexist")return send({...base,matches:[],complete:false,partial:true,partial_reasons:["time"]});
+     return send({...base,complete:false,partial:true,partial_reasons:["time"],skipped:{non_utf8:1},stale:{files:1,hits:2},
+      matches:[hit(6,"public boolean validate(String reference) {"),hit(3,"[satır gizlendi: secret benzeri içerik]",{masked:true}),hit(10,"return reference.length() >= 6;",{revision:"f".repeat(64)})]});
+    }
     if(req.action==="read"){assert.equal(req.path,filePath);return send(read());}
     if(req.action==="save"){
       assert.equal(req.confirmed,true);assert.equal(req.tree,tree);assert.equal(req.path,filePath);
@@ -123,6 +133,39 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   assert.equal(calls.filter(c=>c.action==="save").length,2,"history never writes");
   await button("Changes (1)").click();
   await page.getByRole("button",{name:"Farkı aç: "+filePath,exact:true}).waitFor();
+  // Code search: existing search_text API only, debounced, abortable, race-safe.
+  await button("Kod ara").click();
+  const box=page.getByLabel("Proje kodunda ara");
+  await box.fill("B");await page.waitForTimeout(450);
+  assert.deepEqual(searchCalls,[],"below minimum length no request");
+  await box.fill("Bo");await box.fill("Booking");
+  await page.getByText("3 sonuç",{exact:true}).waitFor();
+  assert.deepEqual(searchCalls,["Booking"],"debounce sends only the last query");
+  assert.ok(await page.getByText("Kısmi",{exact:true}).isVisible());
+  await page.getByText(/süre doldu/).waitFor();
+  await page.getByText("1 dosya atlandı",{exact:true}).waitFor();
+  await page.getByText("2 eski/doğrulanamayan sonuç atıldı",{exact:true}).waitFor();
+  const results=page.getByRole("region",{name:"Kod arama sonuçları"});
+  assert.ok((await results.innerText()).includes("src/Demo.java"),"file name shown");
+  assert.equal(await results.getByText("satır gizlendi (secret benzeri)").count(),1);
+  assert.equal(await results.getByText("[satır gizlendi: secret benzeri içerik]").count(),0,"raw masked marker is not shown");
+  await page.getByRole("button",{name:"Satırı aç: src/Demo.java:6",exact:true}).click();
+  await editor.waitFor();
+  await page.locator(".cm-activeLineGutter").filter({hasText:"6"}).waitFor();
+  assert.equal((await page.locator(".cm-activeLineGutter").innerText()).trim(),"6","editor jumps to the hit line");
+  await button("Kod ara").click();
+  await page.getByRole("button",{name:"Satırı aç: src/Demo.java:10",exact:true}).click();
+  await page.getByText(/Dosya arama sonrası değişti; satır gösterilmedi/).waitFor();
+  // A slow older request must never overwrite a newer one.
+  await box.fill("slowq");await page.waitForTimeout(450);
+  await box.fill("fastq");
+  await page.getByText("3 sonuç",{exact:true}).waitFor();
+  await page.waitForTimeout(900);
+  assert.equal(await page.getByText("OLDHIT").count(),0,"stale response discarded");
+  await box.fill("nonexist");
+  await page.getByText(/kodda yok' demek değildir/).waitFor();
+  assert.equal(await page.getByText("Sonuç bulunamadı.",{exact:true}).count(),0,"incomplete empty result is not 'not found'");
+  await button("Changes (1)").click();
   skipTrees=true;
   await page.getByTitle("Worktree ve dosyaları yenile").click();
   await page.getByText(/2 worktree bulundu, ancak Git\/iş branch ilişkisi doğrulanamadı/).waitFor();
@@ -130,6 +173,6 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   await page.setViewportSize({width:390,height:844});
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
   assert.deepEqual(errors,[]);
-  console.log("Explorer: issue scope, lazy Monaco-free CodeMirror + CSP nonce, tree, Changes, draft survival, conflict gate, explicit save, VS Code and responsive PASS");
+  console.log("Explorer: issue scope, lazy Monaco-free CodeMirror + CSP nonce, tree, Changes, draft survival, conflict gate, explicit save, VS Code, code search (debounce/race/masked/partial/line jump) and responsive PASS");
  }finally{await browser.close();}
 })().catch(error=>{console.error(error);process.exitCode=1;});

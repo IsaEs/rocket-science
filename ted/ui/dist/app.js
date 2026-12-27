@@ -1130,6 +1130,12 @@ function createOutputPanel(panel, onClose, onActivity = () => { }) {
         timer = window.setInterval(() => void fetchOutput(), 1000);
     };
 }
+const SEARCH_MIN = 2, SEARCH_MAX = 256, SEARCH_DEBOUNCE = 300, SEARCH_LIMIT = 100;
+const SEARCH_REASONS = { time: "süre doldu", bytes: "bayt sınırı doldu", limit: "sonuç sınırı (" + SEARCH_LIMIT + ")", output: "yanıt sınırı", inventory: "dosya sınırı", per_file: "dosya başına hit sınırı" };
+const SEARCH_SKIPPED = { not_regular: "normal olmayan dosya", too_large: "büyük dosya", binary: "ikili dosya", non_utf8: "UTF-8 olmayan dosya", changed_during_read: "okunurken değişen dosya" };
+function safeHitPath(path) {
+    return path.length > 0 && !path.startsWith("/") && !/[\\\u0000:]/.test(path) && !path.split("/").some(p => p === "" || p === "." || p === "..");
+}
 let projectEditorPromise = null;
 function loadProjectEditor() {
     const host = window;
@@ -1195,6 +1201,14 @@ class ProjectExplorer {
         this.historyEpoch = 0;
         this.liveSelections = new Map();
         this.filter = "";
+        this.searchQuery = "";
+        this.searchResult = null;
+        this.searchBusy = false;
+        this.searchError = "";
+        this.searchEpoch = 0;
+        this.searchTimer = 0;
+        this.searchAbort = null;
+        this.searchBody = null;
         this.activeFile = "";
         this.buffers = new Map();
         this.selectedTrees = new Map();
@@ -1218,13 +1232,14 @@ class ProjectExplorer {
         this.generation++;
         this.editorEpoch++;
         this.historyEpoch++;
+        this.resetSearch();
         this.editor?.destroy();
         this.editor = null;
         this.syncEditorState = null;
         this.target = null;
     }
-    request(action, key = this.key) {
-        return api("/project", { method: "POST", body: JSON.stringify({ key, ...action }) });
+    request(action, key = this.key, signal) {
+        return api("/project", { method: "POST", body: JSON.stringify({ key, ...action }), signal });
     }
     valid(generation) { return generation === this.generation && Boolean(this.target?.isConnected); }
     mount(target, key) {
@@ -1237,6 +1252,7 @@ class ProjectExplorer {
         this.activeFile = "";
         this.filter = "";
         this.resetHistory();
+        this.resetSearch(true);
         this.header = h("div", { class: "project-header" });
         this.treePane = h("div", { class: "project-tree-pane" });
         this.editorPane = h("div", { class: "project-editor-pane" });
@@ -1370,6 +1386,7 @@ class ProjectExplorer {
         this.activeFile = "";
         this.filter = "";
         this.resetHistory();
+        this.resetSearch(true);
         this.selectedTrees.set(this.key, tree.id);
         this.drawHeader();
         this.drawTree();
@@ -1408,12 +1425,18 @@ class ProjectExplorer {
         const changes = h("button", { type: "button", class: "chip" + (this.mode === "changes" ? " on" : ""), textContent: "Changes (" + data.changes.length + ")" });
         const live = h("button", { type: "button", class: "chip" + (this.mode === "live" ? " on" : ""), textContent: "Canlı fark" + (this.history ? " (" + this.history.changes.length + ")" : "") });
         const commits = h("button", { type: "button", class: "chip" + (this.mode === "commits" ? " on" : ""), textContent: "Commitler" + (this.history ? " (" + this.history.commits.length + (this.history.truncated ? "+" : "") + ")" : "") });
-        const toolbar = h("div", { class: "project-list-toolbar" }, files, changes, live, commits);
+        const find = h("button", { type: "button", class: "chip" + (this.mode === "search" ? " on" : ""), textContent: "Kod ara" });
+        const toolbar = h("div", { class: "project-list-toolbar" }, files, changes, find, live, commits);
+        find.addEventListener("click", () => { this.mode = "search"; this.drawTree(); });
         const content = h("div", { class: "project-file-list" });
         files.addEventListener("click", () => { this.mode = "files"; this.drawTree(); });
         changes.addEventListener("click", () => { this.mode = "changes"; this.drawTree(); });
         live.addEventListener("click", () => this.activateHistory("live"));
         commits.addEventListener("click", () => this.activateHistory("commits"));
+        if (this.mode === "search") {
+            this.treePane.replaceChildren(toolbar, this.searchView());
+            return;
+        }
         if (this.mode === "live" || this.mode === "commits") {
             this.treePane.replaceChildren(toolbar, this.historyView());
             return;
@@ -1467,6 +1490,129 @@ class ProjectExplorer {
         };
         this.treePane.replaceChildren(toolbar, filter, content);
         drawContent();
+    }
+    resetSearch(clearQuery = false) {
+        this.searchEpoch++;
+        window.clearTimeout(this.searchTimer);
+        this.searchAbort?.abort();
+        this.searchAbort = null;
+        this.searchResult = null;
+        this.searchBusy = false;
+        this.searchError = "";
+        this.searchBody = null;
+        if (clearQuery)
+            this.searchQuery = "";
+    }
+    searchView() {
+        const input = h("input", { type: "search", value: this.searchQuery, placeholder: "Kodda ara (birebir, büyük/küçük harf duyarlı)…", ariaLabel: "Proje kodunda ara", maxLength: SEARCH_MAX });
+        const body = h("div", { class: "project-file-list project-search-results", role: "region", ariaLabel: "Kod arama sonuçları" });
+        this.searchBody = body;
+        input.addEventListener("input", () => { this.searchQuery = input.value; this.scheduleSearch(); });
+        input.addEventListener("keydown", e => { if (e.key === "Enter") {
+            e.preventDefault();
+            this.scheduleSearch(0);
+        } });
+        this.drawSearch();
+        return h("div", { class: "project-search" }, input, body);
+    }
+    searchValid(q) {
+        if (!q.trim())
+            return "";
+        if (/[\u0000-\u001f\u007f]/.test(q))
+            return "Arama metni tek satır olmalı; kontrol karakteri içeremez.";
+        if (q.trim().length < SEARCH_MIN)
+            return "En az " + SEARCH_MIN + " karakter yazın.";
+        return "";
+    }
+    scheduleSearch(delay = SEARCH_DEBOUNCE) {
+        // A new keystroke invalidates every earlier request: abort + epoch.
+        this.searchEpoch++;
+        window.clearTimeout(this.searchTimer);
+        this.searchAbort?.abort();
+        this.searchAbort = null;
+        const q = this.searchQuery, problem = this.searchValid(q);
+        this.searchResult = null;
+        this.searchError = problem;
+        this.searchBusy = !problem && Boolean(q.trim());
+        this.drawSearch();
+        if (!this.searchBusy)
+            return;
+        const epoch = this.searchEpoch;
+        this.searchTimer = window.setTimeout(() => void this.runSearch(q, epoch), delay);
+    }
+    async runSearch(q, epoch) {
+        const tree = this.selected;
+        if (!tree || epoch !== this.searchEpoch)
+            return;
+        const gen = this.generation, abort = new AbortController();
+        this.searchAbort = abort;
+        try {
+            const result = await this.request({ action: "search_text", tree: tree.id, query: q, limit: SEARCH_LIMIT }, tree.profile, abort.signal);
+            if (!this.valid(gen) || epoch !== this.searchEpoch || this.selected?.id !== tree.id)
+                return;
+            if (result.tree?.id !== tree.id)
+                throw new Error("Arama başka bir worktree için döndü; sonuç atıldı.");
+            this.searchResult = { ...result, matches: result.matches.filter(m => safeHitPath(m.path) && Number.isInteger(m.line) && m.line > 0) };
+            this.searchBusy = false;
+            this.searchError = "";
+        }
+        catch (e) {
+            if (abort.signal.aborted || !this.valid(gen) || epoch !== this.searchEpoch)
+                return;
+            this.searchBusy = false;
+            this.searchResult = null;
+            this.searchError = String(e);
+        }
+        this.drawSearch();
+    }
+    drawSearch() {
+        const body = this.searchBody;
+        if (!body)
+            return;
+        const result = this.searchResult, parts = [];
+        if (!this.searchQuery.trim())
+            parts.push(h("p", { class: "muted pad", textContent: "Yalnız .java, .rs, .ts, .tsx dosyalarında, seçili worktree'de aranır. Secret benzeri satırlar gizlenir." }));
+        if (this.searchBusy)
+            parts.push(h("p", { class: "muted pad", role: "status", textContent: "Aranıyor…" }));
+        if (this.searchError)
+            parts.push(h("p", { class: "error pad", role: "alert", textContent: this.searchError }));
+        if (result) {
+            const notes = [];
+            const reasons = result.partial_reasons.map(r => SEARCH_REASONS[r] ?? r);
+            const skipped = Object.entries(result.skipped).filter(([k, v]) => v > 0 && k in SEARCH_SKIPPED).map(([k, v]) => v + " " + SEARCH_SKIPPED[k]);
+            const stale = result.stale.hits + result.unverified.hits;
+            const badges = [pill(result.complete ? "Tam" : "Kısmi", result.complete ? "done" : "warn")];
+            if (stale)
+                badges.push(pill(stale + " eski/doğrulanamayan sonuç atıldı", "warn"));
+            const skippedTotal = Object.entries(result.skipped).filter(([k]) => k in SEARCH_SKIPPED).reduce((a, [, v]) => a + v, 0);
+            if (skippedTotal)
+                badges.push(pill(skippedTotal + " dosya atlandı", "warn"));
+            parts.push(h("div", { class: "project-search-summary" }, h("span", { textContent: result.matches.length + " sonuç" }), ...badges));
+            if (!result.complete) {
+                notes.push("Arama tamamlanmadı" + (reasons.length ? ": " + reasons.join(", ") : "") + ". " + (result.matches.length ? "" : "Sonuç yok ama bu 'kodda yok' demek değildir. ") + "Aramayı daraltın.");
+            }
+            if (skipped.length)
+                notes.push("Atlanan: " + skipped.join(", ") + ".");
+            if (result.stale.files || result.unverified.files)
+                notes.push("Taramadan sonra değişen dosyalardaki sonuçlar gösterilmedi.");
+            for (const n of notes)
+                parts.push(h("p", { class: "warn small pad", textContent: n }));
+            if (!result.matches.length && result.complete)
+                parts.push(h("p", { class: "muted pad", textContent: "Sonuç bulunamadı." }));
+            const tree = this.selected;
+            let current = "";
+            for (const hit of result.matches) {
+                if (hit.path !== current) {
+                    current = hit.path;
+                    parts.push(h("div", { class: "project-search-file", title: hit.path, textContent: hit.path }));
+                }
+                const row = h("button", { type: "button", class: "project-search-hit" + (hit.masked ? " masked" : ""), title: hit.path + ":" + hit.line, ariaLabel: "Satırı aç: " + hit.path + ":" + hit.line }, h("span", { class: "project-search-line", textContent: String(hit.line) }), h("span", { class: "project-search-text", textContent: hit.masked ? "satır gizlendi (secret benzeri)" : hit.text.trim() }));
+                row.addEventListener("click", () => { if (tree && this.selected?.id === tree.id)
+                    void this.openFile(hit.path, false, { line: hit.line, revision: hit.revision }); });
+                parts.push(row);
+            }
+        }
+        body.replaceChildren(...parts);
     }
     resetHistory() {
         this.historyEpoch++;
@@ -1697,12 +1843,15 @@ class ProjectExplorer {
             return h("div", { class: "project-file-tab" + (b.path === this.activeFile ? " active" : "") }, open, close);
         }));
     }
-    async openFile(path, force = false) {
+    async openFile(path, force = false, at) {
         const tree = this.selected;
         if (!tree)
             return;
         const id = this.bufferId(tree.id, path);
         let buffer = this.buffers.get(id);
+        // A hit from an older revision must not be shown at its old line: reload a clean buffer first.
+        if (at && buffer && buffer.source.revision !== at.revision && buffer.draft === buffer.base)
+            force = true;
         if (force && buffer?.draft !== buffer?.base && !confirm("Kaydedilmemiş değişiklikler bırakılacak. Diskten yeniden oku?"))
             return;
         if (!buffer && this.buffers.size >= 8) {
@@ -1729,14 +1878,19 @@ class ProjectExplorer {
             this.drawIdentity();
             this.editor?.destroy();
             this.editor = null;
-            this.renderEditor(buffer, gen, epoch);
+            const exact = Boolean(at) && buffer.source.revision === at?.revision;
+            this.renderEditor(buffer, gen, epoch, exact ? at?.line : undefined);
+            if (at && !exact)
+                this.message("Dosya arama sonrası değişti; satır gösterilmedi. Aramayı yenileyin.", true);
+            else if (at && buffer.draft !== buffer.base)
+                this.message("Kaydedilmemiş düzenleme var; satır numarası kayabilir.", true);
         }
         catch (e) {
             if (this.valid(gen) && epoch === this.editorEpoch)
                 this.message(String(e), true);
         }
     }
-    renderEditor(buffer, gen, epoch) {
+    renderEditor(buffer, gen, epoch, line) {
         const save = h("button", { type: "button", class: "primary", textContent: "Kaydet", disabled: !buffer.source.editable || buffer.draft === buffer.base || buffer.busy });
         const reload = h("button", { type: "button", textContent: "Diskten yenile" });
         const state = h("span", { class: "muted small", textContent: buffer.source.editable ? buffer.draft !== buffer.base ? "Kaydedilmemiş değişiklik" : "Diskteki revizyon" : "Salt okunur dosya" });
@@ -1757,7 +1911,7 @@ class ProjectExplorer {
             if (!this.valid(gen) || epoch !== this.editorEpoch)
                 return;
             host.replaceChildren();
-            this.editor = module.mount(host, { path: buffer.path, text: buffer.draft, readOnly: !buffer.source.editable, nonce: document.querySelector('meta[name="ted-style-nonce"]')?.content ?? "",
+            this.editor = module.mount(host, { path: buffer.path, text: buffer.draft, readOnly: !buffer.source.editable, line, nonce: document.querySelector('meta[name="ted-style-nonce"]')?.content ?? "",
                 onChange: text => {
                     const wasDirty = buffer.draft !== buffer.base;
                     buffer.draft = text;
