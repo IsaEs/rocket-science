@@ -142,6 +142,9 @@ pub fn resume_spec(state_dir: &Path, key: &str, id: &str) -> Result<Resume> {
         .context("Oturum bulunamadı")?;
     let provider =
         CliProvider::for_session(s).context("CLI sağlayıcısı bilinmiyor; özgün kayıt korunuyor")?;
+    // An approved handoff target is re-validated against what was reviewed (E2b); the same
+    // gate serves resume info and the actual launch.
+    Store::new(state_dir).handoff_preflight(key, id)?;
     if !valid_claude_id(&s.external_id) {
         bail!("Bu kayıt tam yerel sağlayıcı UUID'si içermiyor; özgün kayıt korunuyor.");
     }
@@ -1076,6 +1079,17 @@ mod tests {
         assert_eq!(spec.args, vec!["--session-id", &uuid]);
         assert_eq!(spec.cwd.as_ref(), Some(&work_cwd));
         assert!(resume(tmp.path(), key, &target_id, false).is_err());
+        // E2b: the first launch re-checks what was reviewed; drift stops it, restoring allows it.
+        std::fs::write(work_cwd.join("late.txt"), "changed after approval").unwrap();
+        assert!(resume_spec(tmp.path(), key, &target_id).is_err());
+        std::fs::remove_file(work_cwd.join("late.txt")).unwrap();
+        assert!(resume_spec(tmp.path(), key, &target_id).is_ok());
+        // The superseded Copilot owner can no longer write a checkpoint.
+        assert!(
+            store
+                .checkpoint_provider(key, &external, "late", "next", CliProvider::Copilot)
+                .is_err()
+        );
         // Replay of the same approved transaction returns the same target, no second bump.
         let (w, again) = store
             .handoff_create(key, &source_id, context, true, &hash)

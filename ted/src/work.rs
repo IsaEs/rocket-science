@@ -57,6 +57,14 @@ pub struct CopilotHandoff {
     /// Exact snapshot (`handoff_snapshot`) the human approved; empty on older records.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub approved_snapshot: String,
+    /// What the human reviewed, re-checked before the first launch (E2b): worktree HEAD,
+    /// dirty-file fingerprint and the owner generation this handoff created.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub approved_head: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub approved_dirty: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub approved_generation: u64,
 }
 
 /// One agent working session on the story (which agent, where to find it, when).
@@ -1143,6 +1151,9 @@ impl Store {
                 context: context.into(),
                 launched: false,
                 approved_snapshot: approval.into(),
+                approved_head: current.worktree_head.clone().unwrap_or_default(),
+                approved_dirty: current.dirty_fingerprint.clone().unwrap_or_default(),
+                approved_generation: w.owner_generation + 1,
             }),
             analysis_session: None,
             cli_prepared: None,
@@ -1155,6 +1166,58 @@ impl Store {
             &format!("Copilot {source_id} → Claude {id} aktarımı hazır; henüz başlatılmadı"),
         );
         Ok((w, id))
+    }
+
+    /// Before the first launch (or a retry of it) of an approved handoff target: the source
+    /// worktree must still be what the person reviewed. Read-only; refuses on any drift,
+    /// a newer handoff (owner generation), a live/contested source or unverifiable evidence.
+    pub fn handoff_preflight(&self, key: &str, id: &str) -> Result<()> {
+        let w = self.load(key)?;
+        let Some(target) = w.sessions.iter().find(|s| s.id == id) else {
+            bail!("Oturum bulunamadı");
+        };
+        let Some(h) = target.handoff.as_ref().filter(|h| !h.launched) else {
+            return Ok(());
+        };
+        if h.approved_snapshot.is_empty() {
+            return Ok(()); // created before approvals were recorded; nothing to compare
+        }
+        let source = w
+            .sessions
+            .iter()
+            .find(|s| s.id == h.source_record_id)
+            .context("Aktarımın kaynak kaydı bulunamadı; başlatma durduruldu")?;
+        if h.approved_generation != w.owner_generation {
+            bail!(
+                "Aktarımdan sonra sahiplik değişti (owner generation); yeni önizleme ve onay gerekli"
+            );
+        }
+        let now = crate::handoff_snapshot::compute(
+            &self.state_dir(),
+            key,
+            source,
+            w.owner_generation.saturating_sub(1),
+        );
+        if now.hash.is_none() {
+            bail!(
+                "Kaynak çalışma dizini doğrulanamadı ({}); başlatma durduruldu",
+                now.unknown_reason.unwrap_or("unknown")
+            );
+        }
+        if now.worktree_head.as_deref().unwrap_or("") != h.approved_head
+            || now.dirty_fingerprint.as_deref().unwrap_or("") != h.approved_dirty
+        {
+            bail!(
+                "Onaydan sonra kaynak çalışma dizini değişti (HEAD veya değişiklikler); yeni önizleme ve onay gerekli"
+            );
+        }
+        match now.source.ownership.handoff_basis {
+            "live_owner" => bail!("Kaynak oturum şimdi doğrulanmış canlı; başlatma durduruldu"),
+            "contested" => bail!(
+                "Aynı dizinde başka yönetilen oturum canlı veya kanıt doğrulanamıyor; başlatma durduruldu"
+            ),
+            _ => Ok(()),
+        }
     }
 
     /// Mark an exact handoff UUID started or intentionally retry its first startup.
@@ -1230,6 +1293,13 @@ impl Store {
         }
         let _lock = self.lock(key)?;
         let mut work = self.load(key)?;
+        // A session that was handed off is a superseded owner (E2b fence): its checkpoint no
+        // longer advances shared state; the new owner writes its own.
+        let superseded: Vec<String> = work
+            .sessions
+            .iter()
+            .filter_map(|t| t.handoff.as_ref().map(|h| h.source_record_id.clone()))
+            .collect();
         let s = work
             .sessions
             .iter_mut()
@@ -1238,6 +1308,11 @@ impl Store {
                     && crate::workspace::CliProvider::for_session(s) == Some(provider)
             })
             .context("Önce sağlayıcı oturumunu bu Jira işine bağlayın")?;
+        if superseded.contains(&s.id) {
+            bail!(
+                "Bu oturum Claude'a devredildi; checkpoint artık yeni sahibin oturumuna yazılmalı"
+            );
+        }
         s.checkpoint = summary.trim().into();
         s.next_action = next.trim().into();
         s.last_seen_at = Some(now());
