@@ -250,7 +250,22 @@ fn collect(
             let file = File::open(&path)?;
             let len = file.metadata()?.len();
             let mut reader = BufReader::with_capacity(64 * 1024, file.take(len));
-            let (any, known) = groups.read(&mut reader, &service, warn, stack_id)?;
+            // Never include the user's absolute PIST_HOME, or raw log content.
+            // Debug formatting escapes control characters in local filenames;
+            // known credential patterns in the labels are masked as well.
+            let location = |error: io::Error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "{error} [servis {:?}, kayıt {:?}]",
+                        logs::redact(&service),
+                        logs::redact(&file_name(&path))
+                    ),
+                )
+            };
+            let (any, known) = groups
+                .read(&mut reader, &service, warn, stack_id)
+                .map_err(location)?;
             if reader.get_ref().limit() != 0 {
                 return Err(io::Error::other(
                     "Log okunurken kısaldı; eksik rapor döndürülmedi",

@@ -87,9 +87,14 @@ impl Parser {
         if continuation {
             let active = self.current.as_mut().expect("continuation");
             self.bytes = self.bytes.saturating_add(line.len());
-            if bounded && (self.bytes > MAX_EVENT_BYTES || active.lines.len() >= MAX_EVENT_LINES) {
+            if bounded && self.bytes > MAX_EVENT_BYTES {
                 return Err(io::Error::other(
-                    "Log olayı 4 MiB veya 32768 satır sınırını aştı; eksik rapor döndürülmedi",
+                    "Log olayı 4 MiB içerik sınırını aştı; eksik rapor döndürülmedi",
+                ));
+            }
+            if bounded && active.lines.len() >= MAX_EVENT_LINES {
+                return Err(io::Error::other(
+                    "Log olayı 32768 satır sınırını aştı; eksik rapor döndürülmedi",
                 ));
             }
             active.lines.push(line);
@@ -343,23 +348,40 @@ impl Aggregator {
     ) -> io::Result<(bool, bool)> {
         let mut bytes = Vec::new();
         let mut parser = Parser::default();
-        let mut any = false;
+        let mut line = 1u64;
+        let mut event_start = 1u64;
         let mut recognized = false;
-        while next_line(&mut reader, &mut bytes)? {
-            any = true;
+        // Enrich only errors. The current line is one-based; on an event
+        // limit, event_start identifies the first line of the oversized event.
+        let at = |error: io::Error, line: u64| {
+            io::Error::new(error.kind(), format!("{error} (satır {line})"))
+        };
+        loop {
+            if !next_line(&mut reader, &mut bytes).map_err(|e| at(e, line))? {
+                break;
+            }
             let text = String::from_utf8_lossy(&bytes)
                 .trim_end_matches('\r')
                 .to_string();
-            if let Some(event) = parser.push(text, true)? {
+            if let Some(event) = parser.push(text, true).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("{e} (satır {line}; olay başlangıcı {event_start})"),
+                )
+            })? {
                 recognized |= !event.level.is_empty();
-                self.add(service, event, warn, stack_id)?;
+                self.add(service, event, warn, stack_id)
+                    .map_err(|e| at(e, event_start))?;
+                event_start = line;
             }
+            line = line.saturating_add(1);
         }
         if let Some(event) = parser.current {
             recognized |= !event.level.is_empty();
-            self.add(service, event, warn, stack_id)?;
+            self.add(service, event, warn, stack_id)
+                .map_err(|e| at(e, event_start))?;
         }
-        Ok((any, recognized))
+        Ok((line > 1, recognized))
     }
 
     pub fn finish(mut self) -> Vec<Group> {

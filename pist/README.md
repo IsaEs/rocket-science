@@ -75,7 +75,9 @@ farklı hata gruplarını bellekte tutar; `show` seçilen grubun ilk stack trace
 saklar. `--all` ve `--warn` davranışları aynıdır. Güvenlik sınırları: satır
 1 MiB, olay 4 MiB veya 32.768 satır, 10.000 farklı grup, 32 MiB grup içeriği
 ve 4 MiB serileştirilmiş sonuç. Sınır aşılırsa eksik rapor değil açık hata
-döner; `--service`, `--limit` ile daraltın veya `--all` kullanmayın.
+döner; tarama sınırı hataları servis, kayıt dosyası ve satır numarasını
+gösterir (olay sınırında başlangıç da gösterilir). Tam dosya yolu veya log
+içeriği yazılmaz. `--service`, `--limit` ile daraltın veya `--all` kullanmayın.
 Açılışta görülen dosya boyutu taranır; tarama sırasında eklenen yeni loglar
 sonraki çağrıda görünür. [Ölçüm](benchmarks/README.md).
 
