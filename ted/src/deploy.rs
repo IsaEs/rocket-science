@@ -1280,6 +1280,19 @@ pub async fn refresh(
     (state, events)
 }
 
+/// Fresh configuration-scoped status only. No trigger, save or notifications.
+pub async fn read_status(
+    radar: &RadarBridge<'_>,
+    cfg: &DeployConfig,
+    previous: &State,
+) -> Result<State> {
+    if !cfg.enabled {
+        bail!("Deploy tracking is off: set [deploy] enabled = true");
+    }
+    let (state, _) = refresh(radar, cfg, previous, now()).await;
+    Ok(state)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn observe(
     radar: &RadarBridge<'_>,
