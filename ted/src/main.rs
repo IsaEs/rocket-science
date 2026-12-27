@@ -987,6 +987,25 @@ enum HandoffCommand {
         #[arg(long)]
         yes: bool,
     },
+    /// Read-only: what restoring the pre-handoff record would do.
+    RollbackPlan {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        issue: String,
+    },
+    /// Restore the exact pre-handoff record (current file is kept beside it). Mutates local state.
+    Rollback {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        issue: String,
+        /// Generation shown by rollback-plan.
+        #[arg(long)]
+        expected_generation: u64,
+        #[arg(long)]
+        yes: bool,
+    },
     /// Show the exact resume/first-launch command for a handoff record (re-validates it; no launch).
     ResumeInfo {
         #[arg(long)]
@@ -2371,6 +2390,25 @@ async fn run(command: Command) -> Result<()> {
                     let (_, id) = ted::work::Store::new(&state_dir)
                         .handoff_create(&issue, &source, &context, yes, &approval)?;
                     println!("{}", serde_json::json!({"id": id, "launched": false}));
+                }
+                HandoffCommand::RollbackPlan { config, issue } => {
+                    let (_, state_dir) = load_config(&config)?;
+                    let plan = ted::work::Store::new(&state_dir).handoff_rollback_plan(&issue)?;
+                    println!("{}", serde_json::to_string_pretty(&plan)?);
+                }
+                HandoffCommand::Rollback {
+                    config,
+                    issue,
+                    expected_generation,
+                    yes,
+                } => {
+                    let (_, state_dir) = load_config(&config)?;
+                    ted::work::Store::new(&state_dir).handoff_rollback(
+                        &issue,
+                        expected_generation,
+                        yes,
+                    )?;
+                    println!("{}", serde_json::json!({"restored": true}));
                 }
                 HandoffCommand::ResumeInfo { config, issue, id } => {
                     let (_, state_dir) = load_config(&config)?;

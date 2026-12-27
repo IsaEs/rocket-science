@@ -244,7 +244,14 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         std::fs::create_dir_all(dir).with_context(|| format!("Cannot create {}", dir.display()))?;
     }
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes).with_context(|| format!("Cannot write {}", tmp.display()))?;
+    {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&tmp)
+            .with_context(|| format!("Cannot write {}", tmp.display()))?;
+        file.write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .with_context(|| format!("Cannot write {}", tmp.display()))?;
+    }
     std::fs::rename(&tmp, path).with_context(|| format!("Cannot replace {}", path.display()))
 }
 
@@ -1177,6 +1184,84 @@ impl Store {
             &format!("Copilot {source_id} → Claude {id} aktarımı hazır; henüz başlatılmadı"),
         );
         Ok((w, id))
+    }
+
+    /// Read-only: what restoring the pre-handoff record would do. Never writes.
+    pub fn handoff_rollback_plan(&self, key: &str) -> Result<serde_json::Value> {
+        let dir = self.dir(key)?;
+        let backup = dir.join("work.pre-handoff.json");
+        let current = self.load(key)?;
+        let Ok(bytes) = std::fs::read(&backup) else {
+            return Ok(serde_json::json!({
+                "available": false,
+                "owner_generation": current.owner_generation,
+                "reason": "no work.pre-handoff.json (no handoff was created by this build)"
+            }));
+        };
+        let old: Work = serde_json::from_slice(&bytes).context("Geri dönüş kaydı okunamadı")?;
+        let kept: Vec<&str> = old.sessions.iter().map(|s| s.id.as_str()).collect();
+        let dropped: Vec<&str> = current
+            .sessions
+            .iter()
+            .map(|s| s.id.as_str())
+            .filter(|id| !kept.contains(id))
+            .collect();
+        Ok(serde_json::json!({
+            "available": true,
+            "owner_generation": current.owner_generation,
+            "restore_generation": old.owner_generation,
+            "sessions_removed_by_restore": dropped,
+            "sessions_in_backup": kept,
+            "note": "Restoring drops everything written after the first handoff (including checkpoints on any session); the current file is kept as work.post-handoff-<generation>.json"
+        }))
+    }
+
+    /// Restore the exact pre-handoff record. Needs the generation the caller inspected
+    /// (a newer handoff or edit refuses), keeps the current file beside it, never overwrites.
+    pub fn handoff_rollback(
+        &self,
+        key: &str,
+        expected_generation: u64,
+        confirmed: bool,
+    ) -> Result<()> {
+        if !confirmed {
+            bail!("Geri dönüş için açık onay gerekli");
+        }
+        let _lock = self.lock(key)?;
+        let dir = self.dir(key)?;
+        let current = self.load(key)?;
+        if current.owner_generation != expected_generation || expected_generation == 0 {
+            bail!(
+                "Owner generation değişti veya aktarım yok; önce geri dönüş planını yeniden okuyun"
+            );
+        }
+        let bytes =
+            std::fs::read(dir.join("work.pre-handoff.json")).context("Geri dönüş kaydı yok")?;
+        let old: Work = serde_json::from_slice(&bytes).context("Geri dönüş kaydı okunamadı")?;
+        if old.key != key || old.owner_generation != 0 {
+            bail!("Geri dönüş kaydı bu iş için geçerli bir ilk durum değil");
+        }
+        let keep = dir.join(format!("work.post-handoff-{expected_generation}.json"));
+        {
+            use std::io::Write;
+            let current_bytes = std::fs::read(dir.join("work.json"))?;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&keep)
+                .context("Mevcut kayıt zaten saklanmış; elle inceleyin")?;
+            file.write_all(&current_bytes)
+                .and_then(|()| file.sync_all())?;
+        }
+        write_atomic(&dir.join("work.json"), &bytes)?;
+        // The restored record is the new baseline; a later handoff must take a fresh recovery point.
+        let _ = std::fs::remove_file(dir.join("work.pre-handoff.json"));
+        self.log(
+            key,
+            "session",
+            &format!("Aktarım geri alındı (generation {expected_generation} → 0)"),
+        );
+        Ok(())
     }
 
     fn preserve_pre_handoff(&self, key: &str) -> Result<()> {

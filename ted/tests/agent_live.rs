@@ -1441,3 +1441,62 @@ fn concurrent_handoff_creates_commit_once_and_keep_the_generation_fence() {
     assert_eq!(w.owner_generation, 1);
     assert!(won.iter().all(|(t, id)| *t == won[0].0 && *id == won[0].1));
 }
+
+#[test]
+fn handoff_rollback_restores_exact_bytes_keeps_the_new_record_and_is_fenced() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = tree(root, "repo");
+    git_init(&repo);
+    let (cfg, _) = config(root, 45998);
+    let state = root.join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo)],
+    );
+    let path = state.join("work").join("DEMO-1").join("work.json");
+    let original = std::fs::read(&path).unwrap();
+    // No handoff yet: nothing to restore.
+    let none = handoff_cli(&cfg, "rollback-plan", &["--issue", "DEMO-1"]).unwrap();
+    assert_eq!(none["available"], false);
+    let store = ted::work::Store::new(&state);
+    let token = store.handoff_preview("DEMO-1", "s1", Some("text")).unwrap()["approval"]["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    store
+        .handoff_create("DEMO-1", "s1", "text", true, &token)
+        .unwrap();
+    let after = std::fs::read(&path).unwrap();
+    let plan = handoff_cli(&cfg, "rollback-plan", &["--issue", "DEMO-1"]).unwrap();
+    assert_eq!(plan["available"], true);
+    assert_eq!(plan["owner_generation"], 1);
+    assert_eq!(
+        plan["sessions_removed_by_restore"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let args = |generation: &'static str, yes: bool| {
+        let mut v = vec!["--issue", "DEMO-1", "--expected-generation", generation];
+        if yes {
+            v.push("--yes");
+        }
+        handoff_cli(&cfg, "rollback", &v)
+    };
+    assert!(args("1", false).is_err(), "needs --yes");
+    assert!(args("2", true).is_err(), "stale generation");
+    assert!(args("0", true).is_err(), "generation 0 is not a handoff");
+    assert_eq!(std::fs::read(&path).unwrap(), after);
+    args("1", true).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    let kept = path.with_file_name("work.post-handoff-1.json");
+    assert_eq!(std::fs::read(&kept).unwrap(), after);
+    assert_eq!(store.load("DEMO-1").unwrap().owner_generation, 0);
+    assert!(!path.with_file_name("work.pre-handoff.json").exists());
+    // A second rollback has nothing to do and never overwrites the kept record.
+    assert!(args("1", true).is_err());
+    assert_eq!(std::fs::read(&kept).unwrap(), after);
+}
