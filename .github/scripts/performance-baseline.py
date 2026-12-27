@@ -13,11 +13,14 @@ import queue
 import socket
 from http.client import HTTPConnection
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
+
+from performance_cache import hot_cache_samples
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--radar", type=Path, required=True)
@@ -46,6 +49,15 @@ def timed(name, fn, warmups=3):
         if i >= warmups: samples.append(ms)
     metrics[name] = stats(samples)
 
+def timed_hot_cache(name, prime, read):
+    measured = hot_cache_samples(
+        name, samples=args.samples, warmups=3, prime=prime, read=read,
+        requests=requests, expected_prime_path="/rest/api/2/issue/DEMO-1",
+        log=lambda detail: print(detail, file=sys.stderr),
+    )
+    metrics[name] = stats(measured)
+
+
 issue = {"key":"DEMO-1","fields":{"summary":"Synthetic", "status":{"name":"Open"},
     "comment":{"comments":[{"id":str(i),"body":"Synthetic text "*25} for i in range(100)]}}}
 body = json.dumps(issue).encode()
@@ -57,8 +69,9 @@ requests = []
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def do_GET(self):
-        requests.append(urlsplit(self.path).path)
-        data={"/rest/api/2/issue/DEMO-1":body,"/rest/api/2/search":search_body}.get(requests[-1])
+        path = urlsplit(self.path).path
+        requests.append(path)
+        data={"/rest/api/2/issue/DEMO-1":body,"/rest/api/2/search":search_body}.get(path)
         self.send_response(200 if data is not None else 404)
         if data is None:data=b'{}'
         self.send_header("Content-Type","application/json")
@@ -146,9 +159,8 @@ with tempfile.TemporaryDirectory(prefix="rs-perf-",dir="/tmp" if os.name!="nt" e
         before=len(requests)
         timed("radar_cli_spawn_fresh",lambda:view("--no-daemon","--fresh"))
         assert len(requests)-before==args.samples+3
-        before=len(requests)
-        timed("radar_cli_spawn_cache_hit",lambda:view("--no-daemon"))
-        assert len(requests)==before,"cache read must not hit upstream"
+        timed_hot_cache("radar_cli_spawn_cache_hit",
+                        lambda:view("--no-daemon","--fresh"),lambda:view("--no-daemon"))
         def init_mcp():
             with Mcp([radar,"mcp"],root,env) as m: m.init()
         # Includes clean process teardown; not a pure handshake latency.
@@ -159,11 +171,9 @@ with tempfile.TemporaryDirectory(prefix="rs-perf-",dir="/tmp" if os.name!="nt" e
             before=len(requests)
             timed("radar_mcp_fresh",lambda:call(m))
             assert len(requests)-before==args.samples+3
-        with Mcp([radar,"mcp"],root,env) as m:
-            m.init()
-            before=len(requests)
-            timed("radar_mcp_cache_hit",lambda:call(m))
-            assert len(requests)==before
+        with Mcp([radar,"--fresh","mcp"],root,env) as fresh, Mcp([radar,"mcp"],root,env) as m:
+            fresh.init();m.init()
+            timed_hot_cache("radar_mcp_cache_hit",lambda:call(fresh),lambda:call(m))
         if os.name!="nt" or args.isolated_windows_ipc:
             # Unix daemon's socket isolated by private XDG_RUNTIME_DIR. Windows
             # named pipe identity is account-scoped; never take over an existing daemon.
@@ -176,8 +186,7 @@ with tempfile.TemporaryDirectory(prefix="rs-perf-",dir="/tmp" if os.name!="nt" e
             assert started["status"]=="running"
             before=len(requests);timed("radar_cli_ipc_fresh",lambda:view("--fresh"))
             assert len(requests)-before==args.samples+3
-            before=len(requests);timed("radar_cli_ipc_cache_hit",view)
-            assert len(requests)==before
+            timed_hot_cache("radar_cli_ipc_cache_hit",lambda:view("--fresh"),view)
             status=command(radar,"--json","daemon","status")
             assert status["pid"]==started["pid"]
             report["radar_daemon_memory_bytes"]=status["memory_bytes"]
