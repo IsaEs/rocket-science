@@ -1,0 +1,2266 @@
+{
+  "binary_sha256": "0040ae4381ecb81d770a25208698daa1a06b180ff73135f16757655a0cdce527",
+  "cold_scope": "new index, OS cache not purged",
+  "measured_calls_per_mode": 20,
+  "platform": "macos-arm64",
+  "release": "v2.8.4",
+  "rss_scope": "macOS time -l maximum resident set size for direct command, not full detached process tree",
+  "runs": [
+    {
+      "cold_text_index": {
+        "direct_command_max_rss_bytes": 103120896,
+        "wall_ms": 259.836,
+        "warning_seen": false
+      },
+      "complete": true,
+      "dirty_edit": {
+        "before": {
+          "can_trust_results": true,
+          "complete": true,
+          "oracle_total": 0,
+          "reported_approx_total": null,
+          "reported_total": 0,
+          "reported_total_is_exact": true,
+          "returned": 0,
+          "status": "fresh"
+        },
+        "no_update_after_edit": {
+          "can_trust_results": false,
+          "complete": true,
+          "oracle_total": 0,
+          "reported_approx_total": null,
+          "reported_total": 0,
+          "reported_total_is_exact": true,
+          "returned": 0,
+          "status": "stale"
+        },
+        "normal_after_edit": {
+          "can_trust_results": true,
+          "complete": true,
+          "oracle_total": 1,
+          "reported_approx_total": null,
+          "reported_total": 1,
+          "reported_total_is_exact": true,
+          "returned": 1,
+          "status": "fresh"
+        },
+        "normal_after_edit_sample": {
+          "direct_command_max_rss_bytes": 22986752,
+          "wall_ms": 208.022,
+          "warning_seen": false
+        },
+        "normal_after_restore": {
+          "can_trust_results": true,
+          "complete": true,
+          "oracle_total": 0,
+          "reported_approx_total": null,
+          "reported_total": 0,
+          "reported_total_is_exact": true,
+          "returned": 0,
+          "status": "fresh"
+        },
+        "normal_after_restore_sample": {
+          "direct_command_max_rss_bytes": 24444928,
+          "wall_ms": 152.444,
+          "warning_seen": false
+        }
+      },
+      "files": 2000,
+      "index_unique_logical_bytes": 11833411,
+      "oracle_sha256": "e3c925d6d4b05029699086e936137d7e98af45759f3ea7c732080c62e17f5e06",
+      "queries": {
+        "compute(3,": {
+          "complete": {
+            "can_trust_results": true,
+            "complete": true,
+            "count": 20,
+            "max_direct_command_rss_mib": 18.531,
+            "max_ms": 48.326,
+            "oracle_total": 2000,
+            "p50_ms": 45.064,
+            "p95_ms": 48.25,
+            "reported_approx_total": null,
+            "reported_total": 2000,
+            "reported_total_is_exact": true,
+            "returned": 2000,
+            "samples": [
+              {
+                "direct_command_max_rss_bytes": 19103744,
+                "wall_ms": 44.926,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 18612224,
+                "wall_ms": 45.807,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 19316736,
+                "wall_ms": 47.79,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 19431424,
+                "wall_ms": 46.395,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 19316736,
+                "wall_ms": 41.448,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 18808832,
+                "wall_ms": 44.733,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 18759680,
+                "wall_ms": 43.326,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 18137088,
+                "wall_ms": 44.997,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 18907136,
+                "wall_ms": 42.97,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 19152896,
+                "wall_ms": 46.806,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 19218432,
+                "wall_ms": 48.208,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 18694144,
+                "wall_ms": 48.25,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 18825216,
+                "wall_ms": 44.468,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 19218432,
+                "wall_ms": 46.916,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 18382848,
+                "wall_ms": 45.132,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 18219008,
+                "wall_ms": 43.415,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 18595840,
+                "wall_ms": 40.169,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 18743296,
+                "wall_ms": 48.326,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 18546688,
+                "wall_ms": 48.225,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 18579456,
+                "wall_ms": 40.47,
+                "warning_seen": false
+              }
+            ],
+            "status": "fresh"
+          },
+          "first_50": {
+            "can_trust_results": true,
+            "complete": false,
+            "count": 20,
+            "max_direct_command_rss_mib": 12.359,
+            "max_ms": 48.366,
+            "oracle_total": 2000,
+            "p50_ms": 47.998,
+            "p95_ms": 48.309,
+            "reported_approx_total": 2000,
+            "reported_total": null,
+            "reported_total_is_exact": false,
+            "returned": 50,
+            "samples": [
+              {
+                "direct_command_max_rss_bytes": 12484608,
+                "wall_ms": 43.402,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12582912,
+                "wall_ms": 41.696,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12894208,
+                "wall_ms": 48.162,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12500992,
+                "wall_ms": 45.189,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12271616,
+                "wall_ms": 48.309,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12632064,
+                "wall_ms": 48.366,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12926976,
+                "wall_ms": 47.028,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12812288,
+                "wall_ms": 47.993,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12959744,
+                "wall_ms": 48.151,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12681216,
+                "wall_ms": 48.22,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12222464,
+                "wall_ms": 46.18,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12353536,
+                "wall_ms": 43.236,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12943360,
+                "wall_ms": 47.501,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12632064,
+                "wall_ms": 48.283,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12926976,
+                "wall_ms": 45.17,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12206080,
+                "wall_ms": 48.107,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12812288,
+                "wall_ms": 42.385,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12419072,
+                "wall_ms": 48.002,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12943360,
+                "wall_ms": 48.2,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12812288,
+                "wall_ms": 48.023,
+                "warning_seen": false
+              }
+            ],
+            "status": "fresh"
+          },
+          "git_complete_paths_only": {
+            "complete": true,
+            "count": 20,
+            "max_direct_command_rss_mib": 6.016,
+            "max_ms": 83.616,
+            "oracle_total": 2000,
+            "p50_ms": 48.274,
+            "p95_ms": 48.448,
+            "paired_alternating_order": true,
+            "returned": 2000,
+            "samples": [
+              {
+                "direct_command_max_rss_bytes": 6193152,
+                "wall_ms": 48.275,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6258688,
+                "wall_ms": 48.26,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6094848,
+                "wall_ms": 48.402,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6160384,
+                "wall_ms": 48.218,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6209536,
+                "wall_ms": 48.433,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6127616,
+                "wall_ms": 48.264,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6307840,
+                "wall_ms": 48.23,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6144000,
+                "wall_ms": 46.687,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6176768,
+                "wall_ms": 47.92,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6193152,
+                "wall_ms": 48.273,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6176768,
+                "wall_ms": 43.544,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6275072,
+                "wall_ms": 48.236,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6176768,
+                "wall_ms": 48.412,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6209536,
+                "wall_ms": 48.292,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6275072,
+                "wall_ms": 48.289,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6209536,
+                "wall_ms": 48.198,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6275072,
+                "wall_ms": 48.448,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6209536,
+                "wall_ms": 83.616,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6209536,
+                "wall_ms": 48.311,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6176768,
+                "wall_ms": 48.386,
+                "warning_seen": false
+              }
+            ]
+          }
+        },
+        "no_such_text_anywhere": {
+          "complete": {
+            "can_trust_results": true,
+            "complete": true,
+            "count": 20,
+            "max_direct_command_rss_mib": 9.688,
+            "max_ms": 48.455,
+            "oracle_total": 0,
+            "p50_ms": 48.234,
+            "p95_ms": 48.364,
+            "reported_approx_total": null,
+            "reported_total": 0,
+            "reported_total_is_exact": true,
+            "returned": 0,
+            "samples": [
+              {
+                "direct_command_max_rss_bytes": 9453568,
+                "wall_ms": 48.114,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9699328,
+                "wall_ms": 45.538,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9453568,
+                "wall_ms": 48.285,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9912320,
+                "wall_ms": 48.281,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9977856,
+                "wall_ms": 48.281,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 10158080,
+                "wall_ms": 48.196,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9453568,
+                "wall_ms": 48.338,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9699328,
+                "wall_ms": 45.254,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9879552,
+                "wall_ms": 48.229,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9519104,
+                "wall_ms": 47.086,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9846784,
+                "wall_ms": 48.289,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9404416,
+                "wall_ms": 48.231,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9895936,
+                "wall_ms": 48.364,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9699328,
+                "wall_ms": 48.155,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9699328,
+                "wall_ms": 48.455,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9699328,
+                "wall_ms": 48.238,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9437184,
+                "wall_ms": 48.301,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9404416,
+                "wall_ms": 48.325,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9453568,
+                "wall_ms": 48.181,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9388032,
+                "wall_ms": 48.215,
+                "warning_seen": false
+              }
+            ],
+            "status": "fresh"
+          },
+          "first_50": {
+            "can_trust_results": true,
+            "complete": true,
+            "count": 20,
+            "max_direct_command_rss_mib": 9.547,
+            "max_ms": 48.449,
+            "oracle_total": 0,
+            "p50_ms": 48.269,
+            "p95_ms": 48.416,
+            "reported_approx_total": null,
+            "reported_total": 0,
+            "reported_total_is_exact": true,
+            "returned": 0,
+            "samples": [
+              {
+                "direct_command_max_rss_bytes": 9404416,
+                "wall_ms": 48.228,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9879552,
+                "wall_ms": 48.449,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9699328,
+                "wall_ms": 48.34,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9994240,
+                "wall_ms": 48.185,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9289728,
+                "wall_ms": 48.416,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9699328,
+                "wall_ms": 48.33,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9469952,
+                "wall_ms": 48.235,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9699328,
+                "wall_ms": 48.346,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9977856,
+                "wall_ms": 48.202,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9469952,
+                "wall_ms": 48.214,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9748480,
+                "wall_ms": 48.262,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9420800,
+                "wall_ms": 48.28,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9519104,
+                "wall_ms": 48.275,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9748480,
+                "wall_ms": 48.374,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9928704,
+                "wall_ms": 48.28,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9879552,
+                "wall_ms": 41.505,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9240576,
+                "wall_ms": 48.17,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9601024,
+                "wall_ms": 48.336,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 10010624,
+                "wall_ms": 41.38,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9912320,
+                "wall_ms": 48.249,
+                "warning_seen": false
+              }
+            ],
+            "status": "fresh"
+          },
+          "git_complete_paths_only": {
+            "complete": true,
+            "count": 20,
+            "max_direct_command_rss_mib": 5.984,
+            "max_ms": 44.486,
+            "oracle_total": 0,
+            "p50_ms": 24.209,
+            "p95_ms": 37.153,
+            "paired_alternating_order": true,
+            "returned": 0,
+            "samples": [
+              {
+                "direct_command_max_rss_bytes": 6176768,
+                "wall_ms": 22.439,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6111232,
+                "wall_ms": 24.028,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6111232,
+                "wall_ms": 24.296,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6242304,
+                "wall_ms": 23.839,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6209536,
+                "wall_ms": 24.335,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6176768,
+                "wall_ms": 37.153,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6127616,
+                "wall_ms": 24.307,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6225920,
+                "wall_ms": 20.561,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6144000,
+                "wall_ms": 24.259,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6225920,
+                "wall_ms": 24.23,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6045696,
+                "wall_ms": 44.486,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6160384,
+                "wall_ms": 22.527,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6127616,
+                "wall_ms": 23.652,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6062080,
+                "wall_ms": 24.348,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6127616,
+                "wall_ms": 21.019,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6275072,
+                "wall_ms": 20.769,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6029312,
+                "wall_ms": 24.394,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6127616,
+                "wall_ms": 24.188,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6078464,
+                "wall_ms": 24.51,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6144000,
+                "wall_ms": 23.523,
+                "warning_seen": false
+              }
+            ]
+          }
+        },
+        "zzRareNeedle": {
+          "complete": {
+            "can_trust_results": true,
+            "complete": true,
+            "count": 20,
+            "max_direct_command_rss_mib": 11.266,
+            "max_ms": 48.434,
+            "oracle_total": 10,
+            "p50_ms": 47.662,
+            "p95_ms": 48.36,
+            "reported_approx_total": null,
+            "reported_total": 10,
+            "reported_total_is_exact": true,
+            "returned": 10,
+            "samples": [
+              {
+                "direct_command_max_rss_bytes": 11714560,
+                "wall_ms": 43.017,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11124736,
+                "wall_ms": 48.172,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 10895360,
+                "wall_ms": 41.12,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11485184,
+                "wall_ms": 48.162,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11042816,
+                "wall_ms": 48.178,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11075584,
+                "wall_ms": 42.583,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11190272,
+                "wall_ms": 46.111,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11403264,
+                "wall_ms": 41.721,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11534336,
+                "wall_ms": 48.16,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11665408,
+                "wall_ms": 48.152,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11141120,
+                "wall_ms": 48.434,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11124736,
+                "wall_ms": 48.19,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11468800,
+                "wall_ms": 39.939,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11419648,
+                "wall_ms": 46.961,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11616256,
+                "wall_ms": 43.459,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11517952,
+                "wall_ms": 47.605,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11452416,
+                "wall_ms": 46.135,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11485184,
+                "wall_ms": 47.718,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11812864,
+                "wall_ms": 48.308,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 10993664,
+                "wall_ms": 48.36,
+                "warning_seen": false
+              }
+            ],
+            "status": "fresh"
+          },
+          "first_50": {
+            "can_trust_results": true,
+            "complete": true,
+            "count": 20,
+            "max_direct_command_rss_mib": 11.922,
+            "max_ms": 76.319,
+            "oracle_total": 10,
+            "p50_ms": 45.838,
+            "p95_ms": 48.38,
+            "reported_approx_total": null,
+            "reported_total": 10,
+            "reported_total_is_exact": true,
+            "returned": 10,
+            "samples": [
+              {
+                "direct_command_max_rss_bytes": 11616256,
+                "wall_ms": 47.912,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11157504,
+                "wall_ms": 48.38,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12500992,
+                "wall_ms": 45.6,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11681792,
+                "wall_ms": 48.086,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11698176,
+                "wall_ms": 37.058,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12058624,
+                "wall_ms": 76.319,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11468800,
+                "wall_ms": 37.548,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11337728,
+                "wall_ms": 44.989,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 10764288,
+                "wall_ms": 46.773,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11583488,
+                "wall_ms": 41.851,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11468800,
+                "wall_ms": 48.196,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11468800,
+                "wall_ms": 42.754,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11534336,
+                "wall_ms": 42.287,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 10895360,
+                "wall_ms": 47.952,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11534336,
+                "wall_ms": 47.523,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11468800,
+                "wall_ms": 44.532,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11730944,
+                "wall_ms": 44.391,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 10977280,
+                "wall_ms": 46.077,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11206656,
+                "wall_ms": 47.906,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11403264,
+                "wall_ms": 43.797,
+                "warning_seen": false
+              }
+            ],
+            "status": "fresh"
+          },
+          "git_complete_paths_only": {
+            "complete": true,
+            "count": 20,
+            "max_direct_command_rss_mib": 5.906,
+            "max_ms": 45.231,
+            "oracle_total": 10,
+            "p50_ms": 24.175,
+            "p95_ms": 44.162,
+            "paired_alternating_order": true,
+            "returned": 10,
+            "samples": [
+              {
+                "direct_command_max_rss_bytes": 6127616,
+                "wall_ms": 21.346,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6111232,
+                "wall_ms": 21.44,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6111232,
+                "wall_ms": 24.138,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6111232,
+                "wall_ms": 24.274,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6078464,
+                "wall_ms": 24.192,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6062080,
+                "wall_ms": 24.163,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6029312,
+                "wall_ms": 45.231,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6078464,
+                "wall_ms": 24.122,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6094848,
+                "wall_ms": 23.684,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6094848,
+                "wall_ms": 21.22,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6029312,
+                "wall_ms": 22.674,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6045696,
+                "wall_ms": 24.219,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6127616,
+                "wall_ms": 22.178,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 5947392,
+                "wall_ms": 24.189,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6062080,
+                "wall_ms": 24.185,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6062080,
+                "wall_ms": 24.274,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6193152,
+                "wall_ms": 24.342,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6193152,
+                "wall_ms": 44.162,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 5996544,
+                "wall_ms": 24.358,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 6062080,
+                "wall_ms": 24.165,
+                "warning_seen": false
+              }
+            ]
+          }
+        }
+      },
+      "sandbox_checks": {
+        "fixture_source_write_denied": true,
+        "inside_read": true,
+        "loopback_connect_denied": true,
+        "outside_read_denied": true,
+        "outside_write_denied": true
+      },
+      "symbol_background_completion": {
+        "cached_files": 0,
+        "elapsed_since_foreground_start_ms": 439.668,
+        "failed_files": 0,
+        "parsed_files": 2000,
+        "process_tree_rss": null,
+        "total_files": 2000
+      }
+    },
+    {
+      "cold_text_index": {
+        "direct_command_max_rss_bytes": 311345152,
+        "wall_ms": 1349.486,
+        "warning_seen": false
+      },
+      "complete": true,
+      "dirty_edit": {
+        "before": {
+          "can_trust_results": true,
+          "complete": true,
+          "oracle_total": 0,
+          "reported_approx_total": null,
+          "reported_total": 0,
+          "reported_total_is_exact": true,
+          "returned": 0,
+          "status": "fresh"
+        },
+        "no_update_after_edit": {
+          "can_trust_results": false,
+          "complete": true,
+          "oracle_total": 0,
+          "reported_approx_total": null,
+          "reported_total": 0,
+          "reported_total_is_exact": true,
+          "returned": 0,
+          "status": "stale"
+        },
+        "normal_after_edit": {
+          "can_trust_results": true,
+          "complete": true,
+          "oracle_total": 1,
+          "reported_approx_total": null,
+          "reported_total": 1,
+          "reported_total_is_exact": true,
+          "returned": 1,
+          "status": "fresh"
+        },
+        "normal_after_edit_sample": {
+          "direct_command_max_rss_bytes": 32260096,
+          "wall_ms": 150.978,
+          "warning_seen": false
+        },
+        "normal_after_restore": {
+          "can_trust_results": true,
+          "complete": true,
+          "oracle_total": 0,
+          "reported_approx_total": null,
+          "reported_total": 0,
+          "reported_total_is_exact": true,
+          "returned": 0,
+          "status": "fresh"
+        },
+        "normal_after_restore_sample": {
+          "direct_command_max_rss_bytes": 32915456,
+          "wall_ms": 144.23,
+          "warning_seen": false
+        }
+      },
+      "files": 20000,
+      "index_unique_logical_bytes": 118234454,
+      "oracle_sha256": "50217b35d675de5ec06fd0bd38f9cd6f1b5ee1b1e639f54a3d786c6d06d01ea7",
+      "queries": {
+        "compute(3,": {
+          "complete": {
+            "can_trust_results": true,
+            "complete": true,
+            "count": 20,
+            "max_direct_command_rss_mib": 89.094,
+            "max_ms": 91.195,
+            "oracle_total": 20000,
+            "p50_ms": 90.733,
+            "p95_ms": 90.933,
+            "reported_approx_total": null,
+            "reported_total": 20000,
+            "reported_total_is_exact": true,
+            "returned": 20000,
+            "samples": [
+              {
+                "direct_command_max_rss_bytes": 90669056,
+                "wall_ms": 90.602,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 84688896,
+                "wall_ms": 90.683,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 83787776,
+                "wall_ms": 90.663,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 86900736,
+                "wall_ms": 90.735,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 84721664,
+                "wall_ms": 90.73,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 88686592,
+                "wall_ms": 89.185,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 93421568,
+                "wall_ms": 87.162,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 88424448,
+                "wall_ms": 90.85,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 90505216,
+                "wall_ms": 90.716,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 90505216,
+                "wall_ms": 90.892,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 84213760,
+                "wall_ms": 90.846,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 84492288,
+                "wall_ms": 90.906,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 91815936,
+                "wall_ms": 90.778,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 89718784,
+                "wall_ms": 83.325,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 91848704,
+                "wall_ms": 90.905,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 88752128,
+                "wall_ms": 81.455,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 90849280,
+                "wall_ms": 90.871,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 90112000,
+                "wall_ms": 89.436,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 90177536,
+                "wall_ms": 90.933,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 90144768,
+                "wall_ms": 91.195,
+                "warning_seen": false
+              }
+            ],
+            "status": "fresh"
+          },
+          "first_50": {
+            "can_trust_results": true,
+            "complete": false,
+            "count": 20,
+            "max_direct_command_rss_mib": 19.188,
+            "max_ms": 90.807,
+            "oracle_total": 20000,
+            "p50_ms": 90.619,
+            "p95_ms": 90.805,
+            "reported_approx_total": 20000,
+            "reported_total": null,
+            "reported_total_is_exact": false,
+            "returned": 50,
+            "samples": [
+              {
+                "direct_command_max_rss_bytes": 19939328,
+                "wall_ms": 90.237,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 20070400,
+                "wall_ms": 82.618,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 19611648,
+                "wall_ms": 90.707,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 19300352,
+                "wall_ms": 84.57,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 19447808,
+                "wall_ms": 90.751,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 19775488,
+                "wall_ms": 90.807,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 19972096,
+                "wall_ms": 90.577,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 20119552,
+                "wall_ms": 90.73,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 19529728,
+                "wall_ms": 90.623,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 19595264,
+                "wall_ms": 90.613,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 19578880,
+                "wall_ms": 90.619,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 19791872,
+                "wall_ms": 90.684,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 19791872,
+                "wall_ms": 90.619,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 19922944,
+                "wall_ms": 90.582,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 19398656,
+                "wall_ms": 83.948,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 19841024,
+                "wall_ms": 90.622,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 19906560,
+                "wall_ms": 90.612,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 19447808,
+                "wall_ms": 90.805,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 19808256,
+                "wall_ms": 90.64,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 18464768,
+                "wall_ms": 90.49,
+                "warning_seen": false
+              }
+            ],
+            "status": "fresh"
+          },
+          "git_complete_paths_only": {
+            "complete": true,
+            "count": 20,
+            "max_direct_command_rss_mib": 9.422,
+            "max_ms": 540.933,
+            "oracle_total": 20000,
+            "p50_ms": 209.151,
+            "p95_ms": 435.228,
+            "paired_alternating_order": true,
+            "returned": 20000,
+            "samples": [
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 205.0,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 201.501,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 202.602,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 210.74,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 211.538,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 204.753,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9764864,
+                "wall_ms": 540.933,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 206.404,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 210.448,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9879552,
+                "wall_ms": 210.814,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 208.147,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 209.102,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 209.817,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 204.227,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 196.654,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9879552,
+                "wall_ms": 256.064,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 435.228,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9846784,
+                "wall_ms": 190.626,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 209.2,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 209.466,
+                "warning_seen": false
+              }
+            ]
+          }
+        },
+        "no_such_text_anywhere": {
+          "complete": {
+            "can_trust_results": true,
+            "complete": true,
+            "count": 20,
+            "max_direct_command_rss_mib": 11.969,
+            "max_ms": 91.109,
+            "oracle_total": 0,
+            "p50_ms": 90.9,
+            "p95_ms": 91.1,
+            "reported_approx_total": null,
+            "reported_total": 0,
+            "reported_total_is_exact": true,
+            "returned": 0,
+            "samples": [
+              {
+                "direct_command_max_rss_bytes": 11665408,
+                "wall_ms": 85.308,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12550144,
+                "wall_ms": 89.832,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11894784,
+                "wall_ms": 90.964,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12222464,
+                "wall_ms": 90.741,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12222464,
+                "wall_ms": 90.939,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11894784,
+                "wall_ms": 91.098,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11681792,
+                "wall_ms": 90.991,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12271616,
+                "wall_ms": 91.109,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11862016,
+                "wall_ms": 90.927,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11878400,
+                "wall_ms": 50.571,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12484608,
+                "wall_ms": 50.054,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12222464,
+                "wall_ms": 90.831,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12386304,
+                "wall_ms": 91.028,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12222464,
+                "wall_ms": 83.257,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12255232,
+                "wall_ms": 89.309,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11862016,
+                "wall_ms": 90.877,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12435456,
+                "wall_ms": 90.923,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11845632,
+                "wall_ms": 91.1,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11845632,
+                "wall_ms": 90.967,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12386304,
+                "wall_ms": 82.92,
+                "warning_seen": false
+              }
+            ],
+            "status": "fresh"
+          },
+          "first_50": {
+            "can_trust_results": true,
+            "complete": true,
+            "count": 20,
+            "max_direct_command_rss_mib": 11.828,
+            "max_ms": 91.122,
+            "oracle_total": 0,
+            "p50_ms": 90.925,
+            "p95_ms": 91.051,
+            "reported_approx_total": null,
+            "reported_total": 0,
+            "reported_total_is_exact": true,
+            "returned": 0,
+            "samples": [
+              {
+                "direct_command_max_rss_bytes": 11862016,
+                "wall_ms": 91.036,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12222464,
+                "wall_ms": 90.941,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11681792,
+                "wall_ms": 90.945,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12222464,
+                "wall_ms": 90.906,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12091392,
+                "wall_ms": 90.97,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12222464,
+                "wall_ms": 90.882,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11780096,
+                "wall_ms": 91.051,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11845632,
+                "wall_ms": 85.167,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12402688,
+                "wall_ms": 90.934,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12222464,
+                "wall_ms": 91.122,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12058624,
+                "wall_ms": 90.144,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11665408,
+                "wall_ms": 91.033,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12091392,
+                "wall_ms": 90.917,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12271616,
+                "wall_ms": 90.434,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12091392,
+                "wall_ms": 90.946,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 11747328,
+                "wall_ms": 86.174,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12091392,
+                "wall_ms": 90.996,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12402688,
+                "wall_ms": 83.778,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12091392,
+                "wall_ms": 54.937,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 12288000,
+                "wall_ms": 55.924,
+                "warning_seen": false
+              }
+            ],
+            "status": "fresh"
+          },
+          "git_complete_paths_only": {
+            "complete": true,
+            "count": 20,
+            "max_direct_command_rss_mib": 9.312,
+            "max_ms": 532.793,
+            "oracle_total": 0,
+            "p50_ms": 258.513,
+            "p95_ms": 309.25,
+            "paired_alternating_order": true,
+            "returned": 0,
+            "samples": [
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 251.721,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9617408,
+                "wall_ms": 259.565,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 298.141,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 260.107,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 257.61,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 300.462,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 266.215,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 257.874,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 254.802,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 253.111,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 259.152,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 248.101,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 253.181,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9764864,
+                "wall_ms": 303.729,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 253.475,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 250.767,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9617408,
+                "wall_ms": 309.25,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 301.689,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9617408,
+                "wall_ms": 251.25,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 532.793,
+                "warning_seen": false
+              }
+            ]
+          }
+        },
+        "zzRareNeedle": {
+          "complete": {
+            "can_trust_results": true,
+            "complete": true,
+            "count": 20,
+            "max_direct_command_rss_mib": 16.969,
+            "max_ms": 90.969,
+            "oracle_total": 100,
+            "p50_ms": 90.373,
+            "p95_ms": 90.894,
+            "reported_approx_total": null,
+            "reported_total": 100,
+            "reported_total_is_exact": true,
+            "returned": 100,
+            "samples": [
+              {
+                "direct_command_max_rss_bytes": 17022976,
+                "wall_ms": 89.567,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 17678336,
+                "wall_ms": 90.78,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 17743872,
+                "wall_ms": 90.513,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 17154048,
+                "wall_ms": 84.879,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 17711104,
+                "wall_ms": 90.707,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 17645568,
+                "wall_ms": 88.574,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 17678336,
+                "wall_ms": 82.552,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 17563648,
+                "wall_ms": 88.85,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 17793024,
+                "wall_ms": 89.256,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 17219584,
+                "wall_ms": 90.206,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 17498112,
+                "wall_ms": 90.505,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 17334272,
+                "wall_ms": 90.452,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 17563648,
+                "wall_ms": 90.664,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 17661952,
+                "wall_ms": 88.208,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 17563648,
+                "wall_ms": 90.6,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 17350656,
+                "wall_ms": 90.969,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 17268736,
+                "wall_ms": 90.894,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 17694720,
+                "wall_ms": 90.122,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 17203200,
+                "wall_ms": 90.677,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 17645568,
+                "wall_ms": 90.294,
+                "warning_seen": false
+              }
+            ],
+            "status": "fresh"
+          },
+          "first_50": {
+            "can_trust_results": true,
+            "complete": false,
+            "count": 20,
+            "max_direct_command_rss_mib": 16.922,
+            "max_ms": 90.767,
+            "oracle_total": 100,
+            "p50_ms": 90.028,
+            "p95_ms": 90.746,
+            "reported_approx_total": null,
+            "reported_total": 100,
+            "reported_total_is_exact": true,
+            "returned": 50,
+            "samples": [
+              {
+                "direct_command_max_rss_bytes": 17170432,
+                "wall_ms": 89.317,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 17547264,
+                "wall_ms": 90.746,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 17743872,
+                "wall_ms": 85.556,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 17629184,
+                "wall_ms": 90.397,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 17580032,
+                "wall_ms": 90.767,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 17711104,
+                "wall_ms": 90.548,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 17530880,
+                "wall_ms": 85.432,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 17563648,
+                "wall_ms": 90.632,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 17547264,
+                "wall_ms": 90.547,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 16859136,
+                "wall_ms": 90.691,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 17645568,
+                "wall_ms": 90.517,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 17498112,
+                "wall_ms": 87.996,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 16941056,
+                "wall_ms": 90.476,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 17022976,
+                "wall_ms": 85.267,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 17383424,
+                "wall_ms": 90.633,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 16891904,
+                "wall_ms": 88.053,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 17088512,
+                "wall_ms": 88.952,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 16990208,
+                "wall_ms": 53.763,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 17203200,
+                "wall_ms": 56.121,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 17022976,
+                "wall_ms": 89.659,
+                "warning_seen": false
+              }
+            ],
+            "status": "fresh"
+          },
+          "git_complete_paths_only": {
+            "complete": true,
+            "count": 20,
+            "max_direct_command_rss_mib": 9.422,
+            "max_ms": 307.771,
+            "oracle_total": 100,
+            "p50_ms": 263.149,
+            "p95_ms": 307.314,
+            "paired_alternating_order": true,
+            "returned": 100,
+            "samples": [
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 259.712,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 302.787,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 256.281,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 260.254,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 264.142,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 307.771,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9617408,
+                "wall_ms": 256.514,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 307.314,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9617408,
+                "wall_ms": 302.993,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 259.919,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 301.749,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9879552,
+                "wall_ms": 250.435,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 262.155,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9846784,
+                "wall_ms": 256.7,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 268.152,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 256.871,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 260.743,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 303.145,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 302.586,
+                "warning_seen": false
+              },
+              {
+                "direct_command_max_rss_bytes": 9715712,
+                "wall_ms": 270.47,
+                "warning_seen": false
+              }
+            ]
+          }
+        }
+      },
+      "sandbox_checks": {
+        "fixture_source_write_denied": true,
+        "inside_read": true,
+        "loopback_connect_denied": true,
+        "outside_read_denied": true,
+        "outside_write_denied": true
+      },
+      "symbol_background_completion": {
+        "cached_files": 0,
+        "elapsed_since_foreground_start_ms": 2450.253,
+        "failed_files": 0,
+        "parsed_files": 20000,
+        "process_tree_rss": null,
+        "total_files": 20000
+      }
+    }
+  ],
+  "source_commit": "d5808f9d9d1a6835185dd7bd1a63d33b2835b7bd",
+  "warmups": 3
+}
