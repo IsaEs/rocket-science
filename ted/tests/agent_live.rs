@@ -376,41 +376,22 @@ fn evidence_is_verified_against_the_os_and_never_trusts_a_stale_identity() {
         .map(|k| row["ownership"][*k].as_str().unwrap().to_string())
         .collect()
     };
-    assert_eq!(
-        own("s1", "DEMO-1"),
-        ["managed", "single_managed_writer", "none", "live_owner"]
-    );
-    assert_eq!(
-        own("s9", "DEMO-1"),
-        ["managed", "shared_worktree", "none", "live_owner"]
-    );
-    assert_eq!(
-        own("s2", "DEMO-1"),
-        [
-            "managed",
-            "not_claimed",
-            "os_process_absent",
-            "released_evidence"
-        ]
-    );
-    assert_eq!(
-        own("s3", "DEMO-1"),
-        ["managed", "not_claimed", "pid_reused", "released_evidence"]
-    );
-    assert_eq!(
-        own("s5", "DEMO-1"),
-        [
-            "managed",
-            "not_claimed",
-            "ted_end_record",
-            "released_evidence"
-        ]
-    );
-    // No evidence (external CLI / old record) and contradictory evidence: never a handoff basis.
-    for id in ["s12", "s4", "s7", "s11"] {
+    // This directory holds a corrupt evidence file, so no positive ownership claim can
+    // be proven: every row stays conservative while `control` still tells managed from not.
+    for (id, control, writer) in [
+        ("s1", "managed", "not_claimed"),
+        ("s2", "managed", "not_claimed"),
+        ("s3", "managed", "not_claimed"),
+        ("s5", "managed", "not_claimed"),
+        ("s9", "managed", "shared_worktree"),
+        ("s12", "uncontrolled", "not_claimed"),
+        ("s4", "uncontrolled", "not_claimed"),
+        ("s7", "uncontrolled", "not_claimed"),
+        ("s11", "uncontrolled", "not_claimed"),
+    ] {
         assert_eq!(
             own(id, "DEMO-1"),
-            ["uncontrolled", "not_claimed", "none", "no_evidence"],
+            [control, writer, "none", "no_evidence"],
             "{id}"
         );
     }
@@ -764,4 +745,205 @@ fn linked_state_root_is_refused_and_unsafe_directory_is_unknown() {
     assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
     child.kill().unwrap();
     child.wait().unwrap();
+}
+
+fn own_of(state: &Path, issue: &str, id: &str) -> Vec<String> {
+    let inv = serde_json::to_value(
+        ted::agent_inventory::inventory(state, &ted::agent_inventory::Request::default()).unwrap(),
+    )
+    .unwrap();
+    let row = inv["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["kind"] == "workspace_session" && r["issue"] == issue && r["id"] == id)
+        .unwrap_or_else(|| panic!("{issue}/{id} missing"));
+    [
+        "control",
+        "writer_exclusivity",
+        "release_evidence",
+        "handoff_basis",
+    ]
+    .iter()
+    .map(|k| row["ownership"][*k].as_str().unwrap().to_string())
+    .collect()
+}
+
+fn clean(root: &Path, rows: &[(&str, &str, &Path)]) -> std::path::PathBuf {
+    let state = root.join("state");
+    save(
+        &state,
+        "DEMO-1",
+        rows.iter()
+            .map(|(id, uuid, cwd)| session(id, "Claude", uuid, cwd))
+            .collect(),
+    );
+    state
+}
+
+fn tree(root: &Path, name: &str) -> std::path::PathBuf {
+    let dir = root.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn kill(mut child: Child) {
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+fn copy_evidence(state: &Path, from: &str, to: &str, record: &str, cwd: &Path, ended: bool) {
+    let mut copy: Value =
+        serde_json::from_slice(&std::fs::read(evidence_path(state, from)).unwrap()).unwrap();
+    copy["native_session_id"] = json!(to);
+    copy["record_id"] = json!(record);
+    copy["cwd"] = json!(cwd.to_string_lossy());
+    if ended {
+        copy["ended_at"] = json!("2026-12-27T08:30:00Z");
+    }
+    std::fs::write(evidence_path(state, to), copy.to_string()).unwrap();
+}
+
+#[test]
+fn ownership_positive_evidence_needs_os_exit_and_an_uncontested_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (w1, w2, w3) = (tree(root, "w1"), tree(root, "w2"), tree(root, "w3"));
+    let state = clean(
+        root,
+        &[
+            ("s1", U_LIVE, &w1),
+            ("s2", U_EXITED, &w2),
+            ("s3", U_ENDED, &w3),
+        ],
+    );
+    let mut children = Vec::new();
+    start(&mut children, &state, U_LIVE, "DEMO-1", "s1", &w1);
+    let gone = start(&mut children, &state, U_EXITED, "DEMO-1", "s2", &w2);
+    kill(children.remove(gone));
+    // Forged end: TED records an end while the exact process still runs.
+    let child = sleeper();
+    let handle =
+        agent_live::register(&state, &spec(U_ENDED, "DEMO-1", "s3", &w3), child.id()).unwrap();
+    assert!(agent_live::mark_ended(&state, &handle).unwrap());
+
+    let want = |a: &str, b: &str, c: &str, d: &str| -> Vec<String> {
+        vec![a.into(), b.into(), c.into(), d.into()]
+    };
+    assert_eq!(
+        own_of(&state, "DEMO-1", "s1"),
+        want("managed", "single_managed_writer", "none", "live_owner")
+    );
+    assert_eq!(
+        own_of(&state, "DEMO-1", "s2"),
+        want(
+            "managed",
+            "not_claimed",
+            "os_process_absent",
+            "released_evidence"
+        )
+    );
+    // The end timestamp is history: the exact process is still alive, so no release.
+    assert_eq!(
+        own_of(&state, "DEMO-1", "s3"),
+        want("managed", "not_claimed", "none", "no_evidence")
+    );
+    // The same record once the process really exited.
+    kill(child);
+    assert_eq!(
+        own_of(&state, "DEMO-1", "s3"),
+        want(
+            "managed",
+            "not_claimed",
+            "os_process_absent",
+            "released_evidence"
+        )
+    );
+    // Read-only: inspecting changed no evidence file.
+    let before = std::fs::read(evidence_path(&state, U_LIVE)).unwrap();
+    own_of(&state, "DEMO-1", "s1");
+    assert_eq!(
+        before,
+        std::fs::read(evidence_path(&state, U_LIVE)).unwrap()
+    );
+    for child in children {
+        kill(child);
+    }
+}
+
+#[test]
+fn ownership_never_promotes_duplicate_tampered_or_capped_evidence() {
+    let none = ["not_claimed", "none", "no_evidence"];
+    // (a) A second UUID claims the same live pid/token while it carries a forged end.
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (w1, w2) = (tree(root, "w1"), tree(root, "w2"));
+    let state = clean(root, &[("s1", U_LIVE, &w1), ("s2", U_DUP, &w2)]);
+    let mut children = Vec::new();
+    start(&mut children, &state, U_LIVE, "DEMO-1", "s1", &w1);
+    copy_evidence(&state, U_LIVE, U_DUP, "s2", &w2, true);
+    for id in ["s1", "s2"] {
+        let o = own_of(&state, "DEMO-1", id);
+        assert_eq!(o[1..], none, "{id}: {o:?}");
+    }
+    for child in children {
+        kill(child);
+    }
+
+    // (b) Two UUIDs claim one genuinely exited pid/token: neither is released.
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (w1, w2) = (tree(root, "w1"), tree(root, "w2"));
+    let state = clean(root, &[("s1", U_LIVE, &w1), ("s2", U_DUP, &w2)]);
+    let mut children = Vec::new();
+    let one = start(&mut children, &state, U_LIVE, "DEMO-1", "s1", &w1);
+    copy_evidence(&state, U_LIVE, U_DUP, "s2", &w2, false);
+    kill(children.remove(one));
+    for id in ["s1", "s2"] {
+        let o = own_of(&state, "DEMO-1", id);
+        assert_eq!(o[1..], none, "{id}: {o:?}");
+    }
+
+    // (c) A live pid whose stored token was edited reads as reuse: observation only.
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let w1 = tree(root, "w1");
+    let state = clean(root, &[("s1", U_LIVE, &w1)]);
+    let mut children = Vec::new();
+    start(&mut children, &state, U_LIVE, "DEMO-1", "s1", &w1);
+    let path = evidence_path(&state, U_LIVE);
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    saved["process_token"] = json!(saved["process_token"].as_u64().unwrap().wrapping_add(1));
+    std::fs::write(&path, saved.to_string()).unwrap();
+    assert_eq!(own_of(&state, "DEMO-1", "s1")[1..], none);
+    for child in children {
+        kill(child);
+    }
+
+    // (d) Incomplete coverage (more evidence names than the index reads): nothing
+    // positive, neither an exited process nor a live single claim.
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (w1, w2) = (tree(root, "w1"), tree(root, "w2"));
+    let state = clean(root, &[("s1", U_LIVE, &w1), ("s2", U_EXITED, &w2)]);
+    let mut live = Vec::new();
+    start(&mut live, &state, U_LIVE, "DEMO-1", "s1", &w1);
+    let gone = start(&mut live, &state, U_EXITED, "DEMO-1", "s2", &w2);
+    kill(live.remove(gone));
+    for n in 0..1100 {
+        std::fs::write(
+            state
+                .join(agent_live::DIR)
+                .join(format!("bbbbbbbb-0000-4000-8000-{n:012}.json")),
+            "{}",
+        )
+        .unwrap();
+    }
+    for id in ["s1", "s2"] {
+        let o = own_of(&state, "DEMO-1", id);
+        assert_eq!(o[1..], none, "{id}: {o:?}");
+    }
+    for child in live {
+        kill(child);
+    }
 }
