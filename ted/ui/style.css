@@ -844,3 +844,6 @@ html.ted-native-status body>#statusbar{display:none!important}
 .worklog-preview-dialog h3{margin-top:0}
 .worklog-preview-dialog pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:55vh;overflow:auto;margin:0 0 12px}
 .worklog-preview-dialog::backdrop{background:#0005}
+
+.trace-pages{gap:8px;justify-content:flex-end;flex-wrap:wrap;margin:0 0 4px}
+.trace-pages[hidden]{display:none}
