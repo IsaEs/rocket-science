@@ -162,6 +162,14 @@ fn main() {
     if args.iter().any(|arg| arg == "view-pr") && args.windows(2).any(|p| p == ["--repo", "coupon-svc"]) {
         let reviewers = fixture_reviewers(42);
         let mut head = "0123456789abcdef0123456789abcdef01234567";
+        // Local ledger failure injected after a prior comment's successful
+        // receipt and before a following comment's remote dispatch.
+        if let Ok(limit) = fs::read_to_string("approval-ledger-obstruct-after") {
+            let count=fs::read_to_string("approval-writes").unwrap_or_default().lines().count();
+            if count >= limit.trim().parse::<usize>().unwrap() {
+                fs::create_dir_all("state/reviews/demo__coupon-svc__42.publication.tmp").unwrap();
+            }
+        }
         if let Ok(limit) = fs::read_to_string("approval-preflight-after-writes") {
             let count = fs::read_to_string("approval-writes").unwrap_or_default().lines().count();
             let (limit, mode) = limit.trim().split_once(':').unwrap();

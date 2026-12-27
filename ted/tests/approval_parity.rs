@@ -1164,3 +1164,206 @@ async fn direct_selected_publication_exact_preview_and_shared_receipt_across_all
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_ledger_failure_before_dispatch_does_not_mislabel_queue_write() {
+    use chrono::Datelike;
+    use ted::prs::DraftStore;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let fake = radar(root);
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let other_day = (chrono::Local::now().weekday().num_days_from_monday() + 3) % 7 + 1;
+    let cfg = format!(
+        "version=1\n[radar]\nexecutable={}\n[daemon]\nport={port}\nstate_dir='state'\n[workflows]\ndirectory='workflows'\nrunner=false\n[worklog]\nworkdays=[{other_day}]\nauto_send=false\nnotify=false\n[update]\nenabled=false\n[deploy]\nenabled=false\n[pr_gate]\nenabled=false\n[jenkins]\nenabled=false\n",
+        toml::Value::String(fake.to_string_lossy().into_owned())
+    );
+    let cfg_path = root.join("ted.toml");
+    std::fs::write(&cfg_path, &cfg).unwrap();
+    let state = root.join("state");
+    let store = approvals::Store::new(&state);
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(daemon::run_desktop(
+        Options {
+            config: TedConfig::parse(&cfg).unwrap(),
+            config_path: cfg_path,
+            radar_cwd: root.to_owned(),
+            state_dir: state.clone(),
+            open_browser: false,
+            keep_session: false,
+        },
+        ready_tx,
+        stop_rx,
+    ));
+    let url = tokio::task::spawn_blocking(move || ready_rx.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .unwrap();
+    let token = url.split_once("#token=").unwrap().1;
+    let ledger_tmp = state.join("reviews/demo__coupon-svc__42.publication.tmp");
+    let mut f = findings();
+    f.findings[0].comment = "first local receipt failure".into();
+    let card = store
+        .enqueue_pr_review(
+            "first-local-failure",
+            "DEMO",
+            "coupon-svc",
+            42,
+            HEAD,
+            &f,
+            "draft",
+            None,
+        )
+        .await
+        .unwrap();
+    let expected = store.show(&card.id).unwrap().expected.unwrap();
+    std::fs::create_dir(&ledger_tmp).unwrap();
+    let failed = ok_json(cli(
+        root,
+        &["approve", &card.id, "--expected", &expected, "--yes"],
+    ));
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["uncertain"], false);
+    assert_eq!(failed["confirmed_writes"], 0);
+    assert!(failed["in_flight"].is_null());
+    assert_eq!(failed["snapshot"], expected);
+    assert!(failed["error"].as_str().unwrap().contains("not dispatched"));
+    assert!(writes(root).is_empty());
+    // Fresh read + explicit new authorization may retry in this fixture:
+    // no attempt ledger was persisted, not because failure was called safe.
+    std::fs::remove_dir(&ledger_tmp).unwrap();
+    let reviewed = store.show(&card.id).unwrap().expected.unwrap();
+    assert_eq!(reviewed, expected);
+    let sent = tool_ok(rpc(
+        root,
+        "ted_approvals_approve",
+        json!({"id":card.id,"expected":reviewed,"confirmed":true}),
+    ));
+    assert_eq!(sent["status"], "sent");
+    assert_eq!(sent["confirmed_writes"], 1);
+    assert_eq!(writes(root).len(), 1);
+
+    // Fail writing second local intent only after the first confirmed
+    // comment already has a shared ledger and #88 card receipt.
+    f.findings[0].comment = "partial confirmed before disk failure".into();
+    f.findings.push(Finding {
+        file: "src/main/resources/application.yml".into(),
+        line: 2,
+        severity: "warn".into(),
+        comment: "second must not dispatch".into(),
+    });
+    let partial = store
+        .enqueue_pr_review(
+            "second-local-failure",
+            "DEMO",
+            "coupon-svc",
+            42,
+            HEAD,
+            &f,
+            "draft",
+            None,
+        )
+        .await
+        .unwrap();
+    let expected = store.show(&partial.id).unwrap().expected.unwrap();
+    std::fs::write(root.join("approval-ledger-obstruct-after"), "2").unwrap();
+    let (status, failed) = http(
+        port,
+        token,
+        &format!("/approvals/{}/approve", partial.id),
+        Some(json!({"expected":expected,"confirmed":true})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["uncertain"], false);
+    assert_eq!(failed["confirmed_writes"], 1);
+    assert_eq!(failed["drafts"], 1);
+    assert_eq!(failed["snapshot"], expected);
+    assert!(failed["in_flight"].is_null());
+    assert!(failed["error"].as_str().unwrap().contains("not dispatched"));
+    assert_eq!(writes(root).len(), 2);
+    assert!(writes(root)[1].contains("partial confirmed"));
+    assert!(
+        !writes(root)
+            .iter()
+            .any(|x| x.contains("second must not dispatch"))
+    );
+    let stored = DraftStore::new(&state)
+        .load("DEMO", "coupon-svc", 42)
+        .unwrap();
+    assert!(
+        stored
+            .drafts
+            .iter()
+            .any(|d| d.published && d.text == "partial confirmed before disk failure")
+    );
+    assert!(
+        stored
+            .drafts
+            .iter()
+            .any(|d| !d.published && d.text == "second must not dispatch")
+    );
+    std::fs::remove_file(root.join("approval-ledger-obstruct-after")).unwrap();
+    std::fs::remove_dir(&ledger_tmp).unwrap();
+    assert!(
+        store.show(&partial.id).unwrap().expected.is_none(),
+        "partly confirmed original seal cannot be replayed"
+    );
+    assert!(
+        !cli(
+            root,
+            &["approve", &partial.id, "--expected", &expected, "--yes"]
+        )
+        .status
+        .success()
+    );
+    assert_eq!(writes(root).len(), 2);
+    store.reject(&partial.id).unwrap();
+
+    // A real post whose response is lost is still uncertain; never clear it.
+    f.findings.truncate(1);
+    f.findings[0].comment = "real lost response after local receipt".into();
+    let lost = store
+        .enqueue_pr_review(
+            "actual-response-lost",
+            "DEMO",
+            "coupon-svc",
+            42,
+            HEAD,
+            &f,
+            "draft",
+            None,
+        )
+        .await
+        .unwrap();
+    let expected = store.show(&lost.id).unwrap().expected.unwrap();
+    std::fs::write(root.join("approval-write-fail"), "yes").unwrap();
+    let failed = ok_json(cli(
+        root,
+        &["approve", &lost.id, "--expected", &expected, "--yes"],
+    ));
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["uncertain"], true);
+    assert_eq!(writes(root).len(), 3);
+    std::fs::remove_file(root.join("approval-write-fail")).unwrap();
+    assert!(store.show(&lost.id).unwrap().expected.is_none());
+    assert!(
+        !cli(
+            root,
+            &["approve", &lost.id, "--expected", &expected, "--yes"]
+        )
+        .status
+        .success()
+    );
+    assert_eq!(writes(root).len(), 3);
+    stop_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}

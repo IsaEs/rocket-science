@@ -123,7 +123,12 @@ async fn prepare_direct(
 /// A crash before that receipt remains uncertain; never retry an uncertain write.
 pub enum PublishProgress<'a> {
     Before(&'a prs::Draft),
-    Confirmed { remaining: usize },
+    /// The ledger's local attempt save failed before any remote post was
+    /// invoked. Never emit this after dispatch or for a remote error.
+    NotDispatched,
+    Confirmed {
+        remaining: usize,
+    },
 }
 
 /// The one way drafts are posted. Holds the PR draft lock across selection and
@@ -252,7 +257,19 @@ async fn publish_locked(
             &prs::comment_payload(draft, files),
         )?;
         progress(PublishProgress::Before(draft))?;
-        ledger.mark_attempt(&identity, approval_id)?;
+        if let Err(err) = ledger.mark_attempt(&identity, approval_id) {
+            // We know control never reached the remote post. Clear only
+            // the current queue marker, not earlier confirmed receipts.
+            // Do not delete/rewrite a possibly persisted ledger attempt.
+            if let Err(clear) = progress(PublishProgress::NotDispatched) {
+                return Err(err.context(format!(
+                    "Comment not dispatched; local receipt save failed and queue marker could not be cleared ({clear:#}); reconcile before retry"
+                )));
+            }
+            return Err(err.context(
+                "Comment not dispatched; local publication receipt could not be saved. Any persisted attempt remains blocked; inspect before retry",
+            ));
+        }
         let found = prs::publish(bridge, project, repo, id, &mut drafts, &[i], files).await?;
         let failed = !found.is_empty();
         errors.extend(found);

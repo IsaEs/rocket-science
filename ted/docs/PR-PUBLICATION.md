@@ -38,7 +38,14 @@ remote cevap sonrası published flag, ortak `confirmed` receipt ve varsa
 #88 approval receipt sırasıyla kalıcı yazılır. Aynı kaynak revizyonundaki
 aynı yorum (index değişse veya farklı dosyalar PR geneline düşse bile) tekrar
 gönderilmez. Response kaybında attempted durable kalır; kalan yorumlar
-durdurulur, önceden doğrulanmış yorumlar tekrar gönderilmez. Ledger'dan önce yayınlandığı
+durdurulur, önceden doğrulanmış yorumlar tekrar gönderilmez. Ledger'ın yerel attempted
+kaydı başarısız olur ve remote post henüz çağrılmamışsa yalnız bu yorumun
+onay kartındaki in-flight işareti temizlenebilir. Önceden doğrulanmış
+receipt'ler ve seal değişmez. Marker kaydı da başarısız olursa/kaza olursa
+belirsiz durum korunur; ledger'a yazılmış olabilecek attempted kayıt
+silinmez ve sonraki deneme engellenebilir. Radar stderr/exit code (4xx
+dahil) kesin "yazı olmadı" kanıtı değildir; manuel not-sent reset yoktur.
+Ledger'dan önce yayınlandığı
 bilinen draft flag'leri de aynı-head düzenlemelerde korunur ve duplicate
 yayını engeller.
 
@@ -46,7 +53,9 @@ Ledger `<state_dir>/reviews/` içinde mevcut PR draft dosyasıyla aynı isim
 kökünde `*.publication.json` biçiminde bulunur. En
 fazla 10.000 hash kaydı (yorum başına 2 kimlik) saklanır; dolu/bozuk kayıt
 hata verir, geçmiş sessizce silinmez. Sembolik bağlantı veya bozuk draft
-dosyası gönderim için kabul edilmez. Eski ledger öncesi belirsiz workflow
+dosyası gönderim için kabul edilmez. Okunamayan bir approval kaydının hangi
+PR'a veya belirsiz yazıya ait olduğu doğrulanamayacağından direct preview
+ve yayın fail-closed olur; bozuk kaydı sessizce atlama yoktur. Eski ledger öncesi belirsiz workflow
 approval aynı PR/head için direct publish'i engeller; uzak sistemde
 mutabakat yapın. Yeni ledger kapsamındaki belirsiz kart, uzak sistemde
 kontrol edilip açıkça reddedildikten sonra farklı bir yorum için preview
