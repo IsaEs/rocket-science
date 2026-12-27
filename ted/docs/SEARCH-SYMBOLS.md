@@ -21,9 +21,9 @@ ted project --config ted.toml --key EXAMPLE-12 search-symbols --tree <tree-id> -
 - Kapsam: dosya/sınıf/namespace düzeyindeki tanımlar. Metot/fonksiyon
   gövdelerine girilmez (yerel sınıflar, iç fonksiyonlar yok). TypeScript'te
   `const f = () => …` fonksiyon, sınıf alanındaki ok fonksiyonu metot sayılır.
-- Adlar dilbilgisinin `name` alanından gelir: kimlik, birleştirici Unicode
+- Adlar yalnız statik şekillerden gelir (düğüm türü izin listesi): kimlik, birleştirici Unicode
   işaretli ad, tırnaklı TypeScript üyesi (`"pay-now"`), hesaplanan üye
-  (`[Symbol.iterator]`), `#özel`. Java record'un kompakt yapıcısı yapıcı sayılır.
+  (`[Symbol.iterator]` gibi düz kimlik/üye zinciri), `#özel`. Çağrı, nesne, desen (destructuring) veya varsayılan değer içeren adlar hiçbir ham metin döndürülmeden `unresolved` sayılır. Java record'un kompakt yapıcısı yapıcı sayılır.
 - Yanıtta kaynak satırı/gövdesi yoktur; yalnız ad, tür, kapsayıcı, konum. Bu
   yüzden satır maskeleme uygulanmaz. Ancak sembol, kapsayıcı ve dosya adları
   da hassas olabilir; sonuçlar kullanıcının bağladığı ajana gider, TED bunu

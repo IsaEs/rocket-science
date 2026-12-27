@@ -204,15 +204,47 @@ struct Walk<'a> {
     found: Vec<Found>,
 }
 impl Walk<'_> {
+    /// Only static name shapes are accepted: identifiers, static string/number
+    /// member names and computed members that are plain identifier/member
+    /// chains (`[Symbol.iterator]`). Anything dynamic (calls, objects,
+    /// patterns, defaults) is refused so no arbitrary source text, and no
+    /// literal inside it, ever reaches a response.
     fn name_of(&self, node: Node<'_>) -> Option<String> {
         let text = node.utf8_text(self.bytes).ok()?;
-        let text = if node.kind() == "string" {
-            text.get(1..text.len().checked_sub(1)?)?
-        } else {
-            text
+        let text = match node.kind() {
+            "identifier"
+            | "type_identifier"
+            | "property_identifier"
+            | "private_property_identifier" => text,
+            "number" => text,
+            "string" => text.get(1..text.len().checked_sub(1)?)?,
+            "computed_property_name" => {
+                let mut cursor = node.walk();
+                let mut inner = node.named_children(&mut cursor);
+                let only = inner.next()?;
+                if inner.next().is_some() || !Self::static_member(only) {
+                    return None;
+                }
+                text
+            }
+            _ => return None,
         };
         (!text.is_empty() && text.len() <= MAX_NAME && !text.chars().any(char::is_control))
             .then(|| text.to_owned())
+    }
+    fn static_member(node: Node<'_>) -> bool {
+        match node.kind() {
+            "identifier" | "property_identifier" | "string" | "number" => true,
+            "member_expression" => {
+                node.child_by_field_name("object").is_some_and(Self::static_member)
+                    && node
+                        .child_by_field_name("property")
+                        .is_some_and(|p| p.kind() == "property_identifier")
+                    // `a?.b` is an optional chain, not a plain member.
+                    && node.child_by_field_name("optional_chain").is_none()
+            }
+            _ => false,
+        }
     }
     fn record(
         &mut self,
@@ -1149,6 +1181,30 @@ namespace Orders { export function build() {} }\n";
         assert_eq!(cut["snapshot"]["dirty_known"], false);
         assert!(cut["matched"].is_null());
         assert!(cut["skipped"].get("unresolved").is_some());
+    }
+
+    #[tokio::test]
+    async fn dynamic_names_never_leak_source_text_and_are_unresolved() {
+        let fx = Fx::new(&[(
+            "Test.ts",
+            b"class Test {\n  [lookup(\"SYNTHETIC_PRIVATE_LITERAL_A\")]() { return 1 }\n  [validate({key:\"SYNTHETIC_PRIVATE_LITERAL_B\"})]() { return 2 }\n  [Symbol.iterator]() {}\n  [a?.b]() {}\n}\nconst {hidden = \"SYNTHETIC_PRIVATE_LITERAL_C\"} = () => 1;\nconst [first] = () => 2;\n",
+        )]);
+        for query in ["lookup", "validate", "hidden", "first", "SYNTHETIC", "key"] {
+            let found = find(&fx, query, None, None).await.unwrap();
+            let body = found.to_string();
+            assert!(
+                !body.contains("SYNTHETIC_PRIVATE_LITERAL"),
+                "{query}: {body}"
+            );
+            assert!(found["matches"].as_array().unwrap().is_empty(), "{query}");
+            assert_eq!(found["complete"], false, "{query}");
+            assert!(
+                found["skipped"]["unresolved"].as_u64().unwrap() >= 1,
+                "{query}"
+            );
+        }
+        let safe = find(&fx, "iterator", None, None).await.unwrap();
+        assert_eq!(names(&safe), ["Test.ts:method:[Symbol.iterator]"]);
     }
 
     #[tokio::test]

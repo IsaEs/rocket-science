@@ -138,6 +138,11 @@ async fn search_text_is_identical_over_http_cli_and_mcp() {
         "class Cafe\u{301} { void pay() {} }\n",
     )
     .unwrap();
+    std::fs::write(
+        repo.join("Dynamic.ts"),
+        "class Test {\n  [lookup(\"SYNTHETIC_PRIVATE_LITERAL_A\")]() { return 1 }\n}\nconst {hidden = \"SYNTHETIC_PRIVATE_LITERAL_C\"} = () => 1;\n",
+    )
+    .unwrap();
     std::fs::write(repo.join("lib.rs"), "fn needle() {}\n").unwrap();
     std::fs::write(repo.join(".env"), "needle=1\n").unwrap();
     git(&repo, &["add", "."]);
@@ -440,6 +445,36 @@ async fn search_text_is_identical_over_http_cli_and_mcp() {
         let hit = &over_http["matches"][0];
         assert_eq!(hit["name"], expect_name, "{query}");
         assert_eq!(hit["container"], expect_container, "{query}");
+    }
+    // Dynamic names: no source fragment on any entry point, explicitly unresolved.
+    for query in ["lookup", "hidden"] {
+        let over_http = http(
+            port,
+            token,
+            &origin,
+            "/api/project",
+            Some(json!({"key":"DEMO-12","action":"search_symbols","tree":id,"query":query})),
+        )
+        .await;
+        let over_cli = cli(
+            &cfg_path,
+            tmp.path(),
+            "DEMO-12",
+            &["search-symbols", "--tree", id, "--query", query],
+        )
+        .unwrap();
+        let over_mcp = mcp(
+            &cfg_path,
+            tmp.path(),
+            "ted_project_search_symbols",
+            json!({"key":"DEMO-12","tree":id,"query":query}),
+        )
+        .unwrap();
+        for body in [over_http, over_cli.to_string(), over_mcp.to_string()] {
+            assert!(!body.contains("SYNTHETIC_PRIVATE_LITERAL"), "{query}");
+        }
+        assert_eq!(over_cli["complete"], false);
+        assert!(over_cli["skipped"]["unresolved"].as_u64().unwrap() >= 1);
     }
     let dirty = parse(
         http(
