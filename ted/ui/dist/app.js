@@ -5425,9 +5425,9 @@ const liveReasons = {
     pid_reused: "PID başka bir süreç tarafından kullanılıyor · eski kayıt canlı sayılmaz",
     evidence_mismatch: "Kanıt bu kayıtla (sağlayıcı/iş/worktree/UUID) eşleşmiyor",
     evidence_unreadable: "Kanıt dosyası okunamadı veya geçersiz",
-    ambiguous_native_uuid: "Aynı UUID birden fazla kayıtta · canlı sayılmaz",
     process_claimed_twice: "Aynı süreç iki oturuma bağlanmış · canlı sayılmaz",
     probe_unavailable: "İşletim sistemi süreci doğrulayamadı",
+    uniqueness_unverified: "Kanıt klasörü tam taranamadı · çakışma dışlanamadığı için canlı sayılmaz",
 };
 const inventoryStatus = {
     record_closed: "Kayıt kapalı", record_open: "Kayıt açık", record_conflict: "Çelişkili açılış kaydı", prepared: "Ayrılmış / hazırlanmış",

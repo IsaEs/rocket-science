@@ -160,8 +160,12 @@ dosyasına sağlayıcı, kayıt, iş, worktree, PID ve işletim sisteminin verdi
 oluşturma jetonunu yazar. Okuma sırasında işletim sistemi yeniden sorulur;
 yalnız PID **ve** jeton ile sağlayıcı/kayıt/iş/worktree/UUID eşleşirse `live`.
 Süreç çıkmış, TED kapatmış, PID başka sürece geçmiş veya kanıt yoksa
-`recorded`; kanıt okunamıyor, eşleşmiyor, UUID birden fazla kayıtta ya da
-aynı süreç iki oturuma bağlıysa `unknown`. Aynı worktree'de birden fazla canlı
+`recorded`; kanıt okunamıyor, eşleşmiyor, aynı süreç iki oturuma bağlıysa ya da kanıt
+klasörü tam taranamıyorsa (1024 dosya sınırı) `unknown`. Çakışma ve ortak
+worktree tespiti sayfa/filtreden bağımsızdır: gösterilen satırlara değil kanıt
+klasörünün tamamına bakılır. Süreç kimliği: Linux boot id + başlangıç tick'i,
+macOS çekirdek proc_pidinfo mikro-saniye başlangıcı (harici komut yok), Windows
+oluşturma zamanı + sıfır süreli bekleme; doğrulanamayan her şey `unknown`. Aynı worktree'de birden fazla canlı
 oturum `live_shared_worktree` ile işaretlenir. Süreç başlatma/durdurma, bellek,
 comutan satırı veya çıktı okuma yoktur.
 `kind`: workspace_session, review_task, legacy_run, workflow_context;

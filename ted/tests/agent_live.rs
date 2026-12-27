@@ -29,6 +29,10 @@ const U_SHARE_B: &str = "aaaaaaaa-0000-4000-8000-00000000000a";
 const U_BAD: &str = "aaaaaaaa-0000-4000-8000-00000000000b";
 const U_NONE: &str = "aaaaaaaa-0000-4000-8000-00000000000c";
 const U_PROVIDER: &str = "aaaaaaaa-0000-4000-8000-00000000000d";
+const U_HIDDEN_CLAIM: &str = "aaaaaaaa-0000-4000-8000-00000000000e";
+const U_SHADOWED: &str = "aaaaaaaa-0000-4000-8000-00000000000f";
+const U_LONG: &str = "aaaaaaaa-0000-4000-8000-000000000010";
+const U_STAMP: &str = "aaaaaaaa-0000-4000-8000-000000000011";
 
 fn sleeper() -> Child {
     let mut cmd = if cfg!(windows) {
@@ -41,6 +45,18 @@ fn sleeper() -> Child {
         c
     };
     cmd.stdout(Stdio::null()).spawn().unwrap()
+}
+
+fn long_cwd() -> String {
+    format!(
+        "{}/{}",
+        if cfg!(windows) {
+            "C:/fixture"
+        } else {
+            "/fixture"
+        },
+        "d".repeat(1200)
+    )
 }
 
 fn session(id: &str, agent: &str, uuid: &str, cwd: &Path) -> Value {
@@ -126,9 +142,37 @@ fn fixture(root: &Path) -> Fixture {
             session("s11", "Claude", U_BAD, &w1),
             session("s12", "Claude", U_NONE, &w2),
             session("s13", "Copilot", U_PROVIDER, &w3),
+            session("s14", "Claude", U_SHADOWED, &tree("w5")),
+            session("s15", "Claude", U_LONG, Path::new(&long_cwd())),
+            session("s16", "Claude", U_STAMP, &w1),
         ],
     );
     save(&state, "DEMO-2", vec![session("s1", "Claude", U_DUP, &w2)]);
+    // A live process claimed by a second evidence file that has no inventory
+    // row at all: hidden from every filter, still a collision.
+    let w5 = root.join("w5");
+    let shadowed = start(&mut children, &state, U_SHADOWED, "DEMO-1", "s14", &w5);
+    let mut ghost: Value =
+        serde_json::from_slice(&std::fs::read(evidence_path(&state, U_SHADOWED)).unwrap()).unwrap();
+    ghost["native_session_id"] = json!(U_HIDDEN_CLAIM);
+    ghost["record_id"] = json!("s99");
+    std::fs::write(evidence_path(&state, U_HIDDEN_CLAIM), ghost.to_string()).unwrap();
+    assert!(shadowed < children.len());
+    // Display text is masked/truncated, identity is the exact recorded path.
+    start(
+        &mut children,
+        &state,
+        U_LONG,
+        "DEMO-1",
+        "s15",
+        Path::new(&long_cwd()),
+    );
+    // Untrusted timestamp text is rejected, not echoed.
+    start(&mut children, &state, U_STAMP, "DEMO-1", "s16", &w1);
+    let stamp = evidence_path(&state, U_STAMP);
+    let mut bad: Value = serde_json::from_slice(&std::fs::read(&stamp).unwrap()).unwrap();
+    bad["registered_at"] = json!("<script>alert(1)</script>");
+    std::fs::write(&stamp, bad.to_string()).unwrap();
 
     start(&mut children, &state, U_LIVE, "DEMO-1", "s1", &w1);
     // Exited: evidence for a process that is gone.
@@ -144,8 +188,12 @@ fn fixture(root: &Path) -> Fixture {
     // Evidence from another project/issue for the same UUID and worktree.
     start(&mut children, &state, U_OTHER, "OTHER-9", "s4", &w4);
     // Ended by TED while the sleeper keeps running: an ended file is never live.
-    let ended = start(&mut children, &state, U_ENDED, "DEMO-1", "s5", &w1);
-    agent_live::mark_ended(&state, U_ENDED, children[ended].id()).unwrap();
+    let mut child = sleeper();
+    let handle =
+        agent_live::register(&state, &spec(U_ENDED, "DEMO-1", "s5", &w1), child.id()).unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(agent_live::mark_ended(&state, &handle).unwrap());
     // Duplicate UUID across two issues, both with evidence.
     start(&mut children, &state, U_DUP, "DEMO-1", "s6", &w2);
     // One process claimed by two different UUIDs.
@@ -297,14 +345,18 @@ fn evidence_is_verified_against_the_os_and_never_trusts_a_stale_identity() {
     expect("DEMO-1", "s3", "recorded", "pid_reused");
     expect("DEMO-1", "s4", "unknown", "evidence_mismatch");
     expect("DEMO-1", "s5", "recorded", "ended_by_ted");
-    expect("DEMO-1", "s6", "unknown", "ambiguous_native_uuid");
-    expect("DEMO-2", "s1", "unknown", "ambiguous_native_uuid");
+    // A UUID recorded twice: only the record TED actually launched matches.
+    expect("DEMO-1", "s6", "live", "process_verified");
+    expect("DEMO-2", "s1", "unknown", "evidence_mismatch");
     expect("DEMO-1", "s7", "unknown", "process_claimed_twice");
     expect("DEMO-1", "s9", "live", "live_shared_worktree");
     expect("DEMO-1", "s10", "live", "live_shared_worktree");
     expect("DEMO-1", "s11", "unknown", "evidence_unreadable");
     expect("DEMO-1", "s12", "recorded", "no_process_evidence");
     expect("DEMO-1", "s13", "unknown", "evidence_mismatch");
+    expect("DEMO-1", "s14", "unknown", "process_claimed_twice");
+    expect("DEMO-1", "s15", "live", "process_verified");
+    expect("DEMO-1", "s16", "unknown", "evidence_unreadable");
     // Only the verified rows carry an observation time and pid evidence.
     assert!(live(&inv, "DEMO-1", "s1")["observed_at"].is_string());
     assert!(live(&inv, "DEMO-1", "s1")["evidence"]["pid"].is_u64());
@@ -323,13 +375,13 @@ fn evidence_is_verified_against_the_os_and_never_trusts_a_stale_identity() {
     assert_eq!(only_live["rows"].as_array().unwrap().len(), 1);
     assert_eq!(only_live["rows"][0]["liveness"]["state"], "live");
     let all_live = cli(&config, &["--state", "live"]).unwrap();
-    assert_eq!(all_live["rows"].as_array().unwrap().len(), 3);
+    assert_eq!(all_live["rows"].as_array().unwrap().len(), 5);
     assert_eq!(
         cli(&config, &["--state", "unknown"]).unwrap()["rows"]
             .as_array()
             .unwrap()
             .len(),
-        7
+        8
     );
     assert!(cli(&config, &["--state", "running"]).is_err());
     assert_eq!(
@@ -455,4 +507,167 @@ async fn http_matches_cli_and_mcp_for_verified_state() {
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+fn states(inv: &Value) -> std::collections::BTreeMap<String, String> {
+    inv["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["kind"] == "workspace_session")
+        .map(|r| {
+            (
+                format!(
+                    "{}/{}",
+                    r["issue"].as_str().unwrap(),
+                    r["id"].as_str().unwrap()
+                ),
+                format!("{}:{}", r["liveness"]["state"], r["liveness"]["reason"]),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn verified_state_does_not_depend_on_page_filter_or_scope() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let _processes = fixture(root);
+    let (config, _) = config(root, 1);
+    let full = states(&cli(&config, &["--kind", "workspace_session"]).unwrap());
+    assert_eq!(full["DEMO-1/s7"], "\"unknown\":\"process_claimed_twice\"");
+    // Hidden evidence file with no row at all still collides with s14.
+    assert_eq!(full["DEMO-1/s14"], "\"unknown\":\"process_claimed_twice\"");
+    let views: Vec<Vec<&str>> = vec![
+        vec!["--limit", "1"],
+        vec!["--limit", "2"],
+        vec!["--issue", "DEMO-1"],
+        vec!["--issue", "DEMO-1", "--kind", "workspace_session"],
+        vec!["--issue", "DEMO-2"],
+        vec!["--kind", "workspace_session", "--limit", "5"],
+        vec!["--state", "live", "--limit", "1"],
+        vec!["--state", "unknown"],
+    ];
+    for args in views {
+        let page = states(&cli(&config, &args).unwrap());
+        assert!(!page.is_empty(), "{args:?}");
+        for (row, state) in page {
+            assert_eq!(full[&row], state, "{args:?}: {row} changed with the view");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn registration_never_writes_through_links() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let cwd = root.join("w");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let sentinel = root.join("sentinel");
+    std::fs::write(&sentinel, "SENTINEL").unwrap();
+    let child = sleeper();
+    let mut child = child;
+
+    // Linked evidence directory is refused; nothing lands in its target.
+    let linked = root.join("linked-state");
+    std::fs::create_dir_all(&linked).unwrap();
+    let outside = root.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    symlink(&outside, linked.join(agent_live::DIR)).unwrap();
+    assert!(
+        agent_live::register(&linked, &spec(U_LIVE, "DEMO-1", "s1", &cwd), child.id()).is_err()
+    );
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+
+    // A symlink or hardlink at the final name is replaced, never written through.
+    let state = root.join("state");
+    let dir = state.join(agent_live::DIR);
+    std::fs::create_dir_all(&dir).unwrap();
+    symlink(&sentinel, dir.join(format!("{U_LIVE}.json"))).unwrap();
+    agent_live::register(&state, &spec(U_LIVE, "DEMO-1", "s1", &cwd), child.id()).unwrap();
+    assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "SENTINEL");
+    assert!(
+        !std::fs::symlink_metadata(dir.join(format!("{U_LIVE}.json")))
+            .unwrap()
+            .is_symlink()
+    );
+    std::fs::remove_file(dir.join(format!("{U_LIVE}.json"))).unwrap();
+    std::fs::hard_link(&sentinel, dir.join(format!("{U_LIVE}.json"))).unwrap();
+    agent_live::register(&state, &spec(U_LIVE, "DEMO-1", "s1", &cwd), child.id()).unwrap();
+    assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "SENTINEL");
+
+    // Pre-created hardlinks at guessable temp names are irrelevant: temp names are random.
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let name = entry.unwrap().file_name().into_string().unwrap();
+        assert!(!name.ends_with(".tmp"), "{name}");
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+#[test]
+fn stale_owner_cannot_end_a_newer_registration() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path().join("state");
+    let cwd = temp.path().join("w");
+    let (mut first, mut second) = (sleeper(), sleeper());
+    let old =
+        agent_live::register(&state, &spec(U_LIVE, "DEMO-1", "s1", &cwd), first.id()).unwrap();
+    let new =
+        agent_live::register(&state, &spec(U_LIVE, "DEMO-1", "s1", &cwd), second.id()).unwrap();
+    // The old tab's Drop arrives late: the file belongs to the new process now.
+    assert!(!agent_live::mark_ended(&state, &old).unwrap());
+    let saved: Value =
+        serde_json::from_slice(&std::fs::read(evidence_path(&state, U_LIVE)).unwrap()).unwrap();
+    assert!(saved["ended_at"].is_null());
+    assert_eq!(saved["pid"], second.id());
+    // A tampered token (pid reuse) is not the registered identity either.
+    let mut tampered = saved.clone();
+    tampered["process_token"] = json!(saved["process_token"].as_u64().unwrap().wrapping_add(1));
+    std::fs::write(evidence_path(&state, U_LIVE), tampered.to_string()).unwrap();
+    assert!(!agent_live::mark_ended(&state, &new).unwrap());
+    std::fs::write(evidence_path(&state, U_LIVE), saved.to_string()).unwrap();
+    // The exact owner, after the OS confirmed exit, closes it once.
+    second.kill().unwrap();
+    second.wait().unwrap();
+    assert!(agent_live::mark_ended(&state, &new).unwrap());
+    assert!(!agent_live::mark_ended(&state, &new).unwrap());
+    first.kill().unwrap();
+    first.wait().unwrap();
+}
+
+#[test]
+fn oversized_evidence_directory_fails_closed() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let state = root.join("state");
+    let cwd = root.join("w");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "Claude", U_LIVE, &cwd)],
+    );
+    let mut child = sleeper();
+    agent_live::register(&state, &spec(U_LIVE, "DEMO-1", "s1", &cwd), child.id()).unwrap();
+    let (config, _) = config(root, 1);
+    assert_eq!(
+        cli(&config, &[]).unwrap()["rows"][0]["liveness"]["state"],
+        "live"
+    );
+    for n in 0..1100 {
+        std::fs::write(
+            state.join(agent_live::DIR).join(format!("junk-{n}.txt")),
+            "",
+        )
+        .unwrap();
+    }
+    let row = &cli(&config, &[]).unwrap()["rows"][0]["liveness"];
+    assert_eq!(
+        (row["state"].as_str(), row["reason"].as_str()),
+        (Some("unknown"), Some("uniqueness_unverified"))
+    );
+    child.kill().unwrap();
+    child.wait().unwrap();
 }

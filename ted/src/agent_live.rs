@@ -76,6 +76,19 @@ pub enum Probe {
     Unavailable,
 }
 
+/// FNV-1a; only used to fold identity parts into one opaque comparison token.
+fn fold(parts: &[&str]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for part in parts {
+        for byte in part.bytes().chain([0u8]) {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+        }
+    }
+    hash
+}
+
+/// Linux: boot id plus the process start tick, so the token is not reusable
+/// across a reboot. Anything unreadable fails closed as `Unavailable`.
 #[cfg(target_os = "linux")]
 pub fn probe(pid: u32) -> Probe {
     let raw = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
@@ -88,58 +101,81 @@ pub fn probe(pid: u32) -> Probe {
         return Probe::Unavailable;
     };
     let fields: Vec<&str> = rest.split_whitespace().collect();
-    match (fields.first(), fields.get(19).and_then(|v| v.parse().ok())) {
-        (Some(&"Z" | &"X"), _) => Probe::Absent,
-        (Some(_), Some(start)) => Probe::Present(start),
+    let Some(state) = fields.first() else {
+        return Probe::Unavailable;
+    };
+    if matches!(*state, "Z" | "X") {
+        return Probe::Absent;
+    }
+    let Some(start) = fields.get(19).filter(|v| v.parse::<u64>().is_ok()) else {
+        return Probe::Unavailable;
+    };
+    match std::fs::read_to_string("/proc/sys/kernel/random/boot_id") {
+        Ok(boot) if !boot.trim().is_empty() => Probe::Present(fold(&[boot.trim(), start])),
         _ => Probe::Unavailable,
     }
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+/// macOS: kernel process info (no external command, no PATH lookup). The start
+/// time has microsecond resolution; any unexpected answer is `Unavailable`.
+#[cfg(target_os = "macos")]
 pub fn probe(pid: u32) -> Probe {
-    let out = match std::process::Command::new("ps")
-        .args(["-o", "stat=,lstart=", "-p", &pid.to_string()])
-        .output()
-    {
-        Ok(out) => out,
-        Err(_) => return Probe::Unavailable,
+    let Ok(raw_pid) = libc::c_int::try_from(pid) else {
+        return Probe::Unavailable;
     };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut parts = text.split_whitespace();
-    let Some(stat) = parts.next() else {
-        return if out.status.success() {
-            Probe::Unavailable
-        } else {
-            Probe::Absent
+    // SAFETY: proc_pidinfo writes at most `size` bytes into this zeroed struct.
+    let (written, info) = unsafe {
+        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        let written = libc::proc_pidinfo(
+            raw_pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size,
+        );
+        (written, info)
+    };
+    if written <= 0 {
+        return match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::ESRCH) => Probe::Absent,
+            _ => Probe::Unavailable,
         };
-    };
-    if stat.starts_with('Z') {
-        return Probe::Absent;
     }
-    let started: Vec<&str> = parts.collect();
-    if started.len() < 5 {
+    if written as usize != std::mem::size_of::<libc::proc_bsdinfo>() || info.pbi_pid != pid {
         return Probe::Unavailable;
     }
-    // FNV-1a over the whitespace-normalised start time (1 second resolution).
-    let mut hash = 0xcbf29ce484222325u64;
-    for byte in started.join(" ").bytes() {
-        hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+    if info.pbi_status == libc::SZOMB {
+        return Probe::Absent;
     }
-    Probe::Present(hash)
+    Probe::Present(fold(&[
+        &info.pbi_start_tvsec.to_string(),
+        &info.pbi_start_tvusec.to_string(),
+    ]))
 }
 
+/// Windows: handle-based query. Only a nonexistent pid is `Absent`; a failed
+/// query is `Unavailable`. Exit is detected with a zero-timeout wait, so a
+/// process that really exited with code 259 is not mistaken for a live one.
 #[cfg(windows)]
 pub fn probe(pid: u32) -> Probe {
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, GetLastError},
+        Foundation::{
+            CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, GetLastError, WAIT_OBJECT_0,
+            WAIT_TIMEOUT,
+        },
         System::Threading::{
-            GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            WaitForSingleObject,
         },
     };
-    const STILL_ACTIVE: u32 = 259;
     // SAFETY: plain Win32 queries on a handle opened and closed in this scope.
     unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        let handle = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        );
         if handle.is_null() {
             return if GetLastError() == ERROR_INVALID_PARAMETER {
                 Probe::Absent
@@ -147,8 +183,7 @@ pub fn probe(pid: u32) -> Probe {
                 Probe::Unavailable
             };
         }
-        let mut code = 0u32;
-        let running = GetExitCodeProcess(handle, &mut code) != 0 && code == STILL_ACTIVE;
+        let wait = WaitForSingleObject(handle, 0);
         let (mut created, mut exited, mut kernel, mut user): (
             FILETIME,
             FILETIME,
@@ -157,19 +192,17 @@ pub fn probe(pid: u32) -> Probe {
         ) = std::mem::zeroed();
         let timed = GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) != 0;
         CloseHandle(handle);
-        if !running {
-            Probe::Absent
-        } else if timed {
-            Probe::Present(
+        match wait {
+            WAIT_OBJECT_0 => Probe::Absent,
+            WAIT_TIMEOUT if timed => Probe::Present(
                 (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime),
-            )
-        } else {
-            Probe::Unavailable
+            ),
+            _ => Probe::Unavailable,
         }
     }
 }
 
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub fn probe(_pid: u32) -> Probe {
     Probe::Unavailable
 }
@@ -185,60 +218,175 @@ fn file_name(native_id: &str) -> Result<String> {
     Ok(format!("{}.json", native_id.to_ascii_lowercase()))
 }
 
-fn write_evidence(state_dir: &Path, evidence: &Evidence) -> Result<()> {
-    let dir = state_dir.join(DIR);
-    std::fs::create_dir_all(&dir).context("agent-live directory")?;
+fn timestamp(value: &str) -> Option<String> {
+    chrono::DateTime::parse_from_rfc3339(value).ok().map(|t| {
+        t.to_utc()
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    })
+}
+
+fn safe_text(value: &str, max: usize) -> bool {
+    !value.is_empty() && value.len() <= max && !value.chars().any(char::is_control)
+}
+
+/// Untrusted file content: every field is validated before it is compared or
+/// returned. Timestamps are normalised, never echoed verbatim.
+fn validate(mut e: Evidence, native_id: &str) -> Option<Evidence> {
+    let ok = e.schema_version == SCHEMA
+        && e.native_session_id.eq_ignore_ascii_case(native_id)
+        && workspace::valid_claude_id(&e.native_session_id)
+        && e.pid != 0
+        && matches!(e.provider.as_str(), "claude" | "copilot")
+        && matches!(e.kind.as_str(), "workspace_session" | "review_task")
+        && safe_text(&e.record_id, 160)
+        && e.record_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && e.issue
+            .as_deref()
+            .is_none_or(|k| k.len() <= 100 && crate::radar_bridge::valid_issue_key(k))
+        && safe_text(&e.cwd, 4096);
+    if !ok {
+        return None;
+    }
+    e.registered_at = timestamp(&e.registered_at)?;
+    e.ended_at = match e.ended_at.as_deref() {
+        Some(t) => Some(timestamp(t)?),
+        None => None,
+    };
+    Some(e)
+}
+
+/// Pinned directory capability for `<state>/agent-live`. The directory itself
+/// is opened without following links; nothing below uses a lexical path.
+fn pinned(state_dir: &Path, create: bool) -> Result<Dir> {
+    let root = Dir::open_ambient_dir(state_dir, ambient_authority())
+        .or_else(|e| {
+            if create && e.kind() == ErrorKind::NotFound {
+                std::fs::create_dir_all(state_dir)?;
+                Dir::open_ambient_dir(state_dir, ambient_authority())
+            } else {
+                Err(e)
+            }
+        })
+        .context("state directory")?;
+    if create {
+        match root.create_dir(DIR) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e).context("agent-live directory"),
+        }
+    }
+    root.open_dir_nofollow(DIR)
+        .context("agent-live directory is missing, linked or unreadable")
+}
+
+/// Serializes read-modify-write of evidence across tabs and processes.
+fn lock(dir: &Dir) -> Result<std::fs::File> {
+    use fs2::FileExt;
+    let mut opts = OpenOptions::new();
+    opts.read(true)
+        .write(true)
+        .create(true)
+        .follow(FollowSymlinks::No);
+    let file = dir.open_with(".lock", &opts)?.into_std();
+    if !file.metadata()?.is_file() {
+        bail!("evidence lock is not a regular file");
+    }
+    file.lock_exclusive()?;
+    Ok(file)
+}
+
+fn write_locked(dir: &Dir, evidence: &Evidence) -> Result<()> {
     let name = file_name(&evidence.native_session_id)?;
-    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
-    let mut file = std::fs::File::create(&tmp)?;
-    file.write_all(&serde_json::to_vec_pretty(evidence)?)?;
-    file.sync_all()?;
+    let mut nonce = [0u8; 8];
+    getrandom::fill(&mut nonce).map_err(|e| anyhow::anyhow!("random temp name: {e}"))?;
+    let tmp = format!(
+        ".{name}.{}.tmp",
+        nonce.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    );
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true).follow(FollowSymlinks::No);
+    let mut file = dir.open_with(&tmp, &opts).context("evidence temp file")?;
+    let written = file
+        .write_all(&serde_json::to_vec_pretty(evidence)?)
+        .and_then(|_| file.sync_all());
     drop(file);
-    std::fs::rename(&tmp, dir.join(name)).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })?;
-    Ok(())
+    // The final name is replaced, never written through: a link or hardlink
+    // sitting there is unlinked from this directory, its target untouched.
+    let renamed = written
+        .map_err(anyhow::Error::from)
+        .and_then(|_| dir.rename(&tmp, dir, &name).map_err(Into::into));
+    if renamed.is_err() {
+        let _ = dir.remove_file(&tmp);
+    }
+    renamed
+}
+
+/// Immutable identity of one registration. Ending evidence requires the file
+/// to still describe exactly this registration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Registration {
+    evidence: Evidence,
+}
+
+impl Registration {
+    pub fn native_session_id(&self) -> &str {
+        &self.evidence.native_session_id
+    }
 }
 
 /// Record evidence for a process TED itself just spawned. Fails closed when
 /// the OS cannot confirm that the pid is a running process.
-pub fn register(state_dir: &Path, spec: &Spec, pid: u32) -> Result<()> {
+pub fn register(state_dir: &Path, spec: &Spec, pid: u32) -> Result<Registration> {
+    file_name(&spec.native_session_id)?;
     let Probe::Present(process_token) = probe(pid) else {
         bail!("process {pid} could not be verified as running");
     };
-    write_evidence(
-        state_dir,
-        &Evidence {
-            schema_version: SCHEMA,
-            native_session_id: spec.native_session_id.to_ascii_lowercase(),
-            provider: spec.provider.clone(),
-            kind: spec.kind.clone(),
-            record_id: spec.record_id.clone(),
-            issue: spec.issue.clone(),
-            cwd: spec.cwd.clone(),
-            pid,
-            process_token,
-            registered_at: now(),
-            ended_at: None,
-        },
-    )
+    let evidence = Evidence {
+        schema_version: SCHEMA,
+        native_session_id: spec.native_session_id.to_ascii_lowercase(),
+        provider: spec.provider.clone(),
+        kind: spec.kind.clone(),
+        record_id: spec.record_id.clone(),
+        issue: spec.issue.clone(),
+        cwd: spec.cwd.clone(),
+        pid,
+        process_token,
+        registered_at: now(),
+        ended_at: None,
+    };
+    let evidence =
+        validate(evidence, &spec.native_session_id).context("evidence fields are not valid")?;
+    let dir = pinned(state_dir, true)?;
+    let _guard = lock(&dir)?;
+    write_locked(&dir, &evidence)?;
+    Ok(Registration { evidence })
 }
 
-/// Mark TED's own process as ended, if the file still describes that pid.
-pub fn mark_ended(state_dir: &Path, native_id: &str, pid: u32) -> Result<()> {
-    let Ok(Some(mut evidence)) = read(&open(state_dir), native_id) else {
-        return Ok(());
+/// Mark a registration ended. Call only after the OS confirmed the process
+/// exited. A newer registration for the same UUID, a different pid/token or
+/// an already ended file is left untouched.
+pub fn mark_ended(state_dir: &Path, registration: &Registration) -> Result<bool> {
+    let Ok(dir) = pinned(state_dir, false) else {
+        return Ok(false);
     };
-    if evidence.pid == pid && evidence.ended_at.is_none() {
-        evidence.ended_at = Some(now());
-        write_evidence(state_dir, &evidence)?;
+    let _guard = lock(&dir)?;
+    let current = match load(Some(&dir), registration.native_session_id()) {
+        Loaded::Found(current) => *current,
+        _ => return Ok(false),
+    };
+    if current != registration.evidence {
+        return Ok(false);
     }
-    Ok(())
+    let mut ended = current;
+    ended.ended_at = Some(now());
+    write_locked(&dir, &ended)?;
+    Ok(true)
 }
 
 fn open(state_dir: &Path) -> Option<Dir> {
-    let root = Dir::open_ambient_dir(state_dir, ambient_authority()).ok()?;
-    root.open_dir_nofollow(DIR).ok()
+    pinned(state_dir, false).ok()
 }
 
 enum Loaded {
@@ -276,25 +424,82 @@ fn load(dir: Option<&Dir>, native_id: &str) -> Loaded {
     {
         return Loaded::Bad;
     }
-    match serde_json::from_slice::<Evidence>(&data) {
-        Ok(e) if e.schema_version == SCHEMA => Loaded::Found(Box::new(e)),
-        _ => Loaded::Bad,
+    match serde_json::from_slice::<Evidence>(&data)
+        .ok()
+        .and_then(|e| validate(e, native_id))
+    {
+        Some(e) => Loaded::Found(Box::new(e)),
+        None => Loaded::Bad,
     }
 }
 
-fn read(dir: &Option<Dir>, native_id: &str) -> Result<Option<Evidence>> {
-    match load(dir.as_ref(), native_id) {
-        Loaded::Found(e) => Ok(Some(*e)),
-        Loaded::Missing => Ok(None),
-        Loaded::Bad => bail!("evidence unreadable"),
+const MAX_INDEXED: usize = 1024;
+
+/// Every unended evidence file probed once, independent of any inventory
+/// filter, limit or page: a process claimed twice or a shared worktree is a
+/// fact about the evidence directory, not about the rows being displayed.
+struct Index {
+    probes: BTreeMap<String, Probe>,
+    procs: BTreeMap<(u32, u64), usize>,
+    trees: BTreeMap<String, usize>,
+    /// False when the directory held more files than were inspected.
+    complete: bool,
+}
+
+impl Index {
+    fn build(dir: Option<&Dir>) -> Self {
+        let mut index = Self {
+            probes: BTreeMap::new(),
+            procs: BTreeMap::new(),
+            trees: BTreeMap::new(),
+            complete: true,
+        };
+        let Some(dir) = dir else {
+            return index;
+        };
+        let Ok(entries) = dir.entries() else {
+            index.complete = false;
+            return index;
+        };
+        for (seen, entry) in entries.enumerate() {
+            if seen >= MAX_INDEXED {
+                index.complete = false;
+                break;
+            }
+            let Some(name) = entry.ok().and_then(|e| e.file_name().into_string().ok()) else {
+                continue;
+            };
+            let Some(id) = name
+                .strip_suffix(".json")
+                .filter(|id| file_name(id).is_ok())
+            else {
+                continue; // lock, temp or foreign names are not evidence
+            };
+            let evidence = match load(Some(dir), id) {
+                Loaded::Found(e) if e.ended_at.is_none() => *e,
+                Loaded::Found(_) => continue,
+                // An unreadable file cannot establish a claim; its own row is
+                // reported `unknown`, it does not demote unrelated sessions.
+                Loaded::Missing | Loaded::Bad => continue,
+            };
+            let probe = probe(evidence.pid);
+            if let Probe::Present(token) = probe
+                && token == evidence.process_token
+            {
+                *index.procs.entry((evidence.pid, token)).or_default() += 1;
+                *index.trees.entry(evidence.cwd.clone()).or_default() += 1;
+            }
+            index.probes.insert(id.to_ascii_lowercase(), probe);
+        }
+        index
     }
 }
 
-/// What an inventory row claims; evidence must match every field.
+/// What an inventory row claims; evidence must match every field exactly.
+/// `cwd` is the raw recorded spelling, never the masked display text.
 #[derive(Debug, Clone)]
 pub struct Claim {
     pub native_session_id: Option<String>,
-    pub ambiguous: bool,
     pub kind: String,
     pub record_id: String,
     pub issue: Option<String>,
@@ -335,16 +540,13 @@ impl Liveness {
     }
 }
 
-pub fn assess_one(dir: Option<&Dir>, claim: &Claim) -> (Liveness, Option<(u32, u64)>) {
-    if claim.ambiguous {
-        return (Liveness::unknown("ambiguous_native_uuid"), None);
-    }
+fn assess_one(dir: Option<&Dir>, index: &Index, observed: &str, claim: &Claim) -> Liveness {
     let Some(native) = claim.native_session_id.as_deref() else {
-        return (Liveness::recorded("no_process_evidence"), None);
+        return Liveness::recorded("no_process_evidence");
     };
     let evidence = match load(dir, native) {
-        Loaded::Missing => return (Liveness::recorded("no_process_evidence"), None),
-        Loaded::Bad => return (Liveness::unknown("evidence_unreadable"), None),
+        Loaded::Missing => return Liveness::recorded("no_process_evidence"),
+        Loaded::Bad => return Liveness::unknown("evidence_unreadable"),
         Loaded::Found(e) => *e,
     };
     let view = EvidenceView {
@@ -366,66 +568,67 @@ pub fn assess_one(dir: Option<&Dir>, claim: &Claim) -> (Liveness, Option<(u32, u
             .is_some_and(|p| p == evidence.provider)
         && claim.cwd.as_deref() == Some(evidence.cwd.as_str());
     if !matches {
-        return (with(Liveness::unknown("evidence_mismatch")), None);
+        return with(Liveness::unknown("evidence_mismatch"));
     }
     if evidence.ended_at.is_some() {
-        return (with(Liveness::recorded("ended_by_ted")), None);
+        return with(Liveness::recorded("ended_by_ted"));
     }
-    let observed = Some(now());
-    let result = match probe(evidence.pid) {
+    let probed = index
+        .probes
+        .get(&native.to_ascii_lowercase())
+        .copied()
+        .unwrap_or_else(|| probe(evidence.pid));
+    let mut result = with(match probed {
         Probe::Absent => Liveness::recorded("process_not_found"),
         Probe::Unavailable => Liveness::unknown("probe_unavailable"),
         Probe::Present(token) if token != evidence.process_token => {
             Liveness::recorded("pid_reused")
         }
-        Probe::Present(_) => Liveness {
-            state: LiveState::Live,
-            reason: "process_verified",
-            observed_at: None,
-            evidence: None,
-        },
-    };
-    let live = result.state == LiveState::Live;
-    let mut result = with(result);
-    result.observed_at = observed;
-    let key = live.then_some((evidence.pid, evidence.process_token));
-    (result, key)
+        Probe::Present(token) => {
+            if !index.complete {
+                Liveness::unknown("uniqueness_unverified")
+            } else if index
+                .procs
+                .get(&(evidence.pid, token))
+                .copied()
+                .unwrap_or(0)
+                > 1
+            {
+                // One process cannot be two different native sessions.
+                Liveness::unknown("process_claimed_twice")
+            } else if index.trees.get(&evidence.cwd).copied().unwrap_or(0) > 1 {
+                Liveness {
+                    reason: "live_shared_worktree",
+                    ..Liveness::recorded("")
+                }
+                .live()
+            } else {
+                Liveness::recorded("process_verified").live()
+            }
+        }
+    });
+    if !matches!(probed, Probe::Absent) || result.state != LiveState::Recorded {
+        result.observed_at = Some(observed.to_string());
+    }
+    result.evidence = Some(view);
+    result
 }
 
-/// Assess every claim, then demote contradictions among the observed rows.
+impl Liveness {
+    fn live(mut self) -> Self {
+        self.state = LiveState::Live;
+        self
+    }
+}
+
 pub fn assess(state_dir: &Path, claims: &[Claim]) -> Vec<Liveness> {
     let dir = open(state_dir);
-    let mut out = Vec::with_capacity(claims.len());
-    let mut procs = BTreeMap::<(u32, u64), usize>::new();
-    let mut keys = Vec::with_capacity(claims.len());
-    for claim in claims {
-        let (liveness, key) = assess_one(dir.as_ref(), claim);
-        if let Some(key) = key {
-            *procs.entry(key).or_default() += 1;
-        }
-        keys.push(key);
-        out.push(liveness);
-    }
-    // One process cannot be two different native sessions.
-    for (liveness, key) in out.iter_mut().zip(&keys) {
-        if key.is_some_and(|k| procs[&k] > 1) {
-            liveness.state = LiveState::Unknown;
-            liveness.reason = "process_claimed_twice";
-        }
-    }
-    // Two verified processes in one worktree are both live, but flagged.
-    let mut trees = BTreeMap::<&str, usize>::new();
-    for (liveness, claim) in out.iter().zip(claims) {
-        if let (LiveState::Live, Some(cwd)) = (liveness.state, claim.cwd.as_deref()) {
-            *trees.entry(cwd).or_default() += 1;
-        }
-    }
-    for (liveness, claim) in out.iter_mut().zip(claims) {
-        if liveness.state == LiveState::Live && claim.cwd.as_deref().is_some_and(|c| trees[c] > 1) {
-            liveness.reason = "live_shared_worktree";
-        }
-    }
-    out
+    let index = Index::build(dir.as_ref());
+    let observed = now();
+    claims
+        .iter()
+        .map(|claim| assess_one(dir.as_ref(), &index, &observed, claim))
+        .collect()
 }
 
 #[cfg(test)]

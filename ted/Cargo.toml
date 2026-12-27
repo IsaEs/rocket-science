@@ -40,3 +40,7 @@ tempfile = "3"
 # process creation time to tell a live agent from a reused pid.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+# macOS process creation time through the kernel API instead of spawning `ps`.
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"

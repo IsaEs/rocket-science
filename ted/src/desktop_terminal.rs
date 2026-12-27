@@ -162,14 +162,15 @@ struct Terminal {
     output: Arc<Mutex<OutputBuffer>>,
     last_output: std::time::Instant,
     exit_code: Option<u32>,
-    /// State dir, so the live-evidence file can be closed when this exits.
-    live: Option<PathBuf>,
+    /// Exact registration of this process; evidence is closed only through it,
+    /// and only after the OS confirmed that this child exited.
+    live: Option<(PathBuf, ted::agent_live::Registration)>,
 }
 
 impl Terminal {
     fn end_live_evidence(&mut self) {
-        if let (Some(state_dir), Some(pid)) = (self.live.take(), self.child.process_id()) {
-            let _ = ted::agent_live::mark_ended(&state_dir, &self.selection.session_id, pid);
+        if let Some((state_dir, registration)) = self.live.take() {
+            let _ = ted::agent_live::mark_ended(&state_dir, &registration);
         }
     }
 }
@@ -178,10 +179,14 @@ impl Drop for Terminal {
     fn drop(&mut self) {
         // Only a process spawned by this terminal is stopped. Claude's own history
         // and TED's work files are never deleted.
-        if self.child.try_wait().ok().flatten().is_none() && self.child.kill().is_ok() {
-            let _ = self.child.wait();
+        let mut exited = matches!(self.child.try_wait(), Ok(Some(_)));
+        if !exited && self.child.kill().is_ok() {
+            exited = self.child.wait().is_ok();
         }
-        self.end_live_evidence();
+        // A failed kill/wait leaves the evidence open: the OS probe decides.
+        if exited {
+            self.end_live_evidence();
+        }
     }
 }
 
@@ -1129,7 +1134,7 @@ fn start_terminal(
         ted::agent_live::register(&host.state_dir, &spec, pid)
     });
     match live_error {
-        Some(Ok(())) => terminal.live = Some(host.state_dir.clone()),
+        Some(Ok(registration)) => terminal.live = Some((host.state_dir.clone(), registration)),
         Some(Err(e)) => {
             inner.error = Some(format!("Canlı süreç kanıtı yazılamadı: {e:#}"));
         }

@@ -137,6 +137,9 @@ struct Row {
     created_at: Option<String>,
     last_recorded_at: Option<String>,
     recorded_cwd: Option<String>,
+    /// Exact recorded spelling for identity comparison; never serialized.
+    #[serde(skip)]
+    cwd_key: Option<String>,
     recorded_repo: Option<String>,
     recorded_branch: Option<String>,
     package: Option<PackageRef>,
@@ -164,6 +167,7 @@ impl Row {
             created_at: None,
             last_recorded_at: None,
             recorded_cwd: None,
+            cwd_key: None,
             recorded_repo: None,
             recorded_branch: None,
             package: None,
@@ -551,6 +555,10 @@ fn work_rows(scan: &mut Scan, root: &Dir, req: &Request) {
                 .cwd
                 .as_ref()
                 .and_then(|p| bounded(&p.to_string_lossy(), 1000));
+            row.cwd_key = session
+                .cwd
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned());
             row.recorded_repo = bounded(&session.repo, 240);
             row.recorded_branch = bounded(&session.branch, 240);
             let checkpoint = bounded(&session.checkpoint, 600);
@@ -627,10 +635,9 @@ fn review_rows(scan: &mut Scan, root: &Dir, state_dir: &Path) {
         row.role = Some(Role::Reviewer);
         row.created_at = timestamp(&run.created_at);
         row.last_recorded_at = run.submitted_at.as_deref().and_then(timestamp);
-        row.recorded_cwd = bounded(
-            &state_dir.join("review-tasks").join(&id).to_string_lossy(),
-            1000,
-        );
+        let review_dir = state_dir.join("review-tasks").join(&id);
+        row.recorded_cwd = bounded(&review_dir.to_string_lossy(), 1000);
+        row.cwd_key = Some(review_dir.to_string_lossy().into_owned());
         row.recorded_repo = bounded(&format!("{}/{}", run.project, run.repo), 240);
         row.review = Some(PrRef {
             project: bounded(&run.project, 120).unwrap_or_default(),
@@ -769,7 +776,6 @@ fn apply_liveness(state_dir: &Path, rows: &mut [Row]) {
         .iter()
         .map(|row| agent_live::Claim {
             native_session_id: row.native_session_id.clone(),
-            ambiguous: row.identity == "ambiguous_native_uuid",
             kind: match row.kind {
                 RecordKind::WorkspaceSession => "workspace_session",
                 RecordKind::ReviewTask => "review_task",
@@ -780,7 +786,7 @@ fn apply_liveness(state_dir: &Path, rows: &mut [Row]) {
             record_id: row.id.clone(),
             issue: row.issue.clone(),
             provider: row.recorded_provider.map(|p| p.program().into()),
-            cwd: row.recorded_cwd.clone(),
+            cwd: row.cwd_key.clone(),
         })
         .collect();
     for (row, liveness) in rows.iter_mut().zip(agent_live::assess(state_dir, &claims)) {
@@ -853,10 +859,11 @@ pub fn inventory(state_dir: &Path, req: &Request) -> Result<Inventory> {
             .then_with(|| a.issue.cmp(&b.issue))
             .then_with(|| a.id.cmp(&b.id))
     });
-    // Probe processes only for rows that can be returned. A state filter has
-    // to see every observed row first; otherwise only the limited page.
+    // Liveness never depends on the page or filters: it is derived from the
+    // evidence directory (see agent_live::Index), then the state filter and
+    // limit are applied to the already-final rows.
+    apply_liveness(&state_dir, &mut scan.rows);
     if req.state.is_some() {
-        apply_liveness(&state_dir, &mut scan.rows);
         scan.rows
             .retain(|row| Some(row.liveness.state) == req.state);
     }
@@ -869,9 +876,6 @@ pub fn inventory(state_dir: &Path, req: &Request) -> Result<Inventory> {
             scan.warnings
                 .push("Result limited; use exact issue/kind filters".into());
         }
-    }
-    if req.state.is_none() {
-        apply_liveness(&state_dir, &mut scan.rows);
     }
     let shared = scan
         .rows
