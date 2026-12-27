@@ -4,17 +4,37 @@
 //! Kaynaklardan biri hata verirse diğerinin sonucu yine döner; her kaynağın
 //! durumu raporda ayrı görünür.
 
-use crate::client::RadarHttp;
+use crate::client::{BoundedBodyError, RadarHttp};
 use crate::config::{ProfileConfig, ServiceEndpoint};
 use crate::tools::graylog::GraylogClient;
 use crate::tools::openshift::OpenShiftClient;
 use crate::tools::{opt_bool, opt_str, opt_u32, req_str, McpToolSpec};
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::Duration;
 use tokio::task::JoinSet;
+use tokio::time::{timeout_at, Instant};
 
 /// Tek seferde taranacak en fazla pod sayısı; daha fazlası `truncated` olarak bildirilir.
 const MAX_PODS: usize = 40;
+const MAX_CONCURRENT_PODS: usize = 4;
+const MAX_MATCHES_PER_POD: usize = 2000;
+const MAX_EVENT_BYTES_PER_POD: usize = 1024 * 1024;
+const MAX_POD_MATCHES: usize = 10_000;
+const MAX_POD_EVENT_BYTES: usize = 6 * 1024 * 1024;
+const POD_SCAN_DEADLINE: Duration = Duration::from_secs(45);
+const POD_REQUEST_DEADLINE: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy)]
+struct PodScanLimits {
+    scan: Duration,
+    request: Duration,
+}
+const POD_LIMITS: PodScanLimits = PodScanLimits {
+    scan: POD_SCAN_DEADLINE,
+    request: POD_REQUEST_DEADLINE,
+};
 
 #[derive(Debug, Clone)]
 pub struct TraceOptions {
@@ -178,79 +198,223 @@ async fn pod_events(
     id: &str,
     opts: &TraceOptions,
 ) -> Result<(Value, Vec<Value>)> {
+    pod_events_with_limits(http, cfg, id, opts, POD_LIMITS).await
+}
+
+struct PodMatches {
+    events: Vec<Value>,
+    encoded_bytes: usize,
+}
+
+struct PodFailure {
+    reason: &'static str,
+    message: String,
+}
+type PodScanResult = std::result::Result<PodMatches, PodFailure>;
+
+impl PodFailure {
+    fn new(reason: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            reason,
+            message: message.into(),
+        }
+    }
+}
+
+async fn pod_events_with_limits(
+    http: &RadarHttp,
+    cfg: ServiceEndpoint,
+    id: &str,
+    opts: &TraceOptions,
+    limits: PodScanLimits,
+) -> Result<(Value, Vec<Value>)> {
+    let deadline = Instant::now() + limits.scan;
     let client = OpenShiftClient::new(http, &cfg)?;
     let namespace = client
         .resolve_namespace(opts.namespace.as_deref())
         .to_string();
-    let pods = client.list_pods(Some(&namespace)).await?;
-    let filter = opts.pod_filter.as_deref().map(str::to_ascii_lowercase);
-    let mut names: Vec<String> = pods["items"]
+    let pods = timeout_at(deadline, client.list_pods_for_trace(&namespace))
+        .await
+        .map_err(|_| anyhow::anyhow!("OpenShift pod listesi zaman sınırını aştı"))??;
+    let items = pods["items"]
         .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|pod| pod["status"]["phase"].as_str() == Some("Running"))
-        .filter_map(|pod| pod["metadata"]["name"].as_str())
-        .filter(|name| {
-            filter
-                .as_deref()
-                .is_none_or(|f| name.to_ascii_lowercase().contains(f))
-        })
-        .map(str::to_string)
-        .collect();
+        .ok_or_else(|| anyhow::anyhow!("OpenShift pod listesi geçersiz"))?;
+    let mut partial_reasons = BTreeSet::new();
+    if pods["metadata"]["continue"]
+        .as_str()
+        .is_some_and(|v| !v.is_empty())
+        || pods["metadata"]["remainingItemCount"]
+            .as_u64()
+            .is_some_and(|v| v > 0)
+    {
+        partial_reasons.insert("pod_list_partial");
+    }
+    if pods["_radar_cache"]["status"] == "stale" {
+        partial_reasons.insert("pod_list_stale");
+    }
+    let filter = opts.pod_filter.as_deref().map(str::to_ascii_lowercase);
+    let mut names = BTreeSet::new();
+    for pod in items {
+        match pod["status"]["phase"].as_str() {
+            Some("Running") => {}
+            Some(_) => continue,
+            None => {
+                partial_reasons.insert("pod_list_entry_invalid");
+                continue;
+            }
+        }
+        let Some(name) = pod["metadata"]["name"].as_str().filter(|name| {
+            !name.is_empty()
+                && name.len() <= 253
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        }) else {
+            partial_reasons.insert("pod_list_entry_invalid");
+            continue;
+        };
+        if filter
+            .as_deref()
+            .is_some_and(|f| !name.to_ascii_lowercase().contains(f))
+        {
+            continue;
+        }
+        if !names.insert(name.to_owned()) {
+            partial_reasons.insert("duplicate_pod_name");
+        }
+    }
     let running = names.len();
     let truncated = running > MAX_PODS;
-    names.truncate(MAX_PODS);
-
-    let mut tasks = JoinSet::new();
-    for name in names.iter().cloned() {
-        let http = http.clone();
-        let cfg = cfg.clone();
-        let namespace = namespace.clone();
-        let id = id.to_string();
-        let tail = opts.tail;
-        tasks.spawn(async move {
-            let result = async {
-                let client = OpenShiftClient::new(&http, &cfg)?;
-                client
-                    .pod_logs_timestamped(&name, Some(&namespace), tail)
-                    .await
-            }
-            .await;
-            (name, result.map(|text| matching_lines(&text, &id)))
-        });
+    if truncated {
+        partial_reasons.insert("pod_limit");
     }
-
+    // Stable order for selected pods and deterministic budget allocation,
+    // independently of HTTP completion order.
+    let names: Vec<_> = names.into_iter().take(MAX_PODS).collect();
+    let mut attempted = 0;
+    let mut succeeded = 0;
+    let mut event_bytes = 0;
     let mut events = Vec::new();
     let mut failed = Vec::new();
     let mut matched_pods = Vec::new();
-    while let Some(joined) = tasks.join_next().await {
-        let Ok((pod, result)) = joined else {
-            continue;
-        };
-        match result {
-            Ok(lines) => {
-                if !lines.is_empty() {
-                    matched_pods.push(pod.clone());
+
+    // Only four tasks/results exist per batch. A slow early pod cannot cause
+    // an unbounded reorder buffer. JoinSet aborts unfinished tasks on drop.
+    for batch in names.chunks(MAX_CONCURRENT_PODS) {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let mut tasks = JoinSet::new();
+        let mut task_indexes = HashMap::new();
+        for (index, name) in batch.iter().cloned().enumerate() {
+            let http = http.clone();
+            let cfg = cfg.clone();
+            let namespace = namespace.clone();
+            let id = id.to_string();
+            let tail = opts.tail;
+            let request_deadline = deadline.min(Instant::now() + limits.request);
+            let handle = tasks.spawn(async move {
+                let result = timeout_at(request_deadline, async {
+                    let client = OpenShiftClient::new(&http, &cfg)?;
+                    client
+                        .pod_logs_timestamped(&name, Some(&namespace), tail)
+                        .await
+                })
+                .await;
+                match result {
+                    Ok(Ok(text)) => matching_events(&name, &text, &id, Some(request_deadline)),
+                    Ok(Err(err)) => Err(PodFailure::new(
+                        if err.downcast_ref::<BoundedBodyError>().is_some() {
+                            "pod_log_limit"
+                        } else {
+                            "pod_read_error"
+                        },
+                        err.to_string(),
+                    )),
+                    Err(_) => Err(PodFailure::new(
+                        "pod_timeout",
+                        "Pod log isteği zaman sınırını aştı",
+                    )),
                 }
-                events.extend(lines.into_iter().map(|(timestamp, message)| {
-                    json!({
-                        "timestamp": timestamp,
-                        "origin": "pod",
-                        "source": pod,
-                        "message": message
-                    })
-                }));
+            });
+            task_indexes.insert(handle.id(), index);
+            attempted += 1;
+        }
+        let mut completed = BTreeMap::<usize, PodScanResult>::new();
+        while let Some(joined) = tasks.join_next_with_id().await {
+            match joined {
+                Ok((task_id, result)) => {
+                    if let Some(index) = task_indexes.remove(&task_id) {
+                        completed.insert(index, result);
+                    }
+                }
+                Err(err) => {
+                    if let Some(index) = task_indexes.remove(&err.id()) {
+                        completed.insert(
+                            index,
+                            Err(PodFailure::new(
+                                "pod_task_failed",
+                                "Pod log görevi tamamlanamadı",
+                            )),
+                        );
+                    }
+                }
             }
-            Err(err) => failed.push(json!({ "pod": pod, "error": err.to_string() })),
+        }
+        for (index, pod) in batch.iter().enumerate() {
+            let result = completed.remove(&index).unwrap_or_else(|| {
+                Err(PodFailure::new(
+                    "pod_task_failed",
+                    "Pod log sonucu alınamadı",
+                ))
+            });
+            let result = result.and_then(|matched| {
+                if matched.events.len() > MAX_POD_MATCHES.saturating_sub(events.len())
+                    || matched.encoded_bytes > MAX_POD_EVENT_BYTES.saturating_sub(event_bytes)
+                {
+                    // Never present a truncated pod as a successful scan.
+                    Err(PodFailure::new(
+                        "trace_match_limit",
+                        "Trace pod eşleşmeleri toplam sınırı aştı; pod filtresini daraltın",
+                    ))
+                } else {
+                    Ok(matched)
+                }
+            });
+            match result {
+                Ok(matched) => {
+                    succeeded += 1;
+                    if !matched.events.is_empty() {
+                        matched_pods.push(pod.clone());
+                    }
+                    event_bytes += matched.encoded_bytes;
+                    events.extend(matched.events);
+                }
+                Err(failure) => {
+                    partial_reasons.insert(failure.reason);
+                    failed.push(json!({"pod": pod, "error": failure.message, "reason": failure.reason, "attempted": true}));
+                }
+            }
         }
     }
-    matched_pods.sort();
+    // A total deadline may leave selected pods unattempted. Record each as
+    // explicit missing evidence rather than silently counting it as scanned.
+    for pod in names.iter().skip(attempted) {
+        partial_reasons.insert("trace_deadline");
+        failed.push(json!({"pod": pod, "error": "Trace pod zaman bütçesi doldu; istek gönderilmedi", "reason": "trace_deadline", "attempted": false}));
+    }
     Ok((
         json!({
             "namespace": namespace,
-            "pods_scanned": names.len(),
+            "pods_scanned": attempted,
+            "pods_attempted": attempted,
+            "pods_selected": names.len(),
+            "pods_succeeded": succeeded,
+            "pods_unattempted": names.len() - attempted,
             "pods_running": running,
             "truncated": truncated,
+            "complete": partial_reasons.is_empty(),
+            "partial_reasons": partial_reasons,
             "matched_pods": matched_pods,
             "failed_pods": failed,
             "matches": events.len()
@@ -259,17 +423,57 @@ async fn pod_events(
     ))
 }
 
-/// `timestamps=true` ile gelen satırlardan id'yi içerenleri `(zaman, mesaj)` olarak ayırır.
-fn matching_lines(text: &str, id: &str) -> Vec<(String, String)> {
+/// `timestamps=true` ile gelen satırlardan id'yi içerenleri ayırır.
+/// Borrowed slices only; the caller caps serialized events before admitting them.
+fn matching_lines<'a>(text: &'a str, id: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> {
     text.lines()
-        .filter(|line| line.contains(id))
+        .filter(move |line| line.contains(id))
         .map(|line| match line.split_once(' ') {
-            Some((ts, rest)) if ts.len() >= 20 && ts.as_bytes()[4] == b'-' => {
-                (ts.to_string(), rest.to_string())
-            }
-            _ => (String::new(), line.to_string()),
+            Some((ts, rest)) if ts.len() >= 20 && ts.as_bytes()[4] == b'-' => (ts, rest),
+            _ => ("", line),
         })
-        .collect()
+}
+
+fn matching_events(pod: &str, text: &str, id: &str, deadline: Option<Instant>) -> PodScanResult {
+    let timed_out = || deadline.is_some_and(|d| Instant::now() >= d);
+    let timeout = || PodFailure::new("pod_timeout", "Pod log eşleşme süresi sınırı aşıldı");
+    let limit = || {
+        PodFailure::new(
+            "pod_match_limit",
+            "Pod eşleşme/bayt sınırı aşıldı; tail değerini azaltın",
+        )
+    };
+    let mut events = Vec::new();
+    let mut encoded_bytes = 0;
+    for (timestamp, message) in matching_lines(text, id) {
+        if timed_out() {
+            return Err(timeout());
+        }
+        if events.len() >= MAX_MATCHES_PER_POD
+            || timestamp.len().saturating_add(message.len()) > MAX_EVENT_BYTES_PER_POD
+        {
+            return Err(limit());
+        }
+        let event =
+            json!({"timestamp": timestamp, "origin": "pod", "source": pod, "message": message});
+        let size = serde_json::to_vec(&event)
+            .map_err(|_| PodFailure::new("pod_task_failed", "Pod eşleşmesi kodlanamadı"))?
+            .len()
+            + 1;
+        if size > MAX_EVENT_BYTES_PER_POD.saturating_sub(encoded_bytes) {
+            return Err(limit());
+        }
+        encoded_bytes += size;
+        events.push(event);
+    }
+    // Also check a large no-match scan or the final JSON event encoding.
+    if timed_out() {
+        return Err(timeout());
+    }
+    Ok(PodMatches {
+        events,
+        encoded_bytes,
+    })
 }
 
 /// Zaman damgasını milisaniyeye kadar `YYYY-MM-DDTHH:MM:SS.mmmZ` biçimine getirir (sıralama anahtarı).
@@ -278,7 +482,9 @@ fn sort_key(timestamp: &str) -> String {
     if ts.len() < 19 {
         return ts;
     }
-    let (base, rest) = ts.split_at(19);
+    let Some((base, rest)) = ts.get(..19).zip(ts.get(19..)) else {
+        return ts;
+    };
     let fraction: String = rest
         .strip_prefix('.')
         .unwrap_or("")
@@ -311,6 +517,408 @@ fn merge_timeline(mut events: Vec<Value>) -> Vec<Value> {
 mod tests {
     use super::*;
 
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    fn fixture_options() -> TraceOptions {
+        TraceOptions {
+            id: "id-42".into(),
+            namespace: None,
+            pod_filter: None,
+            range_seconds: 600,
+            limit: 50,
+            tail: 2000,
+            skip_pods: false,
+            graylog_environment: None,
+            cluster: None,
+        }
+    }
+    fn fixture_cfg(url: &str) -> ServiceEndpoint {
+        serde_json::from_value(json!({
+            "url": url,
+            "token": "synthetic-token",
+            "default_namespace": "fixture"
+        }))
+        .unwrap()
+    }
+    fn fixture_http() -> RadarHttp {
+        RadarHttp::new(&crate::config::NetworkConfig {
+            accept_invalid_certs: false,
+            timeout_seconds: 5,
+            bypass_proxy: true,
+        })
+        .unwrap()
+    }
+    fn pod_list(names: &[&str]) -> String {
+        json!({"items": names.iter().map(|name| json!({
+            "metadata": {"name": name},
+            "status": {"phase": "Running"}
+        })).collect::<Vec<_>>()})
+        .to_string()
+    }
+
+    /// Concurrent synthetic HTTP fixture, observing connection cancellation
+    /// before releasing the active-request counter.
+    async fn trace_fixture(
+        names: Vec<String>,
+    ) -> (
+        String,
+        Arc<AtomicUsize>,
+        Arc<Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let list = pod_list(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        let (peak_out, calls_out) = (peak.clone(), calls.clone());
+        let server = tokio::spawn(async move {
+            let mut connections = JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let (socket, _) = accepted.unwrap();
+                        let active = active.clone();
+                        let peak = peak.clone();
+                        let calls = calls.clone();
+                        let list = list.clone();
+                        connections.spawn(async move {
+                            let (reader, mut writer) = socket.into_split();
+                            let mut reader = BufReader::new(reader);
+                            let mut request = String::new();
+                            reader.read_line(&mut request).await.unwrap();
+                            let path = request.split_whitespace().nth(1).unwrap().split('?').next().unwrap();
+                            let mut authorized = false;
+                            loop {
+                                let mut line = String::new();
+                                if reader.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                                    break;
+                                }
+                                authorized |= line.trim().eq_ignore_ascii_case("authorization: Bearer synthetic-token");
+                            }
+                            assert!(authorized);
+                            if path.ends_with("/pods") {
+                                let raw = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{list}", list.len());
+                                writer.write_all(raw.as_bytes()).await.unwrap();
+                                return;
+                            }
+                            assert!(path.ends_with("/log"));
+                            let name = path.trim_end_matches("/log").rsplit('/').next().unwrap();
+                            calls.lock().unwrap().push(name.to_owned());
+                            let n = active.fetch_add(1, Ordering::SeqCst)+1;
+                            peak.fetch_max(n, Ordering::SeqCst);
+                            struct Release(Arc<AtomicUsize>);
+                            impl Drop for Release {
+                                fn drop(&mut self) { self.0.fetch_sub(1, Ordering::SeqCst); }
+                            }
+                            let _guard = Release(active);
+                            let delay = if name.ends_with("late") {
+                                Duration::from_secs(3)
+                            } else if name.ends_with("slow") {
+                                Duration::from_millis(100)
+                            } else {
+                                Duration::from_millis(20)
+                            };
+                            let mut byte = [0u8; 1];
+                            tokio::select! {
+                                _ = tokio::time::sleep(delay) => {},
+                                read = reader.read(&mut byte) => { assert!(read.unwrap_or(0)==0); return; }
+                            }
+                            let (status, body, length) = if name.ends_with("forbidden") {
+                                ("403 Forbidden", "private-error-fixture".to_owned(), 999999999)
+                            } else if name.ends_with("oversized") {
+                                ("200 OK", String::new(), 4 * 1024 * 1024 + 1)
+                            } else {
+                                let body = format!("2026-12-15T07:00:01.000Z id-42 {name} matched\nother line\n");
+                                let length = body.len();
+                                ("200 OK", body, length)
+                            };
+                            let raw = format!("HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}");
+                            let _ = writer.write_all(raw.as_bytes()).await;
+                        });
+                    }
+                    Some(joined) = connections.join_next(), if !connections.is_empty() => {
+                        joined.unwrap();
+                    }
+                }
+            }
+        });
+        (url, peak_out, calls_out, server)
+    }
+
+    #[tokio::test]
+    async fn actual_http_trace_caps_concurrency_and_reports_failed_late_and_oversize() {
+        let names = [
+            "pod-05-fast",
+            "pod-03-late",
+            "pod-01-fast",
+            "pod-02-forbidden",
+            "pod-04-oversized",
+            "pod-00-slow",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let (url, peak, calls, server) = trace_fixture(names).await;
+        let started = Instant::now();
+        let (summary, events) = pod_events_with_limits(
+            &fixture_http(),
+            fixture_cfg(&url),
+            "id-42",
+            &fixture_options(),
+            PodScanLimits {
+                scan: Duration::from_secs(5),
+                request: Duration::from_millis(500),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert!(
+            (2..=MAX_CONCURRENT_PODS).contains(&peak.load(Ordering::SeqCst)),
+            "observed peak {}",
+            peak.load(Ordering::SeqCst)
+        );
+        assert_eq!(calls.lock().unwrap().len(), 6);
+        assert_eq!(summary["pods_attempted"], 6);
+        assert_eq!(summary["pods_succeeded"], 3);
+        assert_eq!(summary["complete"], false);
+        assert_eq!(summary["truncated"], false);
+        assert_eq!(
+            summary["matched_pods"],
+            json!(["pod-00-slow", "pod-01-fast", "pod-05-fast"])
+        );
+        assert_eq!(
+            events
+                .iter()
+                .map(|v| v["source"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["pod-00-slow", "pod-01-fast", "pod-05-fast"]
+        );
+        let failed = summary["failed_pods"].as_array().unwrap();
+        assert_eq!(failed.len(), 3);
+        assert_eq!(failed[0]["pod"], "pod-02-forbidden");
+        assert!(failed[0]["error"].as_str().unwrap().contains("403"));
+        assert_eq!(failed[1]["reason"], "pod_timeout");
+        assert_eq!(failed[2]["pod"], "pod-04-oversized");
+        assert_eq!(failed[2]["reason"], "pod_log_limit");
+        assert!(failed[2]["error"]
+            .as_str()
+            .unwrap()
+            .contains("bayt sınırını aştı"));
+        assert!(!summary.to_string().contains("private-error-fixture"));
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn total_deadline_marks_unattempted_pods_explicitly() {
+        let names = (0..6).map(|i| format!("pod-{i}-late")).collect();
+        let (url, _peak, calls, server) = trace_fixture(names).await;
+        let started = Instant::now();
+        let (summary, events) = pod_events_with_limits(
+            &fixture_http(),
+            fixture_cfg(&url),
+            "id-42",
+            &fixture_options(),
+            PodScanLimits {
+                scan: Duration::from_millis(750),
+                request: Duration::from_secs(2),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(summary["pods_selected"], 6);
+        assert_eq!(summary["pods_attempted"], 4);
+        assert_eq!(calls.lock().unwrap().len(), 4);
+        assert_eq!(summary["pods_unattempted"], 2);
+        assert_eq!(summary["pods_succeeded"], 0);
+        assert_eq!(summary["matches"], 0);
+        assert!(!summary["complete"].as_bool().unwrap());
+        let failed = summary["failed_pods"].as_array().unwrap();
+        assert_eq!(failed.len(), 6);
+        assert_eq!(failed[4]["attempted"], false);
+        assert_eq!(failed[4]["reason"], "trace_deadline");
+        assert_eq!(failed[5]["reason"], "trace_deadline");
+        assert!(events.is_empty());
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn max_pods_and_total_match_budget_keep_exact_deterministic_partial_rows() {
+        for (count, body, expected_success, reason) in [
+            (45, "id-42\n".to_owned(), MAX_PODS, "pod_limit"),
+            (
+                6,
+                "id-42\n".repeat(MAX_MATCHES_PER_POD),
+                5,
+                "trace_match_limit",
+            ),
+        ] {
+            let names = (0..count)
+                .rev()
+                .map(|i| format!("pod-{i:02}"))
+                .collect::<Vec<_>>();
+            let list = pod_list(&names.iter().map(String::as_str).collect::<Vec<_>>());
+            let recorded = Arc::new(Mutex::new(Vec::new()));
+            let calls = recorded.clone();
+            let http = RadarHttp::with_mock(Arc::new(move |request| {
+                if request.url().path().ends_with("/pods") {
+                    (200, list.clone())
+                } else {
+                    calls.lock().unwrap().push(request.url().path().to_owned());
+                    (200, body.clone())
+                }
+            }));
+            let (summary, events) = pod_events(
+                &http,
+                fixture_cfg("https://fixture.invalid"),
+                "id-42",
+                &fixture_options(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(summary["pods_selected"], count.min(MAX_PODS));
+            assert_eq!(recorded.lock().unwrap().len(), count.min(MAX_PODS));
+            assert_eq!(summary["pods_succeeded"], expected_success);
+            assert_eq!(summary["complete"], false);
+            assert!(summary["partial_reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r == reason));
+            assert_eq!(events.first().unwrap()["source"], "pod-00");
+            if count == 45 {
+                assert_eq!(summary["truncated"], true);
+                assert_eq!(events.last().unwrap()["source"], "pod-39");
+            } else {
+                assert_eq!(summary["truncated"], false);
+                assert_eq!(events.len(), MAX_POD_MATCHES);
+                assert_eq!(events.last().unwrap()["source"], "pod-04");
+                assert_eq!(summary["failed_pods"][0]["pod"], "pod-05");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_trace_list_refuses_errors_and_marks_incomplete_inventory() {
+        for (code, body) in [
+            (403, "private-list-error".to_owned()),
+            (200, "x".repeat(8 * 1024 * 1024 + 1)),
+        ] {
+            let http = RadarHttp::with_mock(Arc::new(move |req| {
+                assert!(req.url().path().ends_with("/pods"));
+                (code, body.clone())
+            }));
+            let err = pod_events(
+                &http,
+                fixture_cfg("https://fixture.invalid"),
+                "id-42",
+                &fixture_options(),
+            )
+            .await
+            .unwrap_err();
+            if code == 403 {
+                assert!(err.to_string().contains("403"));
+                assert!(!err.to_string().contains("private-list-error"));
+            } else {
+                assert!(err.downcast_ref::<BoundedBodyError>().is_some());
+            }
+        }
+        let http = RadarHttp::with_mock(Arc::new(|req| {
+            if req.url().path().ends_with("/pods") {
+                (
+                    200,
+                    json!({"metadata":{"continue":"opaque-token-fixture"},"items":[
+                        {"metadata":{"name":"pod-ok"},"status":{"phase":"Running"}},
+                        {"metadata":{"name":"pod-ok"},"status":{"phase":"Running"}},
+                        {"metadata":{"name":"bad/no"},"status":{"phase":"Running"}},
+                        {"metadata":{"name":"unknown-phase"}}
+                    ]})
+                    .to_string(),
+                )
+            } else {
+                assert!(req.url().path().ends_with("/pod-ok/log"));
+                (200, "id-42 match".into())
+            }
+        }));
+        let (summary, events) = pod_events(
+            &http,
+            fixture_cfg("https://fixture.invalid"),
+            "id-42",
+            &fixture_options(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(summary["pods_selected"], 1);
+        assert_eq!(summary["pods_succeeded"], 1);
+        assert_eq!(summary["complete"], false);
+        assert_eq!(
+            summary["partial_reasons"],
+            json!([
+                "duplicate_pod_name",
+                "pod_list_entry_invalid",
+                "pod_list_partial"
+            ])
+        );
+        assert_eq!(events.len(), 1);
+        assert!(!summary.to_string().contains("opaque-token-fixture"));
+    }
+
+    #[test]
+    fn per_pod_match_and_serialized_byte_limits_reject_whole_result() {
+        assert!(matches!(
+            matching_events("pod", "no matching line", "id-42", Some(Instant::now())),
+            Err(PodFailure {
+                reason: "pod_timeout",
+                ..
+            })
+        ));
+        let too_many = "id-42\n".repeat(MAX_MATCHES_PER_POD + 1);
+        let result = matching_events("pod", &too_many, "id-42", None);
+        assert!(matches!(
+            result,
+            Err(PodFailure {
+                reason: "pod_match_limit",
+                ..
+            })
+        ));
+        // Even a raw body under the log-byte bound expands when JSON escaped.
+        let too_large = format!("id-42 {}", "\"".repeat(MAX_EVENT_BYTES_PER_POD / 2));
+        let result = matching_events("pod", &too_large, "id-42", None);
+        assert!(matches!(
+            result,
+            Err(PodFailure {
+                reason: "pod_match_limit",
+                ..
+            })
+        ));
+        assert_eq!(
+            matching_events("pod", "id-42 good\n", "id-42", None)
+                .ok()
+                .unwrap()
+                .events
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn malformed_unicode_timestamps_cannot_panic_timeline_merge() {
+        let event =
+            json!({"timestamp":"2026-12-15T07:00:1éZ","source":"fixture","message":"id-42"});
+        assert_eq!(
+            merge_timeline(vec![event.clone(), event.clone()])[0]["repeat"],
+            2
+        );
+    }
+
     #[test]
     fn ids_are_validated_for_graylog_quoting() {
         assert!(validate_id("abc-123").is_ok());
@@ -337,7 +945,7 @@ mod tests {
     #[test]
     fn pod_lines_split_timestamp_and_message() {
         let text = "2026-12-15T07:00:01.123456789Z INFO start\n2026-12-15T07:00:02.000000000Z ERROR id-42 failed\nno-ts id-42";
-        let lines = matching_lines(text, "id-42");
+        let lines: Vec<_> = matching_lines(text, "id-42").collect();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].0, "2026-12-15T07:00:02.000000000Z");
         assert_eq!(lines[0].1, "ERROR id-42 failed");
