@@ -309,26 +309,64 @@ fn main() {
         );
         return;
     }
-    if args.iter().any(|arg| arg == "tempo") {
-        if args.iter().any(|arg| arg == "worklogs") {
-            println!(r#"{{"total_seconds":3600,"worklogs":[{{"issue":{{"key":"DEMO-1"}},"timeSpentSeconds":3600}}]}}"#);
-        } else {
-            assert!(args.iter().any(|arg| arg == "worklog-add"));
-            assert!(args.windows(2).any(|p| p[0] == "--idempotency-key" && p[1].starts_with("[ted:")));
-            fs::write("worklog-add", args.join(" ")).unwrap();
-            let mut out = fs::OpenOptions::new().create(true).append(true).open("worklog-attempts").unwrap();
-            writeln!(out, "{}", args.join(" ")).unwrap();
-            if fs::read_to_string("worklog-429-once").ok().as_deref() == Some(key) {
-                fs::remove_file("worklog-429-once").unwrap();
-                eprintln!("Error: Tempo HTTP 429 Too Many Requests [Retry-After: 1]");
-                process::exit(1);
-            }
-            if fs::read_to_string("worklog-429-long").ok().as_deref() == Some(key) {
-                eprintln!("Error: Tempo HTTP 429 Too Many Requests [Retry-After: 120]");
-                process::exit(1);
-            }
-            println!(r#"{{"tempoWorklogId":1,"issue":{{"key":"{key}"}}}}"#);
+    if args.iter().any(|arg| arg == "worklog-context") {
+        if std::path::Path::new("worklog-context-delay").exists() {
+            fs::write("worklog-context-waiting","").unwrap();
+            thread::sleep(Duration::from_secs(2));
         }
+        let actor = fs::read_to_string("worklog-actor").unwrap_or_else(|_|"fixture".into());
+        println!(r#"{{"profile":"fixture","site":"https://jira.example/rest/api/2","actor":"{}"}}"#,actor.trim());
+        return;
+    }
+    if args.iter().any(|arg| arg == "tempo" || arg == "jira") && args.iter().any(|arg| arg == "worklog-add") {
+        let backend = if args.iter().any(|arg|arg=="tempo") {"tempo"} else {"jira"};
+        let option = |name: &str| args.windows(2).find(|p|p[0]==name).unwrap()[1].as_str();
+        if backend == "tempo" { assert!(option("--idempotency-key").starts_with("[ted:")); }
+        if fs::read_to_string("worklog-no-dispatch").ok().as_deref() == Some(key) {
+            println!(r#"{{"exact_worklog":1,"context":{},"token":"{}","backend":"{backend}","issue":"{key}","outcome":"not_dispatched"}}"#,option("--exact-context"),option("--exact-token"));
+            return;
+        }
+        if let Ok(reason)=fs::read_to_string("worklog-blocked") {
+            println!(r#"{{"exact_worklog":1,"context":{},"token":"{}","backend":"{backend}","issue":"{key}","outcome":"blocked","blocked_reason":"{}"}}"#,option("--exact-context"),option("--exact-token"),reason.trim());
+            return;
+        }
+        if args.iter().any(|a|a=="--exact-observe-only"){
+            assert_eq!(backend,"tempo");
+            let mut file=fs::OpenOptions::new().create(true).append(true).open("worklog-observe-checks").unwrap();
+            writeln!(file,"{}",args.join(" ")).unwrap();
+            if std::path::Path::new("worklog-observed-marker").exists(){
+                println!(r#"{{"exact_worklog":1,"context":{},"token":"{}","backend":"tempo","issue":"{key}","outcome":"observed","receipt_id":"42"}}"#,option("--exact-context"),option("--exact-token"));
+            }else{
+                println!(r#"{{"exact_worklog":1,"context":{},"token":"{}","backend":"tempo","issue":"{key}","outcome":"blocked","blocked_reason":"existing_marker_conflict"}}"#,option("--exact-context"),option("--exact-token"));
+            }
+            return;
+        }
+        fs::write("worklog-add",args.join(" ")).unwrap();
+        let mut out=fs::OpenOptions::new().create(true).append(true).open("worklog-attempts").unwrap();
+        writeln!(out,"{}",args.join(" ")).unwrap();
+        if std::path::Path::new("worklog-lost-reply").exists() || fs::read_to_string("worklog-lost-key").ok().as_deref()==Some(key) {
+            eprintln!("opaque HTTP 429 text is NOT verified transport evidence");
+            process::exit(1);
+        }
+        if std::path::Path::new("worklog-malformed").exists() { println!("{{}}"); return; }
+        if std::path::Path::new("worklog-delay").exists() { thread::sleep(Duration::from_secs(2)); }
+        if std::path::Path::new("worklog-response-gate").exists() {
+            fs::write("worklog-response-ready","").unwrap();
+            for _ in 0..500 {
+                if std::path::Path::new("worklog-response-release").exists(){break}
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let (outcome, extra) = if fs::read_to_string("worklog-429-once").ok().as_deref()==Some(key) {
+            fs::remove_file("worklog-429-once").unwrap(); ("rate_limited",r#","retry_after":"1""#)
+        } else if fs::read_to_string("worklog-429-long").ok().as_deref()==Some(key) {
+            ("rate_limited",r#","retry_after":"120""#)
+        } else { ("confirmed",r#","receipt_id":"1""#) };
+        println!(r#"{{"exact_worklog":1,"context":{},"token":"{}","backend":"{backend}","issue":"{key}","outcome":"{outcome}"{extra}}}"#,option("--exact-context"),option("--exact-token"));
+        return;
+    }
+    if args.iter().any(|arg|arg=="tempo") && args.iter().any(|arg|arg=="worklogs") {
+        println!(r#"{{"total_seconds":3600,"worklogs":[{{"issue":{{"key":"DEMO-1"}},"timeSpentSeconds":3600}}]}}"#);
         return;
     }
     if args.iter().any(|arg| arg == "bb") {

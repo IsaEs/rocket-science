@@ -45,9 +45,9 @@ impl FileLock {
             .with_context(|| format!("Cannot lock {}", path.display()))
     }
 
-    // Only fresh, independently opened descriptors enter this private helper.
+    // Callers must pass fresh, independently opened descriptors.
     // A duplicate of the owner's descriptor cannot become a second guard.
-    fn try_from_file(file: fs::File) -> std::io::Result<Option<Self>> {
+    pub(crate) fn try_from_file(file: fs::File) -> std::io::Result<Option<Self>> {
         match FileExt::try_lock_exclusive(&file) {
             Ok(()) => Ok(Some(Self(file))),
             Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Ok(None),

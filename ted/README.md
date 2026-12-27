@@ -148,11 +148,26 @@ UUID'si yalnız geçerli kayıtlı kimlikten, rol yalnız mevcut analiz/developm
 veya review metadata'sından gelir; repo/branch/dizin kayıtlı bağlamdır, worktree
 doğrulaması veya canlı süreç kanıtı değildir. Checkpoint, sonraki adım, paket,
 Jira alt görev, analiz revizyon onayı ve yerel review sonucu (yayın onayı
-değil) mevcut olduğunda gösterilir. Canlı process, kaynak kullanımı, küresel UUID tekilliği ve
+değil) mevcut olduğunda gösterilir. Canlı durum yalnız TED'in kendi başlattığı native oturumlar için
+doğrulanır (aşağıda); kaynak kullanımı, küresel UUID tekilliği ve
 tanımlanmamış roller bilinmiyor. Workflow kaydı tek başına bir ajan değildir.
 
 Aynı salt okunur sözleşme `ted agent inventory --config ted.toml --issue DEMO-1`
-ve MCP `ted_agent_inventory({issue?,kind?,limit?})` ile kullanılabilir.
+ve MCP `ted_agent_inventory({issue?,kind?,state?,limit?})` ile kullanılabilir.
+`state`: live, recorded, unknown. **Canlı durum kanıtı:** masaüstü terminali
+bir Claude/Copilot süreci başlatınca `<state_dir>/agent-live/<uuid>.json`
+dosyasına sağlayıcı, kayıt, iş, worktree, PID ve işletim sisteminin verdiği süreç
+oluşturma jetonunu yazar. Okuma sırasında işletim sistemi yeniden sorulur;
+yalnız PID **ve** jeton ile sağlayıcı/kayıt/iş/worktree/UUID eşleşirse `live`.
+Süreç çıkmış, TED kapatmış, PID başka sürece geçmiş veya kanıt yoksa
+`recorded`; kanıt okunamıyor, eşleşmiyor, aynı süreç iki oturuma bağlıysa ya da kanıt
+klasörü tam taranamıyorsa (1024 dosya sınırı) `unknown`. Çakışma ve ortak
+worktree tespiti sayfa/filtreden bağımsızdır: gösterilen satırlara değil kanıt
+klasörünün tamamına bakılır. Durum klasörünün kendisi link olamaz (üst dizinler işletim sistemi yoluyla bir kez çözülür ve güvenilir kabul edilir); bağlantılı/okunamayan kanıt klasörü `unknown`, yalnız gerçekten yoksa `recorded`. Süreç kimliği: Linux boot id + başlangıç tick'i,
+macOS çekirdek proc_pidinfo mikro-saniye başlangıcı (harici komut yok), Windows
+oluşturma zamanı + sıfır süreli bekleme; doğrulanamayan her şey `unknown`. Aynı worktree'de birden fazla canlı
+oturum `live_shared_worktree` ile işaretlenir. Süreç başlatma/durdurma, bellek,
+comutan satırı veya çıktı okuma yoktur.
 `kind`: workspace_session, review_task, legacy_run, workflow_context;
 limit varsayılan 100, en fazla 300. Filtre yalnız kaydın gerçek Jira bağını
 kullanır; PR/workflow için Jira anahtarı tahmin edilmez. Her kaynak bağımsız
@@ -287,7 +302,8 @@ cargo run -- daemon --config ted.toml --cwd /path/to/radar-settings
 cargo run -- update --check
 cargo run -- issues --config ted.toml --cwd /path/to/radar-settings
 cargo run -- worklog --config ted.toml --cwd /path/to/radar-settings prepare --date 2026-12-15
-cargo run -- worklog --config ted.toml --cwd /path/to/radar-settings send --date 2026-12-15
+cargo run -- worklog --config ted.toml --cwd /path/to/radar-settings preview --date 2026-12-15
+cargo run -- worklog --config ted.toml --cwd /path/to/radar-settings send --date 2026-12-15 --expected <preview.expected> --yes
 # Automatic PR approval by [[pr_gate.rules]] (needs radar with `bb approve`):
 cargo run -- pr gate --config ted.toml --cwd /path/to/radar-settings --dry-run
 # Live versions (service -> tag/branch), shared with pist via radar `live` (needs radar with `radar live`):

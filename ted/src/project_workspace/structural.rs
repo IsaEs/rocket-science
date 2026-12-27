@@ -18,13 +18,13 @@ const MAX_SYMBOLS: usize = 512;
 const DEADLINE: Duration = Duration::from_millis(850);
 
 #[derive(Clone, Copy)]
-enum Language {
+pub(super) enum Language {
     Java,
     TypeScript,
     Tsx,
 }
 impl Language {
-    fn from_path(path: &str) -> Option<Self> {
+    pub(super) fn from_path(path: &str) -> Option<Self> {
         match path.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
             "java" => Some(Self::Java),
             "ts" => Some(Self::TypeScript),
@@ -32,14 +32,14 @@ impl Language {
             _ => None,
         }
     }
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::Java => "java",
             Self::TypeScript => "typescript",
             Self::Tsx => "tsx",
         }
     }
-    fn grammar(self) -> tree_sitter::Language {
+    pub(super) fn grammar(self) -> tree_sitter::Language {
         match self {
             Self::Java => tree_sitter_java::LANGUAGE.into(),
             Self::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
@@ -142,7 +142,7 @@ fn named_children(node: Node<'_>) -> Vec<Node<'_>> {
     let mut cursor = node.walk();
     node.named_children(&mut cursor).collect()
 }
-fn identifier(node: Node<'_>, bytes: &[u8]) -> Option<String> {
+pub(super) fn identifier(node: Node<'_>, bytes: &[u8]) -> Option<String> {
     let text = node.utf8_text(bytes).ok()?;
     if text.is_empty() || text.len() > 128 {
         return None;

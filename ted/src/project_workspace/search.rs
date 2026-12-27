@@ -107,7 +107,7 @@ fn validate(query: &str, limit: Option<usize>) -> Result<usize> {
     Ok(limit)
 }
 
-enum Loaded {
+pub(super) enum Loaded {
     File(Box<Bytes>),
     NotRegular,
     TooLarge,
@@ -119,7 +119,7 @@ enum Loaded {
 /// the response can say exactly what was skipped. Never reads more than
 /// `budget + 1` bytes; returns the bytes really read (also when it fails),
 /// so callers can charge them against their budget.
-fn load(dir: &Dir, name: &str, budget: u64) -> (Loaded, u64) {
+pub(super) fn load(dir: &Dir, name: &str, budget: u64) -> (Loaded, u64) {
     let Ok((mut file, meta)) = regular(dir, name) else {
         return (Loaded::NotRegular, 0);
     };
@@ -155,34 +155,43 @@ fn load(dir: &Dir, name: &str, budget: u64) -> (Loaded, u64) {
 }
 
 #[derive(Default)]
-struct Skipped {
-    not_allowlisted: usize,
-    ignored_tracked: usize,
-    not_regular: usize,
-    too_large: usize,
-    binary: usize,
-    non_utf8: usize,
-    changed_during_read: usize,
+pub(super) struct Skipped {
+    pub(super) not_allowlisted: usize,
+    pub(super) ignored_tracked: usize,
+    pub(super) not_regular: usize,
+    pub(super) too_large: usize,
+    pub(super) binary: usize,
+    pub(super) non_utf8: usize,
+    pub(super) changed_during_read: usize,
+    /// Symbol search only: files tree-sitter could not parse cleanly.
+    pub(super) parse_error: usize,
+    /// Symbol search: declarations or files that could not be resolved
+    /// (unnameable, over-long scope, too complex); counted, never dropped.
+    pub(super) unresolved: usize,
 }
 
-struct Hit {
-    path: String,
-    revision: String,
-    json: Value,
+pub(super) struct Hit {
+    pub(super) path: String,
+    pub(super) revision: String,
+    pub(super) json: Value,
 }
 
-struct Scan {
-    tree: Tree,
-    hits: Vec<Hit>,
-    partial: Vec<&'static str>,
-    stale: (usize, usize),
-    unverified: (usize, usize),
-    skipped: Skipped,
-    scanned: (usize, u64),
-    revalidated: (usize, u64),
-    inventory_truncated: bool,
+pub(super) struct Scan {
+    pub(super) tree: Tree,
+    pub(super) hits: Vec<Hit>,
+    pub(super) partial: Vec<&'static str>,
+    pub(super) stale: (usize, usize),
+    pub(super) unverified: (usize, usize),
+    pub(super) skipped: Skipped,
+    pub(super) scanned: (usize, u64),
+    pub(super) revalidated: (usize, u64),
+    pub(super) inventory_truncated: bool,
+    /// Extra top-level response fields (symbol search only).
+    pub(super) extra: serde_json::Map<String, Value>,
+    /// Symbol search: `parse_error` is part of `skipped` and `complete`.
+    pub(super) symbols: bool,
 }
-fn note(list: &mut Vec<&'static str>, reason: &'static str) {
+pub(super) fn note(list: &mut Vec<&'static str>, reason: &'static str) {
     if !list.contains(&reason) {
         list.push(reason)
     }
@@ -204,9 +213,18 @@ fn window(line: &str, col: usize) -> String {
     format!("{head}{body}{tail}")
 }
 
+pub(super) struct Inventory {
+    pub(super) files: Vec<String>,
+    /// Tracked files that `.gitignore` also matches: Git's ignore rules win.
+    pub(super) ignored: BTreeSet<String>,
+    /// Paths with uncommitted changes; `None` when not requested or unknown.
+    pub(super) dirty: Option<BTreeSet<String>>,
+}
+
 /// Inventory: one `ls-files` for the Explorer listing, one for tracked files
-/// that `.gitignore` also matches (policy-neutral: Git's own ignore rules win).
-async fn inventory(tree: &Verified) -> Result<(Vec<String>, BTreeSet<String>)> {
+/// that `.gitignore` also matches (policy-neutral: Git's own ignore rules win)
+/// and, when asked, one `status` so hits can say whether their file is dirty.
+async fn inventory(tree: &Verified, with_status: bool) -> Result<Inventory> {
     let ignored = async {
         let out = git(
             &tree.tree.path,
@@ -227,12 +245,28 @@ async fn inventory(tree: &Verified) -> Result<(Vec<String>, BTreeSet<String>)> {
                 .collect::<BTreeSet<_>>(),
         )
     };
-    tokio::try_join!(files(tree, None), ignored)
+    let status = async {
+        Ok::<_, anyhow::Error>(if with_status {
+            // A failed status is "unknown", never "clean".
+            super::changes(tree)
+                .await
+                .ok()
+                .map(|list| list.into_iter().map(|c| c.path).collect::<BTreeSet<_>>())
+        } else {
+            None
+        })
+    };
+    let (files, ignored, dirty) = tokio::try_join!(files(tree, None), ignored, status)?;
+    Ok(Inventory {
+        files,
+        ignored,
+        dirty,
+    })
 }
 
 /// `Some(true)` when directory identity, HEAD and branch are exactly what
 /// `verify` saw; `None` when it could not be checked in time.
-async fn still_current(tree: &Verified, within: Duration) -> Option<bool> {
+pub(super) async fn still_current(tree: &Verified, within: Duration) -> Option<bool> {
     let check = async {
         let now = Dir::open_ambient_dir(&tree.tree.path, ambient_authority()).ok()?;
         if !same_id(&now.dir_metadata().ok()?, &tree.dir.dir_metadata().ok()?) {
@@ -250,6 +284,9 @@ async fn still_current(tree: &Verified, within: Duration) -> Option<bool> {
     tokio::time::timeout(within, check).await.ok().flatten()
 }
 
+pub(super) type Scanner =
+    Box<dyn FnOnce(Tree, Dir, Inventory, &Limits, Instant) -> Result<Scan> + Send>;
+
 pub(super) async fn search_text(
     tree: &Verified,
     query: String,
@@ -257,8 +294,42 @@ pub(super) async fn search_text(
     limits: Limits,
 ) -> Result<Value> {
     let limit = validate(&query, limit)?;
+    run(
+        tree,
+        limit,
+        limits,
+        false,
+        serde_json::Map::new(),
+        Box::new(move |info, dir, inv, limits, started| {
+            scan(
+                info,
+                dir,
+                inv.files,
+                inv.ignored,
+                &query,
+                limit,
+                limits,
+                started,
+            )
+        }),
+    )
+    .await
+}
+
+/// Shared pipeline of every read-only worktree search: bounded inventory,
+/// blocking scan, final identity check, whole-response size cap.
+pub(super) async fn run(
+    tree: &Verified,
+    limit: usize,
+    limits: Limits,
+    symbols: bool,
+    // Response fields for the case that the inventory itself ran out of time:
+    // the schema stays the same, unknown values are explicit `null`s.
+    fallback: serde_json::Map<String, Value>,
+    scanner: Scanner,
+) -> Result<Value> {
     let started = Instant::now();
-    let Ok(listed) = tokio::time::timeout(limits.budget, inventory(tree)).await else {
+    let Ok(listed) = tokio::time::timeout(limits.budget, inventory(tree, symbols)).await else {
         // Inventory (Git) did not finish inside the budget: nothing was searched.
         return fit(
             render(
@@ -272,29 +343,21 @@ pub(super) async fn search_text(
                     scanned: (0, 0),
                     revalidated: (0, 0),
                     inventory_truncated: false,
+                    extra: fallback,
+                    symbols,
                 },
                 limit,
             ),
             limits.max_output,
         );
     };
-    let (inventory, ignored) = listed?;
+    let listed = listed?;
     let dir = tree.dir.try_clone()?;
     let info = tree.tree.clone();
     let scan_limits = limits.clone();
-    let mut scan = tokio::task::spawn_blocking(move || {
-        scan(
-            info,
-            dir,
-            inventory,
-            ignored,
-            &query,
-            limit,
-            &scan_limits,
-            started,
-        )
-    })
-    .await??;
+    let mut scan =
+        tokio::task::spawn_blocking(move || scanner(info, dir, listed, &scan_limits, started))
+            .await??;
     // Final identity check, once (no per-file Git): a commit or branch switch
     // that left the matching files untouched must not look current.
     // The budget is one total: the final check only gets what is left.
@@ -327,7 +390,7 @@ pub(super) async fn search_text(
 
 /// The whole serialized response is capped, not only the hits: drop trailing
 /// hits until it fits, and fail if even the bare envelope does not.
-fn fit(mut value: Value, max: usize) -> Result<Value> {
+pub(super) fn fit(mut value: Value, max: usize) -> Result<Value> {
     loop {
         if serde_json::to_vec(&value)?.len() <= max {
             return Ok(value);
@@ -461,9 +524,35 @@ fn scan(
     if let Some(hook) = &limits.before_revalidate {
         hook();
     }
-    // Revalidate under the same time budget and a byte budget: re-read each
-    // hit's file through the same capability path. A hit that cannot be
-    // verified (changed, unreadable, or out of budget) is never returned.
+    let (stale, unverified, reread_files, reread) =
+        revalidate(&tree, &dir, &mut hits, limits, final_deadline, &mut partial);
+    Ok(Scan {
+        tree,
+        hits,
+        partial,
+        stale,
+        unverified,
+        skipped,
+        scanned: (scanned_files, scanned_bytes),
+        revalidated: (reread_files, reread),
+        inventory_truncated,
+        extra: serde_json::Map::new(),
+        symbols: false,
+    })
+}
+
+/// Revalidate under the same time budget and a byte budget: re-read each
+/// hit's file through the same capability path. A hit that cannot be
+/// verified (changed, unreadable, or out of budget) is never returned.
+/// Returns `(stale, unverified, files re-read, bytes re-read)`.
+pub(super) fn revalidate(
+    tree: &Tree,
+    dir: &Dir,
+    hits: &mut Vec<Hit>,
+    limits: &Limits,
+    final_deadline: Instant,
+    partial: &mut Vec<&'static str>,
+) -> ((usize, usize), (usize, usize), usize, u64) {
     let (mut stale, mut unverified) = ((0usize, 0usize), (0usize, 0usize));
     let mut checked: Vec<(String, Option<bool>)> = Vec::new();
     let (mut reread_files, mut reread) = (0usize, 0u64);
@@ -472,11 +561,11 @@ fn scan(
             Some((_, v)) => *v,
             None => {
                 let v = if Instant::now() >= final_deadline {
-                    note(&mut partial, "time");
+                    note(partial, "time");
                     None
                 } else {
                     let remaining = limits.max_revalidate_bytes.saturating_sub(reread);
-                    let (loaded, used) = match parent(&dir, &hit.path) {
+                    let (loaded, used) = match parent(dir, &hit.path) {
                         Ok((directory, name)) => load(&directory, &name, remaining),
                         Err(_) => (Loaded::NotRegular, 0),
                     };
@@ -484,14 +573,14 @@ fn scan(
                     reread_files += 1;
                     // A verdict reached after the deadline is not trusted.
                     if matches!(loaded, Loaded::OverBudget) {
-                        note(&mut partial, "bytes");
+                        note(partial, "bytes");
                         None
                     } else if Instant::now() >= final_deadline {
-                        note(&mut partial, "time");
+                        note(partial, "time");
                         None
                     } else {
                         Some(
-                            matches!(&loaded, Loaded::File(file) if revision(&tree, file) == hit.revision),
+                            matches!(&loaded, Loaded::File(file) if revision(tree, file) == hit.revision),
                         )
                     }
                 };
@@ -517,19 +606,9 @@ fn scan(
         }
     });
     if stale.1 > 0 {
-        note(&mut partial, "stale");
+        note(partial, "stale");
     }
-    Ok(Scan {
-        tree,
-        hits,
-        partial,
-        stale,
-        unverified,
-        skipped,
-        scanned: (scanned_files, scanned_bytes),
-        revalidated: (reread_files, reread),
-        inventory_truncated,
-    })
+    (stale, unverified, reread_files, reread)
 }
 
 fn render(scan: Scan, limit: usize) -> Value {
@@ -544,8 +623,10 @@ fn render(scan: Scan, limit: usize) -> Value {
             + skipped.binary
             + skipped.non_utf8
             + skipped.changed_during_read
+            + skipped.parse_error
+            + skipped.unresolved
             == 0;
-    json!({
+    let mut value = json!({
         "tree": scan.tree,
         "limit": limit,
         "matches": scan.hits.into_iter().map(|h| h.json).collect::<Vec<_>>(),
@@ -566,11 +647,19 @@ fn render(scan: Scan, limit: usize) -> Value {
         "scanned": {"files": scan.scanned.0, "bytes": scan.scanned.1},
         "revalidated": {"files": scan.revalidated.0, "bytes": scan.revalidated.1},
         "inventory_truncated": scan.inventory_truncated
-    })
+    });
+    if scan.symbols {
+        value["skipped"]["parse_error"] = json!(skipped.parse_error);
+        value["skipped"]["unresolved"] = json!(skipped.unresolved);
+        for (key, extra) in scan.extra {
+            value[key] = extra;
+        }
+    }
+    value
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::project_workspace) mod tests {
     use super::super::{Action, Profiles, candidates, execute, profiles, verify};
     use super::*;
     use crate::work::Store;
@@ -590,14 +679,14 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    struct Fx {
-        tmp: tempfile::TempDir,
-        root: PathBuf,
-        repo: PathBuf,
-        tree: PathBuf,
+    pub(in crate::project_workspace) struct Fx {
+        pub(in crate::project_workspace) tmp: tempfile::TempDir,
+        pub(in crate::project_workspace) root: PathBuf,
+        pub(in crate::project_workspace) repo: PathBuf,
+        pub(in crate::project_workspace) tree: PathBuf,
     }
     impl Fx {
-        fn new(files: &[(&str, &[u8])]) -> Self {
+        pub(in crate::project_workspace) fn new(files: &[(&str, &[u8])]) -> Self {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path().join("workspace");
             let repo = root.join("repos/service");
@@ -633,10 +722,10 @@ mod tests {
                 tree,
             }
         }
-        fn profiles(&self) -> Profiles {
+        pub(in crate::project_workspace) fn profiles(&self) -> Profiles {
             profiles(&Store::new(&self.tmp.path().join("state")), "DEMO-12", &[]).unwrap()
         }
-        async fn tree_id(&self) -> String {
+        pub(in crate::project_workspace) async fn tree_id(&self) -> String {
             let list = execute(
                 &self.tmp.path().join("state"),
                 vec![self.root.clone()],
@@ -672,7 +761,7 @@ mod tests {
                 .unwrap()
         }
         /// Every path under the workspace root, to prove a search writes nothing.
-        fn snapshot(&self) -> Vec<(PathBuf, u64)> {
+        pub(in crate::project_workspace) fn snapshot(&self) -> Vec<(PathBuf, u64)> {
             fn walk(dir: &Path, out: &mut Vec<(PathBuf, u64)>) {
                 for entry in std::fs::read_dir(dir).unwrap() {
                     let entry = entry.unwrap();

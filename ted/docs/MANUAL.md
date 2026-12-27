@@ -203,6 +203,7 @@ Yerel:
   ted project --config ted.toml --key EXAMPLE-12 list
   ted project --config ted.toml --key EXAMPLE-12 read --tree <tree-id> --path src/App.java
   ted project --config ted.toml --key EXAMPLE-12 search-text --tree <tree-id> --query OrderService --limit 20
+  ted project --config ted.toml --key EXAMPLE-12 search-symbols --tree <tree-id> --query OrderService --kind class --limit 20
   ted project --config ted.toml --key EXAMPLE-12 baselines --tree <tree-id>
   ted project --config ted.toml --key EXAMPLE-12 history --tree <tree-id> --baseline <live-key>
   ted project --config ted.toml --key EXAMPLE-12 save --tree <tree-id> --path src/App.java --expected-revision <revision> --content-file approved.txt --approve
@@ -212,10 +213,14 @@ Yerel:
 Yerel Agent Manager (salt okunur):
   ted agent inventory --config ted.toml
   ted agent inventory --config ted.toml --issue EXAMPLE-12 --kind workspace_session --limit 50
-  MCP: ted_agent_inventory(issue?,kind?,limit?)
+  ted agent inventory --config ted.toml --state live
+  MCP: ted_agent_inventory(issue?,kind?,state?,limit?)
+Her satırda liveness.state (live/recorded/unknown) ve reason bulunur; live yalnız TED'in
+başlattığı native sürecin PID + süreç oluşturma jetonu işletim sisteminde şimdi
+doğrulandığında ve sağlayıcı/kayıt/iş/worktree/UUID eşleştiğinde olur.
 Kayıtlı provider/UUID, rol, paket, repo/branch ve cwd, checkpoint, sonraki
-adım, yerel review sonucu ve workflow bağlamı; canlı süreç ve kaynak ölçümü
-bilinmiyor. Kayıtlı dizin worktree doğrulaması değildir; UUID tekilliği
+adım, yerel review sonucu ve workflow bağlamı; kaynak ölçümü
+bilinmiyor; canlı durum yukarıdaki kanıtla satır bazında doğrulanır. Kayıtlı dizin worktree doğrulaması değildir; UUID tekilliği
 küresel doğrulanmaz. Envanterde hiçbir terminal seçimi, başlatma/devam etme
 veya onay işlemi yok. Mevcut Jira/PR native terminal akışı ve legacy
 history korunur. Her kaynak bağımsız 8192 giriş/1024 kayıt/8 MiB/750 satır
@@ -249,7 +254,8 @@ Yerel taslak/simülasyon; kayıt yazmadan önce gerçek girdileri inceleyin:
   ted work --help
 
 Yazma (onay ve doğru ortam kontrolü gerekir):
-  ted worklog --config ted.toml send --date 2026-01-01
+  ted worklog --config ted.toml preview --date 2026-01-01
+  ted worklog --config ted.toml send --date 2026-01-01 --expected <preview.expected> --yes
   ted deploy --config ted.toml run dev PROJ-123 --yes
   ted live --config ted.toml set app v1.2.3
   ted pr gate --config ted.toml
