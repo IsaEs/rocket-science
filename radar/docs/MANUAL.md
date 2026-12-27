@@ -142,6 +142,16 @@ OpenShift / Graylog:
   radar --graylog-environment test graylog search --query "level:3" --range 3600 --limit 50
   radar trace example-id --skip-pods --range 900
 
+Pod loglarında 4 MiB açılmış/UTF-8 metin sınırı vardır; sınır aşılırsa
+başarı yerine hata döner, --tail azaltılabilir. Statik/OAuth log akışı
+aynı sınırı kullanır; cache ve 401/403 yetki sınırı korunur. Trace pod
+için canlı pod listesi cache dışı ve 8 MiB sınırlıdır. Tarama en çok 40 pod,
+4 eşzamanlı istek, 15 sn/pod ve liste dahil
+45 sn toplam bütçe ile çalışır. Pod başına 2.000 eşleşme/1 MiB, toplam
+10.000 eşleşme/6 MiB JSON event bütçesi aşılırsa ilgili pod hatalıdır;
+kısmi sonuçta openshift.complete=false, partial_reasons ve failed_pods
+alanlarını okuyun. Başlanmamış pod attempted=false olarak listelenir.
+
 Diğer:
   radar confluence --help
   radar sonar --help

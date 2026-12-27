@@ -3646,6 +3646,7 @@ fn print_trace_report(report: &Value) {
     println!("  Graylog  : {}", describe(&report["graylog"]));
     let oc = &report["openshift"];
     let mut pods = describe(oc);
+    let oc_partial = oc["status"] == "ok" && oc["complete"] == false;
     if oc["status"] == "ok" {
         pods.push_str(&format!(
             " ({} pod tarandı, namespace {})",
@@ -3662,11 +3663,24 @@ fn print_trace_report(report: &Value) {
         if failed > 0 {
             pods.push_str(&format!("; {failed} pod okunamadı"));
         }
+        if oc_partial {
+            let reasons: Vec<&str> = oc["partial_reasons"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            pods.push_str(&format!("; kısmi kanıt ({})", reasons.join(", ")));
+        }
     }
     println!("  OpenShift: {pods}");
     let timeline = report["timeline"].as_array().cloned().unwrap_or_default();
     if timeline.is_empty() {
-        println!("Eşleşen kayıt yok.");
+        if oc_partial || oc["status"] == "error" || report["graylog"]["status"] == "error" {
+            println!("Tam kaynak kanıtı yok; eşleşme olmadığı doğrulanamadı.");
+        } else {
+            println!("Eşleşen kayıt yok.");
+        }
         return;
     }
     println!();
