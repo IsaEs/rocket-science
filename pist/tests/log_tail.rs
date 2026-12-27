@@ -43,13 +43,19 @@ impl Fixture {
         command
     }
     fn cli(&self, args: &[&str]) -> Output {
+        self.cli_tool("logs", args)
+    }
+    fn cli_tool(&self, tool: &str, args: &[&str]) -> Output {
         self.command()
-            .args(["logs", "DEMO-1"])
+            .args([tool, "DEMO-1"])
             .args(args)
             .output()
             .unwrap()
     }
     fn mcp(&self, args: Value) -> Result<Value, String> {
+        self.mcp_tool("logs", args)
+    }
+    fn mcp_tool(&self, tool: &str, args: Value) -> Result<Value, String> {
         let mut child = self
             .command()
             .arg("mcp")
@@ -60,7 +66,7 @@ impl Fixture {
             .unwrap();
         let mut args = args;
         args["profile"] = json!("DEMO-1");
-        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"logs","arguments":args}});
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool,"arguments":args}});
         writeln!(child.stdin.take().unwrap(), "{request}").unwrap();
         let out = child.wait_with_output().unwrap();
         assert!(
@@ -149,4 +155,95 @@ fn tail_rejects_excessive_request_and_result_without_partial_success() {
         .mcp(json!({"service":"shop","lines":1}))
         .unwrap_err()
         .contains("1 MiB"));
+}
+
+fn report(f: &Fixture, args: &[&str]) -> Value {
+    let out = f.cli_tool("errors", args);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn error_groups_preserve_order_counts_first_trace_warn_and_all() {
+    let f = Fixture::new();
+    f.log("shop", "001-old.log", b"banner\n2026-01-01T00:00:05Z ERROR a : failure 123 password=one\ncom.test.Problem: x\n at com.test.Own.go(Own.java:42)\nCaused by: java.lang.Exception: cause password=one\n at com.test.Own.go(Own.java:42)\n");
+    f.log("shop", "002-new.log", b"2026-01-01T00:00:01Z ERROR a : failure 456 password=two\r\ncom.test.Problem: y\n at com.test.Own.go(Own.java:42)\nCaused by: java.lang.Exception: another\n at com.test.Own.go(Own.java:42)\n2026-01-01T00:00:01Z WARN a : beware\n2026-01-01T00:00:01Z INFO a : unexpected\n at com.test.Own.other(Own.java:7)\n");
+    f.log("other", "001.log", b"banner \xff\n");
+    let latest = report(&f, &["--json"]);
+    assert_eq!(latest["total"], 2);
+    assert_eq!(latest["unrecognized"], json!(["other"]));
+    assert_eq!(latest["errors"][0]["message"], "failure 456 password=***");
+    let all = report(&f, &["--json", "--all", "--warn"]);
+    assert_eq!(all["total"], 3);
+    let first = &all["errors"][0];
+    assert_eq!(first["id"], latest["errors"][0]["id"]);
+    assert_eq!(first["count"], 2);
+    assert_eq!(first["first"], "2026-01-01T00:00:05Z");
+    assert_eq!(first["last"], "2026-01-01T00:00:01Z");
+    assert_eq!(first["message"], "failure 123 password=***");
+    assert_eq!(
+        first["root_cause"],
+        "java.lang.Exception: cause password=***"
+    );
+    assert_eq!(first["location"], "com.test.Own.go(Own.java:42)");
+    assert_eq!(all["errors"][1]["level"], "WARN");
+    assert_eq!(all["errors"][2]["level"], "INFO");
+    let mcp = f
+        .mcp_tool("errors", json!({"all":true, "warn":true}))
+        .unwrap();
+    for field in ["total", "unrecognized", "errors"] {
+        assert_eq!(mcp[field], all[field]);
+    }
+    let id = first["id"].as_str().unwrap();
+    let trace = lines(f.cli_tool("show", &[id]));
+    assert!(trace[0].contains("failure 123 password=***"));
+    assert_eq!(trace.len(), 5);
+    let mcp = f.mcp_tool("show", json!({"id":id})).unwrap();
+    assert_eq!(mcp["stack"], json!(trace));
+    let limited = report(&f, &["--json", "--all", "--warn", "--limit", "1"]);
+    assert_eq!(limited["total"], 3);
+    assert_eq!(limited["errors"], json!([first]));
+}
+
+#[test]
+fn error_report_limits_fail_explicitly_instead_of_partial_output() {
+    for (fixture, expected) in [
+        (vec![b'x'; 1024 * 1024 + 1], "Log satırı"),
+        (b"\n".repeat(32769), "Log olayı"),
+        (
+            (0..10001)
+                .map(|n| format!("2026-01-01T00:00:00Z ERROR a : error{}\n", alphabetic(n)))
+                .collect::<String>()
+                .into_bytes(),
+            "10000 farklı",
+        ),
+    ] {
+        let f = Fixture::new();
+        f.log("shop", "001.log", &fixture);
+        let output = f.cli_tool("errors", &["--json"]);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{:?}",
+            output
+        );
+        assert!(f
+            .mcp_tool("errors", json!({}))
+            .unwrap_err()
+            .contains(expected));
+    }
+}
+
+fn alphabetic(mut n: usize) -> String {
+    let mut text = String::new();
+    for _ in 0..4 {
+        text.push(char::from(b'a' + (n % 26) as u8));
+        n /= 26;
+    }
+    text
 }

@@ -44,7 +44,8 @@ dosyası boyutuyla büyümez. Bir sorgu en fazla 10.000 satır / toplam 4 MiB me
 aşılırsa eksik sonucu başarılı göstermeden hata verir (arama metni en fazla
 4096 bayt). `--service`, `--grep`
 veya `-n` ile daraltın. Bu iyileştirme diskteki ham logun CLI/MCP okuyucusuna
-aittir; canlı UI tamponu ve `pist errors`/`show` gruplama davranışı değişmedi.
+aittir; canlı UI tamponu değişmedi. `pist errors` ve `show` da kayıtlı logu
+ileri yönde akışla tarar; tam kronolojik gruplama için tüm seçilen dosyaları okur.
 
 ## Canlı ve feature
 
@@ -68,6 +69,15 @@ Ayar ve veri klasörü `~/.pist` (Windows'ta `%USERPROFILE%\.pist`); `PIST_HOME`
 ```
 
 ## CLI
+
+`errors` ve `show` (MCP dahil) kayıtlı logları okurken yalnız aktif olayı ve
+farklı hata gruplarını bellekte tutar; `show` seçilen grubun ilk stack trace'ini
+saklar. `--all` ve `--warn` davranışları aynıdır. Güvenlik sınırları: satır
+1 MiB, olay 4 MiB veya 32.768 satır, 10.000 farklı grup, 32 MiB grup içeriği
+ve 4 MiB serileştirilmiş sonuç. Sınır aşılırsa eksik rapor değil açık hata
+döner; `--service`, `--limit` ile daraltın veya `--all` kullanmayın.
+Açılışta görülen dosya boyutu taranır; tarama sırasında eklenen yeni loglar
+sonraki çağrıda görünür. [Ölçüm](benchmarks/README.md).
 
 ```sh
 pist list

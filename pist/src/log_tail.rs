@@ -3,7 +3,7 @@
 use std::io::{self, Read, Seek, SeekFrom};
 
 pub const MAX_LINES: usize = 10_000;
-const MAX_LINE_BYTES: usize = 1024 * 1024;
+pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 const MAX_RESULT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_GREP_BYTES: usize = 4096;
 const BLOCK_BYTES: usize = 64 * 1024;

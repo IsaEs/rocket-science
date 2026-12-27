@@ -71,3 +71,51 @@ proves the near-EOF fixture reads at most one 64 KiB block. Peak RSS remained
 below 8 MiB in all final synthetic cases, versus about 127–131 MiB for the
 previous implementation on 100 MiB. Full scans are disk/workload dependent;
 do not infer the 1 GiB baseline by extrapolation.
+
+## Recorded error grouping (errors/show)
+
+This is a separate full-file workload. Every selected file must be scanned to
+preserve all counts and first-trace identity; no claim of constant-time group
+reporting. The streaming parser keeps one current event, the group index and
+bounded summaries, retaining stack text only for the requested `show` ID.
+File EOF is captured once per file and truncation during scan fails explicitly.
+
+Build the current and exact previous executables with `cargo build --release
+--locked`, preserving the previous binary at a separate path. Run:
+
+```sh
+python3 benchmarks/large_error_groups.py --binary /path/to/current/pist \
+  --baseline /path/to/previous/pist --scratch /path/to/external/scratch \
+  --sizes-mib 100 1024 --repeats 3
+```
+
+The script creates at most one synthetic 512-byte-record log on disk at a time,
+deletes it on completion/failure, and never reads other logs. The sparse case
+has two repeated errors at opposite file ends; the dense case makes every
+record an error of the same group. Each fresh CLI/MCP process verifies exact
+counts, group fields, redaction and identical group hash (including ID) across
+all tested variants for that workload. The previous implementation is only
+measured up to 100 MiB by default, to avoid materializing 1 GiB of log/events.
+The test includes startup and warm-up, with native per-process peak RSS where
+available. No cold-cache or production performance claim; three-sample P95 is
+the observed maximum, not a latency gate.
+
+Observed 2026-12-27/28, Mac arm64, optimized release, external scratch; previous
+exact commit `5bdffa7c307cbed2943b6553ee42000f40738350`. Three fresh measured
+processes after warm-up per case. Other tasks running concurrently.
+
+| Version | Log size | Entry point | Sparse P95 | Dense P95 | Maximum RSS |
+|---|---:|---|---:|---:|---:|
+| baseline | 100 MiB | CLI | 201.44 ms | 319.47 ms | 171.17 MiB |
+| current | 100 MiB | CLI | 144.49 ms | 267.41 ms | 7.11 MiB |
+| baseline | 100 MiB | MCP | 182.28 ms | 316.01 ms | 174.94 MiB |
+| current | 100 MiB | MCP | 159.19 ms | 276.09 ms | 7.20 MiB |
+| current | 1024 MiB | CLI | 1366.56 ms | 2737.71 ms | 7.17 MiB |
+| current | 1024 MiB | MCP | 1400.57 ms | 2884.25 ms | 7.22 MiB |
+
+All 12 workload/entry-point/version combinations verified exact expected fields,
+counts and group hash (including identity); no errors. Group report RSS stayed
+below 8 MiB for these one-group fixtures. Other logs with many large distinct
+groups are subject to explicit group/event/output budgets, not a universal 8 MiB
+claim. Over-limit and first-trace semantics are covered by CLI/MCP integration
+and unit tests. No real logs or services were contacted.
