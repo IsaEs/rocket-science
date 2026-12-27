@@ -1298,10 +1298,15 @@ mod tests {
         .unwrap();
         git(&fx.tree, &["add", "linked/Out.java"]);
         std::fs::remove_dir_all(fx.tree.join("linked")).unwrap();
+        // raw_arg: cmd.exe re-parses its command line, so quote the paths ourselves.
+        use std::os::windows::process::CommandExt;
         let status = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(fx.tree.join("linked"))
-            .arg(&outside)
+            .arg("/C")
+            .raw_arg(format!(
+                "mklink /J \"{}\" \"{}\"",
+                fx.tree.join("linked").display(),
+                outside.display()
+            ))
             .output()
             .unwrap();
         assert!(status.status.success(), "{status:?}");
