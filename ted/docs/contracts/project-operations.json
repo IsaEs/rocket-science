@@ -10,6 +10,7 @@
     {"id":"project.diff","http_action":"diff","cli":"diff","mcp":"ted_project_diff","effect":"read","confirmation":null},
     {"id":"project.search_text","http_action":"search_text","cli":"search-text","mcp":"ted_project_search_text","effect":"read","confirmation":null},
     {"id":"project.search_symbols","http_action":"search_symbols","cli":"search-symbols","mcp":"ted_project_search_symbols","effect":"read","confirmation":null},
+    {"id":"project.impact","http_action":"impact","cli":"impact","mcp":"ted_project_impact","effect":"read","confirmation":null},
     {"id":"project.baselines","http_action":"baselines","cli":"baselines","mcp":"ted_project_baselines","effect":"read","confirmation":null},
     {"id":"project.history","http_action":"history","cli":"history","mcp":"ted_project_history","effect":"read","confirmation":null},
     {"id":"project.history_commit","http_action":"history_commit","cli":"history-commit","mcp":"ted_project_history_commit","effect":"read","confirmation":null},
