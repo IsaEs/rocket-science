@@ -136,6 +136,30 @@ pub enum ProjectCommand {
         #[arg(long)]
         path: String,
     },
+    /// Read-only review summary of the whole live→HEAD change list (changed Java/TypeScript symbols, test candidates).
+    ReviewSummary {
+        #[arg(long)]
+        tree: String,
+        #[arg(long)]
+        baseline: String,
+        #[arg(long)]
+        base_sha: String,
+        #[arg(long)]
+        head_sha: String,
+    },
+    /// Read-only review summary of one exact verified commit against its first parent.
+    ReviewCommitSummary {
+        #[arg(long)]
+        tree: String,
+        #[arg(long)]
+        baseline: String,
+        #[arg(long)]
+        base_sha: String,
+        #[arg(long)]
+        head_sha: String,
+        #[arg(long)]
+        commit: String,
+    },
     /// Save approved replacement text into one exact worktree file; no Git writes.
     Save {
         #[arg(long)]
@@ -243,6 +267,30 @@ impl ProjectCommand {
                 head_sha,
                 commit,
                 path,
+            },
+            Self::ReviewSummary {
+                tree,
+                baseline,
+                base_sha,
+                head_sha,
+            } => Action::ReviewSummary {
+                tree,
+                baseline,
+                base_sha,
+                head_sha,
+            },
+            Self::ReviewCommitSummary {
+                tree,
+                baseline,
+                base_sha,
+                head_sha,
+                commit,
+            } => Action::ReviewCommitSummary {
+                tree,
+                baseline,
+                base_sha,
+                head_sha,
+                commit,
             },
             Self::Save {
                 tree,

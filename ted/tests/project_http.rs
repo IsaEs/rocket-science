@@ -463,6 +463,7 @@ fn project_cli_mcp_history_uses_exact_live_ref_and_never_mutates_worktree() {
     )
     .unwrap();
     std::fs::write(repo.join("src/Gone.java"), "class Gone {}\n").unwrap();
+    std::fs::write(repo.join("src/NewTest.java"), "class NewTest {}\n").unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-qm", "live"]);
     git(&repo, &["tag", "live"]);
@@ -486,6 +487,7 @@ fn project_cli_mcp_history_uses_exact_live_ref_and_never_mutates_worktree() {
     std::fs::write(tree.join("src/New.java"), "class New {}\n").unwrap();
     std::fs::write(tree.join("src/Broken.java"), "class Broken { void f( {\n").unwrap();
     std::fs::write(tree.join("src/New.txt"), "not parser source\n").unwrap();
+    std::fs::write(tree.join("src/ATest.java"), "class ATest { void t() {} }\n").unwrap();
     git(&tree, &["add", "-A"]);
     git(&tree, &["commit", "-qm", "change"]);
     std::fs::write(tree.join("file.txt"), "local\n").unwrap();
@@ -750,6 +752,186 @@ fn project_cli_mcp_history_uses_exact_live_ref_and_never_mutates_worktree() {
         ])
         .unwrap()
     );
+    // Review summary: same evidence over the whole change list, identical
+    // through MCP and CLI, no source text, explicit partial/unsupported rows.
+    let mut review_args = args.clone();
+    review_args.as_object_mut().unwrap().remove("path");
+    let review = parse(call(19, "ted_project_review_summary", review_args.clone()));
+    assert_eq!(review["schema"], "ted.review_summary.v1", "{review}");
+    assert_eq!(review["status"], "partial", "{review}"); // Broken.java is unknown
+    assert_eq!(review["base_sha"], base_sha);
+    assert_eq!(review["head_sha"], head_sha);
+    assert_eq!(review["uncommitted_excluded"], true);
+    assert_eq!(review["totals"]["tests_changed_in_diff"], 1);
+    let file = |path: &str| {
+        review["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["path"] == path)
+            .unwrap_or_else(|| panic!("{path} missing in {review}"))
+            .clone()
+    };
+    let a = file("src/A.java");
+    assert_eq!(a["status"], "compared");
+    assert!(
+        a["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["change"] == "changed" && s["after"]["name"] == "A.pay")
+    );
+    assert_eq!(a["test_candidates"][0]["path"], "src/ATest.java");
+    assert_eq!(a["test_candidates"][0]["evidence"], "changed_in_diff");
+    assert_eq!(file("src/Broken.java")["status"], "unknown");
+    assert_eq!(file("src/New.txt")["status"], "unsupported");
+    assert_eq!(file("src/Gone.java")["git_status"], "deleted");
+    assert_eq!(file("src/Gone.java")["test_candidates"], json!([]));
+    let new = file("src/New.java");
+    assert_eq!(new["test_candidates"][0]["path"], "src/NewTest.java");
+    assert_eq!(
+        new["test_candidates"][0]["evidence"],
+        "exists_at_to_revision"
+    );
+    assert_eq!(new["test_candidates"][0]["revision"], review["to_sha"]);
+    assert!(
+        review["partial_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == "incomplete_files")
+    );
+    assert!(!review.to_string().contains("uncommittedFixture"));
+    assert!(!review.to_string().contains("return 2"));
+    assert_eq!(
+        review,
+        cli_history(&[
+            "review-summary",
+            "--tree",
+            id,
+            "--baseline",
+            "service",
+            "--base-sha",
+            base_sha,
+            "--head-sha",
+            head_sha,
+        ])
+        .unwrap()
+    );
+    let mut commit_review = review_args.clone();
+    commit_review["commit"] = json!(head_sha);
+    let by_commit = parse(call(20, "ted_project_review_commit_summary", commit_review));
+    assert_eq!(by_commit["commit"], head_sha);
+    assert_eq!(by_commit["files"], review["files"]);
+    let review_http = review_args.clone();
+    // A failing candidate lookup is not absence: explicit partial evidence.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let wrapper = tmp.path().join("gitwrap");
+        std::fs::create_dir_all(&wrapper).unwrap();
+        let orig = std::env::var("PATH").unwrap();
+        let script = format!(
+            "#!/bin/sh\nfor a in \"$@\"; do last=\"$a\"; done\ncase \"$*\" in *ls-tree*) [ \"$last\" = \"src/NewTest.java\" ] && exit 2;; esac\nPATH='{orig}' exec git \"$@\"\n"
+        );
+        let bin = wrapper.join("git");
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_ted"))
+            .args(["project", "--config"])
+            .arg(&cfg)
+            .arg("--cwd")
+            .arg(tmp.path())
+            .args(["--key", "DEMO-12", "review-summary", "--tree", id])
+            .args([
+                "--baseline",
+                "service",
+                "--base-sha",
+                base_sha,
+                "--head-sha",
+                head_sha,
+            ])
+            .env("LIVE_VERSIONS_FILE", &live)
+            .env("PATH", format!("{}:{orig}", wrapper.display()))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let degraded: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let new = degraded["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["path"] == "src/New.java")
+            .unwrap();
+        assert_eq!(new["test_candidates"], json!([]), "{degraded}");
+        assert_eq!(new["test_lookup"], "incomplete");
+        assert!(
+            degraded["partial_reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r == "lookup_failed")
+        );
+
+        // Slow Git: one hard monotonic budget, never a false "complete".
+        let slow = wrapper.join("slow");
+        std::fs::create_dir_all(&slow).unwrap();
+        let script = format!(
+            "#!/bin/sh\nfor a in \"$@\"; do last=\"$a\"; done\ncase \"$*\" in *ls-tree*) case \"$last\" in src/*Test*.java|src/*IT.java) sleep 4;; esac;; esac\nPATH='{orig}' exec git \"$@\"\n"
+        );
+        let bin = slow.join("git");
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = std::time::Instant::now();
+        let out = Command::new(env!("CARGO_BIN_EXE_ted"))
+            .args(["project", "--config"])
+            .arg(&cfg)
+            .arg("--cwd")
+            .arg(tmp.path())
+            .args(["--key", "DEMO-12", "review-summary", "--tree", id])
+            .args([
+                "--baseline",
+                "service",
+                "--base-sha",
+                base_sha,
+                "--head-sha",
+                head_sha,
+            ])
+            .env("LIVE_VERSIONS_FILE", &live)
+            .env("PATH", format!("{}:{orig}", slow.display()))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "{:?}",
+            started.elapsed()
+        );
+        let slow_result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(slow_result["status"], "partial");
+        assert!(
+            slow_result["partial_reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r == "time_limit"),
+            "{slow_result}"
+        );
+    }
+    let mut stale_review = review_args;
+    stale_review["head_sha"] = json!("0".repeat(40));
+    assert_eq!(
+        call(21, "ted_project_review_summary", stale_review)["isError"],
+        true
+    );
     assert_eq!(
         parse(call(11, "ted_project_structural_diff", args.clone()))["status"],
         "unsupported"
@@ -812,6 +994,21 @@ fn project_cli_mcp_history_uses_exact_live_ref_and_never_mutates_worktree() {
         .enable_all()
         .build()
         .unwrap();
+    for (action, extra, expected) in [
+        ("review_summary", None, &review),
+        ("review_commit_summary", Some(head_sha), &by_commit),
+    ] {
+        let mut request = review_http.clone();
+        request["action"] = json!(action);
+        if let Some(commit) = extra {
+            request["commit"] = json!(commit);
+        }
+        let response = rt.block_on(http(port, token, &origin, "/api/project", Some(request)));
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+        let actual: Value =
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(expected, &actual, "{action} HTTP parity");
+    }
     let response = rt.block_on(http(port, token, &origin, "/api/project", Some(body)));
     assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
     let actual: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();

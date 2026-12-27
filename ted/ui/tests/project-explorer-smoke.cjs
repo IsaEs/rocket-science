@@ -12,7 +12,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   const issue={key,summary:"Fixture story",status:"Open",status_category:"new",issue_type:"Story",priority:"",updated:"",children:[]};
   let text="package demo.booking;\r\n\r\npublic class Demo {\r\n  int value = 1;\r\n\r\n  public boolean validate(String reference) {\r\n    if (reference == null || reference.isBlank()) {\r\n      return false;\r\n    }\r\n    return reference.length() >= 6;\r\n  }\r\n\r\n  public String format(String reference) {\r\n    return reference.trim().toUpperCase();\r\n  }\r\n}\r\n",rev="1".repeat(64),conflict=false,skipTrees=false;
   const filePath="src/Demo.java",searchCalls=[],symbolCalls=[];let readDelay=0;
-  const baseSha="0".repeat(40),commitSha=repo.head;
+  const baseSha="0".repeat(40),commitSha=repo.head;let delayDiff=false;
   const baselines=[{key:"booking",reference:"refs/tags/live-1"},{key:"booking-test",reference:"refs/tags/test-1"}];
   const committed=[{path:"src/Committed.java",status:"A",old_path:null}];
   const read=()=>({path:filePath,text,revision:rev,size:text.length,line_ending:"crlf",editable:true,branch:repo.branch,head:repo.head});
@@ -40,7 +40,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
     if(req.action==="baselines")return send({baselines:req.tree===tree?baselines:[]});
     if(req.action==="history"){
       assert.ok(baselines.some(b=>b.key===req.baseline));
-      return send({baseline:baselines.find(b=>b.key===req.baseline),base_sha:baseSha,head_sha:repo.head,changes:committed,commits:[{sha:commitSha,author:"Fixture",date:"2026-12-25T12:00:00Z",subject:"Committed change"}],truncated:false,ancestor:true});
+      return send({baseline:baselines.find(b=>b.key===req.baseline),base_sha:req.baseline==="booking"?"2".repeat(40):baseSha,head_sha:repo.head,changes:committed,commits:[{sha:commitSha,author:"Fixture",date:"2026-12-25T12:00:00Z",subject:"Committed change"}],truncated:false,ancestor:true});
     }
     if(["structural_diff","structural_commit_diff"].includes(req.action)){
       assert.equal(req.baseline,"booking-test");assert.equal(req.base_sha,baseSha);assert.equal(req.head_sha,repo.head);assert.equal(req.path,committed[0].path);
@@ -49,7 +49,19 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
       const evidence={tree:req.tree,path:req.path,base_sha:baseSha,head_sha:repo.head,from_sha:baseSha,to_sha:commitSha,uncommitted_excluded:true,source_presence:{before:false,after:true},language:"java"};
       return send(req.action==="structural_commit_diff"?{...evidence,status:"unknown",reason:"parse_error",side:"after",line:4,changes:[]}:{...evidence,status:"compared",changes:[{kind:"added",before:null,after:{...at,revision:commitSha}}],unclassified_syntax_changes:true});
     }
+    if(["review_summary","review_commit_summary"].includes(req.action)){
+      const expectedBase=req.baseline==="booking"?"2".repeat(40):baseSha;
+      assert.ok(baselines.some(b=>b.key===req.baseline));assert.equal(req.base_sha,expectedBase);assert.equal(req.head_sha,repo.head);
+      if(req.action==="review_commit_summary")assert.equal(req.commit,commitSha);else assert.equal(req.commit,undefined);
+      assert.equal(req.path,undefined);
+      const loc={name:"Fixture.pay",kind:"method_declaration",line:3,end_line:5};
+      return send({schema:"ted.review_summary.v1",status:"partial",partial_reasons:["incomplete_files"],tree:req.tree,base_sha:expectedBase,head_sha:repo.head,from_sha:expectedBase,to_sha:req.commit??repo.head,commit:req.commit??null,uncommitted_excluded:true,
+        totals:{files:2,listed_files:2,analyzed_files:2,tests_changed_in_diff:0,symbols:{added:1,removed:0,changed:0,reordered:0}},
+        files:[{path:committed[0].path,git_status:"added",language:"java",is_test:false,status:"compared",symbols:[{change:"added",before:null,after:loc}],hints:["no_conventional_test_changed_in_diff"],test_candidates:[{path:"src/CommittedTest.java",basis:"name_convention",rule:"java_same_dir_suffix",evidence:"exists_at_to_revision",revision:req.commit??repo.head}]},
+          {path:"src/Broken.java",git_status:"modified",language:"java",is_test:false,status:"unknown",reason:"parse_error",symbols:[],hints:[],test_candidates:[]}]});
+    }
     if(["history_diff","history_commit","commit_diff"].includes(req.action)){
+      if(delayDiff&&req.action!=="history_commit")await new Promise(x=>setTimeout(x,1500));
       assert.equal(req.baseline,"booking-test");assert.equal(req.base_sha,baseSha);assert.equal(req.head_sha,repo.head);
       if(req.action!=="history_diff")assert.equal(req.commit,commitSha);
       if(req.action==="history_commit")return send({commit:commitSha,parent:baseSha,changes:committed});
@@ -165,6 +177,54 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   await page.getByText("Önce (00000000): Bu revizyonda dosya yok.",{exact:true}).waitFor();
   await button("Git diff").click();
   assert.ok((await page.locator(".project-diff").innerText()).includes("+committed value"));
+  await page.getByRole("button",{name:"PR inceleme özetini aç",exact:true}).click();
+  await page.getByText(/Kısmi sonuç: bazı dosyalar çözümlenemedi/).waitFor();
+  await page.getByText("Fixture.pay",{exact:true}).waitFor();
+  await page.getByText(/test adayı \(ad eşleşmesi\): src\/CommittedTest.java · bu revizyonda var/).waitFor();
+  await page.getByText(/kapsama veya etki kanıtı değildir/).waitFor();
+  assert.equal(calls.filter(c=>c.action==="review_commit_summary").length,1);
+  // Mode switch: the commit summary must not stay under Canlı fark, and the
+  // next summary there is the live one even though a commit stays selected.
+  await button("Canlı fark (1)").click();
+  assert.equal(await page.getByLabel("İnceleme özeti",{exact:true}).filter({hasText:"Kısmi sonuç"}).count(),0);
+  await page.getByRole("button",{name:"PR inceleme özetini aç",exact:true}).click();
+  await page.getByText(/Kısmi sonuç: bazı dosyalar çözümlenemedi/).waitFor();
+  assert.equal(calls.filter(c=>c.action==="review_summary").length,1);
+  assert.equal(calls.filter(c=>c.action==="review_commit_summary").length,1);
+  await button("Commitler (1)").click();
+  await page.getByRole("button",{name:"PR inceleme özetini aç",exact:true}).click();
+  await page.getByText(/Kısmi sonuç: bazı dosyalar çözümlenemedi/).waitFor();
+  assert.equal(calls.filter(c=>c.action==="review_commit_summary").length,2);
+  await page.getByRole("button",{name:"Git farkını aç: src/Committed.java",exact:true}).click();
+  await page.getByText("Commit 11111111",{exact:true}).waitFor();
+  assert.ok((await page.locator(".project-diff").innerText()).includes("+committed value"));
+  // Baseline change inside one mode: the old summary and its rows must vanish
+  // and the next summary must carry the new baseline and its different SHA.
+  await button("Canlı fark (1)").click();
+  await page.getByRole("button",{name:"PR inceleme özetini aç",exact:true}).click();
+  await page.getByRole("button",{name:"Git farkını aç: src/Committed.java",exact:true}).waitFor();
+  const diffCalls=()=>calls.filter(c=>["history_diff","commit_diff"].includes(c.action)).length;
+  const diffsBefore=diffCalls();
+  // Pending diff opened from the summary, then the baseline changes: the old
+  // summary must not reappear or stay, whenever the old response arrives.
+  delayDiff=true;
+  await page.getByRole("button",{name:"Git farkını aç: src/Committed.java",exact:true}).click();
+  await page.getByLabel("Canlı sürüm seç").selectOption("booking");
+  await page.locator(".project-history-context").filter({hasText:"22222222"}).waitFor();
+  assert.equal(await page.getByText(/Kısmi sonuç: bazı dosyalar/).count(),0);
+  await page.waitForTimeout(1900);delayDiff=false;
+  assert.equal(await page.getByText(/Kısmi sonuç: bazı dosyalar/).count(),0);
+  assert.equal(await page.locator(".project-diff").count(),0,"old diff response is rejected");
+  assert.equal(await page.getByRole("button",{name:"Git farkını aç: src/Committed.java",exact:true}).count(),0);
+  assert.equal(await page.getByText(/Kısmi sonuç: bazı dosyalar/).count(),0);
+  assert.equal(diffCalls(),diffsBefore+1,"only the explicit pre-switch click sent a diff request");
+  await page.getByRole("button",{name:"PR inceleme özetini aç",exact:true}).click();
+  await page.getByText(/Kısmi sonuç: bazı dosyalar çözümlenemedi/).waitFor();
+  const lastReview=calls.filter(c=>c.action==="review_summary").at(-1);
+  assert.equal(lastReview.baseline,"booking");assert.equal(lastReview.base_sha,"2".repeat(40));
+  await page.getByLabel("Canlı sürüm seç").selectOption("booking-test");
+  await page.locator(".project-history-context").filter({hasText:"00000000"}).waitFor();
+  assert.equal(await page.getByText(/Kısmi sonuç: bazı dosyalar/).count(),0);
   assert.equal(calls.filter(c=>c.action==="save").length,2,"history never writes");
   await button("Changes (1)").click();
   await page.getByRole("button",{name:"Farkı aç: "+filePath,exact:true}).waitFor();
