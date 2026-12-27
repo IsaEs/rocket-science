@@ -1099,7 +1099,7 @@ mod tests {
         // The superseded Copilot owner can no longer write a checkpoint.
         assert!(
             store
-                .checkpoint_provider(key, &external, "late", "next", CliProvider::Copilot)
+                .checkpoint_provider(key, external, "late", "next", CliProvider::Copilot)
                 .is_err()
         );
         // Replay of the same approved transaction returns the same target, no second bump.
