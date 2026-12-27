@@ -1762,3 +1762,56 @@ async fn automatic_exact_gate_receipt_blocks_manual_retry_and_lost_auto() {
     );
     assert_eq!(writes(), 2);
 }
+
+#[tokio::test]
+async fn automatic_gate_rechecks_complete_policy_evidence_after_preview() {
+    for (scenario, expected_writes) in [
+        ("unchanged", 1),
+        ("removed", 0),
+        ("replaced", 0),
+        ("edited", 0),
+        ("incomplete", 0),
+        ("wrong_diff_head", 0),
+        ("diff_changed", 0),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let fake = radar(root);
+        let config = root.join("ted.toml");
+        std::fs::write(root.join("pr-policy-comment"), scenario).unwrap();
+        let text = format!(
+            "version=1\n[radar]\nexecutable={}\n[daemon]\nstate_dir='state'\n[workflows]\ndirectory='workflows'\n[prs]\nuser_slug='me'\n[pr_gate]\nenabled=false\n[[pr_gate.rules]]\nid='fixture'\ntarget_pattern='^release/'\ndecision='auto_approve'\ncomment={{author_pattern='^ai-reviewer$',text_pattern='^approve$'}}\nlimits={{max_files=100,max_changed_lines=100}}\n",
+            toml::Value::String(fake.to_string_lossy().into_owned())
+        );
+        std::fs::write(&config, text).unwrap();
+        let out = ted(root)
+            .args(["pr", "gate", "--config"])
+            .arg(&config)
+            .arg("--cwd")
+            .arg(root)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{scenario}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let writes = std::fs::read_to_string(root.join("pr-approve-writes"))
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(
+            writes,
+            expected_writes,
+            "{scenario}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let checked = std::fs::read_to_string(root.join("pr-approve-checks")).unwrap_or_default();
+        if scenario != "incomplete" {
+            assert!(
+                checked.contains("automatic true"),
+                "{scenario} did not reach preflight"
+            );
+        }
+    }
+}

@@ -198,3 +198,10 @@ fresh PR read precedes the nonconditional participant PUT. `dispatched`
 and `revision_verified` distinguish a verified write receipt and available
 lastReviewedCommit evidence from observation. Ordinary Radar callers
 without exact mode retain their existing contract.
+
+Exact modda build sonuçları bütün sayfaları doğrulanmadan otomatik
+onay gönderilmez (en fazla 20 sayfa / 2.000 kayıt; eksik sayfa veya
+bilinmeyen durum fail-closed). TED koşullu otomatik review için
+`radar --json --fresh bb pr-comments --project P --repo svc --pr 42 --complete`
+tam ve güncel faaliyet kanıtı döndürür; eksik sayfalarda hata verir.
+Eski `pr-comments`/normal Radar approve çağrılarının davranışı değişmez.

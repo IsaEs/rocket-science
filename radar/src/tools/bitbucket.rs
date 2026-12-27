@@ -701,6 +701,110 @@ impl<'a> BitbucketClient<'a> {
         Ok(name.to_string())
     }
 
+    /// New exact gate paths require complete fresh evidence; legacy list
+    /// callers retain their existing capped/partial behavior.
+    async fn exact_pages(
+        &self,
+        live: &RadarHttp,
+        endpoint: &str,
+        service: &str,
+        identity: impl Fn(&Value) -> Result<String>,
+    ) -> Result<Vec<Value>> {
+        const MAX_PAGES: usize = 20;
+        const PAGE_SIZE: u64 = 100;
+        const MAX_ITEMS: usize = 2_000;
+        let mut values = Vec::new();
+        let mut keys = std::collections::HashSet::new();
+        let mut start = 0_u64;
+        for _ in 0..MAX_PAGES {
+            let page = live
+                .send_json(
+                    live.get(endpoint)
+                        .bearer_auth(&*self.token)
+                        .query(&[("start", start), ("limit", PAGE_SIZE)]),
+                    service,
+                )
+                .await?;
+            anyhow::ensure!(
+                page["_radar_cache"]["status"] != "stale",
+                "{service} page is stale"
+            );
+            let rows = page["values"]
+                .as_array()
+                .context("Exact page missing values")?;
+            let limit = page["limit"]
+                .as_u64()
+                .filter(|n| *n > 0 && *n <= PAGE_SIZE)
+                .context("Exact page limit missing or invalid")?;
+            anyhow::ensure!(
+                page["start"].as_u64() == Some(start)
+                    && page["size"].as_u64() == Some(rows.len() as u64)
+                    && rows.len() as u64 <= limit,
+                "{service} page metadata mismatched"
+            );
+            anyhow::ensure!(
+                values.len() + rows.len() <= MAX_ITEMS,
+                "{service} item limit exceeded"
+            );
+            for row in rows {
+                anyhow::ensure!(
+                    keys.insert(identity(row)?),
+                    "Duplicate {service} row across pages"
+                );
+                values.push(row.clone());
+            }
+            match page["isLastPage"].as_bool() {
+                Some(true) => return Ok(values),
+                Some(false) => {
+                    anyhow::ensure!(!rows.is_empty(), "Empty non-final {service} page");
+                    start = page["nextPageStart"]
+                        .as_u64()
+                        .filter(|n| *n > start)
+                        .context("Exact pagination cursor did not advance")?;
+                }
+                None => anyhow::bail!("{service} pagination metadata missing"),
+            }
+        }
+        anyhow::bail!("{service} page limit reached without complete evidence")
+    }
+
+    async fn exact_approval_builds(&self, live: &RadarHttp, endpoint: &str) -> Result<Value> {
+        let values = self
+            .exact_pages(live, endpoint, "Bitbucket Build Status", |row| {
+                let key = row["key"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .context("Build status key missing")?;
+                anyhow::ensure!(
+                    matches!(
+                        row["state"].as_str(),
+                        Some("SUCCESSFUL" | "FAILED" | "INPROGRESS")
+                    ),
+                    "Unknown build status; complete approval evidence unavailable"
+                );
+                Ok(key.to_owned())
+            })
+            .await?;
+        Ok(json!({"values":values,"exact_complete":true}))
+    }
+
+    pub async fn complete_pr_comments(
+        &self,
+        project: &str,
+        repo: &str,
+        pr_id: u64,
+    ) -> Result<Value> {
+        let live = self.http.fresh_copy();
+        let endpoint = format!("{}/activities", self.pr_base(project, repo, pr_id));
+        let values = self
+            .exact_pages(&live, &endpoint, "Bitbucket PR Activities", |row| {
+                let id = row["id"].as_u64().context("Activity ID missing")?;
+                Ok(id.to_string())
+            })
+            .await?;
+        Ok(json!({"activities":values,"exact_complete":true}))
+    }
+
     /// PR'ı onaylamadan önce durum, yazar, conflict ve build kontrollerini yapar.
     /// Kontrol başarısızsa onay gönderilmez (`force` ile atlanabilir).
     pub async fn approve_pr(&self, input: &ApprovePullRequest<'_>) -> Result<Value> {
@@ -745,12 +849,16 @@ impl<'a> BitbucketClient<'a> {
                     self.root_url,
                     path_segment(commit.trim())
                 );
-                live.send_json(
-                    self.http.get(&endpoint).bearer_auth(&*self.token),
-                    "Bitbucket Build Status",
-                )
-                .await
-                .unwrap_or_else(|err| json!({ "_error": err.to_string() }))
+                let result = if input.exact.is_some() {
+                    self.exact_approval_builds(&live, &endpoint).await
+                } else {
+                    live.send_json(
+                        self.http.get(&endpoint).bearer_auth(&*self.token),
+                        "Bitbucket Build Status",
+                    )
+                    .await
+                };
+                result.unwrap_or_else(|err| json!({ "_error": err.to_string() }))
             }
             _ => Value::Null,
         };
@@ -761,6 +869,7 @@ impl<'a> BitbucketClient<'a> {
             let automatic_checks = validation["ok"] == true
                 && merge["conflicted"] == false
                 && merge["_radar_cache"]["status"] != "stale"
+                && builds["exact_complete"] == true
                 && builds["values"].is_array()
                 && builds["_radar_cache"]["status"] != "stale"
                 && builds["values"]

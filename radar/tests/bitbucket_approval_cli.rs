@@ -53,9 +53,56 @@ async fn check(mode: &str, scenario: &str, dry: bool) -> (Option<Value>, usize) 
                 }
             } else if path.ends_with("/merge") {
                 json!({"conflicted":scenario=="conflict"}).to_string()
+            } else if path.contains("/activities") {
+                let url = reqwest::Url::parse(&format!("http://fixture{path}")).unwrap();
+                let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
+                let start = query
+                    .get("start")
+                    .map(|n| n.parse::<u64>().unwrap())
+                    .unwrap_or_default();
+                let mut page = json!({"start":start,"size":1,"limit":100,"isLastPage":start!=0,
+                    "values":[{"id":if start==0 {1}else{2},"action":"COMMENTED"}]});
+                if start == 0 {
+                    page["nextPageStart"] = json!(9);
+                }
+                if scenario == "activities_incomplete" {
+                    page.as_object_mut().unwrap().remove("isLastPage");
+                }
+                page.to_string()
             } else if path.contains("/build-status/") {
-                json!({"values":[{"state":if scenario=="build"{"FAILED"}else{"SUCCESSFUL"}}]})
-                    .to_string()
+                let url = reqwest::Url::parse(&format!("http://fixture{path}")).unwrap();
+                let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
+                let start = query
+                    .get("start")
+                    .map(|n| n.parse::<u64>().unwrap())
+                    .unwrap_or_default();
+                let mut page = json!({"values":[{"key":format!("build-{start}"),"state":if scenario=="build" || scenario=="page2_failed" && start==7 {"FAILED"}else if scenario=="unknown_state"{"UNKNOWN"}else{"SUCCESSFUL"}}],
+                    "start":start,"size":1,"limit":100,"isLastPage":true});
+                match scenario.as_str() {
+                    "page2_failed" | "page2_pass" | "duplicate" if start == 0 => {
+                        page["isLastPage"] = json!(false);
+                        page["nextPageStart"] = json!(7);
+                    }
+                    "duplicate" => page["values"][0]["key"] = json!("build-0"),
+                    "missing_paging" => {
+                        page.as_object_mut().unwrap().remove("isLastPage");
+                    }
+                    "missing_start" => {
+                        page.as_object_mut().unwrap().remove("start");
+                    }
+                    "malformed_size" => page["size"] = json!(2),
+                    "stale_page" => page["_radar_cache"] = json!({"status":"stale"}),
+                    "nonadvancing" => {
+                        page["isLastPage"] = json!(false);
+                        page["nextPageStart"] = json!(start);
+                    }
+                    "never_last" => {
+                        page["isLastPage"] = json!(false);
+                        page["nextPageStart"] = json!(start + 1);
+                    }
+                    _ => {}
+                }
+                page.to_string()
             } else if method == "PUT" {
                 assert!(path.ends_with("/participants/me"));
                 let len = headers
@@ -96,11 +143,22 @@ async fn check(mode: &str, scenario: &str, dry: bool) -> (Option<Value>, usize) 
             let mut cmd = Command::new(env!("CARGO_BIN_EXE_radar"));
             cmd.current_dir(fixture.path())
                 .env("RADAR_SETTINGS_PATH", settings)
-                .args([
-                    "--json",
-                    "--fresh",
-                    "--no-daemon",
-                    "bb",
+                .args(["--json", "--fresh", "--no-daemon", "bb"]);
+            if mode == "activities" || mode == "legacy_activities" {
+                cmd.args([
+                    "pr-comments",
+                    "--project",
+                    "CORE",
+                    "--repo",
+                    "svc",
+                    "--pr",
+                    "42",
+                ]);
+                if mode == "activities" {
+                    cmd.arg("--complete");
+                }
+            } else {
+                cmd.args([
                     "approve",
                     "--project",
                     "CORE",
@@ -121,6 +179,7 @@ async fn check(mode: &str, scenario: &str, dry: bool) -> (Option<Value>, usize) 
                     "--expected-to",
                     "main",
                 ]);
+            }
             if dry {
                 cmd.arg("--dry-run");
             }
@@ -172,4 +231,67 @@ async fn exact_approval_validates_actor_refs_live_and_never_retries_lost_write()
         assert_eq!(n, 1);
         assert!(report.is_none(), "{scenario}");
     }
+}
+
+#[tokio::test]
+async fn exact_approval_reads_complete_build_pages_or_denies_automatic() {
+    for scenario in [
+        "page2_failed",
+        "missing_paging",
+        "missing_start",
+        "malformed_size",
+        "unknown_state",
+        "duplicate",
+        "stale_page",
+        "nonadvancing",
+        "never_last",
+    ] {
+        let (report, n) = check("automatic", scenario, false).await;
+        let report = report.unwrap_or_else(|| panic!("missing exact report for {scenario}"));
+        assert_eq!(n, 0, "{scenario}");
+        assert_eq!(report["eligible"], false, "{scenario}");
+        assert_eq!(report["dispatched"], false, "{scenario}");
+        assert!(
+            report["validation"]["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["name"] == "builds" && c["status"] == "fail"),
+            "{scenario}"
+        );
+    }
+    let (r, n) = check("automatic", "page2_pass", false).await;
+    assert_eq!(n, 1);
+    assert_eq!(r.unwrap()["dispatched"], true);
+    // Manual does not hide the incomplete check nor impose the automatic
+    // build gate on human review.
+    let (r, n) = check("manual", "missing_paging", true).await;
+    let r = r.unwrap();
+    assert_eq!(n, 0);
+    assert_eq!(r["eligible"], true);
+    assert!(r["validation"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["name"] == "builds" && c["status"] == "fail"));
+    let (r, n) = check("manual", "page2_failed", false).await;
+    assert_eq!(n, 1);
+    assert_eq!(r.unwrap()["dispatched"], true);
+}
+
+#[tokio::test]
+async fn exact_activity_paging_is_complete_and_legacy_mode_unchanged() {
+    let (r, n) = check("activities", "activities_pass", false).await;
+    assert_eq!(n, 0);
+    let r = r.unwrap();
+    assert_eq!(r["exact_complete"], true);
+    assert_eq!(r["activities"].as_array().unwrap().len(), 2);
+    let (r, n) = check("activities", "activities_incomplete", false).await;
+    assert_eq!(n, 0);
+    assert!(r.is_none());
+    let (r, n) = check("legacy_activities", "activities_incomplete", false).await;
+    assert_eq!(n, 0);
+    let r = r.unwrap();
+    assert!(r.get("exact_complete").is_none());
+    assert_eq!(r["activities"].as_array().unwrap().len(), 1);
 }

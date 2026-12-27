@@ -48,3 +48,20 @@ commit'ini birlikte kaydeder. Hedef commit, uzak PUT için atomik garanti
 değil, preflight kanıtıdır. Yeni ledger yalnız bu sürümden sonraki
 gönderimleri kapsar; eski otomatik aynı commit başarı kayıtlarından
 otomatik tekrar yapılmaz.
+
+Otomatik gate için build durumu bütün sayfaları okunmadan onay
+gönderilmez. Radar exact modunda 20 sayfa / 2.000 kayıt sınırı, doğrulanmış
+`start/size/limit/isLastPage/nextPageStart`, tekil build anahtarları ve
+bilinen durumlar gerekir. Hatalı, eksik, tekrarlı, ilerlemeyen veya eski
+sayfa kesin başarısız ön kontrol sayılır. İnsan onayında bu durum bir
+bilgi/uyarıdır, otomatik build kapısını değiştirmez.
+
+Yorum/diff koşulu olan otomatik kurallar yalnız tam ve güncel kanıtla
+çalışır. `radar bb pr-comments --complete` tam sayfalama ister; eksik
+veya belirsiz yorum geçmişi, edit/delete, yanlış revizyon veya kesik/binary
+diff otomatik gönderimi durdurur. Yorum kanıtı kaynak ve bilinen hedef
+rescope sonrasındaki temiz ADDED aktivitelerden gelir. Radar ön kontrolü
+sonrasında aynı PR kimliği, kaynak/hedef ve koşul kanıtı yeniden okunup
+aynı kural/karar kontrol edilir. Kanıt değiştiyse onay gönderilmez.
+Uzak sistemde kontrol ile koşulsuz PUT arasındaki son yarış tamamen
+ortadan kalkmaz; insan onayı yolu değişmez.

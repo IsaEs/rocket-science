@@ -222,8 +222,22 @@ fn main() {
         println!(r#"{{"pull_request":{{"id":42,"state":"OPEN","title":"DEMO-1 add coupon","description":"Adds coupon limit","fromRef":{{"displayId":"feature/DEMO-1-coupon","latestCommit":"{head}"}},"toRef":{{"displayId":"release/r1","latestCommit":"{target}","repository":{{"slug":"coupon-svc","project":{{"key":"DEMO"}}}}}},"reviewers":{reviewers}}},"changes":[{{"type":"MODIFY","path":{{"toString":"src/main/resources/application.yml"}}}}]}}"#);
         return;
     }
+    if args.iter().any(|arg|arg=="pr-comments") && args.windows(2).any(|p|p==["--repo","coupon-svc"]) && args.iter().any(|a|a=="--complete"){
+        let checked=fs::read_to_string("pr-approve-checks").unwrap_or_default().contains("automatic true");
+        let scenario=fs::read_to_string("pr-policy-comment").unwrap_or_default();
+        let text=if checked && scenario.trim()=="replaced" {"needs changes"}else{"approve"};
+        let action=if checked && scenario.trim()=="edited" {"UPDATED"}else{"ADDED"};
+        let activity=if checked && scenario.trim()=="removed"{String::new()}else{format!(r#"{{"id":1,"action":"COMMENTED","commentAction":"{action}","createdDate":2,"comment":{{"id":1,"createdDate":2,"text":"{text}","author":{{"slug":"ai-reviewer"}},"comments":[]}}}}"#)};
+        let complete=scenario.trim()!="incomplete";
+        println!(r#"{{"exact_complete":{complete},"activities":[{activity}]}}"#);
+        return;
+    }
     if args.iter().any(|arg| arg == "diff") && args.windows(2).any(|p| p == ["--repo", "coupon-svc"]) {
-        println!(r#"{{"diffs":[{{"destination":{{"toString":"src/main/resources/application.yml"}},"hunks":[{{"segments":[{{"type":"CONTEXT","lines":[{{"source":1,"destination":1,"line":"coupon:"}}]}},{{"type":"ADDED","lines":[{{"source":1,"destination":2,"line":"  max: 250"}}]}}]}}]}}]}}"#);
+        let checked=fs::read_to_string("pr-approve-checks").unwrap_or_default().contains("automatic true");
+        let scenario=fs::read_to_string("pr-policy-comment").unwrap_or_default();
+        let source=if std::path::Path::new("pr-approve-source-moved").exists()||checked&&scenario.trim()=="wrong_diff_head"{"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}else{"0123456789abcdef0123456789abcdef01234567"};
+        let changed=if checked&&scenario.trim()=="diff_changed"{"251"}else{"250"};
+        println!(r#"{{"toHash":"{source}","truncated":false,"diffs":[{{"destination":{{"toString":"src/main/resources/application.yml"}},"hunks":[{{"segments":[{{"type":"CONTEXT","lines":[{{"source":1,"destination":1,"line":"coupon:"}}]}},{{"type":"ADDED","lines":[{{"source":2,"destination":2,"line":"  max: {changed}"}}]}}]}}]}}]}}"#);
         return;
     }
     if args.iter().any(|arg| arg == "confluence") {

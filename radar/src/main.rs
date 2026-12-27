@@ -985,6 +985,9 @@ enum BitbucketAction {
         repo: String,
         #[arg(long)]
         pr: u64,
+        /// Exact complete fresh activities for TED gate; reject partial paging.
+        #[arg(long)]
+        complete: bool,
     },
     /// Pull request oluşturur
     CreatePr {
@@ -2819,8 +2822,17 @@ async fn execute_cli(
                     let data = bb.view_pr(&project, &repo, pr).await?;
                     print_json(&data)?;
                 }
-                BitbucketAction::PrComments { project, repo, pr } => {
-                    let data = bb.pr_comments(&project, &repo, pr).await?;
+                BitbucketAction::PrComments {
+                    project,
+                    repo,
+                    pr,
+                    complete,
+                } => {
+                    let data = if complete {
+                        bb.complete_pr_comments(&project, &repo, pr).await?
+                    } else {
+                        bb.pr_comments(&project, &repo, pr).await?
+                    };
                     print_json(&data)?;
                 }
                 BitbucketAction::CreatePr {

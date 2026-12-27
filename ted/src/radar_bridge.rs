@@ -35,6 +35,12 @@ pub enum ReadRequest<'a> {
         repo: &'a str,
         pr: u64,
     },
+    /// Fresh fully paged activities, only for the exact automatic gate.
+    BitbucketCompleteActivities {
+        project: &'a str,
+        repo: &'a str,
+        pr: u64,
+    },
     BitbucketBuilds {
         commit: &'a str,
     },
@@ -837,17 +843,20 @@ impl ReadRequest<'_> {
             }
             Self::BitbucketDiff { project, repo, pr }
             | Self::BitbucketPr { project, repo, pr }
-            | Self::BitbucketActivities { project, repo, pr } => {
+            | Self::BitbucketActivities { project, repo, pr }
+            | Self::BitbucketCompleteActivities { project, repo, pr } => {
                 if !valid_identifier(project) || !valid_identifier(repo) || *pr == 0 {
                     bail!("Invalid Bitbucket project, repository, or PR number");
                 }
                 let operation = match self {
                     Self::BitbucketDiff { .. } => "diff",
                     Self::BitbucketPr { .. } => "view-pr",
-                    Self::BitbucketActivities { .. } => "pr-comments",
+                    Self::BitbucketActivities { .. } | Self::BitbucketCompleteActivities { .. } => {
+                        "pr-comments"
+                    }
                     _ => unreachable!(),
                 };
-                Ok(vec![
+                let mut args = vec![
                     "bb".into(),
                     operation.into(),
                     "--project".into(),
@@ -856,7 +865,11 @@ impl ReadRequest<'_> {
                     (*repo).into(),
                     "--pr".into(),
                     pr.to_string(),
-                ])
+                ];
+                if matches!(self, Self::BitbucketCompleteActivities { .. }) {
+                    args.push("--complete".into());
+                }
+                Ok(args)
             }
         }
     }
@@ -887,6 +900,11 @@ impl ReadRequest<'_> {
             Self::BitbucketPr { pr, .. } => {
                 if data["pull_request"]["id"].as_u64() != Some(*pr) || !data["changes"].is_array() {
                     bail!("Radar returned an invalid or mismatched Bitbucket PR");
+                }
+            }
+            Self::BitbucketCompleteActivities { .. } => {
+                if data["exact_complete"] != true || !data["activities"].is_array() {
+                    bail!("Radar returned incomplete exact Bitbucket activities");
                 }
             }
             Self::BitbucketActivities { .. } => {
