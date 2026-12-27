@@ -978,3 +978,93 @@ fn ownership_never_promotes_duplicate_tampered_or_capped_evidence() {
         kill(child);
     }
 }
+
+fn git_init(dir: &Path) {
+    for args in [
+        vec!["init", "-q"],
+        vec![
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+}
+
+#[test]
+fn handoff_refuses_a_verified_live_source_and_binds_approval_to_the_snapshot() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let w1 = tree(root, "w1");
+    git_init(&w1);
+    let state = root.join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &w1)],
+    );
+    let store = ted::work::Store::new(&state);
+    let mut spec = spec(U_LIVE, "DEMO-1", "s1", &w1);
+    spec.provider = "copilot".into();
+    let child = sleeper();
+    agent_live::register(&state, &spec, child.id()).unwrap();
+
+    let preview = store.handoff_preview("DEMO-1", "s1").unwrap();
+    let hash = preview["snapshot"]["hash"].as_str().unwrap().to_string();
+    assert_eq!(
+        preview["snapshot"]["source"]["ownership"]["handoff_basis"],
+        "live_owner"
+    );
+    let path = state.join("work").join("DEMO-1").join("work.json");
+    let before = std::fs::read(&path).unwrap();
+    // A verified live source is refused, with zero writes.
+    assert!(
+        store
+            .handoff_create("DEMO-1", "s1", "summary", true, &hash)
+            .is_err()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    // After a real exit the evidence changes, so the old approval is stale (zero writes);
+    // a fresh preview binds a new approval that works and bumps the generation once.
+    kill(child);
+    assert!(
+        store
+            .handoff_create("DEMO-1", "s1", "summary", true, &hash)
+            .is_err()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let fresh = store.handoff_preview("DEMO-1", "s1").unwrap();
+    assert_eq!(
+        fresh["snapshot"]["source"]["ownership"]["handoff_basis"],
+        "released_evidence"
+    );
+    let hash = fresh["snapshot"]["hash"].as_str().unwrap().to_string();
+    let (work, id) = store
+        .handoff_create("DEMO-1", "s1", "summary", true, &hash)
+        .unwrap();
+    assert_eq!(work.owner_generation, 1);
+    // Replay of the same approval is the same target; another generation never reuses it.
+    let (again, same) = store
+        .handoff_create("DEMO-1", "s1", "summary", true, &hash)
+        .unwrap();
+    assert_eq!((same, again.owner_generation), (id, 1));
+    // The source record is kept as it was: not ended by the handoff.
+    assert!(work.sessions[0].ended_at.is_none());
+}

@@ -18,6 +18,7 @@ pub mod errlog;
 pub mod file_lock;
 pub mod files;
 pub mod git_diff;
+pub mod handoff_snapshot;
 pub mod issues;
 pub mod jenkins;
 pub mod mcp;

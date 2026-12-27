@@ -380,6 +380,9 @@ pub enum Request {
         source_id: String,
         context: String,
         confirmed: bool,
+        /// Exact `snapshot.hash` from `handoff_preview`; a changed worktree/source refuses.
+        #[serde(default)]
+        snapshot: String,
     },
     HandoffRetry {
         key: String,
@@ -575,8 +578,10 @@ pub async fn execute(
             source_id,
             context,
             confirmed,
+            snapshot,
         } => {
-            let (work, id) = store.handoff_create(&key, &source_id, &context, confirmed)?;
+            let (work, id) =
+                store.handoff_create(&key, &source_id, &context, confirmed, &snapshot)?;
             Ok(json!({"id":id,"work":work}))
         }
         HandoffRetry {
@@ -859,11 +864,45 @@ mod tests {
         let (_, id) = store.attach_copilot(key, "new-id", root, None).unwrap();
         assert_eq!(id, source);
         assert_eq!(store.load(key).unwrap().sessions.len(), 2);
+        git_repo(root);
+        let hash = snap(&store, key, &source);
         assert!(
             store
-                .handoff_create(key, &source, "Reviewed summary", true)
+                .handoff_create(key, &source, "Reviewed summary", true, &hash)
                 .is_ok()
         );
+    }
+    fn git_repo(dir: &Path) {
+        let run = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(dir)
+                    .args(args)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        };
+        run(&["init", "-q"]);
+        run(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ]);
+    }
+    fn snap(store: &Store, key: &str, source: &str) -> String {
+        store.handoff_preview(key, source).unwrap()["snapshot"]["hash"]
+            .as_str()
+            .expect("snapshot must be known")
+            .to_string()
     }
     #[test]
     fn copilot_handoff_preserves_source_and_uses_distinct_uuid_and_exact_cwd() {
@@ -889,7 +928,7 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), before_preview);
         assert!(
             store
-                .handoff_create(key, &source_id, "Summary", true)
+                .handoff_create(key, &source_id, "Summary", true, "")
                 .is_err()
         );
         assert!(resume_spec(tmp.path(), key, &source_id).is_err());
@@ -907,19 +946,54 @@ mod tests {
         );
         let source = store.load(key).unwrap().sessions[0].clone();
         let context = "Reviewed fixture summary: kararlar;\nnext: tests.";
+        // Not a Git worktree yet: the snapshot is unknown and can never be approved.
+        let unknown = store.handoff_preview(key, &source_id).unwrap();
+        assert!(unknown["snapshot"]["hash"].is_null());
         assert!(
             store
-                .handoff_create(key, &source_id, context, false)
+                .handoff_create(key, &source_id, context, true, "anything")
+                .is_err()
+        );
+        git_repo(&work_cwd);
+        let hash = snap(&store, key, &source_id);
+        assert!(
+            store
+                .handoff_create(key, &source_id, context, false, &hash)
                 .is_err()
         );
         assert!(
             store
-                .handoff_create(key, &source_id, "\x1b[200~", true)
+                .handoff_create(key, &source_id, "\x1b[200~", true, &hash)
                 .is_err()
         );
+        // A stale or foreign snapshot writes nothing.
+        let path = store.dir(key).unwrap().join("work.json");
+        let before = std::fs::read(&path).unwrap();
+        assert!(
+            store
+                .handoff_create(key, &source_id, context, true, &"0".repeat(64))
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        // Same status, different bytes: an untracked file changes the fingerprint.
+        std::fs::write(work_cwd.join("note.txt"), "one").unwrap();
+        let first = snap(&store, key, &source_id);
+        std::fs::write(work_cwd.join("note.txt"), "two").unwrap();
+        let second = snap(&store, key, &source_id);
+        assert_ne!(first, second);
+        assert_ne!(first, hash);
+        assert!(
+            store
+                .handoff_create(key, &source_id, context, true, &first)
+                .is_err()
+        );
+        std::fs::remove_file(work_cwd.join("note.txt")).unwrap();
+        let hash = snap(&store, key, &source_id);
+        assert_eq!(store.load(key).unwrap().owner_generation, 0);
         let (w, target_id) = store
-            .handoff_create(key, &source_id, context, true)
+            .handoff_create(key, &source_id, context, true, &hash)
             .unwrap();
+        assert_eq!(w.owner_generation, 1);
         assert_eq!(w.sessions.len(), 2);
         assert_eq!(w.sessions[0], source);
         let target = &w.sessions[1];
@@ -938,13 +1012,15 @@ mod tests {
         assert_eq!(spec.args, vec!["--session-id", &uuid]);
         assert_eq!(spec.cwd.as_ref(), Some(&work_cwd));
         assert!(resume(tmp.path(), key, &target_id, false).is_err());
-        let (_, again) = store
-            .handoff_create(key, &source_id, context, true)
+        // Replay of the same approved transaction returns the same target, no second bump.
+        let (w, again) = store
+            .handoff_create(key, &source_id, context, true, &hash)
             .unwrap();
         assert_eq!(again, target_id);
+        assert_eq!(w.owner_generation, 1);
         assert!(
             store
-                .handoff_create(key, &source_id, "Different review", true)
+                .handoff_create(key, &source_id, "Different review", true, &hash)
                 .is_err()
         );
         assert!(mark_handoff_launched(tmp.path(), key, &target_id, external).is_err());

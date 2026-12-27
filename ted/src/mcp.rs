@@ -299,9 +299,9 @@ fn workspace_tools() -> Vec<Value> {
     );
     tool(
         "handoff_create",
-        "After explicit user review and approval, save handoff context and a separate fresh Claude UUID in the Copilot working directory. Does not launch an agent or transmit context; use TED desktop terminal or local command. Keep secrets out of summary.",
-        json!({"key":strg(),"source_id":strg(),"context":strg(),"confirmed":flag()}),
-        &["key", "source_id", "context", "confirmed"],
+        "After explicit user review and approval of one exact preview, save handoff context and a separate fresh Claude UUID in the Copilot working directory. snapshot must be the preview's snapshot.hash; it is re-verified under the store lock and any change (HEAD, dirty bytes, checkpoint, owner generation, source evidence) writes nothing. confirmed is the caller's declaration, not proof of human approval. A verified-live source is refused. Does not launch an agent or transmit context; use TED desktop terminal or local command. Keep secrets out of summary.",
+        json!({"key":strg(),"source_id":strg(),"context":strg(),"confirmed":flag(),"snapshot":strg()}),
+        &["key", "source_id", "context", "confirmed", "snapshot"],
         false,
     );
     tool(
@@ -976,6 +976,31 @@ mod tests {
         let payload = |v: &Value| {
             serde_json::from_str::<Value>(v["content"][0]["text"].as_str().unwrap()).unwrap()
         };
+        for args in [
+            vec!["init", "-q"],
+            vec![
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(dir)
+                    .args(args)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
         let key = "DEMO-9";
         let linked = invoke(
             "ted_workspace_copilot_attach",
@@ -991,15 +1016,25 @@ mod tests {
         .await;
         assert_eq!(preview["isError"], false);
         assert_eq!(payload(&preview)["source_external_id"], "opaque-id");
+        let snapshot = payload(&preview)["snapshot"]["hash"]
+            .as_str()
+            .unwrap()
+            .to_string();
         let denied = invoke(
             "ted_workspace_handoff_create",
-            json!({"key":key,"source_id":source,"context":"fixture summary","confirmed":false}),
+            json!({"key":key,"source_id":source,"context":"fixture summary","confirmed":false,"snapshot":snapshot}),
         )
         .await;
         assert_eq!(denied["isError"], true);
+        let stale = invoke(
+            "ted_workspace_handoff_create",
+            json!({"key":key,"source_id":source,"context":"fixture summary","confirmed":true,"snapshot":"0"}),
+        )
+        .await;
+        assert_eq!(stale["isError"], true);
         let created = invoke(
             "ted_workspace_handoff_create",
-            json!({"key":key,"source_id":source,"context":"fixture summary","confirmed":true}),
+            json!({"key":key,"source_id":source,"context":"fixture summary","confirmed":true,"snapshot":snapshot}),
         )
         .await;
         assert_eq!(created["isError"], false);
@@ -1075,7 +1110,7 @@ mod tests {
         assert!(
             decode_workspace(
                 "ted_workspace_handoff_create",
-                json!({"key":"DEMO-1","source_id":"s1","context":"summary","confirmed":true})
+                json!({"key":"DEMO-1","source_id":"s1","context":"summary","confirmed":true,"snapshot":"x"})
             )
             .is_ok()
         );

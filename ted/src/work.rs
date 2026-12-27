@@ -54,6 +54,9 @@ pub struct CopilotHandoff {
     /// Only means the first process was started, not that Claude saved a conversation.
     #[serde(default)]
     pub launched: bool,
+    /// Exact snapshot (`handoff_snapshot`) the human approved; empty on older records.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub approved_snapshot: String,
 }
 
 /// One agent working session on the story (which agent, where to find it, when).
@@ -126,6 +129,14 @@ pub struct Work {
     pub sessions: Vec<AgentSession>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analysis: Option<crate::analysis_work::AnalysisState>,
+    /// Bumped atomically with each approved handoff. A writer that does not know it
+    /// (older build) is not safe after an E2 handoff; see ADR 0001 §6.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub owner_generation: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Deserialize)]
@@ -359,6 +370,12 @@ impl Store {
     }
 
     // A shared OS lock serializes read-modify-write across daemon, CLI and MCP.
+    fn state_dir(&self) -> PathBuf {
+        self.root
+            .parent()
+            .map_or_else(|| self.root.clone(), Path::to_path_buf)
+    }
+
     pub(crate) fn lock(&self, key: &str) -> Result<crate::file_lock::FileLock> {
         crate::file_lock::FileLock::acquire(&self.dir(key)?.join(".work.lock"))
     }
@@ -982,8 +999,10 @@ impl Store {
             }
             proposed.push(c);
         }
+        let snapshot =
+            crate::handoff_snapshot::compute(&self.state_dir(), key, s, w.owner_generation);
         Ok(
-            json!({"source_id": s.id, "source_external_id":s.external_id, "cwd":s.cwd,
+            json!({"source_id": s.id, "source_external_id":s.external_id, "cwd":s.cwd, "snapshot": snapshot,
             "suggested_context": existing.and_then(|r|r.handoff.as_ref()).map_or(proposed, |h|h.context.clone()),
             "existing_claude_id":existing.map(|r| &r.id), "existing_claude_uuid":existing.map(|r| &r.external_id)}),
         )
@@ -996,6 +1015,7 @@ impl Store {
         source_id: &str,
         context: &str,
         confirmed: bool,
+        snapshot: &str,
     ) -> Result<(Work, String)> {
         if !confirmed {
             bail!("Aktarım metni için açık onay gerekli");
@@ -1029,15 +1049,36 @@ impl Store {
                 .as_ref()
                 .is_some_and(|h| h.source_record_id == source_id)
         }) {
+            // The same approved snapshot and text is the same transaction: replay-safe.
             if existing
                 .handoff
                 .as_ref()
-                .is_some_and(|h| h.context == context)
+                .is_some_and(|h| h.context == context && h.approved_snapshot == snapshot)
             {
                 return Ok((w.clone(), existing.id.clone()));
             }
             bail!(
                 "Bu Copilot kaydının Claude aktarımı zaten var; mevcut Claude oturumunu kullanın"
+            );
+        }
+        // Re-verified under the claim (store lock): any change since the preview
+        // (HEAD, dirty bytes, checkpoint, owner generation, source evidence) means zero writes.
+        let current =
+            crate::handoff_snapshot::compute(&self.state_dir(), key, &source, w.owner_generation);
+        let Some(hash) = current.hash.as_deref() else {
+            bail!(
+                "Aktarım anlık görüntüsü doğrulanamadı ({}); onay verilemez, yeni önizleme alın",
+                current.unknown_reason.unwrap_or("unknown")
+            );
+        };
+        if snapshot.is_empty() || snapshot != hash {
+            bail!(
+                "Onaylanan anlık görüntü bayat; HEAD, değişiklikler, checkpoint veya sahiplik değişti. Yeni önizleme ve yeniden onay gerekli"
+            );
+        }
+        if current.source.ownership.handoff_basis == "live_owner" {
+            bail!(
+                "Kaynak oturum doğrulanmış şekilde canlı; önce çıkış kanıtı olmadan devir yapılmaz"
             );
         }
         let id = next_id("s", w.sessions.iter().map(|x| x.id.clone()));
@@ -1073,10 +1114,12 @@ impl Store {
                 source_external_id: source.external_id,
                 context: context.into(),
                 launched: false,
+                approved_snapshot: snapshot.into(),
             }),
             analysis_session: None,
             cli_prepared: None,
         });
+        w.owner_generation += 1;
         self.save(&w)?;
         self.log(
             key,

@@ -188,23 +188,25 @@ impl Row {
 /// Ownership evidence (ADR 0001, E1). Ownership is not liveness: it says what TED
 /// can and cannot prove about who may write to the worktree. It never mutates
 /// anything and grants nothing; `recorded` is not "the process is dead".
-#[derive(Debug, Serialize, PartialEq, Eq)]
-struct Ownership {
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Ownership {
     /// `managed`: TED launched it and holds matching process evidence.
     /// `uncontrolled`: no TED evidence (external CLI, old record) or evidence TED cannot verify.
-    control: &'static str,
+    pub control: &'static str,
     /// `single_managed_writer` only for one verified live managed claim over the recorded cwd spelling (never proof that all writers are excluded);
     /// `shared_worktree` when several verified live sessions share it;
     /// `not_claimed` otherwise (external writers can never be excluded).
-    writer_exclusivity: &'static str,
+    pub writer_exclusivity: &'static str,
     /// `os_process_absent` only when the OS reports the exact recorded pid absent now and
     /// no other evidence file claims it; otherwise `none`. `ended_at` and pid/token
     /// mismatch alone are never release evidence (local evidence is editable).
-    release_evidence: &'static str,
+    pub release_evidence: &'static str,
     /// `live_owner`, `released_evidence`, or `no_evidence`. Handoff needs `released_evidence`;
     /// `no_evidence` means use a separate worktree, never a forced takeover.
-    handoff_basis: &'static str,
+    pub handoff_basis: &'static str,
 }
+
+pub type OwnershipView = Ownership;
 
 impl Ownership {
     fn from_liveness(l: &Liveness) -> Self {
@@ -951,6 +953,28 @@ pub fn inventory(state_dir: &Path, req: &Request) -> Result<Inventory> {
         partial: scan.partial,
         warnings: scan.warnings,
     })
+}
+
+/// Ownership evidence for one recorded workspace session (read-only; same derivation as the
+/// inventory row). Used to bind a handoff approval to what TED could verify.
+pub fn source_ownership(
+    state_dir: &Path,
+    key: &str,
+    session: &crate::work::AgentSession,
+) -> Ownership {
+    let claim = agent_live::Claim {
+        native_session_id: (!session.external_id.is_empty()).then(|| session.external_id.clone()),
+        kind: "workspace_session".into(),
+        record_id: session.id.clone(),
+        issue: Some(key.to_string()),
+        provider: workspace::CliProvider::for_session(session).map(|p| p.program().into()),
+        cwd: session
+            .cwd
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+    };
+    let liveness = agent_live::assess(state_dir, &[claim]).remove(0);
+    Ownership::from_liveness(&liveness)
 }
 
 pub fn tool() -> serde_json::Value {
