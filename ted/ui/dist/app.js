@@ -1892,7 +1892,11 @@ class ProjectExplorer {
         if (!tree || !history)
             return;
         const gen = this.generation, epoch = ++this.editorEpoch;
-        this.reviewShown = false;
+        // The summary DOM is replaced right now by a history-bound placeholder
+        // (still cleared by invalidateReview) so a pending diff can never leave
+        // old summary rows visible under a changed baseline/commit.
+        this.reviewShown = true;
+        this.editorPane.replaceChildren(h("p", { class: "muted pad", textContent: "Commit farkı okunuyor…" }));
         this.message("Commit farkı okunuyor…");
         try {
             const diff = await this.request({ action: commit ? "commit_diff" : "history_diff", tree: tree.id, ...this.historyArgs(history), path, ...(commit ? { commit } : {}) }, tree.profile);
@@ -1902,8 +1906,11 @@ class ProjectExplorer {
             this.renderDiff(diff, label, undefined, () => void this.openStructuralDiff(tree, history, diff, label, commit));
         }
         catch (e) {
-            if (this.valid(gen) && epoch === this.editorEpoch)
+            if (this.valid(gen) && epoch === this.editorEpoch) {
+                this.reviewShown = false;
+                this.editorPane.replaceChildren();
                 this.message(String(e), true);
+            }
         }
     }
     async openReviewSummary(commit) {
@@ -2007,6 +2014,7 @@ class ProjectExplorer {
         }
     }
     renderDiff(diff, label, open, structural) {
+        this.reviewShown = false;
         this.editor?.destroy();
         this.editor = null;
         this.syncEditorState = null;

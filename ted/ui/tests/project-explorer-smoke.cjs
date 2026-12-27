@@ -12,7 +12,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   const issue={key,summary:"Fixture story",status:"Open",status_category:"new",issue_type:"Story",priority:"",updated:"",children:[]};
   let text="package demo.booking;\r\n\r\npublic class Demo {\r\n  int value = 1;\r\n\r\n  public boolean validate(String reference) {\r\n    if (reference == null || reference.isBlank()) {\r\n      return false;\r\n    }\r\n    return reference.length() >= 6;\r\n  }\r\n\r\n  public String format(String reference) {\r\n    return reference.trim().toUpperCase();\r\n  }\r\n}\r\n",rev="1".repeat(64),conflict=false,skipTrees=false;
   const filePath="src/Demo.java",searchCalls=[],symbolCalls=[];let readDelay=0;
-  const baseSha="0".repeat(40),commitSha=repo.head;
+  const baseSha="0".repeat(40),commitSha=repo.head;let delayDiff=false;
   const baselines=[{key:"booking",reference:"refs/tags/live-1"},{key:"booking-test",reference:"refs/tags/test-1"}];
   const committed=[{path:"src/Committed.java",status:"A",old_path:null}];
   const read=()=>({path:filePath,text,revision:rev,size:text.length,line_ending:"crlf",editable:true,branch:repo.branch,head:repo.head});
@@ -61,6 +61,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
           {path:"src/Broken.java",git_status:"modified",language:"java",is_test:false,status:"unknown",reason:"parse_error",symbols:[],hints:[],test_candidates:[]}]});
     }
     if(["history_diff","history_commit","commit_diff"].includes(req.action)){
+      if(delayDiff&&req.action!=="history_commit")await new Promise(x=>setTimeout(x,1500));
       assert.equal(req.baseline,"booking-test");assert.equal(req.base_sha,baseSha);assert.equal(req.head_sha,repo.head);
       if(req.action!=="history_diff")assert.equal(req.commit,commitSha);
       if(req.action==="history_commit")return send({commit:commitSha,parent:baseSha,changes:committed});
@@ -204,11 +205,19 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   await page.getByRole("button",{name:"Git farkını aç: src/Committed.java",exact:true}).waitFor();
   const diffCalls=()=>calls.filter(c=>["history_diff","commit_diff"].includes(c.action)).length;
   const diffsBefore=diffCalls();
+  // Pending diff opened from the summary, then the baseline changes: the old
+  // summary must not reappear or stay, whenever the old response arrives.
+  delayDiff=true;
+  await page.getByRole("button",{name:"Git farkını aç: src/Committed.java",exact:true}).click();
   await page.getByLabel("Canlı sürüm seç").selectOption("booking");
   await page.locator(".project-history-context").filter({hasText:"22222222"}).waitFor();
+  assert.equal(await page.getByText(/Kısmi sonuç: bazı dosyalar/).count(),0);
+  await page.waitForTimeout(1900);delayDiff=false;
+  assert.equal(await page.getByText(/Kısmi sonuç: bazı dosyalar/).count(),0);
+  assert.equal(await page.locator(".project-diff").count(),0,"old diff response is rejected");
   assert.equal(await page.getByRole("button",{name:"Git farkını aç: src/Committed.java",exact:true}).count(),0);
   assert.equal(await page.getByText(/Kısmi sonuç: bazı dosyalar/).count(),0);
-  assert.equal(diffCalls(),diffsBefore,"stale summary rows never open a diff");
+  assert.equal(diffCalls(),diffsBefore+1,"only the explicit pre-switch click sent a diff request");
   await page.getByRole("button",{name:"PR inceleme özetini aç",exact:true}).click();
   await page.getByText(/Kısmi sonuç: bazı dosyalar çözümlenemedi/).waitFor();
   const lastReview=calls.filter(c=>c.action==="review_summary").at(-1);

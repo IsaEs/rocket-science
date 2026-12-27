@@ -558,14 +558,17 @@ class ProjectExplorer {
   private async openHistoryDiff(path:string,commit?:string):Promise<void>{
     const tree=this.selected,history=this.history;if(!tree||!history)return;
     const gen=this.generation,epoch=++this.editorEpoch;
-    this.reviewShown=false;
+    // The summary DOM is replaced right now by a history-bound placeholder
+    // (still cleared by invalidateReview) so a pending diff can never leave
+    // old summary rows visible under a changed baseline/commit.
+    this.reviewShown=true;this.editorPane.replaceChildren(h("p",{class:"muted pad",textContent:"Commit farkı okunuyor…"}));
     this.message("Commit farkı okunuyor…");
     try{
       const diff=await this.request<ProjectDiff>({action:commit?"commit_diff":"history_diff",tree:tree.id,...this.historyArgs(history),path,...(commit?{commit}:{})},tree.profile);
       if(!this.valid(gen)||epoch!==this.editorEpoch||this.history!==history)return;
       const label=commit?"Commit "+commit.slice(0,8):history.base_sha.slice(0,8)+" → "+history.head_sha.slice(0,8);
       this.renderDiff(diff,label,undefined,()=>void this.openStructuralDiff(tree,history,diff,label,commit));
-    }catch(e){if(this.valid(gen)&&epoch===this.editorEpoch)this.message(String(e),true);}
+    }catch(e){if(this.valid(gen)&&epoch===this.editorEpoch){this.reviewShown=false;this.editorPane.replaceChildren();this.message(String(e),true);}}
   }
   private async openReviewSummary(commit?:string):Promise<void>{
     const tree=this.selected,history=this.history;if(!tree||!history)return;
@@ -643,6 +646,7 @@ class ProjectExplorer {
     }catch(e){if(this.valid(gen)&&epoch===this.editorEpoch){content.replaceChildren(h("p",{class:"error",textContent:String(e)}),h("p",{class:"muted",textContent:"Normal Git diff kullanılabilir."}));}}
   }
   private renderDiff(diff:ProjectDiff,label:string,open?:HTMLElement,structural?:()=>void):void{
+    this.reviewShown=false;
     this.editor?.destroy();this.editor=null;this.syncEditorState=null;this.activeFile="";this.drawTabs();this.drawIdentity();
     const pre=h("pre",{class:"project-diff",ariaLabel:"Git diff"});
     const lines=diff.text.split("\n"),fragment=document.createDocumentFragment();
