@@ -1146,14 +1146,32 @@ async fn pr_screen_lists_details_and_publishes_only_selected_drafts() {
     assert!(
         written.contains("--path=src/main/resources/application.yml --line 2 --line-type ADDED")
     );
-    prs::approve(&bridge, &pc, "DEMO", "coupon-svc", 42)
+    let cfg = ted::config::TedConfig {
+        prs: pc.clone(),
+        ..ted::config::TedConfig::parse(
+            "version=1\n[radar]\nexecutable='radar'\n[workflows]\ndirectory='workflows'",
+        )
+        .unwrap()
+    };
+    let state = cwd.path().join("state");
+    let preview = ted::pr_approval::manual_preview(&bridge, &state, "DEMO", "coupon-svc", 42, "me")
         .await
         .unwrap();
-    assert!(
-        std::fs::read_to_string(cwd.path().join("bb-write"))
-            .unwrap()
-            .contains("--user-slug me --status APPROVED")
-    );
+    let result = ted::pr_ops::approve_pr(
+        &bridge,
+        &cfg,
+        &state,
+        "DEMO",
+        "coupon-svc",
+        42,
+        &ted::pr_approval::ApproveRequest {
+            expected: preview.expected,
+            confirmed: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["dispatched"], true);
     let refreshed = prs::list(&bridge, &pc).await.unwrap();
     assert_eq!(refreshed[0].group, prs::APPROVED);
     assert_eq!(refreshed[0].approvals, 2);
@@ -1346,7 +1364,7 @@ fn ted_mcp_confluence_uses_typed_bridge_and_denies_unapproved_operations() {
         .collect();
     assert_eq!(replies.len(), 7);
     let tools = replies[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 86);
+    assert_eq!(tools.len(), 87);
     for name in [
         "list",
         "inspect",

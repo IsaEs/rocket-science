@@ -35,6 +35,12 @@ pub enum ReadRequest<'a> {
         repo: &'a str,
         pr: u64,
     },
+    /// Fresh fully paged activities, only for the exact automatic gate.
+    BitbucketCompleteActivities {
+        project: &'a str,
+        repo: &'a str,
+        pr: u64,
+    },
     BitbucketBuilds {
         commit: &'a str,
     },
@@ -168,23 +174,18 @@ pub enum WriteRequest<'a> {
         /// ADDED, REMOVED or CONTEXT (with `line`).
         line_type: &'a str,
     },
-    /// Approve a PR as `user_slug`.
-    BitbucketApprove {
-        project: &'a str,
-        repo: &'a str,
-        pr: u64,
-        user_slug: &'a str,
-    },
-    /// Approve a PR through radar's checked approve (`bb approve`): radar first
-    /// verifies state, draft, author, merge conflicts and builds and only then
-    /// approves. Use [`RadarBridge::approve_checked`], which also reads the
-    /// "not approved" report radar returns with exit code 2.
+    /// Exact checked approve (Radar independently checks the live PR and token actor).
     BitbucketApproveChecked {
         project: &'a str,
         repo: &'a str,
         pr: u64,
-        /// Empty = the token owner.
         user_slug: &'a str,
+        source: &'a str,
+        target: &'a str,
+        from: &'a str,
+        to: &'a str,
+        manual: bool,
+        preview: bool,
     },
     /// Moves an issue through a workflow transition, optionally setting fields.
     JiraTransition {
@@ -351,7 +352,7 @@ impl<'a> RadarBridge<'a> {
     /// Radar's checked approve. Returns its report whether or not the PR was
     /// approved (`approved` = true/false); errors only when radar could not run
     /// the checks at all.
-    pub async fn approve_checked(&self, request: WriteRequest<'_>) -> Result<Value> {
+    pub(crate) async fn approve_checked(&self, request: WriteRequest<'_>) -> Result<Value> {
         if !matches!(request, WriteRequest::BitbucketApproveChecked { .. }) {
             bail!("approve_checked only runs a checked approve");
         }
@@ -842,17 +843,20 @@ impl ReadRequest<'_> {
             }
             Self::BitbucketDiff { project, repo, pr }
             | Self::BitbucketPr { project, repo, pr }
-            | Self::BitbucketActivities { project, repo, pr } => {
+            | Self::BitbucketActivities { project, repo, pr }
+            | Self::BitbucketCompleteActivities { project, repo, pr } => {
                 if !valid_identifier(project) || !valid_identifier(repo) || *pr == 0 {
                     bail!("Invalid Bitbucket project, repository, or PR number");
                 }
                 let operation = match self {
                     Self::BitbucketDiff { .. } => "diff",
                     Self::BitbucketPr { .. } => "view-pr",
-                    Self::BitbucketActivities { .. } => "pr-comments",
+                    Self::BitbucketActivities { .. } | Self::BitbucketCompleteActivities { .. } => {
+                        "pr-comments"
+                    }
                     _ => unreachable!(),
                 };
-                Ok(vec![
+                let mut args = vec![
                     "bb".into(),
                     operation.into(),
                     "--project".into(),
@@ -861,7 +865,11 @@ impl ReadRequest<'_> {
                     (*repo).into(),
                     "--pr".into(),
                     pr.to_string(),
-                ])
+                ];
+                if matches!(self, Self::BitbucketCompleteActivities { .. }) {
+                    args.push("--complete".into());
+                }
+                Ok(args)
             }
         }
     }
@@ -892,6 +900,11 @@ impl ReadRequest<'_> {
             Self::BitbucketPr { pr, .. } => {
                 if data["pull_request"]["id"].as_u64() != Some(*pr) || !data["changes"].is_array() {
                     bail!("Radar returned an invalid or mismatched Bitbucket PR");
+                }
+            }
+            Self::BitbucketCompleteActivities { .. } => {
+                if data["exact_complete"] != true || !data["activities"].is_array() {
+                    bail!("Radar returned incomplete exact Bitbucket activities");
                 }
             }
             Self::BitbucketActivities { .. } => {
@@ -1027,46 +1040,34 @@ impl WriteRequest<'_> {
                 }
                 Ok(args)
             }
-            Self::BitbucketApprove {
-                project,
-                repo,
-                pr,
-                user_slug,
-            } => {
-                if !valid_identifier(project)
-                    || !valid_identifier(repo)
-                    || *pr == 0
-                    || !valid_identifier(user_slug)
-                {
-                    bail!("Invalid Bitbucket project, repository, PR number or user");
-                }
-                Ok(vec![
-                    "bb".into(),
-                    "review-status".into(),
-                    "--project".into(),
-                    (*project).into(),
-                    "--repo".into(),
-                    (*repo).into(),
-                    "--pr".into(),
-                    pr.to_string(),
-                    "--user-slug".into(),
-                    (*user_slug).into(),
-                    "--status".into(),
-                    "APPROVED".into(),
-                ])
-            }
             Self::BitbucketApproveChecked {
                 project,
                 repo,
                 pr,
                 user_slug,
+                source,
+                target,
+                from,
+                to,
+                manual,
+                preview,
             } => {
+                let hash = |v: &str| {
+                    matches!(v.len(), 40 | 64) && v.bytes().all(|b| b.is_ascii_hexdigit())
+                };
                 if !valid_identifier(project)
                     || !valid_identifier(repo)
                     || *pr == 0
-                    || (!user_slug.is_empty() && !valid_identifier(user_slug))
+                    || !valid_identifier(user_slug)
+                    || !hash(source)
+                    || !hash(target)
+                    || from.is_empty()
+                    || to.is_empty()
+                    || from.len() > 1024
+                    || to.len() > 1024
+                    || from.chars().chain(to.chars()).any(char::is_control)
                 {
-                    bail!("Invalid Bitbucket project, repository, PR number or user");
+                    bail!("Invalid exact Bitbucket approval identity");
                 }
                 let mut args = vec![
                     "bb".into(),
@@ -1077,9 +1078,23 @@ impl WriteRequest<'_> {
                     (*repo).into(),
                     "--pr".into(),
                     pr.to_string(),
+                    "--user-slug".into(),
+                    (*user_slug).into(),
+                    "--exact-mode".into(),
+                    if *manual {
+                        "manual".into()
+                    } else {
+                        "automatic".into()
+                    },
+                    "--expected-source".into(),
+                    (*source).into(),
+                    "--expected-target".into(),
+                    (*target).into(),
+                    format!("--expected-from={from}"),
+                    format!("--expected-to={to}"),
                 ];
-                if !user_slug.is_empty() {
-                    args.extend(["--user-slug".into(), (*user_slug).into()]);
+                if *preview {
+                    args.push("--dry-run".into());
                 }
                 Ok(args)
             }

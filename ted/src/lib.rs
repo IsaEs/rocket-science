@@ -27,6 +27,7 @@ pub mod morning;
 pub mod notify;
 pub mod output;
 pub mod pods;
+pub mod pr_approval;
 pub mod pr_gate;
 pub mod pr_ops;
 pub mod pr_policy;

@@ -116,7 +116,8 @@ fn main() {
         let role = args.windows(2).find(|p| p[0] == "--role").map(|p| p[1].clone()).unwrap();
         let (id, title) = if role == "reviewer" { (42, "DEMO-1 add coupon") } else { (43, "DEMO-7 timeout") };
         let reviewers = fixture_reviewers(id);
-        println!(r#"{{"values":[{{"id":{id},"title":"{title}","updatedDate":1765800000000,"fromRef":{{"displayId":"feature/DEMO-1-coupon","latestCommit":"0123456789abcdef0123456789abcdef01234567"}},"toRef":{{"displayId":"release/r1","repository":{{"slug":"coupon-svc","project":{{"key":"DEMO"}}}}}},"author":{{"user":{{"displayName":"Dev"}}}},"reviewers":{reviewers},"links":{{"self":[{{"href":"https://bitbucket.example/pr/42"}}]}}}}]}}"#);
+        let source=if std::path::Path::new("pr-approve-source-moved").exists(){"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}else{"0123456789abcdef0123456789abcdef01234567"};
+        println!(r#"{{"values":[{{"id":{id},"title":"{title}","updatedDate":1765800000000,"fromRef":{{"displayId":"feature/DEMO-1-coupon","latestCommit":"{source}"}},"toRef":{{"displayId":"release/r1","latestCommit":"1111111111111111111111111111111111111111","repository":{{"slug":"coupon-svc","project":{{"key":"DEMO"}}}}}},"author":{{"user":{{"displayName":"Dev"}}}},"reviewers":{reviewers},"links":{{"self":[{{"href":"https://bitbucket.example/pr/42"}}]}}}}]}}"#);
         return;
     }
     if args.iter().any(|arg| arg == "sonar") {
@@ -150,6 +151,38 @@ fn main() {
             println!(r#"{{"id":"fixture-jira-comment"}}"#);
             return;
         }
+    }
+    if args.iter().any(|a|a=="approve") && args.iter().any(|a|a=="--exact-mode") {
+        let get=|key:&str|->String {
+            args.windows(2).find(|p|p[0]==key).map(|p|p[1].clone()).or_else(||args.iter().find_map(|a|a.strip_prefix(&format!("{key}=")).map(str::to_owned))).unwrap()
+        };
+        let source=get("--expected-source"); let target=get("--expected-target"); let from=get("--expected-from");let to=get("--expected-to");
+        let mode=get("--exact-mode");let actor=get("--user-slug");let project=get("--project");let repo=get("--repo");let pr=get("--pr");
+        let dry=args.iter().any(|a|a=="--dry-run");
+        let mut checks=fs::OpenOptions::new().create(true).append(true).open("pr-approve-checks").unwrap();
+        writeln!(checks,"{mode} {dry}").unwrap();
+        if std::path::Path::new("pr-approve-old-radar").exists() { println!(r#"{{"approved":true}}"#);return; }
+        if std::path::Path::new("pr-approve-wrong-actor").exists() { process::exit(1); }
+        let already=std::path::Path::new("review-approved").exists();
+        let current_source=if std::path::Path::new("pr-approve-source-moved").exists(){"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}else{"0123456789abcdef0123456789abcdef01234567"};
+        let current_target=if std::path::Path::new("approval-target-moved").exists(){"2222222222222222222222222222222222222222"}else{"1111111111111111111111111111111111111111"};
+        let final_read_failed=!dry && std::path::Path::new("pr-approve-final-read-5xx").exists();
+        let eligible=!final_read_failed && source==current_source && target==current_target && actor=="me" && !std::path::Path::new("pr-approve-blocked").exists() && (mode=="manual" || !std::path::Path::new("pr-approve-build-failed").exists());
+        let dispatched=!dry && eligible && !already && !std::path::Path::new("pr-approve-final-moved").exists();
+        let verified=dispatched && !std::path::Path::new("pr-approve-no-evidence").exists();
+        if dispatched {
+            let mut log=fs::OpenOptions::new().create(true).append(true).open("pr-approve-writes").unwrap();
+            writeln!(log,"{mode} {source} {target} {actor}").unwrap();
+            fs::write("review-approved","yes").unwrap();
+            if std::path::Path::new("pr-approve-slow").exists(){thread::sleep(Duration::from_millis(750));}
+            if std::path::Path::new("pr-approve-lost").exists(){process::exit(1);}
+        }
+        let reviewed=if verified {format!(r#","lastReviewedCommit":"{source}""#)}else{String::new()};
+        let result=if dispatched {format!(r#","result":{{"user":{{"slug":"{actor}"}},"status":"APPROVED"{reviewed}}}"#)} else { String::new() };
+        let build=if std::path::Path::new("pr-approve-build-failed").exists(){"fail"}else{"pass"};
+        let message=if final_read_failed {"Final PR read failed: HTTP 503; no approval sent"}else{"fixture"};
+        println!(r#"{{"exact_contract":1,"project":"{project}","repo":"{repo}","pr":{pr},"user_slug":"{actor}","source_commit":"{source}","target_commit":"{target}","from":"{from}","to":"{to}","mode":"{mode}","validation":{{"already_approved":{already},"checks":[{{"name":"builds","status":"{build}","detail":"fixture"}}]}},"eligible":{eligible},"approved":{},"dispatched":{dispatched},"dry_run":{dry},"revision_verified":{verified},"message":"{message}"{result}}}"#,already||dispatched);
+        return;
     }
     if args.iter().any(|arg| arg == "comment-pr" || arg == "review-status") {
         if args.iter().any(|arg| arg == "review-status") && args.windows(2).any(|p| p == ["--status","APPROVED"]) {
@@ -186,12 +219,27 @@ fn main() {
                 head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
             } else { fs::write("approval-head-probed", "yes").unwrap(); }
         }
+        if std::path::Path::new("pr-approve-source-moved").exists(){head="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";}
         let target = if std::path::Path::new("approval-target-moved").exists() { "2222222222222222222222222222222222222222" } else { "1111111111111111111111111111111111111111" };
         println!(r#"{{"pull_request":{{"id":42,"state":"OPEN","title":"DEMO-1 add coupon","description":"Adds coupon limit","fromRef":{{"displayId":"feature/DEMO-1-coupon","latestCommit":"{head}"}},"toRef":{{"displayId":"release/r1","latestCommit":"{target}","repository":{{"slug":"coupon-svc","project":{{"key":"DEMO"}}}}}},"reviewers":{reviewers}}},"changes":[{{"type":"MODIFY","path":{{"toString":"src/main/resources/application.yml"}}}}]}}"#);
         return;
     }
+    if args.iter().any(|arg|arg=="pr-comments") && args.windows(2).any(|p|p==["--repo","coupon-svc"]) && args.iter().any(|a|a=="--complete"){
+        let checked=fs::read_to_string("pr-approve-checks").unwrap_or_default().contains("automatic true");
+        let scenario=fs::read_to_string("pr-policy-comment").unwrap_or_default();
+        let text=if checked && scenario.trim()=="replaced" {"needs changes"}else{"approve"};
+        let action=if checked && scenario.trim()=="edited" {"UPDATED"}else{"ADDED"};
+        let activity=if checked && scenario.trim()=="removed"{String::new()}else{format!(r#"{{"id":1,"action":"COMMENTED","commentAction":"{action}","createdDate":2,"comment":{{"id":1,"createdDate":2,"text":"{text}","author":{{"slug":"ai-reviewer"}},"comments":[]}}}}"#)};
+        let complete=scenario.trim()!="incomplete";
+        println!(r#"{{"exact_complete":{complete},"activities":[{activity}]}}"#);
+        return;
+    }
     if args.iter().any(|arg| arg == "diff") && args.windows(2).any(|p| p == ["--repo", "coupon-svc"]) {
-        println!(r#"{{"diffs":[{{"destination":{{"toString":"src/main/resources/application.yml"}},"hunks":[{{"segments":[{{"type":"CONTEXT","lines":[{{"source":1,"destination":1,"line":"coupon:"}}]}},{{"type":"ADDED","lines":[{{"source":1,"destination":2,"line":"  max: 250"}}]}}]}}]}}]}}"#);
+        let checked=fs::read_to_string("pr-approve-checks").unwrap_or_default().contains("automatic true");
+        let scenario=fs::read_to_string("pr-policy-comment").unwrap_or_default();
+        let source=if std::path::Path::new("pr-approve-source-moved").exists()||checked&&scenario.trim()=="wrong_diff_head"{"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}else{"0123456789abcdef0123456789abcdef01234567"};
+        let changed=if checked&&scenario.trim()=="diff_changed"{"251"}else{"250"};
+        println!(r#"{{"toHash":"{source}","truncated":false,"diffs":[{{"destination":{{"toString":"src/main/resources/application.yml"}},"hunks":[{{"segments":[{{"type":"CONTEXT","lines":[{{"source":1,"destination":1,"line":"coupon:"}}]}},{{"type":"ADDED","lines":[{{"source":2,"destination":2,"line":"  max: {changed}"}}]}}]}}]}}]}}"#);
         return;
     }
     if args.iter().any(|arg| arg == "confluence") {
