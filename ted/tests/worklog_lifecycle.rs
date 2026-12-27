@@ -1,0 +1,349 @@
+//! Actual daemon/CLI on the same local state dir; no company endpoints.
+use serde_json::{Value, json};
+use std::{
+    path::PathBuf,
+    process::{Command, Output},
+    time::Duration,
+};
+use ted::{
+    config::TedConfig,
+    daemon::{self, Options},
+    worklog::Store,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+struct Fixture {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+    config: PathBuf,
+    state: PathBuf,
+    port: u16,
+    token: String,
+    stop: tokio::sync::oneshot::Sender<()>,
+    server: tokio::task::JoinHandle<anyhow::Result<daemon::Exit>>,
+}
+const DATE: &str = "2026-12-15";
+impl Fixture {
+    async fn new(backend: &str) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_owned();
+        let radar = root.join(format!("fake-radar{}", std::env::consts::EXE_SUFFIX));
+        assert!(
+            Command::new("rustc")
+                .args(["--edition=2021", "tests/fixtures/fake-radar.rs", "-o"])
+                .arg(&radar)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let config = root.join("ted.toml");
+        let state = root.join("state");
+        let raw = format!(
+            "version=1\n[radar]\nexecutable={}\nno_daemon=true\n[daemon]\nport={port}\nstate_dir='state'\n[worklog]\nbackend='{backend}'\nauto_send=false\nnotify=false\nrun_at='23:59'\n[workflows]\ndirectory='workflows'\nrunner=false\n[deploy]\nenabled=false\n[jenkins]\nenabled=false\n[pr_gate]\nenabled=false\n[update]\nenabled=false\n",
+            serde_json::to_string(&radar.to_string_lossy()).unwrap()
+        );
+        std::fs::write(&config, &raw).unwrap();
+        let draft=serde_json::from_value(json!({"date":DATE,"prepared_at":"","target_minutes":120,"already_logged_minutes":0,"entries":[{"key":"DEMO-1","minutes":60,"comment":"first","status":"draft"},{"key":"DEMO-2","minutes":60,"comment":"second","status":"draft"}]})).unwrap();
+        Store::new(&state).save(&draft).unwrap();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (stop, stop_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(daemon::run_desktop(
+            Options {
+                config: TedConfig::parse(&raw).unwrap(),
+                config_path: config.clone(),
+                radar_cwd: root.clone(),
+                state_dir: state.clone(),
+                open_browser: false,
+                keep_session: false,
+            },
+            ready_tx,
+            stop_rx,
+        ));
+        let url =
+            tokio::task::spawn_blocking(move || ready_rx.recv_timeout(Duration::from_secs(10)))
+                .await
+                .unwrap()
+                .unwrap();
+        let token = url.split_once("#token=").unwrap().1.into();
+        Self {
+            _temp: temp,
+            root,
+            config,
+            state,
+            port,
+            token,
+            stop,
+            server,
+        }
+    }
+    async fn http(&self, method: &str, suffix: &str, body: Value) -> (String, Value) {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", self.port))
+            .await
+            .unwrap();
+        let b = if body.is_null() {
+            String::new()
+        } else {
+            body.to_string()
+        };
+        let req = format!(
+            "{method} /api/worklog/{DATE}{suffix} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Ted-Token: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+            self.port,
+            self.port,
+            self.token,
+            b.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut bytes = vec![];
+        tokio::time::timeout(Duration::from_secs(20), s.read_to_end(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        let raw = String::from_utf8(bytes).unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+        (
+            head.lines().next().unwrap().into(),
+            serde_json::from_str(body).unwrap_or_else(|_| json!(body)),
+        )
+    }
+    fn cli_command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ted"));
+        cmd.arg("worklog")
+            .arg("--config")
+            .arg(&self.config)
+            .arg("--cwd")
+            .arg(&self.root)
+            .args(args)
+            .args(["--date", DATE]);
+        cmd
+    }
+    fn cli(&self, args: &[&str]) -> Output {
+        self.cli_command(args).output().unwrap()
+    }
+    fn attempts(&self) -> usize {
+        std::fs::read_to_string(self.root.join("worklog-attempts"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    }
+    async fn close(self) {
+        let _ = self.stop.send(());
+        self.server.await.unwrap().unwrap();
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exact_worklog_cli_http_stale_concurrent_uncertain() {
+    let f = Fixture::new("jira").await;
+    let (status, preview) = f.http("GET", "/preview", Value::Null).await;
+    assert!(status.contains("200"), "{status} {preview}");
+    let cli = f.cli(&["preview"]);
+    assert!(
+        cli.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&cli.stdout).unwrap(),
+        preview
+    );
+    let old = preview["expected"].as_str().unwrap();
+    assert!(!f.cli(&["send", "--expected", old]).status.success());
+    assert!(!f.http("POST", "/send", json!({})).await.0.contains("200"));
+    assert_eq!(f.attempts(), 0);
+    let (_, draft) = f.http("GET", "", Value::Null).await;
+    let (status,_)=f.http("PUT","",json!({"revision":draft["revision"],"entries":[{"key":"DEMO-1","minutes":60,"comment":"changed"},{"key":"DEMO-2","minutes":60,"comment":"second"}]})).await;
+    assert!(status.contains("200"), "{status}");
+    assert!(
+        !f.cli(&["send", "--expected", old, "--yes"])
+            .status
+            .success()
+    );
+    assert_eq!(f.attempts(), 0);
+    let (_, preview) = f.http("GET", "/preview", Value::Null).await;
+    let expected = preview["expected"].as_str().unwrap();
+    std::fs::write(f.root.join("worklog-actor"), "other").unwrap();
+    assert!(
+        !f.cli(&["send", "--expected", expected, "--yes"])
+            .status
+            .success()
+    );
+    assert_eq!(f.attempts(), 0);
+    std::fs::remove_file(f.root.join("worklog-actor")).unwrap();
+    // Cross-process contention: CLI owns real state-dir lock while daemon POST/prepare denied.
+    std::fs::write(f.root.join("worklog-delay"), "").unwrap();
+    let mut child = f
+        .cli_command(&["send", "--expected", expected, "--yes"])
+        .spawn()
+        .unwrap();
+    for _ in 0..200 {
+        if f.attempts() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(f.attempts(), 1);
+    assert!(
+        f.http(
+            "POST",
+            "/send",
+            json!({"expected":expected,"confirmed":true})
+        )
+        .await
+        .0
+        .contains("409")
+    );
+    assert!(
+        !f.http("POST", "/prepare", Value::Null)
+            .await
+            .0
+            .contains("200")
+    );
+    assert!(child.wait().unwrap().success());
+    assert_eq!(f.attempts(), 2);
+    assert!(
+        !f.cli(&["send", "--expected", expected, "--yes"])
+            .status
+            .success()
+    );
+    assert_eq!(f.attempts(), 2);
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_reply_and_legacy_failed_never_replayed() {
+    for scenario in ["worklog-lost-reply", "worklog-malformed"] {
+        let f = Fixture::new("jira").await;
+        let (_, preview) = f.http("GET", "/preview", Value::Null).await;
+        std::fs::write(f.root.join(scenario), "").unwrap();
+        let (_, draft) = f
+            .http(
+                "POST",
+                "/send",
+                json!({"expected":preview["expected"],"confirmed":true}),
+            )
+            .await;
+        assert_eq!(draft["entries"][0]["status"], "uncertain");
+        assert_eq!(f.attempts(), 1);
+        std::fs::remove_file(f.root.join(scenario)).unwrap();
+        assert!(!f.cli(&["preview"]).status.success());
+        assert!(!f.cli(&["prepare", "--force"]).status.success());
+        assert!(
+            !f.cli(&[
+                "send",
+                "--expected",
+                preview["expected"].as_str().unwrap(),
+                "--yes"
+            ])
+            .status
+            .success()
+        );
+        assert_eq!(f.attempts(), 1);
+        let stored = Store::new(&f.state).load(DATE).unwrap().unwrap();
+        assert_eq!(
+            stored.entries[0].status,
+            ted::worklog::EntryStatus::Uncertain
+        );
+        // Legacy opaque Failed must be protected too, even if raw text mentions 429.
+        let mut raw = serde_json::to_value(stored).unwrap();
+        raw["entries"][0]["status"] = json!("failed");
+        raw["entries"][0]["error"] = json!("HTTP 429 unknown");
+        raw["entries"][0].as_object_mut().unwrap().remove("receipt");
+        std::fs::write(
+            f.state.join("worklog").join(format!("{DATE}.json")),
+            raw.to_string(),
+        )
+        .unwrap();
+        assert!(!f.cli(&["preview"]).status.success());
+        assert!(!f.cli(&["prepare", "--force"]).status.success());
+        assert_eq!(f.attempts(), 1);
+        f.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn confirmed_first_and_known_no_dispatch_vs_uncertain_second() {
+    for (fixture, second) in [
+        ("worklog-no-dispatch", "failed"),
+        ("worklog-lost-key", "uncertain"),
+    ] {
+        let f = Fixture::new("jira").await;
+        std::fs::write(f.root.join(fixture), "DEMO-2").unwrap();
+        let (_, preview) = f.http("GET", "/preview", Value::Null).await;
+        let (_, draft) = f
+            .http(
+                "POST",
+                "/send",
+                json!({"expected":preview["expected"],"confirmed":true}),
+            )
+            .await;
+        assert_eq!(draft["entries"][0]["status"], "sent");
+        assert_eq!(draft["entries"][1]["status"], second);
+        assert_eq!(f.attempts(), if second == "failed" { 1 } else { 2 });
+        std::fs::remove_file(f.root.join(fixture)).unwrap();
+        if second == "failed" {
+            let (_, fresh) = f.http("GET", "/preview", Value::Null).await;
+            assert_eq!(fresh["entries"].as_array().unwrap().len(), 1);
+            assert!(
+                f.cli(&[
+                    "send",
+                    "--expected",
+                    fresh["expected"].as_str().unwrap(),
+                    "--yes"
+                ])
+                .status
+                .success()
+            );
+        } else {
+            assert!(!f.cli(&["preview"]).status.success());
+        }
+        assert_eq!(f.attempts(), 2, "confirmed first row must not be replayed");
+        f.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn killed_sender_keeps_durable_attempt_fence_after_lock_release() {
+    let f = Fixture::new("jira").await;
+    let (_, preview) = f.http("GET", "/preview", Value::Null).await;
+    let expected = preview["expected"].as_str().unwrap();
+    std::fs::write(f.root.join("worklog-delay"), "").unwrap();
+    let mut child = f
+        .cli_command(&["send", "--expected", expected, "--yes"])
+        .spawn()
+        .unwrap();
+    for _ in 0..300 {
+        if f.attempts() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(f.attempts(), 1);
+    let saved = Store::new(&f.state).load(DATE).unwrap().unwrap();
+    assert_eq!(
+        saved.entries[0].status,
+        ted::worklog::EntryStatus::Uncertain,
+        "persisted before response"
+    );
+    child.kill().unwrap();
+    child.wait().unwrap();
+    // Detached Radar may complete after its TED parent exits. Never classify
+    // this as no dispatch or rely on cancellation stopping the remote call.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!f.cli(&["preview"]).status.success());
+    assert!(
+        !f.http(
+            "POST",
+            "/send",
+            json!({"expected":expected,"confirmed":true})
+        )
+        .await
+        .0
+        .contains("200")
+    );
+    assert!(!f.cli(&["prepare", "--force"]).status.success());
+    assert_eq!(f.attempts(), 1);
+    f.close().await;
+}

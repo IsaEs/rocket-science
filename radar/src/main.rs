@@ -540,6 +540,8 @@ enum JiraAction {
         #[arg(long)]
         to: Option<String>,
     },
+    /// Exact authenticated Jira worklog destination (for TED preview).
+    WorklogContext,
     /// Issue'ya worklog ekler (kalan tahmin değişmez)
     WorklogAdd {
         key: String,
@@ -559,6 +561,11 @@ enum JiraAction {
         comment: Option<String>,
         #[arg(long)]
         dry_run: bool,
+        /// TED exact destination JSON, paired with the preview payload token.
+        #[arg(long, requires = "exact_token", conflicts_with = "dry_run")]
+        exact_context: Option<String>,
+        #[arg(long, requires = "exact_context")]
+        exact_token: Option<String>,
     },
 }
 
@@ -629,6 +636,11 @@ enum TempoAction {
         idempotency_key: Option<String>,
         #[arg(long)]
         dry_run: bool,
+        /// TED exact destination JSON, paired with the preview payload token.
+        #[arg(long, requires = "exact_token", conflicts_with = "dry_run")]
+        exact_context: Option<String>,
+        #[arg(long, requires = "exact_context")]
+        exact_token: Option<String>,
     },
     /// Tempo iş özniteliklerini listeler
     Attributes,
@@ -2313,6 +2325,9 @@ async fn execute_cli(
                         );
                     }
                 }
+                JiraAction::WorklogContext => {
+                    print_json(&serde_json::to_value(jira.worklog_context().await?)?)?;
+                }
                 JiraAction::WorklogAdd {
                     key,
                     date,
@@ -2321,18 +2336,27 @@ async fn execute_cli(
                     time,
                     comment,
                     dry_run,
+                    exact_context,
+                    exact_token,
                 } => {
                     let started = jira_started(&date, &start, &utc_offset)?;
                     let seconds = parse_duration_seconds(&time)?;
-                    let data = jira
-                        .add_worklog(&tools::jira::AddWorklogRequest {
-                            key: &key,
-                            started: &started,
-                            time_spent_seconds: seconds,
-                            comment: comment.as_deref(),
-                            dry_run,
-                        })
-                        .await?;
+                    let request = tools::jira::AddWorklogRequest {
+                        key: &key,
+                        started: &started,
+                        time_spent_seconds: seconds,
+                        comment: comment.as_deref(),
+                        dry_run,
+                    };
+                    let binding = tools::worklog_contract::Binding::parse(
+                        exact_context.as_deref(),
+                        exact_token.as_deref(),
+                    )?;
+                    let data = if let Some(binding) = binding.as_ref() {
+                        jira.exact_add_worklog(&request, binding).await?
+                    } else {
+                        jira.add_worklog(&request).await?
+                    };
                     if cli.json || dry_run {
                         print_json(&data)?;
                     } else {
@@ -3313,21 +3337,30 @@ async fn execute_cli(
                     worker,
                     idempotency_key,
                     dry_run,
+                    exact_context,
+                    exact_token,
                 } => {
                     let seconds = parse_duration_seconds(&time)?;
-                    let data = tempo
-                        .add_worklog(&AddTempoWorklog {
-                            issue: &issue,
-                            date: &date,
-                            start: &start,
-                            time_spent_seconds: seconds,
-                            comment: comment.as_deref(),
-                            attributes: parse_attribute_pairs(&attributes)?,
-                            worker: worker.as_deref(),
-                            idempotency_key: idempotency_key.as_deref(),
-                            dry_run,
-                        })
-                        .await?;
+                    let request = AddTempoWorklog {
+                        issue: &issue,
+                        date: &date,
+                        start: &start,
+                        time_spent_seconds: seconds,
+                        comment: comment.as_deref(),
+                        attributes: parse_attribute_pairs(&attributes)?,
+                        worker: worker.as_deref(),
+                        idempotency_key: idempotency_key.as_deref(),
+                        dry_run,
+                    };
+                    let binding = tools::worklog_contract::Binding::parse(
+                        exact_context.as_deref(),
+                        exact_token.as_deref(),
+                    )?;
+                    let data = if let Some(binding) = binding.as_ref() {
+                        tempo.exact_add_worklog(&request, binding).await?
+                    } else {
+                        tempo.add_worklog(&request).await?
+                    };
                     if cli.json || dry_run {
                         print_json(&data)?;
                     } else if data["skipped"] == true {

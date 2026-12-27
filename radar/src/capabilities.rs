@@ -25,6 +25,7 @@ const READ: &[&str] = &[
     "jira commits",
     "jira prs",
     "jira worklogs",
+    "jira worklog-context",
     "confluence search",
     "confluence read",
     "confluence spaces",

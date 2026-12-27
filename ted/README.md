@@ -287,7 +287,8 @@ cargo run -- daemon --config ted.toml --cwd /path/to/radar-settings
 cargo run -- update --check
 cargo run -- issues --config ted.toml --cwd /path/to/radar-settings
 cargo run -- worklog --config ted.toml --cwd /path/to/radar-settings prepare --date 2026-12-15
-cargo run -- worklog --config ted.toml --cwd /path/to/radar-settings send --date 2026-12-15
+cargo run -- worklog --config ted.toml --cwd /path/to/radar-settings preview --date 2026-12-15
+cargo run -- worklog --config ted.toml --cwd /path/to/radar-settings send --date 2026-12-15 --expected <preview.expected> --yes
 # Automatic PR approval by [[pr_gate.rules]] (needs radar with `bb approve`):
 cargo run -- pr gate --config ted.toml --cwd /path/to/radar-settings --dry-run
 # Live versions (service -> tag/branch), shared with pist via radar `live` (needs radar with `radar live`):

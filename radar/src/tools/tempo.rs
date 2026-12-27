@@ -12,7 +12,7 @@ use crate::tools::worktime::{parse_duration_seconds, tempo_started, validate_dat
 use crate::tools::{
     opt_bool, opt_str, opt_string_array, path_segment, req_str, McpToolSpec, ServiceTool,
 };
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use serde_json::{json, Map, Value};
 use zeroize::Zeroizing;
@@ -163,7 +163,106 @@ impl<'a> TempoClient<'a> {
         Ok(Value::Object(out))
     }
 
+    pub async fn worklog_context(&self) -> Result<super::worklog_contract::ContextIdentity> {
+        let live = self.http.fresh_copy();
+        let api = format!("{}/rest/api/2", self.site);
+        let user = live
+            .send_json(
+                live.get(&format!("{api}/myself")).bearer_auth(&*self.token),
+                "Tempo",
+            )
+            .await?;
+        super::worklog_contract::identity(live.profile_name(), &api, &user)
+    }
+
+    pub async fn exact_add_worklog(
+        &self,
+        req: &AddTempoWorklog<'_>,
+        binding: &super::worklog_contract::Binding,
+    ) -> Result<Value> {
+        anyhow::ensure!(
+            !req.dry_run && req.worker.is_none(),
+            "Exact worklog requires authenticated worker and TED preview"
+        );
+        if let Some(out) = binding.check_context(self.worklog_context().await, "tempo", req.issue) {
+            return Ok(out);
+        }
+        let marker = req.idempotency_key.context("Exact Tempo marker required")?;
+        let exact = AddTempoWorklog {
+            issue: req.issue,
+            date: req.date,
+            start: req.start,
+            time_spent_seconds: req.time_spent_seconds,
+            comment: req.comment,
+            worker: Some(&binding.context.actor),
+            attributes: req.attributes.clone(),
+            idempotency_key: req.idempotency_key,
+            dry_run: false,
+        };
+        match self.add_worklog_inner(&exact, true).await {
+            Ok(data) if data["skipped"] == true => {
+                // Search is scoped to exact current worker/issue/date. Mere
+                // marker occurrence is not proof of identical submitted facts.
+                let existing = &data["existing"];
+                let comment = if req.comment.unwrap_or("").trim().is_empty() {
+                    marker.to_owned()
+                } else {
+                    format!("{}\n\n{marker}", req.comment.unwrap().trim())
+                };
+                let started = tempo_started(req.date, req.start)?;
+                let worker = existing["worker"]
+                    .as_str()
+                    .or_else(|| existing["worker"]["key"].as_str())
+                    .or_else(|| existing["worker"]["name"].as_str());
+                let attrs = existing["attributes"].as_object();
+                let attributes_match = if req.attributes.is_empty() {
+                    attrs.is_some_and(|a| a.is_empty())
+                } else {
+                    attrs.is_some_and(|a| a.len() == req.attributes.len())
+                        && req
+                            .attributes
+                            .iter()
+                            .all(|(k, v)| existing["attributes"][k]["value"] == *v)
+                };
+                let equal = worker == Some(binding.context.actor.as_str())
+                    && attributes_match
+                    && existing["issue"]["key"] == req.issue
+                    && existing["timeSpentSeconds"] == req.time_spent_seconds
+                    && existing["started"]
+                        .as_str()
+                        .is_some_and(|s| s.replace(' ', "T") == started)
+                    && existing["comment"] == comment
+                    && data["duplicate_count"] == 1;
+                if let Some(id) = super::worklog_contract::positive_id(&existing["tempoWorklogId"])
+                    .filter(|_| equal)
+                {
+                    let mut out = binding.report("tempo", req.issue, "observed");
+                    out["receipt_id"] = json!(id);
+                    return Ok(out);
+                }
+                let mut out = binding.report("tempo", req.issue, "blocked");
+                out["message"]=json!("Existing Tempo marker is ambiguous or payload differs; no post, reconcile existing record");
+                Ok(out)
+            }
+            Ok(data) => {
+                let rows = data["created"]
+                    .as_array()
+                    .filter(|rows| rows.len() == 1)
+                    .context("Tempo response not one created record; reconcile")?;
+                let id = super::worklog_contract::positive_id(&rows[0]["tempoWorklogId"])
+                    .context("Tempo response lacks positive receipt ID; reconcile")?;
+                let mut out = binding.report("tempo", req.issue, "confirmed");
+                out["receipt_id"] = json!(id);
+                Ok(out)
+            }
+            Err(err) => binding.rate_limit("tempo", req.issue, err),
+        }
+    }
+
     pub async fn add_worklog(&self, req: &AddTempoWorklog<'_>) -> Result<Value> {
+        self.add_worklog_inner(req, false).await
+    }
+    async fn add_worklog_inner(&self, req: &AddTempoWorklog<'_>, exact: bool) -> Result<Value> {
         let started = tempo_started(req.date, req.start)?;
         let worker = match req.worker {
             Some(worker) => worker.to_string(),
@@ -183,17 +282,18 @@ impl<'a> TempoClient<'a> {
                     projects: Vec::new(),
                 })
                 .await?;
-            let duplicate = existing["worklogs"].as_array().and_then(|logs| {
-                logs.iter()
-                    .find(|log| log["comment"].as_str().is_some_and(|c| c.contains(marker)))
-            });
-            if let Some(duplicate) = duplicate {
-                return Ok(json!({
-                    "skipped": true,
-                    "reason": "Aynı işaretli kayıt zaten var",
-                    "idempotency_key": marker,
-                    "existing": duplicate
-                }));
+            let duplicates: Vec<&Value> = existing["worklogs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|log| log["comment"].as_str().is_some_and(|c| c.contains(marker)))
+                .collect();
+            if let Some(duplicate) = duplicates.first() {
+                let mut report = json!({"skipped":true,"reason":"Aynı işaretli kayıt zaten var","idempotency_key":marker,"existing":duplicate});
+                if exact {
+                    report["duplicate_count"] = json!(duplicates.len());
+                }
+                return Ok(report);
             }
         }
         let issue = self
@@ -202,6 +302,9 @@ impl<'a> TempoClient<'a> {
                 path_segment(req.issue)
             ))
             .await?;
+        if exact && issue["key"] != req.issue {
+            bail!("Jira returned a different or missing issue key; no worklog dispatched");
+        }
         let issue_id = issue["id"]
             .as_str()
             .map(str::to_string)

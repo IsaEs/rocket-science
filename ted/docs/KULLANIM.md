@@ -418,7 +418,18 @@ açın; adres `<state_dir>/daemon.url` dosyasına da yazılır.
   saklanır ve `ted.toml` varsayılanlarının önüne geçer.
 - Taslak `<state_dir>/worklog/TARİH.json` dosyasındadır. Gönderimden önce
   arayüzden süre ve yorumları düzenleyebilir, satır ekleyip silebilirsiniz.
-  Gönderilmiş satırlar kilitlenir; hata alanlar tekrar gönderilebilir.
+  Gönderilmiş veya gönderimi denenmiş satırlar kilitlenir. CLI ve UI tam
+  önizlemedeki hesap, profil, Jira adresi, tarih/saat, süre, yorum ve Tempo
+  özniteliklerine bağlanmış onay bekler. Eski/uyumsuz Radar ile gönderim
+  yapılmaz. Gönderimden önce kalıcı belirsiz kayıt yazılır; süreç çökmesi,
+  yanıt kaybı, eski Failed veya doğrulanamayan cevaplarda yeni gönderim
+  durur. Belirsiz satırı Jira/Tempo üzerinde inceleyin; yerel dosyayı silip
+  yeniden denemeyin. Yalnız Radar'ın gerçek HTTP 429 olarak doğruladığı
+  sonuç aynı payload ile sınırlı yeniden denenir. Doğrulanmış no-dispatch
+  için yeniden önizleme ve onay gerekir. İşletim sistemi gün kilidi aynı
+  state_dir kullanan CLI/daemon/scheduler işlemlerini koordine eder; ayrı
+  state_dir veya doğrudan dış istemci için global exactly-once garantisi yoktur.
+  Otomatik gönderim yalnız önceden yapılandırılmış auto_send yetkisiyle çalışır.
 
 Terminalden aynı işler:
 
@@ -426,7 +437,8 @@ Terminalden aynı işler:
 ted issues --config ted.toml --cwd /path/to/radar-settings
 ted worklog --config ted.toml --cwd /path/to/radar-settings prepare [--date YYYY-MM-DD] [--force]
 ted worklog --config ted.toml --cwd /path/to/radar-settings show [--date YYYY-MM-DD]
-ted worklog --config ted.toml --cwd /path/to/radar-settings send [--date YYYY-MM-DD]
+ted worklog --config ted.toml --cwd /path/to/radar-settings preview [--date YYYY-MM-DD]
+ted worklog --config ted.toml --cwd /path/to/radar-settings send [--date YYYY-MM-DD] --expected <preview.expected> --yes
 ```
 
 Arayüz TypeScript ile `ui/src` altında yazılır ve derlenmiş `ui/dist/app.js`

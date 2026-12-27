@@ -31,7 +31,7 @@ main { padding: 16px; }
 .pill.done { color: var(--ok); border-color: var(--ok); }
 .pill.indeterminate { color: var(--accent); border-color: var(--accent); }
 .pill.sent { color: var(--ok); border-color: var(--ok); }
-.pill.failed { color: var(--bad); border-color: var(--bad); }
+.pill.failed, .pill.uncertain { color: var(--bad); border-color: var(--bad); }
 .panel { border: 1px solid var(--line); border-radius: 8px; padding: 16px; position: sticky; top: 64px; }
 .panel h2 { margin: 0 0 4px; font-size: 18px; }
 .panel h3 { margin: 16px 0 4px; font-size: 13px; color: var(--muted); }
@@ -829,3 +829,8 @@ html.ted-native-status body>#statusbar{display:none!important}
 .project-search-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:pre;font-family:ui-monospace,Consolas,monospace}
 .project-search-hit.masked .project-search-text{color:var(--muted);font-style:italic}
 .pill.warn{color:var(--warn);border-color:var(--warn)}
+
+.worklog-preview-dialog{border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg);width:min(680px,calc(100% - 24px));padding:14px}
+.worklog-preview-dialog h3{margin-top:0}
+.worklog-preview-dialog pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:55vh;overflow:auto;margin:0 0 12px}
+.worklog-preview-dialog::backdrop{background:#0005}

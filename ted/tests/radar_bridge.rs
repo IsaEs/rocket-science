@@ -835,17 +835,25 @@ async fn worklog_prepare_and_send_use_radar_and_never_duplicate_sent_entries() {
 
     let state = tempfile::tempdir().unwrap();
     let store = Store::new(state.path());
-    worklog::send(&bridge, &wl, &store, &mut draft)
+    let claim = store.claim(&draft.date).unwrap();
+    store.save(&draft).unwrap();
+    let preview = worklog::preview(&bridge, &wl, &draft).await.unwrap();
+    worklog::send(&bridge, &wl, &store, &mut draft, &preview.expected, &claim)
         .await
         .unwrap();
+    drop(claim);
     assert!(draft.entries.iter().all(|e| e.status == EntryStatus::Sent));
     let sent = std::fs::read_to_string(cwd.path().join("worklog-add")).unwrap();
     assert!(sent.contains("[ted:2026-12-15:"));
 
     std::fs::remove_file(cwd.path().join("worklog-add")).unwrap();
-    worklog::send(&bridge, &wl, &store, &mut draft)
+    let claim = store.claim(&draft.date).unwrap();
+    store.save(&draft).unwrap();
+    let preview = worklog::preview(&bridge, &wl, &draft).await.unwrap();
+    worklog::send(&bridge, &wl, &store, &mut draft, &preview.expected, &claim)
         .await
         .unwrap();
+    drop(claim);
     assert!(
         !cwd.path().join("worklog-add").exists(),
         "sent entries are not resent"
@@ -1255,9 +1263,13 @@ async fn worklog_429_retries_same_marker_then_pauses_batch_and_preserves_sent_ro
     std::fs::write(cwd.path().join("worklog-429-once"), "DEMO-1").unwrap();
     std::fs::write(cwd.path().join("worklog-429-long"), "DEMO-2").unwrap();
     let wl = WorklogConfig::default();
-    worklog::send(&bridge, &wl, &store, &mut draft)
+    let claim = store.claim(&draft.date).unwrap();
+    store.save(&draft).unwrap();
+    let preview = worklog::preview(&bridge, &wl, &draft).await.unwrap();
+    worklog::send(&bridge, &wl, &store, &mut draft, &preview.expected, &claim)
         .await
         .unwrap();
+    drop(claim);
     assert_eq!(draft.entries[0].status, EntryStatus::Sent);
     assert_eq!(draft.entries[1].status, EntryStatus::Failed);
     assert_eq!(draft.entries[2].status, EntryStatus::Draft);
@@ -1270,9 +1282,13 @@ async fn worklog_429_retries_same_marker_then_pauses_batch_and_preserves_sent_ro
         "same idempotency key/start on the only retry"
     );
     assert!(entries[0].contains("[ted:2026-12-15:DEMO-1]"));
-    worklog::send(&bridge, &wl, &store, &mut draft)
+    let claim = store.claim(&draft.date).unwrap();
+    store.save(&draft).unwrap();
+    let preview = worklog::preview(&bridge, &wl, &draft).await.unwrap();
+    worklog::send(&bridge, &wl, &store, &mut draft, &preview.expected, &claim)
         .await
         .unwrap();
+    drop(claim);
     assert_eq!(
         attempts,
         std::fs::read_to_string(cwd.path().join("worklog-attempts")).unwrap(),
@@ -1301,9 +1317,13 @@ async fn worklog_429_retries_same_marker_then_pauses_batch_and_preserves_sent_ro
     assert_eq!(draft.entries[1].status, EntryStatus::Failed);
     std::fs::remove_file(cwd.path().join("worklog-429-long")).unwrap();
     draft.retry_not_before = Some(0);
-    worklog::send(&bridge, &wl, &store, &mut draft)
+    let claim = store.claim(&draft.date).unwrap();
+    store.save(&draft).unwrap();
+    let preview = worklog::preview(&bridge, &wl, &draft).await.unwrap();
+    worklog::send(&bridge, &wl, &store, &mut draft, &preview.expected, &claim)
         .await
         .unwrap();
+    drop(claim);
     let attempts = std::fs::read_to_string(cwd.path().join("worklog-attempts")).unwrap();
     assert_eq!(attempts.lines().count(), 4);
     assert!(attempts.lines().last().unwrap().contains("--start 09:00"));

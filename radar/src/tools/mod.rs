@@ -8,6 +8,7 @@ pub mod jira;
 pub mod openshift;
 pub mod sonarqube;
 pub mod tempo;
+pub mod worklog_contract;
 pub mod worktime;
 
 use anyhow::{anyhow, Result};

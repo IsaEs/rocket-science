@@ -6,7 +6,7 @@ use crate::tools::{
     opt_bool, opt_object, opt_str, opt_string_array, opt_u32, path_segment, req_str, McpToolSpec,
     ServiceTool,
 };
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use serde_json::{json, Map, Value};
 use zeroize::Zeroizing;
@@ -519,6 +519,40 @@ impl<'a> JiraClient<'a> {
     }
 
     /// Jira'ya yerel worklog ekler. Kalan tahmin değiştirilmez (`adjustEstimate=leave`).
+    pub async fn worklog_context(&self) -> Result<super::worklog_contract::ContextIdentity> {
+        let live = self.http.fresh_copy();
+        let user = live
+            .send_json(
+                live.get(&format!("{}/myself", self.api_base))
+                    .bearer_auth(&*self.token),
+                "Jira",
+            )
+            .await?;
+        super::worklog_contract::identity(live.profile_name(), &self.api_base, &user)
+    }
+
+    pub async fn exact_add_worklog(
+        &self,
+        worklog: &AddWorklogRequest<'_>,
+        binding: &super::worklog_contract::Binding,
+    ) -> Result<Value> {
+        anyhow::ensure!(!worklog.dry_run, "Use the TED exact preview");
+        if let Some(out) = binding.check_context(self.worklog_context().await, "jira", worklog.key)
+        {
+            return Ok(out);
+        }
+        match self.add_worklog(worklog).await {
+            Ok(data) => {
+                let id = super::worklog_contract::positive_id(&data["id"])
+                    .context("Jira worklog response lacks a positive receipt ID; reconcile")?;
+                let mut out = binding.report("jira", worklog.key, "confirmed");
+                out["receipt_id"] = json!(id);
+                Ok(out)
+            }
+            Err(err) => binding.rate_limit("jira", worklog.key, err),
+        }
+    }
+
     pub async fn add_worklog(&self, worklog: &AddWorklogRequest<'_>) -> Result<Value> {
         let endpoint = format!(
             "{}/issue/{}/worklog?adjustEstimate=leave",

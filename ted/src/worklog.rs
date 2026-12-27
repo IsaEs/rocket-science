@@ -1,8 +1,8 @@
 //! Daily worklog drafts: collect the day's activity, split the workday across
 //! issues, let the user edit the draft, then send it through radar.
 //!
-//! Nothing is sent without an explicit `send` call. Each Tempo entry carries an
-//! idempotency key, so a repeated send never creates a duplicate entry.
+//! Explicitly confirmed previews or the configured automatic scheduler share
+//! one durable per-day claim. Unknown outcomes are never retried automatically.
 
 use crate::config::{WorklogBackend, WorklogConfig};
 use crate::git_diff::git;
@@ -22,6 +22,7 @@ pub enum EntryStatus {
     Draft,
     Sent,
     Failed,
+    Uncertain,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,9 +50,49 @@ pub struct Entry {
     pub meeting: bool,
     pub status: EntryStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<Receipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Identity {
+    profile: String,
+    site: String,
+    actor: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Payload {
+    backend: String,
+    context: Identity,
+    issue: String,
+    date: String,
+    start: String,
+    utc_offset: String,
+    minutes: u32,
+    comment: String,
+    attributes: Vec<(String, String)>,
+    marker: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Receipt {
+    payload: Payload,
+    token: String,
+    outcome: String,
+    id: Option<String>,
+}
+#[derive(Debug, Serialize)]
+pub struct Preview {
+    pub expected: String,
+    pub entries: Vec<Payload>,
+}
+fn digest(data: &impl Serialize) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(data)?)))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,7 +122,12 @@ impl Draft {
     }
 
     pub fn has_sent_entries(&self) -> bool {
-        self.entries.iter().any(|e| e.status == EntryStatus::Sent)
+        self.entries
+            .iter()
+            .any(|e| e.status != EntryStatus::Draft || e.receipt.is_some())
+    }
+    pub fn revision(&self) -> Result<String> {
+        digest(self)
     }
 
     pub fn auto_rate_retry_due(&self, now: i64) -> bool {
@@ -93,8 +139,11 @@ impl Draft {
                 .iter()
                 .any(|e| e.status != EntryStatus::Sent && e.minutes > 0)
             && self.entries.iter().all(|e| {
-                e.status != EntryStatus::Failed
-                    || e.error.as_deref().is_some_and(|s| s.contains("HTTP 429"))
+                e.status != EntryStatus::Uncertain
+                    && (e.status != EntryStatus::Failed
+                        || e.receipt
+                            .as_ref()
+                            .is_some_and(|r| r.outcome == "rate_limited"))
             })
     }
 }
@@ -110,6 +159,10 @@ pub struct EntryEdit {
 
 pub struct Store {
     dir: PathBuf,
+}
+pub struct DayClaim {
+    _lock: crate::file_lock::FileLock,
+    path: PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -174,13 +227,52 @@ impl Store {
         Ok(self.dir.join(format!("{date}.json")))
     }
 
+    pub fn claim(&self, date: &str) -> Result<DayClaim> {
+        let path = self.path(date)?.with_extension("lock");
+        crate::pr_approval::regular_or_missing(&path)?;
+        let lock = crate::file_lock::FileLock::try_acquire(&path)?
+            .context("Worklog day busy; try again after current operation")?;
+        Ok(DayClaim { _lock: lock, path })
+    }
+
     pub fn load(&self, date: &str) -> Result<Option<Draft>> {
         let path = self.path(date)?;
+        crate::pr_approval::regular_or_missing(&path)?;
         match std::fs::read_to_string(&path) {
             Ok(text) => {
-                Ok(Some(serde_json::from_str(&text).with_context(|| {
-                    format!("Invalid draft file {}", path.display())
-                })?))
+                let mut draft: Draft = serde_json::from_str(&text)
+                    .with_context(|| format!("Invalid draft file {}", path.display()))?;
+                if draft.date != date {
+                    bail!("Worklog draft date mismatch");
+                }
+                let mut keys = std::collections::HashSet::new();
+                for entry in &mut draft.entries {
+                    if !valid_issue_key(&entry.key) || !keys.insert(entry.key.clone()) {
+                        bail!("Invalid/duplicate worklog issue");
+                    }
+                    if let Some(receipt) = &entry.receipt {
+                        if receipt.token != digest(&receipt.payload)?
+                            || receipt.payload.issue != entry.key
+                            || receipt.payload.date != date
+                        {
+                            bail!("Worklog receipt mismatch");
+                        }
+                        match (entry.status, receipt.outcome.as_str()) {
+                            (EntryStatus::Sent, "confirmed" | "observed")
+                                if receipt
+                                    .id
+                                    .as_ref()
+                                    .is_some_and(|id| id.parse::<u64>().is_ok_and(|n| n > 0)) => {}
+                            (EntryStatus::Failed, "rate_limited" | "not_dispatched") => {}
+                            (EntryStatus::Uncertain, _) => {}
+                            _ => bail!("Inconsistent worklog receipt"),
+                        }
+                    } else if entry.status == EntryStatus::Failed {
+                        entry.status = EntryStatus::Uncertain;
+                        entry.error = Some("Legacy failure: remote write may have happened; reconcile before any further submission".into());
+                    }
+                }
+                Ok(Some(draft))
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error).with_context(|| format!("Cannot read {}", path.display())),
@@ -192,10 +284,18 @@ impl Store {
         let path = self.path(&draft.date)?;
         std::fs::create_dir_all(&self.dir)
             .with_context(|| format!("Cannot create {}", self.dir.display()))?;
+        use std::io::Write;
+        crate::pr_approval::regular_or_missing(&path)?;
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(draft)?)
-            .with_context(|| format!("Cannot write {}", tmp.display()))?;
-        std::fs::rename(&tmp, &path).with_context(|| format!("Cannot write {}", path.display()))
+        crate::pr_approval::regular_or_missing(&tmp)?;
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(&serde_json::to_vec_pretty(draft)?)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, &path)?;
+        #[cfg(unix)]
+        std::fs::File::open(&self.dir)?.sync_all()?;
+        Ok(())
     }
 }
 
@@ -531,6 +631,7 @@ fn entry(c: Candidate, minutes: u32, comment: String, meeting: bool) -> Entry {
         parent_summary: c.parent_summary,
         meeting,
         status: EntryStatus::Draft,
+        receipt: None,
         error: None,
         note: None,
     }
@@ -761,7 +862,7 @@ pub fn apply_edits(draft: &mut Draft, edits: Vec<EntryEdit>) -> Result<()> {
     let sent: Vec<Entry> = draft
         .entries
         .iter()
-        .filter(|e| e.status == EntryStatus::Sent)
+        .filter(|e| e.status != EntryStatus::Draft || e.receipt.is_some())
         .cloned()
         .collect();
     let mut entries = Vec::new();
@@ -797,6 +898,7 @@ pub fn apply_edits(draft: &mut Draft, edits: Vec<EntryEdit>) -> Result<()> {
             status: previous
                 .filter(|p| p.minutes == edit.minutes && p.comment == edit.comment.trim())
                 .map_or(EntryStatus::Draft, |p| p.status),
+            receipt: None,
             error: previous
                 .filter(|p| p.minutes == edit.minutes && p.comment == edit.comment.trim())
                 .and_then(|p| p.error.clone()),
@@ -811,11 +913,17 @@ pub fn apply_edits(draft: &mut Draft, edits: Vec<EntryEdit>) -> Result<()> {
     for old in &draft.entries {
         if let Some(index) = entries.iter().position(|e| e.key == old.key) {
             ordered.push(entries.remove(index));
-        } else if old.status == EntryStatus::Sent {
+        } else if old.status != EntryStatus::Draft || old.receipt.is_some() {
             ordered.push(old.clone());
         }
     }
     ordered.extend(entries);
+    if (draft.auto_send_attempted || draft.retry_not_before.is_some())
+        && digest(&draft.entries)? != digest(&ordered)?
+    {
+        // An edited plan is not automatically authorized by the earlier scheduler attempt.
+        draft.auto_rate_retries = 1;
+    }
     draft.entries = ordered;
     Ok(())
 }
@@ -824,128 +932,265 @@ const WORKLOG_RATE_RETRIES: u32 = 2;
 const MAX_INLINE_WAIT_SECONDS: u64 = 30;
 const DEFAULT_COOLDOWN_SECONDS: u64 = 60;
 
-/// Only explicit HTTP 429 is retryable, never a timeout or ambiguous 5xx.
-fn rate_wait(error: &str, attempt: u32, now: i64) -> Option<u64> {
-    if !error.contains("HTTP 429") {
-        return None;
-    }
-    if let Some((_, tail)) = error.rsplit_once("[Retry-After: ") {
-        let raw = tail.split(']').next().unwrap_or_default().trim();
+/// Only typed verified 429 reports reach this parser.
+fn rate_wait(header: Option<&str>, attempt: u32, now: i64) -> u64 {
+    if let Some(raw) = header {
         if let Ok(seconds) = raw.parse::<u64>() {
-            return Some(seconds.max(1));
+            return seconds.max(1);
         }
         if let Ok(date) = chrono::DateTime::parse_from_rfc2822(raw) {
-            return Some(date.timestamp().saturating_sub(now).max(1) as u64);
+            return date.timestamp().saturating_sub(now).max(1) as u64;
         }
-        // An unrecognized Retry-After is not permission to retry immediately.
-        return Some(DEFAULT_COOLDOWN_SECONDS);
+        return DEFAULT_COOLDOWN_SECONDS;
     }
-    Some(5 * (1u64 << attempt.min(2)))
+    5 * (1u64 << attempt.min(2))
 }
 
-/// Sends every unsent entry with minutes, in order, saving after each one.
+impl Payload {
+    fn request<'a>(&'a self, context: &'a str, token: &'a str) -> WriteRequest<'a> {
+        if self.backend == "tempo" {
+            WriteRequest::TempoWorklogAdd {
+                exact_context: context,
+                exact_token: token,
+                issue: &self.issue,
+                date: &self.date,
+                start: &self.start,
+                minutes: self.minutes,
+                comment: &self.comment,
+                attributes: &self.attributes,
+                idempotency_key: &self.marker,
+            }
+        } else {
+            WriteRequest::JiraWorklogAdd {
+                exact_context: context,
+                exact_token: token,
+                issue: &self.issue,
+                date: &self.date,
+                start: &self.start,
+                utc_offset: &self.utc_offset,
+                minutes: self.minutes,
+                comment: &self.comment,
+            }
+        }
+    }
+}
+pub async fn preview(
+    bridge: &RadarBridge<'_>,
+    cfg: &WorklogConfig,
+    draft: &Draft,
+) -> Result<Preview> {
+    if draft.entries.iter().any(|e| {
+        e.status == EntryStatus::Uncertain
+            || (e.status == EntryStatus::Failed && e.receipt.is_none())
+    }) {
+        bail!("Worklog has an uncertain previous write; reconcile before any further submission");
+    }
+    let context: Identity = serde_json::from_value(bridge.worklog_context().await?)
+        .context("Radar exact worklog identity required")?;
+    if [&context.profile, &context.site, &context.actor]
+        .iter()
+        .any(|s| s.trim().is_empty() || s.chars().any(char::is_control))
+    {
+        bail!("Invalid Radar worklog identity");
+    }
+    let day = NaiveDate::parse_from_str(&draft.date, "%Y-%m-%d")?;
+    let mut cursor = NaiveTime::parse_from_str(&cfg.start, "%H:%M")?;
+    let mut attributes: Vec<_> = cfg.attributes.clone().into_iter().collect();
+    attributes.sort();
+    let mut entries = Vec::new();
+    for e in &draft.entries {
+        let start = cursor.format("%H:%M").to_string();
+        let (next, overflow) =
+            cursor.overflowing_add_signed(chrono::TimeDelta::minutes(i64::from(e.minutes)));
+        if overflow != 0 {
+            bail!("Worklog timeline crosses midnight");
+        }
+        cursor = next;
+        if e.minutes == 0 {
+            continue;
+        }
+        let payload = Payload {
+            backend: if cfg.backend == WorklogBackend::Tempo {
+                "tempo"
+            } else {
+                "jira"
+            }
+            .into(),
+            context: context.clone(),
+            issue: e.key.clone(),
+            date: draft.date.clone(),
+            start: start.clone(),
+            utc_offset: local_offset(day, &start),
+            minutes: e.minutes,
+            comment: e.comment.clone(),
+            attributes: if cfg.backend == WorklogBackend::Tempo {
+                attributes.clone()
+            } else {
+                vec![]
+            },
+            marker: if cfg.backend == WorklogBackend::Tempo {
+                format!("[ted:{}:{}]", draft.date, e.key)
+            } else {
+                String::new()
+            },
+        };
+        if e.receipt.as_ref().is_some_and(|r| payload != r.payload) {
+            bail!(
+                "Previously attempted worklog payload changed for {}; reconcile before sending",
+                e.key
+            );
+        }
+        if e.status == EntryStatus::Sent {
+            continue;
+        }
+        payload
+            .request(&serde_json::to_string(&context)?, &digest(&payload)?)
+            .args()?;
+        entries.push(payload);
+    }
+    Ok(Preview {
+        expected: digest(&(draft, &entries))?,
+        entries,
+    })
+}
+
+/// Recomputes identity and immutable preview under caller's cross-process day lock.
+/// Before *every* dispatch, persist an uncertain receipt; a crash cannot reopen it.
 pub async fn send(
     bridge: &RadarBridge<'_>,
     cfg: &WorklogConfig,
     store: &Store,
     draft: &mut Draft,
+    expected: &str,
+    claim: &DayClaim,
 ) -> Result<()> {
+    if claim.path != store.path(&draft.date)?.with_extension("lock") {
+        bail!("Wrong worklog day claim");
+    }
+    let saved = store.load(&draft.date)?.context("No saved worklog draft")?;
+    if saved.revision()? != draft.revision()? {
+        bail!("Worklog draft changed; reload before sending");
+    }
+    let plan = preview(bridge, cfg, draft).await?;
+    if plan.expected != expected {
+        bail!("Worklog preview changed; preview and confirm again");
+    }
     let now = chrono::Utc::now().timestamp();
     if draft.retry_not_before.is_some_and(|t| t > now) {
         return Ok(());
     }
     draft.retry_not_before = None;
-    let day = NaiveDate::parse_from_str(&draft.date, "%Y-%m-%d").context("Invalid draft date")?;
-    let mut cursor =
-        NaiveTime::parse_from_str(&cfg.start, "%H:%M").context("Invalid worklog.start")?;
-    let attributes: Vec<(String, String)> = cfg.attributes.clone().into_iter().collect();
-    let mut attempted_previous = false;
-    for index in 0..draft.entries.len() {
-        let entry = draft.entries[index].clone();
-        let start = cursor.format("%H:%M").to_string();
-        cursor = cursor
-            .overflowing_add_signed(chrono::TimeDelta::minutes(i64::from(entry.minutes)))
-            .0;
-        if entry.status == EntryStatus::Sent || entry.minutes == 0 {
-            continue;
-        }
-        if attempted_previous && cfg.backend == WorklogBackend::Tempo {
-            // Each radar invocation includes a read-before-write preflight.
-            // Space submissions instead of bursting multiple requests.
+    for (number, payload) in plan.entries.into_iter().enumerate() {
+        let index = draft
+            .entries
+            .iter()
+            .position(|e| e.key == payload.issue)
+            .context("Missing worklog entry")?;
+        if number > 0 && payload.backend == "tempo" {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
-        attempted_previous = true;
+        let token = digest(&payload)?;
+        let context = serde_json::to_string(&payload.context)?;
         let mut attempt = 0;
-        let mut cooldown = None;
-        let result = loop {
-            let sent = match cfg.backend {
-                WorklogBackend::Tempo => {
-                    let key = format!("[ted:{}:{}]", draft.date, entry.key);
-                    bridge
-                        .write(WriteRequest::TempoWorklogAdd {
-                            issue: &entry.key,
-                            date: &draft.date,
-                            start: &start,
-                            minutes: entry.minutes,
-                            comment: &entry.comment,
-                            attributes: &attributes,
-                            idempotency_key: &key,
-                        })
-                        .await
+        loop {
+            let entry = &mut draft.entries[index];
+            entry.status = EntryStatus::Uncertain;
+            entry.error = Some("Dispatch outcome unknown; do not retry".into());
+            entry.receipt = Some(Receipt {
+                payload: payload.clone(),
+                token: token.clone(),
+                outcome: "attempted".into(),
+                id: None,
+            });
+            store.save(draft)?;
+            let result = bridge.write(payload.request(&context, &token)).await;
+            let entry = &mut draft.entries[index];
+            let receipt = entry.receipt.as_mut().unwrap();
+            let data = match result {
+                Ok(data)
+                    if data["exact_worklog"] == 1
+                        && data["token"] == token
+                        && data["context"] == serde_json::to_value(&payload.context)?
+                        && data["backend"] == payload.backend
+                        && data["issue"] == payload.issue =>
+                {
+                    data
                 }
-                WorklogBackend::Jira => {
-                    let offset = local_offset(day, &start);
-                    bridge
-                        .write(WriteRequest::JiraWorklogAdd {
-                            issue: &entry.key,
-                            date: &draft.date,
-                            start: &start,
-                            utc_offset: &offset,
-                            minutes: entry.minutes,
-                            comment: &entry.comment,
-                        })
-                        .await
+                Ok(_) => {
+                    entry.error = Some(
+                        "Invalid exact worklog receipt; remote write may have happened".into(),
+                    );
+                    store.save(draft)?;
+                    return Ok(());
+                }
+                Err(err) => {
+                    entry.error = Some(format!("Uncertain worklog outcome: {err:#}"));
+                    store.save(draft)?;
+                    return Ok(());
                 }
             };
-            if cfg.backend == WorklogBackend::Tempo
-                && let Err(error) = &sent
-            {
-                let detail = format!("{error:#}");
-                if let Some(wait) = rate_wait(&detail, attempt, chrono::Utc::now().timestamp()) {
-                    if attempt < WORKLOG_RATE_RETRIES && wait <= MAX_INLINE_WAIT_SECONDS {
-                        // Re-run the full Tempo command with the identical idempotency marker.
-                        // Its fresh search verifies existing worklogs before doing another POST.
-                        attempt += 1;
-                        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
-                        continue;
+            match data["outcome"].as_str() {
+                Some(outcome @ ("confirmed" | "observed"))
+                    if data["receipt_id"]
+                        .as_str()
+                        .is_some_and(|s| s.parse::<u64>().is_ok_and(|n| n > 0)) =>
+                {
+                    receipt.outcome = outcome.into();
+                    receipt.id = data["receipt_id"].as_str().map(str::to_owned);
+                    entry.status = EntryStatus::Sent;
+                    entry.error = None;
+                    entry.note = (outcome == "observed")
+                        .then(|| "Verified existing worklog; not written again".into());
+                    store.save(draft)?;
+                    break;
+                }
+                Some("rate_limited")
+                    if data["retry_after"].is_null() || data["retry_after"].is_string() =>
+                {
+                    receipt.outcome = "rate_limited".into();
+                    entry.status = EntryStatus::Failed;
+                    entry.error = Some("Verified HTTP 429".into());
+                    let wait = rate_wait(
+                        data["retry_after"].as_str(),
+                        attempt,
+                        chrono::Utc::now().timestamp(),
+                    );
+                    let retry = attempt < WORKLOG_RATE_RETRIES && wait <= MAX_INLINE_WAIT_SECONDS;
+                    let wait = if retry {
+                        wait
+                    } else {
+                        wait.max(DEFAULT_COOLDOWN_SECONDS)
+                    };
+                    draft.retry_not_before = Some(
+                        chrono::Utc::now()
+                            .timestamp()
+                            .saturating_add(i64::try_from(wait).unwrap_or(i64::MAX)),
+                    );
+                    store.save(draft)?;
+                    if !retry {
+                        return Ok(());
                     }
-                    cooldown = Some(wait.max(DEFAULT_COOLDOWN_SECONDS));
+                    attempt += 1;
+                    tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                    draft.retry_not_before = None;
+                }
+                Some("not_dispatched") => {
+                    receipt.outcome = "not_dispatched".into();
+                    entry.status = EntryStatus::Failed;
+                    entry.error = Some("Verified no dispatch; preview again".into());
+                    store.save(draft)?;
+                    return Ok(());
+                }
+                _ => {
+                    entry.error = Some(
+                        "Worklog response does not prove a confirmed write; reconcile manually"
+                            .into(),
+                    );
+                    store.save(draft)?;
+                    return Ok(());
                 }
             }
-            break sent;
-        };
-        let target = &mut draft.entries[index];
-        match result {
-            Ok(data) => {
-                target.status = EntryStatus::Sent;
-                target.error = None;
-                target.note = (data["skipped"] == true)
-                    .then(|| "Already in Tempo; not written again".to_string());
-            }
-            Err(error) => {
-                target.status = EntryStatus::Failed;
-                target.error = Some(format!("{error:#}"));
-            }
         }
-        if let Some(wait) = cooldown {
-            let now = chrono::Utc::now().timestamp();
-            draft.retry_not_before =
-                Some(now.saturating_add(i64::try_from(wait).unwrap_or(i64::MAX)));
-            store.save(draft)?;
-            // Stop the entire batch on exhaustion; leave later rows untouched.
-            return Ok(());
-        }
-        store.save(draft)?;
     }
     store.save(draft)?;
     Ok(())
@@ -1092,6 +1337,7 @@ mod tests {
                     parent_summary: None,
                     meeting: false,
                     status: EntryStatus::Sent,
+                    receipt: None,
                     error: None,
                     note: None,
                 },
@@ -1107,6 +1353,7 @@ mod tests {
                     parent_summary: None,
                     meeting: false,
                     status: EntryStatus::Draft,
+                    receipt: None,
                     error: None,
                     note: None,
                 },
@@ -1271,20 +1518,9 @@ mod tests {
     }
     #[test]
     fn retry_after_respects_seconds_and_http_date_and_never_retries_other_errors() {
-        assert_eq!(
-            rate_wait("Tempo HTTP 429 [Retry-After: 120]", 0, 0),
-            Some(120)
-        );
-        assert_eq!(
-            rate_wait(
-                "Tempo HTTP 429 [Retry-After: Thu, 01 Jan 1970 00:02:00 GMT]",
-                0,
-                0
-            ),
-            Some(120)
-        );
-        assert_eq!(rate_wait("Tempo HTTP 429", 1, 0), Some(10));
-        assert_eq!(rate_wait("Tempo HTTP 500", 0, 0), None);
-        assert_eq!(rate_wait("timeout", 0, 0), None);
+        assert_eq!(rate_wait(Some("120"), 0, 0), 120);
+        assert_eq!(rate_wait(Some("Thu, 01 Jan 1970 00:02:00 GMT"), 0, 0), 120);
+        assert_eq!(rate_wait(None, 1, 0), 10);
+        assert_eq!(rate_wait(Some("invalid"), 0, 0), 60);
     }
 }

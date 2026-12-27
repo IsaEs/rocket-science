@@ -249,7 +249,8 @@ Yerel taslak/simülasyon; kayıt yazmadan önce gerçek girdileri inceleyin:
   ted work --help
 
 Yazma (onay ve doğru ortam kontrolü gerekir):
-  ted worklog --config ted.toml send --date 2026-01-01
+  ted worklog --config ted.toml preview --date 2026-01-01
+  ted worklog --config ted.toml send --date 2026-01-01 --expected <preview.expected> --yes
   ted deploy --config ted.toml run dev PROJ-123 --yes
   ted live --config ted.toml set app v1.2.3
   ted pr gate --config ted.toml
