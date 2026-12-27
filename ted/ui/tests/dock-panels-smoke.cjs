@@ -5,7 +5,7 @@ const assert = require("node:assert/strict"), fs = require("node:fs"), path = re
   const browser=await chromium.launch({headless:true,...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE?{executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE}:{})});
   try{
     const page=await browser.newPage({viewport:{width:1280,height:800}});
-    const errors=[],calls=[];const podLogs=[];let outputState="running";let delayTail300=0;page.on("pageerror",e=>errors.push(e.message));
+    const errors=[],calls=[];const podLogs=[];let outputState="running";let delayTail300=0;let delayNamespace=0;let namespaceFailure=false;let logFailure=false;page.on("pageerror",e=>errors.push(e.message));
     const root=path.join(__dirname,"..");
     const entry={id:1,channel:"deploy",action:"Deploy kontrolü",started_at:"2026-12-26T10:00:00Z",finished_at:"2026-12-26T10:00:02Z",status:"success",detail:"fixture detail",build:7,issue:"DEMO-1",environment:"test"};
     const running={...entry,id:2,action:"Jenkins build",channel:"jenkins",finished_at:null,status:"running",detail:null};
@@ -17,9 +17,13 @@ const assert = require("node:assert/strict"), fs = require("node:fs"), path = re
       if(u.pathname==="/api/status")return reply({today:"2026-12-26",backend:"tempo",run_at:"16:50",auto_send:false,notify:false,version:"9.9.9",pending_approvals:2});
       if(u.pathname==="/api/activity")return reply({active:["Jenkins build"]});
       if(u.pathname==="/api/output")return outputState==="running"?reply({active:[running],history:[entry]}):reply({active:[],history:[entry,{...running,finished_at:"2026-12-26T10:00:09Z",status:"success"}]});
-      if(u.pathname==="/api/pods")return reply({pods:[{name:"svc-a-7d9f8b6c5-abcde",phase:"Running",restarts:0},{name:"svc-b-6c5d4e3f2-xyz12",phase:"CrashLoopBackOff",restarts:4}]});
+      if(u.pathname==="/api/pods"){
+        const response=()=>namespaceFailure?r.fulfill({status:400,json:{error:"OpenShift OAuth denied (HTTP 403 Forbidden); SSO/MFA"}}):reply({pods:[{name:"svc-a-7d9f8b6c5-abcde",phase:"Running",restarts:0,containers:["app","sidecar"]},{name:"svc-b-6c5d4e3f2-xyz12",phase:"CrashLoopBackOff",restarts:4,containers:["app"]}]});
+        return delayNamespace?new Promise(res=>setTimeout(()=>res(response()),delayNamespace)):response();
+      }
       if(u.pathname==="/api/pods/logs"){
-        const tailN=u.searchParams.get("tail"),ns=u.searchParams.get("namespace");podLogs.push({pod:u.searchParams.get("pod"),tail:tailN,ns});
+        const tailN=u.searchParams.get("tail"),ns=u.searchParams.get("namespace");podLogs.push({pod:u.searchParams.get("pod"),tail:tailN,ns,container:u.searchParams.get("container")});
+        if(logFailure)return r.fulfill({status:400,json:{error:"OpenShift HTTP 403 Forbidden"}});
         if(tailN==="300"&&delayTail300)return new Promise(res=>setTimeout(()=>res(reply({logs:"OLD tail300 log"})),delayTail300));
         return reply({logs:tailN==="100"?"NEW tail100 log":"line one\nline two"});
       }
@@ -45,6 +49,12 @@ const assert = require("node:assert/strict"), fs = require("node:fs"), path = re
     await page.getByRole("button",{name:"Pod logları"}).click();
     const pods=page.getByRole("region",{name:"TED Pod logları"});
     await pods.getByRole("button",{name:"Pod'ları yükle"}).click();
+    await pods.getByText(/svc-a.*Running/).click();
+    assert.match(await pods.getByLabel("Pod logu").innerText(),/container seçin/);
+    assert.equal(podLogs.length,0,"multi-container pod does not guess container");
+    await pods.getByLabel("Container").selectOption("sidecar");
+    await pods.getByText(/line two/).waitFor();
+    assert.equal(podLogs.at(-1).container,"sidecar");
     await pods.getByText(/svc-b.*CrashLoopBackOff · 4 restart/).click();
     await pods.getByText(/line two/).waitFor();
     await pods.getByText(/4×|3× NullPointerException/).waitFor();
@@ -73,12 +83,25 @@ const assert = require("node:assert/strict"), fs = require("node:fs"), path = re
     const nBefore=podLogs.length;
     await page.waitForTimeout(3600);
     assert.ok(podLogs.slice(nBefore).length>=1&&podLogs.slice(nBefore).every(c=>c.ns===""),"unapplied namespace is not used");
+    delayNamespace=800; namespaceFailure=true;
     await pods.getByRole("button",{name:"Pod'ları yükle"}).click();
     await pods.getByText("Soldan bir pod seçin.").waitFor();
+    assert.equal(await pods.getByText(/svc-b.*CrashLoopBackOff/).count(),0,"old namespace rows removed before response");
+    await pods.getByText(/Pod listesi alınamadı/).waitFor();
+    assert.equal(await pods.getByText(/svc-b.*CrashLoopBackOff/).count(),0,"failed namespace never retains old rows");
+    delayNamespace=0; namespaceFailure=false;
     const nApplied=podLogs.length;await page.waitForTimeout(3600);
     assert.equal(podLogs.length,nApplied,"no polling of the old pod in the new namespace");
     await pods.getByLabel("Namespace").fill("");await pods.getByRole("button",{name:"Pod'ları yükle"}).click();
     await pods.getByText(/svc-b.*CrashLoopBackOff/).click();
+    logFailure=true;
+    await pods.getByLabel("Satır sayısı").selectOption("300");
+    await pods.getByText(/403 Forbidden/).waitFor();
+    assert.equal(await pods.getByLabel("Canlı takip").isChecked(),false,"permission failure stops polling");
+    const failed=podLogs.length;await page.waitForTimeout(3600);
+    assert.equal(podLogs.length,failed,"failed logs are not polled");
+    logFailure=false;
+    await pods.getByLabel("Canlı takip").check();await pods.getByText(/line two/).waitFor();
     // Close/reopen: a single poll timer, none while hidden.
     await page.getByRole("button",{name:"Pod logları",exact:true}).click();
     const nHidden=podLogs.length;await page.waitForTimeout(3600);

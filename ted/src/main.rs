@@ -882,6 +882,9 @@ enum PodsCommand {
         namespace: String,
         #[arg(long, default_value_t = 300)]
         tail: u32,
+        /// Container name for a multi-container pod (empty: cluster default).
+        #[arg(long, default_value = "")]
+        container: String,
         pod: String,
     },
     /// Exception groups of pods whose names start with the given services.
@@ -1666,8 +1669,9 @@ async fn run(command: Command) -> Result<()> {
                     namespace,
                     tail,
                     pod,
+                    container,
                     ..
-                } => ted::pods::logs(&bridge, &pod, &namespace, tail).await?,
+                } => ted::pods::logs(&bridge, &pod, &namespace, tail, &container).await?,
                 PodsCommand::Exceptions {
                     namespace,
                     tail,

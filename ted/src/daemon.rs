@@ -1574,6 +1574,8 @@ struct PodQuery {
     namespace: String,
     #[serde(default)]
     pod: String,
+    #[serde(default)]
+    container: String,
     /// Comma separated pod name prefixes.
     #[serde(default)]
     services: String,
@@ -1593,7 +1595,7 @@ async fn pods_list(State(app): State<Arc<App>>, Query(q): Query<PodQuery>) -> Re
 }
 
 async fn pods_logs(State(app): State<Arc<App>>, Query(q): Query<PodQuery>) -> Response {
-    match crate::pods::logs(&app.bridge(), &q.pod, &q.namespace, q.tail).await {
+    match crate::pods::logs(&app.bridge(), &q.pod, &q.namespace, q.tail, &q.container).await {
         Ok(v) => Json(v).into_response(),
         Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
     }

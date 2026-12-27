@@ -1,6 +1,6 @@
 // Pod logs live in the shared bottom dock: pod list | log + exception groups,
 // in the same adjustable split Trace and Output use. Read-only oc commands via radar.
-type PodRow = { name: string; phase: string; restarts: number };
+type PodRow = { name: string; phase: string; restarts: number; containers?: string[] };
 type ExceptionGroupRow = { class: string; signature: string; count: number; last: string | null; sources: string[] };
 
 function createPodsPanel(panel: HTMLElement, onClose: () => void): (open: boolean) => void {
@@ -14,6 +14,7 @@ function createPodsPanel(panel: HTMLElement, onClose: () => void): (open: boolea
   const follow = h("input", { type: "checkbox", checked: true, ariaLabel: "Canlı takip" });
   const tail = h("select", { ariaLabel: "Satır sayısı" }, ...["100", "300", "1000"].map((n) => h("option", { value: n, textContent: `son ${n} satır` })));
   tail.value = "300";
+  const containerSelect = h("select", { ariaLabel: "Container", disabled: true }, h("option", { value: "", textContent: "Container (varsayılan)" }));
   const close = h("button", { type: "button", textContent: "Kapat", ariaLabel: "Pod loglarını kapat" });
   const summary = h("div", { class: "output-summary", role: "status", textContent: "Pod'ları yükleyin." });
   const list = h("div", { class: "list pods-list", ariaLabel: "Pod listesi" }, h("p", { class: "muted pad", textContent: "Pod'ları yükleyin." }));
@@ -46,10 +47,16 @@ function createPodsPanel(panel: HTMLElement, onClose: () => void): (open: boolea
     const pod = selected;
     if (!pod || !opened) return;
     const seq = ++logSeq;
+    const container = containerSelect.value;
+    const containers = rows.find(p => p.name === pod)?.containers ?? [];
+    if (containers.length > 1 && !container) {
+      logBox.textContent = "Logları görmek için container seçin.";
+      return;
+    }
     const controller = new AbortController();
     logAbort = controller;
     try {
-      const r = await api<{ logs: string }>(`/pods/logs?${q({ pod, tail: tail.value })}`, { signal: controller.signal });
+      const r = await api<{ logs: string }>(`/pods/logs?${q({ pod, tail: tail.value, ...(container ? { container } : {}) })}`, { signal: controller.signal });
       if (seq !== logSeq) return;
       const atEnd = logBox.scrollTop + logBox.clientHeight >= logBox.scrollHeight - 20;
       logBox.textContent = r.logs || "(boş)";
@@ -57,6 +64,10 @@ function createPodsPanel(panel: HTMLElement, onClose: () => void): (open: boolea
     } catch (e) {
       if (seq !== logSeq || stale(e)) return;
       logBox.textContent = String(e);
+      // A failed request (including permissions/auth) must not hammer the cluster.
+      // The user can retry by reselecting the pod or changing the log controls.
+      follow.checked = false;
+      return;
     }
     if (follow.checked && seq === logSeq && opened) timer = window.setTimeout(() => void loadLogs(), 3000);
   }
@@ -98,6 +109,13 @@ function createPodsPanel(panel: HTMLElement, onClose: () => void): (open: boolea
 
   function select(pod: string): void {
     selected = pod;
+    const containers = rows.find(p => p.name === pod)?.containers ?? [];
+    containerSelect.replaceChildren(
+      h("option", { value: "", textContent: containers.length > 1 ? "Container seçin" : "Container (varsayılan)" }),
+      ...containers.map(name => h("option", { value: name, textContent: name })),
+    );
+    containerSelect.disabled = !containers.length;
+    containerSelect.value = containers.length === 1 ? containers[0] : "";
     drawList();
     logBox.textContent = "Yükleniyor…";
     void loadLogs();
@@ -107,16 +125,18 @@ function createPodsPanel(panel: HTMLElement, onClose: () => void): (open: boolea
   // Applying a namespace invalidates the selected pod and every request in flight.
   async function loadPods(): Promise<void> {
     const next = ns.value.trim();
-    if (next !== namespace) {
-      namespace = next;
-      selected = "";
-      logSeq++; groupSeq++;
-      logAbort?.abort(); groupAbort?.abort();
-      window.clearTimeout(timer);
-      timer = undefined;
-      logBox.textContent = "Soldan bir pod seçin.";
-      groups.replaceChildren(h("p", { class: "muted small", textContent: "Exception grupları seçili pod'un servisi için gösterilir." }));
-    }
+    namespace = next;
+    // Invalidate and physically remove prior rows immediately, even when the
+    // new namespace returns an error. They must never target the new namespace.
+    selected = "";
+    rows = [];
+    stopAll();
+    containerSelect.replaceChildren(h("option", { value: "", textContent: "Container (varsayılan)" }));
+    containerSelect.disabled = true;
+    logBox.textContent = "Soldan bir pod seçin.";
+    groups.replaceChildren(h("p", { class: "muted small", textContent: "Exception grupları seçili pod'un servisi için gösterilir." }));
+    summary.textContent = "Pod'lar yükleniyor…";
+    list.replaceChildren(h("p", { class: "muted pad", textContent: "Pod'lar yükleniyor…" }));
     podAbort?.abort();
     const seq = ++podSeq;
     const controller = new AbortController();
@@ -127,13 +147,16 @@ function createPodsPanel(panel: HTMLElement, onClose: () => void): (open: boolea
       rows = r.pods;
       drawList();
     } catch (e) {
-      if (seq === podSeq && !stale(e)) showError(list, e);
+      if (seq === podSeq && !stale(e)) {
+        summary.textContent = "Pod listesi alınamadı.";
+        showError(list, e);
+      }
     }
   }
 
   panel.replaceChildren(
     h("div", { class: "output-toolbar" }, h("strong", { textContent: "POD LOGLARI" }), ns, reload, h("span", { class: "grow" }),
-      h("label", {}, follow, "Canlı takip (3 sn)"), tail, close),
+      h("label", {}, follow, "Canlı takip (3 sn)"), containerSelect, tail, close),
     summary,
     split,
   );
@@ -141,12 +164,16 @@ function createPodsPanel(panel: HTMLElement, onClose: () => void): (open: boolea
   ns.addEventListener("keydown", (e) => { if (e.key === "Enter") void loadPods(); });
   follow.addEventListener("change", () => void loadLogs());
   tail.addEventListener("change", () => void loadLogs());
+  containerSelect.addEventListener("change", () => {
+    logBox.textContent = "Yükleniyor…";
+    void loadLogs();
+  });
   close.addEventListener("click", onClose);
   return (open) => {
     stopAll();
     opened = open;
     if (!open) return;
     ns.value = namespace;
-    if (selected) { if (!rows.length) void loadPods(); void loadLogs(); }
+    if (selected) void loadLogs();
   };
 }

@@ -2,7 +2,7 @@
 //! read-only `oc pods`, `oc logs` and `oc exceptions`. TED keeps no cluster credentials.
 
 use crate::radar_bridge::{RadarBridge, ReadRequest, check_read_command};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 fn valid_name(name: &str) -> bool {
@@ -30,19 +30,29 @@ async fn run(bridge: &RadarBridge<'_>, argv: Vec<String>) -> Result<Value> {
     bridge.read(ReadRequest::Raw { argv: &argv }).await
 }
 
-/// Pods as `{name, phase, restarts}` rows.
+fn valid_container(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 63
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Pods as `{name, phase, restarts, containers}` rows.
 pub async fn list(bridge: &RadarBridge<'_>, namespace: &str) -> Result<Value> {
     let mut argv = vec!["oc".to_string(), "pods".into()];
     argv.extend(namespace_args(namespace)?);
     let data = run(bridge, argv).await?;
-    Ok(json!({ "pods": rows(&data) }))
+    Ok(json!({ "pods": rows(&data)? }))
 }
 
-pub fn rows(data: &Value) -> Vec<Value> {
+pub fn rows(data: &Value) -> Result<Vec<Value>> {
     let mut pods: Vec<Value> = data["items"]
         .as_array()
-        .into_iter()
-        .flatten()
+        .context("Radar pod listesi geçersiz")?
+        .iter()
         .map(|pod| {
             let restarts: u64 = pod["status"]["containerStatuses"]
                 .as_array()
@@ -50,15 +60,34 @@ pub fn rows(data: &Value) -> Vec<Value> {
                 .flatten()
                 .filter_map(|c| c["restartCount"].as_u64())
                 .sum();
-            json!({
-                "name": pod["metadata"]["name"],
-                "phase": pod["status"]["phase"],
+            let name = pod["metadata"]["name"]
+                .as_str()
+                .filter(|n| valid_name(n))
+                .context("Radar pod adı geçersiz")?;
+            let mut containers = Vec::new();
+            for field in ["containers", "initContainers", "ephemeralContainers"] {
+                if let Some(items) = pod["spec"][field].as_array() {
+                    for item in items {
+                        let name = item["name"]
+                            .as_str()
+                            .filter(|n| valid_container(n))
+                            .context("Radar container adı geçersiz")?;
+                        if !containers.contains(&name) {
+                            containers.push(name);
+                        }
+                    }
+                }
+            }
+            Ok(json!({
+                "name": name,
+                "phase": pod["status"]["phase"].as_str().unwrap_or("Unknown"),
                 "restarts": restarts,
-            })
+                "containers": containers,
+            }))
         })
-        .collect();
+        .collect::<Result<_>>()?;
     pods.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-    pods
+    Ok(pods)
 }
 
 pub async fn logs(
@@ -66,6 +95,7 @@ pub async fn logs(
     pod: &str,
     namespace: &str,
     tail: u32,
+    container: &str,
 ) -> Result<Value> {
     if !valid_name(pod) || !(1..=2000).contains(&tail) {
         bail!("Invalid pod or tail");
@@ -73,8 +103,15 @@ pub async fn logs(
     let mut argv = vec!["oc".to_string(), "logs".into(), pod.into()];
     argv.extend(namespace_args(namespace)?);
     argv.extend(["--tail".to_string(), tail.to_string()]);
+    if !container.is_empty() {
+        if !valid_container(container) {
+            bail!("Invalid container");
+        }
+        argv.extend(["--container".into(), container.into()]);
+    }
     let data = run(bridge, argv).await?;
-    Ok(json!({ "pod": pod, "logs": data["logs"] }))
+    let logs = data["logs"].as_str().context("Radar log yanıtı geçersiz")?;
+    Ok(json!({ "pod": pod, "logs": logs }))
 }
 
 /// Exception groups of every pod whose name starts with one of `services`.
@@ -114,16 +151,23 @@ mod tests {
         assert!(!valid_name(""));
         assert!(namespace_args("a b").is_err());
         assert!(namespace_args("").unwrap().is_empty());
+        assert!(valid_container("main-api"));
+        assert!(!valid_container("--tail"));
+        assert!(!valid_container("a.b"));
+        assert!(!valid_container("a-"));
     }
 
     #[test]
     fn rows_sum_restarts_and_sort() {
         let data = json!({"items":[
-            {"metadata":{"name":"b"},"status":{"phase":"Running","containerStatuses":[{"restartCount":2},{"restartCount":1}]}},
+            {"metadata":{"name":"b"},"status":{"phase":"Running","containerStatuses":[{"restartCount":2},{"restartCount":1}]},"spec":{"containers":[{"name":"app"},{"name":"sidecar"}],"initContainers":[{"name":"init"}]}},
             {"metadata":{"name":"a"},"status":{"phase":"Pending"}}
         ]});
-        let r = rows(&data);
+        let r = rows(&data).unwrap();
         assert_eq!(r[0]["name"], "a");
         assert_eq!(r[1]["restarts"], 3);
+        assert_eq!(r[1]["containers"], json!(["app", "sidecar", "init"]));
+        assert_eq!(r[0]["containers"], json!([]));
+        assert!(rows(&json!({"status": "Failure"})).is_err());
     }
 }
