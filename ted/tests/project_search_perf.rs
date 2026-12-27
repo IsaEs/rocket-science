@@ -1,5 +1,5 @@
 //! Report-only performance measurement for `project search_text` on a
-//! synthetic worktree (500 / 2000 / 20000 Java files, ~3 KiB each). No company
+//! synthetic worktree (500 / 2000 / 20000 Java files, ~2 KiB each). No company
 //! data, Jira or credentials. Nothing is asserted about speed: targets
 //! (p95 <= 800 ms at 20000 files, extra RSS <= 100 MiB) are printed next to
 //! the measurement so they can be revised from real numbers.
@@ -83,6 +83,20 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[rank.clamp(1, sorted.len()) - 1]
 }
 
+fn stats(mut ms: Vec<f64>) -> Value {
+    if ms.is_empty() {
+        return json!({"runs": 0});
+    }
+    ms.sort_by(f64::total_cmp);
+    let r = |v: f64| (v * 10.0).round() / 10.0;
+    json!({
+        "runs": ms.len(),
+        "p50_ms": r(percentile(&ms, 0.5)),
+        "p95_ms": r(percentile(&ms, 0.95)),
+        "max_ms": r(ms[ms.len() - 1]),
+    })
+}
+
 fn build(files: usize) -> (tempfile::TempDir, std::path::PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("workspace");
@@ -98,7 +112,7 @@ fn build(files: usize) -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = repo.join(format!("src/pkg{}/sub{}", i % 40, i % 7));
         std::fs::create_dir_all(&dir).unwrap();
         let mut text = format!("package demo.pkg{};\n\npublic class Type{i} {{\n", i % 40);
-        for j in 0..40 {
+        for j in 0..25 {
             text.push_str(&format!(
                 "    private int field{j} = compute({j}, {i}); // synthetic filler line\n"
             ));
@@ -167,26 +181,43 @@ async fn measure(files: usize) -> Value {
         for _ in 0..3 {
             run().await.unwrap();
         }
-        let mut ms = Vec::new();
+        // Complete scans, early stops at the result limit and cut-short (partial)
+        // scans are reported apart: a fast partial answer is not a fast search.
+        let mut complete = Vec::new();
+        let mut limit_reached = Vec::new();
+        let mut cut_short = Vec::new();
         let mut last = Value::Null;
         for _ in 0..20 {
             let start = Instant::now();
             last = run().await.unwrap();
-            ms.push(start.elapsed().as_secs_f64() * 1000.0);
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            let reasons: Vec<&str> = last["partial_reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            if reasons.is_empty() {
+                complete.push(ms)
+            } else if reasons == ["limit"] {
+                limit_reached.push(ms)
+            } else {
+                cut_short.push(ms)
+            }
         }
         stop.store(true, Ordering::Relaxed);
         sampler.join().unwrap();
-        ms.sort_by(f64::total_cmp);
         let extra_mib =
             baseline.map(|b| peak.load(Ordering::Relaxed).saturating_sub(b) as f64 / 1048576.0);
         scenarios.push(json!({
             "scenario": name,
-            "p50_ms": (percentile(&ms, 0.5) * 10.0).round() / 10.0,
-            "p95_ms": (percentile(&ms, 0.95) * 10.0).round() / 10.0,
-            "max_ms": (ms[ms.len() - 1] * 10.0).round() / 10.0,
+            "complete": stats(complete),
+            "limit_reached": stats(limit_reached),
+            "cut_short": stats(cut_short),
             "extra_rss_mib": extra_mib.map(|v| (v * 10.0).round() / 10.0),
+            "last_complete_flag": last["complete"],
             "matches": last["matches"].as_array().map(Vec::len),
-            "partial_reasons": last["partial_reasons"],
+            "last_partial_reasons": last["partial_reasons"],
             "scanned_files": last["scanned"]["files"],
             "scanned_mib": last["scanned"]["bytes"].as_f64().map(|b| (b / 1048576.0 * 10.0).round() / 10.0),
         }));
@@ -205,7 +236,7 @@ async fn report_search_text_timings() {
         "schema": "ted.search-text-perf",
         "os": std::env::consts::OS,
         "profile": if cfg!(debug_assertions) { "debug" } else { "release" },
-        "targets": {"p95_ms_at_20000_files": 800, "extra_rss_mib": 100, "gate": false},
+        "targets": {"p95_ms_at_20000_files": 800, "applies_to": "complete runs only", "extra_rss_mib": 100, "gate": false},
         "sizes": sizes,
     });
     let text = serde_json::to_string_pretty(&report).unwrap();

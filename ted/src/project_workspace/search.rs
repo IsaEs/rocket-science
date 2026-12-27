@@ -1,18 +1,22 @@
 //! Read-only literal text search inside one verified worktree.
 //!
 //! Safety model: the inventory is the same single `git ls-files` result the
-//! Explorer uses (already `safe_path`-filtered), every file is opened through
-//! the capability `Dir` (no symlink or hardlink following, regular files only),
-//! nothing is written, no index or cache exists, and no content is logged.
-//! Every hit is re-read and its revision re-checked before it is returned.
+//! Explorer uses (already `safe_path`-filtered, minus tracked-but-gitignored
+//! files), every file is opened through the capability `Dir` (no symlink or
+//! hardlink following, regular files only), nothing is written, no index or
+//! cache exists, and no content is logged. Every hit is re-read and its
+//! revision re-checked, and the worktree identity (directory, HEAD, branch)
+//! is checked once more before anything is returned. The whole path is bounded
+//! by one time budget and by byte budgets for scanning and for re-reading.
 use super::{
-    Bytes, MAX_FILES, MAX_TEXT, Tree, Verified, files, parent, read_existing, regular, revision,
-    same_id,
+    Bytes, MAX_FILES, MAX_TEXT, Tree, Verified, files, git, parent, read_existing, regular,
+    revision, same_id,
 };
 use anyhow::{Result, ensure};
-use cap_std::fs::Dir;
+use cap_std::{ambient_authority, fs::Dir};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     io::Read,
     sync::LazyLock,
     time::{Duration, Instant},
@@ -24,13 +28,22 @@ pub const MAX_LIMIT: usize = 200;
 /// Deliberately narrow: only source languages the pilot targets.
 const ALLOWED_EXTENSIONS: [&str; 4] = ["java", "rs", "ts", "tsx"];
 const MAX_LINE_CHARS: usize = 200;
+const HIDDEN: &str = "[satır gizlendi: secret benzeri içerik]";
+/// Room kept for the fixed fields around `matches` when capping output size.
+const ENVELOPE: usize = 2048;
 
 #[derive(Clone)]
 pub(super) struct Limits {
     pub(super) max_files: usize,
+    /// Bytes read while scanning.
     pub(super) max_bytes: u64,
+    /// Bytes read again while revalidating hits.
+    pub(super) max_revalidate_bytes: u64,
+    /// Serialized size of the whole response.
     pub(super) max_output: usize,
     pub(super) max_per_file: usize,
+    /// One budget for inventory + scan + revalidation. The scan stops at 3/4
+    /// of it so revalidation always has time left.
     pub(super) budget: Duration,
     /// Test seam: runs after the scan and before hits are revalidated.
     #[cfg(test)]
@@ -40,7 +53,8 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             max_files: MAX_FILES,
-            max_bytes: 64 * 1024 * 1024,
+            max_bytes: 48 * 1024 * 1024,
+            max_revalidate_bytes: 16 * 1024 * 1024,
             max_output: 128 * 1024,
             max_per_file: 20,
             budget: Duration::from_secs(2),
@@ -50,13 +64,20 @@ impl Default for Limits {
     }
 }
 
-/// Values of secret-looking keys never leave TED, even inside source code.
-static SECRET: LazyLock<regex::Regex> = LazyLock::new(|| {
+/// Lines that look like they carry a credential are never returned. This is
+/// best-effort redaction, not a guarantee that source code is secret-free.
+static SENSITIVE: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(
-        r#"(?i)((?:pass(?:word|wd)?|secret|token|api[_-]?key|authorization|credentials?|private[_-]?key)\w*["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;]+)"#,
+        r"(?i)(pass(?:word|wd|phrase)?|secret|token|api[_-]?key|authorization|bearer|credential|private[_-]?key|access[_-]?key)",
     )
     .expect("static regex")
 });
+const ASSIGNMENT_MARKS: [char; 6] = [':', '=', '(', '"', '\'', '`'];
+const CONTINUATION: [char; 6] = ['=', ':', '+', '\\', '(', ','];
+
+fn sensitive_line(line: &str) -> bool {
+    line.contains("PRIVATE KEY") || (SENSITIVE.is_match(line) && line.contains(ASSIGNMENT_MARKS))
+}
 
 fn allowed(path: &str) -> bool {
     path.rsplit_once('.')
@@ -123,6 +144,7 @@ fn load(dir: &Dir, name: &str) -> Loaded {
 #[derive(Default)]
 struct Skipped {
     not_allowlisted: usize,
+    ignored_tracked: usize,
     not_regular: usize,
     too_large: usize,
     binary: usize,
@@ -132,23 +154,31 @@ struct Skipped {
 
 struct Hit {
     path: String,
-    line: usize,
-    col: usize,
-    text: String,
-    masked: bool,
     revision: String,
+    size: u64,
+    json: Value,
 }
 
-fn snippet(line: &str, col: usize) -> (String, bool) {
-    let masked = SECRET.is_match(line);
-    let line = if masked {
-        SECRET.replace_all(line, "${1}***")
-    } else {
-        line.into()
-    };
+struct Scan {
+    tree: Tree,
+    hits: Vec<Hit>,
+    partial: Vec<&'static str>,
+    stale: (usize, usize),
+    unverified: (usize, usize),
+    skipped: Skipped,
+    scanned: (usize, u64),
+    inventory_truncated: bool,
+}
+fn note(list: &mut Vec<&'static str>, reason: &'static str) {
+    if !list.contains(&reason) {
+        list.push(reason)
+    }
+}
+
+fn window(line: &str, col: usize) -> String {
     let total = line.chars().count();
     if total <= MAX_LINE_CHARS {
-        return (line.into_owned(), masked);
+        return line.to_owned();
     }
     let start = (col - 1).saturating_sub(80).min(total - MAX_LINE_CHARS);
     let body: String = line.chars().skip(start).take(MAX_LINE_CHARS).collect();
@@ -158,7 +188,53 @@ fn snippet(line: &str, col: usize) -> (String, bool) {
     } else {
         ""
     };
-    (format!("{head}{body}{tail}"), masked)
+    format!("{head}{body}{tail}")
+}
+
+/// Inventory: one `ls-files` for the Explorer listing, one for tracked files
+/// that `.gitignore` also matches (policy-neutral: Git's own ignore rules win).
+async fn inventory(tree: &Verified) -> Result<(Vec<String>, BTreeSet<String>)> {
+    let ignored = async {
+        let out = git(
+            &tree.tree.path,
+            &[
+                "ls-files",
+                "-z",
+                "--cached",
+                "--ignored",
+                "--exclude-standard",
+            ],
+            super::MAX_LIST,
+        )
+        .await?;
+        Ok::<_, anyhow::Error>(
+            out.split(|b| *b == 0)
+                .filter_map(|b| std::str::from_utf8(b).ok())
+                .map(str::to_owned)
+                .collect::<BTreeSet<_>>(),
+        )
+    };
+    tokio::try_join!(files(tree, None), ignored)
+}
+
+/// `Some(true)` when directory identity, HEAD and branch are exactly what
+/// `verify` saw; `None` when it could not be checked in time.
+async fn still_current(tree: &Verified, within: Duration) -> Option<bool> {
+    let check = async {
+        let now = Dir::open_ambient_dir(&tree.tree.path, ambient_authority()).ok()?;
+        if !same_id(&now.dir_metadata().ok()?, &tree.dir.dir_metadata().ok()?) {
+            return Some(false);
+        }
+        let head = git(&tree.tree.path, &["rev-parse", "HEAD"], 256).await.ok();
+        let branch = git(&tree.tree.path, &["symbolic-ref", "-q", "HEAD"], 1024)
+            .await
+            .ok();
+        Some(matches!((head, branch), (Some(h), Some(b))
+                if String::from_utf8_lossy(&h).trim() == tree.tree.head
+                    && String::from_utf8_lossy(&b).trim()
+                        == format!("refs/heads/{}", tree.tree.branch)))
+    };
+    tokio::time::timeout(within, check).await.ok().flatten()
 }
 
 pub(super) async fn search_text(
@@ -169,44 +245,94 @@ pub(super) async fn search_text(
 ) -> Result<Value> {
     let limit = validate(&query, limit)?;
     let started = Instant::now();
-    let inventory = files(tree, None).await?;
+    let Ok(listed) = tokio::time::timeout(limits.budget, inventory(tree)).await else {
+        // Inventory (Git) did not finish inside the budget: nothing was searched.
+        return Ok(render(
+            Scan {
+                tree: tree.tree.clone(),
+                hits: Vec::new(),
+                partial: vec!["time"],
+                stale: (0, 0),
+                unverified: (0, 0),
+                skipped: Skipped::default(),
+                scanned: (0, 0),
+                inventory_truncated: false,
+            },
+            limit,
+        ));
+    };
+    let (inventory, ignored) = listed?;
     let dir = tree.dir.try_clone()?;
     let info = tree.tree.clone();
-    tokio::task::spawn_blocking(move || scan(info, dir, inventory, &query, limit, &limits, started))
-        .await?
+    let scan_limits = limits.clone();
+    let mut scan = tokio::task::spawn_blocking(move || {
+        scan(
+            info,
+            dir,
+            inventory,
+            ignored,
+            &query,
+            limit,
+            &scan_limits,
+            started,
+        )
+    })
+    .await??;
+    // Final identity check, once (no per-file Git): a commit or branch switch
+    // that left the matching files untouched must not look current.
+    match still_current(tree, limits.budget).await {
+        Some(true) => {}
+        verdict => {
+            let files: BTreeSet<_> = scan.hits.iter().map(|h| &h.path).collect();
+            scan.stale.0 += files.len();
+            scan.stale.1 += scan.hits.len();
+            scan.hits.clear();
+            note(
+                &mut scan.partial,
+                if verdict.is_none() {
+                    "time"
+                } else {
+                    "tree_changed"
+                },
+            );
+        }
+    }
+    Ok(render(scan, limit))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan(
     tree: Tree,
     dir: Dir,
     inventory: Vec<String>,
+    ignored: BTreeSet<String>,
     query: &str,
     limit: usize,
     limits: &Limits,
     started: Instant,
-) -> Result<Value> {
-    let deadline = started + limits.budget;
+) -> Result<Scan> {
+    let scan_deadline = started + limits.budget * 3 / 4;
+    let final_deadline = started + limits.budget;
     let inventory_truncated = inventory.len() > limits.max_files;
     let mut skipped = Skipped::default();
-    let mut partial: Vec<&str> = Vec::new();
-    let add = |reason: &'static str, list: &mut Vec<&str>| {
-        if !list.contains(&reason) {
-            list.push(reason)
-        }
-    };
+    let mut partial: Vec<&'static str> = Vec::new();
     if inventory_truncated {
-        add("inventory", &mut partial);
+        note(&mut partial, "inventory");
     }
     let mut hits: Vec<Hit> = Vec::new();
-    let mut out_bytes = 0usize;
+    let mut out_bytes = ENVELOPE;
     let (mut scanned_files, mut scanned_bytes) = (0usize, 0u64);
     'files: for path in inventory.iter().take(limits.max_files) {
         if !allowed(path) {
             skipped.not_allowlisted += 1;
             continue;
         }
-        if Instant::now() >= deadline {
-            add("time", &mut partial);
+        if ignored.contains(path) {
+            skipped.ignored_tracked += 1;
+            continue;
+        }
+        if Instant::now() >= scan_deadline {
+            note(&mut partial, "time");
             break;
         }
         let Ok((directory, name)) = parent(&dir, path) else {
@@ -229,7 +355,7 @@ fn scan(
             }
         };
         if scanned_bytes + file.bytes.len() as u64 > limits.max_bytes {
-            add("bytes", &mut partial);
+            note(&mut partial, "bytes");
             break;
         }
         scanned_bytes += file.bytes.len() as u64;
@@ -247,31 +373,39 @@ fn scan(
         }
         let mut in_file = 0usize;
         let mut rev: Option<String> = None;
+        let mut carry = false;
         for (index, line) in text.lines().enumerate() {
+            // A credential assignment can continue on the next line.
+            let hidden = sensitive_line(line) || carry;
+            carry = (SENSITIVE.is_match(line) || carry) && line.trim_end().ends_with(CONTINUATION);
             let Some(at) = line.find(query) else { continue };
             if in_file == limits.max_per_file {
-                add("per_file", &mut partial);
+                note(&mut partial, "per_file");
                 break;
             }
             let col = line[..at].chars().count() + 1;
-            let (text, masked) = snippet(line, col);
-            out_bytes += path.len() + text.len() + 96;
-            if out_bytes > limits.max_output {
-                add("output", &mut partial);
+            let shown = if hidden {
+                HIDDEN.to_owned()
+            } else {
+                window(line, col)
+            };
+            let revision = rev.get_or_insert_with(|| revision(&tree, &file)).clone();
+            let json = json!({"path":path,"line":index + 1,"col":col,"text":shown,"masked":hidden,"revision":revision});
+            let size = serde_json::to_string(&json)?.len() + 1;
+            if out_bytes + size > limits.max_output {
+                note(&mut partial, "output");
                 break 'files;
             }
-            let revision = rev.get_or_insert_with(|| revision(&tree, &file)).clone();
+            out_bytes += size;
             hits.push(Hit {
                 path: path.clone(),
-                line: index + 1,
-                col,
-                text,
-                masked,
                 revision,
+                size: file.bytes.len() as u64,
+                json,
             });
             in_file += 1;
             if hits.len() == limit {
-                add("limit", &mut partial);
+                note(&mut partial, "limit");
                 break 'files;
             }
         }
@@ -280,55 +414,100 @@ fn scan(
     if let Some(hook) = &limits.before_revalidate {
         hook();
     }
-    // Revalidate: re-read each hit's file through the same capability path and
-    // drop hits whose content revision changed since the scan.
-    let (mut stale_files, mut stale_hits) = (0usize, 0usize);
-    let mut checked: Vec<(String, bool)> = Vec::new();
+    // Revalidate under the same time budget and a byte budget: re-read each
+    // hit's file through the same capability path. A hit that cannot be
+    // verified (changed, unreadable, or out of budget) is never returned.
+    let (mut stale, mut unverified) = ((0usize, 0usize), (0usize, 0usize));
+    let mut checked: Vec<(String, Option<bool>)> = Vec::new();
+    let mut reread = 0u64;
     hits.retain(|hit| {
-        if let Some((_, ok)) = checked.iter().find(|(p, _)| *p == hit.path) {
-            if !ok {
-                stale_hits += 1;
+        let verdict = match checked.iter().find(|(p, _)| *p == hit.path) {
+            Some((_, v)) => *v,
+            None => {
+                let v = if Instant::now() >= final_deadline {
+                    note(&mut partial, "time");
+                    None
+                } else if reread + hit.size > limits.max_revalidate_bytes {
+                    note(&mut partial, "bytes");
+                    None
+                } else {
+                    reread += hit.size;
+                    Some(
+                        parent(&dir, &hit.path)
+                            .and_then(|(directory, name)| read_existing(&directory, &name))
+                            .is_ok_and(|file| revision(&tree, &file) == hit.revision),
+                    )
+                };
+                checked.push((hit.path.clone(), v));
+                match v {
+                    Some(false) => stale.0 += 1,
+                    None => unverified.0 += 1,
+                    _ => {}
+                }
+                v
             }
-            return *ok;
+        };
+        match verdict {
+            Some(true) => true,
+            Some(false) => {
+                stale.1 += 1;
+                false
+            }
+            None => {
+                unverified.1 += 1;
+                false
+            }
         }
-        let ok = parent(&dir, &hit.path)
-            .and_then(|(directory, name)| read_existing(&directory, &name))
-            .is_ok_and(|file| revision(&tree, &file) == hit.revision);
-        checked.push((hit.path.clone(), ok));
-        if !ok {
-            stale_files += 1;
-            stale_hits += 1;
-        }
-        ok
     });
-    if stale_hits > 0 {
-        add("stale", &mut partial);
+    if stale.1 > 0 {
+        note(&mut partial, "stale");
     }
-    let matches: Vec<Value> = hits
-        .iter()
-        .map(|h| {
-            json!({"path":h.path,"line":h.line,"col":h.col,"text":h.text,"masked":h.masked,"revision":h.revision})
-        })
-        .collect();
-    Ok(json!({
-        "tree": tree,
-        "query": query,
+    Ok(Scan {
+        tree,
+        hits,
+        partial,
+        stale,
+        unverified,
+        skipped,
+        scanned: (scanned_files, scanned_bytes),
+        inventory_truncated,
+    })
+}
+
+fn render(scan: Scan, limit: usize) -> Value {
+    let skipped = &scan.skipped;
+    // `complete` is true only when nothing relevant was cut short or skipped.
+    // Callers must not treat an incomplete search as proof of absence.
+    let complete = scan.partial.is_empty()
+        && scan.stale.1 == 0
+        && scan.unverified.1 == 0
+        && skipped.not_regular
+            + skipped.too_large
+            + skipped.binary
+            + skipped.non_utf8
+            + skipped.changed_during_read
+            == 0;
+    json!({
+        "tree": scan.tree,
         "limit": limit,
-        "matches": matches,
-        "partial": !partial.is_empty(),
-        "partial_reasons": partial,
-        "stale": {"files": stale_files, "hits": stale_hits},
+        "matches": scan.hits.into_iter().map(|h| h.json).collect::<Vec<_>>(),
+        "complete": complete,
+        "partial": !scan.partial.is_empty(),
+        "partial_reasons": scan.partial,
+        "stale": {"files": scan.stale.0, "hits": scan.stale.1},
+        "unverified": {"files": scan.unverified.0, "hits": scan.unverified.1},
         "skipped": {
             "not_allowlisted": skipped.not_allowlisted,
+            "ignored_tracked": skipped.ignored_tracked,
             "not_regular": skipped.not_regular,
             "too_large": skipped.too_large,
             "binary": skipped.binary,
             "non_utf8": skipped.non_utf8,
             "changed_during_read": skipped.changed_during_read
         },
-        "scanned": {"files": scanned_files, "bytes": scanned_bytes},
-        "inventory_truncated": inventory_truncated
-    }))
+        "scanned": {"files": scan.scanned.0, "bytes": scan.scanned.1},
+        "inventory_truncated": scan.inventory_truncated
+    })
 }
 
 #[cfg(test)]
@@ -543,20 +722,57 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn secret_looking_values_are_masked_in_text() {
+    async fn credential_lines_are_hidden_entirely_even_escaped_or_multiline() {
         let fx = Fx::new(&[(
             "Cfg.java",
-            b"class Cfg {\n  String password = \"hunter2\";\n  String apiKey = 'k-123';\n  int ok = 1;\n}\n",
+            concat!(
+                "class Cfg {\n",
+                "  String password = \"SYNTH_PASS\";\n",
+                "  // Authorization: Bearer SYNTH_BEARER tail\n",
+                "  String password = \"abc\\\"SYNTH_ESC\\\" more\";\n",
+                "  String token = \"a\" +\n",
+                "      \"SYNTH_MULTI\" +\n",
+                "      \"SYNTH_MULTI2\";\n",
+                "  String secret =\n",
+                "      \"SYNTH_NEXT\";\n",
+                "  int ok = 1;\n",
+                "}\n"
+            )
+            .as_bytes(),
         )]);
-        let found = fx.search("hunter2", None).await.unwrap();
-        let hit = &found["matches"][0];
-        assert_eq!(hit["masked"], true);
-        assert!(!hit["text"].as_str().unwrap().contains("hunter2"));
-        assert!(hit["text"].as_str().unwrap().contains("password = ***"));
-        let found = fx.search("apiKey", None).await.unwrap();
-        assert!(!found.to_string().contains("k-123"));
+        for needle in [
+            "SYNTH_PASS",
+            "SYNTH_BEARER",
+            "SYNTH_ESC",
+            "SYNTH_MULTI",
+            "SYNTH_MULTI2",
+            "SYNTH_NEXT",
+            "Authorization",
+        ] {
+            let found = fx.search(needle, None).await.unwrap();
+            assert!(!found["matches"].as_array().unwrap().is_empty(), "{needle}");
+            for hit in found["matches"].as_array().unwrap() {
+                assert_eq!(hit["masked"], true, "{needle}");
+                assert_eq!(hit["text"], HIDDEN, "{needle}");
+            }
+            let full = found.to_string();
+            for secret in [
+                "SYNTH_PASS",
+                "SYNTH_BEARER",
+                "SYNTH_ESC",
+                "SYNTH_MULTI",
+                "SYNTH_NEXT",
+            ] {
+                assert!(
+                    !full.contains(secret),
+                    "{secret} leaked for query {needle}: {full}"
+                );
+            }
+            assert!(found.get("query").is_none(), "query is not echoed");
+        }
         let plain = fx.search("int ok", None).await.unwrap();
         assert_eq!(plain["matches"][0]["masked"], false);
+        assert_eq!(plain["matches"][0]["text"], "  int ok = 1;");
     }
 
     #[tokio::test]
@@ -738,7 +954,7 @@ mod tests {
             .with_limits(
                 "hit",
                 Limits {
-                    max_output: 300,
+                    max_output: ENVELOPE + 400,
                     ..Limits::default()
                 },
             )
@@ -822,5 +1038,207 @@ mod tests {
         assert_eq!(status, after_status);
         assert!(!state_dir_created);
         let _ = &fx.repo;
+    }
+
+    fn reasons(v: &Value) -> Vec<String> {
+        v["partial_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r.as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn tracked_but_gitignored_build_output_is_excluded_by_gitignore_rules() {
+        let fx = Fx::new(&[("src/Keep.java", b"class Keep { int needle; }\n")]);
+        // Force-tracked output under ignored directories (and a package that merely
+        // looks like output but is not ignored must stay searchable).
+        std::fs::create_dir_all(fx.tree.join("build")).unwrap();
+        std::fs::create_dir_all(fx.tree.join("src/outer")).unwrap();
+        std::fs::write(
+            fx.tree.join("build/Gen.java"),
+            "class Gen { int needle; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            fx.tree.join("src/outer/Pkg.java"),
+            "class Pkg { int needle; }\n",
+        )
+        .unwrap();
+        git(&fx.tree, &["add", "-f", "build/Gen.java"]);
+        git(&fx.tree, &["add", "src/outer/Pkg.java"]);
+        let found = fx.search("needle", None).await.unwrap();
+        assert_eq!(paths(&found), ["src/Keep.java", "src/outer/Pkg.java"]);
+        assert_eq!(found["skipped"]["ignored_tracked"], 1);
+        assert_eq!(
+            found["complete"], true,
+            "ignore policy is not an incompleteness"
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_is_false_when_relevant_files_were_skipped() {
+        let fx = Fx::new(&[
+            ("A.java", b"class A { int needle; }\n"),
+            ("Latin5.java", b"class L { String s = \"\xFD\"; }\n"),
+        ]);
+        let found = fx.search("needle", None).await.unwrap();
+        assert_eq!(paths(&found), ["A.java"]);
+        assert_eq!(found["complete"], false);
+        assert_eq!(found["skipped"]["non_utf8"], 1);
+        let clean = Fx::new(&[("A.java", b"class A { int needle; }\n")]);
+        assert_eq!(
+            clean.search("needle", None).await.unwrap()["complete"],
+            true
+        );
+        assert_eq!(
+            clean.search("absent", None).await.unwrap()["complete"],
+            true
+        );
+    }
+
+    #[tokio::test]
+    async fn head_or_branch_change_with_identical_files_rejects_all_hits() {
+        let fx = Fx::new(&[("A.java", b"class A { int needle; }\n")]);
+        let tree = fx.tree.clone();
+        let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            git(
+                &tree,
+                &["commit", "-q", "--allow-empty", "-m", "moved head"],
+            );
+        });
+        let found = fx
+            .with_limits(
+                "needle",
+                Limits {
+                    before_revalidate: Some(hook),
+                    ..Limits::default()
+                },
+            )
+            .await;
+        assert!(found["matches"].as_array().unwrap().is_empty());
+        assert_eq!(found["complete"], false);
+        assert!(reasons(&found).contains(&"tree_changed".to_owned()));
+        assert_eq!(found["stale"], json!({"files":1,"hits":1}));
+        // Same for a branch switch that keeps the commit.
+        let fx = Fx::new(&[("A.java", b"class A { int needle; }\n")]);
+        let tree = fx.tree.clone();
+        let hook: Arc<dyn Fn() + Send + Sync> =
+            Arc::new(move || git(&tree, &["switch", "-q", "-c", "feature/DEMO-12-other"]));
+        let found = fx
+            .with_limits(
+                "needle",
+                Limits {
+                    before_revalidate: Some(hook),
+                    ..Limits::default()
+                },
+            )
+            .await;
+        assert!(found["matches"].as_array().unwrap().is_empty());
+        assert!(reasons(&found).contains(&"tree_changed".to_owned()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn replaced_worktree_directory_rejects_all_hits() {
+        let fx = Fx::new(&[("A.java", b"class A { int needle; }\n")]);
+        let (tree, moved) = (fx.tree.clone(), fx.tmp.path().join("moved-away"));
+        let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            std::fs::rename(&tree, &moved).unwrap();
+            std::fs::create_dir_all(&tree).unwrap();
+            std::fs::write(tree.join("A.java"), "class A { int needle; }\n").unwrap();
+        });
+        let found = fx
+            .with_limits(
+                "needle",
+                Limits {
+                    before_revalidate: Some(hook),
+                    ..Limits::default()
+                },
+            )
+            .await;
+        assert!(found["matches"].as_array().unwrap().is_empty());
+        assert!(reasons(&found).contains(&"tree_changed".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn revalidation_respects_time_and_byte_budgets_and_never_returns_unverified_hits() {
+        let fx = Fx::new(&[
+            ("A.java", b"class A { int needle; }\n"),
+            ("B.java", b"class B { int needle; }\n"),
+        ]);
+        let tiny = fx
+            .with_limits(
+                "needle",
+                Limits {
+                    max_revalidate_bytes: 30,
+                    ..Limits::default()
+                },
+            )
+            .await;
+        assert_eq!(paths(&tiny), ["A.java"], "only what fit the re-read budget");
+        assert_eq!(tiny["unverified"], json!({"files":1,"hits":1}));
+        assert!(reasons(&tiny).contains(&"bytes".to_owned()));
+        assert_eq!(tiny["complete"], false);
+        // Scan finishes, then the hook burns the rest of the budget: nothing verifiable.
+        let slow: Arc<dyn Fn() + Send + Sync> =
+            Arc::new(|| std::thread::sleep(Duration::from_millis(400)));
+        let late = fx
+            .with_limits(
+                "needle",
+                Limits {
+                    budget: Duration::from_millis(300),
+                    before_revalidate: Some(slow),
+                    ..Limits::default()
+                },
+            )
+            .await;
+        assert!(late["matches"].as_array().unwrap().is_empty());
+        assert_eq!(late["unverified"], json!({"files":2,"hits":2}));
+        assert!(reasons(&late).contains(&"time".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn serialized_response_stays_inside_the_output_cap_with_control_characters() {
+        let line = format!("needle{}\n", "\u{1}".repeat(190));
+        let body = line.repeat(40);
+        let names: Vec<String> = (0..12).map(|i| format!("F{i}.java")).collect();
+        let files: Vec<(&str, &[u8])> = names
+            .iter()
+            .map(|n| (n.as_str(), body.as_bytes()))
+            .collect();
+        let fx = Fx::new(&files);
+        let found = fx.search("needle", Some(MAX_LIMIT)).await.unwrap();
+        let size = serde_json::to_vec(&found).unwrap().len();
+        assert!(size <= 128 * 1024, "{size}");
+        assert!(
+            reasons(&found).contains(&"output".to_owned()),
+            "{:?}",
+            reasons(&found)
+        );
+        assert_eq!(found["complete"], false);
+        for m in found["matches"].as_array().unwrap() {
+            assert!(!m["text"].as_str().unwrap().is_empty());
+        }
+    }
+
+    /// Windows junctions must not let the search walk outside the worktree.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn junction_into_outside_directory_is_not_followed() {
+        let fx = Fx::new(&[("A.java", b"class A { int needle; }\n")]);
+        let outside = fx.tmp.path().join("outside-dir");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("Out.java"), "class Out { int needle; }\n").unwrap();
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(fx.tree.join("linked"))
+            .arg(&outside)
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "{status:?}");
+        let found = fx.search("needle", None).await.unwrap();
+        assert_eq!(paths(&found), ["A.java"], "{found}");
     }
 }
