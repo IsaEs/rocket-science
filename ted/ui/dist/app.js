@@ -2845,6 +2845,43 @@ async function showDetail(panel, task, back) {
     }
 }
 function workspaceRequest(data) { return api("/workspace", { method: "POST", body: JSON.stringify(data) }); }
+function projectMemoryCard(key) {
+    const section = h("section", { class: "project-memory", ariaLabel: "Proje belleği" });
+    const button = h("button", { type: "button", class: "ghost", textContent: "Yerel kanıt özetini oku" });
+    const result = h("div", { class: "project-memory-result" });
+    const status = h("p", { class: "muted small", role: "status", textContent: "Yalnız bu işin kayıtları; canlı süreç, Git/PR onayı veya yetki kanıtı değil. Not ve oturum içerikleri dahil edilmez." });
+    const states = { recorded: "Kayıt okundu", missing: "Kayıt yok", unavailable: "Okunamadı", oversized: "Boyut sınırı", changed: "Okurken değişti; yeniden oku", invalid: "Geçersiz kayıt" };
+    const kinds = { note: "Not", plan: "Plan", package: "Paket", session: "Oturum", checkpoint: "Kontrol noktası", analysis: "Analiz", unknown: "Bilinmeyen" };
+    button.addEventListener("click", async () => {
+        button.disabled = true;
+        result.replaceChildren();
+        status.textContent = "Yerel kayıt özeti okunuyor…";
+        try {
+            const r = await workspaceRequest({ action: "project_memory", key, limit: 12 });
+            if (!section.isConnected)
+                return;
+            if (r.schema_version !== 1 || r.key !== key)
+                throw new Error("Beklenmeyen kayıt özeti");
+            const w = r.work.data, hist = r.history.data;
+            status.textContent = "Kayıt kanıtı · canlı süreç, Git veya PR doğrulaması değil" + (r.partial ? " · Kısmi kayıt / sınır aşıldı" : "");
+            const stateText = (state) => Object.prototype.hasOwnProperty.call(states, state) ? states[state] : "Bilinmiyor";
+            const kindText = (kind) => Object.prototype.hasOwnProperty.call(kinds, kind) ? kinds[kind] : "Bilinmeyen";
+            const recordedLabels = { todo: "Yapılacak", doing: "Sürüyor (kayıt)", done: "Tamamlandı (kayıt)", blocked: "Engelli (kayıt)", open_recorded: "Açık kayıt", prepared_recorded: "Hazır kayıt", ended_recorded: "Kapanış kaydı", unknown: "Bilinmiyor" };
+            const recordedLabel = (value) => Object.prototype.hasOwnProperty.call(recordedLabels, value) ? recordedLabels[value] : "Bilinmiyor";
+            const bindings = w ? h("details", {}, h("summary", { textContent: "Paket / oturum kayıt kanıtı" }), ...(w.packages ?? []).map(p => h("div", { class: "project-memory-event" }, h("strong", { textContent: p.id }), pill(recordedLabel(p.status)), p.subtask ? h("span", { textContent: p.subtask }) : null, p.pr_link_recorded ? h("span", { class: "muted small", textContent: "PR bağlantısı kayıtlı" }) : null)), ...(w.sessions ?? []).map(s => h("div", { class: "project-memory-event" }, h("strong", { textContent: s.id }), h("span", { textContent: s.provider_recorded || "Sağlayıcı bilinmiyor" }), s.stage ? h("span", { textContent: s.stage === "analysis" ? "Analiz" : s.stage === "development" ? "Development" : "Bilinmiyor" }) : null, pill(recordedLabel(s.record_status)), s.package ? h("span", { textContent: s.package }) : null, s.checkpoint_recorded ? h("span", { class: "muted small", textContent: "Kontrol noktası kayıtlı" }) : null, s.next_action_recorded ? h("span", { class: "muted small", textContent: "Sıradaki adım kayıtlı" }) : null)), w.omitted_packages + w.omitted_sessions > 0 ? h("p", { class: "muted small", textContent: "Sınır nedeniyle gösterilmeyen paket/oturum: " + (w.omitted_packages + w.omitted_sessions) }) : null) : null;
+            result.append(h("div", { class: "day-signal" }, h("strong", { textContent: "İş kaydı · " + stateText(r.work.state) }), w ? h("p", { class: "small", textContent: w.package_records + " paket · " + w.session_records + " oturum kaydı · " + w.invalid_records + " geçersiz alan/satır" }) : null, w?.analysis ? h("p", { class: "small", textContent: "Analiz r" + w.analysis.revision + " · " + (w.analysis.current_approval ? "Güncel onay kaydı" : "Güncel onay yok") + (w.analysis.approval_revision !== null ? " · Onay r" + w.analysis.approval_revision : "") + (w.analysis.open_questions ? " · Açık soru var" : "") }) : null, w ? h("p", { class: "muted small", textContent: "work.json SHA-256: " + w.record_sha256.slice(0, 12) + "…" }) : null, bindings), h("div", { class: "day-signal" }, h("strong", { textContent: "Zaman çizelgesi · " + stateText(r.history.state) }), hist ? h("p", { class: "muted small", textContent: (hist.older_bytes_omitted ? "Yalnız son dosya bölümü. " : "") + (hist.omitted_rows ? "Son " + hist.events.length + " kayıt gösteriliyor. " : "") + (hist.invalid_rows + hist.unknown_kinds > 0 ? "Geçersiz/bilinmeyen satır: " + (hist.invalid_rows + hist.unknown_kinds) + ". " : "") + (hist.incomplete_last_line ? "Son satır tamamlanmamış." : "") }) : null, ...(hist?.events ?? []).map(e => h("div", { class: "project-memory-event" }, h("time", { class: "muted small", dateTime: e.at, textContent: e.at }), h("span", { textContent: kindText(e.kind) }), h("span", { class: "muted small", textContent: "@" + e.byte_offset })))));
+        }
+        catch (e) {
+            if (section.isConnected)
+                showError(status, e);
+        }
+        finally {
+            button.disabled = false;
+        }
+    });
+    section.append(h("div", { class: "session-head" }, h("h3", { textContent: "Proje belleği" }), button), status, result);
+    return section;
+}
 function openWorkspaceIssue(key) { if (activeScreen === "issues" && selectedKey === key && root.querySelector(".issue-section-tabs"))
     return; requestedIssue = key; show("issues"); }
 function copilotHandoffForm(key, s, reload) {
@@ -3455,7 +3492,7 @@ async function drawWork(key, box, analysisBox, summary, discardAnalysisDraft = f
             : []), h("section", { class: "work-timeline", ariaLabel: "Zaman çizelgesi" }, h("h4", { textContent: "Zaman çizelgesi" }), h("div", { class: "bar work-timeline-note" }, note, addNote), events.length
             ? h("ol", { class: "work-timeline-list" }, ...[...events].reverse().map((e) => h("li", { class: "work-timeline-row" }, h("div", { class: "work-timeline-meta" }, h("time", { class: "work-timeline-time", dateTime: e.at, textContent: e.at.slice(0, 16).replace("T", " ") }), h("span", { class: "work-timeline-kind", textContent: e.kind })), h("p", { class: "work-timeline-text", textContent: e.text }))))
             : h("p", { class: "muted small", textContent: "Henüz kayıt yok." })));
-        box.replaceChildren(advanced, msg);
+        box.replaceChildren(projectMemoryCard(key), advanced, msg);
     }
     catch (error) {
         showError(box, error);
