@@ -878,16 +878,10 @@ async fn apply_env(env: &SetupEnv, state_dir: &Path, request: ApplyRequest) -> R
     if !request.confirmed {
         bail!("MCP yapılandırması için açık kullanıcı onayı gerekli");
     }
-    std::fs::create_dir_all(state_dir)?;
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(state_dir.join("claude-mcp-setup.lock"))?;
+    // Keep the actual owner guard until the complete verified setup ends.
     // Don't block a Tokio worker if another local setup is already running.
-    fs2::FileExt::try_lock_exclusive(&lock)
-        .map_err(|_| anyhow::anyhow!("Bir MCP kurulumu zaten çalışıyor"))?;
+    let _lock = crate::file_lock::FileLock::try_acquire(&state_dir.join("claude-mcp-setup.lock"))?
+        .context("Bir MCP kurulumu zaten çalışıyor")?;
     let before = preview_env(env)?;
     if before.preview_id != request.preview_id {
         bail!("Önizleme değişti; yeniden kontrol edip onaylayın");
@@ -1202,6 +1196,23 @@ mod tests {
         assert!(!env.home.join("fake-calls.txt").exists());
         std::fs::write(&path, original).unwrap();
         let p = preview_env(&env).unwrap();
+        let held = crate::file_lock::FileLock::try_acquire(&t.path().join("claude-mcp-setup.lock"))
+            .unwrap()
+            .unwrap();
+        assert!(
+            apply_env(
+                &env,
+                t.path(),
+                ApplyRequest {
+                    preview_id: p.preview_id.clone(),
+                    confirmed: true
+                },
+            )
+            .await
+            .is_err()
+        );
+        assert!(!env.home.join("fake-calls.txt").exists());
+        drop(held);
         let result = apply_env(
             &env,
             t.path(),

@@ -2,9 +2,8 @@
 //! The scheduler has exactly one owner. Closing the window only hides it;
 //! explicit tray exit signals the owned server and joins its worker.
 use anyhow::{Context, Result, bail};
-use fs2::FileExt;
 use std::{
-    fs::{self, File, OpenOptions},
+    fs,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -21,7 +20,10 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     webview::{NewWindowResponse, WebviewBuilder},
 };
-use ted::daemon::{self, Exit, Options};
+use ted::{
+    daemon::{self, Exit, Options},
+    file_lock::FileLock,
+};
 
 const WINDOW: &str = crate::desktop_terminal::PARENT;
 const SHOW: &str = "show";
@@ -31,36 +33,21 @@ const SESSIONS_FILE: &str = "desktop.sessions";
 
 /// The lock is held for the entire lifetime of the native shell; a second
 /// launch requests activation rather than starting another scheduler.
-fn desktop_lock(state: &Path, request: &str) -> Result<Option<File>> {
+fn desktop_lock(state: &Path, request: &str) -> Result<Option<FileLock>> {
     fs::create_dir_all(state).context("Cannot create TED state directory")?;
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(state.join("desktop.lock"))?;
-    match FileExt::try_lock_exclusive(&file) {
-        Ok(()) => Ok(Some(file)),
-        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+    match FileLock::try_acquire(&state.join("desktop.lock"))? {
+        Some(lock) => Ok(Some(lock)),
+        None => {
             fs::write(state.join(request), b"")?;
             Ok(None)
         }
-        Err(error) => Err(error.into()),
     }
 }
 
 /// True when no desktop holds the lock right now (the probe lock is released again).
 fn desktop_lock_free(state: &Path) -> bool {
-    let Ok(file) = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(state.join("desktop.lock"))
-    else {
-        return false;
-    };
-    FileExt::try_lock_exclusive(&file).is_ok()
+    FileLock::try_acquire_in_existing_dir(&state.join("desktop.lock"))
+        .is_ok_and(|lock| lock.is_some())
 }
 
 /// Open terminal tabs of the running desktop; `None` when its build does not report them.

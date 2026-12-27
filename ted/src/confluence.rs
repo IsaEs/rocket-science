@@ -90,17 +90,9 @@ pub enum ConfluenceRequest {
 }
 
 // Same lock in desktop HTTP and MCP stdio processes using the same configured state_dir.
-pub(crate) fn operation_lock(state_dir: &Path) -> Result<std::fs::File> {
-    std::fs::create_dir_all(state_dir)?;
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(state_dir.join("confluence.lock"))?;
-    fs2::FileExt::try_lock_exclusive(&lock)
-        .map_err(|_| anyhow::anyhow!("Bir Confluence işlemi zaten çalışıyor"))?;
-    Ok(lock)
+pub(crate) fn operation_lock(state_dir: &Path) -> Result<crate::file_lock::FileLock> {
+    crate::file_lock::FileLock::try_acquire(&state_dir.join("confluence.lock"))?
+        .ok_or_else(|| anyhow::anyhow!("Bir Confluence işlemi zaten çalışıyor"))
 }
 fn page(id: &str) -> Result<()> {
     if id.is_empty()
