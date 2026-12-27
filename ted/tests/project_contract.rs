@@ -12,7 +12,7 @@ fn manifest_matches_actual_project_cli_mcp_capabilities() {
     let manifest: Value =
         serde_json::from_str(include_str!("../docs/contracts/project-operations.json")).unwrap();
     let ops = manifest["operations"].as_array().unwrap();
-    assert_eq!(ops.len(), 12);
+    assert_eq!(ops.len(), 14);
     let mut ids = BTreeSet::new();
     let mut actions = BTreeSet::new();
     let mut expected_cli = BTreeSet::new();

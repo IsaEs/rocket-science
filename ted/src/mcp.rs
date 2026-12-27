@@ -455,6 +455,20 @@ fn project_tools() -> Vec<Value> {
             true,
         ),
         (
+            "structural_diff",
+            "Read-only Java/TypeScript syntax symbol comparison of exact configured live→HEAD Git blobs. Does not include uncommitted changes or prove behavioral equivalence; check unsupported/partial/unknown and use normal history_diff.",
+            vec!["key", "tree", "baseline", "base_sha", "head_sha", "path"],
+            true,
+        ),
+        (
+            "structural_commit_diff",
+            "Read-only Java/TypeScript syntax symbol comparison of an exact verified commit and first parent. Immutable Git objects only; unsupported or partial syntax is explicit.",
+            vec![
+                "key", "tree", "baseline", "base_sha", "head_sha", "commit", "path",
+            ],
+            true,
+        ),
+        (
             "save",
             "Only with explicit user approval of the specific file and edit; recheck exact Jira child evidence and save exact expected revision. Never commit, push, create, delete or modify a different worktree.",
             vec![
@@ -983,7 +997,7 @@ mod tests {
     }
     #[test]
     fn tools_are_typed_and_not_overridable() {
-        assert_eq!(tools().len(), 86);
+        assert_eq!(tools().len(), 88);
         assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());
         assert!(
             decode_workspace(

@@ -28,6 +28,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 mod history;
 mod search;
+mod structural;
 
 const MAX_FILES: usize = 20_000;
 const MAX_TREES: usize = 32;
@@ -89,6 +90,23 @@ pub enum Action {
         path: String,
     },
     CommitDiff {
+        tree: String,
+        baseline: String,
+        base_sha: String,
+        head_sha: String,
+        commit: String,
+        path: String,
+    },
+    /// Syntax symbols in immutable live-to-HEAD or exact selected commit
+    /// blobs. Dirty/untracked worktree contents are never consulted.
+    StructuralDiff {
+        tree: String,
+        baseline: String,
+        base_sha: String,
+        head_sha: String,
+        path: String,
+    },
+    StructuralCommitDiff {
         tree: String,
         baseline: String,
         base_sha: String,
@@ -950,7 +968,9 @@ pub async fn execute_with_releases(
         | Action::History { tree, .. }
         | Action::HistoryCommit { tree, .. }
         | Action::HistoryDiff { tree, .. }
-        | Action::CommitDiff { tree, .. } => tree,
+        | Action::CommitDiff { tree, .. }
+        | Action::StructuralDiff { tree, .. }
+        | Action::StructuralCommitDiff { tree, .. } => tree,
         Action::List => unreachable!(),
     };
     ensure!(
@@ -1047,7 +1067,9 @@ pub async fn execute_with_releases(
         | Action::History { .. }
         | Action::HistoryCommit { .. }
         | Action::HistoryDiff { .. }
-        | Action::CommitDiff { .. }) => history::execute(&tree, releases, action).await,
+        | Action::CommitDiff { .. }
+        | Action::StructuralDiff { .. }
+        | Action::StructuralCommitDiff { .. }) => history::execute(&tree, releases, action).await,
         Action::List => unreachable!(),
     }
 }

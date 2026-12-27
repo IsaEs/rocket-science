@@ -456,6 +456,12 @@ fn project_cli_mcp_history_uses_exact_live_ref_and_never_mutates_worktree() {
         ],
     );
     std::fs::write(repo.join("file.txt"), "live\n").unwrap();
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(
+        repo.join("src/A.java"),
+        "class A { int pay(int n) { return 1; } void deletedTest() {} }\n",
+    )
+    .unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-qm", "live"]);
     git(&repo, &["tag", "live"]);
@@ -470,9 +476,16 @@ fn project_cli_mcp_history_uses_exact_live_ref_and_never_mutates_worktree() {
         ],
     );
     std::fs::write(tree.join("file.txt"), "committed\n").unwrap();
-    git(&tree, &["add", "file.txt"]);
+    std::fs::write(
+        tree.join("src/A.java"),
+        "class A { int pay(int n) { return 2; } void addedTest() {} }\n",
+    )
+    .unwrap();
+    git(&tree, &["add", "file.txt", "src/A.java"]);
     git(&tree, &["commit", "-qm", "change"]);
     std::fs::write(tree.join("file.txt"), "local\n").unwrap();
+    let dirty_java = "class A { void uncommittedFixture() {} }\n";
+    std::fs::write(tree.join("src/A.java"), dirty_java).unwrap();
     let live = tmp.path().join("fixture-live.toml");
     std::fs::write(
         &live,
@@ -481,8 +494,11 @@ fn project_cli_mcp_history_uses_exact_live_ref_and_never_mutates_worktree() {
     .unwrap();
     let cfg = tmp.path().join("ted.toml");
     let radar = fake_radar(tmp.path());
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
     let config = format!(
-        "version=1\n[radar]\nexecutable={}\n[workflows]\ndirectory='workflows'\n[daemon]\nstate_dir='state'\n[agent]\nsession_root={}\n",
+        "version=1\n[radar]\nexecutable={}\n[workflows]\ndirectory='workflows'\n[daemon]\nport={port}\nstate_dir='state'\n[worklog]\nnotify=false\nauto_send=false\nrun_at='23:59'\n[update]\nenabled=false\n[deploy]\nenabled=false\n[pr_gate]\nenabled=false\n[agent]\nsession_root={}\n",
         serde_json::to_string(&radar.to_string_lossy()).unwrap(),
         serde_json::to_string(&root.to_string_lossy()).unwrap()
     );
@@ -633,6 +649,162 @@ fn project_cli_mcp_history_uses_exact_live_ref_and_never_mutates_worktree() {
             "file.txt"
         ])
         .is_err()
+    );
+
+    let mut structural_args = args.clone();
+    structural_args["path"] = json!("src/A.java");
+    let structural = parse(call(
+        9,
+        "ted_project_structural_diff",
+        structural_args.clone(),
+    ));
+    assert_eq!(structural["status"], "compared", "{structural}");
+    assert_eq!(
+        structural["repository"],
+        json!({"project":"proj","repo":"service"})
+    );
+    assert_eq!(structural["uncommitted_excluded"], true);
+    assert_eq!(structural["from_sha"], base_sha);
+    assert_eq!(structural["to_sha"], head_sha);
+    assert!(!structural.to_string().contains("uncommittedFixture"));
+    assert!(
+        structural["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["kind"] == "changed"
+                && r["after"]["name"] == "A.pay"
+                && r["after"]["path"] == "src/A.java"
+                && r["after"]["revision"] == head_sha
+                && r["before"]["revision"] == base_sha)
+    );
+    assert_eq!(
+        structural,
+        cli_history(&[
+            "structural-diff",
+            "--tree",
+            id,
+            "--baseline",
+            "service",
+            "--base-sha",
+            base_sha,
+            "--head-sha",
+            head_sha,
+            "--path",
+            "src/A.java"
+        ])
+        .unwrap()
+    );
+    let mut commit_structural = structural_args.clone();
+    commit_structural["commit"] = json!(head_sha);
+    assert_eq!(
+        structural,
+        parse(call(
+            10,
+            "ted_project_structural_commit_diff",
+            commit_structural.clone()
+        ))
+    );
+    assert_eq!(
+        structural,
+        cli_history(&[
+            "structural-commit-diff",
+            "--tree",
+            id,
+            "--baseline",
+            "service",
+            "--base-sha",
+            base_sha,
+            "--head-sha",
+            head_sha,
+            "--commit",
+            head_sha,
+            "--path",
+            "src/A.java"
+        ])
+        .unwrap()
+    );
+    assert_eq!(
+        parse(call(11, "ted_project_structural_diff", args.clone()))["status"],
+        "unsupported"
+    );
+    let mut escape = structural_args.clone();
+    escape["path"] = json!("../outside.java");
+    assert_eq!(
+        call(12, "ted_project_structural_diff", escape)["isError"],
+        true
+    );
+    let mut wrong_commit = commit_structural;
+    wrong_commit["commit"] = json!(base_sha);
+    assert_eq!(
+        call(13, "ted_project_structural_commit_diff", wrong_commit)["isError"],
+        true
+    );
+
+    // Actual daemon process with explicit child-only live-file environment;
+    // authenticated HTTP response must equal CLI/MCP for the same evidence.
+    struct StopChild(std::process::Child);
+    impl Drop for StopChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _daemon = StopChild(
+        Command::new(env!("CARGO_BIN_EXE_ted"))
+            .args(["daemon", "--config"])
+            .arg(&cfg)
+            .arg("--cwd")
+            .arg(tmp.path())
+            .arg("--no-open")
+            .env("LIVE_VERSIONS_FILE", &live)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let url_file = tmp.path().join("state").join("daemon.url");
+    let start = std::time::Instant::now();
+    let url = loop {
+        if let Ok(url) = std::fs::read_to_string(&url_file)
+            && url.starts_with(&format!("http://127.0.0.1:{port}/#token="))
+        {
+            break url;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "fixture daemon did not start"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let token = url.trim().split_once("#token=").unwrap().1;
+    let origin = format!("http://127.0.0.1:{port}");
+    let mut body = structural_args.clone();
+    body["action"] = json!("structural_diff");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let response = rt.block_on(http(port, token, &origin, "/api/project", Some(body)));
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    let actual: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(structural, actual);
+    drop(_daemon);
+
+    // An actual branch HEAD change, not just a caller's fabricated SHA, must
+    // invalidate both structural entrypoints. Dirty source remains untouched.
+    git(
+        &tree,
+        &["commit", "--allow-empty", "-qm", "fixture head moved"],
+    );
+    assert_eq!(
+        call(14, "ted_project_structural_diff", structural_args)["isError"],
+        true
+    );
+    assert_eq!(
+        std::fs::read_to_string(tree.join("src/A.java")).unwrap(),
+        dirty_java
     );
 
     let mut invalid = args.clone();

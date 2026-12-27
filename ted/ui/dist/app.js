@@ -1637,14 +1637,59 @@ class ProjectExplorer {
             const diff = await this.request({ action: commit ? "commit_diff" : "history_diff", tree: tree.id, ...this.historyArgs(history), path, ...(commit ? { commit } : {}) }, tree.profile);
             if (!this.valid(gen) || epoch !== this.editorEpoch || this.history !== history)
                 return;
-            this.renderDiff(diff, commit ? "Commit " + commit.slice(0, 8) : history.base_sha.slice(0, 8) + " → " + history.head_sha.slice(0, 8));
+            const label = commit ? "Commit " + commit.slice(0, 8) : history.base_sha.slice(0, 8) + " → " + history.head_sha.slice(0, 8);
+            this.renderDiff(diff, label, undefined, () => void this.openStructuralDiff(tree, history, diff, label, commit));
         }
         catch (e) {
             if (this.valid(gen) && epoch === this.editorEpoch)
                 this.message(String(e), true);
         }
     }
-    renderDiff(diff, label, open) {
+    async openStructuralDiff(tree, history, diff, label, commit) {
+        const gen = this.generation, epoch = ++this.editorEpoch;
+        const restore = () => { this.editorEpoch++; this.renderDiff(diff, label, undefined, () => void this.openStructuralDiff(tree, history, diff, label, commit)); };
+        const header = h("div", { class: "bar project-editor-header" }, h("b", { class: "mono", textContent: diff.path }), pill("Yapısal fark"), h("span", { class: "grow" }));
+        const back = h("button", { type: "button", textContent: "Git diff" });
+        back.addEventListener("click", restore);
+        header.append(back);
+        const content = h("div", { class: "project-structural", ariaLabel: "Yapısal fark sonucu" }, h("p", { class: "muted", textContent: "Değişmez Git kayıtları okunuyor…" }));
+        this.editorPane.replaceChildren(header, content);
+        this.message("");
+        try {
+            const result = await this.request({ action: commit ? "structural_commit_diff" : "structural_diff", tree: tree.id, ...this.historyArgs(history), path: diff.path, ...(commit ? { commit } : {}) }, tree.profile);
+            if (!this.valid(gen) || epoch !== this.editorEpoch || this.history !== history || this.selected?.id !== tree.id)
+                return;
+            if (result.tree !== tree.id || result.path !== diff.path || result.base_sha !== history.base_sha || result.head_sha !== history.head_sha || result.to_sha !== (commit ?? history.head_sha) || !result.uncommitted_excluded)
+                throw new Error("Yapısal farkın Git kanıtı değişti; yenileyin.");
+            const statuses = { compared: "Sözdizimi karşılaştırıldı", layout_only: "Yalnız sözdizimi dışındaki boşluklar değişti", identical_source: "Kaynak metni aynı", partial: "Kısmi sonuç; bazı semboller eşleştirilemedi", unsupported: "Bu dosya türü desteklenmiyor", unknown: "Sözdizimi güvenle karşılaştırılamadı" };
+            const changeNames = { added: "Eklendi", removed: "Silindi", changed: "Değişti", reordered: "Sırası değişti" };
+            const notes = [
+                h("p", { class: "muted small", textContent: "Yalnız commit edilmiş Git kayıtları · çalışma ağacındaki kaydedilmiş/kaydedilmemiş düzenlemeler dahil değil. Davranış veya anlamsal eşdeğerlik kanıtı değildir." }),
+                h("p", { class: "mono small", textContent: (result.from_sha ?? "Yok") + " → " + result.to_sha }),
+                h("p", { class: result.status === "unknown" || result.status === "partial" || result.status === "unsupported" ? "warn" : "", textContent: statuses[result.status] ?? "Bilinmeyen sonuç" })
+            ];
+            if (result.reason)
+                notes.push(h("p", { class: "muted small", textContent: result.reason + (result.side ? " · " + result.side : "") + (result.line ? " · satır " + result.line : "") }));
+            if (result.ambiguous_symbols || result.unsupported_symbol_shape)
+                notes.push(h("p", { class: "warn small", textContent: "Belirsiz veya desteklenmeyen imzalar atlandı; Git diff ile inceleyin." }));
+            if (result.unclassified_syntax_changes)
+                notes.push(h("p", { class: "warn small", textContent: "Semboller dışında sözdizimi değişiklikleri var; Git diff ile inceleyin." }));
+            const loc = (at) => at ? h("span", { class: "mono small", title: at.revision + ":" + at.path + ":" + at.line, textContent: "L" + at.line + (at.end_line !== at.line ? "–" + at.end_line : "") + " · " + at.revision.slice(0, 8) }) : h("span", { class: "muted small", textContent: "—" });
+            const rows = result.changes.map(change => {
+                const at = change.after ?? change.before;
+                if (!at)
+                    return h("p", { class: "warn", textContent: "Eksik sembol kanıtı" });
+                return h("div", { class: "project-structural-row" }, pill(changeNames[change.kind] ?? change.kind), h("div", {}, h("b", { class: "mono", textContent: at.name }), h("div", { class: "muted small", textContent: at.kind + (at.arity === null ? "" : " · " + at.arity + " parametre") + " · " + at.id.slice(0, 8) })), loc(change.before), loc(change.after));
+            });
+            content.replaceChildren(...notes, ...rows, ...(rows.length ? [] : [h("p", { class: "muted", textContent: result.status === "compared" ? "Desteklenen sembollerde sınıflandırılmış değişiklik yok; Git diff'i inceleyin." : "Git diff ile satır farklarını inceleyebilirsiniz." })]));
+        }
+        catch (e) {
+            if (this.valid(gen) && epoch === this.editorEpoch) {
+                content.replaceChildren(h("p", { class: "error", textContent: String(e) }), h("p", { class: "muted", textContent: "Normal Git diff kullanılabilir." }));
+            }
+        }
+    }
+    renderDiff(diff, label, open, structural) {
         this.editor?.destroy();
         this.editor = null;
         this.syncEditorState = null;
@@ -1660,7 +1705,10 @@ class ProjectExplorer {
         pre.append(fragment);
         if (lines.length > 6000)
             pre.append(h("p", { class: "muted", textContent: "İlk 6000 satır gösteriliyor. Tam fark için VS Code'u açın." }));
-        this.editorPane.replaceChildren(h("div", { class: "bar project-editor-header" }, h("b", { class: "mono", textContent: diff.path }), pill(label), h("span", { class: "grow" }), open ?? null), pre);
+        const syntax = structural ? h("button", { type: "button", textContent: "Yapısal fark" }) : null;
+        if (syntax && structural)
+            syntax.addEventListener("click", structural);
+        this.editorPane.replaceChildren(h("div", { class: "bar project-editor-header" }, h("b", { class: "mono", textContent: diff.path }), pill(label), h("span", { class: "grow" }), syntax, open ?? null), pre);
         this.message("");
     }
     bufferId(tree, path) { return tree + "\u0000" + path; }

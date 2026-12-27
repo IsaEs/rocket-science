@@ -114,12 +114,14 @@ fn eligible(
         })
         .collect()
 }
-async fn baselines(tree: &Verified, cfg: &ReleasesConfig) -> Result<Vec<Baseline>> {
+async fn verified_repository(tree: &Verified) -> Result<(String, String)> {
     let out = git(&tree.tree.path, &["remote", "get-url", "origin"], 16 * 1024)
         .await
         .context("Worktree origin repo kimliği okunamadı")?;
-    let (project, repo) =
-        repo_identity(utf8(&out)?).context("Worktree origin repo kimliği doğrulanamadı")?;
+    repo_identity(utf8(&out)?).context("Worktree origin repo kimliği doğrulanamadı")
+}
+async fn baselines(tree: &Verified, cfg: &ReleasesConfig) -> Result<Vec<Baseline>> {
+    let (project, repo) = verified_repository(tree).await?;
     let file = live_file()?;
     Ok(eligible(&file, cfg, &project, &repo, &tree.tree.service))
 }
@@ -186,15 +188,18 @@ struct Snapshot {
     baseline: Baseline,
     base: String,
     head: String,
+    repository: (String, String),
 }
 async fn snapshot(tree: &Verified, cfg: &ReleasesConfig, key: &str) -> Result<Snapshot> {
-    let baseline=baselines(tree,cfg).await?.into_iter().find(|b| b.key==key)
+    let repository = verified_repository(tree).await?;
+    let baseline=eligible(&live_file()?,cfg,&repository.0,&repository.1,&tree.tree.service).into_iter().find(|b| b.key==key)
         .context("Bu canlı sürüm kaydı seçili repo ile eşleştirilemedi; releases.repos eşlemesini kontrol edin")?;
     let base = resolve(tree, &baseline.reference).await?;
     Ok(Snapshot {
         baseline,
         base,
         head: tree.tree.head.clone(),
+        repository,
     })
 }
 impl Snapshot {
@@ -337,7 +342,11 @@ async fn parent_for_commit(tree: &Verified, s: &Snapshot, commit: &str) -> Resul
 /// A literal Git pathspec still includes descendants if the path became a
 /// directory on either side. Refuse that case so a file diff cannot expose
 /// sibling/secret content. Only ordinary blobs or absence are allowed.
-async fn exact_regular_or_absent(tree: &Verified, commit: &str, path: &str) -> Result<()> {
+async fn exact_regular_or_absent(
+    tree: &Verified,
+    commit: &str,
+    path: &str,
+) -> Result<Option<String>> {
     let out = git(
         &tree.tree.path,
         &["ls-tree", "-z", commit, "--", path],
@@ -345,7 +354,7 @@ async fn exact_regular_or_absent(tree: &Verified, commit: &str, path: &str) -> R
     )
     .await?;
     if out.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let mut records = utf8(&out)?.split_terminator('\0');
     let (meta, name) = records
@@ -360,7 +369,12 @@ async fn exact_regular_or_absent(tree: &Verified, commit: &str, path: &str) -> R
             && meta.next() == Some("blob"),
         "Diff yolu her iki commit'te de normal dosya olmalı; klasör/bağlantı diff'i engellendi"
     );
-    Ok(())
+    let oid = meta.next().context("Git blob SHA yok")?;
+    ensure!(
+        full_sha(oid) && meta.next().is_none(),
+        "Git blob SHA geçersiz"
+    );
+    Ok(Some(oid.to_owned()))
 }
 
 async fn diff(tree: &Verified, base: Option<&str>, head: &str, path: &str) -> Result<Value> {
@@ -407,6 +421,186 @@ async fn diff(tree: &Verified, base: Option<&str>, head: &str, path: &str) -> Re
     let out = git(&tree.tree.path, &args, MAX_DIFF).await?;
     Ok(json!({"path":path,"text":utf8(&out)?,"kind":"committed"}))
 }
+/// Only OIDs from exact validated ls-tree entries reach cat-file. No arbitrary
+/// object, path argument, shell, filters, working file or Git metadata access.
+enum StructuralBlob {
+    Absent,
+    Present(Vec<u8>),
+    TooLarge,
+}
+async fn blob(tree: &Verified, id: Option<&str>) -> Result<StructuralBlob> {
+    let Some(id) = id else {
+        return Ok(StructuralBlob::Absent);
+    };
+    let size = git(&tree.tree.path, &["cat-file", "-s", id], 32).await?;
+    let size: usize = utf8(&size)?
+        .trim()
+        .parse()
+        .context("Git blob boyutu doğrulanamadı")?;
+    if size > MAX_TEXT {
+        return Ok(StructuralBlob::TooLarge);
+    }
+    let bytes = git(&tree.tree.path, &["cat-file", "blob", id], MAX_TEXT).await?;
+    ensure!(bytes.len() == size, "Git blob boyutu değişti");
+    Ok(StructuralBlob::Present(bytes))
+}
+impl StructuralBlob {
+    fn bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Present(v) => Some(v),
+            Self::Absent | Self::TooLarge => None,
+        }
+    }
+}
+
+fn ensure_structural_directory(tree: &Verified) -> Result<()> {
+    let current = Dir::open_ambient_dir(&tree.tree.path, ambient_authority())?;
+    ensure!(
+        same_id(&current.dir_metadata()?, &tree.dir.dir_metadata()?),
+        "Worktree dizini değişti"
+    );
+    Ok(())
+}
+async fn check_structural_snapshot(
+    tree: &Verified,
+    cfg: &ReleasesConfig,
+    baseline: &str,
+    expected_base: &str,
+    expected_head: &str,
+    repository: &(String, String),
+) -> Result<()> {
+    ensure_structural_directory(tree)?;
+    let current_head = git(
+        &tree.tree.path,
+        &["rev-parse", "--verify", "HEAD^{commit}"],
+        128,
+    )
+    .await?;
+    ensure!(
+        utf8(&current_head)?.trim() == expected_head,
+        "Branch HEAD değişti; karşılaştırmayı yenileyin"
+    );
+    let current_branch = git(&tree.tree.path, &["symbolic-ref", "--quiet", "HEAD"], 4096).await?;
+    ensure!(
+        utf8(&current_branch)?.trim() == format!("refs/heads/{}", tree.tree.branch),
+        "Worktree branch değişti; karşılaştırmayı yenileyin"
+    );
+    // Re-read the exact configured live baseline and repository mapping, not
+    // an arbitrary ref provided by the caller.
+    let current = snapshot(tree, cfg, baseline).await?;
+    ensure!(
+        &current.repository == repository,
+        "Worktree origin repo kimliği değişti"
+    );
+    current.check(expected_base, expected_head)
+}
+struct CancelStructural(std::sync::Arc<std::sync::atomic::AtomicBool>);
+impl Drop for CancelStructural {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+async fn structural_diff(
+    tree: &Verified,
+    cfg: &ReleasesConfig,
+    s: &Snapshot,
+    base: Option<&str>,
+    head: &str,
+    path: &str,
+) -> Result<Value> {
+    ensure!(safe_path(path), "Geçersiz veya hassas dosya yolu");
+    // The caller just checked the initial exact base/head/repository. Check
+    // directory identity before reading, and revalidate all evidence after.
+    let repository = &s.repository;
+    ensure_structural_directory(tree)?;
+    let changes = list_changes(tree, base, head).await?;
+    ensure!(
+        changes.iter().any(|c| c.path == path),
+        "Dosya doğrulanmış commit değişikliği arasında değil"
+    );
+    let before_id = if let Some(base) = base {
+        exact_regular_or_absent(tree, base, path).await?
+    } else {
+        None
+    };
+    let after_id = exact_regular_or_absent(tree, head, path).await?;
+    // Unsupported language is explicit; don't even read its contents.
+    static PARSE_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let mut result = if let Some(language) = super::structural::supported_language(path) {
+        if let Ok(permit) = PARSE_SLOTS.try_acquire() {
+            let (before, after) = tokio::try_join!(
+                blob(tree, before_id.as_deref()),
+                blob(tree, after_id.as_deref())
+            )?;
+            if matches!(before, StructuralBlob::TooLarge)
+                || matches!(after, StructuralBlob::TooLarge)
+            {
+                json!({"status":"unknown","language":language,"reason":"source_limit","side":if matches!(before, StructuralBlob::TooLarge){"before"}else{"after"},"changes":[]})
+            } else {
+                let cancellation = CancelStructural(std::sync::Arc::new(
+                    std::sync::atomic::AtomicBool::new(false),
+                ));
+                let cancel = cancellation.0.clone();
+                let owned_path = path.to_owned();
+                let result = tokio::task::spawn_blocking(move || {
+                    // Hold the slot even on request cancellation until the
+                    // bounded parse worker actually exits.
+                    let _permit = permit;
+                    super::structural::compare(&owned_path, before.bytes(), after.bytes(), &cancel)
+                })
+                .await
+                .context("Yapısal fark işlemi başarısız")?;
+                drop(cancellation);
+                result
+            }
+        } else {
+            json!({"status":"unknown","language":language,"reason":"parser_busy","changes":[]})
+        }
+    } else {
+        json!({"status":"unsupported","language":null,"reason":"unsupported_language","changes":[]})
+    };
+    check_structural_snapshot(tree, cfg, &s.baseline.key, &s.base, &s.head, repository).await?;
+    let evidence = result
+        .as_object_mut()
+        .context("Yapısal fark sonucu geçersiz")?;
+    evidence.insert("tree".into(), json!(tree.tree.id));
+    evidence.insert("path".into(), json!(path));
+    evidence.insert("service".into(), json!(tree.tree.service));
+    evidence.insert(
+        "repository".into(),
+        json!({"project":repository.0,"repo":repository.1}),
+    );
+    evidence.insert("branch".into(), json!(tree.tree.branch));
+
+    evidence.insert("baseline".into(), json!(s.baseline.key));
+    evidence.insert("base_sha".into(), json!(s.base));
+    evidence.insert("head_sha".into(), json!(s.head));
+    evidence.insert("from_sha".into(), json!(base));
+    evidence.insert("to_sha".into(), json!(head));
+    evidence.insert("before_blob".into(), json!(before_id));
+    evidence.insert("after_blob".into(), json!(after_id));
+    evidence.insert("uncommitted_excluded".into(), json!(true));
+    // Attach the exact immutable revision and path to every location as well
+    // as the response envelope so agents cannot lose its evidence.
+    if let Some(rows) = evidence.get_mut("changes").and_then(Value::as_array_mut) {
+        for row in rows {
+            row["path"] = json!(path);
+            row["base_sha"] = json!(s.base);
+            row["head_sha"] = json!(s.head);
+            row["from_sha"] = json!(base);
+            row["to_sha"] = json!(head);
+            for (side, sha) in [("before", base), ("after", Some(head))] {
+                if let Some(at) = row[side].as_object_mut() {
+                    at.insert("path".into(), json!(path));
+                    at.insert("revision".into(), json!(sha));
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
 pub(super) async fn execute(
     tree: &Verified,
     cfg: &ReleasesConfig,
@@ -465,6 +659,30 @@ pub(super) async fn execute(
             s.check(&base_sha, &head_sha)?;
             let parent = parent_for_commit(tree, &s, &commit).await?;
             diff(tree, parent.as_deref(), &commit, &path).await
+        }
+        Action::StructuralDiff {
+            baseline,
+            base_sha,
+            head_sha,
+            path,
+            ..
+        } => {
+            let s = snapshot(tree, cfg, &baseline).await?;
+            s.check(&base_sha, &head_sha)?;
+            structural_diff(tree, cfg, &s, Some(&s.base), &s.head, &path).await
+        }
+        Action::StructuralCommitDiff {
+            baseline,
+            base_sha,
+            head_sha,
+            commit,
+            path,
+            ..
+        } => {
+            let s = snapshot(tree, cfg, &baseline).await?;
+            s.check(&base_sha, &head_sha)?;
+            let parent = parent_for_commit(tree, &s, &commit).await?;
+            structural_diff(tree, cfg, &s, parent.as_deref(), &commit, &path).await
         }
         _ => unreachable!(),
     }
@@ -607,6 +825,7 @@ mod tests {
             },
             base: base.clone(),
             head: head.clone(),
+            repository: ("proj".into(), "service".into()),
         };
         let (history, truncated) = commits(&work, &s).await.unwrap();
         assert!(!truncated);
