@@ -549,6 +549,7 @@ class UtilityDock {
     contentHeight() { return this.dock.getBoundingClientRect().height - 32; }
     preferredHeight() { return this.height; }
     terminalSelected() { return this.active === "terminal"; }
+    activePanel() { return this.active; }
     openTerminal() {
         this.stopPolling(this.active);
         this.active = "terminal";
@@ -680,6 +681,62 @@ class IssueTabHistory {
         }
         catch { /* optional */ }
     }
+}
+const SHELL_THEMES = [["auto", "Otomatik"], ["light", "Aydınlık"], ["dark", "Koyu"], ["obsidian", "Obsidian"]];
+const shellDarkQuery = window.matchMedia("(prefers-color-scheme: dark)");
+function shellStored(key) {
+    try {
+        return localStorage.getItem(key);
+    }
+    catch {
+        return null;
+    }
+}
+function shellStore(key, value) {
+    try {
+        localStorage.setItem(key, value);
+    }
+    catch { /* optional preference */ }
+}
+function shellThemePref() {
+    const saved = shellStored("ted.theme");
+    return SHELL_THEMES.some(([id]) => id === saved) ? saved : "auto";
+}
+function applyShellTheme() {
+    const pref = shellThemePref();
+    const effective = pref === "auto" ? (shellDarkQuery.matches ? "dark" : "light") : pref;
+    const root = document.documentElement;
+    root.dataset.theme = effective;
+    root.dataset.themePref = pref;
+    const button = document.getElementById("theme-toggle");
+    if (button) {
+        const name = SHELL_THEMES.find(([id]) => id === pref)?.[1] ?? "";
+        button.title = "Tema: " + name + " (değiştirmek için tıkla)";
+        button.setAttribute("aria-label", "Tema: " + name);
+    }
+}
+function setShellTheme(theme) {
+    shellStore("ted.theme", theme);
+    applyShellTheme();
+}
+function cycleShellTheme() {
+    const index = SHELL_THEMES.findIndex(([id]) => id === shellThemePref());
+    setShellTheme(SHELL_THEMES[(index + 1) % SHELL_THEMES.length][0]);
+}
+function setShellSidebar(collapsed) {
+    document.body.classList.toggle("sb-collapsed", collapsed);
+    document.getElementById("sidebar-toggle")?.setAttribute("aria-pressed", String(!collapsed));
+    shellStore("ted.sidebar", collapsed ? "collapsed" : "open");
+}
+function toggleShellSidebar() {
+    setShellSidebar(!document.body.classList.contains("sb-collapsed"));
+}
+function initShellPrefs() {
+    applyShellTheme();
+    shellDarkQuery.addEventListener("change", applyShellTheme);
+    document.getElementById("theme-toggle")?.addEventListener("click", cycleShellTheme);
+    document.getElementById("sidebar-toggle")?.addEventListener("click", toggleShellSidebar);
+    setShellSidebar(shellStored("ted.sidebar") === "collapsed");
 }
 // Existing Trace query and detail UI, mounted independently from the workspace.
 // ---------- Trace ----------
@@ -2249,6 +2306,7 @@ class ProjectExplorer {
 /// <reference path="config-guide.ts" />
 /// <reference path="split-layout.ts" />
 /// <reference path="workspace-shell.ts" />
+/// <reference path="shell-prefs.ts" />
 /// <reference path="trace-panel.ts" />
 /// <reference path="output-panel.ts" />
 /// <reference path="project-explorer.ts" />
@@ -6510,6 +6568,42 @@ window.addEventListener("ted:native-dock-layout", () => { if (nativeDockWindow._
 if (isDesktop && nativeDockWindow.__TED_NATIVE_DOCK__)
     utilityDock.nativeChanged(nativeDockWindow.__TED_NATIVE_DOCK__);
 setupCommandPalette();
+initShellPrefs();
+// Editor-style shortcuts. Alt+digit (not Ctrl) because browsers reserve Ctrl+digit for their own tabs.
+let lastDockPanel = "output";
+const shellViewOrder = ["today", "issues", "project", "prs", "services", "worklog", "approvals", "confluence", "files"];
+shellViewOrder.forEach((view, i) => {
+    const tab = document.querySelector("#sidebar [data-view=\"" + view + "\"]");
+    if (tab)
+        tab.title = (tab.textContent ?? "").trim() + " (Alt+" + (i + 1) + ")";
+});
+document.addEventListener("keydown", e => {
+    if (e.defaultPrevented || e.shiftKey)
+        return;
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && !e.altKey && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        toggleShellSidebar();
+    }
+    else if (mod && !e.altKey && e.key.toLowerCase() === "j") {
+        e.preventDefault();
+        const active = utilityDock.activePanel();
+        if (active === "output" || active === "trace" || active === "pods") {
+            lastDockPanel = active;
+            utilityDock.select(null);
+        }
+        else if (active === null)
+            utilityDock.select(lastDockPanel);
+    }
+    else if (mod && !e.altKey && e.key === ",") {
+        e.preventDefault();
+        show("config");
+    }
+    else if (e.altKey && !mod && /^[1-9]$/.test(e.key) && shellViewOrder[Number(e.key) - 1]) {
+        e.preventDefault();
+        show(shellViewOrder[Number(e.key) - 1]);
+    }
+});
 let reportedPanel = null;
 let panelSignal;
 utilityDock.onChange = active => {

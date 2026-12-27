@@ -844,3 +844,94 @@ html.ted-native-status body>#statusbar{display:none!important}
 .worklog-preview-dialog h3{margin-top:0}
 .worklog-preview-dialog pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:55vh;overflow:auto;margin:0 0 12px}
 .worklog-preview-dialog::backdrop{background:#0005}
+
+/* ===== Shell v2: editor-grade look (VS Code / Obsidian inspired) =====
+   Themes are resolved in shell-prefs.ts into html[data-theme] = light | dark | obsidian.
+   Everything below only re-skins; layout hooks and ids used by the smoke tests are unchanged. */
+:root { --font-ui: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", sans-serif; --font-mono: "Cascadia Code", "Cascadia Mono", Consolas, "SF Mono", ui-monospace, monospace; --sel: color-mix(in srgb, var(--accent) 16%, var(--bg)); --hover: color-mix(in srgb, var(--fg) 7%, transparent); --sb-bg: var(--soft); --sb-fg: var(--muted); --rail: var(--soft); --ease: 120ms ease; }
+html[data-theme="dark"] { color-scheme: dark; --bg: #1e1e1e; --fg: #cccccc; --muted: #9d9d9d; --line: #3c3c3c; --soft: #252526; --rail: #2b2b2c; --accent: #4da3ff; --on-accent: #0b0b0b; --ok: #4ec9b0; --warn: #e2b340; --bad: #f47067; --purple: #c586c0; --sb-bg: #007acc; --sb-fg: #fff; }
+html[data-theme="light"] { color-scheme: light; --bg: #ffffff; --fg: #2b2b2b; --muted: #616161; --line: #dcdcdc; --soft: #f3f3f3; --rail: #ececec; --accent: #0063b1; --on-accent: #fff; --ok: #1a7f37; --warn: #8a5a00; --bad: #c4262e; --purple: #7c4dcc; --sb-bg: #007acc; --sb-fg: #fff; }
+html[data-theme="obsidian"] { color-scheme: dark; --bg: #1f1f23; --fg: #dcddde; --muted: #999aa0; --line: #34343a; --soft: #26262b; --rail: #18181c; --accent: #a78bfa; --on-accent: #17102b; --ok: #6bd49c; --warn: #e6b450; --bad: #f2777a; --purple: #c4a7ff; --sb-bg: #18181c; --sb-fg: #999aa0; }
+body { font-family: var(--font-ui); font-size: 13px; -webkit-font-smoothing: antialiased; }
+code, pre, .mono, kbd { font-family: var(--font-mono); }
+::selection { background: color-mix(in srgb, var(--accent) 35%, transparent); }
+* { scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--muted) 45%, transparent) transparent; }
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--muted) 40%, transparent); border-radius: 6px; border: 2px solid transparent; background-clip: content-box; }
+::-webkit-scrollbar-thumb:hover { background-color: color-mix(in srgb, var(--muted) 70%, transparent); }
+::-webkit-scrollbar-corner { background: transparent; }
+:focus { outline: none; }
+:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+button, input, select, textarea { transition: background-color var(--ease), border-color var(--ease), color var(--ease); }
+button { border-radius: 4px; padding: 4px 11px; background: color-mix(in srgb, var(--fg) 6%, var(--bg)); }
+button:hover { background: color-mix(in srgb, var(--fg) 11%, var(--bg)); border-color: var(--line); }
+button.primary { background: var(--accent); }
+button.primary:hover { background: color-mix(in srgb, var(--accent) 88%, var(--fg)); border-color: var(--accent); }
+button.tab:hover, button.ghost:hover { background: var(--hover); }
+input, select, textarea { border-radius: 3px; }
+input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+/* Title bar: flat, with a centred command box like a command centre */
+body > header { background: var(--rail); border-bottom: 1px solid var(--line); padding: 4px 10px; gap: 8px; min-height: 38px; }
+body > header > strong { letter-spacing: .14em; font-size: 12px; font-weight: 700; color: var(--accent); }
+.hdr-btn, header .settings-icon { width: 30px; height: 30px; padding: 0; display: inline-flex; align-items: center; justify-content: center; background: none; border-color: transparent; color: var(--muted); border-radius: 5px; flex: none; }
+.hdr-btn:hover, header .settings-icon:hover { color: var(--fg); background: var(--hover); border-color: transparent; }
+#sidebar-toggle[aria-pressed="false"] { color: var(--fg); }
+#command-toggle { margin: 0 auto; width: min(520px, 42vw); max-width: none; justify-content: flex-start; background: color-mix(in srgb, var(--fg) 6%, var(--bg)); border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px; font-size: 12px; }
+#command-toggle:hover { border-color: var(--muted); }
+#command-toggle kbd { margin-left: auto; background: var(--bg); color: var(--muted); }
+#badge + #theme-toggle { margin-left: 0; }
+/* Activity bar + side bar */
+#workspace { grid-template-columns: 188px minmax(0, 1fr); transition: grid-template-columns 140ms ease; }
+body.sb-collapsed #workspace { grid-template-columns: 46px minmax(0, 1fr); }
+#sidebar { background: var(--soft); padding: 6px 0; overflow-x: hidden; }
+#sidebar nav { gap: 1px; }
+#sidebar .tab { position: relative; border-radius: 0; padding: 8px 14px; gap: 11px; color: var(--muted); font-size: 13px; font-weight: 400; background: none; }
+#sidebar .tab .ico { flex: none; opacity: .9; }
+#sidebar .tab .lbl { overflow: hidden; text-overflow: ellipsis; }
+#sidebar .tab:hover { background: var(--hover); color: var(--fg); }
+#sidebar .tab.active { background: var(--sel); color: var(--fg); font-weight: 600; }
+#sidebar .tab.active .ico { color: var(--accent); opacity: 1; }
+#sidebar .tab.active::before { content: ""; position: absolute; left: 0; top: 4px; bottom: 4px; width: 2px; border-radius: 2px; background: var(--accent); }
+body.sb-collapsed #sidebar .tab { padding: 10px 0; justify-content: center; }
+body.sb-collapsed #sidebar .tab .lbl { display: none; }
+/* Editor tab strip (secondary navigation) */
+#workspace-nav { background: var(--soft); padding: 0 6px; gap: 0; align-items: stretch; border-bottom: 1px solid var(--line); }
+#workspace-nav button.chip { border: 0; border-top: 2px solid transparent; border-right: 1px solid var(--line); border-radius: 0; padding: 7px 14px; font-size: 12px; background: none; color: var(--muted); }
+#workspace-nav button.chip:hover { background: var(--hover); color: var(--fg); }
+#workspace-nav button.chip.on { background: var(--bg); color: var(--fg); border-top-color: var(--accent); font-weight: 600; margin-bottom: -1px; }
+.issue-tab.active { background: var(--bg); }
+#issue-tabs { background: var(--soft); gap: 0; padding: 0; }
+#issue-tabs .issue-tab { border-right: 1px solid var(--line); }
+/* Views: lists and cards read like explorer / quick-pick rows */
+#view { padding: 14px 18px; }
+.row:hover { background: var(--hover); }
+.row.selected { background: var(--sel); box-shadow: inset 2px 0 0 var(--accent); }
+.list, .card, .panel, .panel-lite, .kpi, .lines, .flist { border-radius: 6px; }
+.card, .panel, .list { background: var(--bg); }
+.grp { text-transform: uppercase; letter-spacing: .06em; font-size: 11px; }
+.pill { font-size: 11px; padding: 0 8px; line-height: 18px; }
+.issue-section-tabs button[aria-selected=true], .utility-toolbar button.active { color: var(--fg); }
+/* Bottom panel + status bar */
+.utility-toolbar { background: var(--soft); }
+.utility-toolbar button { text-transform: uppercase; letter-spacing: .05em; font-size: 11px; color: var(--muted); padding: 6px 10px; }
+.utility-toolbar button:hover { color: var(--fg); background: none; }
+.utility-toolbar button.active { border-bottom-color: var(--accent); color: var(--fg); font-weight: 600; }
+.utility-toolbar button:is(#utility-maximize,#utility-collapse):hover { background: var(--hover); }
+#statusbar { background: var(--sb-bg); color: var(--sb-fg); border-top: 1px solid var(--line); height: 22px; font-size: 12px; gap: 4px; padding: 0 6px; }
+#statusbar .sb-item { padding: 0 6px; line-height: 22px; }
+#statusbar .sb-button:hover, #statusbar .sb-button:focus-visible { background: color-mix(in srgb, var(--sb-fg) 18%, transparent); }
+#statusbar .sb-ok { color: inherit; }
+#statusbar .sb-bad { background: #c72e2e; color: #fff; }
+#statusbar .sb-busy { color: inherit; font-weight: 600; }
+html[data-theme="obsidian"] #statusbar .sb-ok { color: var(--ok); }
+html[data-theme="obsidian"] #statusbar .sb-busy { color: var(--warn); }
+/* Quick pick */
+#command-palette { padding: 0; border-radius: 8px; box-shadow: 0 14px 44px #0008; top: 12vh; margin-top: 0; overflow: hidden; }
+#command-palette::backdrop { background: #0006; }
+#command-palette .bar { margin: 0; padding: 8px; border-bottom: 1px solid var(--line); flex-wrap: nowrap; }
+#command-query { padding: 7px 10px; font-size: 14px; border-radius: 4px; }
+#command-results { max-height: calc(70vh - 56px); overflow: auto; padding: 4px; }
+#command-results button { border-radius: 4px; padding: 6px 10px; background: none; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+#sidebar .tab .lbl { width: auto; text-align: left; flex: 1; min-width: 0; }
+#statusbar #status { color: inherit; opacity: .9; }

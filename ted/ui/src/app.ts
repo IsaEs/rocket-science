@@ -1,6 +1,7 @@
 /// <reference path="config-guide.ts" />
 /// <reference path="split-layout.ts" />
 /// <reference path="workspace-shell.ts" />
+/// <reference path="shell-prefs.ts" />
 /// <reference path="trace-panel.ts" />
 /// <reference path="output-panel.ts" />
 /// <reference path="project-explorer.ts" />
@@ -4596,6 +4597,27 @@ const nativeDockWindow=window as Window & {__TED_NATIVE_DOCK__?:NativeDockState}
 window.addEventListener("ted:native-dock-layout",()=>{if(nativeDockWindow.__TED_NATIVE_DOCK__)utilityDock.nativeChanged(nativeDockWindow.__TED_NATIVE_DOCK__);});
 if(isDesktop&&nativeDockWindow.__TED_NATIVE_DOCK__)utilityDock.nativeChanged(nativeDockWindow.__TED_NATIVE_DOCK__);
 setupCommandPalette();
+initShellPrefs();
+// Editor-style shortcuts. Alt+digit (not Ctrl) because browsers reserve Ctrl+digit for their own tabs.
+let lastDockPanel: "output" | "trace" | "pods" = "output";
+const shellViewOrder = ["today", "issues", "project", "prs", "services", "worklog", "approvals", "confluence", "files"];
+shellViewOrder.forEach((view, i) => {
+  const tab = document.querySelector<HTMLElement>("#sidebar [data-view=\"" + view + "\"]");
+  if (tab) tab.title = (tab.textContent ?? "").trim() + " (Alt+" + (i + 1) + ")";
+});
+document.addEventListener("keydown", e => {
+  if (e.defaultPrevented || e.shiftKey) return;
+  const mod = e.ctrlKey || e.metaKey;
+  if (mod && !e.altKey && e.key.toLowerCase() === "b") { e.preventDefault(); toggleShellSidebar(); }
+  else if (mod && !e.altKey && e.key.toLowerCase() === "j") {
+    e.preventDefault();
+    const active = utilityDock.activePanel();
+    if (active === "output" || active === "trace" || active === "pods") { lastDockPanel = active; utilityDock.select(null); }
+    else if (active === null) utilityDock.select(lastDockPanel);
+  }
+  else if (mod && !e.altKey && e.key === ",") { e.preventDefault(); show("config"); }
+  else if (e.altKey && !mod && /^[1-9]$/.test(e.key) && shellViewOrder[Number(e.key) - 1]) { e.preventDefault(); show(shellViewOrder[Number(e.key) - 1]); }
+});
 let reportedPanel: string | null = null;
 let panelSignal: number | undefined;
 utilityDock.onChange = active => {
