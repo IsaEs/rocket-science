@@ -748,44 +748,67 @@ fn other_claim_cleared(token: &u64, probed: Option<&Probe>) -> bool {
 /// session's UUID and is passed only when its evidence positively matched the claim, so a
 /// contradictory record with the same UUID still counts as another claim.
 pub fn worktree_contested(state_dir: &Path, cwd: &str, own_native: Option<&str>) -> bool {
+    worktree_contention(state_dir, cwd, own_native).is_some()
+}
+
+/// Why the worktree is contested (a stable, data-free reason), or `None` when it is not.
+pub fn worktree_contention(
+    state_dir: &Path,
+    cwd: &str,
+    own_native: Option<&str>,
+) -> Option<&'static str> {
     let index = Index::build(&open(state_dir));
-    if !index.complete || index.has_bad {
-        return true;
+    if !index.complete {
+        return Some("evidence_directory_incomplete");
+    }
+    if index.has_bad {
+        return Some("evidence_file_unreadable");
     }
     let Ok(mine) = std::fs::canonicalize(cwd) else {
-        return true;
+        return Some("source_directory_unresolvable");
     };
     let own = own_native.map(str::to_ascii_lowercase);
     let my_top = crate::handoff_snapshot::canonical_toplevel(&mine);
-    index.snaps.iter().any(|(key, snap)| {
+    for (key, snap) in &index.snaps {
         if own.as_deref() == Some(key.as_str()) {
-            return false;
+            continue;
         }
         let Snap::Good(e, probed) = snap else {
-            return false;
+            continue;
         };
         // Only a verified exit or a verified different process (pid reuse) clears another
         // claim. An unavailable or missing answer is unknown, which contests the worktree.
         if other_claim_cleared(&e.process_token, probed.as_ref()) {
-            return false;
+            continue;
         }
+        let unknown = !matches!(probed, Some(Probe::Present(_)));
+        let reason = if unknown {
+            "other_claim_process_unknown"
+        } else {
+            "other_live_claim_on_worktree"
+        };
         match std::fs::canonicalize(&e.cwd) {
-            Ok(other) if other == mine => true,
+            Ok(other) if other == mine => return Some(reason),
             // Inside this worktree: always the same working tree. An ancestor folder is the
             // same working tree only when it resolves to the very same Git checkout root
             // (a plain folder, or another checkout that merely holds this worktree, is not).
-            Ok(other) if other.starts_with(&mine) => true,
+            Ok(other) if other.starts_with(&mine) => return Some(reason),
             Ok(other) if mine.starts_with(&other) => {
-                match (&my_top, crate::handoff_snapshot::canonical_toplevel(&other)) {
+                let theirs = crate::handoff_snapshot::canonical_toplevel(&other);
+                let same = match (&my_top, theirs) {
                     (Some(a), Some(b)) => *a == b,
                     (None, _) => true,
                     (Some(_), None) => false,
+                };
+                if same {
+                    return Some(reason);
                 }
             }
-            Ok(_) => false,
-            Err(_) => true,
+            Ok(_) => {}
+            Err(_) => return Some("other_claim_directory_unresolvable"),
         }
-    })
+    }
+    None
 }
 
 pub fn assess(state_dir: &Path, claims: &[Claim]) -> Vec<Liveness> {

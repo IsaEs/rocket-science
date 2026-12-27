@@ -1113,7 +1113,12 @@ impl Store {
                 "Kaynak oturum doğrulanmış şekilde canlı; çıkış kanıtı olmadan devir yapılmaz"
             ),
             "contested" => bail!(
-                "Aynı çalışma dizininde başka bir yönetilen oturum canlı veya kanıt dizini doğrulanamıyor; ayrı worktree kullanın"
+                "Aynı çalışma dizininde başka bir yönetilen oturum canlı veya kanıt dizini doğrulanamıyor ({}); ayrı worktree kullanın",
+                current
+                    .source
+                    .ownership
+                    .contested_reason
+                    .unwrap_or("unknown")
             ),
             _ => {}
         }

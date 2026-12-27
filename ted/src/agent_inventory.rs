@@ -206,6 +206,9 @@ pub struct Ownership {
     /// worktree is refused for `live_owner` and `contested`; `no_evidence` is a legacy source
     /// TED cannot verify (Ted's decision 2026-12-27: allowed with a visible warning).
     pub handoff_basis: &'static str,
+    /// Stable reason behind `contested`, for error messages only (not part of the contract).
+    #[serde(skip)]
+    pub contested_reason: Option<&'static str>,
 }
 
 pub type OwnershipView = Ownership;
@@ -237,6 +240,7 @@ impl Ownership {
             } else {
                 "no_evidence"
             },
+            contested_reason: None,
         }
     }
 }
@@ -985,17 +989,23 @@ pub fn source_ownership(
     // Absent proof (no evidence) may be handed off with a warning; contradictory or
     // unverifiable proof (mismatch, unreadable, probe unknown, unsafe directory) may not.
     let matched = liveness.evidence.is_some() && liveness.reason != "evidence_mismatch";
-    if ownership.handoff_basis != "live_owner"
-        && (matches!(liveness.state, agent_live::LiveState::Unknown)
-            || cwd.as_deref().is_none_or(|c| {
-                agent_live::worktree_contested(
-                    state_dir,
-                    c,
-                    own_native.as_deref().filter(|_| matched),
-                )
-            }))
-    {
-        ownership.handoff_basis = "contested";
+    if ownership.handoff_basis != "live_owner" {
+        let reason = if matches!(liveness.state, agent_live::LiveState::Unknown) {
+            Some(liveness.reason)
+        } else {
+            cwd.as_deref()
+                .map_or(Some("source_directory_missing"), |c| {
+                    agent_live::worktree_contention(
+                        state_dir,
+                        c,
+                        own_native.as_deref().filter(|_| matched),
+                    )
+                })
+        };
+        if reason.is_some() {
+            ownership.handoff_basis = "contested";
+            ownership.contested_reason = reason;
+        }
     }
     ownership
 }
