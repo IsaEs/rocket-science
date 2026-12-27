@@ -124,6 +124,22 @@ pub enum Action {
         commit: String,
         path: String,
     },
+    /// Read-only PR review summary over the whole exact live→HEAD change
+    /// list: changed Java/TypeScript symbols plus name-convention test
+    /// candidates, with explicit partial status.
+    ReviewSummary {
+        tree: String,
+        baseline: String,
+        base_sha: String,
+        head_sha: String,
+    },
+    ReviewCommitSummary {
+        tree: String,
+        baseline: String,
+        base_sha: String,
+        head_sha: String,
+        commit: String,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -975,7 +991,9 @@ pub async fn execute_with_releases(
         | Action::HistoryDiff { tree, .. }
         | Action::CommitDiff { tree, .. }
         | Action::StructuralDiff { tree, .. }
-        | Action::StructuralCommitDiff { tree, .. } => tree,
+        | Action::StructuralCommitDiff { tree, .. }
+        | Action::ReviewSummary { tree, .. }
+        | Action::ReviewCommitSummary { tree, .. } => tree,
         Action::List => unreachable!(),
     };
     ensure!(
@@ -1077,7 +1095,9 @@ pub async fn execute_with_releases(
         | Action::HistoryDiff { .. }
         | Action::CommitDiff { .. }
         | Action::StructuralDiff { .. }
-        | Action::StructuralCommitDiff { .. }) => history::execute(&tree, releases, action).await,
+        | Action::StructuralCommitDiff { .. }
+        | Action::ReviewSummary { .. }
+        | Action::ReviewCommitSummary { .. }) => history::execute(&tree, releases, action).await,
         Action::List => unreachable!(),
     }
 }
