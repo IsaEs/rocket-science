@@ -614,17 +614,25 @@ async fn structural_diff_with(
     evidence.insert("uncommitted_excluded".into(), json!(true));
     // Attach the exact immutable revision and path to every location as well
     // as the response envelope so agents cannot lose its evidence.
-    if let Some(rows) = evidence.get_mut("changes").and_then(Value::as_array_mut) {
-        for row in rows {
-            row["path"] = json!(path);
-            row["base_sha"] = json!(s.base);
-            row["head_sha"] = json!(s.head);
-            row["from_sha"] = json!(base);
-            row["to_sha"] = json!(head);
-            for (side, sha) in [("before", base), ("after", Some(head))] {
-                if let Some(at) = row[side].as_object_mut() {
-                    at.insert("path".into(), json!(path));
-                    at.insert("revision".into(), json!(sha));
+    evidence
+        .entry("rename_candidates")
+        .or_insert_with(|| json!([]));
+    evidence
+        .entry("rename_candidate_status")
+        .or_insert_with(|| json!("unavailable"));
+    for field in ["changes", "rename_candidates"] {
+        if let Some(rows) = evidence.get_mut(field).and_then(Value::as_array_mut) {
+            for row in rows {
+                row["path"] = json!(path);
+                row["base_sha"] = json!(s.base);
+                row["head_sha"] = json!(s.head);
+                row["from_sha"] = json!(base);
+                row["to_sha"] = json!(head);
+                for (side, sha) in [("before", base), ("after", Some(head))] {
+                    if let Some(at) = row[side].as_object_mut() {
+                        at.insert("path".into(), json!(path));
+                        at.insert("revision".into(), json!(sha));
+                    }
                 }
             }
         }

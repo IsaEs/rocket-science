@@ -290,3 +290,156 @@ async fn report_search_symbols_timings() {
         std::fs::write(out, &text).unwrap();
     }
 }
+
+// Developer-only comparator: same corpus, exact literal path oracle. Git grep
+// returns all matching tracked file paths, not capped source snippets. Keep
+// its timing separate from TED's first-50 or timed-out results.
+fn pilot_git_paths(tree: &Path, query: &str) -> std::collections::BTreeSet<String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(tree)
+        .args(["grep", "-F", "-l", "-z", "-e", query, "--", "*.java"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() || output.status.code() == Some(1),
+        "git grep failed"
+    );
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn pilot_expected(files: usize, scenario: &str) -> std::collections::BTreeSet<String> {
+    (0..files)
+        .filter(|i| scenario == "common" || (scenario == "rare" && i % 200 == 0))
+        .map(|i| format!("src/pkg{}/sub{}/Type{i}.java", i % 40, i % 7))
+        .collect()
+}
+
+#[test]
+fn pilot_git_oracle_checks_complete_paths_and_dirty_freshness() {
+    let (_tmp, root) = build(500);
+    let tree = root.join(".worktrees/DEMO-12/service");
+    for (scenario, query) in [
+        ("rare", "zzRareNeedle"),
+        ("common", "compute(3,"),
+        ("miss", "no_such_text_anywhere"),
+    ] {
+        assert_eq!(pilot_git_paths(&tree, query), pilot_expected(500, scenario));
+    }
+    let file = tree.join("src/pkg1/sub1/Type1.java");
+    let original = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, format!("{original}\n// fixtureFreshMarker\n")).unwrap();
+    assert_eq!(
+        pilot_git_paths(&tree, "fixtureFreshMarker"),
+        std::collections::BTreeSet::from(["src/pkg1/sub1/Type1.java".into()])
+    );
+    std::fs::write(file, original).unwrap();
+    assert!(pilot_git_paths(&tree, "fixtureFreshMarker").is_empty());
+}
+
+#[test]
+#[ignore = "report-only complete Git path baseline; explicit developer experiment"]
+fn report_git_search_pilot() {
+    let mut sizes = Vec::new();
+    for files in [500, 2000, 20000] {
+        let (_tmp, root) = build(files);
+        let tree = root.join(".worktrees/DEMO-12/service");
+        let mut scenarios = Vec::new();
+        for (scenario, query) in [
+            ("rare", "zzRareNeedle"),
+            ("common", "compute(3,"),
+            ("miss", "no_such_text_anywhere"),
+        ] {
+            let expected = pilot_expected(files, scenario);
+            let first = Instant::now();
+            assert_eq!(pilot_git_paths(&tree, query), expected);
+            let first_ms = first.elapsed().as_secs_f64() * 1000.0;
+            for _ in 0..3 {
+                assert_eq!(pilot_git_paths(&tree, query), expected);
+            }
+            let mut warm = Vec::new();
+            for _ in 0..20 {
+                let start = Instant::now();
+                let paths = pilot_git_paths(&tree, query);
+                warm.push(start.elapsed().as_secs_f64() * 1000.0);
+                assert_eq!(paths, expected, "complete path oracle");
+            }
+            scenarios.push(json!({
+                "scenario": scenario,
+                "expected_paths": expected.len(),
+                "first_invocation_ms": (first_ms * 10.0).round() / 10.0,
+                "warm": stats(warm),
+                "complete": true
+            }));
+        }
+        sizes.push(json!({"files": files, "scenarios": scenarios}));
+    }
+    let report = json!({
+        "schema": "ted.code-intelligence.git-path-pilot.v1",
+        "os": std::env::consts::OS,
+        "profile": if cfg!(debug_assertions) { "debug" } else { "release" },
+        "gate": false,
+        "scope": "tracked Java literal substring; complete matching paths, no source snippets",
+        "first_invocation_not_cold_os_cache": true,
+        "candidate_extra_index_bytes": 0,
+        "process_tree_peak_rss_mib": null,
+        "sizes": sizes
+    });
+    let text = serde_json::to_string_pretty(&report).unwrap();
+    println!("{text}");
+    if let Some(out) = std::env::var_os("TED_GIT_PILOT_OUT") {
+        std::fs::write(out, &text).unwrap();
+    }
+}
+
+/// Explicitly retain a synthetic fixture for optional developer-side tools.
+/// No adapter is downloaded or invoked; the operator verifies each candidate.
+#[test]
+#[ignore = "requires explicit TED_PILOT_EXPORT_FILES=500|2000|20000; leaves a synthetic temp dir"]
+fn export_code_intelligence_pilot_fixture() {
+    let files: usize = std::env::var("TED_PILOT_EXPORT_FILES")
+        .expect("set TED_PILOT_EXPORT_FILES and TMPDIR to an approved scratch volume")
+        .parse()
+        .expect("invalid file count");
+    assert!([500, 2000, 20000].contains(&files));
+    let (tmp, root) = build(files);
+    let oracle = json!({
+        "schema": "ted.code-intelligence.pilot-fixture.v1",
+        "files": files,
+        "relative_tree": "workspace/.worktrees/DEMO-12/service",
+        "text_queries": [
+            {"query": "zzRareNeedle", "expected_paths": pilot_expected(files, "rare")},
+            {"query": "compute(3,", "expected_paths": pilot_expected(files, "common")},
+            {"query": "no_such_text_anywhere", "expected_paths": pilot_expected(files, "miss")},
+        ],
+        "structural_cases": [
+            {"before": "structural/before.java", "after": "structural/after.java",
+             "expected": "one low-confidence same-scope callable candidate; keep removed and added"},
+            {"before": "structural/before.ts", "after": "structural/after.ts",
+             "expected": "no candidate: changed literal"},
+        ],
+    });
+    let dir = tmp.path().join("structural");
+    std::fs::create_dir(&dir).unwrap();
+    for (name, content) in [
+        ("before.java", "class Pilot { int previous(){return 7;} }\n"),
+        ("after.java", "class Pilot { int current(){return 7;} }\n"),
+        ("before.ts", "export function previous(){return 7}\n"),
+        ("after.ts", "export function current(){return 8}\n"),
+    ] {
+        std::fs::write(dir.join(name), content).unwrap();
+    }
+    std::fs::write(
+        tmp.path().join("oracle.json"),
+        serde_json::to_vec_pretty(&oracle).unwrap(),
+    )
+    .unwrap();
+    let retained = tmp.keep();
+    assert!(root.starts_with(&retained));
+    println!("Synthetic pilot retained at {}", retained.display());
+}
