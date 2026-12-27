@@ -198,9 +198,10 @@ Yerel Agent Manager (salt okunur):
   MCP: ted_agent_inventory(issue?,kind?,limit?)
 Kayıtlı provider/UUID, rol, paket, repo/branch ve cwd, checkpoint, sonraki
 adım, yerel review sonucu ve workflow bağlamı; canlı süreç ve kaynak ölçümü
-bilinmiyor. Kayıtlı dizin worktree doğrulaması değildir. Yeni işlem ya da
-onay yok; masaüstü terminal seçimi mevcut açık kullanıcı başlatma onayına
-bağlıdır. Legacy history korunur. Maskelenmiş kayıt özeti başka hassas bilgi
+bilinmiyor. Kayıtlı dizin worktree doğrulaması değildir; UUID tekilliği
+küresel doğrulanmaz. Envanterde hiçbir terminal seçimi, başlatma/devam etme
+veya onay işlemi yok. Mevcut Jira/PR native terminal akışı ve legacy
+history korunur. Maskelenmiş kayıt özeti başka hassas bilgi
 barındırabilir; istem dışı paylaşmayın.
 
 Okuma ve görev hazırlığı (Radar'a bağlanabilir):

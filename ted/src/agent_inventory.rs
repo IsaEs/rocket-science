@@ -56,11 +56,7 @@ impl Request {
         if !(1..=MAX_LIMIT).contains(&self.limit) {
             bail!("inventory limit must be 1-{MAX_LIMIT}");
         }
-        if self
-            .issue
-            .as_deref()
-            .is_some_and(|key| !crate::radar_bridge::valid_issue_key(key) || key.len() > 100)
-        {
+        if self.issue.as_deref().is_some_and(|key| !valid_issue(key)) {
             bail!("Invalid exact Jira issue key");
         }
         Ok(())
@@ -79,13 +75,6 @@ enum Role {
     Analysis,
     Development,
     Reviewer,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum TerminalTarget {
-    Workspace { issue: String, record_id: String },
-    Review { run_id: String },
 }
 
 #[derive(Debug, Serialize)]
@@ -138,7 +127,6 @@ struct Row {
     linked_workspace_record_id: Option<String>,
     workflow: Option<String>,
     task_result: Option<&'static str>,
-    terminal_target: Option<TerminalTarget>,
 }
 
 impl Row {
@@ -166,7 +154,6 @@ impl Row {
             linked_workspace_record_id: None,
             workflow: None,
             task_result: None,
-            terminal_target: None,
         }
     }
 }
@@ -176,6 +163,8 @@ pub struct Inventory {
     schema_version: u32,
     live_process_state: &'static str,
     resource_usage: &'static str,
+    native_uuid_uniqueness: &'static str,
+    terminal_controls: &'static str,
     rows: Vec<Row>,
     partial: bool,
     warnings: Vec<String>,
@@ -200,6 +189,10 @@ fn timestamp(value: &str) -> Option<String> {
     chrono::DateTime::parse_from_rfc3339(value)
         .ok()
         .map(|t| t.to_utc().to_rfc3339())
+}
+
+fn valid_issue(value: &str) -> bool {
+    value.len() <= 100 && crate::radar_bridge::valid_issue_key(value)
 }
 
 fn safe_id(value: &str) -> bool {
@@ -332,7 +325,7 @@ fn work_rows(scan: &mut Scan, root: &Dir, req: &Request) {
         .clone()
         .map_or_else(|| scan.names(&dir, "workspace"), |key| vec![key]);
     for key in keys {
-        if !crate::radar_bridge::valid_issue_key(&key) || key.len() > 100 {
+        if !valid_issue(&key) {
             continue;
         }
         let label = format!("workspace {key}");
@@ -377,17 +370,22 @@ fn work_rows(scan: &mut Scan, root: &Dir, req: &Request) {
             } else {
                 ("not_bound", None)
             };
-            let launch_mark = session
-                .analysis_session
-                .as_ref()
-                .map(|s| s.launched)
-                .or(session.handoff.as_ref().map(|h| h.launched))
-                .or(session.cli_prepared);
+            let launch_marks = [
+                session.analysis_session.as_ref().map(|s| s.launched),
+                session.handoff.as_ref().map(|h| h.launched),
+                session.cli_prepared,
+            ];
+            let has_prepared = launch_marks.contains(&Some(false));
+            let has_launched = launch_marks.contains(&Some(true));
+            let launch_conflict = has_prepared && has_launched;
             let status = if session.ended_at.is_some() {
                 "record_closed"
-            } else if launch_mark == Some(false) {
+            } else if launch_conflict {
+                scan.warn(format!("{label}: conflicting saved launch markers"));
+                "record_conflict"
+            } else if has_prepared {
                 "prepared"
-            } else if launch_mark == Some(true) {
+            } else if has_launched {
                 "launch_recorded"
             } else {
                 "record_open"
@@ -428,7 +426,7 @@ fn work_rows(scan: &mut Scan, root: &Dir, req: &Request) {
                 row.package = Some(PackageRef {
                     id: bounded(&p.id, 160).unwrap_or_default(),
                     title: bounded(&p.title, 240),
-                    subtask: if crate::radar_bridge::valid_issue_key(&p.subtask) {
+                    subtask: if valid_issue(&p.subtask) {
                         Some(p.subtask.clone())
                     } else {
                         None
@@ -443,21 +441,6 @@ fn work_rows(scan: &mut Scan, root: &Dir, req: &Request) {
                     revision: a.revision,
                     current_approval: a.ready(),
                     open_questions: !a.draft.open_questions.trim().is_empty(),
-                });
-            }
-            let blocked_development = matches!(row.role, Some(Role::Development))
-                && !row.analysis.as_ref().is_some_and(|a| a.current_approval);
-            // Navigation hint only. The existing terminal boundary revalidates
-            // the exact record, provider, approval, original cwd and native launch.
-            // Do not inspect the recorded cwd here.
-            if row.native_session_id.is_some()
-                && session.ended_at.is_none()
-                && !blocked_development
-                && session.cwd.as_ref().is_some_and(|p| p.is_absolute())
-            {
-                row.terminal_target = Some(TerminalTarget::Workspace {
-                    issue: key.clone(),
-                    record_id: session.id.clone(),
                 });
             }
             scan.push(row);
@@ -532,7 +515,6 @@ fn review_rows(scan: &mut Scan, root: &Dir, state_dir: &Path) {
                         "prepared"
                     }
                     .into();
-                    row.terminal_target = Some(TerminalTarget::Review { run_id: id });
                 }
                 None => {
                     row.identity = "unverified_binding";
@@ -541,10 +523,6 @@ fn review_rows(scan: &mut Scan, root: &Dir, state_dir: &Path) {
             }
         } else {
             row.identity = "not_bound";
-            // Explicit native review navigation can prepare a binding using
-            // existing validated review manifest and human action. Inventory
-            // does not read input.json/TASK.md or create the binding.
-            row.terminal_target = Some(TerminalTarget::Review { run_id: id });
         }
         scan.push(row);
     }
@@ -567,9 +545,7 @@ fn legacy_rows(scan: &mut Scan, root: &Dir, req: &Request) {
             scan.warn(format!("{label}: mismatched launcher identity"));
             continue;
         }
-        let issue = run
-            .story
-            .filter(|key| crate::radar_bridge::valid_issue_key(key));
+        let issue = run.story.filter(|key| valid_issue(key));
         if req
             .issue
             .as_ref()
@@ -668,9 +644,9 @@ pub fn inventory(state_dir: &Path, req: &Request) -> Result<Inventory> {
         Err(err) if err.kind() == ErrorKind::NotFound => {}
         Err(_) => scan.warn("TED state directory unavailable"),
     }
-    // The native terminal host keys tabs by UUID. Do not offer navigation
-    // for a UUID bound to multiple observed records (even across providers).
-    // Filtered or bounded inventories are not a global uniqueness proof.
+    // Flag multiple observed bindings (even across providers). Filtered and
+    // bounded reads are not a global uniqueness proof; this inventory never
+    // offers a terminal selection or process control action.
     let mut native = BTreeMap::new();
     for row in &scan.rows {
         if let Some(id) = &row.native_session_id {
@@ -685,13 +661,12 @@ pub fn inventory(state_dir: &Path, req: &Request) -> Result<Inventory> {
             .is_some_and(|id| native.get(&id.to_ascii_lowercase()).copied().unwrap_or(0) > 1)
         {
             row.identity = "ambiguous_native_uuid";
-            row.terminal_target = None;
             ambiguous = true;
         }
     }
     if ambiguous {
         scan.warn(
-            "Native UUID is bound to multiple observed records; terminal navigation withheld",
+            "Native UUID is bound to multiple observed records; global uniqueness not verified",
         );
     }
     scan.rows.sort_by(|a, b| {
@@ -709,6 +684,8 @@ pub fn inventory(state_dir: &Path, req: &Request) -> Result<Inventory> {
         schema_version: 1,
         live_process_state: "unknown",
         resource_usage: "unavailable",
+        native_uuid_uniqueness: "not_globally_verified",
+        terminal_controls: "unavailable_in_inventory",
         rows: scan.rows,
         partial: scan.partial,
         warnings: scan.warnings,

@@ -57,23 +57,18 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
    assert.equal(await page.getByText(/Workflow bağlamı · fixture-workflow/).count(),0);
    await page.getByText(/Jira oturumu · DEMO-1/).first().click();
    const select=page.getByRole("button",{name:"Kayıtlı oturum terminalini seç",exact:true});
-   if(desktop){
-    assert.equal(await select.count(),1,"unsupported record has no launch/navigation");
-    await select.click();
-    await page.waitForURL("**/__ted_terminal?key=*");
-    assert.deepEqual(actions,[{action:"resume_info",key:"DEMO-1",id:"s1"}]);
-    assert.match(nav,/^\?key=DEMO-1&id=s1&height=\d+$/);
-   }else{
-    assert.equal(await select.count(),0,"ordinary browser never offers native terminal selection");
-    await page.getByRole("button",{name:"Eski çalışma geçmişi",exact:true}).click();
-    await page.getByRole("button",{name:"Agent Manager’a dön",exact:true}).waitFor();
-    await page.getByRole("button",{name:"Agent Manager’a dön",exact:true}).click();
-    await page.getByText("3 kayıt gösteriliyor",{exact:true}).waitFor();
-    assert.deepEqual(actions,[]);
-   }
+   assert.equal(await select.count(),0,"inventory never offers native process selection, even stale target fields and desktop");
+   assert.equal(await page.getByRole("button",{name:"İnceleme terminalini seç",exact:true}).count(),0);
+   assert.equal(nav,null);
+   assert.deepEqual(actions,[]);
+   await page.getByRole("button",{name:"Eski çalışma geçmişi",exact:true}).click();
+   await page.getByRole("button",{name:"Agent Manager’a dön",exact:true}).waitFor();
+   await page.getByRole("button",{name:"Agent Manager’a dön",exact:true}).click();
+   await page.getByText("3 kayıt gösteriliyor",{exact:true}).waitFor();
+   assert.deepEqual(actions,[]);
    assert.deepEqual(errors,[]);
    await page.close();
   }
-  console.log("Agent Manager metadata/filtering, unsupported/desktop-only explicit selection, preserved legacy history PASS");
+  console.log("Agent Manager metadata/filtering, unsupported/stale terminal fields never actionable, preserved legacy history PASS");
  }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});

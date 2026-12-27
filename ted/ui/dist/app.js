@@ -5158,7 +5158,7 @@ const inventoryKinds = {
     workspace_session: "Jira oturumu", review_task: "PR inceleme görevi", legacy_run: "Eski çalıştırıcı kaydı", workflow_context: "Workflow bağlamı",
 };
 const inventoryStatus = {
-    record_closed: "Kayıt kapalı", record_open: "Kayıt açık", prepared: "Ayrılmış / hazırlanmış",
+    record_closed: "Kayıt kapalı", record_open: "Kayıt açık", record_conflict: "Çelişkili açılış kaydı", prepared: "Ayrılmış / hazırlanmış",
     launch_recorded: "Başlatma kaydedilmiş", review_task_record: "İnceleme kaydı",
     recorded_running: "Eski kayıt: çalışıyor", recorded_launched: "Eski kayıt: başlatılmış",
     recorded_done: "Eski kayıt: tamam", recorded_failed: "Eski kayıt: başarısız", recorded_stopped: "Eski kayıt: durduruldu",
@@ -5168,7 +5168,7 @@ const inventoryStatus = {
 function inventoryCard(row) {
     const provider = row.recorded_provider === "claude" ? "Claude" : row.recorded_provider === "copilot" ? "Copilot" : "Bilinmiyor";
     const role = row.role === "analysis" ? "Analiz" : row.role === "development" ? "Development" : row.role === "reviewer" ? "Reviewer" : "Tanımlı değil";
-    const identity = row.identity === "ambiguous_native_uuid" ? "Aynı UUID birden fazla kayıtta; terminal seçimi kapalı" : row.native_session_id ? "Kayıtlı native UUID" : row.identity === "not_bound" ? "Oturum bağlı değil" : row.identity === "opaque_or_unsupported" ? "Eski / desteklenmeyen kimlik" : row.identity === "unverified_binding" ? "Bağlama doğrulanamadı" : "Native kimlik bilinmiyor";
+    const identity = row.identity === "ambiguous_native_uuid" ? "Aynı UUID birden fazla gözlemlenen kayıtta" : row.native_session_id ? "Kayıtlı native UUID" : row.identity === "not_bound" ? "Oturum bağlı değil" : row.identity === "opaque_or_unsupported" ? "Eski / desteklenmeyen kimlik" : row.identity === "unverified_binding" ? "Bağlama doğrulanamadı" : "Native kimlik bilinmiyor";
     const head = h("summary", {}, inventoryKinds[row.kind] + " · " + (row.issue ?? (row.review ? row.review.repo + " PR #" + row.review.number : row.workflow ?? row.id)) + " · ", pill(inventoryStatus[row.record_status] ?? row.record_status, "indeterminate"));
     const items = [];
     const field = (label, value) => { if (value)
@@ -5195,34 +5195,6 @@ function inventoryCard(row) {
     field("Bağlı Jira oturum kaydı", row.linked_workspace_record_id);
     field("Kayıt zamanı", row.created_at ? new Date(row.created_at).toLocaleString("tr-TR") : null);
     field("Son kaydedilen olay", row.last_recorded_at ? new Date(row.last_recorded_at).toLocaleString("tr-TR") : null);
-    const target = row.terminal_target;
-    if (target && window.__TED_DESKTOP__) {
-        const message = h("p", { class: "small", role: "status" });
-        const open = h("button", { type: "button", class: "primary", textContent: target.kind === "review" ? "İnceleme terminalini seç" : "Kayıtlı oturum terminalini seç" });
-        open.addEventListener("click", async () => {
-            open.disabled = true;
-            try {
-                if (target.kind === "workspace") {
-                    const spec = await workspaceRequest({ action: "resume_info", key: target.issue, id: target.record_id });
-                    if (!spec.cwd)
-                        throw new Error("Orijinal çalışma dizini kayıtlı değil.");
-                    openNativeTerminal("/__ted_terminal?key=" + encodeURIComponent(target.issue) + "&id=" + encodeURIComponent(target.record_id));
-                }
-                else {
-                    if (!row.native_session_id && !confirm("Bu inceleme için yerel Claude oturumu hazırlansın mı? Terminalde ayrıca başlatmayı onaylamanız gerekir."))
-                        return;
-                    openNativeTerminal("/__ted_terminal?review=" + encodeURIComponent(target.run_id));
-                }
-            }
-            catch (error) {
-                showError(message, error);
-            }
-            finally {
-                open.disabled = false;
-            }
-        });
-        items.push(h("div", { class: "bar" }, open, message));
-    }
     return h("details", { class: "session-card" }, head, ...items);
 }
 async function renderAgents() {
@@ -5235,7 +5207,7 @@ async function renderAgents() {
     const refresh = h("button", { type: "button", textContent: "Yenile / filtrele" });
     const old = h("button", { type: "button", textContent: "Eski çalışma geçmişi" });
     old.addEventListener("click", () => void renderLegacyAgents());
-    const info = h("p", { class: "muted small", textContent: "TED’de kaydedilmiş oturum ve iş kanıtları. Canlı süreç durumu bilinmiyor; kaynak kullanımı ölçülmüyor. Hiçbir sağlayıcı veya uzak sistem sorgulanmaz." });
+    const info = h("p", { class: "muted small", textContent: "TED’de kaydedilmiş oturum ve iş kanıtları. Canlı süreç durumu bilinmiyor; kaynak kullanımı ölçülmüyor ve UUID tekilliği küresel doğrulanmıyor. Bu ekran yalnız okur. Oturum açma/devam etme mevcut Jira veya PR terminal akışındadır." });
     const warning = h("div", { role: "status" });
     const list = h("div", { class: "list" });
     body.append(h("div", { class: "bar" }, h("strong", { textContent: "Agent Manager" }), h("span", { class: "grow" }), old), info, h("div", { class: "bar" }, filter, kind, refresh), warning, list);

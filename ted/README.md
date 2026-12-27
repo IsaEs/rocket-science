@@ -132,7 +132,7 @@ UUID'si yalnız geçerli kayıtlı kimlikten, rol yalnız mevcut analiz/developm
 veya review metadata'sından gelir; repo/branch/dizin kayıtlı bağlamdır, worktree
 doğrulaması veya canlı süreç kanıtı değildir. Checkpoint, sonraki adım, paket,
 Jira alt görev, analiz revizyon onayı ve yerel review sonucu (yayın onayı
-değil) mevcut olduğunda gösterilir. Canlı process, kaynak kullanımı ve
+değil) mevcut olduğunda gösterilir. Canlı process, kaynak kullanımı, küresel UUID tekilliği ve
 tanımlanmamış roller bilinmiyor. Workflow kaydı tek başına bir ajan değildir.
 
 Aynı salt okunur sözleşme `ted agent inventory --config ted.toml --issue DEMO-1`
@@ -142,9 +142,10 @@ limit varsayılan 100, en fazla 300. Filtre yalnız kaydın gerçek Jira bağın
 kullanır; PR/workflow için Jira anahtarı tahmin edilmez. Sınırlı tarama ve
 hata durumunda kısmi sonuç açıkça belirtilir. Yerel metadata dışına çıkılmaz;
 prompt, transcript, raw command, dosya içeriği veya log okunmaz, gizli bilgi
-kalıpları maskelenir. Masaüstünde yalnız kullanıcının seçtiği uygun kayıttan
-mevcut native terminal seçilebilir; ayrı başlatma onayı ve mevcut
-analiz/review güvenlik kontrolleri korunur. Eski çalışma geçmişi aynı ekrandan
+kalıpları maskelenir. Bu ilk dilim hiçbir terminal seçimi/başlatma/devam etme eylemi sunmaz:
+filtreli veya sınırlı envanter UUID'nin küresel tekilliğini doğrulayamaz.
+Mevcut Jira/PR native terminal akışı ve açık kullanıcı onayı değişmez.
+Eski çalışma geçmişi aynı ekrandan
 erişilebilir. Bu sürüm yeni runtime, dış provider keşfi, canlı süreç izleme,
 otomatik görev başlatma veya resource ölçümü getirmez.
 [İşlem sözleşmesi](docs/contracts/agent-inventory.json).
