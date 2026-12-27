@@ -9,6 +9,7 @@ mod form;
 mod git;
 mod jira;
 mod live;
+mod log_tail;
 mod logs;
 mod manual;
 mod mcp;
@@ -101,7 +102,7 @@ enum Cmd {
         /// Yalnız bu metni içeren satırlar
         #[arg(short, long)]
         grep: Option<String>,
-        /// Servis başına son satır sayısı
+        /// Servis başına son satır sayısı; toplam en fazla 10.000 satır / 4 MiB
         #[arg(short = 'n', long, default_value_t = 100)]
         lines: usize,
     },
@@ -341,16 +342,18 @@ pub(crate) fn tail(
     grep: Option<&str>,
     lines: usize,
 ) -> io::Result<Vec<String>> {
+    log_tail::validate(lines, grep)?;
     let mut out = Vec::new();
+    let mut budget = log_tail::Budget::default();
     for (service, files) in runs(feature, service, false)? {
         for path in files {
-            let mut text = read_lines(&path)?;
-            if let Some(g) = grep {
-                text.retain(|l| l.contains(g));
-            }
-            for line in &text[text.len().saturating_sub(lines)..] {
-                out.push(format!("[{service}] {}", logs::redact(line)));
-            }
+            out.extend(log_tail::read(
+                File::open(path)?,
+                &service,
+                grep,
+                lines,
+                &mut budget,
+            )?);
         }
     }
     Ok(out)
