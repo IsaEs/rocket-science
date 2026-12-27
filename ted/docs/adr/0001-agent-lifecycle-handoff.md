@@ -88,18 +88,29 @@ TED ajanı **uyandırmaz** (AI çağırmaz kuralı; süreç başlatma yetkisi ya
 
 ## 3. Seçenekler
 
-Karar: **B (küçük TED lifecycle)**. FacadeCode (https://github.com/y5ez3g/facadecode; MIT, Rust agent collaboration framework/IDE paneli, CLI'ları ayrı PTY'de çalıştırır, kontrol MCP + SSH mesh) yalnız fikir/ölçüme bağlı **opsiyonel adapter** adayı. Yeni zorunlu EXE ve uzak ajan kontrolü yok.
+Karar: **B (küçük TED lifecycle)**. FacadeCode yalnız opsiyonel, ölçüme bağlı adapter adayı; yeni zorunlu EXE ve uzak ajan kontrolü yok.
 
-| | A. FacadeCode tipi dış runtime (adapter) | B. Küçük TED yaşam döngüsü (seçili) |
+**FacadeCode incelemesi** (Ted'in izniyle okundu; `y5ez3g/facadecode` `bf80f1f`, 2026-12-26, yalnız okuma, çalıştırma/ölçüm yok): MIT; `framework/` Rust (workspace sürümü 0.1.1; vendored `alacritty_terminal`/`vte` dahil ~294 bin satır `.rs`), VS Code uzantısı ayrı. Servisler: `keeper` (CLI süreçleri + terminalleri tutar), `daemon` (ajan kayıtları, mesaj, MCP), `relay` (`facade-mcp`), SSH ile makine ağı. Spec'i kod ve test eşlemeli (`docs/framework/spec/*.md`).
+
+| Konu | FacadeCode (spec'ten) | TED için anlamı |
 |---|---|---|
-| Kimlik | Runtime'ın kendi yönetim kimliği olur; sağlayıcı UUID'ye **opak eşleme** mümkün (çeviri zorunlu değil) ama eşleme tablosu yeni kayıt demektir | TED yalnız doğrulanmış sağlayıcı UUID + PID/jeton |
-| Yetki sınırı | Adapter, MCP üzerinden süreç/PTY kontrolü verirse TED approval ve snapshot sınırını **aşabilir**; her kontrol çağrısı TED approval'ına bağlanmalı | Mevcut approval/snapshot |
-| Windows | Native PTY (ConPTY) davranışı doğrulanmadı; ek EXE/daemon | Mevcut Rust + Tauri |
-| Ağ/uzak | SSH mesh ek saldırı yüzeyi; bu ADR'de **kapalı** | Yok |
-| Maliyet/bakım | Yeni bağımlılık, README'deki indirme/RAM rakamları kendi beyanı, doğrulanmadı | ~400–600 satır Rust |
-| Rollback | Dış durum, zor | Opsiyonel alanlar, kolay |
+| Kimlik | Ajan numarası/adresi + CLI'nın oturum ID'si; resume oturumu ve ajan kaydını korur (LIFE-25..27) | Sağlayıcı UUID'sini çevirmez ama kendi ajan kimliğini ekler → TED'de ikinci kayıt/eşleme tablosu |
+| Yaşam döngüsü | Keeper CLI'yı **kendi PTY'sinde** tutar; Windows'ta ConPTY kapatılarak sonlandırır; servisler terminalden bağımsız yaşar | Gerçek exit/quiescence kanıtı için güçlü; ama TED'in "yönetilen oturum" modelini değiştirir (CLI'lar FacadeCode altında çalışır) |
+| Yetki | Aynı OS kullanıcısı soketi; run token (Claude `mcp.json`, Codex komut satırı, çoğu CLI için ortam/dosya); YOLO kapalıyken oluşturma ağacı; **"YOLO off is not a sandbox"**, ajan terminalinde yazılan `facade` kişi gibi davranır (SEC-1..9, "Not done") | Ajan ajanı yönetebilir (OVR-1): TED'in approval/snapshot sınırını aşar; her kontrol çağrısı ayrıca TED approval'ına bağlanmadıkça adapter olamaz. Codex token'ı komut satırında; Windows'ta run dosyaları ayrı ACL almaz (Home'dan miras) |
+| Worktree | Başlatırken checkout HEAD'inden yeni dal + `<repo>.worktrees/<dal>` (LIFE-34) | Dirty/HEAD parmak izi veya devir onayı yok; ayrı worktree fikriyle uyumlu ama devir/lease sözleşmemiz yok |
+| Windows | ConPTY, oturum 0'dan masaüstü oturumunda görev zamanlayıcıyla servis başlatma (NET-56), SSH key/`administrators_authorized_keys` düzenleme (SEC-33); CLI başına Windows yazma/Enter kuralları | Ek daemon + keeper + zamanlanmış görev + SSH yüzeyi; "yeni zorunlu EXE yok" ilkesine aykırı |
+| Ağ | SSH mesh, makineler birbirine bütünüyle güvenilir (SEC-39), makine başına yetki yok | Bu ADR'de **kapalı**; uzak ajan kontrolü yok |
+| Maliyet | README: 10 ajanla ~44 MB, ~10 MB indirme (kendi beyanı, **ölçmedik**) | Bakım/yükseltme (OVR-7 sürüm kuralları) ve ayrı güvenlik takibi |
 
-**Sınırlama:** FacadeCode deposu bu oturumun GitHub kapsamında değil; yukarıdaki A sütunu Ted'in verdiği tanıma dayanır, gerçek kod/doküman karşılaştırması **yapılmadı**. Erişim verilirse (lisans, bakım, ConPTY, adapter yüzeyi, byte/RAM ölçümü) ayrı bir ek olarak tamamlanır.
+Sonuç: FacadeCode sağlam bir PTY/keeper katmanı; TED'in sorunu (kanıtlı sahiplik + onaylı devir) ise bir ajan mesajlaşma/denetim katmanı değil. Adapter yalnız **salt okunur** kanıt kaynağı olarak (ör. keeper'ın "bu PTY'deki CLI çıktı" bilgisi) düşünülebilir; bu ayrı task, ADR kapsamı dışı. Lisans MIT; bakım tek depoda, v0.1.x (olgunluk riski).
+
+| | A. FacadeCode tipi dış runtime | B. Küçük TED yaşam döngüsü (seçili) |
+|---|---|---|
+| Kimlik | Kendi ajan kimliği; TED'e opak eşleme gerekir | Doğrulanmış sağlayıcı UUID + PID/jeton |
+| Yetki sınırı | Ajan→ajan kontrolü TED approval'ını aşabilir | Mevcut approval/snapshot |
+| Windows | ConPTY keeper + daemon + zamanlanmış görev | Mevcut Rust + Tauri |
+| Ağ | SSH mesh (kapalı) | Yok |
+| Rollback | Dış durum | Opsiyonel alanlar, açık migration (§6) |
 
 ## 4. Windows güvenliği
 
@@ -128,6 +139,6 @@ Bu ADR'nin kabulü süreç başlat/durdur veya şirket sistemi yazması için on
 
 ## 8. Kalan kararlar (revizyondan sonra İsa'ya)
 
-1. FacadeCode gerçek repo karşılaştırması için erişim verilsin mi?
+1. FacadeCode'u ileride salt okunur kanıt adaptörü olarak ölçmek ister misin (ayrı task)?
 2. Ters yön (Claude→Copilot) E2'ye mi, sonraya mı? (öneri: sonra)
 3. E2 başlamadan önce ayrı açık mutation onayı (öneri: evet).
