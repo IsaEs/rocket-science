@@ -432,7 +432,12 @@ açın; adres `<state_dir>/daemon.url` dosyasına da yazılır.
   Tempo araması, Jira issue sorgusu ve öznitelik katalog okumalarında
   POST öncesi doğrulanmış hatalar no-dispatch
   olarak döner. Arama satırının comment alanı yok/null/string değilse veya
-  kapsam/tarih doğrulanamıyorsa yeni kayıt açılmaz; bu, gönderim belirsizliği
+  kapsam/tarih doğrulanamıyorsa yeni kayıt açılmaz; null/yok comment'in boş
+  olduğu varsayılmaz. [Tempo DC v4 resmi API referansı](https://apidocs.tempo.io/dc/modules/timesheets.html)
+  search ve GET /worklogs/{id} için yanıt şeması/null anlamı tanımlamaz.
+  Uygun kimlikli en fazla üç eksik yorum, salt okunur GET ile aynı satır
+  kimliği/kapsamı/zamanı doğrulanarak açık string yorum varsa tamamlanabilir;
+  yoksa engel devam eder. Bu durum gönderim belirsizliği
   değil ön kontrol engelidir. Yalnız aynı exact payload elle yeniden kontrol
   edilebilir, diğer satırlar ve scheduler bekler. Önceden çelişkili bir
   marker görüldüyse engel kalıcı olarak sadece gözlem moduna yükselir:
@@ -451,7 +456,11 @@ açın; adres `<state_dir>/daemon.url` dosyasına da yazılır.
   Önceki attempted/gönderilmiş satırların başlangıcını kaydıran süre düzenlemeleri
   kaydetmeden reddedilir. İşletim sistemi gün kilidi aynı
   state_dir kullanan CLI/daemon/scheduler işlemlerini koordine eder. State
-  dizini gerçek ve bağlantısız olmalıdır (symlink/junction kabul edilmez);
+  dizini gerçek, mutlak ve bağlantısız olmalıdır (symlink/junction kabul edilmez).
+  Windows'ta örneğin PowerShell ile `Join-Path $env:LOCALAPPDATA 'ted'`
+  çıktısındaki gerçek mutlak yolu config'e yazın (değişkeni literal yazmayın),
+  ancak o yol veya herhangi üst bileşeni reparse/junction ise farklı yerel
+  dizin seçin. Kurum VDI yolunun uygunluğu ayrıca doğrulanmalıdır;
   gönderimde dizin ve kilit kimliği tekrar doğrulanır. Radar kesin gönderimde
   HTTP yönlendirmelerini takip etmez; doğru canonical Jira URL tanımlayın.
   Jira cevap saati açık offset ile UTC anına, Tempo ise yalnız geçerli

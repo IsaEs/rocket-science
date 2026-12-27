@@ -85,6 +85,7 @@ async fn run(backend: &str, scenario: &str) -> (Option<Value>, usize) {
     std::fs::write(&settings,json!({"active_profile":"fixture","profiles":{"fixture":{"jira":{"url":url,"token":"synthetic"}}},"network":{"accept_invalid_certs":false,"timeout_seconds":3,"bypass_proxy":true},"cache":{"enabled":false}}).to_string()).unwrap();
     let context = json!({"profile":"fixture","site":format!("{url}/rest/api/2"),"actor":"me"});
     let token = token(backend, &url, scenario);
+    let test_scenario = scenario;
     let scenario = scenario.to_owned();
     let cmd_scenario = scenario.clone();
     let writes = Arc::new(AtomicUsize::new(0));
@@ -92,6 +93,10 @@ async fn run(backend: &str, scenario: &str) -> (Option<Value>, usize) {
     let first_writes = writes.clone();
     let alias_posts = Arc::new(AtomicUsize::new(0));
     let aliases = alias_posts.clone();
+    let issue_gets = Arc::new(AtomicUsize::new(0));
+    let gets = issue_gets.clone();
+    let detail_gets = Arc::new(AtomicUsize::new(0));
+    let details = detail_gets.clone();
     let server = tokio::spawn(async move {
         let mut failed = false;
         loop {
@@ -140,8 +145,46 @@ async fn run(backend: &str, scenario: &str) -> (Option<Value>, usize) {
                         | "observe_exact"
                         | "observe_conflict"
                         | "observed_format"
+                        | "observe_wrong_nested_id"
+                        | "observe_wrong_nested_alias"
+                        | "observe_wrong_top_id"
+                        | "observe_malformed_id"
+                        | "observe_matching_ids"
+                        | "observe_lookup_failure"
+                        | "observe_lookup_wrong_key"
+                        | "observe_lookup_bad_id"
                 ) {
-                    json!([{"issue":{"key":"DEMO-1"},"comment":if matches!(scenario.as_str(),"marker"|"observe_conflict"){"wrong\n\n[ted:2026-12-15:DEMO-1]"}else{"fixture\n\n[ted:2026-12-15:DEMO-1]"},"worker":if scenario=="wrong_worker"{"other"}else{"me"},"attributes":{},"tempoWorklogId":9,"started":if scenario=="observed_format"{"2026-12-15 09:00:00.0"}else{"2026-12-15T09:00:00.000"},"timeSpentSeconds":3600}])
+                    let mut rows = json!([{"issue":{"key":"DEMO-1"},"comment":if matches!(scenario.as_str(),"marker"|"observe_conflict"){"wrong\n\n[ted:2026-12-15:DEMO-1]"}else{"fixture\n\n[ted:2026-12-15:DEMO-1]"},"worker":if scenario=="wrong_worker"{"other"}else{"me"},"attributes":{},"tempoWorklogId":9,"started":if scenario=="observed_format"{"2026-12-15 09:00:00.0"}else{"2026-12-15T09:00:00.000"},"timeSpentSeconds":3600}]);
+                    match scenario.as_str() {
+                        "observe_wrong_nested_id" => rows[0]["issue"]["id"] = json!("99"),
+                        "observe_wrong_nested_alias" => rows[0]["issue"]["issueId"] = json!("99"),
+                        "observe_wrong_top_id" => {
+                            rows[0]["issue"]["id"] = json!("42");
+                            rows[0]["originTaskId"] = json!(99);
+                        }
+                        "observe_malformed_id" => rows[0]["issueId"] = Value::Null,
+                        "observe_matching_ids" => {
+                            rows[0]["issue"]["id"] = json!("42");
+                            rows[0]["issueId"] = json!(42);
+                            rows[0]["originTaskId"] = json!("42");
+                        }
+                        _ => {}
+                    }
+                    rows
+                } else if scenario.starts_with("detail_") {
+                    let mut row = json!({"tempoWorklogId":9,"worker":"me","issue":{"key":"DEMO-1","id":"42"},"started":"2026-12-15T09:00:00.000","timeSpentSeconds":3600,"attributes":{}});
+                    if scenario != "detail_missing_empty" {
+                        row["comment"] = Value::Null;
+                    }
+                    if scenario == "detail_budget" {
+                        json!([row.clone(), row.clone(), row.clone(), row])
+                    } else if scenario == "detail_mixed_marker" {
+                        let mut other = row.clone();
+                        other["tempoWorklogId"] = json!(10);
+                        json!([row, other])
+                    } else {
+                        json!([row])
+                    }
                 } else if scenario == "missing_comment" {
                     json!([{"worker":"me","issue":{"key":"DEMO-1"},"started":"2026-12-15T09:00:00.000"}])
                 } else if scenario == "null_comment" {
@@ -155,6 +198,36 @@ async fn run(backend: &str, scenario: &str) -> (Option<Value>, usize) {
                 } else {
                     json!([])
                 }
+            } else if method == "GET" && path.ends_with("/worklogs/9") {
+                details.fetch_add(1, Ordering::SeqCst);
+                if scenario == "detail_failure" {
+                    status = "503 Service Unavailable";
+                }
+                let mut detail = json!({"tempoWorklogId":if scenario=="detail_wrong_id"{99}else{9},"worker":if scenario=="detail_wrong_worker"{"other"}else{"me"},"issue":{"key":if scenario=="detail_wrong_key"{"OTHER-1"}else{"DEMO-1"},"id":if matches!(scenario.as_str(),"detail_wrong_issue"|"detail_wrong_marker_issue"){99}else{42}},"started":if scenario=="detail_wrong_start"{"2026-12-15T10:00:00.000"}else{"2026-12-15 09:00:00"},"timeSpentSeconds":3600,"attributes":{}});
+                if scenario != "detail_missing" {
+                    detail["comment"] = match scenario.as_str() {
+                        "detail_null" => Value::Null,
+                        "detail_marker"
+                        | "detail_marker_alias_changed"
+                        | "detail_wrong_marker_issue"
+                        | "detail_mixed_marker"
+                        | "detail_conflict" => {
+                            json!(if scenario != "detail_conflict" {
+                                "fixture\n\n[ted:2026-12-15:DEMO-1]"
+                            } else {
+                                "wrong\n\n[ted:2026-12-15:DEMO-1]"
+                            })
+                        }
+                        _ => json!(""),
+                    };
+                }
+                detail
+            } else if method == "GET"
+                && path.ends_with("/worklogs/10")
+                && scenario == "detail_mixed_marker"
+            {
+                details.fetch_add(1, Ordering::SeqCst);
+                json!({"tempoWorklogId":10,"worker":"me","issue":{"key":"DEMO-1","id":"42"},"started":"2026-12-15 09:00:00","timeSpentSeconds":3600,"attributes":{},"comment":null})
             } else if method == "GET" && path.ends_with("/work-attribute") {
                 if scenario == "retry_catalog" && !failed {
                     failed = true;
@@ -167,11 +240,15 @@ async fn run(backend: &str, scenario: &str) -> (Option<Value>, usize) {
                 }
             } else if method == "GET" && path.contains("/issue/") {
                 assert_eq!(path, "/rest/api/2/issue/DEMO-1?fields=summary");
+                let issue_read_number = gets.fetch_add(1, Ordering::SeqCst) + 1;
                 if scenario == "retry_issue" && !failed {
                     failed = true;
                     status = "503 Service Unavailable";
                 }
-                json!({"id":if scenario=="noncanonical_id"{"+42"}else{"42"},"key":if scenario=="wrong_issue"{"OTHER-1"}else{"DEMO-1"}})
+                if scenario == "observe_lookup_failure" {
+                    status = "503 Service Unavailable";
+                }
+                json!({"id":if matches!(scenario.as_str(),"noncanonical_id"|"observe_lookup_bad_id"){"+42"}else if matches!(scenario.as_str(),"detail_alias_changed"|"detail_marker_alias_changed")&&issue_read_number>1{"99"}else{"42"},"key":if matches!(scenario.as_str(),"wrong_issue"|"observe_lookup_wrong_key"){"OTHER-1"}else{"DEMO-1"}})
             } else if method == "POST"
                 && (path.contains("/worklog?") || path.ends_with("/worklogs"))
             {
@@ -343,6 +420,39 @@ async fn run(backend: &str, scenario: &str) -> (Option<Value>, usize) {
     .await
     .unwrap()
     .unwrap();
+    if matches!(
+        test_scenario,
+        "exact_marker"
+            | "observe_exact"
+            | "observed_format"
+            | "observe_wrong_nested_id"
+            | "observe_wrong_nested_alias"
+            | "observe_wrong_top_id"
+            | "observe_malformed_id"
+            | "observe_matching_ids"
+            | "observe_lookup_failure"
+            | "observe_lookup_wrong_key"
+            | "observe_lookup_bad_id"
+    ) {
+        assert_eq!(
+            issue_gets.load(Ordering::SeqCst),
+            1,
+            "observed candidate must perform one fresh issue identity GET"
+        );
+    }
+    if test_scenario.starts_with("detail_") {
+        assert_eq!(
+            detail_gets.load(Ordering::SeqCst),
+            if test_scenario == "detail_budget" {
+                0
+            } else if test_scenario == "detail_mixed_marker" {
+                2
+            } else {
+                1
+            },
+            "bounded exact detail lookup"
+        );
+    }
     server.abort();
     assert_eq!(
         alias_posts.load(Ordering::SeqCst),
@@ -484,4 +594,84 @@ async fn conflict_recheck_never_creates_even_if_existing_marker_disappears() {
         assert_eq!(writes, 0);
         assert_eq!(result.unwrap()["outcome"], "observed");
     }
+}
+
+#[tokio::test]
+async fn observed_marker_requires_fresh_exact_issue_id_and_no_conflicting_optional_ids() {
+    for scenario in [
+        "observe_wrong_nested_id",
+        "observe_wrong_nested_alias",
+        "observe_wrong_top_id",
+        "observe_malformed_id",
+        "observe_lookup_failure",
+        "observe_lookup_wrong_key",
+        "observe_lookup_bad_id",
+    ] {
+        let (result, writes) = run("tempo", scenario).await;
+        assert_eq!(writes, 0, "{scenario}");
+        let report = result.unwrap();
+        assert_eq!(report["outcome"], "blocked", "{scenario}");
+        assert_eq!(report["blocked_reason"], "existing_marker_conflict");
+    }
+    for scenario in ["observe_exact", "observe_matching_ids"] {
+        let (result, writes) = run("tempo", scenario).await;
+        assert_eq!(writes, 0);
+        let report = result.unwrap();
+        assert_eq!(report["outcome"], "observed");
+        assert_eq!(report["receipt_id"], "9");
+    }
+}
+
+#[tokio::test]
+async fn exact_tempo_missing_comment_requires_bounded_identity_checked_detail() {
+    for scenario in ["detail_null_empty", "detail_missing_empty"] {
+        let (report, writes) = run("tempo", scenario).await;
+        assert_eq!(writes, 1);
+        assert_eq!(report.unwrap()["outcome"], "confirmed");
+    }
+    for scenario in [
+        "detail_null",
+        "detail_missing",
+        "detail_wrong_id",
+        "detail_wrong_issue",
+        "detail_wrong_key",
+        "detail_wrong_worker",
+        "detail_wrong_start",
+        "detail_failure",
+        "detail_budget",
+    ] {
+        let (report, writes) = run("tempo", scenario).await;
+        assert_eq!(writes, 0, "{scenario}");
+        assert_eq!(report.unwrap()["outcome"], "blocked", "{scenario}");
+    }
+    let (report, writes) = run("tempo", "detail_alias_changed").await;
+    assert_eq!(writes, 0);
+    assert_eq!(report.unwrap()["outcome"], "not_dispatched");
+    let (report, writes) = run("tempo", "detail_marker_alias_changed").await;
+    assert_eq!(writes, 0);
+    assert_eq!(
+        report.unwrap()["blocked_reason"],
+        "existing_marker_conflict"
+    );
+    let (report, writes) = run("tempo", "detail_marker").await;
+    assert_eq!(writes, 0);
+    assert_eq!(report.unwrap()["outcome"], "observed");
+    let (report, writes) = run("tempo", "detail_wrong_marker_issue").await;
+    assert_eq!(writes, 0);
+    assert_eq!(
+        report.unwrap()["blocked_reason"],
+        "existing_marker_conflict"
+    );
+    let (report, writes) = run("tempo", "detail_mixed_marker").await;
+    assert_eq!(writes, 0);
+    assert_eq!(
+        report.unwrap()["blocked_reason"],
+        "existing_marker_conflict"
+    );
+    let (report, writes) = run("tempo", "detail_conflict").await;
+    assert_eq!(writes, 0);
+    assert_eq!(
+        report.unwrap()["blocked_reason"],
+        "existing_marker_conflict"
+    );
 }

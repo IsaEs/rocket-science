@@ -323,9 +323,27 @@ impl<'a> TempoClient<'a> {
                 if let Some(id) = super::worklog_contract::positive_id(&existing["tempoWorklogId"])
                     .filter(|_| equal)
                 {
-                    let mut out = binding.report("tempo", req.issue, "observed");
-                    out["receipt_id"] = json!(id);
-                    return Ok(out);
+                    // The Jira key is mutable. Before treating an existing
+                    // Tempo row as positive evidence, resolve the current
+                    // exact issue ID and verify any IDs supplied by the row.
+                    // No creation POST occurs on this path, even if lookup fails.
+                    let stable_id = client.exact_issue_id(req.issue).await;
+                    match stable_id {
+                        Ok(stable_id) if issue_fact(existing, req.issue, &stable_id).is_ok() => {
+                            let mut out = binding.report("tempo", req.issue, "observed");
+                            out["receipt_id"] = json!(id);
+                            return Ok(out);
+                        }
+                        other => {
+                            let mut out = binding.report("tempo", req.issue, "blocked");
+                            out["blocked_reason"] = json!("existing_marker_conflict");
+                            out["message"]=json!(match other {
+                                Err(err)=>format!("Existing marker issue identity could not be verified; no creation POST: {}",Binding::preflight_message(&err)),
+                                Ok(_)=>"Existing marker has contradictory or malformed issue ID; no creation POST".into(),
+                            });
+                            return Ok(out);
+                        }
+                    }
                 }
                 let mut out = binding.report("tempo", req.issue, "blocked");
                 out["blocked_reason"] = json!("existing_marker_conflict");
@@ -374,6 +392,23 @@ impl<'a> TempoClient<'a> {
         }
     }
 
+    async fn exact_issue_id(&self, key: &str) -> Result<String> {
+        let issue = self
+            .get(&format!(
+                "/rest/api/2/issue/{}?fields=summary",
+                path_segment(key)
+            ))
+            .await
+            .context("Exact Jira issue lookup failed before dispatch")?;
+        anyhow::ensure!(
+            issue["key"] == key,
+            "Jira returned a different or missing issue key"
+        );
+        super::worklog_contract::positive_id(&issue["id"])
+            .filter(|id| id.parse::<u64>().is_ok_and(|n| n.to_string() == *id))
+            .context("Invalid exact Jira issue ID")
+    }
+
     pub async fn add_worklog(&self, req: &AddTempoWorklog<'_>) -> Result<Value> {
         let prepared = self.prepare_worklog(req, false).await?;
         self.dispatch_worklog(req, prepared, false).await
@@ -388,6 +423,7 @@ impl<'a> TempoClient<'a> {
             Some(worker) => worker.to_string(),
             None => self.current_worker().await?,
         };
+        let mut disambiguated_issue_id = None;
         let marker = req
             .idempotency_key
             .map(str::trim)
@@ -402,33 +438,118 @@ impl<'a> TempoClient<'a> {
                     projects: Vec::new(),
                 })
                 .await;
-            let existing = if exact {
+            let mut existing = if exact {
                 existing.context("Tempo worklog search failed before dispatch")
             } else {
                 existing
             }?;
             if exact {
                 let rows = existing["worklogs"]
-                    .as_array()
+                    .as_array_mut()
                     .context("Unreadable exact Tempo search")?;
-                // Unknown comment or ownership/scope must not hide a prior marker.
-                if !rows.iter().all(|log| {
-                    log["comment"].is_string()
-                        && super::worklog_contract::actor(&log["worker"]) == Some(worker.as_str())
+                let scoped = |log: &Value| {
+                    super::worklog_contract::actor(&log["worker"]) == Some(worker.as_str())
                         && log["issue"]["key"] == req.issue
                         && log["started"]
                             .as_str()
                             .and_then(super::worklog_contract::tempo_started_value)
                             .is_some_and(|t| t.date().format("%Y-%m-%d").to_string() == req.date)
+                };
+                let has_marker =
+                    |row: &Value| row["comment"].as_str().is_some_and(|c| c.contains(marker));
+                let blocked = |seen: bool| {
+                    PreparedWorklog::Complete(
+                        json!({"blocked":true,"blocked_reason":if seen{"existing_marker_conflict"}else{"ambiguous_search"}}),
+                    )
+                };
+                let mut marker_seen = rows.iter().any(has_marker);
+                // Search itself has to prove scope. A missing/null comment is
+                // NOT an empty comment; an explicit detail read may supply it.
+                // Any other malformed field remains blocked.
+                if !rows.iter().all(|log| {
+                    scoped(log) && (log["comment"].is_string() || log["comment"].is_null())
                 }) {
-                    // Do not lose evidence of a visible marker merely because
-                    // another row is unreadable or out of scope.
-                    let marker_seen = rows
-                        .iter()
-                        .any(|log| log["comment"].as_str().is_some_and(|c| c.contains(marker)));
-                    return Ok(PreparedWorklog::Complete(
-                        json!({"blocked":true,"blocked_reason":if marker_seen{"existing_marker_conflict"}else{"ambiguous_search"}}),
-                    ));
+                    return Ok(blocked(marker_seen));
+                }
+                let missing: Vec<usize> = rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, log)| !log["comment"].is_string())
+                    .map(|(i, _)| i)
+                    .collect();
+                const MAX_COMMENT_DETAILS: usize = 3;
+                if missing.len() > MAX_COMMENT_DETAILS {
+                    return Ok(blocked(marker_seen));
+                }
+                if !missing.is_empty() {
+                    // DC v4 documents GET /worklogs/{worklogId} but does not
+                    // describe nullable/missing response comments. Only use
+                    // a positively identity-checked explicit detail comment.
+                    let stable_id = match self.exact_issue_id(req.issue).await {
+                        Ok(id) => id,
+                        Err(_) => return Ok(blocked(marker_seen)),
+                    };
+                    // Keep a pin across the entire disambiguated search.
+                    // Optional IDs on other visible rows cannot contradict it.
+                    if rows.iter().any(|row| {
+                        super::worklog_contract::issue_fact(row, req.issue, &stable_id).is_err()
+                    }) {
+                        return Ok(blocked(marker_seen));
+                    }
+                    for index in missing {
+                        use super::worklog_contract::{
+                            issue_fact, positive_id, tempo_started_value,
+                        };
+                        let row = &rows[index];
+                        let Some(id) = positive_id(&row["tempoWorklogId"])
+                            .filter(|id| id.parse::<u64>().is_ok_and(|n| n.to_string() == *id))
+                        else {
+                            return Ok(blocked(marker_seen));
+                        };
+                        if issue_fact(row, req.issue, &stable_id).is_err() {
+                            return Ok(blocked(marker_seen));
+                        }
+                        let detail = match self
+                            .get(&format!(
+                                "/rest/tempo-timesheets/4/worklogs/{}",
+                                path_segment(&id)
+                            ))
+                            .await
+                        {
+                            Ok(detail) => detail,
+                            Err(_) => return Ok(blocked(marker_seen)),
+                        };
+                        marker_seen |= has_marker(&detail);
+                        let same_start = tempo_started_value(row["started"].as_str().unwrap_or(""))
+                            .is_some_and(|t| {
+                                detail["started"].as_str().and_then(tempo_started_value) == Some(t)
+                            });
+                        if !scoped(&detail)
+                            || !same_start
+                            || positive_id(&detail["tempoWorklogId"]).as_deref()
+                                != Some(id.as_str())
+                            || issue_fact(&detail, req.issue, &stable_id).is_err()
+                            || detail["timeSpentSeconds"].as_u64().is_none_or(|n| n == 0)
+                            || row
+                                .get("timeSpentSeconds")
+                                .is_some_and(|v| v != &detail["timeSpentSeconds"])
+                            || row
+                                .get("attributes")
+                                .is_some_and(|v| v != &detail["attributes"])
+                            || !detail["comment"].is_string()
+                        {
+                            return Ok(blocked(marker_seen));
+                        }
+                        // Copy only verified explicit text, preserving search
+                        // facts/IDs for the normal exact marker comparison.
+                        rows[index]["comment"] = detail["comment"].clone();
+                    }
+                    // The fresh issue GET for any observed candidate must
+                    // still agree with this pin, even if a search row omitted ID.
+                    for row in rows.iter_mut() {
+                        row["issue"]["id"] = json!(stable_id);
+                    }
+                    disambiguated_issue_id = Some(stable_id);
                 }
             }
             let duplicates: Vec<&Value> = existing["worklogs"]
@@ -445,28 +566,28 @@ impl<'a> TempoClient<'a> {
                 return Ok(PreparedWorklog::Complete(report));
             }
         }
-        let issue = self
-            .get(&format!(
-                "/rest/api/2/issue/{}?fields=summary",
-                path_segment(req.issue)
-            ))
-            .await;
-        let issue = if exact {
-            issue.context("Exact Jira issue lookup failed before dispatch")
+        let issue_id = if exact {
+            let current = self.exact_issue_id(req.issue).await?;
+            anyhow::ensure!(
+                disambiguated_issue_id
+                    .as_ref()
+                    .is_none_or(|id| id == &current),
+                "Jira issue identity changed during Tempo detail preflight; no creation POST"
+            );
+            current
         } else {
-            issue
-        }?;
-        if exact && issue["key"] != req.issue {
-            bail!("Jira returned a different or missing issue key; no worklog dispatched");
-        }
-        let issue_id = issue["id"]
-            .as_str()
-            .map(str::to_string)
-            .or_else(|| issue["id"].as_u64().map(|id| id.to_string()))
-            .ok_or_else(|| anyhow!("Jira issue kimliği okunamadı: {}", req.issue))?;
-        if exact && issue_id.parse::<u64>().ok().filter(|n| *n > 0).is_none() {
-            bail!("Invalid exact Jira issue ID");
-        }
+            let issue = self
+                .get(&format!(
+                    "/rest/api/2/issue/{}?fields=summary",
+                    path_segment(req.issue)
+                ))
+                .await?;
+            issue["id"]
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| issue["id"].as_u64().map(|id| id.to_string()))
+                .ok_or_else(|| anyhow!("Jira issue kimliği okunamadı: {}", req.issue))?
+        };
         let mut comment = req.comment.unwrap_or("").trim().to_string();
         if let Some(marker) = marker {
             if !comment.is_empty() {

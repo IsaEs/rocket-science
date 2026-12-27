@@ -184,11 +184,13 @@ pub(crate) fn issue_fact(row: &Value, expected: &str, id: &str) -> Result<()> {
     if let Some(found) = row.get("issue") {
         let key = found.as_str().or_else(|| found["key"].as_str());
         ensure!(key == Some(expected), "Contradictory worklog receipt issue");
-        if let Some(value) = found.get("id") {
-            ensure!(
-                positive_id(value).as_deref() == Some(id),
-                "Contradictory worklog receipt issue id"
-            );
+        for field in ["id", "issueId", "originTaskId"] {
+            if let Some(value) = found.get(field) {
+                ensure!(
+                    positive_id(value).as_deref() == Some(id),
+                    "Contradictory worklog receipt issue id"
+                );
+            }
         }
     }
     fact(row, "issueKey", &json!(expected))?;
