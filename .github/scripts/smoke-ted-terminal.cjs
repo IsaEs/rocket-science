@@ -524,7 +524,7 @@ async function connect(target) {
     const preview=await workspace({action:"handoff_preview",key:"DEMO-3",source_id:sourceId});
     assert.equal(preview.source_external_id,"copilot-opaque-fixture");
     const reviewed=await workspace({action:"handoff_preview",key:"DEMO-3",source_id:sourceId,context:"Reviewed synthetic summary"});
-    assert.match(reviewed.approval?.token||"",/^[0-9a-f]{64}$/);
+    assert.match(reviewed.approval?.token||"",/^[0-9a-f]{64}$/,"approval token; snapshot: "+JSON.stringify(reviewed.snapshot));
     const {id:handoffId}=await workspace({action:"handoff_create",key:"DEMO-3",source_id:sourceId,context:"Reviewed synthetic summary",confirmed:true,approval:reviewed.approval.token});
     const spec=await workspace({action:"resume_info",key:"DEMO-3",id:handoffId});
     assert.equal(spec.new_session,true);assert.equal(spec.args[0],"--session-id");
