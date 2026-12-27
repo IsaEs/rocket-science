@@ -658,6 +658,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/files/read", get(files_read))
         .route("/files/open", post(files_open))
         .route("/agent", get(agent_state))
+        .route("/agent/inventory", get(agent_inventory))
         .route("/agent/runs", post(agent_start))
         .route("/agent/runs/{id}/log", get(agent_log))
         .route("/agent/runs/{id}/stop", post(agent_stop))
@@ -1500,6 +1501,24 @@ async fn request_pr_drafts(State(app): State<Arc<App>>, UrlPath((p, r, id)): PrP
     {
         // Work files only: Claude owns execution. Legacy explicit CLI launcher remains.
         Ok(run) => Json(run).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+/// Read only the existing recorded inventory; never launch or inspect cwd.
+async fn agent_inventory(
+    State(app): State<Arc<App>>,
+    Query(request): Query<crate::agent_inventory::Request>,
+) -> Response {
+    if let Err(err) = request.validate() {
+        return error(StatusCode::BAD_REQUEST, &err.to_string());
+    }
+    match blocking(&app, move |app| {
+        crate::agent_inventory::inventory(&app.state_dir, &request)
+    })
+    .await
+    {
+        Ok(inventory) => Json(inventory).into_response(),
         Err(err) => failure(err),
     }
 }
