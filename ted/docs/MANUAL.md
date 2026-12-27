@@ -178,6 +178,8 @@ Yerel:
   ted workflow resume <run-id> --config ted.toml --yes
   ted workflow abandon <run-id> --config ted.toml --yes  # stale/pre-action only; stop/reconcile agent
 
+  ted pr publish-preview --config ted.toml DEMO coupon-svc 42 --indexes 0,2
+  ted pr publish --config ted.toml DEMO coupon-svc 42 --indexes 0,2 --expected TOKEN_FROM_PREVIEW --yes
   ted pr evaluate --policy policy.toml --snapshot snapshot.json
   ted diff --repo ./app --base BASE_SHA --head HEAD_SHA
   ted worktree-diff --repo ./app

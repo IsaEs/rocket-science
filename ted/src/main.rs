@@ -792,7 +792,19 @@ enum PrCommand {
         repo: String,
         pr: u64,
     },
-    /// Post stored drafts as PR comments. Visible to others, so `--yes` is required.
+    /// Preview exact selected PR comment bodies/anchors, revisions and token; no post.
+    PublishPreview {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        project: String,
+        repo: String,
+        pr: u64,
+        #[arg(long, required = true, value_delimiter = ',')]
+        indexes: Vec<usize>,
+    },
+    /// Post exact previewed comments. Requires --expected and explicit --yes.
     Publish {
         #[arg(long)]
         config: PathBuf,
@@ -804,7 +816,10 @@ enum PrCommand {
         /// Draft numbers from `ted pr drafts` (0-based).
         #[arg(long, required = true, value_delimiter = ',')]
         indexes: Vec<usize>,
-        /// Confirm that you want these comments posted.
+        /// Exact token returned by pr publish-preview for these comments.
+        #[arg(long)]
+        expected: String,
+        /// Confirm that you reviewed these exact comments.
         #[arg(long)]
         yes: bool,
     },
@@ -1492,6 +1507,26 @@ async fn run(command: Command) -> Result<()> {
         }
         Command::Pr {
             command:
+                PrCommand::PublishPreview {
+                    config,
+                    cwd,
+                    project,
+                    repo,
+                    pr,
+                    indexes,
+                },
+        } => {
+            let (settings, state_dir) = load_config(&config)?;
+            let bridge = RadarBridge::new(&settings.radar, &cwd);
+            emit(&serde_json::to_value(
+                ted::pr_ops::preview_publication(
+                    &bridge, &state_dir, &project, &repo, pr, &indexes,
+                )
+                .await?,
+            )?)?;
+        }
+        Command::Pr {
+            command:
                 PrCommand::Publish {
                     config,
                     cwd,
@@ -1499,6 +1534,7 @@ async fn run(command: Command) -> Result<()> {
                     repo,
                     pr,
                     indexes,
+                    expected,
                     yes,
                 },
         } => {
@@ -1508,8 +1544,19 @@ async fn run(command: Command) -> Result<()> {
             let (settings, state_dir) = load_config(&config)?;
             let bridge = RadarBridge::new(&settings.radar, &cwd);
             emit(
-                &ted::pr_ops::publish_drafts(&bridge, &state_dir, &project, &repo, pr, &indexes)
-                    .await?,
+                &ted::pr_ops::publish_drafts(
+                    &bridge,
+                    &state_dir,
+                    &project,
+                    &repo,
+                    pr,
+                    &ted::pr_ops::PublishRequest {
+                        indexes,
+                        expected,
+                        confirmed: yes,
+                    },
+                )
+                .await?,
             )?;
         }
         Command::Pr {

@@ -525,6 +525,7 @@ async fn exact_preview_crosses_all_surfaces_without_duplicate_or_uncertain_repla
     // replay the card. Test both a moved head and a failed head read.
     for mode in ["head", "read"] {
         let mut f = findings();
+        f.findings[0].comment = format!("distinct {mode} first comment");
         for i in 0..2 {
             f.findings.push(Finding {
                 file: format!("fixture-{mode}-{i}.rs"),
@@ -586,6 +587,8 @@ async fn exact_preview_crosses_all_surfaces_without_duplicate_or_uncertain_repla
 
     // Radar's text-only 403 failure is not reliable proof that a write never
     // happened, so the exact sealed card is still blocked from retry.
+    let mut opaque = findings();
+    opaque.findings[0].comment = "opaque distinct refusal".into();
     let card = store
         .enqueue_pr_review(
             "opaque",
@@ -593,7 +596,7 @@ async fn exact_preview_crosses_all_surfaces_without_duplicate_or_uncertain_repla
             "coupon-svc",
             42,
             HEAD,
-            &findings(),
+            &opaque,
             "draft",
             None,
         )
@@ -622,6 +625,8 @@ async fn exact_preview_crosses_all_surfaces_without_duplicate_or_uncertain_repla
 
     let before = writes(root).len();
     // Actual configured hold sends only that exact nonempty snapshot, once.
+    let mut held_finding = findings();
+    held_finding.findings[0].comment = "held distinct comment".into();
     let held = store
         .enqueue_pr_review(
             "run7",
@@ -629,7 +634,7 @@ async fn exact_preview_crosses_all_surfaces_without_duplicate_or_uncertain_repla
             "coupon-svc",
             42,
             HEAD,
-            &findings(),
+            &held_finding,
             "auto_with_undo",
             Some(30),
         )
@@ -652,6 +657,709 @@ async fn exact_preview_crosses_all_surfaces_without_duplicate_or_uncertain_repla
     assert!(store.approve_due(&bridge, &due, later).await.is_err());
     assert_eq!(writes(root).len(), before + 1);
 
+    stop_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+fn pr_cli(root: &Path, args: &[&str]) -> Output {
+    ted(root)
+        .args(["pr", args[0], "--config"])
+        .arg(root.join("ted.toml"))
+        .arg("--cwd")
+        .arg(root)
+        .args(&args[1..])
+        .output()
+        .unwrap()
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_selected_publication_exact_preview_and_shared_receipt_across_all_surfaces() {
+    use chrono::Datelike;
+    use ted::prs::{Draft, DraftStore, Drafts};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let fake = radar(root);
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let other_day = (chrono::Local::now().weekday().num_days_from_monday() + 3) % 7 + 1;
+    let cfg = format!(
+        "version=1\n[radar]\nexecutable={}\n[daemon]\nport={port}\nstate_dir='state'\n[workflows]\ndirectory='workflows'\nrunner=false\n[worklog]\nworkdays=[{other_day}]\nauto_send=false\nnotify=false\n[update]\nenabled=false\n[deploy]\nenabled=false\n[pr_gate]\nenabled=false\n[jenkins]\nenabled=false\n",
+        toml::Value::String(fake.to_string_lossy().into_owned())
+    );
+    let cfg_path = root.join("ted.toml");
+    std::fs::write(&cfg_path, &cfg).unwrap();
+    let state = root.join("state");
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(daemon::run_desktop(
+        Options {
+            config: TedConfig::parse(&cfg).unwrap(),
+            config_path: cfg_path,
+            radar_cwd: root.to_owned(),
+            state_dir: state.clone(),
+            open_browser: false,
+            keep_session: false,
+        },
+        ready_tx,
+        stop_rx,
+    ));
+    let url = tokio::task::spawn_blocking(move || ready_rx.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .unwrap();
+    let token = url.split_once("#token=").unwrap().1;
+    let store = DraftStore::new(&state);
+    let approvals = approvals::Store::new(&state);
+    let manifest: Value =
+        serde_json::from_str(include_str!("../docs/contracts/pr-publication.json")).unwrap();
+    let tools = rpc(root, "tools/list", json!({}));
+    for op in manifest["operations"].as_array().unwrap() {
+        let tool = tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == op["mcp"])
+            .unwrap();
+        assert_eq!(tool["inputSchema"]["required"], op["mcp_required"]);
+    }
+    let help = ted(root)
+        .args(["pr", "publish", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success() && String::from_utf8_lossy(&help.stdout).contains("--expected"));
+    let base = "/prs/DEMO/coupon-svc/42/drafts";
+    let preview_path = format!("{base}/publish-preview");
+    let publish_path = format!("{base}/publish");
+    let draft = |text: &str| Draft {
+        severity: "Öneri".into(),
+        path: "src/main/resources/application.yml".into(),
+        line: 2,
+        text: text.into(),
+        published: false,
+    };
+    let original = Drafts {
+        head: HEAD.into(),
+        drafts: vec![
+            draft("direct first"),
+            draft("direct second"),
+            draft("direct untouched"),
+        ],
+    };
+    store.save("DEMO", "coupon-svc", 42, &original).unwrap();
+    let cli_preview = || {
+        ok_json(pr_cli(
+            root,
+            &[
+                "publish-preview",
+                "DEMO",
+                "coupon-svc",
+                "42",
+                "--indexes",
+                "1,0",
+            ],
+        ))
+    };
+    let mcp_preview = |indexes: Value| {
+        rpc(
+            root,
+            "ted_pr_publish_preview",
+            json!({"project":"DEMO","repo":"coupon-svc","pr":42,"indexes":indexes}),
+        )
+    };
+    let preview = cli_preview();
+    assert_eq!(preview, tool_ok(mcp_preview(json!([0, 1]))));
+    let (status, http_preview) =
+        http(port, token, &preview_path, Some(json!({"indexes":[1,0]}))).await;
+    assert_eq!(status, 200);
+    assert_eq!(preview, http_preview);
+    assert_eq!(preview["head"], HEAD);
+    assert_eq!(
+        preview["target"],
+        "1111111111111111111111111111111111111111"
+    );
+    assert_eq!(preview["indexes"], json!([0, 1]));
+    assert_eq!(preview["comments"][0]["text"], "**Öneri**: direct first");
+    assert_eq!(preview["comments"][0]["line_type"], "ADDED");
+    let expected = preview["expected"].as_str().unwrap();
+    assert!(writes(root).is_empty());
+    // All old bypasses or missing explicit approved token are rejected.
+    assert!(
+        !pr_cli(
+            root,
+            &[
+                "publish",
+                "DEMO",
+                "coupon-svc",
+                "42",
+                "--indexes",
+                "0,1",
+                "--yes"
+            ]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        !pr_cli(
+            root,
+            &[
+                "publish",
+                "DEMO",
+                "coupon-svc",
+                "42",
+                "--indexes",
+                "0,1",
+                "--expected",
+                expected
+            ]
+        )
+        .status
+        .success()
+    );
+    assert_eq!(
+        rpc(
+            root,
+            "ted_pr_publish",
+            json!({"project":"DEMO","repo":"coupon-svc","pr":42,"indexes":[0,1],"confirmed":true})
+        )["isError"],
+        true
+    );
+    assert_eq!(
+        rpc(
+            root,
+            "ted_pr_publish",
+            json!({"project":"DEMO","repo":"coupon-svc","pr":42,"indexes":[0,1],"expected":expected,"confirmed":false})
+        )["isError"],
+        true
+    );
+    assert_ne!(
+        http(port, token, &publish_path, Some(json!({"indexes":[0,1]})))
+            .await
+            .0,
+        200
+    );
+    let request = || json!({"indexes":[0,1],"expected":expected,"confirmed":true});
+    // Out-of-band edit and reordered draft list cannot legitimize a stale preview.
+    let mut changed = original.clone();
+    changed.drafts[0].text = "edited behind preview".into();
+    store
+        .save_from_screen("DEMO", "coupon-svc", 42, &changed)
+        .unwrap();
+    assert_ne!(
+        http(port, token, &publish_path, Some(request())).await.0,
+        200
+    );
+    changed = original.clone();
+    changed.drafts.swap(0, 1);
+    store
+        .save_from_screen("DEMO", "coupon-svc", 42, &changed)
+        .unwrap();
+    assert!(
+        !pr_cli(
+            root,
+            &[
+                "publish",
+                "DEMO",
+                "coupon-svc",
+                "42",
+                "--indexes",
+                "0,1",
+                "--expected",
+                expected,
+                "--yes"
+            ]
+        )
+        .status
+        .success()
+    );
+    store
+        .save_from_screen("DEMO", "coupon-svc", 42, &original)
+        .unwrap();
+    assert_ne!(
+        http(
+            port,
+            token,
+            &publish_path,
+            Some(json!({"indexes":[0],"expected":expected,"confirmed":true}))
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(mcp_preview(json!([0, 0]))["isError"], true);
+    // Source and target drift both fail before any POST.
+    std::fs::write(root.join("approval-head-after-first"), "yes").unwrap();
+    std::fs::write(root.join("approval-head-probed"), "yes").unwrap();
+    assert_ne!(
+        http(port, token, &publish_path, Some(request())).await.0,
+        200
+    );
+    std::fs::remove_file(root.join("approval-head-after-first")).unwrap();
+    std::fs::write(root.join("approval-target-moved"), "yes").unwrap();
+    assert_ne!(
+        http(port, token, &publish_path, Some(request())).await.0,
+        200
+    );
+    std::fs::remove_file(root.join("approval-target-moved")).unwrap();
+    let lock = store.try_lock("demo", "COUPON-SVC", 42).unwrap().unwrap();
+    assert_ne!(
+        http(port, token, &publish_path, Some(request())).await.0,
+        200
+    );
+    assert!(
+        !pr_cli(
+            root,
+            &[
+                "publish",
+                "DEMO",
+                "coupon-svc",
+                "42",
+                "--indexes",
+                "0,1",
+                "--expected",
+                expected,
+                "--yes"
+            ]
+        )
+        .status
+        .success()
+    );
+    assert_eq!(mcp_preview(json!([0]))["isError"], true);
+    assert!(
+        store
+            .save_from_screen("DEMO", "coupon-svc", 42, &original)
+            .is_err()
+    );
+    drop(lock);
+    assert!(writes(root).is_empty());
+
+    // Exact preview can cross CLI -> MCP apply, selected only; queue can't
+    // resend confirmed exact content by preparing another duplicate draft.
+    let sent = tool_ok(rpc(
+        root,
+        "ted_pr_publish",
+        json!({"project":"DEMO","repo":"coupon-svc","pr":42,"indexes":[1,0],"expected":expected,"confirmed":true}),
+    ));
+    assert_eq!(sent["errors"], json!([]));
+    assert_eq!(writes(root).len(), 2);
+    assert!(writes(root)[0].contains("direct first") && writes(root)[1].contains("direct second"));
+    assert_eq!(sent["drafts"]["drafts"][2]["published"], false);
+    assert_ne!(
+        http(port, token, &publish_path, Some(request())).await.0,
+        200
+    );
+    let mut f = findings();
+    f.findings[0].comment = "direct first".into();
+    f.findings[0].severity = "warn".into();
+    let q = approvals
+        .enqueue_pr_review(
+            "direct-confirmed-replay",
+            "DEMO",
+            "coupon-svc",
+            42,
+            HEAD,
+            &f,
+            "draft",
+            None,
+        )
+        .await
+        .unwrap();
+    let seen = approvals.show(&q.id).unwrap().expected.unwrap();
+    let before = writes(root).len();
+    let out = ok_json(cli(root, &["approve", &q.id, "--expected", &seen, "--yes"]));
+    assert_eq!(out["status"], "failed");
+    assert_eq!(writes(root).len(), before);
+    approvals.reject(&q.id).unwrap();
+
+    // A direct batch stops at the first uncertain write. Previous confirmed
+    // comments remain published. New preview and #88 queue cannot replay it.
+    let partial = Drafts {
+        head: HEAD.into(),
+        drafts: vec![
+            draft("direct partial first"),
+            draft("direct uncertain second"),
+            draft("direct never third"),
+        ],
+    };
+    store
+        .save_from_screen("DEMO", "coupon-svc", 42, &partial)
+        .unwrap();
+    let preview = tool_ok(mcp_preview(json!([0, 1, 2])));
+    let expected = preview["expected"].as_str().unwrap();
+    std::fs::write(
+        root.join("approval-write-fail-after"),
+        (before + 2).to_string(),
+    )
+    .unwrap();
+    let out = ok_json(pr_cli(
+        root,
+        &[
+            "publish",
+            "DEMO",
+            "coupon-svc",
+            "42",
+            "--indexes",
+            "0,1,2",
+            "--expected",
+            expected,
+            "--yes",
+        ],
+    ));
+    assert!(!out["errors"].as_array().unwrap().is_empty());
+    assert_eq!(out["drafts"]["drafts"][0]["published"], true);
+    assert_eq!(out["drafts"]["drafts"][1]["published"], false);
+    assert_eq!(out["drafts"]["drafts"][2]["published"], false);
+    assert_eq!(writes(root).len(), before + 2);
+    std::fs::remove_file(root.join("approval-write-fail-after")).unwrap();
+    assert_eq!(mcp_preview(json!([1]))["isError"], true);
+    f.findings[0].comment = "direct uncertain second".into();
+    let q = approvals
+        .enqueue_pr_review(
+            "direct-uncertain-replay",
+            "DEMO",
+            "coupon-svc",
+            42,
+            HEAD,
+            &f,
+            "draft",
+            None,
+        )
+        .await
+        .unwrap();
+    let seen = approvals.show(&q.id).unwrap().expected.unwrap();
+    let failed = ok_json(cli(root, &["approve", &q.id, "--expected", &seen, "--yes"]));
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(writes(root).len(), before + 2);
+    approvals.reject(&q.id).unwrap();
+
+    // Distinct raw drafts on absent files downgrade to the same general
+    // PR payload. Both a duplicated selection and cross-path replay fail.
+    let mut general = draft("general identical text");
+    general.path = "absent/a".into();
+    let mut other = general.clone();
+    other.path = "absent/b".into();
+    let general_drafts = Drafts {
+        head: HEAD.into(),
+        drafts: vec![general, other],
+    };
+    store
+        .save_from_screen("DEMO", "coupon-svc", 42, &general_drafts)
+        .unwrap();
+    assert_eq!(mcp_preview(json!([0, 1]))["isError"], true);
+    let pv = tool_ok(mcp_preview(json!([0])));
+    assert_eq!(pv["comments"][0]["path"], "");
+    assert_eq!(pv["comments"][0]["line"], 0);
+    std::fs::write(root.join("approval-write-fail"), "yes").unwrap();
+    let result = tool_ok(rpc(
+        root,
+        "ted_pr_publish",
+        json!({"project":"DEMO","repo":"coupon-svc","pr":42,"indexes":[0],"expected":pv["expected"],"confirmed":true}),
+    ));
+    assert!(!result["errors"].as_array().unwrap().is_empty());
+    std::fs::remove_file(root.join("approval-write-fail")).unwrap();
+    assert_eq!(writes(root).len(), before + 3);
+    // Another CLI/MCP process and #88 queue cannot repeat actual payload.
+    assert_eq!(mcp_preview(json!([1]))["isError"], true);
+    f.findings[0].file = "absent/b".into();
+    f.findings[0].comment = "general identical text".into();
+    let q = approvals
+        .enqueue_pr_review(
+            "general-uncertain-replay",
+            "DEMO",
+            "coupon-svc",
+            42,
+            HEAD,
+            &f,
+            "draft",
+            None,
+        )
+        .await
+        .unwrap();
+    let seen = approvals.show(&q.id).unwrap().expected.unwrap();
+    let failed = ok_json(cli(root, &["approve", &q.id, "--expected", &seen, "--yes"]));
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(writes(root).len(), before + 3);
+    approvals.reject(&q.id).unwrap();
+
+    // Genuine queue uncertainty must also block direct publication and
+    // survive a fresh process (including legacy cards with no exact ledger).
+    f.findings[0].comment = "queue uncertain fresh".into();
+    f.findings[0].file = "src/main/resources/application.yml".into();
+    let q = approvals
+        .enqueue_pr_review(
+            "queue-uncertain",
+            "DEMO",
+            "coupon-svc",
+            42,
+            HEAD,
+            &f,
+            "draft",
+            None,
+        )
+        .await
+        .unwrap();
+    let seen = approvals.show(&q.id).unwrap().expected.unwrap();
+    std::fs::write(root.join("approval-write-fail"), "yes").unwrap();
+    let failed = ok_json(cli(root, &["approve", &q.id, "--expected", &seen, "--yes"]));
+    assert_eq!(failed["uncertain"], true);
+    std::fs::remove_file(root.join("approval-write-fail")).unwrap();
+    let pending = store
+        .load("DEMO", "coupon-svc", 42)
+        .unwrap()
+        .drafts
+        .iter()
+        .position(|d| !d.published)
+        .unwrap();
+    assert_eq!(mcp_preview(json!([pending]))["isError"], true);
+    // Explicit reconciliation/rejection of a ledger-backed card allows a
+    // different review. It never unblocks the exact attempted payload.
+    approvals.reject(&q.id).unwrap();
+    assert_eq!(mcp_preview(json!([pending]))["isError"], true);
+    let distinct = Drafts {
+        head: HEAD.into(),
+        drafts: vec![draft("new distinct after reconciliation")],
+    };
+    store
+        .save_from_screen("DEMO", "coupon-svc", 42, &distinct)
+        .unwrap();
+    assert_eq!(mcp_preview(json!([0]))["isError"], false);
+
+    // Simulate pre-ledger legacy uncertainty. No receipt can identify its
+    // remote payload, so even a rejected card remains direct fail-closed.
+    f.findings[0].comment = "legacy uncertain unknown".into();
+    let mut legacy = approvals
+        .enqueue_pr_review(
+            "legacy-uncertain",
+            "DEMO",
+            "coupon-svc",
+            42,
+            HEAD,
+            &f,
+            "draft",
+            None,
+        )
+        .await
+        .unwrap();
+    legacy.status = Status::Failed;
+    legacy.uncertain = true;
+    std::fs::write(
+        state.join(format!("approvals/{}.json", legacy.id)),
+        serde_json::to_vec(&legacy).unwrap(),
+    )
+    .unwrap();
+    approvals.reject(&legacy.id).unwrap();
+    store
+        .save_from_screen("DEMO", "coupon-svc", 42, &distinct)
+        .unwrap();
+    assert_eq!(mcp_preview(json!([0]))["isError"], true);
+    assert_eq!(writes(root).len(), before + 4);
+    stop_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_ledger_failure_before_dispatch_does_not_mislabel_queue_write() {
+    use chrono::Datelike;
+    use ted::prs::DraftStore;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let fake = radar(root);
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let other_day = (chrono::Local::now().weekday().num_days_from_monday() + 3) % 7 + 1;
+    let cfg = format!(
+        "version=1\n[radar]\nexecutable={}\n[daemon]\nport={port}\nstate_dir='state'\n[workflows]\ndirectory='workflows'\nrunner=false\n[worklog]\nworkdays=[{other_day}]\nauto_send=false\nnotify=false\n[update]\nenabled=false\n[deploy]\nenabled=false\n[pr_gate]\nenabled=false\n[jenkins]\nenabled=false\n",
+        toml::Value::String(fake.to_string_lossy().into_owned())
+    );
+    let cfg_path = root.join("ted.toml");
+    std::fs::write(&cfg_path, &cfg).unwrap();
+    let state = root.join("state");
+    let store = approvals::Store::new(&state);
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(daemon::run_desktop(
+        Options {
+            config: TedConfig::parse(&cfg).unwrap(),
+            config_path: cfg_path,
+            radar_cwd: root.to_owned(),
+            state_dir: state.clone(),
+            open_browser: false,
+            keep_session: false,
+        },
+        ready_tx,
+        stop_rx,
+    ));
+    let url = tokio::task::spawn_blocking(move || ready_rx.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .unwrap();
+    let token = url.split_once("#token=").unwrap().1;
+    let ledger_tmp = state.join("reviews/demo__coupon-svc__42.publication.tmp");
+    let mut f = findings();
+    f.findings[0].comment = "first local receipt failure".into();
+    let card = store
+        .enqueue_pr_review(
+            "first-local-failure",
+            "DEMO",
+            "coupon-svc",
+            42,
+            HEAD,
+            &f,
+            "draft",
+            None,
+        )
+        .await
+        .unwrap();
+    let expected = store.show(&card.id).unwrap().expected.unwrap();
+    std::fs::create_dir(&ledger_tmp).unwrap();
+    let failed = ok_json(cli(
+        root,
+        &["approve", &card.id, "--expected", &expected, "--yes"],
+    ));
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["uncertain"], false);
+    assert_eq!(failed["confirmed_writes"], 0);
+    assert!(failed["in_flight"].is_null());
+    assert_eq!(failed["snapshot"], expected);
+    assert!(failed["error"].as_str().unwrap().contains("not dispatched"));
+    assert!(writes(root).is_empty());
+    // Fresh read + explicit new authorization may retry in this fixture:
+    // no attempt ledger was persisted, not because failure was called safe.
+    std::fs::remove_dir(&ledger_tmp).unwrap();
+    let reviewed = store.show(&card.id).unwrap().expected.unwrap();
+    assert_eq!(reviewed, expected);
+    let sent = tool_ok(rpc(
+        root,
+        "ted_approvals_approve",
+        json!({"id":card.id,"expected":reviewed,"confirmed":true}),
+    ));
+    assert_eq!(sent["status"], "sent");
+    assert_eq!(sent["confirmed_writes"], 1);
+    assert_eq!(writes(root).len(), 1);
+
+    // Fail writing second local intent only after the first confirmed
+    // comment already has a shared ledger and #88 card receipt.
+    f.findings[0].comment = "partial confirmed before disk failure".into();
+    f.findings.push(Finding {
+        file: "src/main/resources/application.yml".into(),
+        line: 2,
+        severity: "warn".into(),
+        comment: "second must not dispatch".into(),
+    });
+    let partial = store
+        .enqueue_pr_review(
+            "second-local-failure",
+            "DEMO",
+            "coupon-svc",
+            42,
+            HEAD,
+            &f,
+            "draft",
+            None,
+        )
+        .await
+        .unwrap();
+    let expected = store.show(&partial.id).unwrap().expected.unwrap();
+    std::fs::write(root.join("approval-ledger-obstruct-after"), "2").unwrap();
+    let (status, failed) = http(
+        port,
+        token,
+        &format!("/approvals/{}/approve", partial.id),
+        Some(json!({"expected":expected,"confirmed":true})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["uncertain"], false);
+    assert_eq!(failed["confirmed_writes"], 1);
+    assert_eq!(failed["drafts"], 1);
+    assert_eq!(failed["snapshot"], expected);
+    assert!(failed["in_flight"].is_null());
+    assert!(failed["error"].as_str().unwrap().contains("not dispatched"));
+    assert_eq!(writes(root).len(), 2);
+    assert!(writes(root)[1].contains("partial confirmed"));
+    assert!(
+        !writes(root)
+            .iter()
+            .any(|x| x.contains("second must not dispatch"))
+    );
+    let stored = DraftStore::new(&state)
+        .load("DEMO", "coupon-svc", 42)
+        .unwrap();
+    assert!(
+        stored
+            .drafts
+            .iter()
+            .any(|d| d.published && d.text == "partial confirmed before disk failure")
+    );
+    assert!(
+        stored
+            .drafts
+            .iter()
+            .any(|d| !d.published && d.text == "second must not dispatch")
+    );
+    std::fs::remove_file(root.join("approval-ledger-obstruct-after")).unwrap();
+    std::fs::remove_dir(&ledger_tmp).unwrap();
+    assert!(
+        store.show(&partial.id).unwrap().expected.is_none(),
+        "partly confirmed original seal cannot be replayed"
+    );
+    assert!(
+        !cli(
+            root,
+            &["approve", &partial.id, "--expected", &expected, "--yes"]
+        )
+        .status
+        .success()
+    );
+    assert_eq!(writes(root).len(), 2);
+    store.reject(&partial.id).unwrap();
+
+    // A real post whose response is lost is still uncertain; never clear it.
+    f.findings.truncate(1);
+    f.findings[0].comment = "real lost response after local receipt".into();
+    let lost = store
+        .enqueue_pr_review(
+            "actual-response-lost",
+            "DEMO",
+            "coupon-svc",
+            42,
+            HEAD,
+            &f,
+            "draft",
+            None,
+        )
+        .await
+        .unwrap();
+    let expected = store.show(&lost.id).unwrap().expected.unwrap();
+    std::fs::write(root.join("approval-write-fail"), "yes").unwrap();
+    let failed = ok_json(cli(
+        root,
+        &["approve", &lost.id, "--expected", &expected, "--yes"],
+    ));
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["uncertain"], true);
+    assert_eq!(writes(root).len(), 3);
+    std::fs::remove_file(root.join("approval-write-fail")).unwrap();
+    assert!(store.show(&lost.id).unwrap().expected.is_none());
+    assert!(
+        !cli(
+            root,
+            &["approve", &lost.id, "--expected", &expected, "--yes"]
+        )
+        .status
+        .success()
+    );
+    assert_eq!(writes(root).len(), 3);
     stop_tx.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(10), server)
         .await

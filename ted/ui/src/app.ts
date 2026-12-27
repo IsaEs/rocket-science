@@ -3041,6 +3041,7 @@ type DiffLine = { kind: string; text: string; line: number };
 type FileDiff = { path: string; hunks: DiffLine[][] };
 type ReviewDraft = { severity: string; path: string; line: number; text: string; published: boolean };
 type Drafts = { head: string; drafts: ReviewDraft[] };
+type PublicationPreview = { project: string; repo: string; pr: number; head: string; target: string; indexes: number[]; expected: string; comments: { index: number; text: string; path: string; line: number; line_type: string }[] };
 type ReviewTask = { id: string; status: "waiting" | "done"; drafts: number; dir: string; head?: string; last_errors: string[] };
 
 type GateItem = {
@@ -3455,6 +3456,8 @@ async function drawDrafts(base: string, d: PrDetail, box: HTMLElement): Promise<
     return;
   }
   const msg = h("div");
+  let previewVersion = 0, previewVisible = false;
+  const invalidatePreview = () => { previewVersion++; if (previewVisible) { msg.replaceChildren(); previewVisible = false; } };
   const taskBox = h("div", { class: "small" });
   const showTask = (t: ReviewTask | null) => {
     if (!t) { taskDir = ""; return taskBox.replaceChildren(); }
@@ -3488,6 +3491,7 @@ async function drawDrafts(base: string, d: PrDetail, box: HTMLElement): Promise<
   const gen = h("button", { type: "button", textContent: "Taslak iste" });
   gen.title = "ted yapay zekayı çağırmaz; ajan için görev dosyaları yazar. Sonucu harici ajan gönderir.";
   gen.addEventListener("click", async () => {
+    invalidatePreview();
     gen.disabled = true;
     try {
       showTask(await api<ReviewTask>(`${base}/drafts/task`, { method: "POST" }));
@@ -3495,9 +3499,11 @@ async function drawDrafts(base: string, d: PrDetail, box: HTMLElement): Promise<
       showError(msg, error);
     }
     gen.disabled = false;
+    updatePublish();
   });
   const refresh = h("button", { type: "button", textContent: "Yenile" });
   refresh.addEventListener("click", async () => {
+    invalidatePreview();
     try {
       drafts = await api<Drafts>(`${base}/drafts`);
       showTask(await api<ReviewTask | null>(`${base}/drafts/task`));
@@ -3517,15 +3523,17 @@ async function drawDrafts(base: string, d: PrDetail, box: HTMLElement): Promise<
     publish.disabled = n === 0;
   };
   const draw = () => {
+    invalidatePreview();
     checks.length = 0;
     list.replaceChildren(
       ...(drafts.drafts.length
         ? drafts.drafts.map((x, i) => {
             const c = h("input", { type: "checkbox", checked: !x.published && x.severity !== "Not", disabled: x.published, ariaLabel: "Yayınla" });
             c.dataset.i = String(i);
-            c.addEventListener("change", updatePublish);
+            c.addEventListener("change", () => { invalidatePreview(); updatePublish(); });
             checks.push(c);
             const t = h("textarea", { value: x.text, disabled: x.published, rows: 3 });
+            t.addEventListener("input", () => { invalidatePreview(); updatePublish(); });
             t.addEventListener("change", () => {
               x.text = t.value;
               void save().catch((e) => showError(msg, e));
@@ -3544,14 +3552,47 @@ async function drawDrafts(base: string, d: PrDetail, box: HTMLElement): Promise<
   };
   publish.addEventListener("click", async () => {
     const indexes = checks.filter((c) => c.checked).map((c) => Number(c.dataset.i));
-    if (!confirm(`${indexes.length} yorum Bitbucket'ta PR'a eklenecek. Devam edilsin mi?`)) return;
+    invalidatePreview();
+    const version = previewVersion;
     publish.disabled = true;
     try {
-      const r = await api<{ drafts: Drafts; errors: string[] }>(`${base}/drafts/publish`, { method: "POST", body: JSON.stringify({ indexes }) });
-      drafts = r.drafts;
-      draw();
-      msg.replaceChildren(...(r.errors.length ? r.errors.map((e) => h("p", { class: "error", textContent: e })) : [h("p", { class: "ok", textContent: "Yayınlandı." })]));
+      // Show exactly what the server would post, including effective anchor and
+      // rendered text. Selection/edit races are rejected by the preview token.
+      const preview = await api<PublicationPreview>(`${base}/drafts/publish-preview`, { method: "POST", body: JSON.stringify({ indexes }) });
+      if (version !== previewVersion) return;
+      previewVisible = true;
+      const send = h("button", { type: "button", class: "primary", textContent: "Bu yorumları onayla ve gönder" });
+      const cancel = h("button", { type: "button", textContent: "Vazgeç" });
+      cancel.addEventListener("click", () => { invalidatePreview(); updatePublish(); });
+      send.addEventListener("click", async () => {
+        if (version !== previewVersion) return;
+        previewVisible = false;
+        send.disabled = true; cancel.disabled = true; publish.disabled = true;
+        try {
+          const r = await api<{ drafts: Drafts; errors: string[] }>(`${base}/drafts/publish`, {
+            method: "POST", body: JSON.stringify({ indexes: preview.indexes, expected: preview.expected, confirmed: true }),
+          });
+          drafts = r.drafts;
+          draw();
+          msg.replaceChildren(...(r.errors.length ? r.errors.map((e) => h("p", { class: "error", textContent: e })) : [h("p", { class: "ok", textContent: "Yayınlandı." })]));
+        } catch (error) {
+          showError(msg, error);
+          // Earlier comments may have been confirmed before a later head/read
+          // failure. Reload the saved published flags; never blindly replay.
+          try { drafts = await api<Drafts>(`${base}/drafts`); draw(); }
+          catch { updatePublish(); }
+        }
+      });
+      msg.replaceChildren(h("section", { class: "draft-preview" },
+        h("h3", { textContent: `Bitbucket yorum önizlemesi · ${preview.project}/${preview.repo} #${preview.pr}` }),
+        h("p", { class: "mono small", textContent: `Kaynak: ${preview.head} · Hedef: ${preview.target}` }),
+        ...preview.comments.map((c) => h("div", { class: "draft" },
+          h("div", { class: "mono small", textContent: c.path ? `${c.path}${c.line ? `:${c.line} ${c.line_type}` : ""}` : "PR geneli" }),
+          h("pre", { class: "desc", textContent: c.text }))),
+        h("p", { class: "warn small", textContent: "Yalnız yukarıdaki metinler Bitbucket PR'a gönderilecek. Gönderim belirsiz kalırsa uzak sistemi kontrol et; tekrar gönderme." }),
+        h("div", { class: "bar" }, cancel, send)));
     } catch (error) {
+      if (version !== previewVersion) return;
       showError(msg, error);
       updatePublish();
     }

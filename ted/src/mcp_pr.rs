@@ -43,8 +43,10 @@ pub fn tools() -> Vec<Value> {
             "inputSchema":pr_schema(json!({}),&[]),"annotations":ro}),
         json!({"name":"ted_pr_drafts","description":"Local review comment drafts stored for one PR (from a review run). Reads local files only.",
             "inputSchema":pr_schema(json!({}),&[]),"annotations":local}),
-        json!({"name":"ted_pr_publish","description":"Only after the user chose which drafts to send and explicitly approved: post the drafts at `indexes` as PR comments on Bitbucket. Visible to the PR author.",
-            "inputSchema":pr_schema(json!({"indexes":{"type":"array","items":{"type":"integer","minimum":0},"minItems":1,"maxItems":100},"confirmed":{"type":"boolean"}}),&["indexes","confirmed"]),"annotations":write}),
+        json!({"name":"ted_pr_publish_preview","description":"Read-only exact selected comment bodies/anchors, PR source/target commits and publication token; show to the user before asking for confirmation.",
+            "inputSchema":pr_schema(json!({"indexes":{"type":"array","items":{"type":"integer","minimum":0},"minItems":1,"maxItems":100}}),&["indexes"]),"annotations":ro}),
+        json!({"name":"ted_pr_publish","description":"Only after showing the exact publish preview and obtaining user's explicit approval: post those exact comments. Requires preview expected token and selected indexes. Never retry uncertain sends.",
+            "inputSchema":pr_schema(json!({"indexes":{"type":"array","items":{"type":"integer","minimum":0},"minItems":1,"maxItems":100},"expected":{"type":"string","minLength":64,"maxLength":64},"confirmed":{"type":"boolean"}}),&["indexes","expected","confirmed"]),"annotations":write}),
         json!({"name":"ted_pr_approve","description":"Only after the user explicitly asked to approve this exact PR: approve it as the configured user. Never merges.",
             "inputSchema":pr_schema(json!({"confirmed":{"type":"boolean"}}),&["confirmed"]),"annotations":write}),
         json!({"name":"ted_pods_list","description":"Pods of a namespace with phase and restart counts. Read-only.",
@@ -70,6 +72,8 @@ struct Target {
     indexes: Vec<usize>,
     #[serde(default)]
     confirmed: bool,
+    #[serde(default)]
+    expected: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -113,14 +117,31 @@ pub async fn call(
         }
         return pr_ops::list(&bridge, config, state_dir).await;
     }
+    if name != "ted_pr_publish" && args.get("expected").is_some() {
+        bail!("This tool does not accept expected");
+    }
+    if name == "ted_pr_publish_preview" && args.get("confirmed").is_some() {
+        bail!("Preview accepts only target and indexes");
+    }
     let t: Target = serde_json::from_value(args)?;
     let (p, r, id) = (t.project.as_str(), t.repo.as_str(), t.pr);
     let writes = matches!(name, "ted_pr_publish" | "ted_pr_approve");
     if writes && !t.confirmed {
         bail!("Açık kullanıcı onayı gerekli: confirmed=true");
     }
-    if !writes && (t.confirmed || !t.indexes.is_empty()) {
-        bail!("Bu araç confirmed/indexes kabul etmez");
+    if name == "ted_pr_publish_preview" {
+        if t.confirmed || t.expected.is_some() {
+            bail!("Preview accepts only target and indexes");
+        }
+        return Ok(serde_json::to_value(
+            pr_ops::preview_publication(&bridge, state_dir, p, r, id, &t.indexes).await?,
+        )?);
+    }
+    if !writes && (t.confirmed || !t.indexes.is_empty() || t.expected.is_some()) {
+        bail!("Bu araç confirmed/indexes/expected kabul etmez");
+    }
+    if name == "ted_pr_approve" && t.expected.is_some() {
+        bail!("Bu araç expected kabul etmez");
     }
     match name {
         "ted_pr_detail" => pr_ops::detail(&bridge, config, state_dir, p, r, id).await,
@@ -130,7 +151,23 @@ pub async fn call(
         "ted_pr_drafts" => Ok(serde_json::to_value(
             DraftStore::new(state_dir).load(p, r, id)?,
         )?),
-        "ted_pr_publish" => pr_ops::publish_drafts(&bridge, state_dir, p, r, id, &t.indexes).await,
+        "ted_pr_publish" => {
+            pr_ops::publish_drafts(
+                &bridge,
+                state_dir,
+                p,
+                r,
+                id,
+                &pr_ops::PublishRequest {
+                    indexes: t.indexes,
+                    expected: t.expected.ok_or_else(|| {
+                        anyhow::anyhow!("Exact publication preview token required")
+                    })?,
+                    confirmed: t.confirmed,
+                },
+            )
+            .await
+        }
         "ted_pr_approve" => pr_ops::approve_pr(&bridge, config, state_dir, p, r, id).await,
         _ => bail!("Bilinmeyen TED PR aracı"),
     }
@@ -145,7 +182,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(names.len(), 9);
+        assert_eq!(names.len(), 10);
         assert!(names.iter().all(|n| !n.contains("merge")));
         for t in tools() {
             assert_eq!(t["inputSchema"]["additionalProperties"], false);

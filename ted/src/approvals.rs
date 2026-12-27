@@ -436,6 +436,61 @@ impl Store {
         action()
     }
 
+    /// Same claim order as workflow approval/edit: queue claim, then PR
+    /// draft claim. Release the queue claim before remote reads/writes.
+    /// Legacy uncertain cards may predate the shared per-comment ledger;
+    /// direct publication must not use a new preview to bypass them.
+    pub(crate) fn claim_direct_drafts(
+        &self,
+        project: &str,
+        repo: &str,
+        pr: u64,
+    ) -> Result<FileLock> {
+        let _claim = self.try_claim()?.context("Approval queue busy; retry")?;
+        let drafts = DraftStore::new(&self.state_dir);
+        let lock = drafts
+            .try_lock(project, repo, pr)?
+            .context(crate::prs::DRAFTS_BUSY)?;
+        let current = drafts.load(project, repo, pr)?;
+        let ledger = crate::pr_publication::Ledger::load(&drafts, project, repo, pr)?;
+        let entries = match fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(lock),
+            Err(e) => return Err(e.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            if entry.path().extension().is_some_and(|ext| ext == "json") {
+                ensure!(entry.file_type()?.is_file(), "Invalid approval record");
+                let name = entry
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("Unreadable approval identity"))?;
+                let id = name
+                    .strip_suffix(".json")
+                    .context("Invalid approval identity")?;
+                let a = self.load(id)?;
+                ensure!(a.id == id, "Approval identity mismatch");
+                if a.kind == "bitbucket_review"
+                    && a.project.eq_ignore_ascii_case(project)
+                    && a.repo.eq_ignore_ascii_case(repo)
+                    && a.pr == pr
+                {
+                    ensure!(
+                        a.status != Status::Sending,
+                        "Approval queue is sending this PR; retry later"
+                    );
+                    ensure!(
+                        !(a.head == current.head && a.uncertain)
+                            || (a.status == Status::Rejected && ledger.covers_approval(&a.id)),
+                        "An approval for this PR/head may already have sent a comment; reconcile remotely and reject the card before direct publication (legacy uncertainty remains blocked)"
+                    );
+                }
+            }
+        }
+        Ok(lock)
+    }
+
     /// Stores the agent's findings as PR drafts and queues one approval for them.
     #[allow(clippy::too_many_arguments)]
     pub async fn enqueue_pr_review(
@@ -918,6 +973,22 @@ impl Store {
         Ok(())
     }
 
+    /// Clear only this pre-dispatch marker. Called exclusively when
+    /// publication ledger save failed before the remote comment call.
+    /// If save fails, the old on-disk and in-memory attempt stays uncertain.
+    fn clear_not_dispatched(&self, a: &mut Approval) -> Result<()> {
+        ensure!(
+            a.status == Status::Sending && a.in_flight.is_some(),
+            "No current approval attempt to clear"
+        );
+        let mut next = a.clone();
+        next.in_flight = None;
+        next.updated_at = chrono::Local::now().to_rfc3339();
+        self.save(&next)?;
+        *a = next;
+        Ok(())
+    }
+
     /// Called only after Radar returned success and the corresponding
     /// published flag was persisted. If the receipt save fails, retain the
     /// attempt marker in memory and on disk: no crash window becomes a retry.
@@ -957,6 +1028,7 @@ impl Store {
             &repo,
             pr,
             Some(&approved.head),
+            &approved.id,
             |drafts| {
                 if approved.snapshot.as_deref() != Some(fingerprint(&approved, drafts).as_str()) {
                     bail!(
@@ -980,6 +1052,7 @@ impl Store {
                     };
                     self.mark_in_flight(a, format!("PR yorumu ({place})"))
                 }
+                crate::pr_ops::PublishProgress::NotDispatched => self.clear_not_dispatched(a),
                 crate::pr_ops::PublishProgress::Confirmed { remaining } => {
                     self.confirm_pr_write(a, remaining)
                 }
@@ -1120,8 +1193,26 @@ mod tests {
                 .all(|d| !d.published)
         );
         // The PR screen and the CLI take the same lock.
-        let screen = crate::pr_ops::publish_drafts(&bridge, tmp.path(), "P", "r", 5, &[0]).await;
-        assert!(screen.unwrap_err().to_string().contains("başka bir yerden"));
+        // Other parallel fixtures can briefly own the process-wide queue
+        // claim before this test reaches the held PR draft claim. Every
+        // attempt must fail locally, and the expected draft-busy result
+        // must still be observed. No remote call (no Radar executable).
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let screen =
+                    crate::pr_ops::preview_publication(&bridge, tmp.path(), "P", "r", 5, &[0])
+                        .await
+                        .unwrap_err();
+                if screen.to_string() == "Approval queue busy; retry" {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    continue;
+                }
+                assert_eq!(screen.to_string(), crate::prs::DRAFTS_BUSY);
+                break;
+            }
+        })
+        .await
+        .expect("must observe the held PR draft claim");
         assert!(
             drafts
                 .save_from_screen("P", "r", 5, &Drafts::default())
@@ -1447,6 +1538,33 @@ mod tests {
             serde_json::to_value(drafts.load("P", "r", 5).unwrap()).unwrap(),
             serde_json::to_value(original).unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn failed_not_dispatched_marker_clear_keeps_uncertainty_evidence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(tmp.path());
+        let mut a = store
+            .enqueue_pr_review("run", "P", "r", 5, HEAD, &one_finding(), "draft", None)
+            .await
+            .unwrap();
+        let seal = a.snapshot.clone();
+        a.status = Status::Sending;
+        a.confirmed_writes = 1;
+        store
+            .mark_in_flight(&mut a, "PR yorumu (second:1)".into())
+            .unwrap();
+        let obstruct = store.path(&a.id).unwrap().with_extension("tmp");
+        std::fs::create_dir(&obstruct).unwrap();
+        assert!(store.clear_not_dispatched(&mut a).is_err());
+        assert!(a.in_flight.is_some());
+        assert!(store.load(&a.id).unwrap().in_flight.is_some());
+        std::fs::remove_dir(obstruct).unwrap();
+        store.clear_not_dispatched(&mut a).unwrap();
+        let stored = store.load(&a.id).unwrap();
+        assert!(stored.in_flight.is_none());
+        assert_eq!(stored.confirmed_writes, 1);
+        assert_eq!(stored.snapshot, seal);
     }
 
     #[tokio::test]
