@@ -72,7 +72,10 @@ ve `ted_jenkins_log({job,build,lines?})`. Bunlar CLI'daki `ted deploy status --j
 ile aynı yapılandırılmış veriyi döndürür. Durum sorguları anlık gözlemdir;
 hata/son doğrulama zamanını kontrol edin. Servisler → Deploy ve ilgili işin
 Deploy tablosunda Görevi kontrol et yalnız seçilen görevi yeniler; diğer
-satırları veya toplu kontrol zamanını değiştirmez. CLI/MCP daemon durumunu kaydetmez,
+satırları veya toplu kontrol zamanını değiştirmez. Görev kontrolü en fazla 30 saniye
+sürer; daemon meşgulse en fazla 2 saniye sırada bekler. Son kanıt okunamazsa
+eski/doğrulanmamış gösterilir; etkin deploy denemesini ve bildirimi toplu kontrol
+sonuçlandırır. CLI/MCP daemon durumunu kaydetmez,
 bildirim veya deploy başlatmaz. Jenkins logu yalnız izlenen job veya doğrulanan
 doğrudan etkin klasör çocuğu ve sayısal build için, job metadata'sındaki tam
 `fullName` eşleşmesi doğrulandıktan sonra okunur. Klasör keşfinde bozuk/kaçış

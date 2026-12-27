@@ -91,10 +91,13 @@ async fn http(port: u16, token: &str, origin: &str, method: &str, uri: &str) -> 
     );
     socket.write_all(req.as_bytes()).await.unwrap();
     let mut bytes = Vec::new();
-    tokio::time::timeout(Duration::from_secs(15), socket.read_to_end(&mut bytes))
-        .await
-        .unwrap()
-        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(if uri.ends_with("/check") { 40 } else { 15 }),
+        socket.read_to_end(&mut bytes),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     String::from_utf8(bytes).unwrap()
 }
 fn body(response: String) -> Value {
@@ -613,7 +616,7 @@ async fn one_deploy_task_checked_across_entrypoints_without_touching_other_tasks
 [radar]
 executable={}
 no_daemon=true
-timeout_seconds=10
+timeout_seconds=40
 [workflows]
 directory="workflows"
 [daemon]
@@ -774,6 +777,8 @@ jql="type = Deployment AND project = DEMO"
         .unwrap();
         assert!(!failed["errors"].as_array().unwrap().is_empty(), "{mode}");
         assert_eq!(failed["items"][0]["phase"], "error");
+        assert_eq!(failed["items"][0]["stale"], true);
+        assert_eq!(failed["items"][0]["checked_at"], baseline);
         assert!(failed["items"][0]["head"].is_null());
         assert_one_search();
         assert!(
@@ -846,6 +851,11 @@ jql="type = Deployment AND project = DEMO"
     reset();
     let failed = body(http(port, token, &origin, "POST", uri).await);
     assert_eq!(failed["checked"]["items"][0]["phase"], "error");
+    assert_eq!(failed["checked"]["items"][0]["stale"], true);
+    assert_eq!(
+        failed["checked"]["items"][0]["checked_at"],
+        saved["items"][0]["checked_at"]
+    );
     assert!(failed["checked"]["items"][0]["head"].is_null());
     assert_eq!(failed["state"]["checked_at"], original["checked_at"]);
     assert_eq!(failed["state"]["items"][1], original["items"][1]);
@@ -853,6 +863,59 @@ jql="type = Deployment AND project = DEMO"
     assert_eq!(store.load().items[0].phase, ted::deploy::Phase::Error);
     assert_one_search();
     assert!(!requests().contains("bb ") && !requests().contains("jenkins "));
+    std::fs::write(root.join("deploy-task-mode"), "slow").unwrap();
+    reset();
+    let origin_for_first = origin.clone();
+    let token_for_first = token.to_string();
+    let first =
+        tokio::spawn(
+            async move { http(port, &token_for_first, &origin_for_first, "POST", uri).await },
+        );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while requests().is_empty() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let began = std::time::Instant::now();
+    assert!(
+        http(port, token, &origin, "POST", uri)
+            .await
+            .starts_with("HTTP/1.1 409")
+    );
+    assert!(began.elapsed() < Duration::from_secs(3));
+    assert!(first.await.unwrap().starts_with("HTTP/1.1 200"));
+    assert_one_search();
+    std::fs::remove_file(root.join("deploy-task-mode")).unwrap();
+    assert!(
+        http(port, token, &origin, "POST", uri)
+            .await
+            .starts_with("HTTP/1.1 200"),
+        "lock released after first observation"
+    );
+    std::fs::write(root.join("deploy-task-mode"), "deadline").unwrap();
+    reset();
+    let began = std::time::Instant::now();
+    let deadline = body(http(port, token, &origin, "POST", uri).await);
+    assert!(began.elapsed() < Duration::from_secs(34));
+    assert_eq!(deadline["checked"]["items"][0]["stale"], true);
+    assert!(
+        deadline["checked"]["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("30 saniyelik")
+    );
+    assert!(deadline["checked"]["items"][0]["head"].is_null());
+    assert_one_search();
+    assert!(!requests().contains("bb ") && !requests().contains("jenkins "));
+    std::fs::remove_file(root.join("deploy-task-mode")).unwrap();
+    assert!(
+        http(port, token, &origin, "POST", uri)
+            .await
+            .starts_with("HTTP/1.1 200"),
+        "deadline releases lock"
+    );
     stop_tx.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(10), daemon)
         .await

@@ -5724,7 +5724,7 @@ async function renderAgents() {
 const checkDeployTask = (i) => api(`/deploy/${encodeURIComponent(i.env)}/${encodeURIComponent(i.key)}/check`, { method: "POST" });
 const PHASES = {
     failed: ["Başarısız", "failed", 0],
-    error: ["Hata", "failed", 1],
+    error: ["Doğrulama hatası", "indeterminate", 1],
     pending: ["Deploy bekliyor", "indeterminate", 2],
     deploying: ["Deploy ediliyor", "indeterminate", 3],
     building: ["Build sürüyor", "indeterminate", 4],
@@ -5732,6 +5732,8 @@ const PHASES = {
     up_to_date: ["Güncel", "done", 6],
 };
 function deployDisplayPhase(i) {
+    if (i.stale)
+        return ["Eski · doğrulanamadı", "indeterminate", 1];
     const b = i.linked_build;
     if (i.phase === "building" && b && !b.error && b.building === false && b.result) {
         return ["Jira / Jenkins uyuşmazlığı", "indeterminate", PHASES.building[2]];
@@ -5842,7 +5844,7 @@ async function renderDeploy() {
             lines.push(h("div", { class: "sub" }, "Jenkins → Git tag: ", h("code", { textContent: i.deploy_tag })));
         if (i.verification_required && i.verification_error)
             lines.push(h("div", { class: "sub warn", textContent: `Doğrulanamadı: ${i.verification_error}. Otomatik deploy kapalı.` }));
-        lines.push(h("div", { class: "sub" }, `Deployed version: ${i.version ?? "—"} · Jira build: ${i.build_status ?? "—"} `, i.build_url && safeHref(i.build_url) ? h("a", { href: safeHref(i.build_url) ?? "", target: "_blank", rel: "noopener noreferrer", textContent: "build" }) : null));
+        lines.push(h("div", { class: "sub" }, `${i.stale ? "Önceki (doğrulanmamış) " : ""}Deployed version: ${i.version ?? "—"} · Jira build: ${i.build_status ?? "—"} `, i.build_url && safeHref(i.build_url) ? h("a", { href: safeHref(i.build_url) ?? "", target: "_blank", rel: "noopener noreferrer", textContent: "build" }) : null));
         if (i.linked_build) {
             const b = i.linked_build;
             const state = b.error ? `Doğrulanamadı: ${b.error}` : b.building ? "Çalışıyor" : b.result ?? "Bilinmiyor";
@@ -5853,7 +5855,7 @@ async function renderDeploy() {
         if (i.error)
             lines.push(h("div", { class: "sub error", textContent: i.error }));
         if (i.attempt)
-            lines.push(h("div", { class: "sub warn", textContent: `${i.attempt.auto ? "Otomatik deploy" : "Deploy"} ${secAgo(i.attempt.at)} önce başlatıldı (${short(i.attempt.target)}); Jira bekleniyor` }));
+            lines.push(h("div", { class: "sub warn", textContent: `${i.attempt.auto ? "Otomatik deploy" : "Deploy"} ${secAgo(i.attempt.at)} önce başlatıldı (${short(i.attempt.target)}); toplu kontrol sonucu bekleniyor` }));
         if (i.last)
             lines.push(h("div", { class: `sub ${i.last.ok || i.phase === "up_to_date" ? "" : "error"}`, textContent: `${i.phase === "up_to_date" && !i.last.ok ? "Önceki deneme" : "Son deploy"}${i.last.auto ? " (otomatik)" : ""} ${secAgo(i.last.at)} önce · ${short(i.last.target)} · ${i.last.message}` }));
         if (open && i.pending.length) {

@@ -99,18 +99,44 @@ async fn new_push_is_deployed_once_and_confirmed_from_jira() {
 
     // Build running, then success with the new commit.
     file("deploy-build", "In Progress");
-    let (state, events) = deploy::refresh(&bridge, &cfg, &state, 2100).await;
+    let observed = deploy::read_task_status(&bridge, &cfg, &state, "dev", "DEMO-5", 2100)
+        .await
+        .unwrap();
+    deploy::apply_task_status(&mut state, &observed);
     assert_eq!(state.items[0].phase, Phase::Deploying);
     assert_eq!(state.items[0].build, Build::Running);
-    assert!(events.is_empty());
+    assert!(state.items[0].attempt.as_ref().unwrap().saw_running);
+    assert!(state.items[0].last.is_none());
+    file("deploy-task-mode", "missing");
+    let observed = deploy::read_task_status(&bridge, &cfg, &state, "dev", "DEMO-5", 2120)
+        .await
+        .unwrap();
+    deploy::apply_task_status(&mut state, &observed);
+    assert!(state.items[0].stale);
+    assert_eq!(state.items[0].checked_at, Some(2100));
+    assert!(state.items[0].attempt.as_ref().unwrap().saw_running);
+    assert!(state.items[0].last.is_none());
+    assert!(!state.items[0].auto_deploy_due(9999, 0));
+    std::fs::remove_file(cwd.path().join("deploy-task-mode")).unwrap();
     file("deploy-build", "SUCCESS");
     file("deploy-version", "app-1.1-bbbbbbb1");
+    let observed = deploy::read_task_status(&bridge, &cfg, &state, "dev", "DEMO-5", 2150)
+        .await
+        .unwrap();
+    deploy::apply_task_status(&mut state, &observed);
+    assert!(
+        state.items[0].attempt.is_some(),
+        "scoped check must not consume success event"
+    );
+    assert!(state.items[0].last.is_none());
     let (state, events) = deploy::refresh(&bridge, &cfg, &state, 2200).await;
     let item = &state.items[0];
     assert_eq!(item.phase, Phase::UpToDate, "{item:?}");
     assert!(item.last.as_ref().unwrap().ok);
     assert!(matches!(events.as_slice(), [Event::Deployed { .. }]));
     assert!(!item.auto_deploy_due(9999, 0));
+    let (_, events) = deploy::refresh(&bridge, &cfg, &state, 2300).await;
+    assert!(events.is_empty(), "full scheduler notified exactly once");
 }
 
 #[tokio::test]
@@ -132,6 +158,15 @@ async fn failed_deploy_is_not_retried_for_the_same_head() {
         .await
         .unwrap();
     file("deploy-build", "FAILURE");
+    let observed = deploy::read_task_status(&bridge, &cfg, &state, "dev", "DEMO-5", 250)
+        .await
+        .unwrap();
+    deploy::apply_task_status(&mut state, &observed);
+    assert!(
+        state.items[0].attempt.is_some(),
+        "scoped check must not consume failure event"
+    );
+    assert!(state.items[0].last.is_none());
     let (state, events) = deploy::refresh(&bridge, &cfg, &state, 300).await;
     assert!(matches!(events.as_slice(), [Event::Failed { .. }]));
     assert_eq!(state.items[0].phase, Phase::Failed);

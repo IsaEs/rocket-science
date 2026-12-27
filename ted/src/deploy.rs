@@ -23,6 +23,7 @@ use serde_json::{Map, Value};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -442,6 +443,9 @@ pub struct Item {
     /// Most recent observation of this task (independent from a complete scan).
     #[serde(default)]
     pub checked_at: Option<i64>,
+    /// A failed membership read or deadline left the task evidence stale.
+    #[serde(default)]
+    pub stale: bool,
     pub env: String,
     pub key: String,
     pub service: String,
@@ -1242,7 +1246,7 @@ fn task_jql(jql: &str, key: &str) -> Result<String> {
             }
             if depth == 0
                 && quote.is_none()
-                && (i == 0 || bytes[i - 1].is_ascii_whitespace())
+                && (i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b')')
                 && bytes
                     .get(i..i + 5)
                     .is_some_and(|b| b.eq_ignore_ascii_case(b"ORDER"))
@@ -1301,6 +1305,74 @@ pub async fn read_task_status(
     now: i64,
 ) -> Result<State> {
     validate_task(cfg, env, key)?;
+    // Bound the entire task observation, rather than multiplying Radar's
+    // individual request timeout by the configured repository count.
+    match tokio::time::timeout(
+        Duration::from_secs(30),
+        read_task_status_inner(radar, cfg, previous, env, key, now),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Ok(stale_task_status(
+            previous,
+            env,
+            key,
+            now,
+            vec![format!(
+                "{env} / {key}: Görev kontrolü 30 saniyelik süre sınırını aştı."
+            )],
+        )),
+    }
+}
+
+fn stale_task_status(
+    previous: &State,
+    env: &str,
+    key: &str,
+    now: i64,
+    errors: Vec<String>,
+) -> State {
+    let items = previous
+        .items
+        .iter()
+        .find(|i| i.env == env && i.key == key)
+        .map(|old| {
+            // Keep history and lifecycle; never allow old evidence to authorize a
+            // deployment. checked_at still records the last successful observation.
+            let mut stale = old.clone();
+            stale.stale = true;
+            stale.error = Some(format!(
+                "Görev yeniden doğrulanamadı; durum eski: {}",
+                errors.join("; ")
+            ));
+            stale.linked_build = None;
+            stale.head = None;
+            stale.deployed = None;
+            stale.deploy_tag = None;
+            stale.pending.clear();
+            stale.pending_count = 0;
+            stale.pending_more = false;
+            stale.phase = Phase::Error;
+            stale
+        })
+        .into_iter()
+        .collect();
+    State {
+        checked_at: Some(now),
+        items,
+        errors,
+    }
+}
+
+async fn read_task_status_inner(
+    radar: &RadarBridge<'_>,
+    cfg: &DeployConfig,
+    previous: &State,
+    env: &str,
+    key: &str,
+    now: i64,
+) -> Result<State> {
     let environment = cfg.environment(env).context("Unknown deploy environment")?;
     let jql = task_jql(&environment.jql, key)?;
     let fields = cfg.fields();
@@ -1358,29 +1430,13 @@ pub async fn read_task_status(
             &issue["fields"],
             old,
             now,
-            &mut Vec::new(),
+            None,
             &mut JenkinsReads::default(),
         )
         .await;
         state.items.push(item);
-    } else if let Some(old) = old {
-        // Keep an old attempt/history for reconciliation. Invalidate actionable
-        // evidence, so an unsuccessful check cannot permit an old deploy.
-        let mut stale = old.clone();
-        stale.checked_at = Some(now);
-        stale.error = Some(format!(
-            "Görev yeniden doğrulanamadı; durum eski: {}",
-            state.errors.join("; ")
-        ));
-        stale.linked_build = None;
-        stale.head = None;
-        stale.deployed = None;
-        stale.deploy_tag = None;
-        stale.pending.clear();
-        stale.pending_count = 0;
-        stale.pending_more = false;
-        stale.phase = Phase::Error;
-        state.items.push(stale);
+    } else {
+        return Ok(stale_task_status(previous, env, key, now, state.errors));
     }
     Ok(state)
 }
@@ -1475,7 +1531,7 @@ pub async fn refresh(
                 &issue["fields"],
                 old,
                 now,
-                &mut events,
+                Some(&mut events),
                 &mut jenkins_reads,
             )
             .await;
@@ -1507,7 +1563,7 @@ async fn observe(
     f: &Value,
     old: Option<&Item>,
     now: i64,
-    events: &mut Vec<Event>,
+    events: Option<&mut Vec<Event>>,
     jenkins_reads: &mut JenkinsReads,
 ) -> Item {
     let summary = text(&f["summary"]).unwrap_or_default();
@@ -1626,7 +1682,15 @@ async fn observe(
             item.error = Some(format!("Commitler okunamadı: {err:#}"));
         }
     }
-    settle_attempt(cfg, &mut item, now, events);
+    if let Some(events) = events {
+        settle_attempt(cfg, &mut item, now, events);
+    } else if item.build == Build::Running
+        && let Some(attempt) = &mut item.attempt
+    {
+        // Preserve running evidence, but leave terminal settlement and its
+        // notification to the full scheduler. A scoped read never consumes it.
+        attempt.saw_running = true;
+    }
     item.phase = item.phase();
     item
 }
@@ -1853,6 +1917,10 @@ mod tests {
         assert_eq!(
             task_jql("ORDER BY updated DESC", "DEMO-5").unwrap(),
             r#"key = "DEMO-5""#
+        );
+        assert_eq!(
+            task_jql("project in (DEMO, OTHER)ORDER BY updated DESC", "DEMO-5").unwrap(),
+            r#"(project in (DEMO, OTHER)) AND key = "DEMO-5""#
         );
         assert!(task_jql("(project = DEMO", "DEMO-5").is_err());
         assert!(task_jql("summary ~ 'unterminated", "DEMO-5").is_err());

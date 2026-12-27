@@ -451,7 +451,7 @@ fn deploy(args: &[String]) -> bool {
     let has = |w: &str| args.iter().any(|a| a == w);
     let read = |f: &str, d: &str| fs::read_to_string(f).unwrap_or_else(|_| d.to_string());
     let base = "aaaaaaa000000000000000000000000000000000";
-    let targeted = args.windows(2).any(|p| p == ["--jql", r#"(type = Deployment OR summary ~ "ORDER BY") AND key = "DEMO-5""#]);
+    let targeted = args.windows(2).any(|p| p == ["--jql", r#"(type = Deployment OR summary ~ "ORDER BY") AND key = "DEMO-5""#] || p == ["--jql", r#"(type = Deployment) AND key = "DEMO-5""#]);
     if targeted {
         assert!(args.windows(2).any(|p| p == ["--limit","2"]));
         match read("deploy-task-mode", "").as_str() {
@@ -460,6 +460,8 @@ fn deploy(args: &[String]) -> bool {
             "duplicate" => { println!(r#"{{"issues":[{{"key":"DEMO-5","fields":{{}}}},{{"key":"DEMO-5","fields":{{}}}}]}}"#); return true; }
             "bad-fields" => { println!(r#"{{"issues":[{{"key":"DEMO-5","fields":null}}]}}"#); return true; }
             "failure" => { eprintln!("fixture Jira unavailable"); process::exit(1); }
+            "slow" => thread::sleep(Duration::from_secs(4)),
+            "deadline" => thread::sleep(Duration::from_secs(35)),
             _ => {}
         }
     }

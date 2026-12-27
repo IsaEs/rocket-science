@@ -2889,7 +2889,16 @@ async fn deploy_check(
     if let Err(err) = deploy::validate_task(cfg, &env, &key) {
         return error(StatusCode::BAD_REQUEST, &err.to_string());
     }
-    let _guard = app.deploy_lock.lock().await;
+    // A busy full scan must not leave the per-task request queued indefinitely.
+    // All selected-row reads and the save stay serialized with deploy mutations.
+    let Ok(_guard) =
+        tokio::time::timeout(std::time::Duration::from_secs(2), app.deploy_lock.lock()).await
+    else {
+        return error(
+            StatusCode::CONFLICT,
+            "Deploy kontrolü meşgul; görev doğrulanmadı, yeniden deneyin.",
+        );
+    };
     let mut state = app.deploy_store.load();
     let op = app
         .output
