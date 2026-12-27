@@ -959,6 +959,9 @@ enum AgentCommand {
         issue: Option<String>,
         #[arg(long, value_enum)]
         kind: Option<ted::agent_inventory::RecordKind>,
+        /// Keep rows with this verified live state (live, recorded, unknown).
+        #[arg(long, value_enum)]
+        state: Option<ted::agent_live::LiveState>,
         #[arg(long, default_value_t = ted::agent_inventory::DEFAULT_LIMIT)]
         limit: usize,
     },
@@ -2222,11 +2225,17 @@ async fn run(command: Command) -> Result<()> {
                     config,
                     issue,
                     kind,
+                    state,
                     limit,
                 },
         } => {
             let (_, state_dir) = load_config(&config)?;
-            let request = ted::agent_inventory::Request { issue, kind, limit };
+            let request = ted::agent_inventory::Request {
+                issue,
+                kind,
+                state,
+                limit,
+            };
             println!(
                 "{}",
                 serde_json::to_string_pretty(&ted::agent_inventory::inventory(

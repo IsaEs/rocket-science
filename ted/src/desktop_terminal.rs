@@ -162,6 +162,16 @@ struct Terminal {
     output: Arc<Mutex<OutputBuffer>>,
     last_output: std::time::Instant,
     exit_code: Option<u32>,
+    /// State dir, so the live-evidence file can be closed when this exits.
+    live: Option<PathBuf>,
+}
+
+impl Terminal {
+    fn end_live_evidence(&mut self) {
+        if let (Some(state_dir), Some(pid)) = (self.live.take(), self.child.process_id()) {
+            let _ = ted::agent_live::mark_ended(&state_dir, &self.selection.session_id, pid);
+        }
+    }
 }
 
 impl Drop for Terminal {
@@ -171,6 +181,7 @@ impl Drop for Terminal {
         if self.child.try_wait().ok().flatten().is_none() && self.child.kill().is_ok() {
             let _ = self.child.wait();
         }
+        self.end_live_evidence();
     }
 }
 
@@ -243,6 +254,7 @@ impl Terminal {
             output,
             last_output: std::time::Instant::now(),
             exit_code: None,
+            live: None,
         })
     }
 
@@ -265,6 +277,7 @@ impl Terminal {
             self.exit_code = self.child.try_wait()?.map(|s| s.exit_code());
             if self.exit_code.is_some() {
                 self.last_output = std::time::Instant::now();
+                self.end_live_evidence();
             }
         }
         Ok(Output {
@@ -1096,8 +1109,32 @@ fn start_terminal(
     command.cwd(&selection.cwd);
     command.env("TERM", "xterm-256color");
     let history = safe_id(&session_id).then(|| host.history_path(&session_id));
-    let terminal =
+    let mut terminal =
         Terminal::spawn(selection.clone(), command, cols, rows, history).map_err(error)?;
+    // Verified live-state evidence for the Agent Manager. A failure never
+    // blocks the session; the row then simply stays `recorded`.
+    let live_error = terminal.child.process_id().map(|pid| {
+        let spec = ted::agent_live::Spec {
+            native_session_id: session_id.clone(),
+            provider: selection.program.clone(),
+            kind: match selection.kind {
+                SelectionKind::Jira => "workspace_session",
+                SelectionKind::Review => "review_task",
+            }
+            .into(),
+            record_id: selection.id.clone(),
+            issue: (selection.kind == SelectionKind::Jira).then(|| selection.key.clone()),
+            cwd: selection.cwd.to_string_lossy().into_owned(),
+        };
+        ted::agent_live::register(&host.state_dir, &spec, pid)
+    });
+    match live_error {
+        Some(Ok(())) => terminal.live = Some(host.state_dir.clone()),
+        Some(Err(e)) => {
+            inner.error = Some(format!("Canlı süreç kanıtı yazılamadı: {e:#}"));
+        }
+        None => {}
+    }
     inner.dormant.remove(&session_id);
     if let Some(old) = inner.tabs.insert(session_id, terminal) {
         thread::spawn(move || drop(old));

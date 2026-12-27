@@ -5415,6 +5415,20 @@ async function renderLegacyAgents() {
 const inventoryKinds = {
     workspace_session: "Jira oturumu", review_task: "PR inceleme görevi", legacy_run: "Eski çalıştırıcı kaydı", workflow_context: "Workflow bağlamı",
 };
+const liveStates = { live: "Canlı (doğrulandı)", recorded: "Yalnız kayıt", unknown: "Bilinmiyor" };
+const liveReasons = {
+    process_verified: "İşletim sistemi süreci ve başlangıç zamanını TED kaydıyla doğruladı",
+    live_shared_worktree: "Doğrulandı · aynı worktree’de birden fazla canlı oturum var",
+    no_process_evidence: "Bu kayıt için süreç kanıtı yok",
+    ended_by_ted: "TED süreci bitirdi",
+    process_not_found: "Kayıtlı süreç artık çalışmıyor",
+    pid_reused: "PID başka bir süreç tarafından kullanılıyor · eski kayıt canlı sayılmaz",
+    evidence_mismatch: "Kanıt bu kayıtla (sağlayıcı/iş/worktree/UUID) eşleşmiyor",
+    evidence_unreadable: "Kanıt dosyası okunamadı veya geçersiz",
+    ambiguous_native_uuid: "Aynı UUID birden fazla kayıtta · canlı sayılmaz",
+    process_claimed_twice: "Aynı süreç iki oturuma bağlanmış · canlı sayılmaz",
+    probe_unavailable: "İşletim sistemi süreci doğrulayamadı",
+};
 const inventoryStatus = {
     record_closed: "Kayıt kapalı", record_open: "Kayıt açık", record_conflict: "Çelişkili açılış kaydı", prepared: "Ayrılmış / hazırlanmış",
     launch_recorded: "Başlatma kaydedilmiş", review_task_record: "İnceleme kaydı",
@@ -5427,10 +5441,13 @@ function inventoryCard(row) {
     const provider = row.recorded_provider === "claude" ? "Claude" : row.recorded_provider === "copilot" ? "Copilot" : "Bilinmiyor";
     const role = row.role === "analysis" ? "Analiz" : row.role === "development" ? "Development" : row.role === "reviewer" ? "Reviewer" : "Tanımlı değil";
     const identity = row.identity === "ambiguous_native_uuid" ? "Aynı UUID birden fazla gözlemlenen kayıtta" : row.native_session_id ? "Kayıtlı native UUID" : row.identity === "not_bound" ? "Oturum bağlı değil" : row.identity === "opaque_or_unsupported" ? "Eski / desteklenmeyen kimlik" : row.identity === "unverified_binding" ? "Bağlama doğrulanamadı" : "Native kimlik bilinmiyor";
-    const head = h("summary", {}, inventoryKinds[row.kind] + " · " + (row.issue ?? (row.review ? row.review.repo + " PR #" + row.review.number : row.workflow ?? row.id)) + " · ", pill(inventoryStatus[row.record_status] ?? row.record_status, "indeterminate"));
+    const head = h("summary", {}, inventoryKinds[row.kind] + " · " + (row.issue ?? (row.review ? row.review.repo + " PR #" + row.review.number : row.workflow ?? row.id)) + " · ", pill(liveStates[row.liveness.state] ?? row.liveness.state, row.liveness.state === "live" ? "done" : row.liveness.state === "unknown" ? "warn" : ""), pill(inventoryStatus[row.record_status] ?? row.record_status, "indeterminate"));
     const items = [];
     const field = (label, value) => { if (value)
         items.push(h("div", { class: "sub" }, h("strong", { textContent: label + ": " }), h("span", { textContent: value }))); };
+    field("Canlı durum kanıtı", liveReasons[row.liveness.reason] ?? row.liveness.reason);
+    if (row.liveness.evidence)
+        field("Süreç / son gözlem", "PID " + row.liveness.evidence.pid + " · " + (row.liveness.observed_at ? new Date(row.liveness.observed_at).toLocaleString("tr-TR") : "gözlenmedi"));
     field("Kayıt kimliği", row.id);
     field("Kayıtlı sağlayıcı / rol", provider + " / " + role);
     field("Oturum kimliği", identity + (row.native_session_id ? " · " + row.native_session_id : ""));
@@ -5464,15 +5481,16 @@ async function renderAgents() {
     const target = view;
     const body = h("div", { class: "agents" });
     const filter = h("input", { type: "search", placeholder: "Tam Jira anahtarı (örn. DEMO-1)", ariaLabel: "Jira iş filtresi" });
+    const live = h("select", { ariaLabel: "Canlı durum" }, h("option", { value: "", textContent: "Tüm durumlar" }), ...Object.entries(liveStates).map(([value, textContent]) => h("option", { value, textContent })));
     const kind = h("select", { ariaLabel: "Kayıt kaynağı" }, h("option", { value: "", textContent: "Tüm kayıt kaynakları" }), ...Object.entries(inventoryKinds).map(([value, textContent]) => h("option", { value, textContent })));
     const refresh = h("button", { type: "button", textContent: "Yenile / filtrele" });
     const old = h("button", { type: "button", textContent: "Eski çalışma geçmişi" });
     old.addEventListener("click", () => void renderLegacyAgents());
-    const info = h("p", { class: "muted small", textContent: "TED’de kaydedilmiş oturum ve iş kanıtları. Canlı süreç durumu bilinmiyor; kaynak kullanımı ölçülmüyor ve UUID tekilliği küresel doğrulanmıyor. Bu ekran yalnız okur. Oturum açma/devam etme mevcut Jira veya PR terminal akışındadır." });
+    const info = h("p", { class: "muted small", textContent: "TED’de kaydedilmiş oturum ve iş kanıtları. “Canlı” yalnız TED’in başlattığı native oturumun işletim sisteminde şu an doğrulanmış süreci demektir (PID + süreç başlangıç zamanı); eski PID/UUID veya başka işe ait kanıt canlı sayılmaz. Kaynak kullanımı ölçülmüyor ve UUID tekilliği küresel doğrulanmıyor. Bu ekran yalnız okur. Oturum açma/devam etme mevcut Jira veya PR terminal akışındadır." });
     const filterNote = h("p", { class: "muted small" });
     const warning = h("div", { role: "status" });
     const list = h("div", { class: "list" });
-    body.append(h("div", { class: "bar" }, h("strong", { textContent: "Agent Manager" }), h("span", { class: "grow" }), old), info, h("div", { class: "bar" }, filter, kind, refresh), filterNote, warning, list);
+    body.append(h("div", { class: "bar" }, h("strong", { textContent: "Agent Manager" }), h("span", { class: "grow" }), old), info, h("div", { class: "bar" }, filter, kind, live, refresh), filterNote, warning, list);
     target.replaceChildren(body);
     let generation = 0;
     const load = async () => {
@@ -5482,6 +5500,8 @@ async function renderAgents() {
             q.set("issue", filter.value.trim().toUpperCase());
         if (kind.value)
             q.set("kind", kind.value);
+        if (live.value)
+            q.set("state", live.value);
         filterNote.textContent = q.has("issue") ? "Tam Jira filtresi yalnız kayıtlı Jira bağı olan oturum/çalıştırıcı kayıtlarını kapsar; inceleme ve workflow bağları tahmin edilmez." : "";
         warning.replaceChildren();
         list.replaceChildren(h("p", { class: "muted", textContent: "Kayıtlar okunuyor…" }));
@@ -5502,6 +5522,7 @@ async function renderAgents() {
     filter.addEventListener("keydown", event => { if (event.key === "Enter")
         void load(); });
     kind.addEventListener("change", () => void load());
+    live.addEventListener("change", () => void load());
     await load();
 }
 const PHASES = {

@@ -3957,6 +3957,7 @@ dependencies = [
  "tree-sitter",
  "tree-sitter-java",
  "tree-sitter-typescript",
+ "windows-sys 0.61.2",
  "zip",
 ]
 

@@ -148,11 +148,22 @@ UUID'si yalnız geçerli kayıtlı kimlikten, rol yalnız mevcut analiz/developm
 veya review metadata'sından gelir; repo/branch/dizin kayıtlı bağlamdır, worktree
 doğrulaması veya canlı süreç kanıtı değildir. Checkpoint, sonraki adım, paket,
 Jira alt görev, analiz revizyon onayı ve yerel review sonucu (yayın onayı
-değil) mevcut olduğunda gösterilir. Canlı process, kaynak kullanımı, küresel UUID tekilliği ve
+değil) mevcut olduğunda gösterilir. Canlı durum yalnız TED'in kendi başlattığı native oturumlar için
+doğrulanır (aşağıda); kaynak kullanımı, küresel UUID tekilliği ve
 tanımlanmamış roller bilinmiyor. Workflow kaydı tek başına bir ajan değildir.
 
 Aynı salt okunur sözleşme `ted agent inventory --config ted.toml --issue DEMO-1`
-ve MCP `ted_agent_inventory({issue?,kind?,limit?})` ile kullanılabilir.
+ve MCP `ted_agent_inventory({issue?,kind?,state?,limit?})` ile kullanılabilir.
+`state`: live, recorded, unknown. **Canlı durum kanıtı:** masaüstü terminali
+bir Claude/Copilot süreci başlatınca `<state_dir>/agent-live/<uuid>.json`
+dosyasına sağlayıcı, kayıt, iş, worktree, PID ve işletim sisteminin verdiği süreç
+oluşturma jetonunu yazar. Okuma sırasında işletim sistemi yeniden sorulur;
+yalnız PID **ve** jeton ile sağlayıcı/kayıt/iş/worktree/UUID eşleşirse `live`.
+Süreç çıkmış, TED kapatmış, PID başka sürece geçmiş veya kanıt yoksa
+`recorded`; kanıt okunamıyor, eşleşmiyor, UUID birden fazla kayıtta ya da
+aynı süreç iki oturuma bağlıysa `unknown`. Aynı worktree'de birden fazla canlı
+oturum `live_shared_worktree` ile işaretlenir. Süreç başlatma/durdurma, bellek,
+comutan satırı veya çıktı okuma yoktur.
 `kind`: workspace_session, review_task, legacy_run, workflow_context;
 limit varsayılan 100, en fazla 300. Filtre yalnız kaydın gerçek Jira bağını
 kullanır; PR/workflow için Jira anahtarı tahmin edilmez. Her kaynak bağımsız
