@@ -1013,7 +1013,112 @@ fn project_cli_mcp_history_uses_exact_live_ref_and_never_mutates_worktree() {
     assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
     let actual: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(structural, actual);
+    let mut line_diff_body = args.clone();
+    line_diff_body["action"] = json!("history_diff");
+    for _ in 0..2 {
+        // Both first and repeat request use fresh exact Git path evidence.
+        // Their output matches a fresh CLI process and persistent MCP.
+        let response = rt.block_on(http(
+            port,
+            token,
+            &origin,
+            "/api/project",
+            Some(line_diff_body.clone()),
+        ));
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+        let actual: Value =
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(diff, actual);
+    }
+    assert_eq!(
+        diff,
+        parse(call(22, "ted_project_history_diff", args.clone()))
+    );
     drop(_daemon);
+
+    // The ids passed to a file-open are immutable, but the configured
+    // live tag is mutable. Re-resolve it on every repeat request.
+    git(&repo, &["tag", "-f", "live", head_sha]);
+    assert_eq!(
+        call(24, "ted_project_history_diff", args.clone())["isError"],
+        true
+    );
+    git(&repo, &["tag", "-f", "live", base_sha]);
+    assert_eq!(
+        diff,
+        parse(call(25, "ted_project_history_diff", args.clone()))
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Deterministically retarget the local fixture live tag during the
+        // actual authorized line patch read. The patch was computed from
+        // immutable SHA values, but final state must not be reported fresh
+        // after the configured live revision has changed.
+        let wrapper = tmp.path().join("git-move-live-on-patch");
+        std::fs::create_dir_all(&wrapper).unwrap();
+        let bin = wrapper.join("git");
+        std::fs::write(
+            &bin,
+            r#"#!/bin/sh
+diff=no
+patch=no
+last=
+for a in "$@"; do
+  [ "$a" = diff ] && diff=yes
+  [ "$a" = --no-color ] && patch=yes
+  last="$a"
+done
+if [ "$diff" = yes ] && [ "$patch" = yes ] && [ "$last" = file.txt ]; then
+  PATH="$TED_TEST_ORIGINAL_PATH" git -C "$TED_TEST_REPO" tag -f live "$TED_TEST_HEAD" >/dev/null || exit 1
+fi
+PATH="$TED_TEST_ORIGINAL_PATH" exec git "$@"
+"#,
+        ).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let orig = std::env::var("PATH").unwrap();
+        let response = Command::new(env!("CARGO_BIN_EXE_ted"))
+            .args(["project", "--config"])
+            .arg(&cfg)
+            .arg("--cwd")
+            .arg(tmp.path())
+            .args([
+                "--key",
+                "DEMO-12",
+                "history-diff",
+                "--tree",
+                id,
+                "--baseline",
+                "service",
+                "--base-sha",
+                base_sha,
+                "--head-sha",
+                head_sha,
+                "--path",
+                "file.txt",
+            ])
+            .env("LIVE_VERSIONS_FILE", &live)
+            .env("PATH", format!("{}:{orig}", wrapper.display()))
+            .env("TED_TEST_ORIGINAL_PATH", orig)
+            .env("TED_TEST_REPO", &repo)
+            .env("TED_TEST_HEAD", head_sha)
+            .output()
+            .unwrap();
+        assert!(!response.status.success(), "patch response must be stale");
+        assert!(
+            String::from_utf8_lossy(&response.stderr)
+                .contains("Canlı ref veya branch HEAD değişti")
+        );
+        let tag = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["rev-parse", "refs/tags/live"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&tag.stdout).trim(), head_sha);
+        git(&repo, &["tag", "-f", "live", base_sha]);
+    }
 
     // An actual branch HEAD change, not just a caller's fabricated SHA, must
     // invalidate both structural entrypoints. Dirty source remains untouched.
@@ -1030,6 +1135,12 @@ fn project_cli_mcp_history_uses_exact_live_ref_and_never_mutates_worktree() {
         dirty_java
     );
 
+    // The persistent MCP process served the exact old pair earlier.
+    // Moving the actual branch invalidates every repeat request.
+    assert_eq!(
+        call(23, "ted_project_history_diff", args.clone())["isError"],
+        true
+    );
     let mut invalid = args.clone();
     invalid["baseline"] = json!("service-other");
     assert_eq!(
