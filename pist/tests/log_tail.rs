@@ -247,3 +247,45 @@ fn alphabetic(mut n: usize) -> String {
     }
     text
 }
+
+#[test]
+fn grouping_limit_diagnostics_identify_safe_run_and_offending_line() {
+    let mut long_line = b"2026-01-01T00:00:00Z INFO app : ok\n".to_vec();
+    long_line.extend_from_slice(b"password=fixture-private ");
+    long_line.extend(vec![b'x'; 1024 * 1024]);
+    let mut long_event =
+        b"banner\n2026-01-01T00:00:00Z ERROR app : password=fixture-private\n".to_vec();
+    long_event.extend(b"continuation\n".repeat(32768));
+    let mut big_event = b"2026-01-01T00:00:00Z ERROR app : password=fixture-private\n".to_vec();
+    let mut continuation = vec![b'x'; 900_000];
+    continuation.push(b'\n');
+    for _ in 0..5 {
+        big_event.extend_from_slice(&continuation);
+    }
+    for (data, expected) in [
+        (long_line, "Log satırı 1 MiB sınırını aştı; eksik rapor döndürülmedi (satır 2)"),
+        (long_event, "Log olayı 32768 satır sınırını aştı; eksik rapor döndürülmedi (satır 32770; olay başlangıcı 2)"),
+        (big_event, "Log olayı 4 MiB içerik sınırını aştı; eksik rapor döndürülmedi (satır 6; olay başlangıcı 1)"),
+    ] {
+        let f = Fixture::new();
+        f.log("shop", "002-private.log", &data);
+        let cli = f.cli_tool("errors", &["--json"]);
+        assert!(!cli.status.success());
+        assert!(cli.stdout.is_empty());
+        let show = f.cli_tool("show", &["not-found"]);
+        assert!(!show.status.success());
+        assert!(show.stdout.is_empty());
+        let messages = [
+            String::from_utf8_lossy(&cli.stderr).into_owned(),
+            String::from_utf8_lossy(&show.stderr).into_owned(),
+            f.mcp_tool("errors", json!({})).unwrap_err(),
+            f.mcp_tool("show", json!({"id":"not-found"})).unwrap_err(),
+        ];
+        for message in messages {
+            assert!(message.contains(expected), "{message:?}");
+            assert!(message.contains("[servis \"shop\", kayıt \"002-private.log\"]"), "{message:?}");
+            assert!(!message.contains("fixture-private"));
+            assert!(!message.contains(&*f.0.to_string_lossy()));
+        }
+    }
+}
