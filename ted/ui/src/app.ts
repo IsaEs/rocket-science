@@ -3871,6 +3871,8 @@ type DeployPhase = "up_to_date" | "pending" | "building" | "deploying" | "failed
 type DeployCommit = { id: string; author: string; time: number; message: string };
 type DeployOutcome = { at: number; target: string; ok: boolean; auto: boolean; message: string };
 type DeployItem = {
+  stale?: boolean;
+  checked_at?: number | null;
   env: string;
   key: string;
   service: string;
@@ -3905,18 +3907,22 @@ type DeployView = {
   settle_seconds: number;
   environments: { name: string; label: string; auto: boolean }[];
   state: { checked_at: number | null; items: DeployItem[]; errors: string[] };
+  checked?: { checked_at: number | null; items: DeployItem[]; errors: string[] };
 };
+const checkDeployTask = (i: Pick<DeployItem, "env" | "key">) => api<DeployView>(
+  `/deploy/${encodeURIComponent(i.env)}/${encodeURIComponent(i.key)}/check`, { method: "POST" });
 
 const PHASES: Record<DeployPhase, [string, string, number]> = {
   failed: ["Başarısız", "failed", 0],
-  error: ["Hata", "failed", 1],
+  error: ["Doğrulama hatası", "indeterminate", 1],
   pending: ["Deploy bekliyor", "indeterminate", 2],
   deploying: ["Deploy ediliyor", "indeterminate", 3],
   building: ["Build sürüyor", "indeterminate", 4],
   unknown: ["Doğrulanamadı", "", 5],
   up_to_date: ["Güncel", "done", 6],
 };
-function deployDisplayPhase(i: Pick<DeployItem, "phase" | "linked_build">): [string, string, number] {
+function deployDisplayPhase(i: Pick<DeployItem, "phase" | "linked_build" | "stale">): [string, string, number] {
+  if (i.stale) return ["Eski · doğrulanamadı", "indeterminate", 1];
   const b = i.linked_build;
   if (i.phase === "building" && b && !b.error && b.building === false && b.result) {
     return ["Jira / Jenkins uyuşmazlığı", "indeterminate", PHASES.building[2]];
@@ -3930,13 +3936,34 @@ async function drawIssueDeploy(box:HTMLElement, getDev:()=>Promise<DevReport|nul
   const refresh=h("button",{type:"button",textContent:"Durumu oku"});refresh.addEventListener("click",retry);
   const go=h("button",{type:"button",textContent:"Deploy ekranını aç"});go.addEventListener("click",()=>show("deploy"));
   try{
-    const [report,data]=await Promise.all([getDev(),api<DeployView>("/deploy")]);
+    const [report,initial]=await Promise.all([getDev(),api<DeployView>("/deploy")]);
+    let data=initial;
+    let checking:string|null=null;
+    let message="";
     const branch=(value:string)=>value.replace(/^refs\/heads\//,"");
-    const matched=report?data.state.items.filter(i=>i.repo&&i.branch&&report.prs.some(p=>(i.repo===p.project+"/"+p.repo)&&branch(i.branch!)===branch(p.to))):[];
-    box.replaceChildren(h("div",{class:"bar"},refresh,go),
-      h("p",{class:"muted small",textContent:"Yalnız PR hedefiyle birebir eşleşen izlenen repo/branch gösterilir. Bu, işin commit'inin deploy edildiğinin kanıtı değildir."}),
-      h("p",{class:"muted small",textContent:data.state.checked_at===null?"Son doğrulama yok.":"Son önbellek: "+new Date(data.state.checked_at*1000).toLocaleString("tr-TR")}),
-      ...(matched.length?[h("table",{},h("thead",{},h("tr",{},...["Ortam","Servis / repo","Hedef branch","Durum"].map(textContent=>h("th",{textContent})))),h("tbody",{},...matched.map(i=>h("tr",{},h("td",{textContent:i.env}),h("td",{textContent:i.service+" · "+i.repo}),h("td",{class:"mono",textContent:i.branch||"—"}),h("td",{},pill(deployDisplayPhase(i)[0],deployDisplayPhase(i)[1]))))))]:[h("p",{class:"muted",textContent:!report?"PR kanıtı okunamadı.":!data.enabled?"Deploy izleme kapalı.":"Bu işe ait doğrulanmış PR hedefiyle eşleşen ortam kaydı yok."})]));
+    const paint=()=>{
+      if(!box.isConnected)return;
+      const matched=report?data.state.items.filter(i=>i.repo&&i.branch&&report.prs.some(p=>(i.repo===p.project+"/"+p.repo)&&branch(i.branch!)===branch(p.to))):[];
+      const rows=matched.map(i=>{
+        const id=i.env+"/"+i.key;
+        const check=h("button",{type:"button",disabled:checking!==null||!data.enabled,textContent:checking===id?"Kontrol ediliyor…":"Görevi kontrol et"});
+        check.addEventListener("click",async()=>{
+          if(checking!==null)return;
+          checking=id;message="";paint();
+          try{data=await checkDeployTask(i);message=data.checked?.errors.join("\n")??"";}
+          catch(error){message=error instanceof Error?error.message:String(error);}
+          finally{checking=null;paint();}
+        });
+        return h("tr",{},h("td",{textContent:i.env}),h("td",{textContent:i.service+" · "+i.repo+" · "+i.key}),h("td",{class:"mono",textContent:i.branch||"—"}),h("td",{},pill(deployDisplayPhase(i)[0],deployDisplayPhase(i)[1]),i.checked_at?h("div",{class:"muted small",textContent:new Date(i.checked_at*1000).toLocaleString("tr-TR")}):null,i.error?h("div",{class:"error small",textContent:i.error}):null),h("td",{},check));
+      });
+      refresh.disabled=checking!==null;
+      box.replaceChildren(h("div",{class:"bar"},refresh,go),
+        h("p",{class:"muted small",textContent:"Yalnız PR hedefiyle birebir eşleşen izlenen repo/branch gösterilir. Bu, işin commit'inin deploy edildiğinin kanıtı değildir."}),
+        h("p",{class:"muted small",textContent:data.state.checked_at===null?"Toplu doğrulama yok.":"Son toplu doğrulama: "+new Date(data.state.checked_at*1000).toLocaleString("tr-TR")}),
+        ...(message?[h("p",{class:"error",textContent:message})]:[]),
+        ...(matched.length?[h("table",{},h("thead",{},h("tr",{},...["Ortam","Servis / repo","Hedef branch","Durum","Kontrol"].map(textContent=>h("th",{textContent})))),h("tbody",{},...rows))]:[h("p",{class:"muted",textContent:!report?"PR kanıtı okunamadı.":!data.enabled?"Deploy izleme kapalı.":"Bu işe ait doğrulanmış PR hedefiyle eşleşen ortam kaydı yok."})]));
+    };
+    paint();
   }catch(error){showError(box,error);box.append(h("div",{class:"bar"},refresh,go));}
 }
 
@@ -3956,6 +3983,10 @@ async function renderDeploy(): Promise<void> {
     body,
   );
   let data: DeployView | null = null;
+  let checkingId: string | null = null;
+  let fullBusy = false;
+  let deploying = false;
+  const busy = () => fullBusy || checkingId !== null || deploying;
   const short = (c: string | null) => (c ? c.slice(0, 8) : "-");
   const secAgo = (t: number | null) => (t ? ago(t * 1000) : "");
 
@@ -3964,7 +3995,8 @@ async function renderDeploy(): Promise<void> {
     auto.checked = data.auto;
     const frequency = data.interval_seconds === 3600 ? "saatte bir" : `${Math.round(data.interval_seconds / 60)} dk'da bir`;
     const window = data.poll_window_start && data.poll_window_end ? ` · ${data.poll_window_start}–${data.poll_window_end}` : "";
-    info.textContent = (data.state.checked_at ? `son kontrol ${secAgo(data.state.checked_at)} önce` : "henüz kontrol edilmedi") + " · " + frequency + window;
+    refresh.disabled = busy();
+    info.textContent = deploying ? "deploy başlatılıyor…" : fullBusy ? "kontrol ediliyor…" : (data.state.checked_at ? `son toplu kontrol ${secAgo(data.state.checked_at)} önce` : "henüz toplu kontrol edilmedi") + " · " + frequency + window;
     if (!data.enabled) {
       body.replaceChildren(emptyState("Deploy takibi kapalı", "Merge edilen PR'ların hangi ortama gittiğini izlemek için ted.toml içinde [deploy] enabled = true yapın. Örnek: ted.example.toml.", openSettingsButton()));
       return;
@@ -3985,7 +4017,7 @@ async function renderDeploy(): Promise<void> {
     const [label, kind] = deployDisplayPhase(i);
     const open = deployOpen.has(id);
     const lines: (Node | string)[] = [];
-    lines.push(h("div", { class: "sub" }, `${i.key} · ${i.status}${i.repo ? ` · ${i.repo}` : ""}${i.branch ? ` · ⎇ ${i.branch}` : ""}`));
+    lines.push(h("div", { class: "sub" }, `${i.key} · ${i.status}${i.repo ? ` · ${i.repo}` : ""}${i.branch ? ` · ⎇ ${i.branch}` : ""}${i.checked_at ? ` · görev kontrolü ${secAgo(i.checked_at)} önce` : ""}`));
     if (i.head) lines.push(h("div", { class: "sub" }, `${i.verification_required ? "Doğrulanan commit" : "deploy"}: ${short(i.deployed)} → branch: ${short(i.head)}${i.pending_count ? ` · ${i.pending_count}${i.pending_more ? "+" : ""} commit bekliyor` : ""}`));
     if (i.deploy_tag) lines.push(h("div", { class: "sub" }, "Jenkins → Git tag: ", h("code", { textContent: i.deploy_tag })));
     if (i.verification_required && i.verification_error) lines.push(h("div", { class: "sub warn", textContent: `Doğrulanamadı: ${i.verification_error}. Otomatik deploy kapalı.` }));
@@ -3993,7 +4025,7 @@ async function renderDeploy(): Promise<void> {
       h(
         "div",
         { class: "sub" },
-        `Deployed version: ${i.version ?? "—"} · Jira build: ${i.build_status ?? "—"} `,
+        `${i.stale ? "Önceki (doğrulanmamış) " : ""}Deployed version: ${i.version ?? "—"} · Jira build: ${i.build_status ?? "—"} `,
         i.build_url && safeHref(i.build_url) ? h("a", { href: safeHref(i.build_url) ?? "", target: "_blank", rel: "noopener noreferrer", textContent: "build" }) : null,
       ),
     );
@@ -4004,7 +4036,7 @@ async function renderDeploy(): Promise<void> {
       if (!b.error && b.building === false && b.result) lines.push(h("div", { class: "sub warn", textContent: "Jira hâlâ build sürüyor diyor. Link önceki build'e ait olabilir; yeni deploy Jira güncellenene kadar engelli." }));
     }
     if (i.error) lines.push(h("div", { class: "sub error", textContent: i.error }));
-    if (i.attempt) lines.push(h("div", { class: "sub warn", textContent: `${i.attempt.auto ? "Otomatik deploy" : "Deploy"} ${secAgo(i.attempt.at)} önce başlatıldı (${short(i.attempt.target)}); Jira bekleniyor` }));
+    if (i.attempt) lines.push(h("div", { class: "sub warn", textContent: `${i.attempt.auto ? "Otomatik deploy" : "Deploy"} ${secAgo(i.attempt.at)} önce başlatıldı (${short(i.attempt.target)}); toplu kontrol sonucu bekleniyor` }));
     if (i.last) lines.push(h("div", { class: `sub ${i.last.ok || i.phase === "up_to_date" ? "" : "error"}`, textContent: `${i.phase === "up_to_date" && !i.last.ok ? "Önceki deneme" : "Son deploy"}${i.last.auto ? " (otomatik)" : ""} ${secAgo(i.last.at)} önce · ${short(i.last.target)} · ${i.last.message}` }));
     if (open && i.pending.length) {
       lines.push(
@@ -4016,6 +4048,24 @@ async function renderDeploy(): Promise<void> {
       );
     }
     const actions: HTMLElement[] = [];
+    const check = h("button", { type: "button", class: "ghost", disabled: busy(), textContent: checkingId === id ? "Kontrol ediliyor…" : "Görevi kontrol et" });
+    check.addEventListener("click", async () => {
+      if (busy()) return;
+      checkingId = id;
+      draw();
+      let failure: unknown = null;
+      try {
+        data = await checkDeployTask(i);
+        if (data.checked?.errors.length) failure = new Error(data.checked.errors.join("\n"));
+      } catch (error) {
+        failure = error;
+      } finally {
+        checkingId = null;
+        draw();
+        if (failure) alertError(failure);
+      }
+    });
+    actions.push(check);
     if (i.pending.length) {
       const b = h("button", { type: "button", class: "ghost", textContent: open ? "Commitleri gizle" : "Commitler" });
       b.addEventListener("click", () => {
@@ -4027,8 +4077,8 @@ async function renderDeploy(): Promise<void> {
     }
     if (i.head && !i.attempt && i.phase !== "building" && !i.error) {
       const needs = i.phase === "pending" || i.phase === "failed" || i.phase === "unknown";
-      const b = h("button", { type: "button", class: needs ? "" : "ghost", textContent: i.pending_count ? `Deploy (${i.pending_count})` : needs ? "Deploy" : "Yeniden deploy" });
-      b.addEventListener("click", () => void deployNow(i, b));
+      const b = h("button", { type: "button", class: needs ? "" : "ghost", disabled: busy(), textContent: i.pending_count ? `Deploy (${i.pending_count})` : needs ? "Deploy" : "Yeniden deploy" });
+      b.addEventListener("click", () => void deployNow(i));
       actions.push(b);
     }
     return h(
@@ -4041,16 +4091,20 @@ async function renderDeploy(): Promise<void> {
     );
   };
 
-  const deployNow = async (i: DeployItem, button: HTMLButtonElement) => {
+  const deployNow = async (i: DeployItem) => {
+    if (busy()) return;
     const list = i.pending.slice(0, 8).map((c) => `• ${c.message}`).join("\n");
     if (!confirm(`${i.service} · ${i.env} deploy edilsin mi?\n\nJira ${i.key} üzerinden deploy geçişi tetiklenecek.${i.verification_required && (!i.deployed || i.verification_error) ? "\nUyarı: Mevcut deploy doğrulanamadı; bu elle tetiklenen bir deploy olacak." : ""}\n${i.branch ?? ""} @ ${short(i.head)}${list ? `\n\n${list}` : ""}`)) return;
-    button.disabled = true;
+    deploying = true;
+    draw();
+    let failure: unknown = null;
     try {
       data = await api<DeployView>(`/deploy/${encodeURIComponent(i.env)}/${encodeURIComponent(i.key)}`, { method: "POST" });
+    } catch (error) { failure = error; }
+    finally {
+      deploying = false;
       draw();
-    } catch (error) {
-      button.disabled = false;
-      alertError(error);
+      if (failure) alertError(failure);
     }
   };
   const alertError = (error: unknown) => {
@@ -4075,16 +4129,17 @@ async function renderDeploy(): Promise<void> {
     draw();
   });
   refresh.addEventListener("click", async () => {
-    refresh.disabled = true;
-    info.textContent = "kontrol ediliyor…";
-    try {
-      data = await api<DeployView>("/deploy/refresh", { method: "POST" });
+    if (!data || busy()) return;
+    fullBusy = true;
+    draw();
+    let failure: unknown = null;
+    try { data = await api<DeployView>("/deploy/refresh", { method: "POST" }); }
+    catch (error) { failure = error; }
+    finally {
+      fullBusy = false;
       draw();
-    } catch (error) {
-      draw();
-      alertError(error);
+      if (failure) alertError(failure);
     }
-    refresh.disabled = false;
   });
   try {
     data = await api<DeployView>("/deploy");

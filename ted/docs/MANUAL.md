@@ -165,7 +165,12 @@ Geniş geçmiş listesi istenmez. DİKKAT: [deploy] etkin ve jenkins_tag modunda
 deploy izleyicisi ayrı çalışır; Jenkins ekranının auto_poll=false olması
 deploy'un yeni build kanıtı okumalarını kapatmaz.
 CLI/MCP durum okumaları izlenen kapsamı anlık kontrol eder, daemon durumunu
-kaydetmez, bildirim ve deploy başlatmaz. MCP: ted_deploy_status,
+kaydetmez, bildirim ve deploy başlatmaz. Servisler → Deploy veya ilgili işin
+Deploy tablosunda Görevi kontrol et yalnız seçilen ortam/Jira deploy görevini doğrular;
+toplu kontrol zamanını değiştirmez. Görev kontrolünün toplam süresi 30 saniye,
+daemon sıra bekleme süresi 2 saniye ile sınırlıdır. Doğrulama hatası deploy
+başarısızlığı değildir; etkin denemeleri toplu kontrol sonuçlandırır. CLI: ted deploy check ORTAM JIRA-KEY --json.
+MCP: ted_deploy_check(env,key), ted_deploy_status,
 ted_jenkins_status ve ted_jenkins_log(job,build,lines?). Log yalnız ayarlı
 job veya doğrulanmış doğrudan etkin çocuk, pozitif build numarası ve
 1–2000 satır için geçerli. Job metadata'sındaki tam fullName ve konsol
