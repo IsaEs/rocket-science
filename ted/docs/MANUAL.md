@@ -185,6 +185,7 @@ Yerel:
   ted worktree-diff --repo ./app
   ted project --config ted.toml --key EXAMPLE-12 list
   ted project --config ted.toml --key EXAMPLE-12 read --tree <tree-id> --path src/App.java
+  ted project --config ted.toml --key EXAMPLE-12 search-text --tree <tree-id> --query OrderService --limit 20
   ted project --config ted.toml --key EXAMPLE-12 baselines --tree <tree-id>
   ted project --config ted.toml --key EXAMPLE-12 history --tree <tree-id> --baseline <live-key>
   ted project --config ted.toml --key EXAMPLE-12 save --tree <tree-id> --path src/App.java --expected-revision <revision> --content-file approved.txt --approve

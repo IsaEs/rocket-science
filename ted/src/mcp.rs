@@ -481,6 +481,16 @@ fn project_tools() -> Vec<Value> {
           "inputSchema":{"type":"object","properties":props,"required":fields,"additionalProperties":false},
           "annotations":{"readOnlyHint":read_only,"destructiveHint":!read_only,"openWorldHint":true}}));
     }
+    // Separate entry: `limit` is optional, unlike the all-required table above.
+    tools.push(json!({"name":"ted_project_search_text",
+      "description":"Read-only, case-sensitive literal text search (one line, at most 256 bytes) in the allowlisted Java/Rust/TypeScript files of an exact verified worktree. Dirty, untracked and ignored state follow Git; no index, no regex, no symbol claims. Each hit carries path, line and the revision `read` also returns; secret-looking values are masked. Check partial, stale and skipped.",
+      "inputSchema":{"type":"object","properties":{
+          "key":{"type":"string"},
+          "tree":{"type":"string"},
+          "query":{"type":"string","minLength":1,"maxLength":256},
+          "limit":{"type":"integer","minimum":1,"maximum":200}},
+        "required":["key","tree","query"],"additionalProperties":false},
+      "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":true}}));
     tools
 }
 async fn call_project(
@@ -973,7 +983,7 @@ mod tests {
     }
     #[test]
     fn tools_are_typed_and_not_overridable() {
-        assert_eq!(tools().len(), 85);
+        assert_eq!(tools().len(), 86);
         assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());
         assert!(
             decode_workspace(

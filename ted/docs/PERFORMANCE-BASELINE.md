@@ -138,3 +138,27 @@ modeli (kurumsal erişim varsaymadan), kontrollü VDI staging. Kesin network,
 TLS, proxy, Windows endpoint security/AV maliyetini bu Mac fixture ölçümü
 temsil etmez. Canlı sistem testleri ayrı ve salt okunur, yetkilendirilmiş
 ortamda yapılmalıdır.
+
+## `project search-text` (report-only)
+
+Salt okunur literal arama indekssizdir; her çağrıda doğrulanmış worktree'deki
+Java/Rust/TS dosyalarını okur. Sentetik 500 / 2000 / 20000 dosya (≈2 KiB, 20.000 dosyada ≈36 MiB; 48 MiB üstü derlemler tasarım gereği `bytes` ile kesilir)
+ölçümü:
+
+```powershell
+cargo test --release --manifest-path ted/Cargo.toml --test project_search_perf -- --ignored --nocapture
+# TED_SEARCH_PERF_OUT=sonuc.json ile JSON da yazılır
+```
+
+Hedefler (kapı değil, ölçümle revize edilir): 20.000 dosyada p95 <= 800 ms,
+ek RAM <= 100 MiB. Hedef yalnız **tamamlanmış** taramalar (`complete` bölümü)
+için geçerlidir; sonuç limitine ulaşıp erken duran (`limit_reached`) ve süre/bayt
+sınırında kesilen (`cut_short`) çalıştırmalar ayrı raporlanır, çünkü kısmi bir
+cevabın hızlı olması hızlı arama sayılmaz. "miss" senaryosu en kötü durumdur.
+Ayrıntı ve sınırlar: `docs/SEARCH-TEXT.md`.
+
+İlk Linux ölçümü (bulut, sıcak cache, dev makine değil): 20.000 dosya / 54 MiB
+"miss" tamamlanmış taramada p95 ≈ 190 ms, ek RSS < 3 MiB (bu ölçüm tek-adım
+doğrulama öncesidir; yeni sayılar CI artefaktındadır). Windows sayıları CI'daki
+**Performance baseline** workflow'unun `search-text.json` artefaktındadır;
+Defender'lı gerçek makinede ayrıca ölçülmelidir.
