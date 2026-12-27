@@ -1317,10 +1317,6 @@ fn handoff_cli(config: &Path, sub: &str, args: &[&str]) -> Result<Value, String>
 
 #[test]
 fn typed_handoff_cli_uses_the_same_gates_as_the_other_entry_points() {
-#[test]
-fn opaque_provider_ids_are_legacy_sources_not_unknown_evidence() {
-    // Copilot ids are opaque, not UUIDs: no TED evidence can exist for them, which is
-    // the explicit legacy `no_evidence` case, never `contested`/unknown.
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let repo = tree(root, "repo");
@@ -1365,6 +1361,20 @@ fn opaque_provider_ids_are_legacy_sources_not_unknown_evidence() {
     // Drift after approval stops the launch information, as on every other entry point.
     std::fs::write(repo.join("late.txt"), "changed").unwrap();
     assert!(handoff_cli(&cfg, "resume-info", &["--issue", "DEMO-1", "--id", &id]).is_err());
+}
+
+#[test]
+fn opaque_provider_ids_are_legacy_sources_not_unknown_evidence() {
+    // Copilot ids are opaque, not UUIDs: no TED evidence can exist for them, which is
+    // the explicit legacy `no_evidence` case, never `contested`/unknown.
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = tree(root, "repo");
+    git_init(&repo);
+    let state = root.join("state");
+    save(
+        &state,
+        "DEMO-1",
         vec![session(
             "s1",
             "GitHub Copilot",
