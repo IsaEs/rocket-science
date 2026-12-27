@@ -36,6 +36,8 @@ on:
       - "ted/src/daemon.rs"
       - "ted/src/radar_bridge.rs"
       - "ted/tests/project_search_perf.rs"
+      - "ted/tests/project_history_perf.rs"
+      - "ted/src/project_workspace/history.rs"
       - "ted/src/project_workspace/search.rs"
       - "ted/src/project_workspace/symbols.rs"
 
@@ -100,6 +102,13 @@ jobs:
         run: |
           cargo test --release --locked --manifest-path ted/Cargo.toml --test project_search_perf report_search_symbols_timings -- --ignored --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Complete Git path search pilot (report-only, distinct from TED snippets)
+        shell: pwsh
+        env:
+          TED_GIT_PILOT_OUT: ${{ github.workspace }}/perf-results/git-path-pilot.json
+        run: |
+          cargo test --release --locked --manifest-path ted/Cargo.toml --test project_search_perf report_git_search_pilot -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Select exact native reference (PR base or explicit dispatch SHA)
         id: reference
         shell: pwsh
@@ -127,6 +136,17 @@ jobs:
           npm run build --prefix .native-perf-reference/ted/ui
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --locked --manifest-path .native-perf-reference/ted/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Exact live-history and selected-file diff (report-only, same-run)
+        shell: pwsh
+        env:
+          REFERENCE_SHA: ${{ steps.reference.outputs.sha }}
+          TED_HISTORY_PERF_OUT: ${{ github.workspace }}/perf-results/history-diff.json
+        run: |
+          if ($env:REFERENCE_SHA) {
+            $env:TED_HISTORY_BASELINE_EXE = (Resolve-Path (Join-Path $env:RUNNER_TEMP 'native-perf-reference-target/release/ted.exe')).Path
+          }
+          cargo test --release --locked --manifest-path ted/Cargo.toml --test project_history_perf live_diff_perf_report_only -- --ignored --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Native WebView2 startup, process tree and soak (ABBA, report only)
         shell: pwsh
