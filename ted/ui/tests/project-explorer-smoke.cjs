@@ -302,6 +302,8 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   assert.equal(await page.getByText("Tam",{exact:true}).count(),0);
   assert.equal(await page.getByText("1 sonuç",{exact:true}).count(),1);
   // Symbol search: same tab, separate mode, own API action; never shows source text.
+  // Switching mode re-runs a carried-over query at once; clear it first so only the typed invalid name is under test (was a timing race).
+  await page.getByLabel("Proje kodunda ara").fill("");
   await page.getByRole("button",{name:"Sembol",exact:true}).click();
   const sbox=page.getByLabel("Projede sembol ara");
   await sbox.fill("two words");
