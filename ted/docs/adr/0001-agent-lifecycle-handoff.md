@@ -36,6 +36,8 @@ Sahiplik, TED'in **yönettiği** işlemler için bir *lease* kaydıdır; canlıl
 - İkinci oturumun "salt okunur rol"ü TED tarafından zorlanamadığı sürece **vaat edilmez**; paralel çalışma için ayrı worktree önerilir.
 - TED harici süreci durdurmaz; durdurma izni bu ADR'de yoktur.
 
+> **Karar değişikliği (Ted, 2026-12-27, E2a):** doğrulanmış canlı kaynakta ve aynı worktree'de başka yönetilen talep varken (`contested`) devir reddedilir; ancak **kanıtsız eski kaynak** (`no_evidence`, ör. TED dışında başlamış Copilot kaydı) uyarıyla aynı dizine devredilebilir. Bu, aşağıdaki "kanıtsız ⇒ ayrı worktree" kuralının bilinçli gevşetilmesidir; ekran harici yazıcının dışlanamadığını yazmalı, `released_evidence` iddiası yapılmaz. Unknown/çelişkili kanıt ve doğrulanamayan kanıt dizini `contested` sayılır ve reddedilir.
+
 ### 2.2 Devir: atomik, onay-bağlı sözleşme
 
 Hedef oluşturulması/başlatılması kaynağı `ended` yapmaz. Sıra:
