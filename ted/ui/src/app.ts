@@ -677,6 +677,56 @@ type AnalysisSession = {stage:"analysis"|"development";launched:boolean;source_r
 type AgentSession = { id: string; agent: string; external_id: string; url: string; package: string; started_at: string; ended_at: string | null; note: string; cwd?:string; repo?:string; branch?:string; checkpoint?:string; next_action?:string; last_seen_at?:string; run_id?:string; handoff?:CopilotHandoff; analysis_session?:AnalysisSession; cli_prepared?:boolean };
 type ResumeInfo = {session_id:string;cwd:string|null;program:string;args:string[];can_launch:boolean;new_session?:boolean;initial_prompt?:string};
 function workspaceRequest<T=unknown>(data:Record<string,unknown>):Promise<T>{return api<T>("/workspace",{method:"POST",body:JSON.stringify(data)});}
+
+type MemorySnapshot = {
+  schema_version: number,key:string,partial:boolean,
+  work:{state:string,data:null|{record_sha256:string,package_records:number,session_records:number,invalid_records:number,omitted_packages:number,omitted_sessions:number,analysis:null|{revision:number,current_approval:boolean,approval_revision:number|null,reviewed_at:string|null,open_questions:boolean},
+    packages:{id:string,status:string,subtask:string|null,pr_link_recorded:boolean}[],
+    sessions:{id:string,provider_recorded:string|null,stage:string|null,package:string|null,record_status:string,checkpoint_recorded:boolean,next_action_recorded:boolean}[]}},
+  history:{state:string,data:null|{older_bytes_omitted:boolean,incomplete_last_line:boolean,invalid_rows:number,unknown_kinds:number,omitted_rows:number,events:{at:string,kind:string,byte_offset:number}[]}},
+};
+function projectMemoryCard(key:string):HTMLElement {
+  const section=h("section",{class:"project-memory",ariaLabel:"Proje belleği"});
+  const button=h("button",{type:"button",class:"ghost",textContent:"Yerel kanıt özetini oku"});
+  const result=h("div",{class:"project-memory-result"});
+  const status=h("p",{class:"muted small",role:"status",textContent:"Yalnız bu işin kayıtları; canlı süreç, Git/PR onayı veya yetki kanıtı değil. Not ve oturum içerikleri dahil edilmez."});
+  const states:Record<string,string>={recorded:"Kayıt okundu",missing:"Kayıt yok",unavailable:"Okunamadı",oversized:"Boyut sınırı",changed:"Okurken değişti; yeniden oku",invalid:"Geçersiz kayıt"};
+  const kinds:Record<string,string>={note:"Not",plan:"Plan",package:"Paket",session:"Oturum",checkpoint:"Kontrol noktası",analysis:"Analiz",unknown:"Bilinmeyen"};
+  button.addEventListener("click",async()=>{
+    button.disabled=true;
+    result.replaceChildren();
+    status.textContent="Yerel kayıt özeti okunuyor…";
+    try{
+      const r=await workspaceRequest<MemorySnapshot>({action:"project_memory",key,limit:12});
+      if(!section.isConnected)return;
+      if(r.schema_version!==1||r.key!==key)throw new Error("Beklenmeyen kayıt özeti");
+      const w=r.work.data,hist=r.history.data;
+      status.textContent="Kayıt kanıtı · canlı süreç, Git veya PR doğrulaması değil"+(r.partial?" · Kısmi kayıt / sınır aşıldı":"");
+      const stateText=(state:string)=>Object.prototype.hasOwnProperty.call(states,state)?states[state]:"Bilinmiyor";
+      const kindText=(kind:string)=>Object.prototype.hasOwnProperty.call(kinds,kind)?kinds[kind]:"Bilinmeyen";
+      const recordedLabels:Record<string,string>={todo:"Yapılacak",doing:"Sürüyor (kayıt)",done:"Tamamlandı (kayıt)",blocked:"Engelli (kayıt)",open_recorded:"Açık kayıt",prepared_recorded:"Hazır kayıt",ended_recorded:"Kapanış kaydı",unknown:"Bilinmiyor"};
+      const recordedLabel=(value:string)=>Object.prototype.hasOwnProperty.call(recordedLabels,value)?recordedLabels[value]:"Bilinmiyor";
+      const bindings=w?h("details",{},
+        h("summary",{textContent:"Paket / oturum kayıt kanıtı"}),
+        ...(w.packages??[]).map(p=>h("div",{class:"project-memory-event"},h("strong",{textContent:p.id}),pill(recordedLabel(p.status)),p.subtask?h("span",{textContent:p.subtask}):null,p.pr_link_recorded?h("span",{class:"muted small",textContent:"PR bağlantısı kayıtlı"}):null)),
+        ...(w.sessions??[]).map(s=>h("div",{class:"project-memory-event"},h("strong",{textContent:s.id}),h("span",{textContent:s.provider_recorded||"Sağlayıcı bilinmiyor"}),s.stage?h("span",{textContent:s.stage==="analysis"?"Analiz":s.stage==="development"?"Development":"Bilinmiyor"}):null,pill(recordedLabel(s.record_status)),s.package?h("span",{textContent:s.package}):null,s.checkpoint_recorded?h("span",{class:"muted small",textContent:"Kontrol noktası kayıtlı"}):null,s.next_action_recorded?h("span",{class:"muted small",textContent:"Sıradaki adım kayıtlı"}):null)),
+        w.omitted_packages+w.omitted_sessions>0?h("p",{class:"muted small",textContent:"Sınır nedeniyle gösterilmeyen paket/oturum: "+(w.omitted_packages+w.omitted_sessions)}):null):null;
+      result.append(h("div",{class:"day-signal"},
+        h("strong",{textContent:"İş kaydı · "+stateText(r.work.state)}),
+        w?h("p",{class:"small",textContent:w.package_records+" paket · "+w.session_records+" oturum kaydı · "+w.invalid_records+" geçersiz alan/satır"}):null,
+        w?.analysis?h("p",{class:"small",textContent:"Analiz r"+w.analysis.revision+" · "+(w.analysis.current_approval?"Güncel onay kaydı":"Güncel onay yok")+(w.analysis.approval_revision!==null?" · Onay r"+w.analysis.approval_revision:"")+(w.analysis.open_questions?" · Açık soru var":"")}):null,
+        w?h("p",{class:"muted small",textContent:"work.json SHA-256: "+w.record_sha256.slice(0,12)+"…"}):null,bindings),
+        h("div",{class:"day-signal"},
+          h("strong",{textContent:"Zaman çizelgesi · "+stateText(r.history.state)}),
+          hist?h("p",{class:"muted small",textContent:(hist.older_bytes_omitted?"Yalnız son dosya bölümü. ":"")+(hist.omitted_rows?"Son "+hist.events.length+" kayıt gösteriliyor. ":"")+(hist.invalid_rows+hist.unknown_kinds>0?"Geçersiz/bilinmeyen satır: "+(hist.invalid_rows+hist.unknown_kinds)+". ":"")+(hist.incomplete_last_line?"Son satır tamamlanmamış.":"")}):null,
+          ...(hist?.events??[]).map(e=>h("div",{class:"project-memory-event"},h("time",{class:"muted small",dateTime:e.at,textContent:e.at}),h("span",{textContent:kindText(e.kind)}),h("span",{class:"muted small",textContent:"@"+e.byte_offset})))));
+    }catch(e){if(section.isConnected)showError(status,e);}
+    finally{button.disabled=false;}
+  });
+  section.append(h("div",{class:"session-head"},h("h3",{textContent:"Proje belleği"}),button),status,result);
+  return section;
+}
+
 function openWorkspaceIssue(key:string):void {if(activeScreen==="issues"&&selectedKey===key&&root.querySelector(".issue-section-tabs"))return;requestedIssue=key;show("issues");}
 type HandoffPreview={source_id:string;source_external_id:string;cwd:string|null;suggested_context:string;existing_claude_id:string|null};
 function copilotHandoffForm(key:string,s:AgentSession,reload:()=>void):HTMLElement {
@@ -1103,7 +1153,7 @@ async function drawWork(key: string, box: HTMLElement, analysisBox: HTMLElement,
           : h("p", { class: "muted small", textContent: "Henüz kayıt yok." }),
       ),
     );
-    box.replaceChildren(advanced, msg);
+    box.replaceChildren(projectMemoryCard(key), advanced, msg);
   } catch (error) {
     showError(box,error);
     const existingAnalysis=analysisBox.querySelector(".analysis-workspace");

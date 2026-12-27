@@ -1041,6 +1041,12 @@ enum WorkCommand {
     List,
     /// Plan, packages and agent sessions of one story (JSON).
     Show { key: String },
+    /// Bounded, redacted local project-memory evidence for exactly one Jira issue (JSON).
+    Memory {
+        key: String,
+        #[arg(long, default_value_t = ted::project_memory::DEFAULT_LIMIT)]
+        limit: usize,
+    },
     /// Write the story and TASK.md for an agent to plan it; prints the folder.
     Prepare {
         key: String,
@@ -2448,6 +2454,14 @@ async fn run(command: Command) -> Result<()> {
                         .to_string()
                         .into();
                     println!("{}", serde_json::to_string_pretty(&value)?);
+                }
+                WorkCommand::Memory { key, limit } => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&ted::project_memory::snapshot(
+                            &state_dir, &key, limit
+                        )?)?
+                    );
                 }
                 WorkCommand::Note { key, text } => store.add_note(&key, &text)?,
                 WorkCommand::Timeline { key } => {
