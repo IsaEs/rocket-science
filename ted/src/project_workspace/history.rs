@@ -4,6 +4,8 @@ use super::*;
 use crate::releases::ReleasesConfig;
 use std::collections::BTreeMap;
 
+mod review;
+
 const MAX_COMMITS: usize = 100;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -689,6 +691,28 @@ pub(super) async fn execute(
             s.check(&base_sha, &head_sha)?;
             let parent = parent_for_commit(tree, &s, &commit).await?;
             structural_diff(tree, cfg, &s, parent.as_deref(), &commit, &path).await
+        }
+        Action::ReviewSummary {
+            baseline,
+            base_sha,
+            head_sha,
+            ..
+        } => {
+            let s = snapshot(tree, cfg, &baseline).await?;
+            s.check(&base_sha, &head_sha)?;
+            review::review_summary(tree, cfg, &s, Some(&s.base), &s.head, None).await
+        }
+        Action::ReviewCommitSummary {
+            baseline,
+            base_sha,
+            head_sha,
+            commit,
+            ..
+        } => {
+            let s = snapshot(tree, cfg, &baseline).await?;
+            s.check(&base_sha, &head_sha)?;
+            let parent = parent_for_commit(tree, &s, &commit).await?;
+            review::review_summary(tree, cfg, &s, parent.as_deref(), &commit, Some(&commit)).await
         }
         _ => unreachable!(),
     }

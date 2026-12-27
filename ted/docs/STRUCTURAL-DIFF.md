@@ -62,3 +62,40 @@ bir EXE gerektirmeden, aynı Tauri/Rust backend'de Tree-sitter kullanıyoruz:
 Cargo sürümleri lockfile'da sabit; C parser'lar build sırasında TED'e linklenir.
 Lisans metinleri `desktop-assets/licenses/` içinde paketlenir. Ek runtime EXE,
 Java SDK, Node veya parser sunucusu gerekmez.
+
+## PR inceleme özeti (Review Summary)
+
+Yapısal farkın tüm değişiklik listesi üzerindeki tek geçişi. Canlı → HEAD
+veya tek commit için, tek dosya yerine **tüm** commit edilmiş dosyaları
+özetler. Yalnız okur: PR yorumu, otomatik onay, gate, deploy veya Jira yazımı
+yoktur; çalışma ağacındaki kaydedilmemiş içerik dahil değildir.
+
+`ted project ... review-summary --tree <id> --baseline <live-key> --base-sha <full> --head-sha <full>`
+(tek commit için `review-commit-summary ... --commit <sha>`).
+MCP: `ted_project_review_summary`, `ted_project_review_commit_summary`.
+HTTP: `POST /api/project`, `action=review_summary` veya `review_commit_summary`.
+UI: Explorer → Canlı fark / Commitler → **İnceleme özeti**; dosyaya tıklamak
+normal Git diff'i açar.
+
+Sonuç (`schema: ted.review_summary.v1`): repo/branch/baseline, tam base/head
+(commit varsa from/to) SHA'ları; her dosya için git durumu, dil, `status`
+(structural_diff ile aynı + `not_analyzed`), eklenen/silinen/değişen/sırası
+değişen semboller (ad, tür, satır aralığı; kaynak gövdesi, yorum, literal veya
+sır dönmez), `hints` ve `test_candidates`.
+
+- `hints` yalnız bu kanıttan türeyen işaretlerdir: `symbols_removed`,
+  `symbols_changed`, `unclassified_syntax_changes`,
+  `no_conventional_test_changed_in_diff`. Etki, çağıran veya davranış iddiası
+  değildir.
+- `test_candidates` yalnız **dosya adı kuralı**dır (Java: `FooTest/FooTests/FooIT`
+  aynı klasör veya `src/main/java`→`src/test/java` yansıması; TS: `foo.test|spec.ts(x)`
+  yanında veya `__tests__/`). Kanıt: `changed_in_diff` (aynı farkta var) veya
+  `exists_at_head` (HEAD ağacında normal dosya). Test kapsamı veya testin gerçekten
+  bu sembolü çalıştırdığı iddiası yoktur; aday yoksa "test yok" demek de değildir.
+- Sınırlar: 60 çözümlenen dosya, 200 listelenen dosya, dosya başına 50 ve toplam
+  400 sembol, 120 HEAD arama, 20 sn. Aşılırsa `status: partial` ve
+  `partial_reasons` (ör. `file_limit`, `time_limit`, `symbol_limit`,
+  `incomplete_files`); parse hatası, desteklenmeyen dil ve `parser_busy` dosya
+  satırında açıkça görünür. Branch HEAD, canlı ref veya worktree değişirse tüm
+  özet hata verir (bayat kanıt döndürülmez).
+- Normal Git diff, hash ve onay/approval mekanizmaları değişmez.

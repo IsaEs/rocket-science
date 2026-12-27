@@ -16,6 +16,8 @@
     {"id":"project.commit_diff","http_action":"commit_diff","cli":"commit-diff","mcp":"ted_project_commit_diff","effect":"read","confirmation":null},
     {"id":"project.structural_diff","http_action":"structural_diff","cli":"structural-diff","mcp":"ted_project_structural_diff","effect":"read","confirmation":null},
     {"id":"project.structural_commit_diff","http_action":"structural_commit_diff","cli":"structural-commit-diff","mcp":"ted_project_structural_commit_diff","effect":"read","confirmation":null},
+    {"id":"project.review_summary","http_action":"review_summary","cli":"review-summary","mcp":"ted_project_review_summary","effect":"read","confirmation":null},
+    {"id":"project.review_commit_summary","http_action":"review_commit_summary","cli":"review-commit-summary","mcp":"ted_project_review_commit_summary","effect":"read","confirmation":null},
     {"id":"project.save","http_action":"save","cli":"save","mcp":"ted_project_save","effect":"local_write","confirmation":{"http":"confirmed","cli":"--approve","mcp":"confirmed","revision":"expected_revision"}},
     {"id":"project.open_editor","http_action":"open_editor","cli":null,"mcp":null,"effect":"native_presentation","exception":"Launch fixed OS editor window; file read/edit and worktree data have typed operations."}
   ]

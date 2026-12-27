@@ -1738,7 +1738,9 @@ class ProjectExplorer {
         selector.addEventListener("change", () => void this.loadHistory(selector.value));
         const reload = h("button", { type: "button", textContent: "⟳", ariaLabel: "Canlı farkı yenile", disabled: this.historyBusy });
         reload.addEventListener("click", () => { this.resetHistory(); void this.loadBaselines(); });
-        container.append(h("div", { class: "project-history-select" }, selector, reload));
+        const reviewButton = h("button", { type: "button", textContent: "İnceleme özeti", ariaLabel: "PR inceleme özetini aç", disabled: this.historyBusy || !this.history });
+        reviewButton.addEventListener("click", () => void this.openReviewSummary(this.commitDetail?.commit));
+        container.append(h("div", { class: "project-history-select" }, selector, reload, reviewButton));
         if (this.historyBusy)
             container.append(h("p", { class: "muted pad", textContent: "Yerel Git kanıtı okunuyor…" }));
         if (this.historyError)
@@ -1801,6 +1803,46 @@ class ProjectExplorer {
         catch (e) {
             if (this.valid(gen) && epoch === this.editorEpoch)
                 this.message(String(e), true);
+        }
+    }
+    async openReviewSummary(commit) {
+        const tree = this.selected, history = this.history;
+        if (!tree || !history)
+            return;
+        const gen = this.generation, epoch = ++this.editorEpoch;
+        const header = h("div", { class: "bar project-editor-header" }, h("b", { textContent: "İnceleme özeti" }), pill(commit ? "Commit " + commit.slice(0, 8) : "Canlı → HEAD"), h("span", { class: "grow" }));
+        const content = h("div", { class: "project-structural", ariaLabel: "İnceleme özeti" }, h("p", { class: "muted", textContent: "Değişmez Git kayıtları okunuyor…" }));
+        this.editorPane.replaceChildren(header, content);
+        this.message("");
+        try {
+            const result = await this.request({ action: commit ? "review_commit_summary" : "review_summary", tree: tree.id, ...this.historyArgs(history), ...(commit ? { commit } : {}) }, tree.profile);
+            if (!this.valid(gen) || epoch !== this.editorEpoch || this.history !== history || this.selected?.id !== tree.id)
+                return;
+            if (result.schema !== "ted.review_summary.v1" || result.tree !== tree.id || result.base_sha !== history.base_sha || result.head_sha !== history.head_sha || result.to_sha !== (commit ?? history.head_sha) || !result.uncommitted_excluded)
+                throw new Error("İnceleme özetinin Git kanıtı değişti; yenileyin.");
+            const reasons = { file_limit: "dosya sınırı", time_limit: "süre sınırı", symbol_limit: "sembol sınırı", incomplete_files: "bazı dosyalar çözümlenemedi", lookup_limit: "test arama sınırı", file_list_limit: "liste sınırı" };
+            const names = { added: "Eklendi", removed: "Silindi", changed: "Değişti", reordered: "Sırası değişti" };
+            const hintNames = { symbols_removed: "Silinen sembol var", symbols_changed: "İmza/gövde değişti", unclassified_syntax_changes: "Sembol dışı değişiklik", no_conventional_test_changed_in_diff: "Adına uyan test bu farkta değişmedi" };
+            const t = result.totals, sy = t.symbols;
+            const notes = [
+                h("p", { class: "muted small", textContent: "Yalnız commit edilmiş Git kayıtları · yalnız sözdizimi sembolleri. Test adayları dosya adı eşleşmesidir; kapsama veya etki kanıtı değildir. Ayrıntı için normal Git diff." }),
+                h("p", { class: "mono small", textContent: t.files + " dosya · " + t.analyzed_files + " çözümlendi · +" + sy.added + " −" + sy.removed + " ~" + sy.changed + " ↕" + sy.reordered + " · farkta değişen test dosyası: " + t.tests_changed_in_diff }),
+                ...(result.status === "partial" ? [h("p", { class: "warn", textContent: "Kısmi sonuç: " + result.partial_reasons.map(r => reasons[r] ?? r).join(", ") })] : [])
+            ];
+            const rows = result.files.map(f => {
+                const open = h("button", { type: "button", class: "project-file", title: f.path, ariaLabel: "Git farkını aç: " + f.path }, h("span", { class: "project-filename", textContent: f.path }), h("span", { class: "project-change", textContent: f.git_status + (f.is_test ? " · test" : "") + (f.status !== "compared" ? " · " + f.status + (f.reason ? " (" + f.reason + ")" : "") : "") }));
+                open.addEventListener("click", () => void this.openHistoryDiff(f.path, commit));
+                const symbols = f.symbols.map(sym => { const at = sym.after ?? sym.before; return h("div", { class: "project-structural-row" }, pill(names[sym.change] ?? sym.change), h("b", { class: "mono", textContent: at ? at.name : "?" }), h("span", { class: "muted small", textContent: at ? at.kind + " · L" + at.line + (at.end_line !== at.line ? "–" + at.end_line : "") : "" })); });
+                const tests = f.test_candidates.map(c => h("div", { class: "muted small mono", textContent: "test adayı (ad eşleşmesi): " + c.path + " · " + (c.evidence === "changed_in_diff" ? "farkta " + (c.git_status ?? "") : "HEAD'de var") }));
+                const hints = f.hints.length ? [h("div", { class: "warn small", textContent: f.hints.map(x => hintNames[x] ?? x).join(" · ") })] : [];
+                return h("div", {}, open, ...hints, ...symbols, ...(f.symbols_truncated ? [h("div", { class: "muted small", textContent: "+" + f.symbols_truncated + " sembol daha (sınır)" })] : []), ...tests);
+            });
+            content.replaceChildren(...notes, ...rows, ...(t.files > t.listed_files ? [h("p", { class: "muted small", textContent: "İlk " + t.listed_files + " dosya listelendi." })] : []));
+        }
+        catch (e) {
+            if (this.valid(gen) && epoch === this.editorEpoch) {
+                content.replaceChildren(h("p", { class: "error", textContent: String(e) }), h("p", { class: "muted", textContent: "Normal Git diff kullanılabilir." }));
+            }
         }
     }
     async openStructuralDiff(tree, history, diff, label, commit) {
