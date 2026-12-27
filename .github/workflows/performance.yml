@@ -2,16 +2,37 @@
 name: Performance baseline
 on:
   workflow_dispatch:
+    inputs:
+      reference_sha:
+        description: "Optional exact reference commit SHA (empty = same binary repeatability)"
+        required: false
+        type: string
+      extended_native_soak:
+        description: "Also report a 60-second idle + 30-minute native soak"
+        type: boolean
+        default: false
   # New workflow files cannot be manually dispatched until they exist on the
   # default branch. Run when the benchmark itself is added/changed in a PR.
   pull_request:
     paths:
       - ".github/workflows/performance.yml"
       - ".github/scripts/performance-baseline.py"
+      - ".github/scripts/performance-native*"
+      - ".github/scripts/test_performance_native.py"
+      - ".github/scripts/smoke-windows-ted-desktop.ps1"
+      - "ted/tests/fixtures/fake-radar.rs"
+      - "ted/tests/fixtures/fake-claude.rs"
       - ".github/scripts/performance_cache.py"
       - ".github/scripts/test_performance_cache.py"
       - "ted/ui/tests/performance-baseline.cjs"
       - "ted/ui/tests/package.json"
+      - "ted/ui/src/app.ts"
+      - "ted/ui/src/output-panel.ts"
+      - "ted/ui/style.css"
+      - "ted/desktop-assets/**"
+      - "ted/src/desktop*.rs"
+      - "ted/src/daemon.rs"
+      - "ted/src/radar_bridge.rs"
       - "ted/tests/project_search_perf.rs"
       - "ted/src/project_workspace/search.rs"
       - "ted/src/project_workspace/symbols.rs"
@@ -26,9 +47,11 @@ permissions:
 jobs:
   windows-baseline:
     runs-on: windows-latest
-    timeout-minutes: 35
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -47,8 +70,8 @@ jobs:
       - run: git diff --exit-code ted/ui/dist ted/desktop-assets/vendor
       - run: npm ci --prefix ted/ui/tests
       - run: npm exec --prefix ted/ui/tests -- playwright install chromium
-      - name: Verify hot-cache fixture invariants
-        run: python -m unittest discover -s .github/scripts -p test_performance_cache.py
+      - name: Verify benchmark fixture and report invariants
+        run: python -m unittest discover -s .github/scripts -p "test_performance*.py"
       - run: cargo build --release --locked --manifest-path radar/Cargo.toml
       - run: cargo build --release --locked --manifest-path ted/Cargo.toml
       - name: Run browser and binary baselines serially (isolated runner)
@@ -73,7 +96,71 @@ jobs:
         run: |
           cargo test --release --locked --manifest-path ted/Cargo.toml --test project_search_perf report_search_symbols_timings -- --ignored --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Select exact native reference (PR base or explicit dispatch SHA)
+        id: reference
+        shell: pwsh
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || inputs.reference_sha }}
+        run: |
+          if ($env:BASE_SHA) {
+            if ($env:BASE_SHA -notmatch '^[0-9a-fA-F]{40}$') { throw 'Reference must be an exact commit SHA.' }
+            "sha=$env:BASE_SHA" >> $env:GITHUB_OUTPUT
+          }
+      - uses: actions/checkout@v4
+        if: steps.reference.outputs.sha != ''
+        with:
+          ref: ${{ steps.reference.outputs.sha }}
+          path: .native-perf-reference
+          persist-credentials: false
+      - name: Compile reference TED before same-run native comparison
+        if: steps.reference.outputs.sha != ''
+        shell: pwsh
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/native-perf-reference-target
+        run: |
+          npm ci --prefix .native-perf-reference/ted/ui
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run build --prefix .native-perf-reference/ted/ui
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked --manifest-path .native-perf-reference/ted/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Native WebView2 startup, process tree and soak (ABBA, report only)
+        shell: pwsh
+        env:
+          REFERENCE_SHA: ${{ steps.reference.outputs.sha }}
+          EXTENDED_SOAK: ${{ inputs.extended_native_soak || false }}
+        run: |
+          $candidate = (Resolve-Path ted/target/release/ted.exe).Path
+          $reference = $candidate
+          if ($env:REFERENCE_SHA) { $reference = (Resolve-Path (Join-Path $env:RUNNER_TEMP 'native-perf-reference-target/release/ted.exe')).Path }
+          $referenceCommit = if ($env:REFERENCE_SHA) { $env:REFERENCE_SHA } else { $env:GITHUB_SHA }
+          [ordered]@{
+            reference_commit=$referenceCommit
+            candidate_commit=$env:GITHUB_SHA
+            reference_sha256=(Get-FileHash -LiteralPath $reference -Algorithm SHA256).Hash.ToLowerInvariant()
+            candidate_sha256=(Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash.ToLowerInvariant()
+            os=$env:RUNNER_OS
+            architecture=$env:RUNNER_ARCH
+          } | ConvertTo-Json | Set-Content -LiteralPath perf-results/native-comparison-context.json -Encoding utf8NoBOM
+          $sequence = 0
+          foreach ($count in @(500,2000)) {
+            foreach ($label in @('A','B','B','A')) {
+              $sequence++
+              $exe = if ($label -eq 'A') { $reference } else { $candidate }
+              $out = "perf-results/native-{0:D2}-{1}.json" -f $sequence,$label
+              # New process and profile per run, no concurrent compilation.
+              & pwsh -NoProfile -File .github/scripts/smoke-windows-ted-desktop.ps1 -Exe $exe -PerformanceResult $out -IssueCount $count -IdleSeconds 10 -SoakSeconds 15
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
+          if ($env:EXTENDED_SOAK -eq 'true') {
+            & pwsh -NoProfile -File .github/scripts/smoke-windows-ted-desktop.ps1 -Exe $candidate -PerformanceResult perf-results/native-extended.json -IssueCount 2000 -IdleSeconds 60 -SoakSeconds 1800
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          python .github/scripts/performance-native-report.py --results perf-results --out perf-results/native-report.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: windows-perf-baseline
           path: perf-results/
