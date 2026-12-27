@@ -4,7 +4,8 @@
 //! test paths exist or changed). It never claims impact or coverage.
 use super::*;
 use std::collections::BTreeSet;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::{Instant, timeout, timeout_at};
 
 /// Hard bounds. Hitting one makes the whole result `partial` with a reason.
 const MAX_ANALYZED_FILES: usize = 60;
@@ -12,7 +13,12 @@ const MAX_LISTED_FILES: usize = 200;
 const MAX_SYMBOLS_PER_FILE: usize = 50;
 const MAX_SYMBOLS_TOTAL: usize = 400;
 const MAX_HEAD_LOOKUPS: usize = 120;
-const DEADLINE: Duration = Duration::from_secs(20);
+/// Analysis (parse + candidate lookups) stops at this monotonic deadline and
+/// reports `time_limit`. The final snapshot verification has its own reserve
+/// and fails closed. The caller wraps everything in `HARD_LIMIT`.
+const ANALYSIS_BUDGET: Duration = Duration::from_secs(15);
+const FINAL_BUDGET: Duration = Duration::from_secs(5);
+pub(super) const HARD_LIMIT: Duration = Duration::from_secs(30);
 
 fn stem_ext(path: &str) -> Option<(&str, &str, &str)> {
     let (dir, file) = path.rsplit_once('/').unwrap_or(("", path));
@@ -125,8 +131,9 @@ pub(super) async fn review_summary(
     head: &str,
     commit: Option<&str>,
 ) -> Result<Value> {
-    let started = Instant::now();
+    let deadline = Instant::now() + ANALYSIS_BUDGET;
     let changes = list_changes(tree, base, head).await?;
+    let mut out_of_time = false;
     let in_diff: BTreeMap<&str, &Change> = changes.iter().map(|c| (c.path.as_str(), c)).collect();
     let tests_in_diff = changes.iter().filter(|c| is_test_path(&c.path)).count();
     let mut reasons: BTreeSet<&'static str> = BTreeSet::new();
@@ -159,14 +166,27 @@ pub(super) async fn review_summary(
                 entry["status"] = json!("not_analyzed");
                 entry["reason"] = json!("file_limit");
                 reasons.insert("file_limit");
-            } else if started.elapsed() >= DEADLINE {
+            } else if out_of_time || Instant::now() >= deadline {
+                out_of_time = true;
                 entry["status"] = json!("not_analyzed");
                 entry["reason"] = json!("time_limit");
                 reasons.insert("time_limit");
             } else {
                 analyzed += 1;
-                match structural_diff(tree, cfg, s, base, head, path).await {
-                    Ok(r) => {
+                let step = timeout_at(
+                    deadline,
+                    structural_diff_with(tree, cfg, s, base, head, path, Some(&changes)),
+                )
+                .await;
+                match step {
+                    Err(_) => {
+                        out_of_time = true;
+                        analyzed -= 1;
+                        entry["status"] = json!("not_analyzed");
+                        entry["reason"] = json!("time_limit");
+                        reasons.insert("time_limit");
+                    }
+                    Ok(Ok(r)) => {
                         entry["status"] = r["status"].clone();
                         for k in [
                             "reason",
@@ -199,19 +219,9 @@ pub(super) async fn review_summary(
                         }
                         entry["symbols"] = json!(shown);
                     }
-                    Err(e) => {
-                        // A moved ref/worktree aborts the whole summary; any
-                        // other per-file failure is explicit and partial.
-                        check_structural_snapshot(
-                            tree,
-                            cfg,
-                            &s.baseline.key,
-                            &s.base,
-                            &s.head,
-                            &s.repository,
-                        )
-                        .await
-                        .with_context(|| e.to_string())?;
+                    Ok(Err(_)) => {
+                        // A moved ref/worktree is caught by the final
+                        // snapshot check, which fails the whole summary.
                         entry["status"] = json!("unknown");
                         entry["reason"] = json!("evidence_unavailable");
                     }
@@ -243,20 +253,36 @@ pub(super) async fn review_summary(
         // Test candidates: only for changed Java/TS source that still exists.
         if language.is_some() && !is_test && change.status != "D" {
             let mut found = Vec::new();
+            let mut lookup_failed = false;
             for (candidate, rule) in conventional_tests(path) {
                 if let Some(c) = in_diff.get(candidate.as_str()) {
-                    found.push(json!({"path": candidate, "basis": "name_convention", "rule": rule, "evidence": "changed_in_diff", "git_status": status_name(&c.status)}));
-                } else if lookups < MAX_HEAD_LOOKUPS {
-                    lookups += 1;
-                    if matches!(
-                        exact_regular_or_absent(tree, head, &candidate).await,
-                        Ok(Some(_))
-                    ) {
-                        found.push(json!({"path": candidate, "basis": "name_convention", "rule": rule, "evidence": "exists_at_head"}));
-                    }
-                } else {
+                    found.push(json!({"path": candidate, "basis": "name_convention", "rule": rule, "evidence": "changed_in_diff", "git_status": status_name(&c.status), "from_sha": base, "to_sha": head}));
+                } else if lookups >= MAX_HEAD_LOOKUPS {
                     reasons.insert("lookup_limit");
+                } else if out_of_time || Instant::now() >= deadline {
+                    out_of_time = true;
+                    lookup_failed = true;
+                    reasons.insert("time_limit");
+                } else {
+                    lookups += 1;
+                    // An error or timeout is NOT absence: report it.
+                    match timeout_at(deadline, exact_regular_or_absent(tree, head, &candidate)).await {
+                        Ok(Ok(Some(_))) => found.push(json!({"path": candidate, "basis": "name_convention", "rule": rule, "evidence": "exists_at_to_revision", "revision": head})),
+                        Ok(Ok(None)) => {}
+                        Ok(Err(_)) => {
+                            lookup_failed = true;
+                            reasons.insert("lookup_failed");
+                        }
+                        Err(_) => {
+                            out_of_time = true;
+                            lookup_failed = true;
+                            reasons.insert("time_limit");
+                        }
+                    }
                 }
+            }
+            if lookup_failed {
+                entry["test_lookup"] = json!("incomplete");
             }
             let touched = found
                 .iter()
@@ -273,7 +299,14 @@ pub(super) async fn review_summary(
             reasons.insert("file_list_limit");
         }
     }
-    check_structural_snapshot(tree, cfg, &s.baseline.key, &s.base, &s.head, &s.repository).await?;
+    // Fail closed: if the evidence cannot be re-verified in its reserved
+    // time, no summary is returned at all.
+    timeout(
+        FINAL_BUDGET,
+        check_structural_snapshot(tree, cfg, &s.baseline.key, &s.base, &s.head, &s.repository),
+    )
+    .await
+    .context("Son kanıt doğrulaması süre sınırını aştı; özet verilmedi")??;
     let partial = !reasons.is_empty();
     Ok(json!({
         "schema": "ted.review_summary.v1",
@@ -303,7 +336,8 @@ pub(super) async fn review_summary(
             "max_symbols_per_file": MAX_SYMBOLS_PER_FILE,
             "max_symbols_total": MAX_SYMBOLS_TOTAL,
             "max_head_lookups": MAX_HEAD_LOOKUPS,
-            "deadline_seconds": DEADLINE.as_secs(),
+            "analysis_budget_seconds": ANALYSIS_BUDGET.as_secs(),
+            "hard_limit_seconds": HARD_LIMIT.as_secs(),
         },
         "notes": ["syntax_symbols_only", "test_candidates_are_name_conventions_not_coverage", "no_impact_or_call_graph_claim", "use_normal_diff_for_details"],
         "files": files,

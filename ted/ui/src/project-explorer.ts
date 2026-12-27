@@ -11,8 +11,8 @@ type StructuralChange={kind:"added"|"removed"|"changed"|"reordered";before:Struc
 type StructuralResult={tree:string;path:string;base_sha:string;head_sha:string;from_sha:string|null;to_sha:string;uncommitted_excluded:boolean;source_presence:{before:boolean;after:boolean};language:string|null;status:string;reason?:string;side?:string;line?:number|null;changes:StructuralChange[];ambiguous_symbols?:number;unsupported_symbol_shape?:boolean;unclassified_syntax_changes?:boolean};
 
 type ReviewSymbol={change:"added"|"removed"|"changed"|"reordered";before:{name:string;kind:string;line:number;end_line:number}|null;after:{name:string;kind:string;line:number;end_line:number}|null};
-type ReviewCandidate={path:string;basis:string;rule:string;evidence:"changed_in_diff"|"exists_at_head";git_status?:string};
-type ReviewFile={path:string;git_status:string;language:string|null;is_test:boolean;status:string;reason?:string;symbols:ReviewSymbol[];symbols_truncated?:number;hints:string[];test_candidates:ReviewCandidate[]};
+type ReviewCandidate={path:string;basis:string;rule:string;evidence:"changed_in_diff"|"exists_at_to_revision";git_status?:string;revision?:string;from_sha?:string|null;to_sha?:string};
+type ReviewFile={path:string;git_status:string;language:string|null;is_test:boolean;status:string;reason?:string;symbols:ReviewSymbol[];symbols_truncated?:number;hints:string[];test_candidates:ReviewCandidate[];test_lookup?:"incomplete"};
 type ReviewSummary={schema:string;status:"complete"|"partial";partial_reasons:string[];tree:string;base_sha:string;head_sha:string;to_sha:string;commit:string|null;uncommitted_excluded:boolean;totals:{files:number;listed_files:number;analyzed_files:number;tests_changed_in_diff:number;symbols:Record<string,number>};files:ReviewFile[]};
 type LiveBaseline={key:string;reference:string};
 type HistoryCommit={sha:string;author:string;date:string;subject:string};
@@ -78,6 +78,7 @@ class ProjectExplorer {
   private syncEditorState:(()=>void)|null=null;
   private generation=0;
   private editorEpoch=0;
+  private reviewShown=false;
   private key="";
   private selected:ProjectTree|null=null;
   private inspection:ProjectInspect|null=null;
@@ -449,6 +450,12 @@ class ProjectExplorer {
     this.historyEpoch++;this.baselines=null;this.history=null;this.commitDetail=null;this.historyBusy=false;this.historyError="";
   }
   private activateHistory(mode:"live"|"commits"):void{
+    if(this.mode!==mode){
+      // A summary belongs to one history context; never leave it (or its
+      // in-flight request) visible under the other one.
+      this.editorEpoch++;
+      if(this.reviewShown){this.reviewShown=false;this.editorPane.replaceChildren();this.message("");}
+    }
     this.mode=mode;this.drawTree();
     if(this.baselines===null&&!this.historyBusy)void this.loadBaselines();
   }
@@ -503,7 +510,7 @@ class ProjectExplorer {
     const reload=h("button",{type:"button",textContent:"⟳",ariaLabel:"Canlı farkı yenile",disabled:this.historyBusy});
     reload.addEventListener("click",()=>{this.resetHistory();void this.loadBaselines();});
     const reviewButton=h("button",{type:"button",textContent:"İnceleme özeti",ariaLabel:"PR inceleme özetini aç",disabled:this.historyBusy||!this.history});
-    reviewButton.addEventListener("click",()=>void this.openReviewSummary(this.commitDetail?.commit));
+    reviewButton.addEventListener("click",()=>void this.openReviewSummary(this.mode==="commits"?this.commitDetail?.commit:undefined));
     container.append(h("div",{class:"project-history-select"},selector,reload,reviewButton));
     if(this.historyBusy)container.append(h("p",{class:"muted pad",textContent:"Yerel Git kanıtı okunuyor…"}));
     if(this.historyError)container.append(h("p",{class:"error pad",textContent:this.historyError}));
@@ -546,6 +553,7 @@ class ProjectExplorer {
   private async openHistoryDiff(path:string,commit?:string):Promise<void>{
     const tree=this.selected,history=this.history;if(!tree||!history)return;
     const gen=this.generation,epoch=++this.editorEpoch;
+    this.reviewShown=false;
     this.message("Commit farkı okunuyor…");
     try{
       const diff=await this.request<ProjectDiff>({action:commit?"commit_diff":"history_diff",tree:tree.id,...this.historyArgs(history),path,...(commit?{commit}:{})},tree.profile);
@@ -557,6 +565,7 @@ class ProjectExplorer {
   private async openReviewSummary(commit?:string):Promise<void>{
     const tree=this.selected,history=this.history;if(!tree||!history)return;
     const gen=this.generation,epoch=++this.editorEpoch;
+    this.reviewShown=true;
     const header=h("div",{class:"bar project-editor-header"},h("b",{textContent:"İnceleme özeti"}),pill(commit?"Commit "+commit.slice(0,8):"Canlı → HEAD"),h("span",{class:"grow"}));
     const content=h("div",{class:"project-structural",ariaLabel:"İnceleme özeti"},h("p",{class:"muted",textContent:"Değişmez Git kayıtları okunuyor…"}));
     this.editorPane.replaceChildren(header,content);this.message("");
@@ -564,7 +573,7 @@ class ProjectExplorer {
       const result=await this.request<ReviewSummary>({action:commit?"review_commit_summary":"review_summary",tree:tree.id,...this.historyArgs(history),...(commit?{commit}:{})},tree.profile);
       if(!this.valid(gen)||epoch!==this.editorEpoch||this.history!==history||this.selected?.id!==tree.id)return;
       if(result.schema!=="ted.review_summary.v1"||result.tree!==tree.id||result.base_sha!==history.base_sha||result.head_sha!==history.head_sha||result.to_sha!==(commit??history.head_sha)||!result.uncommitted_excluded)throw new Error("İnceleme özetinin Git kanıtı değişti; yenileyin.");
-      const reasons:Record<string,string>={file_limit:"dosya sınırı",time_limit:"süre sınırı",symbol_limit:"sembol sınırı",incomplete_files:"bazı dosyalar çözümlenemedi",lookup_limit:"test arama sınırı",file_list_limit:"liste sınırı"};
+      const reasons:Record<string,string>={file_limit:"dosya sınırı",time_limit:"süre sınırı",symbol_limit:"sembol sınırı",incomplete_files:"bazı dosyalar çözümlenemedi",lookup_limit:"test arama sınırı",lookup_failed:"bazı test aramaları doğrulanamadı",file_list_limit:"liste sınırı"};
       const names:Record<string,string>={added:"Eklendi",removed:"Silindi",changed:"Değişti",reordered:"Sırası değişti"};
       const hintNames:Record<string,string>={symbols_removed:"Silinen sembol var",symbols_changed:"İmza/gövde değişti",unclassified_syntax_changes:"Sembol dışı değişiklik",no_conventional_test_changed_in_diff:"Adına uyan test bu farkta değişmedi"};
       const t=result.totals,sy=t.symbols;
@@ -576,9 +585,10 @@ class ProjectExplorer {
         const open=h("button",{type:"button",class:"project-file",title:f.path,ariaLabel:"Git farkını aç: "+f.path},h("span",{class:"project-filename",textContent:f.path}),h("span",{class:"project-change",textContent:f.git_status+(f.is_test?" · test":"")+(f.status!=="compared"?" · "+f.status+(f.reason?" ("+f.reason+")":""):"")}));
         open.addEventListener("click",()=>void this.openHistoryDiff(f.path,commit));
         const symbols=f.symbols.map(sym=>{const at=sym.after??sym.before;return h("div",{class:"project-structural-row"},pill(names[sym.change]??sym.change),h("b",{class:"mono",textContent:at?at.name:"?"}),h("span",{class:"muted small",textContent:at?at.kind+" · L"+at.line+(at.end_line!==at.line?"–"+at.end_line:""):""}));});
-        const tests=f.test_candidates.map(c=>h("div",{class:"muted small mono",textContent:"test adayı (ad eşleşmesi): "+c.path+" · "+(c.evidence==="changed_in_diff"?"farkta "+(c.git_status??""):"HEAD'de var")}));
+        const tests=f.test_candidates.map(c=>h("div",{class:"muted small mono",textContent:"test adayı (ad eşleşmesi): "+c.path+" · "+(c.evidence==="changed_in_diff"?"farkta "+(c.git_status??"")+(c.to_sha?" · "+c.to_sha.slice(0,8):""):"bu revizyonda var · "+(c.revision??"").slice(0,8))}));
+        const lookup=f.test_lookup==="incomplete"?[h("div",{class:"warn small",textContent:"Test adayı araması tamamlanamadı; yokluk anlamına gelmez."})]:[];
         const hints=f.hints.length?[h("div",{class:"warn small",textContent:f.hints.map(x=>hintNames[x]??x).join(" · ")})]:[];
-        return h("div",{},open,...hints,...symbols,...(f.symbols_truncated?[h("div",{class:"muted small",textContent:"+"+f.symbols_truncated+" sembol daha (sınır)"})]:[]),...tests);
+        return h("div",{},open,...lookup,...hints,...symbols,...(f.symbols_truncated?[h("div",{class:"muted small",textContent:"+"+f.symbols_truncated+" sembol daha (sınır)"})]:[]),...tests);
       });
       content.replaceChildren(...notes,...rows,...(t.files>t.listed_files?[h("p",{class:"muted small",textContent:"İlk "+t.listed_files+" dosya listelendi."})]:[]));
     }catch(e){if(this.valid(gen)&&epoch===this.editorEpoch){content.replaceChildren(h("p",{class:"error",textContent:String(e)}),h("p",{class:"muted",textContent:"Normal Git diff kullanılabilir."}));}}

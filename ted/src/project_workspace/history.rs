@@ -511,12 +511,33 @@ async fn structural_diff(
     head: &str,
     path: &str,
 ) -> Result<Value> {
+    structural_diff_with(tree, cfg, s, base, head, path, None).await
+}
+/// `known_changes` is the already verified change list of a summary that
+/// checks the snapshot itself at its start and end; the per-file list and
+/// per-file final snapshot check are then skipped (blobs stay immutable OIDs).
+async fn structural_diff_with(
+    tree: &Verified,
+    cfg: &ReleasesConfig,
+    s: &Snapshot,
+    base: Option<&str>,
+    head: &str,
+    path: &str,
+    known_changes: Option<&[Change]>,
+) -> Result<Value> {
     ensure!(safe_path(path), "Geçersiz veya hassas dosya yolu");
     // The caller just checked the initial exact base/head/repository. Check
     // directory identity before reading, and revalidate all evidence after.
     let repository = &s.repository;
     ensure_structural_directory(tree)?;
-    let changes = list_changes(tree, base, head).await?;
+    let listed;
+    let changes = match known_changes {
+        Some(c) => c,
+        None => {
+            listed = list_changes(tree, base, head).await?;
+            &listed
+        }
+    };
     ensure!(
         changes.iter().any(|c| c.path == path),
         "Dosya doğrulanmış commit değişikliği arasında değil"
@@ -562,7 +583,9 @@ async fn structural_diff(
     } else {
         json!({"status":"unsupported","language":null,"reason":"unsupported_language","changes":[]})
     };
-    check_structural_snapshot(tree, cfg, &s.baseline.key, &s.base, &s.head, repository).await?;
+    if known_changes.is_none() {
+        check_structural_snapshot(tree, cfg, &s.baseline.key, &s.base, &s.head, repository).await?;
+    }
     let evidence = result
         .as_object_mut()
         .context("Yapısal fark sonucu geçersiz")?;
@@ -697,23 +720,27 @@ pub(super) async fn execute(
             base_sha,
             head_sha,
             ..
-        } => {
+        } => tokio::time::timeout(review::HARD_LIMIT, async {
             let s = snapshot(tree, cfg, &baseline).await?;
             s.check(&base_sha, &head_sha)?;
             review::review_summary(tree, cfg, &s, Some(&s.base), &s.head, None).await
-        }
+        })
+        .await
+        .context("İnceleme özeti süre sınırını aştı; kısmi sonuç verilmedi")?,
         Action::ReviewCommitSummary {
             baseline,
             base_sha,
             head_sha,
             commit,
             ..
-        } => {
+        } => tokio::time::timeout(review::HARD_LIMIT, async {
             let s = snapshot(tree, cfg, &baseline).await?;
             s.check(&base_sha, &head_sha)?;
             let parent = parent_for_commit(tree, &s, &commit).await?;
             review::review_summary(tree, cfg, &s, parent.as_deref(), &commit, Some(&commit)).await
-        }
+        })
+        .await
+        .context("İnceleme özeti süre sınırını aştı; kısmi sonuç verilmedi")?,
         _ => unreachable!(),
     }
 }
