@@ -134,11 +134,22 @@ async fn run(backend: &str, scenario: &str) -> (Option<Value>, usize) {
                     json!({"message":"Synthetic preflight only"})
                 } else if matches!(
                     scenario.as_str(),
-                    "marker" | "exact_marker" | "wrong_worker"
+                    "marker"
+                        | "exact_marker"
+                        | "wrong_worker"
+                        | "observe_exact"
+                        | "observe_conflict"
+                        | "observed_format"
                 ) {
-                    json!([{"issue":{"key":"DEMO-1"},"comment":if scenario=="marker"{"wrong\n\n[ted:2026-12-15:DEMO-1]"}else{"fixture\n\n[ted:2026-12-15:DEMO-1]"},"worker":if scenario=="wrong_worker"{"other"}else{"me"},"attributes":{},"tempoWorklogId":9,"started":"2026-12-15T09:00:00.000","timeSpentSeconds":3600}])
+                    json!([{"issue":{"key":"DEMO-1"},"comment":if matches!(scenario.as_str(),"marker"|"observe_conflict"){"wrong\n\n[ted:2026-12-15:DEMO-1]"}else{"fixture\n\n[ted:2026-12-15:DEMO-1]"},"worker":if scenario=="wrong_worker"{"other"}else{"me"},"attributes":{},"tempoWorklogId":9,"started":if scenario=="observed_format"{"2026-12-15 09:00:00.0"}else{"2026-12-15T09:00:00.000"},"timeSpentSeconds":3600}])
                 } else if scenario == "missing_comment" {
                     json!([{"worker":"me","issue":{"key":"DEMO-1"},"started":"2026-12-15T09:00:00.000"}])
+                } else if scenario == "null_comment" {
+                    json!([{"worker":"me","issue":{"key":"DEMO-1"},"started":"2026-12-15T09:00:00.000","comment":null}])
+                } else if scenario == "empty_comment" {
+                    json!([{"worker":"me","issue":{"key":"DEMO-1"},"started":"2026-12-15 09:00:00.000","comment":""}])
+                } else if scenario == "mixed_marker_null" {
+                    json!([{"worker":"me","issue":{"key":"DEMO-1"},"started":"2026-12-15T09:00:00","comment":"wrong\n\n[ted:2026-12-15:DEMO-1]"},{"worker":"me","issue":{"key":"DEMO-1"},"started":"2026-12-15T09:00:00","comment":null}])
                 } else if scenario == "bad_comment" {
                     json!([{"worker":"me","issue":{"key":"DEMO-1"},"started":"2026-12-15T09:00:00.000","comment":42}])
                 } else {
@@ -204,6 +215,24 @@ async fn run(backend: &str, scenario: &str) -> (Option<Value>, usize) {
                         json!([{"tempoWorklogId":17,"timeSpentSeconds":999}])
                     }
                     "wrong_seconds" => json!({"id":"17","timeSpentSeconds":999}),
+                    "equiv_started" if path.ends_with("/worklogs") => {
+                        json!([{"tempoWorklogId":17,"started":"2026-12-15 09:00:00.0"}])
+                    }
+                    "equiv_started" => json!({"id":"17","started":"2026-12-15T12:00:00+03:00"}),
+                    "equiv_compact" if path.ends_with("/worklogs") => {
+                        json!([{"tempoWorklogId":17,"started":"2026-12-15T09:00:00.000000"}])
+                    }
+                    "equiv_compact" => json!({"id":"17","started":"2026-12-15T04:00:00.0000-0500"}),
+                    "bad_zone" if path.ends_with("/worklogs") => {
+                        json!([{"tempoWorklogId":17,"started":"2026-12-15T09:00:00Z"}])
+                    }
+                    "bad_zone" => json!({"id":"17","started":"2026-12-15T09:00:00"}),
+                    "bad_fraction" if path.ends_with("/worklogs") => {
+                        json!([{"tempoWorklogId":17,"started":"2026-12-15T09:00:00.0000000001"}])
+                    }
+                    "bad_fraction" => {
+                        json!({"id":"17","started":"2026-12-15T09:00:00.0000000001Z"})
+                    }
                     "wrong_started" if path.ends_with("/worklogs") => {
                         json!([{"tempoWorklogId":17,"started":"2026-12-15T10:00:00.000"}])
                     }
@@ -262,6 +291,9 @@ async fn run(backend: &str, scenario: &str) -> (Option<Value>, usize) {
                 ]);
             if backend == "tempo" {
                 c.args(["--idempotency-key", "[ted:2026-12-15:DEMO-1]"]);
+                if cmd_scenario.starts_with("observe_") {
+                    c.arg("--exact-observe-only");
+                }
                 match cmd_scenario.as_str() {
                     "attrs" | "catalog_duplicate" | "retry_catalog" => {
                         c.args(["--attr", "_Account_=a"]);
@@ -342,6 +374,10 @@ async fn exact_actual_http_receipt_and_429_not_error_text() {
             ("contradictory", None, 1),
             ("wrong_seconds", None, 1),
             ("wrong_started", None, 1),
+            ("equiv_started", Some("confirmed"), 1),
+            ("equiv_compact", Some("confirmed"), 1),
+            ("bad_zone", None, 1),
+            ("bad_fraction", None, 1),
             ("wrong_receipt_issue", None, 1),
         ] {
             let (result, writes) = run(backend, case).await;
@@ -351,6 +387,12 @@ async fn exact_actual_http_receipt_and_429_not_error_text() {
                 outcome,
                 "{backend}/{case}"
             );
+            if case == "redirect_read" {
+                assert!(result.as_ref().unwrap()["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("refuses HTTP redirects"));
+            }
             if case == "429" {
                 assert_eq!(result.unwrap()["retry_after"], "120");
             }
@@ -361,11 +403,22 @@ async fn exact_actual_http_receipt_and_429_not_error_text() {
     assert_eq!(result.unwrap()["outcome"], "not_dispatched");
     let (_, writes) = run("tempo", "wrong_issue").await;
     assert_eq!(writes, 0);
-    for scenario in ["missing_comment", "bad_comment"] {
+    for scenario in ["missing_comment", "null_comment", "bad_comment"] {
         let (result, writes) = run("tempo", scenario).await;
         assert_eq!(writes, 0);
-        assert_eq!(result.unwrap()["outcome"], "blocked");
+        let report = result.unwrap();
+        assert_eq!(report["outcome"], "blocked");
+        assert_eq!(report["blocked_reason"], "ambiguous_search");
     }
+    let (result, writes) = run("tempo", "empty_comment").await;
+    assert_eq!(writes, 1);
+    assert_eq!(result.unwrap()["outcome"], "confirmed");
+    let (result, writes) = run("tempo", "mixed_marker_null").await;
+    assert_eq!(writes, 0);
+    assert_eq!(
+        result.unwrap()["blocked_reason"],
+        "existing_marker_conflict"
+    );
     for scenario in ["wrong_attr", "trim_attr", "duplicate_attr"] {
         let (result, writes) = run("tempo", scenario).await;
         assert_eq!(writes, 0);
@@ -414,5 +467,21 @@ async fn tempo_preflight_read_failures_prove_no_dispatch_and_same_token_retry() 
         let (result, writes) = run("tempo", scenario).await;
         assert_eq!(writes, 1, "{scenario}");
         assert_eq!(result.unwrap()["outcome"], "confirmed");
+    }
+}
+
+#[tokio::test]
+async fn conflict_recheck_never_creates_even_if_existing_marker_disappears() {
+    for scenario in ["observe_absent", "observe_conflict"] {
+        let (result, writes) = run("tempo", scenario).await;
+        assert_eq!(writes, 0);
+        let report = result.unwrap();
+        assert_eq!(report["outcome"], "blocked");
+        assert_eq!(report["blocked_reason"], "existing_marker_conflict");
+    }
+    for scenario in ["observe_exact", "observed_format"] {
+        let (result, writes) = run("tempo", scenario).await;
+        assert_eq!(writes, 0);
+        assert_eq!(result.unwrap()["outcome"], "observed");
     }
 }

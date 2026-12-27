@@ -85,6 +85,92 @@ pub(crate) fn fact(row: &Value, field: &str, expected: &Value) -> Result<()> {
     }
     Ok(())
 }
+/// Split a strict RFC3339-like timestamp into a validated naive local value
+/// and its untouched zone suffix. Never infer a time zone, never truncate a
+/// nonzero fractional second. Accept T/space and 0-9 fractional digits.
+fn split_started(value: &str) -> Option<(chrono::NaiveDateTime, &str)> {
+    if !value.is_ascii() || value.len() < 19 {
+        return None;
+    }
+    let bytes = value.as_bytes();
+    if !matches!(bytes[10], b'T' | b' ')
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    for i in [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18] {
+        if !bytes[i].is_ascii_digit() {
+            return None;
+        }
+    }
+    let mut end = 19;
+    if bytes.get(end) == Some(&b'.') {
+        end += 1;
+        let start = end;
+        while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+            end += 1;
+        }
+        if end == start || end - start > 9 {
+            return None;
+        }
+    }
+    let local = format!("{}T{}", &value[..10], &value[11..end]);
+    let naive = chrono::NaiveDateTime::parse_from_str(&local, "%Y-%m-%dT%H:%M:%S%.f").ok()?;
+    Some((naive, &value[end..]))
+}
+pub(crate) fn tempo_started_value(value: &str) -> Option<chrono::NaiveDateTime> {
+    let (naive, zone) = split_started(value)?;
+    zone.is_empty().then_some(naive)
+}
+fn jira_started_value(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let (naive, zone) = split_started(value)?;
+    let offset = if zone == "Z" {
+        chrono::FixedOffset::east_opt(0)?
+    } else {
+        let bytes = zone.as_bytes();
+        let compact = match bytes.len() {
+            5 => zone.to_owned(),
+            6 if bytes[3] == b':' => format!("{}{}", &zone[..3], &zone[4..]),
+            _ => return None,
+        };
+        let b = compact.as_bytes();
+        if !matches!(b[0], b'+' | b'-') || !b[1..].iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        let h = compact[1..3].parse::<i32>().ok()?;
+        let m = compact[3..5].parse::<i32>().ok()?;
+        if h > 23 || m > 59 {
+            return None;
+        }
+        let seconds = h * 3600 + m * 60;
+        chrono::FixedOffset::east_opt(if b[0] == b'-' { -seconds } else { seconds })?
+    };
+    naive
+        .and_local_timezone(offset)
+        .single()
+        .map(|t| t.to_utc())
+}
+pub(crate) fn started_fact(row: &Value, expected: &str, jira: bool) -> Result<()> {
+    if let Some(found) = row.get("started") {
+        let supplied = found.as_str();
+        let equal = if jira {
+            jira_started_value(expected)
+                .is_some_and(|t| supplied.and_then(jira_started_value) == Some(t))
+        } else {
+            tempo_started_value(expected)
+                .is_some_and(|t| supplied.and_then(tempo_started_value) == Some(t))
+        };
+        ensure!(
+            equal,
+            "Contradictory or invalid worklog receipt started timestamp"
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn actor_fact(row: &Value, field: &str, expected: &str) -> Result<()> {
     if let Some(found) = row.get(field) {
         ensure!(
@@ -115,6 +201,17 @@ pub(crate) fn issue_fact(row: &Value, expected: &str, id: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+pub(crate) fn exact_read_error(err: anyhow::Error) -> anyhow::Error {
+    if err
+        .downcast_ref::<HttpStatusError>()
+        .is_some_and(|e| (300..400).contains(&e.status))
+    {
+        err.context("Exact worklog refuses HTTP redirects. Configure the canonical Jira URL; no creation POST sent")
+    } else {
+        err
+    }
 }
 
 pub struct Binding {
@@ -152,6 +249,16 @@ impl Binding {
         );
         Ok(())
     }
+    pub(crate) fn preflight_message(err: &anyhow::Error) -> String {
+        if err
+            .downcast_ref::<HttpStatusError>()
+            .is_some_and(|e| (300..400).contains(&e.status))
+        {
+            "Exact worklog refuses HTTP redirects. Configure the canonical Jira URL (no SSO/HTTP redirect); no creation POST sent".into()
+        } else {
+            err.to_string()
+        }
+    }
     pub(crate) fn no_dispatch(&self, backend: &str, issue: &str, message: &str) -> Value {
         let mut out = self.report(backend, issue, "not_dispatched");
         out["message"] = json!(message);
@@ -171,7 +278,10 @@ impl Binding {
             Ok(_) => {
                 "Radar server/profile/authenticated actor changed; no worklog dispatched".into()
             }
-            Err(err) => format!("Worklog identity read failed before dispatch: {err:#}"),
+            Err(err) => format!(
+                "Worklog identity read failed before dispatch: {}",
+                Self::preflight_message(&err)
+            ),
         };
         let mut out = self.report(backend, issue, "not_dispatched");
         out["message"] = json!(message);
@@ -188,6 +298,12 @@ impl Binding {
             out["retry_after"] = json!(http.retry_after);
             out["message"] = json!("HTTP 429: worklog operation rejected/rate limited");
             return Ok(out);
+        }
+        if err
+            .downcast_ref::<HttpStatusError>()
+            .is_some_and(|e| (300..400).contains(&e.status))
+        {
+            return Err(err).context("Exact worklog refused redirect after creation POST; outcome unknown, do not resend. Configure canonical Jira URL");
         }
         Err(err)
     }

@@ -32,6 +32,7 @@ main { padding: 16px; }
 .pill.indeterminate { color: var(--accent); border-color: var(--accent); }
 .pill.sent { color: var(--ok); border-color: var(--ok); }
 .pill.failed, .pill.uncertain { color: var(--bad); border-color: var(--bad); }
+.pill.blocked { color: var(--warn); border-color: var(--warn); }
 .panel { border: 1px solid var(--line); border-radius: 8px; padding: 16px; position: sticky; top: 64px; }
 .panel h2 { margin: 0 0 4px; font-size: 18px; }
 .panel h3 { margin: 16px 0 4px; font-size: 13px; color: var(--muted); }

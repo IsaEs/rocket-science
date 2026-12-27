@@ -181,7 +181,8 @@ impl<'a> TempoClient<'a> {
                 live.get(&format!("{api}/myself")).bearer_auth(&*self.token),
                 "Tempo",
             )
-            .await?;
+            .await
+            .map_err(super::worklog_contract::exact_read_error)?;
         super::worklog_contract::identity(live.profile_name(), &api, &user)
     }
 
@@ -189,12 +190,15 @@ impl<'a> TempoClient<'a> {
         &self,
         req: &AddTempoWorklog<'_>,
         binding: &super::worklog_contract::Binding,
+        observe_only: bool,
     ) -> Result<Value> {
         anyhow::ensure!(
             !req.dry_run && req.worker.is_none(),
             "Exact worklog requires authenticated worker and TED preview"
         );
-        use super::worklog_contract::{actor_fact, fact, issue_fact, Payload};
+        use super::worklog_contract::{
+            actor_fact, fact, issue_fact, started_fact, tempo_started_value, Binding, Payload,
+        };
         let marker = req.idempotency_key.context("Exact Tempo marker required")?;
         anyhow::ensure!(
             req.time_spent_seconds.is_multiple_of(60)
@@ -258,13 +262,29 @@ impl<'a> TempoClient<'a> {
                 {
                     return binding.rate_limit("tempo", req.issue, err);
                 }
-                return Ok(binding.no_dispatch("tempo", req.issue, &err.to_string()));
+                return Ok(binding.no_dispatch(
+                    "tempo",
+                    req.issue,
+                    &Binding::preflight_message(&err),
+                ));
             }
         };
+        if observe_only && matches!(&prepared, PreparedWorklog::Ready { .. }) {
+            let mut out = binding.report("tempo", req.issue, "blocked");
+            out["blocked_reason"] = json!("existing_marker_conflict");
+            out["message"]=json!("Previously conflicting marker not present; absence cannot authorize a new creation POST");
+            return Ok(out);
+        }
         match client.dispatch_worklog(&exact, prepared, true).await {
             Ok(data) if data["blocked"] == true => {
                 let mut out = binding.report("tempo", req.issue, "blocked");
-                out["message"] = json!("Ambiguous Tempo search rows; no dispatch");
+                out["blocked_reason"] =
+                    json!(if data["blocked_reason"] == "existing_marker_conflict" {
+                        "existing_marker_conflict"
+                    } else {
+                        "ambiguous_search"
+                    });
+                out["message"] = json!("Tempo search row comment/scope/start is missing, null or invalid; no creation POST sent. Recheck exact payload after verifying remote evidence");
                 Ok(out)
             }
             Ok(data) if data["skipped"] == true => {
@@ -295,9 +315,9 @@ impl<'a> TempoClient<'a> {
                     && attributes_match
                     && existing["issue"]["key"] == req.issue
                     && existing["timeSpentSeconds"] == req.time_spent_seconds
-                    && existing["started"]
-                        .as_str()
-                        .is_some_and(|s| s.replace(' ', "T") == started)
+                    && tempo_started_value(&started).is_some_and(|t| {
+                        existing["started"].as_str().and_then(tempo_started_value) == Some(t)
+                    })
                     && existing["comment"] == comment
                     && data["duplicate_count"] == 1;
                 if let Some(id) = super::worklog_contract::positive_id(&existing["tempoWorklogId"])
@@ -308,6 +328,7 @@ impl<'a> TempoClient<'a> {
                     return Ok(out);
                 }
                 let mut out = binding.report("tempo", req.issue, "blocked");
+                out["blocked_reason"] = json!("existing_marker_conflict");
                 out["message"]=json!("Existing Tempo marker is ambiguous or payload differs; no post, reconcile existing record");
                 Ok(out)
             }
@@ -327,7 +348,7 @@ impl<'a> TempoClient<'a> {
                         .context("Missing exact issue ID")?,
                 )?;
                 fact(row, "timeSpentSeconds", &json!(req.time_spent_seconds))?;
-                fact(row, "started", &json!(tempo_started(req.date, req.start)?))?;
+                started_fact(row, &tempo_started(req.date, req.start)?, false)?;
                 let comment = if req.comment.unwrap_or("").is_empty() {
                     marker.to_owned()
                 } else {
@@ -395,12 +416,19 @@ impl<'a> TempoClient<'a> {
                     log["comment"].is_string()
                         && super::worklog_contract::actor(&log["worker"]) == Some(worker.as_str())
                         && log["issue"]["key"] == req.issue
-                        && log["started"].as_str().is_some_and(|s| {
-                            s.starts_with(&format!("{}T", req.date))
-                                || s.starts_with(&format!("{} ", req.date))
-                        })
+                        && log["started"]
+                            .as_str()
+                            .and_then(super::worklog_contract::tempo_started_value)
+                            .is_some_and(|t| t.date().format("%Y-%m-%d").to_string() == req.date)
                 }) {
-                    return Ok(PreparedWorklog::Complete(json!({"blocked":true})));
+                    // Do not lose evidence of a visible marker merely because
+                    // another row is unreadable or out of scope.
+                    let marker_seen = rows
+                        .iter()
+                        .any(|log| log["comment"].as_str().is_some_and(|c| c.contains(marker)));
+                    return Ok(PreparedWorklog::Complete(
+                        json!({"blocked":true,"blocked_reason":if marker_seen{"existing_marker_conflict"}else{"ambiguous_search"}}),
+                    ));
                 }
             }
             let duplicates: Vec<&Value> = existing["worklogs"]

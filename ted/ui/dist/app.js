@@ -3556,11 +3556,11 @@ async function prepareDraft(body, button) {
         showError(body, error);
     }
 }
-function confirmWorklogPreview(detail) {
+function confirmWorklogPreview(detail, observeOnly = false) {
     return new Promise(resolve => {
         const dialog = h("dialog", { class: "worklog-preview-dialog", ariaLabel: "Kesin worklog önizlemesi" });
         const cancel = h("button", { type: "button", textContent: "İptal" });
-        const apply = h("button", { type: "button", class: "primary", textContent: "Bu kayıtları onayla ve gönder" });
+        const apply = h("button", { type: "button", class: "primary", textContent: observeOnly ? "Sadece mevcut kaydı doğrula" : "Bu kayıtları onayla ve gönder" });
         cancel.addEventListener("click", () => dialog.close("cancel"));
         apply.addEventListener("click", () => dialog.close("confirmed"));
         dialog.addEventListener("close", () => { const ok = dialog.returnValue === "confirmed"; dialog.remove(); resolve(ok); }, { once: true });
@@ -3593,7 +3593,7 @@ function drawDraft(body, draft) {
             textContent: [entry.issue_type, entry.parent ? `${entry.parent} ${entry.parent_summary ?? ""}`.trim() : "", entry.commits ? `${entry.commits} commit` : ""]
                 .filter(Boolean)
                 .join(" · "),
-        })), h("td", {}, minutes), h("td", {}, comment, entry.error ? h("div", { class: "error", textContent: entry.error }) : null, entry.note ? h("div", { class: "muted", textContent: entry.note }) : null), h("td", {}, pill(entry.status === "sent" ? "gönderildi" : entry.status === "failed" ? "hata" : entry.status === "uncertain" ? "belirsiz; tekrar gönderme" : "taslak", entry.status)), h("td", {}, remove));
+        })), h("td", {}, minutes), h("td", {}, comment, entry.error ? h("div", { class: "error", textContent: entry.error }) : null, entry.note ? h("div", { class: "muted", textContent: entry.note }) : null), h("td", {}, pill(entry.status === "sent" ? "gönderildi" : entry.status === "failed" ? "hata" : entry.status === "uncertain" ? "belirsiz; tekrar gönderme" : entry.status === "blocked" ? "ön kontrol engeli; POST yok" : "taslak", entry.status)), h("td", {}, remove));
         remove.addEventListener("click", () => {
             record.removed = true;
             tr.remove();
@@ -3628,7 +3628,8 @@ function drawDraft(body, draft) {
         .filter((r) => !r.removed)
         .map((r) => ({ key: r.entry.key, minutes: Number(r.minutes.value) || 0, comment: r.comment.value }));
     const save = h("button", { type: "button", textContent: "Kaydet" });
-    const send = h("button", { type: "button", class: "primary", textContent: draft.entries.some(e => e.status === "failed") ? "Kalanları gönder" : "Gönder" });
+    const hasBlocked = draft.entries.some(e => e.status === "blocked");
+    const send = h("button", { type: "button", class: "primary", textContent: hasBlocked ? "Engelli kaydı yeniden kontrol et" : draft.entries.some(e => e.status === "failed") ? "Kalanları gönder" : "Gönder" });
     const hasSent = draft.entries.some((e) => e.status !== "draft");
     const hasUncertain = draft.entries.some(e => e.status === "uncertain");
     const rebuild = h("button", { type: "button", textContent: "Yeniden hazırla", disabled: hasSent });
@@ -3660,6 +3661,10 @@ function drawDraft(body, draft) {
         message.className = "error";
         message.textContent = "Önceki gönderimin sonucu belirsiz. Bu günün tüm yeni gönderimleri, Jira/Tempo kaydı güvenli biçimde uzlaştırılana kadar durduruldu. Tekrar gönderme veya taslağı silme.";
     }
+    if (hasBlocked && !hasUncertain) {
+        message.className = "warn";
+        message.textContent = "Ön kontrolde gönderim yapılmadı. Yalnız engelli kaydın aynı içeriği yeniden kontrol edilebilir; önceki çelişkili marker için yeni kayıt açılamaz. Diğer kayıtlar bekler.";
+    }
     busy(false);
     const persist = () => api(`/worklog/${draft.date}`, { method: "PUT", body: JSON.stringify({ entries: edits(), revision: draft.revision }) });
     save.addEventListener("click", async () => {
@@ -3688,7 +3693,7 @@ function drawDraft(body, draft) {
             const saved = await persist();
             const preview = await api(`/worklog/${draft.date}/preview`);
             const detail = preview.entries.map(e => `${e.backend} · ${e.context.profile} · ${e.context.actor} · ${e.context.site}\n${e.issue} · ${e.date} ${e.start} ${e.utc_offset || "(sunucu yerel saati)"} · ${e.minutes} dk\n${e.comment} ${e.marker}\n${JSON.stringify(e.attributes)}`).join("\n\n");
-            if (!preview.entries.length || !await confirmWorklogPreview(detail)) {
+            if (!preview.entries.length || !await confirmWorklogPreview(preview.observe_only ? "Sadece mevcut marker doğrulanacak; yeni kayıt gönderilmeyecek.\n\n" + detail : detail, preview.observe_only)) {
                 drawDraft(body, saved);
                 return;
             }

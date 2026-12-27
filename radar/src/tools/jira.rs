@@ -527,7 +527,8 @@ impl<'a> JiraClient<'a> {
                     .bearer_auth(&*self.token),
                 "Jira",
             )
-            .await?;
+            .await
+            .map_err(super::worklog_contract::exact_read_error)?;
         super::worklog_contract::identity(live.profile_name(), &self.api_base, &user)
     }
 
@@ -536,7 +537,9 @@ impl<'a> JiraClient<'a> {
         worklog: &AddWorklogRequest<'_>,
         binding: &super::worklog_contract::Binding,
     ) -> Result<Value> {
-        use super::worklog_contract::{actor_fact, fact, issue_fact, positive_id, Payload};
+        use super::worklog_contract::{
+            actor_fact, fact, issue_fact, positive_id, started_fact, Binding, Payload,
+        };
         anyhow::ensure!(
             !worklog.dry_run && worklog.time_spent_seconds.is_multiple_of(60),
             "Use the TED exact preview"
@@ -595,6 +598,9 @@ impl<'a> JiraClient<'a> {
                 "Jira",
             )
             .await;
+        if let Err(err) = &issue {
+            return Ok(binding.no_dispatch("jira", worklog.key, &Binding::preflight_message(err)));
+        }
         let issue_id = match issue {
             Ok(data) if data["key"] == worklog.key => positive_id(&data["id"])
                 .filter(|id| id.parse::<u64>().is_ok_and(|n| n.to_string() == *id)),
@@ -620,7 +626,7 @@ impl<'a> JiraClient<'a> {
                     "timeSpentSeconds",
                     &json!(worklog.time_spent_seconds),
                 )?;
-                fact(&data, "started", &json!(worklog.started))?;
+                started_fact(&data, worklog.started, true)?;
                 fact(&data, "comment", &json!(worklog.comment.unwrap_or("")))?;
 
                 let id = super::worklog_contract::positive_id(&data["id"])

@@ -28,6 +28,7 @@ pub enum EntryStatus {
     Draft,
     Sent,
     Failed,
+    Blocked,
     Uncertain,
 }
 
@@ -90,11 +91,14 @@ pub struct Receipt {
     token: String,
     outcome: String,
     id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    blocked_reason: Option<String>,
 }
 #[derive(Debug, Serialize)]
 pub struct Preview {
     pub expected: String,
     pub entries: Vec<Payload>,
+    pub observe_only: bool,
 }
 fn digest(data: &impl Serialize) -> Result<String> {
     use sha2::{Digest, Sha256};
@@ -136,6 +140,12 @@ impl Draft {
         digest(self)
     }
 
+    pub fn manual_recheck_required(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|e| matches!(e.status, EntryStatus::Blocked | EntryStatus::Uncertain))
+    }
+
     pub fn auto_rate_retry_due(&self, now: i64) -> bool {
         self.auto_send_attempted
             && self.auto_rate_retries == 0
@@ -145,7 +155,7 @@ impl Draft {
                 .iter()
                 .any(|e| e.status != EntryStatus::Sent && e.minutes > 0)
             && self.entries.iter().all(|e| {
-                e.status != EntryStatus::Uncertain
+                !matches!(e.status, EntryStatus::Uncertain | EntryStatus::Blocked)
                     && (e.status != EntryStatus::Failed
                         || e.receipt
                             .as_ref()
@@ -215,10 +225,11 @@ fn open_tree(path: &Path, create: bool) -> Result<Dir> {
     }
     let mut dir = Dir::open_ambient_dir(root, ambient_authority())?;
     for name in names {
+        let component = name.to_string_lossy();
         match dir.symlink_metadata(&name) {
             Ok(meta) => ensure!(
                 meta.is_dir() && not_link(&meta),
-                "Worklog directory link/reparse point denied"
+                "Worklog directory link/reparse point denied: {component}"
             ),
             Err(err) if create && err.kind() == std::io::ErrorKind::NotFound => {
                 match dir.create_dir(&name) {
@@ -229,16 +240,18 @@ fn open_tree(path: &Path, create: bool) -> Result<Dir> {
                 let meta = dir.symlink_metadata(&name)?;
                 ensure!(
                     meta.is_dir() && not_link(&meta),
-                    "Worklog directory link/reparse point denied"
+                    "Worklog directory link/reparse point denied: {component}"
                 );
             }
             Err(err) => return Err(err.into()),
         }
-        let next = dir.open_dir_nofollow(&name)?;
+        let next = dir.open_dir_nofollow(&name).with_context(|| {
+            format!("Cannot open worklog path component {component} without following links")
+        })?;
         let meta = next.dir_metadata()?;
         ensure!(
             meta.is_dir() && not_link(&meta),
-            "Worklog opened directory link/reparse point denied"
+            "Worklog opened directory link/reparse point denied: {component}"
         );
         dir = next;
     }
@@ -469,6 +482,8 @@ impl Store {
                         if receipt.token != digest(&receipt.payload)?
                             || receipt.payload.issue != entry.key
                             || receipt.payload.date != date
+                            || receipt.payload.minutes != entry.minutes
+                            || receipt.payload.comment != entry.comment.trim()
                         {
                             bail!("Worklog receipt mismatch");
                         }
@@ -477,11 +492,22 @@ impl Store {
                                 if receipt
                                     .id
                                     .as_ref()
-                                    .is_some_and(|id| id.parse::<u64>().is_ok_and(|n| n > 0)) => {}
-                            (EntryStatus::Failed, "rate_limited" | "not_dispatched") => {}
+                                    .is_some_and(|id| id.parse::<u64>().is_ok_and(|n| n > 0))
+                                    && receipt.blocked_reason.is_none() => {}
+                            (EntryStatus::Failed, "rate_limited" | "not_dispatched")
+                                if receipt.id.is_none() && receipt.blocked_reason.is_none() => {}
+                            (EntryStatus::Blocked, "blocked")
+                                if receipt.id.is_none()
+                                    && receipt.payload.backend == "tempo"
+                                    && matches!(
+                                        receipt.blocked_reason.as_deref(),
+                                        Some("ambiguous_search" | "existing_marker_conflict")
+                                    ) => {}
                             (EntryStatus::Uncertain, _) => {}
                             _ => bail!("Inconsistent worklog receipt"),
                         }
+                    } else if entry.status == EntryStatus::Blocked {
+                        bail!("Blocked worklog has no verified preflight receipt");
                     } else if entry.status == EntryStatus::Failed {
                         entry.status = EntryStatus::Uncertain;
                         entry.error = Some("Legacy failure: remote write may have happened; reconcile before any further submission".into());
@@ -1221,9 +1247,15 @@ fn rate_wait(header: Option<&str>, attempt: u32, now: i64) -> u64 {
 }
 
 impl Payload {
-    fn request<'a>(&'a self, context: &'a str, token: &'a str) -> WriteRequest<'a> {
+    fn request<'a>(
+        &'a self,
+        context: &'a str,
+        token: &'a str,
+        observe_only: bool,
+    ) -> WriteRequest<'a> {
         if self.backend == "tempo" {
             WriteRequest::TempoWorklogAdd {
+                observe_only,
                 exact_context: context,
                 exact_token: token,
                 issue: &self.issue,
@@ -1284,6 +1316,17 @@ pub async fn preview(
     {
         bail!("Ambiguous/noncanonical Tempo attributes");
     }
+    let blocked = draft
+        .entries
+        .iter()
+        .find(|e| e.status == EntryStatus::Blocked)
+        .map(|e| e.key.as_str());
+    let observe_only = draft
+        .entries
+        .iter()
+        .find(|e| e.status == EntryStatus::Blocked)
+        .and_then(|e| e.receipt.as_ref())
+        .is_some_and(|r| r.blocked_reason.as_deref() != Some("ambiguous_search"));
     let mut entries = Vec::new();
     for e in &draft.entries {
         let start = cursor.format("%H:%M").to_string();
@@ -1331,17 +1374,22 @@ pub async fn preview(
                 e.key
             );
         }
-        if e.status == EntryStatus::Sent {
+        if e.status == EntryStatus::Sent || blocked.is_some_and(|key| key != e.key) {
             continue;
         }
         payload
-            .request(&serde_json::to_string(&context)?, &digest(&payload)?)
+            .request(
+                &serde_json::to_string(&context)?,
+                &digest(&payload)?,
+                observe_only,
+            )
             .args()?;
         entries.push(payload);
     }
     Ok(Preview {
-        expected: digest(&(draft, &entries))?,
+        expected: digest(&(draft, &entries, observe_only))?,
         entries,
+        observe_only,
     })
 }
 
@@ -1414,6 +1462,12 @@ pub async fn send(
         if number > 0 && payload.backend == "tempo" {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
+        let recheck = draft.entries[index].status == EntryStatus::Blocked;
+        let prior_reason = draft.entries[index]
+            .receipt
+            .as_ref()
+            .and_then(|r| r.blocked_reason.clone());
+        let observe_only = plan.observe_only;
         let token = digest(&payload)?;
         let context = serde_json::to_string(&payload.context)?;
         let mut attempt = 0;
@@ -1426,6 +1480,7 @@ pub async fn send(
                 token: token.clone(),
                 outcome: "attempted".into(),
                 id: None,
+                blocked_reason: prior_reason.clone(),
             });
             store.save_claimed(draft, claim)?;
             claim.validate(store, &draft.date)?;
@@ -1438,7 +1493,9 @@ pub async fn send(
                     == attempted_revision,
                 "Worklog attempted receipt changed before dispatch"
             );
-            let result = bridge.write(payload.request(&context, &token)).await;
+            let result = bridge
+                .write(payload.request(&context, &token, observe_only))
+                .await;
             let entry = &mut draft.entries[index];
             let receipt = entry.receipt.as_mut().unwrap();
             let data = match result {
@@ -1466,13 +1523,15 @@ pub async fn send(
             };
             match data["outcome"].as_str() {
                 Some(outcome @ ("confirmed" | "observed"))
-                    if data["receipt_id"]
-                        .as_str()
-                        .is_some_and(|s| s.parse::<u64>().is_ok_and(|n| n > 0)) =>
+                    if (!observe_only || outcome == "observed")
+                        && data["receipt_id"]
+                            .as_str()
+                            .is_some_and(|s| s.parse::<u64>().is_ok_and(|n| n > 0)) =>
                 {
                     receipt.outcome = outcome.into();
                     let confirmed_id = data["receipt_id"].as_str().unwrap();
                     receipt.id = Some(confirmed_id.to_owned());
+                    receipt.blocked_reason = None;
                     entry.status = EntryStatus::Sent;
                     entry.error = None;
                     entry.note = (outcome == "observed")
@@ -1483,15 +1542,28 @@ pub async fn send(
                 Some("rate_limited")
                     if data["retry_after"].is_null() || data["retry_after"].is_string() =>
                 {
-                    receipt.outcome = "rate_limited".into();
-                    entry.status = EntryStatus::Failed;
-                    entry.error = Some("Verified HTTP 429".into());
+                    receipt.outcome = if recheck { "blocked" } else { "rate_limited" }.into();
+                    entry.status = if recheck {
+                        EntryStatus::Blocked
+                    } else {
+                        EntryStatus::Failed
+                    };
+                    entry.error = Some(
+                        if recheck {
+                            "Previous preflight blocker remains; verified HTTP 429 during recheck"
+                        } else {
+                            "Verified HTTP 429"
+                        }
+                        .into(),
+                    );
                     let wait = rate_wait(
                         data["retry_after"].as_str(),
                         attempt,
                         chrono::Utc::now().timestamp(),
                     );
-                    let retry = attempt < WORKLOG_RATE_RETRIES && wait <= MAX_INLINE_WAIT_SECONDS;
+                    let retry = !recheck
+                        && attempt < WORKLOG_RATE_RETRIES
+                        && wait <= MAX_INLINE_WAIT_SECONDS;
                     let wait = if retry {
                         wait
                     } else {
@@ -1511,8 +1583,12 @@ pub async fn send(
                     draft.retry_not_before = None;
                 }
                 Some("not_dispatched") => {
-                    receipt.outcome = "not_dispatched".into();
-                    entry.status = EntryStatus::Failed;
+                    receipt.outcome = if recheck { "blocked" } else { "not_dispatched" }.into();
+                    entry.status = if recheck {
+                        EntryStatus::Blocked
+                    } else {
+                        EntryStatus::Failed
+                    };
                     entry.error = Some(match data["message"].as_str() {
                         Some(message) => format!(
                             "Verified no dispatch; preview again: {}",
@@ -1520,11 +1596,36 @@ pub async fn send(
                         ),
                         None => "Verified no dispatch; preview again".into(),
                     });
+                    if recheck {
+                        entry.error = Some(format!(
+                            "Previous preflight blocker remains; {}",
+                            entry.error.as_deref().unwrap_or("no dispatch")
+                        ));
+                    }
                     persist_attempt_result(store, draft, claim, &attempted_revision).await?;
                     return Ok(());
                 }
-                Some("blocked") => {
-                    entry.error=Some("Remote state ambiguous before dispatch; no new write sent. Entire day blocked until reconciliation".into());
+                Some("blocked") if payload.backend == "tempo" => {
+                    receipt.outcome = "blocked".into();
+                    // A known conflicting marker cannot be cleared by a later
+                    // unreadable/empty search. Unknown reason is conservative.
+                    let reason = if observe_only || data["blocked_reason"] != "ambiguous_search" {
+                        "existing_marker_conflict"
+                    } else {
+                        "ambiguous_search"
+                    };
+                    receipt.blocked_reason = Some(reason.into());
+                    entry.status = EntryStatus::Blocked;
+                    let reason = data["message"]
+                        .as_str()
+                        .unwrap_or("Remote search evidence ambiguous");
+                    entry.error = Some(format!(
+                        "Verified no creation POST; {}. Only the same exact payload may be rechecked; other rows paused",
+                        reason.chars().take(300).collect::<String>()
+                    ));
+                    // Recheck is strictly manual, including remaining rows once resolved.
+                    draft.auto_send_attempted = true;
+                    draft.auto_rate_retries = 1;
                     persist_attempt_result(store, draft, claim, &attempted_revision).await?;
                     return Ok(());
                 }
@@ -1924,7 +2025,11 @@ mod tests {
             assert!(result.status.success(), "junction fixture creation failed");
         }
         let store = Store::new(&link.join("nested"));
-        assert!(store.claim("2026-12-15").is_err());
+        let err = match store.claim("2026-12-15") {
+            Ok(_) => panic!("linked parent accepted"),
+            Err(err) => err,
+        };
+        assert!(format!("{err:#}").contains("linked"));
         assert!(!real.join("nested").exists());
         #[cfg(windows)]
         std::fs::remove_dir(&link).unwrap();
@@ -1995,6 +2100,7 @@ mod tests {
             payload,
             outcome: "attempted".into(),
             id: None,
+            blocked_reason: None,
         });
         store.save(&draft).unwrap();
         let claim = store.claim(&draft.date).unwrap();

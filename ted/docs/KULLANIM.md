@@ -431,19 +431,32 @@ açın; adres `<state_dir>/daemon.url` dosyasına da yazılır.
   denetlenebilir düzeltme akışı gerekir; bu sürümde otomatik reset yoktur.
   Tempo araması, Jira issue sorgusu ve öznitelik katalog okumalarında
   POST öncesi doğrulanmış hatalar no-dispatch
-  olarak döner; belirsiz marker/eşleşme farklıdır ve günü bloke eder.
+  olarak döner. Arama satırının comment alanı yok/null/string değilse veya
+  kapsam/tarih doğrulanamıyorsa yeni kayıt açılmaz; bu, gönderim belirsizliği
+  değil ön kontrol engelidir. Yalnız aynı exact payload elle yeniden kontrol
+  edilebilir, diğer satırlar ve scheduler bekler. Önceden çelişkili bir
+  marker görüldüyse engel kalıcı olarak sadece gözlem moduna yükselir:
+  marker kaybolursa bile yeni kayıt gönderilemez; ancak tek, birebir
+  eşleşen mevcut marker + pozitif receipt ID doğrulanırsa çözülür.
+  Gönderimden sonraki gerçek belirsizlikte veya eski belirsiz Failed
+  kaydında bu güvenli ön kontrol yolu kullanılmaz.
   Onaylı uzak cevap sonrası yerel receipt kaydı geçici hata alırsa sadece
   pinli claim altında aynı attempted revizyonunun kaydı kısa ve sınırlı
   tekrar denenir; uzak POST asla tekrar edilmez. Kalıcı disk hatası/çökme
   halinde attempted fence korunur; yalnız pozitif uzak kanıtla gelecekteki
-  salt okunur uzlaştırma planı ayrıdır, güvenli reset/Abandoned sunulmaz.
+  salt okunur uzlaştırma planı [#102](https://github.com/IsaEs/rocket-science/issues/102) kapsamındadır;
+  bu sürüm gerçek belirsiz günleri otomatik kurtaramaz, elle JSON düzenleme
+  desteklenmez; güvenli reset/Abandoned sunulmaz.
   Windows süreç çökmesi güvenliği test edilir; güç kesintisi garantisi değildir.
   Önceki attempted/gönderilmiş satırların başlangıcını kaydıran süre düzenlemeleri
   kaydetmeden reddedilir. İşletim sistemi gün kilidi aynı
   state_dir kullanan CLI/daemon/scheduler işlemlerini koordine eder. State
   dizini gerçek ve bağlantısız olmalıdır (symlink/junction kabul edilmez);
   gönderimde dizin ve kilit kimliği tekrar doğrulanır. Radar kesin gönderimde
-  HTTP yönlendirmelerini takip etmez, ham payload tokenini bağımsız doğrular.
+  HTTP yönlendirmelerini takip etmez; doğru canonical Jira URL tanımlayın.
+  Jira cevap saati açık offset ile UTC anına, Tempo ise yalnız geçerli
+  yerel saate normalize edilir; varsayımsal saat dilimi kullanılmaz.
+  Ham payload tokeni Radar tarafından bağımsız doğrulanır.
   Jira kaydında güncel issue key eşleşmesi ve sayısal ID doğrulanır; POST
   değişebilen issue key yerine doğrulanmış ID üzerinden yapılır.
   Ayrı state_dir, yerel state dosyalarını dışarıdan silme/değiştirme veya doğrudan

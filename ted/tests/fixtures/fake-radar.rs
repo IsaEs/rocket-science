@@ -326,8 +326,19 @@ fn main() {
             println!(r#"{{"exact_worklog":1,"context":{},"token":"{}","backend":"{backend}","issue":"{key}","outcome":"not_dispatched"}}"#,option("--exact-context"),option("--exact-token"));
             return;
         }
-        if std::path::Path::new("worklog-blocked").exists() {
-            println!(r#"{{"exact_worklog":1,"context":{},"token":"{}","backend":"{backend}","issue":"{key}","outcome":"blocked"}}"#,option("--exact-context"),option("--exact-token"));
+        if let Ok(reason)=fs::read_to_string("worklog-blocked") {
+            println!(r#"{{"exact_worklog":1,"context":{},"token":"{}","backend":"{backend}","issue":"{key}","outcome":"blocked","blocked_reason":"{}"}}"#,option("--exact-context"),option("--exact-token"),reason.trim());
+            return;
+        }
+        if args.iter().any(|a|a=="--exact-observe-only"){
+            assert_eq!(backend,"tempo");
+            let mut file=fs::OpenOptions::new().create(true).append(true).open("worklog-observe-checks").unwrap();
+            writeln!(file,"{}",args.join(" ")).unwrap();
+            if std::path::Path::new("worklog-observed-marker").exists(){
+                println!(r#"{{"exact_worklog":1,"context":{},"token":"{}","backend":"tempo","issue":"{key}","outcome":"observed","receipt_id":"42"}}"#,option("--exact-context"),option("--exact-token"));
+            }else{
+                println!(r#"{{"exact_worklog":1,"context":{},"token":"{}","backend":"tempo","issue":"{key}","outcome":"blocked","blocked_reason":"existing_marker_conflict"}}"#,option("--exact-context"),option("--exact-token"));
+            }
             return;
         }
         fs::write("worklog-add",args.join(" ")).unwrap();

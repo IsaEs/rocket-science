@@ -246,8 +246,20 @@ async fn lost_reply_and_legacy_failed_never_replayed() {
             stored.entries[0].status,
             ted::worklog::EntryStatus::Uncertain
         );
-        // Legacy opaque Failed must be protected too, even if raw text mentions 429.
+        // A historical Uncertain error string claiming "no dispatch" is not
+        // trusted evidence; never promote it to the new blocked recheck mode.
         let mut raw = serde_json::to_value(stored).unwrap();
+        raw["entries"][0]["error"] = json!(
+            "Remote state ambiguous before dispatch; no new write sent. Entire day blocked until reconciliation"
+        );
+        std::fs::write(
+            f.state.join("worklog").join(format!("{DATE}.json")),
+            raw.to_string(),
+        )
+        .unwrap();
+        assert!(!f.cli(&["preview"]).status.success());
+        // Legacy opaque Failed must be protected too, even if raw text mentions 429.
+
         raw["entries"][0]["status"] = json!("failed");
         raw["entries"][0]["error"] = json!("HTTP 429 unknown");
         raw["entries"][0].as_object_mut().unwrap().remove("receipt");
@@ -390,13 +402,13 @@ async fn worklog_parent_retarget_during_sender_preflight_never_dispatches() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn worklog_ambiguous_preflight_blocks_whole_day_and_edit_cannot_shift_attempted_start() {
+async fn worklog_ambiguous_preflight_recheck_only_exact_payload_and_edit_cannot_shift_start() {
     let f = Fixture::new("tempo").await;
     let (_, draft) = f.http("GET", "", Value::Null).await;
-    let (status,_)=f.http("PUT","",json!({"revision":draft["revision"],"entries":[{"key":"DEMO-1","minutes":0,"comment":"zero"},{"key":"DEMO-2","minutes":60,"comment":"second"}]})).await;
+    let (status,_)=f.http("PUT","",json!({"revision":draft["revision"],"entries":[{"key":"DEMO-1","minutes":0,"comment":"zero"},{"key":"DEMO-2","minutes":60,"comment":"second"},{"key":"DEMO-3","minutes":60,"comment":"third"}]})).await;
     assert!(status.contains("200"));
     let (_, preview) = f.http("GET", "/preview", Value::Null).await;
-    std::fs::write(f.root.join("worklog-blocked"), "").unwrap();
+    std::fs::write(f.root.join("worklog-blocked"), "ambiguous_search").unwrap();
     let (_, draft) = f
         .http(
             "POST",
@@ -405,16 +417,148 @@ async fn worklog_ambiguous_preflight_blocks_whole_day_and_edit_cannot_shift_atte
         )
         .await;
     assert_eq!(draft["entries"][0]["status"], "draft");
-    assert_eq!(draft["entries"][1]["status"], "uncertain");
+    assert_eq!(draft["entries"][1]["status"], "blocked");
+    assert_eq!(
+        draft["entries"][1]["receipt"]["blocked_reason"],
+        "ambiguous_search"
+    );
+    assert_eq!(draft["entries"][2]["status"], "draft");
+    let stored = Store::new(&f.state).load(DATE).unwrap().unwrap();
+    assert!(stored.manual_recheck_required());
+    assert!(!stored.auto_rate_retry_due(i64::MAX));
+    std::fs::write(f.root.join("worklog-actor"), "different").unwrap();
+    assert!(
+        !f.cli(&["preview"]).status.success(),
+        "blocked recheck cannot change actor"
+    );
+    std::fs::remove_file(f.root.join("worklog-actor")).unwrap();
     assert_eq!(f.attempts(), 0);
-    std::fs::remove_file(f.root.join("worklog-blocked")).unwrap();
-    assert!(!f.cli(&["preview"]).status.success());
-    let (status,_)=f.http("PUT","",json!({"revision":draft["revision"],"entries":[{"key":"DEMO-1","minutes":30,"comment":"shift"},{"key":"DEMO-2","minutes":60,"comment":"second"}]})).await;
+    let (status,_)=f.http("PUT","",json!({"revision":draft["revision"],"entries":[{"key":"DEMO-1","minutes":30,"comment":"shift"},{"key":"DEMO-2","minutes":60,"comment":"second"},{"key":"DEMO-3","minutes":60,"comment":"third"}]})).await;
     assert!(!status.contains("200"));
     let (_, same) = f.http("GET", "", Value::Null).await;
     assert_eq!(same["revision"], draft["revision"]);
     assert_eq!(same["entries"][0]["minutes"], 0);
+    let (_, recheck) = f.http("GET", "/preview", Value::Null).await;
+    assert_eq!(recheck["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(recheck["entries"][0], preview["entries"][0]);
+    assert_eq!(recheck["observe_only"], false);
+    // Still ambiguous: no external POST and remaining row paused.
+    let (_, again) = f
+        .http(
+            "POST",
+            "/send",
+            json!({"expected":recheck["expected"],"confirmed":true}),
+        )
+        .await;
+    assert_eq!(again["entries"][1]["status"], "blocked");
     assert_eq!(f.attempts(), 0);
+    std::fs::remove_file(f.root.join("worklog-blocked")).unwrap();
+    // A known no-dispatch error while rechecking must not unblock other rows.
+    std::fs::write(f.root.join("worklog-no-dispatch"), "DEMO-2").unwrap();
+    let (_, recheck) = f.http("GET", "/preview", Value::Null).await;
+    let (_, again) = f
+        .http(
+            "POST",
+            "/send",
+            json!({"expected":recheck["expected"],"confirmed":true}),
+        )
+        .await;
+    assert_eq!(again["entries"][1]["status"], "blocked");
+    assert_eq!(f.attempts(), 0);
+    std::fs::remove_file(f.root.join("worklog-no-dispatch")).unwrap();
+    let (_, recheck) = f.http("GET", "/preview", Value::Null).await;
+    assert!(
+        f.cli(&[
+            "send",
+            "--expected",
+            recheck["expected"].as_str().unwrap(),
+            "--yes"
+        ])
+        .status
+        .success()
+    );
+    let (_, resolved) = f.http("GET", "", Value::Null).await;
+    assert_eq!(resolved["entries"][1]["status"], "sent");
+    assert_eq!(resolved["entries"][2]["status"], "draft");
+    assert_eq!(f.attempts(), 1);
+    assert_eq!(resolved["auto_send_attempted"], true);
+    let (_, remaining) = f.http("GET", "/preview", Value::Null).await;
+    assert_eq!(remaining["entries"][0]["issue"], "DEMO-3");
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worklog_known_marker_conflict_is_sticky_observation_only() {
+    let f = Fixture::new("tempo").await;
+    std::fs::write(f.root.join("worklog-blocked"), "existing_marker_conflict").unwrap();
+    let (_, plan) = f.http("GET", "/preview", Value::Null).await;
+    let (_, draft) = f
+        .http(
+            "POST",
+            "/send",
+            json!({"expected":plan["expected"],"confirmed":true}),
+        )
+        .await;
+    assert_eq!(draft["entries"][0]["status"], "blocked");
+    assert_eq!(
+        draft["entries"][0]["receipt"]["blocked_reason"],
+        "existing_marker_conflict"
+    );
+    std::fs::remove_file(f.root.join("worklog-blocked")).unwrap();
+    let (_, recheck) = f.http("GET", "/preview", Value::Null).await;
+    assert_eq!(recheck["observe_only"], true);
+    assert_eq!(recheck["entries"].as_array().unwrap().len(), 1);
+    // Marker disappearance cannot authorize a creation.
+    assert!(
+        !f.cli(&[
+            "send",
+            "--expected",
+            recheck["expected"].as_str().unwrap(),
+            "--yes"
+        ])
+        .status
+        .success()
+    );
+    let (_, draft) = f.http("GET", "", Value::Null).await;
+    assert_eq!(draft["entries"][0]["status"], "blocked");
+    assert_eq!(f.attempts(), 0);
+    // Even a newly unreadable search must not lower the sticky conflict.
+    std::fs::write(f.root.join("worklog-blocked"), "ambiguous_search").unwrap();
+    let (_, recheck) = f.http("GET", "/preview", Value::Null).await;
+    let (_, draft) = f
+        .http(
+            "POST",
+            "/send",
+            json!({"expected":recheck["expected"],"confirmed":true}),
+        )
+        .await;
+    assert_eq!(
+        draft["entries"][0]["receipt"]["blocked_reason"],
+        "existing_marker_conflict"
+    );
+    std::fs::remove_file(f.root.join("worklog-blocked")).unwrap();
+    std::fs::write(f.root.join("worklog-observed-marker"), "").unwrap();
+    let (_, recheck) = f.http("GET", "/preview", Value::Null).await;
+    assert_eq!(recheck["observe_only"], true);
+    let (_, confirmed) = f
+        .http(
+            "POST",
+            "/send",
+            json!({"expected":recheck["expected"],"confirmed":true}),
+        )
+        .await;
+    assert_eq!(confirmed["entries"][0]["status"], "sent");
+    assert_eq!(confirmed["entries"][0]["receipt"]["outcome"], "observed");
+    assert_eq!(confirmed["entries"][0]["receipt"]["id"], "42");
+    assert_eq!(confirmed["entries"][1]["status"], "draft");
+    assert_eq!(f.attempts(), 0);
+    assert_eq!(
+        std::fs::read_to_string(f.root.join("worklog-observe-checks"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
     f.close().await;
 }
 

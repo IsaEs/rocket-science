@@ -34,6 +34,7 @@ tokio-postgres = { version = "0.7", default-features = false, features = ["runti
 tokio-postgres-rustls = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
+chrono = { version = "0.4.46", default-features = false, features = ["std"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 mimalloc = { version = "0.1", optional = true }

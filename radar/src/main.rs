@@ -641,6 +641,9 @@ enum TempoAction {
         exact_context: Option<String>,
         #[arg(long, requires = "exact_context")]
         exact_token: Option<String>,
+        /// Recheck an existing marker only; never create a worklog.
+        #[arg(long, requires = "exact_context", conflicts_with = "dry_run")]
+        exact_observe_only: bool,
     },
     /// Tempo iş özniteliklerini listeler
     Attributes,
@@ -3339,6 +3342,7 @@ async fn execute_cli(
                     dry_run,
                     exact_context,
                     exact_token,
+                    exact_observe_only,
                 } => {
                     let seconds = parse_duration_seconds(&time)?;
                     if exact_context.is_some() || exact_token.is_some() {
@@ -3368,7 +3372,9 @@ async fn execute_cli(
                         exact_token.as_deref(),
                     )?;
                     let data = if let Some(binding) = binding.as_ref() {
-                        tempo.exact_add_worklog(&request, binding).await?
+                        tempo
+                            .exact_add_worklog(&request, binding, exact_observe_only)
+                            .await?
                     } else {
                         tempo.add_worklog(&request).await?
                     };

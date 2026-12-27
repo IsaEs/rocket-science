@@ -2375,7 +2375,9 @@ async fn notify_sent(app: &App, draft: &worklog::Draft, before: &[String]) {
         .filter(|e| {
             matches!(
                 e.status,
-                worklog::EntryStatus::Failed | worklog::EntryStatus::Uncertain
+                worklog::EntryStatus::Failed
+                    | worklog::EntryStatus::Blocked
+                    | worklog::EntryStatus::Uncertain
             )
         })
         .count();
@@ -2720,8 +2722,9 @@ async fn scheduler(app: Arc<App>) {
         let needs_send = auto_send
             && match &existing {
                 Ok(Some(draft)) => {
-                    !draft.auto_send_attempted
-                        || draft.auto_rate_retry_due(chrono::Utc::now().timestamp())
+                    !draft.manual_recheck_required()
+                        && (!draft.auto_send_attempted
+                            || draft.auto_rate_retry_due(chrono::Utc::now().timestamp()))
                 }
                 Ok(None) => true,
                 Err(_) => false,
@@ -2779,6 +2782,11 @@ async fn run_day(app: &App, today: &str, auto_send: bool) -> Result<String> {
             draft
         }
     };
+    if draft.manual_recheck_required() {
+        return Ok(format!(
+            "{today}: manual worklog recheck/reconciliation required; automatic send paused"
+        ));
+    }
     let deferred_retry = draft.auto_rate_retry_due(chrono::Utc::now().timestamp());
     if !auto_send || (draft.auto_send_attempted && !deferred_retry) {
         return Ok(format!(

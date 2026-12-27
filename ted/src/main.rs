@@ -2212,7 +2212,9 @@ async fn run(command: Command) -> Result<()> {
                     if draft.entries.iter().any(|e| {
                         matches!(
                             e.status,
-                            worklog::EntryStatus::Failed | worklog::EntryStatus::Uncertain
+                            worklog::EntryStatus::Failed
+                                | worklog::EntryStatus::Blocked
+                                | worklog::EntryStatus::Uncertain
                         )
                     }) {
                         bail!(
@@ -2941,6 +2943,7 @@ fn print_draft(draft: &worklog::Draft) {
             worklog::EntryStatus::Sent => "sent",
             worklog::EntryStatus::Failed => "FAILED",
             worklog::EntryStatus::Uncertain => "UNCERTAIN — DO NOT RETRY",
+            worklog::EntryStatus::Blocked => "PREFLIGHT BLOCKED — RECHECK EXACT ONLY",
         };
         println!(
             "  {:<12} {:>4}m  {:<6} {}",

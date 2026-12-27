@@ -4,6 +4,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
 (async()=>{
  const browser=await chromium.launch({headless:true,...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE?{executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE}:{})});
  try {
+  let observeMode=false;
   const page=await browser.newPage({viewport:{width:1100,height:800}});
   const root=path.join(__dirname,".."),errors=[],sends=[];
   page.on("pageerror",e=>errors.push(e.message));
@@ -21,9 +22,10 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
    if(u.pathname.startsWith("/api/sessions/"))return json({sessions:[]});
    if(u.pathname.endsWith("/logged"))return json({logged:[]});
    if(u.pathname.startsWith("/api/worklog/")){
-    if(u.pathname.endsWith("/preview"))return json({expected:token,entries:[{backend:"tempo",context:{profile:"fixture",site:"https://jira.example/rest/api/2",actor:"me"},issue:"DEMO-1",date,start:"08:00",utc_offset:"",minutes:60,comment:draft.entries[0].comment,attributes:[["_Account_","a"]],marker:"[ted:2026-12-15:DEMO-1]"}]});
+    if(u.pathname.endsWith("/preview"))return json({expected:token,observe_only:observeMode,entries:[{backend:"tempo",context:{profile:"fixture",site:"https://jira.example/rest/api/2",actor:"me"},issue:"DEMO-1",date,start:"08:00",utc_offset:"",minutes:60,comment:draft.entries[0].comment,attributes:[["_Account_","a"]],marker:"[ted:2026-12-15:DEMO-1]"}]});
     if(u.pathname.endsWith("/send")){
      sends.push(req.postDataJSON());assert.deepEqual(sends.at(-1),{expected:token,confirmed:true});
+     if(observeMode){draft.entries[0].status="sent";draft.revision="four";draft.entries[0].note="Verified existing worklog; not written again";return json(draft);}
      draft.entries[0].status="uncertain";draft.revision="three";return route.fulfill({status:500,json:{error:"Worklog result could not be persisted; do not retry"}});
     }
     if(req.method()==="PUT"){const body=req.postDataJSON();assert.equal(body.revision,draft.revision);draft.entries[0].comment=body.entries[0].comment;draft.revision="two";return json(draft);}
@@ -46,6 +48,20 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   assert.equal(sends.length,1);
   assert.ok(await open.isDisabled());
   assert.ok(await page.getByRole("button",{name:"Yeniden hazırla",exact:true}).isDisabled());
+  // Reload a separate synthetic blocked draft (not an actual reset).
+  observeMode=true;draft.entries[0].status="blocked";draft.entries[0].note="";draft.revision="blocked-fixture";
+  await page.reload();
+  await page.getByRole("button",{name:"Worklog",exact:true}).click();
+  await page.getByText("ön kontrol engeli; POST yok",{exact:true}).waitFor();
+  const recheck=page.getByRole("button",{name:"Engelli kaydı yeniden kontrol et",exact:true});
+  assert.ok(await recheck.isEnabled());
+  assert.ok(await page.getByRole("button",{name:"Yeniden hazırla",exact:true}).isDisabled());
+  await recheck.click();
+  await modal.getByText("Sadece mevcut marker doğrulanacak",{exact:false}).waitFor();
+  assert.equal(await modal.getByRole("button",{name:"Bu kayıtları onayla ve gönder"}).count(),0);
+  await modal.getByRole("button",{name:"Sadece mevcut kaydı doğrula"}).click();
+  await page.getByText("Verified existing worklog; not written again",{exact:true}).waitFor();
+  assert.equal(sends.length,2);
   assert.deepEqual(errors,[]);
   console.log("Worklog exact visible scrollable preview, cancel, revision token and uncertain lock PASS");
  }finally{await browser.close();}

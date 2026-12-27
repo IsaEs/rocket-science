@@ -146,6 +146,7 @@ pub enum ReadRequest<'a> {
 /// Radar commands that change external systems.
 pub enum WriteRequest<'a> {
     TempoWorklogAdd {
+        observe_only: bool,
         exact_context: &'a str,
         exact_token: &'a str,
         issue: &'a str,
@@ -1190,6 +1191,7 @@ impl WriteRequest<'_> {
                 ])
             }
             Self::TempoWorklogAdd {
+                observe_only,
                 exact_context,
                 exact_token,
                 issue,
@@ -1237,6 +1239,9 @@ impl WriteRequest<'_> {
                     "--exact-token".into(),
                     (*exact_token).into(),
                 ]);
+                if *observe_only {
+                    args.push("--exact-observe-only".into());
+                }
                 args.push((*issue).into());
                 Ok(args)
             }
