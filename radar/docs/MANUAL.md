@@ -184,3 +184,32 @@ Her araç için gerçek read/write sınıfı capabilities çıktısında bulunur
 
 ### MCP çalışma dizini
 `radar mcp --cwd "C:/work/tools"` mevcut mutlak çalışma dizinini sabitler. Bu dizindeki settings.json önceliklidir; yoksa olağan kullanıcı ayar yolu kullanılır. Sunucu yalnız STDIO olarak çalışır; --cwd verilmezse eski davranış değişmez.
+
+### TED exact approval protocol
+
+TED invokes `radar --json --fresh bb approve --project P --repo svc --pr 42
+--user-slug me --exact-mode manual --expected-source FULL_SHA
+--expected-target FULL_SHA --expected-from feature/x --expected-to main`
+(with `--dry-run` for the read-only preview). `automatic` retains checked
+build/merge policy; manual exposes those checks as facts, but both require
+the authenticated token owner, assigned reviewer, open non-draft PR,
+other author and exact revisions. No `--force` for exact mode. The final
+fresh PR read precedes the nonconditional participant PUT. `dispatched`
+and `revision_verified` distinguish a verified write receipt and available
+lastReviewedCommit evidence from observation. Ordinary Radar callers
+without exact mode retain their existing contract.
+
+Exact modda build sonuçları bütün sayfaları doğrulanmadan otomatik
+onay gönderilmez (en fazla 20 sayfa / 2.000 kayıt; eksik sayfa veya
+bilinmeyen durum fail-closed). TED koşullu otomatik review için
+`radar --json --fresh bb pr-comments --project P --repo svc --pr 42 --complete`
+tam ve güncel faaliyet kanıtı döndürür; eksik sayfalarda hata verir.
+Eski `pr-comments`/normal Radar approve çağrılarının davranışı değişmez.
+
+Exact automatic approval requires a nonempty complete all-SUCCESSFUL
+build list. It re-reads merge and complete build facts just before the
+final exact PR GET and denies any changed/failed/unknown fact. Exact
+manual review still shows missing build facts without imposing the
+automatic restriction. A Radar-provable pre-PUT read/check error is
+an identity-bound `dispatched=false` report, not a write failure;
+post-PUT/process/response ambiguity is never treated as no dispatch.

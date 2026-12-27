@@ -1,0 +1,6 @@
+{
+  "operations": [
+    {"http":"GET /prs/{project}/{repo}/{id}/approve-preview","cli":"pr approve-preview","mcp":"ted_pr_approve_preview","mcp_required":["project","repo","pr"]},
+    {"http":"POST /prs/{project}/{repo}/{id}/approve","cli":"pr approve --expected TOKEN --yes","mcp":"ted_pr_approve","mcp_required":["project","repo","pr","expected","confirmed"]}
+  ]
+}

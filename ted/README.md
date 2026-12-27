@@ -64,7 +64,23 @@ Varsayılan yalnız istek üzerine çalışır. Ayna yolu `[confluence].mirror_d
 `allow_push = true`, birebir önizleme SHA-256 doğrulaması, sürüm kontrolü ve
 açık onay zorunludur. Yerel kirli dosyalar çekme sırasında ezilmez.
 Windows aynı config ile MCP: `ted.exe mcp --config ted.toml --cwd .`.
-19 `ted_confluence_*` + 26 `ted_workspace_*` aracı UI ile ortak kod kullanır. Compare git işlemleri için 4 `ted_compare_git_*` aracı (durum, conflict görünümü, önizleme, onaylı uygulama; yalnız stash ve conflict çözümü, `confirmed=true` gerekir, push/checkout/commit yok). PR için `ted_pr_list/detail/diff/drafts/publish_preview` (okuma), `ted_pr_publish` (exact preview token + confirmed) ve `ted_pr_approve` (onaylı yazma; merge yok) ile pod için `ted_pods_list/logs/exceptions` araçları; aynı işlemler CLI'da `ted pr list|show|diff|drafts|publish-preview|publish|approve` ve `ted pods list|logs|exceptions` (yazanlar `--yes` ister; [exact yayın önizlemesi](docs/PR-PUBLICATION.md)).
+19 `ted_confluence_*` + 26 `ted_workspace_*` aracı UI ile ortak kod kullanır. Compare git işlemleri için 4 `ted_compare_git_*` aracı (durum, conflict görünümü, önizleme, onaylı uygulama; yalnız stash ve conflict çözümü, `confirmed=true` gerekir, push/checkout/commit yok). PR için `ted_pr_list/detail/diff/drafts/publish_preview/approve_preview` (okuma), `ted_pr_publish` (exact preview token + confirmed) ve `ted_pr_approve` (exact preview token + confirmed; merge yok) ile pod için `ted_pods_list/logs/exceptions` araçları; aynı işlemler CLI'da `ted pr list|show|diff|drafts|publish-preview|publish|approve-preview|approve` ve `ted pods list|logs|exceptions` (yazanlar `--yes` ister; [exact yayın önizlemesi](docs/PR-PUBLICATION.md), [exact PR onayı](docs/PR-APPROVAL.md)).
+Deploy ve Jenkins salt okunur araçları: `ted_deploy_status({})`, `ted_jenkins_status({})`
+ve `ted_jenkins_log({job,build,lines?})`. Bunlar CLI'daki `ted deploy status --json`,
+`ted jenkins status --json` ve `ted jenkins log <job> <build> --lines 100 --json`
+ile aynı yapılandırılmış veriyi döndürür. Durum sorguları anlık gözlemdir;
+hata/son doğrulama zamanını kontrol edin. CLI/MCP daemon durumunu kaydetmez,
+bildirim veya deploy başlatmaz. Jenkins logu yalnız izlenen job veya doğrulanan
+doğrudan etkin klasör çocuğu ve sayısal build için, job metadata'sındaki tam
+`fullName` eşleşmesi doğrulandıktan sonra okunur. Klasör keşfinde bozuk/kaçış
+içeren/tekrarlanan adlar veya iç içe klasörler izlenmez. Keşfedilen çocuğun
+liste ve tam job kaydında Jenkins temel build rengi (blue/red/yellow/
+aborted/notbuilt, isteğe bağlı _anime) açık olmalıdır; eski grey/disabled renkleri yetki vermez. Yüzde kodlu branch
+adları veya farklı/eksik renkli joblar gerekiyorsa tam job adıyla açıkça
+ayarlanır. Log 1–2000 satır / 64 KiB ile
+sınırlı ve bilinen gizli bilgi kalıpları maskelenerek döner. Maskelenmemiş
+başka hassas veriler barındırabilir. `truncated=true` TED'in ilave kestiğini gösterir.
+[İşlem sözleşmesi](docs/contracts/deploy-jenkins-read.json).
 Radar'ın diğer MCP araçları korunur; kalan eski TED ekranlarının MCP adaptasyonu
 aşamalı genişletilir.
 
@@ -124,6 +140,36 @@ açmaz. `CLAUDE_CODE_SESSION_ID` yeni Claude sürümlerinde kullanılır; /clear
 veya ID'siz --continue sonrası güncel UUID açıkça verilmelidir. Tam sohbeti,
 token veya şirket verisini başka yere kopyalamayın; kurumun Claude/MCP
 politikası geçerlidir. Worklog zamanlayıcı kayıtları bu oturumlarla karıştırılmaz.
+
+**Agent Manager (ilk salt okunur dilim).** Ayarlar → Agent Manager, araç
+sağlayıcısından bağımsız kaydedilmiş Jira oturumları, PR inceleme görevleri,
+eski çalıştırıcı kayıtları ve ayrı workflow bağlamını gösterir. Gerçek sağlayıcı
+UUID'si yalnız geçerli kayıtlı kimlikten, rol yalnız mevcut analiz/development
+veya review metadata'sından gelir; repo/branch/dizin kayıtlı bağlamdır, worktree
+doğrulaması veya canlı süreç kanıtı değildir. Checkpoint, sonraki adım, paket,
+Jira alt görev, analiz revizyon onayı ve yerel review sonucu (yayın onayı
+değil) mevcut olduğunda gösterilir. Canlı process, kaynak kullanımı, küresel UUID tekilliği ve
+tanımlanmamış roller bilinmiyor. Workflow kaydı tek başına bir ajan değildir.
+
+Aynı salt okunur sözleşme `ted agent inventory --config ted.toml --issue DEMO-1`
+ve MCP `ted_agent_inventory({issue?,kind?,limit?})` ile kullanılabilir.
+`kind`: workspace_session, review_task, legacy_run, workflow_context;
+limit varsayılan 100, en fazla 300. Filtre yalnız kaydın gerçek Jira bağını
+kullanır; PR/workflow için Jira anahtarı tahmin edilmez. Her kaynak bağımsız
+tarama, kayıt, bayt ve satır bütçesine sahiptir: en fazla 8192 ad taranır,
+1024 kayıt seçilir, 8 MiB metadata okunur ve 750 gözlemlenen kayıt tutulur.
+Zaman damgalı run id'leri yeni→eski seçilir; kapsama sınırları ve
+`latest_records_complete=false` en yeni kayıtların tümünün garanti
+edilemediğini açıkça belirtir. Yerel metadata dışına çıkılmaz; prompt,
+transcript, raw command, dosya içeriği veya log okunmaz. Ajan tarafından
+yazılan checkpoint/sonraki adım `untrusted_data` alanında, bilinen gizli bilgi
+kalıpları maskelenerek yalnız veri olarak döner; talimat veya işlem onayı değildir. Bu ilk dilim hiçbir terminal seçimi/başlatma/devam etme eylemi sunmaz:
+filtreli veya sınırlı envanter UUID'nin küresel tekilliğini doğrulayamaz.
+Mevcut Jira/PR native terminal akışı ve açık kullanıcı onayı değişmez.
+Eski çalışma geçmişi aynı ekrandan
+erişilebilir. Bu sürüm yeni runtime, dış provider keşfi, canlı süreç izleme,
+otomatik görev başlatma veya resource ölçümü getirmez.
+[İşlem sözleşmesi](docs/contracts/agent-inventory.json).
 
 **Claude + Copilot CLI yönetimi.** İşler → Jira işi → Claude ve Copilot oturumları: sağlayıcıyı seçip yeni oturum hazırla, ardından TED alt terminalinde açıkça başlat. Mevcut Copilot kaydı tam UUID ve özgün dizinle devam eder; yeni kayıt kendi UUID'sini alır. Windows'ta native PATH veya resmi npm @github/copilot paketi içindeki Node.js npm-loader.js doğrudan kullanılır; .cmd, shell interpolasyonu, otomatik güven/izin açma ve kurumsal MCP politikasını değiştirme yoktur. Copilot kendi hesabı ve izinlerine bağlıdır. MCP: ted_workspace_session_prepare(key,provider,cwd?), ted_workspace_session_retry(key,id,external_id,confirmed), ted_workspace_resume_info(key,id), ted_workspace_resume(key,id,confirmed), ted_workspace_session_checkpoint(key,provider?,external_id?,summary,next_action); Copilot checkpoint'te tam ID açıkça verilir. Eksik/legacy opaque ID kayıtları aktarım için korunur, tahmini oturum açılmaz.
 

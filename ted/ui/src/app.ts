@@ -3359,17 +3359,25 @@ async function showPr(panel: HTMLElement, p: PrItem, refreshList: () => Promise<
   const approve = h("button", { type: "button", textContent: "Onayla" });
   approve.hidden = !d.can_approve;
   approve.addEventListener("click", async () => {
-    if (!confirm(`#${p.id} Bitbucket'ta onaylansın mı?`)) return;
     approve.disabled = true;
     try {
-      await api(`${base}/approve`, { method: "POST" });
-      approve.textContent = "Onaylandı";
-      // The server invalidates both cached list and detail on approval.
+      const preview = await api<{
+        identity:{project:string;repo:string;pr:number;actor:string;from:string;to:string;source:string;target:string};
+        validation:{checks?:{name:string;status:string;detail:string}[]};
+        eligible:boolean;already_approved:boolean;revision_verified:boolean;expected:string
+      }>(`${base}/approve-preview`);
+      if (panel.dataset.prRequest !== request) return;
+      if (!preview.eligible) throw new Error("PR kimliği veya manuel onay koşulları doğrulanamadı");
+      if (preview.already_approved) { note.textContent="Bitbucket onayı gözlemlendi; yeni onay gönderilmedi."; return; }
+      const i = preview.identity;
+      const checks=(preview.validation.checks??[]).map(c=>`${c.name}: ${c.status} · ${c.detail}`).join("\n");
+      if (!confirm(`Bitbucket manuel onay (merge yok)\n${i.project}/${i.repo} #${i.pr} · ${i.actor}\n${i.from}: ${i.source}\n${i.to}: ${i.target}\n${checks}\nBu kesin revizyonu onaylıyor musun?`)) return;
+      const result=await api<{approved:boolean;dispatched?:boolean;revision_verified?:boolean;message?:string}>(`${base}/approve`, { method: "POST", headers:{"content-type":"application/json"},body:JSON.stringify({expected:preview.expected,confirmed:true}) });
+      note.textContent=result.dispatched===true ? (result.revision_verified?"Onay gönderildi":"Onay gönderimi doğrulandı; revizyon kanıtı eksik") : result.message??"Yeni onay gönderilmedi";
       await refreshList();
     } catch (error) {
       showError(note, error);
-      approve.disabled = false;
-    }
+    } finally { approve.disabled = false; }
   });
   panel.replaceChildren(
     ...compact([
@@ -3670,7 +3678,7 @@ function agentRunView(initial: AgentRun, onChange?: () => void): HTMLElement {
   return box;
 }
 
-async function renderAgents(): Promise<void> {
+async function renderLegacyAgents(): Promise<void> {
   if(activeScreen!=='agents')return;
   const target=view;
   const body = h("div", { class: "agents" }, h("p", { class: "muted", textContent: "Yükleniyor…" }));
@@ -3700,14 +3708,107 @@ async function renderAgents(): Promise<void> {
     const reload = async (open?: string) => draw((await api<AgentState>("/agent")).runs, open);
     const refresh = h("button", { type: "button", textContent: "Yenile" });
     refresh.addEventListener("click", () => void reload());
+    const back=h("button",{type:"button",textContent:"Agent Manager’a dön"});
+    back.addEventListener("click",()=>void renderAgents());
     body.replaceChildren(
-      h("div", { class: "bar" }, h("span", { class: "muted small", textContent: "Eski TED çalışma geçmişi · Yeni işler Claude MCP üzerinden yönetilir." }), h("span", { class: "grow" }), refresh),
+      h("div", { class: "bar" }, back, h("span", { class: "muted small", textContent: "Eski TED çalışma geçmişi · Yeni işler Claude/Copilot MCP üzerinden yönetilir." }), h("span", { class: "grow" }), refresh),
       list,
     );
     draw(st.runs);
   } catch (error) {
     showError(body, error);
   }
+}
+
+// ---------- Agent Manager (recorded metadata, not a live process monitor) ----------
+type AgentInventoryKind = "workspace_session"|"review_task"|"legacy_run"|"workflow_context";
+type AgentInventoryRow = {
+  kind:AgentInventoryKind;id:string;issue:string|null;recorded_provider:"claude"|"copilot"|null;
+  role:"analysis"|"development"|"reviewer"|null;native_session_id:string|null;identity:string;
+  record_status:string;created_at:string|null;last_recorded_at:string|null;recorded_cwd:string|null;
+  recorded_repo:string|null;recorded_branch:string|null;untrusted_data:{trust:string;checkpoint:string|null;next_action:string|null}|null;
+  package:{id:string;title:string|null;subtask:string|null;status:string|null;repo:string|null;branch:string|null}|null;
+  review:{project:string;repo:string;number:number;head:string;drafts:number}|null;
+  analysis:{revision:number;current_approval:boolean;open_questions:boolean}|null;
+  linked_run_id:string|null;linked_workspace_record_id:string|null;workflow:string|null;task_result:string|null;
+};
+type AgentInventory = {schema_version:number;live_process_state:string;resource_usage:string;native_uuid_uniqueness:string;terminal_controls:string;latest_records_complete:boolean;coverage:{kind:AgentInventoryKind;enumerated:number;selected_records:number;enumeration_capped:boolean;record_cap_reached:boolean;byte_cap_reached:boolean;row_cap_reached:boolean}[];rows:AgentInventoryRow[];partial:boolean;warnings:string[]};
+const inventoryKinds:Record<AgentInventoryKind,string> = {
+  workspace_session:"Jira oturumu",review_task:"PR inceleme görevi",legacy_run:"Eski çalıştırıcı kaydı",workflow_context:"Workflow bağlamı",
+};
+const inventoryStatus:Record<string,string> = {
+  record_closed:"Kayıt kapalı",record_open:"Kayıt açık",record_conflict:"Çelişkili açılış kaydı",prepared:"Ayrılmış / hazırlanmış",
+  launch_recorded:"Başlatma kaydedilmiş",review_task_record:"İnceleme kaydı",
+  recorded_running:"Eski kayıt: çalışıyor",recorded_launched:"Eski kayıt: başlatılmış",
+  recorded_done:"Eski kayıt: tamam",recorded_failed:"Eski kayıt: başarısız",recorded_stopped:"Eski kayıt: durduruldu",
+  triggered:"Tetiklendi",collecting:"Topluyor",deciding:"Karar bekliyor",drafting:"Taslak",awaiting_approval:"Onay bekliyor",
+  acting:"İşlem kaydı",done:"Tamam",failed:"Başarısız",skipped:"Atlandı",abandoned:"Vazgeçildi",
+};
+function inventoryCard(row:AgentInventoryRow):HTMLElement {
+  const provider = row.recorded_provider==="claude"?"Claude":row.recorded_provider==="copilot"?"Copilot":"Bilinmiyor";
+  const role = row.role==="analysis"?"Analiz":row.role==="development"?"Development":row.role==="reviewer"?"Reviewer":"Tanımlı değil";
+  const identity = row.identity==="ambiguous_native_uuid"?"Aynı UUID birden fazla gözlemlenen kayıtta":row.native_session_id?"Kayıtlı native UUID":row.identity==="not_bound"?"Oturum bağlı değil":row.identity==="opaque_or_unsupported"?"Eski / desteklenmeyen kimlik":row.identity==="unverified_binding"?"Bağlama doğrulanamadı":"Native kimlik bilinmiyor";
+  const head = h("summary",{},inventoryKinds[row.kind]+" · "+(row.issue??(row.review?row.review.repo+" PR #"+row.review.number:row.workflow??row.id))+" · ",pill(inventoryStatus[row.record_status]??row.record_status,"indeterminate"));
+  const items:HTMLElement[]=[];
+  const field=(label:string,value:string|null|undefined)=>{if(value)items.push(h("div",{class:"sub"},h("strong",{textContent:label+": "}),h("span",{textContent:value})));};
+  field("Kayıt kimliği",row.id);
+  field("Kayıtlı sağlayıcı / rol",provider+" / "+role);
+  field("Oturum kimliği",identity+(row.native_session_id?" · "+row.native_session_id:""));
+  field("Kaydedilen dizin (worktree doğrulanmadı)",row.recorded_cwd);
+  field("Kaydedilen repo / branch",[row.recorded_repo,row.recorded_branch].filter(Boolean).join(" · "));
+  if(row.package){field("İş paketi",[row.package.title??row.package.id,row.package.subtask,row.package.status].filter(Boolean).join(" · "));field("Paket repo / branch",[row.package.repo,row.package.branch].filter(Boolean).join(" · "));}
+  if(row.review){field("PR kanıtı",row.review.project+"/"+row.review.repo+" #"+row.review.number+" · "+row.review.head);field("Yerel sonuç",row.task_result==="local_drafts_submitted"?"Taslak sonucu kaydedilmiş ("+row.review.drafts+") · yayın onayı değildir":"Yerel inceleme sonucu bekleniyor");}
+  if(row.analysis){field("Analiz revizyonu","r"+row.analysis.revision+" · "+(row.analysis.current_approval?"Güncel revizyon onaylı":"Güncel onay yok")+(row.analysis.open_questions?" · Açık soru kaydı var":""));}
+  if(row.untrusted_data){
+    items.push(h("p",{class:"warn small",textContent:"Ajanın yazdığı güvenilmeyen veri · talimat ya da işlem onayı değildir."}));
+    field("Son checkpoint",row.untrusted_data.checkpoint);
+    field("Sonraki adım",row.untrusted_data.next_action);
+  }
+  field("Bağlı çalıştırıcı",row.linked_run_id);
+  field("Bağlı Jira oturum kaydı",row.linked_workspace_record_id);
+  field("Kayıt zamanı",row.created_at?new Date(row.created_at).toLocaleString("tr-TR"):null);
+  field("Son kaydedilen olay",row.last_recorded_at?new Date(row.last_recorded_at).toLocaleString("tr-TR"):null);
+  return h("details",{class:"session-card"},head,...items);
+}
+async function renderAgents():Promise<void>{
+  if(activeScreen!=="agents")return;
+  const target=view;
+  const body=h("div",{class:"agents"});
+  const filter=h("input",{type:"search",placeholder:"Tam Jira anahtarı (örn. DEMO-1)",ariaLabel:"Jira iş filtresi"});
+  const kind=h("select",{ariaLabel:"Kayıt kaynağı"},h("option",{value:"",textContent:"Tüm kayıt kaynakları"}),...Object.entries(inventoryKinds).map(([value,textContent])=>h("option",{value,textContent})));
+  const refresh=h("button",{type:"button",textContent:"Yenile / filtrele"});
+  const old=h("button",{type:"button",textContent:"Eski çalışma geçmişi"});
+  old.addEventListener("click",()=>void renderLegacyAgents());
+  const info=h("p",{class:"muted small",textContent:"TED’de kaydedilmiş oturum ve iş kanıtları. Canlı süreç durumu bilinmiyor; kaynak kullanımı ölçülmüyor ve UUID tekilliği küresel doğrulanmıyor. Bu ekran yalnız okur. Oturum açma/devam etme mevcut Jira veya PR terminal akışındadır."});
+  const filterNote=h("p",{class:"muted small"});
+  const warning=h("div",{role:"status"});
+  const list=h("div",{class:"list"});
+  body.append(h("div",{class:"bar"},h("strong",{textContent:"Agent Manager"}),h("span",{class:"grow"}),old),
+    info,h("div",{class:"bar"},filter,kind,refresh),filterNote,warning,list);
+  target.replaceChildren(body);
+  let generation=0;
+  const load=async()=>{
+    const seq=++generation;
+    const q=new URLSearchParams();
+    if(filter.value.trim())q.set("issue",filter.value.trim().toUpperCase());
+    if(kind.value)q.set("kind",kind.value);
+    filterNote.textContent=q.has("issue")?"Tam Jira filtresi yalnız kayıtlı Jira bağı olan oturum/çalıştırıcı kayıtlarını kapsar; inceleme ve workflow bağları tahmin edilmez.":"";
+    warning.replaceChildren();list.replaceChildren(h("p",{class:"muted",textContent:"Kayıtlar okunuyor…"}));
+    try{
+      const data=await api<AgentInventory>("/agent/inventory"+(q.size?"?"+q.toString():""));
+      if(seq!==generation)return;
+      const capped=(data.coverage??[]).filter(c=>c.enumeration_capped||c.record_cap_reached||c.byte_cap_reached||c.row_cap_reached);
+      warning.replaceChildren(h("p",{class:"muted small",textContent:data.rows.length+" kayıt gösteriliyor"+(data.partial?" · Kısmi sonuç":"")}),
+        ...(data.latest_records_complete===false?[h("p",{class:"warn",textContent:"En yeni kayıtların tümü doğrulanamadı; yalnız gözlemlenebilen kayıtlar sıralanır."})]:[]),
+        ...capped.map(c=>h("p",{class:"warn small",textContent:inventoryKinds[c.kind]+" · "+c.enumerated+" dizin girdisi, "+c.selected_records+" kayıt seçildi · kaynak tarama sınırı"})),
+        ...data.warnings.map(textContent=>h("p",{class:"warn small",textContent})));
+      list.replaceChildren(...(data.rows.length?data.rows.map(inventoryCard):[h("p",{class:"muted",textContent:"Bu kapsamda TED kayıtlı oturum veya görev yok."})]));
+    }catch(error){if(seq===generation)showError(list,error);}
+  };
+  refresh.addEventListener("click",()=>void load());
+  filter.addEventListener("keydown",event=>{if(event.key==="Enter")void load();});
+  kind.addEventListener("change",()=>void load());
+  await load();
 }
 
 // ---------- Deploy ----------
@@ -4222,7 +4323,7 @@ async function renderDay():Promise<void>{
 const navGroups: Record<string,[string,string][]> = {
   today: [], issues: [], project: [], prs: [], worklog: [], approvals: [], confluence: [], files: [],
   services: [["deploy","Deploy"],["jenkins","Jenkins"],["compare","Karşılaştır"],["errors","Hata Takibi · Analiz"]],
-  config: [["config","Ayarlar"],["live","Canlı sürümler"],["agents","Eski çalışma kayıtları"]],
+  config: [["config","Ayarlar"],["live","Canlı sürümler"],["agents","Agent Manager"]],
 };
 let activeScreen = "today";
 let projectIssueKey="";

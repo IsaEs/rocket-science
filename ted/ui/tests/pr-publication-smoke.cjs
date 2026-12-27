@@ -19,6 +19,14 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
    const files={"/":["index.html","text/html"],"/app.js":["dist/app.js","text/javascript"],"/style.css":["style.css","text/css"]};
    const f=files[u.pathname];if(f)return route.fulfill({contentType:f[1],body:fs.readFileSync(path.join(root,f[0]))});
    const json=value=>route.fulfill({json:value});
+   if(u.pathname===base+"/approve-preview"&&req.method()==="GET"){
+    return json({identity:{project:"DEMO",repo:"svc",pr:7,actor:"me",source:head,target,from:"feature/demo",to:"main"},validation:{checks:[{name:"builds",status:"fail",detail:"Synthetic running build"}]},eligible:true,already_approved:false,revision_verified:false,expected});
+   }
+   if(u.pathname===base+"/approve"&&req.method()==="POST"){
+    const body=req.postDataJSON();posts.push({path:u.pathname,body});
+    assert.deepEqual(body,{expected,confirmed:true});
+    return json({approved:true,dispatched:true,revision_verified:true});
+   }
    if(u.pathname===base+"/drafts/publish-preview"&&req.method()==="POST"){
     const body=req.postDataJSON();posts.push({path:u.pathname,body});
     return json({project:"DEMO",repo:"svc",pr:7,head,target,expected,indexes:body.indexes,comments:body.indexes.map(i=>({index:i,text:drafts.drafts[i].severity==="Öneri"?"**Öneri**: "+drafts.drafts[i].text:drafts.drafts[i].text,path:i===0?"a.ts":"",line:i===0?2:0,line_type:i===0?"ADDED":""}))});
@@ -71,6 +79,13 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   await send.click();
   await page.getByText("Yayınlandı.",{exact:true}).waitFor();
   assert.equal(posts.filter(c=>c.path.endsWith("/publish")).length,1);
+  const approve=page.getByRole("button",{name:"Onayla",exact:true});
+  await Promise.all([page.waitForEvent("dialog").then(async d=>{assert.ok(d.message().includes(head)&&d.message().includes(target)&&d.message().includes("me")&&d.message().includes("Synthetic running build"));await d.dismiss();}),approve.click()]);
+  assert.equal(posts.filter(c=>c.path.endsWith("/approve")).length,0);
+  await Promise.all([page.waitForEvent("dialog").then(async d=>{assert.ok(d.message().includes(head)&&d.message().includes(target));await d.accept();}),approve.click()]);
+  await page.waitForFunction(()=>!document.querySelector("button[disabled]") || document.body.textContent.includes("Onay gönderildi"));
+  await page.waitForTimeout(100);
+  assert.equal(posts.filter(c=>c.path.endsWith("/approve")).length,1);
   assert.deepEqual(errors,[]);
   console.log("PR publication exact visible preview, selection/edit invalidation, only confirmed token POST PASS");
  }finally{await browser.close();}

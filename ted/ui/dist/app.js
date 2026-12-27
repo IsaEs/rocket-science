@@ -1130,6 +1130,12 @@ function createOutputPanel(panel, onClose, onActivity = () => { }) {
         timer = window.setInterval(() => void fetchOutput(), 1000);
     };
 }
+const SEARCH_MIN = 2, SEARCH_MAX = 256, SEARCH_DEBOUNCE = 300, SEARCH_LIMIT = 100;
+const SEARCH_REASONS = { time: "süre doldu", bytes: "bayt sınırı doldu", limit: "sonuç sınırı (" + SEARCH_LIMIT + ")", output: "yanıt sınırı", inventory: "dosya sınırı", per_file: "dosya başına hit sınırı" };
+const SEARCH_SKIPPED = { not_regular: "normal olmayan dosya", too_large: "büyük dosya", binary: "ikili dosya", non_utf8: "UTF-8 olmayan dosya", changed_during_read: "okunurken değişen dosya" };
+function safeHitPath(path) {
+    return path.length > 0 && !path.startsWith("/") && !/[\\\u0000:]/.test(path) && !path.split("/").some(p => p === "" || p === "." || p === "..");
+}
 let projectEditorPromise = null;
 function loadProjectEditor() {
     const host = window;
@@ -1195,6 +1201,14 @@ class ProjectExplorer {
         this.historyEpoch = 0;
         this.liveSelections = new Map();
         this.filter = "";
+        this.searchQuery = "";
+        this.searchResult = null;
+        this.searchBusy = false;
+        this.searchError = "";
+        this.searchEpoch = 0;
+        this.searchTimer = 0;
+        this.searchAbort = null;
+        this.searchBody = null;
         this.activeFile = "";
         this.buffers = new Map();
         this.selectedTrees = new Map();
@@ -1218,13 +1232,14 @@ class ProjectExplorer {
         this.generation++;
         this.editorEpoch++;
         this.historyEpoch++;
+        this.resetSearch();
         this.editor?.destroy();
         this.editor = null;
         this.syncEditorState = null;
         this.target = null;
     }
-    request(action, key = this.key) {
-        return api("/project", { method: "POST", body: JSON.stringify({ key, ...action }) });
+    request(action, key = this.key, signal) {
+        return api("/project", { method: "POST", body: JSON.stringify({ key, ...action }), signal });
     }
     valid(generation) { return generation === this.generation && Boolean(this.target?.isConnected); }
     mount(target, key) {
@@ -1237,6 +1252,7 @@ class ProjectExplorer {
         this.activeFile = "";
         this.filter = "";
         this.resetHistory();
+        this.resetSearch(true);
         this.header = h("div", { class: "project-header" });
         this.treePane = h("div", { class: "project-tree-pane" });
         this.editorPane = h("div", { class: "project-editor-pane" });
@@ -1370,6 +1386,7 @@ class ProjectExplorer {
         this.activeFile = "";
         this.filter = "";
         this.resetHistory();
+        this.resetSearch(true);
         this.selectedTrees.set(this.key, tree.id);
         this.drawHeader();
         this.drawTree();
@@ -1408,12 +1425,20 @@ class ProjectExplorer {
         const changes = h("button", { type: "button", class: "chip" + (this.mode === "changes" ? " on" : ""), textContent: "Changes (" + data.changes.length + ")" });
         const live = h("button", { type: "button", class: "chip" + (this.mode === "live" ? " on" : ""), textContent: "Canlı fark" + (this.history ? " (" + this.history.changes.length + ")" : "") });
         const commits = h("button", { type: "button", class: "chip" + (this.mode === "commits" ? " on" : ""), textContent: "Commitler" + (this.history ? " (" + this.history.commits.length + (this.history.truncated ? "+" : "") + ")" : "") });
-        const toolbar = h("div", { class: "project-list-toolbar" }, files, changes, live, commits);
+        const find = h("button", { type: "button", class: "chip" + (this.mode === "search" ? " on" : ""), textContent: "Kod ara" });
+        const toolbar = h("div", { class: "project-list-toolbar" }, files, changes, find, live, commits);
+        find.addEventListener("click", () => { this.mode = "search"; this.drawTree(); });
         const content = h("div", { class: "project-file-list" });
         files.addEventListener("click", () => { this.mode = "files"; this.drawTree(); });
         changes.addEventListener("click", () => { this.mode = "changes"; this.drawTree(); });
         live.addEventListener("click", () => this.activateHistory("live"));
         commits.addEventListener("click", () => this.activateHistory("commits"));
+        if (this.mode !== "search")
+            this.resetSearch();
+        if (this.mode === "search") {
+            this.treePane.replaceChildren(toolbar, this.searchView());
+            return;
+        }
         if (this.mode === "live" || this.mode === "commits") {
             this.treePane.replaceChildren(toolbar, this.historyView());
             return;
@@ -1467,6 +1492,139 @@ class ProjectExplorer {
         };
         this.treePane.replaceChildren(toolbar, filter, content);
         drawContent();
+    }
+    resetSearch(clearQuery = false) {
+        this.searchEpoch++;
+        window.clearTimeout(this.searchTimer);
+        this.searchAbort?.abort();
+        this.searchAbort = null;
+        this.searchResult = null;
+        this.searchBusy = false;
+        this.searchError = "";
+        this.searchBody = null;
+        if (clearQuery)
+            this.searchQuery = "";
+    }
+    searchView() {
+        const input = h("input", { type: "search", value: this.searchQuery, placeholder: "Kodda ara (birebir, büyük/küçük harf duyarlı)…", ariaLabel: "Proje kodunda ara" });
+        const body = h("div", { class: "project-file-list project-search-results", role: "region", ariaLabel: "Kod arama sonuçları" });
+        this.searchBody = body;
+        input.addEventListener("input", () => { this.searchQuery = input.value; this.scheduleSearch(); });
+        input.addEventListener("keydown", e => { if (e.key === "Enter") {
+            e.preventDefault();
+            this.scheduleSearch(0);
+        } });
+        if (this.searchQuery.trim() && !this.searchResult && !this.searchBusy)
+            this.scheduleSearch(0);
+        else
+            this.drawSearch();
+        return h("div", { class: "project-search" }, input, body);
+    }
+    searchValid(q) {
+        if (!q.trim())
+            return "";
+        if (/[\u0000-\u001f\u007f]/.test(q))
+            return "Arama metni tek satır olmalı; kontrol karakteri içeremez.";
+        if (new TextEncoder().encode(q).length > SEARCH_MAX)
+            return "Arama metni en çok " + SEARCH_MAX + " UTF-8 bayt olabilir.";
+        if (q.trim().length < SEARCH_MIN)
+            return "En az " + SEARCH_MIN + " karakter yazın.";
+        return "";
+    }
+    scheduleSearch(delay = SEARCH_DEBOUNCE) {
+        // A new keystroke invalidates every earlier request: abort + epoch.
+        this.searchEpoch++;
+        window.clearTimeout(this.searchTimer);
+        this.searchAbort?.abort();
+        this.searchAbort = null;
+        const q = this.searchQuery, problem = this.searchValid(q);
+        this.searchResult = null;
+        this.searchError = problem;
+        this.searchBusy = !problem && Boolean(q.trim());
+        this.drawSearch();
+        if (!this.searchBusy)
+            return;
+        const epoch = this.searchEpoch;
+        this.searchTimer = window.setTimeout(() => void this.runSearch(q, epoch), delay);
+    }
+    async runSearch(q, epoch) {
+        const tree = this.selected;
+        if (!tree || epoch !== this.searchEpoch)
+            return;
+        const gen = this.generation, abort = new AbortController();
+        this.searchAbort = abort;
+        try {
+            const result = await this.request({ action: "search_text", tree: tree.id, query: q, limit: SEARCH_LIMIT }, tree.profile, abort.signal);
+            if (!this.valid(gen) || epoch !== this.searchEpoch || this.selected?.id !== tree.id)
+                return;
+            if (result.tree?.id !== tree.id)
+                throw new Error("Arama başka bir worktree için döndü; sonuç atıldı.");
+            const matches = result.matches.filter(m => safeHitPath(m.path) && Number.isInteger(m.line) && m.line > 0 && typeof m.revision === "string");
+            const invalid = result.matches.length - matches.length;
+            // A filtered answer is never presented as complete.
+            this.searchResult = { ...result, matches, invalid, complete: result.complete && invalid === 0 };
+            this.searchBusy = false;
+            this.searchError = "";
+        }
+        catch (e) {
+            if (abort.signal.aborted || !this.valid(gen) || epoch !== this.searchEpoch)
+                return;
+            this.searchBusy = false;
+            this.searchResult = null;
+            this.searchError = String(e);
+        }
+        this.drawSearch();
+    }
+    drawSearch() {
+        const body = this.searchBody;
+        if (!body)
+            return;
+        const result = this.searchResult, parts = [];
+        if (!this.searchQuery.trim())
+            parts.push(h("p", { class: "muted pad", textContent: "Yalnız .java, .rs, .ts, .tsx dosyalarında, seçili worktree'de aranır. Secret benzeri satırlar gizlenir." }));
+        if (this.searchBusy)
+            parts.push(h("p", { class: "muted pad", role: "status", textContent: "Aranıyor…" }));
+        if (this.searchError)
+            parts.push(h("p", { class: "error pad", role: "alert", textContent: this.searchError }));
+        if (result) {
+            const notes = [];
+            const reasons = result.partial_reasons.map(r => SEARCH_REASONS[r] ?? r);
+            const skipped = Object.entries(result.skipped).filter(([k, v]) => v > 0 && k in SEARCH_SKIPPED).map(([k, v]) => v + " " + SEARCH_SKIPPED[k]);
+            const stale = result.stale.hits + result.unverified.hits;
+            const badges = [pill(result.complete ? "Tam" : "Kısmi", result.complete ? "done" : "warn")];
+            if (result.invalid)
+                badges.push(pill(result.invalid + " geçersiz sonuç atıldı", "warn"));
+            if (stale)
+                badges.push(pill(stale + " eski/doğrulanamayan sonuç atıldı", "warn"));
+            const skippedTotal = Object.entries(result.skipped).filter(([k]) => k in SEARCH_SKIPPED).reduce((a, [, v]) => a + v, 0);
+            if (skippedTotal)
+                badges.push(pill(skippedTotal + " dosya atlandı", "warn"));
+            parts.push(h("div", { class: "project-search-summary" }, h("span", { textContent: result.matches.length + " sonuç" }), ...badges));
+            if (!result.complete) {
+                notes.push("Arama tamamlanmadı" + (reasons.length ? ": " + reasons.join(", ") : "") + ". " + (result.matches.length ? "" : "Sonuç yok ama bu 'kodda yok' demek değildir. ") + "Aramayı daraltın.");
+            }
+            if (skipped.length)
+                notes.push("Atlanan: " + skipped.join(", ") + ".");
+            if (result.stale.files || result.unverified.files)
+                notes.push("Taramadan sonra değişen dosyalardaki sonuçlar gösterilmedi.");
+            for (const n of notes)
+                parts.push(h("p", { class: "warn small pad", textContent: n }));
+            if (!result.matches.length && result.complete)
+                parts.push(h("p", { class: "muted pad", textContent: "Sonuç bulunamadı." }));
+            const tree = this.selected;
+            let current = "";
+            for (const hit of result.matches) {
+                if (hit.path !== current) {
+                    current = hit.path;
+                    parts.push(h("div", { class: "project-search-file", title: hit.path, textContent: hit.path }));
+                }
+                const row = h("button", { type: "button", class: "project-search-hit" + (hit.masked ? " masked" : ""), title: hit.path + ":" + hit.line, ariaLabel: "Satırı aç: " + hit.path + ":" + hit.line }, h("span", { class: "project-search-line", textContent: String(hit.line) }), h("span", { class: "project-search-text", textContent: hit.masked ? "satır gizlendi (secret benzeri)" : hit.text.trim() }));
+                row.addEventListener("click", () => { if (tree && this.selected?.id === tree.id)
+                    void this.openFile(hit.path, false, { line: hit.line, revision: hit.revision }); });
+                parts.push(row);
+            }
+        }
+        body.replaceChildren(...parts);
     }
     resetHistory() {
         this.historyEpoch++;
@@ -1637,14 +1795,72 @@ class ProjectExplorer {
             const diff = await this.request({ action: commit ? "commit_diff" : "history_diff", tree: tree.id, ...this.historyArgs(history), path, ...(commit ? { commit } : {}) }, tree.profile);
             if (!this.valid(gen) || epoch !== this.editorEpoch || this.history !== history)
                 return;
-            this.renderDiff(diff, commit ? "Commit " + commit.slice(0, 8) : history.base_sha.slice(0, 8) + " → " + history.head_sha.slice(0, 8));
+            const label = commit ? "Commit " + commit.slice(0, 8) : history.base_sha.slice(0, 8) + " → " + history.head_sha.slice(0, 8);
+            this.renderDiff(diff, label, undefined, () => void this.openStructuralDiff(tree, history, diff, label, commit));
         }
         catch (e) {
             if (this.valid(gen) && epoch === this.editorEpoch)
                 this.message(String(e), true);
         }
     }
-    renderDiff(diff, label, open) {
+    async openStructuralDiff(tree, history, diff, label, commit) {
+        const gen = this.generation, epoch = ++this.editorEpoch;
+        const restore = () => { this.editorEpoch++; this.renderDiff(diff, label, undefined, () => void this.openStructuralDiff(tree, history, diff, label, commit)); };
+        const header = h("div", { class: "bar project-editor-header" }, h("b", { class: "mono", textContent: diff.path }), pill("Yapısal fark"), h("span", { class: "grow" }));
+        const back = h("button", { type: "button", textContent: "Git diff" });
+        back.addEventListener("click", restore);
+        header.append(back);
+        const content = h("div", { class: "project-structural", ariaLabel: "Yapısal fark sonucu" }, h("p", { class: "muted", textContent: "Değişmez Git kayıtları okunuyor…" }));
+        this.editorPane.replaceChildren(header, content);
+        this.message("");
+        try {
+            const result = await this.request({ action: commit ? "structural_commit_diff" : "structural_diff", tree: tree.id, ...this.historyArgs(history), path: diff.path, ...(commit ? { commit } : {}) }, tree.profile);
+            if (!this.valid(gen) || epoch !== this.editorEpoch || this.history !== history || this.selected?.id !== tree.id)
+                return;
+            if (result.tree !== tree.id || result.path !== diff.path || result.base_sha !== history.base_sha || result.head_sha !== history.head_sha || result.to_sha !== (commit ?? history.head_sha) || !result.uncommitted_excluded)
+                throw new Error("Yapısal farkın Git kanıtı değişti; yenileyin.");
+            const statuses = { compared: "Sözdizimi karşılaştırıldı", layout_only: "Yalnız sözdizimi dışındaki boşluklar değişti", identical_source: "Kaynak metni aynı", partial: "Kısmi sonuç; bazı semboller eşleştirilemedi", unsupported: "Bu dosya türü desteklenmiyor", unknown: "Sözdizimi güvenle karşılaştırılamadı" };
+            const changeNames = { added: "Eklendi", removed: "Silindi", changed: "Değişti", reordered: "Sırası değişti" };
+            const notes = [
+                h("p", { class: "muted small", textContent: "Yalnız commit edilmiş Git kayıtları · çalışma ağacındaki kaydedilmiş/kaydedilmemiş düzenlemeler dahil değil. Davranış veya anlamsal eşdeğerlik kanıtı değildir." }),
+                h("p", { class: "mono small", textContent: (result.from_sha ?? "Yok") + " → " + result.to_sha }),
+                h("p", { class: result.status === "unknown" || result.status === "partial" || result.status === "unsupported" ? "warn" : "", textContent: statuses[result.status] ?? "Bilinmeyen sonuç" })
+            ];
+            if (result.source_presence?.before === false)
+                notes.push(h("p", { class: "warn small", textContent: "Önce (" + (result.from_sha?.slice(0, 8) ?? "parent yok") + "): Bu revizyonda dosya yok." }));
+            if (result.source_presence?.after === false)
+                notes.push(h("p", { class: "warn small", textContent: "Sonra (" + result.to_sha.slice(0, 8) + "): Bu revizyonda dosya yok." }));
+            notes.push(h("p", { class: "muted small", textContent: "Alanlar, başlangıç blokları ve bazı iç içe/enum sabit gövdeleri ayrı sembol satırı olmayabilir. Üst sınıf veya enum satırını ve Git diff'i inceleyin." }));
+            if (result.reason) {
+                const reasons = {
+                    unsupported_language: "Desteklenmeyen dil", source_limit: "Dosya boyutu sınırı aşıldı", binary_or_non_utf8: "Dosya ikili veya UTF-8 değil",
+                    parse_error: "Sözdizimi ayrıştırılamadı", grammar_unavailable: "Dil ayrıştırıcısı kullanılamıyor", parse_time_limit: "Ayrıştırma emniyet süresi aşıldı",
+                    node_depth_or_time_limit: "Düğüm, derinlik veya emniyet süresi sınırı aşıldı", symbol_limit: "Sembol sayısı sınırı aşıldı",
+                    unclassified_tokens: "Bazı sözdizimi parçaları güvenle sınıflandırılamadı", invalid_tree: "Sözdizimi ağacı geçersiz", parser_busy: "Ayrıştırıcı meşgul; yeniden deneyin"
+                };
+                const side = result.side === "before" ? "Önce" : result.side === "after" ? "Sonra" : "";
+                notes.push(h("p", { class: "muted small", title: result.reason, textContent: (reasons[result.reason] ?? "Bilinmeyen ayrıştırma nedeni") + (side ? " · " + side : "") + (result.line ? " · satır " + result.line : "") }));
+            }
+            if (result.ambiguous_symbols || result.unsupported_symbol_shape)
+                notes.push(h("p", { class: "warn small", textContent: "Belirsiz veya desteklenmeyen imzalar atlandı; Git diff ile inceleyin." }));
+            if (result.unclassified_syntax_changes)
+                notes.push(h("p", { class: "warn small", textContent: "Semboller dışında sözdizimi değişiklikleri var; Git diff ile inceleyin." }));
+            const loc = (at) => at ? h("span", { class: "mono small", title: at.revision + ":" + at.path + ":" + at.line, textContent: "L" + at.line + (at.end_line !== at.line ? "–" + at.end_line : "") + " · " + at.revision.slice(0, 8) }) : h("span", { class: "muted small", textContent: "—" });
+            const rows = result.changes.map(change => {
+                const at = change.after ?? change.before;
+                if (!at)
+                    return h("p", { class: "warn", textContent: "Eksik sembol kanıtı" });
+                return h("div", { class: "project-structural-row" }, pill(changeNames[change.kind] ?? change.kind), h("div", {}, h("b", { class: "mono", textContent: at.name }), h("div", { class: "muted small", textContent: at.kind + (at.arity === null ? "" : " · " + at.arity + " parametre") + " · " + at.id.slice(0, 8) })), loc(change.before), loc(change.after));
+            });
+            content.replaceChildren(...notes, ...rows, ...(rows.length ? [] : [h("p", { class: "muted", textContent: result.status === "compared" ? "Desteklenen sembollerde sınıflandırılmış değişiklik yok; Git diff'i inceleyin." : "Git diff ile satır farklarını inceleyebilirsiniz." })]));
+        }
+        catch (e) {
+            if (this.valid(gen) && epoch === this.editorEpoch) {
+                content.replaceChildren(h("p", { class: "error", textContent: String(e) }), h("p", { class: "muted", textContent: "Normal Git diff kullanılabilir." }));
+            }
+        }
+    }
+    renderDiff(diff, label, open, structural) {
         this.editor?.destroy();
         this.editor = null;
         this.syncEditorState = null;
@@ -1660,7 +1876,10 @@ class ProjectExplorer {
         pre.append(fragment);
         if (lines.length > 6000)
             pre.append(h("p", { class: "muted", textContent: "İlk 6000 satır gösteriliyor. Tam fark için VS Code'u açın." }));
-        this.editorPane.replaceChildren(h("div", { class: "bar project-editor-header" }, h("b", { class: "mono", textContent: diff.path }), pill(label), h("span", { class: "grow" }), open ?? null), pre);
+        const syntax = structural ? h("button", { type: "button", textContent: "Yapısal fark" }) : null;
+        if (syntax && structural)
+            syntax.addEventListener("click", structural);
+        this.editorPane.replaceChildren(h("div", { class: "bar project-editor-header" }, h("b", { class: "mono", textContent: diff.path }), pill(label), h("span", { class: "grow" }), syntax, open ?? null), pre);
         this.message("");
     }
     bufferId(tree, path) { return tree + "\u0000" + path; }
@@ -1697,12 +1916,16 @@ class ProjectExplorer {
             return h("div", { class: "project-file-tab" + (b.path === this.activeFile ? " active" : "") }, open, close);
         }));
     }
-    async openFile(path, force = false) {
+    async openFile(path, force = false, at) {
         const tree = this.selected;
         if (!tree)
             return;
         const id = this.bufferId(tree.id, path);
         let buffer = this.buffers.get(id);
+        // A search hit is only trusted after a fresh read of a clean buffer; dirty or busy buffers are kept and never jumped.
+        const protectedBuffer = Boolean(buffer && (buffer.busy || buffer.draft !== buffer.base));
+        if (at && buffer && !protectedBuffer)
+            force = true;
         if (force && buffer?.draft !== buffer?.base && !confirm("Kaydedilmemiş değişiklikler bırakılacak. Diskten yeniden oku?"))
             return;
         if (!buffer && this.buffers.size >= 8) {
@@ -1711,17 +1934,37 @@ class ProjectExplorer {
         }
         const gen = this.generation;
         const epoch = ++this.editorEpoch;
+        const before = buffer, beforeDraft = buffer?.draft, beforeBase = buffer?.base, beforeSource = buffer?.source;
+        let raced = false;
         try {
             if (!buffer || force) {
                 this.message("Dosya okunuyor…");
                 const source = await this.request({ action: "read", tree: tree.id, path }, tree.profile);
                 if (!this.valid(gen) || epoch !== this.editorEpoch)
                     return;
-                const base = source.text.replace(/\r\n/g, "\n");
-                buffer = { key: tree.profile, tree: tree.id, path, source, base, draft: base, busy: false };
-                this.buffers.set(id, buffer);
+                // While the read was in flight the user may have typed or started a save: never overwrite that buffer.
+                const now = this.buffers.get(id);
+                if (now !== before || (now && (now.busy || now.draft !== beforeDraft || now.base !== beforeBase || now.source !== beforeSource))) {
+                    raced = true;
+                    buffer = now;
+                    if (!now) {
+                        this.message("Dosya okuma sırasında kapatıldı.", true);
+                        return;
+                    }
+                    if (this.activeFile === path && this.editor) {
+                        this.message("Dosya okunurken düzenleme başladı; düzenleme korundu, satır gösterilmedi.", true);
+                        return;
+                    }
+                }
+                else {
+                    const base = source.text.replace(/\r\n/g, "\n");
+                    buffer = { key: tree.profile, tree: tree.id, path, source, base, draft: base, busy: false };
+                    this.buffers.set(id, buffer);
+                }
             }
             if (!this.valid(gen) || epoch !== this.editorEpoch)
+                return;
+            if (!buffer)
                 return;
             this.lastFiles.set(tree.id, path);
             this.activeFile = path;
@@ -1729,14 +1972,17 @@ class ProjectExplorer {
             this.drawIdentity();
             this.editor?.destroy();
             this.editor = null;
-            this.renderEditor(buffer, gen, epoch);
+            const exact = Boolean(at) && !raced && !protectedBuffer && !buffer.busy && buffer.draft === buffer.base && buffer.source.revision === at?.revision;
+            this.renderEditor(buffer, gen, epoch, exact ? at?.line : undefined);
+            if (at && !exact)
+                this.message(protectedBuffer || raced ? "Açık düzenleme korundu; satır gösterilmedi (disk revizyonu farklı olabilir)." : "Dosya arama sonrası değişti; satır gösterilmedi. Aramayı yenileyin.", true);
         }
         catch (e) {
             if (this.valid(gen) && epoch === this.editorEpoch)
                 this.message(String(e), true);
         }
     }
-    renderEditor(buffer, gen, epoch) {
+    renderEditor(buffer, gen, epoch, line) {
         const save = h("button", { type: "button", class: "primary", textContent: "Kaydet", disabled: !buffer.source.editable || buffer.draft === buffer.base || buffer.busy });
         const reload = h("button", { type: "button", textContent: "Diskten yenile" });
         const state = h("span", { class: "muted small", textContent: buffer.source.editable ? buffer.draft !== buffer.base ? "Kaydedilmemiş değişiklik" : "Diskteki revizyon" : "Salt okunur dosya" });
@@ -1757,7 +2003,7 @@ class ProjectExplorer {
             if (!this.valid(gen) || epoch !== this.editorEpoch)
                 return;
             host.replaceChildren();
-            this.editor = module.mount(host, { path: buffer.path, text: buffer.draft, readOnly: !buffer.source.editable, nonce: document.querySelector('meta[name="ted-style-nonce"]')?.content ?? "",
+            this.editor = module.mount(host, { path: buffer.path, text: buffer.draft, readOnly: !buffer.source.editable, line, nonce: document.querySelector('meta[name="ted-style-nonce"]')?.content ?? "",
                 onChange: text => {
                     const wasDirty = buffer.draft !== buffer.base;
                     buffer.draft = text;
@@ -4817,17 +5063,29 @@ async function showPr(panel, p, refreshList, fresh = false) {
     const approve = h("button", { type: "button", textContent: "Onayla" });
     approve.hidden = !d.can_approve;
     approve.addEventListener("click", async () => {
-        if (!confirm(`#${p.id} Bitbucket'ta onaylansın mı?`))
-            return;
         approve.disabled = true;
         try {
-            await api(`${base}/approve`, { method: "POST" });
-            approve.textContent = "Onaylandı";
-            // The server invalidates both cached list and detail on approval.
+            const preview = await api(`${base}/approve-preview`);
+            if (panel.dataset.prRequest !== request)
+                return;
+            if (!preview.eligible)
+                throw new Error("PR kimliği veya manuel onay koşulları doğrulanamadı");
+            if (preview.already_approved) {
+                note.textContent = "Bitbucket onayı gözlemlendi; yeni onay gönderilmedi.";
+                return;
+            }
+            const i = preview.identity;
+            const checks = (preview.validation.checks ?? []).map(c => `${c.name}: ${c.status} · ${c.detail}`).join("\n");
+            if (!confirm(`Bitbucket manuel onay (merge yok)\n${i.project}/${i.repo} #${i.pr} · ${i.actor}\n${i.from}: ${i.source}\n${i.to}: ${i.target}\n${checks}\nBu kesin revizyonu onaylıyor musun?`))
+                return;
+            const result = await api(`${base}/approve`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ expected: preview.expected, confirmed: true }) });
+            note.textContent = result.dispatched === true ? (result.revision_verified ? "Onay gönderildi" : "Onay gönderimi doğrulandı; revizyon kanıtı eksik") : result.message ?? "Yeni onay gönderilmedi";
             await refreshList();
         }
         catch (error) {
             showError(note, error);
+        }
+        finally {
             approve.disabled = false;
         }
     });
@@ -5115,7 +5373,7 @@ function agentRunView(initial, onChange) {
     box.addEventListener("remove", () => window.clearTimeout(timer));
     return box;
 }
-async function renderAgents() {
+async function renderLegacyAgents() {
     if (activeScreen !== 'agents')
         return;
     const target = view;
@@ -5145,12 +5403,106 @@ async function renderAgents() {
         const reload = async (open) => draw((await api("/agent")).runs, open);
         const refresh = h("button", { type: "button", textContent: "Yenile" });
         refresh.addEventListener("click", () => void reload());
-        body.replaceChildren(h("div", { class: "bar" }, h("span", { class: "muted small", textContent: "Eski TED çalışma geçmişi · Yeni işler Claude MCP üzerinden yönetilir." }), h("span", { class: "grow" }), refresh), list);
+        const back = h("button", { type: "button", textContent: "Agent Manager’a dön" });
+        back.addEventListener("click", () => void renderAgents());
+        body.replaceChildren(h("div", { class: "bar" }, back, h("span", { class: "muted small", textContent: "Eski TED çalışma geçmişi · Yeni işler Claude/Copilot MCP üzerinden yönetilir." }), h("span", { class: "grow" }), refresh), list);
         draw(st.runs);
     }
     catch (error) {
         showError(body, error);
     }
+}
+const inventoryKinds = {
+    workspace_session: "Jira oturumu", review_task: "PR inceleme görevi", legacy_run: "Eski çalıştırıcı kaydı", workflow_context: "Workflow bağlamı",
+};
+const inventoryStatus = {
+    record_closed: "Kayıt kapalı", record_open: "Kayıt açık", record_conflict: "Çelişkili açılış kaydı", prepared: "Ayrılmış / hazırlanmış",
+    launch_recorded: "Başlatma kaydedilmiş", review_task_record: "İnceleme kaydı",
+    recorded_running: "Eski kayıt: çalışıyor", recorded_launched: "Eski kayıt: başlatılmış",
+    recorded_done: "Eski kayıt: tamam", recorded_failed: "Eski kayıt: başarısız", recorded_stopped: "Eski kayıt: durduruldu",
+    triggered: "Tetiklendi", collecting: "Topluyor", deciding: "Karar bekliyor", drafting: "Taslak", awaiting_approval: "Onay bekliyor",
+    acting: "İşlem kaydı", done: "Tamam", failed: "Başarısız", skipped: "Atlandı", abandoned: "Vazgeçildi",
+};
+function inventoryCard(row) {
+    const provider = row.recorded_provider === "claude" ? "Claude" : row.recorded_provider === "copilot" ? "Copilot" : "Bilinmiyor";
+    const role = row.role === "analysis" ? "Analiz" : row.role === "development" ? "Development" : row.role === "reviewer" ? "Reviewer" : "Tanımlı değil";
+    const identity = row.identity === "ambiguous_native_uuid" ? "Aynı UUID birden fazla gözlemlenen kayıtta" : row.native_session_id ? "Kayıtlı native UUID" : row.identity === "not_bound" ? "Oturum bağlı değil" : row.identity === "opaque_or_unsupported" ? "Eski / desteklenmeyen kimlik" : row.identity === "unverified_binding" ? "Bağlama doğrulanamadı" : "Native kimlik bilinmiyor";
+    const head = h("summary", {}, inventoryKinds[row.kind] + " · " + (row.issue ?? (row.review ? row.review.repo + " PR #" + row.review.number : row.workflow ?? row.id)) + " · ", pill(inventoryStatus[row.record_status] ?? row.record_status, "indeterminate"));
+    const items = [];
+    const field = (label, value) => { if (value)
+        items.push(h("div", { class: "sub" }, h("strong", { textContent: label + ": " }), h("span", { textContent: value }))); };
+    field("Kayıt kimliği", row.id);
+    field("Kayıtlı sağlayıcı / rol", provider + " / " + role);
+    field("Oturum kimliği", identity + (row.native_session_id ? " · " + row.native_session_id : ""));
+    field("Kaydedilen dizin (worktree doğrulanmadı)", row.recorded_cwd);
+    field("Kaydedilen repo / branch", [row.recorded_repo, row.recorded_branch].filter(Boolean).join(" · "));
+    if (row.package) {
+        field("İş paketi", [row.package.title ?? row.package.id, row.package.subtask, row.package.status].filter(Boolean).join(" · "));
+        field("Paket repo / branch", [row.package.repo, row.package.branch].filter(Boolean).join(" · "));
+    }
+    if (row.review) {
+        field("PR kanıtı", row.review.project + "/" + row.review.repo + " #" + row.review.number + " · " + row.review.head);
+        field("Yerel sonuç", row.task_result === "local_drafts_submitted" ? "Taslak sonucu kaydedilmiş (" + row.review.drafts + ") · yayın onayı değildir" : "Yerel inceleme sonucu bekleniyor");
+    }
+    if (row.analysis) {
+        field("Analiz revizyonu", "r" + row.analysis.revision + " · " + (row.analysis.current_approval ? "Güncel revizyon onaylı" : "Güncel onay yok") + (row.analysis.open_questions ? " · Açık soru kaydı var" : ""));
+    }
+    if (row.untrusted_data) {
+        items.push(h("p", { class: "warn small", textContent: "Ajanın yazdığı güvenilmeyen veri · talimat ya da işlem onayı değildir." }));
+        field("Son checkpoint", row.untrusted_data.checkpoint);
+        field("Sonraki adım", row.untrusted_data.next_action);
+    }
+    field("Bağlı çalıştırıcı", row.linked_run_id);
+    field("Bağlı Jira oturum kaydı", row.linked_workspace_record_id);
+    field("Kayıt zamanı", row.created_at ? new Date(row.created_at).toLocaleString("tr-TR") : null);
+    field("Son kaydedilen olay", row.last_recorded_at ? new Date(row.last_recorded_at).toLocaleString("tr-TR") : null);
+    return h("details", { class: "session-card" }, head, ...items);
+}
+async function renderAgents() {
+    if (activeScreen !== "agents")
+        return;
+    const target = view;
+    const body = h("div", { class: "agents" });
+    const filter = h("input", { type: "search", placeholder: "Tam Jira anahtarı (örn. DEMO-1)", ariaLabel: "Jira iş filtresi" });
+    const kind = h("select", { ariaLabel: "Kayıt kaynağı" }, h("option", { value: "", textContent: "Tüm kayıt kaynakları" }), ...Object.entries(inventoryKinds).map(([value, textContent]) => h("option", { value, textContent })));
+    const refresh = h("button", { type: "button", textContent: "Yenile / filtrele" });
+    const old = h("button", { type: "button", textContent: "Eski çalışma geçmişi" });
+    old.addEventListener("click", () => void renderLegacyAgents());
+    const info = h("p", { class: "muted small", textContent: "TED’de kaydedilmiş oturum ve iş kanıtları. Canlı süreç durumu bilinmiyor; kaynak kullanımı ölçülmüyor ve UUID tekilliği küresel doğrulanmıyor. Bu ekran yalnız okur. Oturum açma/devam etme mevcut Jira veya PR terminal akışındadır." });
+    const filterNote = h("p", { class: "muted small" });
+    const warning = h("div", { role: "status" });
+    const list = h("div", { class: "list" });
+    body.append(h("div", { class: "bar" }, h("strong", { textContent: "Agent Manager" }), h("span", { class: "grow" }), old), info, h("div", { class: "bar" }, filter, kind, refresh), filterNote, warning, list);
+    target.replaceChildren(body);
+    let generation = 0;
+    const load = async () => {
+        const seq = ++generation;
+        const q = new URLSearchParams();
+        if (filter.value.trim())
+            q.set("issue", filter.value.trim().toUpperCase());
+        if (kind.value)
+            q.set("kind", kind.value);
+        filterNote.textContent = q.has("issue") ? "Tam Jira filtresi yalnız kayıtlı Jira bağı olan oturum/çalıştırıcı kayıtlarını kapsar; inceleme ve workflow bağları tahmin edilmez." : "";
+        warning.replaceChildren();
+        list.replaceChildren(h("p", { class: "muted", textContent: "Kayıtlar okunuyor…" }));
+        try {
+            const data = await api("/agent/inventory" + (q.size ? "?" + q.toString() : ""));
+            if (seq !== generation)
+                return;
+            const capped = (data.coverage ?? []).filter(c => c.enumeration_capped || c.record_cap_reached || c.byte_cap_reached || c.row_cap_reached);
+            warning.replaceChildren(h("p", { class: "muted small", textContent: data.rows.length + " kayıt gösteriliyor" + (data.partial ? " · Kısmi sonuç" : "") }), ...(data.latest_records_complete === false ? [h("p", { class: "warn", textContent: "En yeni kayıtların tümü doğrulanamadı; yalnız gözlemlenebilen kayıtlar sıralanır." })] : []), ...capped.map(c => h("p", { class: "warn small", textContent: inventoryKinds[c.kind] + " · " + c.enumerated + " dizin girdisi, " + c.selected_records + " kayıt seçildi · kaynak tarama sınırı" })), ...data.warnings.map(textContent => h("p", { class: "warn small", textContent })));
+            list.replaceChildren(...(data.rows.length ? data.rows.map(inventoryCard) : [h("p", { class: "muted", textContent: "Bu kapsamda TED kayıtlı oturum veya görev yok." })]));
+        }
+        catch (error) {
+            if (seq === generation)
+                showError(list, error);
+        }
+    };
+    refresh.addEventListener("click", () => void load());
+    filter.addEventListener("keydown", event => { if (event.key === "Enter")
+        void load(); });
+    kind.addEventListener("change", () => void load());
+    await load();
 }
 const PHASES = {
     failed: ["Başarısız", "failed", 0],
@@ -5621,7 +5973,7 @@ async function renderDay() {
 const navGroups = {
     today: [], issues: [], project: [], prs: [], worklog: [], approvals: [], confluence: [], files: [],
     services: [["deploy", "Deploy"], ["jenkins", "Jenkins"], ["compare", "Karşılaştır"], ["errors", "Hata Takibi · Analiz"]],
-    config: [["config", "Ayarlar"], ["live", "Canlı sürümler"], ["agents", "Eski çalışma kayıtları"]],
+    config: [["config", "Ayarlar"], ["live", "Canlı sürümler"], ["agents", "Agent Manager"]],
 };
 let activeScreen = "today";
 let projectIssueKey = "";

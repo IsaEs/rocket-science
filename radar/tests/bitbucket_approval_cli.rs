@@ -1,0 +1,379 @@
+//! Exact Radar participant write contract against a local synthetic Bitbucket.
+use serde_json::{json, Value};
+use std::{
+    process::Command,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::TcpListener,
+    time::timeout,
+};
+const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const TARGET: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+async fn check(mode: &str, scenario: &str, dry: bool) -> (Option<Value>, usize) {
+    let fixture = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let settings = fixture.path().join("settings.json");
+    std::fs::write(&settings,json!({"active_profile":"fixture","profiles":{"fixture":{"bitbucket":{"url":url,"token":"synthetic"}}},"network":{"accept_invalid_certs":false,"timeout_seconds":3,"bypass_proxy":true},"cache":{"enabled":false}}).to_string()).unwrap();
+    let scenario = scenario.to_owned();
+    let writes = Arc::new(AtomicUsize::new(0));
+    let seen = writes.clone();
+    let server = tokio::spawn(async move {
+        let mut reads = 0;
+        let mut build_scans = 0;
+        let mut merge_reads = 0;
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, mut w) = stream.into_split();
+            let mut reader = BufReader::new(r);
+            let mut first = String::new();
+            reader.read_line(&mut first).await.unwrap();
+            let mut headers = String::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                headers.push_str(&line.to_ascii_lowercase());
+            }
+            assert!(headers.contains("authorization: bearer synthetic"));
+            let mut parts = first.split_whitespace();
+            let method = parts.next().unwrap();
+            let path = parts.next().unwrap();
+            let mut status = "200 OK";
+            let payload = if path.ends_with("/whoami") {
+                if scenario == "actor" {
+                    "other".to_owned()
+                } else {
+                    "me".to_owned()
+                }
+            } else if path.ends_with("/merge") {
+                merge_reads += 1;
+                if scenario == "late_merge_5xx" && merge_reads > 1 {
+                    status = "503 Service Unavailable";
+                }
+                json!({"conflicted":scenario=="conflict"||scenario=="late_conflict"&&merge_reads>1})
+                    .to_string()
+            } else if path.contains("/activities") {
+                let url = reqwest::Url::parse(&format!("http://fixture{path}")).unwrap();
+                let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
+                let start = query
+                    .get("start")
+                    .map(|n| n.parse::<u64>().unwrap())
+                    .unwrap_or_default();
+                let mut page = json!({"start":start,"size":1,"limit":100,"isLastPage":start!=0,
+                    "values":[{"id":if start==0 {1}else{2},"action":"COMMENTED"}]});
+                if start == 0 {
+                    page["nextPageStart"] = json!(9);
+                }
+                if scenario == "activities_incomplete" {
+                    page.as_object_mut().unwrap().remove("isLastPage");
+                }
+                page.to_string()
+            } else if path.contains("/build-status/") {
+                let url = reqwest::Url::parse(&format!("http://fixture{path}")).unwrap();
+                let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
+                let start = query
+                    .get("start")
+                    .map(|n| n.parse::<u64>().unwrap())
+                    .unwrap_or_default();
+                if start == 0 {
+                    build_scans += 1;
+                }
+                if scenario == "late_build_5xx" && build_scans > 1 {
+                    status = "503 Service Unavailable";
+                }
+                let mut page = json!({"values":[{"key":format!("build-{start}"),"state":if scenario=="build" || scenario=="page2_failed" && start==7 || scenario=="late_build_failed"&&build_scans>1 {"FAILED"}else if scenario=="unknown_state"{"UNKNOWN"}else{"SUCCESSFUL"}}],
+                    "start":start,"size":1,"limit":100,"isLastPage":true});
+                if scenario == "empty_builds" || scenario == "late_empty" && build_scans > 1 {
+                    page["size"] = json!(0);
+                    page["values"] = json!([]);
+                }
+                if scenario == "late_build_changed" && build_scans > 1 {
+                    page["values"][0]["name"] = json!("new build fact");
+                }
+                match scenario.as_str() {
+                    "page2_failed" | "page2_pass" | "duplicate" if start == 0 => {
+                        page["isLastPage"] = json!(false);
+                        page["nextPageStart"] = json!(7);
+                    }
+                    "duplicate" => page["values"][0]["key"] = json!("build-0"),
+                    "missing_paging" => {
+                        page.as_object_mut().unwrap().remove("isLastPage");
+                    }
+                    "missing_start" => {
+                        page.as_object_mut().unwrap().remove("start");
+                    }
+                    "malformed_size" => page["size"] = json!(2),
+                    "stale_page" => page["_radar_cache"] = json!({"status":"stale"}),
+                    "nonadvancing" => {
+                        page["isLastPage"] = json!(false);
+                        page["nextPageStart"] = json!(start);
+                    }
+                    "never_last" => {
+                        page["isLastPage"] = json!(false);
+                        page["nextPageStart"] = json!(start + 1);
+                    }
+                    _ => {}
+                }
+                page.to_string()
+            } else if method == "PUT" {
+                assert!(path.ends_with("/participants/me"));
+                let len = headers
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length: "))
+                    .unwrap()
+                    .trim()
+                    .parse::<usize>()
+                    .unwrap();
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).await.unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&body).unwrap(),
+                    json!({"status":"APPROVED"})
+                );
+                seen.fetch_add(1, Ordering::SeqCst);
+                if scenario == "lost" {
+                    w.shutdown().await.unwrap();
+                    continue;
+                }
+                json!({"status":"APPROVED","user":{"slug":if scenario=="response_actor"{"other"}else{"me"}},"lastReviewedCommit":if scenario=="response_head"{TARGET}else{HEAD}}).to_string()
+            } else {
+                assert!(path.ends_with("/pull-requests/42"), "{path}");
+                reads += 1;
+                if scenario == "final_get_5xx" && reads > 1 || scenario == "initial_get_5xx" {
+                    status = "503 Service Unavailable";
+                }
+                json!({"id":42,"state":if scenario=="closed"{"MERGED"}else{"OPEN"},"draft":scenario=="draft","author":{"user":{"slug":if scenario=="own"{"me"}else{"dev"}}},
+                 "fromRef":{"displayId":"feature/x","latestCommit":if scenario=="head"||scenario=="late_head"&&reads>1{TARGET}else{HEAD}},
+                 "toRef":{"displayId":"main","latestCommit":if scenario=="target"||scenario=="late_target"&&reads>1{HEAD}else{TARGET},"repository":{"project":{"key":"CORE"},"slug":"svc"}},
+                 "reviewers":[{"user":{"slug":if scenario=="not_reviewer"{"other"}else{"me"}},"status":if scenario=="already"{"APPROVED"}else{"UNAPPROVED"}}]}).to_string()
+            };
+            w.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",payload.len()).as_bytes()).await.unwrap();
+            w.shutdown().await.unwrap();
+        }
+    });
+    let mode = mode.to_owned();
+    let out = timeout(
+        Duration::from_secs(15),
+        tokio::task::spawn_blocking(move || {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_radar"));
+            cmd.current_dir(fixture.path())
+                .env("RADAR_SETTINGS_PATH", settings)
+                .args(["--json", "--fresh", "--no-daemon", "bb"]);
+            if mode == "activities" || mode == "legacy_activities" {
+                cmd.args([
+                    "pr-comments",
+                    "--project",
+                    "CORE",
+                    "--repo",
+                    "svc",
+                    "--pr",
+                    "42",
+                ]);
+                if mode == "activities" {
+                    cmd.arg("--complete");
+                }
+            } else {
+                cmd.args([
+                    "approve",
+                    "--project",
+                    "CORE",
+                    "--repo",
+                    "svc",
+                    "--pr",
+                    "42",
+                    "--user-slug",
+                    "me",
+                    "--exact-mode",
+                    &mode,
+                    "--expected-source",
+                    HEAD,
+                    "--expected-target",
+                    TARGET,
+                    "--expected-from",
+                    "feature/x",
+                    "--expected-to",
+                    "main",
+                ]);
+            }
+            if dry {
+                cmd.arg("--dry-run");
+            }
+            cmd.output().unwrap()
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let count = writes.load(Ordering::SeqCst);
+    server.abort();
+    let report = serde_json::from_slice(&out.stdout).ok();
+    (report, count)
+}
+#[tokio::test]
+async fn exact_approval_validates_actor_refs_live_and_never_retries_lost_write() {
+    for scenario in [
+        "actor",
+        "head",
+        "target",
+        "late_head",
+        "late_target",
+        "closed",
+        "draft",
+        "own",
+        "not_reviewer",
+        "already",
+    ] {
+        let (report, writes) = check("manual", scenario, false).await;
+        assert_eq!(writes, 0, "{scenario}");
+        if let Some(r) = report {
+            assert_eq!(r["dispatched"], false, "{scenario}");
+        }
+    }
+    let (r, n) = check("manual", "build", true).await;
+    assert_eq!(n, 0);
+    assert_eq!(r.unwrap()["eligible"], true);
+    for scenario in ["build", "conflict"] {
+        assert_eq!(check("automatic", scenario, false).await.1, 0);
+        let (r, n) = check("manual", scenario, false).await;
+        assert_eq!(n, 1);
+        assert_eq!(r.unwrap()["dispatched"], true);
+    }
+    let (r, n) = check("automatic", "pass", false).await;
+    assert_eq!(n, 1);
+    assert_eq!(r.unwrap()["revision_verified"], true);
+    for scenario in ["response_actor", "response_head", "lost"] {
+        let (report, n) = check("manual", scenario, false).await;
+        assert_eq!(n, 1);
+        assert!(report.is_none(), "{scenario}");
+    }
+}
+
+#[tokio::test]
+async fn exact_approval_reads_complete_build_pages_or_denies_automatic() {
+    for scenario in [
+        "page2_failed",
+        "missing_paging",
+        "missing_start",
+        "malformed_size",
+        "unknown_state",
+        "duplicate",
+        "stale_page",
+        "nonadvancing",
+        "never_last",
+    ] {
+        let (report, n) = check("automatic", scenario, false).await;
+        let report = report.unwrap_or_else(|| panic!("missing exact report for {scenario}"));
+        assert_eq!(n, 0, "{scenario}");
+        assert_eq!(report["eligible"], false, "{scenario}");
+        assert_eq!(report["dispatched"], false, "{scenario}");
+        assert!(
+            report["validation"]["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["name"] == "builds" && c["status"] == "fail"),
+            "{scenario}"
+        );
+    }
+    let (r, n) = check("automatic", "page2_pass", false).await;
+    assert_eq!(n, 1);
+    assert_eq!(r.unwrap()["dispatched"], true);
+    // Manual does not hide the incomplete check nor impose the automatic
+    // build gate on human review.
+    let (r, n) = check("manual", "missing_paging", true).await;
+    let r = r.unwrap();
+    assert_eq!(n, 0);
+    assert_eq!(r["eligible"], true);
+    assert!(r["validation"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["name"] == "builds" && c["status"] == "fail"));
+    let (r, n) = check("manual", "page2_failed", false).await;
+    assert_eq!(n, 1);
+    assert_eq!(r.unwrap()["dispatched"], true);
+}
+
+#[tokio::test]
+async fn exact_activity_paging_is_complete_and_legacy_mode_unchanged() {
+    let (r, n) = check("activities", "activities_pass", false).await;
+    assert_eq!(n, 0);
+    let r = r.unwrap();
+    assert_eq!(r["exact_complete"], true);
+    assert_eq!(r["activities"].as_array().unwrap().len(), 2);
+    let (r, n) = check("activities", "activities_incomplete", false).await;
+    assert_eq!(n, 0);
+    assert!(r.is_none());
+    let (r, n) = check("legacy_activities", "activities_incomplete", false).await;
+    assert_eq!(n, 0);
+    let r = r.unwrap();
+    assert!(r.get("exact_complete").is_none());
+    assert_eq!(r["activities"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn exact_automatic_rechecks_nonempty_green_builds_and_merge_and_preserves_known_no_dispatch()
+{
+    for scenario in [
+        "late_conflict",
+        "late_merge_5xx",
+        "late_build_failed",
+        "late_build_5xx",
+        "late_empty",
+        "late_build_changed",
+        "final_get_5xx",
+    ] {
+        let (preview, n) = check("automatic", scenario, true).await;
+        assert_eq!(n, 0);
+        assert_eq!(preview.unwrap()["eligible"], true, "{scenario} preview");
+        let (result, n) = check("automatic", scenario, false).await;
+        let result =
+            result.unwrap_or_else(|| panic!("{scenario} lacks exact typed no-dispatch report"));
+        assert_eq!(n, 0, "{scenario}");
+        assert_eq!(result["exact_contract"], 1);
+        assert_eq!(result["source_commit"], HEAD);
+        assert_eq!(result["target_commit"], TARGET);
+        assert_eq!(result["user_slug"], "me");
+        assert_eq!(result["eligible"], false, "{scenario}");
+        assert_eq!(result["dispatched"], false);
+        assert!(result.get("result").is_none());
+    }
+    for scenario in ["initial_get_5xx", "final_get_5xx"] {
+        let (result, n) = check("manual", scenario, false).await;
+        let r = result.unwrap();
+        assert_eq!(n, 0);
+        assert_eq!(r["eligible"], false);
+        assert_eq!(r["dispatched"], false);
+        assert!(r.get("result").is_none());
+    }
+    let (r, n) = check("automatic", "empty_builds", false).await;
+    assert_eq!(n, 0);
+    let r = r.unwrap();
+    assert_eq!(r["eligible"], false);
+    assert!(r["validation"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["name"] == "builds_required" && c["status"] == "fail"));
+    let (r, n) = check("manual", "empty_builds", false).await;
+    assert_eq!(n, 1);
+    let r = r.unwrap();
+    assert_eq!(r["dispatched"], true);
+    assert!(r["validation"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["name"] == "builds" && c["status"] == "warn"));
+    let (r, n) = check("automatic", "page2_pass", false).await;
+    assert_eq!(n, 1);
+    assert_eq!(r.unwrap()["dispatched"], true);
+}

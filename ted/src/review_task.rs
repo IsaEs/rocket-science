@@ -18,12 +18,11 @@ use crate::{
     radar_bridge::RadarBridge,
 };
 use anyhow::{Context, Result, bail};
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
 };
@@ -228,7 +227,7 @@ fn review_slug(repo: &str) -> String {
         .collect()
 }
 
-fn generated_id_matches(id: &str, repo: &str, pr: u64) -> bool {
+pub(crate) fn generated_id_matches(id: &str, repo: &str, pr: u64) -> bool {
     if id.len() > 160 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return false;
     }
@@ -245,7 +244,7 @@ fn generated_id_matches(id: &str, repo: &str, pr: u64) -> bool {
         })
 }
 
-fn check_binding(run: &RunState, binding: &ClaudeSession) -> Result<()> {
+pub(crate) fn check_binding(run: &RunState, binding: &ClaudeSession) -> Result<()> {
     if binding.run != run.id
         || binding.project != run.project
         || binding.repo != run.repo
@@ -405,20 +404,14 @@ impl Store {
         Ok(Self::info(run, binding))
     }
 
-    fn session_lock(run: &RunState) -> Result<File> {
+    fn session_lock(run: &RunState) -> Result<crate::file_lock::FileLock> {
         let path = run.dir.join(".claude-session.lock");
         if fs::symlink_metadata(&path).is_ok() {
             checked_file(&run.dir, ".claude-session.lock", 1024)?;
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
-        FileExt::try_lock_exclusive(&file)
-            .context("İnceleme oturumu güncelleniyor; tekrar deneyin.")?;
-        Ok(file)
+        crate::file_lock::FileLock::try_acquire_in_existing_dir(&path)
+            .context("İnceleme oturumu güncelleniyor; tekrar deneyin.")?
+            .context("İnceleme oturumu güncelleniyor; tekrar deneyin.")
     }
 
     /// Explicitly allocate one local UUID per exact run, idempotently. The
@@ -807,6 +800,11 @@ mod tests {
         assert!(info.session.is_none());
         assert!(!dir.join("claude-session.json").exists());
         assert!(store.prepare_session(&id, false).is_err());
+        let checked = store.checked_run(&id).unwrap();
+        let held = Store::session_lock(&checked).unwrap();
+        assert!(Store::new(tmp.path()).prepare_session(&id, true).is_err());
+        assert!(!dir.join("claude-session.json").exists());
+        drop(held);
         let first = store.prepare_session(&id, true).unwrap();
         let uuid = first.session.as_ref().unwrap().uuid.clone();
         assert_eq!(

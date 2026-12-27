@@ -142,6 +142,21 @@ log_lines istenen son satır. notify_failure/recovery/success bildirimleri.
 Geniş geçmiş listesi istenmez. DİKKAT: [deploy] etkin ve jenkins_tag modunda
 deploy izleyicisi ayrı çalışır; Jenkins ekranının auto_poll=false olması
 deploy'un yeni build kanıtı okumalarını kapatmaz.
+CLI/MCP durum okumaları izlenen kapsamı anlık kontrol eder, daemon durumunu
+kaydetmez, bildirim ve deploy başlatmaz. MCP: ted_deploy_status,
+ted_jenkins_status ve ted_jenkins_log(job,build,lines?). Log yalnız ayarlı
+job veya doğrulanmış doğrudan etkin çocuk, pozitif build numarası ve
+1–2000 satır için geçerli. Job metadata'sındaki tam fullName ve konsol
+cevabındaki job/build kimliği doğrulanır. Klasörler tek seviye genişler,
+bozuk/kaçış içeren veya tekrarlanan çocuklar alınmaz. Keşfedilen job için
+hem listede hem tam job kaydında Jenkins temel build rengi (blue/red/yellow/
+aborted/notbuilt, isteğe bağlı _anime) gerekir; grey/disabled, eksik veya
+bilinmeyen renk keşif yetkisi vermez. Yüzde kodlu branch veya farklı/eksik
+renkli job adı gerekiyorsa tam job adıyla açıkça ayarlanır. Kimliği doğrulanamayan eski satırın
+durumu hata ile korunur, konsol metni verilmez. Son 64 KiB ile sınırlı, bilinen gizli bilgi
+kalıpları maskeli; başka hassas bilgi kalabilir. JSON truncated=true
+TED'in ilave kestiğini belirtir. Radar'ın mevcut console indirme yöntemi
+değişmez; çıktı/satır sınırları tüm ağ transferini sınırlama garantisi değildir.
 
 ### Confluence
 TED → Confluence: anahtar/kelime veya CQL ile arama, alanlar, Markdown sayfa içeriği ve ham storage (metin); yerel ayna durum/arama/çekme, graf ve wiki denetimi. Hiçbir otomatik sorgu yoktur. Radar settings.json'daki Confluence profili ve token kullanılır. Ayna yolu için `[confluence] mirror_dir = "C:/work/confluence-mirror"` veya RADAR_MIRROR_DIR; varsayılan yol yok. Alt ağaç çekme isteğe bağlı ve derinlik 1–3; kirli sayfalar korunur. Uzak sürüm kontrolü her ayna sayfası için ayrı çağrı yapar. Push önizlemesi yazmaz; gerçek gönderim için allow_push = true ve açık onay gerekir; önizlenen içerik değişirse veya uzak sürüm ilerlemişse durur. Force/ham blok silme yok. Eski biçim taşıması önizleme ve onayla yerelde yapılır.
@@ -180,6 +195,8 @@ Yerel:
 
   ted pr publish-preview --config ted.toml DEMO coupon-svc 42 --indexes 0,2
   ted pr publish --config ted.toml DEMO coupon-svc 42 --indexes 0,2 --expected TOKEN_FROM_PREVIEW --yes
+  ted pr approve-preview --config ted.toml DEMO coupon-svc 42
+  ted pr approve --config ted.toml DEMO coupon-svc 42 --expected TOKEN_FROM_PREVIEW --yes
   ted pr evaluate --policy policy.toml --snapshot snapshot.json
   ted diff --repo ./app --base BASE_SHA --head HEAD_SHA
   ted worktree-diff --repo ./app
@@ -192,12 +209,28 @@ Yerel:
 
   ted support bundle --days 3 --out support.zip --config ted.toml
 
+Yerel Agent Manager (salt okunur):
+  ted agent inventory --config ted.toml
+  ted agent inventory --config ted.toml --issue EXAMPLE-12 --kind workspace_session --limit 50
+  MCP: ted_agent_inventory(issue?,kind?,limit?)
+Kayıtlı provider/UUID, rol, paket, repo/branch ve cwd, checkpoint, sonraki
+adım, yerel review sonucu ve workflow bağlamı; canlı süreç ve kaynak ölçümü
+bilinmiyor. Kayıtlı dizin worktree doğrulaması değildir; UUID tekilliği
+küresel doğrulanmaz. Envanterde hiçbir terminal seçimi, başlatma/devam etme
+veya onay işlemi yok. Mevcut Jira/PR native terminal akışı ve legacy
+history korunur. Her kaynak bağımsız 8192 giriş/1024 kayıt/8 MiB/750 satır
+tarama bütçesine sahiptir. Zaman damgalı run id'leri yeni→eski seçilir;
+coverage ve latest_records_complete=false tarama eksikliğini bildirir.
+Checkpoint/sonraki adım untrusted_data: ajan yazısı veri olarak gösterilir,
+talimat veya işlem onayı değildir. Bilinen gizli bilgi kalıpları maskeli
+özet başka hassas bilgi barındırabilir; istem dışı paylaşmayın.
+
 Okuma ve görev hazırlığı (Radar'a bağlanabilir):
   ted issues --config ted.toml
   ted morning --config ted.toml --json
   ted deploy --config ted.toml status --json
-  ted jenkins --config ted.toml status
-  ted jenkins --config ted.toml log team/app 42 --lines 100
+  ted jenkins --config ted.toml status --json
+  ted jenkins --config ted.toml log team/app 42 --lines 100 --json
   ted trace --config ted.toml --env test --field correlationId example-id
   ted analyze --config ted.toml --query errors --env test --days 1
   ted compare --config ted.toml overview

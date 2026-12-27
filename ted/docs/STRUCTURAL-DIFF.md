@@ -1,0 +1,64 @@
+# Yapısal fark (Structural Diff)
+
+Explorer → **Canlı fark** veya **Commitler** → dosya → **Yapısal fark**.
+Normal Git diff varsayılandır ve her zaman geri dönülebilir. Bu ilk sürümde
+**Changes** sekmesindeki kaydedilmiş/kaydedilmemiş çalışma ağacı değişiklikleri
+karşılaştırılmaz; sadece Git'teki değişmez, doğrulanmış commit blob'ları okunur.
+
+- Java: sınıf/interface/enum/record ve desteklenen metot/constructor bildirimleri.
+- TypeScript/TSX: isimli fonksiyon, sınıf, interface, enum, type alias ve
+  desteklenen metot bildirimleri. Yerel/anonsuz fonksiyonlar, dinamik isimler,
+  bütün dil özellikleri ve tip çözümleme kapsam dışında.
+- Aynı dosya içindeki bildirimler kapsam, isim ve tip imzası parmak izi ile
+  eşleştirilir. İmza çakışması belirsizdir: ilgili semboller atlanır ve
+  sonuç kısmi gösterilir. İsim/başka sınıfa taşıma silme+ekleme olarak
+  gösterilir; otomatik rename/move çıkarımı yoktur. Sadece aynı sözdizimine
+  sahip eşleşmiş sembollerin birbirlerine göre sıra değişimi `reordered` olur.
+- Sınıf satırı altındaki değişikliği de temsil edebilir; desteklenen metot
+  satırları ayrıntıdır. Java alanları, başlangıç blokları ve enum sabitlerinin
+  gövdesindeki bazı metotlar ayrı satır olmayabilir: üst sınıf/enum satırı
+  değişir. Sembol dışı değişiklikler (ör. import veya üst düzey değişkenler)
+  ayrıca uyarı olarak gösterilir. Tüm ayrıntılar için normal Git diff.
+- Yeni/silinen yolda Git blob'u bulunmayan taraf `source_presence` ile
+  açıkça gösterilir; dosya rename/move çıkarımı yapılmaz. Bu bilgi
+  desteklenmeyen veya parse edilemeyen dosyalarda da doğrulanmış Git
+  kanıtından gelir.
+- `layout_only`: AST yapısı ve tüm yaprak token baytları aynı, yalnız token
+  arası boşluklar farklıdır. Yorum ve literal değişiklikleri bu kategoriye
+  girmez. Bu, **anlamsal/davranışsal eşdeğerlik garantisi değildir**.
+- Desteklenmeyen dil, parse hatası, UTF-8/binary veya boyut/derinlik/zaman
+  sınırı açık bildirilir. Sınır: her blob 512 KiB, 512 sembol, 250.000 AST
+  düğüm ziyareti, 128 derinlik, 850 ms parser/karşılaştırma bütçesi ve süreç başına 2 eşzamanlı parser işçisi. Doluysa parser_busy döner.
+  Düğüm/derinlik/simge sınırları sabittir; duvar saati emniyet sınırı
+  sistem yüküne göre aynı SHA çifti için `unknown` üretebilir, aynı
+  çıktıyı her koşulda garanti etmez. Parse hatasında tahmini sonuç
+  dönmez; normal Git diff kullanılır. UI neden kodlarını Türkçe gösterir.
+
+## CLI / MCP / HTTP
+
+`ted project --config ted.toml --key DEMO-12 structural-diff --tree <id> --baseline <live-key> --base-sha <full> --head-sha <full> --path src/A.java`
+
+Tek commit için `structural-commit-diff --commit <sha>` (diğer argümanlar aynı).
+MCP: `ted_project_structural_diff`, `ted_project_structural_commit_diff`.
+HTTP: `POST /api/project`, `action=structural_diff` veya `structural_commit_diff`.
+Aynı backend repo/branch/worktree, canlı ref ve tam SHA'ları doğrular; yalnız
+değişiklik listesindeki tek normal dosyanın tam blob OID'lerini okur. Sonuçta
+repo kimliği, worktree, canonical Git dosya yolu, base/head ve her konumun
+immutable commit revizyonu, satır aralığı, sembol adı/türü ve hash bulunur.
+Kaynak metni, literal, AST metni, uzak URL veya token dönmez. Ağ/fetch, shell,
+index, Git yazımı, file save yoktur. Sınırlı parse işçisi istek iptalinde
+durdurma sinyali alır; ayrıca deadline mevcuttur.
+
+## Parser seçimi ve lisans
+
+[Difftastic](https://github.com/Wilfred/difftastic) (MIT) çok dil destekleyen
+insan odaklı sözdizimi diff CLI'ıdır. Bu küçük, typed sembol kanıtı için ikinci
+bir EXE gerektirmeden, aynı Tauri/Rust backend'de Tree-sitter kullanıyoruz:
+
+- [Tree-sitter 0.25.10](https://github.com/tree-sitter/tree-sitter/tree/v0.25.10) (MIT)
+- [Java 0.23.5](https://github.com/tree-sitter/tree-sitter-java/tree/v0.23.5) (MIT)
+- [TypeScript/TSX 0.23.2](https://github.com/tree-sitter/tree-sitter-typescript/tree/v0.23.2) (MIT)
+
+Cargo sürümleri lockfile'da sabit; C parser'lar build sırasında TED'e linklenir.
+Lisans metinleri `desktop-assets/licenses/` içinde paketlenir. Ek runtime EXE,
+Java SDK, Node veya parser sunucusu gerekmez.

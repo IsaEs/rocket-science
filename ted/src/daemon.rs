@@ -658,6 +658,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/files/read", get(files_read))
         .route("/files/open", post(files_open))
         .route("/agent", get(agent_state))
+        .route("/agent/inventory", get(agent_inventory))
         .route("/agent/runs", post(agent_start))
         .route("/agent/runs/{id}/log", get(agent_log))
         .route("/agent/runs/{id}/stop", post(agent_stop))
@@ -701,6 +702,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route(
             "/prs/{project}/{repo}/{id}/drafts/publish",
             post(publish_pr_drafts),
+        )
+        .route(
+            "/prs/{project}/{repo}/{id}/approve-preview",
+            get(approve_pr_preview),
         )
         .route("/prs/{project}/{repo}/{id}/approve", post(approve_pr))
         .route("/approvals", get(approvals_list))
@@ -1500,6 +1505,24 @@ async fn request_pr_drafts(State(app): State<Arc<App>>, UrlPath((p, r, id)): PrP
     }
 }
 
+/// Read only the existing recorded inventory; never launch or inspect cwd.
+async fn agent_inventory(
+    State(app): State<Arc<App>>,
+    Query(request): Query<crate::agent_inventory::Request>,
+) -> Response {
+    if let Err(err) = request.validate() {
+        return error(StatusCode::BAD_REQUEST, &err.to_string());
+    }
+    match blocking(&app, move |app| {
+        crate::agent_inventory::inventory(&app.state_dir, &request)
+    })
+    .await
+    {
+        Ok(inventory) => Json(inventory).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
 /// The configured launcher and the newest runs.
 async fn agent_state(State(app): State<Arc<App>>) -> Response {
     let agent = &app.config.agent;
@@ -1720,18 +1743,36 @@ async fn publish_pr_drafts(
     }
 }
 
-async fn approve_pr(State(app): State<Arc<App>>, UrlPath((p, r, id)): PrPath) -> Response {
-    let _guard = app.gate_lock.lock().await;
-    let approved = prs::approve(&app.bridge(), &app.config.prs, &p, &r, id).await;
-    if approved.is_ok()
-        && let Err(err) = app
-            .gate_store
-            .record_manual(&p, &r, id, &app.config.prs.user_slug)
+async fn approve_pr_preview(State(app): State<Arc<App>>, UrlPath((p, r, id)): PrPath) -> Response {
+    match crate::pr_approval::manual_preview(
+        &app.bridge(),
+        &app.state_dir,
+        &p,
+        &r,
+        id,
+        &app.config.prs.user_slug,
+    )
+    .await
     {
-        // Approval already succeeded; never encourage retry because a local label write failed.
-        eprintln!("Manual PR approval provenance could not be recorded: {err:#}");
+        Ok(v) => Json(v).into_response(),
+        Err(err) => failure(err),
     }
-    // Prefix invalidation refreshes both the PR list and all cached details.
+}
+async fn approve_pr(
+    State(app): State<Arc<App>>,
+    UrlPath((p, r, id)): PrPath,
+    Json(body): Json<crate::pr_approval::ApproveRequest>,
+) -> Response {
+    let approved = crate::pr_ops::approve_pr(
+        &app.bridge(),
+        &app.config,
+        &app.state_dir,
+        &p,
+        &r,
+        id,
+        &body,
+    )
+    .await;
     app.cache.invalidate("prs");
     match approved {
         Ok(v) => Json(v).into_response(),
@@ -2955,9 +2996,11 @@ async fn jenkins_refresh(State(app): State<Arc<App>>) -> Response {
 }
 
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct JenkinsLogQuery {
     job: String,
     build: u64,
+    lines: Option<u32>,
 }
 
 /// Console tail of a watched job's build, read on demand.
@@ -2965,22 +3008,29 @@ async fn jenkins_log(
     State(app): State<Arc<App>>,
     Query(query): Query<JenkinsLogQuery>,
 ) -> Response {
-    let watched = app
-        .jenkins_store
-        .load()
-        .jobs
-        .iter()
-        .any(|j| j.name == query.job);
-    if !watched {
-        return error(StatusCode::NOT_FOUND, "Bu job izlenmiyor.");
+    let cfg = &app.config.jenkins;
+    let lines = query.lines.unwrap_or(cfg.log_lines.max(200));
+    if !cfg.enabled || query.build == 0 || !(1..=jenkins::MAX_CONSOLE_LINES).contains(&lines) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Jenkins izleme kapalı veya build/satır sayısı geçersiz.",
+        );
     }
-    let request = ReadRequest::JenkinsLog {
-        job: &query.job,
-        build: query.build,
-        lines: app.config.jenkins.log_lines.max(200),
-    };
-    match app.bridge().read(request).await {
-        Ok(log) => Json(json!({ "log": log["log"] })).into_response(),
+    match jenkins::console_tail(&app.bridge(), cfg, &query.job, query.build, lines).await {
+        Ok(log) => Json(log).into_response(),
+        Err(err) if err.downcast_ref::<jenkins::UnwatchedJob>().is_some() => {
+            error(StatusCode::NOT_FOUND, "Bu job izlenmiyor.")
+        }
+        Err(err)
+            if err
+                .downcast_ref::<jenkins::InvalidConsoleRequest>()
+                .is_some() =>
+        {
+            error(
+                StatusCode::BAD_REQUEST,
+                "Jenkins job, build veya satır sayısı geçersiz.",
+            )
+        }
         Err(err) => failure(err),
     }
 }

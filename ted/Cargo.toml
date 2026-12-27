@@ -26,6 +26,9 @@ tauri = { version = "2", features = ["custom-protocol", "tray-icon", "unstable"]
 portable-pty = "0.9.0"
 cap-std = "4.0.3"
 cap-fs-ext = "4.0.3"
+tree-sitter = "=0.25.10"
+tree-sitter-java = "=0.23.5"
+tree-sitter-typescript = "=0.23.2"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

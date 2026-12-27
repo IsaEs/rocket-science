@@ -2,7 +2,7 @@
 //! `jenkins.json` and reports finished builds. It never triggers or stops anything.
 
 use crate::radar_bridge::{RadarBridge, ReadRequest};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -167,10 +167,20 @@ impl Store {
     }
 
     pub fn load(&self) -> State {
-        std::fs::read_to_string(&self.path)
+        let mut state: State = std::fs::read_to_string(&self.path)
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // Older daemon versions saved unmasked console tails. Never return
+        // those raw to the UI, CLI or MCP, and do not rewrite state on reads.
+        for job in &mut state.jobs {
+            if job.error.is_some() {
+                job.failure_log = None;
+            } else if let Some(log) = &mut job.failure_log {
+                log.lines = bounded_console(&log.lines, MAX_CONSOLE_LINES).log;
+            }
+        }
+        state
     }
 
     pub fn save(&self, state: &State) -> Result<()> {
@@ -183,6 +193,235 @@ impl Store {
         std::fs::rename(&tmp, &self.path)
             .with_context(|| format!("Cannot write {}", self.path.display()))
     }
+}
+
+/// Read fresh status without saving, consuming events, or notifying.
+pub async fn read_status(
+    bridge: &RadarBridge<'_>,
+    cfg: &JenkinsConfig,
+    previous: &State,
+) -> Result<State> {
+    if !cfg.enabled {
+        bail!("Jenkins watching is off: set [jenkins] enabled = true");
+    }
+    let (state, _) = refresh(bridge, cfg, previous, now()).await;
+    Ok(state)
+}
+
+/// The manual console tail is deliberately more restrictive than Radar's
+/// internal deploy-tag scanner, which needs full build evidence.
+pub const MAX_CONSOLE_LINES: u32 = 2000;
+const MAX_CONSOLE_BYTES: usize = 64 * 1024;
+pub const DEFAULT_CONSOLE_LINES: u32 = 100;
+
+#[derive(Debug, Serialize)]
+pub struct ConsoleTail {
+    pub log: String,
+    /// True when TED removed additional lines/bytes from Radar's reply.
+    pub truncated: bool,
+}
+
+fn bounded_console(text: &str, lines: u32) -> ConsoleTail {
+    // Mask before truncating, so a cut cannot expose a partial credential.
+    let masked = crate::errlog::mask(text);
+    let tail: Vec<_> = masked.lines().collect();
+    let start = tail.len().saturating_sub(lines as usize);
+    let mut end = tail.len();
+    let mut used = 0usize;
+    while end > start {
+        let next = tail[end - 1].len() + usize::from(end < tail.len());
+        if used + next > MAX_CONSOLE_BYTES {
+            break;
+        }
+        used += next;
+        end -= 1;
+    }
+    ConsoleTail {
+        log: tail[end..].join("\n"),
+        truncated: end > 0,
+    }
+}
+
+#[derive(Debug)]
+pub struct UnwatchedJob;
+
+impl std::fmt::Display for UnwatchedJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Jenkins job is not watched")
+    }
+}
+
+impl std::error::Error for UnwatchedJob {}
+
+#[derive(Debug)]
+pub struct InvalidConsoleRequest;
+
+impl std::fmt::Display for InvalidConsoleRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Invalid Jenkins job, build number or line count (1-2000)")
+    }
+}
+
+impl std::error::Error for InvalidConsoleRequest {}
+
+fn valid_segment(name: &str) -> bool {
+    !name.is_empty()
+        && name.trim() == name
+        && !matches!(name, "." | "..")
+        && !name.contains(['/', '\\'])
+        && !name.chars().any(char::is_control)
+}
+
+fn valid_watch_job(job: &str) -> bool {
+    !job.starts_with('-') && job.split('/').all(valid_segment)
+}
+
+fn valid_discovered_child(name: &str) -> bool {
+    // Percent-encoded path aliases are ambiguous when received from an
+    // external folder listing. A legitimate percent-containing Jenkins branch
+    // can still be explicitly configured by its exact fullName instead.
+    valid_segment(name) && !name.contains('%')
+}
+
+fn has_enabled_build_color(doc: &Value) -> bool {
+    // Jenkins core BallColor values, with the optional running-build suffix.
+    // Legacy GREY is described as Disabled by core BallColor, so it and
+    // DISABLED do not establish that a child is enabled.
+    // Colorless folders and unknown/plugin-specific colors do not establish
+    // that a discovered child is an enabled build job. Explicit configuration
+    // can still watch such a leaf, but automatic folder expansion cannot.
+    doc["color"].as_str().is_some_and(|color| {
+        matches!(
+            color.strip_suffix("_anime").unwrap_or(color),
+            "blue" | "red" | "yellow" | "aborted" | "notbuilt"
+        )
+    })
+}
+
+/// A discovery grant is valid only for a unique, safe direct child name with
+/// an explicit enabled build color. Any duplicate denies that name, including
+/// a positive/disabled pair. Use the exact same grant for status and logs.
+fn folder_children(doc: &Value) -> Option<(BTreeSet<String>, bool)> {
+    let list = doc["jobs"].as_array()?;
+    let mut seen = BTreeMap::new();
+    let mut malformed = false;
+    for child in list {
+        let Some(name) = child["name"]
+            .as_str()
+            .filter(|name| valid_discovered_child(name))
+        else {
+            malformed = true;
+            continue;
+        };
+        if seen
+            .insert(name.to_owned(), has_enabled_build_color(child))
+            .is_some()
+        {
+            seen.insert(name.to_owned(), false);
+            malformed = true;
+        }
+    }
+    Some((
+        seen.into_iter()
+            .filter_map(|(name, enabled)| enabled.then_some(name))
+            .collect(),
+        malformed,
+    ))
+}
+
+fn safe_radar_error(err: anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!(crate::errlog::mask(&format!("{err:#}")))
+}
+
+async fn read_job_exact(bridge: &RadarBridge<'_>, job: &str) -> Result<Value> {
+    if !valid_watch_job(job) {
+        return Err(InvalidConsoleRequest.into());
+    }
+    let doc = bridge
+        .read(ReadRequest::JenkinsJob { job })
+        .await
+        .map_err(safe_radar_error)?;
+    // Radar's JOB_TREE requests fullName. Never label another returned job
+    // with the configured or discovered name, even if its build is valid.
+    if doc["fullName"].as_str() != Some(job) {
+        bail!("Radar returned Jenkins metadata for a different job");
+    }
+    if doc["jobs"].is_array() {
+        if !doc["lastBuild"].is_null() {
+            bail!("Radar returned ambiguous Jenkins folder/build metadata");
+        }
+    } else if !doc["jobs"].is_null()
+        || !doc
+            .get("lastBuild")
+            .is_some_and(|last| last.is_object() || last.is_null())
+    {
+        bail!("Radar returned invalid Jenkins job/folder metadata");
+    }
+    Ok(doc)
+}
+
+/// The caller has proven exact leaf identity and membership, either from this
+/// refresh's discovery or from on-demand metadata. Do not re-read folders for
+/// automatic logs of the same observed job.
+async fn read_console_exact(
+    bridge: &RadarBridge<'_>,
+    job: &str,
+    build: u64,
+    lines: u32,
+) -> Result<ConsoleTail> {
+    if build == 0 || !(1..=MAX_CONSOLE_LINES).contains(&lines) || !valid_watch_job(job) {
+        return Err(InvalidConsoleRequest.into());
+    }
+    let request = ReadRequest::JenkinsLog { job, build, lines };
+    request.validate().map_err(|_| InvalidConsoleRequest)?;
+    let result = bridge.read(request).await.map_err(safe_radar_error)?;
+    if result["job"].as_str() != Some(job)
+        || !(result["build"].as_u64() == Some(build)
+            || result["build"].as_str() == Some(build.to_string().as_str()))
+    {
+        bail!("Radar returned a Jenkins log for a different job or build");
+    }
+    Ok(bounded_console(
+        result["log"].as_str().unwrap_or_default(),
+        lines,
+    ))
+}
+
+/// Watch scope is exact, never a prefix grant. A configured folder expands only
+/// to currently enabled direct children, the same policy as the status watcher.
+/// Verify membership and exact leaf identity at read time (CLI/MCP do not own
+/// the saved state), then fetch the numbered console.
+pub async fn console_tail(
+    bridge: &RadarBridge<'_>,
+    cfg: &JenkinsConfig,
+    job: &str,
+    build: u64,
+    lines: u32,
+) -> Result<ConsoleTail> {
+    if !cfg.enabled {
+        bail!("Jenkins watching is off: set [jenkins] enabled = true");
+    }
+    if build == 0 || !(1..=MAX_CONSOLE_LINES).contains(&lines) || !valid_watch_job(job) {
+        return Err(InvalidConsoleRequest.into());
+    }
+    let from_folder = !cfg.jobs.iter().any(|name| name == job);
+    if from_folder {
+        let Some((parent, child)) = job.rsplit_once('/') else {
+            return Err(UnwatchedJob.into());
+        };
+        if !valid_discovered_child(child) || !cfg.jobs.iter().any(|name| name == parent) {
+            return Err(UnwatchedJob.into());
+        }
+        let doc = read_job_exact(bridge, parent).await?;
+        if !folder_children(&doc).is_some_and(|(children, _)| children.contains(child)) {
+            return Err(UnwatchedJob.into());
+        }
+    }
+    let doc = read_job_exact(bridge, job).await?;
+    if doc["jobs"].is_array() || (from_folder && !has_enabled_build_color(&doc)) {
+        return Err(UnwatchedJob.into());
+    }
+    read_console_exact(bridge, job, build, lines).await
 }
 
 pub fn now() -> i64 {
@@ -283,21 +522,15 @@ async fn fetch_jobs(
     let mut errors = Vec::new();
     let sources: BTreeSet<_> = configured.iter().cloned().collect();
     for job in &sources {
-        match bridge.read(ReadRequest::JenkinsJob { job }).await {
+        match read_job_exact(bridge, job).await {
             Ok(doc) => {
-                if doc["lastBuild"].is_null()
-                    && let Some(list) = doc["jobs"].as_array()
-                {
-                    for child in list {
-                        if child["color"]
-                            .as_str()
-                            .is_some_and(|c| c.starts_with("disabled"))
-                        {
-                            continue;
-                        }
-                        if let Some(name) = child["name"].as_str() {
-                            children.insert(format!("{job}/{name}"));
-                        }
+                if let Some((enabled, malformed)) = folder_children(&doc) {
+                    children.extend(enabled.into_iter().map(|name| format!("{job}/{name}")));
+                    if malformed {
+                        errors.push((
+                            job.clone(),
+                            "Jenkins folder returned an invalid child job name or duplicate entries; ignored".into(),
+                        ));
                     }
                 } else {
                     docs.insert(job.clone(), Ok(doc));
@@ -307,9 +540,17 @@ async fn fetch_jobs(
         }
     }
     for job in children.difference(&sources) {
-        match bridge.read(ReadRequest::JenkinsJob { job }).await {
-            Ok(doc) if doc["lastBuild"].is_null() && doc["jobs"].is_array() => {
-                // Nested folders are not build jobs and are not recursed into.
+        match read_job_exact(bridge, job).await {
+            Ok(doc) if doc["jobs"].is_array() => {
+                // Do not recurse into nested folders.
+            }
+            Ok(doc) if !has_enabled_build_color(&doc) => {
+                docs.insert(
+                    job.clone(),
+                    Err(anyhow::anyhow!(
+                        "Jenkins child is disabled or has an unverified build color"
+                    )),
+                );
             }
             result => {
                 docs.insert(job.clone(), result);
@@ -355,18 +596,11 @@ pub async fn refresh(
                 if cfg.auto_failure_log
                     && let Some(Event::Failed { build, .. }) = &event
                 {
-                    match bridge
-                        .read(ReadRequest::JenkinsLog {
-                            job: &name,
-                            build: *build,
-                            lines: cfg.log_lines,
-                        })
-                        .await
-                    {
+                    match read_console_exact(bridge, &name, *build, cfg.log_lines).await {
                         Ok(log) => {
                             state.failure_log = Some(FailureLog {
                                 build: *build,
-                                lines: log["log"].as_str().unwrap_or_default().to_string(),
+                                lines: log.log,
                             });
                         }
                         Err(err) => errors.push(format!("{name}: console log: {err:#}")),
@@ -381,6 +615,9 @@ pub async fn refresh(
                     ..JobState::default()
                 });
                 kept.error = Some(format!("{err:#}"));
+                // Exact child/job identity could not be reverified. Preserve
+                // stale build status, but do not expose previous console text.
+                kept.failure_log = None;
                 jobs.push(kept);
             }
         }
@@ -391,10 +628,9 @@ pub async fn refresh(
         errors.push(format!("{source}: {error}"));
         for old in previous.jobs.iter().filter(|job| {
             job.name == source
-                || job
-                    .name
-                    .strip_prefix(&source)
-                    .is_some_and(|rest| rest.starts_with('/'))
+                || job.name.rsplit_once('/').is_some_and(|(parent, child)| {
+                    parent == source && valid_discovered_child(child)
+                })
         }) {
             if jobs.iter().any(|job| job.name == old.name) {
                 continue;
@@ -404,7 +640,13 @@ pub async fn refresh(
                 kept.verified_at = previous.checked_at;
             }
             kept.error = Some(error.clone());
+            kept.failure_log = None;
             jobs.push(kept);
+        }
+    }
+    for job in &mut jobs {
+        if let Some(log) = &mut job.failure_log {
+            log.lines = bounded_console(&log.lines, cfg.log_lines).log;
         }
     }
     jobs.sort_by(|a, b| a.name.cmp(&b.name));
