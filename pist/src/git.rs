@@ -1740,7 +1740,7 @@ mod tests {
         assert!(ra
             .repository
             .as_deref()
-            .is_some_and(|r| r.ends_with("origins/svc-a")));
+            .is_some_and(|r| r.replace('\\', "/").ends_with("origins/svc-a")));
         for (svc, why) in [
             ("svc-c", "detached"),
             ("svc-e", "bağlı değil"),
