@@ -5592,7 +5592,7 @@ const DOCTOR_SERVICES: Record<string, string> = {
 };
 
 type UpdateToolStatus = { tool: string; result: string; installed_version?:string|null; installed_tag?:string|null; running_tag?:string|null };
-type UpdateHostStatus = { state: "none" | "compatible" | "incompatible" | "unknown"; live_sessions: number; live_known: boolean; host_version: string | null; host_protocol: number | null };
+type UpdateHostStatus = { state: "none" | "compatible" | "incompatible" | "unknown"; live_sessions: number; live_known: boolean; host_version: string | null; host_protocol: number | null; survives_app_exit: boolean | null };
 type UpdateStatus = {
   installed_version: string; installed_tag: string | null; latest: string | null;
   running_version?: string; running_tag?: string | null;
@@ -5639,7 +5639,9 @@ function updatesPanel(): HTMLElement {
         ? `Terminal hostu (${host.host_version ?? "?"}) bu sürümle uyumsuz; açık terminal olabilir.`
         : !host.live_known
           ? "Terminal hostu çalışıyor; açık terminal sayısı okunamadı."
-          : `Terminal hostu çalışıyor: ${host.live_sessions} açık terminal. Windows üzerinde terminal koruması henüz doğrulanmadı.`;
+          : host.survives_app_exit !== true && host.live_sessions > 0
+            ? `Terminal hostu çalışıyor (${host.live_sessions} açık terminal) ama TED'in job'ı içinde başladı: terminaller TED ile birlikte kapanabilir. Açık terminal varken güncelleme ertelenir.`
+            : `Terminal hostu çalışıyor: ${host.live_sessions} açık terminal. Windows üzerinde terminal koruması henüz doğrulanmadı.`;
     const notes = status.notes_url && status.notes_url.startsWith("https://")
       ? h("a", { href: status.notes_url, target: "_blank", rel: "noopener noreferrer", textContent: "Sürüm notları" })
       : null;

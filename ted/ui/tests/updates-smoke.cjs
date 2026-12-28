@@ -8,7 +8,7 @@ const fs=require("node:fs"),path=require("node:path");
   const page=await browser.newPage({viewport:{width:1280,height:900}});
   const errors=[],calls=[];page.on("pageerror",e=>errors.push(e.message));
   const shell=path.join(__dirname,"..");
-  let installBody=null;let status={installed_version:"0.9.0 (v2026.12.27)",installed_tag:"v2026.12.27",latest:null,state:"unknown",detail:null,notes_url:null,checked_at:null,tools:[],terminal_host:{state:"compatible",live_sessions:2,live_known:true,host_version:"0.9.0",host_protocol:1}};
+  let installBody=null;let status={installed_version:"0.9.0 (v2026.12.27)",installed_tag:"v2026.12.27",latest:null,state:"unknown",detail:null,notes_url:null,checked_at:null,tools:[],terminal_host:{state:"compatible",live_sessions:2,live_known:true,host_version:"0.9.0",host_protocol:1,survives_app_exit:false}};
   await page.route("**/*",async route=>{
    const url=new URL(route.request().url());if(url.hostname!=="ted.test")return route.abort();
    const assets={"/":["index.html","text/html"],"/app.js":["dist/app.js","text/javascript"],"/style.css":["style.css","text/css"]};
@@ -37,6 +37,7 @@ const fs=require("node:fs"),path=require("node:path");
   await card.waitFor();
   await card.getByText("Henüz kontrol edilmedi",{exact:true}).waitFor();
   await card.getByText("2 açık terminal",{exact:false}).waitFor();
+  await card.getByText("job'ı içinde başladı",{exact:false}).waitFor();
   assert.deepEqual(calls,["GET /update"],"opening Settings only reads the stored status");
   assert.equal(await card.getByRole("button",{name:"İndir ve kur"}).isHidden(),true,"nothing to install yet");
   await card.getByRole("button",{name:"Güncellemeleri kontrol et"}).click();
