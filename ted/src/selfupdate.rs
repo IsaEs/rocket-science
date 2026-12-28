@@ -346,15 +346,34 @@ pub fn cleanup(target: &Path) {
     let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else {
         return;
     };
-    let old = format!("{}.old", name.to_string_lossy());
-    let staged = format!("{}.new", name.to_string_lossy());
+    let base = name.to_string_lossy().into_owned();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let file = entry.file_name().to_string_lossy().into_owned();
-        if file.starts_with(&old) || file.starts_with(&staged) {
+        if is_own_leftover(&base, &file) {
             let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Only names TED itself creates: `<ad>.old`, `<ad>.old-<damga>`, `<ad>.new`,
+/// `<ad>.new-<16 hex>`. Anything else next to the executable is left alone.
+fn is_own_leftover(base: &str, file: &str) -> bool {
+    let Some(rest) = file.strip_prefix(base) else {
+        return false;
+    };
+    match rest {
+        ".old" | ".new" => true,
+        _ => {
+            if let Some(stamp) = rest.strip_prefix(".old-") {
+                !stamp.is_empty() && stamp.bytes().all(|b| b.is_ascii_digit())
+            } else if let Some(hex) = rest.strip_prefix(".new-") {
+                hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            } else {
+                false
+            }
         }
     }
 }
@@ -506,6 +525,11 @@ mod tests {
         cleanup(&target);
         assert!(!dir.join("tool.old").exists());
         assert!(!dir.join("tool.new-0123456789abcdef").exists());
+        std::fs::write(dir.join("tool.new-notes.txt"), "keep").expect("write");
+        std::fs::write(dir.join("tool.newer"), "keep").expect("write");
+        cleanup(&dir.join("tool"));
+        assert!(dir.join("tool.new-notes.txt").exists());
+        assert!(dir.join("tool.newer").exists());
         assert!(target.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
