@@ -8,25 +8,103 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Git'i başka repoya/config'e yönlendiren değişkenler. `GIT_SSH*`, `GIT_ASKPASS`, `GIT_SSL_*`,
+/// proxy ve `GIT_TERMINAL_PROMPT` gibi ağ/erişim ayarları şirket ağında gerektiği için korunur.
+fn redirects_git(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    matches!(
+        name.as_str(),
+        "GIT_DIR"
+            | "GIT_WORK_TREE"
+            | "GIT_INDEX_FILE"
+            | "GIT_COMMON_DIR"
+            | "GIT_OBJECT_DIRECTORY"
+            | "GIT_ALTERNATE_OBJECT_DIRECTORIES"
+            | "GIT_NAMESPACE"
+            | "GIT_CEILING_DIRECTORIES"
+    ) || name.starts_with("GIT_CONFIG")
+}
+
+fn scrub_env(command: &mut Command, vars: impl Iterator<Item = std::ffi::OsString>) {
+    for key in vars {
+        if redirects_git(&key.to_string_lossy()) {
+            command.env_remove(key);
+        }
+    }
+}
+
 fn run(repo: &Path, args: &[&OsStr]) -> io::Result<String> {
+    run_timeout(repo, args, None)
+}
+
+/// `limit` verilirse süre dolunca git öldürülür ve hata döner.
+fn run_timeout(
+    repo: &Path,
+    args: &[&OsStr],
+    limit: Option<std::time::Duration>,
+) -> io::Result<String> {
+    use std::io::Read;
+    use std::process::Stdio;
     let mut command = Command::new("git");
+    // refs/replace ve grafts sahte commit geçmişi gösteremesin.
     command
+        .arg("--no-replace-objects")
         .arg("-C")
         .arg(repo)
-        .args(args)
-        // Pencereden çalışırken şifre sorusu cevapsız kalıp asılı durmasın.
-        .env("GIT_TERMINAL_PROMPT", "0");
+        .args(args);
+    scrub_env(&mut command, std::env::vars_os().map(|(k, _)| k));
+    // Pencereden çalışırken şifre sorusu cevapsız kalıp asılı durmasın.
+    command.env("GIT_TERMINAL_PROMPT", "0");
     crate::runner::hide_window(&mut command);
-    let output = command
-        .output()
-        .map_err(|e| err(format!("git çalıştırılamadı: {e}")))?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    let failed = |e: io::Error| err(format!("git çalıştırılamadı: {e}"));
+    let (status, stdout, stderr) = if let Some(limit) = limit {
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(failed)?;
+        let read = |pipe: Box<dyn Read + Send>| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.take(OUTPUT_CAP).read_to_end(&mut buf);
+                buf
+            })
+        };
+        let out = read(Box::new(child.stdout.take().unwrap()));
+        let errs = read(Box::new(child.stderr.take().unwrap()));
+        let started = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if started.elapsed() > limit {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err(format!(
+                    "git ({}): {} sn içinde bitmedi, durduruldu",
+                    repo.display(),
+                    limit.as_secs()
+                )));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        (
+            status,
+            out.join().unwrap_or_default(),
+            errs.join().unwrap_or_default(),
+        )
+    } else {
+        let output = command.output().map_err(failed)?;
+        (output.status, output.stdout, output.stderr)
+    };
+    if status.success() {
+        Ok(String::from_utf8_lossy(&stdout).into_owned())
     } else {
         Err(err(format!(
             "git ({}): {}",
             repo.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
+            mask_urls(String::from_utf8_lossy(&stderr).trim())
         )))
     }
 }
@@ -191,6 +269,21 @@ pub struct Prepared {
     pub branch: String,
     /// "found": zaten vardı, "existing": var olan branch açıldı, "new": yeni branch.
     pub how: &'static str,
+    /// Worktree'nin HEAD commit'i.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// Sessizce geçilen sorun (ör. fetch başarısız, yereldeki eski ref'ten açıldı).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    /// Var olan worktree'de commit edilmemiş değişiklik var (katı mod; dokunulmaz).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dirty: bool,
+}
+
+fn head(dir: &Path) -> Option<String> {
+    git!(dir, "rev-parse", "HEAD")
+        .ok()
+        .map(|s| s.trim().to_string())
 }
 
 /// Profil için servisin (veya kütüphanenin) worktree'sini `.worktrees/<profil>/<ad>` altına
@@ -200,17 +293,23 @@ pub fn prepare(config: &Config, profile: &str, id: &str) -> io::Result<Prepared>
     let repo = config.repo(id);
     if let Some(dir) = feature_dir(config, profile, id, &repo)? {
         let branch = current_branch(&dir).unwrap_or_default();
+        let commit = head(&dir);
         return Ok(Prepared {
             dir,
             branch,
             how: "found",
+            commit,
+            warning: None,
+            dirty: false,
         });
     }
     if !repo.is_dir() {
         return Err(err(format!("repo yok: {}", repo.display())));
     }
     // Uzaktaki branch'ler ve güncel base için; ağ yoksa yereldekilerle devam edilir.
-    let _ = git!(&repo, "fetch", "--quiet", "origin");
+    let warning = git!(&repo, "fetch", "--quiet", "origin")
+        .err()
+        .map(|e| format!("fetch başarısız, yereldeki ref'lerle devam edildi (eski olabilir): {e}"));
     let dir = config.worktree(profile, id);
     if let Some(parent) = dir.parent() {
         std::fs::create_dir_all(parent)?;
@@ -279,7 +378,42 @@ pub fn prepare(config: &Config, profile: &str, id: &str) -> io::Result<Prepared>
             (name, "new")
         }
     };
-    Ok(Prepared { dir, branch, how })
+    let commit = head(&dir);
+    Ok(Prepared {
+        dir,
+        branch,
+        how,
+        commit,
+        warning,
+        dirty: false,
+    })
+}
+
+/// Metindeki `scheme://kullanıcı:parola@host` kalıplarından kimlik bilgisini siler.
+pub fn mask_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("://") {
+        let (head, tail) = rest.split_at(at + 3);
+        out.push_str(head);
+        let end = tail
+            .find(|c: char| c.is_whitespace() || "/'\"".contains(c))
+            .unwrap_or(tail.len());
+        let authority = &tail[..end];
+        out.push_str(
+            authority
+                .rsplit_once('@')
+                .map_or(authority, |(_, host)| host),
+        );
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Tam commit SHA'sı mı (40 veya 64 onaltılık hane)?
+fn is_sha(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 /// Base yazılmadıysa origin'in varsayılan branch'i, o da yoksa repodaki açık hal.
@@ -291,6 +425,354 @@ fn default_base(repo: &Path) -> String {
         "HEAD"
     }
     .to_string()
+}
+
+/// URL'deki `kullanıcı:parola@` kısmını atar: karşılaştırmayı bozmasın, mesajlara sızmasın.
+pub fn strip_userinfo(url: &str) -> String {
+    match url.split_once("://") {
+        Some((scheme, rest)) => {
+            let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+            let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+            let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+            if path.is_empty() && !rest.contains('/') {
+                format!("{scheme}://{host}")
+            } else {
+                format!("{scheme}://{host}/{path}")
+            }
+        }
+        None => url.to_string(),
+    }
+}
+
+fn common_dir(repo: &Path) -> io::Result<PathBuf> {
+    let out = git!(repo, "rev-parse", "--git-common-dir")?;
+    repo.join(out.trim()).canonicalize()
+}
+
+/// Worktree yolu çalışma alanının içinde kalmalı: ara klasörlerden hiçbiri symlink olamaz,
+/// var olan klasör kanonik olarak çalışma alanında ve aynı common git dizinine bağlı olmalı.
+fn confine(config: &Config, repo: &Path, dir: &Path, common: &Path) -> io::Result<()> {
+    for ancestor in dir.ancestors() {
+        if !ancestor.starts_with(&config.workspace) {
+            break;
+        }
+        if std::fs::symlink_metadata(ancestor).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(err(format!(
+                "{} bir symlink; katı mod bağlantılı yolları izlemez",
+                ancestor.display()
+            )));
+        }
+    }
+    if dir.exists() {
+        let root = config.workspace.canonicalize()?;
+        if !dir.canonicalize()?.starts_with(&root) {
+            return Err(err(format!(
+                "{} çalışma alanının dışına çözülüyor",
+                dir.display()
+            )));
+        }
+        if common_dir(dir)? != *common {
+            return Err(err(format!(
+                "{} bu reponun git dizinine bağlı değil ({})",
+                dir.display(),
+                repo.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Katı fetch argümanları: URL içermez, yalnız uzak adı `origin`.
+fn fetch_args(ns: &str) -> Vec<String> {
+    [
+        "fetch".to_string(),
+        "--quiet".into(),
+        "--no-tags".into(),
+        "origin".into(),
+        format!("+refs/heads/*:{ns}/heads/*"),
+        format!("+refs/tags/*:{ns}/tags/*"),
+    ]
+    .to_vec()
+}
+
+/// Repo başına işletim sistemi dosya kilidi: süreç ölünce kendiliğinden düşer, yaş kuralı yok.
+/// Kilit dosyası silinmez; bir çağrı bitince yalnız kilit bırakılır.
+struct RepoLock {
+    _file: std::fs::File,
+}
+
+impl RepoLock {
+    fn acquire(repo: &Path) -> io::Result<Self> {
+        let common = git!(repo, "rev-parse", "--git-common-dir")?;
+        let path = repo.join(common.trim()).join("pist-strict.lock");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        let started = std::time::Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { _file: file }),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if started.elapsed() > LOCK_WAIT {
+                        return Err(err(format!(
+                            "{} kilitli: başka bir pist worktree işlemi sürüyor",
+                            repo.display()
+                        )));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(e),
+            }
+        }
+    }
+}
+
+/// Git çıktısı için üst sınır (bayt).
+const OUTPUT_CAP: u64 = 8 * 1024 * 1024;
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+/// Katı modda fetch için üst süre; kilit tutan çağrı bundan uzun asılı kalamaz.
+const FETCH_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// `prepare_strict` girdisi.
+pub struct Strict<'a> {
+    /// Tam SHA, `refs/heads/<ad>` veya `refs/tags/<ad>`. Kısa ad, `origin/HEAD`, `HEAD` yok.
+    pub from: &'a str,
+    /// `remote.origin.url` ile birebir aynı olmalı (yanlış repodan açmayı önler).
+    pub origin_url: &'a str,
+    /// Yeni branch adı; yoksa `[worktree] branch` şablonu.
+    pub branch: Option<&'a str>,
+}
+
+/// Katı çalışma alanı kökü; her çağrı kendi alt klasörünü kullanır ve bitince siler. Yerel branch'ler,
+/// eski remote-tracking ref'leri ve yayınlanmamış tag'ler burada yer almaz.
+const NS_ROOT: &str = "refs/pist-strict";
+
+/// Çağrı bitince (hata dahil) geçici ref'leri siler.
+struct NsGuard {
+    repo: PathBuf,
+    root: &'static str,
+}
+
+impl Drop for NsGuard {
+    fn drop(&mut self) {
+        if let Ok(list) = git!(&self.repo, "for-each-ref", "--format=%(refname)", self.root) {
+            for old in list.lines() {
+                let _ = git!(&self.repo, "update-ref", "-d", old);
+            }
+        }
+    }
+}
+
+fn is_full_ref(value: &str) -> bool {
+    is_ref(value)
+        && ["refs/heads/", "refs/tags/"]
+            .iter()
+            .any(|p| value.strip_prefix(p).is_some_and(|rest| !rest.is_empty()))
+}
+
+fn registered(repo: &Path, dir: &Path) -> io::Result<Option<String>> {
+    let real = dir.canonicalize()?;
+    Ok(worktrees(repo)?
+        .into_iter()
+        .find(|(d, _)| d.canonicalize().is_ok_and(|d| d == real))
+        .map(|(_, branch)| branch))
+}
+
+/// `prepare`'in katı hali: fallback yok. Doğrulanan her şey o çağrıda uzaktan alınır:
+/// - `origin` URL'si beklenenle birebir aynı olmalı;
+/// - başlangıç tam SHA veya tam nitelikli uzak ref'tir; `fetch` başarısızsa hata;
+/// - SHA, uzakta bugün duyurulan bir branch/tag'den erişilebilir olmalı (yerel commit,
+///   silinmiş branch veya yerel tag sayılmaz);
+/// - yeni branch zaten varsa hata; var olan worktree kayıtlı, symlink olmayan, tam görev
+///   branch'inde ve başlangıçtan türemiş olmalı, yoksa hata (kirli olması `dirty` ile bildirilir,
+///   dosyalara dokunulmaz);
+/// - açtıktan sonra HEAD/branch/kayıt tekrar doğrulanır. Push yapmaz.
+pub fn prepare_strict(
+    config: &Config,
+    profile: &str,
+    id: &str,
+    spec: &Strict,
+) -> io::Result<Prepared> {
+    let repo = config.repo(id);
+    if !repo.is_dir() {
+        return Err(err(format!("repo yok: {}", repo.display())));
+    }
+    let _lock = RepoLock::acquire(&repo)?;
+    let from = spec.from;
+    if !is_sha(from) && !is_full_ref(from) {
+        return Err(err(format!(
+            "geçersiz başlangıç '{from}': tam SHA, refs/heads/<ad> veya refs/tags/<ad> olmalı"
+        )));
+    }
+    let name = spec
+        .branch
+        .map_or_else(|| config.branch(profile), str::to_string);
+    if !is_ref(&name) || name.starts_with("refs/") {
+        return Err(err(format!("geçersiz branch adı: {name}")));
+    }
+    let url = git!(&repo, "remote", "get-url", "origin")
+        .map_err(|_| err(format!("{id}: origin tanımlı değil")))?;
+    let (found, expected) = (strip_userinfo(url.trim()), strip_userinfo(spec.origin_url));
+    if found != expected {
+        return Err(err(format!(
+            "{id}: origin URL'si beklenenle uyuşmuyor (bulunan '{found}', beklenen '{expected}')"
+        )));
+    }
+    // Önceki (çökmüş) çağrıların artıklarını temizle; kilit altında olduğumuz için güvenli.
+    for old in git!(&repo, "for-each-ref", "--format=%(refname)", NS_ROOT)?.lines() {
+        git!(&repo, "update-ref", "-d", old)?;
+    }
+    let ns = format!(
+        "{NS_ROOT}/{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    );
+    let _ns_guard = NsGuard {
+        repo: repo.clone(),
+        root: NS_ROOT,
+    };
+    // Fetch `origin` adıyla yapılır (URL, süreç listesinde argüman olarak görünmesin); fetch
+    // sonrası URL yeniden okunur, doğrulanan değerden farklıysa reddedilir.
+    let fetch = fetch_args(&ns);
+    let fetch: Vec<&OsStr> = fetch.iter().map(OsStr::new).collect();
+    run_timeout(&repo, &fetch, Some(FETCH_LIMIT)).map_err(|e| {
+        err(format!(
+            "{id}: katı mod, fetch başarısız (fallback yok): {e}"
+        ))
+    })?;
+    let after = git!(&repo, "remote", "get-url", "origin")?;
+    if after.trim() != url.trim() {
+        return Err(err(format!("{id}: fetch sırasında origin URL'si değişti")));
+    }
+
+    let commit = if is_sha(from) {
+        // Girdi tam olarak bir commit nesnesinin SHA'sı olmalı; annotated tag nesnesi
+        // başka bir commit'e "peel" edilip sessizce kabul edilmez.
+        let kind = git!(&repo, "cat-file", "-t", from)
+            .map_err(|_| err(format!("{id}: SHA {from} uzaktan alınamadı")))?;
+        if kind.trim() != "commit" {
+            return Err(err(format!(
+                "{id}: {from} bir commit değil ({}); commit SHA'sı verin, tag için refs/tags/<ad> kullanın",
+                kind.trim()
+            )));
+        }
+        let commit = git!(&repo, "rev-parse", "--verify", from)?
+            .trim()
+            .to_string();
+        if !commit.eq_ignore_ascii_case(from) {
+            return Err(err(format!("{id}: {from} ile çözülen {commit} aynı değil")));
+        }
+        let seen = git!(
+            &repo,
+            "for-each-ref",
+            "--contains",
+            &commit,
+            "--count=1",
+            "--format=%(refname)",
+            &ns
+        )?;
+        if seen.trim().is_empty() {
+            return Err(err(format!(
+                "{id}: {commit} uzakta duyurulan hiçbir branch/tag'den erişilebilir değil"
+            )));
+        }
+        commit
+    } else {
+        let mapped = from.replacen("refs/", &format!("{ns}/"), 1);
+        let spec = format!("{mapped}^{{commit}}");
+        git!(&repo, "rev-parse", "--verify", "--quiet", &spec)
+            .map_err(|_| err(format!("{id}: uzakta '{from}' yok")))?
+            .trim()
+            .to_string()
+    };
+
+    let common = common_dir(&repo)?;
+    if common.join("info/grafts").exists() {
+        return Err(err(format!("{id}: info/grafts var; katı mod reddeder")));
+    }
+    if git!(&repo, "cat-file", "-t", &commit)?.trim() != "commit" {
+        return Err(err(format!(
+            "{id}: {commit} gerçek bir commit nesnesi değil"
+        )));
+    }
+
+    let dir = config.worktree(profile, id);
+    confine(config, &repo, &dir, &common)?;
+    if std::fs::symlink_metadata(&dir).is_ok() {
+        let Some(current_name) = registered(&repo, &dir)? else {
+            return Err(err(format!(
+                "{id}: {} bu reponun kayıtlı worktree'si değil (veya detached)",
+                dir.display()
+            )));
+        };
+        if current_name != name {
+            return Err(err(format!(
+                "{id}: mevcut worktree '{current_name}' branch'inde, beklenen '{name}'"
+            )));
+        }
+        let current = head(&dir).ok_or_else(|| err(format!("{id}: mevcut worktree okunamadı")))?;
+        if git!(&dir, "merge-base", "--is-ancestor", &commit, &current).is_err() {
+            return Err(err(format!(
+                "{id}: mevcut worktree ({}) '{from}' ({commit}) üzerinden türemiyor; silin veya elle düzeltin",
+                dir.display()
+            )));
+        }
+        let dirty = !git!(&dir, "status", "--porcelain")?.trim().is_empty();
+        if head(&dir).as_deref() != Some(current.as_str()) {
+            return Err(err(format!("{id}: worktree doğrulama sırasında değişti")));
+        }
+        return Ok(Prepared {
+            dir,
+            branch: current_name,
+            how: "found",
+            commit: Some(current),
+            warning: None,
+            dirty,
+        });
+    }
+    for existing in [format!("refs/heads/{name}"), format!("{ns}/heads/{name}")] {
+        if git!(&repo, "rev-parse", "--verify", "--quiet", &existing).is_ok() {
+            return Err(err(format!(
+                "{id}: '{name}' branch'i zaten var ({existing}); katı mod yalnız yeni branch açar"
+            )));
+        }
+    }
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    git!(
+        &repo,
+        "worktree",
+        "add",
+        "--quiet",
+        "--no-track",
+        "-b",
+        &name,
+        &dir,
+        &commit
+    )?;
+    confine(config, &repo, &dir, &common)?;
+    let opened = head(&dir);
+    if opened.as_deref() != Some(commit.as_str())
+        || current_branch(&dir).as_deref() != Some(name.as_str())
+        || registered(&repo, &dir)?.as_deref() != Some(name.as_str())
+    {
+        return Err(err(format!(
+            "{id}: açılan worktree beklenen {commit}/{name} ile uyuşmuyor"
+        )));
+    }
+    Ok(Prepared {
+        dir,
+        branch: name,
+        how: "new",
+        commit: opened,
+        warning: None,
+        dirty: false,
+    })
 }
 
 #[cfg(test)]
@@ -428,6 +910,313 @@ mod tests {
             "bugfix/PROJ-3"
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn strict_mode_has_no_fallback() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("pist-strict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let origin = root.join("origin");
+        std::fs::create_dir_all(&origin).unwrap();
+        let git = |dir: &Path, args: &[&str]| -> String {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.email=t@example.com", "-c", "user.name=t"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&origin, &["init", "-q", "-b", "develop"]);
+        git(&origin, &["commit", "-q", "--allow-empty", "-m", "live"]);
+        git(&origin, &["branch", "release/live"]);
+        git(&origin, &["branch", "release/gone"]);
+        git(&origin, &["tag", "-a", "v-annot", "-m", "annotated"]);
+        let live = git(&origin, &["rev-parse", "HEAD"]);
+        let repos = root.join("work/repos");
+        std::fs::create_dir_all(&repos).unwrap();
+        git(&repos, &["clone", "-q", origin.to_str().unwrap(), "shop"]);
+        let clone = repos.join("shop");
+        let url = origin.to_str().unwrap().to_string();
+        git(&origin, &["commit", "-q", "--allow-empty", "-m", "newer"]);
+        let newer = git(&origin, &["rev-parse", "HEAD"]);
+        let config = Config::parse(&format!(
+            "workspace = '{}'\n[services.shop]\nport = 1\n",
+            root.join("work").display()
+        ))
+        .unwrap();
+        let spec = |from: &'static str| Strict {
+            from,
+            origin_url: Box::leak(url.clone().into_boxed_str()),
+            branch: None,
+        };
+        let go = |profile: &str, s: &Strict| prepare_strict(&config, profile, "shop", s);
+
+        // Tam nitelikli ref: fetch yapılır, worktree tam o commit'te; push yok.
+        let made = go("PROJ-1", &spec("refs/heads/release/live")).unwrap();
+        assert_eq!((made.branch.as_str(), made.how), ("feature/PROJ-1", "new"));
+        assert_eq!(made.commit.as_deref(), Some(live.as_str()));
+        assert!(git(
+            &clone,
+            &["ls-remote", "--heads", "origin", "feature/PROJ-1"]
+        )
+        .is_empty());
+        // Aynı başlangıç: kayıtlı, doğru branch'li worktree korunur; kirlilik bildirilir.
+        std::fs::write(made.dir.join("scratch.txt"), "x").unwrap();
+        let again = go("PROJ-1", &spec("refs/heads/release/live")).unwrap();
+        assert_eq!((again.how, again.dirty), ("found", true));
+        // Türemeyen worktree, farklı branch adı: hata.
+        let wrong = go("PROJ-1", &spec("refs/heads/develop")).unwrap_err();
+        assert!(wrong.to_string().contains("türemiyor"), "{wrong}");
+        let other = Strict {
+            branch: Some("hotfix/baska"),
+            ..spec("refs/heads/release/live")
+        };
+        assert!(go("PROJ-1", &other)
+            .unwrap_err()
+            .to_string()
+            .contains("beklenen"));
+
+        // Tam SHA (uzakta duyurulan develop'tan erişilebilir) + özel branch.
+        let by_sha = Strict {
+            branch: Some("hotfix/PROJ-2"),
+            ..spec(Box::leak(newer.clone().into_boxed_str()))
+        };
+        let made2 = go("PROJ-2", &by_sha).unwrap();
+        assert_eq!(
+            (made2.commit.as_deref(), made2.branch.as_str()),
+            (Some(newer.as_str()), "hotfix/PROJ-2")
+        );
+
+        // Annotated tag nesnesinin SHA'sı commit sayılmaz (peel ile başka commit'e dönmez).
+        let tag_obj = git(&origin, &["rev-parse", "refs/tags/v-annot"]);
+        assert!(go("PROJ-3", &spec(Box::leak(tag_obj.into_boxed_str())))
+            .unwrap_err()
+            .to_string()
+            .contains("commit değil"));
+        // Yanlış origin URL, kısa ad, origin/HEAD, HEAD, yerel branch, sahte SHA: hata.
+        git(&clone, &["branch", "only-local"]);
+        let wrong_url = Strict {
+            origin_url: "https://example.com/other.git",
+            ..spec("refs/heads/develop")
+        };
+        assert!(go("PROJ-3", &wrong_url)
+            .unwrap_err()
+            .to_string()
+            .contains("uyuşmuyor"));
+        for bad in [
+            "release/live",
+            "origin/HEAD",
+            "HEAD",
+            "origin/release/live",
+            "refs/heads/only-local",
+            "refs/heads/yok",
+            "--x",
+        ] {
+            assert!(go("PROJ-3", &spec(bad)).is_err(), "{bad}");
+        }
+        assert!(go("PROJ-3", &spec(Box::leak("0".repeat(40).into_boxed_str()))).is_err());
+        // Yayınlanmamış yerel tag ve yerel commit.
+        git(&clone, &["tag", "local-only"]);
+        assert!(go("PROJ-3", &spec("refs/tags/local-only")).is_err());
+        git(&clone, &["commit", "-q", "--allow-empty", "-m", "local"]);
+        let local_only = git(&clone, &["rev-parse", "HEAD"]);
+        let rejected = go("PROJ-3", &spec(Box::leak(local_only.into_boxed_str()))).unwrap_err();
+        assert!(
+            rejected.to_string().contains("erişilebilir değil"),
+            "{rejected}"
+        );
+        git(&clone, &["reset", "-q", "--hard", &live]);
+        // Uzakta silinen branch: eski remote-tracking ref'e düşmez.
+        git(&clone, &["fetch", "-q", "origin"]);
+        git(&origin, &["branch", "-q", "-D", "release/gone"]);
+        assert!(go("PROJ-3", &spec("refs/heads/release/gone")).is_err());
+        // Var olan branch adı reddedilir; başarısız denemeler worktree bırakmaz.
+        let taken = Strict {
+            branch: Some("release/live"),
+            ..spec("refs/heads/develop")
+        };
+        assert!(go("PROJ-3", &taken)
+            .unwrap_err()
+            .to_string()
+            .contains("zaten var"));
+        assert!(!config.worktree("PROJ-3", "shop").exists());
+        // Kayıtsız (bağımsız klon) klasör beklenen yerde: kabul edilmez.
+        let fake = config.worktree("PROJ-4", "shop");
+        std::fs::create_dir_all(fake.parent().unwrap()).unwrap();
+        git(
+            &root,
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                fake.to_str().unwrap(),
+            ],
+        );
+        let unreg = go("PROJ-4", &spec("refs/heads/develop")).unwrap_err();
+        let text = unreg.to_string();
+        assert!(
+            text.contains("kayıtlı") || text.contains("bağlı değil"),
+            "{text}"
+        );
+        // .worktrees altında symlink: çalışma alanı dışına yönlendirme reddedilir.
+        #[cfg(unix)]
+        {
+            let outside = root.join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            let link = config.worktree("PROJ-6", "shop");
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            let linked = go("PROJ-6", &spec("refs/heads/develop")).unwrap_err();
+            assert!(linked.to_string().contains("symlink"), "{linked}");
+            assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+        }
+        // Grafts: sahte geçmiş reddedilir.
+        std::fs::write(clone.join(".git/info/grafts"), "").unwrap();
+        let grafted = go("PROJ-7", &spec("refs/heads/develop")).unwrap_err();
+        assert!(grafted.to_string().contains("grafts"), "{grafted}");
+        std::fs::remove_file(clone.join(".git/info/grafts")).unwrap();
+        // Strict modda geçici ref'ler kalmaz.
+        assert!(git(&clone, &["for-each-ref", NS_ROOT]).is_empty());
+
+        // Kimlik bilgili URL: fetch argümanlarında geçmez, hata mesajına sızmaz.
+        assert!(fetch_args("refs/pist-strict/1")
+            .iter()
+            .all(|a| !a.contains("://")));
+        git(
+            &clone,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://user:s3cret@127.0.0.1:9/x.git",
+            ],
+        );
+        let cred = Strict {
+            origin_url: "https://127.0.0.1:9/x.git",
+            ..spec("refs/heads/develop")
+        };
+        let failed = go("PROJ-8", &cred).unwrap_err().to_string();
+        assert!(
+            failed.contains("fetch başarısız") && !failed.contains("s3cret"),
+            "{failed}"
+        );
+        git(&clone, &["remote", "set-url", "origin", &url]);
+        // Fetch başarısızsa strict hata verir (URL aynı kalsın diye uzak klasör taşınır).
+        let moved = root.join("origin-moved");
+        std::fs::rename(&origin, &moved).unwrap();
+        assert!(go("PROJ-5", &spec("refs/heads/develop"))
+            .unwrap_err()
+            .to_string()
+            .contains("fetch başarısız"));
+        // Eski mod aynı durumda uyarıyla sürer.
+        assert!(prepare(&config, "PROJ-5", "shop")
+            .unwrap()
+            .warning
+            .is_some());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn userinfo_is_stripped_from_urls() {
+        assert_eq!(
+            strip_userinfo("https://user:secret@git.example.com/scm/p/r.git"),
+            "https://git.example.com/scm/p/r.git"
+        );
+        assert_eq!(strip_userinfo("https://token@host"), "https://host");
+        assert_eq!(
+            strip_userinfo("https://host/a@b/r.git"),
+            "https://host/a@b/r.git"
+        );
+        assert_eq!(strip_userinfo("git@host:p/r.git"), "git@host:p/r.git");
+        assert_eq!(strip_userinfo("/local/path"), "/local/path");
+    }
+
+    #[test]
+    fn credentials_are_masked_and_lock_is_exclusive() {
+        assert_eq!(
+            mask_urls("fatal: unable to access 'https://u:p@host/r.git/': 403 via ssh://k@h:22/x"),
+            "fatal: unable to access 'https://host/r.git/': 403 via ssh://h:22/x"
+        );
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let repo = std::env::temp_dir().join(format!("pist-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(&repo).unwrap();
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        let first = RepoLock::acquire(&repo).unwrap();
+        // Kilit varken ikinci alıcı bekler; bırakılınca alır, dosya silinmez.
+        let waiter = {
+            let repo = repo.clone();
+            std::thread::spawn(move || RepoLock::acquire(&repo).is_ok())
+        };
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!waiter.is_finished());
+        drop(first);
+        assert!(waiter.join().unwrap());
+        assert!(repo.join(".git/pist-strict.lock").exists());
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn only_repository_redirecting_variables_are_cleared() {
+        for cleared in [
+            "GIT_DIR",
+            "git_work_tree",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_NAMESPACE",
+            "GIT_CEILING_DIRECTORIES",
+            "GIT_CONFIG",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_GLOBAL",
+        ] {
+            assert!(redirects_git(cleared), "{cleared}");
+        }
+        for kept in [
+            "GIT_SSH",
+            "GIT_SSH_COMMAND",
+            "GIT_ASKPASS",
+            "GIT_SSL_CAINFO",
+            "GIT_SSL_NO_VERIFY",
+            "GIT_TERMINAL_PROMPT",
+            "GIT_PROXY_COMMAND",
+            "HTTPS_PROXY",
+            "GIT_HTTP_PROXY_AUTHMETHOD",
+        ] {
+            assert!(!redirects_git(kept), "{kept}");
+        }
+        let mut command = Command::new("git");
+        let vars = [
+            "GIT_DIR",
+            "GIT_SSH_COMMAND",
+            "GIT_CONFIG_COUNT",
+            "HTTPS_PROXY",
+        ];
+        scrub_env(&mut command, vars.iter().map(Into::into));
+        let mut removed: Vec<String> = command
+            .get_envs()
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        removed.sort();
+        assert_eq!(removed, ["GIT_CONFIG_COUNT", "GIT_DIR"]);
     }
 
     #[test]
