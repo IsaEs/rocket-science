@@ -759,7 +759,9 @@ fn inspect_unbound(config: &Config, profile: &str, id: &str) -> Unbound {
         row.repository = git!(&repo, "remote", "get-url", "origin")
             .ok()
             .map(|u| strip_userinfo(u.trim()));
-        row.dirty = !git!(&dir, "status", "--porcelain")?.trim().is_empty();
+        row.dirty = !git!(&dir, "--no-optional-locks", "status", "--porcelain")?
+            .trim()
+            .is_empty();
         Ok(())
     })();
     if let Err(e) = result {
@@ -841,6 +843,28 @@ pub fn list_unbound(config: &Config) -> io::Result<Vec<Unbound>> {
     Ok(rows)
 }
 
+/// Gösterilen listenin kısa kodu (yol, branch ve atlanma durumuna göre). `--all` bu kodu ister:
+/// liste değiştiyse kod değişir ve toplu kayıt reddedilir.
+pub fn list_code(rows: &[Unbound]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for r in rows {
+        hash.update(format!(
+            "{}/{}|{}|{}|{}\n",
+            r.profile,
+            r.service,
+            r.path.display(),
+            r.branch.as_deref().unwrap_or(""),
+            r.skip.is_some()
+        ));
+    }
+    hash.finalize()
+        .iter()
+        .take(4)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// Seçilen kayıtsız worktree'nin branch'ini kaydeder. Taze yeniden denetim yapılır: branch,
 /// kullanıcının listede gördüğüyle aynı olmalı; kayıt yazıldıktan sonra HEAD ve branch
 /// değişmemiş olmalı, aksi halde kayıt geri alınır. Worktree'ye dokunulmaz, taşınmaz.
@@ -876,7 +900,14 @@ pub fn adopt_unbound(
         )));
     }
     let before = head(&row.path);
-    write_binding(config, profile, id, branch)?;
+    if let Err(e) = write_binding(config, profile, id, branch) {
+        // İki kayıttan yalnız biri yazılmış olabilir; bu çağrının yazdığını geri al
+        // (başta hiç kayıt olmadığı yukarıda doğrulandı).
+        remove_binding(config, profile, id);
+        return Err(err(format!(
+            "{profile}/{id}: kayıt yazılamadı, geri alındı: {e}"
+        )));
+    }
     if head(&row.path) != before || registered(&repo, &row.path)?.as_deref() != Some(branch) {
         remove_binding(config, profile, id);
         return Err(err(format!(
@@ -1752,6 +1783,10 @@ mod tests {
                 "{svc}: {r:?}"
             );
         }
+        // Liste kodu listeyle birlikte değişir; aynı listede aynıdır.
+        let code = list_code(&rows);
+        assert_eq!(code.len(), 8);
+        assert_eq!(code, list_code(&list_unbound(&config).unwrap()));
         // Listeleme hiçbir şey yazmaz; reddetme mesajı yeni komutu söyler.
         assert!(!has_binding(&config, "STORY-9", "svc-a"));
         let refused = feature_dir(&config, "STORY-9", "svc-a", &config.repo("svc-a")).unwrap_err();
@@ -1789,6 +1824,11 @@ mod tests {
         assert!(adopt_unbound(&config, "STORY-9", "svc-a", "feature/CHILD-1").is_err());
         git(&a, &["checkout", "-q", "-b", "feature/MOVED"]);
         assert!(feature_dir(&config, "STORY-9", "svc-a", &config.repo("svc-a")).is_err());
+        assert_ne!(
+            code,
+            list_code(&list_unbound(&config).unwrap()),
+            "liste değişti"
+        );
         // svc-c ve svc-e hâlâ kayıtsız ve reddedilir.
         assert!(
             !has_binding(&config, "STORY-9", "svc-c") && !has_binding(&config, "STORY-9", "svc-e")

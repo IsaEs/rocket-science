@@ -247,6 +247,9 @@ fn worktree_adopt_is_cli_only_and_lists_without_writing() {
         vec!["--confirm"],
         vec!["--only", "bozuk", "--confirm"],
         vec!["--all", "--only", "A-1/svc=b"],
+        vec!["--all", "--confirm"],
+        vec!["--all", "--code", "deadbeef", "--confirm"],
+        vec!["--code", "deadbeef"],
     ] {
         let out = pist().arg("worktree-adopt").args(&args).output().unwrap();
         assert!(!out.status.success(), "{args:?}");

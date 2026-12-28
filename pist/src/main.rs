@@ -153,15 +153,18 @@ enum Cmd {
     },
     /// Branch kaydı olmayan worktree'leri listele; yalnız --confirm ile ve seçilenleri kaydet (taşımaz, değiştirmez)
     #[command(
-        after_long_help = "Örnek: pist worktree-adopt   (yalnız listeler)\n        pist worktree-adopt --only PROJ-1/shopping=feature/PROJ-12 --confirm\n        pist worktree-adopt --all --confirm\nListe: profil, servis, yol, gerçekte checkout edilmiş branch, repo (origin, kimlik bilgisiz), kirli mi. Kaydetmeden önce her satır yeniden denetlenir (kayıtlı worktree, aynı git dizini, symlink yok, branch listedekiyle aynı); anlaşılmayanlar nedeniyle atlanır. Yalnız CLI'dadır (MCP'de bilerek yok)."
+        after_long_help = "Örnek: pist worktree-adopt   (yalnız listeler)\n        pist worktree-adopt --only PROJ-1/shopping=feature/PROJ-12 --confirm\n        pist worktree-adopt --all --code <liste-kodu> --confirm\nListe: profil, servis, yol, gerçekte checkout edilmiş branch, repo (origin, kimlik bilgisiz), kirli mi. Kaydetmeden önce her satır yeniden denetlenir (kayıtlı worktree, aynı git dizini, symlink yok, branch listedekiyle aynı); anlaşılmayanlar nedeniyle atlanır. Yalnız CLI'dadır (MCP'de bilerek yok)."
     )]
     WorktreeAdopt {
         /// Kaydedilecek satır: `profil/servis=branch` (tekrarlanabilir; branch listedekiyle birebir aynı olmalı)
         #[arg(long = "only", value_name = "PROFİL/SERVİS=BRANCH")]
         only: Vec<String>,
-        /// Listelenen ve atlanmayan tüm satırları kaydet
+        /// Listelenen ve atlanmayan tüm satırları kaydet; `--code` ile gösterilen listenin kodu gerekir
         #[arg(long, conflicts_with = "only")]
         all: bool,
+        /// `--all --confirm` için: listede yazan kod (liste değiştiyse reddedilir)
+        #[arg(long, requires = "all")]
+        code: Option<String>,
         /// Seçilenleri gerçekten kaydet (bu bayrak olmadan hiçbir şey yazılmaz)
         #[arg(long)]
         confirm: bool,
@@ -697,6 +700,7 @@ fn execute(command: Cmd) -> io::Result<u8> {
         Cmd::WorktreeAdopt {
             only,
             all,
+            code,
             confirm,
             json,
         } => {
@@ -727,7 +731,12 @@ fn execute(command: Cmd) -> io::Result<u8> {
                     .filter_map(|r| Some((r.profile.clone(), r.service.clone(), r.branch.clone()?)))
                     .collect();
             }
-            if confirm && picks.is_empty() {
+            let list_code = git::list_code(&rows);
+            let stale = all && confirm && code.as_deref() != Some(list_code.as_str());
+            if stale {
+                picks.clear();
+            }
+            if confirm && picks.is_empty() && !stale {
                 return Err(io::Error::other(
                     "--confirm için --only profil/servis=branch veya --all verin; hiçbir şey kaydedilmedi",
                 ));
@@ -749,6 +758,7 @@ fn execute(command: Cmd) -> io::Result<u8> {
                     "{}",
                     serde_json::json!({
                         "listed": rows,
+                        "code": list_code,
                         "recorded": results.iter().filter(|r| r.2.is_ok()).map(|r| format!("{}={}", r.0, r.1)).collect::<Vec<_>>(),
                         "failed": results.iter().filter_map(|r| r.2.as_ref().err().map(|e| serde_json::json!({"target": r.0, "error": e}))).collect::<Vec<_>>(),
                         "changed": confirm,
@@ -785,12 +795,23 @@ fn execute(command: Cmd) -> io::Result<u8> {
                         Err(e) => writeln!(out, "{target}: HATA {e}")?,
                     }
                 }
+                if !rows.is_empty() {
+                    writeln!(
+                        out,
+                        "Liste kodu: {list_code}\nNot: kayıt branch adını bağlar; worktree'nin doğru tabandan başladığını kanıtlamaz."
+                    )?;
+                }
                 if !confirm && rows.iter().any(|r| r.skip.is_none()) {
                     writeln!(
                         out,
-                        "Hiçbir şey değiştirilmedi. Kaydetmek için: --only profil/servis=branch --confirm veya --all --confirm"
+                        "Hiçbir şey değiştirilmedi. Kaydetmek için: --only profil/servis=branch --confirm veya --all --code <liste kodu> --confirm"
                     )?;
                 }
+            }
+            if stale {
+                return Err(io::Error::other(format!(
+                    "--all için güncel liste kodu gerekir (--code {list_code}); gösterilen liste bununla aynı olmalı, hiçbir şey kaydedilmedi"
+                )));
             }
             if failed > 0 {
                 return Ok(1);
