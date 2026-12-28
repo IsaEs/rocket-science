@@ -324,6 +324,8 @@ session_root = ""            # Optional absolute parent of repos and .worktrees;
 # The development prompt names these URLs (credentials in them are dropped and never shown).
 # `origin_url` is treated as confirmed. Without it, `path` (a local clone) is read with
 # `git remote get-url origin` and the prompt says it came from the repository, not from config.
+# The `path` fallback does NOT protect against a wrong clone (it just reports what that clone
+# says); only a configured `origin_url` does.
 # [agent.repos.order]
 # origin_url = "https://git.example.com/scm/PROJ/order-service.git"
 # [agent.repos.billing]

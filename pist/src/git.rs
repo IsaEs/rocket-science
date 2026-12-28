@@ -8,32 +8,98 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn run(repo: &Path, args: &[&OsStr]) -> io::Result<String> {
-    let mut command = Command::new("git");
-    command.arg("-C").arg(repo).args(args);
-    // Dışarıdan gelen GIT_DIR, GIT_WORK_TREE, GIT_CONFIG_* vb. başka repoya yönlendirmesin.
-    for (key, _) in std::env::vars_os() {
-        if key
-            .to_string_lossy()
-            .to_ascii_uppercase()
-            .starts_with("GIT_")
-        {
+/// Git'i başka repoya/config'e yönlendiren değişkenler. `GIT_SSH*`, `GIT_ASKPASS`, `GIT_SSL_*`,
+/// proxy ve `GIT_TERMINAL_PROMPT` gibi ağ/erişim ayarları şirket ağında gerektiği için korunur.
+fn redirects_git(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    matches!(
+        name.as_str(),
+        "GIT_DIR"
+            | "GIT_WORK_TREE"
+            | "GIT_INDEX_FILE"
+            | "GIT_COMMON_DIR"
+            | "GIT_OBJECT_DIRECTORY"
+            | "GIT_ALTERNATE_OBJECT_DIRECTORIES"
+            | "GIT_NAMESPACE"
+            | "GIT_CEILING_DIRECTORIES"
+    ) || name.starts_with("GIT_CONFIG")
+}
+
+fn scrub_env(command: &mut Command, vars: impl Iterator<Item = std::ffi::OsString>) {
+    for key in vars {
+        if redirects_git(&key.to_string_lossy()) {
             command.env_remove(key);
         }
     }
+}
+
+fn run(repo: &Path, args: &[&OsStr]) -> io::Result<String> {
+    run_timeout(repo, args, None)
+}
+
+/// `limit` verilirse süre dolunca git öldürülür ve hata döner.
+fn run_timeout(
+    repo: &Path,
+    args: &[&OsStr],
+    limit: Option<std::time::Duration>,
+) -> io::Result<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut command = Command::new("git");
+    command.arg("-C").arg(repo).args(args);
+    scrub_env(&mut command, std::env::vars_os().map(|(k, _)| k));
     // Pencereden çalışırken şifre sorusu cevapsız kalıp asılı durmasın.
     command.env("GIT_TERMINAL_PROMPT", "0");
     crate::runner::hide_window(&mut command);
-    let output = command
-        .output()
-        .map_err(|e| err(format!("git çalıştırılamadı: {e}")))?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    let failed = |e: io::Error| err(format!("git çalıştırılamadı: {e}"));
+    let (status, stdout, stderr) = if let Some(limit) = limit {
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(failed)?;
+        let read = |mut pipe: Box<dyn Read + Send>| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                buf
+            })
+        };
+        let out = read(Box::new(child.stdout.take().unwrap()));
+        let errs = read(Box::new(child.stderr.take().unwrap()));
+        let started = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if started.elapsed() > limit {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err(format!(
+                    "git ({}): {} sn içinde bitmedi, durduruldu",
+                    repo.display(),
+                    limit.as_secs()
+                )));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        (
+            status,
+            out.join().unwrap_or_default(),
+            errs.join().unwrap_or_default(),
+        )
+    } else {
+        let output = command.output().map_err(failed)?;
+        (output.status, output.stdout, output.stderr)
+    };
+    if status.success() {
+        Ok(String::from_utf8_lossy(&stdout).into_owned())
     } else {
         Err(err(format!(
             "git ({}): {}",
             repo.display(),
-            mask_urls(String::from_utf8_lossy(&output.stderr).trim())
+            mask_urls(String::from_utf8_lossy(&stderr).trim())
         )))
     }
 }
@@ -372,50 +438,43 @@ pub fn strip_userinfo(url: &str) -> String {
     }
 }
 
-/// Repo başına kilit: aynı anda iki katı çağrı ortak çalışma alanını ezmesin.
-struct RepoLock(PathBuf);
+/// Repo başına işletim sistemi dosya kilidi: süreç ölünce kendiliğinden düşer, yaş kuralı yok.
+/// Kilit dosyası silinmez; bir çağrı bitince yalnız kilit bırakılır.
+struct RepoLock {
+    _file: std::fs::File,
+}
 
 impl RepoLock {
     fn acquire(repo: &Path) -> io::Result<Self> {
         let common = git!(repo, "rev-parse", "--git-common-dir")?;
         let path = repo.join(common.trim()).join("pist-strict.lock");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
         let started = std::time::Instant::now();
         loop {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(_) => return Ok(Self(path)),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    // Çökmüş bir çağrıdan kalan kilit 10 dakikadan sonra geçersiz sayılır.
-                    let stale = std::fs::metadata(&path)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.elapsed().ok())
-                        .is_some_and(|age| age > std::time::Duration::from_secs(600));
-                    if stale {
-                        let _ = std::fs::remove_file(&path);
-                    } else if started.elapsed() > std::time::Duration::from_secs(60) {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { _file: file }),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if started.elapsed() > LOCK_WAIT {
                         return Err(err(format!(
                             "{} kilitli: başka bir pist worktree işlemi sürüyor",
                             repo.display()
                         )));
-                    } else {
-                        std::thread::sleep(std::time::Duration::from_millis(100));
                     }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
                 }
-                Err(e) => return Err(e),
+                Err(std::fs::TryLockError::Error(e)) => return Err(e),
             }
         }
     }
 }
 
-impl Drop for RepoLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+/// Katı modda fetch için üst süre; kilit tutan çağrı bundan uzun asılı kalamaz.
+const FETCH_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// `prepare_strict` girdisi.
 pub struct Strict<'a> {
@@ -490,14 +549,17 @@ pub fn prepare_strict(
     for old in git!(&repo, "for-each-ref", "--format=%(refname)", NS)?.lines() {
         git!(&repo, "update-ref", "-d", old)?;
     }
-    git!(
+    run_timeout(
         &repo,
-        "fetch",
-        "--quiet",
-        "--no-tags",
-        "origin",
-        &format!("+refs/heads/*:{NS}/heads/*"),
-        &format!("+refs/tags/*:{NS}/tags/*")
+        &[
+            OsStr::new("fetch"),
+            OsStr::new("--quiet"),
+            OsStr::new("--no-tags"),
+            OsStr::new("origin"),
+            OsStr::new(&format!("+refs/heads/*:{NS}/heads/*")),
+            OsStr::new(&format!("+refs/tags/*:{NS}/tags/*")),
+        ],
+        Some(FETCH_LIMIT),
     )
     .map_err(|e| {
         err(format!(
@@ -941,19 +1003,65 @@ mod tests {
             .unwrap()
             .success());
         let first = RepoLock::acquire(&repo).unwrap();
-        let path = first.0.clone();
-        assert!(path.exists());
-        // Kilit varken ikinci alıcı bekler; bırakılınca alır.
+        // Kilit varken ikinci alıcı bekler; bırakılınca alır, dosya silinmez.
         let waiter = {
             let repo = repo.clone();
-            std::thread::spawn(move || RepoLock::acquire(&repo).map(|l| l.0.clone()))
+            std::thread::spawn(move || RepoLock::acquire(&repo).is_ok())
         };
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(!waiter.is_finished());
         drop(first);
-        assert_eq!(waiter.join().unwrap().unwrap(), path);
-        assert!(!path.exists());
+        assert!(waiter.join().unwrap());
+        assert!(repo.join(".git/pist-strict.lock").exists());
         std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn only_repository_redirecting_variables_are_cleared() {
+        for cleared in [
+            "GIT_DIR",
+            "git_work_tree",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_NAMESPACE",
+            "GIT_CEILING_DIRECTORIES",
+            "GIT_CONFIG",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_GLOBAL",
+        ] {
+            assert!(redirects_git(cleared), "{cleared}");
+        }
+        for kept in [
+            "GIT_SSH",
+            "GIT_SSH_COMMAND",
+            "GIT_ASKPASS",
+            "GIT_SSL_CAINFO",
+            "GIT_SSL_NO_VERIFY",
+            "GIT_TERMINAL_PROMPT",
+            "GIT_PROXY_COMMAND",
+            "HTTPS_PROXY",
+            "GIT_HTTP_PROXY_AUTHMETHOD",
+        ] {
+            assert!(!redirects_git(kept), "{kept}");
+        }
+        let mut command = Command::new("git");
+        let vars = [
+            "GIT_DIR",
+            "GIT_SSH_COMMAND",
+            "GIT_CONFIG_COUNT",
+            "HTTPS_PROXY",
+        ];
+        scrub_env(&mut command, vars.iter().map(Into::into));
+        let mut removed: Vec<String> = command
+            .get_envs()
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        removed.sort();
+        assert_eq!(removed, ["GIT_CONFIG_COUNT", "GIT_DIR"]);
     }
 
     #[test]
