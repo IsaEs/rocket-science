@@ -188,7 +188,7 @@ değişmez; çıktı/satır sınırları tüm ağ transferini sınırlama garant
 ### Confluence
 TED → Confluence: anahtar/kelime veya CQL ile arama, alanlar, Markdown sayfa içeriği ve ham storage (metin); yerel ayna durum/arama/çekme, graf ve wiki denetimi. Hiçbir otomatik sorgu yoktur. Radar settings.json'daki Confluence profili ve token kullanılır. Ayna yolu için `[confluence] mirror_dir = "C:/work/confluence-mirror"` veya RADAR_MIRROR_DIR; varsayılan yol yok. Alt ağaç çekme isteğe bağlı ve derinlik 1–3; kirli sayfalar korunur. Uzak sürüm kontrolü her ayna sayfası için ayrı çağrı yapar. Push önizlemesi yazmaz; gerçek gönderim için allow_push = true ve açık onay gerekir; önizlenen içerik değişirse veya uzak sürüm ilerlemişse durur. Force/ham blok silme yok. Eski biçim taşıması önizleme ve onayla yerelde yapılır.
 
-MCP (STDIO): `ted mcp --config ted.toml --cwd .` aynı TED config ve typed Confluence işlemlerini sunar. MCP istemcisinde command: ted.exe, args: ["mcp","--config","C:/work/ted.toml","--cwd","C:/work"]. tools/list ile `ted_confluence_*` araçları keşfedilir. UI ve MCP aynı Radar köprüsünü, ayna yolu ve push güvenlik kurallarını kullanır. Diğer Radar araçları `radar mcp` ile erişilebilir. TED MCP ek olarak 27 `ted_workspace_*` aracıyla Günüm, Jira iş bağlamı, yerel oturum ve paket işlemlerini sunar.
+MCP (STDIO): `ted mcp --config ted.toml --cwd .` aynı TED config ve typed Confluence işlemlerini sunar. MCP istemcisinde command: ted.exe, args: ["mcp","--config","C:/work/ted.toml","--cwd","C:/work"]. tools/list ile `ted_confluence_*` araçları keşfedilir. UI ve MCP aynı Radar köprüsünü, ayna yolu ve push güvenlik kurallarını kullanır. Diğer Radar araçları `radar mcp` ile erişilebilir. TED MCP ek olarak 28 `ted_workspace_*` aracıyla Günüm, Jira iş bağlamı, yerel oturum ve paket işlemlerini sunar.
 
 ### Claude CLI MCP otomatik kurulumu
 Ayarlar → Claude CLI · MCP kurulumu → MCP kayıtlarını denetle. TED yalnız ted, radar, pist adlarını ve beklenen sabit yerel native komutu gösterir; diğer kayıtların içeriğini göstermez. Eksik MCP’leri yapılandır ile kullanıcı kapsamına eklemeyi onayla. Proje/yerel çakışmalar ve farklı aynı adlı kayıtlar korunur; özel CLAUDE_CONFIG_DIR veya exclusive yönetilen MCP dosyası varsa otomatik ekleme yapılmaz. TED --config ve --cwd mutlak yollarını, Radar --cwd ile aynı ayar kapsamını kullanır; Pist'e yalnız mevcut PIST_HOME ayar yolu sabitlenir. Kullanıcı ortamı değişmez, token/parola taşınmaz. Kayıt eklemesi Claude CLI’nin yerel mcp add komutuyla (native veya resmi npm kurulumu; güncel paket executable'ı, eski paket Node.js cli.js) yapılır ve kayıt okunarak doğrulanır; sunucu bağlantısı/model çağrısı yoktur. Yeni Claude oturumu aç. CLI: ted claude-mcp --config ted.toml --cwd . preview; ardından ted claude-mcp --config ted.toml --cwd . configure --preview-id <id> --approve. MCP: ted_claude_mcp_preview, ted_claude_mcp_configure(preview_id,confirmed). Onaydan sonra önizleme değişirse yeniden denetle.
@@ -246,8 +246,11 @@ Her satırda liveness.state (live/recorded/unknown) ve reason bulunur; live yaln
 başlattığı native sürecin PID + süreç oluşturma jetonu işletim sisteminde şimdi
 doğrulandığında ve sağlayıcı/kayıt/iş/worktree/UUID eşleştiğinde olur.
 Kayıtlı provider/UUID, rol, paket, repo/branch ve cwd, checkpoint, sonraki
-adım, yerel review sonucu ve workflow bağlamı; kaynak ölçümü
-bilinmiyor; canlı durum yukarıdaki kanıtla satır bazında doğrulanır. Kayıtlı dizin worktree doğrulaması değildir; UUID tekilliği
+adım, yerel review sonucu ve workflow bağlamı; `resources` yalnız doğrulanmış
+ve çakışmasız kaydın PID’si için birikimli CPU ms ve anlık resident/working-set
+byte örneği taşır. Ölçülemeyen alan null (bilinmiyor); çocuk süreç, CPU yüzdesi,
+GPU veya token kullanımı değildir. Ayrıntı: AGENT-RESOURCES.md.
+Canlı durum yukarıdaki kanıtla satır bazında doğrulanır. Kayıtlı dizin worktree doğrulaması değildir; UUID tekilliği
 küresel doğrulanmaz. Envanterde hiçbir terminal seçimi, başlatma/devam etme
 veya onay işlemi yok. Mevcut Jira/PR native terminal akışı ve legacy
 history korunur. Her kaynak bağımsız 8192 giriş/1024 kayıt/8 MiB/750 satır
@@ -321,3 +324,8 @@ Ayarlar → Form → **+ Ayar ekle** ile dosyada olmayan alanı (örn. confluenc
 ### Output: TED arka plan işlemleri
 
 Terminal düğmesinin yanındaki **Output**, TED daemon’ının son 500 tamamlanan ve en fazla 256 aktif işlemini salt okunur gösterir. Deploy, Jira, Jenkins, Bitbucket, Radar, Workflow ve TED kanalları; başlangıç saati, süre, bekleme/başarı/hata ve son başarılı adım. Radar filtresi Radar üzerinden çalışan Jira/Jenkins/Bitbucket kanallarını da içerir. Açık panel yalnız yerel durum API’sini okur; Jira/Jenkins çağrılarını tetiklemez. Loglar bellektedir; config reload’da korunur, tam süreç kapanınca silinir. Güvenlik için ham komut argümanları, token/parola, URL, şirket verisi ve stdout/stderr gösterilmez. Ayrıntılı doğrulama hataları Deploy ekranında kalır. Jenkins tag çözümlemesi tam refs/tags/ referansına 404 alınırsa aynı reponun filtreli, sayfalı tag listesinde tam ref eşleşmesi ve latestCommit SHA ile yeniden doğrulanır; branch/HEAD veya version_hash tahmini yapılmaz.
+
+
+### Yerel proje belleği (salt okunur)
+
+Seçili Jira işinin sınırlandırılmış kayıt kanıtı: İşler → Oturumlar → Proje belleği. CLI: `ted work --config ted.toml memory KEY --limit 30`; MCP: `ted_workspace_project_memory(key,limit?)`. Serbest metin ve sağlayıcı kimliği çıkarılır; Git/PR/canlı süreç kanıtı veya onay değildir. [Ayrıntılar ve sınırlar](PROJECT-MEMORY.md).

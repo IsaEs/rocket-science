@@ -37,6 +37,8 @@ const RANGES: [string, number][] = [["15 dk", 900], ["1 saat", 3600], ["6 saat",
 // "All" (no field) searches an id across every field, so it looks back 60 days by default.
 const ALL_RANGE = 5184000;
 const RECENT_KEY = "ted-trace-recent";
+// Bound real DOM work, even when a trace query returns thousands of logs.
+const TRACE_PAGE_ROWS = 200;
 
 const trace = {
   config: null as TraceConfigView | null,
@@ -46,6 +48,7 @@ const trace = {
   closed: new Set<string>(),
   selected: "" as string,
   find: "",
+  page: 0,
   format: "pretty" as "pretty" | "raw" | "merged",
   value: "",
   field: "",
@@ -167,20 +170,23 @@ async function renderTrace(target: HTMLElement): Promise<void> {
   const count = h("span", { class: "muted small" });
   const filterBar = h("div", { class: "bar" });
   const list = h("div", { class: "list lanes" });
+  const pagePrev=h("button",{type:"button",textContent:"Önceki",ariaLabel:"Önceki trace sayfası"});
+  const pageNext=h("button",{type:"button",textContent:"Sonraki",ariaLabel:"Sonraki trace sayfası"});
+  const pageInfo=h("span",{class:"muted small",role:"status",ariaLive:"polite"});
+  const pages=h("div",{class:"bar trace-pages",hidden:true},pagePrev,pageInfo,pageNext);
   const detail = h("div", { class: "panel tdet" });
   const foot = h("p", { class: "muted small" });
   const message = h("div");
 
-  const visible = (log: TraceLog) => {
+  const visible = (log: TraceLog,q:string) => {
     if (trace.hidden.has(log.log_type) === !trace.invert) return false;
-    const q = trace.find.trim().toLowerCase();
     return !q || log.summary.toLowerCase().includes(q) || log.message.toLowerCase().includes(q);
   };
 
   const draw = () => {
     const r = trace.result;
     if (!r) {
-      filterBar.replaceChildren();
+      filterBar.replaceChildren();pages.hidden=true;
       list.replaceChildren(h("p", { class: "muted pad", textContent: "Bir değer girip arayın. Sonuçlar işlem (transaction) gruplarıyla gelir." }));
       detail.replaceChildren(h("p", { class: "muted", textContent: "Detay için bir loga tıklayın." }));
       foot.textContent = "";
@@ -192,12 +198,14 @@ async function renderTrace(target: HTMLElement): Promise<void> {
     toggleAll.addEventListener("click", () => {
       if (trace.closed.size) trace.closed.clear();
       else r.groups.forEach((g) => trace.closed.add(g.id));
+      trace.page=0;
       draw();
     });
     const find = h("input", { type: "search", value: trace.find, placeholder: "Mesaj veya metot ara", ariaLabel: "Sonuçlarda ara" });
     find.addEventListener("input", () => {
       trace.find = find.value;
-      drawList();
+      trace.page=0;filtered=null;
+      drawList(true);
     });
     const chips = r.types.map((t) => {
       const off = trace.hidden.has(t.value) !== trace.invert;
@@ -206,6 +214,7 @@ async function renderTrace(target: HTMLElement): Promise<void> {
       chip.addEventListener("click", () => {
         if (trace.hidden.has(t.value)) trace.hidden.delete(t.value);
         else trace.hidden.add(t.value);
+        trace.page=0;
         draw();
       });
       return chip;
@@ -213,15 +222,35 @@ async function renderTrace(target: HTMLElement): Promise<void> {
     const invert = h("button", { type: "button", class: `chip${trace.invert ? " on" : ""}`, textContent: "Invert", title: "Seçimi tersine çevir" });
     invert.addEventListener("click", () => {
       trace.invert = !trace.invert;
+      trace.page=0;
       draw();
     });
     filterBar.replaceChildren(toggleAll, find, ...chips, invert);
 
-    const drawList = () => {
-      const blocks = r.groups.flatMap((g, i) => {
-        const logs = g.logs.map((log,index)=>({log,index})).filter(({log})=>visible(log));
-        if (logs.length === 0) return [];
+    // Reuse only within this immutable fetched result and filter. No log contents
+    // are persisted or transmitted by paging, filtering or opening a detail.
+    let filtered: {g:TraceGroup;i:number;indices:number[]}[] | null=null;
+    const drawList = (scrollTop=false) => {
+      if(!filtered){
+        const q=trace.find.trim().toLowerCase();
+        filtered=r.groups.flatMap((g,i)=>{
+          const indices:number[]=[];
+          g.logs.forEach((log,index)=>{if(visible(log,q))indices.push(index);});
+          return indices.length?[{g,i,indices}]:[];
+        });
+      }
+      const logicalRows=filtered.reduce((sum,{g,indices})=>sum+1+(trace.closed.has(g.id)?0:indices.length),0);
+      const totalPages=Math.max(1,Math.ceil(logicalRows/TRACE_PAGE_ROWS));
+      trace.page=Math.max(0,Math.min(trace.page,totalPages-1));
+      const begin=trace.page*TRACE_PAGE_ROWS,end=Math.min(begin+TRACE_PAGE_ROWS,logicalRows);
+      let offset=0;
+      const blocks = filtered.flatMap(({g,i,indices}) => {
         const closed = trace.closed.has(g.id);
+        const length=1+(closed?0:indices.length),groupStart=offset;
+        offset+=length;
+        if(offset<=begin||groupStart>=end)return [];
+        const from=Math.max(0,begin-groupStart-1),to=Math.max(0,Math.min(indices.length,end-groupStart-1));
+        const logs=closed?[]:indices.slice(from,to).map(index=>({index,log:g.logs[index]}));
         const head = h(
           "div",
           { class: "tgh", tabIndex: 0 },
@@ -230,12 +259,12 @@ async function renderTrace(target: HTMLElement): Promise<void> {
           h("span", { class: "key mono small", textContent: g.id }),
           h("span", { class: "grow" }),
           g.error ? pill("ERROR", "failed") : g.complete ? pill("OK Complete", "done") : null,
-          h("span", { class: "muted small", textContent: `${g.logs.length} log` }),
+          h("span", { class: "muted small", textContent: `${indices.length}/${g.logs.length} log${begin>groupStart?" · devam":""}` }),
         );
         const toggle = () => {
           if (closed) trace.closed.delete(g.id);
           else trace.closed.add(g.id);
-          drawList();
+          drawList(true);
         };
         head.addEventListener("click", toggle);
         head.addEventListener("keydown", (e) => {
@@ -272,13 +301,19 @@ async function renderTrace(target: HTMLElement): Promise<void> {
         return [block];
       });
       list.replaceChildren(...(blocks.length ? blocks : [h("p", { class: "muted pad", textContent: r.total ? "Filtreye uyan log yok." : "Sonuç yok." })]));
+      if(scrollTop) list.scrollTop=0;
+      pageInfo.textContent=logicalRows?`Sayfa ${trace.page+1}/${totalPages} · ${filtered.reduce((sum,x)=>sum+x.indices.length,0)} eşleşen log`:"0 eşleşen log";
+      pages.hidden=totalPages<=1;
+      pagePrev.disabled=trace.page===0;
+      pageNext.disabled=trace.page>=totalPages-1;
+      pagePrev.onclick=()=>{trace.page--;drawList(true);};
+      pageNext.onclick=()=>{trace.page++;drawList(true);};
     };
 
     const drawDetail = (g: TraceGroup, log: TraceLog) => {
       const t = types.get(log.log_type);
       const chunks = log.chunk === null ? [] : g.logs.filter((l) => l.chunk !== null && l.chunk_key === log.chunk_key).sort((a, b) => (a.chunk ?? 0) - (b.chunk ?? 0));
-      const merged = chunks.map((l) => l.message).join("");
-      const shown = trace.format === "merged" ? prettyText(merged) : trace.format === "raw" ? log.message : prettyText(log.message);
+      const shown = trace.format === "merged" ? prettyText(chunks.map((l) => l.message).join("")) : trace.format === "raw" ? log.message : prettyText(log.message);
       const fmt = (name: typeof trace.format, label: string, disabled = false) => {
         const b = h("button", { type: "button", class: `chip${trace.format === name ? " on" : ""}`, textContent: label, disabled });
         b.addEventListener("click", () => {
@@ -316,7 +351,7 @@ async function renderTrace(target: HTMLElement): Promise<void> {
     const selected=group?.logs[Number(index)];
     if(group&&selected) drawDetail(group,selected);
     else detail.replaceChildren(h("p", { class: "muted", textContent: "Detay için bir loga tıklayın." }));
-    count.textContent = `${r.total} log · ${r.groups.length} işlem`;
+    count.textContent = `${r.total} log · ${r.groups.length} işlem${r.truncated?" · Kısmi sonuç":""}`;
     const times = r.groups.flatMap((g) => [g.first, g.last]).map((t) => new Date(t).getTime()).filter((t) => !Number.isNaN(t));
     const span = times.length ? Math.max(...times) - Math.min(...times) : 0;
     foot.textContent = `Sorgu: ${r.query} · süre: ${span < 60000 ? `${(span / 1000).toFixed(1)} sn` : `${Math.floor(span / 60000)} dk ${Math.round((span % 60000) / 1000)} sn`}`;
@@ -339,6 +374,7 @@ async function renderTrace(target: HTMLElement): Promise<void> {
         body: JSON.stringify({ value: v, field: field.value, environment: env.value, streams: [...trace.streams], range_seconds: Number(range.value) }),
       });
       trace.closed.clear();
+      trace.page=0;
       trace.selected = "";
       fillRecent(rememberSearch(v));
       message.replaceChildren(...trace.result.warnings.map((w) => h("p", { class: "warn", textContent: w })));
@@ -359,6 +395,7 @@ async function renderTrace(target: HTMLElement): Promise<void> {
     h("div", { class: "bar" }, value, recent, field, env, range, streams, search, count),
     message,
     filterBar,
+    pages,
     adjustableSplit("trace", "trace-split", list, detail, 0.5),
     foot,
   );

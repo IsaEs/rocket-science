@@ -444,8 +444,7 @@ mod tests {
 
     #[test]
     fn fetch_stores_joins_and_get_reads_back() {
-        let dir = std::env::temp_dir().join(format!("radar-pc-{}", std::process::id()));
-        std::env::set_var("RADAR_PAYLOAD_DIR", &dir);
+        let _dir = payload::TestStoreDir::new();
         let found = serde_json::json!({"messages":[
             {"message":{"k":"a","c":1,"m":"</Id></R>"}},
             {"message":{"k":"a","c":0,"m":"resp: <R><Pax><Surname>Doe</Surname></Pax><Id>7"}}
@@ -473,8 +472,7 @@ mod tests {
 
     #[test]
     fn masking_can_be_turned_off_per_environment() {
-        let dir = std::env::temp_dir().join(format!("radar-pm-{}", std::process::id()));
-        std::env::set_var("RADAR_PAYLOAD_DIR", &dir);
+        let _dir = payload::TestStoreDir::new();
         let mut cfg = config::ChunkConfig::default();
         assert!(cfg.mask_enabled(Some("prod")));
         cfg.mask_environments.insert("test".into(), false);

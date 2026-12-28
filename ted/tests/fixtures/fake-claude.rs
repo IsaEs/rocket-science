@@ -34,8 +34,18 @@ fn main() {
     println!("TED_CLAUDE_READY");
     io::stdout().flush().unwrap();
     let mut line = String::new();
-    io::stdin().read_line(&mut line).unwrap();
-    assert_eq!(line.trim(), "ping");
+    loop {
+        line.clear();
+        assert_ne!(io::stdin().read_line(&mut line).unwrap(), 0);
+        if line.trim() == "ping" { break; }
+        // Only the opt-in synthetic native performance run keeps its fixture
+        // child alive for multiple measured ConPTY round trips.
+        assert!(std::path::Path::new("native-perf-terminal").is_file());
+        let seq = line.trim().strip_prefix("perf-").unwrap();
+        assert!(seq.parse::<u32>().is_ok());
+        println!("TED_PERF_ECHO_{seq}");
+        io::stdout().flush().unwrap();
+    }
     std::fs::write("claude-fixture-proof", "exact-resume-cwd-and-input").unwrap();
     if marker == "fixture-review" && args[0] == "--session-id" {
         let cwd = std::env::current_dir().unwrap();

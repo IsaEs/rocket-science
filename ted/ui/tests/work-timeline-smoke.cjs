@@ -15,6 +15,8 @@ const fs = require("node:fs"), path = require("node:path");
     page.on("pageerror", e => errors.push(e.message));
     const root = path.join(__dirname, "..");
     const issue = { key: "DEMO-1", summary: "Example story", status: "Open", status_category: "new", issue_type: "Story", priority: "", updated: "", children: [] };
+    let memoryReads=0;
+    let memoryFail=false;
     const events = [
       { kind: "package", at: "2026-12-18T16:57:00+03:00", text: "p1 Example: a work package with a longer explanation that wraps in a narrow pane." },
       { kind: "package", at: "2026-12-18T16:58:00+03:00", text: "p2 Example: a long branch name feature/" + "synthetic-branch-".repeat(8) },
@@ -26,7 +28,18 @@ const fs = require("node:fs"), path = require("node:path");
       const asset = ({ "/": ["index.html", "text/html"], "/app.js": ["dist/app.js", "text/javascript"], "/style.css": ["style.css", "text/css"] })[u.pathname];
       if (asset) return route.fulfill({ contentType: asset[1], body: fs.readFileSync(path.join(root, asset[0])) });
       const respond = (json, status = 200) => route.fulfill({ json, status });
-      if (u.pathname === "/api/workspace") return respond({ focus: [], focus_sessions: [], sessions: [], session_count: 0, warnings: [], deploy: { enabled: false, fresh: false, checked_at: null, items: [] } });
+      if (u.pathname === "/api/workspace") {
+        const req=route.request().postDataJSON();
+        if(req.action==="project_memory"){
+          memoryReads++;
+          assert.deepEqual(req,{action:"project_memory",key:"DEMO-1",limit:12});
+          if(memoryFail)return respond({error:"Fixture unavailable"},502);
+          return respond({schema_version:1,key:"DEMO-1",partial:true,
+            work:{state:"recorded",data:{record_sha256:"a".repeat(64),package_records:2,session_records:1,invalid_records:0,omitted_packages:0,omitted_sessions:0,packages:[{id:"p1",status:"doing",subtask:"DEMO-2",pr_link_recorded:true}],sessions:[{id:"s1",provider_recorded:"copilot",stage:"development",package:"p1",record_status:"open_recorded",checkpoint_recorded:true,next_action_recorded:true}],analysis:{revision:3,current_approval:false,approval_revision:2,reviewed_at:null,open_questions:true}}},
+            history:{state:"recorded",data:{older_bytes_omitted:true,incomplete_last_line:false,invalid_rows:0,unknown_kinds:1,omitted_rows:0,events:[{kind:"analysis",at:"2026-12-27T07:00:00Z",byte_offset:100}]}}});
+        }
+        return respond({ focus: [], focus_sessions: [], sessions: [], session_count: 0, warnings: [], deploy: { enabled: false, fresh: false, checked_at: null, items: [] } });
+      }
       if (u.pathname === "/api/status") return respond({ today: "2026-12-22", backend: "tempo", run_at: "16:50", auto_send: false, notify: false });
       if (u.pathname === "/api/issues") return respond({ tasks: [issue] });
       if (u.pathname === "/api/issues/DEMO-1") return respond({ ...issue, subtasks: [], comments: [], description: "Synthetic story" });
@@ -45,6 +58,23 @@ const fs = require("node:fs"), path = require("node:path");
     const timeline = page.locator(".work-timeline");
     const rows = timeline.locator(".work-timeline-row");
     await rows.first().waitFor();
+    const memory=page.getByRole("region",{name:"Proje belleği",exact:true});
+    assert.equal(memoryReads,0,"no eager memory read");
+    await memory.getByRole("button",{name:"Yerel kanıt özetini oku"}).click();
+    await memory.getByText("Analiz r3 · Güncel onay yok · Onay r2 · Açık soru var",{exact:true}).waitFor();
+    assert.equal(memoryReads,1);
+    await memory.getByText("Kayıt kanıtı · canlı süreç, Git veya PR doğrulaması değil · Kısmi kayıt / sınır aşıldı",{exact:true}).waitFor();
+    await memory.getByText("2026-12-27T07:00:00Z",{exact:true}).waitFor();
+    await memory.getByText("Paket / oturum kayıt kanıtı",{exact:true}).click();
+    await memory.getByText("PR bağlantısı kayıtlı",{exact:true}).waitFor();
+    await memory.getByText("Sıradaki adım kayıtlı",{exact:true}).waitFor();
+    memoryFail=true;
+    await memory.getByRole("button",{name:"Yerel kanıt özetini oku"}).click();
+    await memory.getByText("Fixture unavailable",{exact:false}).waitFor();
+    assert.equal(memoryReads,2);
+    assert.equal(await memory.getByText("Analiz r3",{exact:false}).count(),0,"failed retry must not retain old summary");
+    memoryFail=false;
+
     assert.deepEqual(await rows.locator(".work-timeline-text").allTextContents(), [...events].reverse().map(e => e.text));
     assert.deepEqual(await rows.locator("time").evaluateAll(ts => ts.map(t => t.dateTime)), [...events].reverse().map(e => e.at));
 

@@ -687,6 +687,8 @@ const RANGES = [["15 dk", 900], ["1 saat", 3600], ["6 saat", 21600], ["24 saat",
 // "All" (no field) searches an id across every field, so it looks back 60 days by default.
 const ALL_RANGE = 5184000;
 const RECENT_KEY = "ted-trace-recent";
+// Bound real DOM work, even when a trace query returns thousands of logs.
+const TRACE_PAGE_ROWS = 200;
 const trace = {
     config: null,
     result: null,
@@ -695,6 +697,7 @@ const trace = {
     closed: new Set(),
     selected: "",
     find: "",
+    page: 0,
     format: "pretty",
     value: "",
     field: "",
@@ -819,19 +822,23 @@ async function renderTrace(target) {
     const count = h("span", { class: "muted small" });
     const filterBar = h("div", { class: "bar" });
     const list = h("div", { class: "list lanes" });
+    const pagePrev = h("button", { type: "button", textContent: "Önceki", ariaLabel: "Önceki trace sayfası" });
+    const pageNext = h("button", { type: "button", textContent: "Sonraki", ariaLabel: "Sonraki trace sayfası" });
+    const pageInfo = h("span", { class: "muted small", role: "status", ariaLive: "polite" });
+    const pages = h("div", { class: "bar trace-pages", hidden: true }, pagePrev, pageInfo, pageNext);
     const detail = h("div", { class: "panel tdet" });
     const foot = h("p", { class: "muted small" });
     const message = h("div");
-    const visible = (log) => {
+    const visible = (log, q) => {
         if (trace.hidden.has(log.log_type) === !trace.invert)
             return false;
-        const q = trace.find.trim().toLowerCase();
         return !q || log.summary.toLowerCase().includes(q) || log.message.toLowerCase().includes(q);
     };
     const draw = () => {
         const r = trace.result;
         if (!r) {
             filterBar.replaceChildren();
+            pages.hidden = true;
             list.replaceChildren(h("p", { class: "muted pad", textContent: "Bir değer girip arayın. Sonuçlar işlem (transaction) gruplarıyla gelir." }));
             detail.replaceChildren(h("p", { class: "muted", textContent: "Detay için bir loga tıklayın." }));
             foot.textContent = "";
@@ -845,12 +852,15 @@ async function renderTrace(target) {
                 trace.closed.clear();
             else
                 r.groups.forEach((g) => trace.closed.add(g.id));
+            trace.page = 0;
             draw();
         });
         const find = h("input", { type: "search", value: trace.find, placeholder: "Mesaj veya metot ara", ariaLabel: "Sonuçlarda ara" });
         find.addEventListener("input", () => {
             trace.find = find.value;
-            drawList();
+            trace.page = 0;
+            filtered = null;
+            drawList(true);
         });
         const chips = r.types.map((t) => {
             const off = trace.hidden.has(t.value) !== trace.invert;
@@ -862,6 +872,7 @@ async function renderTrace(target) {
                     trace.hidden.delete(t.value);
                 else
                     trace.hidden.add(t.value);
+                trace.page = 0;
                 draw();
             });
             return chip;
@@ -869,22 +880,43 @@ async function renderTrace(target) {
         const invert = h("button", { type: "button", class: `chip${trace.invert ? " on" : ""}`, textContent: "Invert", title: "Seçimi tersine çevir" });
         invert.addEventListener("click", () => {
             trace.invert = !trace.invert;
+            trace.page = 0;
             draw();
         });
         filterBar.replaceChildren(toggleAll, find, ...chips, invert);
-        const drawList = () => {
-            const blocks = r.groups.flatMap((g, i) => {
-                const logs = g.logs.map((log, index) => ({ log, index })).filter(({ log }) => visible(log));
-                if (logs.length === 0)
-                    return [];
+        // Reuse only within this immutable fetched result and filter. No log contents
+        // are persisted or transmitted by paging, filtering or opening a detail.
+        let filtered = null;
+        const drawList = (scrollTop = false) => {
+            if (!filtered) {
+                const q = trace.find.trim().toLowerCase();
+                filtered = r.groups.flatMap((g, i) => {
+                    const indices = [];
+                    g.logs.forEach((log, index) => { if (visible(log, q))
+                        indices.push(index); });
+                    return indices.length ? [{ g, i, indices }] : [];
+                });
+            }
+            const logicalRows = filtered.reduce((sum, { g, indices }) => sum + 1 + (trace.closed.has(g.id) ? 0 : indices.length), 0);
+            const totalPages = Math.max(1, Math.ceil(logicalRows / TRACE_PAGE_ROWS));
+            trace.page = Math.max(0, Math.min(trace.page, totalPages - 1));
+            const begin = trace.page * TRACE_PAGE_ROWS, end = Math.min(begin + TRACE_PAGE_ROWS, logicalRows);
+            let offset = 0;
+            const blocks = filtered.flatMap(({ g, i, indices }) => {
                 const closed = trace.closed.has(g.id);
-                const head = h("div", { class: "tgh", tabIndex: 0 }, h("span", { textContent: closed ? "▶" : "▼" }), h("span", { class: "muted mono small", textContent: `#${i + 1}` }), h("span", { class: "key mono small", textContent: g.id }), h("span", { class: "grow" }), g.error ? pill("ERROR", "failed") : g.complete ? pill("OK Complete", "done") : null, h("span", { class: "muted small", textContent: `${g.logs.length} log` }));
+                const length = 1 + (closed ? 0 : indices.length), groupStart = offset;
+                offset += length;
+                if (offset <= begin || groupStart >= end)
+                    return [];
+                const from = Math.max(0, begin - groupStart - 1), to = Math.max(0, Math.min(indices.length, end - groupStart - 1));
+                const logs = closed ? [] : indices.slice(from, to).map(index => ({ index, log: g.logs[index] }));
+                const head = h("div", { class: "tgh", tabIndex: 0 }, h("span", { textContent: closed ? "▶" : "▼" }), h("span", { class: "muted mono small", textContent: `#${i + 1}` }), h("span", { class: "key mono small", textContent: g.id }), h("span", { class: "grow" }), g.error ? pill("ERROR", "failed") : g.complete ? pill("OK Complete", "done") : null, h("span", { class: "muted small", textContent: `${indices.length}/${g.logs.length} log${begin > groupStart ? " · devam" : ""}` }));
                 const toggle = () => {
                     if (closed)
                         trace.closed.delete(g.id);
                     else
                         trace.closed.add(g.id);
-                    drawList();
+                    drawList(true);
                 };
                 head.addEventListener("click", toggle);
                 head.addEventListener("keydown", (e) => {
@@ -917,12 +949,19 @@ async function renderTrace(target) {
                 return [block];
             });
             list.replaceChildren(...(blocks.length ? blocks : [h("p", { class: "muted pad", textContent: r.total ? "Filtreye uyan log yok." : "Sonuç yok." })]));
+            if (scrollTop)
+                list.scrollTop = 0;
+            pageInfo.textContent = logicalRows ? `Sayfa ${trace.page + 1}/${totalPages} · ${filtered.reduce((sum, x) => sum + x.indices.length, 0)} eşleşen log` : "0 eşleşen log";
+            pages.hidden = totalPages <= 1;
+            pagePrev.disabled = trace.page === 0;
+            pageNext.disabled = trace.page >= totalPages - 1;
+            pagePrev.onclick = () => { trace.page--; drawList(true); };
+            pageNext.onclick = () => { trace.page++; drawList(true); };
         };
         const drawDetail = (g, log) => {
             const t = types.get(log.log_type);
             const chunks = log.chunk === null ? [] : g.logs.filter((l) => l.chunk !== null && l.chunk_key === log.chunk_key).sort((a, b) => (a.chunk ?? 0) - (b.chunk ?? 0));
-            const merged = chunks.map((l) => l.message).join("");
-            const shown = trace.format === "merged" ? prettyText(merged) : trace.format === "raw" ? log.message : prettyText(log.message);
+            const shown = trace.format === "merged" ? prettyText(chunks.map((l) => l.message).join("")) : trace.format === "raw" ? log.message : prettyText(log.message);
             const fmt = (name, label, disabled = false) => {
                 const b = h("button", { type: "button", class: `chip${trace.format === name ? " on" : ""}`, textContent: label, disabled });
                 b.addEventListener("click", () => {
@@ -954,7 +993,7 @@ async function renderTrace(target) {
             drawDetail(group, selected);
         else
             detail.replaceChildren(h("p", { class: "muted", textContent: "Detay için bir loga tıklayın." }));
-        count.textContent = `${r.total} log · ${r.groups.length} işlem`;
+        count.textContent = `${r.total} log · ${r.groups.length} işlem${r.truncated ? " · Kısmi sonuç" : ""}`;
         const times = r.groups.flatMap((g) => [g.first, g.last]).map((t) => new Date(t).getTime()).filter((t) => !Number.isNaN(t));
         const span = times.length ? Math.max(...times) - Math.min(...times) : 0;
         foot.textContent = `Sorgu: ${r.query} · süre: ${span < 60000 ? `${(span / 1000).toFixed(1)} sn` : `${Math.floor(span / 60000)} dk ${Math.round((span % 60000) / 1000)} sn`}`;
@@ -977,6 +1016,7 @@ async function renderTrace(target) {
                 body: JSON.stringify({ value: v, field: field.value, environment: env.value, streams: [...trace.streams], range_seconds: Number(range.value) }),
             });
             trace.closed.clear();
+            trace.page = 0;
             trace.selected = "";
             fillRecent(rememberSearch(v));
             message.replaceChildren(...trace.result.warnings.map((w) => h("p", { class: "warn", textContent: w })));
@@ -995,7 +1035,7 @@ async function renderTrace(target) {
         if (e.key === "Enter")
             void run();
     });
-    target.replaceChildren(h("div", { class: "bar" }, value, recent, field, env, range, streams, search, count), message, filterBar, adjustableSplit("trace", "trace-split", list, detail, 0.5), foot);
+    target.replaceChildren(h("div", { class: "bar" }, value, recent, field, env, range, streams, search, count), message, filterBar, pages, adjustableSplit("trace", "trace-split", list, detail, 0.5), foot);
     draw();
     if (!trace.result && !target.hidden)
         value.focus();
@@ -2005,7 +2045,19 @@ class ProjectExplorer {
                     return h("p", { class: "warn", textContent: "Eksik sembol kanıtı" });
                 return h("div", { class: "project-structural-row" }, pill(changeNames[change.kind] ?? change.kind), h("div", {}, h("b", { class: "mono", textContent: at.name }), h("div", { class: "muted small", textContent: at.kind + (at.arity === null ? "" : " · " + at.arity + " parametre") + " · " + at.id.slice(0, 8) })), loc(change.before), loc(change.after));
             });
-            content.replaceChildren(...notes, ...rows, ...(rows.length ? [] : [h("p", { class: "muted", textContent: result.status === "compared" ? "Desteklenen sembollerde sınıflandırılmış değişiklik yok; Git diff'i inceleyin." : "Git diff ile satır farklarını inceleyebilirsiniz." })]));
+            const candidates = result.rename_candidates ?? [];
+            if (candidates.length && (candidates.length > 20 || result.status !== "compared" || !result.source_presence?.before || !result.source_presence?.after || !result.from_sha || !["checked", "truncated"].includes(result.rename_candidate_status ?? "")))
+                throw new Error("Yeniden adlandırma adayının Git kanıtı geçersiz.");
+            const renameRows = candidates.map(pair => {
+                const matches = (at, kind) => result.changes.some(c => c.kind === kind && (() => { const loc = kind === "removed" ? c.before : c.after; return loc?.id === at.id && loc.name === at.name && loc.kind === at.kind && loc.line === at.line && loc.end_line === at.end_line && loc.arity === at.arity && loc.path === at.path && loc.revision === at.revision; })());
+                if (!pair.before || !pair.after || pair.before.path !== diff.path || pair.after.path !== diff.path || pair.before.revision !== result.from_sha || pair.after.revision !== result.to_sha || pair.confidence !== "low" || pair.evidence !== "unique_same_scope_exact_declaration_except_name" || !matches(pair.before, "removed") || !matches(pair.after, "added"))
+                    throw new Error("Yeniden adlandırma adayının Git kanıtı geçersiz.");
+                return h("div", { class: "project-structural-row" }, pill("Olası ad değişimi"), h("div", {}, h("b", { class: "mono", textContent: pair.before.name + " → " + pair.after.name }), h("div", { class: "muted small", textContent: "Düşük güven · ad dışındaki bildirim baytları aynı" })), loc(pair.before), loc(pair.after));
+            });
+            const renameNotes = renameRows.length ? [h("p", { class: "warn small", textContent: "Yalnız aynı kapsamdaki tekil, değişmemiş gövdeli ad değişimi adayları; silinen/eklenen satırlar korunur. Davranışsal eşdeğerlik veya kesin rename kanıtı değildir." })] : [];
+            if (result.rename_candidate_status === "truncated")
+                renameNotes.push(h("p", { class: "warn small", textContent: "Ad değişimi adayı sınırı aşıldı; yalnız ilk adaylar gösteriliyor." }));
+            content.replaceChildren(...notes, ...renameNotes, ...renameRows, ...rows, ...(rows.length ? [] : [h("p", { class: "muted", textContent: result.status === "compared" ? "Desteklenen sembollerde sınıflandırılmış değişiklik yok; Git diff'i inceleyin." : "Git diff ile satır farklarını inceleyebilirsiniz." })]));
         }
         catch (e) {
             if (this.valid(gen) && epoch === this.editorEpoch) {
@@ -2793,6 +2845,43 @@ async function showDetail(panel, task, back) {
     }
 }
 function workspaceRequest(data) { return api("/workspace", { method: "POST", body: JSON.stringify(data) }); }
+function projectMemoryCard(key) {
+    const section = h("section", { class: "project-memory", ariaLabel: "Proje belleği" });
+    const button = h("button", { type: "button", class: "ghost", textContent: "Yerel kanıt özetini oku" });
+    const result = h("div", { class: "project-memory-result" });
+    const status = h("p", { class: "muted small", role: "status", textContent: "Yalnız bu işin kayıtları; canlı süreç, Git/PR onayı veya yetki kanıtı değil. Not ve oturum içerikleri dahil edilmez." });
+    const states = { recorded: "Kayıt okundu", missing: "Kayıt yok", unavailable: "Okunamadı", oversized: "Boyut sınırı", changed: "Okurken değişti; yeniden oku", invalid: "Geçersiz kayıt" };
+    const kinds = { note: "Not", plan: "Plan", package: "Paket", session: "Oturum", checkpoint: "Kontrol noktası", analysis: "Analiz", unknown: "Bilinmeyen" };
+    button.addEventListener("click", async () => {
+        button.disabled = true;
+        result.replaceChildren();
+        status.textContent = "Yerel kayıt özeti okunuyor…";
+        try {
+            const r = await workspaceRequest({ action: "project_memory", key, limit: 12 });
+            if (!section.isConnected)
+                return;
+            if (r.schema_version !== 1 || r.key !== key)
+                throw new Error("Beklenmeyen kayıt özeti");
+            const w = r.work.data, hist = r.history.data;
+            status.textContent = "Kayıt kanıtı · canlı süreç, Git veya PR doğrulaması değil" + (r.partial ? " · Kısmi kayıt / sınır aşıldı" : "");
+            const stateText = (state) => Object.prototype.hasOwnProperty.call(states, state) ? states[state] : "Bilinmiyor";
+            const kindText = (kind) => Object.prototype.hasOwnProperty.call(kinds, kind) ? kinds[kind] : "Bilinmeyen";
+            const recordedLabels = { todo: "Yapılacak", doing: "Sürüyor (kayıt)", done: "Tamamlandı (kayıt)", blocked: "Engelli (kayıt)", open_recorded: "Açık kayıt", prepared_recorded: "Hazır kayıt", ended_recorded: "Kapanış kaydı", unknown: "Bilinmiyor" };
+            const recordedLabel = (value) => Object.prototype.hasOwnProperty.call(recordedLabels, value) ? recordedLabels[value] : "Bilinmiyor";
+            const bindings = w ? h("details", {}, h("summary", { textContent: "Paket / oturum kayıt kanıtı" }), ...(w.packages ?? []).map(p => h("div", { class: "project-memory-event" }, h("strong", { textContent: p.id }), pill(recordedLabel(p.status)), p.subtask ? h("span", { textContent: p.subtask }) : null, p.pr_link_recorded ? h("span", { class: "muted small", textContent: "PR bağlantısı kayıtlı" }) : null)), ...(w.sessions ?? []).map(s => h("div", { class: "project-memory-event" }, h("strong", { textContent: s.id }), h("span", { textContent: s.provider_recorded || "Sağlayıcı bilinmiyor" }), s.stage ? h("span", { textContent: s.stage === "analysis" ? "Analiz" : s.stage === "development" ? "Development" : "Bilinmiyor" }) : null, pill(recordedLabel(s.record_status)), s.package ? h("span", { textContent: s.package }) : null, s.checkpoint_recorded ? h("span", { class: "muted small", textContent: "Kontrol noktası kayıtlı" }) : null, s.next_action_recorded ? h("span", { class: "muted small", textContent: "Sıradaki adım kayıtlı" }) : null)), w.omitted_packages + w.omitted_sessions > 0 ? h("p", { class: "muted small", textContent: "Sınır nedeniyle gösterilmeyen paket/oturum: " + (w.omitted_packages + w.omitted_sessions) }) : null) : null;
+            result.append(h("div", { class: "day-signal" }, h("strong", { textContent: "İş kaydı · " + stateText(r.work.state) }), w ? h("p", { class: "small", textContent: w.package_records + " paket · " + w.session_records + " oturum kaydı · " + w.invalid_records + " geçersiz alan/satır" }) : null, w?.analysis ? h("p", { class: "small", textContent: "Analiz r" + w.analysis.revision + " · " + (w.analysis.current_approval ? "Güncel onay kaydı" : "Güncel onay yok") + (w.analysis.approval_revision !== null ? " · Onay r" + w.analysis.approval_revision : "") + (w.analysis.open_questions ? " · Açık soru var" : "") }) : null, w ? h("p", { class: "muted small", textContent: "work.json SHA-256: " + w.record_sha256.slice(0, 12) + "…" }) : null, bindings), h("div", { class: "day-signal" }, h("strong", { textContent: "Zaman çizelgesi · " + stateText(r.history.state) }), hist ? h("p", { class: "muted small", textContent: (hist.older_bytes_omitted ? "Yalnız son dosya bölümü. " : "") + (hist.omitted_rows ? "Son " + hist.events.length + " kayıt gösteriliyor. " : "") + (hist.invalid_rows + hist.unknown_kinds > 0 ? "Geçersiz/bilinmeyen satır: " + (hist.invalid_rows + hist.unknown_kinds) + ". " : "") + (hist.incomplete_last_line ? "Son satır tamamlanmamış." : "") }) : null, ...(hist?.events ?? []).map(e => h("div", { class: "project-memory-event" }, h("time", { class: "muted small", dateTime: e.at, textContent: e.at }), h("span", { textContent: kindText(e.kind) }), h("span", { class: "muted small", textContent: "@" + e.byte_offset })))));
+        }
+        catch (e) {
+            if (section.isConnected)
+                showError(status, e);
+        }
+        finally {
+            button.disabled = false;
+        }
+    });
+    section.append(h("div", { class: "session-head" }, h("h3", { textContent: "Proje belleği" }), button), status, result);
+    return section;
+}
 function openWorkspaceIssue(key) { if (activeScreen === "issues" && selectedKey === key && root.querySelector(".issue-section-tabs"))
     return; requestedIssue = key; show("issues"); }
 function copilotHandoffForm(key, s, reload) {
@@ -3403,7 +3492,7 @@ async function drawWork(key, box, analysisBox, summary, discardAnalysisDraft = f
             : []), h("section", { class: "work-timeline", ariaLabel: "Zaman çizelgesi" }, h("h4", { textContent: "Zaman çizelgesi" }), h("div", { class: "bar work-timeline-note" }, note, addNote), events.length
             ? h("ol", { class: "work-timeline-list" }, ...[...events].reverse().map((e) => h("li", { class: "work-timeline-row" }, h("div", { class: "work-timeline-meta" }, h("time", { class: "work-timeline-time", dateTime: e.at, textContent: e.at.slice(0, 16).replace("T", " ") }), h("span", { class: "work-timeline-kind", textContent: e.kind })), h("p", { class: "work-timeline-text", textContent: e.text }))))
             : h("p", { class: "muted small", textContent: "Henüz kayıt yok." })));
-        box.replaceChildren(advanced, msg);
+        box.replaceChildren(projectMemoryCard(key), advanced, msg);
     }
     catch (error) {
         showError(box, error);
@@ -5704,6 +5793,16 @@ function inventoryCard(row) {
     field("Canlı durum kanıtı", liveReasons[row.liveness.reason] ?? row.liveness.reason);
     if (row.liveness.evidence)
         field("Süreç / son gözlem", "PID " + row.liveness.evidence.pid + " · " + (row.liveness.observed_at ? new Date(row.liveness.observed_at).toLocaleString("tr-TR") : "gözlenmedi"));
+    const sample = row.resources;
+    if (row.liveness.state === "live" && sample?.observed_at) {
+        field("Süreç kaynakları (tek PID)", [
+            "Toplam CPU: " + (sample.cpu_time_ms == null ? "Bilinmiyor" : (sample.cpu_time_ms / 1000).toLocaleString("tr-TR", { maximumFractionDigits: 3 }) + " sn"),
+            "RAM (resident): " + (sample.resident_bytes == null ? "Bilinmiyor" : (sample.resident_bytes / 1048576).toLocaleString("tr-TR", { maximumFractionDigits: 1 }) + " MiB"),
+            new Date(sample.observed_at).toLocaleString("tr-TR")
+        ].join(" · "));
+    }
+    else
+        field("Süreç kaynakları", "Bilinmiyor · doğrulanmış ölçüm yok");
     field("Kayıt kimliği", row.id);
     field("Kayıtlı sağlayıcı / rol", provider + " / " + role);
     field("Oturum kimliği", identity + (row.native_session_id ? " · " + row.native_session_id : ""));
@@ -5742,7 +5841,7 @@ async function renderAgents() {
     const refresh = h("button", { type: "button", textContent: "Yenile / filtrele" });
     const old = h("button", { type: "button", textContent: "Eski çalışma geçmişi" });
     old.addEventListener("click", () => void renderLegacyAgents());
-    const info = h("p", { class: "muted small", textContent: "TED’de kaydedilmiş oturum ve iş kanıtları. “Canlı” yalnız TED’in başlattığı native oturumun işletim sisteminde şu an doğrulanmış süreci demektir (PID + süreç başlangıç zamanı); eski PID/UUID veya başka işe ait kanıt canlı sayılmaz. Kaynak kullanımı ölçülmüyor ve UUID tekilliği küresel doğrulanmıyor. Bu ekran yalnız okur. Oturum açma/devam etme mevcut Jira veya PR terminal akışındadır." });
+    const info = h("p", { class: "muted small", textContent: "TED’de kaydedilmiş oturum ve iş kanıtları. “Canlı” yalnız TED’in başlattığı native oturumun işletim sisteminde şu an doğrulanmış süreci demektir (PID + süreç başlangıç zamanı); eski PID/UUID veya başka işe ait kanıt canlı sayılmaz. Yalnız doğrulanmış tek PID için anlık RAM ve birikimli CPU zamanı okunabilir; çocuk süreçler, CPU yüzdesi ve token maliyeti ölçülmez. UUID tekilliği küresel doğrulanmıyor. Bu ekran yalnız okur. Oturum açma/devam etme mevcut Jira veya PR terminal akışındadır." });
     const filterNote = h("p", { class: "muted small" });
     const warning = h("div", { role: "status" });
     const list = h("div", { class: "list" });

@@ -593,6 +593,8 @@ pub struct Liveness {
     /// Exactly one evidence file (ended or not) claims this pid, directory complete.
     #[serde(skip)]
     pub sole_claim: bool,
+    #[serde(skip)]
+    verified_registration: Option<Evidence>,
 }
 
 impl Liveness {
@@ -604,6 +606,7 @@ impl Liveness {
             evidence: None,
             exit_verified: false,
             sole_claim: false,
+            verified_registration: None,
         }
     }
     fn unknown(reason: &'static str) -> Self {
@@ -706,10 +709,36 @@ fn assess_one(store: &Store, index: &Index, observed: &str, claim: &Claim) -> Li
     result.evidence = Some(view);
     result.sole_claim = sole;
     result.exit_verified = sole && matches!(probed, Probe::Absent);
+    if result.state == LiveState::Live {
+        result.verified_registration = Some(evidence);
+    }
     result
 }
 
 impl Liveness {
+    /// No arbitrary PID API: only a verified row may request a fresh sample.
+    pub(crate) fn resource_sample(&self, state_dir: &Path) -> crate::agent_resource::Sample {
+        use crate::agent_resource::{self, Sample};
+        let Some(e) = self
+            .verified_registration
+            .as_ref()
+            .filter(|_| self.state == LiveState::Live && self.sole_claim)
+        else {
+            return Sample::unavailable("unverified_process");
+        };
+        let Store::Dir(dir) = open(state_dir) else {
+            return Sample::unavailable("identity_changed_or_unavailable");
+        };
+        let unchanged = || matches!(load(Some(&dir), &e.native_session_id), Loaded::Found(value) if value.as_ref() == e);
+        if !unchanged() {
+            return Sample::unavailable("identity_changed_or_unavailable");
+        }
+        let result = agent_resource::sample(e.pid, e.process_token);
+        if !unchanged() {
+            return Sample::unavailable("identity_changed_or_unavailable");
+        }
+        result
+    }
     fn live(mut self) -> Self {
         self.state = LiveState::Live;
         self
