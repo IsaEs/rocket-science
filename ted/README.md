@@ -141,7 +141,15 @@ istemci kalmayınca 2 dakika sonra kendiliğinden çıkar. Bağlantı yalnız 12
 içinde açılır. İşletim sistemi yeniden başlayınca süreçler kalmaz. Eski, uygulama içindeki
 terminaller olduğu gibi çalışır ve uygulamayla birlikte kapanır. `TED_TERMINAL_HOST=0` hostu kapatır;
 `ted terminal-host status --state-dir <dir>` / `stop [--force]` durumu gösterir veya durdurur.
-Otomatik güncelleme artık yalnız yeni sürümü duyurur; kurulum `ted update` ile açıkça yapılır.
+Otomatik güncelleme artık yalnız yeni sürümü duyurur; CLI'da önce `ted update --check`,
+sonra `ted update` ile açıkça kurulur. Ayarlarda görülen yayın etiketi, kaynak parmak izi
+ve SHA256SUMS dosyasının SHA-256 özeti kurulum isteğine birlikte bağlanır. Kurulum öncesi
+manifest bir kez yeniden okunur; aynı etikette içerik değişmişse tekrar kontrol/onay gerekir.
+TED, Radar ve Pist için tek değişmez manifestteki platforma uygun tek dosya doğrulanır;
+seçilen dosya indirilemezse başka dosyaya geçilmez. Diskteki sürümle çalışan TED ayrı gösterilir;
+diğer çalışan süreçlerin sürümü bilinmiyorsa böyle belirtilir. Bu içerik bağı bir insan
+onayı kanıtı veya imza değildir; yerel erişim sınırları ve Windows/terminal koruma yayın
+testleri ayrıca gereklidir.
 Güncelleme yalnız `https://` kaynaktan, yayındaki `SHA256SUMS` ile doğrulanarak kurulur. **Bilinen sınır:** yayınlar imzalı değildir; doğrulama aynı yayın kaynağına güvenir (kaynak ele geçirilirse dosya ve özet birlikte değişebilir). İmza ayrı bir iş olarak bekliyor. İndirme boyut ve süre sınırlıdır, curl kullanıcı ayarlarını (`-q`) okumaz, yönlendirmeler yalnız https olabilir; yönlendirilen son sunucu ayrıca sabitlenmemiştir. Aynı hedef için tek güncelleme çalışır (`<ad>.update-lock`).
 
 **Terminal hostu bilinen sınırları:** host kimliği kayıtlı pid ve uç noktaya dayanır (işletim sistemi başlangıç zamanı parmak izi yok); güncelleme kapısı ile yeni terminal başlatma arasında ortak bir kilit yok; iki sürümlü gerçek Windows GUI geçişi henüz uçtan uca denenmedi.

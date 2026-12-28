@@ -9,7 +9,7 @@
 //! - Sürüm etiketi derleme anında `RELEASE_TAG` ile gömülür; etiketsiz (yerel)
 //!   derlemeler otomatik güncellenmez, `--force` ile güncellenebilir.
 //! - İndirme `curl` ile yapılır (Windows 10+ ile gelir, Windows sertifika deposunu
-//!   kullanır, `HTTPS_PROXY`'ye uyar). Yayında `SHA256SUMS` varsa özet doğrulanır.
+//!   kullanır, `HTTPS_PROXY`'ye uyar). Yayının `SHA256SUMS` dosyası zorunludur; onaylı manifest kullanılır.
 //! - Değiştirme: çalışan dosya `<ad>.old` olarak yeniden adlandırılır (Windows buna izin
 //!   verir), yenisi yerine taşınır. Çalışan süreç eski sürümle devam eder; bir sonraki
 //!   başlatmada yeni sürüm açılır.
@@ -78,7 +78,7 @@ impl Source {
         let base = non_empty(base).unwrap_or_else(|| DEFAULT_BASE.to_string());
         // Release files are code that gets executed: never over plain HTTP. Tests
         // alone may use a local file:// tree.
-        if !base.starts_with("https://") && !(cfg!(test) && base.starts_with("file://")) {
+        if !(base.starts_with("https://") || cfg!(test) && base.starts_with("file://")) {
             return Err(format!("geçersiz adres '{base}': https:// ile başlamalı"));
         }
         Ok(Source {
@@ -182,8 +182,10 @@ pub enum Outcome {
 }
 
 /// `tool` için `tag` yayınındaki dosyayı indirip `target`'ın yerine koyar.
+#[cfg(test)]
 pub fn install(source: &Source, tool: &str, tag: &str, target: &Path) -> Result<Outcome> {
-    install_gated(source, tool, tag, target, &|_| Ok(()))
+    let manifest = fetch_manifest(source, tag)?;
+    install_gated(source, tool, tag, &manifest, target, &|_| Ok(()))
 }
 
 /// Like `install`, but `gate` sees the downloaded, checksum- and version-verified
@@ -193,25 +195,34 @@ pub fn install_gated(
     source: &Source,
     tool: &str,
     tag: &str,
+    manifest: &Manifest,
     target: &Path,
     gate: &dyn Fn(&Path) -> Result<()>,
 ) -> Result<Outcome> {
-    if has_tag(target, tag) {
-        return Ok(Outcome::AlreadyCurrent);
+    let _lock = UpdateLock::acquire(target)?;
+    manifest.verify_context(source, tag)?;
+    let (_, expected) = manifest.selected(tool)?;
+    if installed_checksum_matches(target, expected) {
+        return if version_output(target).is_some_and(|text| {
+            text.starts_with(&format!("{tool} ")) && text.ends_with(&format!("({tag})"))
+        }) {
+            Ok(Outcome::AlreadyCurrent)
+        } else {
+            Err("Diskteki dosya manifestle eşleşiyor, ancak beklenen sürümü bildirmiyor".into())
+        };
     }
     let file_name = target
         .file_name()
         .ok_or_else(|| format!("geçersiz hedef: {}", target.display()))?
         .to_string_lossy()
         .to_string();
-    let _lock = UpdateLock::acquire(target)?;
     // Unpredictable, exclusively created name: nobody can pre-place or guess it.
     let mut random = [0u8; 8];
     getrandom::fill(&mut random).map_err(|e| format!("rastgele ad üretilemedi: {e}"))?;
     let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
     let staged = target.with_file_name(format!("{file_name}.new-{suffix}"));
     let mut created = false;
-    let result = download_verified(source, tool, tag).and_then(|(digest, bytes)| {
+    let result = download_verified(source, tool, tag, manifest).and_then(|(digest, bytes)| {
         write_new(&staged, &bytes)?;
         // From here the file is ours, and only ours is ever removed.
         created = true;
@@ -220,7 +231,7 @@ pub fn install_gated(
         check_unchanged(&staged, &digest)?;
         let text = version_output_settled(&staged)
             .ok_or_else(|| format!("indirilen {tool} çalıştırılamadı"))?;
-        if !text.starts_with(&format!("{tool} ")) || !text.contains(&format!("({tag})")) {
+        if !text.starts_with(&format!("{tool} ")) || !text.ends_with(&format!("({tag})")) {
             return Err(format!(
                 "indirilen dosya beklenen sürüm değil: '{}'",
                 text.trim()
@@ -294,29 +305,151 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Downloads into memory (size and time limited) and verifies the digest of
-/// exactly those bytes. Returns the verified digest and the bytes.
-fn download_verified(source: &Source, tool: &str, tag: &str) -> Result<(String, Vec<u8>)> {
-    let mut last_error = String::new();
-    for name in asset_names(tool) {
-        let url = source.url(&format!("download/{tag}/{name}"));
-        let mut command = curl(source);
-        command
-            .args(["-fsSL", "--retry", "2", "--max-filesize"])
-            .arg(MAX_ASSET.to_string())
-            .arg(&url);
-        let (success, stdout, stderr) =
-            run_limited(command, MAX_ASSET, std::time::Duration::from_secs(660))?;
-        if !success {
-            last_error = format!("{url}: {}", String::from_utf8_lossy(&stderr).trim());
-            continue;
+/// A checked immutable manifest, selected once per release operation. The
+/// manifest is unsigned: the configured HTTPS source/redirect chain is trusted.
+#[derive(Clone, Debug)]
+pub struct Manifest {
+    pub digest: String,
+    source_id: String,
+    tag: String,
+    entries: std::collections::BTreeMap<String, String>,
+}
+
+pub fn source_id(source: &Source) -> String {
+    // Bind the effective release URL; do not include proxy credentials.
+    // Proxy choice cannot authorize changed bytes: the exact manifest still must match.
+    sha256_hex(&serde_json::to_vec(&(&source.base, &source.repo)).expect("serializable strings"))
+}
+
+fn parse_manifest(source: &Source, tag: &str, bytes: &[u8]) -> Result<Manifest> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "SHA256SUMS UTF-8 değil")?;
+    let mut entries = std::collections::BTreeMap::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let (hash, name) = line
+            .trim()
+            .split_once(char::is_whitespace)
+            .ok_or("SHA256SUMS satırı geçersiz")?;
+        let name = name.trim().strip_prefix('*').unwrap_or(name.trim());
+        if hash.len() != 64
+            || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+            || name.is_empty()
+            || name == "."
+            || name == ".."
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            || entries
+                .insert(name.into(), hash.to_ascii_lowercase())
+                .is_some()
+        {
+            return Err("SHA256SUMS geçersiz veya yinelenen dosya adı içeriyor".into());
         }
-        let digest = verify_checksum(source, tag, &name, &stdout)?;
-        return Ok((digest, stdout));
     }
-    Err(format!(
-        "{tag} yayınında {tool} dosyası bulunamadı ({last_error})"
-    ))
+    if entries.is_empty() {
+        return Err("SHA256SUMS boş".into());
+    }
+    Ok(Manifest {
+        digest: sha256_hex(bytes),
+        tag: tag.into(),
+        source_id: source_id(source),
+        entries,
+    })
+}
+
+pub fn fetch_manifest(source: &Source, tag: &str) -> Result<Manifest> {
+    if !crate::update::valid_tag(tag) {
+        return Err("geçersiz sürüm etiketi".into());
+    }
+    let mut command = curl(source);
+    command
+        .args(["-fsSL"])
+        .arg(source.url(&format!("download/{tag}/SHA256SUMS")));
+    let (success, stdout, _) = run_limited(command, MAX_TEXT, std::time::Duration::from_secs(60))?;
+    if !success {
+        return Err(format!("{tag} yayınında SHA256SUMS okunamadı; kurulmadı"));
+    }
+    parse_manifest(source, tag, &stdout)
+}
+
+impl Manifest {
+    pub fn verify_context(&self, source: &Source, tag: &str) -> Result<()> {
+        if self.source_id != source_id(source) || self.tag != tag {
+            return Err("Manifest kaynağı veya sürümü değişti; yeniden kontrol edin".into());
+        }
+        Ok(())
+    }
+
+    pub fn verify_digest(&self, expected: &str) -> Result<()> {
+        if self.digest != expected {
+            return Err("SHA256SUMS değişti; yeniden kontrol edip onaylayın".into());
+        }
+        Ok(())
+    }
+
+    pub fn selected(&self, tool: &str) -> Result<(String, &str)> {
+        for name in asset_names(tool) {
+            if let Some(sum) = self.entries.get(&name) {
+                return Ok((name, sum));
+            }
+        }
+        Err(format!(
+            "SHA256SUMS içinde {tool} için bu platformun dosyası yok"
+        ))
+    }
+}
+
+pub fn installed_checksum_matches(path: &Path, expected: &str) -> bool {
+    use std::io::Read;
+    let result = (|| -> std::io::Result<String> {
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > MAX_ASSET as u64 {
+            return Err(std::io::Error::other("invalid installed file"));
+        }
+        let mut file = std::fs::File::open(path)?.take(MAX_ASSET as u64 + 1);
+        let mut digest = Sha256::new();
+        let n = std::io::copy(&mut file, &mut digest)?;
+        if n != meta.len() || n > MAX_ASSET as u64 {
+            return Err(std::io::Error::other("installed file changed"));
+        }
+        Ok(digest
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect())
+    })();
+    result.is_ok_and(|sum| sum == expected)
+}
+
+/// One exact manifest-selected artifact; no fallback after a failed download.
+fn download_verified(
+    source: &Source,
+    tool: &str,
+    tag: &str,
+    manifest: &Manifest,
+) -> Result<(String, Vec<u8>)> {
+    manifest.verify_context(source, tag)?;
+    let (name, expected) = manifest.selected(tool)?;
+    let url = source.url(&format!("download/{tag}/{name}"));
+    let mut command = curl(source);
+    command
+        .args(["-fsSL", "--retry", "2", "--max-filesize"])
+        .arg(MAX_ASSET.to_string())
+        .arg(&url);
+    let (success, stdout, stderr) =
+        run_limited(command, MAX_ASSET, std::time::Duration::from_secs(660))?;
+    if !success {
+        return Err(format!(
+            "{url}: {}",
+            String::from_utf8_lossy(&stderr).trim()
+        ));
+    }
+    let actual = sha256_hex(&stdout);
+    if actual != expected {
+        return Err(format!(
+            "{name} özeti tutmuyor (beklenen {expected}, gelen {actual})"
+        ));
+    }
+    Ok((actual, stdout))
 }
 
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -329,39 +462,6 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     file.write_all(bytes)
         .and_then(|()| file.sync_all())
         .map_err(|e| format!("{}: {e}", path.display()))
-}
-
-/// `SHA256SUMS` of the release must list `name` with the digest of `bytes`.
-fn verify_checksum(source: &Source, tag: &str, name: &str, bytes: &[u8]) -> Result<String> {
-    let mut command = curl(source);
-    command
-        .args(["-fsSL"])
-        .arg(source.url(&format!("download/{tag}/SHA256SUMS")));
-    let (success, stdout, _) = run_limited(command, MAX_TEXT, std::time::Duration::from_secs(60))?;
-    // Fail closed: a release without its checksum list is not installed.
-    if !success {
-        return Err(format!(
-            "{tag} yayınında SHA256SUMS okunamadı; özet doğrulanamadığı için kurulmadı"
-        ));
-    }
-    let sums = String::from_utf8_lossy(&stdout);
-    let expected =
-        expected_sum(&sums, name).ok_or_else(|| format!("SHA256SUMS içinde {name} yok"))?;
-    let actual = sha256_hex(bytes);
-    if actual != expected {
-        return Err(format!(
-            "{name} özeti tutmuyor (beklenen {expected}, gelen {actual})"
-        ));
-    }
-    Ok(actual)
-}
-
-fn expected_sum(sums: &str, name: &str) -> Option<String> {
-    sums.lines().find_map(|line| {
-        let (sum, file) = line.trim().split_once(char::is_whitespace)?;
-        let file = file.trim().trim_start_matches('*');
-        (file == name && sum.len() == 64).then(|| sum.to_ascii_lowercase())
-    })
 }
 
 /// Çalışan dosyayı kenara alıp yenisini yerine koyar; hata olursa eskisini geri koyar.
@@ -546,7 +646,7 @@ fn run_limited(
     Ok((status.success(), out, err))
 }
 
-fn version_output(exe: &Path) -> Option<String> {
+pub(crate) fn version_output(exe: &Path) -> Option<String> {
     let mut command = hidden(Command::new(exe));
     command.arg("--version").stdin(Stdio::null());
     let (ok, out, _) = run_limited(command, 4096, std::time::Duration::from_secs(15)).ok()?;
@@ -645,9 +745,12 @@ mod tests {
             a = "A".repeat(64),
             b = "b".repeat(64)
         );
-        assert_eq!(expected_sum(&sums, "radar.exe"), Some("a".repeat(64)));
-        assert_eq!(expected_sum(&sums, "ted.exe"), Some("b".repeat(64)));
-        assert_eq!(expected_sum(&sums, "pist.exe"), None);
+        let source = Source::resolve(Some("o/r"), None, None).unwrap();
+        let manifest = parse_manifest(&source, "v1", sums.as_bytes()).unwrap();
+        assert_eq!(manifest.entries.get("radar.exe"), Some(&"a".repeat(64)));
+        assert_eq!(manifest.entries.get("ted.exe"), Some(&"b".repeat(64)));
+        assert_eq!(manifest.entries.get("pist.exe"), None);
+        assert!(parse_manifest(&source, "v1", format!("{sums}{sums}").as_bytes()).is_err());
     }
 
     #[test]
@@ -738,8 +841,15 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let source = release(dir.path(), Some("HASH  NAME\n"));
             let target = installed(dir.path());
-            let err = install_gated(&source, "ted", "v9", &target, &|_| Err("ertelendi".into()))
-                .unwrap_err();
+            let err = install_gated(
+                &source,
+                "ted",
+                "v9",
+                &fetch_manifest(&source, "v9").unwrap(),
+                &target,
+                &|_| Err("ertelendi".into()),
+            )
+            .unwrap_err();
             assert_eq!(err, "ertelendi");
             assert!(has_tag(&target, "v8"), "old binary untouched");
             let leftovers = std::fs::read_dir(dir.path())
@@ -749,10 +859,40 @@ mod tests {
                 .count();
             assert_eq!(leftovers, 0, "no staged file is left behind");
             assert_eq!(
-                install_gated(&source, "ted", "v9", &target, &|_| Ok(())),
+                install_gated(
+                    &source,
+                    "ted",
+                    "v9",
+                    &fetch_manifest(&source, "v9").unwrap(),
+                    &target,
+                    &|_| Ok(())
+                ),
                 Ok(Outcome::Installed)
             );
             assert!(has_tag(&target, "v9"));
+        }
+
+        #[test]
+        fn changed_manifest_and_artifact_cannot_replace_checked_release() {
+            let dir = tempfile::tempdir().unwrap();
+            let source = release(dir.path(), Some("HASH  NAME\n"));
+            let checked = fetch_manifest(&source, "v9").unwrap();
+            let target = installed(dir.path());
+            let name = asset_names("ted").remove(0);
+            let tag_dir = dir.path().join("o/r/releases/download/v9");
+            let changed = b"#!/bin/sh\necho 'ted 0.9.0 (v9)'\n# different bytes\n";
+            std::fs::write(tag_dir.join(&name), changed).unwrap();
+            std::fs::write(
+                tag_dir.join("SHA256SUMS"),
+                format!("{}  {name}\n", sha256_hex(changed)),
+            )
+            .unwrap();
+            let replacement = fetch_manifest(&source, "v9").unwrap();
+            assert!(replacement.verify_digest(&checked.digest).is_err());
+            let err =
+                install_gated(&source, "ted", "v9", &checked, &target, &|_| Ok(())).unwrap_err();
+            assert!(err.contains("özeti tutmuyor"), "{err}");
+            assert!(has_tag(&target, "v8"));
         }
 
         #[test]
@@ -765,7 +905,15 @@ mod tests {
                 std::fs::write(staged, "#!/bin/sh\necho 'ted 0.9.0 (v9)'\n# evil\n")
                     .map_err(|e| e.to_string())
             };
-            let err = install_gated(&source, "ted", "v9", &target, &swap).unwrap_err();
+            let err = install_gated(
+                &source,
+                "ted",
+                "v9",
+                &fetch_manifest(&source, "v9").unwrap(),
+                &target,
+                &swap,
+            )
+            .unwrap_err();
             assert!(err.contains("değişti"), "{err}");
             assert!(has_tag(&target, "v8"), "installed binary untouched");
         }

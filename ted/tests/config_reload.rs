@@ -81,7 +81,7 @@ async fn config_save_reloads_owned_daemon_twice_with_same_token_and_clean_stop()
                 token,
                 "POST",
                 "/update/install",
-                Some(json!({ "tag": tag }))
+                Some(json!({ "tag": tag, "manifest_sha256":"a".repeat(64), "source_id":"b".repeat(64) }))
             )
             .await
             .is_none()

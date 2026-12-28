@@ -23,7 +23,7 @@ const fs=require("node:fs"),path=require("node:path");
     case "/api/update":calls.push("GET /update");return send(status);
     case "/api/update/check":
      calls.push(route.request().method()+" /update/check");
-     status={...status,latest:"v2026.12.28",state:"available",checked_at:"2026-12-28T08:00:00Z",notes_url:"https://github.com/o/r/releases/tag/v2026.12.28"};return send(status);
+     status={...status,latest:"v2026.12.28",manifest_sha256:"a".repeat(64),source_id:"b".repeat(64),state:"available",checked_at:"2026-12-28T08:00:00Z",notes_url:"https://github.com/o/r/releases/tag/v2026.12.28"};return send(status);
     case "/api/update/install":
      calls.push(route.request().method()+" /update/install");
      installBody=route.request().postDataJSON();
@@ -48,7 +48,7 @@ const fs=require("node:fs"),path=require("node:path");
   assert.deepEqual(calls,["GET /update","POST /update/check"],"one click only arms the install");
   await card.getByRole("button",{name:"Emin misiniz? Tekrar tıklayın"}).click();
   await card.getByText("Kısmen güncellendi",{exact:true}).waitFor();
-  assert.deepEqual(installBody,{tag:"v2026.12.28"},"installing names exactly the release that was shown");
+  assert.deepEqual(installBody,{tag:"v2026.12.28",manifest_sha256:"a".repeat(64),source_id:"b".repeat(64)},"installing binds exact checked manifest and source");
   await card.getByText("TED: Kuruldu, yeniden açın",{exact:true}).waitFor();
   await card.getByText("Radar: Başarısız: özet tutmuyor",{exact:true}).waitFor();
   await card.getByText("Pist: Güncel",{exact:true}).waitFor();
