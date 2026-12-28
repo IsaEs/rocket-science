@@ -4,6 +4,11 @@
 //! snapshot `unknown`, which can never be approved. Evidence is local and editable:
 //! this binds an approval to what was shown, it is not authentication.
 use crate::{agent_inventory::OwnershipView, work::AgentSession};
+use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::{
+    ambient_authority,
+    fs::{Dir, OpenOptions},
+};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -123,6 +128,11 @@ fn dirty_fingerprint(cwd: &Path) -> Option<(String, usize)> {
     }
     hasher.update(b"S");
     hasher.update(&staged);
+    // Status paths are relative to the repository root, not to a subdirectory cwd. Files are
+    // read through a capability handle on that root: a path that would leave it (a symlinked
+    // parent or a retarget mid-read) fails closed instead of being followed.
+    let top = canonical_toplevel(cwd)?;
+    let root = Dir::open_ambient_dir(&top, ambient_authority()).ok()?;
     let mut files = 0usize;
     let mut total = 0u64;
     for entry in status.split(|b| *b == 0).filter(|e| !e.is_empty()) {
@@ -131,13 +141,12 @@ fn dirty_fingerprint(cwd: &Path) -> Option<(String, usize)> {
             return None;
         }
         let rel = std::str::from_utf8(&entry[3..]).ok()?;
-        let path: PathBuf = cwd.join(rel);
         hasher.update(&entry[..3]);
         hasher.update(rel.as_bytes());
-        let meta = std::fs::symlink_metadata(&path);
+        let meta = root.symlink_metadata(rel);
         match meta {
             Ok(m) if m.is_symlink() => {
-                let target = std::fs::read_link(&path).ok()?;
+                let target = root.read_link(rel).ok()?;
                 hasher.update(b"L");
                 hasher.update(target.to_string_lossy().as_bytes());
             }
@@ -146,7 +155,9 @@ fn dirty_fingerprint(cwd: &Path) -> Option<(String, usize)> {
                 if total > MAX_TOTAL_BYTES {
                     return None;
                 }
-                let file = std::fs::File::open(&path).ok()?;
+                let mut options = OpenOptions::new();
+                options.read(true).follow(FollowSymlinks::No);
+                let file = root.open_with(rel, &options).ok()?;
                 // The opened handle must still be the regular file that was checked.
                 if !file.metadata().ok()?.is_file() {
                     return None;

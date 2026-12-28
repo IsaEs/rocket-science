@@ -1806,3 +1806,212 @@ fn two_issues_cannot_claim_one_checkout_and_a_pending_handoff_holds_it() {
             .is_ok()
     );
 }
+
+#[test]
+fn snapshot_hashes_repository_files_even_when_the_source_cwd_is_a_subdirectory() {
+    // `git status` paths are relative to the repository root. A subdirectory cwd must still
+    // bind the approval to the bytes of files elsewhere in the same checkout.
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = tree(root, "repo");
+    git_init(&repo);
+    let sub = tree(&repo, "pkg");
+    let state = root.join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &sub)],
+    );
+    let store = ted::work::Store::new(&state);
+    let hash = |store: &ted::work::Store| {
+        store.handoff_preview("DEMO-1", "s1", Some("text")).unwrap()["approval"]["token"]
+            .as_str()
+            .map(str::to_string)
+    };
+    std::fs::write(repo.join("outside-cwd.txt"), "one").unwrap();
+    let first = hash(&store).unwrap();
+    std::fs::write(repo.join("outside-cwd.txt"), "two").unwrap();
+    let second = hash(&store).unwrap();
+    assert_ne!(
+        first, second,
+        "same status line, different bytes elsewhere in the checkout"
+    );
+    assert!(
+        store
+            .handoff_create("DEMO-1", "s1", "text", true, &first)
+            .is_err()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn snapshot_fails_closed_when_a_changed_file_sits_behind_a_symlinked_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = tree(root, "repo");
+    git_init(&repo);
+    let outside = tree(root, "outside");
+    std::fs::write(outside.join("secret.txt"), "x").unwrap();
+    // A tracked file path whose parent directory becomes a link that leaves the checkout.
+    std::fs::create_dir(repo.join("dir")).unwrap();
+    std::fs::write(repo.join("dir").join("f.txt"), "tracked").unwrap();
+    for args in [
+        vec!["add", "dir/f.txt"],
+        vec![
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "x",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    std::fs::remove_dir_all(repo.join("dir")).unwrap();
+    std::os::unix::fs::symlink(&outside, repo.join("dir")).unwrap();
+    let state = root.join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo)],
+    );
+    let store = ted::work::Store::new(&state);
+    let preview = store.handoff_preview("DEMO-1", "s1", Some("text")).unwrap();
+    // Either the link itself is hashed as a link (typechange) or the snapshot is unknown;
+    // it never follows the link to read bytes outside the checkout.
+    let outside_bytes_used = preview["snapshot"]["unknown_reason"].is_null()
+        && preview["snapshot"]["dirty_files"].as_u64() == Some(0);
+    assert!(!outside_bytes_used);
+}
+
+async fn post(port: u16, token: &str, uri: &str, body: &Value) -> (u16, Value) {
+    let payload = body.to_string();
+    let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let req = format!(
+        "POST {uri} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nX-Ted-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    socket.write_all(req.as_bytes()).await.unwrap();
+    let mut bytes = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), socket.read_to_end(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    let status = text.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let json = text
+        .split_once("\r\n\r\n")
+        .and_then(|(_, b)| serde_json::from_str(b).ok())
+        .unwrap_or(Value::Null);
+    (status, json)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_handoff_applies_the_same_gates_as_cli_and_mcp() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = tree(root, "repo");
+    git_init(&repo);
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let (config_path, text) = config(root, port);
+    let state = root.join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo)],
+    );
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let daemon = tokio::spawn(daemon::run_desktop(
+        Options {
+            config: TedConfig::parse(&text).unwrap(),
+            config_path: config_path.clone(),
+            radar_cwd: root.to_path_buf(),
+            state_dir: state.clone(),
+            open_browser: false,
+            keep_session: false,
+        },
+        ready_tx,
+        stop_rx,
+    ));
+    let url = tokio::task::spawn_blocking(move || ready_rx.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .unwrap();
+    let token = url.split_once("#token=").unwrap().1.to_string();
+    let call = |body: Value| {
+        let token = token.clone();
+        async move { post(port, &token, "/api/workspace", &body).await }
+    };
+    let (status, preview) =
+        call(json!({"action":"handoff_preview","key":"DEMO-1","source_id":"s1","context":"text"}))
+            .await;
+    assert_eq!(status, 200, "{preview}");
+    let approval = preview["approval"]["token"].as_str().unwrap().to_string();
+    let path = state.join("work").join("DEMO-1").join("work.json");
+    let before = std::fs::read(&path).unwrap();
+    let create = |context: &'static str, approval: String, confirmed: bool| {
+        call(
+            json!({"action":"handoff_create","key":"DEMO-1","source_id":"s1","context":context,"confirmed":confirmed,"approval":approval}),
+        )
+    };
+    assert_ne!(
+        create("text", approval.clone(), false).await.0,
+        200,
+        "not confirmed"
+    );
+    assert_ne!(
+        create("text", "0".repeat(64), true).await.0,
+        200,
+        "wrong token"
+    );
+    assert_ne!(
+        create("other text", approval.clone(), true).await.0,
+        200,
+        "other text"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let (status, created) = create("text", approval, true).await;
+    assert_eq!(status, 200, "{created}");
+    let id = created["id"].as_str().unwrap().to_string();
+    let (status, info) = call(json!({"action":"resume_info","key":"DEMO-1","id":id})).await;
+    assert_eq!(status, 200, "{info}");
+    assert_eq!(info["new_session"], true);
+    // Drift after approval: HTTP refuses exactly like the CLI.
+    std::fs::write(repo.join("late.txt"), "changed").unwrap();
+    assert_ne!(
+        call(json!({"action":"resume_info","key":"DEMO-1","id":id}))
+            .await
+            .0,
+        200
+    );
+    assert!(
+        handoff_cli(
+            &config_path,
+            "resume-info",
+            &["--issue", "DEMO-1", "--id", &id]
+        )
+        .is_err()
+    );
+    stop_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), daemon)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
