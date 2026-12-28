@@ -280,7 +280,11 @@ fn transaction_dir(target: &Path) -> Result<PathBuf> {
             builder.mode(0o700);
         }
         match builder.create(&txn) {
-            Ok(()) => return Ok(txn),
+            Ok(()) => {
+                #[cfg(unix)]
+                sync_parent(&txn)?;
+                return Ok(txn);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(format!("{}: {e}", txn.display())),
         }
