@@ -280,6 +280,15 @@ pub struct Store {
     pub(crate) session_root: Option<PathBuf>,
 }
 
+/// Outcome of asking for the first-launch claim of a handoff target. Only `Claimed` and
+/// `NotHandoff` may start a process; `AlreadyLaunched` means another caller holds the claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchClaim {
+    Claimed,
+    AlreadyLaunched,
+    NotHandoff,
+}
+
 impl Store {
     pub fn new(state_dir: &Path) -> Self {
         let root = state_dir.join("work");
@@ -1046,7 +1055,7 @@ impl Store {
             &self.state_dir(),
             key,
             s,
-            self.fenced_generation(key, w.owner_generation),
+            self.fenced_generation(key, w.owner_generation)?,
         );
         // The final approval is bound to the exact reviewed payload, not only the source state.
         let approval = match (&snapshot.hash, reviewed_context) {
@@ -1126,7 +1135,7 @@ impl Store {
             &self.state_dir(),
             key,
             &source,
-            self.fenced_generation(key, w.owner_generation),
+            self.fenced_generation(key, w.owner_generation)?,
         );
         let Some(hash) = current.hash.as_deref() else {
             bail!(
@@ -1324,7 +1333,7 @@ impl Store {
         // Epoch first: a crash after this only invalidates earlier approvals, never reuses them.
         write_atomic(
             &dir.join("handoff-epoch"),
-            (self.handoff_epoch(key) + 1).to_string().as_bytes(),
+            (self.handoff_epoch(key)? + 1).to_string().as_bytes(),
         )?;
         write_atomic(&dir.join("work.json"), &bytes)?;
         // The restored record is the new baseline; a later handoff must take a fresh recovery point.
@@ -1406,16 +1415,20 @@ impl Store {
     /// (handoff, rollback, handoff). A monotonic per-issue epoch, bumped on every rollback and
     /// never reset, is folded into everything an approval binds to: an approval from before a
     /// rollback can never be replayed against the same-looking record afterwards.
-    fn handoff_epoch(&self, key: &str) -> u64 {
-        self.dir(key)
-            .ok()
-            .and_then(|d| std::fs::read_to_string(d.join("handoff-epoch")).ok())
-            .and_then(|t| t.trim().parse().ok())
-            .unwrap_or(0)
+    fn handoff_epoch(&self, key: &str) -> Result<u64> {
+        let path = self.dir(key)?.join("handoff-epoch");
+        match std::fs::read_to_string(&path) {
+            Ok(t) => t
+                .trim()
+                .parse()
+                .context("handoff-epoch bozuk; elle inceleyin (aktarım ve geri alma durduruldu)"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(e) => Err(e).context("handoff-epoch okunamadı"),
+        }
     }
 
-    fn fenced_generation(&self, key: &str, generation: u64) -> u64 {
-        (self.handoff_epoch(key) << 32) | (generation & 0xffff_ffff)
+    fn fenced_generation(&self, key: &str, generation: u64) -> Result<u64> {
+        Ok((self.handoff_epoch(key)? << 32) | (generation & 0xffff_ffff))
     }
 
     fn preserve_pre_handoff(&self, key: &str) -> Result<()> {
@@ -1457,7 +1470,7 @@ impl Store {
     /// issue lock the gate runs and `launched` is set, so a second concurrent launcher (or an
     /// explicit attach) finds the claim taken. Returns true when this call took the claim; the
     /// caller releases it with `handoff_launch_state(.., false)` if the process never starts.
-    pub fn handoff_claim_launch(&self, key: &str, id: &str) -> Result<bool> {
+    pub fn handoff_claim_launch(&self, key: &str, id: &str) -> Result<LaunchClaim> {
         let _lock = self.lock(key)?;
         let mut w = self.load(key)?;
         let Some(h) = w
@@ -1466,10 +1479,10 @@ impl Store {
             .find(|s| s.id == id)
             .and_then(|s| s.handoff.as_ref())
         else {
-            return Ok(false);
+            return Ok(LaunchClaim::NotHandoff);
         };
         if h.launched {
-            return Ok(false);
+            return Ok(LaunchClaim::AlreadyLaunched);
         }
         self.preflight_loaded(&w, key, id)?;
         if let Some(h) = w
@@ -1486,7 +1499,7 @@ impl Store {
             "session",
             &format!("Claude {id} aktarım açılışı talep edildi"),
         );
-        Ok(true)
+        Ok(LaunchClaim::Claimed)
     }
 
     fn preflight_loaded(&self, w: &Work, key: &str, id: &str) -> Result<()> {
@@ -1513,7 +1526,7 @@ impl Store {
             &self.state_dir(),
             key,
             source,
-            self.fenced_generation(key, w.owner_generation.saturating_sub(1)),
+            self.fenced_generation(key, w.owner_generation.saturating_sub(1))?,
         );
         if now.hash.is_none() {
             bail!(

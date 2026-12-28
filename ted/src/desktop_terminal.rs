@@ -1109,12 +1109,23 @@ fn start_terminal(
     });
     // First launch of an approved handoff target: validate and claim atomically so two
     // windows (or an attach) cannot both start it; released again if nothing starts.
-    let claimed = launch
+    let claimed = if launch
         .as_ref()
         .is_some_and(|(kind, ..)| *kind == SelectionKind::Jira)
-        && ted::work::Store::new(&host.state_dir)
+    {
+        match ted::work::Store::new(&host.state_dir)
             .handoff_claim_launch(&selection.key, &selection.id)
-            .map_err(error)?;
+            .map_err(error)?
+        {
+            ted::work::LaunchClaim::Claimed => true,
+            ted::work::LaunchClaim::NotHandoff => false,
+            ted::work::LaunchClaim::AlreadyLaunched => {
+                return Err("Bu aktarım hedefi başka bir başlatma tarafından zaten alındı.".into());
+            }
+        }
+    } else {
+        false
+    };
     let release = |claimed: bool| {
         if claimed {
             let _ = ted::work::Store::new(&host.state_dir).handoff_launch_state(

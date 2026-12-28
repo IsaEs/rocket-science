@@ -253,7 +253,7 @@ kaynağın onaylanan durumda olduğunu yeniden doğrular.
   ted agent handoff rollback-plan --config ted.toml --issue EXAMPLE-12
   ted agent handoff rollback --config ted.toml --issue EXAMPLE-12 --expected-generation 1 --expected-digest <rollback-plan digest> --yes
 rollback-plan salt okunurdur. rollback, ilk aktarımdan önceki work.json baytlarını geri
-yükler; mevcut dosya work.post-handoff-<generation>-<özet>.json olarak saklanır; plan okunduktan sonra kayıt değiştiyse (özet uyuşmazsa) geri alma reddedilir. Başlamış bir hedefin çıkışı doğrulanmadıkça geri alma da reddedilir, hiçbir şey
+yükler; mevcut dosya work.post-handoff-<generation>-<özet>.json olarak saklanır; plan okunduktan sonra kayıt değiştiyse (özet uyuşmazsa) geri alma reddedilir. Başlamış bir hedefin çıkışı doğrulanmadıkça geri alma da reddedilir (kayıttaki ended_at ajanın kendi beyanıdır, kanıt değildir; yalnız işletim sisteminin doğruladığı çıkış sayılır), hiçbir şey
 üzerine yazılmaz ve aktarımdan sonra yazılanlar geri yüklenen kayıtta yer almaz.
 Eski bir sürüm owner generation alanını bilmez ve yeniden yazarken siler; aktarımdan
 sonra eski sürüme dönmeyin, önce rollback-plan'a bakın.

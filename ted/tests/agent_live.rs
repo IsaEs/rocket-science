@@ -2250,3 +2250,30 @@ fn staged_sibling_blob_and_inherited_git_env_cannot_redirect_the_snapshot() {
     };
     assert_eq!(run(true), run(false));
 }
+
+#[test]
+fn corrupt_handoff_epoch_is_an_error_not_zero() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = tree(root, "repo");
+    git_init(&repo);
+    let state = root.join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo)],
+    );
+    let store = ted::work::Store::new(&state);
+    assert!(store.handoff_preview("DEMO-1", "s1", Some("text")).is_ok());
+    std::fs::write(
+        state.join("work").join("DEMO-1").join("handoff-epoch"),
+        "garbage",
+    )
+    .unwrap();
+    assert!(store.handoff_preview("DEMO-1", "s1", Some("text")).is_err());
+    assert!(
+        store
+            .handoff_create("DEMO-1", "s1", "text", true, &"0".repeat(64))
+            .is_err()
+    );
+}

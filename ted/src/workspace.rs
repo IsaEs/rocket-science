@@ -253,7 +253,13 @@ fn resume(state_dir: &Path, key: &str, id: &str, confirmed: bool) -> Result<Valu
     }
     // Re-validate at the launch boundary and take the first-launch claim atomically; the
     // claim is released again if the process never starts.
-    let claimed = Store::new(state_dir).handoff_claim_launch(key, id)?;
+    let outcome = Store::new(state_dir).handoff_claim_launch(key, id)?;
+    if outcome == crate::work::LaunchClaim::AlreadyLaunched && spec.new_session {
+        bail!(
+            "Bu aktarım hedefi başka bir başlatma tarafından zaten alındı; ikinci süreç açılmadı"
+        );
+    }
+    let claimed = outcome == crate::work::LaunchClaim::Claimed;
     let release = |claimed: bool| {
         if claimed
             && let Some(w) = Store::new(state_dir).load(key).ok()
@@ -1156,8 +1162,26 @@ mod tests {
         assert!(store.handoff_claim_launch(key, &target_id).is_err());
         std::fs::remove_file(work_cwd.join("late.txt")).unwrap();
         // The first launch claim is exclusive: only one caller wins it.
-        assert!(store.handoff_claim_launch(key, &target_id).unwrap());
-        assert!(!store.handoff_claim_launch(key, &target_id).unwrap());
+        use crate::work::LaunchClaim;
+        // Two simultaneous launchers: exactly one gets `Claimed`, the other is told so.
+        let results: Vec<LaunchClaim> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| scope.spawn(|| store.handoff_claim_launch(key, &target_id).unwrap()))
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(
+            results
+                .iter()
+                .filter(|r| **r == LaunchClaim::Claimed)
+                .count(),
+            1
+        );
+        assert!(results.iter().all(|r| *r != LaunchClaim::NotHandoff));
+        assert_eq!(
+            store.handoff_claim_launch(key, &source_id).unwrap(),
+            LaunchClaim::NotHandoff
+        );
         store
             .handoff_launch_state(key, &target_id, &uuid, false)
             .unwrap();
