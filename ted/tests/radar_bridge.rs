@@ -1385,7 +1385,50 @@ fn ted_mcp_confluence_uses_typed_bridge_and_denies_unapproved_operations() {
         .collect();
     assert_eq!(replies.len(), 7);
     let tools = replies[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 101);
+    let names: std::collections::BTreeSet<&str> = tools
+        .iter()
+        .map(|t| t["name"].as_str().expect("typed name"))
+        .collect();
+    assert_eq!(names.len(), tools.len(), "no duplicate tool exposure");
+    assert_eq!(
+        names
+            .iter()
+            .copied()
+            .filter(|n| n.starts_with("ted_workspace_development_"))
+            .collect::<Vec<_>>(),
+        [
+            "ted_workspace_development_apply",
+            "ted_workspace_development_preflight"
+        ]
+    );
+    assert_eq!(
+        names
+            .iter()
+            .copied()
+            .filter(|n| n.starts_with("ted_confluence_"))
+            .collect::<Vec<_>>(),
+        [
+            "ted_confluence_find",
+            "ted_confluence_graph_broken_links",
+            "ted_confluence_graph_build",
+            "ted_confluence_graph_neighbors",
+            "ted_confluence_graph_orphans",
+            "ted_confluence_graph_path",
+            "ted_confluence_migrate_apply",
+            "ted_confluence_migrate_preview",
+            "ted_confluence_pull",
+            "ted_confluence_push",
+            "ted_confluence_push_preview",
+            "ted_confluence_read",
+            "ted_confluence_search",
+            "ted_confluence_space",
+            "ted_confluence_spaces",
+            "ted_confluence_status",
+            "ted_confluence_wiki_init",
+            "ted_confluence_wiki_lint",
+            "ted_confluence_wiki_stale"
+        ]
+    );
     for (name, read_only) in [
         ("ted_workspace_development_preflight", true),
         ("ted_workspace_development_apply", false),

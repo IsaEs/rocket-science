@@ -1070,7 +1070,53 @@ mod tests {
     }
     #[test]
     fn tools_are_typed_and_not_overridable() {
-        assert_eq!(tools().len(), 101);
+        let all = tools();
+        let names: std::collections::BTreeSet<&str> = all
+            .iter()
+            .map(|t| t["name"].as_str().expect("typed name"))
+            .collect();
+        assert_eq!(names.len(), all.len(), "no duplicate tool exposure");
+        let development = names
+            .iter()
+            .copied()
+            .filter(|n| n.starts_with("ted_workspace_development_"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            development,
+            [
+                "ted_workspace_development_apply",
+                "ted_workspace_development_preflight"
+            ]
+        );
+        let confluence = names
+            .iter()
+            .copied()
+            .filter(|n| n.starts_with("ted_confluence_"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            confluence,
+            [
+                "ted_confluence_find",
+                "ted_confluence_graph_broken_links",
+                "ted_confluence_graph_build",
+                "ted_confluence_graph_neighbors",
+                "ted_confluence_graph_orphans",
+                "ted_confluence_graph_path",
+                "ted_confluence_migrate_apply",
+                "ted_confluence_migrate_preview",
+                "ted_confluence_pull",
+                "ted_confluence_push",
+                "ted_confluence_push_preview",
+                "ted_confluence_read",
+                "ted_confluence_search",
+                "ted_confluence_space",
+                "ted_confluence_spaces",
+                "ted_confluence_status",
+                "ted_confluence_wiki_init",
+                "ted_confluence_wiki_lint",
+                "ted_confluence_wiki_stale"
+            ]
+        );
         assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());
         assert!(
             decode_workspace(

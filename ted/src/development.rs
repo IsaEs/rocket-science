@@ -29,6 +29,8 @@ const MAX_CHILDREN: usize = 40;
 #[serde(default, deny_unknown_fields)]
 pub struct DevelopmentConfig {
     pub enabled: bool,
+    /// Explicit single-writer opt-in; absence permits preview only.
+    pub authority: Option<DevelopmentAuthority>,
     pub issue_type: String,
     pub parent_types: Vec<String>,
     /// Exact Jira field that explicitly identifies a service (not a summary guess).
@@ -42,6 +44,7 @@ impl Default for DevelopmentConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            authority: None,
             issue_type: "Development Task".into(),
             parent_types: vec!["Story".into(), "Bug".into()],
             service_field: String::new(),
@@ -49,6 +52,189 @@ impl Default for DevelopmentConfig {
             services: BTreeMap::new(),
         }
     }
+}
+
+/// Local installation enrollment is not human approval or global uniqueness.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DevelopmentAuthority {
+    pub single_writer: bool,
+    pub site: String,
+    pub project: String,
+    pub fingerprint: String,
+}
+
+fn scope_valid(site: &str, project: &str) -> Result<()> {
+    ensure!(
+        clean_text(site, 512)
+            && (site.starts_with("https://") || site.starts_with("http://"))
+            && site.ends_with("/rest/api/2")
+            && !site.contains(['@', '?', '#'])
+            && valid_issue_key(&format!("{project}-1")),
+        "Exact Jira API site and uppercase project identity required"
+    );
+    Ok(())
+}
+
+impl DevelopmentAuthority {
+    fn validate(&self) -> Result<()> {
+        scope_valid(&self.site, &self.project)?;
+        ensure!(
+            self.single_writer,
+            "Development authority requires explicit single_writer=true"
+        );
+        ensure!(
+            self.fingerprint.len() == 64 && self.fingerprint.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Configure an enrolled local authority fingerprint"
+        );
+        Ok(())
+    }
+}
+
+fn canonical_machine_id(raw: &str) -> Result<String> {
+    let normalized = raw.trim().replace('-', "").to_ascii_lowercase();
+    ensure!(
+        normalized.len() == 32
+            && normalized.bytes().all(|b| b.is_ascii_hexdigit())
+            && normalized.bytes().any(|b| b != b'0'),
+        "Stable local device identity unavailable"
+    );
+    Ok(normalized)
+}
+
+#[cfg(windows)]
+fn machine_id() -> Result<String> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY, RegGetValueW,
+    };
+    let key: Vec<u16> = r"SOFTWARE\Microsoft\Cryptography"
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let value: Vec<u16> = "MachineGuid".encode_utf16().chain([0]).collect();
+    let mut buf = [0u16; 128];
+    let mut size = (buf.len() * 2) as u32;
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    ensure!(
+        result == 0
+            && size >= 2
+            && size.is_multiple_of(2)
+            && size as usize <= buf.len() * 2
+            && buf[size as usize / 2 - 1] == 0,
+        "Stable local device identity unavailable"
+    );
+    let raw = String::from_utf16(&buf[..size as usize / 2 - 1])
+        .map_err(|_| anyhow::anyhow!("Stable local device identity unavailable"))?;
+    canonical_machine_id(&raw)
+}
+
+#[cfg(target_os = "macos")]
+fn machine_id() -> Result<String> {
+    // Fixed local system executable, no shell, never log its raw output.
+    let out = std::process::Command::new("/usr/sbin/ioreg")
+        .args(["-rd1", "-c", "IOPlatformExpertDevice"])
+        .output()
+        .map_err(|_| anyhow::anyhow!("Stable local device identity unavailable"))?;
+    ensure!(
+        out.status.success() && out.stdout.len() <= 128 * 1024,
+        "Stable local device identity unavailable"
+    );
+    let text = std::str::from_utf8(&out.stdout)
+        .map_err(|_| anyhow::anyhow!("Stable local device identity unavailable"))?;
+    let ids = text
+        .lines()
+        .filter_map(|line| {
+            line.trim()
+                .strip_prefix("\"IOPlatformUUID\" = \"")
+                .and_then(|s| s.strip_suffix('"'))
+        })
+        .collect::<Vec<_>>();
+    ensure!(ids.len() == 1, "Stable local device identity unavailable");
+    canonical_machine_id(ids[0])
+}
+
+#[cfg(target_os = "linux")]
+fn machine_id() -> Result<String> {
+    let raw = std::fs::read_to_string("/etc/machine-id")
+        .map_err(|_| anyhow::anyhow!("Stable local device identity unavailable"))?;
+    canonical_machine_id(&raw)
+}
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+fn machine_id() -> Result<String> {
+    bail!("Stable local device identity unavailable")
+}
+
+fn fingerprint_for(state_dir: &Path, site: &str, project: &str, device: &str) -> Result<String> {
+    scope_valid(site, project)?;
+    let dir = open_dir(state_dir)?;
+    let canonical = state_dir
+        .canonicalize()
+        .context("Canonical authority state directory unavailable")?;
+    pin_current(&canonical, &dir)?;
+    let canonical = canonical
+        .to_str()
+        .context("Canonical authority state directory cannot be represented")?;
+    // Scoped local enrollment fingerprint, not a secret nor an authorization.
+    // Never return/serialize the raw machine identifier.
+    sha(
+        &json!({"domain":"ted-development-local-authority-v1","device":device,
+        "state_dir":canonical,"site":site,"project":project}),
+    )
+}
+
+/// Operator diagnostic only: prints a scoped fingerprint, never enrolls or approves.
+pub fn authority_fingerprint(state_dir: &Path, site: &str, project: &str) -> Result<String> {
+    fingerprint_for(state_dir, site, project, &machine_id()?)
+}
+
+fn authority_local(cfg: &DevelopmentConfig, state_dir: &Path, key: &str) -> Result<()> {
+    authority_local_using(cfg, state_dir, key, authority_fingerprint)
+}
+fn authority_local_using(
+    cfg: &DevelopmentConfig,
+    state_dir: &Path,
+    key: &str,
+    fingerprint: impl FnOnce(&Path, &str, &str) -> Result<String>,
+) -> Result<()> {
+    let a = cfg
+        .authority
+        .as_ref()
+        .context("Development mutation disabled: local single-writer authority not enrolled")?;
+    a.validate()?;
+    ensure!(
+        key.split_once('-')
+            .is_some_and(|(project, _)| project == a.project),
+        "Development mutation denied: authority project mismatch"
+    );
+    ensure!(
+        fingerprint(state_dir, &a.site, &a.project)? == a.fingerprint,
+        "Development mutation denied: configured authority belongs to a different device/state directory"
+    );
+    Ok(())
+}
+fn authority_context(
+    cfg: &DevelopmentConfig,
+    state_dir: &Path,
+    key: &str,
+    context: &Value,
+) -> Result<()> {
+    authority_local(cfg, state_dir, key)?;
+    let a = cfg.authority.as_ref().expect("local authority validated");
+    ensure!(
+        context["site"] == a.site,
+        "Development mutation denied: fresh Jira site differs from authority scope"
+    );
+    Ok(())
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -112,6 +298,9 @@ fn create_matches_read(write: &Value, read: &Value) -> bool {
 }
 impl DevelopmentConfig {
     pub fn validate(&self) -> Result<()> {
+        if let Some(authority) = &self.authority {
+            authority.validate()?;
+        }
         if !self.enabled {
             return Ok(());
         }
@@ -836,10 +1025,12 @@ async fn preflight_inner(
         approval_snapshot(&current)? == approval && current.packages == work.packages,
         "Local analysis or packages changed during preflight"
     );
+    let authority_ready = authority_context(cfg, state_dir, key, &context).is_ok();
     let mut body = json!({"contract":1,"parent":key,"environment":environment,"services":services,
         "jira_context":context,"inventory":inventory,"analysis":approval,"rows":rows,
         "config_digest":sha(&json!({"development":cfg,"repos":config.releases.repos,"environment":env,"branch_pattern":config.deploy.branch_pattern,"service_pattern":config.deploy.service_pattern}))?,
-        "note":"Read-only evidence. Apply one exact service with explicit approval; verify local Git remote/ref before creating worktree. No PR merge/deploy authorization."});
+        "local_authority_ready":authority_ready,"human_approval_available":false,
+        "note":"Read-only evidence. Public mutation blocked until independent human approval proof is integrated. Local authority is an enrollment guard, not approval. No PR merge/deploy authorization."});
     body["revision"] = json!(sha(&body)?);
     Ok(body)
 }
@@ -1095,6 +1286,45 @@ pub async fn apply(
     revision: &str,
     confirmed: bool,
 ) -> Result<Value> {
+    request_valid(config, key, environment, services)?;
+    ensure!(
+        confirmed,
+        "Explicit user approval of this exact development preview is required"
+    );
+    authority_local(&config.jira.development, state_dir, key)?;
+    require_human_approval()?;
+    apply_authorized(
+        config,
+        cwd,
+        state_dir,
+        key,
+        environment,
+        services,
+        service,
+        revision,
+        confirmed,
+    )
+    .await
+}
+
+fn require_human_approval() -> Result<()> {
+    // Draft #140 stays read-only until the shared human-proof API is integrated.
+    // Neither the legacy boolean nor the enrollment fingerprint is human proof.
+    bail!("Development mutation disabled: independent human approval proof is not available")
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_authorized(
+    config: &TedConfig,
+    cwd: &Path,
+    state_dir: &Path,
+    key: &str,
+    environment: &str,
+    services: &[String],
+    service: &str,
+    revision: &str,
+    confirmed: bool,
+) -> Result<Value> {
     ensure!(
         confirmed,
         "Explicit user approval of this exact development preview is required"
@@ -1103,11 +1333,18 @@ pub async fn apply(
         revision.len() == 64 && revision.bytes().all(|b| b.is_ascii_hexdigit()),
         "Invalid development revision"
     );
+    authority_local(&config.jira.development, state_dir, key)?;
     let store = Store::new(state_dir);
     let path = store.dir(key)?;
     let dir = open_dir(&path)?;
     let (_claim, claim_id) = lock_file(&dir, ".development.lock")?;
     let plan = preflight(config, cwd, state_dir, key, environment, services).await?;
+    authority_context(
+        &config.jira.development,
+        state_dir,
+        key,
+        &plan["jira_context"],
+    )?;
     ensure!(
         plan["revision"] == revision,
         "Development preview changed; inspect and approve the new revision"
@@ -1145,6 +1382,7 @@ pub async fn apply(
         let body = &row["create_body"];
         let guard = json!({"context":plan["jira_context"],"inventory":plan["inventory"],"service_field":cfg.service_field,
             "content_type_field":cfg.content_type_field,"check":row["create_check"],"body":body});
+        authority_context(cfg, state_dir, key, &bridge.worklog_context().await?)?;
         attempt_file(&dir, repo, service, &plan, revision)?;
         check_lock(&dir, ".development.lock", claim_id)?;
         check_lock(&dir, ".work.lock", work_lock_id)?;
@@ -1291,5 +1529,275 @@ mod tests {
         data["isLastPage"] = json!(true);
         data["values"][0]["latestCommit"] = json!("aabbcc");
         assert!(branch_matches(&data, |_| true).is_err());
+    }
+    #[test]
+    fn scoped_fingerprint_is_device_state_site_and_project_bound() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let alternate = root.join("another-state");
+        std::fs::create_dir(&alternate).unwrap();
+        let site = "https://jira.example.invalid/rest/api/2";
+        let device = "11111111111111111111111111111111";
+        let f = fingerprint_for(&root, site, "DEMO", device).unwrap();
+        assert_eq!(f, fingerprint_for(&root, site, "DEMO", device).unwrap());
+        assert_ne!(f, fingerprint_for(&root, site, "OTHER", device).unwrap());
+        assert_ne!(
+            f,
+            fingerprint_for(&root, "https://other.invalid/rest/api/2", "DEMO", device).unwrap()
+        );
+        assert_ne!(
+            f,
+            fingerprint_for(&alternate, site, "DEMO", device).unwrap()
+        );
+        assert_ne!(
+            f,
+            fingerprint_for(&root, site, "DEMO", "22222222222222222222222222222222").unwrap()
+        );
+        assert!(!f.contains(device));
+        assert!(fingerprint_for(&root, site, "../DEMO", device).is_err());
+        assert!(canonical_machine_id("00000000-0000-0000-0000-000000000000").is_err());
+        assert!(canonical_machine_id("invalid").is_err());
+        assert!(require_human_approval().is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn private_authorized_synthetic_dispatch_fences_and_reuses() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let state = root.join("state");
+        let wd = state.join("work/DEMO-1");
+        std::fs::create_dir_all(&wd).unwrap();
+        let draft = json!({"problem":"fixture","requirements":"fixture","acceptance_criteria":"fixture","assumptions":"","open_questions":"","decisions_risks":""});
+        let record = json!({"key":"DEMO-1","analysis":{"revision":1,"draft":draft,"updated_at":null,"approval":{"revision":1,"draft":draft,"reviewed_at":"2026-12-15T09:00:00Z","accepted_questions":true,"question_reason":""}}});
+        std::fs::write(wd.join("work.json"), record.to_string()).unwrap();
+        let radar = root.join(format!("development-radar{}", std::env::consts::EXE_SUFFIX));
+        assert!(
+            std::process::Command::new("rustc")
+                .args([
+                    "--edition=2021",
+                    "tests/fixtures/development-radar.rs",
+                    "-o"
+                ])
+                .arg(&radar)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let raw = format!(
+            r#"version=1
+[radar]
+executable={}
+no_daemon=true
+[workflows]
+directory="workflows"
+runner=false
+[deploy]
+enabled=false
+repos=["BT/alpha"]
+[[deploy.environments]]
+name="test"
+jql="project = DEMO"
+auto=false
+[releases.repos]
+alpha="BT/alpha"
+[jira.development]
+enabled=true
+service_field="customfield_1"
+content_type_field="customfield_2"
+[jira.development.services.alpha]
+service_match={{id="10"}}
+content_type_match={{id="20"}}
+deployment_service="Alpha"
+create_fields={{customfield_1={{id="10"}},customfield_2={{id="20"}}}}
+[jira.development.services.alpha.live.test]
+key="alpha-test"
+kind="branch"
+"#,
+            serde_json::to_string(&radar.to_string_lossy()).unwrap()
+        );
+        let mut cfg = TedConfig::parse(&raw).unwrap();
+        let site = "http://127.0.0.1:1/rest/api/2";
+        let fp = authority_fingerprint(&state, site, "DEMO").unwrap();
+        cfg.jira.development.authority = Some(DevelopmentAuthority {
+            single_writer: true,
+            site: site.into(),
+            project: "DEMO".into(),
+            fingerprint: fp,
+        });
+        let services = vec!["alpha".to_owned()];
+        assert!(
+            authority_context(
+                &cfg.jira.development,
+                &state,
+                "DEMO-1",
+                &json!({"site":site})
+            )
+            .is_ok()
+        );
+        assert!(
+            authority_context(
+                &cfg.jira.development,
+                &state,
+                "OTHER-1",
+                &json!({"site":site})
+            )
+            .is_err()
+        );
+        assert!(
+            authority_context(
+                &cfg.jira.development,
+                &state,
+                "DEMO-1",
+                &json!({"site":"https://other.invalid/rest/api/2"})
+            )
+            .is_err()
+        );
+        let other_state = root.join("alternate");
+        std::fs::create_dir(&other_state).unwrap();
+        assert!(authority_local(&cfg.jira.development, &other_state, "DEMO-1").is_err());
+        assert!(
+            authority_local_using(&cfg.jira.development, &state, "DEMO-1", |_, _, _| bail!(
+                "Stable local device identity unavailable"
+            ))
+            .is_err()
+        );
+        let preview = preflight(&cfg, &root, &state, "DEMO-1", "test", &services)
+            .await
+            .unwrap();
+        assert_eq!(preview["local_authority_ready"], true);
+        let rev = preview["revision"].as_str().unwrap();
+        let mut foreign = cfg.clone();
+        foreign
+            .jira
+            .development
+            .authority
+            .as_mut()
+            .unwrap()
+            .fingerprint = "0".repeat(64);
+        assert!(
+            apply(
+                &foreign, &root, &state, "DEMO-1", "test", &services, "alpha", rev, true
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("different device/state directory")
+        );
+        assert!(
+            apply_authorized(
+                &foreign, &root, &state, "DEMO-1", "test", &services, "alpha", rev, true
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("different device/state directory")
+        );
+        assert!(!root.join("attempted").exists());
+        assert!(
+            apply(
+                &cfg, &root, &state, "DEMO-1", "test", &services, "alpha", rev, true
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("human approval proof")
+        );
+        assert!(!root.join("attempted").exists());
+        let changed:crate::analysis_work::AnalysisDraft=serde_json::from_value(json!({"problem":"new","requirements":"fixture","acceptance_criteria":"fixture","assumptions":"","open_questions":"","decisions_risks":""})).unwrap();
+        let store = Store::new(&state);
+        store.analysis_save("DEMO-1", 1, changed.clone()).unwrap();
+        assert!(
+            apply_authorized(
+                &cfg, &root, &state, "DEMO-1", "test", &services, "alpha", rev, true
+            )
+            .await
+            .is_err()
+        );
+        assert!(!root.join("attempted").exists());
+        std::fs::write(wd.join("work.json"), record.to_string()).unwrap();
+        std::fs::write(root.join("delay"), "").unwrap();
+        std::fs::write(root.join("lost"), "").unwrap();
+        let (c, r, st, ss, rv) = (
+            cfg.clone(),
+            root.clone(),
+            state.clone(),
+            services.clone(),
+            rev.to_owned(),
+        );
+        let child = tokio::spawn(async move {
+            apply_authorized(&c, &r, &st, "DEMO-1", "test", &ss, "alpha", &rv, true).await
+        });
+        for _ in 0..300 {
+            if root.join("attempted").exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(root.join("attempted").exists());
+        assert!(
+            apply_authorized(
+                &cfg, &root, &state, "DEMO-1", "test", &services, "alpha", rev, true
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("busy")
+        );
+        assert!(
+            store
+                .add_package("DEMO-1", "racing edit", "BT/alpha", "")
+                .is_err()
+        );
+        assert!(store.analysis_save("DEMO-1", 1, changed).is_err());
+        std::fs::write(root.join("release"), "").unwrap();
+        assert!(child.await.unwrap().is_err());
+        let blocked = preflight(&cfg, &root, &state, "DEMO-1", "test", &services)
+            .await
+            .unwrap();
+        assert_eq!(
+            blocked["rows"][0]["task_action"],
+            "blocked_uncertain_dispatch"
+        );
+        assert!(
+            apply_authorized(
+                &cfg,
+                &root,
+                &state,
+                "DEMO-1",
+                "test",
+                &services,
+                "alpha",
+                blocked["revision"].as_str().unwrap(),
+                true
+            )
+            .await
+            .is_err()
+        );
+        std::fs::write(root.join("created"), "").unwrap();
+        let observed = preflight(&cfg, &root, &state, "DEMO-1", "test", &services)
+            .await
+            .unwrap();
+        assert_eq!(observed["rows"][0]["task_action"], "reuse");
+        let result = apply_authorized(
+            &cfg,
+            &root,
+            &state,
+            "DEMO-1",
+            "test",
+            &services,
+            "alpha",
+            observed["revision"].as_str().unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["task"], "DEMO-2");
+        assert_eq!(
+            std::fs::read_to_string(root.join("attempted"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
     }
 }

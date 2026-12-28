@@ -102,7 +102,7 @@ fn cli(config: &Path, apply: bool, revision: &str, confirmed: bool) -> std::proc
     run(config, &args)
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn exact_development_parity_unknown_dispatch_and_concurrency() {
+async fn exact_development_preview_parity_public_mutation_default_and_enrolled_deny() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let state = root.join("state");
@@ -183,6 +183,26 @@ kind="branch"
         String::from_utf8_lossy(&out.stderr)
     );
     let preview: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(preview["local_authority_ready"], false);
+    let denied = cli(&config, true, preview["revision"].as_str().unwrap(), true);
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("authority not enrolled"));
+    // Simulate operator enrollment on this isolated synthetic fixture only.
+    let site = "http://127.0.0.1:1/rest/api/2";
+    let fp = ted::development::authority_fingerprint(&state, site, "DEMO").unwrap();
+    let raw = format!(
+        "{raw}\n[jira.development.authority]\nsingle_writer=true\nsite='{}'\nproject='DEMO'\nfingerprint='{}'\n",
+        site, fp
+    );
+    std::fs::write(&config, &raw).unwrap();
+    let out = cli(&config, false, "", false);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let preview: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(preview["local_authority_ready"], true);
     assert_eq!(preview["rows"][0]["baseline_sha"], "a".repeat(40));
     assert_eq!(preview["rows"][0]["target_branch"], "epic/DEMO-9_test");
     let args = json!({"key":"DEMO-1","environment":"test","services":["alpha"]});
@@ -223,90 +243,26 @@ kind="branch"
     apply["revision"] = json!(revision);
     assert_ne!(http(port, token, apply.clone()).await.0, 200);
     assert!(!root.join("attempted").exists());
-    let changed: ted::analysis_work::AnalysisDraft = serde_json::from_value(json!({"problem":"new analysis","requirements":"fixture","acceptance_criteria":"fixture","assumptions":"","open_questions":"","decisions_risks":""})).unwrap();
-    let store = ted::work::Store::new(&state);
-    store.analysis_save("DEMO-1", 1, changed.clone()).unwrap();
-    assert!(!cli(&config, true, revision, true).status.success());
-    assert!(!root.join("attempted").exists());
-    // Restore only the synthetic initial fixture before testing dispatch ownership.
-    std::fs::write(workdir.join("work.json"), record.to_string()).unwrap();
-    // Exact current approval and local work edits cannot change during the
-    // dispatch, and another process cannot race the current attempt.
-    std::fs::write(root.join("delay"), "").unwrap();
-    std::fs::write(root.join("lost"), "").unwrap();
-    let cfg = config.clone();
-    let rev = revision.to_owned();
-    let child = tokio::task::spawn_blocking(move || cli(&cfg, true, &rev, true));
-    for _ in 0..100 {
-        if root.join("attempted").exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    assert!(root.join("attempted").exists());
     apply["confirmed"] = json!(true);
     let (status, error) = http(port, token, apply.clone()).await;
     assert_ne!(status, 200);
-    assert!(error.to_string().contains("busy"), "{error}");
-    let mut ma = apply.clone();
+    assert!(
+        error.to_string().contains("human approval proof"),
+        "{error}"
+    );
+    let mut ma = apply;
     ma.as_object_mut().unwrap().remove("action");
     let error = mcp(&config, "ted_workspace_development_apply", ma).unwrap_err();
-    assert!(error.contains("busy"), "{error}");
-    assert!(
-        ted::work::Store::new(&state)
-            .add_package("DEMO-1", "racing edit", "BT/alpha", "")
-            .is_err()
-    );
-    assert!(store.analysis_save("DEMO-1", 1, changed).is_err());
-    std::fs::write(root.join("release"), "").unwrap();
-    assert!(!child.await.unwrap().status.success());
+    assert!(error.contains("human approval proof"), "{error}");
+    let error = cli(&config, true, revision, true);
+    assert!(!error.status.success());
+    assert!(String::from_utf8_lossy(&error.stderr).contains("human approval proof"));
+    assert_eq!(preview["local_authority_ready"], true);
+    assert_eq!(preview["human_approval_available"], false);
+    assert!(!root.join("attempted").exists());
     assert_eq!(
-        std::fs::read_to_string(root.join("attempted"))
-            .unwrap()
-            .lines()
-            .count(),
-        1
-    );
-    let (_, blocked) = http(port, token, pre.clone()).await;
-    assert_eq!(
-        blocked["rows"][0]["task_action"],
-        "blocked_uncertain_dispatch"
-    );
-    assert!(
-        !cli(&config, true, blocked["revision"].as_str().unwrap(), true)
-            .status
-            .success()
-    );
-    // Positive observed child permits only reuse, even after unknown receipt.
-    std::fs::write(root.join("created"), "").unwrap();
-    let (_, observed) = http(port, token, pre).await;
-    assert_eq!(observed["rows"][0]["task_action"], "reuse");
-    apply["revision"] = observed["revision"].clone();
-    let (status, result) = http(port, token, apply).await;
-    assert_eq!(status, 200, "{result}");
-    assert_eq!(result["task"], "DEMO-2");
-    let rebound = cli(&config, false, "", false);
-    assert!(rebound.status.success());
-    let rebound: Value = serde_json::from_slice(&rebound.stdout).unwrap();
-    let revision = rebound["revision"].as_str().unwrap();
-    let cli_reuse = cli(&config, true, revision, true);
-    assert!(
-        cli_reuse.status.success(),
-        "{}",
-        String::from_utf8_lossy(&cli_reuse.stderr)
-    );
-    let mcp_reuse=mcp(&config,"ted_workspace_development_apply",json!({"key":"DEMO-1","environment":"test","services":["alpha"],"service":"alpha","confirmed":true,"revision":revision})).unwrap();
-    assert_eq!(
-        serde_json::from_slice::<Value>(&cli_reuse.stdout).unwrap(),
-        mcp_reuse
-    );
-    assert_eq!(mcp_reuse, result);
-    assert_eq!(
-        std::fs::read_to_string(root.join("attempted"))
-            .unwrap()
-            .lines()
-            .count(),
-        1
+        std::fs::read_to_string(workdir.join("work.json")).unwrap(),
+        record.to_string()
     );
     stop_tx.send(()).unwrap();
     daemon.await.unwrap().unwrap();

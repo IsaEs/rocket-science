@@ -1060,6 +1060,13 @@ enum WorkCommand {
         #[arg(long, default_value_t = 4000)]
         max_chars: usize,
     },
+    /// Print a scoped local authority fingerprint; does not enroll or approve.
+    DevelopmentAuthority {
+        #[arg(long)]
+        site: String,
+        #[arg(long)]
+        project: String,
+    },
     /// Exact, read-only development plan for explicit affected service keys (JSON).
     DevelopmentPreflight {
         key: String,
@@ -2495,6 +2502,12 @@ async fn run(command: Command) -> Result<()> {
                             e.text
                         );
                     }
+                }
+                WorkCommand::DevelopmentAuthority { site, project } => {
+                    println!(
+                        "{}",
+                        ted::development::authority_fingerprint(&state_dir, &site, &project)?
+                    );
                 }
                 WorkCommand::DevelopmentPreflight {
                     key,

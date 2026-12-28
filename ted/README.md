@@ -495,8 +495,8 @@ Shared MCP tools: `ted_workspace_development_preflight` and
 `ted_workspace_development_apply`; authenticated HTTP `POST /api/workspace` actions
 `development_preflight` and `development_apply`. **Draft integration blocker:** the current
 `confirmed` flag/revision is reproducible by an agent; it is not independent human
-authorization. Keep the write path out of release until the shared human approval proof
-is enforced at dispatch. The apply action is intended for one exact approved
+authorization. Public apply is therefore blocked before network dispatch until the shared
+human approval proof is enforced. Do not treat enrollment or a preflight as approval. The apply action is intended for one exact approved
 service; request another preview/approval after a creation changes child evidence. Preserve
 the full service selection across approval. It can reuse a positively matched existing task
 or create exactly one missing task with the exact body. Radar rechecks actor/site/profile,
@@ -504,6 +504,45 @@ parent/children, body and complete metadata before its one non-retried POST, rep
 inventory after metadata, and refuses an already-present or unknown-service development child.
 The local Work lock excludes analysis/package modifications throughout dispatch. An uncertain
 attempt leaves a durable fence; absent remote evidence is NOT permission to reissue.
+#### Single-writer authority (default deny)
+
+The optional authority is an **installation enrollment guard only**, not user approval,
+a secret, or a distributed lock. A user must designate exactly one device and one
+persistent state directory for an exact Jira API site and project. Initialize the TED state
+directory first, then run this diagnostic on the designated device:
+
+```sh
+ted work --config ted.toml development-authority --site https://jira.example.invalid/rest/api/2 --project DEMO
+```
+
+It prints only a scope-specific fingerprint (derived from a locally available OS device
+identifier and canonical state directory); never the raw OS identifier. Windows uses
+the fixed 64-bit local-machine MachineGuid registry value, macOS the fixed local
+IOPlatformUUID property, Linux /etc/machine-id; other systems fail closed. The scoped
+fingerprint compares the OS-canonical directory string exactly, with no manual case or
+Unicode folding (non-UTF-8/unavailable paths are refused); if a changed path spelling
+does not canonicalize identically, it fails closed rather than aliasing distinct paths.
+It does not write configuration or create a task. Manually set:
+
+```toml
+[jira.development.authority]
+single_writer = true
+site = "https://jira.example.invalid/rest/api/2"
+project = "DEMO"
+fingerprint = "<diagnostic result>"
+```
+
+Missing enrollment, mismatching project/site/device/state directory, unsupported or
+unreadable device identity, or missing independent human approval all block public
+mutation. Fresh site evidence must also match at dispatch. Read-only plans remain
+available and expose only readiness, not the fingerprint. Do not configure competing
+writers or copy/delete the authoritative state/fences. VM clones or spoofed machine
+identities, multiple separately enrolled devices, manual Jira operations, unrelated
+clients, or loss of the local state cannot be protected by this local guard. Multi-device
+creation is unsupported: no global uniqueness, distributed lock, or Jira-side atomic
+compare-and-create guarantee is claimed. Only the operator can preserve the
+single-writer invariant; this guard is not a security boundary against a local admin.
+
 Scope/approval changes or unavailable upstream evidence block the operation. An external
 actor racing the remote read and write cannot be atomically prevented by these Jira APIs;
 no server-side idempotency or compare-and-create guarantee is established. Local fences do
