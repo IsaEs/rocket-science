@@ -108,10 +108,6 @@ pub fn run_tag(
     let install = !check_only && (current.is_some() || force);
     let mut tools = Vec::new();
     for (tool, path) in targets(config)? {
-        // A read-only check never touches files.
-        if !check_only {
-            selfupdate::cleanup(&path);
-        }
         // What is on disk and what runs are different questions for TED itself:
         // after an install the file is new while this process is still the old one.
         let on_disk = selfupdate::has_tag(&path, &latest);

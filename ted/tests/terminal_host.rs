@@ -266,7 +266,7 @@ fn a_stale_launch_id_never_acts_on_a_newer_process() {
     assert!(client.write("sess-g", "launch-old", b"x\r").is_err());
     assert!(client.resize("sess-g", "launch-old", 90, 30).is_err());
     // A close aimed at an older launch is a no-op: the running child survives.
-    client.close("sess-g", "launch-old").unwrap();
+    assert!(client.close("sess-g", "launch-old").is_err());
     let list = client.list().unwrap();
     assert!(list[0].alive && list[0].pid == info.pid);
     // The same id with another directory is a conflict, never a second process.

@@ -10,7 +10,7 @@
 //!   derlemeler otomatik güncellenmez, `--force` ile güncellenebilir.
 //! - İndirme `curl` ile yapılır (Windows 10+ ile gelir, Windows sertifika deposunu
 //!   kullanır, `HTTPS_PROXY`'ye uyar). Yayında `SHA256SUMS` varsa özet doğrulanır.
-//! - Değiştirme: çalışan dosya `<ad>.old` olarak yeniden adlandırılır (Windows buna izin
+//! - Değiştirme: çalışan dosya benzersiz `<ad>.old-<rastgele>` olarak yeniden adlandırılır (Windows buna izin
 //!   verir), yenisi yerine taşınır. Çalışan süreç eski sürümle devam eder; bir sonraki
 //!   başlatmada yeni sürüm açılır.
 
@@ -78,7 +78,7 @@ impl Source {
         let base = non_empty(base).unwrap_or_else(|| DEFAULT_BASE.to_string());
         // Release files are code that gets executed: never over plain HTTP. Tests
         // alone may use a local file:// tree.
-        if !base.starts_with("https://") && !(cfg!(test) && base.starts_with("file://")) {
+        if !(base.starts_with("https://") || cfg!(test) && base.starts_with("file://")) {
             return Err(format!("geçersiz adres '{base}': https:// ile başlamalı"));
         }
         Ok(Source {
@@ -196,6 +196,9 @@ pub fn install_gated(
     target: &Path,
     gate: &dyn Fn(&Path) -> Result<()>,
 ) -> Result<Outcome> {
+    // The version decision, staging, replacement, rollback and removal of
+    // this operation's staging file all share the same target lock.
+    let _lock = UpdateLock::acquire(target)?;
     if has_tag(target, tag) {
         return Ok(Outcome::AlreadyCurrent);
     }
@@ -204,7 +207,6 @@ pub fn install_gated(
         .ok_or_else(|| format!("geçersiz hedef: {}", target.display()))?
         .to_string_lossy()
         .to_string();
-    let _lock = UpdateLock::acquire(target)?;
     // Unpredictable, exclusively created name: nobody can pre-place or guess it.
     let mut random = [0u8; 8];
     getrandom::fill(&mut random).map_err(|e| format!("rastgele ad üretilemedi: {e}"))?;
@@ -212,9 +214,7 @@ pub fn install_gated(
     let staged = target.with_file_name(format!("{file_name}.new-{suffix}"));
     let mut created = false;
     let result = download_verified(source, tool, tag).and_then(|(digest, bytes)| {
-        write_new(&staged, &bytes)?;
-        // From here the file is ours, and only ours is ever removed.
-        created = true;
+        write_new(&staged, &bytes, &mut created)?;
         copy_permissions(&staged);
         // Nothing runs before the written file is proven to be the verified bytes.
         check_unchanged(&staged, &digest)?;
@@ -245,9 +245,10 @@ fn check_unchanged(staged: &Path, digest: &str) -> Result<()> {
     Ok(())
 }
 
-/// One updater per target: `<ad>.update-lock`, created exclusively and removed
-/// when done. A lock older than an hour belongs to a crashed updater.
-struct UpdateLock(PathBuf);
+/// One updater per target: an operating-system lock on `<ad>.update-lock`. The
+/// system releases it when the holder exits or crashes, so there is no stale
+/// lock to wait out; the (empty) file itself may stay.
+struct UpdateLock(std::fs::File);
 
 impl UpdateLock {
     fn acquire(target: &Path) -> Result<Self> {
@@ -256,34 +257,26 @@ impl UpdateLock {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let path = target.with_file_name(format!("{name}.update-lock"));
-        for _ in 0..2 {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(_) => return Ok(Self(path)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = std::fs::metadata(&path)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.elapsed().ok())
-                        .is_some_and(|age| age > std::time::Duration::from_secs(3600));
-                    if !stale {
-                        return Err("başka bir güncelleme çalışıyor; bitince tekrar deneyin".into());
-                    }
-                    let _ = std::fs::remove_file(&path);
-                }
-                Err(e) => return Err(format!("{}: {e}", path.display())),
-            }
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self(file)),
+            Err(std::fs::TryLockError::WouldBlock) => Err(format!(
+                "başka bir güncelleme çalışıyor ({} kilitli); bitince tekrar deneyin",
+                path.display()
+            )),
+            Err(std::fs::TryLockError::Error(e)) => Err(format!("{}: {e}", path.display())),
         }
-        Err("güncelleme kilidi alınamadı".into())
     }
 }
 
 impl Drop for UpdateLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let _ = self.0.unlock();
     }
 }
 
@@ -319,13 +312,15 @@ fn download_verified(source: &Source, tool: &str, tag: &str) -> Result<(String, 
     ))
 }
 
-fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+fn write_new(path: &Path, bytes: &[u8], created: &mut bool) -> Result<()> {
     use std::io::Write;
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
+    // Mark ownership immediately, even if a later write or sync fails.
+    *created = true;
     file.write_all(bytes)
         .and_then(|()| file.sync_all())
         .map_err(|e| format!("{}: {e}", path.display()))
@@ -364,14 +359,25 @@ fn expected_sum(sums: &str, name: &str) -> Option<String> {
     })
 }
 
-/// Çalışan dosyayı kenara alıp yenisini yerine koyar; hata olursa eskisini geri koyar.
+/// Move the installed binary aside, then install the verified staging file.
+/// This function is called under the target update lock. Never overwrite or
+/// delete an existing backup: it may be the only recovery file after an older
+/// failed replacement.
 fn replace(target: &Path, staged: &Path) -> Result<()> {
-    let old = old_path(target);
-    if target.exists() {
-        std::fs::rename(target, &old)
-            .map_err(|e| format!("{} kenara alınamadı: {e}", target.display()))?;
-    }
+    let old = old_path(target)?;
+    let backed_up = match std::fs::symlink_metadata(target) {
+        Ok(_) => {
+            std::fs::rename(target, &old)
+                .map_err(|e| format!("{} kenara alınamadı: {e}", target.display()))?;
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("{}: {e}", target.display())),
+    };
     if let Err(error) = std::fs::rename(staged, target) {
+        if !backed_up {
+            return Err(format!("{} yerine konamadı: {error}", target.display()));
+        }
         // Put the previous file back; when even that fails, say so loudly.
         return match std::fs::rename(&old, target) {
             Ok(()) => Err(format!("{} yerine konamadı: {error}", target.display())),
@@ -385,72 +391,27 @@ fn replace(target: &Path, staged: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `<ad>.old`; o da hâlâ çalışan bir eski süreçte kilitliyse zaman damgalı bir ad.
-fn old_path(target: &Path) -> PathBuf {
+fn old_path(target: &Path) -> Result<PathBuf> {
     let name = target
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_default();
-    let old = target.with_file_name(format!("{name}.old"));
-    if !old.exists() || std::fs::remove_file(&old).is_ok() {
-        return old;
-    }
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or_default();
-    target.with_file_name(format!("{name}.old-{stamp}"))
-}
-
-/// Önceki güncellemelerden kalan `<ad>.old*` ve yarım kalmış `<ad>.new*` hazırlık
-/// dosyalarını siler (kilitli olanlar kalır).
-pub fn cleanup(target: &Path) {
-    let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else {
-        return;
-    };
-    let base = name.to_string_lossy().into_owned();
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let file = entry.file_name().to_string_lossy().into_owned();
-        if is_own_leftover(&base, &file) && !is_fresh_staging(&entry, &file) {
-            let _ = std::fs::remove_file(entry.path());
-        }
+    // A unique backup path, not a predictable timestamp that could collide
+    // with an older rollback. No pre-existing path is deleted.
+    let mut random = [0u8; 16];
+    getrandom::fill(&mut random).map_err(|e| format!("rastgele yedek adı üretilemedi: {e}"))?;
+    let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    let old = target.with_file_name(format!("{name}.old-{suffix}"));
+    match std::fs::symlink_metadata(&old) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(old),
+        Ok(_) => Err(format!("yedek adı zaten var: {}", old.display())),
+        Err(e) => Err(format!("{}: {e}", old.display())),
     }
 }
 
-/// A staging file younger than an hour may belong to an updater that is running
-/// right now (another process, same target): leave it.
-fn is_fresh_staging(entry: &std::fs::DirEntry, file: &str) -> bool {
-    file.contains(".new-")
-        && entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_none_or(|age| age < std::time::Duration::from_secs(3600))
-}
-
-/// Only names TED itself creates: `<ad>.old`, `<ad>.old-<damga>`, `<ad>.new`,
-/// `<ad>.new-<16 hex>`. Anything else next to the executable is left alone.
-fn is_own_leftover(base: &str, file: &str) -> bool {
-    let Some(rest) = file.strip_prefix(base) else {
-        return false;
-    };
-    match rest {
-        ".old" | ".new" => true,
-        _ => {
-            if let Some(stamp) = rest.strip_prefix(".old-") {
-                !stamp.is_empty() && stamp.bytes().all(|b| b.is_ascii_digit())
-            } else if let Some(hex) = rest.strip_prefix(".new-") {
-                hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit())
-            } else {
-                false
-            }
-        }
-    }
-}
+// There is no provenance journal for previous update files. Keep pre-existing
+// .old and .new files, even if their names look like ours. The only staging
+// cleanup is the file exclusively created by install_gated, under its lock.
 
 /// A just-written executable can briefly report "text file busy" while another
 /// thread's fork still holds its write descriptor; ask a few times.
@@ -660,43 +621,37 @@ mod tests {
     }
 
     #[test]
-    fn replace_swaps_and_cleanup_removes_old() {
-        let dir = std::env::temp_dir().join(format!("selfupdate-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("dir");
+    fn replace_swaps_without_deleting_existing_backups_or_staging() {
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path();
         let target = dir.join("tool");
         let staged = dir.join("tool.new");
-        std::fs::write(&target, "old").expect("write");
-        std::fs::write(&staged, "new").expect("write");
-        replace(&target, &staged).expect("replace");
-        assert_eq!(std::fs::read_to_string(&target).expect("read"), "new");
-        assert_eq!(
-            std::fs::read_to_string(dir.join("tool.old")).expect("read"),
-            "old"
-        );
+        let previous = dir.join("tool.old");
+        let unknown = dir.join("tool.new-0123456789abcdef");
+        std::fs::write(&target, "old").unwrap();
+        std::fs::write(&previous, "prior backup").unwrap();
+        std::fs::write(&unknown, "unknown staging").unwrap();
+        std::fs::write(&staged, "new").unwrap();
+        let _lock = UpdateLock::acquire(&target).unwrap();
+        replace(&target, &staged).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
         assert!(!staged.exists());
-        let half = dir.join("tool.new-0123456789abcdef");
-        std::fs::write(&half, "half").expect("write");
-        // A fresh staging file may belong to an updater running right now.
-        cleanup(&target);
-        assert!(!dir.join("tool.old").exists());
-        assert!(half.exists(), "fresh staging file is left alone");
-        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
-        std::fs::File::options()
-            .write(true)
-            .open(&half)
-            .expect("open")
-            .set_modified(long_ago)
-            .expect("mtime");
-        cleanup(&target);
-        assert!(!half.exists());
-        std::fs::write(dir.join("tool.new-notes.txt"), "keep").expect("write");
-        std::fs::write(dir.join("tool.newer"), "keep").expect("write");
-        cleanup(&dir.join("tool"));
-        assert!(dir.join("tool.new-notes.txt").exists());
-        assert!(dir.join("tool.newer").exists());
-        assert!(target.exists());
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(std::fs::read_to_string(&previous).unwrap(), "prior backup");
+        assert_eq!(
+            std::fs::read_to_string(&unknown).unwrap(),
+            "unknown staging"
+        );
+        // A failed replacement restores the current version without consuming
+        // any earlier recovery file.
+        assert!(replace(&target, &staged).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+        assert!(
+            std::fs::read_dir(dir).unwrap().flatten().any(|e| e
+                .file_name()
+                .to_string_lossy()
+                .starts_with("tool.old-")
+                && std::fs::read_to_string(e.path()).unwrap() == "old")
+        );
     }
 
     #[cfg(unix)]

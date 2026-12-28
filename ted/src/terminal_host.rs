@@ -1005,8 +1005,11 @@ fn confine_children() -> Result<()> {
 
 #[derive(Debug)]
 pub enum ConnectError {
-    /// No host is running (or it does not answer).
+    /// No cooperating host was found; the endpoint and process are absent.
     NotRunning,
+    /// A host may be publishing its identity, or its identity is missing.
+    /// Never treat this as proof of absence.
+    IdentityPending,
     /// The host runs another protocol; its sessions cannot be controlled from here.
     Incompatible {
         host_protocol: u32,
@@ -1019,6 +1022,10 @@ impl std::fmt::Display for ConnectError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotRunning => write!(f, "terminal host is not running"),
+            Self::IdentityPending => write!(
+                f,
+                "terminal host identity is not available; a host may be running"
+            ),
             Self::Incompatible {
                 host_protocol,
                 host_version,
@@ -1032,8 +1039,87 @@ impl std::fmt::Display for ConnectError {
 }
 impl std::error::Error for ConnectError {}
 
-pub fn read_info(state_dir: &Path) -> Option<HostInfo> {
-    serde_json::from_slice(&std::fs::read(info_path(state_dir)).ok()?).ok()
+/// Acquire only an existing plain lock file; never create state while probing.
+fn existing_host_lock(state_dir: &Path) -> Result<Option<FileLock>, ConnectError> {
+    let lock_path = state_dir.join(DIR).join(LOCK_FILE);
+    let metadata = match std::fs::symlink_metadata(&lock_path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(ConnectError::Other(format!(
+                "terminal host lock could not be checked: {e}"
+            )));
+        }
+    };
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(ConnectError::Other(
+            "terminal host lock is not a plain file".into(),
+        ));
+    }
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .and_then(FileLock::try_from_file)
+        .map_err(|e| ConnectError::Other(format!("terminal host lock could not be checked: {e}")))
+}
+
+/// Identity errors are not absence. If no record exists, only an absent host
+/// directory (first launch) or a positively free, existing host lock can prove
+/// that no cooperating host owns this state. This probe creates no files.
+fn checked_info(state_dir: &Path) -> Result<HostInfo, ConnectError> {
+    let path = info_path(state_dir);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if !meta.is_file() || meta.file_type().is_symlink() => Err(ConnectError::Other(
+            "terminal host identity is not a plain file".into(),
+        )),
+        Ok(_) => {
+            let bytes = std::fs::read(&path).map_err(|e| {
+                ConnectError::Other(format!("terminal host identity could not be read: {e}"))
+            })?;
+            let info: HostInfo = serde_json::from_slice(&bytes).map_err(|e| {
+                ConnectError::Other(format!("terminal host identity could not be parsed: {e}"))
+            })?;
+            if info.pid == 0
+                || info.protocol == 0
+                || info.endpoint.is_empty()
+                || info.token.len() != 64
+                || !info.token.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(ConnectError::Other(
+                    "terminal host identity has invalid fields".into(),
+                ));
+            }
+            Ok(info)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let dir = state_dir.join(DIR);
+            match std::fs::symlink_metadata(&dir) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(ConnectError::NotRunning),
+                Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+                    let lock = existing_host_lock(state_dir)?;
+                    match lock {
+                        Some(_guard)
+                            if std::fs::symlink_metadata(&path)
+                                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                        {
+                            Err(ConnectError::NotRunning)
+                        }
+                        _ => Err(ConnectError::IdentityPending),
+                    }
+                }
+                Ok(_) => Err(ConnectError::Other(
+                    "terminal host directory is not a plain directory".into(),
+                )),
+                Err(e) => Err(ConnectError::Other(format!(
+                    "terminal host directory could not be checked: {e}"
+                ))),
+            }
+        }
+        Err(e) => Err(ConnectError::Other(format!(
+            "terminal host identity could not be checked: {e}"
+        ))),
+    }
 }
 
 struct Conn {
@@ -1093,7 +1179,7 @@ fn exchange(conn: &mut Conn, request: &Request) -> std::io::Result<Reply> {
 impl Client {
     /// Connects to a running host only; never starts one.
     pub fn connect(state_dir: &Path) -> Result<Self, ConnectError> {
-        let info = read_info(state_dir).ok_or(ConnectError::NotRunning)?;
+        let info = checked_info(state_dir)?;
         // A host of another protocol is reported without even connecting.
         if info.protocol != PROTOCOL {
             return Err(ConnectError::Incompatible {
@@ -1103,16 +1189,26 @@ impl Client {
         }
         let conn = match open(&info) {
             Ok(conn) => conn,
-            // The endpoint is missing: that proves absence only when the recorded
-            // process is gone too. A live process behind an unreachable endpoint
-            // may still own terminals.
-            Err(ConnectError::NotRunning)
-                if !matches!(agent_live::probe(info.pid), agent_live::Probe::Absent) =>
-            {
-                return Err(ConnectError::Other(format!(
-                    "terminal host (pid {}) is alive but not reachable",
-                    info.pid
-                )));
+            // An absent endpoint and old PID are not enough: a replacement may
+            // already own the lock but have yet to publish its new identity.
+            Err(ConnectError::NotRunning) => {
+                if !matches!(agent_live::probe(info.pid), agent_live::Probe::Absent) {
+                    return Err(ConnectError::Other(format!(
+                        "terminal host (pid {}) may be alive but not reachable",
+                        info.pid
+                    )));
+                }
+                let Some(_guard) = existing_host_lock(state_dir)? else {
+                    return Err(ConnectError::IdentityPending);
+                };
+                // Hold the lock while verifying the previously observed
+                // generation has not changed and the PID is still absent.
+                if checked_info(state_dir).is_ok_and(|current| current == info)
+                    && matches!(agent_live::probe(info.pid), agent_live::Probe::Absent)
+                {
+                    return Err(ConnectError::NotRunning);
+                }
+                return Err(ConnectError::IdentityPending);
             }
             Err(e) => return Err(e),
         };
@@ -1126,15 +1222,25 @@ impl Client {
     /// Connects, starting the host first when none runs. `exe` is the TED
     /// binary to copy and launch.
     pub fn connect_or_start(state_dir: &Path, exe: &Path) -> Result<Self, ConnectError> {
-        match Self::connect(state_dir) {
-            Err(ConnectError::NotRunning) => {}
-            other => return other,
+        // Another launch may be publishing metadata. Wait briefly, but
+        // never spawn while existence is unknown.
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            match Self::connect(state_dir) {
+                Err(ConnectError::NotRunning) => break,
+                Err(ConnectError::IdentityPending) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(100));
+                }
+                other => return other,
+            }
         }
         start_host(state_dir, exe).map_err(|e| ConnectError::Other(format!("{e:#}")))?;
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
             match Self::connect(state_dir) {
-                Err(ConnectError::NotRunning) if Instant::now() < deadline => {
+                Err(ConnectError::NotRunning | ConnectError::IdentityPending)
+                    if Instant::now() < deadline =>
+                {
                     thread::sleep(Duration::from_millis(100));
                 }
                 other => return other,
@@ -1221,7 +1327,9 @@ impl Client {
     }
 
     pub fn list(&self) -> Result<Vec<SessionInfo>, String> {
-        Ok(self.ok(&Request::List, true)?.sessions.unwrap_or_default())
+        self.ok(&Request::List, true)?
+            .sessions
+            .ok_or_else(|| "terminal host sent no session list".into())
     }
 
     /// Output from absolute offset `from`.
@@ -1284,8 +1392,9 @@ impl Client {
             )
             .map_err(|e| e.to_string())?;
         match (reply.ok, reply.code.as_deref()) {
-            // Gone, or already replaced by a newer launch: nothing of ours is left.
-            (true, _) | (_, Some("not_found" | "stale")) => Ok(()),
+            // Only an absent id or a confirmed close is safe. A stale launch
+            // means a newer process still exists; retain the UI record/history.
+            (true, _) | (_, Some("not_found")) => Ok(()),
             _ => Err(reply
                 .error
                 .unwrap_or_else(|| "terminal could not be closed".into())),
@@ -1396,10 +1505,24 @@ pub fn start_host(state_dir: &Path, exe: &Path) -> Result<()> {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    command
-        .spawn()
-        .with_context(|| format!("cannot start the terminal host {}", copy.display()))?;
-    Ok(())
+    match command.spawn() {
+        Ok(_) => Ok(()),
+        // The caller runs inside a job that does not allow its processes to leave
+        // it. That is the environment's policy and is not worked around: the host
+        // starts inside the same job and lives as long as the job does.
+        #[cfg(windows)]
+        Err(e) if e.raw_os_error() == Some(5) => {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0000_0008 | 0x0000_0200);
+            command
+                .spawn()
+                .map(|_| ())
+                .with_context(|| format!("cannot start the terminal host {}", copy.display()))
+        }
+        Err(e) => {
+            Err(e).with_context(|| format!("cannot start the terminal host {}", copy.display()))
+        }
+    }
 }
 
 fn file_digest(path: &Path) -> std::io::Result<String> {
@@ -1444,11 +1567,19 @@ fn harden_dir(dir: &Path) -> Result<()> {
             .context("cannot read the current user SID")?;
         // Drop every explicit entry someone may have added earlier (and let the
         // children inherit again), then keep only the current user on the folder.
-        let _ = crate::background_process::command("icacls")
+        let reset = crate::background_process::command("icacls")
             .arg(dir)
-            .args(["/reset", "/T", "/C", "/Q"])
+            .args(["/reset", "/C", "/Q"])
             .stdin(std::process::Stdio::null())
-            .output();
+            .output()
+            .context("icacls could not run")?;
+        if !reset.status.success() {
+            anyhow::bail!(
+                "icacls could not reset {}: {}",
+                dir.display(),
+                String::from_utf8_lossy(&reset.stdout).trim()
+            );
+        }
         let status = crate::background_process::command("icacls")
             .arg(dir)
             .args(["/inheritance:r", "/grant:r"])
@@ -1583,7 +1714,7 @@ pub fn status(state_dir: &Path) -> HostStatus {
             host_protocol: Some(host_protocol),
         },
         // Anything but a proven absence: a host may be running and owning terminals.
-        Err(ConnectError::Other(_)) => HostStatus {
+        Err(ConnectError::Other(_) | ConnectError::IdentityPending) => HostStatus {
             state: "unknown",
             live_sessions: 0,
             live_known: false,
@@ -1665,7 +1796,7 @@ mod tests {
         // A record that names this (live) process but no endpoint: not "none".
         let info = HostInfo {
             endpoint: dir.path().join("nothing.sock").display().to_string(),
-            token: "t".into(),
+            token: "0".repeat(64),
             protocol: PROTOCOL,
             pid: std::process::id(),
             version: "x".into(),
@@ -1675,6 +1806,77 @@ mod tests {
         std::fs::create_dir_all(info_path(dir.path()).parent().unwrap()).unwrap();
         std::fs::write(info_path(dir.path()), serde_json::to_vec(&info).unwrap()).unwrap();
         assert_ne!(status(dir.path()).state, "none");
+    }
+
+    #[test]
+    fn missing_or_invalid_identity_is_never_absence_while_host_lock_exists() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path().join(DIR);
+        assert_eq!(status(state.path()).state, "none");
+        assert!(!dir.exists(), "status creates nothing");
+        std::fs::create_dir(&dir).unwrap();
+        assert_eq!(status(state.path()).state, "unknown");
+        assert!(!dir.join(LOCK_FILE).exists(), "status does not create lock");
+        let lock = FileLock::try_acquire(&dir.join(LOCK_FILE))
+            .unwrap()
+            .unwrap();
+        let before = status(state.path());
+        assert_eq!(before.state, "unknown");
+        assert!(!before.live_known);
+        assert!(gate_decision(&before, Some(PROTOCOL)).is_err());
+        let path = info_path(state.path());
+        std::fs::write(&path, b"broken metadata").unwrap();
+        let broken = status(state.path());
+        assert_eq!(broken.state, "unknown");
+        assert!(!broken.live_known);
+        assert!(gate_decision(&broken, Some(PROTOCOL)).is_err());
+        std::fs::remove_file(&path).unwrap();
+        drop(lock);
+        assert_eq!(
+            status(state.path()).state,
+            "none",
+            "free existing lock proves cooperating host absent"
+        );
+    }
+
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn stale_identity_requires_free_existing_lock_to_prove_absence() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path().join(DIR);
+        std::fs::create_dir(&dir).unwrap();
+        // No real process is created or killed; confirm the synthetic PID is absent.
+        let pid = i32::MAX as u32;
+        assert_eq!(agent_live::probe(pid), agent_live::Probe::Absent);
+        let info = HostInfo {
+            endpoint: dir.join("not-present.sock").display().to_string(),
+            token: "0".repeat(64),
+            protocol: PROTOCOL,
+            pid,
+            version: "x".into(),
+            exe: String::new(),
+            started_at: String::new(),
+        };
+        std::fs::write(info_path(state.path()), serde_json::to_vec(&info).unwrap()).unwrap();
+        assert_eq!(status(state.path()).state, "unknown");
+        assert!(!dir.join(LOCK_FILE).exists());
+        let lock = FileLock::try_acquire(&dir.join(LOCK_FILE))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            Client::connect(state.path()),
+            Err(ConnectError::IdentityPending)
+        ));
+        let pending = status(state.path());
+        assert_eq!(pending.state, "unknown");
+        assert!(!pending.live_known);
+        assert!(gate_decision(&pending, Some(PROTOCOL)).is_err());
+        drop(lock);
+        assert!(matches!(
+            Client::connect(state.path()),
+            Err(ConnectError::NotRunning)
+        ));
+        assert_eq!(status(state.path()).state, "none");
     }
 
     #[test]
