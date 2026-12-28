@@ -1590,6 +1590,7 @@ pub async fn confirm_and_mint(
         return Err("Başka bir onay penceresi açık.".into());
     }
     let title = title.to_string();
+    let epoch = ted::approval_proof::epoch();
     let confirmed = tauri::async_runtime::spawn_blocking(move || native_confirm(&title, &summary))
         .await
         .map_err(|e| e.to_string());
@@ -1602,7 +1603,7 @@ pub async fn confirm_and_mint(
             "Onay verilmedi (yerel onay penceresi yanıtlanmadı veya bu platformda yok).".into(),
         );
     }
-    ted::approval_proof::mint(binding).map_err(|e| e.to_string())
+    ted::approval_proof::mint_in_epoch(binding, epoch).map_err(|e| e.to_string())
 }
 
 /// Mints the one-time proof for one exact analysis approval (dashboard only).
@@ -1637,7 +1638,7 @@ pub async fn analysis_approval_proof(
         )
         .map_err(|e| e.to_string())?;
     let summary = format!(
-        "{key} · analiz r{expected_revision}\nSağlayıcı: {provider:?} · mod: {mode:?}\nAçık soru kabulü: {}\n\n{preview}\n\nBu analizi onaylayıp development yönergesini hazırlamak istiyor musunuz?",
+        "{key} · analiz r{expected_revision}\nSağlayıcı: {provider:?} · mod: {mode:?}\nAçık soru kabulü: {}\n\n{preview}\n\nVarsayılan yanıt Hayır. Bu analizi onaylayıp development yönergesini hazırlamak istiyor musunuz?",
         if accept_questions {
             question_reason.trim()
         } else {
@@ -1652,7 +1653,7 @@ pub async fn analysis_approval_proof(
 #[cfg(windows)]
 fn native_confirm(title: &str, text: &str) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        IDYES, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW,
+        IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW,
     };
     let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
     let (text, title) = (wide(text), wide(title));
@@ -1662,7 +1663,7 @@ fn native_confirm(title: &str, text: &str) -> bool {
             std::ptr::null_mut(),
             text.as_ptr(),
             title.as_ptr(),
-            MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST,
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST,
         )
     };
     answer == IDYES

@@ -15,8 +15,10 @@ a person approved. `src/approval_proof.rs` is the one shared answer.
   `analysis_approval_proof` is allowed only for the `ted-main-ui` webview on this daemon's exact
   origin (capability added at run time with the real port; `capabilities/dashboard.json` is only
   a template and is not enabled in `tauri.conf.json`), re-checks label, URL and port, then shows
-  a modal OS dialog (Windows `MessageBoxW`) built from stored state: key, revision, provider,
-  mode and the accepted-question reason. Page script alone cannot mint; "Yes" is needed. Where
+  a modal OS dialog (Windows `MessageBoxW`, default answer No) built from one read of stored
+  state: the full draft (all six fields), key, revision, provider, mode, the accepted-question
+  reason and the original session/development target (UUID, cwd, repo, branch). If the text
+  is too long to show in full the request fails closed; nothing is silently truncated. Page script alone cannot mint; "Yes" is needed. Where
   there is no native dialog (non-Windows) approval fails closed. CLI, stdio MCP and HTTP
   clients cannot call the command.
 - **Bound.** `binding(purpose, parts)` hashes the action name plus every value the person saw.
@@ -26,6 +28,8 @@ a person approved. `src/approval_proof.rs` is the one shared answer.
   stored state. A different value, another feature's purpose, replay or expiry fails. A proof
   that reaches `redeem` is burned even on mismatch; a request rejected earlier (stale revision,
   bad input, missing questions) does not reach `redeem` and burns nothing.
+- **Epoch.** The dialog captures `approval_proof::epoch()` first and mints with
+  `mint_in_epoch`, so a dialog that outlives `cancel_all` mints nothing.
 - **Cancel / restart.** `approval_proof::cancel_all()` drops all pending proofs; the daemon
   calls it on a settings reload and a process restart empties the table (memory only).
 - **Fail closed.** `ted work analysis approve`, MCP `analysis_approve` and HTTP without a valid
@@ -57,7 +61,7 @@ a person approved. `src/approval_proof.rs` is the one shared answer.
 
 ## Limits (plainly)
 
-This stops approval through TED's own surfaces (CLI, MCP, HTTP, page script). It is not a
+The trust model covers agents that use TED's own surfaces (CLI, MCP, HTTP, page script). It is not a
 defence against a hostile process running as the same OS user: that process can edit
 `work.json` directly, read memory, or drive the desktop (computer use) and answer the dialog.
 No MAC or key stored where that user can read it would change this, so none is claimed.

@@ -33,6 +33,13 @@ struct Entry {
 
 type Table = Mutex<Vec<Entry>>;
 static TABLE: Table = Mutex::new(Vec::new());
+static EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Changes whenever pending proofs are cancelled. Capture it before a dialog and
+/// pass it to `mint_in_epoch` so a dialog that outlives a cancel mints nothing.
+pub fn epoch() -> u64 {
+    EPOCH.load(std::sync::atomic::Ordering::SeqCst)
+}
 
 fn sha(parts: &[&str]) -> [u8; 32] {
     let mut h = Sha256::new();
@@ -59,16 +66,19 @@ fn hex(bytes: &[u8]) -> String {
 
 /// Called only from the trusted desktop IPC command (and tests).
 pub fn mint(binding: [u8; 32]) -> Result<String> {
-    mint_in(&TABLE, binding, TTL)
+    mint_in(&TABLE, binding, TTL, None)
 }
 
-fn mint_in(table: &Table, binding: [u8; 32], ttl: Duration) -> Result<String> {
+fn mint_in(table: &Table, binding: [u8; 32], ttl: Duration, epoch: Option<u64>) -> Result<String> {
     let mut raw = [0u8; 16];
     getrandom::fill(&mut raw).map_err(|_| anyhow::anyhow!("Onay kanıtı üretilemedi"))?;
     let proof = hex(&raw);
     let mut table = table
         .lock()
         .map_err(|_| anyhow::anyhow!("Onay kanıtı kilidi"))?;
+    if epoch.is_some_and(|e| e != self::epoch()) {
+        bail!("Onaylar iptal edildi; yeniden onaylayın");
+    }
     let now = Instant::now();
     table.retain(|e| e.expires > now);
     if table.len() >= MAX_PENDING {
@@ -85,8 +95,14 @@ fn mint_in(table: &Table, binding: [u8; 32], ttl: Duration) -> Result<String> {
 /// Drops every pending proof (explicit cancel). A daemon restart does the same.
 pub fn cancel_all() {
     if let Ok(mut t) = TABLE.lock() {
+        EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         t.clear();
     }
+}
+
+/// Like `mint`, but fails if proofs were cancelled since `epoch` was read.
+pub fn mint_in_epoch(binding: [u8; 32], epoch: u64) -> Result<String> {
+    mint_in(&TABLE, binding, TTL, Some(epoch))
 }
 
 /// Consumes the proof. Fails closed when it is missing, unknown, expired, used,
@@ -150,12 +166,19 @@ mod tests {
     fn proof_expires_and_can_be_cancelled_on_a_private_table() {
         let local = Table::new(Vec::new());
         let base = b("a", "1", "{}", "claude");
-        let p = mint_in(&local, base, Duration::ZERO).unwrap();
+        let p = mint_in(&local, base, Duration::ZERO, None).unwrap();
         assert!(redeem_in(&local, Some(&p), base).is_err(), "expired");
-        let p = mint_in(&local, base, TTL).unwrap();
+        let p = mint_in(&local, base, TTL, None).unwrap();
         local.lock().unwrap().clear();
         assert!(redeem_in(&local, Some(&p), base).is_err(), "cancelled");
-        let p = mint_in(&local, base, TTL).unwrap();
+        let p = mint_in(&local, base, TTL, None).unwrap();
         redeem_in(&local, Some(&p), base).unwrap();
+        let before = epoch();
+        cancel_all();
+        assert!(
+            mint_in_epoch(base, before).is_err(),
+            "dialog outlived a cancel"
+        );
+        assert!(mint_in_epoch(base, epoch()).is_ok());
     }
 }

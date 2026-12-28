@@ -331,6 +331,9 @@ enum Proof<'a> {
 /// exact draft, revision, who may continue (provider, mode, original session
 /// UUID/cwd/repo/branch, any existing development record) and the accepted
 /// open-question reason.
+/// Longest effect text the native dialog shows in full.
+const MAX_DIALOG_CHARS: usize = 3500;
+
 #[allow(clippy::too_many_arguments)]
 fn approval_binding(
     key: &str,
@@ -343,36 +346,36 @@ fn approval_binding(
     reason: &str,
 ) -> [u8; 32] {
     let draft = serde_json::to_string(&state.draft).unwrap_or_default();
-    let identity = |s: &AgentSession| {
-        format!(
-            "{}|{}|{}|{}|{}|{}",
-            s.id,
-            s.agent,
-            s.external_id,
-            s.cwd
-                .as_deref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default(),
-            s.repo,
-            s.branch
-        )
-    };
-    let source_identity = identity(source);
-    let development_identity = development.map(identity).unwrap_or_default();
-    crate::approval_proof::binding(
-        "analysis.approve",
-        &[
-            key,
-            &state.revision.to_string(),
-            &draft,
-            &format!("{provider:?}"),
-            &format!("{mode:?}"),
-            &source_identity,
-            &development_identity,
-            &accept_questions.to_string(),
-            reason.trim(),
-        ],
-    )
+    let mut parts = vec![
+        key.to_string(),
+        state.revision.to_string(),
+        draft,
+        format!("{provider:?}"),
+        format!("{mode:?}"),
+        accept_questions.to_string(),
+        reason.trim().to_string(),
+    ];
+    // Typed, separate fields (each is length-prefixed by `binding`); cwd is the
+    // canonical path when it resolves, the stored one otherwise.
+    for s in std::iter::once(source).chain(development) {
+        let cwd = s.cwd.as_deref().map(|p| {
+            p.canonicalize()
+                .unwrap_or_else(|_| p.to_path_buf())
+                .display()
+                .to_string()
+        });
+        parts.extend([
+            s.id.clone(),
+            s.agent.clone(),
+            s.external_id.clone(),
+            cwd.unwrap_or_default(),
+            s.repo.clone(),
+            s.branch.clone(),
+        ]);
+    }
+    parts.push(development.is_some().to_string());
+    let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+    crate::approval_proof::binding("analysis.approve", &refs)
 }
 
 impl Store {
@@ -695,20 +698,37 @@ impl Store {
             reason,
         );
         let d = &state.draft;
-        let cut = |t: &str| {
-            let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
-            if t.chars().count() > 160 {
-                format!("{}…", t.chars().take(160).collect::<String>())
-            } else {
-                t
-            }
+        let target = |s: &AgentSession| {
+            format!(
+                "{} · {} · UUID {} · dizin {} · repo {} · dal {}",
+                s.id,
+                s.agent,
+                s.external_id,
+                s.cwd
+                    .as_deref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+                s.repo,
+                s.branch
+            )
         };
         let preview = format!(
-            "Sorun: {}\nGereksinimler: {}\nKabul kriterleri: {}",
-            cut(&d.problem),
-            cut(&d.requirements),
-            cut(&d.acceptance_criteria)
+            "Analiz oturumu: {}\nMevcut development kaydı: {}\n\nSorun:\n{}\n\nGereksinimler:\n{}\n\nVarsayımlar:\n{}\n\nKabul kriterleri:\n{}\n\nAçık sorular:\n{}\n\nKararlar / riskler:\n{}",
+            target(source),
+            session_for(&w, AnalysisStage::Development)
+                .map(target)
+                .unwrap_or_else(|| "yok".into()),
+            d.problem.trim(),
+            d.requirements.trim(),
+            d.assumptions.trim(),
+            d.acceptance_criteria.trim(),
+            d.open_questions.trim(),
+            d.decisions_risks.trim()
         );
+        // Never approve what the person could not read in full.
+        if preview.chars().count() > MAX_DIALOG_CHARS {
+            bail!("Analiz onay penceresinde tamamı gösterilemeyecek kadar uzun; taslağı kısaltın");
+        }
         Ok((binding, preview))
     }
 
@@ -1009,6 +1029,37 @@ mod tests {
             .analysis_approve(key, 1, true, true, "Reviewed")
             .unwrap();
         assert_eq!(again, dev);
+    }
+
+    #[test]
+    fn approval_dialog_text_shows_everything_or_fails_closed() {
+        let t = tempfile::tempdir().unwrap();
+        let key = "DEMO-53";
+        let store = Store::new(t.path());
+        store
+            .analysis_start_provider(key, None, Some(CliProvider::Claude))
+            .unwrap();
+        store.analysis_save(key, 0, draft()).unwrap();
+        let same = DevelopmentMode::SameSession;
+        let (_, preview) = store
+            .analysis_approval_prepare(key, 1, CliProvider::Claude, same, false, "")
+            .unwrap();
+        assert!(preview.contains(draft().requirements.trim()) && preview.contains("UUID"));
+        store
+            .analysis_save(
+                key,
+                1,
+                AnalysisDraft {
+                    requirements: "x".repeat(4000),
+                    ..draft()
+                },
+            )
+            .unwrap();
+        assert!(
+            store
+                .analysis_approval_prepare(key, 2, CliProvider::Claude, same, false, "")
+                .is_err()
+        );
     }
 
     #[test]
