@@ -7686,7 +7686,7 @@ function updatesPanel() {
     const install = h("button", { type: "button", class: "primary", textContent: "İndir ve kur", hidden: true });
     let armed;
     // The release the person was shown; installing names exactly this tag.
-    let shownTag = null;
+    let shownRelease = null;
     const disarm = () => {
         window.clearTimeout(armed);
         armed = undefined;
@@ -7703,22 +7703,25 @@ function updatesPanel() {
                     ? `Terminal hostu (${host.host_version ?? "?"}) bu sürümle uyumsuz; açık terminal olabilir.`
                     : !host.live_known
                         ? "Terminal hostu çalışıyor; açık terminal sayısı okunamadı."
-                        : `Terminal hostu çalışıyor: ${host.live_sessions} açık terminal. Güncelleme ve yeniden açma bunları kapatmaz.`;
+                        : `Terminal hostu çalışıyor: ${host.live_sessions} açık terminal. Windows üzerinde terminal koruması henüz doğrulanmadı.`;
         const notes = status.notes_url && status.notes_url.startsWith("https://")
             ? h("a", { href: status.notes_url, target: "_blank", rel: "noopener noreferrer", textContent: "Sürüm notları" })
             : null;
-        install.hidden = status.state !== "available";
-        shownTag = status.state === "available" ? status.latest : null;
+        const digest = (s) => typeof s === "string" && /^[a-f0-9]{64}$/.test(s);
+        shownRelease = status.state === "available" && status.latest && digest(status.manifest_sha256) && digest(status.source_id)
+            ? { tag: status.latest, manifest_sha256: status.manifest_sha256, source_id: status.source_id } : null;
+        install.hidden = shownRelease === null;
         body.replaceChildren(...compact([
-            h("div", { class: "srow" }, h("div", { class: "grow" }, h("strong", { textContent: "Kurulu TED" }), h("div", { class: "muted small", textContent: status.installed_version + (status.installed_tag ? "" : " · yerel derleme") })), pill(label, tone)),
+            h("div", { class: "srow" }, h("div", { class: "grow" }, h("strong", { textContent: "Kurulu TED" }), h("div", { class: "muted small", textContent: status.installed_version || "Bilinmiyor" }), h("div", { class: "muted small", textContent: "Çalışan TED: " + (status.running_version || "Bilinmiyor") })), pill(label, tone)),
             h("div", { class: "srow" }, h("div", { class: "grow" }, h("strong", { textContent: "Son yayın" }), h("div", { class: "muted small", textContent: status.latest ?? "Bilinmiyor" })), ...compact([notes])),
+            status.manifest_sha256 ? h("p", { class: "muted small", textContent: "SHA256SUMS: " + status.manifest_sha256 }) : null,
             status.checked_at ? h("p", { class: "muted small", textContent: "Son kontrol: " + new Date(status.checked_at).toLocaleString("tr-TR") }) : null,
             status.detail ? h("p", { class: "small", textContent: status.detail }) : null,
             status.tools.length
-                ? h("ul", { class: "small" }, ...status.tools.map((t) => h("li", { textContent: `${TOOL_NAMES[t.tool] ?? t.tool}: ${TOOL_RESULTS[t.result] ?? t.result.replace(/^failed: /, "Başarısız: ")}` })))
+                ? h("ul", { class: "small" }, ...status.tools.map((t) => h("li", {}, h("span", { textContent: `${TOOL_NAMES[t.tool] ?? t.tool}: ${TOOL_RESULTS[t.result] ?? t.result.replace(/^failed: /, "Başarısız: ")}` }), t.installed_version ? h("div", { class: "muted small", textContent: `Diskte: ${t.installed_version} · Çalışan sürüm: ${t.running_tag ?? "Bilinmiyor"}` }) : null)))
                 : null,
             status.state === "installed_restart_needed"
-                ? h("p", { class: "small", textContent: "Yeni sürüm kuruldu. TED’i kapatıp yeniden açın; çalışan terminaller host sayesinde korunur." })
+                ? h("p", { class: "small", textContent: "Yeni sürüm kuruldu. Açık terminalleri kontrol edin; terminal koruması doğrulanmadan yeniden başlatmayın." })
                 : null,
             h("p", { class: "muted small", textContent: hostText }),
             h("p", { class: "muted small", textContent: "Kurulum yalnızca yayımlanmış sürümü ve SHA256SUMS özetini doğruladıktan sonra yapılır; kendiliğinden kurulmaz ve yeniden başlatılmaz. Çevrimdışıysanız kontrol başarısız olur ve mevcut sürüm çalışmaya devam eder." }),
@@ -7753,10 +7756,11 @@ function updatesPanel() {
             return;
         }
         disarm();
-        if (!shownTag)
+        if (!shownRelease)
             return;
+        const confirmed = shownRelease;
         body.replaceChildren(h("p", { class: "muted", textContent: "İndiriliyor, özet ve sürüm doğrulanıyor…" }));
-        void load("/update/install", "POST", { tag: shownTag });
+        void load("/update/install", "POST", confirmed);
     });
     const section = h("section", { class: "card" }, h("h2", { textContent: "Güncellemeler" }), h("div", { class: "bar" }, check, install), body);
     void load("/update", "GET");
