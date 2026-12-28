@@ -452,20 +452,53 @@ async fn binding_is_exact_replay_safe_and_preserves_analysis() {
     let result = tool_ok(rpc(
         root,
         "ted_workspace_package_add",
-        json!({"key":"DEMO-2","title":"Unknown repo"}),
+        json!({"key":"DEMO-2","title":"Planning only"}),
     ));
     assert_eq!(result["package_binding_revision"], 3);
     assert_eq!(result["package_binding_pending"], true);
     let after_add = read_story("DEMO-2");
+    // Explicit planning-only package does not need a child, cannot acquire
+    // one from the generic proposal, and cannot be a development target.
+    assert!(
+        !cli(
+            root,
+            &["subtasks", "DEMO-2", "--package", "p3", "--approve"]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        !cli(
+            root,
+            &[
+                "session",
+                "start",
+                "DEMO-2",
+                "--agent",
+                "Claude",
+                "--package",
+                "p3"
+            ]
+        )
+        .status
+        .success()
+    );
     assert!(
         !cli(
             root,
             &[
                 "package",
-                "review",
+                "set",
                 "DEMO-2",
+                "p3",
+                "--branch",
+                "feature/DEMO-99",
                 "--expected-binding",
                 after_add["package_binding_digest"].as_str().unwrap(),
+                "--expected-subtask",
+                "DEMO-99",
+                "--expected-repo",
+                "",
                 "--confirm-binding"
             ]
         )
@@ -486,6 +519,85 @@ async fn binding_is_exact_replay_safe_and_preserves_analysis() {
         )
         .status
         .success()
+    );
+    assert!(
+        cli(
+            root,
+            &[
+                "package",
+                "review",
+                "DEMO-2",
+                "--expected-binding",
+                after_add["package_binding_digest"].as_str().unwrap(),
+                "--confirm-binding"
+            ]
+        )
+        .status
+        .success()
+    );
+    let planning_reviewed = read_story("DEMO-2");
+    assert_eq!(planning_reviewed["package_bindings_need_review"], false);
+    assert_eq!(planning_reviewed["planning_only_packages"], json!(["p3"]));
+    assert_eq!(
+        tool_ok(rpc(root, "ted_workspace_work_get", json!({"key":"DEMO-2"})))["planning_only_packages"],
+        json!(["p3"])
+    );
+    assert_eq!(
+        rpc(
+            root,
+            "ted_workspace_resume_info",
+            json!({"key":"DEMO-2","id":"s2"})
+        )["isError"],
+        false
+    );
+    // A synthetic legacy session pointing at the planning item cannot resume.
+    let mut legacy_planning = planning_reviewed.clone();
+    legacy_planning["sessions"][0]["package"] = "p3".into();
+    let path2 = store.dir("DEMO-2").unwrap().join("work.json");
+    std::fs::write(&path2, serde_json::to_vec(&legacy_planning).unwrap()).unwrap();
+    assert_eq!(
+        rpc(
+            root,
+            "ted_workspace_resume_info",
+            json!({"key":"DEMO-2","id":"s2"})
+        )["isError"],
+        true
+    );
+    std::fs::write(&path2, serde_json::to_vec(&planning_reviewed).unwrap()).unwrap();
+    // Mixed concrete fields are not planning-only: review stays blocked.
+    tool_ok(rpc(
+        root,
+        "ted_workspace_package_add",
+        json!({"key":"DEMO-2","title":"Missing repo","branch":"feature/DEMO-99"}),
+    ));
+    let incomplete = read_story("DEMO-2");
+    assert!(
+        incomplete["package_bindings_need_review"]
+            .as_bool()
+            .unwrap()
+    );
+    assert!(
+        !cli(
+            root,
+            &[
+                "package",
+                "review",
+                "DEMO-2",
+                "--expected-binding",
+                incomplete["package_binding_digest"].as_str().unwrap(),
+                "--confirm-binding"
+            ]
+        )
+        .status
+        .success()
+    );
+    assert_eq!(
+        rpc(
+            root,
+            "ted_workspace_resume_info",
+            json!({"key":"DEMO-2","id":"s2"})
+        )["isError"],
+        true
     );
     let _ = seed("DEMO-3");
     assert_eq!(http(port,token,"/workspace",Some(json!({"action":"package_add","key":"DEMO-3","title":"HTTP fixture","repo":"svc2","branch":"feature/DEMO-31"}))).await.0,200);

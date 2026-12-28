@@ -145,6 +145,9 @@ pub fn resume_spec(state_dir: &Path, key: &str, id: &str) -> Result<Resume> {
     if !valid_claude_id(&s.external_id) {
         bail!("Bu kayıt tam yerel sağlayıcı UUID'si içermiyor; özgün kayıt korunuyor.");
     }
+    if !s.package.is_empty() && !w.package_target_ready(&s.package) {
+        bail!("Planlama, eksik veya incelenmemiş paket için development oturumu açılamaz");
+    }
     if s.analysis_session
         .as_ref()
         .is_some_and(|m| m.stage == crate::analysis_work::AnalysisStage::Development)

@@ -273,6 +273,7 @@ impl Store {
             "ready": w.development_ready(),
             "package_binding_digest":w.package_binding_digest(),
             "package_bindings_need_review":w.package_bindings_need_review(),
+            "planning_only_packages":w.planning_only_package_ids(),
             "analysis_session":session_for(&w,AnalysisStage::Analysis),
             "development_session":session_for(&w,AnalysisStage::Development),
             "analysis_prompt":analysis_prompt(key,state.revision),

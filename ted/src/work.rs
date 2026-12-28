@@ -77,6 +77,21 @@ pub struct Package {
     pub subtask: String,
 }
 
+impl Package {
+    /// Deliberate non-development plan item: all three execution identity fields
+    /// are exactly empty. Mixed/incomplete identity is never planning-only.
+    pub fn is_planning_only(&self) -> bool {
+        self.repo.is_empty() && self.branch.is_empty() && self.subtask.is_empty()
+    }
+
+    fn concrete_complete(&self, story: &str) -> bool {
+        !self.id.trim().is_empty()
+            && !self.repo.trim().is_empty()
+            && self.subtask != story
+            && branch_matches_child(&self.branch, &self.subtask)
+    }
+}
+
 /// Local, explicitly reviewed bridge between two provider-specific conversations.
 /// No provider transcript is copied or fetched by TED; context is pasted by the user.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -250,11 +265,24 @@ impl Work {
     fn complete_package_identities(&self) -> bool {
         !self.ambiguous_package_identity()
             && self.packages.iter().all(|p| {
-                !p.id.trim().is_empty()
-                    && !p.repo.trim().is_empty()
-                    && p.subtask != self.key
-                    && branch_matches_child(&p.branch, &p.subtask)
+                !p.id.trim().is_empty() && (p.is_planning_only() || p.concrete_complete(&self.key))
             })
+    }
+
+    pub fn planning_only_package_ids(&self) -> Vec<&str> {
+        self.packages
+            .iter()
+            .filter(|p| p.is_planning_only())
+            .map(|p| p.id.as_str())
+            .collect()
+    }
+
+    pub fn package_target_ready(&self, id: &str) -> bool {
+        !self.package_bindings_need_review()
+            && self
+                .packages
+                .iter()
+                .any(|p| p.id == id && p.concrete_complete(&self.key))
     }
 
     pub fn package_bindings_need_review(&self) -> bool {
@@ -625,14 +653,25 @@ impl Store {
     pub fn subtask_proposal(&self, key: &str, only: &[String]) -> Result<Vec<Package>> {
         let work = self.load(key)?;
         for id in only {
-            if !work.packages.iter().any(|p| &p.id == id) {
-                bail!("No package {id} on {key}");
+            let p = work
+                .packages
+                .iter()
+                .find(|p| &p.id == id)
+                .with_context(|| format!("No package {id} on {key}"))?;
+            if p.repo.trim().is_empty() {
+                bail!(
+                    "Paket {id} yalnız planlama veya servis eşlemesi eksik; Jira alt görevi oluşturulmaz"
+                );
             }
         }
         Ok(work
             .packages
             .into_iter()
-            .filter(|p| p.subtask.is_empty() && (only.is_empty() || only.contains(&p.id)))
+            .filter(|p| {
+                !p.repo.trim().is_empty()
+                    && p.subtask.is_empty()
+                    && (only.is_empty() || only.contains(&p.id))
+            })
             .collect())
     }
 
@@ -648,6 +687,12 @@ impl Store {
         let project = key.split_once('-').map_or("", |(p, _)| p);
         let mut created = Vec::new();
         for pkg in proposal {
+            if pkg.repo.trim().is_empty() || !pkg.subtask.is_empty() {
+                bail!(
+                    "Paket {} için servis eksik veya alt görev zaten var; oluşturma yok",
+                    pkg.id
+                );
+            }
             let description = format!(
                 "Work package {} of {key}.{}{}",
                 pkg.id,
@@ -696,6 +741,10 @@ impl Store {
             self.log(key, "package", &format!("Created child receipt {sub}, package {id} unavailable; reconcile, do not recreate"));
             bail!("Child {sub} was created; package {id} missing, reconcile without retry");
         };
+        if p.repo.trim().is_empty() {
+            self.log(key, "package", &format!("Created child receipt {sub} but package {id} has no service; reconcile, do not recreate"));
+            bail!("Child {sub} was created but service is missing; reconcile without retry");
+        }
         if !p.subtask.is_empty() && p.subtask != sub {
             self.log(key, "package", &format!("Created child receipt {sub} conflicts with recorded child {}; reconcile, do not recreate",p.subtask));
             bail!("Child {sub} was created, but recorded child differs; reconcile without retry");
@@ -898,7 +947,7 @@ impl Store {
         }
         if !work.complete_package_identities() {
             bail!(
-                "Paket listesi belirsiz veya eksik: her paket için benzersiz servis, kayıtlı alt görev ve alt görev anahtarını tam token olarak içeren branch gerekir"
+                "Paket listesi belirsiz veya eksik: development paketi için benzersiz servis, kayıtlı alt görev ve alt görev anahtarını tam token olarak içeren branch gerekir; üç alanı boş olan planlama paketi çalıştırılmaz"
             );
         }
         if !work.package_bindings_need_review() {
@@ -945,8 +994,15 @@ impl Store {
         check_url(url)?;
         let _lock = self.lock(key)?;
         let mut work = self.load(key)?;
-        if !package.is_empty() && !work.packages.iter().any(|p| p.id == package) {
-            bail!("No package {package} on {key}");
+        if !package.is_empty() {
+            let target = work
+                .packages
+                .iter()
+                .find(|p| p.id == package)
+                .with_context(|| format!("No package {package} on {key}"))?;
+            if target.is_planning_only() {
+                bail!("Planlama paketine development oturumu bağlanmaz");
+            }
         }
         let id = next_id("s", work.sessions.iter().map(|x| x.id.clone()));
         work.sessions.push(AgentSession {
@@ -1070,9 +1126,15 @@ impl Store {
         let mut w = self.load(key)?;
         if let Some(p) = package
             && !p.is_empty()
-            && !w.packages.iter().any(|x| x.id == p)
         {
-            bail!("Bilinmeyen iş paketi");
+            let target = w
+                .packages
+                .iter()
+                .find(|x| x.id == p)
+                .context("Bilinmeyen iş paketi")?;
+            if target.is_planning_only() {
+                bail!("Planlama paketine development oturumu bağlanmaz");
+            }
         }
         let id;
         if let Some(s) = w.sessions.iter_mut().find(|s| s.external_id == external_id) {
@@ -1502,7 +1564,7 @@ impl Store {
     pub fn context(&self, key: &str) -> Result<serde_json::Value> {
         let work = self.load(key)?;
         Ok(
-            json!({"package_binding_digest": work.package_binding_digest(), "package_bindings_need_review":work.package_bindings_need_review(),"work": work, "plan":self.plan(key)?, "events":self.timeline(key)?}),
+            json!({"package_binding_digest": work.package_binding_digest(), "package_bindings_need_review":work.package_bindings_need_review(),"planning_only_packages":work.planning_only_package_ids(),"work": work, "plan":self.plan(key)?, "events":self.timeline(key)?}),
         )
     }
 
@@ -1799,14 +1861,16 @@ mod refine_tests {
     fn proposal_skips_packages_with_a_subtask() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path());
-        store.add_package("ABC-1", "One", "", "").unwrap();
-        store.add_package("ABC-1", "Two", "", "").unwrap();
+        store.add_package("ABC-1", "One", "svc1", "").unwrap();
+        store.add_package("ABC-1", "Two", "svc2", "").unwrap();
+        store.add_package("ABC-1", "Planning", "", "").unwrap();
         let mut work = store.load("ABC-1").unwrap();
         work.packages[0].subtask = "ABC-9".into();
         store.save(&work).unwrap();
         let proposal = store.subtask_proposal("ABC-1", &[]).unwrap();
         assert_eq!(proposal.len(), 1);
         assert_eq!(proposal[0].title, "Two");
+        assert!(store.subtask_proposal("ABC-1", &["p3".into()]).is_err());
         assert!(store.subtask_proposal("ABC-1", &["p9".into()]).is_err());
     }
 }

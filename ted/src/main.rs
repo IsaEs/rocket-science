@@ -2471,6 +2471,8 @@ async fn run(command: Command) -> Result<()> {
                     value["package_binding_digest"] = work.package_binding_digest().into();
                     value["package_bindings_need_review"] =
                         work.package_bindings_need_review().into();
+                    value["planning_only_packages"] =
+                        serde_json::json!(work.planning_only_package_ids());
                     value["plan_file"] = store
                         .dir(&key)?
                         .join("plan.md")

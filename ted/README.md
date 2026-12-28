@@ -468,7 +468,7 @@ Aynı alanlar MCP `ted_workspace_package_set` ve auth HTTP
 `POST /api/work/KEY/packages/ID` veya `POST /api/workspace` (`action: package_set`)
 üzerinden geçerlidir. `expected_binding`, `expected_subtask`, `expected_repo`,
 `confirm_binding: true` alanlarını ayrı branch işleminde gönderin. Durum/not/PR URL
-güncellemeleri eski şekilde kullanılabilir; bağ revizyonunu değiştirmez. Paket ekleme, plan gönderiminde yeni paket ve Jira alt görev makbuzu da bağ revizyonunu artırır; mevcut analiz onayından sonra bu değişiklikler yeniden inceleme gerektirir. Önceki onaysız planlama akışı korunur. Her paket için servis, benzersiz kayıtlı alt görev ve eşleşen branch tamamlanmadan development açılamaz. Değişen bağ
+güncellemeleri eski şekilde kullanılabilir; bağ revizyonunu değiştirmez. Paket ekleme, plan gönderiminde yeni paket ve Jira alt görev makbuzu da bağ revizyonunu artırır; mevcut analiz onayından sonra bu değişiklikler yeniden inceleme gerektirir. Önceki onaysız planlama akışı korunur. Her development paketi için servis, benzersiz kayıtlı alt görev ve eşleşen branch tamamlanmadan development açılamaz. Repo, branch ve alt görev alanlarının üçü de tam boş olan paket yalnız planlama kaydıdır; ayrı development hedefi değildir, Jira alt görevi oluşturulamaz, branch bağlanamaz, hedef oturum açılamaz. Karışık/eksik kimlikler planlama sayılmaz. `planning_only_packages` listesi CLI/MCP/HTTP okuma çıktılarında bu kimlikleri belirtir. Plan maddeleri exact incelemede görünür fakat tam development paketlerinin yeniden onaylanmasını engellemez. Değişen bağ
 önceki analiz onayını saklar fakat yeni development yönergesi/açılışı engellenir.
 Güncel onaylı analiz ve tüm paket bağları tekrar incelendikten sonra
 `ted_workspace_package_review` veya auth HTTP workspace `package_review` işlemi
@@ -480,7 +480,7 @@ tek başına insan kimliğinin veya Jira child bağının kriptografik kanıtı 
 `ted work subtasks KEY --package ID` ile mevcut önizleme/onay akışını kullanın;
 makbuz yerel pakete bağlandığında yukarıdaki branch incelemesi uygulanabilir. Daha
 önce Jira'da oluşturulmuş ama TED'de kayıtlı olmayan alt görevi tahmin etmeyin veya
-yeniden oluşturmayın. Repo kimliği eksik, mevcut child bağlantısı kayıtlı değil ya da
+yeniden oluşturmayın. Development kimliği kısmen dolu ancak repo eksik, mevcut child bağlantısı kayıtlı değil ya da
 aynı serviste birden çok paket varsa bu sürümün güvenli bir eşleme/düzeltme işlemi yoktur.
 Geliştirme bloke kalır; kullanıcının doğrulanmış paket/child eşlemesini ayrı bir destekli
 işlemle kaydetme geliştirmesi gerekir. `work.json` dosyasını elle değiştirmeyin.

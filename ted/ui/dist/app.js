@@ -3545,7 +3545,7 @@ function analysisPanel(key, work, reload, bindingPending = false) {
         window.setTimeout(() => void poll(), 4500);
     }
     if (bindingPending)
-        section.append(h("p", { class: "muted small", textContent: "Paket bağları eksik, belirsiz veya değişti. İş planı ve paketler bölümünde her paket için servis, benzersiz alt görev ve alt görev anahtarını içeren branch tamamlanıp onaylanmadan development açılamaz." }));
+        section.append(h("p", { class: "muted small", textContent: "Paket bağları eksik, belirsiz veya değişti. İş planı ve paketler bölümünde her development paketi için servis, benzersiz alt görev ve alt görev anahtarını içeren branch tamamlanıp onaylanmadan development açılamaz." }));
     if (development) {
         section.append(h("h4", { textContent: development.agent + " development oturumu" }));
         if (ready)
@@ -3636,7 +3636,7 @@ async function drawWork(key, box, analysisBox, summary, discardAnalysisDraft = f
         const advanced = h("details", { class: "adv", open: work.sessions.length > 0 || events.length > 0 || work.packages.length > 0 || Boolean(plan) }, h("summary", { textContent: "Oturumlar, plan ve zaman çizelgesi" }), sessions, h("h3", { textContent: "İş planı ve paketler" }), h("p", { class: "small" }, filesLink(`work/${key}`)), ...(bindingPending && bindingDigest ? [(() => {
                 const review = h("button", { type: "button", textContent: "Paket bağlarını onayla", disabled: !work.analysis || !analysisReady(work.analysis) });
                 review.addEventListener("click", async () => {
-                    const list = work.packages.map(p => `${p.id} · ${p.subtask || "?"} · ${p.repo || "?"} · ${p.branch || "?"}`).join("\n");
+                    const list = work.packages.map(p => `${p.id} · ${!p.repo && !p.branch && !p.subtask ? "Yalnız planlama (çalıştırılmaz)" : `${p.subtask || "?"} · ${p.repo || "?"} · ${p.branch || "?"}`}`).join("\n");
                     if (!confirm("Bu güncel paket bağlarını inceledim ve onaylıyorum:\n" + list))
                         return;
                     review.disabled = true;
@@ -3659,6 +3659,7 @@ async function drawWork(key, box, analysisBox, summary, discardAnalysisDraft = f
                     });
                     const branch = h("input", { type: "text", value: p.branch, ariaLabel: `Paket ${p.id} branch`, placeholder: "Alt görev anahtarını içeren branch" });
                     const unique = work.packages.filter(q => q.repo.toLowerCase() === p.repo.toLowerCase()).length === 1 && work.packages.filter(q => q.subtask?.toLowerCase() === p.subtask?.toLowerCase()).length === 1;
+                    const planningOnly = !p.repo && !p.branch && !p.subtask;
                     const canBind = !!bindingDigest && !!p.repo && !!p.subtask && unique && p.subtask !== key;
                     const bind = h("button", { type: "button", textContent: "Branch bağla", disabled: true });
                     branch.disabled = !canBind;
@@ -3677,7 +3678,7 @@ async function drawWork(key, box, analysisBox, summary, discardAnalysisDraft = f
                             bind.disabled = false;
                         }
                     });
-                    return h("tr", {}, h("td", { class: "key", textContent: p.id }), h("td", {}, h("b", { textContent: p.title }), h("p", { class: "muted small", textContent: [p.repo, p.subtask, p.branch].filter(Boolean).join(" · ") }), h("details", {}, h("summary", { textContent: "Branch bağı" }), h("div", { class: "bar" }, branch, bind), !canBind ? h("p", { class: "muted small", textContent: "Bağ için güncel kayıt, benzersiz servis ve kayıtlı alt görev gerekir." }) : null)), h("td", {}, sel), h("td", {}, p.pr_url ? h("a", { href: p.pr_url, target: "_blank", rel: "noreferrer", textContent: "PR" }) : null));
+                    return h("tr", {}, h("td", { class: "key", textContent: p.id }), h("td", {}, h("b", { textContent: p.title }), h("p", { class: "muted small", textContent: [p.repo, p.subtask, p.branch].filter(Boolean).join(" · ") }), h("details", {}, h("summary", { textContent: "Branch bağı" }), h("div", { class: "bar" }, branch, bind), !canBind ? h("p", { class: "muted small", textContent: planningOnly ? "Yalnız planlama · alt görev, branch veya development oturumu açılmaz." : "Bağ için güncel kayıt, benzersiz servis ve kayıtlı alt görev gerekir." }) : null)), h("td", {}, sel), h("td", {}, p.pr_url ? h("a", { href: p.pr_url, target: "_blank", rel: "noreferrer", textContent: "PR" }) : null));
                 })),
             ]
             : []), h("section", { class: "work-timeline", ariaLabel: "Zaman çizelgesi" }, h("h4", { textContent: "Zaman çizelgesi" }), h("div", { class: "bar work-timeline-note" }, note, addNote), events.length
