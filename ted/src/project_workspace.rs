@@ -460,7 +460,7 @@ async fn read_bound(mut reader: impl AsyncRead + Unpin, limit: usize) -> Result<
 /// Fixed Git subcommands only, literal paths, no Git environment overrides
 /// inherited from agent shells, no optional index writes, no textconv/ext-diff.
 async fn git(path: &Path, args: &[&str], limit: usize) -> Result<Vec<u8>> {
-    let mut cmd = crate::background_process::async_command("git");
+    let mut cmd = crate::background_process::async_tool_command("git");
     for (key, _) in std::env::vars_os() {
         if key
             .to_string_lossy()

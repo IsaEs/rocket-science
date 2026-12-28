@@ -66,7 +66,7 @@ pub struct StoryReport {
 }
 
 async fn git(root: &Path, args: &[&str]) -> Result<String> {
-    let run = crate::background_process::async_command("git")
+    let run = crate::background_process::async_tool_command("git")
         .arg("-C")
         .arg(root)
         .args(args)

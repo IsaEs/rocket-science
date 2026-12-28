@@ -109,7 +109,7 @@ pub(crate) fn origin_hints(repos: &std::collections::BTreeMap<String, AgentRepo>
                 "ayarda doğrulanmış (agent.repos.origin_url)",
             ))
         } else if let Some(path) = repo.path.as_deref() {
-            let mut git = crate::background_process::command("git");
+            let mut git = crate::background_process::tool_command("git");
             git.arg("-C")
                 .arg(path)
                 .args(["remote", "get-url", "origin"]);

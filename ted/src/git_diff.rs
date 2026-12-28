@@ -170,7 +170,7 @@ pub(crate) fn validate_object_id(id: &str) -> Result<()> {
 }
 
 pub(crate) async fn git(repo: &Path, args: &[&str], output_limit: usize) -> Result<String> {
-    let mut command = crate::background_process::async_command("git");
+    let mut command = crate::background_process::async_tool_command("git");
     command
         .arg("--no-pager")
         .args(args)
