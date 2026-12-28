@@ -771,8 +771,12 @@ function initShellPrefs() {
 }
 // Sidebar width (drag the right edge, arrows when focused, double click resets).
 const SHELL_SIDEBAR_MIN = 150, SHELL_SIDEBAR_MAX = 360, SHELL_SIDEBAR_DEFAULT = 188;
+// The width we asked for. The laid-out width lags it while the 140ms grid transition runs,
+// so drag-end and arrow keys must start from this target, never from a mid-animation measurement.
+let shellSidebarTarget = null;
 function setShellSidebarWidth(width, persist) {
     const clamped = Math.round(Math.max(SHELL_SIDEBAR_MIN, Math.min(SHELL_SIDEBAR_MAX, width)));
+    shellSidebarTarget = clamped;
     document.body.style.setProperty("--sb-w", clamped + "px");
     if (persist)
         shellStore("ted.sidebar.width", String(clamped));
@@ -784,7 +788,7 @@ function initShellSidebarResize() {
     const saved = Number(shellStored("ted.sidebar.width"));
     if (saved >= SHELL_SIDEBAR_MIN && saved <= SHELL_SIDEBAR_MAX)
         setShellSidebarWidth(saved, false);
-    const current = () => Math.round(document.getElementById("sidebar").getBoundingClientRect().width);
+    const current = () => shellSidebarTarget ?? Math.round(document.getElementById("sidebar").getBoundingClientRect().width);
     let drag = null;
     handle.addEventListener("pointerdown", e => {
         if (e.button !== 0)
@@ -7806,9 +7810,12 @@ async function renderConfig() {
         showError(target, error);
         return;
     }
-    let saved = file.text;
+    let saved = "";
     const editor = h("textarea", { spellcheck: false });
     editor.value = file.text;
+    // A textarea normalizes CRLF to LF; compare against what it actually holds, or a hand-written Windows file looks edited on open.
+    saved = editor.value;
+    const crlf = file.text.includes("\r\n");
     editor.rows = 32;
     editor.style.fontFamily = "ui-monospace, monospace";
     editor.style.whiteSpace = "pre";
@@ -8284,9 +8291,9 @@ async function renderConfig() {
         editor.readOnly = true;
         try {
             await flushDeploySource();
-            const text = editor.value;
+            const text = crlf ? editor.value.replace(/\r?\n/g, "\r\n") : editor.value;
             const r = await api("/config", { method: "PUT", body: JSON.stringify({ text, restart }) });
-            saved = text;
+            saved = editor.value;
             fillSections(r.sections);
             if (r.requires_reopen) {
                 say("Kaydedildi. Port veya state_dir değişti; açık ajanları korumak için TED'i kendin kapatıp yeniden aç. Eski kayıtlar taşınmadı.", "warn small");
