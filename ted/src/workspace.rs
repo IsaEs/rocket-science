@@ -156,6 +156,25 @@ pub fn resume_spec(state_dir: &Path, key: &str, id: &str) -> Result<Resume> {
             "Bu oturum Claude'a devredildi; yeni sahibin oturumu kullanılmalı veya aktarım geri alınmalı"
         );
     }
+    // A handoff target whose first start is in progress, or whose process is verifiably alive,
+    // is never handed out for another launch (`--resume` of the same UUID would be a second
+    // writer). A crashed `starting` is cleared only by the person (`clear-start`).
+    if let Some(h) = &s.handoff {
+        match h.state() {
+            crate::work::LaunchState::Starting => bail!(
+                "Bu aktarım hedefi başlatılıyor; tamamlanmasını bekleyin veya başlatma kaydını kanıtla temizleyin"
+            ),
+            crate::work::LaunchState::Live
+                if matches!(
+                    crate::agent_inventory::session_liveness(state_dir, key, s).state,
+                    crate::agent_live::LiveState::Live
+                ) =>
+            {
+                bail!("Bu aktarım hedefi şu anda çalışıyor; ikinci süreç açılmadı")
+            }
+            _ => {}
+        }
+    }
     if !valid_claude_id(&s.external_id) {
         bail!("Bu kayıt tam yerel sağlayıcı UUID'si içermiyor; özgün kayıt korunuyor.");
     }
@@ -253,19 +272,18 @@ fn resume(state_dir: &Path, key: &str, id: &str, confirmed: bool) -> Result<Valu
     }
     // Re-validate at the launch boundary and take the first-launch claim atomically; the
     // claim is released again if the process never starts.
-    let outcome = Store::new(state_dir).handoff_claim_launch(key, id)?;
-    if outcome == crate::work::LaunchClaim::AlreadyLaunched && spec.new_session {
-        bail!(
-            "Bu aktarım hedefi başka bir başlatma tarafından zaten alındı; ikinci süreç açılmadı"
-        );
-    }
-    let claimed = outcome == crate::work::LaunchClaim::Claimed;
-    let release = |claimed: bool| {
-        if claimed
-            && let Some(w) = Store::new(state_dir).load(key).ok()
-            && let Some(s) = w.sessions.iter().find(|s| s.id == id)
-        {
-            let _ = Store::new(state_dir).handoff_launch_state(key, id, &s.external_id, false);
+    let token = match Store::new(state_dir).handoff_claim_launch(key, id)? {
+        crate::work::LaunchClaim::Claimed(t) => Some(t),
+        crate::work::LaunchClaim::NotHandoff => None,
+        crate::work::LaunchClaim::AlreadyLaunched => {
+            // Whatever the spec said, a handoff target that is already claimed or live is never
+            // started a second time from here.
+            bail!("Bu aktarım hedefi zaten başlatıldı veya başlatılıyor; ikinci süreç açılmadı");
+        }
+    };
+    let release = |token: &Option<String>| {
+        if let Some(t) = token {
+            let _ = Store::new(state_dir).handoff_release_claim(key, id, &spec.session_id, t);
         }
     };
     // A resume is the only interactive command here. Never launch arbitrary recorded commands.
@@ -281,7 +299,7 @@ fn resume(state_dir: &Path, key: &str, id: &str, confirmed: bool) -> Result<Valu
             crate::claude_mcp_setup::discover_claude_cli(&home)
         }
         .ok_or_else(|| {
-            release(claimed);
+            release(&token);
             anyhow::anyhow!("İstenen CLI bulunamadı")
         })?;
         if let Err(e) = std::process::Command::new(cli.program)
@@ -291,16 +309,20 @@ fn resume(state_dir: &Path, key: &str, id: &str, confirmed: bool) -> Result<Valu
             .creation_flags(0x00000010)
             .spawn()
         {
-            release(claimed);
+            release(&token);
             return Err(anyhow::Error::new(e).context("CLI terminali açılamadı"));
         }
-        if spec.new_session {
+        if let Some(t) = &token {
+            Store::new(state_dir)
+                .handoff_complete_launch(key, id, &spec.session_id, t)
+                .context("CLI süreci açıldı, ancak oturum kaydı güncellenemedi")?;
+        } else if spec.new_session {
             mark_handoff_launched(state_dir, key, id, &spec.session_id)
                 .context("CLI süreci açıldı, ancak oturum kaydı güncellenemedi")?;
         }
         return Ok(json!({"launched":true,"resume":spec}));
     }
-    release(claimed);
+    release(&token);
     Ok(
         json!({"launched":false,"resume":spec,"message":"Komutu kayıtlı yerel dizinde terminalde çalıştırın ve gerekiyorsa gerçek sağlayıcı UUID’yi bağlayın; TED burada süreç başlatmadı."}),
     )
@@ -1173,7 +1195,7 @@ mod tests {
         assert_eq!(
             results
                 .iter()
-                .filter(|r| **r == LaunchClaim::Claimed)
+                .filter(|r| matches!(r, LaunchClaim::Claimed(_)))
                 .count(),
             1
         );
@@ -1182,9 +1204,49 @@ mod tests {
             store.handoff_claim_launch(key, &source_id).unwrap(),
             LaunchClaim::NotHandoff
         );
-        store
-            .handoff_launch_state(key, &target_id, &uuid, false)
+        // While `starting`: no resume spec, no attach, no retry, wrong token cannot release.
+        assert!(resume_spec(tmp.path(), key, &target_id).is_err());
+        assert!(
+            store
+                .handoff_launch_state(key, &target_id, &uuid, false)
+                .is_err()
+        );
+        assert!(
+            store
+                .attach_claude(key, &uuid, &work_cwd, None, None, None)
+                .is_err()
+        );
+        let held = results
+            .iter()
+            .find_map(|r| match r {
+                LaunchClaim::Claimed(t) => Some(t.clone()),
+                _ => None,
+            })
             .unwrap();
+        assert!(
+            store
+                .handoff_release_claim(key, &target_id, &uuid, "not-the-token")
+                .is_err()
+        );
+        // A crashed start (unknown process) is only cleared by the person, with the evidence.
+        let plan = store.handoff_clear_start(key, &target_id, false).unwrap();
+        assert_eq!(plan["cleared"], false);
+        assert_eq!(plan["evidence"]["state"], "starting");
+        // The holder can release a start that failed before any process existed.
+        store
+            .handoff_release_claim(key, &target_id, &uuid, &held)
+            .unwrap();
+        assert!(
+            resume_spec(tmp.path(), key, &target_id)
+                .unwrap()
+                .new_session
+        );
+        // Claim, then the person clears it instead (crash in `starting`).
+        let LaunchClaim::Claimed(_) = store.handoff_claim_launch(key, &target_id).unwrap() else {
+            panic!("claim expected");
+        };
+        let out = store.handoff_clear_start(key, &target_id, true).unwrap();
+        assert_eq!(out["cleared"], true);
         // The superseded Copilot owner can no longer write a checkpoint.
         assert!(
             store
@@ -1208,9 +1270,13 @@ mod tests {
         assert!(!spec.new_session);
         assert_eq!(spec.args, vec!["--resume", &uuid]);
         // First launch failure recovery: same allocated UUID, no source mutation.
-        store
-            .handoff_launch_state(key, &target_id, &uuid, false)
-            .unwrap();
+        // Retrying a start that already went live needs the person's explicit clear.
+        assert!(
+            store
+                .handoff_launch_state(key, &target_id, &uuid, false)
+                .is_err()
+        );
+        store.handoff_clear_start(key, &target_id, true).unwrap();
         assert!(
             resume_spec(tmp.path(), key, &target_id)
                 .unwrap()

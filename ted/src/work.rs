@@ -43,6 +43,39 @@ pub struct Package {
     pub subtask: String,
 }
 
+/// Where a handoff target is in its first launch. `launched` mirrors "not pending".
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchState {
+    Pending,
+    Starting,
+    Live,
+    Ended,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+impl CopilotHandoff {
+    pub fn state(&self) -> LaunchState {
+        self.launch_state.unwrap_or(if self.launched {
+            LaunchState::Live
+        } else {
+            LaunchState::Pending
+        })
+    }
+
+    fn set_state(&mut self, state: LaunchState, token: String) {
+        self.launch_state = Some(state);
+        self.launched = state != LaunchState::Pending;
+        if state != LaunchState::Starting {
+            self.claim_is_resume = false;
+        }
+        self.claim_token = token;
+    }
+}
+
 /// Local, explicitly reviewed bridge between two provider-specific conversations.
 /// No provider transcript is copied or fetched by TED; context is pasted by the user.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -54,6 +87,17 @@ pub struct CopilotHandoff {
     /// Only means the first process was started, not that Claude saved a conversation.
     #[serde(default)]
     pub launched: bool,
+    /// Durable launch state machine: pending -> starting (fenced claim token) -> live -> ended.
+    /// Absent on older records: `launched` then reads conservatively as `live`, else `pending`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_state: Option<LaunchState>,
+    /// Token of the holder of the `starting` claim; only that holder may release or complete it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub claim_token: String,
+    /// The `starting` claim is a resume of a target that already ran: a failed start goes back
+    /// to `live` (the UUID exists), not to `pending`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub claim_is_resume: bool,
     /// Exact snapshot (`handoff_snapshot`) the human approved; empty on older records.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub approved_snapshot: String,
@@ -239,6 +283,13 @@ fn check_url(url: &str) -> Result<()> {
     }
 }
 
+pub fn rollback_digest(current: &[u8], backup: &[u8]) -> String {
+    let mut both = current.to_vec();
+    both.push(0);
+    both.extend_from_slice(backup);
+    digest_of(&both)
+}
+
 pub fn digest_of(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     Sha256::digest(bytes)
@@ -280,11 +331,11 @@ pub struct Store {
     pub(crate) session_root: Option<PathBuf>,
 }
 
-/// Outcome of asking for the first-launch claim of a handoff target. Only `Claimed` and
-/// `NotHandoff` may start a process; `AlreadyLaunched` means another caller holds the claim.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Outcome of asking for the first-launch claim of a handoff target. Only `Claimed` (with its
+/// fencing token) and `NotHandoff` may start a process.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchClaim {
-    Claimed,
+    Claimed(String),
     AlreadyLaunched,
     NotHandoff,
 }
@@ -318,10 +369,13 @@ impl Store {
         let mut keys = Vec::new();
         match std::fs::read_dir(&self.root) {
             Ok(entries) => {
-                for e in entries.flatten() {
+                for e in entries {
+                    // An unreadable entry is an error, never silently skipped: callers that
+                    // build claim inventories must not see a partial list as complete.
+                    let e = e?;
                     let key = e.file_name().to_string_lossy().into_owned();
                     if valid_issue_key(&key)
-                        && e.file_type().is_ok_and(|t| t.is_dir())
+                        && e.file_type()?.is_dir()
                         && e.path().join("work.json").is_file()
                     {
                         keys.push(key);
@@ -803,17 +857,35 @@ impl Store {
         {
             bail!("Bilinmeyen iş paketi");
         }
-        // An approved handoff target that was never launched cannot be started by attaching
-        // its UUID: the same gate as every other first launch applies (the issue lock is held).
-        if let Some(pending) = w
+        // Attaching a handoff target's UUID is a launch too: a claim in progress (`starting`)
+        // refuses it; a `pending` target passes the same gate and goes straight to `live`.
+        if let Some((pending, state)) = w
             .sessions
             .iter()
-            .find(|s| {
-                s.external_id == external_id && s.handoff.as_ref().is_some_and(|h| !h.launched)
-            })
-            .map(|s| s.id.clone())
+            .find(|s| s.external_id == external_id && s.handoff.is_some())
+            .map(|s| (s.id.clone(), s.handoff.as_ref().map(|h| h.state())))
         {
-            self.preflight_loaded(&w, key, &pending)?;
+            match state {
+                Some(LaunchState::Starting) => bail!(
+                    "Bu aktarım hedefi şu anda başlatılıyor; tamamlanmasını bekleyin veya başlatma kaydını temizleyin"
+                ),
+                Some(LaunchState::Pending) => self.preflight_loaded(&w, key, &pending)?,
+                _ => {}
+            }
+        }
+        // The same Claude UUID attached from another issue must not slip past a handoff target
+        // that owns it: scan every other issue (fail closed on unreadable records).
+        for other in self.keys()?.into_iter().filter(|k| k != key) {
+            let ow = self
+                .load(&other)
+                .with_context(|| format!("{other} kaydı okunamadı; UUID bağlama yapılamaz"))?;
+            if ow
+                .sessions
+                .iter()
+                .any(|s| s.external_id.eq_ignore_ascii_case(external_id) && s.handoff.is_some())
+            {
+                bail!("Bu UUID {other} işindeki bir aktarım hedefine ait; oradan bağlayın");
+            }
         }
         let id;
         if let Some(s) = w.sessions.iter_mut().find(|s| s.external_id == external_id) {
@@ -846,8 +918,10 @@ impl Store {
             s.ended_at = None;
             // Linking the actual Claude UUID explicitly also fixes bookkeeping
             // if the conversation was originally started outside TED.
-            if let Some(h) = &mut s.handoff {
-                h.launched = true;
+            if let Some(h) = &mut s.handoff
+                && h.state() == LaunchState::Pending
+            {
+                h.set_state(LaunchState::Live, String::new());
             }
             if let Some(h) = &mut s.analysis_session {
                 h.launched = true;
@@ -1212,6 +1286,9 @@ impl Store {
                 source_external_id: source.external_id,
                 context: context.into(),
                 launched: false,
+                launch_state: Some(LaunchState::Pending),
+                claim_token: String::new(),
+                claim_is_resume: false,
                 approved_snapshot: approval.into(),
                 approved_head: current.worktree_head.clone().unwrap_or_default(),
                 approved_dirty: current.dirty_fingerprint.clone().unwrap_or_default(),
@@ -1240,7 +1317,9 @@ impl Store {
     pub fn handoff_rollback_plan(&self, key: &str) -> Result<serde_json::Value> {
         let dir = self.dir(key)?;
         let backup = dir.join("work.pre-handoff.json");
-        let current = self.load(key)?;
+        let current_bytes = std::fs::read(dir.join("work.json"))?;
+        let current: Work =
+            serde_json::from_slice(&current_bytes).context("work.json okunamadı")?;
         let Ok(bytes) = std::fs::read(&backup) else {
             return Ok(serde_json::json!({
                 "available": false,
@@ -1259,7 +1338,8 @@ impl Store {
         Ok(serde_json::json!({
             "available": true,
             "owner_generation": current.owner_generation,
-            "digest": digest_of(&std::fs::read(dir.join("work.json"))?),
+            // One digest over the exact bytes of both files the restore would swap.
+            "digest": rollback_digest(&current_bytes, &bytes),
             "restore_generation": old.owner_generation,
             "sessions_removed_by_restore": dropped,
             "sessions_in_backup": kept,
@@ -1290,9 +1370,6 @@ impl Store {
         // Compare-and-swap on the exact record that was inspected: a generation number alone
         // can repeat (rollback, then a new handoff) and must not authorize a different state.
         let current_bytes = std::fs::read(dir.join("work.json"))?;
-        if digest_of(&current_bytes) != expected_digest {
-            bail!("Kayıt planı okuduktan sonra değişti; geri dönüş planını yeniden okuyun");
-        }
         // A handoff target that may still be running (or whose state cannot be verified) keeps
         // writing into the worktree: restoring would orphan a live writer, so it is refused.
         for s in current.sessions.iter().filter(|s| s.handoff.is_some()) {
@@ -1300,8 +1377,13 @@ impl Store {
             // `Recorded` only means "no live evidence". A target that was started needs positive
             // proof it is gone (the OS reports its exact pid absent) or an explicit end by the
             // person (`end_session`); a target that was never started has nothing to stop.
-            let started = s.handoff.as_ref().is_some_and(|h| h.launched);
-            let gone = live.exit_verified || s.ended_at.is_some();
+            // Pending/ended-before-start targets never had a process; any other state needs the
+            // OS-verified exit (or the person's explicit `clear-start` first).
+            let started = s
+                .handoff
+                .as_ref()
+                .is_some_and(|h| matches!(h.state(), LaunchState::Starting | LaunchState::Live));
+            let gone = live.exit_verified;
             if !matches!(live.state, crate::agent_live::LiveState::Recorded) || (started && !gone) {
                 bail!(
                     "Hedef oturum {} canlı veya kapandığı doğrulanamıyor ({}); önce onu sonlandırın",
@@ -1312,6 +1394,11 @@ impl Store {
         }
         let bytes =
             std::fs::read(dir.join("work.pre-handoff.json")).context("Geri dönüş kaydı yok")?;
+        if rollback_digest(&current_bytes, &bytes) != expected_digest {
+            bail!(
+                "Kayıt veya geri dönüş yedeği planı okuduktan sonra değişti; geri dönüş planını yeniden okuyun"
+            );
+        }
         let old: Work = serde_json::from_slice(&bytes).context("Geri dönüş kaydı okunamadı")?;
         if old.key != key || old.owner_generation != 0 {
             bail!("Geri dönüş kaydı bu iş için geçerli bir ilk durum değil");
@@ -1375,16 +1462,25 @@ impl Store {
     /// An approved handoff target on `top` that was never launched and never ended. Bounded scan
     /// over the issue records; `current` is the (locked) record of the issue being written.
     fn pending_handoff_on(&self, top: &Path, current: &Work) -> Result<Option<(String, String)>> {
+        // A target occupies the checkout while pending, starting or live, until the OS verifies
+        // its exit; `ended_at` is a statement by the agent, not proof.
         let pending = |w: &Work| {
             w.sessions
                 .iter()
                 .find(|s| {
-                    s.ended_at.is_none()
-                        && s.handoff.as_ref().is_some_and(|h| !h.launched)
-                        && s.cwd
-                            .as_deref()
-                            .and_then(crate::handoff_snapshot::canonical_toplevel)
-                            .is_some_and(|t| t == top)
+                    s.handoff.as_ref().is_some_and(|h| match h.state() {
+                        LaunchState::Ended => false,
+                        LaunchState::Pending | LaunchState::Starting => true,
+                        LaunchState::Live => {
+                            !crate::agent_inventory::session_liveness(&self.state_dir(), &w.key, s)
+                                .exit_verified
+                        }
+                    }) && s
+                        .cwd
+                        .as_deref()
+                        .and_then(crate::handoff_snapshot::canonical_toplevel)
+                        // A target whose checkout cannot be resolved is assumed to hold it.
+                        .is_none_or(|t| t == top)
                 })
                 .map(|s| (w.key.clone(), s.id.clone()))
         };
@@ -1428,7 +1524,11 @@ impl Store {
     }
 
     fn fenced_generation(&self, key: &str, generation: u64) -> Result<u64> {
-        Ok((self.handoff_epoch(key)? << 32) | (generation & 0xffff_ffff))
+        let epoch = self.handoff_epoch(key)?;
+        if epoch > u64::from(u32::MAX) || generation > u64::from(u32::MAX) {
+            bail!("Sahiplik dönemi veya generation sınırı aşıldı; elle inceleyin");
+        }
+        Ok((epoch << 32) | generation)
     }
 
     fn preserve_pre_handoff(&self, key: &str) -> Result<()> {
@@ -1481,17 +1581,27 @@ impl Store {
         else {
             return Ok(LaunchClaim::NotHandoff);
         };
-        if h.launched {
-            return Ok(LaunchClaim::AlreadyLaunched);
+        match h.state() {
+            LaunchState::Pending => {}
+            // A resume of a started target: only once the OS verified the earlier process is gone
+            // (`ended_at` is the agent's own statement, not proof). Same fenced claim.
+            LaunchState::Live
+                if w.sessions.iter().find(|s| s.id == id).is_some_and(|s| {
+                    crate::agent_inventory::session_liveness(&self.state_dir(), key, s)
+                        .exit_verified
+                }) => {}
+            _ => return Ok(LaunchClaim::AlreadyLaunched),
         }
         self.preflight_loaded(&w, key, id)?;
+        let token = crate::agent_run::new_uuid();
         if let Some(h) = w
             .sessions
             .iter_mut()
             .find(|s| s.id == id)
             .and_then(|s| s.handoff.as_mut())
         {
-            h.launched = true;
+            h.claim_is_resume = h.state() == LaunchState::Live;
+            h.set_state(LaunchState::Starting, token.clone());
         }
         self.save(&w)?;
         self.log(
@@ -1499,7 +1609,153 @@ impl Store {
             "session",
             &format!("Claude {id} aktarım açılışı talep edildi"),
         );
-        Ok(LaunchClaim::Claimed)
+        Ok(LaunchClaim::Claimed(token))
+    }
+
+    /// The single compare-and-set for every launch transition (claim, complete, release,
+    /// attach, retry): under the issue lock the record must be in one of `from` and, when
+    /// `token` is given, hold exactly that fencing token. Returns the previous state.
+    fn handoff_cas(
+        &self,
+        key: &str,
+        id: &str,
+        uuid: Option<&str>,
+        from: &[LaunchState],
+        to: LaunchState,
+        token: Option<&str>,
+    ) -> Result<LaunchState> {
+        let _lock = self.lock(key)?;
+        let mut w = self.load(key)?;
+        let s = w
+            .sessions
+            .iter_mut()
+            .find(|s| {
+                s.id == id
+                    && uuid.is_none_or(|u| s.external_id == u)
+                    && s.agent.eq_ignore_ascii_case("Claude")
+            })
+            .context("Claude aktarım kaydı bulunamadı")?;
+        let h = s
+            .handoff
+            .as_mut()
+            .context("Bu oturum Copilot aktarımı değil")?;
+        let previous = h.state();
+        if !from.contains(&previous) {
+            bail!(
+                "Aktarım hedefi şu durumda: {previous:?}; bu geçiş yapılamaz (başka bir başlatma sürüyor veya süreç var olabilir)"
+            );
+        }
+        if let Some(t) = token
+            && (h.claim_token.is_empty() || h.claim_token != t)
+        {
+            bail!("Başlatma talebi bu çağırana ait değil (fencing token uyuşmuyor)");
+        }
+        if previous == to {
+            return Ok(previous);
+        }
+        h.set_state(to, String::new());
+        s.last_seen_at = Some(now());
+        self.save(&w)?;
+        self.log(
+            key,
+            "session",
+            &format!("Claude {id} aktarım durumu {previous:?} -> {to:?}"),
+        );
+        Ok(previous)
+    }
+
+    /// The holder of the claim confirms the process exists.
+    pub fn handoff_complete_launch(
+        &self,
+        key: &str,
+        id: &str,
+        uuid: &str,
+        token: &str,
+    ) -> Result<()> {
+        self.handoff_cas(
+            key,
+            id,
+            Some(uuid),
+            &[LaunchState::Starting],
+            LaunchState::Live,
+            Some(token),
+        )
+        .map(|_| ())
+    }
+
+    /// The holder of the claim reports that the start failed before any process existed.
+    pub fn handoff_release_claim(
+        &self,
+        key: &str,
+        id: &str,
+        uuid: &str,
+        token: &str,
+    ) -> Result<()> {
+        let resume = self
+            .load(key)?
+            .sessions
+            .iter()
+            .find(|s| s.id == id)
+            .and_then(|s| s.handoff.as_ref())
+            .is_some_and(|h| h.claim_is_resume);
+        self.handoff_cas(
+            key,
+            id,
+            Some(uuid),
+            &[LaunchState::Starting],
+            if resume {
+                LaunchState::Live
+            } else {
+                LaunchState::Pending
+            },
+            Some(token),
+        )
+        .map(|_| ())
+    }
+
+    /// What the person sees before clearing a stuck start, and (with `confirmed`) the clear.
+    /// Refused while the OS still shows the process; a `starting` record whose process state
+    /// is unknown is only ever cleared here, by the person, never automatically.
+    pub fn handoff_clear_start(
+        &self,
+        key: &str,
+        id: &str,
+        confirmed: bool,
+    ) -> Result<serde_json::Value> {
+        let w = self.load(key)?;
+        let s = w
+            .sessions
+            .iter()
+            .find(|s| s.id == id && s.handoff.is_some())
+            .context("Aktarım hedefi bulunamadı")?;
+        let state = s.handoff.as_ref().map(|h| h.state()).unwrap();
+        let live = crate::agent_inventory::session_liveness(&self.state_dir(), key, s);
+        let evidence = serde_json::json!({
+            "state": state,
+            "uuid": s.external_id,
+            "liveness": live.state,
+            "reason": live.reason,
+            "exit_verified": live.exit_verified,
+        });
+        let may_clear = match state {
+            LaunchState::Starting => !matches!(live.state, crate::agent_live::LiveState::Live),
+            LaunchState::Live => !matches!(live.state, crate::agent_live::LiveState::Live),
+            _ => false,
+        };
+        if !confirmed || !may_clear {
+            return Ok(
+                serde_json::json!({"cleared": false, "may_clear": may_clear, "evidence": evidence}),
+            );
+        }
+        self.handoff_cas(
+            key,
+            id,
+            None,
+            &[LaunchState::Starting, LaunchState::Live],
+            LaunchState::Pending,
+            None,
+        )?;
+        Ok(serde_json::json!({"cleared": true, "evidence": evidence}))
     }
 
     fn preflight_loaded(&self, w: &Work, key: &str, id: &str) -> Result<()> {
@@ -1550,7 +1806,9 @@ impl Store {
         }
     }
 
-    /// Mark an exact handoff UUID started or intentionally retry its first startup.
+    /// Mark an exact handoff UUID started (from `pending`, the explicit external path) or ask
+    /// for a retry of its first startup. A retry never clears a claim or a live record: that is
+    /// `handoff_release_claim` (holder) or `handoff_clear_start` (the person, with evidence).
     pub fn handoff_launch_state(
         &self,
         key: &str,
@@ -1558,36 +1816,28 @@ impl Store {
         uuid: &str,
         launched: bool,
     ) -> Result<()> {
-        let _lock = self.lock(key)?;
-        let mut w = self.load(key)?;
-        let s = w
-            .sessions
-            .iter_mut()
-            .find(|s| s.id == id && s.external_id == uuid && s.agent.eq_ignore_ascii_case("Claude"))
-            .context("Claude aktarım kaydı bulunamadı")?;
-        let h = s
-            .handoff
-            .as_mut()
-            .context("Bu oturum Copilot aktarımı değil")?;
-        if h.launched == launched {
-            return Ok(());
+        if launched {
+            self.handoff_cas(
+                key,
+                id,
+                Some(uuid),
+                &[LaunchState::Pending, LaunchState::Live],
+                LaunchState::Live,
+                None,
+            )
+            .map(|_| ())
+        } else {
+            self.handoff_cas(
+                key,
+                id,
+                Some(uuid),
+                &[LaunchState::Pending],
+                LaunchState::Pending,
+                None,
+            )
+            .map(|_| ())
+            .context("Tekrar denemek için önce başlatma kaydı temizlenmeli: ted agent handoff clear-start")
         }
-        h.launched = launched;
-        s.last_seen_at = Some(now());
-        self.save(&w)?;
-        self.log(
-            key,
-            "session",
-            &format!(
-                "Claude {id} aktarım açılışı {}",
-                if launched {
-                    "başlatıldı"
-                } else {
-                    "tekrar hazırlanıyor"
-                }
-            ),
-        );
-        Ok(())
     }
 
     pub fn checkpoint(
@@ -1666,6 +1916,14 @@ impl Store {
             .with_context(|| format!("No session {id} on {key}"))?;
         if s.ended_at.is_none() {
             s.ended_at = Some(now());
+        }
+        // A handoff target that was never claimed has no process: ending it frees the checkout.
+        // Any later state keeps counting until the OS verifies the exit (`ended_at` is only the
+        // agent's statement).
+        if let Some(h) = s.handoff.as_mut()
+            && h.state() == LaunchState::Pending
+        {
+            h.set_state(LaunchState::Ended, String::new());
         }
         if let Some(n) = note
             && !n.trim().is_empty()

@@ -2132,10 +2132,16 @@ fn rollback_after_a_started_target_needs_proof_it_is_gone() {
         .handoff_launch_state("DEMO-1", &target, &uuid, true)
         .unwrap();
     assert!(rollback(&store, &state, 1, true).is_err());
-    // The person explicitly ends the session record: allowed.
+    // `ended_at` is the agent's own statement and proves nothing...
     store
         .end_session("DEMO-1", &target, Some("closed by hand"))
         .unwrap();
+    assert!(rollback(&store, &state, 1, true).is_err());
+    // ...only the person clearing the start record, with the evidence shown, does.
+    let shown = store.handoff_clear_start("DEMO-1", &target, false).unwrap();
+    assert_eq!(shown["cleared"], false);
+    assert_eq!(shown["may_clear"], true);
+    store.handoff_clear_start("DEMO-1", &target, true).unwrap();
     rollback(&store, &state, 1, true).unwrap();
     assert_eq!(store.load("DEMO-1").unwrap().owner_generation, 0);
 
@@ -2173,13 +2179,12 @@ fn rollback(
     generation: u64,
     confirmed: bool,
 ) -> anyhow::Result<()> {
-    let bytes = std::fs::read(state.join("work").join("DEMO-1").join("work.json")).unwrap();
-    store.handoff_rollback(
-        "DEMO-1",
-        generation,
-        &ted::work::digest_of(&bytes),
-        confirmed,
-    )
+    let dir = state.join("work").join("DEMO-1");
+    let digest = ted::work::rollback_digest(
+        &std::fs::read(dir.join("work.json")).unwrap(),
+        &std::fs::read(dir.join("work.pre-handoff.json")).unwrap(),
+    );
+    store.handoff_rollback("DEMO-1", generation, &digest, confirmed)
 }
 
 #[cfg(unix)]
@@ -2274,6 +2279,111 @@ fn corrupt_handoff_epoch_is_an_error_not_zero() {
     assert!(
         store
             .handoff_create("DEMO-1", "s1", "text", true, &"0".repeat(64))
+            .is_err()
+    );
+}
+
+#[test]
+fn records_without_a_launch_state_read_conservatively_and_plain_sessions_are_unchanged() {
+    use ted::work::LaunchClaim;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = tree(root, "repo");
+    git_init(&repo);
+    let state = root.join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo)],
+    );
+    let store = ted::work::Store::new(&state);
+    // A session that never had a handoff: no claim, nothing changes.
+    assert_eq!(
+        store.handoff_claim_launch("DEMO-1", "s1").unwrap(),
+        LaunchClaim::NotHandoff
+    );
+    let token = store.handoff_preview("DEMO-1", "s1", Some("text")).unwrap()["approval"]["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (_, target) = store
+        .handoff_create("DEMO-1", "s1", "text", true, &token)
+        .unwrap();
+    let path = state.join("work").join("DEMO-1").join("work.json");
+    let rewrite = |launched: bool| {
+        let mut v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for s in v["sessions"].as_array_mut().unwrap() {
+            if let Some(h) = s.get_mut("handoff").and_then(Value::as_object_mut) {
+                h.remove("launch_state");
+                h.remove("claim_token");
+                h.insert("launched".into(), Value::Bool(launched));
+            }
+        }
+        std::fs::write(&path, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+    };
+    // Old record, launched=true: read as live; a claim for another start is refused.
+    rewrite(true);
+    assert_eq!(
+        store.handoff_claim_launch("DEMO-1", &target).unwrap(),
+        LaunchClaim::AlreadyLaunched
+    );
+    // Old record, launched=false: pending; exactly one claim wins.
+    rewrite(false);
+    assert!(matches!(
+        store.handoff_claim_launch("DEMO-1", &target).unwrap(),
+        LaunchClaim::Claimed(_)
+    ));
+    assert_eq!(
+        store.handoff_claim_launch("DEMO-1", &target).unwrap(),
+        LaunchClaim::AlreadyLaunched
+    );
+}
+
+#[test]
+fn assume_unchanged_index_entries_fail_closed_and_other_issue_cannot_attach_the_target_uuid() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = tree(root, "repo");
+    git_init(&repo);
+    std::fs::write(repo.join("tracked.txt"), "one").unwrap();
+    let git = |args: &[&str]| {
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    git(&["add", "tracked.txt"]);
+    let state = root.join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo)],
+    );
+    save(&state, "DEMO-2", vec![]);
+    let store = ted::work::Store::new(&state);
+    let preview = || store.handoff_preview("DEMO-1", "s1", Some("text")).unwrap();
+    assert!(preview()["approval"]["token"].is_string());
+    git(&["update-index", "--assume-unchanged", "tracked.txt"]);
+    let p = preview();
+    assert!(p["approval"]["token"].is_null(), "{p}");
+    git(&["update-index", "--no-assume-unchanged", "tracked.txt"]);
+    git(&["update-index", "--skip-worktree", "tracked.txt"]);
+    assert!(preview()["approval"]["token"].is_null());
+    git(&["update-index", "--no-skip-worktree", "tracked.txt"]);
+    // A handoff target's UUID cannot be attached from another issue.
+    let token = preview()["approval"]["token"].as_str().unwrap().to_string();
+    let (work, _) = store
+        .handoff_create("DEMO-1", "s1", "text", true, &token)
+        .unwrap();
+    let uuid = work.sessions[1].external_id.clone();
+    assert!(
+        store
+            .attach_claude("DEMO-2", &uuid, &repo, None, None, None)
             .is_err()
     );
 }

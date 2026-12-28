@@ -135,6 +135,16 @@ fn dirty_fingerprint(top: &Path) -> Option<(String, usize)> {
     let mut hasher = Sha256::new();
     // Exact staged index entries (mode, blob id, stage, path): the same worktree bytes with a
     // different staged blob must differ. Any unmerged stage (non-zero) cannot be approved.
+    // `assume-unchanged` (`h`) and `skip-worktree` (`S`) entries hide changes from `git status`:
+    // an index with any such flag cannot be bound by this evidence and fails closed.
+    let tagged = git(cwd, &["ls-files", "-v", "-z"])?;
+    if tagged
+        .split(|b| *b == 0)
+        .filter(|e| !e.is_empty())
+        .any(|e| e.first() != Some(&b'H'))
+    {
+        return None;
+    }
     let staged = git(cwd, &["ls-files", "-s", "-z"])?;
     for entry in staged.split(|b| *b == 0).filter(|e| !e.is_empty()) {
         let meta = entry.split(|b| *b == b'\t').next()?;

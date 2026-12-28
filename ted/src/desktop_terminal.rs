@@ -1109,37 +1109,36 @@ fn start_terminal(
     });
     // First launch of an approved handoff target: validate and claim atomically so two
     // windows (or an attach) cannot both start it; released again if nothing starts.
-    let claimed = if launch
-        .as_ref()
-        .is_some_and(|(kind, ..)| *kind == SelectionKind::Jira)
-    {
+    // Every Jira-kind launch (first start or resume) of a handoff target goes through the one
+    // claim: a first start takes it, anything already claimed or live is refused.
+    let token = if selection.kind == SelectionKind::Jira {
         match ted::work::Store::new(&host.state_dir)
             .handoff_claim_launch(&selection.key, &selection.id)
             .map_err(error)?
         {
-            ted::work::LaunchClaim::Claimed => true,
-            ted::work::LaunchClaim::NotHandoff => false,
+            ted::work::LaunchClaim::Claimed(t) => Some(t),
+            ted::work::LaunchClaim::NotHandoff => None,
             ted::work::LaunchClaim::AlreadyLaunched => {
-                return Err("Bu aktarım hedefi başka bir başlatma tarafından zaten alındı.".into());
+                return Err("Bu aktarım hedefi zaten başlatıldı veya başlatılıyor.".into());
             }
         }
     } else {
-        false
+        None
     };
-    let release = |claimed: bool| {
-        if claimed {
-            let _ = ted::work::Store::new(&host.state_dir).handoff_launch_state(
+    let release = |token: &Option<String>| {
+        if let Some(t) = token {
+            let _ = ted::work::Store::new(&host.state_dir).handoff_release_claim(
                 &selection.key,
                 &selection.id,
                 &session_id,
-                false,
+                t,
             );
         }
     };
     let cli = match cli_program(&selection.program) {
         Ok(cli) => cli,
         Err(e) => {
-            release(claimed);
+            release(&token);
             return Err(error(e));
         }
     };
@@ -1152,7 +1151,7 @@ fn start_terminal(
     let mut terminal = match Terminal::spawn(selection.clone(), command, cols, rows, history) {
         Ok(t) => t,
         Err(e) => {
-            release(claimed);
+            release(&token);
             return Err(error(e));
         }
     };
@@ -1187,9 +1186,12 @@ fn start_terminal(
     inner.pending = None;
     host.persist(&inner);
     let mark = launch.map(|(kind, key, id, uuid)| match kind {
-        SelectionKind::Jira => {
-            ted::workspace::mark_handoff_launched(&host.state_dir, &key, &id, &uuid)
-        }
+        SelectionKind::Jira => match &token {
+            Some(t) => {
+                ted::work::Store::new(&host.state_dir).handoff_complete_launch(&key, &id, &uuid, t)
+            }
+            None => ted::workspace::mark_handoff_launched(&host.state_dir, &key, &id, &uuid),
+        },
         SelectionKind::Review => {
             ted::review_task::Store::new(&host.state_dir).mark_session_launched(&id, &uuid)
         }

@@ -262,6 +262,15 @@ talebini (claim) alamaz. Kapı yine de uygulanır (preflight onaydan sonraki kay
 değişimini reddeder; UUID'yi bağlayan attach aynı kapıdan geçer) ama iki harici başlatıcının
 aynı hedefi aynı anda açmasını TED engelleyemez: tek başlatma için TED'in kendi terminalini
 (talebi atomik alır) veya resume komutunu kullanın.
+Açılış durumu kalıcıdır: pending → starting (fencing token'lı tek claim) → live → ended.
+Her ilk açılış, devam (resume), attach ve yeniden deneme aynı karşılaştır-ve-yaz işleminden
+geçer; ikinci çağıran süreç açmadan reddedilir. Süreç hiç oluşmadan başarısız olan başlatmayı
+yalnız claim sahibi bırakır. Süreç var mı bilinmeyen (çökmüş) bir `starting`/`live` kaydını
+yalnız kişi temizler: `ted agent handoff clear-start --issue K --id s2` kanıtı gösterir,
+`--yes` ile temizler; OS süreci canlı gösteriyorsa reddeder. Başka işteki aktarım hedefi,
+doğrulanmış çıkışa kadar pending/starting/live olarak o deponun claim'ini tutar. Durumu
+olmayan eski kayıtlar: launched=true → live, false → pending. Index'te assume-unchanged veya
+skip-worktree girdisi varsa anlık görüntü alınamaz (fail-closed).
 Her satırda liveness.state (live/recorded/unknown) ve reason bulunur; live yalnız TED'in
 başlattığı native sürecin PID + süreç oluşturma jetonu işletim sisteminde şimdi
 doğrulandığında ve sağlayıcı/kayıt/iş/worktree/UUID eşleştiğinde olur.
