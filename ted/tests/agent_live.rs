@@ -243,6 +243,10 @@ fn cli(config: &Path, args: &[&str]) -> Result<Value, String> {
 }
 
 fn mcp(config: &Path, args: Value) -> Result<Value, String> {
+    mcp_tool(config, "ted_agent_inventory", args)
+}
+
+fn mcp_tool(config: &Path, tool: &str, args: Value) -> Result<Value, String> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_ted"))
         .arg("mcp")
         .arg("--config")
@@ -258,7 +262,7 @@ fn mcp(config: &Path, args: Value) -> Result<Value, String> {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ted_agent_inventory","arguments":args}});
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool,"arguments":args}});
     writeln!(child.stdin.take().unwrap(), "{request}").unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(
@@ -1672,4 +1676,70 @@ async fn verified_resource_snapshot_only_for_exact_registered_process() {
     assert_eq!(row["liveness"]["reason"], "process_not_found");
     assert!(row["resources"]["cpu_time_ms"].is_null());
     assert!(row["resources"]["resident_bytes"].is_null());
+}
+
+#[test]
+fn mcp_and_cli_agree_on_every_handoff_gate() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = tree(root, "repo");
+    git_init(&repo);
+    let (cfg, _) = config(root, 45997);
+    let state = root.join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo)],
+    );
+    let path = state.join("work").join("DEMO-1").join("work.json");
+    let preview = mcp_tool(
+        &cfg,
+        "ted_workspace_handoff_preview",
+        json!({"key":"DEMO-1","source_id":"s1","context":"text"}),
+    )
+    .unwrap();
+    let token = preview["approval"]["token"].as_str().unwrap().to_string();
+    let before = std::fs::read(&path).unwrap();
+    let create = |token: &str, confirmed: bool| {
+        mcp_tool(
+            &cfg,
+            "ted_workspace_handoff_create",
+            json!({"key":"DEMO-1","source_id":"s1","context":"text","confirmed":confirmed,"approval":token}),
+        )
+    };
+    assert!(create(&token, false).is_err(), "not confirmed");
+    assert!(create(&"0".repeat(64), true).is_err(), "wrong token");
+    assert!(
+        mcp_tool(
+            &cfg,
+            "ted_workspace_handoff_create",
+            json!({"key":"DEMO-1","source_id":"s1","context":"other text","confirmed":true,"approval":token}),
+        )
+        .is_err(),
+        "token bound to the exact text"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let created = create(&token, true).unwrap();
+    let id = created["id"]
+        .as_str()
+        .or_else(|| created["target_id"].as_str())
+        .or_else(|| created["work"]["sessions"][1]["id"].as_str())
+        .unwrap()
+        .to_string();
+    let via_mcp = |id: &str| {
+        mcp_tool(
+            &cfg,
+            "ted_workspace_resume_info",
+            json!({"key":"DEMO-1","id":id}),
+        )
+    };
+    let via_cli = |id: &str| handoff_cli(&cfg, "resume-info", &["--issue", "DEMO-1", "--id", id]);
+    assert_eq!(
+        via_mcp(&id).unwrap()["new_session"],
+        via_cli(&id).unwrap()["new_session"]
+    );
+    // Drift: both surfaces refuse the launch information.
+    std::fs::write(repo.join("late.txt"), "changed").unwrap();
+    assert!(via_mcp(&id).is_err());
+    assert!(via_cli(&id).is_err());
 }
