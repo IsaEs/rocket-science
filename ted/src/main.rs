@@ -3,6 +3,7 @@ mod desktop_status;
 mod desktop_terminal;
 mod manual;
 mod project_cli;
+mod workspace_cli;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -181,6 +182,19 @@ enum Command {
         key: String,
         #[command(subcommand)]
         command: project_cli::ProjectCommand,
+    },
+    /// Typed work cockpit operations, same domain as UI/MCP (no native launch).
+    Workspace {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        /// Reviewed UTF-8 JSON request (max 64 KiB), or '-' for stdin.
+        #[arg(long)]
+        request: PathBuf,
+        /// Explicitly approve the exact local mutation; independent domain confirmations still apply.
+        #[arg(long)]
+        yes: bool,
     },
     /// Per-story plan, work packages and agent session log.
     Work {
@@ -380,6 +394,13 @@ enum Command {
         #[command(subcommand)]
         command: TriageCommand,
     },
+    /// Read configured Trace/Analyzer choices and saved analyzer evidence (JSON, no scan).
+    LogInspect {
+        #[arg(long)]
+        config: PathBuf,
+        #[command(subcommand)]
+        command: LogInspectCommand,
+    },
     /// Scan Graylog over several days and group errors by exception (see `[analyzer]`); prints JSON.
     Analyze {
         #[arg(long)]
@@ -399,6 +420,12 @@ enum Command {
         /// Span in days (default from config).
         #[arg(long)]
         days: Option<u32>,
+        /// Absolute span start (RFC3339); requires --to, overrides the relative span.
+        #[arg(long, requires = "to", conflicts_with = "days")]
+        from: Option<String>,
+        /// Absolute span end (RFC3339); requires --from.
+        #[arg(long, requires = "from", conflicts_with = "days")]
+        to: Option<String>,
         /// Keep only the N most frequent groups.
         #[arg(long)]
         top: Option<usize>,
@@ -413,6 +440,18 @@ enum Command {
         #[arg(required = true, last = true)]
         args: Vec<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum LogInspectCommand {
+    /// Configured trace fields, environments and defaults.
+    TraceConfig,
+    /// Effective analyzer queries (including UI-saved ones) and environments.
+    AnalyzerConfig,
+    /// List saved report summaries.
+    Reports,
+    /// Read one exact saved report ID; nothing is rerun or modified.
+    Report { id: String },
 }
 
 #[derive(Subcommand)]
@@ -2432,6 +2471,16 @@ async fn run(command: Command) -> Result<()> {
                 print!("{}", launcher.read_log(&run, 0)?.0);
             }
         }
+        Command::Workspace {
+            config,
+            cwd,
+            request,
+            yes,
+        } => {
+            let req = workspace_cli::request(&request, yes)?;
+            let (settings, state_dir) = load_config(&config)?;
+            emit(&ted::workspace::execute(req, &settings, &cwd, &state_dir).await?)?;
+        }
         Command::Work {
             config,
             cwd,
@@ -2833,6 +2882,27 @@ async fn run(command: Command) -> Result<()> {
             .await?;
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
+        Command::LogInspect { config, command } => {
+            let (settings, state_dir) = load_config(&config)?;
+            let (name, args) = match command {
+                LogInspectCommand::TraceConfig => ("ted_trace_config", serde_json::json!({})),
+                LogInspectCommand::AnalyzerConfig => ("ted_analyzer_config", serde_json::json!({})),
+                LogInspectCommand::Reports => ("ted_analyzer_reports", serde_json::json!({})),
+                LogInspectCommand::Report { id } => {
+                    ("ted_analyzer_report", serde_json::json!({"id":id}))
+                }
+            };
+            emit(
+                &ted::mcp_log_inspection::call(
+                    name,
+                    args,
+                    &settings,
+                    std::path::Path::new("."),
+                    &state_dir,
+                )
+                .await?,
+            )?;
+        }
         Command::Analyze {
             config,
             cwd,
@@ -2840,6 +2910,8 @@ async fn run(command: Command) -> Result<()> {
             env,
             streams,
             days,
+            from,
+            to,
             top,
             out,
         } => {
@@ -2859,7 +2931,8 @@ async fn run(command: Command) -> Result<()> {
                 environment: env,
                 streams,
                 days,
-                ..Default::default()
+                from,
+                to,
             };
             let cancel = std::sync::atomic::AtomicBool::new(false);
             let progress = |p: ted::analyzer::Progress| {

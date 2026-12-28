@@ -87,6 +87,28 @@ ayarlanır. Log 1–2000 satır / 64 KiB ile
 sınırlı ve bilinen gizli bilgi kalıpları maskelenerek döner. Maskelenmemiş
 başka hassas veriler barındırabilir. `truncated=true` TED'in ilave kestiğini gösterir.
 [İşlem sözleşmesi](docs/contracts/deploy-jenkins-read.json).
+Trace ve Analyzer okuma işlemleri UI, CLI ve MCP'de aynı domain kodunu kullanır.
+`ted_trace_config`, `ted_trace_search`, `ted_analyzer_config`,
+`ted_analyzer_run`, `ted_analyzer_reports`, `ted_analyzer_report` araçları
+salt okunurdur. Analyzer çalışması MCP/CLI'da eşzamanlıdır, UI arka plan işini
+başlatmaz veya rapor kaydetmez; sonuçta kısmi veri ve uyarılara bakın.
+CLI örnekleri:
+
+```text
+ted log-inspect --config ted.toml trace-config
+ted log-inspect --config ted.toml analyzer-config
+ted log-inspect --config ted.toml reports
+ted log-inspect --config ted.toml report REPORT_ID
+ted analyze --config ted.toml --query QUERY_ID --from 2026-01-01T00:00:00Z --to 2026-01-02T00:00:00Z
+ted workspace --config ted.toml --cwd . --request request.json
+```
+
+Workspace isteği örneği: `{"action":"work_get","key":"PROJ-123"}`. Yerel
+değişikliklerde `--yes` ve domain'in istediği ayrı `confirmed` zorunludur.
+Bu komut yeni terminal açmaz, analiz onayını atlamaz, genel HTTP istemcisi
+değildir. Tam işlem envanteri, eksik adaptörler, yerel/masaüstü sınırları:
+[CLI/MCP/HTTP parity matrix](docs/OPERATION-PARITY.md).
+
 Radar'ın diğer MCP araçları korunur; kalan eski TED ekranlarının MCP adaptasyonu
 aşamalı genişletilir.
 
