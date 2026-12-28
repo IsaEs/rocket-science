@@ -331,6 +331,7 @@ enum Proof<'a> {
 /// exact draft, revision, who may continue (provider, mode, original session
 /// UUID/cwd/repo/branch, any existing development record) and the accepted
 /// open-question reason.
+#[allow(clippy::too_many_arguments)]
 fn approval_binding(
     key: &str,
     state: &AnalysisState,
