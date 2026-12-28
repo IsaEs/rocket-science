@@ -1,6 +1,7 @@
 /// <reference path="config-guide.ts" />
 /// <reference path="split-layout.ts" />
 /// <reference path="workspace-shell.ts" />
+/// <reference path="shell-prefs.ts" />
 /// <reference path="trace-panel.ts" />
 /// <reference path="output-panel.ts" />
 /// <reference path="project-explorer.ts" />
@@ -110,12 +111,19 @@ async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
   headers.set("X-Ted-Token", token);
   if (init.body) headers.set("Content-Type", "application/json");
-  const response = await fetch(`/api${path}`, { ...init, headers });
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new ApiError(String(body.error ?? response.statusText), response.status);
+  // Background polling stays out of the progress line.
+  const tracked = !/^\/(status|activity)(\?|\/|$)/.test(path);
+  if (tracked) shellBusy(1);
+  try {
+    const response = await fetch(`/api${path}`, { ...init, headers });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new ApiError(String(body.error ?? response.statusText), response.status);
+    }
+    return body as T;
+  } finally {
+    if (tracked) shellBusy(-1);
   }
-  return body as T;
 }
 
 type Child_ = Node | string | null | undefined | false;
@@ -4318,6 +4326,12 @@ function setConnection(ok: boolean): void {
 function showPendingApprovals(pending: number): void {
   sbApprovals.hidden = !pending;
   sbApprovals.textContent = `${pending} onay bekliyor`;
+  // Activity-bar style badge on the sidebar entry (hidden from the accessible name).
+  const tab = document.querySelector<HTMLElement>('#sidebar [data-view="approvals"]');
+  if (tab) {
+    tab.querySelector(".tab-badge")?.remove();
+    if (pending > 0) tab.append(h("span", { class: "tab-badge", ariaHidden: "true", textContent: pending > 99 ? "99+" : String(pending) }));
+  }
 }
 // Names of running operations only (no history). One request at a time, bounded by a timeout,
 // and none while the Output tab shows the same data or the window is hidden.
@@ -4574,7 +4588,11 @@ function renderIssueTabs(): void {
       if (selected) { if(activeScreen==="project"){projectIssueKey=issueTabs.current();show("project",true);}else{requestedIssue=issueTabs.current();show("issues", true);} }
       else renderIssueTabs();
     });
-    return h("div",{class:"issue-tab"+(selected?" active":"")},open,close);
+    const tabElement = h("div",{class:"issue-tab"+(selected?" active":"")},open,close);
+    // Middle click closes a tab, like an editor.
+    tabElement.addEventListener("mousedown",e=>{if(e.button===1)e.preventDefault();});
+    tabElement.addEventListener("auxclick",e=>{if(e.button===1){e.preventDefault();close.click();}});
+    return tabElement;
   }));
 }
 function show(name: string, leaveConfirmed = false): void {
@@ -4613,47 +4631,127 @@ function openNativeTerminal(url = "/__ted_terminal"): void {
 }
 if(isDesktop){desktopTerminal.hidden=false;desktopTerminal.addEventListener("click",()=>utilityDock.terminalSelected()?utilityDock.select(null):openNativeTerminal());}
 
-// Search cached issues and deterministic screen commands, never poll remote systems.
+// Quick pick: cached issues, screens and shell commands. Never polls remote systems.
+// Plain text searches screens and issues; a leading ">" lists commands only.
+type PaletteItem = { label: string; group: string; hint?: string; run: () => void };
+function paletteFuzzy(query: string, text: string): number[] | null {
+  if (!query) return [];
+  const hay = text.toLocaleLowerCase("tr"), needle = query.toLocaleLowerCase("tr");
+  const at = hay.indexOf(needle);
+  if (at >= 0) return Array.from({ length: needle.length }, (_, i) => at + i);
+  const hits: number[] = [];
+  let from = 0;
+  for (const ch of needle) {
+    if (ch === " ") continue;
+    const found = hay.indexOf(ch, from);
+    if (found < 0) return null;
+    hits.push(found); from = found + 1;
+  }
+  // Scattered letters are not a match: the hits must stay reasonably close together.
+  return hits.length > 1 && hits[hits.length - 1] - hits[0] + 1 > hits.length * 2 + 1 ? null : hits;
+}
+function paletteScore(hits: number[], textLength: number): number {
+  if (!hits.length) return 0;
+  const span = hits[hits.length - 1] - hits[0] + 1;
+  return span * 4 + hits[0] + textLength / 20 - (hits.every((h, i) => i === 0 || h === hits[i - 1] + 1) ? 30 : 0);
+}
+function paletteLabel(text: string, hits: number[]): HTMLElement {
+  const out = h("span", { class: "pk-label" });
+  const marked = new Set(hits);
+  let run = "", on = false;
+  const flush = () => { if (!run) return; out.append(on ? h("mark", { textContent: run }) : document.createTextNode(run)); run = ""; };
+  Array.from(text).forEach((ch, i) => { const m = marked.has(i); if (m !== on) { flush(); on = m; } run += ch; });
+  flush();
+  return out;
+}
 function setupCommandPalette(): void {
   const dialog=document.getElementById("command-palette") as HTMLDialogElement;
   const query=document.getElementById("command-query") as HTMLInputElement;
   const results=document.getElementById("command-results")!;
-  const commands: [string,()=>void][] = [
-    ["Günüm",()=>show("today")],["İşler",()=>show("issues")],["Proje / Explorer",()=>show("project")],["PR'lar",()=>show("prs")],
-    ["Deploy / Servisler",()=>show("deploy")],["Jenkins",()=>show("jenkins")],
-    ["Hata Takibi · Analiz",()=>show("errors")],["Pod logları",()=>utilityDock.select("pods")],
-    ["Karşılaştır",()=>show("compare")],["Worklog",()=>show("worklog")],
-    ["Onaylar",()=>show("approvals")],["Dokümanlar",()=>show("confluence")],
-    ["Dosyalar",()=>show("files")],["Ayarlar",()=>show("config")],["Canlı sürümler",()=>show("live")],
-    ["Trace",()=>utilityDock.select("trace")],["Output",()=>utilityDock.select("output")],
-    ...(isDesktop?[["Terminal",()=>openNativeTerminal()] as [string,()=>void]]:[]),
+  results.setAttribute("role","listbox");
+  const hint=h("div",{class:"pk-foot",textContent:"↑↓ gezin · Enter seç · Esc kapat · > yazarak komutlar"});
+  dialog.append(hint);
+  const screens: [string,string,string?][] = [
+    ["Günüm","today","Alt+1"],["İşler","issues","Alt+2"],["Proje / Explorer","project","Alt+3"],["PR'lar","prs","Alt+4"],
+    ["Deploy / Servisler","deploy","Alt+5"],["Jenkins","jenkins"],["Hata Takibi · Analiz","errors"],["Karşılaştır","compare"],
+    ["Worklog","worklog","Alt+6"],["Onaylar","approvals","Alt+7"],["Dokümanlar","confluence","Alt+8"],["Dosyalar","files","Alt+9"],
+    ["Ayarlar","config","Ctrl+,"],["Canlı sürümler","live"],
+  ];
+  const screenItems: PaletteItem[] = screens.map(([label,id,key])=>({label,group:"Ekranlar",hint:key,run:()=>show(id)}));
+  const panelItems: PaletteItem[] = [
+    {label:"Pod logları",group:"Paneller",run:()=>utilityDock.select("pods")},
+    {label:"Trace",group:"Paneller",run:()=>utilityDock.select("trace")},
+    {label:"Output",group:"Paneller",run:()=>utilityDock.select("output")},
+    ...(isDesktop?[{label:"Terminal",group:"Paneller",run:()=>openNativeTerminal()}]:[]),
+  ];
+  const commandItems: PaletteItem[] = [
+    {label:"Kenar çubuğunu aç/kapat",group:"Komutlar",hint:"Ctrl+B",run:toggleShellSidebar},
+    {label:"Alt paneli aç/kapat",group:"Komutlar",hint:"Ctrl+J",run:()=>utilityDock.select(utilityDock.activePanel()===null?lastDockPanel:null)},
+    {label:"Odak modu (Zen) aç/kapat",group:"Komutlar",hint:"Ctrl+Alt+Z",run:toggleShellZen},
+    {label:"Tema: sıradakine geç",group:"Komutlar",run:cycleShellTheme},
+    ...SHELL_THEMES.map(([id,name])=>({label:"Tema: "+name,group:"Komutlar",run:()=>setShellTheme(id)})),
   ];
   const draw=()=>{
-    const q=query.value.trim().toLocaleLowerCase("tr");
+    const raw=query.value, commandsOnly=raw.trimStart().startsWith(">"), q=(commandsOnly?raw.trimStart().slice(1):raw).trim();
     let searchable=tasks;
     if(!searchable.length){try{searchable=(JSON.parse(localStorage.getItem(ISSUES_CACHE)??"{}") as {tasks?:MainTask[]}).tasks??[];}catch{/* optional cache */}}
-    const matches: [string,()=>void][] = [...commands.filter(([name])=>name.toLocaleLowerCase("tr").includes(q)),
-      ...searchable.filter(t=>q&&[t.key,t.summary].some(v=>v.toLocaleLowerCase("tr").includes(q))).slice(0,12).map(t=>[t.key+" · "+t.summary,()=>openWorkspaceIssue(t.key)] as [string,()=>void])];
-    const key=query.value.trim().toUpperCase();
-    if(/^[A-Z][A-Z0-9_-]*-\d+$/.test(key)&&!searchable.some(t=>t.key===key))matches.unshift([key+" · Jira işini aç",()=>openWorkspaceIssue(key)]);
-    results.replaceChildren(...matches.map(([name,action])=>{
-      const btn=h("button",{type:"button",textContent:name});
-      btn.addEventListener("click",()=>{dialog.close();action();});return btn;
-    }),...(matches.length?[]:[h("p",{class:"muted",textContent:"Eşleşme yok."})]));
+    let pool: PaletteItem[];
+    if(commandsOnly)pool=[...commandItems,...screenItems.map(i=>({...i,group:"Git"})),...panelItems];
+    else{
+      pool=[...screenItems,...panelItems];
+      if(q)pool.push(...commandItems);
+      else{
+        const recent=issueTabs.entries().slice().reverse().map(key=>({label:key+" · "+(searchable.find(t=>t.key===key)?.summary??"Jira işi"),group:"Son açılanlar",run:()=>openWorkspaceIssue(key)}));
+        pool=[...recent.slice(0,5),...pool];
+      }
+      pool.push(...searchable.filter(t=>q&&[t.key,t.summary].some(v=>paletteFuzzy(q,v)))
+        .slice(0,40).map(t=>({label:t.key+" · "+t.summary,group:"İşler",run:()=>openWorkspaceIssue(t.key)})));
+      const key=raw.trim().toUpperCase();
+      if(/^[A-Z][A-Z0-9_-]*-\d+$/.test(key)&&!searchable.some(t=>t.key===key))pool.unshift({label:key+" · Jira işini aç",group:"İşler",run:()=>openWorkspaceIssue(key)});
+    }
+    const scored=pool.map((item,order)=>{const hits=paletteFuzzy(q,item.label);return hits?{item,hits,order,score:paletteScore(hits,item.label.length)}:null;})
+      .filter((m): m is {item:PaletteItem;hits:number[];order:number;score:number}=>m!==null);
+    if(q)scored.sort((x,y)=>x.score-y.score||x.order-y.order);
+    const shown=(q?scored.slice(0,30):scored);
+    const nodes: HTMLElement[]=[];let lastGroup="";
+    shown.forEach(({item,hits},i)=>{
+      if(!q&&item.group!==lastGroup){nodes.push(h("div",{class:"pk-group",role:"presentation",textContent:item.group}));}
+      lastGroup=item.group;
+      const btn=h("button",{type:"button",role:"option",id:"pk-"+i,class:"pk-item"},paletteLabel(item.label,hits),
+        ...(q&&item.group!=="Ekranlar"?[h("span",{class:"pk-kind",textContent:item.group})]:[]),
+        ...(item.hint?[h("kbd",{textContent:item.hint})]:[]));
+      btn.addEventListener("click",()=>{dialog.close();item.run();});
+      btn.addEventListener("mousemove",()=>setActive(i));
+      nodes.push(btn);
+    });
+    results.replaceChildren(...nodes,...(shown.length?[]:[h("p",{class:"muted pad",textContent:"Eşleşme yok."})]));
+    active=-1;setActive(0);
   };
-  const open=()=>{if(dialog.open)return;query.value="";draw();dialog.showModal();query.focus();};
-  document.getElementById("command-toggle")!.addEventListener("click",open);
+  let active=-1;
+  const options=()=>Array.from(results.querySelectorAll<HTMLButtonElement>("button.pk-item"));
+  const setActive=(index:number)=>{
+    const list=options();if(!list.length){query.removeAttribute("aria-activedescendant");return;}
+    active=Math.max(0,Math.min(index,list.length-1));
+    list.forEach((b,i)=>{b.classList.toggle("active",i===active);b.setAttribute("aria-selected",String(i===active));});
+    query.setAttribute("aria-activedescendant",list[active].id);
+    list[active].scrollIntoView({block:"nearest"});
+  };
+  const open=(prefix="")=>{if(dialog.open)return;query.value=prefix;draw();dialog.showModal();query.focus();};
+  document.getElementById("command-toggle")!.addEventListener("click",()=>open());
   document.getElementById("command-close")!.addEventListener("click",()=>dialog.close());
   query.addEventListener("input",draw);
   dialog.addEventListener("keydown",e=>{
-    if(e.key==="Enter"&&document.activeElement===query){e.preventDefault();results.querySelector("button")?.click();}
-    if(e.key==="ArrowDown"||e.key==="ArrowUp"){
-      const choices=Array.from(results.querySelectorAll("button"));const index=choices.indexOf(document.activeElement as HTMLButtonElement);
-      e.preventDefault(); const next=index+(e.key==="ArrowDown"?1:-1);
-      if(next<0)query.focus();else choices[Math.min(next,choices.length-1)]?.focus();
+    if(e.key==="Escape"){e.preventDefault();dialog.close();}
+    else if(e.key==="Enter"){e.preventDefault();options()[Math.max(active,0)]?.click();}
+    else if(e.key==="ArrowDown"||e.key==="ArrowUp"){
+      e.preventDefault();const n=options().length;if(n)setActive(e.key==="ArrowDown"?(active+1)%n:(active-1+n)%n);
     }
   });
-  document.addEventListener("keydown",e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="k"){e.preventDefault();open();}});
+  document.addEventListener("keydown",e=>{
+    const mod=e.ctrlKey||e.metaKey;
+    if(mod&&e.key.toLowerCase()==="k"){e.preventDefault();open();}
+    else if(mod&&e.shiftKey&&e.key.toLowerCase()==="p"){e.preventDefault();if(dialog.open){query.value=">";draw();}else open(">");}
+  });
 }
 const showOutput=createOutputPanel(document.getElementById("output-panel")!,()=>utilityDock.select(null),paintOps);
 const showPods=createPodsPanel(document.getElementById("pods-panel")!,()=>utilityDock.select(null));
@@ -4682,6 +4780,29 @@ const nativeDockWindow=window as Window & {__TED_NATIVE_DOCK__?:NativeDockState}
 window.addEventListener("ted:native-dock-layout",()=>{if(nativeDockWindow.__TED_NATIVE_DOCK__)utilityDock.nativeChanged(nativeDockWindow.__TED_NATIVE_DOCK__);});
 if(isDesktop&&nativeDockWindow.__TED_NATIVE_DOCK__)utilityDock.nativeChanged(nativeDockWindow.__TED_NATIVE_DOCK__);
 setupCommandPalette();
+initShellPrefs();
+// Editor-style shortcuts. Alt+digit (not Ctrl) because browsers reserve Ctrl+digit for their own tabs.
+let lastDockPanel: "output" | "trace" | "pods" = "output";
+const shellViewOrder = ["today", "issues", "project", "prs", "services", "worklog", "approvals", "confluence", "files"];
+shellViewOrder.forEach((view, i) => {
+  const tab = document.querySelector<HTMLElement>("#sidebar [data-view=\"" + view + "\"]");
+  if (tab) tab.title = (tab.textContent ?? "").trim() + " (Alt+" + (i + 1) + ")";
+});
+document.addEventListener("keydown", e => {
+  if (e.defaultPrevented || e.shiftKey) return;
+  const mod = e.ctrlKey || e.metaKey;
+  if (mod && !e.altKey && e.key.toLowerCase() === "b") { e.preventDefault(); toggleShellSidebar(); }
+  else if (mod && !e.altKey && e.key.toLowerCase() === "j") {
+    e.preventDefault();
+    const active = utilityDock.activePanel();
+    if (active === "output" || active === "trace" || active === "pods") { lastDockPanel = active; utilityDock.select(null); }
+    else if (active === null) utilityDock.select(lastDockPanel);
+  }
+  else if (mod && e.altKey && e.key.toLowerCase() === "z") { e.preventDefault(); toggleShellZen(); }
+  else if (e.key === "Escape" && document.body.classList.contains("zen") && !document.querySelector("dialog[open]")) setShellZen(false);
+  else if (mod && !e.altKey && e.key === ",") { e.preventDefault(); show("config"); }
+  else if (e.altKey && !mod && /^[1-9]$/.test(e.key) && shellViewOrder[Number(e.key) - 1]) { e.preventDefault(); show(shellViewOrder[Number(e.key) - 1]); }
+});
 let reportedPanel: string | null = null;
 let panelSignal: number | undefined;
 utilityDock.onChange = active => {
