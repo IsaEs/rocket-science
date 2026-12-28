@@ -187,7 +187,7 @@ const DEVELOPMENT_RULES_TEMPLATE: &str = "Development başlangıç kuralları (s
 1. Etkilenen microservisleri analizden/Jira bağlamından çıkar ve listeyi bana göster; emin değilsen sor.\n\
 2. Her microservis için ayrı bir development alt görevi (sub-task) olmalı. Story altındaki mevcut alt görevleri `radar jira subtasks <KEY>` ile oku; hangi alt görevin hangi servise ait olduğu başlıktan/açıklamadan belli değilse bana sor, tahmin etme. Eksik servisler için önce `ted work package add <KEY> \"<başlık>\" --repo <servis-repo>` ile yerel paket ekle, sonra `ted work subtasks <KEY> --package <paket-id>` ile sadece neyin açılacağını göster. Alt görevleri ben açıkça onaylamadan `--approve` ile OLUŞTURMA; onayım gelince aynı paketleri ve güncel Jira alt görevlerini tekrar doğrula. Değişiklik/çakışma varsa yeni önizleme göster ve tekrar onay al.\n\
 3. Her servisin ve hedef ortamın canlı sürüm kaydını yukarıdaki salt okunur MCP ile veya izinli `radar live list` ile oku (ortak LIVE_VERSIONS_FILE, varsayılan ~/.live-versions.toml). Kesin kayıt anahtarı eksik/belirsizse bana sor; varsayılan branch'e düşme.\n\
-4. Her alt görev kendi worktree'sinde çalışır. Önce mevcut branch/worktree durumunu kontrol et. Bu alt göreve ait mevcut çalışma varsa repo, branch ve dizini doğrula; mevcut HEAD ve yerel değişiklikleri koruyarak devam et, yeniden oluşturma veya canlı SHA’ya eşitleme. Eşleşme belirsizse bana sor. Gerçekten yeni çalışma için servisin doğru klonunda izinli `git fetch` başarılı olduktan sonra seçilen tam ref’i tekil commit SHA’sına çöz ve bildir. Worktree’yi yalnız bu sabit SHA’dan, katı modla aç; Pist profili ÜST hikâyenin anahtarıdır, alt görevin branch’i açıkça verilir: `pist worktree {KEY} <servis> --from <tam-commit-SHA> --origin-url <aşağıdaki listedeki servisin beklenen origin URL’si> --branch <paketteki branch>` (URL birebir eşleşmeli; fallback yok, fetch/ref hatasında hata verir; kendin `git branch` veya `git worktree` ile açma, başka yerde açılmış klasörü kabul etme). Branch adı aşağıdaki paket listesinde yoksa uydurma: bana sor, onayımla `ted work package set {KEY} <paket-id> --branch <ad>` ile pakete bağla. Bu paketin servisini Pist ile çalıştırırken/derlerken paketteki branch’i beklenen olarak ver: `pist start {KEY} <servis> --expect <servis>=<paketteki branch>`; kayıt eksik/okunamaz/farklıysa Pist durur, bunu aşmaya çalışma, bana bildir. Eski düzende alt görev anahtarıyla açılmış bir worktree (`.worktrees/<ALT-GÖREV-KEY>/<servis>`) varsa taşıma, silme, reset veya yeniden oluşturma yapma; durumu bildir, taşımayı yalnız ben kendim `pist worktree-move <ALT-GÖREV-KEY> {KEY} <servis> --branch <ad> --confirm-no-resumable-session` ile yaparım, sen çalıştırma (MCP’de bu araç yoktur). Taşımayı önermeden önce `ted work session` kayıtlarında eski klasörü cwd olarak kullanan, devam ettirilebilir bir oturum olup olmadığına bak; varsa taşımayı ertele ve oturum kayıtlarını yeniden yazma. Dönen repo, dizin, branch ve yeni worktree HEAD’ini doğrula; yeni HEAD bildirilen SHA ile aynı değilse dur ve bana sor, otomatik reset/rebase yapma. Başka alt görevin worktree'sine dokunma, bir servisin değişikliğini diğerinin worktree'sinde yapma.\n\
+4. Her alt görev kendi worktree'sinde çalışır. Önce mevcut branch/worktree durumunu kontrol et. Bu alt göreve ait mevcut çalışma varsa repo, branch ve dizini doğrula; mevcut HEAD ve yerel değişiklikleri koruyarak devam et, yeniden oluşturma veya canlı SHA’ya eşitleme. Eşleşme belirsizse bana sor. Gerçekten yeni çalışma için servisin doğru klonunda izinli `git fetch` başarılı olduktan sonra seçilen tam ref’i tekil commit SHA’sına çöz ve bildir. Worktree’yi yalnız bu sabit SHA’dan, katı modla aç; Pist profili ÜST hikâyenin anahtarıdır, alt görevin branch’i açıkça verilir: `pist worktree {KEY} <servis> --from <tam-commit-SHA> --origin-url <aşağıdaki listedeki servisin beklenen origin URL’si> --branch <paketteki branch>` (URL birebir eşleşmeli; fallback yok, fetch/ref hatasında hata verir; kendin `git branch` veya `git worktree` ile açma, başka yerde açılmış klasörü kabul etme). Branch adı aşağıdaki paket listesinde yoksa, paket yalnız planlama (servis/branch/alt görev boş) ise veya liste «bağ incelemesi gerekli» diyorsa uydurma ve kendin bağlama: dur ve bana bildir; branch bağını yalnız ben, güncel özet digest’i ve alt görev/servis doğrulamasıyla (`ted work package set {KEY} <paket-id> --branch <ad> --expected-binding <digest> --expected-subtask <ALT-GÖREV> --expected-repo <servis> --confirm-binding`) yaparım. Yalnız planlama paketleri geliştirme için çalıştırılamaz. Bu paketin servisini Pist ile çalıştırırken/derlerken paketteki branch’i beklenen olarak ver: `pist start {KEY} <servis> --expect <servis>=<paketteki branch>`; kayıt eksik/okunamaz/farklıysa Pist durur, bunu aşmaya çalışma, bana bildir. Eski düzende alt görev anahtarıyla açılmış bir worktree (`.worktrees/<ALT-GÖREV-KEY>/<servis>`) varsa taşıma, silme, reset veya yeniden oluşturma yapma; durumu bildir, taşımayı yalnız ben kendim `pist worktree-move <ALT-GÖREV-KEY> {KEY} <servis> --branch <ad> --confirm-no-resumable-session` ile yaparım, sen çalıştırma (MCP’de bu araç yoktur). Taşımayı önermeden önce `ted work session` kayıtlarında eski klasörü cwd olarak kullanan, devam ettirilebilir bir oturum olup olmadığına bak; varsa taşımayı ertele ve oturum kayıtlarını yeniden yazma. Dönen repo, dizin, branch ve yeni worktree HEAD’ini doğrula; yeni HEAD bildirilen SHA ile aynı değilse dur ve bana sor, otomatik reset/rebase yapma. Başka alt görevin worktree'sine dokunma, bir servisin değişikliğini diğerinin worktree'sinde yapma.\n\
 5. Her alt görevde yalnızca o servisin kapsamını geliştir, test et ve sonucu `ted work package set` ile yerel pakete not düş. PR/merge, deploy ve Jira geçişini ayrıca istemedikçe yapma.\n\
 Bu komutlar (radar, ted, pist) çalışmıyorsa veya yetkin yoksa bunu aşmaya çalışma; hangi adımın yapılamadığını söyle.\n";
 
@@ -798,6 +798,30 @@ mod tests {
                 .lines()
                 .any(|l| l.contains("svc-a") && l.contains("UYARI"))
         );
+    }
+
+    #[test]
+    fn legacy_work_without_binding_fields_loads_and_waits_for_review() {
+        let t = tempfile::tempdir().unwrap();
+        let store = Store::new(t.path());
+        let dir = store.dir("DEMO-1").unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("work.json"),
+            r#"{"key":"DEMO-1","packages":[
+              {"id":"p1","title":"plan only","repo":"","branch":"","status":"todo","pr_url":"","note":"","subtask":""},
+              {"id":"p2","title":"old","repo":"svc","branch":"","status":"todo","pr_url":"","note":"","subtask":""}]}"#,
+        )
+        .unwrap();
+        let w = store.load("DEMO-1").unwrap();
+        assert_eq!(w.packages.len(), 2);
+        assert_eq!(w.planning_only_package_ids(), vec!["p1"]);
+        assert!(
+            w.package_bindings_need_review(),
+            "branchless service package needs review"
+        );
+        assert!(!w.development_ready());
+        assert_eq!(store.analysis_get("DEMO-1").unwrap()["ready"], false);
     }
 
     #[test]
