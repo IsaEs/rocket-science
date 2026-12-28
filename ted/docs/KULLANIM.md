@@ -779,6 +779,9 @@ user_slug = "kullanici.adi"     # kendi PR'larınızı ve önceki onayınızı t
 [pr_gate]
 enabled = true                  # UI'daki anahtarın varsayılanı
 interval_minutes = 5
+workdays = [1, 2, 3, 4, 5]      # Pazartesi–Cuma
+poll_window_start = "08:00"
+poll_window_end = "24:00"      # gece yarısı, hariç
 notify = true                   # onay ve hata bildirimi ("Bildirim göster" de açık olmalı)
 
 # Hedefi epic/* olan her PR
@@ -808,6 +811,12 @@ id = "release"
 target_pattern = '^release/'
 decision = "review"
 ```
+
+Varsayılan zaman aralığı hafta içi yerel saat 08:00–24:00; hafta sonu kapalı.
+Eski TOML dosyalarında alanlar yoksa bu varsayılanlar uygulanır. Kurallarla onay
+gönderen UI/CLI işlemleri de aralık dışında reddedilir; tekil manuel PR onayı ve
+`ted pr gate --dry-run` her zaman kullanılabilir. Başlamış bir gönderimin sonucu
+güvenle kaydedilir, gece yarısından sonra yeni gönderim başlatılmaz.
 
 Kural koşulları (hepsi birlikte sağlanmalı):
 

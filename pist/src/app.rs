@@ -37,7 +37,7 @@ fn snapshot(runner: Shared) -> Result<Value> {
             })
         })
         .collect();
-    let profiles: BTreeMap<&String, BTreeMap<String, Source>> = state
+    let mut profiles: BTreeMap<&String, BTreeMap<String, Source>> = state
         .profiles
         .iter()
         .map(|(name, saved)| {
@@ -45,6 +45,13 @@ fn snapshot(runner: Shared) -> Result<Value> {
             (name, members.unwrap_or_else(|| saved.clone()))
         })
         .collect();
+    if let Some(config) = &config {
+        for name in config.worktree.legacy.keys() {
+            profiles
+                .entry(name)
+                .or_insert_with(|| state.members(config, name));
+        }
+    }
     Ok(json!({
         "error": error,
         "services": services,
@@ -62,22 +69,24 @@ fn lines(runner: Shared, after: u64) -> Vec<Line> {
 }
 
 #[tauri::command]
-fn start(runner: Shared, profile: String, service: String) -> Result<()> {
-    let config = Config::load().map_err(text)?;
-    let state = State::load().map_err(text)?;
-    runner
-        .inner()
-        .start(config, &state, &profile, &service)
-        .map_err(text)
+async fn start(runner: Shared<'_>, profile: String, service: String) -> Result<()> {
+    let runner = runner.inner().clone();
+    blocking(move || runner.start(Config::load()?, &State::load()?, &profile, &service)).await
 }
 
 /// Servisin portunu tutan yabancı süreçleri kapatıp servisi yeniden başlatır.
-#[tauri::command(async)]
-fn free_port_and_start(runner: Shared, profile: String, service: String) -> Result<()> {
-    let config = Config::load().map_err(text)?;
-    let port = config.service(&service).map_err(text)?.port;
-    crate::ports::free(port);
-    start(runner, profile, service)
+#[tauri::command]
+async fn free_port_and_start(runner: Shared<'_>, profile: String, service: String) -> Result<()> {
+    let runner = runner.inner().clone();
+    blocking(move || {
+        let config = Config::load()?;
+        let state = State::load()?;
+        Runner::preflight_start(&config, &state, &profile, &service, None)?;
+        let port = config.service(&service)?.port;
+        crate::ports::free(port);
+        runner.start(config, &state, &profile, &service)
+    })
+    .await
 }
 
 #[tauri::command(async)]
@@ -154,15 +163,19 @@ async fn worktrees(profile: String) -> Result<BTreeMap<String, Value>> {
         });
         let mut out = BTreeMap::new();
         for id in services.chain(config.libs.keys()) {
-            let dir = git::feature_dir(&config, &profile, id, &config.repo(id))?;
-            let tree = match dir {
-                Some(dir) => json!({
+            let tree = match git::feature_dir(&config, &profile, id, &config.repo(id)) {
+                Ok(Some(dir)) => json!({
                     "found": true,
                     "branch": git::current_branch(&dir),
                     "dir": dir.display().to_string(),
                 }),
-                None => json!({
+                Ok(None) => json!({
                     "found": false,
+                    "dir": config.worktree(&profile, id).display().to_string(),
+                }),
+                Err(e) => json!({
+                    "found": false,
+                    "blocked": e.to_string(),
                     "dir": config.worktree(&profile, id).display().to_string(),
                 }),
             };

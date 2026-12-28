@@ -679,7 +679,7 @@ async function showDetail(panel: HTMLElement, task: MainTask, back?: MainTask): 
   }
 }
 
-type WorkPackage = { id: string; title: string; repo: string; branch: string; status: string; pr_url: string; note: string };
+type WorkPackage = { id: string; title: string; repo: string; branch: string; status: string; pr_url: string; note: string; subtask?: string };
 type CopilotHandoff = {source_provider:string;source_record_id:string;source_external_id:string;context:string;launched:boolean};
 type AnalysisSession = {stage:"analysis"|"development";launched:boolean;source_record_id?:string};
 type AgentSession = { id: string; agent: string; external_id: string; url: string; package: string; started_at: string; ended_at: string | null; note: string; cwd?:string; repo?:string; branch?:string; checkpoint?:string; next_action?:string; last_seen_at?:string; run_id?:string; handoff?:CopilotHandoff; analysis_session?:AnalysisSession; cli_prepared?:boolean };
@@ -831,8 +831,8 @@ type WorkEvent = { at: string; kind: string; text: string };
 type AnalysisDraft = {problem:string;requirements:string;assumptions:string;acceptance_criteria:string;open_questions:string;decisions_risks:string};
 type AnalysisApproval = {revision:number;reviewed_at:string;draft:AnalysisDraft;accepted_questions:boolean;question_reason:string};
 type AnalysisState = {revision:number;draft:AnalysisDraft;updated_at:string|null;approval:AnalysisApproval|null};
-type WorkState = { work: { packages: WorkPackage[]; sessions: AgentSession[]; plan_updated_at: string | null; analysis?:AnalysisState }; plan: string; events: WorkEvent[] };
-type AnalysisInfo = {analysis:AnalysisState;ready:boolean;analysis_prompt:string;development_prompt:string|null};
+type WorkState = { package_binding_digest?:string;package_bindings_need_review?:boolean;work: { packages: WorkPackage[]; sessions: AgentSession[]; plan_updated_at: string | null; analysis?:AnalysisState }; plan: string; events: WorkEvent[] };
+type AnalysisInfo = {analysis:AnalysisState;ready:boolean;package_binding_digest?:string;package_bindings_need_review?:boolean;analysis_prompt:string;development_prompt:string|null};
 const ANALYSIS_FIELDS:[keyof AnalysisDraft,string,string][]=[
  ["problem","Amaç / problem","Neyi çözmemiz gerekiyor?"],
  ["requirements","Gereksinimler / iş kuralları","Kapsam, iş kuralları, kapsam dışı davranışlar"],
@@ -892,9 +892,10 @@ function analysisPrompt(key:string,stage:"analysis"|"development",provider="Clau
  return h("div",{class:"analysis-prompt"},h("div",{class:"bar"},prepare,copy),preview,msg);
 }
 const analysisViews=new Map<string,{step:number}>();
-function analysisPanel(key:string,work:WorkState["work"],reload:(discardDraft?:boolean)=>void):HTMLElement {
+function analysisPanel(key:string,work:WorkState["work"],reload:(discardDraft?:boolean)=>void,bindingPending=false):HTMLElement {
  const state=work.analysis??emptyAnalysis();
- const ready=analysisReady(state);
+ const approved=analysisReady(state);
+ const ready=approved&&!bindingPending;
  const source=work.sessions.find(s=>s.analysis_session?.stage==="analysis");
  const development=work.sessions.find(s=>s.analysis_session?.stage==="development");
  const msg=h("div",{class:"small",role:"status"});
@@ -996,7 +997,7 @@ function analysisPanel(key:string,work:WorkState["work"],reload:(discardDraft?:b
       // The acknowledged write is authoritative: show the new revision without
       // waiting for the additional workspace GET. A later GET failure cannot
       // leave controls locked or resurrect the previous approval.
-      section.replaceWith(analysisPanel(key,saved,reload));reload();
+      section.replaceWith(analysisPanel(key,saved,reload,bindingPending));reload();
     }catch(e){if(section.isConnected)showError(msg,e);}
     finally{saving=false;if(section.isConnected)update();}
   };
@@ -1016,8 +1017,8 @@ function analysisPanel(key:string,work:WorkState["work"],reload:(discardDraft?:b
     conflictActions.hidden=!remoteChanged;
     if(!remoteChanged)localExport.hidden=true;
     questionReview.hidden=!hasQuestions;
-    approve.disabled=saving||remoteChanged||!source||changed||ready||!required||!review.checked||(hasQuestions&&(!accept.checked||!reason.value.trim()));
-    hint.textContent=changed?"Onaylamadan önce değişiklikleri kaydet.":!required?"Amaç, gereksinimler ve kabul kriterleri gerekli.":ready?"Bu revizyon onaylandı.":"Development’a geçmeden önce güncel taslağı incele.";
+    approve.disabled=saving||remoteChanged||!source||changed||approved||!required||!review.checked||(hasQuestions&&(!accept.checked||!reason.value.trim()));
+    hint.textContent=changed?"Onaylamadan önce değişiklikleri kaydet.":!required?"Amaç, gereksinimler ve kabul kriterleri gerekli.":approved?(bindingPending?"Analiz onayı korundu; paket bağlarını yeniden incele.":"Bu revizyon onaylandı."):"Development’a geçmeden önce güncel taslağı incele.";
     renderStep();
   };
   for(const field of fields.values())field.addEventListener("input",()=>{review.checked=false;accept.checked=false;update();});
@@ -1026,9 +1027,9 @@ function analysisPanel(key:string,work:WorkState["work"],reload:(discardDraft?:b
   approve.addEventListener("click",async()=>{approve.disabled=true;try{await workspaceRequest({action:"analysis_approve",key,expected_revision:state.revision,confirmed:review.checked,accept_questions:accept.checked,question_reason:reason.value,provider:devProvider.value});reload();}
     catch(e){showError(msg,e);update();}});
   details.append(conflictActions,h("div",{class:"bar analysis-wizard-controls"},prev,next,h("span",{class:"analysis-action-spacer"}),save));section.append(details);
-  if(state.approval){section.append(h("div",{class:"analysis-review-summary"},h("strong",{textContent:(ready?"Onaylı analiz":"Önceki onay · geçersiz")+" · r"+state.approval.revision}),h("p",{class:"muted small",textContent:state.approval.reviewed_at}),
+  if(state.approval){section.append(h("div",{class:"analysis-review-summary"},h("strong",{textContent:(approved?"Onaylı analiz":"Önceki onay · geçersiz")+" · r"+state.approval.revision}),h("p",{class:"muted small",textContent:state.approval.reviewed_at}),
     state.approval.accepted_questions?h("p",{textContent:"Açık soru kabul gerekçesi: "+state.approval.question_reason}):null));}
-  if(!ready) section.append(h("div",{class:"analysis-review"},h("label",{class:"handoff-check"},review,h("span",{textContent:"Bu kaydedilmiş revizyonu, iş kurallarını ve kabul kriterlerini inceledim."})),questionReview,hint,devProvider,approve,
+  if(!approved) section.append(h("div",{class:"analysis-review"},h("label",{class:"handoff-check"},review,h("span",{textContent:"Bu kaydedilmiş revizyonu, iş kurallarını ve kabul kriterlerini inceledim."})),questionReview,hint,devProvider,approve,
     h("p",{class:"muted small",textContent:"Bu işlem yalnız yerel onay ve seçilen development kaydını hazırlar; Jira geçişi veya otomatik gönderim yapmaz."})));
   update();
   // Local MCP saves can happen as the user chats. Never overwrite unsaved form input.
@@ -1047,6 +1048,7 @@ function analysisPanel(key:string,work:WorkState["work"],reload:(discardDraft?:b
   };
   window.setTimeout(()=>void poll(),4500);
  }
+ if(bindingPending)section.append(h("p",{class:"muted small",textContent:"Paket bağları eksik, belirsiz veya değişti. İş planı ve paketler bölümünde her development paketi için servis, benzersiz alt görev ve alt görev anahtarını içeren branch tamamlanıp onaylanmadan development açılamaz."}));
  if(development){
   section.append(h("h4",{textContent:development.agent+" development oturumu"}));
   if(ready)section.append(analysisPrompt(key,"development",development.agent));
@@ -1060,13 +1062,13 @@ const PACKAGE_STATUSES: [string, string][] = [["todo", "Yapılacak"], ["doing", 
 async function drawWork(key: string, box: HTMLElement, analysisBox: HTMLElement, summary: HTMLElement, discardAnalysisDraft=false): Promise<void> {
   const reload=(discardDraft=false)=>drawWork(key,box,analysisBox,summary,discardDraft);
   try {
-    const { work, plan, events } = await api<WorkState>(`/work/${encodeURIComponent(key)}`);
+    const { work, plan, events, package_binding_digest:bindingDigest, package_bindings_need_review:bindingPending } = await api<WorkState>(`/work/${encodeURIComponent(key)}`);
     if(!box.isConnected)return;
     // A session refresh must not replace edits in the other visible section.
     if(discardAnalysisDraft||!analysisBox.querySelector("[data-dirty=true]")){
-      analysisBox.replaceChildren(analysisPanel(key,work,discard=>void reload(discard)));
+      analysisBox.replaceChildren(analysisPanel(key,work,discard=>void reload(discard),!!bindingPending));
     }
-    const readiness=work.analysis?analysisReady(work.analysis)?"Onaylı analiz":"Analiz sürüyor":"Analiz bekliyor";
+    const readiness=bindingPending?"Paket bağları inceleme bekliyor":work.analysis?analysisReady(work.analysis)?"Onaylı analiz":"Analiz sürüyor":"Analiz bekliyor";
     const sessionCount=work.sessions.length;
     const latestSession=[...work.sessions].reverse().find(s=>!s.ended_at&&s.next_action?.trim());
     const resumeLatest=h("button",{type:"button",class:"primary",textContent:"Oturumları aç"});
@@ -1123,6 +1125,17 @@ async function drawWork(key: string, box: HTMLElement, analysisBox: HTMLElement,
       sessions,
       h("h3", { textContent: "İş planı ve paketler" }),
       h("p", { class: "small" }, filesLink(`work/${key}`)),
+      ...(bindingPending&&bindingDigest?[(()=>{
+        const review=h("button",{type:"button",textContent:"Paket bağlarını onayla",disabled:!work.analysis||!analysisReady(work.analysis)});
+        review.addEventListener("click",async()=>{
+          const list=work.packages.map(p=>`${p.id} · ${!p.repo&&!p.branch&&!p.subtask?"Yalnız planlama (çalıştırılmaz)":`${p.subtask||"?"} · ${p.repo||"?"} · ${p.branch||"?"}`}`).join("\n");
+          if(!confirm("Bu güncel paket bağlarını inceledim ve onaylıyorum:\n"+list))return;
+          review.disabled=true;
+          try{await workspaceRequest({action:"package_review",key,expected_binding:bindingDigest,confirm_binding:true});await reload();}
+          catch(e){showError(msg,e);review.disabled=false;}
+        });
+        return h("div",{class:"bar"},h("span",{class:"muted small",textContent:"Analiz onayı korunur; yalnız güncel paket bağları yeniden incelenir."}),review);
+      })()]:[]),
       ...(plan ? [h("details", {}, h("summary", { textContent: `Plan${work.plan_updated_at ? ` (${work.plan_updated_at.slice(0, 16).replace("T", " ")})` : ""}` }), h("pre", { class: "mono", textContent: plan }))] : []),
       ...(work.packages.length
         ? [
@@ -1134,11 +1147,26 @@ async function drawWork(key: string, box: HTMLElement, analysisBox: HTMLElement,
                 sel.addEventListener("change", () => {
                   api(`/work/${encodeURIComponent(key)}/packages/${encodeURIComponent(p.id)}`, { method: "POST", body: JSON.stringify({ status: sel.value }) }).catch((e) => showError(msg, e));
                 });
+                const branch=h("input",{type:"text",value:p.branch,ariaLabel:`Paket ${p.id} branch`,placeholder:"Alt görev anahtarını içeren branch"});
+                const unique=work.packages.filter(q=>q.repo.toLowerCase()===p.repo.toLowerCase()).length===1&&work.packages.filter(q=>q.subtask?.toLowerCase()===p.subtask?.toLowerCase()).length===1;
+                const planningOnly=!p.repo&&!p.branch&&!p.subtask;
+                const canBind=!!bindingDigest&&!!p.repo&&!!p.subtask&&unique&&p.subtask!==key;
+                const bind=h("button",{type:"button",textContent:"Branch bağla",disabled:true});
+                branch.disabled=!canBind;
+                branch.addEventListener("input",()=>{bind.disabled=!canBind||!branch.value.trim()||branch.value.trim()===p.branch;});
+                bind.addEventListener("click",async()=>{
+                  const next=branch.value.trim();
+                  if(!confirm(`${p.id} · ${p.subtask} · ${p.repo}\n${p.branch||"(bağ yok)"} → ${next}\nBu yerel branch bağını değiştirmeyi onaylıyor musun? Development yeniden paket incelemesi gerektirecek.`))return;
+                  bind.disabled=true;
+                  try{await api(`/work/${encodeURIComponent(key)}/packages/${encodeURIComponent(p.id)}`,{method:"POST",body:JSON.stringify({branch:next,expected_binding:bindingDigest,expected_subtask:p.subtask,expected_repo:p.repo,confirm_binding:true})});await reload();}
+                  catch(e){showError(msg,e);bind.disabled=false;}
+                });
                 return h(
                   "tr",
                   {},
                   h("td", { class: "key", textContent: p.id }),
-                  h("td", { textContent: p.title + (p.repo ? ` (${p.repo}${p.branch ? `:${p.branch}` : ""})` : "") }),
+                  h("td", {},h("b",{textContent:p.title}),h("p",{class:"muted small",textContent:[p.repo,p.subtask,p.branch].filter(Boolean).join(" · ")}),
+                    h("details",{},h("summary",{textContent:"Branch bağı"}),h("div",{class:"bar"},branch,bind),!canBind?h("p",{class:"muted small",textContent:planningOnly?"Yalnız planlama · alt görev, branch veya development oturumu açılmaz.":"Bağ için güncel kayıt, benzersiz servis ve kayıtlı alt görev gerekir."}):null)),
                   h("td", {}, sel),
                   h("td", {}, p.pr_url ? h("a", { href: p.pr_url, target: "_blank", rel: "noreferrer", textContent: "PR" }) : null),
                 );
@@ -3175,6 +3203,7 @@ type GateItem = {
 type GateHistory = { at: string; repo: string; id: number; title: string; to: string; approved: boolean; message: string; source?:string|null };
 type Gate = {
   available: boolean; on: boolean; interval_minutes: number; error: string | null;
+  schedule?: { workdays: number[]; start: string; end: string; allowed_now: boolean };
   rules: {
     id: string; target_pattern: string; source_pattern?: string | null; decision: string;
     limits?: { max_files?: number | null; max_changed_lines?: number | null } | null;
@@ -3234,6 +3263,9 @@ async function drawGate(box: HTMLElement): Promise<void> {
     ]
       .filter(Boolean)
       .join(", ");
+  const schedule = gate.schedule;
+  const dayLabels = ["", "Pzt", "Sal", "Çar", "Per", "Cum", "Cmt", "Paz"];
+  const window = schedule ? `${schedule.workdays.map(d => dayLabels[d] ?? "?").join(", ")} · ${schedule.start}–${schedule.end === "24:00" ? "00:00 (gece)" : schedule.end} · yerel saat` : "";
   const rules = gate.rules.filter((r) => r.decision === "auto_approve").map((r) => r.id).join(", ");
   const ruleList = h(
     "ol",
@@ -3275,6 +3307,7 @@ async function drawGate(box: HTMLElement): Promise<void> {
         h("span", { class: "muted small", textContent: `${gate.on ? "açık" : "kapalı"} · ${rules} · ${checked} · bugün ${approvedToday} onay` }),
       ),
       h("div", { class: "bar" }, h("label", { class: "toggle" }, box_, ` Her ${gate.interval_minutes} dk'da kurala uyan PR'ları onayla`), h("span", { class: "grow" }), run),
+      schedule ? h("p", { class: "muted small", textContent: window + (schedule.allowed_now ? " · zaman aralığı açık" : " · zaman aralığı dışında, otomatik onay duraklatıldı") + ". Tekil manuel PR onayı her zaman kullanılabilir." }) : null,
       gate.error ? h("p", { class: "error", textContent: gate.error }) : null,
       h("details", {}, h("summary", { class: "small", textContent: "Kurallar (ilk eşleşen kazanır)" }), ruleList),
       h("p", { class: "muted small", textContent: "radar onaydan önce PR'ın açık, taslak olmadığını, sizin açmadığınızı, conflict olmadığını ve build'lerin geçtiğini kontrol eder; geçmeyenler sonraki kontrolde tekrar denenir. Yorum yazılmaz, decline yapılmaz." }),

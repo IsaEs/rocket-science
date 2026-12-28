@@ -12,6 +12,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 const JAVA: &str = r#"
 import com.sun.net.httpserver.HttpServer;
 import java.net.InetSocketAddress;
@@ -113,6 +115,7 @@ fn wait_closed(port: u16) {
 
 #[test]
 fn tag_is_live_and_worktree_is_feature() {
+    let _env_lock = ENV_LOCK.lock().unwrap();
     let missing = |program: &str| Command::new(program).arg("--version").output().is_err();
     if missing("javac") || missing("git") {
         // CI images ship both; a silent skip there would hide a broken setup.
@@ -143,11 +146,11 @@ fn tag_is_live_and_worktree_is_feature() {
     git_in(&shopping_repo, &["init", "-q", "-b", "main"]);
     commit(&shopping_repo, "ShoppingLive");
     git_in(&shopping_repo, &["tag", "v1"]);
-    let config = Config::parse(&format!(
+    let config_text = format!(
         "workspace = '{}'\n[services.app]\nport = {port}\nbuild = '{BUILD}'\n[services.shopping]\nport = {shopping_port}\nbuild = '{BUILD}'\n",
         root.join("work").display(),
-    ))
-    .unwrap();
+    );
+    let config = Config::parse(&config_text).unwrap();
     config::write_atomic(
         &config::home().unwrap().join("vm/app.vmoptions"),
         b"# yorum\n-Dflag=from-vmoptions\n",
@@ -176,6 +179,42 @@ fn tag_is_live_and_worktree_is_feature() {
     live(&runner);
     wait_for(&runner, Phase::Running);
     wait_output(&runner, "Live from-vmoptions");
+    // An invalid feature start must leave the exact existing live PID and
+    // generation untouched. No log relabel, restart, kill or live fallback.
+    let active = runner.process_identity("app").unwrap();
+    let invalid = runner
+        .start(config.clone(), &state, "PROJ-1", "app")
+        .unwrap_err();
+    assert!(invalid.to_string().contains("worktree yok"));
+    let mut off = State::default();
+    off.profiles
+        .entry("PROJ-1".into())
+        .or_default()
+        .insert("app".into(), Source::Off);
+    let rejected = runner
+        .start(config.clone(), &off, "PROJ-1", "app")
+        .unwrap_err();
+    assert!(rejected.to_string().contains("kapalı"));
+    assert_eq!(runner.process_identity("app"), Some(active));
+    assert_eq!(runner.statuses()["app"].profile, config::LIVE_PROFILE);
+    assert_eq!(runner.statuses()["app"].log_profile, config::LIVE_PROFILE);
+    assert!(crate::runner::port_open(port));
+    // The shared CLI/MCP control entry point must preflight a whole batch
+    // before its first existing service can be replaced.
+    fs::write(config::home().unwrap().join("pist.toml"), &config_text).unwrap();
+    let mut batch = State::default();
+    batch.profiles.entry("BATCH-1".into()).or_default().extend([
+        ("app".into(), Source::Live),
+        ("shopping".into(), Source::Feature),
+    ]);
+    batch.save().unwrap();
+    let result = crate::control::apply(
+        &runner,
+        &serde_json::json!({"op":"start","profile":"BATCH-1","services":["app","shopping"]}),
+    );
+    assert!(result.unwrap_err().to_string().contains("worktree yok"));
+    assert_eq!(runner.process_identity("app"), Some(active));
+    assert!(crate::runner::port_open(port));
     runner.stop("app");
     wait_closed(port);
 
@@ -202,11 +241,11 @@ fn tag_is_live_and_worktree_is_feature() {
     runner.stop("app");
     wait_closed(port);
 
-    runner
+    assert!(runner
         .start(config.clone(), &state, "PROJ-1", "app")
-        .unwrap();
-    wait_for(&runner, Phase::Failed);
-    assert!(runner.statuses()["app"].detail.contains("worktree yok"));
+        .unwrap_err()
+        .to_string()
+        .contains("worktree yok"));
 
     // Canlı build kullanıcının reposuna worktree eklemez.
     let trees = Command::new("git")
@@ -225,7 +264,22 @@ fn tag_is_live_and_worktree_is_feature() {
         &["worktree", "add", "-b", "feature/PROJ-1-cart", path, "main"],
     );
     fs::write(tree.join("Main.java"), JAVA.replace("LABEL", "Feature")).unwrap();
-    let found = git::feature_dir(&config, "PROJ-1", "app", &repo)
+    // An unbound manual worktree is not inferred from its branch name.
+    assert!(git::feature_dir(&config, "PROJ-1", "app", &repo).is_err());
+    let mut legacy_config = config.clone();
+    legacy_config
+        .worktree
+        .legacy
+        .entry("PROJ-1".into())
+        .or_default()
+        .insert(
+            "app".into(),
+            config::LegacyWorktree {
+                path: tree.clone(),
+                branch: "feature/PROJ-1-cart".into(),
+            },
+        );
+    let found = git::feature_dir(&legacy_config, "PROJ-1", "app", &repo)
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -234,7 +288,7 @@ fn tag_is_live_and_worktree_is_feature() {
     );
 
     runner
-        .start(config.clone(), &state, "PROJ-1", "app")
+        .start(legacy_config.clone(), &state, "PROJ-1", "app")
         .unwrap();
     wait_output(&runner, "Feature from-vmoptions");
     wait_for(&runner, Phase::Running);
@@ -273,7 +327,7 @@ fn tag_is_live_and_worktree_is_feature() {
     assert!(written.contains("FeatureException"));
 
     // Build sürerken durdurulursa servis sonradan açılmaz.
-    let mut slow = config.clone();
+    let mut slow = legacy_config.clone();
     slow.services.get_mut("app").unwrap().build = Some(SLOW_BUILD.into());
     runner.start(slow, &state, "PROJ-1", "app").unwrap();
     wait_output(&runner, &format!("> {SLOW_BUILD}"));
@@ -301,5 +355,225 @@ fn tag_is_live_and_worktree_is_feature() {
     wait_for(&runner, Phase::Failed);
     assert!(runner.statuses()["app"].detail.contains("portu dolu"));
 
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn managed_loss_and_explicit_legacy_actual_feature_runner() {
+    let _env_lock = ENV_LOCK.lock().unwrap();
+    let root = std::env::temp_dir().join(format!("pist-managed-guard-{}", std::process::id()));
+    let origin = root.join("origin");
+    let repos = root.join("work/repos");
+    let repo = repos.join("app");
+    fs::create_dir_all(&origin).unwrap();
+    fs::create_dir_all(&repos).unwrap();
+    git_in(&origin, &["init", "-q", "-b", "main"]);
+    git_in(&origin, &["commit", "-qm", "base", "--allow-empty"]);
+    let sha = String::from_utf8(
+        Command::new("git")
+            .arg("-C")
+            .arg(&origin)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    git_in(&repos, &["clone", "-q", origin.to_str().unwrap(), "app"]);
+    std::env::set_var("PIST_HOME", root.join("home"));
+    std::env::set_var("LIVE_VERSIONS_FILE", root.join("home/live.toml"));
+    let text=format!("workspace = '{}'\n[services.app]\nport = {}\nbuild = 'git branch --show-current > build-proof'\nrun = 'git branch --show-current > run-proof; sleep 2'\n",root.join("work").display(),free_port());
+    let config = Config::parse(&text).unwrap();
+    let mut state = State::default();
+    state
+        .profiles
+        .entry("STORY-1".into())
+        .or_default()
+        .insert("app".into(), Source::Feature);
+    let spec = git::Strict {
+        from: &sha,
+        origin_url: origin.to_str().unwrap(),
+        branch: Some("feature/CHILD-1"),
+    };
+    let made = git::prepare_strict(&config, "STORY-1", "app", &spec).unwrap();
+    let binding = made.dir.with_file_name(".branch-app");
+    let common = repo.join(".git/pist-bindings/STORY-1--app");
+    let runner = Arc::new(Runner::default());
+    let run_and_assert = |config: &Config, dir: &Path, branch: &str, expect: Option<&str>| {
+        runner
+            .start_expect(
+                config.clone(),
+                &state,
+                "STORY-1",
+                "app",
+                expect.map(str::to_string),
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while fs::read_to_string(dir.join("run-proof"))
+            .unwrap_or_default()
+            .trim()
+            .is_empty()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "run proof missing: {}",
+                output(&runner)
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(
+            fs::read_to_string(dir.join("build-proof")).unwrap().trim(),
+            branch
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("run-proof")).unwrap().trim(),
+            branch
+        );
+        runner.stop("app");
+        thread::sleep(Duration::from_millis(500));
+        fs::remove_file(dir.join("build-proof")).unwrap();
+        fs::remove_file(dir.join("run-proof")).unwrap();
+    };
+    let blocked = |config: &Config, expect: Option<&str>| {
+        assert!(runner
+            .start_expect(
+                config.clone(),
+                &state,
+                "STORY-1",
+                "app",
+                expect.map(str::to_string),
+            )
+            .is_err());
+        assert!(!made.dir.join("build-proof").exists());
+    };
+    run_and_assert(
+        &config,
+        &made.dir,
+        "feature/CHILD-1",
+        Some("feature/CHILD-1"),
+    );
+    git_in(&made.dir, &["checkout", "-qb", "feature/OTHER"]);
+    blocked(&config, None);
+    fs::remove_file(&binding).unwrap();
+    blocked(&config, None);
+    fs::remove_file(&common).unwrap();
+    for expect in [None, Some("feature/CHILD-1"), Some("feature/OTHER")] {
+        blocked(&config, expect);
+    }
+    assert!(git::feature_dir(&config, "STORY-1", "app", &repo).is_err());
+    assert!(git::prepare(&config, "STORY-1", "app").is_err());
+    // Without modifying the working tree, the owner may adopt the exact correct branch.
+    git_in(&made.dir, &["checkout", "-q", "feature/CHILD-1"]);
+    fs::write(made.dir.join("dirty.txt"), "keep").unwrap();
+    let adopted = git::prepare_strict(&config, "STORY-1", "app", &spec).unwrap();
+    assert!(adopted.dirty);
+    assert_eq!(adopted.commit, made.commit);
+    assert_eq!(
+        fs::read_to_string(made.dir.join("dirty.txt")).unwrap(),
+        "keep"
+    );
+    run_and_assert(&config, &made.dir, "feature/CHILD-1", None);
+    // Replace the registered path with an unrelated clone, then remove both records.
+    let displaced = root.join("displaced");
+    fs::rename(&made.dir, &displaced).unwrap();
+    git_in(
+        &root,
+        &[
+            "clone",
+            "-q",
+            origin.to_str().unwrap(),
+            made.dir.to_str().unwrap(),
+        ],
+    );
+    git_in(&made.dir, &["checkout", "-qb", "feature/UNRELATED"]);
+    blocked(&config, None);
+    fs::remove_file(&binding).unwrap();
+    fs::remove_file(&common).unwrap();
+    for expect in [None, Some("feature/UNRELATED")] {
+        blocked(&config, expect);
+    }
+    // Explicit legacy opt-in still requires registered same-repo actual branch;
+    // an unrelated clone cannot be authorized by declaring only its branch.
+    let unrelated = Config::parse(&format!(
+        "{text}\n[worktree.legacy.STORY-1.app]\npath = '{}'\nbranch = 'feature/UNRELATED'\n",
+        made.dir.display()
+    ))
+    .unwrap();
+    blocked(&unrelated, None);
+    let legacy_dir = root.join("legacy");
+    git_in(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            "feature/LEGACY",
+            legacy_dir.to_str().unwrap(),
+            "main",
+        ],
+    );
+    // Existing conventional candidate means an explicit different path cannot shadow it.
+    let legacy = Config::parse(&format!(
+        "{text}\n[worktree.legacy.STORY-1.app]\npath = '{}'\nbranch = 'feature/LEGACY'\n",
+        legacy_dir.display()
+    ))
+    .unwrap();
+    blocked(&legacy, None);
+    fs::rename(&made.dir, root.join("unrelated")).unwrap();
+    let found = git::feature_dir(&legacy, "STORY-1", "app", &repo)
+        .unwrap()
+        .unwrap();
+    assert_eq!(found, legacy_dir);
+    run_and_assert(&legacy, &legacy_dir, "feature/LEGACY", None);
+    assert!(
+        git::feature_dir_expect(&legacy, "STORY-1", "app", &repo, Some("feature/OTHER")).is_err()
+    );
+    assert!(git::prepare_strict(&legacy, "STORY-1", "app", &spec).is_err());
+    // Even an explicitly named main checkout isn't a separate feature worktree.
+    let main_as_legacy = Config::parse(&format!(
+        "{text}\n[worktree.legacy.STORY-1.app]\npath = '{}'\nbranch = 'main'\n",
+        repo.display()
+    ))
+    .unwrap();
+    assert!(git::feature_dir(&main_as_legacy, "STORY-1", "app", &repo).is_err());
+    // JVM feature build resolves libraries through the same guard before
+    // executing either library or service build. A missing library binding
+    // must not permit a wrong dependency to modify the local Maven repository.
+    git_in(&repos, &["clone", "-q", origin.to_str().unwrap(), "shared"]);
+    let mut library_config = legacy.clone();
+    library_config.services.get_mut("app").unwrap().run = None;
+    library_config.services.get_mut("app").unwrap().build = Some("touch service-proof".into());
+    library_config.libs.insert(
+        "shared".into(),
+        config::Lib {
+            repo: None,
+            build: Some("touch lib-proof".into()),
+            base: None,
+        },
+    );
+    let lib = library_config.worktree("STORY-1", "shared");
+    fs::create_dir_all(lib.parent().unwrap()).unwrap();
+    git_in(
+        &repos.join("shared"),
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            "feature/OTHER-LIB",
+            lib.to_str().unwrap(),
+            "main",
+        ],
+    );
+    assert!(git::feature_dir(&library_config, "STORY-1", "shared", &repos.join("shared")).is_err());
+    let rejected = runner
+        .start(library_config, &state, "STORY-1", "app")
+        .unwrap_err();
+    assert!(rejected.to_string().contains("branch kaydı yok"));
+    assert!(!lib.join("lib-proof").exists());
+    assert!(!legacy_dir.join("service-proof").exists());
     let _ = fs::remove_dir_all(&root);
 }

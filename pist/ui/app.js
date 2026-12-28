@@ -74,7 +74,7 @@ function row(service) {
   const check = el("input", { type: "checkbox", checked: included, ariaLabel: `${name} profile dahil` });
   check.onchange = () => {
     const next = { ...members() };
-    if (check.checked) next[name] = profile !== LIVE && trees[name]?.found ? "feature" : "live";
+    if (check.checked) next[name] = profile !== LIVE && (trees[name]?.found || trees[name]?.blocked) ? "feature" : "live";
     else if (profile === LIVE) delete next[name];
     else next[name] = "off";
     save(next, targetProfile);
@@ -100,6 +100,7 @@ function row(service) {
     if (busy(status)) await call("start", { profile: targetProfile, service: name });
   };
 
+  const blocked = tree?.blocked;
   const missing = tree && !tree.found && !busy(status);
 
   // Çalışan kaynak, bu profilin istediğinden farklıysa (ör. Canlı'da başka bir feature) açıkça yazılır.
@@ -109,14 +110,15 @@ function row(service) {
   if (busy(status)) detail += ` · ${runsFeature ? status.branch || "feature" : status.version || "repodaki hal"}`;
   if (status?.detail) detail += ` · ${status.detail}`;
   if (other) detail += " · seçimden farklı (↻ seçimle başlatır)";
-  if (missing) detail = `worktree yok: ${tree.dir}`;
+  if (blocked) detail = blocked;
+  else if (missing) detail = `worktree yok: ${tree.dir}`;
   // Hangi feature'ın çalıştığı ayrı etiketle gösterilir.
   const logContext = status?.log_profile && status.log_profile !== status.profile ? ` · Log bağlamı: ${status.log_profile}` : "";
   const badge = runsFeature
     ? el("span", { className: "badge", textContent: status.profile, title: `${status.profile} feature'ı çalışıyor${logContext}` })
     : busy(status) ? el("span", { className: "badge", textContent: "Canlı", title: `Canlı kaynak çalışıyor${logContext}` }) : "";
 
-  const action = el("button", { textContent: missing ? "Worktree aç" : busy(status) ? "Durdur" : "Başlat" });
+  const action = el("button", { textContent: blocked && !busy(status) ? "Doğrulama gerekli" : missing ? "Worktree aç" : busy(status) ? "Durdur" : "Başlat", disabled: !!blocked && !busy(status) });
   action.onclick = async () => {
     if (missing) {
       action.disabled = true;
@@ -128,7 +130,7 @@ function row(service) {
     await call(busy(status) ? "stop" : "start", busy(status) ? { service: name } : { profile: targetProfile, service: name });
     refresh();
   };
-  const restart = el("button", { textContent: "↻", title: other ? "Bu profilin seçimiyle yeniden başlat" : "Yeniden başlat", ariaLabel: `${name} yeniden başlat`, hidden: !busy(status) });
+  const restart = el("button", { disabled: !!blocked, textContent: "↻", title: other ? "Bu profilin seçimiyle yeniden başlat" : "Yeniden başlat", ariaLabel: `${name} yeniden başlat`, hidden: !busy(status) });
   restart.onclick = async () => {
     await call("start", { profile: targetProfile, service: name });
     refresh();
@@ -233,13 +235,13 @@ function serviceList() {
 
 /** Feature profilinde worktree'si olan kütüphaneler. */
 function libraries() {
-  const names = Object.keys(trees).filter((n) => trees[n].found && !data.services.some((s) => s.name === n));
+  const names = Object.keys(trees).filter((n) => (trees[n].found || trees[n].blocked) && !data.services.some((s) => s.name === n));
   if (profile === LIVE || !names.length) return [];
   return [el("div", { className: "section", textContent: "Servislerden önce build edilecek kütüphaneler" }),
     ...names.map((name) => el("div", { className: "row" },
       el("span"), el("span", { className: "dot" }), el("span", { className: "name", textContent: name }),
       el("span"), el("span"),
-      el("span", { className: "state", textContent: `⎇ ${trees[name].branch || ""}`, title: trees[name].dir })))];
+      el("span", { className: "state", textContent: trees[name].blocked || `⎇ ${trees[name].branch || ""}`, title: trees[name].dir })))];
 }
 
 async function loadTrees() {
