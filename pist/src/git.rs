@@ -370,8 +370,14 @@ pub fn prepare_strict(
                 dir.display()
             )));
         }
+        let current_name = current_branch(&dir).unwrap_or_default();
+        if branch.is_some() && current_name != name {
+            return Err(err(format!(
+                "{id}: mevcut worktree '{current_name}' branch'inde, istenen '{name}' değil; silin veya --branch'i kaldırın"
+            )));
+        }
         return Ok(Prepared {
-            branch: current_branch(&dir).unwrap_or_default(),
+            branch: current_name,
             dir,
             how: "found",
             commit: Some(current),
@@ -635,6 +641,9 @@ mod tests {
         // Aynı başlangıç: mevcut worktree korunur.
         let again = prepare_strict(&config, "PROJ-1", "shop", &live, None).unwrap();
         assert_eq!(again.how, "found");
+        // İstenen branch adı mevcut worktree'ninkinden farklıysa hata.
+        let other = prepare_strict(&config, "PROJ-1", "shop", &live, Some("hotfix/baska")).unwrap_err();
+        assert!(other.to_string().contains("istenen"), "{other}");
         // Mevcut worktree başlangıçtan türemiyorsa hata.
         let wrong = prepare_strict(&config, "PROJ-1", "shop", &newer, None).unwrap_err();
         assert!(wrong.to_string().contains("türemiyor"), "{wrong}");

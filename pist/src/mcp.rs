@@ -101,6 +101,15 @@ fn text<'a>(args: &'a Value, key: &str) -> io::Result<Option<&'a str>> {
     }
 }
 
+/// `from` ve `branch`: yanlış tipte değer veya `from`suz `branch` sessizce yok sayılmaz.
+fn strict_args(args: &Value) -> io::Result<Option<(&str, Option<&str>)>> {
+    let (from, branch) = (text(args, "from")?, text(args, "branch")?);
+    match (from, branch) {
+        (None, Some(_)) => Err(io::Error::other("branch yalnız from ile birlikte verilir")),
+        (from, branch) => Ok(from.map(|from| (from, branch))),
+    }
+}
+
 fn required<'a>(args: &'a Value, key: &str) -> io::Result<&'a str> {
     text(args, key)?.ok_or_else(|| io::Error::other(format!("{key} gerekli")))
 }
@@ -191,7 +200,7 @@ impl Server {
                 let results: serde_json::Map<String, Value> = crate::prepare(
                     &profile()?,
                     services,
-                    text(args, "from")?.map(|from| (from, text(args, "branch").ok().flatten())),
+                    strict_args(args)?,
                 )?
                 .into_iter()
                 .map(|(id, r)| {
