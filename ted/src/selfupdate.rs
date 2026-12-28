@@ -76,8 +76,10 @@ impl Source {
             }
         }
         let base = non_empty(base).unwrap_or_else(|| DEFAULT_BASE.to_string());
-        if !base.starts_with("https://") && !base.starts_with("http://") {
-            return Err(format!("geçersiz adres '{base}': http(s):// ile başlamalı"));
+        // Release files are code that gets executed: never over plain HTTP. Tests
+        // alone may use a local file:// tree.
+        if !base.starts_with("https://") && !(cfg!(test) && base.starts_with("file://")) {
+            return Err(format!("geçersiz adres '{base}': https:// ile başlamalı"));
         }
         Ok(Source {
             base: base.trim_end_matches('/').to_string(),
@@ -202,9 +204,12 @@ pub fn install_gated(
         .ok_or_else(|| format!("geçersiz hedef: {}", target.display()))?
         .to_string_lossy()
         .to_string();
-    let staged = target.with_file_name(format!("{file_name}.new"));
-    let _ = std::fs::remove_file(&staged);
-    let result = download_verified(source, tool, tag, &staged).and_then(|()| {
+    // Unpredictable, exclusively created name: nobody can pre-place or guess it.
+    let mut random = [0u8; 8];
+    getrandom::fill(&mut random).map_err(|e| format!("rastgele ad üretilemedi: {e}"))?;
+    let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    let staged = target.with_file_name(format!("{file_name}.new-{suffix}"));
+    let result = download_verified(source, tool, tag, &staged).and_then(|digest| {
         let text =
             version_output(&staged).ok_or_else(|| format!("indirilen {tool} çalıştırılamadı"))?;
         if !text.starts_with(&format!("{tool} ")) || !text.contains(&format!("({tag})")) {
@@ -214,6 +219,11 @@ pub fn install_gated(
             ));
         }
         gate(&staged)?;
+        // The file that was run and gated must still be exactly the verified bytes.
+        let on_disk = std::fs::read(&staged).map_err(|e| format!("{}: {e}", staged.display()))?;
+        if sha256_hex(&on_disk) != digest {
+            return Err("hazırlanan dosya doğrulandıktan sonra değişti; kurulmadı".into());
+        }
         replace(target, &staged)
     });
     if result.is_err() {
@@ -222,13 +232,21 @@ pub fn install_gated(
     result.map(|()| Outcome::Installed)
 }
 
-fn download_verified(source: &Source, tool: &str, tag: &str, staged: &Path) -> Result<()> {
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Downloads into memory, verifies the digest of exactly those bytes, then writes
+/// them to `staged` (created exclusively). Returns the verified digest.
+fn download_verified(source: &Source, tool: &str, tag: &str, staged: &Path) -> Result<String> {
     let mut last_error = String::new();
     for name in asset_names(tool) {
         let url = source.url(&format!("download/{tag}/{name}"));
         let output = curl(source)
-            .args(["-fsSL", "--retry", "2", "-o"])
-            .arg(staged)
+            .args(["-fsSL", "--retry", "2"])
             .arg(&url)
             .output()
             .map_err(curl_missing)?;
@@ -236,17 +254,30 @@ fn download_verified(source: &Source, tool: &str, tag: &str, staged: &Path) -> R
             last_error = format!("{url}: {}", String::from_utf8_lossy(&output.stderr).trim());
             continue;
         }
-        verify_checksum(source, tag, &name, staged)?;
+        let digest = verify_checksum(source, tag, &name, &output.stdout)?;
+        write_new(staged, &output.stdout)?;
         copy_permissions(staged);
-        return Ok(());
+        return Ok(digest);
     }
     Err(format!(
         "{tag} yayınında {tool} dosyası bulunamadı ({last_error})"
     ))
 }
 
-/// Yayında `SHA256SUMS` varsa dosyanın özeti onunla aynı olmalıdır.
-fn verify_checksum(source: &Source, tag: &str, name: &str, file: &Path) -> Result<()> {
+fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// `SHA256SUMS` of the release must list `name` with the digest of `bytes`.
+fn verify_checksum(source: &Source, tag: &str, name: &str, bytes: &[u8]) -> Result<String> {
     let output = curl(source)
         .args(["-fsSL"])
         .arg(source.url(&format!("download/{tag}/SHA256SUMS")))
@@ -261,17 +292,13 @@ fn verify_checksum(source: &Source, tag: &str, name: &str, file: &Path) -> Resul
     let sums = String::from_utf8_lossy(&output.stdout);
     let expected =
         expected_sum(&sums, name).ok_or_else(|| format!("SHA256SUMS içinde {name} yok"))?;
-    let bytes = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
-    let actual: String = Sha256::digest(&bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let actual = sha256_hex(bytes);
     if actual != expected {
         return Err(format!(
             "{name} özeti tutmuyor (beklenen {expected}, gelen {actual})"
         ));
     }
-    Ok(())
+    Ok(actual)
 }
 
 fn expected_sum(sums: &str, name: &str) -> Option<String> {
@@ -345,6 +372,9 @@ fn curl(source: &Source) -> Command {
     let mut command = hidden(Command::new("curl"));
     command
         .args(["--connect-timeout", "15", "--max-time", "600"])
+        // HTTPS only, also across redirects (tests alone may read a file:// tree).
+        .args(["--proto", if cfg!(test) { "=https,file" } else { "=https" }])
+        .args(["--proto-redir", "=https"])
         .stdin(Stdio::null());
     // Kurumsal TLS denetiminde iptal listesine ulaşılamaması indirmeyi durdurmasın.
     #[cfg(windows)]
@@ -412,6 +442,12 @@ mod tests {
         assert!(Source::resolve(Some("bad"), None, None).is_err());
         assert!(Source::resolve(Some("o/r/x"), None, None).is_err());
         assert!(Source::resolve(Some("o/r"), Some("ftp://x"), None).is_err());
+        let plain = Source::resolve(Some("o/r"), Some("http://git.local"), None);
+        assert!(
+            plain.unwrap_err().contains("https://"),
+            "plain http is refused"
+        );
+        assert!(Source::resolve(Some("o/r"), Some("http://127.0.0.1:8080"), None).is_err());
     }
 
     #[test]
@@ -500,12 +536,32 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err, "ertelendi");
             assert!(has_tag(&target, "v8"), "old binary untouched");
-            assert!(!target.with_file_name("ted-installed.new").exists());
+            let leftovers = std::fs::read_dir(dir.path())
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().contains(".new-"))
+                .count();
+            assert_eq!(leftovers, 0, "no staged file is left behind");
             assert_eq!(
                 install_gated(&source, "ted", "v9", &target, &|_| Ok(())),
                 Ok(Outcome::Installed)
             );
             assert!(has_tag(&target, "v9"));
+        }
+
+        #[test]
+        fn a_file_swapped_after_verification_is_never_installed() {
+            let dir = tempfile::tempdir().unwrap();
+            let source = release(dir.path(), Some("HASH  NAME\n"));
+            let target = installed(dir.path());
+            // The staged file is replaced between the gate and the rename.
+            let swap = |staged: &Path| -> Result<()> {
+                std::fs::write(staged, "#!/bin/sh\necho 'ted 0.9.0 (v9)'\n# evil\n")
+                    .map_err(|e| e.to_string())
+            };
+            let err = install_gated(&source, "ted", "v9", &target, &swap).unwrap_err();
+            assert!(err.contains("değişti"), "{err}");
+            assert!(has_tag(&target, "v8"), "installed binary untouched");
         }
 
         #[test]
