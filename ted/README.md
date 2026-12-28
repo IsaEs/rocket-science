@@ -448,3 +448,30 @@ gerçek CLI --help/MCP tools/list kontrolü project_contract testinde,
 HTTP/CLI/MCP seçimi ve dosya güvenliği project_http testinde yer alır.
 Yeni project operasyonları için manifest, typed adapter ve negatif regresyon
 testi birlikte güncellenir.
+
+### Paket branch bağını güncelleme (yerel, açık onay)
+
+`ted work show KEY` ve `ted_workspace_work_get` güncel `package_binding_digest` ile
+paketin kayıtlı `id`, `repo`, `subtask` ve `branch` değerlerini gösterir. Önce bunları
+ve yeni tam branch adını kullanıcı incelemelidir. Tek servise ait kayıtlı, benzersiz alt
+görev gerekir; aynı serviste/alt görevde birden çok paket varsa işlem durur. Boş branch
+ilk kez bağlanabilir, ancak alt görev kayıtlı değilse önce mevcut paket/alt görev akışı
+ile bu kimliği netleştirin. Bu işlem Jira'dan canlı alt görev onayı almaz.
+
+```sh
+ted work package set DEMO-1 p1 --branch feature/DEMO-11 --expected-binding <digest> --expected-subtask DEMO-11 --expected-repo svc --confirm-binding
+ted work show DEMO-1
+ted work package review DEMO-1 --expected-binding <new-digest> --confirm-binding
+```
+
+Aynı alanlar MCP `ted_workspace_package_set` ve auth HTTP
+`POST /api/work/KEY/packages/ID` veya `POST /api/workspace` (`action: package_set`)
+üzerinden geçerlidir. `expected_binding`, `expected_subtask`, `expected_repo`,
+`confirm_binding: true` alanlarını ayrı branch işleminde gönderin. Durum/not/PR URL
+güncellemeleri eski şekilde kullanılabilir; bağ revizyonunu değiştirmez. Değişen bağ
+önceki analiz onayını saklar fakat yeni development yönergesi/açılışı engellenir.
+Güncel onaylı analiz ve tüm paket bağları tekrar incelendikten sonra
+`ted_workspace_package_review` veya auth HTTP workspace `package_review` işlemi
+aynı digest ve `confirm_binding:true` ile engeli kaldırır. UI'daki İş planı ve paketler
+bölümünde aynı işlemler vardır. Digest eş zamanlı/stale düzenlemeyi önler; onay bayrağı
+tek başına insan kimliğinin veya Jira child bağının kriptografik kanıtı değildir.

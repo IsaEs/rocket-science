@@ -148,12 +148,9 @@ pub fn resume_spec(state_dir: &Path, key: &str, id: &str) -> Result<Resume> {
     if s.analysis_session
         .as_ref()
         .is_some_and(|m| m.stage == crate::analysis_work::AnalysisStage::Development)
-        && !w
-            .analysis
-            .as_ref()
-            .is_some_and(crate::analysis_work::AnalysisState::ready)
+        && !w.development_ready()
     {
-        bail!("Development için güncel analiz revizyonunu inceleyip onaylayın");
+        bail!("Development için güncel analiz ve paket bağlarını inceleyip onaylayın");
     }
     let cwd = s.cwd.clone().or_else(|| {
         if provider != CliProvider::Claude {
@@ -467,6 +464,16 @@ pub enum Request {
         /// Exact task branch for an existing package (e.g. the child task's feature branch).
         #[serde(default)]
         branch: Option<String>,
+        expected_binding: Option<String>,
+        expected_subtask: Option<String>,
+        expected_repo: Option<String>,
+        #[serde(default)]
+        confirm_binding: bool,
+    },
+    PackageReview {
+        key: String,
+        expected_binding: String,
+        confirm_binding: bool,
     },
 }
 fn default_memory_limit() -> usize {
@@ -696,13 +703,32 @@ pub async fn execute(
             note,
             pr_url,
             branch,
-        } => Ok(json!(store.set_package(
+            expected_binding,
+            expected_subtask,
+            expected_repo,
+            confirm_binding,
+        } => Ok(json!(store.set_package_guarded(
             &key,
             &id,
             status.as_deref(),
             pr_url.as_deref(),
             note.as_deref(),
-            branch.as_deref()
+            branch.as_deref(),
+            crate::work::BindingConsent {
+                expected_binding: expected_binding.as_deref(),
+                expected_subtask: expected_subtask.as_deref(),
+                expected_repo: expected_repo.as_deref(),
+                confirm_binding
+            }
+        )?)),
+        PackageReview {
+            key,
+            expected_binding,
+            confirm_binding,
+        } => Ok(json!(store.review_package_bindings(
+            &key,
+            &expected_binding,
+            confirm_binding
         )?)),
     }
 }

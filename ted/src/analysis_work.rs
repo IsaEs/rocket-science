@@ -270,11 +270,13 @@ impl Store {
         let state = w.analysis.clone().unwrap_or_default();
         Ok(json!({
             "analysis": state,
-            "ready": state.ready(),
+            "ready": w.development_ready(),
+            "package_binding_digest":w.package_binding_digest(),
+            "package_bindings_need_review":w.package_bindings_need_review(),
             "analysis_session":session_for(&w,AnalysisStage::Analysis),
             "development_session":session_for(&w,AnalysisStage::Development),
             "analysis_prompt":analysis_prompt(key,state.revision),
-            "development_prompt":state.approval.as_ref().filter(|_|state.ready()).map(|a|development_prompt(key,a,&self.origin_hints,&w.packages)),
+            "development_prompt":state.approval.as_ref().filter(|_|w.development_ready()).map(|a|development_prompt(key,a,&self.origin_hints,&w.packages)),
         }))
     }
 

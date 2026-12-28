@@ -140,6 +140,88 @@ pub struct Work {
     pub sessions: Vec<AgentSession>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analysis: Option<crate::analysis_work::AnalysisState>,
+    #[serde(default)]
+    pub package_binding_revision: u64,
+    #[serde(default)]
+    pub package_binding_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_reviewed_identity: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct BindingConsent<'a> {
+    pub expected_binding: Option<&'a str>,
+    pub expected_subtask: Option<&'a str>,
+    pub expected_repo: Option<&'a str>,
+    pub confirm_binding: bool,
+}
+
+impl Work {
+    fn identity_digest(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let rows: Vec<_> = self
+            .packages
+            .iter()
+            .map(|p| (&p.id, &p.repo, &p.subtask, &p.branch))
+            .collect();
+        format!(
+            "{:x}",
+            Sha256::digest(
+                serde_json::to_vec(&(
+                    "ted-package-identity-v1",
+                    &self.key,
+                    self.package_binding_revision,
+                    rows
+                ))
+                .expect("serializable identity")
+            )
+        )
+    }
+
+    /// An optimistic binding token, not a user authorization proof.
+    pub fn package_binding_digest(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let analysis = self.analysis.as_ref().map(|a| {
+            (
+                a.revision,
+                a.approval.as_ref().map(|v| (v.revision, &v.reviewed_at)),
+            )
+        });
+        format!(
+            "{:x}",
+            Sha256::digest(
+                serde_json::to_vec(&("ted-package-binding-v1", self.identity_digest(), analysis))
+                    .expect("serializable identity")
+            )
+        )
+    }
+
+    fn ambiguous_package_identity(&self) -> bool {
+        let mut ids = std::collections::BTreeSet::new();
+        let mut services = std::collections::BTreeSet::new();
+        let mut children = std::collections::BTreeSet::new();
+        self.packages.iter().any(|p| {
+            !ids.insert(p.id.as_str())
+                || (!p.repo.is_empty() && !services.insert(p.repo.trim().to_ascii_lowercase()))
+                || (!p.subtask.is_empty() && !children.insert(p.subtask.to_ascii_uppercase()))
+        })
+    }
+
+    pub fn package_bindings_need_review(&self) -> bool {
+        self.ambiguous_package_identity()
+            || self.package_binding_pending
+            || self
+                .package_reviewed_identity
+                .as_ref()
+                .is_some_and(|expected| expected != &self.identity_digest())
+    }
+
+    pub fn development_ready(&self) -> bool {
+        self.analysis
+            .as_ref()
+            .is_some_and(crate::analysis_work::AnalysisState::ready)
+            && !self.package_bindings_need_review()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -587,6 +669,28 @@ impl Store {
         note: Option<&str>,
         branch: Option<&str>,
     ) -> Result<Work> {
+        self.set_package_guarded(
+            key,
+            id,
+            status,
+            pr_url,
+            note,
+            branch,
+            BindingConsent::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_package_guarded(
+        &self,
+        key: &str,
+        id: &str,
+        status: Option<&str>,
+        pr_url: Option<&str>,
+        note: Option<&str>,
+        branch: Option<&str>,
+        consent: BindingConsent<'_>,
+    ) -> Result<Work> {
         if let Some(b) = branch
             && !valid_branch(b)
         {
@@ -600,11 +704,72 @@ impl Store {
         check_url(pr_url.unwrap_or_default())?;
         let _lock = self.lock(key)?;
         let mut work = self.load(key)?;
+        let current = work
+            .packages
+            .iter()
+            .find(|p| p.id == id)
+            .with_context(|| format!("No package {id} on {key}"))?;
+        let material = branch.is_some_and(|b| b != current.branch);
+        if branch.is_some() {
+            if status.is_some() || pr_url.is_some() || note.is_some() {
+                bail!("Branch bağını durum/not/PR değişikliklerinden ayrı onaylayın");
+            }
+            if !consent.confirm_binding
+                || consent.expected_binding != Some(work.package_binding_digest().as_str())
+            {
+                bail!(
+                    "Paket bağı değişti veya açık onay eksik; güncel paket listesini yeniden okuyup onaylayın"
+                );
+            }
+            if current.repo.trim().is_empty()
+                || !valid_issue_key(&current.subtask)
+                || current.subtask == key
+                || consent.expected_subtask != Some(current.subtask.as_str())
+                || consent.expected_repo != Some(current.repo.as_str())
+            {
+                bail!("Paketin kayıtlı alt görevi ve servisi birebir doğrulanmalı");
+            }
+            if work.ambiguous_package_identity()
+                || work.packages.iter().filter(|p| p.id == id).count() != 1
+                || work
+                    .packages
+                    .iter()
+                    .filter(|p| p.repo.eq_ignore_ascii_case(&current.repo))
+                    .count()
+                    != 1
+                || work
+                    .packages
+                    .iter()
+                    .filter(|p| p.subtask.eq_ignore_ascii_case(&current.subtask))
+                    .count()
+                    != 1
+            {
+                bail!(
+                    "Aynı servis veya alt görev için birden fazla paket var; otomatik bağlama yok"
+                );
+            }
+        } else if consent.confirm_binding
+            || consent.expected_binding.is_some()
+            || consent.expected_repo.is_some()
+            || consent.expected_subtask.is_some()
+        {
+            bail!("Bağ onayı yalnız branch değişikliği için kullanılır");
+        }
+        if branch.is_some() && !material {
+            return Ok(work);
+        }
+        if material {
+            work.package_binding_revision = work
+                .package_binding_revision
+                .checked_add(1)
+                .context("Paket bağ revizyonu sınırı")?;
+            work.package_binding_pending = true;
+        }
         let p = work
             .packages
             .iter_mut()
             .find(|p| p.id == id)
-            .with_context(|| format!("No package {id} on {key}"))?;
+            .expect("checked package");
         if let Some(s) = status {
             p.status = s.into();
         }
@@ -617,9 +782,66 @@ impl Store {
         if let Some(b) = branch {
             p.branch = b.into();
         }
-        let line = format!("{} {} → {}", p.id, p.title, p.status);
+        let line = if material {
+            format!(
+                "{}: branch bağı kullanıcı onayıyla değişti; development için paket bağı yeniden incelenmeli",
+                p.id
+            )
+        } else {
+            format!("{} {} → {}", p.id, p.title, p.status)
+        };
         self.save(&work)?;
         self.log(key, "package", &line);
+        Ok(work)
+    }
+
+    /// Review exact current package binding independently of the immutable analysis approval.
+    pub fn review_package_bindings(
+        &self,
+        key: &str,
+        expected: &str,
+        confirmed: bool,
+    ) -> Result<Work> {
+        let _lock = self.lock(key)?;
+        let mut work = self.load(key)?;
+        if !confirmed || expected != work.package_binding_digest() {
+            bail!("Güncel paket bağını açıkça inceleyip onaylayın");
+        }
+        if !work
+            .analysis
+            .as_ref()
+            .is_some_and(crate::analysis_work::AnalysisState::ready)
+        {
+            bail!("Önce güncel analiz revizyonunu onaylayın");
+        }
+        if work.ambiguous_package_identity() {
+            bail!("Paket listesi belirsiz: yinelenen servis, alt görev veya paket kimliği");
+        }
+        let mut services = std::collections::BTreeSet::new();
+        let mut children = std::collections::BTreeSet::new();
+        for p in work.packages.iter().filter(|p| !p.repo.is_empty()) {
+            if !services.insert(p.repo.to_ascii_lowercase())
+                || !valid_issue_key(&p.subtask)
+                || p.subtask == key
+                || !children.insert(p.subtask.to_ascii_uppercase())
+                || !valid_branch(&p.branch)
+            {
+                bail!(
+                    "Paket listesi belirsiz veya eksik: her servis için kayıtlı benzersiz alt görev ve branch gerekli"
+                );
+            }
+        }
+        if !work.package_bindings_need_review() {
+            return Ok(work);
+        }
+        work.package_reviewed_identity = Some(work.identity_digest());
+        work.package_binding_pending = false;
+        self.save(&work)?;
+        self.log(
+            key,
+            "package",
+            "Güncel paket bağları kullanıcı tarafından yeniden incelendi; analiz onayı korundu",
+        );
         Ok(work)
     }
 
@@ -1208,7 +1430,10 @@ impl Store {
     }
 
     pub fn context(&self, key: &str) -> Result<serde_json::Value> {
-        Ok(json!({"work": self.load(key)?, "plan":self.plan(key)?, "events":self.timeline(key)?}))
+        let work = self.load(key)?;
+        Ok(
+            json!({"package_binding_digest": work.package_binding_digest(), "package_bindings_need_review":work.package_bindings_need_review(),"work": work, "plan":self.plan(key)?, "events":self.timeline(key)?}),
+        )
     }
 
     pub fn end_session(&self, key: &str, id: &str, note: Option<&str>) -> Result<Work> {
@@ -1372,9 +1597,47 @@ mod refine_tests {
         store
             .set_package("DEMO-1", "p1", Some("doing"), None, Some("note"), None)
             .unwrap();
+        let mut seed = store.load("DEMO-1").unwrap();
+        seed.packages[0].subtask = "DEMO-11".into();
+        store.save(&seed).unwrap();
+        let digest = seed.package_binding_digest();
+        let consent = || BindingConsent {
+            expected_binding: Some(&digest),
+            expected_subtask: Some("DEMO-11"),
+            expected_repo: Some("svc-a"),
+            confirm_binding: true,
+        };
+        assert!(
+            store
+                .set_package("DEMO-1", "p1", None, None, None, Some("feature/DEMO-11"))
+                .is_err()
+        );
         let w = store
-            .set_package("DEMO-1", "p1", None, None, None, Some("feature/DEMO-11"))
+            .set_package_guarded(
+                "DEMO-1",
+                "p1",
+                None,
+                None,
+                None,
+                Some("feature/DEMO-11"),
+                consent(),
+            )
             .unwrap();
+        assert!(w.package_bindings_need_review());
+        assert_ne!(w.package_binding_digest(), digest);
+        assert!(
+            store
+                .set_package_guarded(
+                    "DEMO-1",
+                    "p1",
+                    None,
+                    None,
+                    None,
+                    Some("feature/other"),
+                    consent()
+                )
+                .is_err()
+        );
         let p = &w.packages[0];
         assert_eq!(
             (
