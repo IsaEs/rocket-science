@@ -364,22 +364,51 @@ pub fn status(state_dir: &Path) -> Status {
             state: "unknown".into(),
             ..Status::default()
         });
-    status.running_version = selfupdate::version().to_string();
-    status.running_tag = selfupdate::current_tag().map(str::to_string);
-    // Legacy status did not distinguish the running executable from installed bytes.
-    if status.manifest_sha256.is_none() {
+    refresh_running(
+        &mut status,
+        selfupdate::version(),
+        selfupdate::current_tag(),
+    );
+    status.terminal_host = Some(crate::terminal_host::status(state_dir));
+    status
+}
+
+/// The installed fields describe the last verified observation, not a new
+/// disk probe. Refresh only the running-process evidence on this read path.
+fn refresh_running(status: &mut Status, version: &str, tag: Option<&str>) {
+    status.running_version = version.to_string();
+    status.running_tag = tag.map(str::to_string);
+    let checked = status.expected_release().is_some();
+    if !checked {
         status.installed_version = "Bilinmiyor".into();
         status.installed_tag = None;
     }
-    // The restart happened: this process now runs the release that was installed.
-    if status.state == "installed_restart_needed"
-        && status.running_tag.is_some()
-        && status.running_tag == status.latest
-    {
+    let observed_latest = checked
+        && tag.is_some()
+        && status.latest.as_deref() == tag
+        && status.installed_tag.as_deref() == tag;
+    let mut restarted = false;
+    for tool in &mut status.tools {
+        if tool.tool != "ted" {
+            continue;
+        }
+        tool.running_tag = status.running_tag.clone();
+        if !checked {
+            tool.installed_version = None;
+            tool.installed_tag = None;
+        }
+        if observed_latest
+            && tool.installed_tag.as_deref() == tag
+            && tool.installed_version.is_some()
+            && matches!(tool.result.as_str(), "installed" | "restart_needed")
+        {
+            tool.result = "current".into();
+            restarted = true;
+        }
+    }
+    if restarted && status.state == "installed_restart_needed" {
         status.state = "up_to_date".into();
     }
-    status.terminal_host = Some(crate::terminal_host::status(state_dir));
-    status
 }
 
 #[cfg(test)]
@@ -467,6 +496,60 @@ mod tests {
             running_tag: None,
         });
         assert_eq!(classify(&r).0, "available");
+    }
+
+    #[test]
+    fn restart_refreshes_ted_row_only_with_recorded_installed_evidence() {
+        let make = || Status {
+            installed_version: "ted 1 (v1)".into(),
+            installed_tag: Some("v1".into()),
+            latest: Some("v1".into()),
+            manifest_sha256: Some("a".repeat(64)),
+            source_id: Some("b".repeat(64)),
+            state: "installed_restart_needed".into(),
+            tools: vec![
+                ToolStatus {
+                    tool: "ted".into(),
+                    result: "restart_needed".into(),
+                    installed_version: Some("ted 1 (v1)".into()),
+                    installed_tag: Some("v1".into()),
+                    running_tag: Some("v0".into()),
+                },
+                ToolStatus {
+                    tool: "radar".into(),
+                    result: "failed: fixture".into(),
+                    installed_version: None,
+                    installed_tag: None,
+                    running_tag: None,
+                },
+            ],
+            ..Status::default()
+        };
+        let mut success = make();
+        success.tools[1].result = "current".into();
+        refresh_running(&mut success, "1 (v1)", Some("v1"));
+        assert_eq!(success.state, "up_to_date");
+        assert_eq!(success.tools[0].result, "current");
+        assert_eq!(success.tools[0].running_tag.as_deref(), Some("v1"));
+        assert_eq!(success.tools[1].result, "current");
+        assert!(success.tools[1].running_tag.is_none());
+        let mut partial = make();
+        partial.state = "partial".into();
+        refresh_running(&mut partial, "1 (v1)", Some("v1"));
+        assert_eq!(partial.state, "partial");
+        assert_eq!(partial.tools[0].result, "current");
+        assert_eq!(partial.tools[1].result, "failed: fixture");
+        let mut unknown = make();
+        unknown.tools[0].installed_tag = None;
+        refresh_running(&mut unknown, "1 (v1)", Some("v1"));
+        assert_eq!(unknown.state, "installed_restart_needed");
+        assert_eq!(unknown.tools[0].result, "restart_needed");
+        let mut legacy = make();
+        legacy.manifest_sha256 = None;
+        refresh_running(&mut legacy, "1 (v1)", Some("v1"));
+        assert_eq!(legacy.state, "installed_restart_needed");
+        assert!(legacy.installed_tag.is_none());
+        assert!(legacy.tools[0].installed_tag.is_none());
     }
 
     #[test]
