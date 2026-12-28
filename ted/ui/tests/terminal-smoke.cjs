@@ -174,8 +174,15 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   await page.waitForFunction(()=>window.fixture.reads["fixture-4"].length===0);
   await page.waitForTimeout(400);
   assert.equal(await writes(),before,"replayed queries are not answered");
+  // A key typed while a long replay is still being drawn is not a reply: it goes through.
+  const filler=Array.from(new TextEncoder().encode("line of old output\r\n".repeat(40000)));
+  await page.evaluate(b=>{window.fixture.reads={"fixture-4":[{bytes:b,exit_code:null,dropped_bytes:0,replay:true}]};},filler);
+  await page.waitForFunction(()=>window.fixture.reads["fixture-4"].length===0);
+  await page.locator(".xterm-helper-textarea").last().focus();
+  await page.keyboard.type("z");
+  await page.waitForFunction(()=>window.fixture.calls.some(c=>c.name==="terminal_write"&&c.args.sessionId==="fixture-4"&&c.args.data==="z"));
   await page.evaluate(q=>{window.fixture.reads={"fixture-4":[{bytes:q,exit_code:null,dropped_bytes:0,replay:false}]};},queries);
-  await page.waitForFunction(b=>window.fixture.calls.filter(c=>c.name==="terminal_write"&&c.args.sessionId==="fixture-4").length>b,before);
+  await page.waitForFunction(b=>window.fixture.calls.filter(c=>c.name==="terminal_write"&&c.args.sessionId==="fixture-4"&&c.args.data!=="z").length>b,before);
   assert.deepEqual(errors,[]);
   console.log("Packaged Claude UI: two tabs, select, stdin, dock resize/maximize/hide, detach/redock preserves panes and pending, resume dedup, close PASS");
  }finally{await browser.close();}

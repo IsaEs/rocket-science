@@ -144,6 +144,16 @@ function measureDims(){
     return d&&d.cols>=20&&d.rows>=5?d:null;
   }catch{return null;}finally{pane.remove();}
 }
+// What xterm.js answers by itself to cursor, attribute, status, mode, window and
+// colour queries. Each reply arrives as one onData call.
+const AUTO_REPLIES=[
+  /^\x1b\[\??\d+(;\d+)*R$/,
+  /^\x1b\[[?>=]?[\d;]*c$/,
+  /^\x1b\[\??\d+n$/,
+  /^\x1b\[\??\d+(;\d+)?\$y$/,
+  /^\x1b\[\d+(;\d+)+t$/,
+  /^\x1b\](?:4;\d+|1[0-2]);rgb:[0-9a-fA-F\/]+(?:\x07|\x1b\\)$/,
+];
 function addTab(selection,restored=false){
   const id=selection.session_id;
   if(tabs.has(id))return tabs.get(id);
@@ -166,7 +176,9 @@ function addTab(selection,restored=false){
   term.onData(data=>{
     // Replies the terminal view generates while old output is replayed (cursor
     // position, device attributes, colour queries) are not input of the user.
-    if(t.exited||starting||t.replaying)return;
+    // Only those known replies are dropped; keys typed meanwhile still go through.
+    if(t.exited||starting)return;
+    if(t.replaying&&AUTO_REPLIES.some(re=>re.test(data)))return;
     t.send=t.send.then(()=>invoke("terminal_write",{sessionId:id,data})).catch(e=>message(e));
   });
   term.onResize(()=>{if(visibleIds().includes(id))resize(t);});
