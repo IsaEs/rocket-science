@@ -17,6 +17,14 @@ pub enum ReadRequest<'a> {
         key: &'a str,
         extra_fields: &'a [String],
     },
+    /// Fixed POST-body preview; Radar must perform only metadata reads.
+    JiraDevelopmentPreview {
+        parent: &'a str,
+        summary: &'a str,
+        description: &'a str,
+        issue_type: &'a str,
+        fields: &'a serde_json::Map<String, Value>,
+    },
     ConfluencePage {
         id: &'a str,
     },
@@ -207,6 +215,15 @@ pub enum WriteRequest<'a> {
         summary: &'a str,
         description: &'a str,
         issue_type: &'a str,
+    },
+    /// Snapshot-bound development create; only the shared exact confirmed path.
+    JiraDevelopmentCreate {
+        parent: &'a str,
+        summary: &'a str,
+        description: &'a str,
+        issue_type: &'a str,
+        fields: &'a serde_json::Map<String, Value>,
+        guard: &'a Value,
     },
     /// Writes one entry of the local live-versions file shared with pist;
     /// an empty reference removes the service.
@@ -503,6 +520,45 @@ impl<'a> RadarBridge<'a> {
         }
         serde_json::from_slice(&stdout).context("Radar returned invalid JSON")
     }
+}
+
+fn development_create_args(
+    parent: &str,
+    summary: &str,
+    description: &str,
+    issue_type: &str,
+    fields: &serde_json::Map<String, Value>,
+) -> Result<Vec<String>> {
+    if !valid_issue_key(parent)
+        || parent.len() > 80
+        || summary.trim().is_empty()
+        || summary.len() > 240
+        || description.len() > 1024
+        || issue_type.trim().is_empty()
+        || issue_type.len() > 80
+        || [summary, description, issue_type]
+            .iter()
+            .any(|s| s.chars().any(char::is_control))
+        || fields.is_empty()
+        || fields.len() > 30
+    {
+        bail!("Invalid development task request");
+    }
+    let json = serde_json::to_string(fields)?;
+    if json.len() > 24 * 1024 {
+        bail!("Development creation fields exceed bounded payload");
+    }
+    let project = parent.split_once('-').context("Invalid parent")?.0;
+    Ok(vec![
+        "jira".into(),
+        "create".into(),
+        format!("--project={project}"),
+        format!("--parent={parent}"),
+        format!("--summary={summary}"),
+        format!("--description={description}"),
+        format!("--issue-type={issue_type}"),
+        format!("--fields={json}"),
+    ])
 }
 
 impl ReadRequest<'_> {
@@ -842,6 +898,19 @@ impl ReadRequest<'_> {
                     (*to).into(),
                 ])
             }
+            Self::JiraDevelopmentPreview {
+                parent,
+                summary,
+                description,
+                issue_type,
+                fields,
+            } => {
+                let mut argv =
+                    development_create_args(parent, summary, description, issue_type, fields)?;
+                argv.push("--dry-run".into());
+                argv.push("--development-preview".into());
+                Ok(argv)
+            }
             Self::ConfluencePage { id } => {
                 if id.is_empty()
                     || !id.bytes().all(|b| b.is_ascii_digit())
@@ -894,6 +963,14 @@ impl ReadRequest<'_> {
             Self::JiraIssue { key } | Self::JiraIssueFields { key, .. } => {
                 if data["key"].as_str() != Some(*key) || !data["fields"].is_object() {
                     bail!("Radar returned an invalid or mismatched Jira issue");
+                }
+            }
+            Self::JiraDevelopmentPreview { .. } => {
+                if data["dry_run"] != true
+                    || !data["body"]["fields"].is_object()
+                    || !data["check"].is_object()
+                {
+                    bail!("Radar returned invalid development dry run");
                 }
             }
             Self::ConfluencePage { id } => {
@@ -1172,6 +1249,23 @@ impl WriteRequest<'_> {
                     "--parent".into(),
                     (*parent).into(),
                 ])
+            }
+            Self::JiraDevelopmentCreate {
+                parent,
+                summary,
+                description,
+                issue_type,
+                fields,
+                guard,
+            } => {
+                let mut argv =
+                    development_create_args(parent, summary, description, issue_type, fields)?;
+                let payload = serde_json::to_string(guard)?;
+                if !guard.is_object() || payload.len() > 64 * 1024 {
+                    bail!("Invalid bounded development guard");
+                }
+                argv.push(format!("--development-guard={payload}"));
+                Ok(argv)
             }
             Self::LiveSet { service, reference } => {
                 if !valid_identifier(service) {

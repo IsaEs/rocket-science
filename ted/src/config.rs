@@ -79,6 +79,7 @@ pub struct JiraListConfig {
     pub limit: u32,
     /// Jira field that holds the sprint (usually customfield_10020 or similar); empty hides sprint info.
     pub sprint_field: String,
+    pub development: crate::development::DevelopmentConfig,
 }
 
 impl Default for JiraListConfig {
@@ -88,6 +89,7 @@ impl Default for JiraListConfig {
                 .into(),
             limit: 50,
             sprint_field: "customfield_10020".into(),
+            development: crate::development::DevelopmentConfig::default(),
         }
     }
 }
@@ -466,6 +468,7 @@ impl TedConfig {
         if self.jira.jql.trim().is_empty() || !(1..=100).contains(&self.jira.limit) {
             bail!("jira.jql must not be empty and jira.limit must be between 1 and 100");
         }
+        self.jira.development.validate()?;
         self.worklog.validate()?;
         self.trace.validate()?;
         self.analyzer.validate()?;

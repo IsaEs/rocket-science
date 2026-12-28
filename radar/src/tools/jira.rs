@@ -6,7 +6,7 @@ use crate::tools::{
     opt_bool, opt_object, opt_str, opt_string_array, opt_u32, path_segment, req_str, McpToolSpec,
     ServiceTool,
 };
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use async_trait::async_trait;
 use serde_json::{json, Map, Value};
 use zeroize::Zeroizing;
@@ -169,6 +169,22 @@ impl<'a> JiraClient<'a> {
         }
     }
 
+    async fn development_check(&self, project: &str, issue_type: &str, fields: &Value) -> Value {
+        match self.exact_create_fields(project, issue_type).await {
+            Ok((meta, subtask)) => {
+                let mut result = field_check(&meta, fields, true);
+                result["metadata_complete"] = json!(true);
+                result["subtask"] = json!(subtask);
+                result["field_names"] = json!(meta
+                    .iter()
+                    .map(|(id, name, _)| (id, name))
+                    .collect::<std::collections::BTreeMap<_, _>>());
+                result
+            }
+            Err(e) => json!({ "checked": false, "error": format!("{e:#}") }),
+        }
+    }
+
     /// Like [`Self::create_check`] for an update, against the issue's editmeta.
     pub async fn update_check(&self, key: &str, fields: &Value) -> Value {
         match self.edit_metadata(key).await {
@@ -272,6 +288,167 @@ impl<'a> JiraClient<'a> {
         Ok(fields.iter().map(|(id, f)| row(id, f)).collect())
     }
 
+    /// (field id, name, required without default) plus explicit subtask type.
+    /// Completeness is evidence: a paged create screen cannot prove absent
+    /// mandatory fields. Never treat malformed/partial metadata as success.
+    async fn exact_create_fields(
+        &self,
+        project: &str,
+        issue_type: &str,
+    ) -> Result<(Vec<(String, String, bool)>, Option<bool>)> {
+        let types_url = format!(
+            "{}/issue/createmeta/{}/issuetypes",
+            self.api_base,
+            path_segment(project)
+        );
+        let types = self
+            .http
+            .send_json(
+                self.http
+                    .get(&types_url)
+                    .bearer_auth(&*self.token)
+                    .query(&[("maxResults", "200")]),
+                "Jira",
+            )
+            .await;
+        fn row(id: &str, f: &Value) -> Result<(String, String, bool)> {
+            ensure!(
+                !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                "Malformed Jira create field ID"
+            );
+            let name = f["name"]
+                .as_str()
+                .filter(|n| !n.trim().is_empty())
+                .context("Missing Jira create field name")?;
+            let required = f["required"]
+                .as_bool()
+                .context("Missing Jira required-field evidence")?;
+            Ok((
+                id.to_owned(),
+                name.to_owned(),
+                required && !f["hasDefaultValue"].as_bool().unwrap_or(false),
+            ))
+        }
+        fn complete(v: &Value) -> Result<&Vec<Value>> {
+            ensure!(
+                v["_radar_cache"]["status"] != "stale",
+                "Stale Jira create metadata"
+            );
+            let rows = v["values"]
+                .as_array()
+                .context("Missing create metadata values")?;
+            ensure!(
+                v["startAt"].as_u64() == Some(0)
+                    && (v["total"].as_u64() == Some(rows.len() as u64)
+                        || v["isLast"].as_bool() == Some(true)
+                        || v["isLastPage"].as_bool() == Some(true))
+                    && v["total"].as_u64().is_none_or(|n| n == rows.len() as u64)
+                    && v["isLast"].as_bool() != Some(false)
+                    && v["isLastPage"].as_bool() != Some(false),
+                "Incomplete Jira create metadata page"
+            );
+            Ok(rows)
+        }
+        if let Err(ref error) = types {
+            if !error
+                .downcast_ref::<crate::client::HttpStatusError>()
+                .is_some_and(|e| matches!(e.status, 404 | 405))
+            {
+                return Err(anyhow!("Exact Jira create metadata unavailable: {error}"));
+            }
+        }
+        let (meta, subtask) = if let Ok(types) = types {
+            let list = complete(&types)?;
+            let matching = list
+                .iter()
+                .filter(|t| {
+                    t["name"]
+                        .as_str()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(issue_type))
+                })
+                .collect::<Vec<_>>();
+            ensure!(
+                matching.len() == 1,
+                "Expected exactly one configured Jira issue type"
+            );
+            let found = matching[0];
+            let id = found["id"]
+                .as_str()
+                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                .context("Missing issue type ID")?;
+            let url = format!("{types_url}/{}", path_segment(id));
+            let data = self
+                .http
+                .send_json(
+                    self.http
+                        .get(&url)
+                        .bearer_auth(&*self.token)
+                        .query(&[("maxResults", "500")]),
+                    "Jira",
+                )
+                .await?;
+            let fields = complete(&data)?;
+            (
+                fields
+                    .iter()
+                    .map(|f| row(f["fieldId"].as_str().unwrap_or_default(), f))
+                    .collect::<Result<Vec<_>>>()?,
+                found["subtask"].as_bool(),
+            )
+        } else {
+            // The older endpoint has an expanded, unpaged field object.
+            let url = format!("{}/issue/createmeta", self.api_base);
+            let data = self
+                .http
+                .send_json(
+                    self.http.get(&url).bearer_auth(&*self.token).query(&[
+                        ("projectKeys", project),
+                        ("issuetypeNames", issue_type),
+                        ("expand", "projects.issuetypes.fields"),
+                    ]),
+                    "Jira",
+                )
+                .await?;
+            ensure!(
+                data["_radar_cache"]["status"] != "stale",
+                "Stale Jira create metadata"
+            );
+            let projects = data["projects"]
+                .as_array()
+                .context("Missing Jira create projects")?;
+            ensure!(
+                projects.len() == 1 && projects[0]["key"] == project,
+                "Ambiguous Jira create project"
+            );
+            let types = projects[0]["issuetypes"]
+                .as_array()
+                .context("Missing Jira create issue types")?;
+            ensure!(
+                types.len() == 1
+                    && types[0]["name"]
+                        .as_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(issue_type)),
+                "Ambiguous Jira create issue type"
+            );
+            let fields = types[0]["fields"]
+                .as_object()
+                .context("Missing Jira create fields")?;
+            (
+                fields
+                    .iter()
+                    .map(|(id, f)| row(id, f))
+                    .collect::<Result<Vec<_>>>()?,
+                types[0]["subtask"].as_bool(),
+            )
+        };
+        let mut ids = std::collections::BTreeSet::new();
+        ensure!(
+            !meta.is_empty() && meta.iter().all(|(id, _, _)| ids.insert(id)),
+            "Empty/duplicate Jira create field metadata"
+        );
+        Ok((meta, subtask))
+    }
+
     pub async fn view_issue(&self, key: &str) -> Result<Value> {
         self.view_issue_with_extra_fields(key, None).await
     }
@@ -329,6 +506,162 @@ impl<'a> JiraClient<'a> {
             .bearer_auth(&*self.token)
             .json(&body);
         self.http.send_json(req, "Jira").await
+    }
+
+    pub async fn development_preview(&self, issue: &CreateIssueRequest<'_>) -> Result<Value> {
+        ensure!(
+            issue.dry_run && issue.parent.is_some(),
+            "Exact development preview requires dry-run and parent"
+        );
+        let live = self.http.exact_worklog_copy()?;
+        let exact = JiraClient {
+            http: &live,
+            api_base: self.api_base.clone(),
+            token: self.token.clone(),
+        };
+        let (endpoint, body) = exact.create_body(issue)?;
+        let check = exact
+            .development_check(issue.project, issue.issue_type, &body["fields"])
+            .await;
+        Ok(json!({"dry_run":true,"method":"POST","path":endpoint,"body":body,"check":check}))
+    }
+
+    /// Exact TED development create. Same authenticated client rechecks the
+    /// actor, full parent-child inventory, metadata, and exact body immediately
+    /// before its one POST; no redirect, stale cache or automatic write retry.
+    /// This is not authorization to perform a real action by itself; the TED
+    /// caller has an explicit preview approval and durable local attempt fence.
+    pub async fn development_create(
+        &self,
+        issue: &CreateIssueRequest<'_>,
+        raw: &Value,
+    ) -> Result<Value> {
+        use serde::Deserialize;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Guard {
+            context: super::worklog_contract::ContextIdentity,
+            inventory: Value,
+            service_field: String,
+            content_type_field: String,
+            check: Value,
+            body: Value,
+        }
+        fn field(s: &str) -> bool {
+            !s.is_empty()
+                && s.len() <= 80
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        }
+        let guard: Guard =
+            serde_json::from_value(raw.clone()).context("Invalid exact development guard")?;
+        ensure!(
+            !issue.dry_run
+                && field(&guard.service_field)
+                && field(&guard.content_type_field)
+                && guard.service_field != guard.content_type_field
+                && guard.content_type_field.starts_with("customfield_"),
+            "Invalid development field guard"
+        );
+        let parent = issue.parent.context("Development parent is mandatory")?;
+        ensure!(
+            parent.starts_with(&format!("{}-", issue.project)),
+            "Development parent must be in exact project"
+        );
+        let live = self.http.exact_worklog_copy()?;
+        let exact = JiraClient {
+            http: &live,
+            api_base: self.api_base.clone(),
+            token: self.token.clone(),
+        };
+        ensure!(
+            exact.worklog_context().await? == guard.context,
+            "Jira actor/site/profile changed"
+        );
+        let (endpoint, body) = exact.create_body(issue)?;
+        ensure!(
+            body == guard.body
+                && development_present(&body["fields"][&guard.service_field])
+                && development_present(&body["fields"][&guard.content_type_field]),
+            "Development creation body changed or required value missing"
+        );
+        let issue_fields = format!(
+            "issuetype,{},{}",
+            guard.service_field, guard.content_type_field
+        );
+        let parent_data = exact
+            .view_issue_with_extra_fields(parent, Some("issuetype"))
+            .await?;
+        ensure!(
+            parent_data["key"] == parent
+                && parent_data["id"].is_string()
+                && parent_data["fields"]["issuetype"]["subtask"] == false
+                && parent_data["fields"]["issuetype"]["name"].is_string(),
+            "Parent task evidence changed"
+        );
+        let rows = parent_data["fields"]["subtasks"]
+            .as_array()
+            .context("Parent child inventory missing")?;
+        ensure!(
+            rows.len() <= 40,
+            "Development child inventory limit exceeded"
+        );
+        let mut keys = std::collections::BTreeSet::new();
+        for r in rows {
+            let k = r["key"]
+                .as_str()
+                .filter(|s| {
+                    s.len() <= 80
+                        && s.starts_with(&format!("{}-", issue.project))
+                        && s.split_once('-').is_some_and(|(_, num)| {
+                            !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit())
+                        })
+                })
+                .context("Invalid child key")?;
+            ensure!(
+                k != parent && keys.insert(k),
+                "Duplicate child or parent cycle"
+            );
+        }
+        let mut children = vec![];
+        for key in keys {
+            let row = exact
+                .view_issue_with_extra_fields(key, Some(&issue_fields))
+                .await?;
+            let fields = &row["fields"];
+            ensure!(
+                row["key"] == key
+                    && row["id"].is_string()
+                    && fields["parent"]["key"] == parent
+                    && fields["issuetype"]["subtask"] == true
+                    && fields["issuetype"]["name"].is_string(),
+                "Development child identity changed"
+            );
+            children.push(json!({"key":key,"id":row["id"],"type":fields["issuetype"]["name"],
+                "service":fields[&guard.service_field],"content_type":fields[&guard.content_type_field]}));
+        }
+        let actual = json!({"parent_id":parent_data["id"],"parent_type":parent_data["fields"]["issuetype"]["name"],"children":children});
+        ensure!(
+            actual == guard.inventory,
+            "Development child inventory changed after approval"
+        );
+        let check = exact
+            .development_check(issue.project, issue.issue_type, &body["fields"])
+            .await;
+        ensure!(
+            check == guard.check
+                && check["checked"] == true
+                && check["ok"] == true
+                && check["metadata_complete"] == true
+                && check["subtask"] == true
+                && check["field_names"][&guard.content_type_field]
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("Content Type")),
+            "Development create metadata changed or is incomplete"
+        );
+        // Same client, no redirects and no cache. The remote API has no
+        // transaction spanning child inventory reads and creation.
+        let req = live.post(&endpoint).bearer_auth(&*self.token).json(&body);
+        live.send_json(req, "Jira").await
     }
 
     fn create_body(&self, issue: &CreateIssueRequest<'_>) -> Result<(String, Value)> {
@@ -1113,6 +1446,16 @@ impl<'a> ServiceTool for JiraClient<'a> {
 
 /// Jira dev-status yanıtındaki depo/commit ağacını düz listeye çevirir.
 /// `meta`: (field id, name, required without default).
+fn development_present(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::String(s) => !s.trim().is_empty() && !s.chars().any(char::is_control),
+        Value::Array(v) => !v.is_empty() && v.iter().all(development_present),
+        Value::Object(v) => !v.is_empty() && v.values().all(development_present),
+        _ => true,
+    }
+}
+
 fn field_check(meta: &[(String, String, bool)], fields: &Value, create: bool) -> Value {
     let given = fields.as_object();
     let has = |id: &str| given.is_some_and(|g| g.contains_key(id));

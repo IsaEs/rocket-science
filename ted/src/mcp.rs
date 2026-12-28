@@ -203,7 +203,7 @@ fn workspace_tools() -> Vec<Value> {
         entries.push(json!({
         "name":format!("ted_workspace_{name}"),"description":desc,
         "inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false},
-        "annotations":{"readOnlyHint":read_only,"destructiveHint":false,"openWorldHint":matches!(name,"issues"|"work_context"|"morning"|"resume")}
+        "annotations":{"readOnlyHint":read_only,"destructiveHint":name=="development_apply","openWorldHint":matches!(name,"issues"|"work_context"|"morning"|"resume"|"development_preflight"|"development_apply")}
     }))
     };
     tool(
@@ -246,6 +246,27 @@ fn workspace_tools() -> Vec<Value> {
         "Remove focus pin, not Jira work or sessions.",
         json!({"key":strg()}),
         &["key"],
+        false,
+    );
+    tool(
+        "development_preflight",
+        "Read-only exact approved analysis, configured service, Jira child/Content Type, live ref SHA and deployment epic target evidence. Select exact affected service keys. No Git/PR/deploy write.",
+        json!({"key":strg(),"environment":strg(),"services":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":12}}),
+        &["key", "environment", "services"],
+        true,
+    );
+    tool(
+        "development_apply",
+        "Apply ONE service from a freshly reproduced exact development preview revision, only after explicit user approval. Reuse verified child or create a missing development task with required fields. Unknown outcome never retried. No Git, merge, deploy or transition.",
+        json!({"key":strg(),"environment":strg(),"services":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":12},"service":strg(),"revision":strg(),"confirmed":flag()}),
+        &[
+            "key",
+            "environment",
+            "services",
+            "service",
+            "revision",
+            "confirmed",
+        ],
         false,
     );
     tool(

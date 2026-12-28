@@ -469,6 +469,12 @@ enum JiraAction {
         /// Ek Jira alanlarını içeren JSON dosyası
         #[arg(long)]
         fields_file: Option<PathBuf>,
+        /// TED exact development create guard (reviewed body, context, metadata and child inventory).
+        #[arg(long, conflicts_with = "dry_run")]
+        development_guard: Option<String>,
+        /// Exact TED development metadata preflight; requires --dry-run.
+        #[arg(long, requires = "dry_run", conflicts_with = "development_guard")]
+        development_preview: bool,
         /// Oluşturmadan gövdeyi ve eksik zorunlu / bilinmeyen alanları gösterir
         #[arg(long)]
         dry_run: bool,
@@ -2168,6 +2174,8 @@ async fn execute_cli(
                     assignee,
                     fields,
                     fields_file,
+                    development_guard,
+                    development_preview,
                     dry_run,
                 } => {
                     let description =
@@ -2175,20 +2183,29 @@ async fn execute_cli(
                     let extra = input_text(&cwd, fields, fields_file)?
                         .map(|text| tools::jira::parse_fields_object(&text))
                         .transpose()?;
-                    let data = jira
-                        .create_issue(&tools::jira::CreateIssueRequest {
-                            project: &project,
-                            summary: &summary,
-                            description: &description,
-                            issue_type: &issue_type,
-                            priority: priority.as_deref(),
-                            labels: &labels,
-                            parent: parent.as_deref(),
-                            assignee: assignee.as_deref(),
-                            extra_fields: extra.as_ref(),
-                            dry_run,
-                        })
-                        .await?;
+                    let request = tools::jira::CreateIssueRequest {
+                        project: &project,
+                        summary: &summary,
+                        description: &description,
+                        issue_type: &issue_type,
+                        priority: priority.as_deref(),
+                        labels: &labels,
+                        parent: parent.as_deref(),
+                        assignee: assignee.as_deref(),
+                        extra_fields: extra.as_ref(),
+                        dry_run,
+                    };
+                    let data = if let Some(guard) = development_guard {
+                        if guard.len() > 64 * 1024 {
+                            anyhow::bail!("Development guard exceeds limit");
+                        }
+                        jira.development_create(&request, &serde_json::from_str(&guard)?)
+                            .await?
+                    } else if development_preview {
+                        jira.development_preview(&request).await?
+                    } else {
+                        jira.create_issue(&request).await?
+                    };
                     print_json(&data)?;
                 }
                 JiraAction::Update {

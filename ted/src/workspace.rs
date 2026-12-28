@@ -332,6 +332,19 @@ pub enum Request {
     FocusRemove {
         key: String,
     },
+    DevelopmentPreflight {
+        key: String,
+        environment: String,
+        services: Vec<String>,
+    },
+    DevelopmentApply {
+        key: String,
+        environment: String,
+        services: Vec<String>,
+        service: String,
+        revision: String,
+        confirmed: bool,
+    },
     WorkGet {
         key: String,
     },
@@ -504,6 +517,35 @@ pub async fn execute(
         }
         FocusAdd { key } => focus_edit(state_dir, &key, true),
         FocusRemove { key } => focus_edit(state_dir, &key, false),
+        DevelopmentPreflight {
+            key,
+            environment,
+            services,
+        } => {
+            crate::development::preflight(config, cwd, state_dir, &key, &environment, &services)
+                .await
+        }
+        DevelopmentApply {
+            key,
+            environment,
+            services,
+            service,
+            revision,
+            confirmed,
+        } => {
+            crate::development::apply(
+                config,
+                cwd,
+                state_dir,
+                &key,
+                &environment,
+                &services,
+                &service,
+                &revision,
+                confirmed,
+            )
+            .await
+        }
         WorkGet { key } => store.context(&key),
         ProjectMemory { key, limit } => {
             let state_dir = state_dir.to_owned();

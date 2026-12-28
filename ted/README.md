@@ -448,3 +448,64 @@ gerçek CLI --help/MCP tools/list kontrolü project_contract testinde,
 HTTP/CLI/MCP seçimi ve dosya güvenliği project_http testinde yer alır.
 Yeni project operasyonları için manifest, typed adapter ve negatif regresyon
 testi birlikte güncellenir.
+
+### Exact development-task preflight (opt-in)
+
+The agent/user explicitly selects all affected service keys and a configured deployment
+environment. Use only an already reviewed/current analysis. This feature does **not**
+infer affected services from prose, grant permission to merge/push/deploy, or run Git.
+
+Configure exact Jira field IDs and values from your own authorized Jira metadata. Example
+fictional values (do not copy into a real configuration without verification):
+
+```toml
+[jira.development]
+enabled = true
+issue_type = "Development Task"
+parent_types = ["Story", "Bug"]
+service_field = "customfield_12345"
+content_type_field = "customfield_12346"
+
+[jira.development.services.shop]
+service_match = { id = "17", value = "Shop" }
+content_type_match = { id = "23", value = "Development" }
+create_fields = { customfield_12345 = { id = "17" }, customfield_12346 = { id = "23" } }
+deployment_service = "Shop"
+
+[jira.development.services.shop.live.test]
+key = "shop"
+kind = "branch"
+
+[releases.repos]
+shop = "DEMO/shop"
+```
+
+Also configure the selected `[deploy]` environment JQL, strict service summary capture
+and branch pattern, and explicit `deploy.repos`. Include all additional required Jira
+creation fields in `create_fields`; no field is guessed, and Content Type must actually
+appear by name in Jira's complete creation metadata. If the existing child identity,
+baseline, branch or environment cannot be established exactly, stop.
+
+```sh
+ted work development-preflight DEMO-12 --environment test --service shop
+ted work development-apply DEMO-12 --environment test --service shop --selected-service shop --revision <preview-revision> --confirmed
+```
+
+Shared MCP tools: `ted_workspace_development_preflight` and
+`ted_workspace_development_apply`; authenticated HTTP `POST /api/workspace` actions
+`development_preflight` and `development_apply`. The apply action is one exact approved
+service; request another preview/approval after a creation changes child evidence. Preserve
+the full service selection across approval. It can reuse a positively matched existing task
+or create exactly one missing task with the exact body. Radar rechecks actor/site/profile,
+parent/children, body and complete metadata before its one non-retried POST. An uncertain
+attempt leaves a durable fence; absent remote evidence is NOT permission to reissue.
+Scope/approval changes or unavailable upstream evidence block the operation. An external
+actor racing the remote read and write cannot be atomically prevented by Jira; reconcile
+such ambiguity manually. The local package is linked only after verified child evidence.
+The generic `work subtasks --approve` path must not be used for configured development tasks.
+
+This phase returns exact baseline SHA, ref and deployment epic branch/HEAD for a separate
+Git/PR workflow. PIST's ordinary worktree prepare currently permits cached/default bases;
+do not use that fallback for this development operation. A strict verified-origin/ref/SHA
+worktree creator, actual Windows/company-field validation, and approval-bound test epic
+PR-review/merge/push remain separate acceptance items. No company calls were used in development.

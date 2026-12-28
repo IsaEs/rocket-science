@@ -45,6 +45,7 @@ const CONFIG_GUIDE = [
         fields: {
             jql: "İşler ekranı ve ted issues için Jira sorgusu. Varsayılan atanan, çözümlenmemiş işler (güncellenme sırası). Boş olamaz.",
             limit: "Jira'dan çekilecek iş sınırı; 1–100, varsayılan 50.",
+            development: "Development task hazırlığı (varsayılan kapalı): Jira issue türü, servis alanı, Content Type alanı ve değerleri, releases.repos içindeki kesin depo ve her ortamın canlı sürüm anahtarı açıkça eşlenir. Örnek ve onay akışı README'de. Bu ayar Git/merge/deploy yetkisi vermez.",
             sprint_field: "Sprint değerini taşıyan custom field ID; varsayılan customfield_10020. Boş bırakırsanız sprint gizlenir.",
         },
         example: `[jira]\njql = "assignee = currentUser() AND resolution = Unresolved ORDER BY updated DESC"\nlimit = 50`,
