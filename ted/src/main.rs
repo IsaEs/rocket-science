@@ -1021,8 +1021,8 @@ enum HandoffCommand {
         #[arg(long)]
         yes: bool,
     },
-    /// Show (without --yes) or clear a stuck first start of a handoff target, with the evidence.
-    /// Refused while the OS shows the process; this is the only way to clear a `starting` record.
+    /// Show the evidence about a stuck first start of a handoff target. Read-only: clearing needs
+    /// the person's approval inside TED (not a CLI flag), which comes with the TED-wide approval flow.
     ClearStart {
         #[arg(long)]
         config: PathBuf,
@@ -1030,8 +1030,6 @@ enum HandoffCommand {
         issue: String,
         #[arg(long)]
         id: String,
-        #[arg(long)]
-        yes: bool,
     },
     /// Show the exact resume/first-launch command for a handoff record (re-validates it; no launch).
     ResumeInfo {
@@ -2487,15 +2485,10 @@ async fn run(command: Command) -> Result<()> {
                     )?;
                     println!("{}", serde_json::json!({"restored": true}));
                 }
-                HandoffCommand::ClearStart {
-                    config,
-                    issue,
-                    id,
-                    yes,
-                } => {
+                HandoffCommand::ClearStart { config, issue, id } => {
                     let (_, state_dir) = load_config(&config)?;
                     let out =
-                        ted::work::Store::new(&state_dir).handoff_clear_start(&issue, &id, yes)?;
+                        ted::work::Store::new(&state_dir).handoff_clear_start_plan(&issue, &id)?;
                     println!("{}", serde_json::to_string_pretty(&out)?);
                 }
                 HandoffCommand::ResumeInfo { config, issue, id } => {

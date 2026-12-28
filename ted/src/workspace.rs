@@ -278,7 +278,7 @@ fn resume(state_dir: &Path, key: &str, id: &str, confirmed: bool) -> Result<Valu
         crate::work::LaunchClaim::AlreadyLaunched => {
             // Whatever the spec said, a handoff target that is already claimed or live is never
             // started a second time from here.
-            bail!("Bu aktarım hedefi zaten başlatıldı veya başlatılıyor; ikinci süreç açılmadı");
+            bail!("{}", Store::new(state_dir).launch_refusal(key, id));
         }
     };
     let release = |token: &Option<String>| {
@@ -1229,7 +1229,7 @@ mod tests {
                 .is_err()
         );
         // A crashed start (unknown process) is only cleared by the person, with the evidence.
-        let plan = store.handoff_clear_start(key, &target_id, false).unwrap();
+        let plan = store.handoff_clear_start_plan(key, &target_id).unwrap();
         assert_eq!(plan["cleared"], false);
         assert_eq!(plan["evidence"]["state"], "starting");
         // The holder can release a start that failed before any process existed.
@@ -1241,12 +1241,16 @@ mod tests {
                 .unwrap()
                 .new_session
         );
-        // Claim, then the person clears it instead (crash in `starting`).
-        let LaunchClaim::Claimed(_) = store.handoff_claim_launch(key, &target_id).unwrap() else {
+        // A young `starting` claim cannot be cleared even with a proof (grace period).
+        let LaunchClaim::Claimed(held) = store.handoff_claim_launch(key, &target_id).unwrap()
+        else {
             panic!("claim expected");
         };
-        let out = store.handoff_clear_start(key, &target_id, true).unwrap();
-        assert_eq!(out["cleared"], true);
+        let proof = crate::work::HumanApprovalProof::for_tests_only();
+        assert!(store.handoff_clear_start(key, &target_id, &proof).is_err());
+        store
+            .handoff_release_claim(key, &target_id, &uuid, &held)
+            .unwrap();
         // The superseded Copilot owner can no longer write a checkpoint.
         assert!(
             store
@@ -1276,12 +1280,31 @@ mod tests {
                 .handoff_launch_state(key, &target_id, &uuid, false)
                 .is_err()
         );
-        store.handoff_clear_start(key, &target_id, true).unwrap();
+        // Clearing never goes back to `pending`: it becomes `interrupted`, which resumes the
+        // existing UUID (`--resume`), still counts as held, and can claim a resume.
+        store.handoff_clear_start(key, &target_id, &proof).unwrap();
+        let spec = resume_spec(tmp.path(), key, &target_id).unwrap();
+        assert!(!spec.new_session);
+        assert_eq!(spec.args, vec!["--resume", &uuid]);
+        let h = store.load(key).unwrap().sessions[1]
+            .handoff
+            .clone()
+            .unwrap();
+        assert_eq!(h.state(), crate::work::LaunchState::Interrupted);
         assert!(
-            resume_spec(tmp.path(), key, &target_id)
-                .unwrap()
-                .new_session
+            store
+                .launch_refusal(key, &target_id)
+                .contains("resume-info")
         );
+        let LaunchClaim::Claimed(held) = store.handoff_claim_launch(key, &target_id).unwrap()
+        else {
+            panic!("resume claim expected");
+        };
+        store
+            .handoff_release_claim(key, &target_id, &uuid, &held)
+            .unwrap();
+        store.end_session(key, &target_id, None).unwrap();
+        // `ended` plus attach: attach makes the checkout held again (live), never leaves it free.
         let (w, id) = store
             .attach_claude(key, &uuid, &work_cwd, None, None, None)
             .unwrap();

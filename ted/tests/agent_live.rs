@@ -2137,11 +2137,27 @@ fn rollback_after_a_started_target_needs_proof_it_is_gone() {
         .end_session("DEMO-1", &target, Some("closed by hand"))
         .unwrap();
     assert!(rollback(&store, &state, 1, true).is_err());
-    // ...only the person clearing the start record, with the evidence shown, does.
-    let shown = store.handoff_clear_start("DEMO-1", &target, false).unwrap();
+    // ...and clear-start only shows evidence; it changes nothing (a CLI flag proves no person).
+    let shown = store.handoff_clear_start_plan("DEMO-1", &target).unwrap();
     assert_eq!(shown["cleared"], false);
     assert_eq!(shown["may_clear"], true);
-    store.handoff_clear_start("DEMO-1", &target, true).unwrap();
+    let proof = ted::work::HumanApprovalProof::for_tests_only();
+    store
+        .handoff_clear_start("DEMO-1", &target, &proof)
+        .unwrap();
+    // A cleared start is `interrupted`, not "never started": rollback still needs the exit.
+    assert!(rollback(&store, &state, 1, true).is_err());
+    // Only the OS-verified exit lets rollback run; take the cycle forward with a fresh record.
+    let dir = state.join("work").join("DEMO-1");
+    let mut v: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("work.json")).unwrap()).unwrap();
+    v["sessions"][1]["handoff"]["launch_state"] = Value::String("pending".into());
+    v["sessions"][1]["handoff"]["launched"] = Value::Bool(false);
+    std::fs::write(
+        dir.join("work.json"),
+        serde_json::to_vec_pretty(&v).unwrap(),
+    )
+    .unwrap();
     rollback(&store, &state, 1, true).unwrap();
     assert_eq!(store.load("DEMO-1").unwrap().owner_generation, 0);
 
@@ -2386,4 +2402,60 @@ fn assume_unchanged_index_entries_fail_closed_and_other_issue_cannot_attach_the_
             .attach_claude("DEMO-2", &uuid, &repo, None, None, None)
             .is_err()
     );
+}
+
+#[test]
+fn attach_after_end_holds_the_checkout_and_a_corrupt_record_only_blocks_what_it_could_concern() {
+    use ted::work::LaunchState;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = tree(root, "repo");
+    git_init(&repo);
+    let state = root.join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo)],
+    );
+    save(&state, "DEMO-2", vec![]);
+    save(&state, "DEMO-3", vec![]);
+    let store = ted::work::Store::new(&state);
+    let token = store.handoff_preview("DEMO-1", "s1", Some("text")).unwrap()["approval"]["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (work, target) = store
+        .handoff_create("DEMO-1", "s1", "text", true, &token)
+        .unwrap();
+    let uuid = work.sessions[1].external_id.clone();
+    // Ended before any start, then a process is attached by hand: the record becomes live.
+    store.end_session("DEMO-1", &target, None).unwrap();
+    let (work, _) = store
+        .attach_claude("DEMO-1", &uuid, &repo, None, None, None)
+        .unwrap();
+    let h = work.sessions[1].handoff.as_ref().unwrap();
+    assert_eq!(h.state(), LaunchState::Live);
+    // One unrelated corrupt record must not stop attaching unrelated work.
+    std::fs::write(
+        state.join("work").join("DEMO-3").join("work.json"),
+        "{ not json",
+    )
+    .unwrap();
+    let other = "8bafb3ab-7ab1-4cd6-b0f4-000000000001";
+    assert!(
+        store
+            .attach_claude("DEMO-2", other, &repo, None, None, None)
+            .is_ok()
+    );
+    // A corrupt record that mentions the same UUID refuses, naming the file.
+    std::fs::write(
+        state.join("work").join("DEMO-3").join("work.json"),
+        format!("{{ broken {uuid}"),
+    )
+    .unwrap();
+    let err = store
+        .attach_claude("DEMO-2", &uuid, &repo, None, None, None)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("DEMO-3") && err.contains("work.json"), "{err}");
 }

@@ -43,6 +43,27 @@ pub struct Package {
     pub subtask: String,
 }
 
+/// Seconds a `starting` claim must have been held before the person may clear it.
+pub const STARTING_CLEAR_AFTER_SECS: u64 = 120;
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Proof that a person approved a destructive action inside TED. The real constructor arrives
+/// with the TED-wide approval flow (#146); until then nothing in production can build one.
+pub struct HumanApprovalProof(());
+
+impl HumanApprovalProof {
+    /// Only for tests of the guarded functions; never called by TED itself.
+    #[doc(hidden)]
+    pub fn for_tests_only() -> Self {
+        Self(())
+    }
+}
+
 /// Where a handoff target is in its first launch. `launched` mirrors "not pending".
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -50,6 +71,10 @@ pub enum LaunchState {
     Pending,
     Starting,
     Live,
+    /// A start record the person cleared (crashed `starting`, or a `live` with no process
+    /// evidence): never read as "not started"; continues with `--resume`, counts as held until
+    /// the OS verifies an exit.
+    Interrupted,
     Ended,
 }
 
@@ -71,6 +96,7 @@ impl CopilotHandoff {
         self.launched = state != LaunchState::Pending;
         if state != LaunchState::Starting {
             self.claim_is_resume = false;
+            self.claimed_at = 0;
         }
         self.claim_token = token;
     }
@@ -98,6 +124,9 @@ pub struct CopilotHandoff {
     /// to `live` (the UUID exists), not to `pending`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub claim_is_resume: bool,
+    /// Unix seconds when the current `starting` claim was taken (0 = unknown/older record).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub claimed_at: u64,
     /// Exact snapshot (`handoff_snapshot`) the human approved; empty on older records.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub approved_snapshot: String,
@@ -875,16 +904,16 @@ impl Store {
         }
         // The same Claude UUID attached from another issue must not slip past a handoff target
         // that owns it: scan every other issue (fail closed on unreadable records).
-        for other in self.keys()?.into_iter().filter(|k| k != key) {
-            let ow = self
-                .load(&other)
-                .with_context(|| format!("{other} kaydı okunamadı; UUID bağlama yapılamaz"))?;
+        for ow in self.other_records(key, &[external_id.to_string()])? {
             if ow
                 .sessions
                 .iter()
                 .any(|s| s.external_id.eq_ignore_ascii_case(external_id) && s.handoff.is_some())
             {
-                bail!("Bu UUID {other} işindeki bir aktarım hedefine ait; oradan bağlayın");
+                bail!(
+                    "Bu UUID {} işindeki bir aktarım hedefine ait; oradan bağlayın",
+                    ow.key
+                );
             }
         }
         let id;
@@ -918,8 +947,10 @@ impl Store {
             s.ended_at = None;
             // Linking the actual Claude UUID explicitly also fixes bookkeeping
             // if the conversation was originally started outside TED.
+            // Attach means a process exists for this UUID: pending/ended become live so the
+            // checkout counts as held (an `ended` pending target cannot stay "free").
             if let Some(h) = &mut s.handoff
-                && h.state() == LaunchState::Pending
+                && matches!(h.state(), LaunchState::Pending | LaunchState::Ended)
             {
                 h.set_state(LaunchState::Live, String::new());
             }
@@ -1289,6 +1320,7 @@ impl Store {
                 launch_state: Some(LaunchState::Pending),
                 claim_token: String::new(),
                 claim_is_resume: false,
+                claimed_at: 0,
                 approved_snapshot: approval.into(),
                 approved_head: current.worktree_head.clone().unwrap_or_default(),
                 approved_dirty: current.dirty_fingerprint.clone().unwrap_or_default(),
@@ -1379,10 +1411,12 @@ impl Store {
             // person (`end_session`); a target that was never started has nothing to stop.
             // Pending/ended-before-start targets never had a process; any other state needs the
             // OS-verified exit (or the person's explicit `clear-start` first).
-            let started = s
-                .handoff
-                .as_ref()
-                .is_some_and(|h| matches!(h.state(), LaunchState::Starting | LaunchState::Live));
+            let started = s.handoff.as_ref().is_some_and(|h| {
+                matches!(
+                    h.state(),
+                    LaunchState::Starting | LaunchState::Live | LaunchState::Interrupted
+                )
+            });
             let gone = live.exit_verified;
             if !matches!(live.state, crate::agent_live::LiveState::Recorded) || (started && !gone) {
                 bail!(
@@ -1459,6 +1493,42 @@ impl Store {
         )?))
     }
 
+    /// Every other issue record, fail-closed only where it matters: a record that cannot be
+    /// parsed is skipped when its raw text cannot concern any of `needles` (UUID, checkout path),
+    /// and refused - naming the file - when it could; a record that cannot be read at all, or an
+    /// unreadable listing, stops the scan with how to fix it.
+    fn other_records(&self, current: &str, needles: &[String]) -> Result<Vec<Work>> {
+        let keys = self.keys().context(
+            "İş kayıtları dizini okunamadı; dizin izinlerini kontrol edin (ted state_dir/work)",
+        )?;
+        if keys.len() > 1000 {
+            bail!("İş kaydı sayısı tarama sınırını aştı; eski işleri arşivleyin");
+        }
+        let mut out = Vec::new();
+        for k in keys.into_iter().filter(|k| k != current) {
+            let path = self.dir(&k)?.join("work.json");
+            let text = std::fs::read_to_string(&path).with_context(|| {
+                format!(
+                    "{} okunamıyor; dosya izinlerini düzeltin veya kaydı yedekten geri alın",
+                    path.display()
+                )
+            })?;
+            match serde_json::from_str::<Work>(&text) {
+                Ok(w) => out.push(w),
+                Err(_) => {
+                    let lower = text.to_lowercase();
+                    if needles.iter().any(|n| lower.contains(&n.to_lowercase())) {
+                        bail!(
+                            "{} bozuk ve bu UUID/depoyla ilgili olabilir; dosyayı onarın veya yedekten geri alın",
+                            path.display()
+                        );
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// An approved handoff target on `top` that was never launched and never ended. Bounded scan
     /// over the issue records; `current` is the (locked) record of the issue being written.
     fn pending_handoff_on(&self, top: &Path, current: &Work) -> Result<Option<(String, String)>> {
@@ -1471,7 +1541,7 @@ impl Store {
                     s.handoff.as_ref().is_some_and(|h| match h.state() {
                         LaunchState::Ended => false,
                         LaunchState::Pending | LaunchState::Starting => true,
-                        LaunchState::Live => {
+                        LaunchState::Live | LaunchState::Interrupted => {
                             !crate::agent_inventory::session_liveness(&self.state_dir(), &w.key, s)
                                 .exit_verified
                         }
@@ -1487,19 +1557,7 @@ impl Store {
         if let Some(found) = pending(current) {
             return Ok(Some(found));
         }
-        // Fail closed: an unreadable record, an unreadable listing or a listing past the scan
-        // budget means the claim inventory is incomplete, so no new claim may be granted.
-        const SCAN_LIMIT: usize = 1000;
-        let keys = self
-            .keys()
-            .context("İş kayıtları listelenemedi; aktarım talebi verilemez")?;
-        if keys.len() > SCAN_LIMIT {
-            bail!("İş kaydı sayısı tarama sınırını aştı; aktarım talebi verilemez");
-        }
-        for k in keys.into_iter().filter(|k| k != &current.key) {
-            let w = self
-                .load(&k)
-                .with_context(|| format!("{k} kaydı okunamadı; aktarım talebi verilemez"))?;
+        for w in self.other_records(&current.key, &[top.to_string_lossy().into_owned()])? {
             if let Some(found) = pending(&w) {
                 return Ok(Some(found));
             }
@@ -1590,6 +1648,8 @@ impl Store {
                     crate::agent_inventory::session_liveness(&self.state_dir(), key, s)
                         .exit_verified
                 }) => {}
+            // The person already cleared this record with the evidence in front of them.
+            LaunchState::Interrupted => {}
             _ => return Ok(LaunchClaim::AlreadyLaunched),
         }
         self.preflight_loaded(&w, key, id)?;
@@ -1600,7 +1660,8 @@ impl Store {
             .find(|s| s.id == id)
             .and_then(|s| s.handoff.as_mut())
         {
-            h.claim_is_resume = h.state() == LaunchState::Live;
+            h.claim_is_resume = matches!(h.state(), LaunchState::Live | LaunchState::Interrupted);
+            h.claimed_at = unix_now();
             h.set_state(LaunchState::Starting, token.clone());
         }
         self.save(&w)?;
@@ -1713,38 +1774,78 @@ impl Store {
         .map(|_| ())
     }
 
-    /// What the person sees before clearing a stuck start, and (with `confirmed`) the clear.
-    /// Refused while the OS still shows the process; a `starting` record whose process state
-    /// is unknown is only ever cleared here, by the person, never automatically.
-    pub fn handoff_clear_start(
-        &self,
-        key: &str,
-        id: &str,
-        confirmed: bool,
-    ) -> Result<serde_json::Value> {
+    /// Why a launch claim was refused, with the way out: names the state and offers the
+    /// read-only `resume-info`/`clear-start` evidence commands instead of a bare refusal.
+    pub fn launch_refusal(&self, key: &str, id: &str) -> String {
+        let state = self
+            .load(key)
+            .ok()
+            .and_then(|w| {
+                w.sessions
+                    .into_iter()
+                    .find(|s| s.id == id)
+                    .and_then(|s| s.handoff.map(|h| h.state()))
+            })
+            .map_or("bilinmiyor".to_string(), |s| format!("{s:?}"));
+        format!(
+            "Bu aktarım hedefi açılamadı: durum {state} (başlatılıyor, çalışıyor olabilir veya kapandığı OS'ça doğrulanamıyor). \
+             Kanıt: ted agent handoff clear-start --issue {key} --id {id}; harici terminalde açmak için: ted agent handoff resume-info --issue {key} --id {id}"
+        )
+    }
+
+    /// Read-only: the evidence about a stuck start, and whether the person could clear it. It
+    /// never changes anything; clearing needs a proof of human approval (`HumanApprovalProof`),
+    /// which comes with the TED-wide approval flow and has no caller yet.
+    pub fn handoff_clear_start_plan(&self, key: &str, id: &str) -> Result<serde_json::Value> {
         let w = self.load(key)?;
         let s = w
             .sessions
             .iter()
             .find(|s| s.id == id && s.handoff.is_some())
             .context("Aktarım hedefi bulunamadı")?;
-        let state = s.handoff.as_ref().map(|h| h.state()).unwrap();
+        let h = s.handoff.as_ref().unwrap();
+        let state = h.state();
         let live = crate::agent_inventory::session_liveness(&self.state_dir(), key, s);
-        let evidence = serde_json::json!({
-            "state": state,
-            "uuid": s.external_id,
-            "liveness": live.state,
-            "reason": live.reason,
-            "exit_verified": live.exit_verified,
-        });
-        let may_clear = match state {
-            LaunchState::Starting => !matches!(live.state, crate::agent_live::LiveState::Live),
-            LaunchState::Live => !matches!(live.state, crate::agent_live::LiveState::Live),
-            _ => false,
+        let age = unix_now().saturating_sub(h.claimed_at);
+        let wait = if state == LaunchState::Starting && h.claimed_at != 0 {
+            STARTING_CLEAR_AFTER_SECS.saturating_sub(age)
+        } else {
+            0
         };
-        if !confirmed || !may_clear {
-            return Ok(
-                serde_json::json!({"cleared": false, "may_clear": may_clear, "evidence": evidence}),
+        let may_clear = wait == 0
+            && !matches!(live.state, crate::agent_live::LiveState::Live)
+            && matches!(state, LaunchState::Starting | LaunchState::Live);
+        Ok(serde_json::json!({
+            "cleared": false,
+            "may_clear": may_clear,
+            "wait_seconds": wait,
+            "needs": "TED içindeki insan onayı (#146 ile gelir); bu komut hiçbir şeyi değiştirmez",
+            "evidence": {
+                "state": state,
+                "uuid": s.external_id,
+                "claimed_at": h.claimed_at,
+                "liveness": live.state,
+                "reason": live.reason,
+                "exit_verified": live.exit_verified,
+            },
+            "resume_info": format!("ted agent handoff resume-info --issue {key} --id {id}"),
+        }))
+    }
+
+    /// Clear a stuck `starting`/`live` record into `interrupted` (never back to `pending`: a
+    /// process may have existed, so the next start is a `--resume` of the same UUID and the
+    /// record keeps counting as held). Refused while the OS shows the process or while a
+    /// `starting` claim is younger than the grace period.
+    pub fn handoff_clear_start(
+        &self,
+        key: &str,
+        id: &str,
+        _proof: &HumanApprovalProof,
+    ) -> Result<()> {
+        let plan = self.handoff_clear_start_plan(key, id)?;
+        if plan["may_clear"] != true {
+            bail!(
+                "Başlatma kaydı şimdi temizlenemez (süreç canlı görünüyor veya bekleme süresi dolmadı)"
             );
         }
         self.handoff_cas(
@@ -1752,10 +1853,10 @@ impl Store {
             id,
             None,
             &[LaunchState::Starting, LaunchState::Live],
-            LaunchState::Pending,
+            LaunchState::Interrupted,
             None,
-        )?;
-        Ok(serde_json::json!({"cleared": true, "evidence": evidence}))
+        )
+        .map(|_| ())
     }
 
     fn preflight_loaded(&self, w: &Work, key: &str, id: &str) -> Result<()> {
@@ -1836,7 +1937,7 @@ impl Store {
                 None,
             )
             .map(|_| ())
-            .context("Tekrar denemek için önce başlatma kaydı temizlenmeli: ted agent handoff clear-start")
+            .context("Tekrar denemek için önce başlatma kaydı temizlenmeli: ted agent handoff clear-start (yalnız kanıtı gösterir; temizleme TED içindeki insan onayı gerektirir)")
         }
     }
 

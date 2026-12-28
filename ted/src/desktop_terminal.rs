@@ -1119,7 +1119,8 @@ fn start_terminal(
             ted::work::LaunchClaim::Claimed(t) => Some(t),
             ted::work::LaunchClaim::NotHandoff => None,
             ted::work::LaunchClaim::AlreadyLaunched => {
-                return Err("Bu aktarım hedefi zaten başlatıldı veya başlatılıyor.".into());
+                return Err(ted::work::Store::new(&host.state_dir)
+                    .launch_refusal(&selection.key, &selection.id));
             }
         }
     } else {

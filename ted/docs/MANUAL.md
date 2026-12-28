@@ -266,8 +266,13 @@ Açılış durumu kalıcıdır: pending → starting (fencing token'lı tek clai
 Her ilk açılış, devam (resume), attach ve yeniden deneme aynı karşılaştır-ve-yaz işleminden
 geçer; ikinci çağıran süreç açmadan reddedilir. Süreç hiç oluşmadan başarısız olan başlatmayı
 yalnız claim sahibi bırakır. Süreç var mı bilinmeyen (çökmüş) bir `starting`/`live` kaydını
-yalnız kişi temizler: `ted agent handoff clear-start --issue K --id s2` kanıtı gösterir,
-`--yes` ile temizler; OS süreci canlı gösteriyorsa reddeder. Başka işteki aktarım hedefi,
+yalnız kişi temizler, TED içindeki insan onayıyla (#146 ile gelir); `ted agent handoff
+clear-start --issue K --id s2` yalnız kanıtı gösterir ve hiçbir şeyi değiştirmez. Temizlenen
+kayıt `pending`e dönmez: `interrupted` olur, `--resume` ile aynı UUID'yi sürdürür ve doğrulanmış
+çıkışa kadar tutuluyor sayılır; `starting` kaydı en az 2 dakika sonra temizlenebilir. Açılışı
+reddedilen hedef için neden ve `resume-info` komutu hata metninde verilir. ended_at veya attach
+ile bağlanan hedef `live` olur. Bozuk bir iş kaydı yalnız aynı UUID/depoyla ilgili olabiliyorsa
+(dosya adıyla) engeller. Başka işteki aktarım hedefi,
 doğrulanmış çıkışa kadar pending/starting/live olarak o deponun claim'ini tutar. Durumu
 olmayan eski kayıtlar: launched=true → live, false → pending. Index'te assume-unchanged veya
 skip-worktree girdisi varsa anlık görüntü alınamaz (fail-closed).
