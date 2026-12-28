@@ -11,16 +11,27 @@ facts, transport failure and identity drift leave the entry unknown/blocked.
 |---|---|---|---|
 | Read local metadata | `inventory --date 2026-12-15` | `ted_worklog_inventory` | GET `/api/worklog/{date}/inventory` |
 | Positive proof preview | `reconcile-preview --date ... --issue DEMO-1` | `ted_worklog_reconcile_preview` | POST `.../reconcile/preview` |
-| Record positive proof | `reconcile-apply --date ... --issue DEMO-1 --expected <preview> --yes` | `ted_worklog_reconcile_apply` | POST `.../reconcile/apply` |
+| Record positive proof | `reconcile-apply` (denied) | `ted_worklog_reconcile_apply` (denied) | POST `.../reconcile/apply` (desktop proof required) |
 | Correct verified no-dispatch | `correct-preview --date ... --issue DEMO-1 --minutes 45 --comment "corrected"` | `ted_worklog_correct_preview` | POST `.../correct/preview` |
-| Save correction | `correct-apply --date ... --issue DEMO-1 --minutes 45 --comment "corrected" --expected <preview> --yes` | `ted_worklog_correct_apply` | POST `.../correct/apply` |
+| Save correction | `correct-apply` (denied) | `ted_worklog_correct_apply` (denied) | POST `.../correct/apply` (desktop proof required) |
 
-**Integration blocker:** the new apply adapters return a fail-closed error until the common trusted human approval contract is connected. The preview digest is freshness evidence only, not human approval. Preview outputs set `apply_available:false`; UI exposes the read-only preview but no apply button. CLI/MCP/HTTP cannot self-approve by copying an expected digest or setting the confirmation boolean. The transaction core is tested directly by synthetic fixtures. Existing main send behavior is unchanged.
+**Trusted local approval:** the new reconciliation/correction apply surfaces require a one-time,
+purpose-specific proof from the actual TED desktop dashboard after a native Windows confirmation.
+The preview digest is freshness evidence only, not human approval. The browser is read-only;
+CLI and MCP cannot receive/mint a proof, and HTTP requires a valid proof. Preview outputs include
+a full exact review and review digest only if the whole effect can be safely displayed. The
+native command captures the shared approval epoch before preparation, recomputes the exact
+stored revision, original receipt (including authenticated backend/profile/site/actor,
+date/start/duration/comment/attributes), current positive remote ID or replacement payload,
+original/canonical local path and effect under the day claim, compares the reviewed digest, and
+rejects oversized/ambiguous text rather than shortening it. The proof is opaque, memory-only,
+one-time and expiring; replay, forged proof, wrong purpose and changes in the approved effect
+fail closed. Apply recomputes under the claim, redeems and rechecks the pinned stored revision
+before atomic local persistence. Existing main send behavior is unchanged.
 
 For Jira, reconciliation requires the explicit positive numeric remote ID
 (`--jira-id 42`, `jira_id: "42"` in JSON). Tempo uses only the exact immutable
-marker; providing a manual Tempo ID is refused. MCP/HTTP apply requires
-`confirmed: true` and the exact preview `expected`. Once a trusted approval is wired, the transaction core holds the
+marker; providing a manual Tempo ID is refused. HTTP apply requires a trusted `proof` and the exact preview `expected`. The legacy `confirmed` boolean has no approval authority; CLI/MCP always fail closed. The transaction core holds the
 cross-process day claim, repeats the positive remote proof and verifies the
 same revision and facts before one atomic local replacement. The original
 attempt token/payload and previous receipt facts are preserved. A successful
@@ -49,12 +60,13 @@ A later actual send requires the separate normal exact send preview.
 
 In Worklog UI, an uncertain receipt displays its local recovery action (a Jira
 ID field for Jira); unknown evidence keeps submission disabled. A verified
-no-dispatch receipt has a separate local correction action. Both display the exact read-only preview, with local apply unavailable pending the common trusted approval contract, and do not call the send API.
+no-dispatch receipt has a separate local correction action. Both display the full exact preview when it fits, invoke the trusted native desktop confirmation only on explicit user click, and never call the send API. Other platforms and unshowable effects remain read-only.
 
 ## Test boundary
 
 Synthetic loopback Radar CLI proof scenarios, actual TED CLI/MCP/authenticated
-HTTP lifecycle and real Chromium UI smoke exercises cover positive, absent,
+HTTP lifecycle (test-process-only native-equivalent proof mint from the same shared binding)
+and real Chromium UI smoke with simulated IPC cover positive, absent,
 duplicate, malformed, context drift, stale preview, concurrent day lock,
 retained original receipt and no redispatch. Existing auto-send/send behavior
 remains gated by its own contract. No new outbound worklog MCP operation or

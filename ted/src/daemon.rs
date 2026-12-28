@@ -2209,8 +2209,11 @@ async fn apply_reconciliation(
     UrlPath(date): UrlPath<String>,
     Json(body): Json<worklog::RecoveryApply>,
 ) -> Response {
-    if let Err(err) = worklog::require_external_recovery_approval() {
-        return error(StatusCode::FORBIDDEN, &err.to_string());
+    if body.proof.is_none() {
+        return error(
+            StatusCode::FORBIDDEN,
+            "Trusted desktop Worklog approval required",
+        );
     }
     let _guard = app.worklog_lock.lock().await;
     match worklog::recovery_apply(&app.bridge(), &app.store, &date, &body).await {
@@ -2236,8 +2239,11 @@ async fn apply_correction(
     UrlPath(date): UrlPath<String>,
     Json(body): Json<worklog::CorrectionApply>,
 ) -> Response {
-    if let Err(err) = worklog::require_external_recovery_approval() {
-        return error(StatusCode::FORBIDDEN, &err.to_string());
+    if body.proof.is_none() {
+        return error(
+            StatusCode::FORBIDDEN,
+            "Trusted desktop Worklog approval required",
+        );
     }
     let _guard = app.worklog_lock.lock().await;
     match worklog::correction_apply(&app.bridge(), &app.config.worklog, &app.store, &date, &body)

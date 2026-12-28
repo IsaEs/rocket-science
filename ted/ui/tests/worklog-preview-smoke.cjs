@@ -5,6 +5,8 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
  const browser=await chromium.launch({headless:true,...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE?{executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE}:{})});
  try {
   let observeMode=false,proofPositive=false;
+  const review="Exact full stored effect: Uzak ID: 42; original receipt, actor, site, date, revision and local-only effect";
+  const reviewDigest="b".repeat(64), nativeProof="c".repeat(32);
   const recoveryWrites=[],correctionWrites=[];
   const page=await browser.newPage({viewport:{width:1100,height:800}});
   const root=path.join(__dirname,".."),errors=[],sends=[];
@@ -25,19 +27,19 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
    if(u.pathname.startsWith("/api/worklog/")){
     if(u.pathname.endsWith("/reconcile/preview")) {
      assert.deepEqual(req.postDataJSON(),{issue:"DEMO-1",jira_id:"42"});
-     return json({date,issue:"DEMO-1",backend:"jira",context:{profile:"fixture",site:"https://jira.example/rest/api/2",actor:"me"},outcome:proofPositive?"positive":"unknown",receipt_id:proofPositive?"42":null,expected:proofPositive?token:null});
+     return json({date,issue:"DEMO-1",backend:"jira",context:{profile:"fixture",site:"https://jira.example/rest/api/2",actor:"me"},outcome:proofPositive?"positive":"unknown",receipt_id:proofPositive?"42":null,expected:proofPositive?token:null,apply_available:proofPositive,review:proofPositive?review:null,review_digest:proofPositive?reviewDigest:null});
     }
     if(u.pathname.endsWith("/reconcile/apply")){
-     recoveryWrites.push(req.postDataJSON());assert.deepEqual(recoveryWrites.at(-1),{issue:"DEMO-1",jira_id:"42",expected:token,confirmed:true});
+     recoveryWrites.push(req.postDataJSON());assert.deepEqual(recoveryWrites.at(-1),{issue:"DEMO-1",jira_id:"42",expected:token,confirmed:true,proof:nativeProof});
      draft.entries[0].status="sent";draft.entries[0].receipt.id="42";draft.revision="recovered";
      return json({date,revision:draft.revision,entries:[]});
     }
     if(u.pathname.endsWith("/correct/preview")){
      assert.deepEqual(req.postDataJSON(),{issue:"DEMO-1",minutes:45,comment:"corrected"});
-     return json({expected:token,previous:{minutes:60,comment:long},replacement:{minutes:45,comment:"corrected"}});
+     return json({expected:token,apply_available:true,review:"Exact correction old receipt; replacement 45 corrected",review_digest:reviewDigest,previous:{minutes:60,comment:long},replacement:{minutes:45,comment:"corrected"}});
     }
     if(u.pathname.endsWith("/correct/apply")){
-     correctionWrites.push(req.postDataJSON());assert.deepEqual(correctionWrites.at(-1),{issue:"DEMO-1",minutes:45,comment:"corrected",expected:token,confirmed:true});
+     correctionWrites.push(req.postDataJSON());assert.deepEqual(correctionWrites.at(-1),{issue:"DEMO-1",minutes:45,comment:"corrected",expected:token,confirmed:true,proof:nativeProof});
      draft.entries[0]={...draft.entries[0],status:"draft",receipt:undefined,minutes:45,comment:"corrected"};
      draft.corrections=[{}];draft.revision="corrected";
      return json({date,revision:draft.revision,entries:[]});
@@ -96,6 +98,30 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   assert.equal(await modal.getByRole("button",{name:"Yerel değişikliği onayla"}).count(),0);
   await modal.getByRole("button",{name:"Kapat"}).click();await modal.waitFor({state:"detached"});
   assert.equal(recoveryWrites.length,0);
+  // Simulated desktop IPC (no native Windows dialog claim). The browser
+  // never manufactures a proof; only an explicit click calls IPC.
+  await page.evaluate(({date,token,reviewDigest,nativeProof})=>{
+    window.__TAURI__={core:{invoke:async(name,args)=>{
+      if(name!=="worklog_approval_proof")throw Error("unexpected IPC "+name);
+      if(args.date!==date||args.expectedReviewDigest!==reviewDigest||args.request.expected!==token)throw Error("wrong binding");
+      const req=args.request;
+      if(req.action==="reconcile" && (req.issue!=="DEMO-1"||req.jira_id!=="42"))throw Error("wrong reconcile");
+      if(req.action==="correct" && (req.issue!=="DEMO-1"||req.minutes!==45||req.comment!=="corrected"))throw Error("wrong correction");
+      window.nativeCalls=(window.nativeCalls??0)+1;
+      if(window.nativeDeny)throw Error("Native confirmation denied");
+      return nativeProof;
+    }}};
+  },{date,token,reviewDigest,nativeProof});
+  await page.evaluate(()=>window.nativeDeny=true);
+  await verify.click();await modal.waitFor();
+  assert.equal(await modal.locator("pre").textContent(),review);
+  await modal.getByRole("button",{name:"Yerel değişikliği onayla"}).click();
+  await page.getByText("Native confirmation denied",{exact:true}).waitFor();
+  assert.equal(recoveryWrites.length,0);
+  await page.evaluate(()=>window.nativeDeny=false);
+  await verify.click();await modal.getByRole("button",{name:"Yerel değişikliği onayla"}).click();
+  await page.getByText("Uzak kayıt ID: 42",{exact:true}).waitFor();
+  assert.equal(recoveryWrites.length,1);
   // Separate fixture: only an explicitly proven no-dispatch receipt is
   // editable through the separate correction preview. New send not invoked.
   draft.entries[0].status="failed";draft.entries[0].receipt={payload:{backend:"jira"},outcome:"not_dispatched"};draft.revision="no-dispatch";
@@ -107,6 +133,16 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   assert.equal(await modal.getByRole("button",{name:"Yerel değişikliği onayla"}).count(),0);
   await modal.getByRole("button",{name:"Kapat"}).click();await modal.waitFor({state:"detached"});
   assert.equal(correctionWrites.length,0);assert.equal(sends.length,2);
+  await page.evaluate(({date,token,reviewDigest,nativeProof})=>{
+    window.__TAURI__={core:{invoke:async(name,args)=>{
+      if(name!=="worklog_approval_proof"||args.date!==date||args.expectedReviewDigest!==reviewDigest||JSON.stringify(args.request)!==JSON.stringify({action:"correct",issue:"DEMO-1",minutes:45,comment:"corrected",expected:token}))throw Error("wrong correction binding");
+      return nativeProof;
+    }}};
+  },{date,token,reviewDigest,nativeProof});
+  await page.getByRole("button",{name:"Gönderilmemiş taslağı düzelt",exact:true}).click();
+  await modal.getByRole("button",{name:"Yerel değişikliği onayla"}).click();
+  await page.getByText("taslak",{exact:true}).waitFor();
+  assert.equal(correctionWrites.length,1);assert.equal(sends.length,2);
   assert.ok(await page.getByRole("button",{name:"Yeniden hazırla",exact:true}).isDisabled());
   assert.deepEqual(errors,[]);
   console.log("Worklog exact visible scrollable preview, cancel, revision token and uncertain lock PASS");

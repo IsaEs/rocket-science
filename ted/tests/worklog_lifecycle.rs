@@ -80,8 +80,50 @@ impl Fixture {
             server,
         }
     }
-    // A direct Rust call exercises the transactional core without making
-    // an external approval claim. External adapters MUST remain denied.
+    // TEST ONLY: in the same process as the synthetic HTTP daemon, mint via
+    // the exact prepare binding used by the real native dialog. No tool/API
+    // can obtain this proof; actual native MessageBox needs Windows validation.
+    async fn mint_for(&self, action: &str, body: &Value) -> anyhow::Result<String> {
+        let cfg = TedConfig::parse(&std::fs::read_to_string(&self.config)?)?;
+        let bridge = ted::radar_bridge::RadarBridge::new(&cfg.radar, &self.root);
+        let mut args = body.clone();
+        args.as_object_mut().unwrap().remove("confirmed");
+        args.as_object_mut().unwrap().remove("proof");
+        let mut preview_args = args.clone();
+        preview_args.as_object_mut().unwrap().remove("expected");
+        let path = format!("/{action}/preview");
+        let (_, view) = self.http("POST", &path, preview_args).await;
+        let reviewed = view["review_digest"].as_str();
+        args["action"] = json!(action);
+        let epoch = ted::approval_proof::epoch();
+        let request = serde_json::from_value(args)?;
+        assert!(
+            ted::worklog::worklog_approval_prepare(
+                &bridge,
+                &cfg.worklog,
+                &Store::new(&self.state),
+                DATE,
+                &request,
+                Some("wrong-screen-review")
+            )
+            .await
+            .is_err()
+        );
+
+        let (binding, review) = ted::worklog::worklog_approval_prepare(
+            &bridge,
+            &cfg.worklog,
+            &Store::new(&self.state),
+            DATE,
+            &request,
+            reviewed,
+        )
+        .await?;
+        assert!(review.contains("Jira/Tempo'ya yazılmaz"));
+        ted::approval_proof::mint_in_epoch(binding, epoch)
+    }
+    // Direct Rust calls exercise the same day-claim and redeem core, for
+    // races that cannot be forced at a deterministic HTTP boundary.
     async fn core_recovery(&self, body: Value) -> anyhow::Result<Value> {
         let cfg = TedConfig::parse(&std::fs::read_to_string(&self.config)?)?;
         let bridge = ted::radar_bridge::RadarBridge::new(&cfg.radar, &self.root);
@@ -749,7 +791,8 @@ async fn recovery_positive_cli_http_mcp_and_no_replay() {
         let (_, exact) = f.http("POST", "/reconcile/preview", req.clone()).await;
         assert_eq!(exact["receipt_id"], "42");
         assert_eq!(exact["outcome"], "positive");
-        assert_eq!(exact["apply_available"], false);
+        assert_eq!(exact["apply_available"], true);
+        assert!(exact["review"].as_str().unwrap().contains("fixture"));
         assert_ne!(exact["expected"], preview["expected"]);
         for mode in ["oversized", "duplicate-proof", "duplicate-identity"] {
             std::fs::write(f.root.join("worklog-proof-mode"), mode).unwrap();
@@ -778,10 +821,12 @@ async fn recovery_positive_cli_http_mcp_and_no_replay() {
                 .contains("200")
         );
         req["confirmed"] = json!(true);
+        let mut approved = req.clone();
+        approved["proof"] = json!(f.mint_for("reconcile", &req).await.unwrap());
         // Proof must be re-read at apply; a changed identity or absent ID
         // does not leak old preview approval into a local state update.
         std::fs::write(f.root.join("worklog-actor"), "other").unwrap();
-        assert!(f.core_recovery(req.clone()).await.is_err());
+        assert!(f.core_recovery(approved.clone()).await.is_err());
         assert!(
             !f.http("POST", "/reconcile/apply", req.clone())
                 .await
@@ -790,7 +835,7 @@ async fn recovery_positive_cli_http_mcp_and_no_replay() {
         );
         std::fs::remove_file(f.root.join("worklog-actor")).unwrap();
         std::fs::write(f.root.join("worklog-proof-mode"), "unknown").unwrap();
-        assert!(f.core_recovery(req.clone()).await.is_err());
+        assert!(f.core_recovery(approved.clone()).await.is_err());
         assert!(
             !f.http("POST", "/reconcile/apply", req.clone())
                 .await
@@ -798,7 +843,7 @@ async fn recovery_positive_cli_http_mcp_and_no_replay() {
                 .contains("200")
         );
         std::fs::write(f.root.join("worklog-proof-mode"), "wrong-token").unwrap();
-        assert!(f.core_recovery(req.clone()).await.is_err());
+        assert!(f.core_recovery(approved.clone()).await.is_err());
         assert!(
             !f.http("POST", "/reconcile/apply", req.clone())
                 .await
@@ -838,13 +883,76 @@ async fn recovery_positive_cli_http_mcp_and_no_replay() {
                 .contains("403")
         );
         assert_eq!(f.http("GET", "/inventory", Value::Null).await.1, inv);
-        let mut stale = req.clone();
+        let mut stale = approved.clone();
         stale["expected"] = json!("0".repeat(64));
         assert!(f.core_recovery(stale).await.is_err());
         std::fs::write(f.root.join("worklog-proof-mode"), "wrong-id").unwrap();
-        assert!(f.core_recovery(req.clone()).await.is_err());
+        assert!(f.core_recovery(approved.clone()).await.is_err());
         std::fs::write(f.root.join("worklog-proof-mode"), "positive").unwrap();
-        let reconciled = f.core_recovery(req.clone()).await.unwrap();
+        let mut forged = req.clone();
+        forged["proof"] = json!("0".repeat(32));
+        assert!(
+            !f.http("POST", "/reconcile/apply", forged)
+                .await
+                .0
+                .contains("200")
+        );
+        let mut wrong = req.clone();
+        wrong["proof"] = json!(
+            ted::approval_proof::mint(ted::approval_proof::binding(
+                "analysis.approve",
+                &["fixture"]
+            ))
+            .unwrap()
+        );
+        assert!(
+            !f.http("POST", "/reconcile/apply", wrong)
+                .await
+                .0
+                .contains("200")
+        );
+        let mut mcp_proof = approved.clone();
+        mcp_proof["date"] = json!(DATE);
+        assert!(f.mcp("ted_worklog_reconcile_apply", mcp_proof).is_err());
+        let path = f.state.join("worklog").join(format!("{DATE}.json"));
+        let original = std::fs::read(&path).unwrap();
+        let mut changed_receipt: Value = serde_json::from_slice(&original).unwrap();
+        changed_receipt["entries"][0]["receipt"]["outcome"] = json!("unknown");
+        std::fs::write(&path, serde_json::to_vec(&changed_receipt).unwrap()).unwrap();
+        let (_, fresh_receipt) = f
+            .http(
+                "POST",
+                "/reconcile/preview",
+                mcp_req
+                    .as_object()
+                    .map(|m| {
+                        let mut m = m.clone();
+                        m.remove("date");
+                        Value::Object(m)
+                    })
+                    .unwrap(),
+            )
+            .await;
+        assert_ne!(fresh_receipt["expected"], req["expected"]);
+        let mut wrong_receipt = approved.clone();
+        wrong_receipt["expected"] = fresh_receipt["expected"].clone();
+        assert!(
+            !f.http("POST", "/reconcile/apply", wrong_receipt)
+                .await
+                .0
+                .contains("200")
+        );
+        std::fs::write(&path, original).unwrap();
+        approved["proof"] = json!(f.mint_for("reconcile", &req).await.unwrap());
+        let (status, reconciled) = f.http("POST", "/reconcile/apply", approved.clone()).await;
+        assert!(status.contains("200"), "{status} {reconciled}");
+        assert!(
+            !f.http("POST", "/reconcile/apply", approved.clone())
+                .await
+                .0
+                .contains("200")
+        );
+
         let (_, final_inv) = f.http("GET", "/inventory", Value::Null).await;
         assert_eq!(reconciled, final_inv);
         assert_eq!(reconciled["entries"][0]["status"], "sent");
@@ -928,6 +1036,18 @@ async fn correction_only_verified_no_dispatch_preserves_history_and_requires_new
             f.mcp("ted_worklog_correct_preview", mcp.clone()).unwrap(),
             view
         );
+        let (_, large) = f
+            .http(
+                "POST",
+                "/correct/preview",
+                json!({"issue":"DEMO-2","minutes":45,"comment":"x".repeat(4000)}),
+            )
+            .await;
+        assert_eq!(large["apply_available"], false);
+        assert!(large.get("review").is_none());
+        let mut large_request = json!({"issue":"DEMO-2","minutes":45,"comment":"x".repeat(4000)});
+        large_request["expected"] = large["expected"].clone();
+        assert!(f.mint_for("correct", &large_request).await.is_err());
         let mut apply = req.clone();
         apply["expected"] = view["expected"].clone();
         apply["confirmed"] = json!(false);
@@ -938,13 +1058,15 @@ async fn correction_only_verified_no_dispatch_preserves_history_and_requires_new
                 .contains("200")
         );
         apply["confirmed"] = json!(true);
+        let mut approved = apply.clone();
+        approved["proof"] = json!(f.mint_for("correct", &apply).await.unwrap());
         let mut bad = mcp.clone();
         bad["expected"] = json!("0".repeat(64));
         bad["confirmed"] = json!(true);
         assert!(f.mcp("ted_worklog_correct_apply", bad).is_err());
         std::fs::write(f.root.join("worklog-actor"), "other").unwrap();
         assert!(
-            !f.http("POST", "/correct/apply", apply.clone())
+            !f.http("POST", "/correct/apply", approved.clone())
                 .await
                 .0
                 .contains("200")
@@ -977,14 +1099,65 @@ async fn correction_only_verified_no_dispatch_preserves_history_and_requires_new
             .success()
         );
         assert_eq!(f.http("GET", "", Value::Null).await.1, draft);
-        assert_eq!(view["apply_available"], false);
-        let mut changed = apply.clone();
+        assert_eq!(view["apply_available"], true);
+        assert!(view["review"].as_str().unwrap().contains("changed"));
+        let mut changed = approved.clone();
         changed["comment"] = json!("different");
         assert!(f.core_correction(changed).await.is_err());
-        let mut wrong_domain = apply.clone();
+        let mut wrong_domain = approved.clone();
         wrong_domain["expected"] = original_preview["expected"].clone();
         assert!(f.core_correction(wrong_domain).await.is_err());
-        let final_view = f.core_correction(apply.clone()).await.unwrap();
+        let mut forged = apply.clone();
+        forged["proof"] = json!("0".repeat(32));
+        assert!(
+            !f.http("POST", "/correct/apply", forged)
+                .await
+                .0
+                .contains("200")
+        );
+        let mut wrong = apply.clone();
+        wrong["proof"] = json!(
+            ted::approval_proof::mint(ted::approval_proof::binding(
+                "worklog.reconcile.local",
+                &["fixture"]
+            ))
+            .unwrap()
+        );
+        assert!(
+            !f.http("POST", "/correct/apply", wrong)
+                .await
+                .0
+                .contains("200")
+        );
+        let mut mcp_proof = approved.clone();
+        mcp_proof["date"] = json!(DATE);
+        assert!(f.mcp("ted_worklog_correct_apply", mcp_proof).is_err());
+        let (_, changed_view) = f
+            .http(
+                "POST",
+                "/correct/preview",
+                json!({"issue":"DEMO-2","minutes":46,"comment":"changed"}),
+            )
+            .await;
+        let mut wrong_effect = approved.clone();
+        wrong_effect["minutes"] = json!(46);
+        wrong_effect["expected"] = changed_view["expected"].clone();
+        assert!(
+            !f.http("POST", "/correct/apply", wrong_effect)
+                .await
+                .0
+                .contains("200")
+        );
+        approved["proof"] = json!(f.mint_for("correct", &apply).await.unwrap());
+        let (status, final_view) = f.http("POST", "/correct/apply", approved.clone()).await;
+        assert!(status.contains("200"), "{status} {final_view}");
+        assert!(
+            !f.http("POST", "/correct/apply", approved)
+                .await
+                .0
+                .contains("200")
+        );
+
         assert_eq!(final_view["correction_count"], 1);
         let (_, after) = f.http("GET", "", Value::Null).await;
         assert_eq!(after["entries"][0]["receipt"], first_receipt);
@@ -1059,18 +1232,17 @@ async fn recovery_apply_claim_conflict_and_stale_revision_no_mutation() {
             json!({"issue":"DEMO-1","jira_id":"42"}),
         )
         .await;
+    let mut stale =
+        json!({"issue":"DEMO-1","jira_id":"42","confirmed":true,"expected":exact["expected"]});
+    stale["proof"] = json!(f.mint_for("reconcile", &stale).await.unwrap());
     // Any newly saved draft revision invalidates the prior confirmation.
     let (status,_)=f.http("PUT","",json!({"revision":draft["revision"],"entries":[{"key":"DEMO-1","minutes":60,"comment":"first"},{"key":"DEMO-2","minutes":60,"comment":"changed"}]})).await;
     assert!(status.contains("200"));
     assert!(
-        !f.http(
-            "POST",
-            "/reconcile/apply",
-            json!({"issue":"DEMO-1","jira_id":"42","confirmed":true,"expected":exact["expected"]})
-        )
-        .await
-        .0
-        .contains("200")
+        !f.http("POST", "/reconcile/apply", stale.clone())
+            .await
+            .0
+            .contains("200")
     );
     let (_, fresh) = f
         .http(
@@ -1086,9 +1258,8 @@ async fn recovery_apply_claim_conflict_and_stale_revision_no_mutation() {
             .lines()
             .count()
     };
-    let req = json!({"issue":"DEMO-1","jira_id":"42","confirmed":true,"expected":expected});
-    let stale =
-        json!({"issue":"DEMO-1","jira_id":"42","confirmed":true,"expected":exact["expected"]});
+    let mut req = json!({"issue":"DEMO-1","jira_id":"42","confirmed":true,"expected":expected});
+    req["proof"] = json!(f.mint_for("reconcile", &req).await.unwrap());
     assert!(f.core_recovery(stale).await.is_err());
     let baseline = count();
     std::fs::write(f.root.join("worklog-proof-delay"), "").unwrap();

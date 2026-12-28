@@ -391,6 +391,7 @@ struct Inner {
 pub struct TerminalHost {
     state_dir: PathBuf,
     config_path: PathBuf,
+    radar_cwd: PathBuf,
     desktop_hidden: Arc<AtomicBool>,
     inner: Arc<Mutex<Inner>>,
 }
@@ -401,7 +402,12 @@ impl TerminalHost {
         self.inner.lock().map(|inner| inner.tabs.len()).unwrap_or(0)
     }
 
-    pub fn new(state_dir: PathBuf, config_path: PathBuf, desktop_hidden: Arc<AtomicBool>) -> Self {
+    pub fn new(
+        state_dir: PathBuf,
+        config_path: PathBuf,
+        radar_cwd: PathBuf,
+        desktop_hidden: Arc<AtomicBool>,
+    ) -> Self {
         // Tabs that were open when the app closed come back as dormant tabs.
         let dormant = std::fs::read(state_dir.join(TABS_FILE))
             .ok()
@@ -415,6 +421,7 @@ impl TerminalHost {
         Self {
             state_dir,
             config_path,
+            radar_cwd,
             desktop_hidden,
             inner: Arc::new(Mutex::new(Inner {
                 dormant,
@@ -1460,6 +1467,7 @@ mod tests {
         let host = TerminalHost::new(
             dir.path().into(),
             dir.path().join("c.toml"),
+            dir.path().into(),
             Arc::new(AtomicBool::new(false)),
         );
         assert!(host.inner.lock().unwrap().dormant.contains_key("abc-1"));
@@ -1558,7 +1566,10 @@ fn dashboard_url(url: &Url) -> bool {
 
 /// Permissions of the run-time `dashboard` capability: one per approval command.
 /// Add the command here and in `build.rs` (nothing else is copied per action).
-pub const DASHBOARD_PERMISSIONS: &[&str] = &["allow-analysis-approval-proof"];
+pub const DASHBOARD_PERMISSIONS: &[&str] = &[
+    "allow-analysis-approval-proof",
+    "allow-worklog-approval-proof",
+];
 
 static DIALOG_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LAST_DENIED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
@@ -1650,6 +1661,38 @@ pub async fn analysis_approval_proof(
         }
     );
     confirm_and_mint(&window, "TED · Analiz onayı", summary, binding, epoch).await
+}
+
+/// Trusted native approval for the two local-only worklog effects.
+#[tauri::command]
+pub async fn worklog_approval_proof(
+    window: Webview,
+    host: State<'_, TerminalHost>,
+    date: String,
+    request: ted::worklog::WorklogApprovalRequest,
+    expected_review_digest: String,
+) -> Result<String, String> {
+    let epoch = ted::approval_proof::epoch();
+    if window.label() != MAIN || !window.url().is_ok_and(|url| dashboard_url(&url)) {
+        return Err("Onay yalnızca TED penceresinden verilebilir.".into());
+    }
+    let cfg = std::fs::read_to_string(&host.config_path)
+        .map_err(|e| e.to_string())
+        .and_then(|text| ted::config::TedConfig::parse(&text).map_err(|e| e.to_string()))?;
+    cfg.validate().map_err(|e| e.to_string())?;
+    let store = ted::worklog::Store::new(&host.state_dir);
+    let bridge = ted::radar_bridge::RadarBridge::new(&cfg.radar, &host.radar_cwd);
+    let (binding, review) = ted::worklog::worklog_approval_prepare(
+        &bridge,
+        &cfg.worklog,
+        &store,
+        &date,
+        &request,
+        Some(&expected_review_digest),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    confirm_and_mint(&window, "TED · Yerel Worklog onayı", review, binding, epoch).await
 }
 
 /// Modal OS dialog answered by the person. Windows only; elsewhere there is no

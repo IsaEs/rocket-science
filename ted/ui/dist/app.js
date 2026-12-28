@@ -4122,11 +4122,13 @@ function drawDraft(body, draft) {
                             message.textContent = "Kesin mevcut kayıt kanıtı yok. Bu gün engelli kalır; yeniden gönderme.";
                             return;
                         }
-                        if (!await confirmWorklogPreview(`Sadece yerel kayıt uzlaştırılacak. Jira/Tempo'ya yeni worklog yazılmayacak.
-${view.backend} · ${view.context.profile} · ${view.context.actor} · ${view.context.site}
-${view.issue} · ${view.date} · Uzak ID: ${view.receipt_id}${view.apply_available === true ? "" : "\nGüvenilir insan onayı bağlanana kadar değişiklik uygulanamaz."}`, true, true, view.apply_available !== true))
+                        const invoke = window.__TAURI__?.core?.invoke;
+                        const canApply = view.apply_available === true && typeof view.review === "string" && typeof view.review_digest === "string" && typeof invoke === "function";
+                        const detail = view.review ?? `Pozitif mevcut uzak ID: ${view.receipt_id}. Etki tam gösterilemiyor.`;
+                        if (!await confirmWorklogPreview(detail + (canApply ? "" : "\nYerel değişiklik yalnız güvenilir TED masaüstü onayıyla uygulanabilir."), true, true, !canApply))
                             return;
-                        await api(`/worklog/${draft.date}/reconcile/apply`, { method: "POST", body: JSON.stringify({ ...req, expected: view.expected, confirmed: true }) });
+                        const proof = await invoke("worklog_approval_proof", { date: draft.date, expectedReviewDigest: view.review_digest, request: { action: "reconcile", ...req, expected: view.expected } });
+                        await api(`/worklog/${draft.date}/reconcile/apply`, { method: "POST", body: JSON.stringify({ ...req, expected: view.expected, confirmed: true, proof }) });
                         drawDraft(body, await api(`/worklog/${draft.date}`));
                         void refreshStatus();
                     }
@@ -4166,10 +4168,13 @@ ${view.issue} · ${view.date} · Uzak ID: ${view.receipt_id}${view.apply_availab
                 busy(true);
                 try {
                     const view = await api(`/worklog/${draft.date}/correct/preview`, { method: "POST", body: JSON.stringify(req) });
-                    const detail = "Önceki kaydın gönderilmediği doğrulandı. Eski belge saklanacak, yalnız yeni yerel taslak hazırlanacak. Ayrı gönderim önizlemesi ve onay gerekir.\n\nÖnceki:\n" + JSON.stringify(view.previous, null, 2) + "\n\nYeni:\n" + JSON.stringify(view.replacement, null, 2);
-                    if (!await confirmWorklogPreview(detail + (view.apply_available === true ? "" : "\nGüvenilir insan onayı bağlanana kadar değişiklik uygulanamaz."), true, true, view.apply_available !== true))
+                    const invoke = window.__TAURI__?.core?.invoke;
+                    const canApply = view.apply_available === true && typeof view.review === "string" && typeof view.review_digest === "string" && typeof invoke === "function";
+                    const detail = view.review ?? ("Önceki ve yeni payload (salt okunur):\n" + JSON.stringify(view.previous, null, 2) + "\n" + JSON.stringify(view.replacement, null, 2));
+                    if (!await confirmWorklogPreview(detail + (canApply ? "" : "\nYerel değişiklik yalnız güvenilir TED masaüstü onayıyla uygulanabilir."), true, true, !canApply))
                         return;
-                    await api(`/worklog/${draft.date}/correct/apply`, { method: "POST", body: JSON.stringify({ ...req, expected: view.expected, confirmed: true }) });
+                    const proof = await invoke("worklog_approval_proof", { date: draft.date, expectedReviewDigest: view.review_digest, request: { action: "correct", ...req, expected: view.expected } });
+                    await api(`/worklog/${draft.date}/correct/apply`, { method: "POST", body: JSON.stringify({ ...req, expected: view.expected, confirmed: true, proof }) });
                     drawDraft(body, await api(`/worklog/${draft.date}`));
                     void refreshStatus();
                 }

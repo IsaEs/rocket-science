@@ -2,11 +2,207 @@
 //! All local changes are revision-bound and use the original durable day claim.
 use super::*;
 
-/// Temporary, explicit fail-closed adapter fence. The preview digest proves
-/// freshness, not human intent. Remove this deny only when the common trusted
-/// human approval contract is wired to every external apply adapter.
-pub fn require_external_recovery_approval() -> Result<()> {
-    bail!("Worklog local apply unavailable until trusted human approval is connected")
+// The native MessageBox is not a scrollable editor. Never abbreviate the
+// reviewed effect. Keep the dialog conservatively bounded and reject text
+// that cannot be displayed faithfully (including bidi/zero-width controls).
+const MAX_APPROVAL_UTF16: usize = 1800;
+const MAX_APPROVAL_LINES: usize = 30;
+fn showable(text: &str) -> bool {
+    !text.chars().any(|c| {
+        (c.is_control() && c != '\n')
+            || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+    })
+        && text.encode_utf16().count() <= MAX_APPROVAL_UTF16
+        && text.lines().map(|l| l.encode_utf16().count().div_ceil(64).max(1)).sum::<usize>() <= MAX_APPROVAL_LINES
+}
+
+/// Reviewed full effect from a single stored draft. No client-provided
+/// summary is ever trusted by the native approval or the apply route.
+struct LocalApproval {
+    binding: [u8; 32],
+    review: String,
+}
+
+fn local_approval(
+    store: &Store,
+    draft: &Draft,
+    issue: &str,
+    expected: &str,
+    effect: LocalEffect<'_>,
+) -> Result<LocalApproval> {
+    let entry = draft
+        .entries
+        .iter()
+        .find(|e| e.key == issue)
+        .context("Missing worklog entry")?;
+    let receipt = entry
+        .receipt
+        .as_ref()
+        .context("No immutable attempted receipt")?;
+    let path = store.path(&draft.date)?;
+    let canonical = path
+        .canonicalize()
+        .context("Worklog approval target cannot be resolved")?;
+    let original = path.to_str().context("Worklog path cannot be displayed")?;
+    let canonical = canonical
+        .to_str()
+        .context("Worklog canonical path cannot be displayed")?;
+    let dir = open_tree(&store.dir, false)?;
+    let (dev, ino) = identity(&dir.dir_metadata()?);
+    let revision = draft.revision()?;
+    let receipt_json = serde_json::to_string(receipt)?;
+    let old_entry =
+        serde_json::to_string(&(entry.status, &entry.error, &entry.note, &entry.comment))?;
+    let (purpose, change) = match effect {
+        LocalEffect::Reconcile(id) => (
+            "worklog.reconcile.local",
+            format!(
+                "Pozitif uzak kayıt: ID {id} (güncel tam eşleşme). Yalnız yerelde durum sent/observed; eski makbuz saklanır.\n"
+            ),
+        ),
+        LocalEffect::Correct(replacement) => (
+            "worklog.correct.local",
+            format!(
+                "Gönderilmediği kanıtlı kayıt yeni yerel draft olur. Eski makbuz korunur.\nYeni payload: {}\n",
+                serde_json::to_string(replacement)?
+            ),
+        ),
+    };
+    // Compact JSON retains exact strings/escaping and all receipt facts,
+    // including account/profile/site, attributes, token, date and offset.
+    let review = format!(
+        "TED Worklog · yalnız yerel değişiklik\n{} · {} · rev {}\nDosya: {}\nGerçek yol: {}\nEski durum/hata/not/açıklama: {}\nEski makbuz: {}\n{}Diğer satırlar değişmez. Bu gün otomatik yeniden gönderilmez; yeni gönderim ayrı onay gerektirir. Jira/Tempo'ya yazılmaz.\nOnaylıyor musunuz? Varsayılan Hayır.",
+        draft.date,
+        issue,
+        revision,
+        serde_json::to_string(original)?,
+        serde_json::to_string(canonical)?,
+        old_entry,
+        receipt_json,
+        change,
+    );
+    ensure!(
+        showable(&review),
+        "Worklog onay etkisi tam ve güvenli gösterilemiyor; yerel apply kapalı"
+    );
+    let binding = crate::approval_proof::binding(
+        purpose,
+        &[
+            &revision,
+            expected,
+            original,
+            canonical,
+            &format!("{dev}:{ino}"),
+            &review,
+        ],
+    );
+    Ok(LocalApproval { binding, review })
+}
+enum LocalEffect<'a> {
+    Reconcile(&'a str),
+    Correct(&'a Payload),
+}
+#[derive(Debug, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WorklogApprovalRequest {
+    Reconcile {
+        issue: String,
+        jira_id: Option<String>,
+        expected: String,
+    },
+    Correct {
+        issue: String,
+        minutes: u32,
+        comment: String,
+        expected: String,
+    },
+}
+
+/// IPC-only prepare: repeat positive evidence and derive the exact same
+/// binding from the saved state as apply. The caller captures epoch first.
+pub async fn worklog_approval_prepare(
+    bridge: &RadarBridge<'_>,
+    cfg: &WorklogConfig,
+    store: &Store,
+    date: &str,
+    request: &WorklogApprovalRequest,
+    expected_review_digest: Option<&str>,
+) -> Result<([u8; 32], String)> {
+    let claim = store.claim(date)?;
+    let draft = store
+        .load_claimed(date, &claim)?
+        .context("No saved worklog draft")?;
+    let approval = match request {
+        WorklogApprovalRequest::Reconcile {
+            issue,
+            jira_id,
+            expected,
+        } => {
+            let view = recovery_preview_inner(
+                bridge,
+                &draft,
+                &RecoveryRequest {
+                    issue: issue.clone(),
+                    jira_id: jira_id.clone(),
+                },
+            )
+            .await?;
+            ensure!(
+                view.expected.as_deref() == Some(expected),
+                "Worklog proof changed; review again"
+            );
+            local_approval(
+                store,
+                &draft,
+                issue,
+                expected,
+                LocalEffect::Reconcile(view.receipt_id.as_deref().context("No positive proof")?),
+            )?
+        }
+        WorklogApprovalRequest::Correct {
+            issue,
+            minutes,
+            comment,
+            expected,
+        } => {
+            let (_, view) = prepare_correction(
+                bridge,
+                cfg,
+                &draft,
+                &CorrectionRequest {
+                    issue: issue.clone(),
+                    minutes: *minutes,
+                    comment: comment.clone(),
+                },
+            )
+            .await?;
+            ensure!(
+                view.expected == *expected,
+                "Worklog correction changed; review again"
+            );
+            local_approval(
+                store,
+                &draft,
+                issue,
+                expected,
+                LocalEffect::Correct(&view.replacement),
+            )?
+        }
+    };
+    ensure!(
+        expected_review_digest
+            .is_none_or(|reviewed| digest(&approval.review).is_ok_and(|actual| actual == reviewed)),
+        "Worklog effect shown on screen changed; review again"
+    );
+    ensure!(
+        store
+            .load_claimed(date, &claim)?
+            .context("Missing approved draft")?
+            .revision()?
+            == draft.revision()?,
+        "Worklog draft changed during approval preparation"
+    );
+    Ok((approval.binding, approval.review))
 }
 
 /// Read-only status inventory: metadata only, no raw worklog comment, actor
@@ -107,6 +303,10 @@ pub struct RecoveryPreview {
     pub receipt_id: Option<String>,
     pub expected: Option<String>,
     pub apply_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_digest: Option<String>,
     pub message: &'static str,
 }
 #[derive(Debug, Deserialize)]
@@ -124,6 +324,8 @@ pub struct RecoveryApply {
     pub jira_id: Option<String>,
     pub expected: String,
     pub confirmed: bool,
+    #[serde(default)]
+    pub proof: Option<String>,
 }
 fn canonical_positive_id(s: &str) -> bool {
     s.parse::<u64>().is_ok_and(|n| n > 0 && n.to_string() == s)
@@ -243,6 +445,8 @@ async fn recovery_preview_inner(
         },
         expected,
         apply_available: false,
+        review: None,
+        review_digest: None,
     })
 }
 pub async fn recovery_preview(
@@ -252,7 +456,21 @@ pub async fn recovery_preview(
     request: &RecoveryRequest,
 ) -> Result<RecoveryPreview> {
     let draft = store.load(date)?.context("No saved worklog draft")?;
-    recovery_preview_inner(bridge, &draft, request).await
+    let mut view = recovery_preview_inner(bridge, &draft, request).await?;
+    if let (Some(expected), Some(id)) = (&view.expected, &view.receipt_id)
+        && let Ok(approval) = local_approval(
+            store,
+            &draft,
+            &request.issue,
+            expected,
+            LocalEffect::Reconcile(id),
+        )
+    {
+        view.apply_available = true;
+        view.review_digest = Some(digest(&approval.review)?);
+        view.review = Some(approval.review);
+    }
+    Ok(view)
 }
 pub async fn recovery_apply(
     bridge: &RadarBridge<'_>,
@@ -261,10 +479,10 @@ pub async fn recovery_apply(
     request: &RecoveryApply,
 ) -> Result<Inventory> {
     ensure!(
-        request.confirmed
+        request.proof.is_some()
             && request.expected.len() == 64
             && request.expected.bytes().all(|b| b.is_ascii_hexdigit()),
-        "Explicit confirmation of exact reconciliation preview required"
+        "Trusted desktop approval proof of exact reconciliation required"
     );
     // Claim held across repeat fresh proof and atomic state persistence.
     let claim = store.claim(date)?;
@@ -285,6 +503,22 @@ pub async fn recovery_apply(
         "Worklog reconciliation evidence or saved revision changed; review again (no remote write)"
     );
     let id = preview.receipt_id.context("Missing positive worklog ID")?;
+    let approval = local_approval(
+        store,
+        &draft,
+        &request.issue,
+        &request.expected,
+        LocalEffect::Reconcile(&id),
+    )?;
+    crate::approval_proof::redeem(request.proof.as_deref(), approval.binding)?;
+    ensure!(
+        store
+            .load_claimed(date, &claim)?
+            .context("Missing approved draft")?
+            .revision()?
+            == preview.revision,
+        "Worklog draft changed after approval"
+    );
     let entry = draft
         .entries
         .iter_mut()
@@ -335,6 +569,8 @@ pub struct CorrectionApply {
     pub comment: String,
     pub expected: String,
     pub confirmed: bool,
+    #[serde(default)]
+    pub proof: Option<String>,
 }
 #[derive(Debug, Serialize)]
 pub struct CorrectionPreview {
@@ -343,6 +579,10 @@ pub struct CorrectionPreview {
     pub revision: String,
     pub expected: String,
     pub apply_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_digest: Option<String>,
     pub previous: Payload,
     pub replacement: Payload,
 }
@@ -414,6 +654,18 @@ async fn prepare_correction(
         })
         .collect();
     apply_edits(&mut draft, edits)?;
+    ensure!(
+        original.entries.len() == draft.entries.len(),
+        "Correction would change another entry"
+    );
+    for (i, (before, after)) in original.entries.iter().zip(&draft.entries).enumerate() {
+        if i != index {
+            ensure!(
+                serde_json::to_vec(before)? == serde_json::to_vec(after)?,
+                "Correction would change another entry"
+            );
+        }
+    }
     let next = preview(bridge, cfg, &draft).await?;
     let replacement = next
         .entries
@@ -452,6 +704,8 @@ async fn prepare_correction(
             revision,
             expected,
             apply_available: false,
+            review: None,
+            review_digest: None,
             previous: receipt.payload.clone(),
             replacement,
         },
@@ -465,7 +719,18 @@ pub async fn correction_preview(
     req: &CorrectionRequest,
 ) -> Result<CorrectionPreview> {
     let draft = store.load(date)?.context("No saved worklog draft")?;
-    let (_, view) = prepare_correction(bridge, cfg, &draft, req).await?;
+    let (_, mut view) = prepare_correction(bridge, cfg, &draft, req).await?;
+    if let Ok(approval) = local_approval(
+        store,
+        &draft,
+        &req.issue,
+        &view.expected,
+        LocalEffect::Correct(&view.replacement),
+    ) {
+        view.apply_available = true;
+        view.review_digest = Some(digest(&approval.review)?);
+        view.review = Some(approval.review);
+    }
     Ok(view)
 }
 pub async fn correction_apply(
@@ -476,10 +741,10 @@ pub async fn correction_apply(
     req: &CorrectionApply,
 ) -> Result<Inventory> {
     ensure!(
-        req.confirmed
+        req.proof.is_some()
             && req.expected.len() == 64
             && req.expected.bytes().all(|b| b.is_ascii_hexdigit()),
-        "Explicit confirmation of exact correction preview required"
+        "Trusted desktop approval proof of exact correction required"
     );
     let claim = store.claim(date)?;
     let original = store
@@ -499,6 +764,22 @@ pub async fn correction_apply(
     ensure!(
         view.expected == req.expected,
         "Worklog correction payload or original revision changed; preview again"
+    );
+    let approval = local_approval(
+        store,
+        &original,
+        &req.issue,
+        &req.expected,
+        LocalEffect::Correct(&view.replacement),
+    )?;
+    crate::approval_proof::redeem(req.proof.as_deref(), approval.binding)?;
+    ensure!(
+        store
+            .load_claimed(date, &claim)?
+            .context("Missing approved draft")?
+            .revision()?
+            == view.revision,
+        "Worklog draft changed after approval"
     );
     persist_attempt_result(store, &draft, &claim, &view.revision).await?;
     inventory(store, date)

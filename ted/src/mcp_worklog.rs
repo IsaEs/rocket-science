@@ -21,10 +21,10 @@ pub(crate) fn tools() -> Vec<Value> {
         json!({"name":"ted_worklog_correct_preview","description":"Preview a replacement draft payload ONLY for a verified no-dispatch receipt; no remote write. Uncertain, legacy failure, blocked and rate-limited receipts are ineligible.",
             "inputSchema":{"type":"object","properties":{"date":date,"issue":issue,"minutes":{"type":"integer","minimum":1,"maximum":1440},"comment":{"type":"string","maxLength":4000}},"required":["date","issue","minutes","comment"],"additionalProperties":false},
             "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":true}}),
-        json!({"name":"ted_worklog_correct_apply","description":"Currently fails closed until trusted human approval is connected. With trusted human approval of exact no-dispatch correction preview, preserve old receipt and create a new local draft. Never sends a worklog; new send needs a separate fresh confirmation.",
+        json!({"name":"ted_worklog_correct_apply","description":"Always denied for agents; trusted approval is only in TED desktop. Do not request or relay proof. With trusted human approval of exact no-dispatch correction preview, preserve old receipt and create a new local draft. Never sends a worklog; new send needs a separate fresh confirmation.",
             "inputSchema":{"type":"object","properties":{"date":date,"issue":issue,"minutes":{"type":"integer","minimum":1,"maximum":1440},"comment":{"type":"string","maxLength":4000},"expected":{"type":"string"},"confirmed":{"type":"boolean"}},"required":["date","issue","minutes","comment","expected","confirmed"],"additionalProperties":false},
             "annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":true}}),
-        json!({"name":"ted_worklog_reconcile_apply","description":"Currently fails closed until trusted human approval is connected. Only after trusted human approval of exact positive reconciliation preview: record locally after repeating the fresh proof under the day claim. Never adds, updates, deletes or resends a remote worklog.",
+        json!({"name":"ted_worklog_reconcile_apply","description":"Always denied for agents; trusted approval is only in TED desktop. Do not request or relay proof. Only after trusted human approval of exact positive reconciliation preview: record locally after repeating the fresh proof under the day claim. Never adds, updates, deletes or resends a remote worklog.",
             "inputSchema":{"type":"object","properties":{"date":date,"issue":issue,"jira_id":id,"expected":{"type":"string"},"confirmed":{"type":"boolean"}},"required":["date","issue","expected","confirmed"],"additionalProperties":false},
             "annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":true}}),
     ]
@@ -104,7 +104,6 @@ pub(crate) async fn call(
         }
         "ted_worklog_reconcile_apply" => {
             let req: Apply = serde_json::from_value(args)?;
-            worklog::require_external_recovery_approval()?;
             Ok(serde_json::to_value(
                 worklog::recovery_apply(
                     &bridge,
@@ -115,6 +114,7 @@ pub(crate) async fn call(
                         jira_id: req.jira_id,
                         expected: req.expected,
                         confirmed: req.confirmed,
+                        proof: None,
                     },
                 )
                 .await?,
@@ -139,7 +139,6 @@ pub(crate) async fn call(
         }
         "ted_worklog_correct_apply" => {
             let req: CorrectApply = serde_json::from_value(args)?;
-            worklog::require_external_recovery_approval()?;
             Ok(serde_json::to_value(
                 worklog::correction_apply(
                     &bridge,
@@ -152,6 +151,7 @@ pub(crate) async fn call(
                         comment: req.comment,
                         expected: req.expected,
                         confirmed: req.confirmed,
+                        proof: None,
                     },
                 )
                 .await?,

@@ -24,8 +24,8 @@ mod recovery;
 pub(crate) use recovery::PositiveProof;
 pub use recovery::{
     CorrectionApply, CorrectionPreview, CorrectionRequest, Inventory, InventoryRow, RecoveryApply,
-    RecoveryPreview, RecoveryRequest, correction_apply, correction_preview, inventory,
-    recovery_apply, recovery_preview, require_external_recovery_approval,
+    RecoveryPreview, RecoveryRequest, WorklogApprovalRequest, correction_apply, correction_preview,
+    inventory, recovery_apply, recovery_preview, worklog_approval_prepare,
 };
 
 const COMMIT_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;

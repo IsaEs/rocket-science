@@ -1686,14 +1686,16 @@ function drawDraft(body: HTMLElement, draft: Draft): void {
           }
           verify.disabled = true; busy(true);
           try {
-            const view = await api<{outcome:string; apply_available?:boolean; expected?:string|null; receipt_id?:string|null; backend:string; context:{profile:string; site:string; actor:string}; date:string; issue:string; message:string}>(`/worklog/${draft.date}/reconcile/preview`,{method:"POST",body:JSON.stringify(req)});
+            const view = await api<{outcome:string; apply_available?:boolean; review?:string; review_digest?:string; expected?:string|null; receipt_id?:string|null; backend:string; context:{profile:string; site:string; actor:string}; date:string; issue:string; message:string}>(`/worklog/${draft.date}/reconcile/preview`,{method:"POST",body:JSON.stringify(req)});
             if (view.outcome !== "positive" || !view.expected || !view.receipt_id) {
               message.className = "warn"; message.textContent = "Kesin mevcut kayıt kanıtı yok. Bu gün engelli kalır; yeniden gönderme."; return;
             }
-            if (!await confirmWorklogPreview(`Sadece yerel kayıt uzlaştırılacak. Jira/Tempo'ya yeni worklog yazılmayacak.
-${view.backend} · ${view.context.profile} · ${view.context.actor} · ${view.context.site}
-${view.issue} · ${view.date} · Uzak ID: ${view.receipt_id}${view.apply_available===true ? "" : "\nGüvenilir insan onayı bağlanana kadar değişiklik uygulanamaz."}`, true, true, view.apply_available!==true)) return;
-            await api(`/worklog/${draft.date}/reconcile/apply`, {method:"POST",body:JSON.stringify({...req,expected:view.expected,confirmed:true})});
+            const invoke = (window as any).__TAURI__?.core?.invoke;
+            const canApply = view.apply_available===true && typeof view.review==="string" && typeof view.review_digest==="string" && typeof invoke==="function";
+            const detail = view.review ?? `Pozitif mevcut uzak ID: ${view.receipt_id}. Etki tam gösterilemiyor.`;
+            if (!await confirmWorklogPreview(detail+(canApply?"":"\nYerel değişiklik yalnız güvenilir TED masaüstü onayıyla uygulanabilir."), true, true, !canApply)) return;
+            const proof = await invoke("worklog_approval_proof", {date:draft.date,expectedReviewDigest:view.review_digest,request:{action:"reconcile",...req,expected:view.expected}});
+            await api(`/worklog/${draft.date}/reconcile/apply`, {method:"POST",body:JSON.stringify({...req,expected:view.expected,confirmed:true,proof})});
             drawDraft(body, await api<Draft>(`/worklog/${draft.date}`)); void refreshStatus();
           } catch (error) {
             message.className = "error"; message.textContent = String((error as Error).message);
@@ -1719,10 +1721,13 @@ ${view.issue} · ${view.date} · Uzak ID: ${view.receipt_id}${view.apply_availab
         const req={issue:entry.key,minutes,comment:newComment.value};
         correct.disabled=true;busy(true);
         try {
-          const view = await api<{expected:string; apply_available?:boolean; previous:unknown; replacement:unknown}>(`/worklog/${draft.date}/correct/preview`, {method:"POST",body:JSON.stringify(req)});
-          const detail = "Önceki kaydın gönderilmediği doğrulandı. Eski belge saklanacak, yalnız yeni yerel taslak hazırlanacak. Ayrı gönderim önizlemesi ve onay gerekir.\n\nÖnceki:\n"+JSON.stringify(view.previous,null,2)+"\n\nYeni:\n"+JSON.stringify(view.replacement,null,2);
-          if (!await confirmWorklogPreview(detail+(view.apply_available===true ? "" : "\nGüvenilir insan onayı bağlanana kadar değişiklik uygulanamaz."),true,true,view.apply_available!==true)) return;
-          await api(`/worklog/${draft.date}/correct/apply`, {method:"POST",body:JSON.stringify({...req,expected:view.expected,confirmed:true})});
+          const view = await api<{expected:string; apply_available?:boolean; review?:string; review_digest?:string; previous:unknown; replacement:unknown}>(`/worklog/${draft.date}/correct/preview`, {method:"POST",body:JSON.stringify(req)});
+          const invoke = (window as any).__TAURI__?.core?.invoke;
+          const canApply = view.apply_available===true && typeof view.review==="string" && typeof view.review_digest==="string" && typeof invoke==="function";
+          const detail = view.review ?? ("Önceki ve yeni payload (salt okunur):\n"+JSON.stringify(view.previous,null,2)+"\n"+JSON.stringify(view.replacement,null,2));
+          if (!await confirmWorklogPreview(detail+(canApply?"":"\nYerel değişiklik yalnız güvenilir TED masaüstü onayıyla uygulanabilir."),true,true,!canApply)) return;
+          const proof = await invoke("worklog_approval_proof", {date:draft.date,expectedReviewDigest:view.review_digest,request:{action:"correct",...req,expected:view.expected}});
+          await api(`/worklog/${draft.date}/correct/apply`, {method:"POST",body:JSON.stringify({...req,expected:view.expected,confirmed:true,proof})});
           drawDraft(body, await api<Draft>(`/worklog/${draft.date}`)); void refreshStatus();
         } catch (error) {
           message.className="error"; message.textContent=String((error as Error).message);
