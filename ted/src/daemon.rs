@@ -316,6 +316,8 @@ async fn run_loop(
             .await
             .take()
             .context("Missing validated reload config")?;
+        // A rebuilt daemon starts without any pending human approval.
+        crate::approval_proof::cancel_all();
         // Origin, token, filesystem state and live launcher handles stay the same.
         options.keep_session = true;
         options.open_browser = false;
