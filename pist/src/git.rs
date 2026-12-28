@@ -865,6 +865,12 @@ pub fn list_code(rows: &[Unbound]) -> String {
         .collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Yalnız testler: 1 = yazma sonrası doğrulama hatası, 2 = ayrıca yan kaydın silinmesi başarısız.
+    static FAULT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
 /// Seçilen kayıtsız worktree'nin branch'ini kaydeder. Taze yeniden denetim yapılır: branch,
 /// kullanıcının listede gördüğüyle aynı olmalı; kayıt yazıldıktan sonra HEAD ve branch
 /// değişmemiş olmalı, aksi halde kayıt geri alınır. Worktree'ye dokunulmaz, taşınmaz.
@@ -899,20 +905,77 @@ pub fn adopt_unbound(
             row.branch.as_deref().unwrap_or("?")
         )));
     }
-    let before = head(&row.path);
-    if let Err(e) = write_binding(config, profile, id, branch) {
-        // İki kayıttan yalnız biri yazılmış olabilir; bu çağrının yazdığını geri al
-        // (başta hiç kayıt olmadığı yukarıda doğrulandı).
-        remove_binding(config, profile, id);
-        return Err(err(format!(
-            "{profile}/{id}: kayıt yazılamadı, geri alındı: {e}"
-        )));
-    }
-    if head(&row.path) != before || registered(&repo, &row.path)?.as_deref() != Some(branch) {
-        remove_binding(config, profile, id);
-        return Err(err(format!(
-            "{profile}/{id}: kayıt sırasında worktree değişti; kayıt geri alındı"
-        )));
+    // Yazmadan önce: pozitif HEAD kanıtı ve iki kayıt yolu (biri hesaplanamıyorsa hiç yazılmaz).
+    let Some(before) = head(&row.path) else {
+        return Err(err(format!("{profile}/{id}: HEAD okunamadı; kaydedilmedi")));
+    };
+    let side = binding_path(config, profile, id);
+    let common = common_binding_path(config, profile, id).map_err(|e| {
+        err(format!(
+            "{profile}/{id}: ortak kayıt yolu belirlenemedi; kaydedilmedi: {e}"
+        ))
+    })?;
+    let written = write_binding(config, profile, id, branch);
+    // Yazma sonrası tam doğrulama: HEAD aynı (pozitif), branch aynı, iki kayıt tam branch adı.
+    let checked = written
+        .map_err(|e| format!("kayıt yazılamadı: {e}"))
+        .and_then(|()| {
+            #[cfg(test)]
+            if FAULT.with(std::cell::Cell::get) >= 1 {
+                return Err("sınama: yazma sonrası doğrulama hatası".to_string());
+            }
+            let after = head(&row.path).ok_or("HEAD sonradan okunamadı")?;
+            if after != before {
+                return Err("kayıt sırasında HEAD değişti".to_string());
+            }
+            match registered(&repo, &row.path) {
+                Ok(Some(b)) if b == branch => {}
+                Ok(other) => {
+                    return Err(format!(
+                        "kayıt sırasında worktree branch'i değişti ({other:?})"
+                    ))
+                }
+                Err(e) => return Err(format!("worktree yeniden doğrulanamadı: {e}")),
+            }
+            for path in [&side, &common] {
+                match read_record(path) {
+                    Ok(Some(v)) if v == branch => {}
+                    other => {
+                        return Err(format!(
+                            "kayıt doğrulanamadı: {} ({other:?})",
+                            path.display()
+                        ))
+                    }
+                }
+            }
+            Ok(())
+        });
+    if let Err(why) = checked {
+        // Geri alma: iki kaydı da sil, sonra yok olduklarını okuyarak kanıtla.
+        let mut left = Vec::new();
+        for path in [&side, &common] {
+            #[cfg(test)]
+            if FAULT.with(std::cell::Cell::get) == 2 && *path == side {
+                // sınama: silme başarısız
+            } else {
+                let _ = std::fs::remove_file(path);
+            }
+            #[cfg(not(test))]
+            let _ = std::fs::remove_file(path);
+            match read_record(path) {
+                Ok(None) => {}
+                Ok(Some(_)) => left.push(format!("{} (kalan kayıt)", path.display())),
+                Err(e) => left.push(format!("{} (durum bilinmiyor: {e})", path.display())),
+            }
+        }
+        return Err(err(if left.is_empty() {
+            format!("{profile}/{id}: {why}; iki kayıt da silindi (doğrulandı)")
+        } else {
+            format!(
+                "{profile}/{id}: {why}; GERİ ALMA TAMAMLANAMADI, elle kontrol edin: {}",
+                left.join(", ")
+            )
+        }));
     }
     Ok(row)
 }
@@ -1710,7 +1773,7 @@ mod tests {
         };
         let repos = root.join("work/repos");
         std::fs::create_dir_all(&repos).unwrap();
-        let services = ["svc-a", "svc-b", "svc-c", "svc-d", "svc-e"];
+        let services = ["svc-a", "svc-b", "svc-c", "svc-d", "svc-e", "svc-f"];
         for service in services {
             let origin = root.join("origins").join(service);
             std::fs::create_dir_all(&origin).unwrap();
@@ -1820,6 +1883,32 @@ mod tests {
                 .as_deref(),
             Some(a.as_path())
         );
+        // Yazma sonrası doğrulama hatası: iki kayıt da silinir ve bu okunarak doğrulanır; worktree aynı.
+        let (head_c, wip) = (head(&e), std::fs::read(b.join("wip.txt")).unwrap());
+        let f = add("STORY-9", "svc-f", "feature/CHILD-6");
+        FAULT.with(|c| c.set(1));
+        let failed = adopt_unbound(&config, "STORY-9", "svc-f", "feature/CHILD-6").unwrap_err();
+        FAULT.with(|c| c.set(0));
+        assert!(
+            failed.to_string().contains("iki kayıt da silindi"),
+            "{failed}"
+        );
+        assert!(!binding_path(&config, "STORY-9", "svc-f").exists());
+        assert!(!common_binding_path(&config, "STORY-9", "svc-f")
+            .unwrap()
+            .exists());
+        assert!(!has_binding(&config, "STORY-9", "svc-f") && f.is_dir());
+        // Silme de başarısızsa kalan kayıt açıkça raporlanır, başarı iddia edilmez.
+        FAULT.with(|c| c.set(2));
+        let stuck = adopt_unbound(&config, "STORY-9", "svc-f", "feature/CHILD-6").unwrap_err();
+        FAULT.with(|c| c.set(0));
+        assert!(
+            stuck.to_string().contains("GERİ ALMA TAMAMLANAMADI"),
+            "{stuck}"
+        );
+        assert!(stuck.to_string().contains("kalan kayıt"), "{stuck}");
+        assert_eq!(head(&e), head_c);
+        assert_eq!(std::fs::read(b.join("wip.txt")).unwrap(), wip);
         // Kayıttan sonra yanlış branch'e geçilirse çalıştırma reddedilir; ikinci kayıt denemesi de.
         assert!(adopt_unbound(&config, "STORY-9", "svc-a", "feature/CHILD-1").is_err());
         git(&a, &["checkout", "-q", "-b", "feature/MOVED"]);
