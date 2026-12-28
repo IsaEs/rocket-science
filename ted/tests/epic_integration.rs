@@ -343,9 +343,36 @@ fn local_merge_drivers_never_run_and_missing_objects_are_unknown() {
     let control_ran = marker.exists();
     let _ = std::fs::remove_file(&marker);
     git(&fx.work, &["checkout", "-q", "feature/clean"]);
+    // Same for the checkout's remote settings: an upload-pack command must not run.
+    let up_marker = fx.root.join("uploadpack-ran");
+    let up_sh = up_marker.to_string_lossy().replace('\\', "/");
+    git(
+        &fx.work,
+        &[
+            "config",
+            "remote.origin.uploadpack",
+            &format!("echo ran > '{up_sh}'; git-upload-pack"),
+        ],
+    );
+    let _ = Command::new("git")
+        .args(["ls-remote", "origin"])
+        .current_dir(&fx.work)
+        .output();
+    let up_control = up_marker.exists();
+    #[cfg(unix)]
+    assert!(
+        up_control,
+        "control: Git itself must run the configured upload-pack"
+    );
+    let _ = std::fs::remove_file(&up_marker);
     set_pr(&fx, "feature/conflict", &fx.conflict, &fx.epic);
     git(&fx.work, &["push", "-q", "origin", "feature/conflict"]);
     let (_, r) = cli(&fx, &args(&fx, "feature/conflict", &fx.conflict));
+    assert!(
+        !up_marker.exists(),
+        "checkout upload-pack ran (control ran: {up_control})"
+    );
+    assert_eq!(r["source_push"]["state"], "pushed");
     assert_eq!(r["conflict"]["state"], "conflict");
     assert!(
         !marker.exists(),

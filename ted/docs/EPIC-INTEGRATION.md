@@ -62,6 +62,14 @@ again and must agree (`recheck`: `unchanged`/`changed`); `observed_at` shows eac
 A moved ref or PR makes the conflict `unknown`. Commits must be exact commit objects
 (`git cat-file -t` is `commit`); an annotated tag object is never peeled.
 
+## Remote reads ignore the checkout's Git settings
+
+`ls-remote` is run on the configured `origin_url` literally, in an empty scratch
+directory with the same blank Git environment (no config files, `HOME` in scratch). The
+checkout's `remote.origin.uploadpack`, proxy commands, URL rewrites and credential
+helpers are never read, so none can run. A remote that needs a user-level credential
+helper or SSH config reads as an error (`unknown`/`unresolved`): fail closed.
+
 ## How the conflict check stays read-only
 
 `git merge-tree --write-tree` runs in a throw-away bare repository that only borrows the

@@ -204,8 +204,9 @@ struct Out {
 }
 
 /// Runs git. `isolated` gives a blank Git environment (no config files, attributes,
-/// hooks or inherited GIT_* variables); otherwise only the repository location
-/// variables are removed, as the checkout's own remote settings are needed.
+/// hooks or inherited GIT_* variables). Without it only config-reading plumbing is run
+/// in the checkout (`rev-parse --show-toplevel`, `remote get-url`), never a network or
+/// worktree command.
 async fn run(dir: &Path, args: &[&str], isolated: Option<&Path>) -> Result<Out> {
     let mut command = crate::background_process::async_command("git");
     command.arg("--no-pager");
@@ -281,8 +282,28 @@ async fn run(dir: &Path, args: &[&str], isolated: Option<&Path>) -> Result<Out> 
 
 /// Exact remote value of one ref: `Ok(Some(sha))`, `Ok(None)` when the remote
 /// answered and has no such ref, `Err` when the remote could not be read.
-async fn remote_ref(repo: &Path, full_ref: &str) -> Result<Option<String>> {
-    let out = run(repo, &["ls-remote", "--refs", REMOTE, full_ref], None).await?;
+///
+/// The configured trusted URL is passed literally and git runs in an empty scratch
+/// directory with a blank environment: the checkout's own `remote.*` settings (upload-pack
+/// or proxy commands, URL rewrites, credential helpers) are never read, so none can run.
+/// An authenticated remote that needs a user config or helper therefore reads as an error.
+async fn remote_ref(origin_url: &str, full_ref: &str) -> Result<Option<String>> {
+    let scratch = std::env::temp_dir().join(format!(
+        "ted-ls-remote-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&scratch)?;
+    let out = run(
+        &scratch,
+        &["ls-remote", "--refs", "--", origin_url, full_ref],
+        Some(&scratch),
+    )
+    .await;
+    let _ = std::fs::remove_dir_all(&scratch);
+    let out = out?;
     ensure!(out.code == Some(0), "the remote could not be read");
     let mut found = None;
     for line in out.stdout.lines() {
@@ -486,7 +507,7 @@ pub async fn check(
     verify_checkout(&req, &allow.origin_url).await?;
     let feature = req.feature_sha.to_ascii_lowercase();
 
-    let first = observe(bridge, &req, &feature).await;
+    let first = observe(bridge, &req, &allow.origin_url, &feature).await;
     let resolved_epic = first
         .epic_sha
         .clone()
@@ -504,7 +525,7 @@ pub async fn check(
     let conflict_at = chrono::Local::now().to_rfc3339();
 
     // The scan can take a while: read refs and PR again and require the same answers.
-    let second = observe(bridge, &req, &feature).await;
+    let second = observe(bridge, &req, &allow.origin_url, &feature).await;
     let recheck = if first.key() == second.key() {
         st("unchanged", "refs and PR agree after the conflict check")
     } else {
@@ -583,8 +604,8 @@ impl Obs {
 }
 
 /// One read of the remote feature ref, the epic ref and the PR.
-async fn observe(bridge: &RadarBridge<'_>, req: &Request, feature: &str) -> Obs {
-    let (source_push, remote_feature_sha) = match remote_ref(&req.repo, &req.feature_ref).await {
+async fn observe(bridge: &RadarBridge<'_>, req: &Request, origin_url: &str, feature: &str) -> Obs {
+    let (source_push, remote_feature_sha) = match remote_ref(origin_url, &req.feature_ref).await {
         Ok(Some(s)) if s == feature => (
             st(
                 "pushed",
@@ -602,7 +623,7 @@ async fn observe(bridge: &RadarBridge<'_>, req: &Request, feature: &str) -> Obs 
         Ok(None) => (st("not_pushed", "the remote has no such feature ref"), None),
         Err(_) => (st("unknown", "the remote could not be read"), None),
     };
-    let (epic, epic_sha) = match remote_ref(&req.repo, &req.epic_ref).await {
+    let (epic, epic_sha) = match remote_ref(origin_url, &req.epic_ref).await {
         Ok(Some(s)) => match req
             .expected_epic_sha
             .as_deref()
