@@ -1835,14 +1835,22 @@ mod tests {
         assert_eq!(client.list().unwrap()[0].pid, info.pid);
         let tab = inner.remote.get_mut("abc-1").expect("remote tab");
         let mut bytes = Vec::new();
-        for _ in 0..200 {
+        let mut answered = 0;
+        for _ in 0..400 {
             let o = poll_remote(&client, "abc-1", tab).unwrap();
             assert_eq!(o.exit_code, None, "still running");
             bytes.extend(o.bytes);
+            // ConPTY asks for the cursor position before releasing output; the
+            // attached terminal (xterm.js in the app) answers it.
+            let reports = String::from_utf8_lossy(&bytes).matches("\x1b[6n").count();
+            while answered < reports {
+                client.write("abc-1", "launch-1", b"\x1b[1;1R").unwrap();
+                answered += 1;
+            }
             if String::from_utf8_lossy(&bytes).contains("HELLO_TED") {
                 break;
             }
-            thread::sleep(std::time::Duration::from_millis(30));
+            thread::sleep(std::time::Duration::from_millis(50));
         }
         assert!(String::from_utf8_lossy(&bytes).contains("HELLO_TED"));
         drop(inner);
