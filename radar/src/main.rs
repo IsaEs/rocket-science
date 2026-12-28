@@ -992,6 +992,15 @@ enum BitbucketAction {
         #[arg(long)]
         pr: u64,
     },
+    /// Bitbucket merge ön kontrolü (`canMerge`, `conflicted`, `vetoes`); yalnız okur, merge etmez
+    MergeStatus {
+        #[arg(short, long)]
+        project: String,
+        #[arg(short, long)]
+        repo: String,
+        #[arg(long)]
+        pr: u64,
+    },
     /// Pull request yorum ve review aktivitelerini listeler
     PrComments {
         #[arg(short, long)]
@@ -2847,6 +2856,10 @@ async fn execute_cli(
                 }
                 BitbucketAction::ViewPr { project, repo, pr } => {
                     let data = bb.view_pr(&project, &repo, pr).await?;
+                    print_json(&data)?;
+                }
+                BitbucketAction::MergeStatus { project, repo, pr } => {
+                    let data = bb.merge_status(&project, &repo, pr).await?;
                     print_json(&data)?;
                 }
                 BitbucketAction::PrComments {

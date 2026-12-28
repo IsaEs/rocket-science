@@ -30,6 +30,12 @@ pub enum ReadRequest<'a> {
         repo: &'a str,
         pr: u64,
     },
+    /// Bitbucket's own merge pre-check (`canMerge`, `conflicted`, `vetoes`). Read-only.
+    BitbucketMergeStatus {
+        project: &'a str,
+        repo: &'a str,
+        pr: u64,
+    },
     BitbucketActivities {
         project: &'a str,
         repo: &'a str,
@@ -853,6 +859,7 @@ impl ReadRequest<'_> {
             }
             Self::BitbucketDiff { project, repo, pr }
             | Self::BitbucketPr { project, repo, pr }
+            | Self::BitbucketMergeStatus { project, repo, pr }
             | Self::BitbucketActivities { project, repo, pr }
             | Self::BitbucketCompleteActivities { project, repo, pr } => {
                 if !valid_identifier(project) || !valid_identifier(repo) || *pr == 0 {
@@ -861,6 +868,7 @@ impl ReadRequest<'_> {
                 let operation = match self {
                     Self::BitbucketDiff { .. } => "diff",
                     Self::BitbucketPr { .. } => "view-pr",
+                    Self::BitbucketMergeStatus { .. } => "merge-status",
                     Self::BitbucketActivities { .. } | Self::BitbucketCompleteActivities { .. } => {
                         "pr-comments"
                     }
@@ -910,6 +918,11 @@ impl ReadRequest<'_> {
             Self::BitbucketPr { pr, .. } => {
                 if data["pull_request"]["id"].as_u64() != Some(*pr) || !data["changes"].is_array() {
                     bail!("Radar returned an invalid or mismatched Bitbucket PR");
+                }
+            }
+            Self::BitbucketMergeStatus { .. } => {
+                if !data["canMerge"].is_boolean() || !data["conflicted"].is_boolean() {
+                    bail!("Radar returned an invalid Bitbucket merge status; update Radar");
                 }
             }
             Self::BitbucketCompleteActivities { .. } => {

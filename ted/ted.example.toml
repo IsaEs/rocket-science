@@ -233,6 +233,26 @@ notify = true
 # target_pattern = '^release/'
 # decision = "review"      # never auto-approve these
 
+# Optional: read-only verdict "may this PR proceed into this epic branch for this
+# environment?" (`ted pr epic-check`, MCP ted_epic_pr_check, POST /api/epic-pr/check).
+# Off by default. Never approves, pushes or merges. Everything is matched exactly;
+# production-like environments (prod, production, prd, live) are always refused.
+# See docs/EPIC-PR.md.
+[epic_pr]
+enabled = false
+# min_approvals = 1                 # approvals of the exact source commit
+# required_builds = ["ci"]          # build keys that must be successful; empty: all reported builds
+# assume_no_drafts = false          # true only for servers that never send `draft`
+
+# [[epic_pr.allow]]
+# environment = "test"
+# project = "PROJ"
+# repo = "app"
+# deployment_key = "app-a"          # your own key for what is deployed
+# epic_ref = "epic/example"         # target branch, exact
+# purpose = "test"                  # required; this gate is only for test deployments
+# source_repos = []                 # forks that may be answered, "PROJ/fork"; default: same repo only
+
 # Optional: self-update. Release builds check the release they came from at start and
 # every interval_hours, install new ted/radar/pist binaries next to ted.exe and restart
 # the daemon (the open UI tab keeps working). `ted update` does the same by hand.

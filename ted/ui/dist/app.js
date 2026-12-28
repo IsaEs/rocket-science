@@ -146,6 +146,25 @@ const CONFIG_GUIDE = [
         note: "Önce kapalı ve elle inceleme moduyla deneyin. Radar kapalı/taslak/kendi PR'ınız, çatışma veya başarısız/devam eden build gibi güvenlik kontrollerini ayrıca uygular.",
     },
     {
+        id: "epic_pr", title: "Epic PR kapısı · salt-okunur karar",
+        description: "Bir PR'ın, test amaçlı tanımlı bir ortam için izinli epic dalına ilerleyip ilerleyemeyeceğini söyler. Onaylamaz, push veya merge etmez; yalnız okur ve her şeyi iki kez kontrol eder.",
+        fields: {
+            enabled: "Varsayılan false. true ise en az bir allow girdisi gerekir; kapalıyken her istek reddedilir.",
+            min_approvals: "Tam kaynak commit'ini onaylayan farklı reviewer sayısı, 1–10; varsayılan 1.",
+            assume_no_drafts: "Varsayılan false: Bitbucket `draft` alanını göndermiyorsa PR reddedilir. Yalnız taslak PR desteği olmayan eski sunucularda true yapın.",
+            required_builds: "Başarılı olması gereken build anahtarları. Boşsa kaynak commit için raporlanan tüm build'ler başarılı olmalı ve en az bir build bulunmalı.",
+            "allow.environment": "[[deploy.environments]] içindeki bir ortam adı olmak zorunda (serbest metin takma ad yok); prod/production/prd/live sözcüğü içeren adlar her zaman reddedilir.",
+            "allow.project": "Bitbucket proje anahtarı.",
+            "allow.repo": "Bitbucket repository slug'ı; deploy.repos içinde PROJE/repo olarak listelenmiş olmalı.",
+            "allow.deployment_key": "Neyin dağıtıldığını belirten kendi anahtarınız; tam eşleşir.",
+            "allow.epic_ref": "Hedef dal, tam adıyla (örn. epic/example); desen yoktur.",
+            "allow.purpose": "Zorunlu ve yalnız \"test\" olabilir: kapı sadece açıkça tanımlı test dağıtımları içindir.",
+            "allow.source_repos": "Kaynak dalı fork'tan gelen PR'lar için izinli `PROJE/repo` listesi. Boşsa PR hedefle aynı repodan gelmelidir.",
+        },
+        example: `[deploy]\nrepos = ["PROJ/app"]\n\n[[deploy.environments]]\nname = "test"\njql = "project = PROJ"\n\n[epic_pr]\nenabled = false\nmin_approvals = 1\n\n[[epic_pr.allow]]\nenvironment = "test"\nproject = "PROJ"\nrepo = "app"\ndeployment_key = "app-a"\nepic_ref = "epic/example"\npurpose = "test"`,
+        note: "Cevap yalnız okunan kaynak commit ve an için geçerlidir (`git_or_merge_authorized` her zaman false); işlemden hemen önce yeniden sorun. CLI: ted pr epic-check; MCP: ted_epic_pr_check; HTTP: POST /api/epic-pr/check.",
+    },
+    {
         id: "worklog", title: "Worklog · günlük süre ve Tempo 429",
         description: "Jira/Tempo iş kayıtlarını hazırlayan günlük zamanlayıcı. Otomatik gönderim gerçek kayıt yazar; önce taslağı inceleyin.",
         fields: {

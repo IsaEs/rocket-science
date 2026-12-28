@@ -27,6 +27,8 @@ pub struct TedConfig {
     #[serde(default)]
     pub pr_gate: crate::pr_gate::PrGateConfig,
     #[serde(default)]
+    pub epic_pr: crate::epic_pr::EpicPrConfig,
+    #[serde(default)]
     pub update: UpdateConfig,
     #[serde(default)]
     pub deploy: crate::deploy::DeployConfig,
@@ -472,6 +474,8 @@ impl TedConfig {
         self.compare.validate()?;
         self.prs.validate()?;
         self.pr_gate.validate()?;
+        self.epic_pr.validate()?;
+        self.epic_pr.validate_against(&self.deploy)?;
         self.deploy.validate()?;
         self.releases.validate()?;
         self.triage.validate()?;
