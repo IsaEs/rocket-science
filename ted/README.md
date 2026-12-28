@@ -155,7 +155,7 @@ veya review metadata'sından gelir; repo/branch/dizin kayıtlı bağlamdır, wor
 doğrulaması veya canlı süreç kanıtı değildir. Checkpoint, sonraki adım, paket,
 Jira alt görev, analiz revizyon onayı ve yerel review sonucu (yayın onayı
 değil) mevcut olduğunda gösterilir. Canlı durum yalnız TED'in kendi başlattığı native oturumlar için
-doğrulanır (aşağıda); kaynak kullanımı, küresel UUID tekilliği ve
+doğrulanır (aşağıda); kaynak örneği yalnız doğrulanmış, çakışmasız PID için alınır; küresel UUID tekilliği ve
 tanımlanmamış roller bilinmiyor. Workflow kaydı tek başına bir ajan değildir.
 
 Aynı salt okunur sözleşme `ted agent inventory --config ted.toml --issue DEMO-1`

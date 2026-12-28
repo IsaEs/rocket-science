@@ -685,6 +685,56 @@ type AnalysisSession = {stage:"analysis"|"development";launched:boolean;source_r
 type AgentSession = { id: string; agent: string; external_id: string; url: string; package: string; started_at: string; ended_at: string | null; note: string; cwd?:string; repo?:string; branch?:string; checkpoint?:string; next_action?:string; last_seen_at?:string; run_id?:string; handoff?:CopilotHandoff; analysis_session?:AnalysisSession; cli_prepared?:boolean };
 type ResumeInfo = {session_id:string;cwd:string|null;program:string;args:string[];can_launch:boolean;new_session?:boolean;initial_prompt?:string};
 function workspaceRequest<T=unknown>(data:Record<string,unknown>):Promise<T>{return api<T>("/workspace",{method:"POST",body:JSON.stringify(data)});}
+
+type MemorySnapshot = {
+  schema_version: number,key:string,partial:boolean,
+  work:{state:string,data:null|{record_sha256:string,package_records:number,session_records:number,invalid_records:number,omitted_packages:number,omitted_sessions:number,analysis:null|{revision:number,current_approval:boolean,approval_revision:number|null,reviewed_at:string|null,open_questions:boolean},
+    packages:{id:string,status:string,subtask:string|null,pr_link_recorded:boolean}[],
+    sessions:{id:string,provider_recorded:string|null,stage:string|null,package:string|null,record_status:string,checkpoint_recorded:boolean,next_action_recorded:boolean}[]}},
+  history:{state:string,data:null|{older_bytes_omitted:boolean,incomplete_last_line:boolean,invalid_rows:number,unknown_kinds:number,omitted_rows:number,events:{at:string,kind:string,byte_offset:number}[]}},
+};
+function projectMemoryCard(key:string):HTMLElement {
+  const section=h("section",{class:"project-memory",ariaLabel:"Proje belleği"});
+  const button=h("button",{type:"button",class:"ghost",textContent:"Yerel kanıt özetini oku"});
+  const result=h("div",{class:"project-memory-result"});
+  const status=h("p",{class:"muted small",role:"status",textContent:"Yalnız bu işin kayıtları; canlı süreç, Git/PR onayı veya yetki kanıtı değil. Not ve oturum içerikleri dahil edilmez."});
+  const states:Record<string,string>={recorded:"Kayıt okundu",missing:"Kayıt yok",unavailable:"Okunamadı",oversized:"Boyut sınırı",changed:"Okurken değişti; yeniden oku",invalid:"Geçersiz kayıt"};
+  const kinds:Record<string,string>={note:"Not",plan:"Plan",package:"Paket",session:"Oturum",checkpoint:"Kontrol noktası",analysis:"Analiz",unknown:"Bilinmeyen"};
+  button.addEventListener("click",async()=>{
+    button.disabled=true;
+    result.replaceChildren();
+    status.textContent="Yerel kayıt özeti okunuyor…";
+    try{
+      const r=await workspaceRequest<MemorySnapshot>({action:"project_memory",key,limit:12});
+      if(!section.isConnected)return;
+      if(r.schema_version!==1||r.key!==key)throw new Error("Beklenmeyen kayıt özeti");
+      const w=r.work.data,hist=r.history.data;
+      status.textContent="Kayıt kanıtı · canlı süreç, Git veya PR doğrulaması değil"+(r.partial?" · Kısmi kayıt / sınır aşıldı":"");
+      const stateText=(state:string)=>Object.prototype.hasOwnProperty.call(states,state)?states[state]:"Bilinmiyor";
+      const kindText=(kind:string)=>Object.prototype.hasOwnProperty.call(kinds,kind)?kinds[kind]:"Bilinmeyen";
+      const recordedLabels:Record<string,string>={todo:"Yapılacak",doing:"Sürüyor (kayıt)",done:"Tamamlandı (kayıt)",blocked:"Engelli (kayıt)",open_recorded:"Açık kayıt",prepared_recorded:"Hazır kayıt",ended_recorded:"Kapanış kaydı",unknown:"Bilinmiyor"};
+      const recordedLabel=(value:string)=>Object.prototype.hasOwnProperty.call(recordedLabels,value)?recordedLabels[value]:"Bilinmiyor";
+      const bindings=w?h("details",{},
+        h("summary",{textContent:"Paket / oturum kayıt kanıtı"}),
+        ...(w.packages??[]).map(p=>h("div",{class:"project-memory-event"},h("strong",{textContent:p.id}),pill(recordedLabel(p.status)),p.subtask?h("span",{textContent:p.subtask}):null,p.pr_link_recorded?h("span",{class:"muted small",textContent:"PR bağlantısı kayıtlı"}):null)),
+        ...(w.sessions??[]).map(s=>h("div",{class:"project-memory-event"},h("strong",{textContent:s.id}),h("span",{textContent:s.provider_recorded||"Sağlayıcı bilinmiyor"}),s.stage?h("span",{textContent:s.stage==="analysis"?"Analiz":s.stage==="development"?"Development":"Bilinmiyor"}):null,pill(recordedLabel(s.record_status)),s.package?h("span",{textContent:s.package}):null,s.checkpoint_recorded?h("span",{class:"muted small",textContent:"Kontrol noktası kayıtlı"}):null,s.next_action_recorded?h("span",{class:"muted small",textContent:"Sıradaki adım kayıtlı"}):null)),
+        w.omitted_packages+w.omitted_sessions>0?h("p",{class:"muted small",textContent:"Sınır nedeniyle gösterilmeyen paket/oturum: "+(w.omitted_packages+w.omitted_sessions)}):null):null;
+      result.append(h("div",{class:"day-signal"},
+        h("strong",{textContent:"İş kaydı · "+stateText(r.work.state)}),
+        w?h("p",{class:"small",textContent:w.package_records+" paket · "+w.session_records+" oturum kaydı · "+w.invalid_records+" geçersiz alan/satır"}):null,
+        w?.analysis?h("p",{class:"small",textContent:"Analiz r"+w.analysis.revision+" · "+(w.analysis.current_approval?"Güncel onay kaydı":"Güncel onay yok")+(w.analysis.approval_revision!==null?" · Onay r"+w.analysis.approval_revision:"")+(w.analysis.open_questions?" · Açık soru var":"")}):null,
+        w?h("p",{class:"muted small",textContent:"work.json SHA-256: "+w.record_sha256.slice(0,12)+"…"}):null,bindings),
+        h("div",{class:"day-signal"},
+          h("strong",{textContent:"Zaman çizelgesi · "+stateText(r.history.state)}),
+          hist?h("p",{class:"muted small",textContent:(hist.older_bytes_omitted?"Yalnız son dosya bölümü. ":"")+(hist.omitted_rows?"Son "+hist.events.length+" kayıt gösteriliyor. ":"")+(hist.invalid_rows+hist.unknown_kinds>0?"Geçersiz/bilinmeyen satır: "+(hist.invalid_rows+hist.unknown_kinds)+". ":"")+(hist.incomplete_last_line?"Son satır tamamlanmamış.":"")}):null,
+          ...(hist?.events??[]).map(e=>h("div",{class:"project-memory-event"},h("time",{class:"muted small",dateTime:e.at,textContent:e.at}),h("span",{textContent:kindText(e.kind)}),h("span",{class:"muted small",textContent:"@"+e.byte_offset})))));
+    }catch(e){if(section.isConnected)showError(status,e);}
+    finally{button.disabled=false;}
+  });
+  section.append(h("div",{class:"session-head"},h("h3",{textContent:"Proje belleği"}),button),status,result);
+  return section;
+}
+
 function openWorkspaceIssue(key:string):void {if(activeScreen==="issues"&&selectedKey===key&&root.querySelector(".issue-section-tabs"))return;requestedIssue=key;show("issues");}
 type HandoffPreview={source_id:string;source_external_id:string;cwd:string|null;suggested_context:string;existing_claude_id:string|null};
 function copilotHandoffForm(key:string,s:AgentSession,reload:()=>void):HTMLElement {
@@ -1111,7 +1161,7 @@ async function drawWork(key: string, box: HTMLElement, analysisBox: HTMLElement,
           : h("p", { class: "muted small", textContent: "Henüz kayıt yok." }),
       ),
     );
-    box.replaceChildren(advanced, msg);
+    box.replaceChildren(projectMemoryCard(key), advanced, msg);
   } catch (error) {
     showError(box,error);
     const existingAnalysis=analysisBox.querySelector(".analysis-workspace");
@@ -3800,6 +3850,7 @@ type AgentInventoryRow = {
   kind:AgentInventoryKind;id:string;issue:string|null;recorded_provider:"claude"|"copilot"|null;
   role:"analysis"|"development"|"reviewer"|null;native_session_id:string|null;identity:string;
   record_status:string;liveness:{state:"live"|"recorded"|"unknown";reason:string;observed_at:string|null;evidence:{pid:number;registered_at:string;ended_at:string|null}|null};created_at:string|null;last_recorded_at:string|null;recorded_cwd:string|null;
+  resources?:{status:string;observed_at:string|null;cpu_time_ms:number|null;resident_bytes:number|null};
   recorded_repo:string|null;recorded_branch:string|null;untrusted_data:{trust:string;checkpoint:string|null;next_action:string|null}|null;
   package:{id:string;title:string|null;subtask:string|null;status:string|null;repo:string|null;branch:string|null}|null;
   review:{project:string;repo:string;number:number;head:string;drafts:number}|null;
@@ -3843,6 +3894,14 @@ function inventoryCard(row:AgentInventoryRow):HTMLElement {
   const field=(label:string,value:string|null|undefined)=>{if(value)items.push(h("div",{class:"sub"},h("strong",{textContent:label+": "}),h("span",{textContent:value})));};
   field("Canlı durum kanıtı",liveReasons[row.liveness.reason]??row.liveness.reason);
   if(row.liveness.evidence)field("Süreç / son gözlem","PID "+row.liveness.evidence.pid+" · "+(row.liveness.observed_at?new Date(row.liveness.observed_at).toLocaleString("tr-TR"):"gözlenmedi"));
+  const sample=row.resources;
+  if(row.liveness.state==="live"&&sample?.observed_at){
+    field("Süreç kaynakları (tek PID)",[
+      "Toplam CPU: "+(sample.cpu_time_ms==null?"Bilinmiyor":(sample.cpu_time_ms/1000).toLocaleString("tr-TR",{maximumFractionDigits:3})+" sn"),
+      "RAM (resident): "+(sample.resident_bytes==null?"Bilinmiyor":(sample.resident_bytes/1048576).toLocaleString("tr-TR",{maximumFractionDigits:1})+" MiB"),
+      new Date(sample.observed_at).toLocaleString("tr-TR")
+    ].join(" · "));
+  }else field("Süreç kaynakları","Bilinmiyor · doğrulanmış ölçüm yok");
   field("Kayıt kimliği",row.id);
   field("Kayıtlı sağlayıcı / rol",provider+" / "+role);
   field("Oturum kimliği",identity+(row.native_session_id?" · "+row.native_session_id:""));
@@ -3872,7 +3931,7 @@ async function renderAgents():Promise<void>{
   const refresh=h("button",{type:"button",textContent:"Yenile / filtrele"});
   const old=h("button",{type:"button",textContent:"Eski çalışma geçmişi"});
   old.addEventListener("click",()=>void renderLegacyAgents());
-  const info=h("p",{class:"muted small",textContent:"TED’de kaydedilmiş oturum ve iş kanıtları. “Canlı” yalnız TED’in başlattığı native oturumun işletim sisteminde şu an doğrulanmış süreci demektir (PID + süreç başlangıç zamanı); eski PID/UUID veya başka işe ait kanıt canlı sayılmaz. Kaynak kullanımı ölçülmüyor ve UUID tekilliği küresel doğrulanmıyor. Bu ekran yalnız okur. Oturum açma/devam etme mevcut Jira veya PR terminal akışındadır."});
+  const info=h("p",{class:"muted small",textContent:"TED’de kaydedilmiş oturum ve iş kanıtları. “Canlı” yalnız TED’in başlattığı native oturumun işletim sisteminde şu an doğrulanmış süreci demektir (PID + süreç başlangıç zamanı); eski PID/UUID veya başka işe ait kanıt canlı sayılmaz. Yalnız doğrulanmış tek PID için anlık RAM ve birikimli CPU zamanı okunabilir; çocuk süreçler, CPU yüzdesi ve token maliyeti ölçülmez. UUID tekilliği küresel doğrulanmıyor. Bu ekran yalnız okur. Oturum açma/devam etme mevcut Jira veya PR terminal akışındadır."});
   const filterNote=h("p",{class:"muted small"});
   const warning=h("div",{role:"status"});
   const list=h("div",{class:"list"});

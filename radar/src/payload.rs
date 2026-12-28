@@ -867,6 +867,10 @@ fn field_text(m: &Value, f: &str) -> String {
 /// Mesaj metnini yerelde saklar; AI'a yalnızca kısa bir tutamaç (handle) gider.
 /// Dizin: RADAR_PAYLOAD_DIR veya ~/.radar/payloads. 24 saatten eski dosyalar silinir.
 pub fn store_dir() -> anyhow::Result<std::path::PathBuf> {
+    #[cfg(test)]
+    if let Some(dir) = TEST_STORE_DIR.with(|dir| dir.borrow().clone()) {
+        return Ok(dir);
+    }
     if let Ok(d) = std::env::var("RADAR_PAYLOAD_DIR") {
         return Ok(d.into());
     }
@@ -876,6 +880,47 @@ pub fn store_dir() -> anyhow::Result<std::path::PathBuf> {
     Ok(std::path::PathBuf::from(home)
         .join(".radar")
         .join("payloads"))
+}
+
+// Tests calling the synchronous storage/command APIs get an explicit directory
+// scoped to that test thread. Never mutate process-global RADAR_PAYLOAD_DIR:
+// parallel tests can otherwise mark/read/prune another test's payloads.
+#[cfg(test)]
+thread_local! {
+    static TEST_STORE_DIR: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct TestStoreDir {
+    previous: Option<std::path::PathBuf>,
+    dir: tempfile::TempDir,
+    // A thread-local override must be restored on its creating thread.
+    _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(test)]
+impl TestStoreDir {
+    pub(crate) fn new() -> Self {
+        let dir = tempfile::tempdir().expect("isolated payload fixture");
+        let previous = TEST_STORE_DIR.with(|slot| slot.replace(Some(dir.path().to_owned())));
+        Self {
+            previous,
+            dir,
+            _not_send: std::marker::PhantomData,
+        }
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        self.dir.path()
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestStoreDir {
+    fn drop(&mut self) {
+        TEST_STORE_DIR.with(|slot| slot.replace(self.previous.take()));
+        // The TempDir removes only this fixture after the override is restored.
+    }
 }
 
 pub fn store_put(text: &str) -> anyhow::Result<String> {
@@ -1003,12 +1048,64 @@ mod tests {
 
     #[test]
     fn store_round_trip() {
-        let dir = std::env::temp_dir().join(format!("radar-pl-{}", std::process::id()));
-        std::env::set_var("RADAR_PAYLOAD_DIR", &dir);
+        let dir = TestStoreDir::new();
+        assert_eq!(store_dir().unwrap(), dir.path());
         let h = store_put("abc <a>1</a>").unwrap();
         assert!(h.starts_with('p') && h.len() == 11);
         assert_eq!(store_get(&format!("@{h}")).unwrap(), "abc <a>1</a>");
         assert!(store_get("../x").is_err());
+    }
+
+    #[test]
+    fn parallel_payload_directories_and_mask_markers_are_isolated() {
+        use std::{sync::mpsc, time::Duration};
+        let (a_tx, a_rx) = mpsc::channel();
+        let (b_tx, b_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = [(false, a_tx, b_rx), (true, b_tx, a_rx)]
+                .into_iter()
+                .map(|(unmasked, tx, rx)| {
+                    scope.spawn(move || {
+                        let dir = TestStoreDir::new();
+                        let handle = store_put("same content <R/>").unwrap();
+                        if unmasked {
+                            store_mark_unmasked(&handle).unwrap();
+                        }
+                        // Same handle simultaneously in separate fixtures. A
+                        // failure in either worker cannot deadlock the test.
+                        tx.send(()).unwrap();
+                        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                        assert_eq!(store_dir().unwrap(), dir.path());
+                        assert_eq!(store_get(&handle).unwrap(), "same content <R/>");
+                        assert_eq!(store_unmasked(&handle), unmasked);
+                        assert_eq!(
+                            dir.path().join(format!("{handle}.nomask")).exists(),
+                            unmasked
+                        );
+                        tx.send(()).unwrap();
+                        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    })
+                })
+                .collect();
+            for worker in workers {
+                worker.join().unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn scoped_payload_directory_restores_after_unwind_and_removes_fixture() {
+        let outer = TestStoreDir::new();
+        let mut inner_path = None;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let inner = TestStoreDir::new();
+            inner_path = Some(inner.path().to_owned());
+            assert_eq!(store_dir().unwrap(), inner.path());
+            panic!("synthetic fixture unwind");
+        }));
+        assert!(result.is_err());
+        assert_eq!(store_dir().unwrap(), outer.path());
+        assert!(!inner_path.unwrap().exists());
     }
 
     #[test]

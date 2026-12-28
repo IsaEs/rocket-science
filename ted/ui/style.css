@@ -845,6 +845,15 @@ html.ted-native-status body>#statusbar{display:none!important}
 .worklog-preview-dialog pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:55vh;overflow:auto;margin:0 0 12px}
 .worklog-preview-dialog::backdrop{background:#0005}
 
+.trace-pages{gap:8px;justify-content:flex-end;flex-wrap:wrap;margin:0 0 4px}
+.trace-pages[hidden]{display:none}
+/* Explicit, local metadata-only project memory. */
+.project-memory{min-width:0;border:1px solid var(--line);border-radius:8px;padding:10px;margin:0 0 12px;background:var(--bg);overflow-wrap:anywhere}
+.project-memory h3{margin:0}
+.project-memory-result{display:grid;gap:6px;min-width:0}
+.project-memory-result .day-signal{margin:0;min-width:0}
+.project-memory-event{display:flex;gap:4px 10px;flex-wrap:wrap;align-items:baseline;min-width:0}
+.project-memory-event time{white-space:normal}
 /* ===== Shell v2: editor-grade look (VS Code / Obsidian inspired) =====
    Themes are resolved in shell-prefs.ts into html[data-theme] = light | dark | obsidian.
    Everything below only re-skins; layout hooks and ids used by the smoke tests are unchanged. */
