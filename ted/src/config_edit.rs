@@ -579,6 +579,8 @@ mod tests {
             (include_str!("jenkins.rs"), "JenkinsConfig", "jenkins", ""),
             (include_str!("prs.rs"), "PrConfig", "prs", ""),
             (include_str!("pr_gate.rs"), "PrGateConfig", "pr_gate", ""),
+            (include_str!("epic_pr.rs"), "EpicPrConfig", "epic_pr", ""),
+            (include_str!("epic_pr.rs"), "EpicAllow", "epic_pr", "allow."),
             (
                 include_str!("pr_policy.rs"),
                 "RuleSpec",

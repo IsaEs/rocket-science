@@ -1109,7 +1109,7 @@ mod tests {
     }
     #[test]
     fn tools_are_typed_and_not_overridable() {
-        assert_eq!(tools().len(), 112);
+        assert_eq!(tools().len(), 113);
         let all = tools();
         let names: std::collections::BTreeSet<&str> = all
             .iter()
@@ -1157,6 +1157,7 @@ mod tests {
                 "ted_confluence_wiki_stale"
             ]
         );
+        assert!(names.contains("ted_epic_pr_check"));
         assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());
         assert!(
             decode_workspace(

@@ -871,6 +871,26 @@ enum PrCommand {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Read-only PR technical advisory for an allow-listed epic branch.
+    /// Deployment mapping is unknown; prints JSON and exits 2 (not authorized).
+    EpicCheck {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        #[arg(long)]
+        environment: String,
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        deployment_key: String,
+        #[arg(long)]
+        epic_ref: String,
+        #[arg(long)]
+        pr: u64,
+    },
     /// PRs you review, own or take part in, with approval/check state (JSON).
     List {
         #[arg(long)]
@@ -1637,6 +1657,33 @@ async fn run(command: Command) -> Result<()> {
                 "{}",
                 serde_json::to_string_pretty(&policy.evaluate(&snapshot)?)?
             );
+        }
+        Command::Pr {
+            command:
+                PrCommand::EpicCheck {
+                    config,
+                    cwd,
+                    environment,
+                    project,
+                    repo,
+                    deployment_key,
+                    epic_ref,
+                    pr,
+                },
+        } => {
+            let (settings, _) = load_config(&config)?;
+            let bridge = RadarBridge::new(&settings.radar, &cwd);
+            let verdict = ted::epic_pr::check_value(
+                &bridge,
+                &settings.epic_pr,
+                serde_json::json!({"environment":environment,"project":project,"repo":repo,
+                    "deployment_key":deployment_key,"epic_ref":epic_ref,"pr":pr}),
+            )
+            .await?;
+            emit(&verdict)?;
+            if verdict["allowed"] != true {
+                std::process::exit(2);
+            }
         }
         Command::Pr {
             command: PrCommand::List { config, cwd },

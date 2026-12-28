@@ -1386,7 +1386,7 @@ fn ted_mcp_confluence_uses_typed_bridge_and_denies_unapproved_operations() {
         .collect();
     assert_eq!(replies.len(), 7);
     let tools = replies[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 112);
+    assert_eq!(tools.len(), 113);
     let names: std::collections::BTreeSet<&str> = tools
         .iter()
         .map(|t| t["name"].as_str().expect("typed name"))
@@ -1446,6 +1446,7 @@ fn ted_mcp_confluence_uses_typed_bridge_and_denies_unapproved_operations() {
         assert_eq!(tool["annotations"]["destructiveHint"], !read_only);
         assert_eq!(tool["annotations"]["openWorldHint"], true);
     }
+    assert!(names.contains("ted_epic_pr_check"));
     for name in [
         "list",
         "inspect",

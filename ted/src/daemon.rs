@@ -734,6 +734,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/workflow-runs/{id}/abandon", post(workflow_abandon))
         .route("/workflow/trigger", post(workflow_trigger))
         .route("/workflow/triggers", get(workflow_triggers))
+        .route("/epic-pr/check", post(epic_pr_check))
         .route("/pr-gate", get(gate_state))
         .route("/pr-gate/run", post(gate_run))
         .route("/compare/config", get(compare_config))
@@ -2706,6 +2707,14 @@ async fn workflow_abandon(
     }
     match workflow_runner(&app).abandon(&id) {
         Ok(run) => Json(run).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+/// Read-only epic PR verdict; same JSON as the CLI and MCP tool.
+async fn epic_pr_check(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Response {
+    match crate::epic_pr::check_value(&app.bridge(), &app.config.epic_pr, body).await {
+        Ok(v) => Json(v).into_response(),
         Err(err) => failure(err),
     }
 }

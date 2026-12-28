@@ -50,6 +50,8 @@ pub fn tools() -> Vec<Value> {
         json!({"name":"ted_pr_approve_preview","description":"Read-only exact PR source/target and authenticated reviewer approval preview. Present the details to the user.","inputSchema":pr_schema(json!({}),&[]),"annotations":ro}),
         json!({"name":"ted_pr_approve","description":"Only after the user approves exact actor and revisions shown by preview. Requires expected and confirmed. Never merges or retries uncertainty.",
             "inputSchema":pr_schema(json!({"expected":{"type":"string","minLength":64,"maxLength":64},"confirmed":{"type":"boolean"}}),&["expected","confirmed"]),"annotations":write}),
+        json!({"name":"ted_epic_pr_check","description":"Read-only technical advisory for a PR into an allow-listed epic branch ([epic_pr], off by default). Re-reads PR, builds, reviews and merge status twice. Deployment mapping is unknown: allowed is always false even when technical_checks_passed is true. Never approves, pushes, merges or deploys.",
+            "inputSchema":{"type":"object","properties":{"environment":{"type":"string"},"project":{"type":"string"},"repo":{"type":"string"},"deployment_key":{"type":"string"},"epic_ref":{"type":"string"},"pr":{"type":"integer","minimum":1}},"required":["environment","project","repo","deployment_key","epic_ref","pr"],"additionalProperties":false},"annotations":ro}),
         json!({"name":"ted_pods_list","description":"Pods of a namespace with phase and restart counts. Read-only.",
             "inputSchema":pod_schema(json!({}),&[]),"annotations":ro}),
         json!({"name":"ted_pods_logs","description":"Last lines of one pod's log. Read-only.",
@@ -118,6 +120,9 @@ pub async fn call(
             }
             _ => bail!("Bilinmeyen TED pod aracı"),
         };
+    }
+    if name == "ted_epic_pr_check" {
+        return crate::epic_pr::check_value(&bridge, &config.epic_pr, args).await;
     }
     if name == "ted_pr_list" {
         if args.as_object().is_none_or(|a| !a.is_empty()) {
@@ -213,7 +218,14 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(names.len(), 11);
+        for expected in [
+            "ted_pr_approve",
+            "ted_pr_publish",
+            "ted_epic_pr_check",
+            "ted_pods_logs",
+        ] {
+            assert!(names.iter().any(|n| n == expected), "{expected}");
+        }
         assert!(names.iter().all(|n| !n.contains("merge")));
         for t in tools() {
             assert_eq!(t["inputSchema"]["additionalProperties"], false);
