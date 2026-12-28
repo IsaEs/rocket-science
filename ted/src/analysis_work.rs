@@ -321,6 +321,33 @@ fn development_prompt(key: &str, approval: &AnalysisApproval) -> String {
     prompt
 }
 
+enum Proof<'a> {
+    Given(Option<&'a str>),
+    #[cfg(test)]
+    AutoMint,
+}
+
+fn approval_binding(
+    key: &str,
+    state: &AnalysisState,
+    provider: CliProvider,
+    mode: DevelopmentMode,
+    source_id: &str,
+) -> [u8; 32] {
+    let draft = serde_json::to_string(&state.draft).unwrap_or_default();
+    crate::approval_proof::binding(
+        "analysis.approve",
+        &[
+            key,
+            &state.revision.to_string(),
+            &draft,
+            &format!("{provider:?}"),
+            &format!("{mode:?}"),
+            source_id,
+        ],
+    )
+}
+
 impl Store {
     /// Local read-only; no Jira request, provider transcript or model call.
     pub fn analysis_get(&self, key: &str) -> Result<Value> {
@@ -495,6 +522,7 @@ impl Store {
     /// Review the exact revision and prepare development instructions for the
     /// original analysis session or a distinct linked session. Never launch
     /// processes or change Jira.
+    #[cfg(test)]
     pub fn analysis_approve(
         &self,
         key: &str,
@@ -512,6 +540,7 @@ impl Store {
             None,
         )
     }
+    #[cfg(test)]
     pub fn analysis_approve_provider(
         &self,
         key: &str,
@@ -521,7 +550,7 @@ impl Store {
         reason: &str,
         provider: Option<crate::workspace::CliProvider>,
     ) -> Result<(Work, String)> {
-        self.analysis_approve_mode(
+        self.analysis_approve_mode_auto(
             key,
             expected_revision,
             confirmed,
@@ -532,6 +561,32 @@ impl Store {
         )
     }
 
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn analysis_approve_mode_auto(
+        &self,
+        key: &str,
+        expected_revision: u64,
+        confirmed: bool,
+        accept_questions: bool,
+        reason: &str,
+        provider: Option<CliProvider>,
+        mode: Option<DevelopmentMode>,
+    ) -> Result<(Work, String)> {
+        self.approve_with(
+            key,
+            expected_revision,
+            confirmed,
+            accept_questions,
+            reason,
+            provider,
+            mode,
+            Proof::AutoMint,
+        )
+    }
+
+    /// `proof` must be the one-time proof minted by the desktop window for this
+    /// exact approval (see `approval_proof`); without it nothing is written.
     #[allow(clippy::too_many_arguments)]
     pub fn analysis_approve_mode(
         &self,
@@ -542,6 +597,55 @@ impl Store {
         reason: &str,
         provider: Option<CliProvider>,
         mode: Option<DevelopmentMode>,
+        proof: Option<&str>,
+    ) -> Result<(Work, String)> {
+        self.approve_with(
+            key,
+            expected_revision,
+            confirmed,
+            accept_questions,
+            reason,
+            provider,
+            mode,
+            Proof::Given(proof),
+        )
+    }
+
+    /// Binding the desktop window mints a proof for; same digest `approve_with` redeems.
+    pub fn analysis_approval_binding(
+        &self,
+        key: &str,
+        expected_revision: u64,
+        provider: CliProvider,
+        mode: DevelopmentMode,
+    ) -> Result<[u8; 32]> {
+        let w = self.load(key)?;
+        let state = w
+            .analysis
+            .as_ref()
+            .context("Önce analiz taslağını hazırlayın")?;
+        if state.revision != expected_revision {
+            bail!(
+                "Analiz revizyonu değişti; son r{} kaydını inceleyin",
+                state.revision
+            );
+        }
+        let source =
+            session_for(&w, AnalysisStage::Analysis).context("Önce analiz oturumunu hazırlayın")?;
+        Ok(approval_binding(key, state, provider, mode, &source.id))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn approve_with(
+        &self,
+        key: &str,
+        expected_revision: u64,
+        confirmed: bool,
+        accept_questions: bool,
+        reason: &str,
+        provider: Option<CliProvider>,
+        mode: Option<DevelopmentMode>,
+        proof: Proof<'_>,
     ) -> Result<(Work, String)> {
         if !confirmed {
             bail!("Development'a geçmek için açık kullanıcı onayı gerekli");
@@ -650,6 +754,19 @@ impl Store {
                 .or_else(|| existing_new.map(|s| s.id.clone()))
                 .context("Development kaydı yok")?;
             return Ok((w, id));
+        }
+        let effective_provider = binding
+            .as_ref()
+            .map(|b| b.provider)
+            .unwrap_or_else(|| provider.unwrap_or(source_provider));
+        let digest = approval_binding(key, state, effective_provider, selected_mode, &source_id);
+        match proof {
+            Proof::Given(p) => crate::approval_proof::redeem(p, digest)?,
+            #[cfg(test)]
+            Proof::AutoMint => {
+                let p = crate::approval_proof::mint(digest)?;
+                crate::approval_proof::redeem(Some(&p), digest)?
+            }
         }
         let approval = AnalysisApproval {
             revision: state.revision,
@@ -809,6 +926,101 @@ mod tests {
     }
 
     #[test]
+    fn approval_needs_a_matching_one_time_proof_and_writes_nothing_otherwise() {
+        use crate::approval_proof::mint;
+        let t = tempfile::tempdir().unwrap();
+        let key = "DEMO-52";
+        let store = Store::new(t.path());
+        store
+            .analysis_start_provider(key, None, Some(CliProvider::Claude))
+            .unwrap();
+        store.analysis_save(key, 0, draft()).unwrap();
+        let same = DevelopmentMode::SameSession;
+        let approve = |proof: Option<&str>, provider, mode| {
+            store.analysis_approve_mode(key, 1, true, true, "r", Some(provider), Some(mode), proof)
+        };
+        let bind = |rev, provider, mode| {
+            store
+                .analysis_approval_binding(key, rev, provider, mode)
+                .unwrap()
+        };
+        // No proof, forged proof.
+        assert!(approve(None, CliProvider::Claude, same).is_err());
+        assert!(
+            approve(
+                Some("00000000000000000000000000000000"),
+                CliProvider::Claude,
+                same
+            )
+            .is_err()
+        );
+        // Proof for another provider / mode / revision.
+        let p = mint(bind(1, CliProvider::Copilot, same)).unwrap();
+        assert!(approve(Some(&p), CliProvider::Claude, same).is_err());
+        let p = mint(bind(1, CliProvider::Claude, DevelopmentMode::NewSession)).unwrap();
+        assert!(approve(Some(&p), CliProvider::Claude, same).is_err());
+        let p = mint(bind(1, CliProvider::Claude, same)).unwrap();
+        // The draft changes after the person approved: revision and hash differ.
+        store
+            .analysis_save(
+                key,
+                1,
+                AnalysisDraft {
+                    requirements: "changed".into(),
+                    ..draft()
+                },
+            )
+            .unwrap();
+        assert!(approve(Some(&p), CliProvider::Claude, same).is_err());
+        // Exact proof works once; the approval it made is then immutable and a replay fails.
+        let p = mint(bind(2, CliProvider::Claude, same)).unwrap();
+        let ok = store.analysis_approve_mode(
+            key,
+            2,
+            true,
+            true,
+            "r",
+            Some(CliProvider::Claude),
+            Some(same),
+            Some(&p),
+        );
+        assert!(ok.is_ok());
+        store
+            .analysis_save(
+                key,
+                2,
+                AnalysisDraft {
+                    requirements: "again".into(),
+                    ..draft()
+                },
+            )
+            .unwrap();
+        assert!(
+            store
+                .analysis_approve_mode(
+                    key,
+                    3,
+                    true,
+                    true,
+                    "r",
+                    Some(CliProvider::Claude),
+                    Some(same),
+                    Some(&p)
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .load(key)
+                .unwrap()
+                .analysis
+                .unwrap()
+                .approval
+                .is_some_and(|a| a.revision == 2)
+        );
+    }
+
+    #[test]
     fn same_provider_default_reuses_exact_analysis_record_and_stale_draft_only_blocks_development()
     {
         for provider in [CliProvider::Claude, CliProvider::Copilot] {
@@ -830,7 +1042,7 @@ mod tests {
             let before = store.load(key).unwrap();
             assert!(
                 store
-                    .analysis_approve_mode(
+                    .analysis_approve_mode_auto(
                         key,
                         1,
                         true,
@@ -843,12 +1055,28 @@ mod tests {
             );
             assert!(
                 store
-                    .analysis_approve_mode(key, 0, true, true, "reviewed", Some(provider), None)
+                    .analysis_approve_mode_auto(
+                        key,
+                        0,
+                        true,
+                        true,
+                        "reviewed",
+                        Some(provider),
+                        None
+                    )
                     .is_err()
             );
             assert!(
                 store
-                    .analysis_approve_mode(key, 1, false, true, "reviewed", Some(provider), None)
+                    .analysis_approve_mode_auto(
+                        key,
+                        1,
+                        false,
+                        true,
+                        "reviewed",
+                        Some(provider),
+                        None
+                    )
                     .is_err()
             );
             assert_eq!(store.load(key).unwrap().sessions, before.sessions);
@@ -886,7 +1114,7 @@ mod tests {
             assert_eq!(old.0.sessions.len(), 1);
             assert!(
                 store
-                    .analysis_approve_mode(
+                    .analysis_approve_mode_auto(
                         key,
                         1,
                         true,
@@ -1179,7 +1407,7 @@ mod tests {
             Value::Null
         );
         let (w, dev) = store
-            .analysis_approve_mode(
+            .analysis_approve_mode_auto(
                 key,
                 1,
                 true,

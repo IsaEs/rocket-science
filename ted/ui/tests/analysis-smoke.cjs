@@ -22,6 +22,7 @@ const path=require("node:path"),fs=require("node:fs");
   const shell=path.join(__dirname,".."), requests=[], errors=[];
   let failRefreshAfterSave=false, failNextWorkRead=false;
   page.on("pageerror",e=>errors.push(e.message));
+  await page.addInitScript(()=>{window.__TAURI__={core:{invoke:async(cmd,a)=>{if(cmd!=="analysis_approval_proof"||!a.key||typeof a.expectedRevision!=="number"||!a.provider||!a.mode)throw new Error("bad proof request");return "0123456789abcdef0123456789abcdef";}}};});
   await page.route("**/*",async r=>{
    const url=new URL(r.request().url());if(url.hostname!=="ted.test")return r.abort();
    const files={"/":["index.html","text/html"],"/app.js":["dist/app.js","text/javascript"],"/style.css":["style.css","text/css"]},f=files[url.pathname];
@@ -53,7 +54,7 @@ const path=require("node:path"),fs=require("node:fs");
      if(failRefreshAfterSave){failRefreshAfterSave=false;failNextWorkRead=true;}
      return send(work);
     case "analysis_approve":
-     assert.equal(req.expected_revision,work.analysis.revision);assert.equal(req.confirmed,true);
+     assert.equal(req.expected_revision,work.analysis.revision);assert.equal(req.confirmed,true);assert.equal(req.proof,"0123456789abcdef0123456789abcdef");
      if(work.analysis.draft.open_questions){assert.equal(req.accept_questions,true);assert.ok(req.question_reason.trim());}
      assert.equal(req.mode,same?"same_session":"new_session");
      assert.equal(req.provider,same?"copilot":"claude");

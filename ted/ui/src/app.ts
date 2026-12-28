@@ -1036,7 +1036,7 @@ function analysisPanel(key:string,work:WorkState["work"],reload:(discardDraft?:b
   devProvider.addEventListener("change",()=>{if(!lockedMode)devMode.value=devProvider.value===sourceProvider&&sameEligible?"same_session":"new_session";review.checked=false;update();});
   devMode.addEventListener("change",()=>{review.checked=false;update();});
   save.addEventListener("click",()=>void saveDraft());
-  approve.addEventListener("click",async()=>{approve.disabled=true;try{await workspaceRequest({action:"analysis_approve",key,expected_revision:state.revision,confirmed:review.checked,accept_questions:accept.checked,question_reason:reason.value,provider:devProvider.value,mode:devMode.value});reload();}
+  approve.addEventListener("click",async()=>{approve.disabled=true;try{const tauri=(window as any).__TAURI__;if(!tauri?.core?.invoke)throw new Error("Analiz onayı yalnız TED masaüstü penceresinde verilebilir.");const proof=await tauri.core.invoke("analysis_approval_proof",{key,expectedRevision:state.revision,provider:devProvider.value,mode:devMode.value});await workspaceRequest({action:"analysis_approve",key,expected_revision:state.revision,confirmed:review.checked,accept_questions:accept.checked,question_reason:reason.value,provider:devProvider.value,mode:devMode.value,proof});reload();}
     catch(e){showError(msg,e);update();}});
   details.append(conflictActions,h("div",{class:"bar analysis-wizard-controls"},prev,next,h("span",{class:"analysis-action-spacer"}),save));section.append(details);
   if(state.approval){section.append(h("div",{class:"analysis-review-summary"},h("strong",{textContent:(reviewed?"Onaylı analiz":"Önceki onay · geçersiz")+" · r"+state.approval.revision}),h("p",{class:"muted small",textContent:state.approval.reviewed_at}),

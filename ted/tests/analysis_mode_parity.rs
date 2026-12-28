@@ -290,28 +290,70 @@ enabled=false
     );
     assert_eq!(std::fs::read(&work_path).unwrap(), prior);
 
-    let cli_approved = cli(
-        &cfg_path,
-        root,
-        &[
-            "approve",
-            key,
-            "--expected-revision",
-            "1",
-            "--confirmed",
-            "--provider",
-            "copilot",
-            "--mode",
-            "same-session",
-        ],
-    )
-    .unwrap();
-    let mcp_approved = mcp(&cfg_path, root, "ted_workspace_analysis_approve", approval).unwrap();
-    let http_approved = parse(http(port, token, &origin, uri, Some(http_body)).await);
-    assert_eq!(http_approved, mcp_approved);
-    assert_eq!(cli_approved, http_approved);
-    assert_eq!(mcp_approved["id"], id);
-    assert_eq!(mcp_approved["work"]["sessions"], json!([source]));
+    // Agents cannot approve: CLI and MCP fail closed, and HTTP needs a proof that only
+    // the desktop window can mint (here the test plays the window, in-process).
+    assert!(
+        cli(
+            &cfg_path,
+            root,
+            &[
+                "approve",
+                key,
+                "--expected-revision",
+                "1",
+                "--confirmed",
+                "--provider",
+                "copilot",
+                "--mode",
+                "same-session"
+            ],
+        )
+        .is_err()
+    );
+    assert!(
+        mcp(
+            &cfg_path,
+            root,
+            "ted_workspace_analysis_approve",
+            approval.clone()
+        )
+        .is_err()
+    );
+    let mut forged = approval.clone();
+    forged["proof"] = json!("0123456789abcdef0123456789abcdef");
+    assert!(mcp(&cfg_path, root, "ted_workspace_analysis_approve", forged).is_err());
+    assert!(
+        !http(port, token, &origin, uri, Some(http_body.clone()))
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    let store = ted::work::Store::new(&root.join("state"));
+    let mint = |provider, mode| {
+        let binding = store
+            .analysis_approval_binding(key, 1, provider, mode)
+            .unwrap();
+        ted::approval_proof::mint(binding).unwrap()
+    };
+    use ted::{analysis_work::DevelopmentMode, workspace::CliProvider};
+    for (provider, mode) in [
+        (CliProvider::Claude, DevelopmentMode::SameSession),
+        (CliProvider::Copilot, DevelopmentMode::NewSession),
+    ] {
+        let mut wrong = http_body.clone();
+        wrong["proof"] = json!(mint(provider, mode));
+        assert!(
+            !http(port, token, &origin, uri, Some(wrong))
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+        assert_eq!(std::fs::read(&work_path).unwrap(), prior);
+    }
+    let proof = mint(CliProvider::Copilot, DevelopmentMode::SameSession);
+    let mut proven = http_body.clone();
+    proven["proof"] = json!(proof);
+    let http_approved = parse(http(port, token, &origin, uri, Some(proven.clone())).await);
+    assert_eq!(http_approved["id"], id);
+    assert_eq!(http_approved["work"]["sessions"], json!([source]));
     let http_info = parse(
         http(
             port,
@@ -396,7 +438,30 @@ enabled=false
             .unwrap()
             .contains("Analiz aşamasında kod değişikliği")
     );
-    let reapproved = parse(http(port,token,&origin,uri,Some(json!({"action":"analysis_approve","key":key,"expected_revision":2,"confirmed":true}))).await);
+    // Stale approval at r2: replaying the r1 proof or sending none writes nothing.
+    let body2 =
+        json!({"action":"analysis_approve","key":key,"expected_revision":2,"confirmed":true});
+    assert!(
+        !http(port, token, &origin, uri, Some(body2.clone()))
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    let mut replay = body2.clone();
+    replay["proof"] = json!(proof);
+    assert!(
+        !http(port, token, &origin, uri, Some(replay))
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    let p2 = ted::approval_proof::mint(
+        store
+            .analysis_approval_binding(key, 2, CliProvider::Copilot, DevelopmentMode::SameSession)
+            .unwrap(),
+    )
+    .unwrap();
+    let mut body2 = body2;
+    body2["proof"] = json!(p2);
+    let reapproved = parse(http(port, token, &origin, uri, Some(body2)).await);
     assert_eq!(reapproved["id"], id);
     assert_eq!(reapproved["work"]["sessions"], json!([source]));
     let retry_args = [

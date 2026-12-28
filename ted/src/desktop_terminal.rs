@@ -1537,3 +1537,38 @@ mod tests {
         );
     }
 }
+
+fn dashboard_url(url: &Url) -> bool {
+    url.scheme() == "http"
+        && url.host_str() == Some("127.0.0.1")
+        && url.port().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path() == "/"
+}
+
+/// Mints the one-time proof for one exact analysis approval. Callable only by the
+/// TED dashboard webview (capability `dashboard`), i.e. by the person clicking
+/// "Onayla"; CLI, MCP, HTTP clients and agents have no way to reach it.
+#[tauri::command]
+pub fn analysis_approval_proof(
+    window: Webview,
+    host: State<'_, TerminalHost>,
+    key: String,
+    expected_revision: u64,
+    provider: ted::workspace::CliProvider,
+    mode: ted::analysis_work::DevelopmentMode,
+) -> Result<String, String> {
+    if window.label() != MAIN || !window.url().is_ok_and(|url| dashboard_url(&url)) {
+        return Err("Analiz onayı yalnızca TED penceresinden verilebilir.".into());
+    }
+    let config = std::fs::read_to_string(&host.config_path)
+        .map_err(|e| e.to_string())
+        .and_then(|t| ted::config::TedConfig::parse(&t).map_err(|e| e.to_string()))?;
+    let store =
+        ted::work::Store::new(&host.state_dir).with_session_root(&config.agent.session_root);
+    let binding = store
+        .analysis_approval_binding(&key, expected_revision, provider, mode)
+        .map_err(|e| e.to_string())?;
+    ted::approval_proof::mint(binding).map_err(|e| e.to_string())
+}

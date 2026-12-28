@@ -3369,7 +3369,11 @@ function analysisPanel(key, work, reload, verifiedReady, developmentError) {
         approve.addEventListener("click", async () => {
             approve.disabled = true;
             try {
-                await workspaceRequest({ action: "analysis_approve", key, expected_revision: state.revision, confirmed: review.checked, accept_questions: accept.checked, question_reason: reason.value, provider: devProvider.value, mode: devMode.value });
+                const tauri = window.__TAURI__;
+                if (!tauri?.core?.invoke)
+                    throw new Error("Analiz onayı yalnız TED masaüstü penceresinde verilebilir.");
+                const proof = await tauri.core.invoke("analysis_approval_proof", { key, expectedRevision: state.revision, provider: devProvider.value, mode: devMode.value });
+                await workspaceRequest({ action: "analysis_approve", key, expected_revision: state.revision, confirmed: review.checked, accept_questions: accept.checked, question_reason: reason.value, provider: devProvider.value, mode: devMode.value, proof });
                 reload();
             }
             catch (e) {

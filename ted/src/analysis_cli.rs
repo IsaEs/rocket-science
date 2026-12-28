@@ -62,12 +62,13 @@ pub enum AnalysisCommand {
         #[arg(long)]
         draft: PathBuf,
     },
-    /// Explicitly approve a reviewed revision and prepare manual development instructions.
+    /// Fails closed: only the user can approve, in the TED desktop window.
     Approve {
         key: String,
         #[arg(long)]
         expected_revision: u64,
-        /// Only the user may confirm; never use this on behalf of unreviewed content.
+        /// Kept for compatibility. Approval needs a proof only the TED desktop window can
+        /// mint, so this command always fails closed; the user approves in the window.
         #[arg(long)]
         confirmed: bool,
         #[arg(long, value_enum)]
@@ -147,6 +148,7 @@ impl AnalysisCommand {
                 accept_questions,
                 question_reason,
             } => Request::AnalysisApprove {
+                proof: None,
                 key,
                 expected_revision,
                 confirmed,

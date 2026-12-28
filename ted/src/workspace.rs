@@ -419,6 +419,9 @@ pub enum Request {
         accept_questions: bool,
         #[serde(default)]
         question_reason: String,
+        /// One-time proof minted by the TED desktop window; never accepted from CLI/MCP.
+        #[serde(default)]
+        proof: Option<String>,
     },
     AnalysisRetry {
         key: String,
@@ -631,6 +634,7 @@ pub async fn execute(
             question_reason,
             provider,
             mode,
+            proof,
         } => {
             let (work, id) = store.analysis_approve_mode(
                 &key,
@@ -640,6 +644,7 @@ pub async fn execute(
                 &question_reason,
                 provider,
                 mode,
+                proof.as_deref(),
             )?;
             Ok(json!({"id":id,"work":work}))
         }

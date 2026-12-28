@@ -533,6 +533,7 @@ fn run_gui(
             crate::desktop_terminal::terminal_resize,
             crate::desktop_terminal::terminal_close,
             crate::desktop_terminal::terminal_dock,
+            crate::desktop_terminal::analysis_approval_proof,
         ])
         .build(tauri::generate_context!())?;
     let terminal_app = app.handle().clone();
