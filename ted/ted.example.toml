@@ -105,6 +105,7 @@ types = [
 [[trace.environments]]
 name = "test"
 graylog_environment = "test"     # radar --graylog-environment; empty = radar default
+mcp_summary = false             # explicit named-environment aggregate-only MCP opt-in; never raw logs
 streams = [{ id = "000000000000000000000001", label = "Uygulama" }]
 
 # Optional: Graylog analyzer (Analiz screen, `ted analyze`). Scans several days through radar and
