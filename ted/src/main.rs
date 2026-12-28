@@ -788,6 +788,12 @@ enum EpicIntegrationCommand {
         epic_ref: String,
         #[arg(long)]
         expected_epic_sha: Option<String>,
+        /// Development sub-task key the PR belongs to (without it the task link is unknown).
+        #[arg(long)]
+        jira_subtask: Option<String>,
+        /// Story the sub-task must belong to.
+        #[arg(long)]
+        jira_story: Option<String>,
         #[arg(long)]
         config: PathBuf,
         #[arg(long, default_value = ".")]
@@ -1549,6 +1555,8 @@ async fn run(command: Command) -> Result<()> {
                     feature_sha,
                     epic_ref,
                     expected_epic_sha,
+                    jira_subtask,
+                    jira_story,
                     config,
                     cwd,
                 },
@@ -1561,7 +1569,8 @@ async fn run(command: Command) -> Result<()> {
                 serde_json::json!({"repo":repo,"environment":environment,"project":project,
                     "repo_slug":repo_slug,"pr":pr,"feature_ref":feature_ref,
                     "feature_sha":feature_sha,"epic_ref":epic_ref,
-                    "expected_epic_sha":expected_epic_sha}),
+                    "expected_epic_sha":expected_epic_sha,
+                    "jira_subtask":jira_subtask,"jira_story":jira_story}),
             )
             .await?;
             emit(&report)?;

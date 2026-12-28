@@ -625,3 +625,128 @@ fn a_changed_pr_between_reads_voids_the_conflict_statement() {
     );
     assert_never_permitted(&r);
 }
+
+fn set_jira(fx: &Fx, issue: Value, panel: Value) {
+    std::fs::write(fx.root.join("issue.json"), issue.to_string()).unwrap();
+    std::fs::write(
+        fx.root.join("prs.json"),
+        json!({"issue":"PROJ-12","pull_requests":panel}).to_string(),
+    )
+    .unwrap();
+}
+fn good_issue() -> Value {
+    json!({"key":"PROJ-12","fields":{"issuetype":{"subtask":true},
+        "parent":{"key":"PROJ-10"},"status":{"statusCategory":{"key":"indeterminate"}}}})
+}
+fn good_panel() -> Value {
+    json!([{"id":7,"project":"DEMO","repo":"svc","status":"OPEN",
+        "from":"feature/clean","to":"epic/example"}])
+}
+fn jira_args(fx: &Fx) -> Value {
+    let mut a = args(fx, "feature/clean", &fx.clean);
+    a["jira_subtask"] = json!("PROJ-12");
+    a["jira_story"] = json!("PROJ-10");
+    a
+}
+
+#[test]
+fn task_link_comes_only_from_jira_and_never_enables_a_proposal() {
+    let fx = fixture();
+    let before = snapshot(&fx.work);
+
+    // No Jira input or unreadable Jira: unknown, never verified.
+    let (_, none) = cli(&fx, &args(&fx, "feature/clean", &fx.clean));
+    assert_eq!(none["task_link"]["state"], "unknown");
+    assert_eq!(none["task_link_verified"], false);
+    let (_, down) = cli(&fx, &jira_args(&fx));
+    assert_eq!(down["task_link"]["state"], "unknown");
+    assert!(
+        !down["task_link"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("fixture")
+    );
+
+    // Exact link read from Jira: verified, yet no proposal, no eligibility, no merge.
+    set_jira(&fx, good_issue(), good_panel());
+    let (_, ok) = cli(&fx, &jira_args(&fx));
+    assert_eq!(ok["task_link"]["state"], "verified", "{}", ok["task_link"]);
+    assert_eq!(ok["task_link_verified"], true);
+    assert_eq!(ok["observation_complete"], true);
+    assert_eq!(ok["evidence_complete"], true);
+    assert_eq!(ok["integration_proposal"]["state"], "blocked");
+    assert_eq!(ok["proposed_steps"], json!([]));
+    assert_eq!(ok["integration_eligible"], false);
+    assert_eq!(ok["merge_permitted"], false);
+    assert_eq!(ok["writes"], "none");
+
+    // Wrong sub-task facts: mismatch, naming fields only.
+    for (path, value, field) in [
+        ("/fields/issuetype/subtask", json!(false), "not_a_subtask"),
+        ("/fields/parent/key", json!("PROJ-99"), "parent_story"),
+        (
+            "/fields/status/statusCategory/key",
+            json!("done"),
+            "status_done",
+        ),
+    ] {
+        let mut bad = good_issue();
+        *bad.pointer_mut(path).unwrap() = value;
+        set_jira(&fx, bad, good_panel());
+        let (_, r) = cli(&fx, &jira_args(&fx));
+        assert_eq!(r["task_link"]["state"], "mismatch", "{field}");
+        assert!(r["task_link"]["detail"].as_str().unwrap().contains(field));
+        assert_eq!(r["task_link_verified"], false);
+        assert_eq!(r["evidence_complete"], false);
+    }
+    // Wrong panel entry: another target, repo, source or a merged PR.
+    for (key, value, field) in [
+        ("to", json!("epic/other"), "target_branch"),
+        ("from", json!("feature/x"), "source_branch"),
+        ("repo", json!("other"), "repo"),
+        ("project", json!("OTHER"), "project"),
+        ("status", json!("MERGED"), "pr_status"),
+    ] {
+        let mut panel = good_panel();
+        panel[0][key] = value;
+        set_jira(&fx, good_issue(), panel);
+        let (_, r) = cli(&fx, &jira_args(&fx));
+        assert_eq!(r["task_link"]["state"], "mismatch", "{field}");
+        assert!(r["task_link"]["detail"].as_str().unwrap().contains(field));
+    }
+    // The PR is not in the panel (or only another one is): unknown, the panel may lag.
+    set_jira(
+        &fx,
+        good_issue(),
+        json!([{"id":8,"project":"DEMO","repo":"svc","status":"OPEN","from":"feature/clean","to":"epic/example"}]),
+    );
+    let (_, missing) = cli(&fx, &jira_args(&fx));
+    assert_eq!(missing["task_link"]["state"], "unknown");
+
+    // A key in the PR title or branch is a hint only, and PROJ-123 is not PROJ-12.
+    let repo = json!({"slug":"svc","project":{"key":"DEMO"}});
+    let pr_with_title = |title: &str| {
+        std::fs::write(
+            fx.root.join("pr.json"),
+            json!({"pull_request":{"id":7,"state":"OPEN","title":title,
+                "fromRef":{"id":"refs/heads/feature/clean","latestCommit":fx.clean,"repository":repo},
+                "toRef":{"id":"refs/heads/epic/example","latestCommit":fx.epic,"repository":repo}},
+                "changes":[]})
+            .to_string(),
+        )
+        .unwrap();
+    };
+    pr_with_title("PROJ-12: change");
+    let (_, hinted) = cli(&fx, &jira_args(&fx));
+    assert_eq!(hinted["task_link_hint"], "key_in_title_or_branch");
+    assert_eq!(hinted["task_link"]["state"], "unknown");
+    assert_eq!(hinted["task_link_verified"], false);
+    pr_with_title("PROJ-123: change");
+    let (_, other) = cli(&fx, &jira_args(&fx));
+    assert_eq!(other["task_link_hint"], "none");
+
+    // CLI and MCP agree; nothing local changed.
+    set_pr(&fx, "feature/clean", &fx.clean, &fx.epic);
+    set_jira(&fx, good_issue(), good_panel());
+    assert_eq!(snapshot(&fx.work), before);
+}
