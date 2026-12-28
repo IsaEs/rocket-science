@@ -756,6 +756,15 @@ async fn recovery_positive_cli_http_mcp_and_no_replay() {
         assert_eq!(draft["entries"][0]["status"], "uncertain");
         let old_receipt = draft["entries"][0]["receipt"].clone();
         assert_eq!(f.attempts(), 1);
+        // Legacy Radar stderr may have contained arbitrary credentials.
+        // The new preview must not copy this text to IPC or any tool.
+        let diagnostic = "fixture secret Authorization: Bearer never-display-this";
+        let path = f.state.join("worklog").join(format!("{DATE}.json"));
+        let mut with_diagnostic: Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        with_diagnostic["entries"][0]["error"] = json!(diagnostic);
+        std::fs::write(&path, serde_json::to_vec(&with_diagnostic).unwrap()).unwrap();
+
         std::fs::remove_file(f.root.join("worklog-lost-reply")).unwrap();
         let (_, inv) = f.http("GET", "/inventory", Value::Null).await;
         assert_eq!(inv["full_day_blocked"], true);
@@ -793,6 +802,13 @@ async fn recovery_positive_cli_http_mcp_and_no_replay() {
         assert_eq!(exact["outcome"], "positive");
         assert_eq!(exact["apply_available"], true);
         assert!(exact["review"].as_str().unwrap().contains("fixture"));
+        assert!(!exact.to_string().contains(diagnostic));
+        assert!(
+            exact["review"]
+                .as_str()
+                .unwrap()
+                .contains("hassas metin gösterilmez")
+        );
         assert_ne!(exact["expected"], preview["expected"]);
         for mode in ["oversized", "duplicate-proof", "duplicate-identity"] {
             std::fs::write(f.root.join("worklog-proof-mode"), mode).unwrap();
@@ -964,6 +980,7 @@ async fn recovery_positive_cli_http_mcp_and_no_replay() {
         assert_eq!(receipt["payload"], old_receipt["payload"]);
         assert_eq!(receipt["token"], old_receipt["token"]);
         assert_eq!(receipt["reconciled_from"]["prior_outcome"], "attempted");
+        assert_eq!(receipt["reconciled_from"]["prior_error"], diagnostic);
         assert_eq!(
             receipt["reconciled_from"]["draft_revision"],
             inv["revision"]

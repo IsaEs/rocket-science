@@ -16,6 +16,50 @@ fn showable(text: &str) -> bool {
         && text.lines().map(|l| l.encode_utf16().count().div_ceil(64).max(1)).sum::<usize>() <= MAX_APPROVAL_LINES
 }
 
+/// Only accounting/worklog fields belong in the approval effect. A stored
+/// malformed identity or credential-bearing attribute must not be disclosed.
+/// Reject the whole effect instead of approving a hidden replacement value.
+fn review_payload_safe(payload: &Payload) -> Result<()> {
+    let site = tauri::Url::parse(&payload.context.site)
+        .map_err(|_| anyhow::anyhow!("Unsafe worklog approval identity"))?;
+    ensure!(
+        matches!(site.scheme(), "http" | "https")
+            && site.username().is_empty()
+            && site.password().is_none()
+            && site.query().is_none()
+            && site.fragment().is_none(),
+        "Unsafe worklog approval identity"
+    );
+    let credential_key = |key: &str| {
+        let normalized: String = key
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect();
+        [
+            "password",
+            "passwd",
+            "credential",
+            "authorization",
+            "bearer",
+            "apikey",
+            "accesstoken",
+            "refreshtoken",
+            "secret",
+        ]
+        .iter()
+        .any(|name| normalized.contains(name))
+    };
+    ensure!(
+        !payload
+            .attributes
+            .iter()
+            .any(|(key, _)| credential_key(key)),
+        "Worklog credential-like attribute cannot be displayed or approved"
+    );
+    Ok(())
+}
+
 /// Reviewed full effect from a single stored draft. No client-provided
 /// summary is ever trusted by the native approval or the apply route.
 struct LocalApproval {
@@ -50,9 +94,14 @@ fn local_approval(
     let dir = open_tree(&store.dir, false)?;
     let (dev, ino) = identity(&dir.dir_metadata()?);
     let revision = draft.revision()?;
+    review_payload_safe(&receipt.payload)?;
     let receipt_json = serde_json::to_string(receipt)?;
-    let old_entry =
-        serde_json::to_string(&(entry.status, &entry.error, &entry.note, &entry.comment))?;
+    let old_entry = serde_json::to_string(&(entry.status, &entry.comment))?;
+    // Legacy diagnostic strings can embed arbitrary stderr/remote bodies,
+    // including credentials. Preserve them exactly in history and bind them
+    // through their digest and the full draft revision; never expose them in
+    // the new preview, IPC summary, or proof. They are not a business effect.
+    let diagnostics = digest(&(&entry.error, &entry.note))?;
     let (purpose, change) = match effect {
         LocalEffect::Reconcile(id) => (
             "worklog.reconcile.local",
@@ -60,24 +109,28 @@ fn local_approval(
                 "Pozitif uzak kayıt: ID {id} (güncel tam eşleşme). Yalnız yerelde durum sent/observed; eski makbuz saklanır.\n"
             ),
         ),
-        LocalEffect::Correct(replacement) => (
-            "worklog.correct.local",
-            format!(
-                "Gönderilmediği kanıtlı kayıt yeni yerel draft olur. Eski makbuz korunur.\nYeni payload: {}\n",
-                serde_json::to_string(replacement)?
-            ),
-        ),
+        LocalEffect::Correct(replacement) => {
+            review_payload_safe(replacement)?;
+            (
+                "worklog.correct.local",
+                format!(
+                    "Gönderilmediği kanıtlı kayıt yeni yerel draft olur. Eski makbuz korunur.\nYeni payload: {}\n",
+                    serde_json::to_string(replacement)?
+                ),
+            )
+        }
     };
     // Compact JSON retains exact strings/escaping and all receipt facts,
     // including account/profile/site, attributes, token, date and offset.
     let review = format!(
-        "TED Worklog · yalnız yerel değişiklik\n{} · {} · rev {}\nDosya: {}\nGerçek yol: {}\nEski durum/hata/not/açıklama: {}\nEski makbuz: {}\n{}Diğer satırlar değişmez. Bu gün otomatik yeniden gönderilmez; yeni gönderim ayrı onay gerektirir. Jira/Tempo'ya yazılmaz.\nOnaylıyor musunuz? Varsayılan Hayır.",
+        "TED Worklog · yalnız yerel değişiklik\n{} · {} · rev {}\nDosya: {}\nGerçek yol: {}\nEski durum/açıklama: {}\nHata/not aynen geçmişte korunur (hassas metin gösterilmez); SHA-256 {}\nEski makbuz: {}\n{}Diğer satırlar değişmez. Bu gün otomatik yeniden gönderilmez; yeni gönderim ayrı onay gerektirir. Jira/Tempo'ya yazılmaz.\nOnaylıyor musunuz? Varsayılan Hayır.",
         draft.date,
         issue,
         revision,
         serde_json::to_string(original)?,
         serde_json::to_string(canonical)?,
         old_entry,
+        diagnostics,
         receipt_json,
         change,
     );
@@ -355,6 +408,7 @@ async fn recovery_preview_inner(
         "Invalid recovery receipt fence"
     );
     let payload = &receipt.payload;
+    review_payload_safe(payload)?;
     ensure!(
         payload.issue == entry.key
             && payload.date == draft.date
@@ -672,6 +726,8 @@ async fn prepare_correction(
         .into_iter()
         .find(|p| p.issue == req.issue)
         .context("Correction replacement payload unavailable")?;
+    review_payload_safe(&receipt.payload)?;
+    review_payload_safe(&replacement)?;
     ensure!(replacement != receipt.payload, "Correction has no changes");
     ensure!(
         replacement.backend == receipt.payload.backend
