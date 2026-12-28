@@ -89,7 +89,7 @@ Birden fazla varsa hata verir; worktree'yi elle aç.
 
 `fetch origin` başarısız olursa normal mod yereldeki (eski olabilir) ref'lerle devam eder ve sonuçta `warning` yazar.
 
-**Katı mod** (`pist worktree PROJ-1 shop --from origin/release/1.4 [--branch ad]`, MCP `worktree` için `from`/`branch`): fallback yok. Başlangıç tam SHA veya `origin` ref/tag olmalı; yerel branch, `origin/HEAD` ve `HEAD` kullanılmaz. Fetch başarısızsa, ref çözülemezse, branch zaten varsa veya var olan worktree başlangıçtan türemiyorsa hata verir. Tam o commit'ten yeni branch açar, hiçbir şey push etmez. Tek servisle kullanılır.
+**Katı mod** (`pist worktree PROJ-1 shop --from refs/heads/release/1.4 --origin-url <url> [--branch ad]`; MCP `worktree` için `from`/`origin_url`/`branch`): fallback yok. `origin` URL'si verilenle birebir aynı olmalı. Başlangıç tam SHA veya tam nitelikli uzak ref (`refs/heads/..`, `refs/tags/..`) olmalı; kısa ad, `origin/HEAD`, `HEAD`, yerel branch ve yerel tag kabul edilmez. Her çağrıda uzak branch/tag'ler `refs/pist-strict/` altına taze çekilir (fetch başarısızsa hata); SHA bu duyurulan ref'lerden erişilebilir olmalı. Yeni branch zaten varsa hata verir. `.worktrees/<profil>/<ad>` varsa: symlink olmayan, bu reponun kayıtlı worktree'si, tam görev branch'inde ve başlangıçtan türemiş olmalı; kirliyse sonuçta `dirty` yazar, dosyalara dokunulmaz. Açtıktan sonra HEAD/branch/kayıt doğrulanır. Hiçbir şey push etmez; tek servisle kullanılır.
 
 ```toml
 [worktree]

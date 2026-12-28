@@ -108,7 +108,7 @@ enum Cmd {
     },
     /// Jira task'ı (profil) için servislerin worktree'lerini aç: pist worktree PROJ-123 shopping
     #[command(
-        after_long_help = "Örnek: pist worktree PROJ-123 shopping --json\nAna klonda git fetch yapabilir; yeni yerel branch/worktree açar. Var olan worktree korunur.\nKatı mod: pist worktree PROJ-123 shopping --from origin/release/1.4 [--branch ad]. Fallback yok: fetch/ref hatasında durur, tam o commit'te açar, push yapmaz."
+        after_long_help = "Örnek: pist worktree PROJ-123 shopping --json\nAna klonda git fetch yapabilir; yeni yerel branch/worktree açar. Var olan worktree korunur.\nKatı mod: pist worktree PROJ-123 shopping --from refs/heads/release/1.4 --origin-url <url> [--branch ad]. Fallback yok: fetch/ref hatasında durur, tam o commit'te açar, push yapmaz."
     )]
     Worktree {
         #[arg(value_parser = name)]
@@ -116,10 +116,13 @@ enum Cmd {
         /// Verilmezse profilde Feature işaretli servisler
         #[arg(value_parser = name)]
         services: Vec<String>,
-        /// Katı mod: başlangıç noktası, tam SHA veya uzak ref (origin/<ad>, tag). Tek servisle
+        /// Katı mod: başlangıç noktası, tam SHA, refs/heads/<ad> veya refs/tags/<ad>. Tek servisle
         /// kullanılır; fallback yok, fetch/ref hatasında durur, push yapmaz
         #[arg(long)]
         from: Option<String>,
+        /// Katı mod: beklenen `remote.origin.url` (birebir eşleşmeli)
+        #[arg(long, requires = "from")]
+        origin_url: Option<String>,
         /// Katı modda yeni branch adı ([worktree] branch şablonu varsayılan)
         #[arg(long, requires = "from")]
         branch: Option<String>,
@@ -379,7 +382,7 @@ pub(crate) fn tail(
 pub(crate) fn prepare(
     feature: &str,
     services: Vec<String>,
-    strict: Option<(&str, Option<&str>)>,
+    strict: Option<git::Strict>,
 ) -> io::Result<Vec<(String, Result<git::Prepared, String>)>> {
     let config = config::Config::load()?;
     let mut services = services;
@@ -412,8 +415,8 @@ pub(crate) fn prepare(
     Ok(services
         .into_iter()
         .map(|id| {
-            let result = match strict {
-                Some((from, branch)) => git::prepare_strict(&config, feature, &id, from, branch),
+            let result = match &strict {
+                Some(spec) => git::prepare_strict(&config, feature, &id, spec),
                 None => git::prepare(&config, feature, &id),
             }
             .map_err(|e| e.to_string());
@@ -534,13 +537,21 @@ fn execute(command: Cmd) -> io::Result<u8> {
             services,
             from,
             branch,
+            origin_url,
             json,
         } => {
-            let results = prepare(
-                &feature,
-                services,
-                from.as_deref().map(|f| (f, branch.as_deref())),
-            )?;
+            let strict = match (&from, &origin_url) {
+                (Some(from), Some(origin_url)) => Some(git::Strict {
+                    from,
+                    origin_url,
+                    branch: branch.as_deref(),
+                }),
+                (Some(_), None) => {
+                    return Err(io::Error::other("--from ile --origin-url zorunlu birlikte"))
+                }
+                _ => None,
+            };
+            let results = prepare(&feature, services, strict)?;
             let failed = results.iter().filter(|(_, r)| r.is_err()).count();
             if json {
                 let value: serde_json::Map<String, serde_json::Value> = results

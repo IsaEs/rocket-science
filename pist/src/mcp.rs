@@ -72,9 +72,10 @@ fn tools() -> Value {
         ),
         tool(
             "worktree",
-            "Profil (Jira task'ı) için servislerin worktree'lerini açar. Adında profil geçen branch varsa onu, yoksa base'ten yeni branch açar. Var olana dokunmaz. `from` (tam SHA veya origin ref/tag) verilirse katı mod: tek servis, fallback yok, fetch/ref hatasında durur, tam o commit'ten yeni branch açar, push yapmaz.",
+            "Profil (Jira task'ı) için servislerin worktree'lerini açar. Adında profil geçen branch varsa onu, yoksa base'ten yeni branch açar. Var olana dokunmaz. `from` (tam SHA, refs/heads/<ad> veya refs/tags/<ad>) + `origin_url` verilirse katı mod: tek servis, origin URL birebir kontrol edilir, fallback yok, fetch/ref hatasında durur, tam o commit'ten yeni branch açar, push yapmaz.",
             json!({ "profile": profile, "services": services,
-                "from": { "type": "string", "description": "Katı mod başlangıcı: tam SHA veya origin/<ad>, tag" },
+                "from": { "type": "string", "description": "Katı mod başlangıcı: tam SHA, refs/heads/<ad> veya refs/tags/<ad>" },
+                "origin_url": { "type": "string", "description": "Katı mod: beklenen remote.origin.url (birebir)" },
                 "branch": { "type": "string", "description": "Katı modda yeni branch adı (yoksa [worktree] branch şablonu)" } }),
             &["profile"],
         ),
@@ -101,12 +102,23 @@ fn text<'a>(args: &'a Value, key: &str) -> io::Result<Option<&'a str>> {
     }
 }
 
-/// `from` ve `branch`: yanlış tipte değer veya `from`suz `branch` sessizce yok sayılmaz.
-fn strict_args(args: &Value) -> io::Result<Option<(&str, Option<&str>)>> {
-    let (from, branch) = (text(args, "from")?, text(args, "branch")?);
-    match (from, branch) {
-        (None, Some(_)) => Err(io::Error::other("branch yalnız from ile birlikte verilir")),
-        (from, branch) => Ok(from.map(|from| (from, branch))),
+/// `from`, `origin_url`, `branch`: yanlış tip veya eksik eş değer sessizce yok sayılmaz.
+fn strict_args(args: &Value) -> io::Result<Option<crate::git::Strict<'_>>> {
+    let (from, url, branch) = (
+        text(args, "from")?,
+        text(args, "origin_url")?,
+        text(args, "branch")?,
+    );
+    match (from, url) {
+        (Some(from), Some(origin_url)) => Ok(Some(crate::git::Strict {
+            from,
+            origin_url,
+            branch,
+        })),
+        (None, None) if branch.is_none() => Ok(None),
+        _ => Err(io::Error::other(
+            "from, origin_url (ve ops. branch) birlikte verilir",
+        )),
     }
 }
 
