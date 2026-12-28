@@ -650,11 +650,22 @@ pub fn prepare_strict(
     }
 
     let commit = if is_sha(from) {
-        let spec = format!("{from}^{{commit}}");
-        let commit = git!(&repo, "rev-parse", "--verify", "--quiet", &spec)
-            .map_err(|_| err(format!("{id}: SHA {from} uzaktan alınamadı")))?
+        // Girdi tam olarak bir commit nesnesinin SHA'sı olmalı; annotated tag nesnesi
+        // başka bir commit'e "peel" edilip sessizce kabul edilmez.
+        let kind = git!(&repo, "cat-file", "-t", from)
+            .map_err(|_| err(format!("{id}: SHA {from} uzaktan alınamadı")))?;
+        if kind.trim() != "commit" {
+            return Err(err(format!(
+                "{id}: {from} bir commit değil ({}); commit SHA'sı verin, tag için refs/tags/<ad> kullanın",
+                kind.trim()
+            )));
+        }
+        let commit = git!(&repo, "rev-parse", "--verify", from)?
             .trim()
             .to_string();
+        if !commit.eq_ignore_ascii_case(from) {
+            return Err(err(format!("{id}: {from} ile çözülen {commit} aynı değil")));
+        }
         let seen = git!(
             &repo,
             "for-each-ref",
@@ -926,6 +937,7 @@ mod tests {
         git(&origin, &["commit", "-q", "--allow-empty", "-m", "live"]);
         git(&origin, &["branch", "release/live"]);
         git(&origin, &["branch", "release/gone"]);
+        git(&origin, &["tag", "-a", "v-annot", "-m", "annotated"]);
         let live = git(&origin, &["rev-parse", "HEAD"]);
         let repos = root.join("work/repos");
         std::fs::create_dir_all(&repos).unwrap();
@@ -982,6 +994,12 @@ mod tests {
             (Some(newer.as_str()), "hotfix/PROJ-2")
         );
 
+        // Annotated tag nesnesinin SHA'sı commit sayılmaz (peel ile başka commit'e dönmez).
+        let tag_obj = git(&origin, &["rev-parse", "refs/tags/v-annot"]);
+        assert!(go("PROJ-3", &spec(Box::leak(tag_obj.into_boxed_str())))
+            .unwrap_err()
+            .to_string()
+            .contains("commit değil"));
         // Yanlış origin URL, kısa ad, origin/HEAD, HEAD, yerel branch, sahte SHA: hata.
         git(&clone, &["branch", "only-local"]);
         let wrong_url = Strict {
