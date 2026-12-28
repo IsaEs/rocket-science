@@ -132,7 +132,17 @@ kullanıcı onaylar. Panelin üst sınırını sürükleyerek veya ok tuşların
 Claude uygulamasında açıksa önce orada normal çıkış yapın. Sekmeler aynı
 Claude UUID ile tekrar açılır, panel kapatılınca
 gizlenir ve çalışan oturumlar kalır. Aktif terminali kapatmak Claude sürecini
-durdurur, sohbeti veya TED kayıtlarını silmez. Windows ConPTY ve Unix PTY,
+durdurur, sohbeti veya TED kayıtlarını silmez. **Kalıcı terminal hostu:** yeni terminaller, kullanıcıya özel küçük bir arka plan sürecinde
+(`ted terminal-host`, aynı `ted` ikilisinin `<state>/terminal-host/` altındaki kopyası; ek EXE yok)
+çalışır. Pencereyi kapatıp açınca ya da TED'i güncelleyip yeniden başlatınca aynı süreçler
+(aynı PID) ve çıktı geri gelir; host yalnız açık Kapat düğmesiyle sonlandırılır, hiç terminal ve
+istemci kalmayınca 2 dakika sonra kendiliğinden çıkar. Bağlantı yalnız 127.0.0.1 üzerinden ve
+`host.json` içindeki rastgele jetonla; protokol uyumsuzsa host sürülmez, yeni terminal uygulama
+içinde açılır. İşletim sistemi yeniden başlayınca süreçler kalmaz. Eski, uygulama içindeki
+terminaller olduğu gibi çalışır ve uygulamayla birlikte kapanır. `TED_TERMINAL_HOST=0` hostu kapatır;
+`ted terminal-host status --state-dir <dir>` / `stop [--force]` durumu gösterir veya durdurur.
+Otomatik güncelleme artık yalnız yeni sürümü duyurur; kurulum `ted update` ile açıkça yapılır.
+Windows ConPTY ve Unix PTY,
 xterm.js ile yerelde çalışır. Aynı pencereyi paylaşan ayrı güvenilir webview yalnız terminale özel IPC kullanır; yeni HTTP/MCP shell veya terminal girdi API'si yoktur. Windows çift tıklamada OS konsolu kısa süre gösterebilir; TED masaüstü komutu yapılandırma ve daemon başlangıcından önce kendi konsolunu gizler ve ayırır, mevcut CLI terminalini etkilemez.
 Windows'ta Claude CLI native veya npm kurulumunu ve PATH'i kontrol edin.
 Dizini olmayan eski kayıt için aynı UUID ile orijinal klasörü bağlayın.

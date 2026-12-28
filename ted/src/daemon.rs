@@ -557,40 +557,31 @@ async fn bind(port: u16) -> Result<tokio::net::TcpListener> {
 }
 
 /// Checks for a new release shortly after start and then every `update.interval_hours`.
-/// Installs ted, radar and pist; when ted itself was replaced, waits for running
-/// worklog and git actions, then restarts the daemon.
+/// Read-only: it never installs, writes files or restarts. A new release is only
+/// announced (once per tag); installing is the user's explicit `ted update` /
+/// update button, so open terminals and running work are never interrupted.
 async fn updater(app: Arc<App>) {
     tokio::time::sleep(Duration::from_secs(20)).await;
     let every = Duration::from_secs(u64::from(app.config.update.interval_hours) * 3600);
+    let mut announced: Option<String> = None;
     loop {
         let config = app.config.clone();
         let result =
-            tokio::task::spawn_blocking(move || crate::update::run(&config, false, false)).await;
+            tokio::task::spawn_blocking(move || crate::update::run(&config, true, false)).await;
         match result {
             Ok(Ok(report)) => {
-                for tool in &report.tools {
-                    if tool.result.starts_with("failed") {
-                        eprintln!("Update {}: {}", tool.tool, tool.result);
-                    }
-                }
-                let installed = report.installed();
-                if !installed.is_empty() {
-                    println!("Updated to {}: {}", report.latest, installed.join(", "));
+                let newer = report
+                    .tools
+                    .iter()
+                    .any(|t| t.tool == "ted" && t.result == "available");
+                if newer && announced.as_deref() != Some(report.latest.as_str()) {
+                    announced = Some(report.latest.clone());
+                    println!("New release available: {}", report.latest);
                     crate::notify::show(
-                        format!("Güncellendi: {}", report.latest),
-                        if report.ted_installed() {
-                            format!("{} kuruldu; TED yeniden başlıyor.", installed.join(", "))
-                        } else {
-                            format!("{} kuruldu.", installed.join(", "))
-                        },
+                        format!("Yeni sürüm hazır: {}", report.latest),
+                        "Kurmak için `ted update` çalıştır; açık terminaller ve işler kendiliğinden kapanmaz.".to_string(),
                     )
                     .await;
-                }
-                if report.ted_installed() {
-                    let _worklog = app.worklog_lock.lock().await;
-                    let _git = app.git_lock.lock().await;
-                    app.restart.notify_one();
-                    return;
                 }
             }
             Ok(Err(error)) => eprintln!("Update check failed: {error:#}"),

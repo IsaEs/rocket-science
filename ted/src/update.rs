@@ -81,7 +81,10 @@ pub fn run(config: &TedConfig, check_only: bool, force: bool) -> Result<Report> 
     let install = !check_only && (current.is_some() || force);
     let mut tools = Vec::new();
     for (tool, path) in targets(config)? {
-        selfupdate::cleanup(&path);
+        // A read-only check never touches files.
+        if !check_only {
+            selfupdate::cleanup(&path);
+        }
         let up_to_date = if tool == "ted" {
             current.as_deref() == Some(latest.as_str())
         } else {
