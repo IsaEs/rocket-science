@@ -247,6 +247,13 @@ pub fn feature_dir(
         verify_conventional(config, profile, id, repo, &conventional)?;
         return Ok(Some(conventional));
     }
+    if has_binding(config, profile, id) {
+        // Bağlı bir worktree beklenirken yok: başka klasöre/branch'e düşülmez.
+        return Err(err(format!(
+            "{id}: bağlı worktree yok ({}); fallback yapılmadı",
+            conventional.display()
+        )));
+    }
     if !repo.is_dir() {
         return Ok(None);
     }
@@ -271,12 +278,38 @@ fn binding_path(config: &Config, profile: &str, id: &str) -> PathBuf {
         .with_file_name(format!(".branch-{id}"))
 }
 
+/// Kaydı geçici dosyaya yazıp yerine taşır (rename): hedef bir symlink/hardlink ise onun
+/// işaret ettiği dosyaya yazılmaz, bağlantının kendisi değiştirilir; yarım yazım görünmez.
 fn write_binding(config: &Config, profile: &str, id: &str, branch: &str) -> io::Result<()> {
-    std::fs::write(binding_path(config, profile, id), format!("{branch}\n"))
+    let path = binding_path(config, profile, id);
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+        return Err(err(format!(
+            "{} bir klasör; kayıt yazılamaz",
+            path.display()
+        )));
+    }
+    let temp = path.with_extension(format!("tmp-{}", std::process::id()));
+    {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(format!("{branch}\n").as_bytes())?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&temp, &path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&temp);
+    })
 }
 
-/// Geleneksel yoldaki klasör çalıştırma/build için kullanılmadan önce doğrulanır: repo bir git
-/// reposuysa klasör o reponun kayıtlı worktree'si olmalı (bağımsız klon, symlink, başka repo
+/// Kayıt var mı (okunamasa da var sayılır: kapalı başarısızlık).
+fn has_binding(config: &Config, profile: &str, id: &str) -> bool {
+    std::fs::symlink_metadata(binding_path(config, profile, id)).is_ok()
+}
+
+/// Geleneksel yoldaki klasör, yalnız o profil/servis için bir branch bağlıysa doğrulanır: klasör
+/// o reponun kayıtlı worktree'si olmalı (bağımsız klon, symlink, başka repo
 /// olamaz) ve bağlı bir branch kaydı varsa tam o branch'te olmalı. Uyuşmazlık sessizce
 /// yutulmaz, hata verir.
 fn verify_conventional(
@@ -286,8 +319,15 @@ fn verify_conventional(
     repo: &Path,
     dir: &Path,
 ) -> io::Result<()> {
-    if !repo.join(".git").exists() {
+    // Branch bağlı değilse (eski düzen, elle kurulmuş klasör, bağımsız klon, detached HEAD)
+    // her şey eskisi gibi çalışır; doğrulama yalnız bağlı branch varken yapılır.
+    if !has_binding(config, profile, id) {
         return Ok(());
+    }
+    if !repo.join(".git").exists() {
+        return Err(err(format!(
+            "{id}: repo git deposu değil; bağlı worktree doğrulanamadı"
+        )));
     }
     if std::fs::symlink_metadata(dir)?.file_type().is_symlink() {
         return Err(err(format!("{id}: {} symlink; izlenmez", dir.display())));
@@ -298,14 +338,14 @@ fn verify_conventional(
             dir.display()
         )));
     };
-    if let Ok(bound) = std::fs::read_to_string(binding_path(config, profile, id)) {
-        if bound.trim() != current {
-            return Err(err(format!(
-                "{id}: {} '{current}' branch'inde, beklenen '{}'; kullanılmadı",
-                dir.display(),
-                bound.trim()
-            )));
-        }
+    let expected = std::fs::read_to_string(binding_path(config, profile, id))
+        .map_err(|e| err(format!("{id}: branch kaydı okunamadı: {e}")))?;
+    if expected.trim() != current {
+        return Err(err(format!(
+            "{id}: {} '{current}' branch'inde, beklenen '{}'; kullanılmadı",
+            dir.display(),
+            expected.trim()
+        )));
     }
     Ok(())
 }
@@ -590,18 +630,38 @@ pub fn move_worktree(
     if let Some(parent) = new.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    git!(&repo, "worktree", "move", &old, &new)?;
-    confine(config, &repo, &new, &common)?;
-    let after = head(&new);
-    if after.as_deref() != Some(before.as_str())
-        || registered(&repo, &new)?.as_deref() != Some(branch)
-    {
+    // Önce kaydı yaz (yazılamıyorsa hiçbir şey taşınmaz); taşıma başarısızsa geri al.
+    write_binding(config, to_profile, id, branch)?;
+    let rollback = || {
+        let _ = std::fs::remove_file(binding_path(config, to_profile, id));
+    };
+    if let Err(e) = git!(&repo, "worktree", "move", &old, &new) {
+        rollback();
+        return Err(e);
+    }
+    let verified = confine(config, &repo, &new, &common).and_then(|()| {
+        let ok = head(&new).as_deref() == Some(before.as_str())
+            && registered(&repo, &new)?.as_deref() == Some(branch);
+        ok.then_some(())
+            .ok_or_else(|| err("taşıma sonrası HEAD/branch/kayıt uyuşmuyor"))
+    });
+    if let Err(e) = verified {
+        // Kısmi durum: worktree zaten taşındı; geri taşımayı dene, olmazsa durumu açıkça bildir.
+        let back = git!(&repo, "worktree", "move", &new, &old);
+        rollback();
         return Err(err(format!(
-            "{id}: taşıma sonrası doğrulama başarısız ({})",
-            new.display()
+            "{id}: {e}; {}",
+            if back.is_ok() {
+                "taşıma geri alındı".to_string()
+            } else {
+                format!(
+                    "geri alınamadı, worktree şu an {}; gerekirse `git worktree repair` çalıştırın",
+                    new.display()
+                )
+            }
         )));
     }
-    write_binding(config, to_profile, id, branch)?;
+    let after = head(&new);
     let _ = std::fs::remove_file(binding_path(config, from_profile, id));
     Ok(Prepared {
         dir: new,
@@ -1324,10 +1384,58 @@ mod tests {
         git(&wrong, &["checkout", "-q", "-b", "feature/OTHER"]);
         let refused = feature_dir(&config, "STORY-1", "svc-a", &config.repo("svc-a")).unwrap_err();
         assert!(refused.to_string().contains("beklenen"), "{refused}");
-        // Bağımsız klon geleneksel yolda: kayıtlı olmadığı için kullanılmaz.
+        // Kayıtsız profil eskisi gibi çalışır (eski düzen, elle kurulmuş klasör).
+        std::fs::remove_file(binding_path(&config, "STORY-1", "svc-a")).unwrap();
+        assert!(feature_dir(&config, "STORY-1", "svc-a", &config.repo("svc-a")).is_ok());
+        // Bağlı worktree yerinde değilse, profili anan başka bir ağaca düşülmez.
+        let away = root.join("away");
+        git(
+            &config.repo("svc-b"),
+            &[
+                "worktree",
+                "move",
+                config.worktree("STORY-1", "svc-b").to_str().unwrap(),
+                away.to_str().unwrap(),
+            ],
+        );
+        git(
+            &config.repo("svc-b"),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature/STORY-1-guess",
+                root.join("guess").to_str().unwrap(),
+            ],
+        );
+        let nofall = feature_dir(&config, "STORY-1", "svc-b", &config.repo("svc-b")).unwrap_err();
+        assert!(
+            nofall.to_string().contains("fallback yapılmadı"),
+            "{nofall}"
+        );
+        // Kayıt yazımı symlink'i izlemez: dış dosya değişmez, bağlantı yerinden değiştirilir.
+        #[cfg(unix)]
+        {
+            let outside = root.join("outside.txt");
+            std::fs::write(&outside, "dokunma").unwrap();
+            let path = binding_path(&config, "STORY-1", "svc-c");
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(&outside, &path).unwrap();
+            write_binding(&config, "STORY-1", "svc-c", "feature/CHILD-3").unwrap();
+            assert_eq!(std::fs::read_to_string(&outside).unwrap(), "dokunma");
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap().trim(),
+                "feature/CHILD-3"
+            );
+        }
+        // Bağımsız klon geleneksel yolda.
         let fake = config.worktree("STORY-2", "svc-b");
         std::fs::create_dir_all(fake.parent().unwrap()).unwrap();
         git(&root, &["clone", "-q", &urls[1], fake.to_str().unwrap()]);
+        // Kayıt yokken (elle kurulmuş) kullanılır; branch bağlıysa kayıtlı worktree olmak zorunda.
+        assert!(feature_dir(&config, "STORY-2", "svc-b", &config.repo("svc-b")).is_ok());
+        write_binding(&config, "STORY-2", "svc-b", "develop").unwrap();
         let unreg = feature_dir(&config, "STORY-2", "svc-b", &config.repo("svc-b")).unwrap_err();
         assert!(unreg.to_string().contains("kayıtlı"), "{unreg}");
         // Aynı serviste iki worktree profili anıyor: belirsiz, hata.
@@ -1373,6 +1481,12 @@ mod tests {
         assert!(busy.to_string().contains("dolu"), "{busy}");
         assert!(legacy.dir.join("wip.txt").exists());
         std::fs::remove_dir(&occupied).unwrap();
+        // Kayıt yazılamıyorsa (hedef kayıt yolu klasör) hiçbir şey taşınmaz.
+        let blocker = binding_path(&config, "STORY-5", "svc-d");
+        std::fs::create_dir_all(&blocker).unwrap();
+        assert!(move_worktree(&config, "CHILD-9", "STORY-5", "svc-d", "feature/CHILD-9").is_err());
+        assert!(legacy.dir.join("wip.txt").exists());
+        std::fs::remove_dir(&blocker).unwrap();
         // Açık taşıma: HEAD ve izlenmeyen dosya korunur, eski yer boşalır, kirlilik bildirilir.
         let moved =
             move_worktree(&config, "CHILD-9", "STORY-5", "svc-d", "feature/CHILD-9").unwrap();

@@ -154,8 +154,11 @@ fn strict_worktree_rejects_loose_input_over_cli_and_mcp() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// CLI/MCP eşitliğinin kayıtlı istisnası: `worktree-move` yalnız CLI'dadır. Taşıma kullanıcının
+/// başlattığı bir adımdır; araç açıklamasındaki bir cümle ajanı durdurmaz, bu yüzden MCP'ye
+/// konmaz. CLI ise açık onay bayrağı olmadan çalışmaz.
 #[test]
-fn worktree_move_requires_explicit_branch_over_cli_and_mcp() {
+fn worktree_move_is_cli_only_and_needs_explicit_confirmation() {
     use std::io::Write;
     let home = std::env::temp_dir().join(format!("pist-move-cli-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
@@ -166,38 +169,39 @@ fn worktree_move_requires_explicit_branch_over_cli_and_mcp() {
             .env("LIVE_VERSIONS_FILE", home.join("live.toml"));
         c
     };
+    // --branch yok: reddedilir.
     let out = pist()
         .args(["worktree-move", "CHILD-1", "STORY-1", "shop"])
         .output()
         .unwrap();
     assert!(!out.status.success());
+    // Onay bayrağı yok: reddedilir ve nedenini söyler.
+    let out = pist()
+        .args([
+            "worktree-move",
+            "CHILD-1",
+            "STORY-1",
+            "shop",
+            "--branch",
+            "b",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("confirm-no-resumable-session"));
+
     let mut mcp = pist()
         .arg("mcp")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let call = |id: u32, args: &str| {
-        format!(
-            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"worktree_move","arguments":{args}}}}}"#
-        )
-    };
     let requests = [
-        call(
-            1,
-            r#"{"from_profile":"CHILD-1","to_profile":"STORY-1","service":"shop"}"#,
-        ),
-        call(
-            2,
-            r#"{"from_profile":"CHILD-1","to_profile":"STORY-1","service":"shop","branch":null}"#,
-        ),
-        call(
-            3,
-            r#"{"from_profile":"CHILD-1","to_profile":"STORY-1","service":"shop","branch":"b","typo":1}"#,
-        ),
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"worktree_move","arguments":{"from_profile":"CHILD-1","to_profile":"STORY-1","service":"shop","branch":"b"}}}"#,
     ];
     let mut stdin = mcp.stdin.take().unwrap();
-    for r in &requests {
+    for r in requests {
         writeln!(stdin, "{r}").unwrap();
     }
     drop(stdin);
@@ -206,9 +210,9 @@ fn worktree_move_requires_explicit_branch_over_cli_and_mcp() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(replies.len(), requests.len());
-    for reply in &replies {
-        assert_eq!(reply["result"]["isError"], true, "{reply}");
-    }
+    assert_eq!(replies.len(), 2);
+    let tools = replies[0]["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().all(|t| t["name"] != "worktree_move"));
+    assert_eq!(replies[1]["result"]["isError"], true, "{}", replies[1]);
     let _ = std::fs::remove_dir_all(&home);
 }

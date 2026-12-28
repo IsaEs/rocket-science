@@ -80,16 +80,6 @@ fn tools() -> Value {
             &["profile"],
         ),
         tool(
-            "worktree_move",
-            "Eski düzendeki worktree'yi (alt görev profili) ebeveyn profiline Git ile taşır; yalnız kullanıcı açıkça isteyince. Kaynak kayıtlı ve tam `branch`'te, hedef boş olmalı; HEAD/index/izlenmeyen dosyalar korunur, silme/sıfırlama yok.",
-            json!({
-                "from_profile": { "type": "string" },
-                "to_profile": { "type": "string" },
-                "service": { "type": "string" },
-                "branch": { "type": "string" } }),
-            &["from_profile", "to_profile", "service", "branch"],
-        ),
-        tool(
             "start",
             "Profilin servislerini başlatır (services verilmezse profildekiler). Build arka planda sürer; durumu list ile izle, hataları errors ile oku.",
             json!({ "profile": profile, "services": services }),
@@ -264,21 +254,6 @@ impl Server {
                 }
                 results
             }
-            "worktree_move" => {
-                only_keys(args, &["from_profile", "to_profile", "service", "branch"])?;
-                let field = |key: &str| -> io::Result<String> {
-                    Ok(name(args, key)?
-                        .ok_or_else(|| io::Error::other(format!("{key} gerekli")))?
-                        .to_string())
-                };
-                let branch = required(args, "branch")?;
-                json!(crate::move_worktree(
-                    &field("from_profile")?,
-                    &field("to_profile")?,
-                    &field("service")?,
-                    branch
-                )?)
-            }
             "start" => self.control(json!({
                 "op": "start", "profile": profile()?, "services": args["services"]
             }))?,
@@ -394,17 +369,7 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            [
-                "list",
-                "errors",
-                "show",
-                "logs",
-                "check",
-                "worktree",
-                "worktree_move",
-                "start",
-                "stop"
-            ]
+            ["list", "errors", "show", "logs", "check", "worktree", "start", "stop"]
         );
         let bad = server
             .handle(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"errors","arguments":{"profile":"../x"}}}"#)

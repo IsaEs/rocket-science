@@ -131,7 +131,7 @@ enum Cmd {
     },
     /// Eski düzendeki worktree'yi (alt görev profili) ebeveyn profiline Git ile taşı; yalnız açıkça istenince
     #[command(
-        after_long_help = "Örnek: pist worktree-move PROJ-12 PROJ-1 shopping --branch feature/PROJ-12\nKaynak worktree kayıtlı ve tam bu branch'te olmalı, hedef boş olmalı; HEAD/index/izlenmeyen dosyalar korunur, hiçbir şey silinmez veya sıfırlanmaz. Aksi halde hata verir ve dokunmaz."
+        after_long_help = "Örnek: pist worktree-move PROJ-12 PROJ-1 shopping --branch feature/PROJ-12 --confirm-no-resumable-session\nKaynak worktree kayıtlı ve tam bu branch'te olmalı, hedef boş olmalı; HEAD/index/izlenmeyen dosyalar korunur, hiçbir şey silinmez veya sıfırlanmaz. Aksi halde hata verir ve dokunmaz."
     )]
     WorktreeMove {
         /// Eski profil (alt görev anahtarı)
@@ -145,6 +145,9 @@ enum Cmd {
         /// Worktree'nin tam beklenen branch'i
         #[arg(long)]
         branch: String,
+        /// Bu klasörü cwd olarak kullanan devam ettirilebilir ajan oturumu olmadığını onaylarım
+        #[arg(long)]
+        confirm_no_resumable_session: bool,
         #[arg(long)]
         json: bool,
     },
@@ -455,7 +458,13 @@ pub(crate) fn move_worktree(
     to_profile: &str,
     service: &str,
     branch: &str,
+    confirmed_no_resumable_session: bool,
 ) -> io::Result<git::Prepared> {
+    if !confirmed_no_resumable_session {
+        return Err(io::Error::other(
+            "taşıma, eski klasörü cwd olarak kullanan devam ettirilebilir bir ajan oturumu olmadığı açıkça onaylanmadan yapılmaz (--confirm-no-resumable-session)",
+        ));
+    }
     let config = config::Config::load()?;
     if !config.services.contains_key(service) && !config.libs.contains_key(service) {
         return Err(io::Error::other(format!(
@@ -632,9 +641,16 @@ fn execute(command: Cmd) -> io::Result<u8> {
             to_profile,
             service,
             branch,
+            confirm_no_resumable_session,
             json,
         } => {
-            let moved = move_worktree(&from_profile, &to_profile, &service, &branch)?;
+            let moved = move_worktree(
+                &from_profile,
+                &to_profile,
+                &service,
+                &branch,
+                confirm_no_resumable_session,
+            )?;
             if json {
                 writeln!(out, "{}", serde_json::json!(moved))?;
             } else {
