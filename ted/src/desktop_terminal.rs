@@ -26,76 +26,8 @@ pub const MAIN: &str = "ted-main-ui";
 const MAX_SESSIONS: usize = 8;
 const MAX_BYTES: usize = 65536;
 const MAX_BUFFER: usize = 1024 * 1024;
-/// On-disk output history per terminal: trimmed to the newest `HISTORY_KEEP`
-/// bytes (well over 2000 lines) whenever it grows past `HISTORY_MAX`.
-const HISTORY_MAX: u64 = 6 * 1024 * 1024;
-const HISTORY_KEEP: u64 = 3 * 1024 * 1024;
 const TABS_FILE: &str = "desktop.terminals.json";
-const HISTORY_DIR: &str = "terminal-history";
-
-/// Session ids become file names: only plain UUID-like ids are accepted.
-fn safe_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 80 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-}
-
-/// Appends output to the history file, trimming it to the newest bytes.
-struct History {
-    path: PathBuf,
-    file: Option<std::fs::File>,
-    size: u64,
-}
-impl History {
-    fn open(path: PathBuf) -> Self {
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let mut h = Self {
-            path,
-            file: None,
-            size,
-        };
-        h.reopen();
-        h
-    }
-    fn reopen(&mut self) {
-        self.file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .ok();
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        if let Some(f) = self.file.as_mut()
-            && f.write_all(bytes).is_ok()
-        {
-            self.size += bytes.len() as u64;
-        }
-        if self.size > HISTORY_MAX {
-            self.file = None;
-            let tail = read_history(&self.path, HISTORY_KEEP as usize);
-            if std::fs::write(&self.path, &tail).is_ok() {
-                self.size = tail.len() as u64;
-            }
-            self.reopen();
-        }
-    }
-}
-
-/// The newest `limit` bytes of a history file (empty when missing).
-fn read_history(path: &std::path::Path, limit: usize) -> Vec<u8> {
-    use std::io::{Seek, SeekFrom};
-    let Ok(mut f) = std::fs::File::open(path) else {
-        return Vec::new();
-    };
-    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-    let start = len.saturating_sub(limit as u64);
-    let mut out = Vec::new();
-    if f.seek(SeekFrom::Start(start)).is_ok() {
-        let _ = f.read_to_end(&mut out);
-    }
-    out
-}
+use ted::terminal_host::{HISTORY_KEEP, History, read_history, safe_id};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -138,6 +70,11 @@ pub struct Output {
     bytes: Vec<u8>,
     exit_code: Option<u32>,
     dropped_bytes: usize,
+    /// Output that was printed before this window attached. The terminal view
+    /// must not answer the queries inside it (cursor position, device
+    /// attributes, colours): the program asked them long ago and would read the
+    /// answers as typed input.
+    replay: bool,
 }
 
 #[derive(Default)]
@@ -288,6 +225,7 @@ impl Terminal {
         Ok(Output {
             bytes,
             dropped_bytes,
+            replay: false,
             exit_code: self
                 .exit_code
                 .filter(|_| self.last_output.elapsed() >= std::time::Duration::from_millis(700)),
@@ -377,10 +315,26 @@ pub fn initial_status_layout(total: u32, scale: f64) -> (u32, u32) {
     (frame.dashboard, frame.status)
 }
 
+/// A tab whose process lives in the persistent terminal host, not in this app.
+struct RemoteTab {
+    selection: Selection,
+    /// Launch id of the host process this tab belongs to; every request names it.
+    launch: String,
+    /// Absolute offset in the host's output of the next byte to show.
+    cursor: u64,
+    /// Everything below this offset was printed before this window attached.
+    replay_until: u64,
+    exit_code: Option<u32>,
+    last_output: std::time::Instant,
+}
+
 #[derive(Default)]
 struct Inner {
     pending: Option<Selection>,
     tabs: BTreeMap<String, Terminal>,
+    /// Tabs backed by the terminal host: they survive closing this app.
+    remote: BTreeMap<String, RemoteTab>,
+    client: Option<Arc<ted::terminal_host::Client>>,
     /// Tabs of a previous run: no process, only saved selection and output.
     dormant: BTreeMap<String, Selection>,
     error: Option<String>,
@@ -396,7 +350,8 @@ pub struct TerminalHost {
 }
 
 impl TerminalHost {
-    /// Number of open terminal tabs (written to `desktop.sessions` for a newer launch to read).
+    /// Number of open in-process terminal tabs (written to `desktop.sessions` for a
+    /// newer launch to read). Host-backed tabs survive that launch and are not counted.
     pub fn open_tabs(&self) -> usize {
         self.inner.lock().map(|inner| inner.tabs.len()).unwrap_or(0)
     }
@@ -412,7 +367,7 @@ impl TerminalHost {
             .take(MAX_SESSIONS)
             .map(|s| (s.session_id.clone(), s))
             .collect();
-        Self {
+        let host = Self {
             state_dir,
             config_path,
             desktop_hidden,
@@ -420,17 +375,89 @@ impl TerminalHost {
                 dormant,
                 ..Inner::default()
             })),
+        };
+        host.attach();
+        host
+    }
+
+    /// `TED_TERMINAL_HOST=0` keeps every terminal inside this app.
+    fn host_enabled() -> bool {
+        std::env::var("TED_TERMINAL_HOST").map_or(true, |v| v != "0")
+    }
+
+    /// Reconnects to a host that is already running (never starts one) and takes
+    /// over the sessions whose tab we still know. The same child processes keep
+    /// running; the host's retained output is shown again from its oldest byte.
+    fn attach(&self) {
+        if !Self::host_enabled() {
+            return;
         }
+        let Ok(client) = ted::terminal_host::Client::connect(&self.state_dir) else {
+            return;
+        };
+        let Ok(sessions) = client.list() else {
+            return;
+        };
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        for s in sessions {
+            if let Some(selection) = inner.dormant.remove(&s.id) {
+                inner.remote.insert(
+                    s.id,
+                    RemoteTab {
+                        selection,
+                        launch: s.launch.clone(),
+                        cursor: s.seq_start,
+                        replay_until: s.seq_end,
+                        exit_code: s.exit_code,
+                        last_output: std::time::Instant::now(),
+                    },
+                );
+            }
+        }
+        inner.client = Some(Arc::new(client));
+    }
+
+    /// Start on exactly one backend. An automatic local fallback after any
+    /// host error can duplicate a launch whose response was lost. Local mode
+    /// remains an explicit opt-out, only when no host can own the session.
+    fn client_for_start(
+        &self,
+        inner: &mut Inner,
+    ) -> Result<Option<Arc<ted::terminal_host::Client>>, String> {
+        if !Self::host_enabled() {
+            if !inner.remote.is_empty()
+                || ted::terminal_host::status(&self.state_dir).state != "none"
+            {
+                return Err("Terminal hostu hâlâ açık olabilir; yerel terminale geçilmedi.".into());
+            }
+            return Ok(None);
+        }
+        if let Some(client) = &inner.client {
+            return Ok(Some(Arc::clone(client)));
+        }
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let client = ted::terminal_host::Client::connect_or_start(&self.state_dir, &exe)
+            .map_err(|e| format!(
+                "Terminal hostuna bağlanılamadı ({e}); uygulama içinde ikinci bir süreç başlatılmadı. Biraz sonra tekrar deneyin."
+            ))?;
+        let client = Arc::new(client);
+        inner.client = Some(Arc::clone(&client));
+        Ok(Some(client))
     }
 
     fn history_path(&self, id: &str) -> PathBuf {
-        self.state_dir.join(HISTORY_DIR).join(format!("{id}.log"))
+        ted::terminal_host::history_path(&self.state_dir, id)
     }
 
     /// Saves which tabs exist so the next start can bring them back.
     fn persist(&self, inner: &Inner) {
         let mut all: BTreeMap<&String, &Selection> = inner.dormant.iter().collect();
         for (id, t) in &inner.tabs {
+            all.insert(id, &t.selection);
+        }
+        for (id, t) in &inner.remote {
             all.insert(id, &t.selection);
         }
         let list: Vec<&Selection> = all.into_values().collect();
@@ -975,11 +1002,19 @@ pub fn terminal_snapshot(
                 running: t.exit_code.is_none(),
                 restored: false,
             })
+            .chain(inner.remote.values().map(|t| Tab {
+                selection: t.selection.clone(),
+                running: t.exit_code.is_none(),
+                restored: false,
+            }))
             .chain(
                 inner
                     .dormant
                     .values()
-                    .filter(|s| !inner.tabs.contains_key(&s.session_id))
+                    .filter(|s| {
+                        !inner.tabs.contains_key(&s.session_id)
+                            && !inner.remote.contains_key(&s.session_id)
+                    })
                     .map(|s| Tab {
                         selection: s.clone(),
                         running: false,
@@ -1025,6 +1060,32 @@ fn start_terminal(
         .clone()
         .filter(|p| p.session_id == session_id)
         .ok_or("Önce Jira veya PR inceleme görevinden bir CLI oturumu seçin.")?;
+    // A host-backed tab: the host, not an old DOM tab, says whether it still runs.
+    if let (Some(client), true) = (inner.client.clone(), inner.remote.contains_key(&session_id)) {
+        if let Ok(list) = client.list()
+            && let Some(info) = list.iter().find(|i| i.id == session_id)
+            && let Some(tab) = inner.remote.get_mut(&session_id)
+        {
+            tab.exit_code = info.exit_code;
+        }
+        if let Some(tab) = inner.remote.get(&session_id)
+            && tab.exit_code.is_none()
+        {
+            if tab.selection.kind != selection.kind
+                || tab.selection.program != selection.program
+                || tab.selection.cwd != selection.cwd
+                || (selection.kind == SelectionKind::Review && tab.selection.id != selection.id)
+            {
+                return Err("UUID başka bir görevde açık; özgün terminal korunuyor.".into());
+            }
+            let selection = tab.selection.clone();
+            inner.pending = None;
+            return Ok(StartOutcome {
+                started: false,
+                selection,
+            });
+        }
+    }
     // The process may have exited before the JavaScript output poll notices.
     // Native process state, not an old DOM tab, decides whether to reuse it.
     if let Some(tab) = inner.tabs.get_mut(&session_id)
@@ -1108,42 +1169,116 @@ fn start_terminal(
         )
     });
     let cli = cli_program(&selection.program).map_err(error)?;
-    let mut command = CommandBuilder::new(cli.program);
-    command.args(cli.prefix);
-    command.args(args);
-    command.cwd(&selection.cwd);
-    command.env("TERM", "xterm-256color");
-    let history = safe_id(&session_id).then(|| host.history_path(&session_id));
-    let mut terminal =
-        Terminal::spawn(selection.clone(), command, cols, rows, history).map_err(error)?;
-    // Verified live-state evidence for the Agent Manager. A failure never
-    // blocks the session; the row then simply stays `recorded`.
-    let live_error = terminal.child.process_id().map(|pid| {
-        let spec = ted::agent_live::Spec {
-            native_session_id: session_id.clone(),
-            provider: selection.program.clone(),
-            kind: match selection.kind {
-                SelectionKind::Jira => "workspace_session",
-                SelectionKind::Review => "review_task",
+    let remote = match host.client_for_start(&mut inner)? {
+        Some(client) => {
+            let spec = ted::terminal_host::SpawnSpec {
+                id: session_id.clone(),
+                launch: new_launch_id(),
+                program: cli.program.to_string_lossy().into_owned(),
+                args: cli
+                    .prefix
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .chain(args.iter().cloned())
+                    .collect(),
+                cwd: selection.cwd.to_string_lossy().into_owned(),
+                env: vec![("TERM".into(), "xterm-256color".into())],
+                cols,
+                rows,
+                live: Some(ted::terminal_host::LiveSpec {
+                    provider: selection.program.clone(),
+                    kind: match selection.kind {
+                        SelectionKind::Jira => "workspace_session",
+                        SelectionKind::Review => "review_task",
+                    }
+                    .into(),
+                    record_id: selection.id.clone(),
+                    issue: (selection.kind == SelectionKind::Jira).then(|| selection.key.clone()),
+                }),
+            };
+            match client.spawn(spec) {
+                Ok((info, existed)) => Some((info, existed)),
+                // The answer was lost, so a process may exist: never start a
+                // second one inside the app. Starting again adopts the running one.
+                Err(
+                    ted::terminal_host::SpawnError::Uncertain(e)
+                    | ted::terminal_host::SpawnError::Conflict(e),
+                ) => {
+                    return Err(format!(
+                        "Terminal hostundan yanıt alınamadı ({e}). Süreç açılmış olabilir; ikinci bir süreç başlatılmadı. Biraz sonra aynı oturumu tekrar başlatın, açıksa ona bağlanır."
+                    ));
+                }
+                // Even a refusal or unsent request cannot prove that another
+                // attempt of this UUID did not already reach the host.
+                // Keep the shared client for other remote tabs and never fall
+                // through to an in-process launch when host mode is enabled.
+                Err(e) => {
+                    return Err(format!(
+                        "Terminal hostu bu oturumu başlatamadı ({e}); uygulama içinde ikinci bir süreç başlatılmadı."
+                    ));
+                }
             }
-            .into(),
-            record_id: selection.id.clone(),
-            issue: (selection.kind == SelectionKind::Jira).then(|| selection.key.clone()),
-            cwd: selection.cwd.to_string_lossy().into_owned(),
-        };
-        ted::agent_live::register(&host.state_dir, &spec, pid)
-    });
-    match live_error {
-        Some(Ok(registration)) => terminal.live = Some((host.state_dir.clone(), registration)),
-        Some(Err(e)) => {
-            inner.error = Some(format!("Canlı süreç kanıtı yazılamadı: {e:#}"));
         }
-        None => {}
-    }
-    inner.dormant.remove(&session_id);
-    if let Some(old) = inner.tabs.insert(session_id, terminal) {
-        thread::spawn(move || drop(old));
-    }
+        None => None,
+    };
+    let started = if let Some((info, existed)) = remote {
+        if let Some(old) = inner.tabs.remove(&session_id) {
+            thread::spawn(move || drop(old));
+        }
+        inner.dormant.remove(&session_id);
+        inner.remote.insert(
+            session_id.clone(),
+            RemoteTab {
+                selection: selection.clone(),
+                launch: info.launch.clone(),
+                // A fresh process shows everything it printed; an already
+                // running one is replayed from the oldest retained byte.
+                cursor: info_cursor(&info),
+                replay_until: if existed { info.seq_end } else { 0 },
+                exit_code: None,
+                last_output: std::time::Instant::now(),
+            },
+        );
+        !existed
+    } else {
+        let mut command = CommandBuilder::new(cli.program);
+        command.args(cli.prefix);
+        command.args(args);
+        command.cwd(&selection.cwd);
+        command.env("TERM", "xterm-256color");
+        let history = safe_id(&session_id).then(|| host.history_path(&session_id));
+        let mut terminal =
+            Terminal::spawn(selection.clone(), command, cols, rows, history).map_err(error)?;
+        // Verified live-state evidence for the Agent Manager. A failure never
+        // blocks the session; the row then simply stays `recorded`.
+        let live_error = terminal.child.process_id().map(|pid| {
+            let spec = ted::agent_live::Spec {
+                native_session_id: session_id.clone(),
+                provider: selection.program.clone(),
+                kind: match selection.kind {
+                    SelectionKind::Jira => "workspace_session",
+                    SelectionKind::Review => "review_task",
+                }
+                .into(),
+                record_id: selection.id.clone(),
+                issue: (selection.kind == SelectionKind::Jira).then(|| selection.key.clone()),
+                cwd: selection.cwd.to_string_lossy().into_owned(),
+            };
+            ted::agent_live::register(&host.state_dir, &spec, pid)
+        });
+        match live_error {
+            Some(Ok(registration)) => terminal.live = Some((host.state_dir.clone(), registration)),
+            Some(Err(e)) => {
+                inner.error = Some(format!("Canlı süreç kanıtı yazılamadı: {e:#}"));
+            }
+            None => {}
+        }
+        inner.dormant.remove(&session_id);
+        if let Some(old) = inner.tabs.insert(session_id, terminal) {
+            thread::spawn(move || drop(old));
+        }
+        true
+    };
     inner.pending = None;
     host.persist(&inner);
     let mark = launch.map(|(kind, key, id, uuid)| match kind {
@@ -1159,10 +1294,23 @@ fn start_terminal(
             "CLI süreci açıldı, ancak oturum kaydı güncellenemedi: {e:#}"
         ));
     }
-    Ok(StartOutcome {
-        started: true,
-        selection,
-    })
+    Ok(StartOutcome { started, selection })
+}
+
+/// Unique per launch of a host process (see `SpawnSpec::launch`).
+fn new_launch_id() -> String {
+    let mut bytes = [0u8; 16];
+    if getrandom::fill(&mut bytes).is_err() {
+        bytes = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos()))
+        .to_le_bytes();
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn info_cursor(info: &ted::terminal_host::SessionInfo) -> u64 {
+    info.seq_start
 }
 
 /// Saved output of a tab (newest part), for showing it again after a restart.
@@ -1203,6 +1351,52 @@ pub fn terminal_resume(
     result.map_err(error)
 }
 
+/// One poll of a host-backed tab: new output since the cursor, and the exit
+/// status once the process ended and its output has been shown.
+fn poll_remote(
+    client: &ted::terminal_host::Client,
+    id: &str,
+    tab: &mut RemoteTab,
+) -> Result<Output, String> {
+    match client.read(id, &tab.launch, tab.cursor) {
+        Ok(out) => {
+            let replay = tab.cursor < tab.replay_until;
+            tab.cursor = out.next;
+            if !out.bytes.is_empty() {
+                tab.last_output = std::time::Instant::now();
+            }
+            if tab.exit_code.is_none() {
+                tab.exit_code = out.exit_code;
+            }
+            let quiet = out.bytes.is_empty()
+                && tab.last_output.elapsed() >= std::time::Duration::from_millis(300);
+            Ok(Output {
+                exit_code: tab.exit_code.filter(|_| quiet),
+                dropped_bytes: out.dropped as usize,
+                bytes: out.bytes,
+                replay,
+            })
+        }
+        Err(e) => {
+            // A host that is gone (or forgot this finished session) ends the tab;
+            // the saved output history stays.
+            if e.contains("terminal not found")
+                || e.contains("terminal was restarted")
+                || client.host_gone()
+            {
+                tab.exit_code = tab.exit_code.or(Some(1));
+                return Ok(Output {
+                    bytes: Vec::new(),
+                    exit_code: tab.exit_code,
+                    dropped_bytes: 0,
+                    replay: false,
+                });
+            }
+            Err(e)
+        }
+    }
+}
+
 #[tauri::command]
 pub fn terminal_read(
     window: Webview,
@@ -1210,11 +1404,16 @@ pub fn terminal_read(
     session_id: String,
 ) -> Result<Output, String> {
     ensure_window(&window)?;
-    lock(&host)?
-        .tabs
-        .get_mut(&session_id)
-        .ok_or("Terminal bulunamadı".into())
-        .and_then(|t| t.poll().map_err(error))
+    let mut inner = lock(&host)?;
+    if let Some(t) = inner.tabs.get_mut(&session_id) {
+        return t.poll().map_err(error);
+    }
+    let client = inner.client.clone();
+    match (inner.remote.get_mut(&session_id), client) {
+        (Some(tab), Some(client)) => poll_remote(&client, &session_id, tab),
+        (Some(_), None) => Err("Terminal host bağlantısı yok".into()),
+        _ => Err("Terminal bulunamadı".into()),
+    }
 }
 
 #[tauri::command]
@@ -1228,15 +1427,22 @@ pub fn terminal_write(
     if data.len() > MAX_BYTES {
         return Err("Terminal girdisi çok uzun.".into());
     }
-    lock(&host)?
-        .tabs
-        .get(&session_id)
-        .ok_or("Terminal bulunamadı".into())
-        .and_then(|t| {
-            t.input
-                .try_send(data.into_bytes())
-                .map_err(|_| "Terminal girdi kuyruğu dolu veya kapalı.".into())
-        })
+    let inner = lock(&host)?;
+    if let Some(t) = inner.tabs.get(&session_id) {
+        return t
+            .input
+            .try_send(data.into_bytes())
+            .map_err(|_| "Terminal girdi kuyruğu dolu veya kapalı.".into());
+    }
+    match (inner.remote.get(&session_id), inner.client.clone()) {
+        (Some(tab), Some(client)) if tab.exit_code.is_none() => {
+            let launch = tab.launch.clone();
+            drop(inner);
+            client.write(&session_id, &launch, data.as_bytes())
+        }
+        (Some(_), _) => Err("Terminal girdi kuyruğu dolu veya kapalı.".into()),
+        _ => Err("Terminal bulunamadı".into()),
+    }
 }
 
 #[tauri::command]
@@ -1249,11 +1455,17 @@ pub fn terminal_resize(
 ) -> Result<(), String> {
     ensure_window(&window)?;
     let inner = lock(&host)?;
-    inner
-        .tabs
-        .get(&session_id)
-        .ok_or("Terminal bulunamadı".into())
-        .and_then(|t| t.master.resize(size(cols, rows)).map_err(error))
+    if let Some(t) = inner.tabs.get(&session_id) {
+        return t.master.resize(size(cols, rows)).map_err(error);
+    }
+    match (inner.remote.get(&session_id), inner.client.clone()) {
+        (Some(tab), Some(client)) => {
+            let launch = tab.launch.clone();
+            drop(inner);
+            client.resize(&session_id, &launch, cols, rows)
+        }
+        _ => Err("Terminal bulunamadı".into()),
+    }
 }
 
 #[tauri::command]
@@ -1263,17 +1475,93 @@ pub fn terminal_close(
     session_id: String,
 ) -> Result<(), String> {
     ensure_window(&window)?;
+    close_terminal(&host, &session_id)
+}
+
+/// Capture a remote close target without losing the distinction between a
+/// missing client and a genuinely non-remote tab.
+fn remote_close_target(
+    inner: &Inner,
+    session_id: &str,
+) -> Result<Option<(Arc<ted::terminal_host::Client>, String)>, String> {
+    match inner.remote.get(session_id) {
+        Some(tab) => inner
+            .client
+            .clone()
+            .map(|client| Some((client, tab.launch.clone())))
+            .ok_or_else(|| "Terminal host bağlantısı yok; oturum ve geçmiş korundu.".into()),
+        None => Ok(None),
+    }
+}
+
+fn remote_generation_matches(inner: &Inner, session_id: &str, launch: &str) -> bool {
+    inner
+        .remote
+        .get(session_id)
+        .is_some_and(|tab| tab.launch == launch)
+}
+
+fn close_terminal(host: &TerminalHost, session_id: &str) -> Result<(), String> {
+    // Resolve the exact remote launch before making its blocking RPC. Native
+    // callbacks may change a tab while this lock is released.
+    let target = {
+        let inner = lock(host)?;
+        remote_close_target(&inner, session_id)?
+    };
+    if let Some((client, launch)) = target {
+        // An uncertain close or a stale generation is not a successful close.
+        // Keep the tab even if the old host PID appears gone (Unix children
+        // may outlive it, and host process generation is not yet verified).
+        client.close(session_id, &launch)?;
+        let mut inner = lock(host)?;
+        if !remote_generation_matches(&inner, session_id, &launch)
+            || !inner
+                .client
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &client))
+            || inner.tabs.contains_key(session_id)
+        {
+            return Err("Terminal oturumu kapanırken değişti; kayıt ve geçmiş korundu.".into());
+        }
+        inner.remote.remove(session_id);
+        inner.dormant.remove(session_id);
+        host.persist(&inner);
+        // Do not delete shared history by UUID: another authenticated client
+        // could already be starting a new launch after the close reply.
+        return Ok(());
+    }
+
     let terminal = {
-        let mut inner = lock(&host)?;
-        let terminal = inner.tabs.remove(&session_id);
-        inner.dormant.remove(&session_id);
+        let mut inner = lock(host)?;
+        // The tab may have become host-backed after the initial lookup. Leave
+        // it intact rather than closing an unconfirmed generation.
+        if inner.remote.contains_key(session_id) {
+            return Err("Terminal host oturumu değişti; önce yeniden seçin.".into());
+        }
+        if inner.dormant.contains_key(session_id) && !inner.tabs.contains_key(session_id) {
+            // A restored row may actually belong to a host we could not attach.
+            // Only a positively absent host or an authenticated list without
+            // this UUID permits forgetting it.
+            let clear = match ted::terminal_host::Client::connect(&host.state_dir) {
+                Ok(client) => client
+                    .list()
+                    .is_ok_and(|list| !list.iter().any(|s| s.id == session_id)),
+                Err(ted::terminal_host::ConnectError::NotRunning) => true,
+                Err(_) => false,
+            };
+            if !clear {
+                return Err(
+                    "Terminal hostundaki oturum doğrulanamadı; kayıt ve geçmiş korundu.".into(),
+                );
+            }
+        }
+        let terminal = inner.tabs.remove(session_id);
+        inner.dormant.remove(session_id);
         host.persist(&inner);
         terminal
     };
-    if safe_id(&session_id) {
-        let _ = std::fs::remove_file(host.history_path(&session_id));
-    }
-    // The PTY's handles are released outside the state lock and UI thread.
+    // Keep history for every backend. Removing a tab is not an authorization
+    // to remove its recorded output or a future launch's shared log.
     thread::spawn(move || drop(terminal));
     Ok(())
 }
@@ -1430,9 +1718,80 @@ mod tests {
     }
 
     #[test]
+    fn uncertain_close_keeps_remote_dormant_and_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "fixture-close";
+        let selection = Selection {
+            kind: SelectionKind::Jira,
+            key: "DEMO-1".into(),
+            id: "s1".into(),
+            session_id: id.into(),
+            program: "claude".into(),
+            cwd: dir.path().into(),
+            new_session: false,
+            initial_prompt: None,
+            review_prompt: None,
+        };
+        let host = TerminalHost {
+            state_dir: dir.path().into(),
+            config_path: dir.path().join("ted.toml"),
+            desktop_hidden: Arc::new(AtomicBool::new(false)),
+            inner: Arc::new(Mutex::new(Inner::default())),
+        };
+        let path = host.history_path(id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"keep").unwrap();
+        {
+            let mut inner = lock(&host).unwrap();
+            inner.dormant.insert(id.into(), selection.clone());
+            inner.remote.insert(
+                id.into(),
+                RemoteTab {
+                    selection,
+                    launch: "generation-1".into(),
+                    cursor: 0,
+                    replay_until: 0,
+                    exit_code: None,
+                    last_output: std::time::Instant::now(),
+                },
+            );
+            host.persist(&inner);
+        }
+        assert!(
+            close_terminal(&host, id).is_err(),
+            "no client is not a successful close"
+        );
+        {
+            let mut inner = lock(&host).unwrap();
+            assert!(inner.remote.contains_key(id));
+            assert!(inner.dormant.contains_key(id));
+            assert!(remote_generation_matches(&inner, id, "generation-1"));
+            inner.remote.get_mut(id).unwrap().launch = "generation-2".into();
+            assert!(!remote_generation_matches(&inner, id, "generation-1"));
+            assert!(remote_generation_matches(&inner, id, "generation-2"));
+            // Emulate a restored saved row for a host whose metadata is corrupt.
+            inner.remote.remove(id);
+        }
+        let host_dir = dir.path().join(ted::terminal_host::DIR);
+        std::fs::create_dir(&host_dir).unwrap();
+        std::fs::write(host_dir.join("host.json"), "invalid").unwrap();
+        assert!(close_terminal(&host, id).is_err());
+        assert!(lock(&host).unwrap().dormant.contains_key(id));
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+        assert!(
+            std::fs::read_to_string(dir.path().join(TABS_FILE))
+                .unwrap()
+                .contains(id)
+        );
+    }
+
+    #[test]
     fn history_is_trimmed_and_tabs_survive_restart() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(HISTORY_DIR).join("abc-1.log");
+        let path = dir
+            .path()
+            .join(ted::terminal_host::HISTORY_DIR)
+            .join("abc-1.log");
         let mut h = History::open(path.clone());
         let chunk = vec![b'a'; 1024 * 1024];
         for _ in 0..8 {
@@ -1441,7 +1800,7 @@ mod tests {
         h.write(b"END");
         let tail = read_history(&path, HISTORY_KEEP as usize);
         assert!(tail.ends_with(b"END"));
-        assert!(std::fs::metadata(&path).unwrap().len() <= HISTORY_MAX);
+        assert!(std::fs::metadata(&path).unwrap().len() <= ted::terminal_host::HISTORY_MAX);
         assert!(!safe_id("../x") && safe_id("abc-1"));
 
         let selection = Selection {
@@ -1535,5 +1894,104 @@ mod tests {
             "PTY fixture did not complete: {:?}",
             String::from_utf8_lossy(&bytes)
         );
+    }
+
+    #[test]
+    fn restarted_app_reattaches_to_the_same_host_process() {
+        let state = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let dir = state.path().to_path_buf();
+        let server = thread::spawn({
+            let dir = dir.clone();
+            move || ted::terminal_host::serve(&dir, std::time::Duration::from_secs(600)).unwrap()
+        });
+        let client = loop {
+            match ted::terminal_host::Client::connect(state.path()) {
+                Ok(c) => break c,
+                Err(_) => thread::sleep(std::time::Duration::from_millis(50)),
+            }
+        };
+        let (program, args): (&str, Vec<String>) = if cfg!(windows) {
+            (
+                "powershell.exe",
+                vec![
+                    "-NoProfile".into(),
+                    "-Command".into(),
+                    "Write-Host HELLO_TED; Start-Sleep 60".into(),
+                ],
+            )
+        } else {
+            (
+                "/bin/sh",
+                vec!["-c".into(), "echo HELLO_TED; sleep 60".into()],
+            )
+        };
+        let (info, _) = client
+            .spawn(ted::terminal_host::SpawnSpec {
+                id: "abc-1".into(),
+                launch: "launch-1".into(),
+                program: program.into(),
+                args,
+                cwd: cwd.path().display().to_string(),
+                env: vec![],
+                cols: 80,
+                rows: 24,
+                live: None,
+            })
+            .unwrap();
+        // The previous app run left its tab list behind.
+        let selection = Selection {
+            kind: SelectionKind::Jira,
+            key: "DEMO-1".into(),
+            id: "s1".into(),
+            session_id: "abc-1".into(),
+            program: "claude".into(),
+            cwd: cwd.path().into(),
+            new_session: false,
+            initial_prompt: None,
+            review_prompt: None,
+        };
+        std::fs::write(
+            state.path().join(TABS_FILE),
+            serde_json::to_vec(&vec![selection]).unwrap(),
+        )
+        .unwrap();
+        drop(client);
+
+        let host = TerminalHost::new(
+            state.path().into(),
+            state.path().join("ted.toml"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let mut inner = host.inner.lock().unwrap();
+        assert!(
+            inner.dormant.is_empty(),
+            "tab was taken over, not left dormant"
+        );
+        let client = inner.client.clone().expect("attached to the running host");
+        assert_eq!(client.list().unwrap()[0].pid, info.pid);
+        let tab = inner.remote.get_mut("abc-1").expect("remote tab");
+        let mut bytes = Vec::new();
+        let mut answered = 0;
+        for _ in 0..400 {
+            let o = poll_remote(&client, "abc-1", tab).unwrap();
+            assert_eq!(o.exit_code, None, "still running");
+            bytes.extend(o.bytes);
+            // ConPTY asks for the cursor position before releasing output; the
+            // attached terminal (xterm.js in the app) answers it.
+            let reports = String::from_utf8_lossy(&bytes).matches("\x1b[6n").count();
+            while answered < reports {
+                client.write("abc-1", "launch-1", b"\x1b[1;1R").unwrap();
+                answered += 1;
+            }
+            if String::from_utf8_lossy(&bytes).contains("HELLO_TED") {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(String::from_utf8_lossy(&bytes).contains("HELLO_TED"));
+        drop(inner);
+        client.shutdown(true).unwrap();
+        server.join().unwrap();
     }
 }

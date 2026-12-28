@@ -233,9 +233,9 @@ notify = true
 # target_pattern = '^release/'
 # decision = "review"      # never auto-approve these
 
-# Optional: self-update. Release builds check the release they came from at start and
-# every interval_hours, install new ted/radar/pist binaries next to ted.exe and restart
-# the daemon (the open UI tab keeps working). `ted update` does the same by hand.
+# Optional: update check. Release builds check the release they came from at start and
+# every interval_hours and announce a new one. Nothing is installed or restarted
+# automatically (whatever this section held in older configs); run `ted update` to install.
 [update]
 enabled = true
 interval_hours = 6
