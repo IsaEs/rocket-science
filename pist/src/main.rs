@@ -385,6 +385,11 @@ pub(crate) fn prepare(
     strict: Option<git::Strict>,
 ) -> io::Result<Vec<(String, Result<git::Prepared, String>)>> {
     let config = config::Config::load()?;
+    if strict.is_some() && services.is_empty() {
+        return Err(io::Error::other(
+            "katı mod servis adını açıkça ister; profil varsayılanı kullanılmaz",
+        ));
+    }
     let mut services = services;
     if services.is_empty() {
         let state = config::State::load()?;

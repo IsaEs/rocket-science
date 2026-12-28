@@ -46,7 +46,12 @@ fn run_timeout(
     use std::io::Read;
     use std::process::Stdio;
     let mut command = Command::new("git");
-    command.arg("-C").arg(repo).args(args);
+    // refs/replace ve grafts sahte commit geçmişi gösteremesin.
+    command
+        .arg("--no-replace-objects")
+        .arg("-C")
+        .arg(repo)
+        .args(args);
     scrub_env(&mut command, std::env::vars_os().map(|(k, _)| k));
     // Pencereden çalışırken şifre sorusu cevapsız kalıp asılı durmasın.
     command.env("GIT_TERMINAL_PROMPT", "0");
@@ -59,10 +64,10 @@ fn run_timeout(
             .stderr(Stdio::piped())
             .spawn()
             .map_err(failed)?;
-        let read = |mut pipe: Box<dyn Read + Send>| {
+        let read = |pipe: Box<dyn Read + Send>| {
             std::thread::spawn(move || {
                 let mut buf = Vec::new();
-                let _ = pipe.read_to_end(&mut buf);
+                let _ = pipe.take(OUTPUT_CAP).read_to_end(&mut buf);
                 buf
             })
         };
@@ -426,6 +431,7 @@ fn default_base(repo: &Path) -> String {
 pub fn strip_userinfo(url: &str) -> String {
     match url.split_once("://") {
         Some((scheme, rest)) => {
+            let rest = rest.split(['?', '#']).next().unwrap_or(rest);
             let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
             let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
             if path.is_empty() && !rest.contains('/') {
@@ -436,6 +442,44 @@ pub fn strip_userinfo(url: &str) -> String {
         }
         None => url.to_string(),
     }
+}
+
+fn common_dir(repo: &Path) -> io::Result<PathBuf> {
+    let out = git!(repo, "rev-parse", "--git-common-dir")?;
+    repo.join(out.trim()).canonicalize()
+}
+
+/// Worktree yolu çalışma alanının içinde kalmalı: ara klasörlerden hiçbiri symlink olamaz,
+/// var olan klasör kanonik olarak çalışma alanında ve aynı common git dizinine bağlı olmalı.
+fn confine(config: &Config, repo: &Path, dir: &Path, common: &Path) -> io::Result<()> {
+    for ancestor in dir.ancestors() {
+        if !ancestor.starts_with(&config.workspace) {
+            break;
+        }
+        if std::fs::symlink_metadata(ancestor).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(err(format!(
+                "{} bir symlink; katı mod bağlantılı yolları izlemez",
+                ancestor.display()
+            )));
+        }
+    }
+    if dir.exists() {
+        let root = config.workspace.canonicalize()?;
+        if !dir.canonicalize()?.starts_with(&root) {
+            return Err(err(format!(
+                "{} çalışma alanının dışına çözülüyor",
+                dir.display()
+            )));
+        }
+        if common_dir(dir)? != *common {
+            return Err(err(format!(
+                "{} bu reponun git dizinine bağlı değil ({})",
+                dir.display(),
+                repo.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Repo başına işletim sistemi dosya kilidi: süreç ölünce kendiliğinden düşer, yaş kuralı yok.
@@ -472,6 +516,8 @@ impl RepoLock {
     }
 }
 
+/// Git çıktısı için üst sınır (bayt).
+const OUTPUT_CAP: u64 = 8 * 1024 * 1024;
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// Katı modda fetch için üst süre; kilit tutan çağrı bundan uzun asılı kalamaz.
 const FETCH_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
@@ -486,9 +532,25 @@ pub struct Strict<'a> {
     pub branch: Option<&'a str>,
 }
 
-/// Katı çalışma alanı: her çağrıda sıfırlanıp uzaktan taze doldurulur. Yerel branch'ler,
+/// Katı çalışma alanı kökü; her çağrı kendi alt klasörünü kullanır ve bitince siler. Yerel branch'ler,
 /// eski remote-tracking ref'leri ve yayınlanmamış tag'ler burada yer almaz.
-const NS: &str = "refs/pist-strict";
+const NS_ROOT: &str = "refs/pist-strict";
+
+/// Çağrı bitince (hata dahil) geçici ref'leri siler.
+struct NsGuard {
+    repo: PathBuf,
+    root: &'static str,
+}
+
+impl Drop for NsGuard {
+    fn drop(&mut self) {
+        if let Ok(list) = git!(&self.repo, "for-each-ref", "--format=%(refname)", self.root) {
+            for old in list.lines() {
+                let _ = git!(&self.repo, "update-ref", "-d", old);
+            }
+        }
+    }
+}
 
 fn is_full_ref(value: &str) -> bool {
     is_ref(value)
@@ -545,19 +607,31 @@ pub fn prepare_strict(
             "{id}: origin URL'si beklenenle uyuşmuyor (bulunan '{found}', beklenen '{expected}')"
         )));
     }
-    // Katı çalışma alanını sıfırla ve uzaktan taze doldur.
-    for old in git!(&repo, "for-each-ref", "--format=%(refname)", NS)?.lines() {
+    // Önceki (çökmüş) çağrıların artıklarını temizle; kilit altında olduğumuz için güvenli.
+    for old in git!(&repo, "for-each-ref", "--format=%(refname)", NS_ROOT)?.lines() {
         git!(&repo, "update-ref", "-d", old)?;
     }
+    let ns = format!(
+        "{NS_ROOT}/{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    );
+    let _ns_guard = NsGuard {
+        repo: repo.clone(),
+        root: NS_ROOT,
+    };
+    // Aynı URL değeri hem doğrulandı hem fetch edilir (ayrı "origin" okuması yok).
     run_timeout(
         &repo,
         &[
             OsStr::new("fetch"),
             OsStr::new("--quiet"),
             OsStr::new("--no-tags"),
-            OsStr::new("origin"),
-            OsStr::new(&format!("+refs/heads/*:{NS}/heads/*")),
-            OsStr::new(&format!("+refs/tags/*:{NS}/tags/*")),
+            OsStr::new(url.trim()),
+            OsStr::new(&format!("+refs/heads/*:{ns}/heads/*")),
+            OsStr::new(&format!("+refs/tags/*:{ns}/tags/*")),
         ],
         Some(FETCH_LIMIT),
     )
@@ -580,7 +654,7 @@ pub fn prepare_strict(
             &commit,
             "--count=1",
             "--format=%(refname)",
-            NS
+            &ns
         )?;
         if seen.trim().is_empty() {
             return Err(err(format!(
@@ -589,7 +663,7 @@ pub fn prepare_strict(
         }
         commit
     } else {
-        let mapped = from.replacen("refs/", &format!("{NS}/"), 1);
+        let mapped = from.replacen("refs/", &format!("{ns}/"), 1);
         let spec = format!("{mapped}^{{commit}}");
         git!(&repo, "rev-parse", "--verify", "--quiet", &spec)
             .map_err(|_| err(format!("{id}: uzakta '{from}' yok")))?
@@ -597,11 +671,19 @@ pub fn prepare_strict(
             .to_string()
     };
 
+    let common = common_dir(&repo)?;
+    if common.join("info/grafts").exists() {
+        return Err(err(format!("{id}: info/grafts var; katı mod reddeder")));
+    }
+    if git!(&repo, "cat-file", "-t", &commit)?.trim() != "commit" {
+        return Err(err(format!(
+            "{id}: {commit} gerçek bir commit nesnesi değil"
+        )));
+    }
+
     let dir = config.worktree(profile, id);
+    confine(config, &repo, &dir, &common)?;
     if std::fs::symlink_metadata(&dir).is_ok() {
-        if std::fs::symlink_metadata(&dir)?.file_type().is_symlink() {
-            return Err(err(format!("{id}: {} symlink; izlenmez", dir.display())));
-        }
         let Some(current_name) = registered(&repo, &dir)? else {
             return Err(err(format!(
                 "{id}: {} bu reponun kayıtlı worktree'si değil (veya detached)",
@@ -633,7 +715,7 @@ pub fn prepare_strict(
             dirty,
         });
     }
-    for existing in [format!("refs/heads/{name}"), format!("{NS}/heads/{name}")] {
+    for existing in [format!("refs/heads/{name}"), format!("{ns}/heads/{name}")] {
         if git!(&repo, "rev-parse", "--verify", "--quiet", &existing).is_ok() {
             return Err(err(format!(
                 "{id}: '{name}' branch'i zaten var ({existing}); katı mod yalnız yeni branch açar"
@@ -654,6 +736,7 @@ pub fn prepare_strict(
         &dir,
         &commit
     )?;
+    confine(config, &repo, &dir, &common)?;
     let opened = head(&dir);
     if opened.as_deref() != Some(commit.as_str())
         || current_branch(&dir).as_deref() != Some(name.as_str())
@@ -951,7 +1034,30 @@ mod tests {
             ],
         );
         let unreg = go("PROJ-4", &spec("refs/heads/develop")).unwrap_err();
-        assert!(unreg.to_string().contains("kayıtlı"), "{unreg}");
+        let text = unreg.to_string();
+        assert!(
+            text.contains("kayıtlı") || text.contains("bağlı değil"),
+            "{text}"
+        );
+        // .worktrees altında symlink: çalışma alanı dışına yönlendirme reddedilir.
+        #[cfg(unix)]
+        {
+            let outside = root.join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            let link = config.worktree("PROJ-6", "shop");
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            let linked = go("PROJ-6", &spec("refs/heads/develop")).unwrap_err();
+            assert!(linked.to_string().contains("symlink"), "{linked}");
+            assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+        }
+        // Grafts: sahte geçmiş reddedilir.
+        std::fs::write(clone.join(".git/info/grafts"), "").unwrap();
+        let grafted = go("PROJ-7", &spec("refs/heads/develop")).unwrap_err();
+        assert!(grafted.to_string().contains("grafts"), "{grafted}");
+        std::fs::remove_file(clone.join(".git/info/grafts")).unwrap();
+        // Strict modda geçici ref'ler kalmaz.
+        assert!(git(&clone, &["for-each-ref", NS_ROOT]).is_empty());
 
         // Fetch başarısızsa strict hata verir (URL aynı kalsın diye uzak klasör taşınır).
         let moved = root.join("origin-moved");
