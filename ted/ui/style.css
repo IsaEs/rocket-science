@@ -960,6 +960,7 @@ html[data-theme="obsidian"] { --tok-kw: #c4a7ff; --tok-str: #9ed8a2; --tok-num: 
 /* Resizable sidebar, badge, focus mode */
 #workspace { grid-template-columns: var(--sb-w, 188px) minmax(0, 1fr); transition: none; }
 body.shell-ready #workspace { transition: grid-template-columns 140ms ease; }
+body.sb-resizing #workspace { transition: none; }
 body.sb-collapsed #workspace { grid-template-columns: 46px minmax(0, 1fr); }
 #sidebar { position: relative; }
 #sidebar-resize { position: absolute; z-index: 3; top: 0; bottom: 0; right: 0; width: 6px; cursor: col-resize; touch-action: none; }
