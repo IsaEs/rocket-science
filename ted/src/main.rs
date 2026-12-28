@@ -2493,7 +2493,7 @@ async fn run(command: Command) -> Result<()> {
                 }
                 HandoffCommand::ResumeInfo { config, issue, id } => {
                     let (_, state_dir) = load_config(&config)?;
-                    let spec = ted::workspace::resume_spec(&state_dir, &issue, &id)?;
+                    let spec = ted::workspace::resume_info(&state_dir, &issue, &id)?;
                     println!("{}", serde_json::to_string_pretty(&spec)?);
                 }
             }

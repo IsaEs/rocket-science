@@ -680,7 +680,7 @@ async function showDetail(panel: HTMLElement, task: MainTask, back?: MainTask): 
 }
 
 type WorkPackage = { id: string; title: string; repo: string; branch: string; status: string; pr_url: string; note: string };
-type CopilotHandoff = {source_provider:string;source_record_id:string;source_external_id:string;context:string;launched:boolean};
+type CopilotHandoff = {source_provider:string;source_record_id:string;source_external_id:string;context:string;launched:boolean;launch_state?:"pending"|"starting"|"live"|"interrupted"|"ended"};
 type AnalysisSession = {stage:"analysis"|"development";launched:boolean;source_record_id?:string};
 type AgentSession = { id: string; agent: string; external_id: string; url: string; package: string; started_at: string; ended_at: string | null; note: string; cwd?:string; repo?:string; branch?:string; checkpoint?:string; next_action?:string; last_seen_at?:string; run_id?:string; handoff?:CopilotHandoff; analysis_session?:AnalysisSession; cli_prepared?:boolean };
 type ResumeInfo = {session_id:string;cwd:string|null;program:string;args:string[];can_launch:boolean;new_session?:boolean;initial_prompt?:string};
@@ -796,20 +796,17 @@ function copilotHandoffForm(key:string,s:AgentSession,reload:()=>void):HTMLEleme
  });
  panel.append(h("summary",{textContent:"Claude’a aktar"}),load,body,msg);return panel;
 }
-function savedHandoff(key:string,s:AgentSession,reload:()=>void):HTMLElement|null {
+function savedHandoff(s:AgentSession):HTMLElement|null {
  const data=s.handoff;if(!data)return null;
  const summary=h("textarea",{rows:6,readOnly:true,ariaLabel:"Onaylanan aktarım metni"});summary.value=data.context;
  const copy=h("button",{type:"button",textContent:"Aktarım metnini kopyala"});const status=h("p",{class:"small",role:"status"});
  copy.addEventListener("click",async()=>{try{if(!navigator.clipboard)throw new Error("Pano kullanılamıyor");await navigator.clipboard.writeText(data.context);status.textContent="Kopyalandı. Claude terminaline kendin yapıştırıp gönder.";}catch{summary.focus();summary.select();status.textContent="Metin seçildi. Ctrl+C ile kopyala.";}});
- const retry=h("button",{type:"button",textContent:"İlk açılışı yeniden hazırla"});
- retry.addEventListener("click",async()=>{
-   if(!confirm("Yalnızca Claude ilk açılışta başarısız olduysa, konuşma hiç oluşmadıysa ve önceki terminal kapalıysa kullan. Aynı yeni Claude UUID ile tekrar başlangıç hazırlansın mı?"))return;
-   retry.disabled=true;try{await workspaceRequest({action:"handoff_retry",key,id:s.id,external_id:s.external_id,confirmed:true});reload();}catch(e){showError(status,e);retry.disabled=false;}
- });
+ const state=data.launch_state??(data.launched?"live":"pending");
  return h("details",{class:"session-handoff",open:!data.launched},h("summary",{textContent:"Copilot · "+data.source_record_id+" üzerinden aktarım"}),
     h("p",{class:"muted small session-path",textContent:"Kaynak Copilot ID: "+data.source_external_id}),
     h("p",{class:"muted small",textContent:"Aşağıdaki onaylanmış yerel metni kopyala, Claude terminaline kendin yapıştır. Otomatik gönderim yapılmaz."}),
-    summary,h("div",{class:"bar"},copy,data.launched?retry:null),status);
+    summary,h("div",{class:"bar"},copy),
+    h("p",{class:"muted small",textContent:state==="pending"?"Yalnız TED yerel terminalinde ilk açılış desteklenir.":"Aktarım devamı/harici bağlama bu aşamada kapalı; sahiplik kanıtı korunur."}),status);
 }
 function sessionCard(key:string,s:AgentSession,reload:()=>void,analysisReady=true):HTMLElement{
  const shell = h("div",{class:"session-card"});
@@ -820,7 +817,8 @@ function sessionCard(key:string,s:AgentSession,reload:()=>void,analysisReady=tru
  const status = s.ended_at ? pill("Kayıt kapalı") : pill("Açık kayıt · canlı durum bilinmiyor","indeterminate");
  const msg=h("div",{class:"small",role:"status"});
  const blocked=s.analysis_session?.stage==="development"&&!analysisReady;
- const resume=h("button",{type:"button",class:"primary",textContent:s.analysis_session?.stage==="analysis"?"Analiz terminalini aç":s.analysis_session?.stage==="development"?"Development terminalini aç":s.handoff?"Claude’da aç":s.cli_prepared===false?"Yeni "+provider+" oturumu":"Devam et",disabled:!launchable||blocked});
+ const handoffPending=!s.handoff || (s.handoff.launch_state??(s.handoff.launched?"live":"pending"))==="pending";
+ const resume=h("button",{type:"button",class:"primary",textContent:s.analysis_session?.stage==="analysis"?"Analiz terminalini aç":s.analysis_session?.stage==="development"?"Development terminalini aç":s.handoff?"Claude’da aç":s.cli_prepared===false?"Yeni "+provider+" oturumu":"Devam et",disabled:!launchable||blocked||!handoffPending});
  const copy=h("button",{type:"button",textContent:"Oturum ID kopyala",disabled:!s.external_id});
  copy.addEventListener("click",()=>{if(!navigator.clipboard){msg.textContent=s.external_id;return;}void navigator.clipboard.writeText(s.external_id).then(()=>{msg.textContent="ID kopyalandı";},()=>{msg.textContent=s.external_id;});});
  resume.addEventListener("click",async()=>{
@@ -845,7 +843,7 @@ function sessionCard(key:string,s:AgentSession,reload:()=>void,analysisReady=tru
    s.cwd?h("p",{class:"muted small session-path",textContent:s.cwd}):h("p",{class:"muted small",textContent:"Orijinal dizin kayıtlı değil (eski kayıt)."}),
    s.checkpoint?h("p",{textContent:s.checkpoint}):null,s.next_action?h("p",{class:"session-next",textContent:"Sıradaki: "+s.next_action}):null,
    s.note?h("details",{},h("summary",{textContent:"Eski oturum notu"}),h("p",{textContent:s.note})):null,
-   savedHandoff(key,s,reload),copilot?copilotHandoffForm(key,s,reload):null,
+   savedHandoff(s),copilot?copilotHandoffForm(key,s,reload):null,
    s.analysis_session?.source_record_id?h("p",{class:"muted small",textContent:"Bağlı analiz oturumu: "+s.analysis_session.source_record_id}):null,
    s.analysis_session?analysisRetry(key,s,reload):s.cli_prepared===true?cliRetry(key,s,reload):null,
    blocked?h("p",{class:"muted small",textContent:"Güncel analizi onaylayana kadar development yeniden açılamaz."}):null,

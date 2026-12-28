@@ -8,7 +8,7 @@
 //! as `recorded`, not `live`. Nothing here starts, stops or inspects another
 //! program's memory, cwd, command line or output.
 use crate::workspace;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::{
     ambient_authority,
@@ -54,6 +54,9 @@ pub struct Evidence {
     pub process_token: u64,
     pub registered_at: String,
     pub ended_at: Option<String>,
+    /// Only a TED native handoff launch claim may supply this generation token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_claim: Option<String>,
 }
 
 /// Identity of the record being launched; the pid is probed by `register`.
@@ -246,7 +249,13 @@ fn validate(mut e: Evidence, native_id: &str) -> Option<Evidence> {
         && e.issue
             .as_deref()
             .is_none_or(|k| k.len() <= 100 && crate::radar_bridge::valid_issue_key(k))
-        && safe_text(&e.cwd, 4096);
+        && safe_text(&e.cwd, 4096)
+        && e.handoff_claim.as_deref().is_none_or(|t| {
+            workspace::valid_claude_id(t)
+                && e.kind == "workspace_session"
+                && e.provider == "claude"
+                && e.issue.is_some()
+        });
     if !ok {
         return None;
     }
@@ -371,6 +380,30 @@ impl Registration {
 /// Record evidence for a process TED itself just spawned. Fails closed when
 /// the OS cannot confirm that the pid is a running process.
 pub fn register(state_dir: &Path, spec: &Spec, pid: u32) -> Result<Registration> {
+    register_bound(state_dir, spec, pid, None)
+}
+
+/// Bind the freshly spawned native child to one durable handoff claim. No
+/// CLI/MCP/HTTP route accepts a process id or this registration authorizer.
+pub fn register_handoff(
+    state_dir: &Path,
+    spec: &Spec,
+    pid: u32,
+    claim_token: &str,
+) -> Result<Registration> {
+    ensure!(
+        workspace::valid_claude_id(claim_token),
+        "Invalid handoff claim token"
+    );
+    register_bound(state_dir, spec, pid, Some(claim_token.to_owned()))
+}
+
+fn register_bound(
+    state_dir: &Path,
+    spec: &Spec,
+    pid: u32,
+    handoff_claim: Option<String>,
+) -> Result<Registration> {
     file_name(&spec.native_session_id)?;
     let Probe::Present(process_token) = probe(pid) else {
         bail!("process {pid} could not be verified as running");
@@ -387,13 +420,118 @@ pub fn register(state_dir: &Path, spec: &Spec, pid: u32) -> Result<Registration>
         process_token,
         registered_at: now(),
         ended_at: None,
+        handoff_claim,
     };
     let evidence =
         validate(evidence, &spec.native_session_id).context("evidence fields are not valid")?;
     let dir = pinned(state_dir, true)?;
     let _guard = lock(&dir)?;
+    if evidence.handoff_claim.is_some() {
+        ensure!(
+            matches!(
+                load(Some(&dir), &evidence.native_session_id),
+                Loaded::Missing
+            ),
+            "Handoff UUID already has process evidence"
+        );
+    }
+    if evidence.handoff_claim.is_none() {
+        ensure!(
+            !matches!(load(Some(&dir), &evidence.native_session_id), Loaded::Found(old) if old.handoff_claim.is_some()),
+            "Ordinary launch cannot replace handoff process evidence"
+        );
+    }
     write_locked(&dir, &evidence)?;
     Ok(Registration { evidence })
+}
+
+/// Durable proof of which exact native launch completed a handoff. No
+/// identity from an older process or another claim can release this record.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HandoffProcess {
+    claim_token: String,
+    pid: u32,
+    process_token: u64,
+    registered_at: String,
+}
+
+fn matches_handoff(e: &Evidence, claim: &Claim, process: &HandoffProcess) -> bool {
+    claim
+        .native_session_id
+        .as_deref()
+        .is_some_and(|id| e.native_session_id.eq_ignore_ascii_case(id))
+        && claim.kind == e.kind
+        && claim.record_id == e.record_id
+        && claim.issue == e.issue
+        && claim.provider.as_deref() == Some(e.provider.as_str())
+        && claim.cwd.as_deref() == Some(e.cwd.as_str())
+        && e.handoff_claim.as_deref() == Some(process.claim_token.as_str())
+        && e.pid == process.pid
+        && e.process_token == process.process_token
+        && e.registered_at == process.registered_at
+}
+
+/// Validate live evidence from the exact freshly spawned child and claim,
+/// including on-disk registration identity, before persisting completion.
+pub(crate) fn verify_handoff_registration(
+    state_dir: &Path,
+    claim: &Claim,
+    token: &str,
+    registration: &Registration,
+) -> Result<HandoffProcess> {
+    let e = &registration.evidence;
+    let process = HandoffProcess {
+        claim_token: token.to_owned(),
+        pid: e.pid,
+        process_token: e.process_token,
+        registered_at: e.registered_at.clone(),
+    };
+    ensure!(
+        matches_handoff(e, claim, &process) && e.ended_at.is_none(),
+        "Handoff process evidence is not this claim"
+    );
+    let dir = pinned(state_dir, false)?;
+    let _guard = lock(&dir)?;
+    ensure!(
+        matches!(load(Some(&dir), &e.native_session_id), Loaded::Found(current) if current.as_ref() == e)
+            && probe(e.pid) == Probe::Present(e.process_token),
+        "Handoff process evidence changed or exited before completion"
+    );
+    // Index is read only and verifies uniqueness; the registration lock pins the
+    // current file during this check (excludes concurrent register/mark_ended).
+    let live = assess(state_dir, std::slice::from_ref(claim)).remove(0);
+    ensure!(
+        live.state == LiveState::Live
+            && live.sole_claim
+            && !live.cwd_contested
+            && worktree_contention(state_dir, &e.cwd, Some(&e.native_session_id)).is_none(),
+        "Handoff process evidence is contested"
+    );
+    Ok(process)
+}
+
+/// Only the exact completed generation may release the checkout or rollback.
+pub(crate) fn handoff_exit_verified(
+    state_dir: &Path,
+    claim: &Claim,
+    process: &HandoffProcess,
+) -> bool {
+    let Some(id) = claim.native_session_id.as_deref() else {
+        return false;
+    };
+    let Ok(dir) = pinned(state_dir, false) else {
+        return false;
+    };
+    let Ok(_guard) = lock(&dir) else {
+        return false;
+    };
+    if !matches!(load(Some(&dir), id), Loaded::Found(e) if matches_handoff(&e, claim, process)) {
+        return false;
+    }
+    assess(state_dir, std::slice::from_ref(claim))
+        .remove(0)
+        .exit_verified
 }
 
 /// Mark a registration ended. Call only after the OS confirmed the process
@@ -830,6 +968,7 @@ pub fn worktree_contention(
                 let theirs = crate::handoff_snapshot::canonical_toplevel(&other);
                 let same = match (&my_top, &theirs) {
                     (Some(a), Some(b)) => a == b,
+                    (Some(root), None) => other.starts_with(root),
                     _ => other.starts_with(&mine) || (my_top.is_none() && mine.starts_with(&other)),
                 };
                 if same {

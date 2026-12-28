@@ -17,7 +17,7 @@ use crate::{
     issues,
     radar_bridge::{RadarBridge, valid_issue_key},
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -123,6 +123,10 @@ pub struct CopilotHandoff {
     /// Unix seconds when the current `starting` claim was taken (0 = unknown/older record).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub claimed_at: u64,
+    /// Exact process registered by the successful native first-launch claim.
+    /// Older live records without this are deliberately not releasable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_process: Option<crate::agent_live::HandoffProcess>,
     /// Exact snapshot (`handoff_snapshot`) the human approved; empty on older records.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub approved_snapshot: String,
@@ -389,21 +393,35 @@ impl Store {
         Ok(self.root.join(key))
     }
 
-    /// Keys that have work records.
+    /// Keys that have work records. A candidate issue path or work record
+    /// whose type/existence cannot be verified must not disappear from a
+    /// handoff ownership inventory.
     pub fn keys(&self) -> Result<Vec<String>> {
         let mut keys = Vec::new();
         match std::fs::read_dir(&self.root) {
             Ok(entries) => {
                 for e in entries {
-                    // An unreadable entry is an error, never silently skipped: callers that
-                    // build claim inventories must not see a partial list as complete.
                     let e = e?;
                     let key = e.file_name().to_string_lossy().into_owned();
-                    if valid_issue_key(&key)
-                        && e.file_type()?.is_dir()
-                        && e.path().join("work.json").is_file()
-                    {
-                        keys.push(key);
+                    if !valid_issue_key(&key) {
+                        continue;
+                    }
+                    ensure!(e.file_type()?.is_dir(), "Invalid work directory for {key}");
+                    let path = e.path().join("work.json");
+                    match std::fs::symlink_metadata(&path) {
+                        Ok(meta) => {
+                            ensure!(
+                                meta.is_file() && !meta.file_type().is_symlink(),
+                                "Invalid work record {}",
+                                path.display()
+                            );
+                            keys.push(key);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return Err(e)
+                                .with_context(|| format!("Cannot inspect {}", path.display()));
+                        }
                     }
                 }
             }
@@ -871,9 +889,12 @@ impl Store {
         if !crate::workspace::valid_claude_id(external_id) {
             bail!("Claude Code oturum UUID'si gerekli");
         }
+        let canonical_uuid = external_id.to_ascii_lowercase();
+        let external_id = canonical_uuid.as_str();
         if !cwd.is_absolute() || !cwd.is_dir() {
             bail!("Oturumun mevcut yerel çalışma dizini gerekli");
         }
+        let _uuid_lock = self.claude_uuid_lock(external_id)?;
         let _lock = self.lock(key)?;
         let mut w = self.load(key)?;
         if let Some(p) = package
@@ -882,38 +903,22 @@ impl Store {
         {
             bail!("Bilinmeyen iş paketi");
         }
-        // Attaching a handoff target's UUID is a launch too: a claim in progress (`starting`)
-        // refuses it; a `pending` target passes the same gate and goes straight to `live`.
-        if let Some((pending, state)) = w
-            .sessions
+        // Re-attaching a handoff would claim a checkout without a
+        // generation-bound native process proof. Defer it, even for an
+        // ended target. Case aliases must never create an ordinary row.
+        self.validate_claude_uuid_owner(key, &w, external_id, None, true)?;
+        if w.sessions
             .iter()
-            .find(|s| s.external_id == external_id && s.handoff.is_some())
-            .map(|s| (s.id.clone(), s.handoff.as_ref().map(|h| h.state())))
+            .any(|s| s.external_id.eq_ignore_ascii_case(external_id) && s.handoff.is_some())
         {
-            match state {
-                Some(LaunchState::Starting) => bail!(
-                    "Bu aktarım hedefi şu anda başlatılıyor; tamamlanmasını bekleyin veya başlatma kaydını temizleyin"
-                ),
-                Some(LaunchState::Pending) => self.preflight_loaded(&w, key, &pending)?,
-                _ => {}
-            }
-        }
-        // The same Claude UUID attached from another issue must not slip past a handoff target
-        // that owns it: scan every other issue (fail closed on unreadable records).
-        for ow in self.other_records(key)? {
-            if ow
-                .sessions
-                .iter()
-                .any(|s| s.external_id.eq_ignore_ascii_case(external_id) && s.handoff.is_some())
-            {
-                bail!(
-                    "Bu UUID {} işindeki bir aktarım hedefine ait; oradan bağlayın",
-                    ow.key
-                );
-            }
+            bail!("Handoff UUID cannot be attached; native first launch only");
         }
         let id;
-        if let Some(s) = w.sessions.iter_mut().find(|s| s.external_id == external_id) {
+        if let Some(s) = w
+            .sessions
+            .iter_mut()
+            .find(|s| s.external_id.eq_ignore_ascii_case(external_id))
+        {
             if !s.agent.to_ascii_lowercase().contains("claude") {
                 bail!("Bu ID farklı bir ajan kaydına ait");
             }
@@ -928,6 +933,7 @@ impl Store {
                 bail!("Oturum başka dizine bağlı; mevcut kayıt korunuyor");
             }
             id = s.id.clone();
+            s.external_id = external_id.to_owned();
             s.cwd = Some(cwd.into());
             if let Some(p) = package {
                 s.package = p.into();
@@ -943,13 +949,6 @@ impl Store {
             s.ended_at = None;
             // Linking the actual Claude UUID explicitly also fixes bookkeeping
             // if the conversation was originally started outside TED.
-            // Attach means a process exists for this UUID: pending/ended become live so the
-            // checkout counts as held (an `ended` pending target cannot stay "free").
-            if let Some(h) = &mut s.handoff
-                && matches!(h.state(), LaunchState::Pending | LaunchState::Ended)
-            {
-                h.set_state(LaunchState::Live, String::new());
-            }
             if let Some(h) = &mut s.analysis_session {
                 h.launched = true;
             }
@@ -1196,7 +1195,7 @@ impl Store {
         }
         // Per-worktree claim lock (outer), then the per-issue lock: two issues, two requests
         // or two processes can never claim one Git checkout at the same time.
-        let _worktree_lock = self.worktree_claim_lock(key, source_id)?;
+        let (_worktree_lock, locked_top) = self.worktree_claim_lock(key, source_id)?;
         let _lock = self.lock(key)?;
         let mut w = self.load(key)?;
         let source = w
@@ -1275,7 +1274,11 @@ impl Store {
         let Some(top) = crate::handoff_snapshot::canonical_toplevel(cwd) else {
             bail!("Kaynak Git deposu doğrulanamadı; aktarım yazılmadı");
         };
-        if let Some((other_key, other_id)) = self.pending_handoff_on(&top, &w)? {
+        ensure!(
+            top == locked_top,
+            "Source checkout changed while taking claim"
+        );
+        if let Some((other_key, other_id)) = self.pending_handoff_on(&top, &w, None)? {
             bail!(
                 "Aynı depoda bekleyen başka bir aktarım var ({other_key}/{other_id}); onu başlatın, bitirin veya geri alın"
             );
@@ -1291,6 +1294,7 @@ impl Store {
                 break id;
             }
         };
+        self.validate_claude_uuid_owner(key, &w, &external_id, None, false)?;
         w.sessions.push(AgentSession {
             id: id.clone(),
             agent: "Claude".into(),
@@ -1317,6 +1321,7 @@ impl Store {
                 claim_token: String::new(),
                 claim_from: None,
                 claimed_at: 0,
+                completed_process: None,
                 approved_snapshot: approval.into(),
                 approved_head: current.worktree_head.clone().unwrap_or_default(),
                 approved_dirty: current.dirty_fingerprint.clone().unwrap_or_default(),
@@ -1387,6 +1392,13 @@ impl Store {
         if !confirmed {
             bail!("Geri dönüş için açık onay gerekli");
         }
+        let before = self.load(key)?;
+        let first = before
+            .sessions
+            .iter()
+            .find(|s| s.handoff.is_some())
+            .context("No handoff target for rollback")?;
+        let (_checkout_lock, locked_top) = self.worktree_claim_lock(key, &first.id)?;
         let _lock = self.lock(key)?;
         let dir = self.dir(key)?;
         let current = self.load(key)?;
@@ -1395,30 +1407,54 @@ impl Store {
                 "Owner generation değişti veya aktarım yok; önce geri dönüş planını yeniden okuyun"
             );
         }
+        // Bounded rollback only: the full multi-checkout transaction/lease
+        // is deferred. Never restore the previous writer while a different
+        // issue has reserved the checkout after this target's exact exit.
+        let targets: Vec<_> = current
+            .sessions
+            .iter()
+            .filter(|s| s.handoff.is_some())
+            .collect();
+        ensure!(
+            !targets.is_empty()
+                && targets.iter().all(|s| s
+                    .cwd
+                    .as_deref()
+                    .and_then(crate::handoff_snapshot::canonical_toplevel)
+                    .as_ref()
+                    == Some(&locked_top)),
+            "Rollback across changed or multiple checkouts is deferred"
+        );
+        let no_current = Work {
+            key: key.into(),
+            ..Work::default()
+        };
+        if let Some((other_key, other_id)) =
+            self.pending_handoff_on(&locked_top, &no_current, None)?
+        {
+            bail!("Rollback would restore a writer in checkout held by {other_key}/{other_id}");
+        }
         // Compare-and-swap on the exact record that was inspected: a generation number alone
         // can repeat (rollback, then a new handoff) and must not authorize a different state.
         let current_bytes = std::fs::read(dir.join("work.json"))?;
         // A handoff target that may still be running (or whose state cannot be verified) keeps
         // writing into the worktree: restoring would orphan a live writer, so it is refused.
         for s in current.sessions.iter().filter(|s| s.handoff.is_some()) {
+            let h = s.handoff.as_ref().unwrap();
+            ensure!(
+                h.state() != LaunchState::Starting,
+                "Handoff {} is starting; rollback denied regardless of old process evidence",
+                s.id
+            );
             let live = crate::agent_inventory::session_liveness(&self.state_dir(), key, s);
-            // `Recorded` only means "no live evidence". A target that was started needs positive
-            // proof it is gone (the OS reports its exact pid absent) or an explicit end by the
-            // person (`end_session`); a target that was never started has nothing to stop.
-            // Pending/ended-before-start targets never had a process; any other state needs the
-            // OS-verified exit (or the person's explicit `clear-start` first).
-            let started = s.handoff.as_ref().is_some_and(|h| {
-                matches!(
-                    h.state(),
-                    LaunchState::Starting | LaunchState::Live | LaunchState::Interrupted
-                )
-            });
-            let gone = live.exit_verified;
-            if !matches!(live.state, crate::agent_live::LiveState::Recorded) || (started && !gone) {
+            let started = matches!(h.state(), LaunchState::Live | LaunchState::Interrupted);
+            if !matches!(live.state, crate::agent_live::LiveState::Recorded)
+                || (started && !self.completed_exit_verified(key, s))
+                || (!started && live.evidence.is_some())
+            {
                 bail!(
-                    "Hedef oturum {} canlı veya kapandığı doğrulanamıyor ({}); önce onu sonlandırın",
-                    s.id,
-                    live.reason
+                    "Hedef oturum {} canlı veya tam başlatma generation çıkışı doğrulanamadı",
+                    s.id
                 );
             }
         }
@@ -1467,7 +1503,7 @@ impl Store {
         &self,
         key: &str,
         source_id: &str,
-    ) -> Result<Option<crate::file_lock::FileLock>> {
+    ) -> Result<(crate::file_lock::FileLock, PathBuf)> {
         use sha2::{Digest, Sha256};
         let Some(cwd) = self
             .load(key)
@@ -1484,69 +1520,161 @@ impl Store {
         let name: String = digest.iter().take(12).map(|b| format!("{b:02x}")).collect();
         let dir = self.state_dir().join("handoff-locks");
         std::fs::create_dir_all(&dir)?;
-        Ok(Some(crate::file_lock::FileLock::acquire(
-            &dir.join(format!("{name}.lock")),
-        )?))
+        Ok((
+            crate::file_lock::FileLock::acquire(&dir.join(format!("{name}.lock")))?,
+            top,
+        ))
     }
 
-    /// Every other issue record. A record that cannot be parsed is skipped unless its raw text
-    /// holds a `"handoff"` key or a session UUID field (`"external_id"`): then it could concern
-    /// any UUID or checkout and the scan refuses, naming the file. A record that cannot be read
-    /// at all, or an unreadable listing, stops the scan with how to fix it. (No path matching:
-    /// Windows canonical paths and their JSON escaping do not compare as text.)
+    /// Unknown/corrupt records cannot be assumed unrelated to a checkout or
+    /// UUID. Textual needles are not proof of absence (JSON escapes, aliases).
     fn other_records(&self, current: &str) -> Result<Vec<Work>> {
-        let keys = self.keys().context(
-            "İş kayıtları dizini okunamadı; dizin izinlerini kontrol edin (ted state_dir/work)",
-        )?;
-        if keys.len() > 1000 {
-            bail!("İş kaydı sayısı tarama sınırını aştı; eski işleri arşivleyin");
-        }
+        let keys = self
+            .keys()
+            .context("İş kayıtları dizini okunamadı; izinleri kontrol edin")?;
+        ensure!(keys.len() <= 1000, "İş kaydı sayısı tarama sınırını aştı");
         let mut out = Vec::new();
+        let mut total_bytes = 0usize;
         for k in keys.into_iter().filter(|k| k != current) {
             let path = self.dir(&k)?.join("work.json");
-            let text = std::fs::read_to_string(&path).with_context(|| {
+            const MAX_RECORD_BYTES: u64 = 4 * 1024 * 1024;
+            use std::io::Read;
+            let file = std::fs::File::open(&path)
+                .with_context(|| format!("{} okunamıyor", path.display()))?;
+            let mut text = String::new();
+            file.take(MAX_RECORD_BYTES + 1).read_to_string(&mut text)?;
+            ensure!(
+                text.len() as u64 <= MAX_RECORD_BYTES,
+                "Work ownership record exceeds budget: {}",
+                path.display()
+            );
+            total_bytes = total_bytes.saturating_add(text.len());
+            ensure!(
+                total_bytes <= 32 * 1024 * 1024,
+                "Work ownership scan exceeds total byte budget"
+            );
+            let w: Work = serde_json::from_str(&text).with_context(|| {
                 format!(
-                    "{} okunamıyor; dosya izinlerini düzeltin veya kaydı yedekten geri alın",
+                    "{} bozuk; kayıt onarılmadan sahiplik doğrulanamaz",
                     path.display()
                 )
             })?;
-            match serde_json::from_str::<Work>(&text) {
-                Ok(w) => out.push(w),
-                Err(_) => {
-                    if text.contains("\"handoff\"") || text.contains("\"external_id\"") {
-                        bail!(
-                            "{} bozuk ve oturum/aktarım kaydı içeriyor; dosyayı onarın veya yedekten geri alın",
-                            path.display()
-                        );
-                    }
-                }
-            }
+            ensure!(w.key == k, "Work record key mismatch {}", path.display());
+            out.push(w);
         }
         Ok(out)
     }
 
+    fn claude_uuid_lock(&self, uuid: &str) -> Result<crate::file_lock::FileLock> {
+        ensure!(
+            crate::workspace::valid_claude_id(uuid),
+            "Invalid Claude UUID"
+        );
+        crate::file_lock::FileLock::acquire(
+            &self
+                .state_dir()
+                .join("handoff-uuid-locks")
+                .join(format!("{}.lock", uuid.to_ascii_lowercase())),
+        )
+    }
+
+    /// Provider UUIDs are case-insensitive. Refuse ambiguous stored aliases
+    /// and cross-issue duplicates before creating/launching a Claude record.
+    fn validate_claude_uuid_owner(
+        &self,
+        key: &str,
+        current: &Work,
+        uuid: &str,
+        holder: Option<&str>,
+        attach: bool,
+    ) -> Result<()> {
+        let matches: Vec<_> = current
+            .sessions
+            .iter()
+            .filter(|s| s.external_id.eq_ignore_ascii_case(uuid))
+            .collect();
+        ensure!(
+            matches.len() <= 1
+                && (holder.is_none()
+                    || matches
+                        .first()
+                        .is_some_and(|s| Some(s.id.as_str()) == holder)),
+            "Ambiguous Claude UUID in local work record"
+        );
+        if attach {
+            ensure!(
+                !matches.iter().any(|s| s.handoff.is_some()),
+                "Handoff UUID cannot be attached; native first launch only"
+            );
+        }
+        for other in self.other_records(key)? {
+            ensure!(
+                !other
+                    .sessions
+                    .iter()
+                    .any(|s| s.external_id.eq_ignore_ascii_case(uuid)),
+                "Claude UUID is already recorded by {}",
+                other.key
+            );
+        }
+        Ok(())
+    }
+
+    fn handoff_process_claim(key: &str, session: &AgentSession) -> crate::agent_live::Claim {
+        crate::agent_live::Claim {
+            native_session_id: Some(session.external_id.to_ascii_lowercase()),
+            kind: "workspace_session".into(),
+            record_id: session.id.clone(),
+            issue: Some(key.into()),
+            provider: Some("claude".into()),
+            cwd: session
+                .cwd
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+        }
+    }
+
+    fn completed_exit_verified(&self, key: &str, session: &AgentSession) -> bool {
+        session
+            .handoff
+            .as_ref()
+            .and_then(|h| h.completed_process.as_ref())
+            .is_some_and(|p| {
+                crate::agent_live::handoff_exit_verified(
+                    &self.state_dir(),
+                    &Self::handoff_process_claim(key, session),
+                    p,
+                )
+            })
+    }
+
     /// An approved handoff target on `top` that was never launched and never ended. Bounded scan
     /// over the issue records; `current` is the (locked) record of the issue being written.
-    fn pending_handoff_on(&self, top: &Path, current: &Work) -> Result<Option<(String, String)>> {
+    fn pending_handoff_on(
+        &self,
+        top: &Path,
+        current: &Work,
+        exclude: Option<&str>,
+    ) -> Result<Option<(String, String)>> {
         // A target occupies the checkout while pending, starting or live, until the OS verifies
         // its exit; `ended_at` is a statement by the agent, not proof.
         let pending = |w: &Work| {
             w.sessions
                 .iter()
                 .find(|s| {
-                    s.handoff.as_ref().is_some_and(|h| match h.state() {
-                        LaunchState::Ended => false,
-                        LaunchState::Pending | LaunchState::Starting => true,
-                        LaunchState::Live | LaunchState::Interrupted => {
-                            !crate::agent_inventory::session_liveness(&self.state_dir(), &w.key, s)
-                                .exit_verified
-                        }
-                    }) && s
-                        .cwd
-                        .as_deref()
-                        .and_then(crate::handoff_snapshot::canonical_toplevel)
-                        // A target whose checkout cannot be resolved is assumed to hold it.
-                        .is_none_or(|t| t == top)
+                    !(w.key == current.key && exclude == Some(s.id.as_str()))
+                        && s.handoff.as_ref().is_some_and(|h| match h.state() {
+                            LaunchState::Ended => false,
+                            LaunchState::Pending | LaunchState::Starting => true,
+                            LaunchState::Live | LaunchState::Interrupted => {
+                                !self.completed_exit_verified(&w.key, s)
+                            }
+                        })
+                        && s.cwd
+                            .as_deref()
+                            .and_then(crate::handoff_snapshot::canonical_toplevel)
+                            // A target whose checkout cannot be resolved is assumed to hold it.
+                            .is_none_or(|t| t == top)
                 })
                 .map(|s| (w.key.clone(), s.id.clone()))
         };
@@ -1625,47 +1753,155 @@ impl Store {
     /// explicit attach) finds the claim taken. Returns true when this call took the claim; the
     /// caller releases it with `handoff_launch_state(.., false)` if the process never starts.
     pub fn handoff_claim_launch(&self, key: &str, id: &str) -> Result<LaunchClaim> {
-        let _lock = self.lock(key)?;
-        let mut w = self.load(key)?;
-        let Some(h) = w
+        let before = self.load(key)?;
+        let before_row = before
             .sessions
             .iter()
             .find(|s| s.id == id)
-            .and_then(|s| s.handoff.as_ref())
-        else {
+            .context("Oturum bulunamadı")?;
+        // Maintain the checkout->issue lock order. Ordinary sessions retain
+        // their existing launch path; handoff may only first-start natively.
+        let checkout = if before_row
+            .handoff
+            .as_ref()
+            .is_some_and(|h| h.state() == LaunchState::Pending)
+        {
+            Some(self.worktree_claim_lock(key, id)?)
+        } else {
+            None
+        };
+        let before_uuid = before_row.external_id.to_ascii_lowercase();
+        let _uuid_lock = if crate::workspace::CliProvider::for_session(before_row)
+            == Some(crate::workspace::CliProvider::Claude)
+        {
+            Some(self.claude_uuid_lock(&before_uuid)?)
+        } else {
+            None
+        };
+        let _lock = self.lock(key)?;
+        let mut w = self.load(key)?;
+        let row = w
+            .sessions
+            .iter()
+            .find(|s| s.id == id)
+            .context("Oturum kaydı değişti")?;
+        ensure!(
+            !w.sessions.iter().any(|target| target
+                .handoff
+                .as_ref()
+                .is_some_and(|h| h.source_record_id == row.id)),
+            "Superseded source cannot launch"
+        );
+        if crate::workspace::CliProvider::for_session(row)
+            == Some(crate::workspace::CliProvider::Claude)
+        {
+            ensure!(
+                _uuid_lock.is_some() && row.external_id.eq_ignore_ascii_case(&before_uuid),
+                "Claude UUID changed while reserving"
+            );
+            self.validate_claude_uuid_owner(
+                key,
+                &w,
+                &row.external_id.to_ascii_lowercase(),
+                Some(id),
+                false,
+            )?;
+        }
+        let Some(h) = row.handoff.as_ref() else {
+            ensure!(before_row.handoff.is_none(), "Handoff record changed");
             return Ok(LaunchClaim::NotHandoff);
         };
-        match h.state() {
-            LaunchState::Pending => {}
-            // A resume of a started target: only once the OS verified the earlier process is gone
-            // (`ended_at` is the agent's own statement, not proof). Same fenced claim.
-            // An `interrupted` record (cleared by the person) needs the same evidence.
-            LaunchState::Live | LaunchState::Interrupted
-                if w.sessions.iter().find(|s| s.id == id).is_some_and(|s| {
-                    crate::agent_inventory::session_liveness(&self.state_dir(), key, s)
-                        .exit_verified
-                }) => {}
-            _ => return Ok(LaunchClaim::AlreadyLaunched),
+        if h.state() != LaunchState::Pending {
+            return Ok(LaunchClaim::AlreadyLaunched);
+        }
+        let (_, locked_top) = checkout.as_ref().context("Handoff record changed; retry")?;
+        let top = row
+            .cwd
+            .as_deref()
+            .and_then(crate::handoff_snapshot::canonical_toplevel)
+            .context("Handoff checkout unresolved")?;
+        ensure!(
+            &top == locked_top,
+            "Handoff checkout changed while acquiring lock"
+        );
+        ensure!(
+            h.completed_process.is_none(),
+            "Pending handoff contains earlier completed process evidence"
+        );
+        let live = crate::agent_inventory::session_liveness(&self.state_dir(), key, row);
+        ensure!(
+            live.state == crate::agent_live::LiveState::Recorded
+                && live.reason == "no_process_evidence"
+                && live.evidence.is_none(),
+            "Pending handoff UUID already has process evidence"
+        );
+        if let Some((other_key, other_id)) = self.pending_handoff_on(&top, &w, Some(id))? {
+            bail!("Checkout held by {other_key}/{other_id}");
         }
         self.preflight_loaded(&w, key, id)?;
         let token = crate::agent_run::new_uuid();
-        if let Some(h) = w
+        let h = w
             .sessions
             .iter_mut()
             .find(|s| s.id == id)
             .and_then(|s| s.handoff.as_mut())
-        {
-            h.claim_from = Some(h.state());
-            h.claimed_at = unix_now();
-            h.set_state(LaunchState::Starting, token.clone());
-        }
+            .context("Handoff changed")?;
+        h.claim_from = Some(LaunchState::Pending);
+        h.claimed_at = unix_now();
+        h.set_state(LaunchState::Starting, token.clone());
         self.save(&w)?;
         self.log(
             key,
             "session",
-            &format!("Claude {id} aktarım açılışı talep edildi"),
+            &format!("Claude {id} first native handoff claim held"),
         );
         Ok(LaunchClaim::Claimed(token))
+    }
+
+    /// External launcher is never permitted to take a handoff claim, even
+    /// if the record changed after its read-only resume information.
+    pub fn verify_ordinary_launch(&self, key: &str, id: &str) -> Result<()> {
+        let _lock = self.lock(key)?;
+        let w = self.load(key)?;
+        let row = w
+            .sessions
+            .iter()
+            .find(|s| s.id == id)
+            .context("Session missing")?;
+        ensure!(row.handoff.is_none(), "Handoff is native-first-only");
+        ensure!(
+            !w.sessions
+                .iter()
+                .any(|t| t.handoff.as_ref().is_some_and(|h| h.source_record_id == id)),
+            "Superseded source cannot launch"
+        );
+        if crate::workspace::CliProvider::for_session(row)
+            == Some(crate::workspace::CliProvider::Claude)
+        {
+            self.validate_claude_uuid_owner(
+                key,
+                &w,
+                &row.external_id.to_ascii_lowercase(),
+                Some(id),
+                false,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_resume_uuid(&self, key: &str, w: &Work, row: &AgentSession) -> Result<()> {
+        if crate::workspace::CliProvider::for_session(row)
+            == Some(crate::workspace::CliProvider::Claude)
+        {
+            self.validate_claude_uuid_owner(
+                key,
+                w,
+                &row.external_id.to_ascii_lowercase(),
+                Some(&row.id),
+                false,
+            )?;
+        }
+        Ok(())
     }
 
     /// The single compare-and-set for every launch transition (claim, complete, release,
@@ -1687,7 +1923,7 @@ impl Store {
             .iter_mut()
             .find(|s| {
                 s.id == id
-                    && uuid.is_none_or(|u| s.external_id == u)
+                    && uuid.is_none_or(|u| s.external_id.eq_ignore_ascii_case(u))
                     && s.agent.eq_ignore_ascii_case("Claude")
             })
             .context("Claude aktarım kaydı bulunamadı")?;
@@ -1720,23 +1956,50 @@ impl Store {
         Ok(previous)
     }
 
-    /// The holder of the claim confirms the process exists.
+    /// Complete only after registration of this exact freshly spawned
+    /// native claim. The persisted process binds all later exit checks.
     pub fn handoff_complete_launch(
         &self,
         key: &str,
         id: &str,
         uuid: &str,
         token: &str,
+        registration: &crate::agent_live::Registration,
     ) -> Result<()> {
-        self.handoff_cas(
+        let _lock = self.lock(key)?;
+        let mut w = self.load(key)?;
+        let row = w
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == id && s.external_id.eq_ignore_ascii_case(uuid))
+            .context("Handoff row missing")?;
+        let claim = Self::handoff_process_claim(key, row);
+        let h = row.handoff.as_mut().context("Handoff row missing")?;
+        ensure!(
+            h.state() == LaunchState::Starting
+                && h.claim_from == Some(LaunchState::Pending)
+                && h.claim_token == token
+                && !token.is_empty()
+                && h.approved_generation == w.owner_generation
+                && h.completed_process.is_none(),
+            "Handoff launch claim changed"
+        );
+        let proof = crate::agent_live::verify_handoff_registration(
+            &self.state_dir(),
+            &claim,
+            token,
+            registration,
+        )?;
+        h.completed_process = Some(proof);
+        h.set_state(LaunchState::Live, String::new());
+        row.last_seen_at = Some(now());
+        self.save(&w)?;
+        self.log(
             key,
-            id,
-            Some(uuid),
-            &[LaunchState::Starting],
-            LaunchState::Live,
-            Some(token),
-        )
-        .map(|_| ())
+            "session",
+            &format!("Claude {id} native launch evidence committed"),
+        );
+        Ok(())
     }
 
     /// The holder of the claim reports that the start failed before any process existed.
@@ -1747,23 +2010,32 @@ impl Store {
         uuid: &str,
         token: &str,
     ) -> Result<()> {
-        let before = self
-            .load(key)?
+        let _lock = self.lock(key)?;
+        let mut w = self.load(key)?;
+        let row = w
             .sessions
-            .iter()
-            .find(|s| s.id == id)
-            .and_then(|s| s.handoff.as_ref())
-            .and_then(|h| h.claim_from)
-            .unwrap_or(LaunchState::Pending);
-        self.handoff_cas(
-            key,
-            id,
-            Some(uuid),
-            &[LaunchState::Starting],
-            before,
-            Some(token),
-        )
-        .map(|_| ())
+            .iter_mut()
+            .find(|s| s.id == id && s.external_id.eq_ignore_ascii_case(uuid))
+            .context("Handoff row missing")?;
+        let liveness = crate::agent_inventory::session_liveness(&self.state_dir(), key, row);
+        let h = row.handoff.as_mut().context("Handoff row missing")?;
+        ensure!(
+            h.state() == LaunchState::Starting
+                && h.claim_from == Some(LaunchState::Pending)
+                && h.completed_process.is_none()
+                && h.claim_token == token
+                && !token.is_empty(),
+            "Cannot release a different handoff claim"
+        );
+        ensure!(
+            liveness.state == crate::agent_live::LiveState::Recorded
+                && liveness.reason == "no_process_evidence"
+                && liveness.evidence.is_none(),
+            "Handoff process may have started; claim remains held"
+        );
+        h.set_state(LaunchState::Pending, String::new());
+        self.save(&w)?;
+        Ok(())
     }
 
     /// Why a launch claim was refused, with the way out: names the state and offers the
@@ -1910,15 +2182,7 @@ impl Store {
         launched: bool,
     ) -> Result<()> {
         if launched {
-            self.handoff_cas(
-                key,
-                id,
-                Some(uuid),
-                &[LaunchState::Pending, LaunchState::Live],
-                LaunchState::Live,
-                None,
-            )
-            .map(|_| ())
+            bail!("Handoff completion requires exact native process registration")
         } else {
             self.handoff_cas(
                 key,
@@ -2013,10 +2277,20 @@ impl Store {
         // A handoff target that was never claimed has no process: ending it frees the checkout.
         // Any later state keeps counting until the OS verifies the exit (`ended_at` is only the
         // agent's statement).
-        if let Some(h) = s.handoff.as_mut()
-            && h.state() == LaunchState::Pending
+        if s.handoff
+            .as_ref()
+            .is_some_and(|h| h.state() == LaunchState::Pending && h.completed_process.is_none())
         {
-            h.set_state(LaunchState::Ended, String::new());
+            let live = crate::agent_inventory::session_liveness(&self.state_dir(), key, s);
+            if live.state == crate::agent_live::LiveState::Recorded
+                && live.reason == "no_process_evidence"
+                && live.evidence.is_none()
+            {
+                s.handoff
+                    .as_mut()
+                    .unwrap()
+                    .set_state(LaunchState::Ended, String::new());
+            }
         }
         if let Some(n) = note
             && !n.trim().is_empty()

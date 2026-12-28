@@ -1136,6 +1136,10 @@ fn start_terminal(
             );
         }
     };
+    if token.is_some() && !actual_new {
+        release(&token);
+        return Err("Handoff resume is deferred; no process started".into());
+    }
     let cli = match cli_program(&selection.program) {
         Ok(cli) => cli,
         Err(e) => {
@@ -1152,7 +1156,11 @@ fn start_terminal(
     let mut terminal = match Terminal::spawn(selection.clone(), command, cols, rows, history) {
         Ok(t) => t,
         Err(e) => {
-            release(&token);
+            // Once native spawn was attempted its absence is not proof;
+            // keep a handoff claim held on ambiguous failure.
+            if token.is_some() {
+                return Err(format!("Native handoff spawn failed; claim held: {e:#}"));
+            }
             return Err(error(e));
         }
     };
@@ -1171,10 +1179,40 @@ fn start_terminal(
             issue: (selection.kind == SelectionKind::Jira).then(|| selection.key.clone()),
             cwd: selection.cwd.to_string_lossy().into_owned(),
         };
-        ted::agent_live::register(&host.state_dir, &spec, pid)
+        match &token {
+            Some(t) => ted::agent_live::register_handoff(&host.state_dir, &spec, pid, t),
+            None => ted::agent_live::register(&host.state_dir, &spec, pid),
+        }
     });
     match live_error {
-        Some(Ok(registration)) => terminal.live = Some((host.state_dir.clone(), registration)),
+        Some(Ok(registration)) => {
+            terminal.live = Some((host.state_dir.clone(), registration.clone()));
+            if let Some(t) = &token {
+                if !matches!(terminal.child.try_wait(), Ok(None)) {
+                    return Err("Handoff child no longer verified alive; claim held".into());
+                }
+                // Only this exact native registration can finish the claim.
+                if let Err(e) = ted::work::Store::new(&host.state_dir).handoff_complete_launch(
+                    &selection.key,
+                    &selection.id,
+                    &session_id,
+                    t,
+                    &registration,
+                ) {
+                    // Drop stops the owned native child. Never release the
+                    // durable Starting claim on evidence/completion failure.
+                    return Err(format!(
+                        "Handoff evidence completion failed; claim held: {e:#}"
+                    ));
+                }
+            }
+        }
+        Some(Err(e)) if token.is_some() => {
+            return Err(format!(
+                "Handoff process evidence failed; claim held: {e:#}"
+            ));
+        }
+        None if token.is_some() => return Err("Handoff process ID unavailable; claim held".into()),
         Some(Err(e)) => {
             inner.error = Some(format!("Canlı süreç kanıtı yazılamadı: {e:#}"));
         }
@@ -1186,17 +1224,16 @@ fn start_terminal(
     }
     inner.pending = None;
     host.persist(&inner);
-    let mark = launch.map(|(kind, key, id, uuid)| match kind {
-        SelectionKind::Jira => match &token {
-            Some(t) => {
-                ted::work::Store::new(&host.state_dir).handoff_complete_launch(&key, &id, &uuid, t)
+    let mark = launch
+        .filter(|_| token.is_none())
+        .map(|(kind, key, id, uuid)| match kind {
+            SelectionKind::Jira => {
+                ted::workspace::mark_handoff_launched(&host.state_dir, &key, &id, &uuid)
             }
-            None => ted::workspace::mark_handoff_launched(&host.state_dir, &key, &id, &uuid),
-        },
-        SelectionKind::Review => {
-            ted::review_task::Store::new(&host.state_dir).mark_session_launched(&id, &uuid)
-        }
-    });
+            SelectionKind::Review => {
+                ted::review_task::Store::new(&host.state_dir).mark_session_launched(&id, &uuid)
+            }
+        });
     if let Some(Err(e)) = mark {
         inner.error = Some(format!(
             "CLI süreci açıldı, ancak oturum kaydı güncellenemedi: {e:#}"

@@ -3137,7 +3137,7 @@ function copilotHandoffForm(key, s, reload) {
     panel.append(h("summary", { textContent: "Claude’a aktar" }), load, body, msg);
     return panel;
 }
-function savedHandoff(key, s, reload) {
+function savedHandoff(s) {
     const data = s.handoff;
     if (!data)
         return null;
@@ -3156,21 +3156,8 @@ function savedHandoff(key, s, reload) {
         summary.select();
         status.textContent = "Metin seçildi. Ctrl+C ile kopyala.";
     } });
-    const retry = h("button", { type: "button", textContent: "İlk açılışı yeniden hazırla" });
-    retry.addEventListener("click", async () => {
-        if (!confirm("Yalnızca Claude ilk açılışta başarısız olduysa, konuşma hiç oluşmadıysa ve önceki terminal kapalıysa kullan. Aynı yeni Claude UUID ile tekrar başlangıç hazırlansın mı?"))
-            return;
-        retry.disabled = true;
-        try {
-            await workspaceRequest({ action: "handoff_retry", key, id: s.id, external_id: s.external_id, confirmed: true });
-            reload();
-        }
-        catch (e) {
-            showError(status, e);
-            retry.disabled = false;
-        }
-    });
-    return h("details", { class: "session-handoff", open: !data.launched }, h("summary", { textContent: "Copilot · " + data.source_record_id + " üzerinden aktarım" }), h("p", { class: "muted small session-path", textContent: "Kaynak Copilot ID: " + data.source_external_id }), h("p", { class: "muted small", textContent: "Aşağıdaki onaylanmış yerel metni kopyala, Claude terminaline kendin yapıştır. Otomatik gönderim yapılmaz." }), summary, h("div", { class: "bar" }, copy, data.launched ? retry : null), status);
+    const state = data.launch_state ?? (data.launched ? "live" : "pending");
+    return h("details", { class: "session-handoff", open: !data.launched }, h("summary", { textContent: "Copilot · " + data.source_record_id + " üzerinden aktarım" }), h("p", { class: "muted small session-path", textContent: "Kaynak Copilot ID: " + data.source_external_id }), h("p", { class: "muted small", textContent: "Aşağıdaki onaylanmış yerel metni kopyala, Claude terminaline kendin yapıştır. Otomatik gönderim yapılmaz." }), summary, h("div", { class: "bar" }, copy), h("p", { class: "muted small", textContent: state === "pending" ? "Yalnız TED yerel terminalinde ilk açılış desteklenir." : "Aktarım devamı/harici bağlama bu aşamada kapalı; sahiplik kanıtı korunur." }), status);
 }
 function sessionCard(key, s, reload, analysisReady = true) {
     const shell = h("div", { class: "session-card" });
@@ -3181,7 +3168,8 @@ function sessionCard(key, s, reload, analysisReady = true) {
     const status = s.ended_at ? pill("Kayıt kapalı") : pill("Açık kayıt · canlı durum bilinmiyor", "indeterminate");
     const msg = h("div", { class: "small", role: "status" });
     const blocked = s.analysis_session?.stage === "development" && !analysisReady;
-    const resume = h("button", { type: "button", class: "primary", textContent: s.analysis_session?.stage === "analysis" ? "Analiz terminalini aç" : s.analysis_session?.stage === "development" ? "Development terminalini aç" : s.handoff ? "Claude’da aç" : s.cli_prepared === false ? "Yeni " + provider + " oturumu" : "Devam et", disabled: !launchable || blocked });
+    const handoffPending = !s.handoff || (s.handoff.launch_state ?? (s.handoff.launched ? "live" : "pending")) === "pending";
+    const resume = h("button", { type: "button", class: "primary", textContent: s.analysis_session?.stage === "analysis" ? "Analiz terminalini aç" : s.analysis_session?.stage === "development" ? "Development terminalini aç" : s.handoff ? "Claude’da aç" : s.cli_prepared === false ? "Yeni " + provider + " oturumu" : "Devam et", disabled: !launchable || blocked || !handoffPending });
     const copy = h("button", { type: "button", textContent: "Oturum ID kopyala", disabled: !s.external_id });
     copy.addEventListener("click", () => { if (!navigator.clipboard) {
         msg.textContent = s.external_id;
@@ -3227,7 +3215,7 @@ function sessionCard(key, s, reload, analysisReady = true) {
         s.cwd ? h("p", { class: "muted small session-path", textContent: s.cwd }) : h("p", { class: "muted small", textContent: "Orijinal dizin kayıtlı değil (eski kayıt)." }),
         s.checkpoint ? h("p", { textContent: s.checkpoint }) : null, s.next_action ? h("p", { class: "session-next", textContent: "Sıradaki: " + s.next_action }) : null,
         s.note ? h("details", {}, h("summary", { textContent: "Eski oturum notu" }), h("p", { textContent: s.note })) : null,
-        savedHandoff(key, s, reload), copilot ? copilotHandoffForm(key, s, reload) : null,
+        savedHandoff(s), copilot ? copilotHandoffForm(key, s, reload) : null,
         s.analysis_session?.source_record_id ? h("p", { class: "muted small", textContent: "Bağlı analiz oturumu: " + s.analysis_session.source_record_id }) : null,
         s.analysis_session ? analysisRetry(key, s, reload) : s.cli_prepared === true ? cliRetry(key, s, reload) : null,
         blocked ? h("p", { class: "muted small", textContent: "Güncel analizi onaylayana kadar development yeniden açılamaz." }) : null,

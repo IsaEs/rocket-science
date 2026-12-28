@@ -7,7 +7,7 @@ use crate::{
     radar_bridge::{RadarBridge, valid_issue_key},
     work::{self, Store},
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -114,6 +114,8 @@ pub struct Resume {
     pub args: Vec<String>,
     pub can_launch: bool,
     pub new_session: bool,
+    #[serde(skip)]
+    native_handoff: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub initial_prompt: Option<String>,
 }
@@ -142,6 +144,7 @@ pub fn resume_spec(state_dir: &Path, key: &str, id: &str) -> Result<Resume> {
         .context("Oturum bulunamadı")?;
     let provider =
         CliProvider::for_session(s).context("CLI sağlayıcısı bilinmiyor; özgün kayıt korunuyor")?;
+    Store::new(state_dir).verify_resume_uuid(key, &w, s)?;
     // An approved handoff target is re-validated against what was reviewed (E2b); the same
     // gate serves resume info and the actual launch.
     Store::new(state_dir).handoff_preflight(key, id)?;
@@ -156,24 +159,13 @@ pub fn resume_spec(state_dir: &Path, key: &str, id: &str) -> Result<Resume> {
             "Bu oturum Claude'a devredildi; yeni sahibin oturumu kullanılmalı veya aktarım geri alınmalı"
         );
     }
-    // A handoff target whose first start is in progress, or whose process is verifiably alive,
-    // is never handed out for another launch (`--resume` of the same UUID would be a second
-    // writer). A crashed `starting` is cleared only by the person (`clear-start`).
-    if let Some(h) = &s.handoff {
-        match h.state() {
-            crate::work::LaunchState::Starting => bail!(
-                "Bu aktarım hedefi başlatılıyor; tamamlanmasını bekleyin veya başlatma kaydını kanıtla temizleyin"
-            ),
-            crate::work::LaunchState::Live
-                if matches!(
-                    crate::agent_inventory::session_liveness(state_dir, key, s).state,
-                    crate::agent_live::LiveState::Live
-                ) =>
-            {
-                bail!("Bu aktarım hedefi şu anda çalışıyor; ikinci süreç açılmadı")
-            }
-            _ => {}
-        }
+    // Supplemental handoff scope permits only a pending first native launch.
+    // No resume of an existing/unknown target until the shared checkout lease
+    // and generation-bound restart protocol are reviewed.
+    if let Some(h) = &s.handoff
+        && h.state() != crate::work::LaunchState::Pending
+    {
+        bail!("Handoff resume is deferred; only pending native first launch is supported");
     }
     if !valid_claude_id(&s.external_id) {
         bail!("Bu kayıt tam yerel sağlayıcı UUID'si içermiyor; özgün kayıt korunuyor.");
@@ -219,13 +211,19 @@ pub fn resume_spec(state_dir: &Path, key: &str, id: &str) -> Result<Resume> {
         || s.analysis_session.as_ref().is_some_and(|h| !h.launched)
         || s.cli_prepared == Some(false);
     let can_launch = cfg!(windows) && cwd.as_ref().is_some_and(|p| p.is_absolute() && p.is_dir());
+    let session_id = if provider == CliProvider::Claude {
+        s.external_id.to_ascii_lowercase()
+    } else {
+        s.external_id.clone()
+    };
     Ok(Resume {
-        session_id: s.external_id.clone(),
+        args: provider.args(&session_id, new_session)?,
+        session_id,
         cwd,
         program: provider.program(),
-        args: provider.args(&s.external_id, new_session)?,
         can_launch,
         new_session,
+        native_handoff: s.handoff.is_some(),
         initial_prompt: if new_session {
             match s.analysis_session.as_ref().map(|m| m.stage) {
                 Some(crate::analysis_work::AnalysisStage::Analysis) => {
@@ -248,6 +246,19 @@ pub fn resume_spec(state_dir: &Path, key: &str, id: &str) -> Result<Resume> {
         },
     })
 }
+/// API/CLI-visible info for a handoff is metadata only. Only the bundled
+/// native terminal may obtain the internal first-launch argv.
+pub fn resume_info(state_dir: &Path, key: &str, id: &str) -> Result<Resume> {
+    let mut spec = resume_spec(state_dir, key, id)?;
+    if spec.native_handoff {
+        spec.program = "TED native handoff only";
+        spec.args.clear();
+        spec.initial_prompt = None;
+        spec.can_launch = false;
+    }
+    Ok(spec)
+}
+
 /// Called only after an actual Claude process starts; no transcript is read.
 pub fn mark_handoff_launched(state_dir: &Path, key: &str, id: &str, uuid: &str) -> Result<()> {
     let store = Store::new(state_dir);
@@ -255,12 +266,17 @@ pub fn mark_handoff_launched(state_dir: &Path, key: &str, id: &str, uuid: &str) 
     let session = w
         .sessions
         .iter()
-        .find(|s| s.id == id && s.external_id == uuid)
+        .find(|s| {
+            s.id == id
+                && (s.external_id == uuid
+                    || (CliProvider::for_session(s) == Some(CliProvider::Claude)
+                        && s.external_id.eq_ignore_ascii_case(uuid)))
+        })
         .context("Oturum kaydı bulunamadı")?;
     if session.analysis_session.is_some() {
-        store.analysis_launch_state(key, id, uuid, true)
+        store.analysis_launch_state(key, id, &session.external_id, true)
     } else if session.cli_prepared.is_some() {
-        store.cli_launch_state(key, id, uuid, true)
+        store.cli_launch_state(key, id, &session.external_id, true)
     } else {
         store.handoff_launch_state(key, id, uuid, true)
     }
@@ -270,22 +286,11 @@ fn resume(state_dir: &Path, key: &str, id: &str, confirmed: bool) -> Result<Valu
     if !confirmed {
         bail!("Oturumu açmak için açık onay gerekli");
     }
-    // Re-validate at the launch boundary and take the first-launch claim atomically; the
-    // claim is released again if the process never starts.
-    let token = match Store::new(state_dir).handoff_claim_launch(key, id)? {
-        crate::work::LaunchClaim::Claimed(t) => Some(t),
-        crate::work::LaunchClaim::NotHandoff => None,
-        crate::work::LaunchClaim::AlreadyLaunched => {
-            // Whatever the spec said, a handoff target that is already claimed or live is never
-            // started a second time from here.
-            bail!("{}", Store::new(state_dir).launch_refusal(key, id));
-        }
-    };
-    let release = |token: &Option<String>| {
-        if let Some(t) = token {
-            let _ = Store::new(state_dir).handoff_release_claim(key, id, &spec.session_id, t);
-        }
-    };
+    ensure!(
+        !spec.native_handoff,
+        "Handoff launch is supported only by the native TED terminal"
+    );
+    Store::new(state_dir).verify_ordinary_launch(key, id)?;
     // A resume is the only interactive command here. Never launch arbitrary recorded commands.
     #[cfg(windows)]
     if spec.can_launch {
@@ -298,10 +303,7 @@ fn resume(state_dir: &Path, key: &str, id: &str, confirmed: bool) -> Result<Valu
         } else {
             crate::claude_mcp_setup::discover_claude_cli(&home)
         }
-        .ok_or_else(|| {
-            release(&token);
-            anyhow::anyhow!("İstenen CLI bulunamadı")
-        })?;
+        .context("İstenen CLI bulunamadı")?;
         if let Err(e) = std::process::Command::new(cli.program)
             .args(cli.prefix)
             .args(spec.launch_args())
@@ -309,20 +311,14 @@ fn resume(state_dir: &Path, key: &str, id: &str, confirmed: bool) -> Result<Valu
             .creation_flags(0x00000010)
             .spawn()
         {
-            release(&token);
             return Err(anyhow::Error::new(e).context("CLI terminali açılamadı"));
         }
-        if let Some(t) = &token {
-            Store::new(state_dir)
-                .handoff_complete_launch(key, id, &spec.session_id, t)
-                .context("CLI süreci açıldı, ancak oturum kaydı güncellenemedi")?;
-        } else if spec.new_session {
+        if spec.new_session {
             mark_handoff_launched(state_dir, key, id, &spec.session_id)
                 .context("CLI süreci açıldı, ancak oturum kaydı güncellenemedi")?;
         }
         return Ok(json!({"launched":true,"resume":spec}));
     }
-    release(&token);
     Ok(
         json!({"launched":false,"resume":spec,"message":"Komutu kayıtlı yerel dizinde terminalde çalıştırın ve gerekiyorsa gerçek sağlayıcı UUID’yi bağlayın; TED burada süreç başlatmadı."}),
     )
@@ -744,7 +740,7 @@ pub async fn execute(
             )?))
         }
         SessionEnd { key, id } => Ok(json!(store.end_session(&key, &id, None)?)),
-        ResumeInfo { key, id } => Ok(json!(resume_spec(state_dir, &key, &id)?)),
+        ResumeInfo { key, id } => Ok(json!(resume_info(state_dir, &key, &id)?)),
         Resume { key, id, confirmed } => resume(state_dir, &key, &id, confirmed),
         Note { key, text } => {
             store.add_note(&key, &text)?;
@@ -1160,6 +1156,9 @@ mod tests {
         assert_eq!(spec.args, vec!["--session-id", &uuid]);
         assert_eq!(spec.cwd.as_ref(), Some(&work_cwd));
         assert!(resume(tmp.path(), key, &target_id, false).is_err());
+        assert!(resume(tmp.path(), key, &target_id, true).is_err());
+        let public = resume_info(tmp.path(), key, &target_id).unwrap();
+        assert!(!public.can_launch && public.args.is_empty());
         // E2b: the first launch re-checks what was reviewed; drift stops it, restoring allows it.
         std::fs::write(work_cwd.join("late.txt"), "changed after approval").unwrap();
         assert!(resume_spec(tmp.path(), key, &target_id).is_err());
@@ -1200,10 +1199,7 @@ mod tests {
             1
         );
         assert!(results.iter().all(|r| *r != LaunchClaim::NotHandoff));
-        assert_eq!(
-            store.handoff_claim_launch(key, &source_id).unwrap(),
-            LaunchClaim::NotHandoff
-        );
+        assert!(store.handoff_claim_launch(key, &source_id).is_err());
         // While `starting`: no resume spec, no attach, no retry, wrong token cannot release.
         assert!(resume_spec(tmp.path(), key, &target_id).is_err());
         assert!(
@@ -1269,44 +1265,59 @@ mod tests {
                 .is_err()
         );
         assert!(mark_handoff_launched(tmp.path(), key, &target_id, external).is_err());
-        mark_handoff_launched(tmp.path(), key, &target_id, &uuid).unwrap();
-        let spec = resume_spec(tmp.path(), key, &target_id).unwrap();
-        assert!(!spec.new_session);
-        assert_eq!(spec.args, vec!["--resume", &uuid]);
-        // First launch failure recovery: same allocated UUID, no source mutation.
-        // Retrying a start that already went live needs the person's explicit clear.
+        assert!(mark_handoff_launched(tmp.path(), key, &target_id, &uuid).is_err());
+        let LaunchClaim::Claimed(token) = store.handoff_claim_launch(key, &target_id).unwrap()
+        else {
+            panic!("first claim expected");
+        };
+        let reg = crate::agent_live::register_handoff(
+            tmp.path(),
+            &crate::agent_live::Spec {
+                native_session_id: uuid.clone(),
+                provider: "claude".into(),
+                kind: "workspace_session".into(),
+                record_id: target_id.clone(),
+                issue: Some(key.into()),
+                cwd: work_cwd.to_string_lossy().into_owned(),
+            },
+            std::process::id(),
+            &token,
+        )
+        .unwrap();
+        assert!(
+            store
+                .handoff_release_claim(key, &target_id, &uuid, &token)
+                .is_err(),
+            "registered process prevents claim release"
+        );
+        assert!(
+            store
+                .handoff_complete_launch(key, &target_id, &uuid, "wrong-token", &reg)
+                .is_err()
+        );
+        store
+            .handoff_complete_launch(key, &target_id, &uuid, &token, &reg)
+            .unwrap();
+        assert!(resume_spec(tmp.path(), key, &target_id).is_err());
+        assert_eq!(
+            store.handoff_claim_launch(key, &target_id).unwrap(),
+            LaunchClaim::AlreadyLaunched
+        );
         assert!(
             store
                 .handoff_launch_state(key, &target_id, &uuid, false)
                 .is_err()
         );
-        // Clearing never goes back to `pending`: it becomes `interrupted`, which resumes the
-        // existing UUID (`--resume`), still counts as held, and can claim a resume.
-        store.handoff_clear_start(key, &target_id, &proof).unwrap();
-        let spec = resume_spec(tmp.path(), key, &target_id).unwrap();
-        assert!(!spec.new_session);
-        assert_eq!(spec.args, vec!["--resume", &uuid]);
-        let h = store.load(key).unwrap().sessions[1]
-            .handoff
-            .clone()
-            .unwrap();
-        assert_eq!(h.state(), crate::work::LaunchState::Interrupted);
-        assert!(
-            store
-                .launch_refusal(key, &target_id)
-                .contains("resume-info")
-        );
-        // A resume claim from `interrupted` needs the same verified exit as from `live`.
-        assert_eq!(
-            store.handoff_claim_launch(key, &target_id).unwrap(),
-            LaunchClaim::AlreadyLaunched
-        );
+        assert!(store.handoff_clear_start(key, &target_id, &proof).is_err());
         store.end_session(key, &target_id, None).unwrap();
-        // `ended` plus attach: attach makes the checkout held again (live), never leaves it free.
-        let (w, id) = store
-            .attach_claude(key, &uuid, &work_cwd, None, None, None)
-            .unwrap();
-        assert_eq!(id, target_id);
+        for alias in [&uuid, &uuid.to_ascii_uppercase()] {
+            assert!(
+                store
+                    .attach_claude(key, alias, &work_cwd, None, None, None)
+                    .is_err()
+            );
+        }
+        let w = store.load(key).unwrap();
         assert_eq!(w.sessions[0], source);
         assert!(w.sessions[1].handoff.as_ref().unwrap().launched);
         assert_eq!(w.sessions[1].handoff.as_ref().unwrap().context, context);

@@ -34,7 +34,7 @@ const fs = require("node:fs"), path = require("node:path");
           const selected=sessions.find(s=>s.id===req.id);
           const fresh=(!!selected.handoff&&!selected.handoff.launched)||selected.cli_prepared===false;
           const cop=selected.agent==="Copilot";
-          return respond({session_id:selected.external_id,cwd:selected.cwd,program:cop?"copilot":"claude",args:cop&&!fresh?["--resume="+selected.external_id]:[fresh?"--session-id":"--resume",selected.external_id],can_launch:false,new_session:fresh});
+          return respond({session_id:selected.external_id,cwd:selected.cwd,program:selected.handoff?"TED native handoff only":cop?"copilot":"claude",args:selected.handoff?[]:cop&&!fresh?["--resume="+selected.external_id]:[fresh?"--session-id":"--resume",selected.external_id],can_launch:false,new_session:fresh});
         }
         case "session_prepare":{
           assert.equal(req.provider,"copilot"); assert.equal(req.cwd,undefined);
@@ -122,7 +122,7 @@ const fs = require("node:fs"), path = require("node:path");
   await linkedCard.waitFor();
   assert.equal(await linkedCard.getByRole("textbox",{name:"Onaylanan aktarım metni"}).inputValue(),linked.handoff.context);
   await linkedCard.getByRole("button",{name:"Claude’da aç",exact:true}).click();
-  await linkedCard.getByText("claude --session-id "+claudeHandoffUuid,{exact:true}).waitFor();
+  await linkedCard.getByText("TED native handoff only",{exact:true}).waitFor();
   assert.deepEqual(handoffRequests,["handoff_preview","handoff_preview","handoff_preview","handoff_create"]);
   assert.equal(await sourceCard.count(),1,"source is preserved");
   const legacyCard=page.locator(".session-card").filter({has:page.getByText("Copilot · s6",{exact:true})});
