@@ -1218,6 +1218,46 @@ fn cleanup_old_copies(dir: &Path, keep: &str) {
     }
 }
 
+/// Protocol number of another TED binary (`ted terminal-host protocol`), e.g. a
+/// downloaded update that has not replaced the installed one yet.
+pub fn protocol_of(exe: &Path) -> Option<u32> {
+    let out = crate::background_process::command(exe)
+        .args(["terminal-host", "protocol"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().parse().ok())
+        .flatten()
+}
+
+/// Whether TED may be replaced while terminals are held by the host. A new GUI
+/// can keep driving running terminals only when it speaks the host's protocol;
+/// otherwise the update waits until they end.
+pub fn update_gate(state_dir: &Path, staged: &Path) -> Result<(), String> {
+    gate_decision(&status(state_dir), protocol_of(staged))
+}
+
+fn gate_decision(host: &HostStatus, new_protocol: Option<u32>) -> Result<(), String> {
+    match host.state {
+        "none" => Ok(()),
+        "compatible" if host.live_sessions == 0 => Ok(()),
+        "compatible" if new_protocol.is_some() && new_protocol == host.host_protocol => Ok(()),
+        "compatible" => Err(format!(
+            "ertelendi: {} açık terminal var ve yeni sürümün terminal protokolü ({}) host ile ({}) uyumsuz; terminaller bitince tekrar deneyin",
+            host.live_sessions,
+            new_protocol.map_or("bilinmiyor".to_string(), |p| p.to_string()),
+            host.host_protocol.unwrap_or(0)
+        )),
+        // Its sessions cannot be counted from here: never assume there are none.
+        _ => Err(format!(
+            "ertelendi: çalışan terminal hostu (sürüm {}) bu TED ile uyumsuz; açık terminal olabilir, kapanınca tekrar deneyin",
+            host.host_version.as_deref().unwrap_or("?")
+        )),
+    }
+}
+
 /// What an updater needs to decide about replacing TED.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HostStatus {
@@ -1286,6 +1326,25 @@ mod tests {
         // Reading past the end yields nothing and no drop.
         let (start, data, dropped) = ring.read(ring.end() + 9, 10);
         assert_eq!((start, data.len(), dropped), (ring.end(), 0, 0));
+    }
+
+    fn host(state: &'static str, live: usize, protocol: u32) -> HostStatus {
+        HostStatus {
+            state,
+            live_sessions: live,
+            host_version: Some("x".into()),
+            host_protocol: Some(protocol),
+        }
+    }
+
+    #[test]
+    fn update_gate_defers_only_when_running_terminals_would_be_stranded() {
+        assert!(gate_decision(&host("none", 0, 0), None).is_ok());
+        assert!(gate_decision(&host("compatible", 0, 1), Some(2)).is_ok());
+        assert!(gate_decision(&host("compatible", 2, 1), Some(1)).is_ok());
+        assert!(gate_decision(&host("compatible", 2, 1), Some(2)).is_err());
+        assert!(gate_decision(&host("compatible", 2, 1), None).is_err());
+        assert!(gate_decision(&host("incompatible", 0, 9), Some(1)).is_err());
     }
 
     #[test]

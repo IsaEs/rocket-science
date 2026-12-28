@@ -566,8 +566,11 @@ async fn updater(app: Arc<App>) {
     let mut announced: Option<String> = None;
     loop {
         let config = app.config.clone();
-        let result =
-            tokio::task::spawn_blocking(move || crate::update::run(&config, true, false)).await;
+        let state_dir = app.state_dir.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            crate::update::run(&config, &state_dir, true, false)
+        })
+        .await;
         match result {
             Ok(Ok(report)) => {
                 let newer = report
@@ -619,6 +622,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/settings", get(get_settings).put(put_settings))
         .route("/config", get(get_config).put(put_config))
         .route("/doctor", get(local_doctor))
+        .route("/update", get(update_status))
+        .route("/update/check", post(update_check))
+        .route("/update/install", post(update_install))
         .route("/doctor/connections", post(doctor_connections))
         .route("/config/validate", post(validate_config))
         .route("/config/fields", post(config_fields))
@@ -877,6 +883,36 @@ async fn output_snapshot(State(app): State<Arc<App>>) -> Json<crate::output::Sna
 /// Cheap status-bar summary: running operation names only, no history.
 async fn activity_summary(State(app): State<Arc<App>>) -> Json<serde_json::Value> {
     Json(json!({ "active": app.output.active_actions() }))
+}
+
+/// Stored result of the last update check and the live terminal host state (no network).
+async fn update_status(State(app): State<Arc<App>>) -> Response {
+    Json(crate::update::status(&app.state_dir)).into_response()
+}
+
+/// Read-only check against the published releases; installs and restarts nothing.
+async fn update_check(State(app): State<Arc<App>>) -> Response {
+    update_action(app, true).await
+}
+
+/// Installs the verified release on the user's explicit request. TED is not
+/// restarted here: the user restarts it when ready ("installed_restart_needed").
+async fn update_install(State(app): State<Arc<App>>) -> Response {
+    update_action(app, false).await
+}
+
+async fn update_action(app: Arc<App>, check_only: bool) -> Response {
+    let (config, state_dir) = (app.config.clone(), app.state_dir.clone());
+    let force = false;
+    let run = tokio::task::spawn_blocking(move || {
+        crate::update::run(&config, &state_dir, check_only, force)
+    })
+    .await;
+    match run {
+        Ok(Ok(_)) => Json(crate::update::status(&app.state_dir)).into_response(),
+        Ok(Err(e)) => failure(e),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
 }
 
 async fn local_doctor(State(app): State<Arc<App>>) -> Response {

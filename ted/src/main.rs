@@ -69,6 +69,9 @@ enum TerminalHostAction {
         #[arg(long)]
         state_dir: PathBuf,
     },
+    /// Print the terminal protocol number of this binary (used by update checks).
+    #[command(hide = true)]
+    Protocol,
     /// Print the host state and number of running terminals as JSON.
     Status {
         #[arg(long)]
@@ -273,6 +276,9 @@ enum Command {
         /// Also replace a local (untagged) build.
         #[arg(long)]
         force: bool,
+        /// Print the stored update status and terminal host state as JSON; no network.
+        #[arg(long, conflicts_with_all = ["check", "force"])]
+        status: bool,
     },
     /// Prepare, review and send the day's worklog.
     #[command(
@@ -1300,6 +1306,7 @@ async fn run(command: Command) -> Result<()> {
         Command::Desktop { .. } => bail!("Desktop must run on the main thread"),
         Command::Manual { topic } => print!("{}", manual::render(topic)),
         Command::TerminalHost { action } => match action {
+            TerminalHostAction::Protocol => println!("{}", ted::terminal_host::PROTOCOL),
             TerminalHostAction::Run { state_dir } => ted::terminal_host::run_process(&state_dir)?,
             TerminalHostAction::Status { state_dir } => emit(&serde_json::to_value(
                 ted::terminal_host::status(&state_dir),
@@ -1854,15 +1861,21 @@ async fn run(command: Command) -> Result<()> {
             config,
             check,
             force,
+            status,
         } => {
             let config = match config {
                 Some(path) => path,
                 None => default_config_path()?,
             };
-            let (settings, _) = load_config(&config)?;
-            let report =
-                tokio::task::spawn_blocking(move || ted::update::run(&settings, check, force))
-                    .await??;
+            let (settings, state_dir) = load_config(&config)?;
+            if status {
+                emit(&serde_json::to_value(ted::update::status(&state_dir))?)?;
+                return Ok(());
+            }
+            let report = tokio::task::spawn_blocking(move || {
+                ted::update::run(&settings, &state_dir, check, force)
+            })
+            .await??;
             println!(
                 "Latest release: {} (this ted: {})",
                 report.latest,

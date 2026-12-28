@@ -161,6 +161,11 @@ pub fn asset_names(tool: &str) -> Vec<String> {
     names
 }
 
+/// Release notes page of `tag`.
+pub fn release_url(source: &Source, tag: &str) -> String {
+    source.url(&format!("tag/{tag}"))
+}
+
 /// `target`'ın `--version` çıktısı bu etiketi taşıyor mu (zaten güncel mi)?
 pub fn has_tag(target: &Path, tag: &str) -> bool {
     version_output(target)
@@ -176,6 +181,19 @@ pub enum Outcome {
 
 /// `tool` için `tag` yayınındaki dosyayı indirip `target`'ın yerine koyar.
 pub fn install(source: &Source, tool: &str, tag: &str, target: &Path) -> Result<Outcome> {
+    install_gated(source, tool, tag, target, &|_| Ok(()))
+}
+
+/// Like `install`, but `gate` sees the downloaded, checksum- and version-verified
+/// file and can refuse the replacement (the staged file is then removed and the
+/// installed one is untouched).
+pub fn install_gated(
+    source: &Source,
+    tool: &str,
+    tag: &str,
+    target: &Path,
+    gate: &dyn Fn(&Path) -> Result<()>,
+) -> Result<Outcome> {
     if has_tag(target, tag) {
         return Ok(Outcome::AlreadyCurrent);
     }
@@ -195,6 +213,7 @@ pub fn install(source: &Source, tool: &str, tag: &str, target: &Path) -> Result<
                 text.trim()
             ));
         }
+        gate(&staged)?;
         replace(target, &staged)
     });
     if result.is_err() {
@@ -233,8 +252,11 @@ fn verify_checksum(source: &Source, tag: &str, name: &str, file: &Path) -> Resul
         .arg(source.url(&format!("download/{tag}/SHA256SUMS")))
         .output()
         .map_err(curl_missing)?;
+    // Fail closed: a release without its checksum list is not installed.
     if !output.status.success() {
-        return Ok(());
+        return Err(format!(
+            "{tag} yayınında SHA256SUMS okunamadı; özet doğrulanamadığı için kurulmadı"
+        ));
     }
     let sums = String::from_utf8_lossy(&output.stdout);
     let expected =
@@ -433,5 +455,71 @@ mod tests {
         assert!(!dir.join("tool.old").exists());
         assert!(target.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    mod install_flow {
+        use super::super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        fn release(dir: &Path, sums: Option<&str>) -> Source {
+            let tag_dir = dir.join("o/r/releases/download/v9");
+            std::fs::create_dir_all(&tag_dir).unwrap();
+            let name = asset_names("ted").remove(0);
+            let exe = tag_dir.join(&name);
+            std::fs::write(&exe, "#!/bin/sh\necho 'ted 0.9.0 (v9)'\n").unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let digest: String = Sha256::digest(std::fs::read(&exe).unwrap())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            if let Some(sums) = sums {
+                let line = sums.replace("HASH", &digest).replace("NAME", &name);
+                std::fs::write(tag_dir.join("SHA256SUMS"), line).unwrap();
+            }
+            Source {
+                base: format!("file://{}", dir.display()),
+                repo: "o/r".into(),
+                proxy: None,
+            }
+        }
+
+        fn installed(dir: &Path) -> PathBuf {
+            let target = dir.join("ted-installed");
+            std::fs::write(&target, "#!/bin/sh\necho 'ted 0.8.0 (v8)'\n").unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+            target
+        }
+
+        #[test]
+        fn verified_install_replaces_and_a_refusing_gate_leaves_the_old_binary() {
+            let dir = tempfile::tempdir().unwrap();
+            let source = release(dir.path(), Some("HASH  NAME\n"));
+            let target = installed(dir.path());
+            let err = install_gated(&source, "ted", "v9", &target, &|_| Err("ertelendi".into()))
+                .unwrap_err();
+            assert_eq!(err, "ertelendi");
+            assert!(has_tag(&target, "v8"), "old binary untouched");
+            assert!(!target.with_file_name("ted-installed.new").exists());
+            assert_eq!(
+                install_gated(&source, "ted", "v9", &target, &|_| Ok(())),
+                Ok(Outcome::Installed)
+            );
+            assert!(has_tag(&target, "v9"));
+        }
+
+        #[test]
+        fn missing_or_wrong_checksums_never_install() {
+            let dir = tempfile::tempdir().unwrap();
+            let target = installed(dir.path());
+            let source = release(dir.path(), None);
+            let err = install(&source, "ted", "v9", &target).unwrap_err();
+            assert!(err.contains("SHA256SUMS"), "{err}");
+            let bad = tempfile::tempdir().unwrap();
+            let source = release(bad.path(), Some(&format!("{}  NAME\n", "0".repeat(64))));
+            let err = install(&source, "ted", "v9", &target).unwrap_err();
+            assert!(err.contains("özeti tutmuyor"), "{err}");
+            assert!(has_tag(&target, "v8"));
+        }
     }
 }
