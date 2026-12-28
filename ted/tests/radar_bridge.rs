@@ -1389,6 +1389,7 @@ fn ted_mcp_confluence_uses_typed_bridge_and_denies_unapproved_operations() {
     let unique: std::collections::BTreeSet<_> = names.iter().collect();
     assert_eq!(unique.len(), names.len(), "tool names are unique");
     assert!(names.contains(&"ted_epic_pr_check"));
+    assert!(names.contains(&"ted_epic_integration_check"));
     for name in [
         "list",
         "inspect",

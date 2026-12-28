@@ -42,6 +42,8 @@ pub struct TedConfig {
     pub release_notes: crate::release_notes::ReleaseNotesConfig,
     #[serde(default)]
     pub agent: crate::agent_run::AgentConfig,
+    #[serde(default)]
+    pub epic_integration: crate::epic_integration::EpicIntegrationConfig,
 }
 
 /// Self-update of ted and the radar/pist next to it from published releases.
@@ -476,6 +478,7 @@ impl TedConfig {
         self.pr_gate.validate()?;
         self.epic_pr.validate()?;
         self.epic_pr.validate_against(&self.deploy)?;
+        self.epic_integration.validate()?;
         self.deploy.validate()?;
         self.releases.validate()?;
         self.triage.validate()?;
