@@ -508,15 +508,23 @@ baseline, branch or environment cannot be established exactly, stop.
 
 ```sh
 ted work development-preflight DEMO-12 --environment test --service shop
-ted work development-apply DEMO-12 --environment test --service shop --selected-service shop --revision <preview-revision> --confirmed
+# Apply requires native TED dashboard approval; CLI/MCP cannot authorize it.
 ```
 
 Shared MCP tools: `ted_workspace_development_preflight` and
 `ted_workspace_development_apply`; authenticated HTTP `POST /api/workspace` actions
-`development_preflight` and `development_apply`. **Draft integration blocker:** the current
-`confirmed` flag/revision is reproducible by an agent; it is not independent human
-authorization. Public apply is therefore blocked before network dispatch until the shared
-human approval proof is enforced. Do not treat enrollment or a preflight as approval. The apply action is intended for one exact approved
+`development_preflight` and `development_apply`. The `confirmed` flag/revision is
+reproducible by an agent and is **not** independent human authorization. In the approved
+analysis's Development tasks panel, the person explicitly enters the exact environment and
+affected service keys, reviews the full preview, selects one service and answers the
+native TED dialog. The trusted IPC rebuilds the exact preflight from stored Work + fresh
+upstream evidence, shows the entire selected action (including exact request body, account,
+site, project, parent, Content Type, live SHA, epic branch and SHA, analysis digest and
+preflight revision) or refuses if it cannot be shown in full. It mints the shared expiring
+one-time proof; HTTP redeems that exact binding under the local dispatch/Work locks before
+the first write. CLI/MCP cannot mint or forward a proof. Windows native dialog
+validation remains required before release. No other platform can mint; no raw proof is
+stored or displayed. Do not treat enrollment or a preflight as approval. The apply action is intended for one exact approved
 service; request another preview/approval after a creation changes child evidence. Preserve
 the full service selection across approval. It can reuse a positively matched existing task
 or create exactly one missing task with the exact body. Radar rechecks actor/site/profile,

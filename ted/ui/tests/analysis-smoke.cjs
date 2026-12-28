@@ -22,7 +22,7 @@ const path=require("node:path"),fs=require("node:fs");
   const shell=path.join(__dirname,".."), requests=[], errors=[];
   let failRefreshAfterSave=false, failNextWorkRead=false;
   page.on("pageerror",e=>errors.push(e.message));
-  await page.addInitScript(()=>{window.__TAURI__={core:{invoke:async(cmd,a)=>{if(cmd!=="analysis_approval_proof"||!a.key||typeof a.expectedRevision!=="number"||!a.provider||!a.mode||typeof a.acceptQuestions!=="boolean"||typeof a.questionReason!=="string"||!a.expectedDigest)throw new Error("bad proof request");return "0123456789abcdef0123456789abcdef";}}};});
+  await page.addInitScript(()=>{window.__TAURI__={core:{invoke:async(cmd,a)=>{if(cmd==="development_approval_proof"){if(a.key!=="DEMO-1"||a.environment!=="test"||a.services.join(",")!=="alpha,beta"||a.service!=="alpha"||a.revision!=="a".repeat(64))throw new Error("wrong development proof binding");return "fedcba9876543210fedcba9876543210";}if(cmd!=="analysis_approval_proof"||!a.key||typeof a.expectedRevision!=="number"||!a.provider||!a.mode||typeof a.acceptQuestions!=="boolean"||typeof a.questionReason!=="string"||!a.expectedDigest)throw new Error("bad proof request");return "0123456789abcdef0123456789abcdef";}}};});
   await page.route("**/*",async r=>{
    const url=new URL(r.request().url());if(url.hostname!=="ted.test")return r.abort();
    const files={"/":["index.html","text/html"],"/app.js":["dist/app.js","text/javascript"],"/style.css":["style.css","text/css"]},f=files[url.pathname];
@@ -61,6 +61,12 @@ const path=require("node:path"),fs=require("node:fs");
      work.analysis.approval={revision:work.analysis.revision,reviewed_at:"2026-12-23T05:15:00Z",draft:{...work.analysis.draft},accepted_questions:!!work.analysis.draft.open_questions,question_reason:req.question_reason,...(same?{same_session:{record_id:"s1",provider:"copilot",external_id:analysisUuid,cwd}}:{})};
      if(!same&&sessions.length===1)sessions.push({...base,id:"s2",external_id:developmentUuid,analysis_session:{stage:"development",launched:false,source_record_id:"s1"}});
      return send({id:same?"s1":"s2",work});
+    case "development_preflight":
+     assert.equal(req.key,key);assert.equal(req.environment,"test");assert.deepEqual(req.services,["alpha","beta"]);
+     return send({revision:"a".repeat(64),local_authority_ready:true,native_dialog_supported:true,human_approval_required:true,rows:[{service:"alpha",task_action:"create",repo:"BT/alpha",baseline_sha:"b".repeat(40),target_branch:"epic/DEMO-9"},{service:"beta",task_action:"reuse",repo:"BT/beta",baseline_sha:"c".repeat(40),target_branch:"epic/DEMO-10"}]});
+    case "development_apply":
+     assert.equal(req.key,key);assert.equal(req.environment,"test");assert.deepEqual(req.services,["alpha","beta"]);assert.equal(req.service,"alpha");assert.equal(req.revision,"a".repeat(64));assert.equal(req.proof,"fedcba9876543210fedcba9876543210");assert.equal(req.confirmed,undefined);
+     return send({task:"DEMO-22",package:"p1"});
     case "resume_info":{
       const s=sessions.find(s=>s.id===req.id);
       if(s.analysis_session.stage==="development")assert.ok(ready());
@@ -147,6 +153,17 @@ const path=require("node:path"),fs=require("node:fs");
   await panel.getByRole("button",{name:"Onaylı özeti göster"}).click();
   await panel.getByRole("textbox",{name:"Onaylı development yönergesi"}).waitFor();
   assert.match(await panel.getByRole("textbox",{name:"Onaylı development yönergesi"}).inputValue(),/Revised business rule/);
+  await panel.getByText("Development görevleri (kesin canlı SHA / Jira)",{exact:true}).click();
+  await panel.getByLabel("Development hedef ortamı").fill("test");
+  await panel.getByLabel("Development servisleri").fill("alpha,beta");
+  await panel.getByRole("button",{name:"Development planını doğrula"}).click();
+  await panel.getByRole("button",{name:"Seçili görevi onayla ve bağla"}).waitFor();
+  await panel.getByLabel("Onaylanacak tek development servisi").selectOption("alpha");
+  await panel.getByRole("button",{name:"Seçili görevi onayla ve bağla"}).click();
+  for(let i=0;i<50&&!requests.some(r=>r.action==="development_apply");i++)await page.waitForTimeout(100);
+  assert.equal(requests.filter(r=>r.action==="development_apply").length,1);
+  assert.equal(await page.getByText("fedcba9876543210fedcba9876543210",{exact:false}).count(),0);
+
   if(same){
     assert.equal(sessions.length,1,"same-session approval must not create a new record");
     assert.equal(await panel.getByRole("button",{name:"Development terminalini aç"}).count(),0);

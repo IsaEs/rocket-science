@@ -343,7 +343,10 @@ pub enum Request {
         services: Vec<String>,
         service: String,
         revision: String,
+        #[serde(default)]
         confirmed: bool,
+        #[serde(default)]
+        proof: Option<String>,
     },
     WorkGet {
         key: String,
@@ -537,6 +540,7 @@ pub async fn execute(
             service,
             revision,
             confirmed,
+            proof,
         } => {
             crate::development::apply(
                 config,
@@ -548,6 +552,7 @@ pub async fn execute(
                 &service,
                 &revision,
                 confirmed,
+                proof.as_deref(),
             )
             .await
         }

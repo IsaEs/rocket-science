@@ -257,7 +257,7 @@ fn workspace_tools() -> Vec<Value> {
     );
     tool(
         "development_apply",
-        "Apply ONE service from a freshly reproduced exact development preview revision, only after explicit user approval. Reuse verified child or create a missing development task with required fields. Unknown outcome never retried. No Git, merge, deploy or transition.",
+        "Requires independent native desktop approval; CLI/MCP cannot authorize this action. The desktop can apply ONE exact freshly reviewed service. Unknown outcomes never retried. No Git, merge, deploy or transition.",
         json!({"key":strg(),"environment":strg(),"services":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":12},"service":strg(),"revision":strg(),"confirmed":flag()}),
         &[
             "key",

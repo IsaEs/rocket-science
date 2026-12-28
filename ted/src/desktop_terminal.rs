@@ -391,6 +391,7 @@ struct Inner {
 pub struct TerminalHost {
     state_dir: PathBuf,
     config_path: PathBuf,
+    radar_cwd: PathBuf,
     desktop_hidden: Arc<AtomicBool>,
     inner: Arc<Mutex<Inner>>,
 }
@@ -401,7 +402,12 @@ impl TerminalHost {
         self.inner.lock().map(|inner| inner.tabs.len()).unwrap_or(0)
     }
 
-    pub fn new(state_dir: PathBuf, config_path: PathBuf, desktop_hidden: Arc<AtomicBool>) -> Self {
+    pub fn new(
+        state_dir: PathBuf,
+        config_path: PathBuf,
+        radar_cwd: PathBuf,
+        desktop_hidden: Arc<AtomicBool>,
+    ) -> Self {
         // Tabs that were open when the app closed come back as dormant tabs.
         let dormant = std::fs::read(state_dir.join(TABS_FILE))
             .ok()
@@ -415,6 +421,7 @@ impl TerminalHost {
         Self {
             state_dir,
             config_path,
+            radar_cwd,
             desktop_hidden,
             inner: Arc::new(Mutex::new(Inner {
                 dormant,
@@ -1460,6 +1467,7 @@ mod tests {
         let host = TerminalHost::new(
             dir.path().into(),
             dir.path().join("c.toml"),
+            dir.path().into(),
             Arc::new(AtomicBool::new(false)),
         );
         assert!(host.inner.lock().unwrap().dormant.contains_key("abc-1"));
@@ -1558,7 +1566,10 @@ fn dashboard_url(url: &Url) -> bool {
 
 /// Permissions of the run-time `dashboard` capability: one per approval command.
 /// Add the command here and in `build.rs` (nothing else is copied per action).
-pub const DASHBOARD_PERMISSIONS: &[&str] = &["allow-analysis-approval-proof"];
+pub const DASHBOARD_PERMISSIONS: &[&str] = &[
+    "allow-analysis-approval-proof",
+    "allow-development-approval-proof",
+];
 
 static DIALOG_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LAST_DENIED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
@@ -1650,6 +1661,48 @@ pub async fn analysis_approval_proof(
         }
     );
     confirm_and_mint(&window, "TED · Analiz onayı", summary, binding, epoch).await
+}
+
+/// Native proof for one exact external development-task action. The dashboard
+/// supplies only identity and expected revision, never body or dialog text.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn development_approval_proof(
+    window: Webview,
+    host: State<'_, TerminalHost>,
+    key: String,
+    environment: String,
+    services: Vec<String>,
+    service: String,
+    revision: String,
+) -> Result<String, String> {
+    let epoch = ted::approval_proof::epoch();
+    if window.label() != MAIN || !window.url().is_ok_and(|url| dashboard_url(&url)) {
+        return Err("Onay yalnızca TED penceresinden verilebilir.".into());
+    }
+    let config = std::fs::read_to_string(&host.config_path)
+        .map_err(|e| e.to_string())
+        .and_then(|t| ted::config::TedConfig::parse(&t).map_err(|e| e.to_string()))?;
+    let (binding, summary) = ted::development::approval_prepare(
+        &config,
+        &host.radar_cwd,
+        &host.state_dir,
+        &key,
+        &environment,
+        &services,
+        &service,
+        &revision,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    confirm_and_mint(
+        &window,
+        "TED · Development task onayı",
+        summary,
+        binding,
+        epoch,
+    )
+    .await
 }
 
 /// Modal OS dialog answered by the person. Windows only; elsewhere there is no

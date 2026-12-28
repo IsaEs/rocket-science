@@ -102,7 +102,7 @@ fn cli(config: &Path, apply: bool, revision: &str, confirmed: bool) -> std::proc
     run(config, &args)
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn exact_development_preview_parity_public_mutation_default_and_enrolled_deny() {
+async fn exact_development_preview_parity_and_shared_native_proof() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let state = root.join("state");
@@ -250,19 +250,56 @@ kind="branch"
         error.to_string().contains("human approval proof"),
         "{error}"
     );
-    let mut ma = apply;
+    apply["proof"] = json!("00000000000000000000000000000000");
+    assert_ne!(http(port, token, apply.clone()).await.0, 200);
+    assert!(!root.join("attempted").exists());
+    let mut ma = apply.clone();
     ma.as_object_mut().unwrap().remove("action");
-    let error = mcp(&config, "ted_workspace_development_apply", ma).unwrap_err();
+    let error = mcp(&config, "ted_workspace_development_apply", ma.clone()).unwrap_err();
     assert!(error.contains("human approval proof"), "{error}");
     let error = cli(&config, true, revision, true);
     assert!(!error.status.success());
     assert!(String::from_utf8_lossy(&error.stderr).contains("human approval proof"));
     assert_eq!(preview["local_authority_ready"], true);
-    assert_eq!(preview["human_approval_available"], false);
+    assert_eq!(preview["human_approval_required"], true);
     assert!(!root.join("attempted").exists());
     assert_eq!(
         std::fs::read_to_string(workdir.join("work.json")).unwrap(),
         record.to_string()
+    );
+    // The daemon runs in this test process, so only this synthetic test can
+    // mint the same shared proof that the trusted desktop IPC would mint.
+    let cfg = TedConfig::parse(&raw).unwrap();
+    let (binding, summary) = ted::development::approval_prepare(
+        &cfg,
+        &root,
+        &state,
+        "DEMO-1",
+        "test",
+        &["alpha".into()],
+        "alpha",
+        revision,
+    )
+    .await
+    .unwrap();
+    assert!(summary.contains("POST /issue"));
+    let proof = ted::approval_proof::mint(binding).unwrap();
+    ma["proof"] = json!(proof);
+    assert!(mcp(&config, "ted_workspace_development_apply", ma).is_err());
+    assert!(!root.join("attempted").exists());
+    apply["proof"] = json!(proof);
+    apply["confirmed"] = json!(false);
+    let (status, response) = http(port, token, apply.clone()).await;
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(response["task"], "DEMO-2");
+    assert!(!response.to_string().contains(&proof));
+    assert_ne!(http(port, token, apply).await.0, 200);
+    assert_eq!(
+        std::fs::read_to_string(root.join("attempted"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
     );
     stop_tx.send(()).unwrap();
     daemon.await.unwrap().unwrap();

@@ -2565,7 +2565,8 @@ async fn run(command: Command) -> Result<()> {
                                 &services,
                                 &selected_service,
                                 &revision,
-                                confirmed
+                                confirmed,
+                                None
                             )
                             .await?
                         )?

@@ -471,6 +471,10 @@ fn normalize_live(raw: &str, kind: RefKind) -> Result<String> {
 }
 
 fn approval_snapshot(work: &Work) -> Result<Value> {
+    ensure!(
+        crate::analysis_work::development_status(work).0,
+        "Exact approved analysis and bound development session are required before development preflight"
+    );
     let state = work
         .analysis
         .as_ref()
@@ -1029,8 +1033,8 @@ async fn preflight_inner(
     let mut body = json!({"contract":1,"parent":key,"environment":environment,"services":services,
         "jira_context":context,"inventory":inventory,"analysis":approval,"rows":rows,
         "config_digest":sha(&json!({"development":cfg,"repos":config.releases.repos,"environment":env,"branch_pattern":config.deploy.branch_pattern,"service_pattern":config.deploy.service_pattern}))?,
-        "local_authority_ready":authority_ready,"human_approval_available":false,
-        "note":"Read-only evidence. Public mutation blocked until independent human approval proof is integrated. Local authority is an enrollment guard, not approval. No PR merge/deploy authorization."});
+        "local_authority_ready":authority_ready,"human_approval_required":true,"native_dialog_supported":cfg!(windows),
+        "note":"Read-only evidence. One service requires an independent native desktop approval. Local authority is an enrollment guard, not approval. No PR merge/deploy authorization."});
     body["revision"] = json!(sha(&body)?);
     Ok(body)
 }
@@ -1272,8 +1276,132 @@ fn save_work(dir: &Dir, path: &Path, work: &Work, prior: &[u8], lock: (u64, u64)
     }
     result
 }
-/// Apply one service to an exact, freshly reproduced plan. A second service
-/// must get a new preview after the first task changes the child inventory.
+/// A canonical preflight from the authoritative local Work record and fresh
+/// upstream reads, not a client-supplied action body. The selected service and
+/// entire plan are bound using the shared human-proof table.
+fn selected_row<'a>(plan: &'a Value, service: &str, revision: &str) -> Result<&'a Value> {
+    ensure!(
+        revision.len() == 64 && revision.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Invalid development revision"
+    );
+    ensure!(
+        plan["revision"] == revision,
+        "Development preview changed; inspect and approve the new revision"
+    );
+    let row = plan["rows"]
+        .as_array()
+        .context("Development rows missing")?
+        .iter()
+        .find(|r| r["service"] == service)
+        .context("Service was not in the approved preview")?;
+    ensure!(
+        matches!(row["task_action"].as_str(), Some("create" | "reuse")),
+        "Earlier dispatch may be uncertain; no new task can be created"
+    );
+    Ok(row)
+}
+
+fn approval_binding(plan: &Value, service: &str) -> Result<[u8; 32]> {
+    let snapshot = serde_json::to_string(plan)?;
+    Ok(crate::approval_proof::binding(
+        "jira.development.apply",
+        &[service, &snapshot],
+    ))
+}
+
+/// Show every external action fact (including every field sent) from the exact
+/// selected canonical row. No truncation or user-supplied dialog text.
+fn approval_summary(
+    cfg: &DevelopmentConfig,
+    plan: &Value,
+    service: &str,
+    revision: &str,
+) -> Result<String> {
+    let row = selected_row(plan, service, revision)?;
+    let context = &plan["jira_context"];
+    let settings = cfg
+        .services
+        .get(service)
+        .context("Development service not configured")?;
+    let parent = plan["parent"].as_str().context("Missing parent identity")?;
+    let project = parent.split_once('-').context("Missing Jira project")?.0;
+    let action = row["task_action"].as_str().unwrap();
+    let action_detail = if action == "create" {
+        format!(
+            "Jira create: POST /issue\nExact request body: {}",
+            serde_json::to_string(&row["create_body"])?
+        )
+    } else {
+        let task = row["task"].as_str().context("Missing reusable child")?;
+        let child = plan["inventory"]["children"]
+            .as_array()
+            .context("Missing child inventory")?
+            .iter()
+            .find(|c| c["key"] == task)
+            .context("Reusable child missing from inventory")?;
+        format!(
+            "Local package binding only (no Jira POST): {}",
+            serde_json::to_string(child)?
+        )
+    };
+    let summary = format!(
+        "TED development task · approve exactly ONE service\nSite: {}\nAccount: {} · profile: {}\nProject: {project} · parent: {parent} ({})\nSelected service: {service} · repo: {}\nContent Type: {} = {}\nEnvironment: {} · live ref: {}\nLive SHA: {}\nDeployment task: {} · epic ref: {}\nEpic SHA: {}\nAnalysis revision: {} · approval digest: {}\nPreflight revision: {revision}\nSelected scope: {}\nLocal package: {}\n{action_detail}\nNo Git, merge, deploy or transition. Default: No.",
+        context["site"].as_str().context("Missing Jira site")?,
+        context["actor"].as_str().context("Missing Jira account")?,
+        context["profile"]
+            .as_str()
+            .context("Missing Radar profile")?,
+        plan["inventory"]["parent_id"],
+        row["repo"].as_str().context("Missing repository")?,
+        cfg.content_type_field,
+        serde_json::to_string(&settings.content_type_match)?,
+        plan["environment"],
+        row["live_reference"],
+        row["baseline_sha"],
+        row["deployment_task"],
+        row["target_branch"],
+        row["target_sha"],
+        plan["analysis"]["revision"],
+        plan["analysis"]["digest"],
+        plan["services"],
+        row["package"],
+    );
+    // A native dialog is not a scrolling document. Reject a body too long to
+    // show in full, or formatting characters that can visually reorder facts.
+    ensure!(summary.encode_utf16().count()<=1800 && summary.lines().count()<=20
+        && !summary.chars().any(|c|matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{200b}'..='\u{200d}'|'\u{feff}')),
+        "Exact development action cannot be shown safely in full; no approval issued");
+    Ok(summary)
+}
+
+/// Called by the trusted dashboard command before the native confirmation.
+/// Reproduces the exact stored-state/preflight revision and computes binding;
+/// never mints a proof itself.
+#[allow(clippy::too_many_arguments)]
+pub async fn approval_prepare(
+    config: &TedConfig,
+    cwd: &Path,
+    state_dir: &Path,
+    key: &str,
+    environment: &str,
+    services: &[String],
+    service: &str,
+    revision: &str,
+) -> Result<([u8; 32], String)> {
+    authority_local(&config.jira.development, state_dir, key)?;
+    let plan = preflight(config, cwd, state_dir, key, environment, services).await?;
+    authority_context(
+        &config.jira.development,
+        state_dir,
+        key,
+        &plan["jira_context"],
+    )?;
+    let summary = approval_summary(&config.jira.development, &plan, service, revision)?;
+    Ok((approval_binding(&plan, service)?, summary))
+}
+
+/// Applies one exact service from a freshly reproduced plan. The legacy bool
+/// is not human approval. No CLI/MCP client can mint or forward native proof.
 #[allow(clippy::too_many_arguments)]
 pub async fn apply(
     config: &TedConfig,
@@ -1284,56 +1412,15 @@ pub async fn apply(
     services: &[String],
     service: &str,
     revision: &str,
-    confirmed: bool,
+    _confirmed: bool,
+    proof: Option<&str>,
 ) -> Result<Value> {
     request_valid(config, key, environment, services)?;
-    ensure!(
-        confirmed,
-        "Explicit user approval of this exact development preview is required"
-    );
     authority_local(&config.jira.development, state_dir, key)?;
-    require_human_approval()?;
-    apply_authorized(
-        config,
-        cwd,
-        state_dir,
-        key,
-        environment,
-        services,
-        service,
-        revision,
-        confirmed,
-    )
-    .await
-}
-
-fn require_human_approval() -> Result<()> {
-    // Draft #140 stays read-only until the shared human-proof API is integrated.
-    // Neither the legacy boolean nor the enrollment fingerprint is human proof.
-    bail!("Development mutation disabled: independent human approval proof is not available")
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn apply_authorized(
-    config: &TedConfig,
-    cwd: &Path,
-    state_dir: &Path,
-    key: &str,
-    environment: &str,
-    services: &[String],
-    service: &str,
-    revision: &str,
-    confirmed: bool,
-) -> Result<Value> {
     ensure!(
-        confirmed,
-        "Explicit user approval of this exact development preview is required"
+        proof.is_some_and(|p| p.len() == 32 && p.bytes().all(|b| b.is_ascii_hexdigit())),
+        "Development mutation requires independent human approval proof from TED desktop"
     );
-    ensure!(
-        revision.len() == 64 && revision.bytes().all(|b| b.is_ascii_hexdigit()),
-        "Invalid development revision"
-    );
-    authority_local(&config.jira.development, state_dir, key)?;
     let store = Store::new(state_dir);
     let path = store.dir(key)?;
     let dir = open_dir(&path)?;
@@ -1345,20 +1432,9 @@ async fn apply_authorized(
         key,
         &plan["jira_context"],
     )?;
-    ensure!(
-        plan["revision"] == revision,
-        "Development preview changed; inspect and approve the new revision"
-    );
-    let row = plan["rows"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|r| r["service"] == service)
-        .context("Service was not in the approved preview")?;
-    ensure!(
-        matches!(row["task_action"].as_str(), Some("create" | "reuse")),
-        "Earlier dispatch may be uncertain; no new task can be created"
-    );
+    let row = selected_row(&plan, service, revision)?;
+    // Enforce the same full, displayable native action on redeem as mint.
+    approval_summary(&config.jira.development, &plan, service, revision)?;
     let repo = row["repo"].as_str().unwrap();
     let cfg = &config.jira.development;
     let s = &cfg.services[service];
@@ -1370,19 +1446,29 @@ async fn apply_authorized(
     let (_work_lock, work_lock_id) = lock_file(&dir, ".work.lock")?;
     pin_current(&path, &dir)?;
     check_lock(&dir, ".work.lock", work_lock_id)?;
+    let work = load_work(&dir, key)?;
+    ensure!(
+        approval_snapshot(&work)? == plan["analysis"]
+            && local_packages(&work, repo, row["task"].as_str())? == row["package"],
+        "Analysis or local package changed before dispatch"
+    );
+    let live_context = bridge.worklog_context().await?;
+    authority_context(cfg, state_dir, key, &live_context)?;
+    ensure!(
+        live_context == plan["jira_context"],
+        "Jira context changed before dispatch"
+    );
+    pin_current(&path, &dir)?;
+    check_lock(&dir, ".development.lock", claim_id)?;
+    check_lock(&dir, ".work.lock", work_lock_id)?;
+    crate::approval_proof::redeem(proof, approval_binding(&plan, service)?)
+        .context("Development task human approval proof is invalid, expired or not issued for this exact action")?;
     let task = if let Some(child) = row["task"].as_str() {
         child.to_owned()
     } else {
-        let work = load_work(&dir, key)?;
-        ensure!(
-            approval_snapshot(&work)? == plan["analysis"]
-                && local_packages(&work, repo, None)? == row["package"],
-            "Analysis or local package changed before dispatch"
-        );
         let body = &row["create_body"];
         let guard = json!({"context":plan["jira_context"],"inventory":plan["inventory"],"service_field":cfg.service_field,
             "content_type_field":cfg.content_type_field,"check":row["create_check"],"body":body});
-        authority_context(cfg, state_dir, key, &bridge.worklog_context().await?)?;
         attempt_file(&dir, repo, service, &plan, revision)?;
         check_lock(&dir, ".development.lock", claim_id)?;
         check_lock(&dir, ".work.lock", work_lock_id)?;
@@ -1557,7 +1643,13 @@ mod tests {
         assert!(fingerprint_for(&root, site, "../DEMO", device).is_err());
         assert!(canonical_machine_id("00000000-0000-0000-0000-000000000000").is_err());
         assert!(canonical_machine_id("invalid").is_err());
-        assert!(require_human_approval().is_err());
+        assert!(
+            crate::approval_proof::redeem(
+                None,
+                crate::approval_proof::binding("jira.development.apply", &["fixture"])
+            )
+            .is_err()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1615,6 +1707,10 @@ kind="branch"
 "#,
             serde_json::to_string(&radar.to_string_lossy()).unwrap()
         );
+        let mut stale_target = record.clone();
+        stale_target["analysis"]["approval"]["same_session"] = json!({"record_id":"s1","provider":"claude","external_id":"00000000-0000-4000-8000-000000000001","cwd":root,"canonical_cwd":root,"repo":"","branch":""});
+        let stale_target: Work = serde_json::from_value(stale_target).unwrap();
+        assert!(approval_snapshot(&stale_target).is_err());
         let mut cfg = TedConfig::parse(&raw).unwrap();
         let site = "http://127.0.0.1:1/rest/api/2";
         let fp = authority_fingerprint(&state, site, "DEMO").unwrap();
@@ -1666,6 +1762,22 @@ kind="branch"
             .unwrap();
         assert_eq!(preview["local_authority_ready"], true);
         let rev = preview["revision"].as_str().unwrap();
+        let (binding, summary) = approval_prepare(
+            &cfg, &root, &state, "DEMO-1", "test", &services, "alpha", rev,
+        )
+        .await
+        .unwrap();
+        assert!(
+            summary.contains(site)
+                && summary.contains("BT/alpha")
+                && summary.contains("customfield_2")
+                && summary.contains(&"a".repeat(40))
+                && summary.contains("POST /issue")
+        );
+        assert!(summary.contains(&"b".repeat(40)) && summary.contains(rev));
+        let mut oversized = preview.clone();
+        oversized["rows"][0]["create_body"]["fields"]["description"] = json!("x".repeat(2000));
+        assert!(approval_summary(&cfg.jira.development, &oversized, "alpha", rev).is_err());
         let mut foreign = cfg.clone();
         foreign
             .jira
@@ -1674,9 +1786,19 @@ kind="branch"
             .as_mut()
             .unwrap()
             .fingerprint = "0".repeat(64);
+        let proof = crate::approval_proof::mint(binding).unwrap();
         assert!(
             apply(
-                &foreign, &root, &state, "DEMO-1", "test", &services, "alpha", rev, true
+                &foreign,
+                &root,
+                &state,
+                "DEMO-1",
+                "test",
+                &services,
+                "alpha",
+                rev,
+                true,
+                Some(&proof)
             )
             .await
             .unwrap_err()
@@ -1684,31 +1806,134 @@ kind="branch"
             .contains("different device/state directory")
         );
         assert!(
-            apply_authorized(
-                &foreign, &root, &state, "DEMO-1", "test", &services, "alpha", rev, true
-            )
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("different device/state directory")
-        );
-        assert!(!root.join("attempted").exists());
-        assert!(
             apply(
-                &cfg, &root, &state, "DEMO-1", "test", &services, "alpha", rev, true
+                &cfg, &root, &state, "DEMO-1", "test", &services, "alpha", rev, true, None
             )
             .await
             .unwrap_err()
             .to_string()
             .contains("human approval proof")
         );
+        assert!(
+            apply(
+                &cfg,
+                &root,
+                &state,
+                "DEMO-1",
+                "test",
+                &services,
+                "alpha",
+                rev,
+                true,
+                Some("00000000000000000000000000000000")
+            )
+            .await
+            .is_err()
+        );
+        let wrong = crate::approval_proof::mint(crate::approval_proof::binding(
+            "analysis.approve",
+            &["fixture"],
+        ))
+        .unwrap();
+        assert!(
+            apply(
+                &cfg,
+                &root,
+                &state,
+                "DEMO-1",
+                "test",
+                &services,
+                "alpha",
+                rev,
+                true,
+                Some(&wrong)
+            )
+            .await
+            .is_err()
+        );
+        // Wrong binding burns proof; wrong service and stale config cannot send.
+        assert!(
+            crate::approval_proof::redeem(
+                Some(&wrong),
+                crate::approval_proof::binding("analysis.approve", &["fixture"])
+            )
+            .is_err()
+        );
+        assert!(
+            apply(
+                &cfg,
+                &root,
+                &state,
+                "DEMO-1",
+                "test",
+                &services,
+                "beta",
+                rev,
+                true,
+                Some(&proof)
+            )
+            .await
+            .is_err()
+        );
+        let mut stale_cfg = cfg.clone();
+        stale_cfg
+            .jira
+            .development
+            .parent_types
+            .push("Different".into());
+        assert!(
+            apply(
+                &stale_cfg,
+                &root,
+                &state,
+                "DEMO-1",
+                "test",
+                &services,
+                "alpha",
+                rev,
+                true,
+                Some(&proof)
+            )
+            .await
+            .is_err()
+        );
+        let mut bad_site = cfg.clone();
+        let other = "https://other.invalid/rest/api/2";
+        let a = bad_site.jira.development.authority.as_mut().unwrap();
+        a.site = other.into();
+        a.fingerprint = authority_fingerprint(&state, other, "DEMO").unwrap();
+        assert!(
+            apply(
+                &bad_site,
+                &root,
+                &state,
+                "DEMO-1",
+                "test",
+                &services,
+                "alpha",
+                rev,
+                true,
+                Some(&proof)
+            )
+            .await
+            .is_err()
+        );
         assert!(!root.join("attempted").exists());
         let changed:crate::analysis_work::AnalysisDraft=serde_json::from_value(json!({"problem":"new","requirements":"fixture","acceptance_criteria":"fixture","assumptions":"","open_questions":"","decisions_risks":""})).unwrap();
         let store = Store::new(&state);
         store.analysis_save("DEMO-1", 1, changed.clone()).unwrap();
         assert!(
-            apply_authorized(
-                &cfg, &root, &state, "DEMO-1", "test", &services, "alpha", rev, true
+            apply(
+                &cfg,
+                &root,
+                &state,
+                "DEMO-1",
+                "test",
+                &services,
+                "alpha",
+                rev,
+                true,
+                Some(&proof)
             )
             .await
             .is_err()
@@ -1717,6 +1942,8 @@ kind="branch"
         std::fs::write(wd.join("work.json"), record.to_string()).unwrap();
         std::fs::write(root.join("delay"), "").unwrap();
         std::fs::write(root.join("lost"), "").unwrap();
+        let proof = crate::approval_proof::mint(binding).unwrap();
+        let retained = proof.clone();
         let (c, r, st, ss, rv) = (
             cfg.clone(),
             root.clone(),
@@ -1725,7 +1952,19 @@ kind="branch"
             rev.to_owned(),
         );
         let child = tokio::spawn(async move {
-            apply_authorized(&c, &r, &st, "DEMO-1", "test", &ss, "alpha", &rv, true).await
+            apply(
+                &c,
+                &r,
+                &st,
+                "DEMO-1",
+                "test",
+                &ss,
+                "alpha",
+                &rv,
+                false,
+                Some(&proof),
+            )
+            .await
         });
         for _ in 0..300 {
             if root.join("attempted").exists() {
@@ -1735,8 +1974,17 @@ kind="branch"
         }
         assert!(root.join("attempted").exists());
         assert!(
-            apply_authorized(
-                &cfg, &root, &state, "DEMO-1", "test", &services, "alpha", rev, true
+            apply(
+                &cfg,
+                &root,
+                &state,
+                "DEMO-1",
+                "test",
+                &services,
+                "alpha",
+                rev,
+                true,
+                Some(&retained)
             )
             .await
             .unwrap_err()
@@ -1751,6 +1999,7 @@ kind="branch"
         assert!(store.analysis_save("DEMO-1", 1, changed).is_err());
         std::fs::write(root.join("release"), "").unwrap();
         assert!(child.await.unwrap().is_err());
+        assert!(crate::approval_proof::redeem(Some(&retained), binding).is_err());
         let blocked = preflight(&cfg, &root, &state, "DEMO-1", "test", &services)
             .await
             .unwrap();
@@ -1759,7 +2008,7 @@ kind="branch"
             "blocked_uncertain_dispatch"
         );
         assert!(
-            apply_authorized(
+            approval_prepare(
                 &cfg,
                 &root,
                 &state,
@@ -1767,8 +2016,7 @@ kind="branch"
                 "test",
                 &services,
                 "alpha",
-                blocked["revision"].as_str().unwrap(),
-                true
+                blocked["revision"].as_str().unwrap()
             )
             .await
             .is_err()
@@ -1778,7 +2026,8 @@ kind="branch"
             .await
             .unwrap();
         assert_eq!(observed["rows"][0]["task_action"], "reuse");
-        let result = apply_authorized(
+        let observed_rev = observed["revision"].as_str().unwrap();
+        let (binding, summary) = approval_prepare(
             &cfg,
             &root,
             &state,
@@ -1786,12 +2035,43 @@ kind="branch"
             "test",
             &services,
             "alpha",
-            observed["revision"].as_str().unwrap(),
-            true,
+            observed_rev,
+        )
+        .await
+        .unwrap();
+        assert!(summary.contains("no Jira POST"));
+        let reuse_proof = crate::approval_proof::mint(binding).unwrap();
+        let result = apply(
+            &cfg,
+            &root,
+            &state,
+            "DEMO-1",
+            "test",
+            &services,
+            "alpha",
+            observed_rev,
+            false,
+            Some(&reuse_proof),
         )
         .await
         .unwrap();
         assert_eq!(result["task"], "DEMO-2");
+        assert!(
+            apply(
+                &cfg,
+                &root,
+                &state,
+                "DEMO-1",
+                "test",
+                &services,
+                "alpha",
+                observed_rev,
+                true,
+                Some(&reuse_proof)
+            )
+            .await
+            .is_err()
+        );
         assert_eq!(
             std::fs::read_to_string(root.join("attempted"))
                 .unwrap()
