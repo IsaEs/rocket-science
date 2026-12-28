@@ -253,6 +253,25 @@ fn exact_evidence_is_needed_for_a_proposal_and_nothing_is_written() {
     assert_eq!(missing["integration_proposal"]["state"], "blocked");
     set_pr(&fx, "feature/clean", &fx.clean, &fx.epic);
 
+    // A PR answered from Radar's stale cache is not current: unknown, never found.
+    let mut stale = std::fs::read_to_string(fx.root.join("pr.json")).unwrap();
+    stale = stale.replacen(
+        "\"pull_request\":{",
+        "\"pull_request\":{\"_radar_cache\":{\"status\":\"stale\"},",
+        1,
+    );
+    std::fs::write(fx.root.join("pr.json"), &stale).unwrap();
+    let (_, stale_pr) = cli(&fx, &args(&fx, "feature/clean", &fx.clean));
+    assert_eq!(stale_pr["pr_lookup"]["state"], "unknown");
+    assert!(
+        stale_pr["pr_lookup"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("stale")
+    );
+    assert_eq!(stale_pr["observation_complete"], false);
+    set_pr(&fx, "feature/clean", &fx.clean, &fx.epic);
+
     // A different commit on the pushed feature ref is reported, not hidden.
     let (_, moved) = cli(&fx, &args(&fx, "feature/clean", &fx.conflict));
     assert_eq!(moved["source_push"]["state"], "different");

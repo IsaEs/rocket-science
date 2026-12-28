@@ -343,6 +343,12 @@ async fn verify_checkout(r: &Request, origin_url: &str) -> Result<()> {
     Ok(())
 }
 
+/// Radar marks an answer served from its stale cache (or a failed refresh); such an
+/// answer is not current evidence.
+fn is_stale(v: &Value) -> bool {
+    v["_radar_cache"]["status"] == "stale" || v.get("_error").is_some()
+}
+
 /// Exact PR evidence. Differences are named by field, never by raw output.
 fn verify_pr(pr: &Value, r: &Request, feature: &str, epic: Option<&str>) -> State {
     let same = |v: &Value, want: &str| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(want));
@@ -648,6 +654,10 @@ async fn observe(bridge: &RadarBridge<'_>, req: &Request, origin_url: &str, feat
         })
         .await
     {
+        Ok(v) if is_stale(&v) || is_stale(&v["pull_request"]) => st(
+            "unknown",
+            "Radar answered the PR from its stale cache; the status is not current",
+        ),
         Ok(v) => verify_pr(&v["pull_request"], req, feature, resolved_epic),
         Err(_) => st(
             "unknown",
