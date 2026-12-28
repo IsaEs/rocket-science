@@ -1015,6 +1015,9 @@ enum HandoffCommand {
         /// Generation shown by rollback-plan.
         #[arg(long)]
         expected_generation: u64,
+        /// Digest shown by rollback-plan (the exact record that was inspected).
+        #[arg(long)]
+        expected_digest: String,
         #[arg(long)]
         yes: bool,
     },
@@ -2408,7 +2411,13 @@ async fn run(command: Command) -> Result<()> {
             command: AgentCommand::Handoff { command },
         } => {
             fn read_context(path: &std::path::Path) -> Result<String> {
-                let bytes = std::fs::read(path)
+                use std::io::Read;
+                // Bounded read: never pull an arbitrarily large file into memory.
+                let mut bytes = Vec::new();
+                std::fs::File::open(path)
+                    .with_context(|| format!("Cannot read {}", path.display()))?
+                    .take(20_001)
+                    .read_to_end(&mut bytes)
                     .with_context(|| format!("Cannot read {}", path.display()))?;
                 if bytes.len() > 20_000 {
                     bail!("Handoff text is larger than 20000 bytes");
@@ -2454,12 +2463,14 @@ async fn run(command: Command) -> Result<()> {
                     config,
                     issue,
                     expected_generation,
+                    expected_digest,
                     yes,
                 } => {
                     let (_, state_dir) = load_config(&config)?;
                     ted::work::Store::new(&state_dir).handoff_rollback(
                         &issue,
                         expected_generation,
+                        &expected_digest,
                         yes,
                     )?;
                     println!("{}", serde_json::json!({"restored": true}));

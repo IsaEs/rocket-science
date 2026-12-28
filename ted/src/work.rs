@@ -239,6 +239,14 @@ fn check_url(url: &str) -> Result<()> {
     }
 }
 
+pub fn digest_of(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("Cannot create {}", dir.display()))?;
@@ -1221,6 +1229,7 @@ impl Store {
         Ok(serde_json::json!({
             "available": true,
             "owner_generation": current.owner_generation,
+            "digest": digest_of(&std::fs::read(dir.join("work.json"))?),
             "restore_generation": old.owner_generation,
             "sessions_removed_by_restore": dropped,
             "sessions_in_backup": kept,
@@ -1234,6 +1243,7 @@ impl Store {
         &self,
         key: &str,
         expected_generation: u64,
+        expected_digest: &str,
         confirmed: bool,
     ) -> Result<()> {
         if !confirmed {
@@ -1247,13 +1257,24 @@ impl Store {
                 "Owner generation değişti veya aktarım yok; önce geri dönüş planını yeniden okuyun"
             );
         }
+        // Compare-and-swap on the exact record that was inspected: a generation number alone
+        // can repeat (rollback, then a new handoff) and must not authorize a different state.
+        let current_bytes = std::fs::read(dir.join("work.json"))?;
+        if digest_of(&current_bytes) != expected_digest {
+            bail!("Kayıt planı okuduktan sonra değişti; geri dönüş planını yeniden okuyun");
+        }
         // A handoff target that may still be running (or whose state cannot be verified) keeps
         // writing into the worktree: restoring would orphan a live writer, so it is refused.
         for s in current.sessions.iter().filter(|s| s.handoff.is_some()) {
             let live = crate::agent_inventory::session_liveness(&self.state_dir(), key, s);
-            if !matches!(live.state, crate::agent_live::LiveState::Recorded) {
+            // `Recorded` only means "no live evidence". A target that was started needs positive
+            // proof it is gone (the OS reports its exact pid absent) or an explicit end by the
+            // person (`end_session`); a target that was never started has nothing to stop.
+            let started = s.handoff.as_ref().is_some_and(|h| h.launched);
+            let gone = live.exit_verified || s.ended_at.is_some();
+            if !matches!(live.state, crate::agent_live::LiveState::Recorded) || (started && !gone) {
                 bail!(
-                    "Hedef oturum {} canlı veya doğrulanamıyor ({}); önce onu sonlandırın",
+                    "Hedef oturum {} canlı veya kapandığı doğrulanamıyor ({}); önce onu sonlandırın",
                     s.id,
                     live.reason
                 );
@@ -1265,10 +1286,12 @@ impl Store {
         if old.key != key || old.owner_generation != 0 {
             bail!("Geri dönüş kaydı bu iş için geçerli bir ilk durum değil");
         }
-        let keep = dir.join(format!("work.post-handoff-{expected_generation}.json"));
+        let keep = dir.join(format!(
+            "work.post-handoff-{expected_generation}-{}.json",
+            &expected_digest[..12.min(expected_digest.len())]
+        ));
         {
             use std::io::Write;
-            let current_bytes = std::fs::read(dir.join("work.json"))?;
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
