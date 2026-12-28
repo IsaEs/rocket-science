@@ -49,7 +49,8 @@ struct Fx {
 /// base -> epic edits pom.xml; `clean` edits another file; `conflict` edits pom.xml differently.
 fn fixture() -> Fx {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
+    // Not canonicalized: on Windows that yields a `\\?\` path Git reads as a host name.
+    let root = tmp.path().to_path_buf();
     let remote = root.join("remote.git");
     std::fs::create_dir_all(&remote).unwrap();
     git(&remote, &["init", "-q", "--bare", "-b", "main"]);
