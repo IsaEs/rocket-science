@@ -822,22 +822,20 @@ pub fn worktree_contention(
         };
         match std::fs::canonicalize(&e.cwd) {
             Ok(other) if other == mine => return Some(reason),
-            // Inside this worktree: always the same working tree. An ancestor folder is the
-            // same working tree only when it resolves to the very same Git checkout root
-            // (a plain folder, or another checkout that merely holds this worktree, is not).
-            Ok(other) if other.starts_with(&mine) => return Some(reason),
-            Ok(other) if mine.starts_with(&other) => {
+            Ok(other) => {
+                // One working tree is one Git checkout: any two directories that resolve to
+                // the same checkout root share files, nested or not (sibling packages of one
+                // repository included). When a root cannot be resolved, fall back to nesting;
+                // an ancestor that is not a checkout is just a folder, never the same tree.
                 let theirs = crate::handoff_snapshot::canonical_toplevel(&other);
-                let same = match (&my_top, theirs) {
-                    (Some(a), Some(b)) => *a == b,
-                    (None, _) => true,
-                    (Some(_), None) => false,
+                let same = match (&my_top, &theirs) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => other.starts_with(&mine) || (my_top.is_none() && mine.starts_with(&other)),
                 };
                 if same {
                     return Some(reason);
                 }
             }
-            Ok(_) => {}
             Err(_) => return Some("other_claim_directory_unresolvable"),
         }
     }
