@@ -1505,10 +1505,24 @@ pub fn start_host(state_dir: &Path, exe: &Path) -> Result<()> {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    command
-        .spawn()
-        .with_context(|| format!("cannot start the terminal host {}", copy.display()))?;
-    Ok(())
+    match command.spawn() {
+        Ok(_) => Ok(()),
+        // The caller runs inside a job that does not allow its processes to leave
+        // it. That is the environment's policy and is not worked around: the host
+        // starts inside the same job and lives as long as the job does.
+        #[cfg(windows)]
+        Err(e) if e.raw_os_error() == Some(5) => {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0000_0008 | 0x0000_0200);
+            command
+                .spawn()
+                .map(|_| ())
+                .with_context(|| format!("cannot start the terminal host {}", copy.display()))
+        }
+        Err(e) => {
+            Err(e).with_context(|| format!("cannot start the terminal host {}", copy.display()))
+        }
+    }
 }
 
 fn file_digest(path: &Path) -> std::io::Result<String> {
@@ -1553,11 +1567,19 @@ fn harden_dir(dir: &Path) -> Result<()> {
             .context("cannot read the current user SID")?;
         // Drop every explicit entry someone may have added earlier (and let the
         // children inherit again), then keep only the current user on the folder.
-        let _ = crate::background_process::command("icacls")
+        let reset = crate::background_process::command("icacls")
             .arg(dir)
-            .args(["/reset", "/T", "/C", "/Q"])
+            .args(["/reset", "/C", "/Q"])
             .stdin(std::process::Stdio::null())
-            .output();
+            .output()
+            .context("icacls could not run")?;
+        if !reset.status.success() {
+            anyhow::bail!(
+                "icacls could not reset {}: {}",
+                dir.display(),
+                String::from_utf8_lossy(&reset.stdout).trim()
+            );
+        }
         let status = crate::background_process::command("icacls")
             .arg(dir)
             .args(["/inheritance:r", "/grant:r"])
