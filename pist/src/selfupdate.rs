@@ -9,7 +9,12 @@
 //! - Sürüm etiketi derleme anında `RELEASE_TAG` ile gömülür; etiketsiz (yerel)
 //!   derlemeler otomatik güncellenmez, `--force` ile güncellenebilir.
 //! - İndirme `curl` ile yapılır (Windows 10+ ile gelir, Windows sertifika deposunu
-//!   kullanır, `HTTPS_PROXY`'ye uyar). Yayının `SHA256SUMS` dosyası zorunludur; yapılandırılmış HTTPS kaynak/redirect zincirine güvenilir.
+//!   kullanır, `HTTPS_PROXY`'ye uyar). Son etiket URL'si yapılandırılmış
+//!   repo ve yol ile tam eşleşmelidir. Manifest ve dosya indirmelerinde
+//!   yapılandırılan HTTPS kaynağı ve HTTPS yönlendirme zincirinin tamamı
+//!   güvenilir kabul edilir (GitHub CDN veya kurumsal ayna dahil).
+//!   `SHA256SUMS` byte bütünlüğü sağlar; bağımsız dijital imza değildir.
+//!   Son URL kontrolü ara yönlendirme adreslerini doğrulamaz.
 //! - Değiştirme: aynı hedefin OS kilidi altında benzersiz bir işlem dizini
 //!   açılır; önceki dosya burada korunur. Windows'ta değiştirmeyen MoveFileExW,
 //!   Unix'te üzerine yazmayan sabit bağlantı ve kaynak kaldırma kullanılır.
@@ -69,6 +74,8 @@ impl Source {
             .ok_or("güncelleme kaynağı yok: repo ayarlayın (ör. sahip/repo)")?;
         let valid = |part: &str| {
             !part.is_empty()
+                && part != "."
+                && part != ".."
                 && part
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
@@ -84,11 +91,12 @@ impl Source {
         let base = non_empty(base).unwrap_or_else(|| DEFAULT_BASE.to_string());
         // Release files are code that gets executed: never over plain HTTP. Tests
         // alone may use a local file:// tree.
-        if !(base.starts_with("https://") || cfg!(test) && base.starts_with("file://")) {
-            return Err(format!("geçersiz adres '{base}': https:// ile başlamalı"));
+        let base = base.trim_end_matches('/');
+        if !(valid_https_base(base) || cfg!(test) && base.starts_with("file://")) {
+            return Err("geçersiz adres: güvenilir https:// ana adresi gerekli".into());
         }
         Ok(Source {
-            base: base.trim_end_matches('/').to_string(),
+            base: base.to_string(),
             repo,
             proxy: non_empty(proxy),
         })
@@ -97,6 +105,71 @@ impl Source {
     fn url(&self, path: &str) -> String {
         format!("{}/{}/releases/{path}", self.base, self.repo)
     }
+}
+
+/// Require an unambiguous HTTPS authority and path. Exact comparison with
+/// curl's effective URL deliberately refuses canonicalization aliases.
+fn valid_https_base(base: &str) -> bool {
+    let Some(rest) = base.strip_prefix("https://") else {
+        return false;
+    };
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let (host, port) = if let Some(ipv6) = authority.strip_prefix('[') {
+        let Some((host, suffix)) = ipv6.split_once(']') else {
+            return false;
+        };
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        let port = if suffix.is_empty() {
+            None
+        } else if let Some(port) = suffix.strip_prefix(':') {
+            Some(port)
+        } else {
+            return false;
+        };
+        (host, port)
+    } else {
+        let (host, port) = authority
+            .split_once(':')
+            .map_or((authority, None), |(host, port)| (host, Some(port)));
+        let valid_host = host.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+        if !valid_host {
+            return false;
+        }
+        (host, port)
+    };
+    !host.is_empty()
+        && port.is_none_or(|port| {
+            !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && port.parse::<u16>().is_ok_and(|n| n != 0)
+        })
+        && (path.is_empty()
+            || path.split('/').all(|segment| {
+                !segment.is_empty()
+                    && segment != "."
+                    && segment != ".."
+                    && segment
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+            }))
+}
+
+fn valid_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag != "."
+        && tag != ".."
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,18 +217,25 @@ pub fn latest_tag(source: &Source) -> Result<String> {
             String::from_utf8_lossy(&stderr).trim()
         ));
     }
-    tag_from_url(url).ok_or_else(|| format!("{}: henüz yayın yok", source.repo))
+    tag_from_url(source, url).ok_or_else(|| {
+        format!(
+            "{}: son yayın adresi yapılandırılmış repo ile eşleşmedi",
+            source.repo
+        )
+    })
 }
 
-fn tag_from_url(url: &str) -> Option<String> {
-    let tag = url.split_once("/releases/tag/")?.1;
-    let tag = tag.split(['?', '#']).next()?.trim_end_matches('/');
+fn tag_from_url(source: &Source, url: &str) -> Option<String> {
+    if !valid_https_base(&source.base) {
+        return None;
+    }
+    let prefix = source.url("tag/");
+    let tag = url.strip_prefix(&prefix)?;
+    // GitHub may encode '+' in a tag. This exact, single decoding is the
+    // sole exception; all other percent escapes, query/fragment, and path
+    // separators fail closed.
     let decoded = tag.replace("%2B", "+").replace("%2b", "+");
-    let valid = !decoded.is_empty()
-        && decoded
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-_.+".contains(c));
-    valid.then_some(decoded)
+    valid_tag(&decoded).then_some(decoded)
 }
 
 /// Bu platform için yayındaki olası dosya adları, tercih sırasıyla.
@@ -198,6 +278,9 @@ fn install_checked(
     target: &Path,
     before_replace: &dyn Fn(&Path) -> Result<()>,
 ) -> Result<Outcome> {
+    if !valid_tag(tag) {
+        return Err("geçersiz yayın etiketi".into());
+    }
     let _lock = UpdateLock::acquire(target)?;
     match std::fs::symlink_metadata(target) {
         Ok(m) if regular(&m) => {
@@ -844,16 +927,61 @@ mod tests {
 
     #[test]
     fn reads_tag_from_redirect() {
+        let source = Source::resolve(Some("o/r"), None, None).unwrap();
+        for (url, tag) in [
+            (
+                "https://github.com/o/r/releases/tag/v2026.12.16",
+                "v2026.12.16",
+            ),
+            (
+                "https://github.com/o/r/releases/tag/v1.0.0%2Bwin",
+                "v1.0.0+win",
+            ),
+            (
+                "https://github.com/o/r/releases/tag/v1.0.0+win",
+                "v1.0.0+win",
+            ),
+        ] {
+            assert_eq!(tag_from_url(&source, url).as_deref(), Some(tag));
+        }
+        for url in [
+            "https://github.com/o/r/releases",
+            "https://x/o/r/releases/tag/v1",
+            "https://github.com.evil.test/o/r/releases/tag/v1",
+            "https://github.com@evil.test/o/r/releases/tag/v1",
+            "https://evil.test@github.com/o/r/releases/tag/v1",
+            "https://github.com:8443/o/r/releases/tag/v1",
+            "http://github.com/o/r/releases/tag/v1",
+            "https://github.com/o/other/releases/tag/v1",
+            "https://github.com/other/r/releases/tag/v1",
+            "https://github.com/o/r/extra/releases/tag/v1",
+            "https://github.com/o/r/releases/tag/v1/",
+            "https://github.com/o/r/releases/tag/v1?query",
+            "https://github.com/o/r/releases/tag/v1#fragment",
+            "https://github.com/o/r/releases/tag/a b",
+            "https://github.com/o/r/releases/tag/%2F",
+            "https://github.com/o/r/releases/tag/%252B",
+            "https://github.com/o/r/releases/tag/%76%31",
+            "https://github.com/o/r/releases/tag/..",
+            "https://github.com/o/r/releases/tag/.",
+            "https://github.com/o/r/releases/tag/",
+        ] {
+            assert_eq!(tag_from_url(&source, url), None, "{url}");
+        }
+        let mirror =
+            Source::resolve(Some("o/r"), Some("https://git.local:8443/mirror"), None).unwrap();
         assert_eq!(
-            tag_from_url("https://github.com/o/r/releases/tag/v2026.12.16").as_deref(),
-            Some("v2026.12.16")
+            tag_from_url(&mirror, "https://git.local:8443/mirror/o/r/releases/tag/v1").as_deref(),
+            Some("v1")
         );
         assert_eq!(
-            tag_from_url("https://github.com/o/r/releases/tag/v1.0.0%2Bwin/").as_deref(),
-            Some("v1.0.0+win")
+            tag_from_url(&mirror, "https://git.local:8443/o/r/releases/tag/v1"),
+            None
         );
-        assert_eq!(tag_from_url("https://github.com/o/r/releases"), None);
-        assert_eq!(tag_from_url("https://x/releases/tag/a b"), None);
+        assert_eq!(
+            tag_from_url(&mirror, "https://git.local/mirror/o/r/releases/tag/v1"),
+            None
+        );
     }
 
     #[test]
@@ -870,6 +998,39 @@ mod tests {
         assert!(Source::resolve(Some("bad"), None, None).is_err());
         assert!(Source::resolve(Some("o/r/x"), None, None).is_err());
         assert!(Source::resolve(Some("o/r"), Some("ftp://x"), None).is_err());
+        for base in [
+            "https://",
+            "https://git.local@evil.test",
+            "https://u@git.local",
+            "https://git.local?query",
+            "https://git.local#fragment",
+            "https://git.local/../mirror",
+            "https://git.local/%2e%2e",
+            "https://git.local/mirror//x",
+            "https://git.local:0",
+            "https://git.local:65536",
+            "https://git.local:abc",
+            "https://git.local\\evil",
+            "https://git.local//mirror",
+        ] {
+            assert!(
+                Source::resolve(Some("o/r"), Some(base), None).is_err(),
+                "{base}"
+            );
+        }
+        for base in [
+            "https://git.local:8443/mirror",
+            "https://127.0.0.1:8443",
+            "https://[::1]:8443/mirror",
+        ] {
+            assert!(
+                Source::resolve(Some("o/r"), Some(base), None).is_ok(),
+                "{base}"
+            );
+        }
+        for repo in ["../r", "o/..", "./r", "o/."] {
+            assert!(Source::resolve(Some(repo), None, None).is_err(), "{repo}");
+        }
         let plain = Source::resolve(Some("o/r"), Some("http://git.local"), None);
         assert!(
             plain.unwrap_err().contains("https://"),
