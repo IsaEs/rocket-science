@@ -151,6 +151,23 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Branch kaydı olmayan worktree'leri listele; yalnız --confirm ile ve seçilenleri kaydet (taşımaz, değiştirmez)
+    #[command(
+        after_long_help = "Örnek: pist worktree-adopt   (yalnız listeler)\n        pist worktree-adopt --only PROJ-1/shopping=feature/PROJ-12 --confirm\n        pist worktree-adopt --all --confirm\nListe: profil, servis, yol, gerçekte checkout edilmiş branch, repo (origin, kimlik bilgisiz), kirli mi. Kaydetmeden önce her satır yeniden denetlenir (kayıtlı worktree, aynı git dizini, symlink yok, branch listedekiyle aynı); anlaşılmayanlar nedeniyle atlanır. Yalnız CLI'dadır (MCP'de bilerek yok)."
+    )]
+    WorktreeAdopt {
+        /// Kaydedilecek satır: `profil/servis=branch` (tekrarlanabilir; branch listedekiyle birebir aynı olmalı)
+        #[arg(long = "only", value_name = "PROFİL/SERVİS=BRANCH")]
+        only: Vec<String>,
+        /// Listelenen ve atlanmayan tüm satırları kaydet
+        #[arg(long, conflicts_with = "only")]
+        all: bool,
+        /// Seçilenleri gerçekten kaydet (bu bayrak olmadan hiçbir şey yazılmaz)
+        #[arg(long)]
+        confirm: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Açık penceredeki profilin servislerini başlat (servis verilmezse profildekiler)
     Start {
         #[arg(value_parser = name)]
@@ -675,6 +692,108 @@ fn execute(command: Cmd) -> io::Result<u8> {
                     moved.branch,
                     if moved.dirty { ", kirli" } else { "" }
                 )?;
+            }
+        }
+        Cmd::WorktreeAdopt {
+            only,
+            all,
+            confirm,
+            json,
+        } => {
+            let config = config::Config::load()?;
+            let rows = git::list_unbound(&config)?;
+            let mut picks: Vec<(String, String, String)> = Vec::new();
+            for item in &only {
+                let parsed = item.split_once('=').and_then(|(left, branch)| {
+                    let (p, svc) = left.split_once('/')?;
+                    Some((p.to_string(), svc.to_string(), branch.to_string()))
+                });
+                let Some(pick) = parsed.filter(|(p, s, b)| {
+                    config::name(p).is_ok() && config::name(s).is_ok() && git::is_ref(b)
+                }) else {
+                    return Err(io::Error::other(format!(
+                        "--only '{item}': profil/servis=branch biçiminde olmalı"
+                    )));
+                };
+                if picks.contains(&pick) {
+                    return Err(io::Error::other(format!("--only '{item}' birden fazla")));
+                }
+                picks.push(pick);
+            }
+            if all {
+                picks = rows
+                    .iter()
+                    .filter(|r| r.skip.is_none())
+                    .filter_map(|r| Some((r.profile.clone(), r.service.clone(), r.branch.clone()?)))
+                    .collect();
+            }
+            if confirm && picks.is_empty() {
+                return Err(io::Error::other(
+                    "--confirm için --only profil/servis=branch veya --all verin; hiçbir şey kaydedilmedi",
+                ));
+            }
+            let mut results = Vec::new();
+            let mut failed = 0;
+            if confirm {
+                for (profile, service, branch) in &picks {
+                    let done = git::adopt_unbound(&config, profile, service, branch)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string());
+                    failed += usize::from(done.is_err());
+                    results.push((format!("{profile}/{service}"), branch.clone(), done));
+                }
+            }
+            if json {
+                writeln!(
+                    out,
+                    "{}",
+                    serde_json::json!({
+                        "listed": rows,
+                        "recorded": results.iter().filter(|r| r.2.is_ok()).map(|r| format!("{}={}", r.0, r.1)).collect::<Vec<_>>(),
+                        "failed": results.iter().filter_map(|r| r.2.as_ref().err().map(|e| serde_json::json!({"target": r.0, "error": e}))).collect::<Vec<_>>(),
+                        "changed": confirm,
+                    })
+                )?;
+            } else {
+                if rows.is_empty() {
+                    writeln!(out, "Kayıtsız worktree yok.")?;
+                }
+                for r in &rows {
+                    match (&r.skip, &r.branch) {
+                        (None, Some(b)) => writeln!(
+                            out,
+                            "{}/{} {} ⎇ {b} repo={}{}",
+                            r.profile,
+                            r.service,
+                            r.path.display(),
+                            r.repository.as_deref().unwrap_or("?"),
+                            if r.dirty { " (kirli)" } else { "" }
+                        )?,
+                        (why, _) => writeln!(
+                            out,
+                            "{}/{} {} ATLANDI: {}",
+                            r.profile,
+                            r.service,
+                            r.path.display(),
+                            why.as_deref().unwrap_or("?")
+                        )?,
+                    }
+                }
+                for (target, branch, done) in &results {
+                    match done {
+                        Ok(()) => writeln!(out, "{target}: kaydedildi ⎇ {branch}")?,
+                        Err(e) => writeln!(out, "{target}: HATA {e}")?,
+                    }
+                }
+                if !confirm && rows.iter().any(|r| r.skip.is_none()) {
+                    writeln!(
+                        out,
+                        "Hiçbir şey değiştirilmedi. Kaydetmek için: --only profil/servis=branch --confirm veya --all --confirm"
+                    )?;
+                }
+            }
+            if failed > 0 {
+                return Ok(1);
             }
         }
         Cmd::Start {

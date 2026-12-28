@@ -217,6 +217,61 @@ fn worktree_move_is_cli_only_and_needs_explicit_confirmation() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// CLI/MCP eşitliğinin ikinci kayıtlı istisnası: `worktree-adopt` yalnız CLI'dadır. Varsayılan
+/// listeler ve hiçbir şey yazmaz; kayıt için açık seçim ve `--confirm` gerekir.
+#[test]
+fn worktree_adopt_is_cli_only_and_lists_without_writing() {
+    use std::io::Write;
+    let home = std::env::temp_dir().join(format!("pist-adopt-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join("pist.toml"),
+        format!(
+            "workspace = '{}'\n[services.shop]\nport = 18000\n",
+            home.join("work").display()
+        ),
+    )
+    .unwrap();
+    let pist = || {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_pist"));
+        c.env("PIST_HOME", &home)
+            .env("LIVE_VERSIONS_FILE", home.join("live.toml"));
+        c
+    };
+    let out = pist().arg("worktree-adopt").output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Kayıtsız worktree yok"));
+    // Seçim yok: --confirm reddedilir. Bozuk seçim ve --all + --only birlikte de reddedilir.
+    for args in [
+        vec!["--confirm"],
+        vec!["--only", "bozuk", "--confirm"],
+        vec!["--all", "--only", "A-1/svc=b"],
+    ] {
+        let out = pist().arg("worktree-adopt").args(&args).output().unwrap();
+        assert!(!out.status.success(), "{args:?}");
+    }
+    let mut mcp = pist()
+        .arg("mcp")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = mcp.stdin.take().unwrap();
+    writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list"}}"#).unwrap();
+    writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"worktree_adopt","arguments":{{}}}}}}"#).unwrap();
+    drop(stdin);
+    let out = mcp.wait_with_output().unwrap();
+    let replies: Vec<serde_json::Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let tools = replies[0]["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().all(|t| t["name"] != "worktree_adopt"));
+    assert_eq!(replies[1]["result"]["isError"], true, "{}", replies[1]);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 #[test]
 fn start_expect_is_validated_over_cli_and_mcp() {
     use std::io::Write;

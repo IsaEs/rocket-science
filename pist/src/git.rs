@@ -255,7 +255,7 @@ fn path_present(path: &Path) -> io::Result<bool> {
 
 fn unbound_error(profile: &str, id: &str) -> io::Error {
     err(format!(
-        "{profile}/{id}: worktree branch kaydı yok; kullanılmadı. Mevcut worktree'yi katı pist worktree --from <SHA> --origin-url <URL> --branch <branch> ile doğrulayın veya ayarlarda tam [worktree.legacy.{profile}.{id}] yol/branch tanımlayın."
+        "{profile}/{id}: worktree branch kaydı yok; kullanılmadı. Kayıtsız worktree'leri `pist worktree-adopt` ile listeleyip `--confirm` ile kaydedin (tek tek: `pist worktree-adopt --only {profile}/{id}=<branch> --confirm`), katı doğrulama için `pist worktree --from <SHA> --origin-url <URL> --branch <branch>` kullanın veya ayarlarda tam [worktree.legacy.{profile}.{id}] yol/branch tanımlayın."
     ))
 }
 
@@ -691,6 +691,199 @@ fn confine(config: &Config, repo: &Path, dir: &Path, common: &Path) -> io::Resul
         }
     }
     Ok(())
+}
+
+/// `worktree-adopt` listesindeki bir satır. `skip` doluysa kaydedilemez ve nedeni yazılıdır.
+#[derive(Debug, serde::Serialize)]
+pub struct Unbound {
+    pub profile: String,
+    pub service: String,
+    pub path: PathBuf,
+    pub branch: Option<String>,
+    pub repository: Option<String>,
+    pub dirty: bool,
+    pub skip: Option<String>,
+}
+
+fn plain_name(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with(['.', '-'])
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
+
+/// Tek aday için yalnız-okuma denetimi (yerel katı kontrollerin ağsız alt kümesi): servis
+/// ayarda, repo var, `info/grafts` yok, yol symlink'siz ve aynı git dizininde, repo'nun kayıtlı
+/// (detached olmayan) worktree'si, geçerli branch adı. Hiçbir şey yazmaz/taşımaz.
+fn inspect_unbound(config: &Config, profile: &str, id: &str) -> Unbound {
+    let dir = config.worktree(profile, id);
+    let mut row = Unbound {
+        profile: profile.into(),
+        service: id.into(),
+        path: dir.clone(),
+        branch: None,
+        repository: None,
+        dirty: false,
+        skip: None,
+    };
+    let fail = |row: &mut Unbound, why: String| {
+        row.skip = Some(why);
+    };
+    let repo = config.repo(id);
+    if !repo.is_dir() {
+        fail(&mut row, format!("repo yok: {}", repo.display()));
+        return row;
+    }
+    let result = (|| -> io::Result<()> {
+        let common = common_dir(&repo)?;
+        if common.join("info/grafts").exists() {
+            return Err(err("info/grafts var"));
+        }
+        confine(config, &repo, &dir, &common)?;
+        if std::fs::symlink_metadata(&dir)?.file_type().is_symlink() {
+            return Err(err("klasör bir symlink"));
+        }
+        if dir.canonicalize()? == repo.canonicalize()? {
+            return Err(err("ana repo çalışma alanı olamaz"));
+        }
+        let Some(branch) = registered(&repo, &dir)? else {
+            return Err(err(
+                "bu reponun kayıtlı worktree'si değil veya detached HEAD",
+            ));
+        };
+        if !is_ref(&branch) || branch.starts_with("refs/") {
+            return Err(err(format!("geçersiz branch adı: {branch}")));
+        }
+        row.branch = Some(branch);
+        row.repository = git!(&repo, "remote", "get-url", "origin")
+            .ok()
+            .map(|u| strip_userinfo(u.trim()));
+        row.dirty = !git!(&dir, "status", "--porcelain")?.trim().is_empty();
+        Ok(())
+    })();
+    if let Err(e) = result {
+        row.skip = Some(mask_urls(&e.to_string()));
+    }
+    row
+}
+
+/// Kaydı olmayan (iki kayıt da yok, açık legacy tanımı yok) tüm `.worktrees/<profil>/<servis>`
+/// klasörlerini listeler. Hiçbir şey değiştirmez; anlaşılmayanlar nedenle birlikte atlanır.
+pub fn list_unbound(config: &Config) -> io::Result<Vec<Unbound>> {
+    let root = config.workspace.join(".worktrees");
+    let mut rows = Vec::new();
+    let Ok(profiles) = std::fs::read_dir(&root) else {
+        return Ok(rows);
+    };
+    let mut profiles: Vec<_> = profiles.filter_map(Result::ok).collect();
+    profiles.sort_by_key(|e| e.file_name());
+    for profile in profiles {
+        let Some(pname) = profile.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let ppath = profile.path();
+        if !plain_name(&pname) || !std::fs::symlink_metadata(&ppath).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        let mut entries: Vec<_> = std::fs::read_dir(&ppath)?.filter_map(Result::ok).collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let Some(id) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if id.starts_with('.') {
+                continue; // `.branch-<servis>` kayıtları
+            }
+            let is_dir = std::fs::symlink_metadata(entry.path()).is_ok_and(|m| m.is_dir());
+            let known = config.services.contains_key(&id) || config.libs.contains_key(&id);
+            if !is_dir || !known || !plain_name(&id) {
+                rows.push(Unbound {
+                    profile: pname.clone(),
+                    service: id,
+                    path: entry.path(),
+                    branch: None,
+                    repository: None,
+                    dirty: false,
+                    skip: Some(
+                        if known && !is_dir {
+                            "klasör değil (symlink olabilir)"
+                        } else {
+                            "pist.toml'da servis/kütüphane olarak tanımlı değil"
+                        }
+                        .into(),
+                    ),
+                });
+                continue;
+            }
+            match bound_branch(config, &pname, &id) {
+                Ok(Some(_)) => continue, // zaten kayıtlı
+                Err(e) => {
+                    rows.push(Unbound {
+                        profile: pname.clone(),
+                        service: id.clone(),
+                        path: entry.path(),
+                        branch: None,
+                        repository: None,
+                        dirty: false,
+                        skip: Some(mask_urls(&e.to_string())),
+                    });
+                    continue;
+                }
+                Ok(None) => {}
+            }
+            if config.legacy_tree(&pname, &id).is_some() {
+                continue; // açık legacy tanımı zaten yetkilendiriyor
+            }
+            rows.push(inspect_unbound(config, &pname, &id));
+        }
+    }
+    Ok(rows)
+}
+
+/// Seçilen kayıtsız worktree'nin branch'ini kaydeder. Taze yeniden denetim yapılır: branch,
+/// kullanıcının listede gördüğüyle aynı olmalı; kayıt yazıldıktan sonra HEAD ve branch
+/// değişmemiş olmalı, aksi halde kayıt geri alınır. Worktree'ye dokunulmaz, taşınmaz.
+pub fn adopt_unbound(
+    config: &Config,
+    profile: &str,
+    id: &str,
+    branch: &str,
+) -> io::Result<Unbound> {
+    let repo = config.repo(id);
+    if !repo.is_dir() {
+        return Err(err(format!("{id}: repo yok: {}", repo.display())));
+    }
+    let _lock = RepoLock::acquire(&repo)?;
+    if config.legacy_tree(profile, id).is_some() {
+        return Err(err(format!(
+            "{profile}/{id}: açık legacy tanımı var; kaydedilmedi"
+        )));
+    }
+    if bound_branch(config, profile, id)?.is_some() {
+        return Err(err(format!(
+            "{profile}/{id}: zaten kayıtlı; değiştirilmedi"
+        )));
+    }
+    let row = inspect_unbound(config, profile, id);
+    if let Some(why) = &row.skip {
+        return Err(err(format!("{profile}/{id}: atlandı: {why}")));
+    }
+    if row.branch.as_deref() != Some(branch) {
+        return Err(err(format!(
+            "{profile}/{id}: gerçek branch '{}', istenen '{branch}'; kaydedilmedi",
+            row.branch.as_deref().unwrap_or("?")
+        )));
+    }
+    let before = head(&row.path);
+    write_binding(config, profile, id, branch)?;
+    if head(&row.path) != before || registered(&repo, &row.path)?.as_deref() != Some(branch) {
+        remove_binding(config, profile, id);
+        return Err(err(format!(
+            "{profile}/{id}: kayıt sırasında worktree değişti; kayıt geri alındı"
+        )));
+    }
+    Ok(row)
 }
 
 /// Eski düzende (alt görev anahtarıyla açılmış) bir worktree'yi ebeveyn profilinin altına
@@ -1463,6 +1656,144 @@ mod tests {
             .warning
             .is_some());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unbound_worktrees_are_listed_read_only_and_adopted_only_when_selected() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("pist-adopt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let git = |dir: &Path, args: &[&str]| -> String {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.email=t@example.com", "-c", "user.name=t"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let repos = root.join("work/repos");
+        std::fs::create_dir_all(&repos).unwrap();
+        let services = ["svc-a", "svc-b", "svc-c", "svc-d", "svc-e"];
+        for service in services {
+            let origin = root.join("origins").join(service);
+            std::fs::create_dir_all(&origin).unwrap();
+            git(&origin, &["init", "-q", "-b", "develop"]);
+            git(&origin, &["commit", "-q", "--allow-empty", "-m", "base"]);
+            git(&repos, &["clone", "-q", origin.to_str().unwrap(), service]);
+        }
+        let config = Config::parse(&format!(
+            "workspace = '{}'\n{}",
+            root.join("work").display(),
+            services
+                .iter()
+                .enumerate()
+                .map(|(i, s)| format!("[services.{s}]\nport = {}\n", 18101 + i))
+                .collect::<String>()
+        ))
+        .unwrap();
+        let add = |profile: &str, service: &str, branch: &str| {
+            let dir = config.worktree(profile, service);
+            std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+            git(
+                &config.repo(service),
+                &["worktree", "add", "-q", "-b", branch, dir.to_str().unwrap()],
+            );
+            dir
+        };
+        // a: temiz, kayıtsız; b: kirli, kayıtsız; c: detached; e: kayıtlı olmayan bağımsız klon
+        let a = add("STORY-9", "svc-a", "feature/CHILD-1");
+        let b = add("STORY-9", "svc-b", "feature/CHILD-2");
+        std::fs::write(b.join("wip.txt"), "x").unwrap();
+        let c = add("STORY-9", "svc-c", "feature/CHILD-3");
+        git(&c, &["checkout", "-q", "--detach"]);
+        let e = config.worktree("STORY-9", "svc-e");
+        git(
+            &repos,
+            &[
+                "clone",
+                "-q",
+                root.join("origins/svc-e").to_str().unwrap(),
+                e.to_str().unwrap(),
+            ],
+        );
+        // Yabancı klasör ve zaten kayıtlı bir worktree.
+        std::fs::create_dir_all(config.worktree("STORY-9", "not-a-service")).unwrap();
+        let d = add("STORY-9", "svc-d", "feature/CHILD-4");
+        write_binding(&config, "STORY-9", "svc-d", "feature/CHILD-4").unwrap();
+
+        let rows = list_unbound(&config).unwrap();
+        let row = |svc: &str| rows.iter().find(|r| r.service == svc).unwrap();
+        assert_eq!(rows.len(), 5, "{rows:?}");
+        assert!(
+            rows.iter().all(|r| r.service != "svc-d"),
+            "kayıtlı olan listelenmez"
+        );
+        let (ra, rb) = (row("svc-a"), row("svc-b"));
+        assert!(ra.skip.is_none() && ra.branch.as_deref() == Some("feature/CHILD-1"));
+        assert!(!ra.dirty && rb.dirty && rb.skip.is_none());
+        assert!(ra
+            .repository
+            .as_deref()
+            .is_some_and(|r| r.ends_with("origins/svc-a")));
+        for (svc, why) in [
+            ("svc-c", "detached"),
+            ("svc-e", "bağlı değil"),
+            ("not-a-service", "tanımlı değil"),
+        ] {
+            let r = row(svc);
+            assert!(
+                r.skip.as_deref().is_some_and(|s| s.contains(why)),
+                "{svc}: {r:?}"
+            );
+        }
+        // Listeleme hiçbir şey yazmaz; reddetme mesajı yeni komutu söyler.
+        assert!(!has_binding(&config, "STORY-9", "svc-a"));
+        let refused = feature_dir(&config, "STORY-9", "svc-a", &config.repo("svc-a")).unwrap_err();
+        assert!(
+            refused.to_string().contains("pist worktree-adopt"),
+            "{refused}"
+        );
+        // Yanlış branch, atlanan satır, yabancı klasör ve bağlı satır kaydedilmez.
+        for (svc, branch) in [
+            ("svc-a", "feature/OTHER"),
+            ("svc-c", "feature/CHILD-3"),
+            ("svc-e", "develop"),
+            ("svc-d", "feature/CHILD-4"),
+        ] {
+            assert!(
+                adopt_unbound(&config, "STORY-9", svc, branch).is_err(),
+                "{svc}"
+            );
+        }
+        assert!(!has_binding(&config, "STORY-9", "svc-a"));
+        // Seçilen kaydedilir; worktree, dosyalar ve HEAD aynı kalır.
+        let head_b = head(&b);
+        adopt_unbound(&config, "STORY-9", "svc-a", "feature/CHILD-1").unwrap();
+        adopt_unbound(&config, "STORY-9", "svc-b", "feature/CHILD-2").unwrap();
+        assert_eq!(head(&b), head_b);
+        assert!(b.join("wip.txt").exists());
+        assert!(a.is_dir() && d.is_dir());
+        assert_eq!(
+            feature_dir(&config, "STORY-9", "svc-a", &config.repo("svc-a"))
+                .unwrap()
+                .as_deref(),
+            Some(a.as_path())
+        );
+        // Kayıttan sonra yanlış branch'e geçilirse çalıştırma reddedilir; ikinci kayıt denemesi de.
+        assert!(adopt_unbound(&config, "STORY-9", "svc-a", "feature/CHILD-1").is_err());
+        git(&a, &["checkout", "-q", "-b", "feature/MOVED"]);
+        assert!(feature_dir(&config, "STORY-9", "svc-a", &config.repo("svc-a")).is_err());
+        // svc-c ve svc-e hâlâ kayıtsız ve reddedilir.
+        assert!(
+            !has_binding(&config, "STORY-9", "svc-c") && !has_binding(&config, "STORY-9", "svc-e")
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
