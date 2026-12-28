@@ -77,6 +77,21 @@ pub fn targets(config: &TedConfig) -> Result<Vec<(&'static str, PathBuf)>> {
     Ok(targets)
 }
 
+/// True only when the starter is not installed and the release really does not ship it
+/// (its SHA256SUMS lists no such file). Checksum or network errors are returned.
+fn optional_starter(
+    source: &Source,
+    tool: &str,
+    tag: &str,
+    missing: bool,
+) -> std::result::Result<bool, String> {
+    if tool == "ted-desktop" && missing {
+        selfupdate::release_lacks(source, tag, tool)
+    } else {
+        Ok(false)
+    }
+}
+
 /// Blocking: checks the latest release and, unless `check_only`, installs it for every
 /// target that does not already report that tag. A local (untagged) ted only installs
 /// with `force`.
@@ -100,11 +115,14 @@ pub fn run(config: &TedConfig, check_only: bool, force: bool) -> Result<Report> 
         } else if !install {
             "available".to_string()
         } else {
-            match selfupdate::install(&source, tool, &latest, &path) {
-                Ok(Outcome::Installed) => "installed".to_string(),
-                Ok(Outcome::AlreadyCurrent) => "current".to_string(),
-                Err(_) if optional_missing => continue,
+            match optional_starter(&source, tool, &latest, optional_missing) {
+                Ok(true) => continue,
                 Err(error) => format!("failed: {error}"),
+                Ok(false) => match selfupdate::install(&source, tool, &latest, &path) {
+                    Ok(Outcome::Installed) => "installed".to_string(),
+                    Ok(Outcome::AlreadyCurrent) => "current".to_string(),
+                    Err(error) => format!("failed: {error}"),
+                },
             }
         };
         if optional_missing && result == "available" {

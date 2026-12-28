@@ -226,6 +226,26 @@ fn download_verified(source: &Source, tool: &str, tag: &str, staged: &Path) -> R
     ))
 }
 
+/// Does the release's SHA256SUMS list no file of `tool` at all? Only then is an optional tool
+/// "not part of this release"; a missing or unreadable SHA256SUMS is an error, not an answer.
+pub fn release_lacks(source: &Source, tag: &str, tool: &str) -> Result<bool> {
+    let output = curl(source)
+        .args(["-fsSL"])
+        .arg(source.url(&format!("download/{tag}/SHA256SUMS")))
+        .output()
+        .map_err(curl_missing)?;
+    if !output.status.success() {
+        return Err(format!(
+            "{tag} yayınının SHA256SUMS dosyası okunamadı: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let sums = String::from_utf8_lossy(&output.stdout);
+    Ok(asset_names(tool)
+        .iter()
+        .all(|name| expected_sum(&sums, name).is_none()))
+}
+
 /// Yayında `SHA256SUMS` varsa dosyanın özeti onunla aynı olmalıdır.
 fn verify_checksum(source: &Source, tag: &str, name: &str, file: &Path) -> Result<()> {
     let output = curl(source)
@@ -361,6 +381,29 @@ fn copy_permissions(_file: &Path) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_release_lacks_a_tool_only_when_its_checksums_list_none_of_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let tag_dir = dir.path().join("o/r/releases/download/v9");
+        std::fs::create_dir_all(&tag_dir).unwrap();
+        let source = Source {
+            base: format!("file://{}", dir.path().display()),
+            repo: "o/r".into(),
+            proxy: None,
+        };
+        // No SHA256SUMS at all is an error, not "the release lacks it".
+        assert!(release_lacks(&source, "v9", "ted-desktop").is_err());
+        let ted = asset_names("ted").remove(0);
+        let sums = format!("{}  {ted}\n", "a".repeat(64));
+        std::fs::write(tag_dir.join("SHA256SUMS"), sums).unwrap();
+        assert_eq!(release_lacks(&source, "v9", "ted-desktop"), Ok(true));
+        let starter = asset_names("ted-desktop").remove(0);
+        let sums = format!("{}  {starter}\n", "b".repeat(64));
+        std::fs::write(tag_dir.join("SHA256SUMS"), sums).unwrap();
+        assert_eq!(release_lacks(&source, "v9", "ted-desktop"), Ok(false));
+    }
 
     #[test]
     fn reads_tag_from_redirect() {

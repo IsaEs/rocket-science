@@ -2,6 +2,7 @@
 name = "ted"
 version = "0.9.0"
 edition = "2024"
+default-run = "ted"
 description = "Configurable CLI orchestrator for radar and coding agents"
 
 [dependencies]
