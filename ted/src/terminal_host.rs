@@ -53,7 +53,7 @@ const MAX_WRITE: usize = 64 * 1024;
 const IDLE_EXIT: Duration = Duration::from_secs(120);
 /// On-disk output history per terminal: trimmed to the newest `HISTORY_KEEP`
 /// bytes whenever it grows past `HISTORY_MAX`.
-const HISTORY_MAX: u64 = 6 * 1024 * 1024;
+pub const HISTORY_MAX: u64 = 6 * 1024 * 1024;
 pub const HISTORY_KEEP: u64 = 3 * 1024 * 1024;
 
 /// Session ids become file names: only plain UUID-like ids are accepted.
@@ -285,7 +285,7 @@ pub fn b64_encode(bytes: &[u8]) -> String {
 
 pub fn b64_decode(text: &str) -> Option<Vec<u8>> {
     let bytes = text.as_bytes();
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return None;
     }
     let value = |c: u8| B64.iter().position(|&b| b == c).map(|p| p as u32);
@@ -748,11 +748,7 @@ impl Host {
         if let Ok(mut n) = self.clients.lock() {
             *n += 1;
         }
-        loop {
-            let line = match read_line(&mut reader) {
-                Ok(Some(line)) => line,
-                _ => break,
-            };
+        while let Ok(Some(line)) = read_line(&mut reader) {
             let reply = match serde_json::from_str::<Request>(&line) {
                 Ok(Request::Hello { .. }) | Err(_) => Reply::fail("invalid", "invalid request"),
                 Ok(request) => self.handle(request),
@@ -1135,6 +1131,11 @@ impl Client {
 
     pub fn shutdown(&self, force: bool) -> Result<(), String> {
         self.ok(&Request::Shutdown { force }, false).map(|_| ())
+    }
+
+    /// True when the host still accepts connections.
+    pub fn reachable(&self) -> bool {
+        open(&self.info).is_ok()
     }
 
     pub fn state_dir(&self) -> &Path {
