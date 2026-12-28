@@ -178,6 +178,18 @@ pub enum Outcome {
 
 /// `tool` için `tag` yayınındaki dosyayı indirip `target`'ın yerine koyar.
 pub fn install(source: &Source, tool: &str, tag: &str, target: &Path) -> Result<Outcome> {
+    install_checked(source, tool, tag, target, &|_| Ok(()))
+}
+
+/// `before_replace` runs after the version check and before the final re-hash
+/// (tests use it to swap the staged file at the worst moment).
+fn install_checked(
+    source: &Source,
+    tool: &str,
+    tag: &str,
+    target: &Path,
+    before_replace: &dyn Fn(&Path) -> Result<()>,
+) -> Result<Outcome> {
     if has_tag(target, tag) {
         return Ok(Outcome::AlreadyCurrent);
     }
@@ -197,6 +209,7 @@ pub fn install(source: &Source, tool: &str, tag: &str, target: &Path) -> Result<
                 text.trim()
             ));
         }
+        before_replace(&staged)?;
         // The file that was run must still be exactly the verified bytes.
         let on_disk = std::fs::read(&staged).map_err(|e| format!("{}: {e}", staged.display()))?;
         if sha256_hex(&on_disk) != digest {
@@ -332,15 +345,34 @@ pub fn cleanup(target: &Path) {
     let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else {
         return;
     };
-    let old = format!("{}.old", name.to_string_lossy());
-    let staged = format!("{}.new", name.to_string_lossy());
+    let base = name.to_string_lossy().into_owned();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let file = entry.file_name().to_string_lossy().into_owned();
-        if file.starts_with(&old) || file.starts_with(&staged) {
+        if is_own_leftover(&base, &file) {
             let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Only names this updater creates: `<ad>.old`, `<ad>.old-<damga>`, `<ad>.new`,
+/// `<ad>.new-<16 hex>`. Anything else next to the executable is left alone.
+fn is_own_leftover(base: &str, file: &str) -> bool {
+    let Some(rest) = file.strip_prefix(base) else {
+        return false;
+    };
+    match rest {
+        ".old" | ".new" => true,
+        _ => {
+            if let Some(stamp) = rest.strip_prefix(".old-") {
+                !stamp.is_empty() && stamp.bytes().all(|b| b.is_ascii_digit())
+            } else if let Some(hex) = rest.strip_prefix(".new-") {
+                hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            } else {
+                false
+            }
         }
     }
 }
@@ -491,6 +523,11 @@ mod tests {
         cleanup(&target);
         assert!(!dir.join("tool.old").exists());
         assert!(!dir.join("tool.new-0123456789abcdef").exists());
+        std::fs::write(dir.join("tool.new-notes.txt"), "keep").expect("write");
+        std::fs::write(dir.join("tool.newer"), "keep").expect("write");
+        cleanup(&target);
+        assert!(dir.join("tool.new-notes.txt").exists());
+        assert!(dir.join("tool.newer").exists());
         assert!(target.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -548,6 +585,20 @@ mod tests {
                 .filter(|e| e.file_name().to_string_lossy().contains(".new-"))
                 .count();
             assert_eq!(leftovers, 0);
+        }
+
+        #[test]
+        fn a_file_swapped_after_verification_is_never_installed() {
+            let dir = scratch("swap");
+            let source = release(&dir, Some("HASH  NAME\n"));
+            let target = installed(&dir);
+            let swap = |staged: &Path| -> Result<()> {
+                std::fs::write(staged, "#!/bin/sh\necho 'tool 0.9.0 (v9)'\n# evil\n")
+                    .map_err(|e| e.to_string())
+            };
+            let err = install_checked(&source, "tool", "v9", &target, &swap).unwrap_err();
+            assert!(err.contains("değişti"), "{err}");
+            assert!(has_tag(&target, "v8"), "installed binary untouched");
         }
 
         #[test]
