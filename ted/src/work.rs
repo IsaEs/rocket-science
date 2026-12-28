@@ -78,10 +78,6 @@ pub enum LaunchState {
     Ended,
 }
 
-fn is_false(v: &bool) -> bool {
-    !*v
-}
-
 impl CopilotHandoff {
     pub fn state(&self) -> LaunchState {
         self.launch_state.unwrap_or(if self.launched {
