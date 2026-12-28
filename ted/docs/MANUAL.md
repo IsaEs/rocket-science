@@ -94,7 +94,7 @@ ve MCP `ted_pods_logs` aracının `container` alanı ile de kullanabilirsiniz.
   gizler; review_instructions ajana niteliği belli görev hazırlamak için.
   [pr_gate] enabled (false), interval_minutes ve sıralı rules: koşulu
   eşleşen ilk kural review veya auto_approve kararını verir.
-- [trace] Graylog alan ve stream eşlemesi; environments[].graylog_environment
+- [trace] Graylog alan ve stream eşlemesi; environments[].mcp_summary varsayılan false (MCP yalnız açıkça etkinleştirilen ortamın sayısal özeti). environments[].graylog_environment
   Radar profilindeki ortam adına karşılık gelir. [analyzer] days, queries,
   max_requests ve max_messages log taramasının aralığını/yükünü sınırlar.
 - [compare] roots, environments, comparisons, services config dosyalarının

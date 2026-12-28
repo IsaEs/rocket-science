@@ -87,6 +87,30 @@ ayarlanır. Log 1–2000 satır / 64 KiB ile
 sınırlı ve bilinen gizli bilgi kalıpları maskelenerek döner. Maskelenmemiş
 başka hassas veriler barındırabilir. `truncated=true` TED'in ilave kestiğini gösterir.
 [İşlem sözleşmesi](docs/contracts/deploy-jenkins-read.json).
+Trace ve Analyzer okuma işlemleri aynı domain kodunu kullanır; yeni log-inspect CLI ve MCP aynı güvenli özet sözleşmesini kullanır. Mevcut trace/analyze CLI ve kimlik doğrulamalı masaüstü UI ayrıntıyı korur.
+`ted_trace_config`, `ted_trace_search`, `ted_analyzer_config`,
+`ted_analyzer_run`, `ted_analyzer_reports`, `ted_analyzer_report` araçları
+salt okunurdur. Yeni CLI/MCP log özetleri varsayılan olarak kapalıdır: yalnız açıkça
+`mcp_summary = true` ayarlanmış, adı ve stream listesi belirli ortamda
+çalışır. Ham log, sorgu, URL, not, credential ve uyarı metni aktarmaz;
+sayım/kısmi sonuç bilgisi verir, uzak MCP taraması toplam 30 saniye ile sınırlıdır. Sayım ve rapor varlığı da hassas olabilir; ortam sahibi bunu bilerek izin vermeli. Kaydedilmiş raporların stream kökeni saklanmadığı için rapor özeti ortam düzeyinde izin gerektirir. Bu arayüz aynı işletim sistemi kullanıcısının mevcut dosya/yerel komut yetkisini kısıtlayan bir güvenlik sandbox’ı değildir.
+Analyzer çalışması eşzamanlıdır; UI işi başlatmaz veya rapor kaydetmez.
+CLI örnekleri:
+
+```text
+ted log-inspect --config ted.toml trace-config
+ted log-inspect --config ted.toml analyzer-config
+ted log-inspect --config ted.toml reports
+ted log-inspect --config ted.toml report REPORT_ID
+ted analyze --config ted.toml --query QUERY_ID --from 2026-01-01T00:00:00Z --to 2026-01-02T00:00:00Z
+ted workspace --config ted.toml --cwd . --request request.json
+```
+
+Workspace isteği örneği: `{"action":"work_get","key":"PROJ-123"}`. CLI yalnız okuma ve yeni yerel oturum hazırlamaya izin verir; hazırlama için `--yes` gerekir. Diğer değişiklikler ortak insan onayı sözleşmesi tamamlanana kadar kapalıdır.
+Bu komut yeni terminal açmaz, analiz onayını atlamaz, genel HTTP istemcisi
+değildir. Tam işlem envanteri, eksik adaptörler, yerel/masaüstü sınırları:
+[CLI/MCP/HTTP parity matrix](docs/OPERATION-PARITY.md).
+
 Radar'ın diğer MCP araçları korunur; kalan eski TED ekranlarının MCP adaptasyonu
 aşamalı genişletilir.
 
