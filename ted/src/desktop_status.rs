@@ -75,6 +75,56 @@ pub fn panel_url(url: &Url, port: u16) -> Option<Panel> {
     }
 }
 
+/// Dashboard colour theme, mirrored into the native footer and terminal docks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Theme {
+    Light,
+    Dark,
+    Obsidian,
+}
+
+impl Theme {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+            Self::Obsidian => "obsidian",
+        }
+    }
+}
+
+/// Dashboard may report only one of three literal theme names.
+pub fn theme_url(url: &Url, port: u16) -> Option<Theme> {
+    if url.scheme() != "http"
+        || url.host_str() != Some("127.0.0.1")
+        || url.port() != Some(port)
+        || url.path() != "/__ted_theme"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    match url.query()? {
+        "theme=light" => Some(Theme::Light),
+        "theme=dark" => Some(Theme::Dark),
+        "theme=obsidian" => Some(Theme::Obsidian),
+        _ => None,
+    }
+}
+
+/// Fixed script, fixed attribute: only the enum's static name is ever injected.
+pub fn apply_theme(app: &AppHandle, theme: Theme) {
+    for label in [WINDOW, crate::desktop_terminal::WINDOW] {
+        if let Some(view) = app.get_webview(label) {
+            let _ = view.eval(format!(
+                "document.documentElement.dataset.theme='{}';window.dispatchEvent(new Event('ted:theme'));",
+                theme.name()
+            ));
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ViewModel {
     pub status: StatusSnapshot,
@@ -165,6 +215,18 @@ mod tests {
             assert_eq!(action_url(&u(bad)), None, "{bad}");
         }
         assert!(!asset_url(&u("http://tauri.localhost/terminal.html")));
+        assert_eq!(
+            theme_url(&u("http://127.0.0.1:7878/__ted_theme?theme=obsidian"), 7878),
+            Some(Theme::Obsidian)
+        );
+        for bad in [
+            "http://127.0.0.1:7878/__ted_theme?theme=red",
+            "http://127.0.0.1:7878/__ted_theme?theme=dark&x=1",
+            "http://127.0.0.1:7879/__ted_theme?theme=dark",
+            "http://evil.local/__ted_theme?theme=dark",
+        ] {
+            assert_eq!(theme_url(&u(bad), 7878), None, "{bad}");
+        }
         assert_eq!(
             panel_url(
                 &u("http://127.0.0.1:7878/__ted_status_panel?panel=pods"),

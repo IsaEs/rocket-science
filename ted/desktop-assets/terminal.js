@@ -7,12 +7,18 @@ const tabs = new Map();
 // Match the same system theme as TED's dashboard. Keep live PTYs and scrollback.
 const darkTheme=window.matchMedia("(prefers-color-scheme: dark)");
 function terminalTheme(){
-  return darkTheme.matches ? {background:"#11151d",foreground:"#d9e1ed",cursor:"#d9e1ed"} :
+  const chosen=document.documentElement.dataset.theme;
+  const dark=chosen?chosen!=="light":darkTheme.matches;
+  if(chosen==="obsidian")return {background:"#1f1f23",foreground:"#dcddde",cursor:"#dcddde",selectionBackground:"#3a2f5c"};
+  return dark ? {background:"#1e1e1e",foreground:"#cccccc",cursor:"#cccccc",selectionBackground:"#264f78"} :
     {background:"#ffffff",foreground:"#1b1f24",cursor:"#1b1f24",cursorAccent:"#fff",selectionBackground:"#b6ddff",
      black:"#24292f",red:"#cf222e",green:"#116329",yellow:"#9a6700",blue:"#0969da",magenta:"#8250df",cyan:"#055d63",white:"#57606a",
      brightBlack:"#656d76",brightRed:"#a40e26",brightGreen:"#1a7f37",brightYellow:"#7d4e00",brightBlue:"#0550ae",brightMagenta:"#6639ba",brightCyan:"#1b7c83",brightWhite:"#24292f"};
 }
-darkTheme.addEventListener("change",()=>{for(const t of tabs.values())t.term.options.theme=terminalTheme();});
+const restyleTerminals=()=>{for(const t of tabs.values())t.term.options.theme=terminalTheme();};
+darkTheme.addEventListener("change",restyleTerminals);
+// The dashboard host mirrors the chosen theme as html[data-theme] and fires this event.
+window.addEventListener("ted:theme",restyleTerminals);
 let active = null, pending = null, polling = false, rendering = false, starting = false;
 let maximized=false, detached=false, transitioning=false, collapsed=false;
 function message(text){$("message").textContent=String(text);$("collapsed-message").textContent=String(text);}
