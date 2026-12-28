@@ -2122,11 +2122,17 @@ async fn get_work(State(app): State<Arc<App>>, UrlPath(key): UrlPath<String>) ->
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PackagePatch {
     status: Option<String>,
     note: Option<String>,
-    #[serde(default)]
+    pr_url: Option<String>,
     branch: Option<String>,
+    expected_binding: Option<String>,
+    expected_subtask: Option<String>,
+    expected_repo: Option<String>,
+    #[serde(default)]
+    confirm_binding: bool,
 }
 
 async fn set_work_package(
@@ -2135,13 +2141,19 @@ async fn set_work_package(
     Json(body): Json<PackagePatch>,
 ) -> Response {
     let result = blocking(&app, move |app| {
-        app.work_store.set_package(
+        app.work_store.set_package_guarded(
             &key,
             &id,
             body.status.as_deref(),
-            None,
+            body.pr_url.as_deref(),
             body.note.as_deref(),
             body.branch.as_deref(),
+            crate::work::BindingConsent {
+                expected_binding: body.expected_binding.as_deref(),
+                expected_subtask: body.expected_subtask.as_deref(),
+                expected_repo: body.expected_repo.as_deref(),
+                confirm_binding: body.confirm_binding,
+            },
         )
     })
     .await;

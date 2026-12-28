@@ -397,9 +397,16 @@ fn workspace_tools() -> Vec<Value> {
     );
     tool(
         "package_set",
-        "Update local package status/note/PR URL/branch only. `branch` binds the exact task branch of an existing package.",
-        json!({"key":strg(),"id":strg(),"status":strg(),"note":strg(),"pr_url":strg(),"branch":strg()}),
+        "Update local status/note/PR URL only; branch binding must be separate after explicit user confirmation, with exact expected_binding from work_get and exact recorded expected_subtask and expected_repo; never guess or self-approve. No Git/Jira writes.",
+        json!({"key":strg(),"id":strg(),"status":strg(),"note":strg(),"pr_url":strg(),"branch":strg(),"expected_binding":strg(),"expected_subtask":strg(),"expected_repo":strg(),"confirm_binding":flag()}),
         &["key", "id"],
+        false,
+    );
+    tool(
+        "package_review",
+        "Only after the user reviews the exact current package list and explicitly confirms. Uses expected_binding from work_get; clears pending package-review state without changing approved analysis or launching anything.",
+        json!({"key":strg(),"expected_binding":strg(),"confirm_binding":flag()}),
+        &["key", "expected_binding", "confirm_binding"],
         false,
     );
     entries
@@ -1049,7 +1056,7 @@ mod tests {
     }
     #[test]
     fn tools_are_typed_and_not_overridable() {
-        assert_eq!(tools().len(), 99);
+        assert_eq!(tools().len(), 100);
         assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());
         assert!(
             decode_workspace(
