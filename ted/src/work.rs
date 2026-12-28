@@ -1247,6 +1247,18 @@ impl Store {
                 "Owner generation değişti veya aktarım yok; önce geri dönüş planını yeniden okuyun"
             );
         }
+        // A handoff target that may still be running (or whose state cannot be verified) keeps
+        // writing into the worktree: restoring would orphan a live writer, so it is refused.
+        for s in current.sessions.iter().filter(|s| s.handoff.is_some()) {
+            let live = crate::agent_inventory::session_liveness(&self.state_dir(), key, s);
+            if !matches!(live.state, crate::agent_live::LiveState::Recorded) {
+                bail!(
+                    "Hedef oturum {} canlı veya doğrulanamıyor ({}); önce onu sonlandırın",
+                    s.id,
+                    live.reason
+                );
+            }
+        }
         let bytes =
             std::fs::read(dir.join("work.pre-handoff.json")).context("Geri dönüş kaydı yok")?;
         let old: Work = serde_json::from_slice(&bytes).context("Geri dönüş kaydı okunamadı")?;

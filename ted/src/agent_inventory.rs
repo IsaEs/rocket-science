@@ -969,6 +969,26 @@ pub fn inventory(state_dir: &Path, req: &Request) -> Result<Inventory> {
     })
 }
 
+/// Verified liveness of one recorded workspace session (same claim as the inventory row).
+pub fn session_liveness(
+    state_dir: &Path,
+    key: &str,
+    session: &crate::work::AgentSession,
+) -> Liveness {
+    let claim = agent_live::Claim {
+        native_session_id: (!session.external_id.is_empty()).then(|| session.external_id.clone()),
+        kind: "workspace_session".into(),
+        record_id: session.id.clone(),
+        issue: Some(key.to_string()),
+        provider: workspace::CliProvider::for_session(session).map(|p| p.program().into()),
+        cwd: session
+            .cwd
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+    };
+    agent_live::assess(state_dir, &[claim]).remove(0)
+}
+
 /// Ownership evidence for one recorded workspace session (read-only; same derivation as the
 /// inventory row). Used to bind a handoff approval to what TED could verify.
 pub fn source_ownership(

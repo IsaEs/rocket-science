@@ -2015,3 +2015,46 @@ async fn http_handoff_applies_the_same_gates_as_cli_and_mcp() {
         .unwrap()
         .unwrap();
 }
+
+#[test]
+fn rollback_is_refused_while_the_handoff_target_may_still_be_running() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = tree(root, "repo");
+    git_init(&repo);
+    let state = root.join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo)],
+    );
+    let store = ted::work::Store::new(&state);
+    let token = store.handoff_preview("DEMO-1", "s1", Some("text")).unwrap()["approval"]["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (work, target) = store
+        .handoff_create("DEMO-1", "s1", "text", true, &token)
+        .unwrap();
+    let uuid = work
+        .sessions
+        .iter()
+        .find(|s| s.id == target)
+        .unwrap()
+        .external_id
+        .clone();
+    let mut children = Vec::new();
+    start(&mut children, &state, &uuid, "DEMO-1", &target, &repo);
+    let before = std::fs::read(state.join("work").join("DEMO-1").join("work.json")).unwrap();
+    assert!(store.handoff_rollback("DEMO-1", 1, true).is_err());
+    assert_eq!(
+        std::fs::read(state.join("work").join("DEMO-1").join("work.json")).unwrap(),
+        before,
+        "refused rollback writes nothing"
+    );
+    for child in children {
+        kill(child);
+    }
+    store.handoff_rollback("DEMO-1", 1, true).unwrap();
+    assert_eq!(store.load("DEMO-1").unwrap().owner_generation, 0);
+}
