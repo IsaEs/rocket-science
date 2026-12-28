@@ -167,6 +167,25 @@ impl EpicPrConfig {
         Ok(())
     }
 
+    /// Every allow entry must map to the configured `[deploy]` side: its environment
+    /// is a `[[deploy.environments]]` name and its repository is in `deploy.repos`.
+    /// Names are not guessed, a free-text alias is a configuration error.
+    pub fn validate_against(&self, deploy: &crate::deploy::DeployConfig) -> Result<()> {
+        for a in &self.allow {
+            if deploy.environment(&a.environment).is_none() {
+                bail!(
+                    "epic_pr.allow environment `{}` is not a [[deploy.environments]] name",
+                    a.environment
+                );
+            }
+            let repo = format!("{}/{}", a.project, a.repo);
+            if !deploy.repos.iter().any(|r| r.eq_ignore_ascii_case(&repo)) {
+                bail!("epic_pr.allow repository `{repo}` is not listed in deploy.repos");
+            }
+        }
+        Ok(())
+    }
+
     fn matching(&self, r: &EpicRequest) -> Option<&EpicAllow> {
         self.allow.iter().find(|a| {
             a.environment.eq_ignore_ascii_case(&r.environment)
@@ -285,14 +304,17 @@ async fn branch_heads(
                 filter: branch,
             })
             .await?;
-        if stale(&list) {
-            return Ok(None);
+        if stale(&list) || list["isLastPage"] != true {
+            return Ok(None); // partial or stale evidence is no evidence
         }
         let hits: Vec<&Value> = list["values"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|b| b["displayId"].as_str() == Some(branch))
+            .filter(|b| {
+                b["displayId"].as_str() == Some(branch)
+                    && b["id"].as_str() == Some(format!("refs/heads/{branch}").as_str())
+            })
             .collect();
         Ok(match hits.as_slice() {
             [one] => commit(&one["latestCommit"]),
@@ -423,11 +445,7 @@ fn evaluate(
         .iter()
         .map(|v| {
             (
-                v["key"]
-                    .as_str()
-                    .or(v["name"].as_str())
-                    .unwrap_or("?")
-                    .to_string(),
+                v["key"].as_str().unwrap_or_default().to_string(),
                 state_of(v),
             )
         })
@@ -435,11 +453,12 @@ fn evaluate(
     builds.sort();
     let keys: std::collections::BTreeSet<&String> = builds.iter().map(|(k, _)| k).collect();
     let paged = o.builds["isLastPage"] == true
-        && o.builds["start"].as_u64().is_none_or(|s| s == 0)
-        && o.builds["size"]
-            .as_u64()
-            .is_none_or(|n| n == builds.len() as u64);
-    let complete = paged && keys.len() == builds.len() && !stale(&o.builds);
+        && o.builds["start"].as_u64() == Some(0)
+        && o.builds["size"].as_u64() == Some(builds.len() as u64);
+    let complete = paged
+        && builds.iter().all(|(k, _)| !k.trim().is_empty())
+        && keys.len() == builds.len()
+        && !stale(&o.builds);
     let all_ok = !builds.is_empty() && builds.iter().all(|(_, s)| s == "SUCCESSFUL");
     let required_ok = cfg
         .required_builds
@@ -454,7 +473,7 @@ fn evaluate(
         fail(
             "builds",
             if !complete {
-                "build list incomplete, paged, duplicated or from a stale cache".to_string()
+                "build list incomplete, paged, duplicated, has an unnamed build or is from a stale cache".to_string()
             } else if builds.is_empty() {
                 "no build for the source commit".to_string()
             } else {
@@ -536,13 +555,29 @@ fn evaluate(
             "actual source/target branch heads are missing or differ from the PR's commits",
         ),
     });
-    let final_ok = o.pr_final["id"] == o.pr["id"]
-        && o.pr_final["state"] == o.pr["state"]
-        && o.pr_final["draft"] == o.pr["draft"]
-        && o.pr_final["fromRef"]["latestCommit"] == o.pr["fromRef"]["latestCommit"]
-        && o.pr_final["toRef"]["latestCommit"] == o.pr["toRef"]["latestCommit"]
-        && o.pr_final["toRef"]["displayId"] == o.pr["toRef"]["displayId"]
-        && o.pr_final["reviewers"] == o.pr["reviewers"];
+    let identity_of = |v: &Value| {
+        json!([
+            v["id"],
+            v["version"],
+            v["state"],
+            v["draft"],
+            v["author"]["user"],
+            v["fromRef"]["id"],
+            v["fromRef"]["displayId"],
+            v["fromRef"]["latestCommit"],
+            v["fromRef"]["repository"]["project"]["key"],
+            v["fromRef"]["repository"]["slug"],
+            v["toRef"]["id"],
+            v["toRef"]["displayId"],
+            v["toRef"]["latestCommit"],
+            v["toRef"]["repository"]["project"]["key"],
+            v["toRef"]["repository"]["slug"],
+            v["reviewers"],
+        ])
+    };
+    let final_ok = !o.pr_final.is_null()
+        && !stale(&o.pr_final)
+        && identity_of(&o.pr_final) == identity_of(&o.pr);
     checks.push(if final_ok {
         pass(
             "final_snapshot",
@@ -871,6 +906,49 @@ purpose = "test"
         let mut o = obs();
         o.builds["start"] = json!(25);
         assert_eq!(failed(&o), ["builds"]);
+    }
+
+    #[test]
+    fn allow_entries_must_map_to_the_deploy_config() {
+        let deploy: crate::deploy::DeployConfig = toml::from_str(
+            r#"
+repos = ["DEMO/svc"]
+[[environments]]
+name = "test"
+jql = "x"
+"#,
+        )
+        .unwrap();
+        assert!(cfg().validate_against(&deploy).is_ok());
+        let mut c = cfg();
+        c.allow[0].environment = "canli".into();
+        assert!(c.validate_against(&deploy).is_err(), "free-text alias");
+        let mut c = cfg();
+        c.allow[0].repo = "other".into();
+        assert!(c.validate_against(&deploy).is_err());
+        assert!(cfg().validate_against(&Default::default()).is_err());
+    }
+
+    #[test]
+    fn unnamed_builds_and_changed_identity_are_refused() {
+        let mut o = obs();
+        o.builds["values"] = json!([{"state":"SUCCESSFUL"}]);
+        assert_eq!(failed(&o), ["builds"]);
+        let mut o = obs();
+        o.builds.as_object_mut().unwrap().remove("size");
+        assert_eq!(failed(&o), ["builds"]);
+        let mut o = obs();
+        o.pr["version"] = json!(8);
+        o.pr_final = o.pr.clone();
+        o.pr_final["version"] = json!(9);
+        assert_eq!(failed(&o), ["final_snapshot"]);
+        let mut o = obs();
+        o.pr_final = o.pr.clone();
+        o.pr_final["fromRef"]["repository"]["slug"] = json!("fork");
+        assert_eq!(failed(&o), ["final_snapshot"]);
+        let mut o = obs();
+        o.pr_final = json!({"_error":"x"});
+        assert_eq!(failed(&o), ["final_snapshot"]);
     }
 
     #[test]

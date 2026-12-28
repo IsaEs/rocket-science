@@ -156,7 +156,7 @@ async fn epic_verdict_is_identical_on_cli_mcp_and_http_and_refuses_safely() {
     drop(listener);
     let other_day = (chrono::Local::now().weekday().num_days_from_monday() + 3) % 7 + 1;
     let cfg = format!(
-        "version=1\n[radar]\nexecutable={}\n[daemon]\nport={port}\nstate_dir='state'\n[workflows]\ndirectory='workflows'\nrunner=false\n[worklog]\nworkdays=[{other_day}]\nauto_send=false\nnotify=false\n[update]\nenabled=false\n[deploy]\nenabled=false\n[pr_gate]\nenabled=false\n[jenkins]\nenabled=false\n[epic_pr]\nenabled=true\n[[epic_pr.allow]]\nenvironment='test'\nproject='DEMO'\nrepo='svc'\ndeployment_key='svc-a'\nepic_ref='epic/example'\npurpose='test'\n",
+        "version=1\n[radar]\nexecutable={}\n[daemon]\nport={port}\nstate_dir='state'\n[workflows]\ndirectory='workflows'\nrunner=false\n[worklog]\nworkdays=[{other_day}]\nauto_send=false\nnotify=false\n[update]\nenabled=false\n[deploy]\nenabled=false\nrepos=['DEMO/svc']\n[[deploy.environments]]\nname='test'\njql='x'\n[pr_gate]\nenabled=false\n[jenkins]\nenabled=false\n[epic_pr]\nenabled=true\n[[epic_pr.allow]]\nenvironment='test'\nproject='DEMO'\nrepo='svc'\ndeployment_key='svc-a'\nepic_ref='epic/example'\npurpose='test'\n",
         toml::Value::String(fake.to_string_lossy().into_owned())
     );
     let cfg_path = root.join("ted.toml");

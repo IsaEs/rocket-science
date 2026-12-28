@@ -29,11 +29,11 @@ fn main() {
         "branches" => {
             let filter = args.windows(2).find(|p| p[0] == "--filter").map(|p| p[1].clone()).unwrap_or_default();
             let head = if filter == "epic/example" { TGT } else if scenario == "headmismatch" { TGT } else { SRC };
-            println!(r#"{{"values":[{{"displayId":"{filter}","latestCommit":"{head}"}}],"isLastPage":true}}"#);
+            println!(r#"{{"values":[{{"id":"refs/heads/{filter}","displayId":"{filter}","latestCommit":"{head}"}}],"isLastPage":true}}"#);
         }
         "builds" => {
             let state = if scenario == "failed" { "FAILED" } else { "SUCCESSFUL" };
-            println!(r#"{{"values":[{{"key":"ci","state":"{state}"}}],"isLastPage":true}}"#);
+            println!(r#"{{"values":[{{"key":"ci","state":"{state}"}}],"isLastPage":true,"size":1,"start":0}}"#);
         }
         _ => { eprintln!("fixture: unsupported {args:?}"); std::process::exit(1); }
     }

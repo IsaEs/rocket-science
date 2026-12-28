@@ -475,6 +475,7 @@ impl TedConfig {
         self.prs.validate()?;
         self.pr_gate.validate()?;
         self.epic_pr.validate()?;
+        self.epic_pr.validate_against(&self.deploy)?;
         self.deploy.validate()?;
         self.releases.validate()?;
         self.triage.validate()?;

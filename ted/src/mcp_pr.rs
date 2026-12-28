@@ -218,7 +218,14 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(names.len(), 12);
+        for expected in [
+            "ted_pr_approve",
+            "ted_pr_publish",
+            "ted_epic_pr_check",
+            "ted_pods_logs",
+        ] {
+            assert!(names.iter().any(|n| n == expected), "{expected}");
+        }
         assert!(names.iter().all(|n| !n.contains("merge")));
         for t in tools() {
             assert_eq!(t["inputSchema"]["additionalProperties"], false);

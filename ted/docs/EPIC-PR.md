@@ -27,6 +27,10 @@ epic_ref = "epic/example"
 purpose = "test"                # required, only value allowed
 ```
 
+Each entry must map to your `[deploy]` configuration: `environment` is a
+`[[deploy.environments]]` name and `PROJECT/repo` is listed in `deploy.repos`
+(config error otherwise; `deploy.enabled` may stay off, only the mapping is
+read). `deployment_key` is your own opaque label and is only matched exactly.
 Matching is exact: no patterns. Production-like environment names (a word of
 the name is `prod`, `production`, `prd` or `live`) are refused in the config and
 at request time; `preprod` is an ordinary name you may list.
