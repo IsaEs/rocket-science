@@ -394,7 +394,7 @@ enum Command {
         #[command(subcommand)]
         command: TriageCommand,
     },
-    /// Read configured Trace/Analyzer choices and saved analyzer evidence (JSON, no scan).
+    /// Read opted-in Trace/Analyzer summary metadata (JSON, no raw evidence or scan).
     LogInspect {
         #[arg(long)]
         config: PathBuf,
@@ -444,13 +444,13 @@ enum Command {
 
 #[derive(Subcommand)]
 enum LogInspectCommand {
-    /// Configured trace fields, environments and defaults.
+    /// Opted-in trace environments, allowed streams, field names and defaults.
     TraceConfig,
-    /// Effective analyzer queries (including UI-saved ones) and environments.
+    /// Effective analyzer query IDs and opted-in environments; no query text.
     AnalyzerConfig,
-    /// List saved report summaries.
+    /// List opted-in saved report IDs/status/counts; no body or notes.
     Reports,
-    /// Read one exact saved report ID; nothing is rerun or modified.
+    /// Read one opted-in report count/status; no body, notes or rerun.
     Report { id: String },
 }
 
@@ -2892,7 +2892,7 @@ async fn run(command: Command) -> Result<()> {
                     ("ted_analyzer_report", serde_json::json!({"id":id}))
                 }
             };
-            emit(&ted::mcp_log_inspection::local_view(
+            emit(&ted::mcp_log_inspection::metadata_view(
                 name, args, &settings, &state_dir,
             )?)?;
         }

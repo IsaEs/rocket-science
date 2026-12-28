@@ -1,8 +1,9 @@
 //! Read-only TED trace and analyzer operations for the local STDIO MCP.
 //! The same domain functions as desktop HTTP are used underneath strict
 //! configured opt-in, stream bounds, deadlines and aggregate-only outputs.
-//! No raw evidence or untrusted free text reaches an agent. Local CLI views
-//! remain detailed. No daemon job, arbitrary command or report mutation.
+//! No raw evidence or untrusted free text reaches the new log-inspect CLI/MCP.
+//! Legacy trace/analyze CLI and authenticated UI remain detailed.
+//! No daemon job, arbitrary command or report mutation.
 use crate::{analyzer, config::TedConfig, radar_bridge::RadarBridge, trace};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -155,28 +156,79 @@ async fn bounded<T>(deadline: Duration, future: impl Future<Output = Result<T>>)
     }
 }
 
-/// Local-only human CLI views keep exact UI/domain responses. This helper is
-/// deliberately not registered as a tool.
-pub fn local_view(name: &str, args: Value, config: &TedConfig, state_dir: &Path) -> Result<Value> {
+/// Shared bounded/redacted metadata contract for CLI and MCP. No remote
+/// operation or raw evidence branch is available through this entry point.
+pub fn metadata_view(
+    name: &str,
+    args: Value,
+    config: &TedConfig,
+    state_dir: &Path,
+) -> Result<Value> {
+    if !args.is_object() {
+        bail!("arguments must be an object");
+    }
     match name {
-        "ted_trace_config" => Ok(serde_json::to_value(&config.trace)?),
-        "ted_analyzer_config" => Ok(serde_json::to_value(analyzer::config_view(
-            &config.analyzer,
-            &analyzer::QueryStore::new(state_dir),
-            &config.trace,
-        ))?),
-        "ted_analyzer_reports" => Ok(serde_json::to_value(
-            analyzer::ReportStore::new(state_dir).list(),
-        )?),
+        "ted_trace_config" => {
+            let _: Empty = serde_json::from_value(args)?;
+            let fields = config
+                .trace
+                .search_fields
+                .iter()
+                .filter(|f| trace::valid_field(&f.field))
+                .take(MAX_METADATA)
+                .map(|f| &f.field)
+                .collect::<Vec<_>>();
+            Ok(
+                json!({"environments":environments(config),"fields":fields,"range_seconds":config.trace.range_seconds,
+                "summary_only":true,"deadline_seconds":MCP_DEADLINE.as_secs()}),
+            )
+        }
+        "ted_analyzer_config" => {
+            let _: Empty = serde_json::from_value(args)?;
+            let query_ids = if environments(config).is_empty() {
+                Vec::new()
+            } else {
+                analyzer::QueryStore::new(state_dir)
+                    .agent_effective(&config.analyzer)?
+                    .queries
+                    .iter()
+                    .filter(|q| trace::valid_token(&q.id))
+                    .take(MAX_METADATA)
+                    .map(|q| q.id.clone())
+                    .collect::<Vec<_>>()
+            };
+            Ok(
+                json!({"summary_only":true,"query_ids":query_ids,"environments":environments(config),
+                "days":config.analyzer.days,"deadline_seconds":MCP_DEADLINE.as_secs()}),
+            )
+        }
+        "ted_analyzer_reports" => {
+            let _: Empty = serde_json::from_value(args)?;
+            // No store read unless at least one environment opts in.
+            if environments(config).is_empty() {
+                return Ok(json!([]));
+            }
+            let list = analyzer::ReportStore::new(state_dir).agent_reports()?.into_iter()
+                .filter(|r| report_id(&r.id) && report_allowed(config,&r.environment)).take(MAX_METADATA)
+                .map(|r|json!({"id":r.id,"status":r.status,"groups":r.groups.len(),"examined":r.examined.values().filter(|v| **v).count(),"summary_only":true})).collect::<Vec<_>>();
+            Ok(json!(list))
+        }
         "ted_analyzer_report" => {
             let ReportId { id } = serde_json::from_value(args)?;
-            Ok(serde_json::to_value(
-                analyzer::ReportStore::new(state_dir)
-                    .get(&id)
-                    .context("Rapor bulunamadı")?,
-            )?)
+            if !report_id(&id) || environments(config).is_empty() {
+                bail!("Report unavailable for MCP summary");
+            }
+            let r = analyzer::ReportStore::new(state_dir)
+                .agent_reports()?
+                .into_iter()
+                .find(|r| r.id == id && report_allowed(config, &r.environment))
+                .context("Report unavailable for MCP summary")?;
+            Ok(
+                json!({"id":r.id,"status":r.status,"scanned":r.scanned,"groups":r.groups.len(),
+                "examined":r.examined.values().filter(|v| **v).count(),"summary_only":true}),
+            )
         }
-        _ => bail!("Unknown local log inspection view"),
+        _ => bail!("Unknown log inspection metadata view"),
     }
 }
 
@@ -196,21 +248,6 @@ pub async fn call(
     radar.no_daemon = true;
     radar.max_output_bytes = radar.max_output_bytes.min(MAX_MCP_RESPONSE_BYTES);
     match name {
-        "ted_trace_config" => {
-            let _: Empty = serde_json::from_value(args)?;
-            let fields = config
-                .trace
-                .search_fields
-                .iter()
-                .filter(|f| trace::valid_field(&f.field))
-                .take(MAX_METADATA)
-                .map(|f| &f.field)
-                .collect::<Vec<_>>();
-            Ok(
-                json!({"environments":environments(config),"fields":fields,"range_seconds":config.trace.range_seconds,
-                "summary_only":true,"deadline_seconds":MCP_DEADLINE.as_secs()}),
-            )
-        }
         "ted_trace_search" => {
             let mut request: trace::SearchRequest = serde_json::from_value(args)?;
             select(config, &request.environment, &mut request.streams)?;
@@ -234,25 +271,6 @@ pub async fn call(
                 "groups":r.groups.len(),"complete_groups":r.groups.iter().filter(|g|g.complete).count(),
                 "error_groups":r.groups.iter().filter(|g|g.error).count(),
                 "warning_count":r.warnings.len(),"partial":r.truncated || !r.warnings.is_empty()}),
-            )
-        }
-        "ted_analyzer_config" => {
-            let _: Empty = serde_json::from_value(args)?;
-            let query_ids = if environments(config).is_empty() {
-                Vec::new()
-            } else {
-                analyzer::QueryStore::new(state_dir)
-                    .agent_effective(&config.analyzer)?
-                    .queries
-                    .iter()
-                    .filter(|q| trace::valid_token(&q.id))
-                    .take(MAX_METADATA)
-                    .map(|q| q.id.clone())
-                    .collect::<Vec<_>>()
-            };
-            Ok(
-                json!({"summary_only":true,"query_ids":query_ids,"environments":environments(config),
-                "days":config.analyzer.days,"deadline_seconds":MCP_DEADLINE.as_secs()}),
             )
         }
         "ted_analyzer_run" => {
@@ -308,32 +326,10 @@ pub async fn call(
                 "warning_count":r.warnings.len()}),
             )
         }
-        "ted_analyzer_reports" => {
-            let _: Empty = serde_json::from_value(args)?;
-            // No store read unless at least one environment opts in.
-            if environments(config).is_empty() {
-                return Ok(json!([]));
-            }
-            let list = analyzer::ReportStore::new(state_dir).agent_reports()?.into_iter()
-                .filter(|r| report_id(&r.id) && report_allowed(config,&r.environment)).take(MAX_METADATA)
-                .map(|r|json!({"id":r.id,"status":r.status,"groups":r.groups.len(),"examined":r.examined.values().filter(|v| **v).count(),"summary_only":true})).collect::<Vec<_>>();
-            Ok(json!(list))
-        }
-        "ted_analyzer_report" => {
-            let ReportId { id } = serde_json::from_value(args)?;
-            if !report_id(&id) || environments(config).is_empty() {
-                bail!("Report unavailable for MCP summary");
-            }
-            let r = analyzer::ReportStore::new(state_dir)
-                .agent_reports()?
-                .into_iter()
-                .find(|r| r.id == id && report_allowed(config, &r.environment))
-                .context("Report unavailable for MCP summary")?;
-            Ok(
-                json!({"id":r.id,"status":r.status,"scanned":r.scanned,"groups":r.groups.len(),
-                "examined":r.examined.values().filter(|v| **v).count(),"summary_only":true}),
-            )
-        }
+        "ted_trace_config"
+        | "ted_analyzer_config"
+        | "ted_analyzer_reports"
+        | "ted_analyzer_report" => metadata_view(name, args, config, state_dir),
         _ => bail!("Unknown TED log inspection tool"),
     }
 }

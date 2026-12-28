@@ -87,13 +87,13 @@ ayarlanır. Log 1–2000 satır / 64 KiB ile
 sınırlı ve bilinen gizli bilgi kalıpları maskelenerek döner. Maskelenmemiş
 başka hassas veriler barındırabilir. `truncated=true` TED'in ilave kestiğini gösterir.
 [İşlem sözleşmesi](docs/contracts/deploy-jenkins-read.json).
-Trace ve Analyzer okuma işlemleri aynı domain kodunu kullanır; MCP yalnız güvenli özet döndürür, yerel CLI/UI ayrıntıyı korur.
+Trace ve Analyzer okuma işlemleri aynı domain kodunu kullanır; yeni log-inspect CLI ve MCP aynı güvenli özet sözleşmesini kullanır. Mevcut trace/analyze CLI ve kimlik doğrulamalı masaüstü UI ayrıntıyı korur.
 `ted_trace_config`, `ted_trace_search`, `ted_analyzer_config`,
 `ted_analyzer_run`, `ted_analyzer_reports`, `ted_analyzer_report` araçları
-salt okunurdur. MCP varsayılan olarak kapalıdır: yalnız açıkça
+salt okunurdur. Yeni CLI/MCP log özetleri varsayılan olarak kapalıdır: yalnız açıkça
 `mcp_summary = true` ayarlanmış, adı ve stream listesi belirli ortamda
 çalışır. Ham log, sorgu, URL, not, credential ve uyarı metni aktarmaz;
-sayım/kısmi sonuç bilgisi verir, toplam 30 saniye sınırı vardır.
+sayım/kısmi sonuç bilgisi verir, uzak MCP taraması toplam 30 saniye ile sınırlıdır. Sayım ve rapor varlığı da hassas olabilir; ortam sahibi bunu bilerek izin vermeli. Kaydedilmiş raporların stream kökeni saklanmadığı için rapor özeti ortam düzeyinde izin gerektirir. Bu arayüz aynı işletim sistemi kullanıcısının mevcut dosya/yerel komut yetkisini kısıtlayan bir güvenlik sandbox’ı değildir.
 Analyzer çalışması eşzamanlıdır; UI işi başlatmaz veya rapor kaydetmez.
 CLI örnekleri:
 

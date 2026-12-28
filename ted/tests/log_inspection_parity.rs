@@ -223,11 +223,11 @@ max_requests=1
         ),
     ] {
         let ui = parse(http(port, token, &origin, route, None).await);
+        let summary = mcp(&cfg_path, root, name, json!({})).unwrap();
         assert_eq!(
-            ui,
+            summary,
             cli(&cfg_path, root, "log-inspect", &[operation]).unwrap()
         );
-        let summary = mcp(&cfg_path, root, name, json!({})).unwrap();
         assert_eq!(summary["summary_only"], true);
         assert_eq!(summary["environments"].as_array().unwrap().len(), 1);
         assert_eq!(summary["environments"][0]["name"], "Fixture");
@@ -245,7 +245,7 @@ max_requests=1
         }
     }
 
-    // CLI/HTTP retain detailed evidence; MCP only exposes safe aggregate counts.
+    // Legacy trace CLI/HTTP retain detailed evidence; MCP only exposes safe aggregate counts.
     let request = json!({"value":"abc-1","field":"correlationId","environment":"Fixture","streams":["s1","s2","bad"],"range_seconds":900});
     let ui = parse(
         http(
@@ -356,7 +356,7 @@ max_requests=1
     assert_eq!(summary.as_object().unwrap().len(), 8);
 
     // Synchronous CLI/MCP scans never create reports. An authenticated UI save
-    // is the only mutation in this fixture; both read adapters return it exactly.
+    // is the only mutation in this fixture; new CLI/MCP return only aggregate metadata.
     assert!(!state.join("analyzer-reports.json").exists());
     let report = parse(
         http(
@@ -372,19 +372,21 @@ max_requests=1
     let list = parse(http(port, token, &origin, "/api/analyzer/reports", None).await);
     let report_path = state.join("analyzer-reports.json");
     let before = std::fs::read(&report_path).unwrap();
+    let summaries = mcp(&cfg_path, root, "ted_analyzer_reports", json!({})).unwrap();
     assert_eq!(
-        list,
+        summaries,
         cli(&cfg_path, root, "log-inspect", &["reports"]).unwrap()
     );
-    let summaries = mcp(&cfg_path, root, "ted_analyzer_reports", json!({})).unwrap();
+    assert!(list.to_string().contains("FIXTURE_SECRET_REPORT"));
     assert_eq!(summaries[0]["id"], id);
     assert_eq!(summaries[0]["groups"], 1);
     assert!(!summaries.to_string().contains("FIXTURE_SECRET"));
+    let details = mcp(&cfg_path, root, "ted_analyzer_report", json!({"id":id})).unwrap();
     assert_eq!(
-        report,
+        details,
         cli(&cfg_path, root, "log-inspect", &["report", id]).unwrap()
     );
-    let details = mcp(&cfg_path, root, "ted_analyzer_report", json!({"id":id})).unwrap();
+    assert!(report.to_string().contains("FIXTURE_SECRET_REPORT"));
     assert_eq!(details["id"], id);
     assert_eq!(details["groups"], 1);
     assert_eq!(details["scanned"], 1);
@@ -405,6 +407,7 @@ max_requests=1
         )
     );
     assert!(cli(&cfg_path, root, "log-inspect", &["report", "missing"]).is_err());
+    assert!(cli(&cfg_path, root, "log-inspect", &["report", id, "--raw"]).is_err());
     assert!(
         mcp(
             &cfg_path,
@@ -416,17 +419,43 @@ max_requests=1
     );
     assert_eq!(before, std::fs::read(&report_path).unwrap());
 
-    // Existing local reports from non-opted-in environments are invisible to MCP.
+    // Non-opted-in and unknown environment report presence is invisible to new CLI/MCP.
     let mut reports: Value = serde_json::from_slice(&before).unwrap();
     let mut prod = reports[0].clone();
     prod["id"] = json!("99");
     prod["environment"] = json!("Production");
     prod["name"] = json!("FIXTURE_SECRET_PROD");
     reports.as_array_mut().unwrap().push(prod);
+    let mut unknown = reports[0].clone();
+    unknown["id"] = json!("98");
+    unknown["environment"] = json!("NotConfigured");
+    unknown["name"] = json!("FIXTURE_SECRET_UNKNOWN");
+    reports.as_array_mut().unwrap().push(unknown);
     std::fs::write(&report_path, serde_json::to_vec(&reports).unwrap()).unwrap();
     let summaries = mcp(&cfg_path, root, "ted_analyzer_reports", json!({})).unwrap();
     assert_eq!(summaries.as_array().unwrap().len(), 1);
-    assert!(mcp(&cfg_path, root, "ted_analyzer_report", json!({"id":"99"})).is_err());
+    assert_eq!(
+        summaries,
+        cli(&cfg_path, root, "log-inspect", &["reports"]).unwrap()
+    );
+    let absent_mcp = mcp(&cfg_path, root, "ted_analyzer_report", json!({"id":"97"})).unwrap_err();
+    let absent_cli = cli(&cfg_path, root, "log-inspect", &["report", "97"]).unwrap_err();
+    for restricted_id in ["99", "98"] {
+        assert_eq!(
+            absent_mcp,
+            mcp(
+                &cfg_path,
+                root,
+                "ted_analyzer_report",
+                json!({"id":restricted_id})
+            )
+            .unwrap_err()
+        );
+        assert_eq!(
+            absent_cli,
+            cli(&cfg_path, root, "log-inspect", &["report", restricted_id]).unwrap_err()
+        );
+    }
     // Oversize store fails closed without exposing raw contents or file path.
     std::fs::OpenOptions::new()
         .write(true)
@@ -435,6 +464,7 @@ max_requests=1
         .set_len(16 * 1024 * 1024 + 1)
         .unwrap();
     assert!(mcp(&cfg_path, root, "ted_analyzer_reports", json!({})).is_err());
+    assert!(cli(&cfg_path, root, "log-inspect", &["reports"]).is_err());
     std::fs::write(&report_path, &before).unwrap();
 
     // No failed auth, invalid range/selector or extra authority parameter
@@ -479,6 +509,22 @@ max_requests=1
         json!([])
     );
     assert!(mcp(&disabled, root, "ted_analyzer_report", json!({"id":id})).is_err());
+    assert_eq!(
+        cli(&disabled, root, "log-inspect", &["reports"]).unwrap(),
+        json!([])
+    );
+    assert!(cli(&disabled, root, "log-inspect", &["report", id]).is_err());
+    for (operation, tool) in [
+        ("trace-config", "ted_trace_config"),
+        ("analyzer-config", "ted_analyzer_config"),
+    ] {
+        let summary = cli(&disabled, root, "log-inspect", &[operation]).unwrap();
+        assert_eq!(summary, mcp(&disabled, root, tool, json!({})).unwrap());
+        assert_eq!(summary["environments"], json!([]));
+        if operation == "analyzer-config" {
+            assert_eq!(summary["query_ids"], json!([]));
+        }
+    }
     assert!(
         mcp(
             &cfg_path,

@@ -80,17 +80,17 @@ company endpoint was contacted for this audit.
 | `POST /api/agent/runs` | ted agent run | — | native | Configured executable launch |  no unrestricted MCP process runner |
 | `GET /api/agent/runs/{id}/log` | ted agent log | — | gap | Run log separate from metadata |  needs bounded redaction |
 | `POST /api/agent/runs/{id}/stop` | ted agent stop | — | native | Native process lifecycle, not generic MCP kill |
-| `GET /api/trace/config` | ted log-inspect trace-config | ted_trace_config | qualified | NEW: MCP opt-in fields and stream IDs only |
+| `GET /api/trace/config` | ted log-inspect trace-config | ted_trace_config | qualified | NEW: CLI/MCP opt-in fields and stream IDs only |
 | `POST /api/trace/search` | ted trace | ted_trace_search | qualified | NEW: aggregate only, explicit environment/stream opt-in and total deadline |
-| `GET /api/analyzer/config` | ted log-inspect analyzer-config | ted_analyzer_config | qualified | NEW: MCP query IDs only; no labels, descriptions or query text |
+| `GET /api/analyzer/config` | ted log-inspect analyzer-config | ted_analyzer_config | qualified | NEW: CLI/MCP query IDs only; no labels, descriptions or query text |
 | `POST /api/analyzer/queries` | — | — | gap | Local edit |  need revision/confirmation contract |
 | `DELETE /api/analyzer/queries/{id}` | — | — | gap | Local delete |  need revision/confirmation contract |
 | `POST /api/analyzer/run` | ted analyze | ted_analyzer_run | qualified | NEW: MCP aggregate only, 30s deadline; no persistent desktop job |
 | `GET /api/analyzer/jobs/{id}` | — | — | native | Desktop job poll |  synchronous external read |
 | `POST /api/analyzer/jobs/{id}/cancel` | — | — | native | Desktop job cancellation |
-| `GET /api/analyzer/reports` | ted log-inspect reports | ted_analyzer_reports | qualified | NEW: MCP opt-in report IDs/counts only; no names/notes |
+| `GET /api/analyzer/reports` | ted log-inspect reports | ted_analyzer_reports | qualified | NEW: CLI/MCP opt-in report IDs/counts only; no names/notes |
 | `POST /api/analyzer/reports` | — | — | gap | Local write |  no saved report mutation newly exposed |
-| `GET /api/analyzer/reports/{id}` | ted log-inspect report ID | ted_analyzer_report | qualified | NEW: MCP numeric report ID, opted-in count/status only |
+| `GET /api/analyzer/reports/{id}` | ted log-inspect report ID | ted_analyzer_report | qualified | NEW: CLI/MCP numeric report ID, opted-in count/status only |
 | `PATCH /api/analyzer/reports/{id}` | — | — | gap | Local status/note revision fence needed |
 | `DELETE /api/analyzer/reports/{id}` | — | — | gap | Local deletion confirmation fence needed |
 | `GET /api/prs` | ted pr list | ted_pr_list | shared | Exact configured user list |
@@ -263,14 +263,14 @@ cargo test --locked --manifest-path ted/Cargo.toml --test log_inspection_parity
 
 The new executable integration test crosses actual CLI, STDIO MCP and
 authenticated loopback HTTP. Synthetic Radar fixtures, temporary isolated
-state, no company endpoints. Human CLI/HTTP read results match. MCP output uses a strict aggregate allowlist and preserves counts/partial flags without warning strings, arbitrary labels or raw evidence; malformed/foreign inputs are refused, wrong token and Origin are
+state, no company endpoints. Legacy trace/analyze CLI/HTTP read results match. New log-inspect CLI and MCP metadata views match exactly, use a strict aggregate allowlist and preserve counts/partial flags without warning strings, arbitrary labels or raw evidence; malformed/foreign inputs are refused, wrong token and Origin are
 rejected, default-denied or out-of-scope MCP requests never dispatch Radar; local CLI only prepares new session metadata with --yes and never launches native processes or approves work. The inventory checker guarantees route/variant *coverage*, not
 semantic equivalence for every existing row. See existing domain tests for
 other shared rows; a static shared label alone is not a new runtime test.
 
 ### Agent log-summary policy
 
-MCP log summaries are disabled by default, including the default Radar
+New log-inspect CLI and MCP log summaries are disabled by default, including the default Radar
 Graylog profile, and enabled only by an administrator on one explicitly named
 environment with nonempty allowed stream IDs. Example (illustrative only):
 
@@ -282,14 +282,13 @@ mcp_summary = true
 streams = [{id = "test-stream"}]
 ```
 
-Don't opt in production by default. Agent callers cannot change the flag, use
-unknown streams or issue a raw Graylog query. The MCP result is a whitelist of
+Don't opt in production by default. These tool/command arguments cannot change the flag, select unknown streams or issue a raw Graylog query. The new CLI/MCP result is a whitelist of
 counts, booleans and bounded configured metadata only; it never forwards raw
 logs, queries, request data, IDs from logs, group keys, unrestricted text,
 warning strings, credentials, report names, or user notes. Error text is
-generic. Existing local CLI and authenticated desktop UI retain their original
-detail. Agent report metadata is restricted to opted-in named environments.
-Additional MCP-only limits: 16 streams, 32 analyzer requests, 1,000-message stop threshold (batch granularity), 8,192 initial windows, 1 MiB per Radar response and bounded local query/report stores (512 KiB/16 MiB). The total 30s async deadline drops outstanding Radar subprocess futures, which own
+generic. Numeric counts and report presence can still reveal sensitive existence information. Only opt in an environment/stream allowlist after the owner knowingly authorizes that disclosure.
+Saved reports carry the environment but not per-stream provenance; report summaries are an environment-level opt-in, not evidence of stream identity. Unknown or opted-out environments and nonexistent report IDs are indistinguishable to these adapters. Existing trace/analyze CLI and authenticated desktop UI retain their original detail. These adapters do not sandbox a same-user process that can already read files or invoke legacy commands; OS/file access is a separate boundary.
+Additional remote MCP and shared metadata limits: 16 streams, 32 analyzer requests, 1,000-message stop threshold (batch granularity), 8,192 initial windows, 1 MiB per Radar response and bounded local query/report stores (512 KiB/16 MiB). The total 30s async deadline drops outstanding Radar subprocess futures, which own
 kill-on-drop children; direct/no-daemon reads avoid leaving detached Radar
 requests scheduled locally. Server-side remote requests already dispatched
 cannot be recalled by killing the local process. No new daemon job is spawned.
