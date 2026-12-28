@@ -197,20 +197,17 @@ impl Server {
             "check" => json!({ "findings": crate::checks()? }),
             "worktree" => {
                 let services = control::names(&args["services"])?;
-                let results: serde_json::Map<String, Value> = crate::prepare(
-                    &profile()?,
-                    services,
-                    strict_args(args)?,
-                )?
-                .into_iter()
-                .map(|(id, r)| {
-                    let v = match r {
-                        Ok(p) => json!(p),
-                        Err(e) => json!({ "error": e }),
-                    };
-                    (id, v)
-                })
-                .collect();
+                let results: serde_json::Map<String, Value> =
+                    crate::prepare(&profile()?, services, strict_args(args)?)?
+                        .into_iter()
+                        .map(|(id, r)| {
+                            let v = match r {
+                                Ok(p) => json!(p),
+                                Err(e) => json!({ "error": e }),
+                            };
+                            (id, v)
+                        })
+                        .collect();
                 Value::Object(results)
             }
             "start" => self.control(json!({

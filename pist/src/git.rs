@@ -642,7 +642,8 @@ mod tests {
         let again = prepare_strict(&config, "PROJ-1", "shop", &live, None).unwrap();
         assert_eq!(again.how, "found");
         // İstenen branch adı mevcut worktree'ninkinden farklıysa hata.
-        let other = prepare_strict(&config, "PROJ-1", "shop", &live, Some("hotfix/baska")).unwrap_err();
+        let other =
+            prepare_strict(&config, "PROJ-1", "shop", &live, Some("hotfix/baska")).unwrap_err();
         assert!(other.to_string().contains("istenen"), "{other}");
         // Mevcut worktree başlangıçtan türemiyorsa hata.
         let wrong = prepare_strict(&config, "PROJ-1", "shop", &newer, None).unwrap_err();
