@@ -53,7 +53,18 @@ const fs=require("node:fs"),path=require("node:path");
   await card.getByText("Radar: Başarısız: özet tutmuyor",{exact:true}).waitFor();
   await card.getByText("Pist: Güncel",{exact:true}).waitFor();
   assert.deepEqual(calls,["GET /update","POST /update/check","POST /update/install"]);
+  // Native desktop remains check-only in the conservative first migration.
+  // Server-side locking is separately tested by the Rust fixture, not mocked here.
+  await page.addInitScript(()=>{window.__TED_DESKTOP__=true;});
+  await page.reload();
+  await page.getByRole("button",{name:"Ayarlar",exact:true}).click();
+  const nativeCard=page.locator("section.card").filter({has:page.getByRole("heading",{name:"Güncellemeler"})});
+  await nativeCard.getByText("Masaüstü açıkken kurulum ertelenir.",{exact:false}).waitFor();
+  await nativeCard.getByRole("button",{name:"Güncellemeleri kontrol et"}).click();
+  await nativeCard.getByText("Yeni sürüm hazır",{exact:true}).waitFor();
+  assert.equal(await nativeCard.getByRole("button",{name:"İndir ve kur"}).isHidden(),true,"native desktop check cannot arm installation");
+  assert.deepEqual(calls,["GET /update","POST /update/check","POST /update/install","GET /update","POST /update/check"]);
   assert.deepEqual(errors,[]);
-  console.log("Updates card: stored status only on open, explicit check, two-step install, exact tag install, per-tool results PASS");
+  console.log("Updates card: stored status only, explicit check, browser exact install, native check-only and manual close guidance PASS");
  }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exit(1);});

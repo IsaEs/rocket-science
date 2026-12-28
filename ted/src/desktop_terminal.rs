@@ -350,12 +350,6 @@ pub struct TerminalHost {
 }
 
 impl TerminalHost {
-    /// Number of open in-process terminal tabs (written to `desktop.sessions` for a
-    /// newer launch to read). Host-backed tabs survive that launch and are not counted.
-    pub fn open_tabs(&self) -> usize {
-        self.inner.lock().map(|inner| inner.tabs.len()).unwrap_or(0)
-    }
-
     pub fn new(state_dir: PathBuf, config_path: PathBuf, desktop_hidden: Arc<AtomicBool>) -> Self {
         // Tabs that were open when the app closed come back as dormant tabs.
         let dormant = std::fs::read(state_dir.join(TABS_FILE))

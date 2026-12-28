@@ -7710,7 +7710,9 @@ function updatesPanel() {
         const digest = (s) => typeof s === "string" && /^[a-f0-9]{64}$/.test(s);
         shownRelease = status.state === "available" && status.latest && digest(status.manifest_sha256) && digest(status.source_id)
             ? { tag: status.latest, manifest_sha256: status.manifest_sha256, source_id: status.source_id } : null;
-        install.hidden = shownRelease === null;
+        // Conservative first migration: an open native desktop cannot prove
+        // that legacy terminals survive. The backend also enforces the lock.
+        install.hidden = shownRelease === null || isDesktop;
         body.replaceChildren(...compact([
             h("div", { class: "srow" }, h("div", { class: "grow" }, h("strong", { textContent: "Kurulu TED" }), h("div", { class: "muted small", textContent: status.installed_version || "Bilinmiyor" }), h("div", { class: "muted small", textContent: "Çalışan TED: " + (status.running_version || "Bilinmiyor") })), pill(label, tone)),
             h("div", { class: "srow" }, h("div", { class: "grow" }, h("strong", { textContent: "Son yayın" }), h("div", { class: "muted small", textContent: status.latest ?? "Bilinmiyor" })), ...compact([notes])),
@@ -7724,6 +7726,7 @@ function updatesPanel() {
                 ? h("p", { class: "small", textContent: "Yeni sürüm kuruldu. Açık terminalleri kontrol edin; terminal koruması doğrulanmadan yeniden başlatmayın." })
                 : null,
             h("p", { class: "muted small", textContent: hostText }),
+            isDesktop ? h("p", { class: "small", textContent: "Masaüstü açıkken kurulum ertelenir. Açık terminalleri kapatın, tepsiden TED'den tamamen çıkın; aynı yapılandırmayla ted update --check ve ted update çalıştırın." }) : null,
             h("p", { class: "muted small", textContent: "Kurulum yalnızca yayımlanmış sürümü ve SHA256SUMS özetini doğruladıktan sonra yapılır; kendiliğinden kurulmaz ve yeniden başlatılmaz. Çevrimdışıysanız kontrol başarısız olur ve mevcut sürüm çalışmaya devam eder." }),
         ]));
     };

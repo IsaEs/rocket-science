@@ -828,6 +828,65 @@ mod tests {
         }
 
         #[test]
+        fn closed_desktop_lease_remains_held_through_a_synthetic_swap_and_refusal() {
+            let dir = tempfile::tempdir().unwrap();
+            let source = release(dir.path(), Some("HASH  NAME\n"));
+            let target = installed(dir.path());
+            let state = dir.path().join("state");
+            let lock_path = state.join("desktop.lock");
+            let guard = crate::terminal_host::UpdateGuard::acquire(&state).unwrap();
+            let manifest = fetch_manifest(&source, "v9").unwrap();
+            let gate = |_: &Path| -> Result<()> {
+                assert!(
+                    crate::file_lock::FileLock::try_acquire(&lock_path)
+                        .unwrap()
+                        .is_none()
+                );
+                guard.check()
+            };
+            assert_eq!(
+                install_gated(&source, "ted", "v9", &manifest, &target, &gate),
+                Ok(Outcome::Installed)
+            );
+            assert!(has_tag(&target, "v9"));
+            assert!(
+                crate::file_lock::FileLock::try_acquire(&lock_path)
+                    .unwrap()
+                    .is_none(),
+                "desktop fence still held after replacement"
+            );
+            let second = installed(dir.path());
+            let refuse = |_: &Path| -> Result<()> {
+                assert!(
+                    crate::file_lock::FileLock::try_acquire(&lock_path)
+                        .unwrap()
+                        .is_none()
+                );
+                Err("fixture refusal".into())
+            };
+            assert_eq!(
+                install_gated(&source, "ted", "v9", &manifest, &second, &refuse).unwrap_err(),
+                "fixture refusal"
+            );
+            assert!(
+                has_tag(&second, "v8"),
+                "refusing leaves old executable untouched"
+            );
+            assert!(
+                crate::file_lock::FileLock::try_acquire(&lock_path)
+                    .unwrap()
+                    .is_none(),
+                "desktop fence still held after refusal"
+            );
+            drop(guard);
+            assert!(
+                crate::file_lock::FileLock::try_acquire(&lock_path)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+
+        #[test]
         fn changed_manifest_and_artifact_cannot_replace_checked_release() {
             let dir = tempfile::tempdir().unwrap();
             let source = release(dir.path(), Some("HASH  NAME\n"));
