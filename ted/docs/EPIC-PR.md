@@ -54,8 +54,8 @@ All must hold, otherwise `allowed = false` with the failed checks:
 5. Bitbucket's merge check says `canMerge=true`, `conflicted=false`, no vetoes.
 6. The actual heads of the source and target branches are read from the branch
    lists and must equal the PR's commits; the PR is read once more after builds,
-   branches and merge status and must be unchanged. Build lists must be complete
-   (last page, `start` 0, `size` matching) with unique keys.
+   branches and merge status and must be unchanged. Builds are read with `radar bb builds --all` and branches with `bb branches --exact`
+   (all pages, or an error); lists must be complete (`start` 0, `size` matching) with unique keys.
 7. PR, merge status and builds are read twice (the first read must pass too). The second read is the one
    answered, and both reads must agree. Stale cached radar answers fail.
 

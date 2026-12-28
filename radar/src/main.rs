@@ -939,6 +939,9 @@ enum BitbucketAction {
         start: u32,
         #[arg(short, long, default_value_t = 25)]
         limit: u32,
+        /// displayId'si tam bu ada eşit tek branch'i bulur (tüm sayfalar taranır)
+        #[arg(long, conflicts_with_all = ["filter", "order_by", "start"])]
+        exact: Option<String>,
     },
     /// Pull Request listesini getirir
     Prs {
@@ -982,6 +985,9 @@ enum BitbucketAction {
     Builds {
         /// Git commit hash
         commit: String,
+        /// Tüm sayfaları okuyup tam listeyi döndürür (start 0, size, isLastPage true)
+        #[arg(long)]
+        all: bool,
     },
     /// Pull request ayrıntılarını ve değişen dosyaları getirir
     ViewPr {
@@ -2755,9 +2761,12 @@ async fn execute_cli(
                     order_by,
                     start,
                     limit,
+                    exact,
                 } => {
-                    print_json(
-                        &bb.list_repository_items_ordered(
+                    let data = if let Some(name) = exact {
+                        bb.exact_branch(&project, &repo, &name).await?
+                    } else {
+                        bb.list_repository_items_ordered(
                             &project,
                             &repo,
                             "branches",
@@ -2766,8 +2775,9 @@ async fn execute_cli(
                             start,
                             limit,
                         )
-                        .await?,
-                    )?;
+                        .await?
+                    };
+                    print_json(&data)?;
                 }
                 BitbucketAction::DashboardPrs { role, state, limit } => {
                     let data = bb.dashboard_prs(role.as_deref(), &state, limit).await?;
@@ -2839,8 +2849,12 @@ async fn execute_cli(
                         _ => anyhow::bail!("Diff format 'text', 'compact' veya 'json' olmalı"),
                     }
                 }
-                BitbucketAction::Builds { commit } => {
-                    let data = bb.build_status(&commit).await?;
+                BitbucketAction::Builds { commit, all } => {
+                    let data = if all {
+                        bb.build_status_all(&commit).await?
+                    } else {
+                        bb.build_status(&commit).await?
+                    };
                     if cli.json {
                         print_json(&data)?;
                     } else if let Some(values) = data["values"].as_array() {

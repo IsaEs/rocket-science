@@ -263,7 +263,7 @@ async fn observe(bridge: &RadarBridge<'_>, r: &EpicRequest) -> Result<Observatio
     let builds = match source.as_deref() {
         Some(c) => {
             bridge
-                .read(ReadRequest::BitbucketBuilds { commit: c })
+                .read(ReadRequest::BitbucketBuildsAll { commit: c })
                 .await?
         }
         None => Value::Null,
@@ -298,14 +298,14 @@ async fn branch_heads(
             return Ok(None);
         }
         let list = bridge
-            .read(ReadRequest::BitbucketBranches {
+            .read(ReadRequest::BitbucketBranchExact {
                 project,
                 repo,
-                filter: branch,
+                branch,
             })
             .await?;
-        if stale(&list) || list["isLastPage"] != true {
-            return Ok(None); // partial or stale evidence is no evidence
+        if stale(&list) {
+            return Ok(None);
         }
         let hits: Vec<&Value> = list["values"]
             .as_array()
@@ -949,6 +949,30 @@ jql = "x"
         let mut o = obs();
         o.pr_final = json!({"_error":"x"});
         assert_eq!(failed(&o), ["final_snapshot"]);
+    }
+
+    #[test]
+    fn exact_radar_reads_use_complete_forms() {
+        let c = "0123456789abcdef0123456789abcdef01234567";
+        let all = ReadRequest::BitbucketBuildsAll { commit: c };
+        assert_eq!(all.args().unwrap(), ["bb", "builds", "--all", c]);
+        let b = ReadRequest::BitbucketBranchExact {
+            project: "DEMO",
+            repo: "svc",
+            branch: "epic/example",
+        };
+        assert!(
+            b.args()
+                .unwrap()
+                .windows(2)
+                .any(|w| w == ["--exact", "epic/example"])
+        );
+        let bad = ReadRequest::BitbucketBranchExact {
+            project: "DEMO",
+            repo: "svc",
+            branch: "--all",
+        };
+        assert!(bad.args().is_err());
     }
 
     #[test]
