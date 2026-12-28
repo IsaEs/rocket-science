@@ -72,6 +72,24 @@ async fn config_save_reloads_owned_daemon_twice_with_same_token_and_clean_stop()
     );
     let output = request(port, token, "GET", "/output", None).await.unwrap();
     assert!(output["active"].is_array() && output["history"].is_array());
+    // Installing names a release that the last check found; nothing was checked,
+    // so neither a real tag nor a malformed one is accepted, and nothing changes.
+    for tag in ["v2026.12.99", "../x"] {
+        assert!(
+            request(
+                port,
+                token,
+                "POST",
+                "/update/install",
+                Some(json!({ "tag": tag }))
+            )
+            .await
+            .is_none()
+        );
+    }
+    let stored = request(port, token, "GET", "/update", None).await.unwrap();
+    assert_eq!(stored["state"], "unknown");
+    assert!(stored["latest"].is_null());
     let mut runtime =
         request(port, token, "GET", "/config", None).await.unwrap()["runtime_id"].clone();
     for run_at in ["23:58", "23:57"] {

@@ -7672,13 +7672,21 @@ const UPDATE_STATE = {
     available: ["Yeni sürüm hazır", "indeterminate"],
     deferred: ["Ertelendi", "indeterminate"],
     installed_restart_needed: ["Kuruldu, yeniden açın", "done"],
+    partial: ["Kısmen güncellendi", "failed"],
     failed: ["Başarısız", "failed"],
+};
+const TOOL_NAMES = { ted: "TED", radar: "Radar", pist: "Pist" };
+const TOOL_RESULTS = {
+    current: "Güncel", available: "Yeni sürüm var", installed: "Kuruldu",
+    restart_needed: "Kuruldu, yeniden açın",
 };
 function updatesPanel() {
     const body = h("div", { ariaLive: "polite" });
     const check = h("button", { type: "button", textContent: "Güncellemeleri kontrol et" });
     const install = h("button", { type: "button", class: "primary", textContent: "İndir ve kur", hidden: true });
     let armed;
+    // The release the person was shown; installing names exactly this tag.
+    let shownTag = null;
     const disarm = () => {
         window.clearTimeout(armed);
         armed = undefined;
@@ -7689,20 +7697,26 @@ function updatesPanel() {
         const host = status.terminal_host;
         const hostText = !host || host.state === "none"
             ? "Çalışan terminal hostu yok."
-            : host.state === "incompatible"
-                ? `Terminal hostu (${host.host_version ?? "?"}) bu sürümle uyumsuz; açık terminal olabilir.`
-                : !host.live_known
-                    ? "Terminal hostu çalışıyor; açık terminal sayısı okunamadı."
-                    : `Terminal hostu çalışıyor: ${host.live_sessions} açık terminal. Güncelleme ve yeniden açma bunları kapatmaz.`;
+            : host.state === "unknown"
+                ? "Terminal hostu durumu okunamadı; açık terminal olabilir. Güncelleme ertelenir."
+                : host.state === "incompatible"
+                    ? `Terminal hostu (${host.host_version ?? "?"}) bu sürümle uyumsuz; açık terminal olabilir.`
+                    : !host.live_known
+                        ? "Terminal hostu çalışıyor; açık terminal sayısı okunamadı."
+                        : `Terminal hostu çalışıyor: ${host.live_sessions} açık terminal. Güncelleme ve yeniden açma bunları kapatmaz.`;
         const notes = status.notes_url && status.notes_url.startsWith("https://")
             ? h("a", { href: status.notes_url, target: "_blank", rel: "noopener noreferrer", textContent: "Sürüm notları" })
             : null;
         install.hidden = status.state !== "available";
+        shownTag = status.state === "available" ? status.latest : null;
         body.replaceChildren(...compact([
             h("div", { class: "srow" }, h("div", { class: "grow" }, h("strong", { textContent: "Kurulu TED" }), h("div", { class: "muted small", textContent: status.installed_version + (status.installed_tag ? "" : " · yerel derleme") })), pill(label, tone)),
             h("div", { class: "srow" }, h("div", { class: "grow" }, h("strong", { textContent: "Son yayın" }), h("div", { class: "muted small", textContent: status.latest ?? "Bilinmiyor" })), ...compact([notes])),
             status.checked_at ? h("p", { class: "muted small", textContent: "Son kontrol: " + new Date(status.checked_at).toLocaleString("tr-TR") }) : null,
             status.detail ? h("p", { class: "small", textContent: status.detail }) : null,
+            status.tools.length
+                ? h("ul", { class: "small" }, ...status.tools.map((t) => h("li", { textContent: `${TOOL_NAMES[t.tool] ?? t.tool}: ${TOOL_RESULTS[t.result] ?? t.result.replace(/^failed: /, "Başarısız: ")}` })))
+                : null,
             status.state === "installed_restart_needed"
                 ? h("p", { class: "small", textContent: "Yeni sürüm kuruldu. TED’i kapatıp yeniden açın; çalışan terminaller host sayesinde korunur." })
                 : null,
@@ -7710,11 +7724,13 @@ function updatesPanel() {
             h("p", { class: "muted small", textContent: "Kurulum yalnızca yayımlanmış sürümü ve SHA256SUMS özetini doğruladıktan sonra yapılır; kendiliğinden kurulmaz ve yeniden başlatılmaz. Çevrimdışıysanız kontrol başarısız olur ve mevcut sürüm çalışmaya devam eder." }),
         ]));
     };
-    const load = async (path, method) => {
+    const load = async (path, method, payload) => {
         check.disabled = true;
         install.disabled = true;
         try {
-            draw(await api(path, method === "POST" ? { method } : undefined));
+            draw(await api(path, method === "POST"
+                ? { method, ...(payload === undefined ? {} : { body: JSON.stringify(payload) }) }
+                : undefined));
         }
         catch (error) {
             showError(body, error);
@@ -7737,8 +7753,10 @@ function updatesPanel() {
             return;
         }
         disarm();
+        if (!shownTag)
+            return;
         body.replaceChildren(h("p", { class: "muted", textContent: "İndiriliyor, özet ve sürüm doğrulanıyor…" }));
-        void load("/update/install", "POST");
+        void load("/update/install", "POST", { tag: shownTag });
     });
     const section = h("section", { class: "card" }, h("h2", { textContent: "Güncellemeler" }), h("div", { class: "bar" }, check, install), body);
     void load("/update", "GET");

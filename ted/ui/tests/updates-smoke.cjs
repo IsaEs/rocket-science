@@ -8,7 +8,7 @@ const fs=require("node:fs"),path=require("node:path");
   const page=await browser.newPage({viewport:{width:1280,height:900}});
   const errors=[],calls=[];page.on("pageerror",e=>errors.push(e.message));
   const shell=path.join(__dirname,"..");
-  let status={installed_version:"0.9.0 (v2026.12.27)",installed_tag:"v2026.12.27",latest:null,state:"unknown",detail:null,notes_url:null,checked_at:null,tools:[],terminal_host:{state:"compatible",live_sessions:2,live_known:true,host_version:"0.9.0",host_protocol:1}};
+  let installBody=null;let status={installed_version:"0.9.0 (v2026.12.27)",installed_tag:"v2026.12.27",latest:null,state:"unknown",detail:null,notes_url:null,checked_at:null,tools:[],terminal_host:{state:"compatible",live_sessions:2,live_known:true,host_version:"0.9.0",host_protocol:1}};
   await page.route("**/*",async route=>{
    const url=new URL(route.request().url());if(url.hostname!=="ted.test")return route.abort();
    const assets={"/":["index.html","text/html"],"/app.js":["dist/app.js","text/javascript"],"/style.css":["style.css","text/css"]};
@@ -26,7 +26,8 @@ const fs=require("node:fs"),path=require("node:path");
      status={...status,latest:"v2026.12.28",state:"available",checked_at:"2026-12-28T08:00:00Z",notes_url:"https://github.com/o/r/releases/tag/v2026.12.28"};return send(status);
     case "/api/update/install":
      calls.push(route.request().method()+" /update/install");
-     status={...status,state:"deferred",detail:"ertelendi: 2 açık terminal var"};return send(status);
+     installBody=route.request().postDataJSON();
+     status={...status,state:"partial",detail:"radar: özet tutmuyor",tools:[{tool:"ted",result:"restart_needed"},{tool:"radar",result:"failed: özet tutmuyor"},{tool:"pist",result:"current"}]};return send(status);
     default:return send({},404);
    }
   });
@@ -46,9 +47,13 @@ const fs=require("node:fs"),path=require("node:path");
   await install.click();
   assert.deepEqual(calls,["GET /update","POST /update/check"],"one click only arms the install");
   await card.getByRole("button",{name:"Emin misiniz? Tekrar tıklayın"}).click();
-  await card.getByText("ertelendi: 2 açık terminal var",{exact:true}).waitFor();
+  await card.getByText("Kısmen güncellendi",{exact:true}).waitFor();
+  assert.deepEqual(installBody,{tag:"v2026.12.28"},"installing names exactly the release that was shown");
+  await card.getByText("TED: Kuruldu, yeniden açın",{exact:true}).waitFor();
+  await card.getByText("Radar: Başarısız: özet tutmuyor",{exact:true}).waitFor();
+  await card.getByText("Pist: Güncel",{exact:true}).waitFor();
   assert.deepEqual(calls,["GET /update","POST /update/check","POST /update/install"]);
   assert.deepEqual(errors,[]);
-  console.log("Updates card: stored status only on open, explicit check, two-step install, deferral shown PASS");
+  console.log("Updates card: stored status only on open, explicit check, two-step install, exact tag install, per-tool results PASS");
  }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exit(1);});

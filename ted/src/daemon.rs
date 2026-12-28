@@ -892,20 +892,38 @@ async fn update_status(State(app): State<Arc<App>>) -> Response {
 
 /// Read-only check against the published releases; installs and restarts nothing.
 async fn update_check(State(app): State<Arc<App>>) -> Response {
-    update_action(app, true).await
+    update_action(app, true, None).await
+}
+
+#[derive(serde::Deserialize)]
+struct InstallRequest {
+    /// The release the person saw and confirmed.
+    tag: String,
 }
 
 /// Installs the verified release on the user's explicit request. TED is not
 /// restarted here: the user restarts it when ready ("installed_restart_needed").
-async fn update_install(State(app): State<Arc<App>>) -> Response {
-    update_action(app, false).await
+async fn update_install(
+    State(app): State<Arc<App>>,
+    Json(request): Json<InstallRequest>,
+) -> Response {
+    // Only the release the last check found, named exactly: a release published
+    // after the person looked is never installed by this click.
+    let checked = crate::update::status(&app.state_dir).latest;
+    if checked.as_deref() != Some(request.tag.as_str()) || !crate::update::valid_tag(&request.tag) {
+        return error(
+            StatusCode::CONFLICT,
+            "Onaylanan sürüm son denetimle eşleşmiyor; önce güncellemeleri tekrar denetleyin",
+        );
+    }
+    update_action(app, false, Some(request.tag)).await
 }
 
-async fn update_action(app: Arc<App>, check_only: bool) -> Response {
+async fn update_action(app: Arc<App>, check_only: bool, expect: Option<String>) -> Response {
     let (config, state_dir) = (app.config.clone(), app.state_dir.clone());
     let force = false;
     let run = tokio::task::spawn_blocking(move || {
-        crate::update::run(&config, &state_dir, check_only, force)
+        crate::update::run_tag(&config, &state_dir, check_only, force, expect.as_deref())
     })
     .await;
     match run {

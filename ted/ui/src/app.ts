@@ -5592,10 +5592,10 @@ const DOCTOR_SERVICES: Record<string, string> = {
 };
 
 type UpdateToolStatus = { tool: string; result: string };
-type UpdateHostStatus = { state: "none" | "compatible" | "incompatible"; live_sessions: number; live_known: boolean; host_version: string | null; host_protocol: number | null };
+type UpdateHostStatus = { state: "none" | "compatible" | "incompatible" | "unknown"; live_sessions: number; live_known: boolean; host_version: string | null; host_protocol: number | null };
 type UpdateStatus = {
   installed_version: string; installed_tag: string | null; latest: string | null;
-  state: "unknown" | "up_to_date" | "available" | "deferred" | "installed_restart_needed" | "failed";
+  state: "unknown" | "up_to_date" | "available" | "deferred" | "installed_restart_needed" | "partial" | "failed";
   detail: string | null; notes_url: string | null; checked_at: string | null;
   tools: UpdateToolStatus[]; terminal_host: UpdateHostStatus | null;
 };
@@ -5605,7 +5605,13 @@ const UPDATE_STATE: Record<UpdateStatus["state"], [string, string]> = {
   available: ["Yeni sürüm hazır", "indeterminate"],
   deferred: ["Ertelendi", "indeterminate"],
   installed_restart_needed: ["Kuruldu, yeniden açın", "done"],
+  partial: ["Kısmen güncellendi", "failed"],
   failed: ["Başarısız", "failed"],
+};
+const TOOL_NAMES: Record<string, string> = { ted: "TED", radar: "Radar", pist: "Pist" };
+const TOOL_RESULTS: Record<string, string> = {
+  current: "Güncel", available: "Yeni sürüm var", installed: "Kuruldu",
+  restart_needed: "Kuruldu, yeniden açın",
 };
 
 function updatesPanel(): HTMLElement {
@@ -5613,6 +5619,8 @@ function updatesPanel(): HTMLElement {
   const check = h("button", { type: "button", textContent: "Güncellemeleri kontrol et" });
   const install = h("button", { type: "button", class: "primary", textContent: "İndir ve kur", hidden: true });
   let armed: number | undefined;
+  // The release the person was shown; installing names exactly this tag.
+  let shownTag: string | null = null;
   const disarm = () => {
     window.clearTimeout(armed);
     armed = undefined;
@@ -5623,6 +5631,8 @@ function updatesPanel(): HTMLElement {
     const host = status.terminal_host;
     const hostText = !host || host.state === "none"
       ? "Çalışan terminal hostu yok."
+      : host.state === "unknown"
+        ? "Terminal hostu durumu okunamadı; açık terminal olabilir. Güncelleme ertelenir."
       : host.state === "incompatible"
         ? `Terminal hostu (${host.host_version ?? "?"}) bu sürümle uyumsuz; açık terminal olabilir.`
         : !host.live_known
@@ -5632,6 +5642,7 @@ function updatesPanel(): HTMLElement {
       ? h("a", { href: status.notes_url, target: "_blank", rel: "noopener noreferrer", textContent: "Sürüm notları" })
       : null;
     install.hidden = status.state !== "available";
+    shownTag = status.state === "available" ? status.latest : null;
     body.replaceChildren(...compact([
       h("div", { class: "srow" },
         h("div", { class: "grow" },
@@ -5649,6 +5660,10 @@ function updatesPanel(): HTMLElement {
       ),
       status.checked_at ? h("p", { class: "muted small", textContent: "Son kontrol: " + new Date(status.checked_at).toLocaleString("tr-TR") }) : null,
       status.detail ? h("p", { class: "small", textContent: status.detail }) : null,
+      status.tools.length
+        ? h("ul", { class: "small" }, ...status.tools.map((t) =>
+          h("li", { textContent: `${TOOL_NAMES[t.tool] ?? t.tool}: ${TOOL_RESULTS[t.result] ?? t.result.replace(/^failed: /, "Başarısız: ")}` })))
+        : null,
       status.state === "installed_restart_needed"
         ? h("p", { class: "small", textContent: "Yeni sürüm kuruldu. TED’i kapatıp yeniden açın; çalışan terminaller host sayesinde korunur." })
         : null,
@@ -5656,11 +5671,13 @@ function updatesPanel(): HTMLElement {
       h("p", { class: "muted small", textContent: "Kurulum yalnızca yayımlanmış sürümü ve SHA256SUMS özetini doğruladıktan sonra yapılır; kendiliğinden kurulmaz ve yeniden başlatılmaz. Çevrimdışıysanız kontrol başarısız olur ve mevcut sürüm çalışmaya devam eder." }),
     ]));
   };
-  const load = async (path: string, method: "GET" | "POST") => {
+  const load = async (path: string, method: "GET" | "POST", payload?: unknown) => {
     check.disabled = true;
     install.disabled = true;
     try {
-      draw(await api<UpdateStatus>(path, method === "POST" ? { method } : undefined));
+      draw(await api<UpdateStatus>(path, method === "POST"
+        ? { method, ...(payload === undefined ? {} : { body: JSON.stringify(payload) }) }
+        : undefined));
     } catch (error) {
       showError(body, error);
     } finally {
@@ -5681,8 +5698,9 @@ function updatesPanel(): HTMLElement {
       return;
     }
     disarm();
+    if (!shownTag) return;
     body.replaceChildren(h("p", { class: "muted", textContent: "İndiriliyor, özet ve sürüm doğrulanıyor…" }));
-    void load("/update/install", "POST");
+    void load("/update/install", "POST", { tag: shownTag });
   });
   const section = h("section", { class: "card" },
     h("h2", { textContent: "Güncellemeler" }),

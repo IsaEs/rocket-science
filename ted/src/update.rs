@@ -17,7 +17,8 @@ pub struct Report {
 pub struct ToolReport {
     pub tool: &'static str,
     pub path: PathBuf,
-    /// `installed`, `current`, `available` (check only) or `failed: ...`.
+    /// `installed`, `restart_needed` (TED on disk is new, this process is old),
+    /// `current`, `available` (check only) or `failed: ...`.
     pub result: String,
 }
 
@@ -26,7 +27,7 @@ impl Report {
     pub fn ted_installed(&self) -> bool {
         self.tools
             .iter()
-            .any(|t| t.tool == "ted" && t.result == "installed")
+            .any(|t| t.tool == "ted" && matches!(t.result.as_str(), "installed" | "restart_needed"))
     }
 
     pub fn installed(&self) -> Vec<&'static str> {
@@ -75,8 +76,34 @@ pub fn targets(config: &TedConfig) -> Result<Vec<(&'static str, PathBuf)>> {
 /// target that does not already report that tag. A local (untagged) ted only installs
 /// with `force`.
 pub fn run(config: &TedConfig, state_dir: &Path, check_only: bool, force: bool) -> Result<Report> {
+    run_tag(config, state_dir, check_only, force, None)
+}
+
+/// A release tag is a plain name; nothing else is ever put into a URL.
+pub fn valid_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= 64
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+/// Like [`run`]. With `expect`, exactly that release is checked or installed and
+/// the latest release is not asked for: the tag a person confirmed is the tag
+/// that gets installed, even when a newer one was published in between.
+pub fn run_tag(
+    config: &TedConfig,
+    state_dir: &Path,
+    check_only: bool,
+    force: bool,
+    expect: Option<&str>,
+) -> Result<Report> {
     let source = source(config)?;
-    let latest = selfupdate::latest_tag(&source).map_err(|e| anyhow!(e))?;
+    let latest = match expect {
+        Some(tag) if valid_tag(tag) => tag.to_string(),
+        Some(_) => return Err(anyhow!("geçersiz sürüm etiketi")),
+        None => selfupdate::latest_tag(&source).map_err(|e| anyhow!(e))?,
+    };
     let current = selfupdate::current_tag().map(str::to_string);
     let install = !check_only && (current.is_some() || force);
     let mut tools = Vec::new();
@@ -85,13 +112,18 @@ pub fn run(config: &TedConfig, state_dir: &Path, check_only: bool, force: bool) 
         if !check_only {
             selfupdate::cleanup(&path);
         }
-        let up_to_date = if tool == "ted" {
+        // What is on disk and what runs are different questions for TED itself:
+        // after an install the file is new while this process is still the old one.
+        let on_disk = selfupdate::has_tag(&path, &latest);
+        let running = if tool == "ted" {
             current.as_deref() == Some(latest.as_str())
         } else {
-            selfupdate::has_tag(&path, &latest)
+            on_disk
         };
-        let result = if up_to_date {
+        let result = if on_disk && running {
             "current".to_string()
+        } else if on_disk {
+            "restart_needed".to_string()
         } else if !install {
             "available".to_string()
         } else {
@@ -128,7 +160,8 @@ pub struct Status {
     /// Release tag this binary was built from; `None` for a local build.
     pub installed_tag: Option<String>,
     pub latest: Option<String>,
-    /// `up_to_date`, `available`, `deferred`, `installed_restart_needed`, `failed` or `unknown`.
+    /// `up_to_date`, `available`, `deferred`, `installed_restart_needed`, `partial`,
+    /// `failed` or `unknown`.
     pub state: String,
     pub detail: Option<String>,
     pub notes_url: Option<String>,
@@ -147,9 +180,23 @@ pub struct ToolStatus {
 
 fn classify(report: &Report) -> (&'static str, Option<String>) {
     let ted = report.tools.iter().find(|t| t.tool == "ted");
+    // radar / pist that failed or are still behind while TED itself is fine.
+    let others: Vec<String> = report
+        .tools
+        .iter()
+        .filter(|t| t.tool != "ted" && t.result.starts_with("failed"))
+        .map(|t| format!("{}: {}", t.tool, t.result.trim_start_matches("failed: ")))
+        .collect();
+    let partial = |state: &'static str| {
+        if others.is_empty() {
+            (state, None)
+        } else {
+            ("partial", Some(others.join("; ")))
+        }
+    };
     match ted.map(|t| t.result.as_str()) {
-        Some("installed") => ("installed_restart_needed", None),
-        Some("current") => ("up_to_date", None),
+        Some("installed" | "restart_needed") => partial("installed_restart_needed"),
+        Some("current") => partial("up_to_date"),
         Some("available") => ("available", None),
         Some(other) if other.starts_with("failed: ertelendi") => (
             "deferred",
@@ -202,6 +249,13 @@ pub fn status(state_dir: &Path) -> Status {
         });
     status.installed_version = selfupdate::version().to_string();
     status.installed_tag = selfupdate::current_tag().map(str::to_string);
+    // The restart happened: this process now runs the release that was installed.
+    if status.state == "installed_restart_needed"
+        && status.installed_tag.is_some()
+        && status.installed_tag == status.latest
+    {
+        status.state = "up_to_date".into();
+    }
     status.terminal_host = Some(crate::terminal_host::status(state_dir));
     status
 }
@@ -231,6 +285,32 @@ mod tests {
         assert_eq!(state, "deferred");
         assert_eq!(detail.as_deref(), Some("ertelendi: 2 açık terminal"));
         assert_eq!(classify(&report("failed: özet tutmuyor")).0, "failed");
+        assert_eq!(
+            classify(&report("restart_needed")).0,
+            "installed_restart_needed"
+        );
+    }
+
+    #[test]
+    fn a_failed_radar_or_pist_is_not_hidden_behind_a_good_ted() {
+        let mut r = report("current");
+        r.tools.push(ToolReport {
+            tool: "radar",
+            path: PathBuf::from("radar"),
+            result: "failed: özet tutmuyor".into(),
+        });
+        let (state, detail) = classify(&r);
+        assert_eq!(state, "partial");
+        assert!(detail.unwrap().contains("radar: özet tutmuyor"));
+    }
+
+    #[test]
+    fn release_tags_are_plain_names() {
+        assert!(valid_tag("v2026.12.28.1"));
+        assert!(!valid_tag(""));
+        assert!(!valid_tag("v1/../../x"));
+        assert!(!valid_tag("v1?x=1"));
+        assert!(!valid_tag(&"a".repeat(65)));
     }
 
     #[test]
