@@ -16,6 +16,7 @@ about. Both use the same Bitbucket facts and the same exact-commit idea.
 enabled = false                 # default off; nothing is allowed while off
 # min_approvals = 1
 # required_builds = ["ci"]
+# assume_no_drafts = false        # true only for servers that never send `draft`
 
 [[epic_pr.allow]]
 environment = "test"
@@ -37,7 +38,8 @@ exact allow-list is what protects you, so list only environments you mean.
 All must hold, otherwise `allowed = false` with the failed checks:
 
 1. The request equals an `[[epic_pr.allow]]` entry (checked before any Bitbucket read).
-2. The PR is `OPEN`, not a draft, and targets exactly `epic_ref`. It must come
+2. The PR is `OPEN`, not a draft (a missing `draft` field is refused as unknown
+   unless `assume_no_drafts = true`, for older servers without draft PRs), and targets exactly `epic_ref`. It must come
    from the same repository as its target; a fork is refused unless the entry
    names it in `source_repos = ["PROJ/fork"]`.
 3. Source and target are full commit IDs; the builds read for the exact source

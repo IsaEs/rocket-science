@@ -34,6 +34,9 @@ pub struct EpicPrConfig {
     pub enabled: bool,
     /// Approvals of the exact source commit that are needed (default 1).
     pub min_approvals: Option<u32>,
+    /// Servers without draft PRs never send a `draft` field. Off (default): a PR
+    /// without that field is refused. On: a missing field counts as not a draft.
+    pub assume_no_drafts: bool,
     /// Build keys that must be present and successful. Empty: at least one build,
     /// and every build reported for the commit must be successful.
     pub required_builds: Vec<String>,
@@ -275,11 +278,19 @@ fn evaluate(
         fail("identity", "Bitbucket PR does not match project/repo/id")
     });
     let state = pr["state"].as_str().unwrap_or_default();
-    let draft = pr["draft"].as_bool().unwrap_or(false);
-    checks.push(if state == "OPEN" && !draft && !stale(pr) {
-        pass("open", "PR is open and not a draft")
+    let draft_field = pr["draft"].as_bool();
+    let draft = draft_field.unwrap_or(false);
+    checks.push(if state != "OPEN" || stale(pr) {
+        fail("open", format!("state={state:?}"))
+    } else if draft {
+        fail("open", "PR is a draft")
+    } else if draft_field.is_none() && !cfg.assume_no_drafts {
+        fail(
+            "open",
+            "Bitbucket sent no `draft` field, so draft state is unknown; set epic_pr.assume_no_drafts = true only for servers without draft PRs",
+        )
     } else {
-        fail("open", format!("state={state:?} draft={draft}"))
+        pass("open", "PR is open and not a draft")
     });
     let target = pr["toRef"]["displayId"].as_str().unwrap_or_default();
     let target_full = pr["toRef"]["id"].as_str();
@@ -586,6 +597,24 @@ epic_ref = "epic/example"
         let mut o = obs();
         o.pr["draft"] = json!(true);
         assert_eq!(failed(&o), ["open"]);
+        // Missing field: refused with its name, unless the server has no drafts.
+        let mut o = obs();
+        o.pr.as_object_mut().unwrap().remove("draft");
+        assert_eq!(failed(&o), ["open"]);
+        assert!(
+            verdict(&o)
+                .iter()
+                .any(|c| c.detail.contains("`draft` field"))
+        );
+        let mut c = cfg();
+        c.assume_no_drafts = true;
+        let r = req();
+        assert!(
+            evaluate(&c, c.matching(&r).unwrap(), &r, &o)
+                .0
+                .iter()
+                .all(|k| k.passed)
+        );
         let mut o = obs();
         o.pr["toRef"]["displayId"] = json!("epic/other");
         assert!(failed(&o).contains(&"epic_ref"));

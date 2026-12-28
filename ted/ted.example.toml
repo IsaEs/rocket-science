@@ -242,6 +242,7 @@ notify = true
 enabled = false
 # min_approvals = 1                 # approvals of the exact source commit
 # required_builds = ["ci"]          # build keys that must be successful; empty: all reported builds
+# assume_no_drafts = false          # true only for servers that never send `draft`
 
 # [[epic_pr.allow]]
 # environment = "test"
