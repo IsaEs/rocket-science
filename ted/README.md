@@ -240,7 +240,7 @@ hedefi kullanır. Önceki onaylı özet yeni onaya kadar saklanır. İş planı,
 mevcut oturumlar ve eski timeline girdileri korunur; yalnız yeni yerel analiz
 olayları eklenir. Jira veri/akışları değiştirilmez. TED otomatik
 doğrudan model API çağırmaz; yalnız onaylı ilk analiz CLI açılışında sabit yönerge ile başlar. Jira geçişi veya alt görev oluşturmaz.
-Development prompt'u sabit başlangıç kuralları içerir: microservis başına bir development alt görevi (eksikler yalnız onayınla `ted work subtasks --approve` ile açılır), servisin canlı sürümü `radar live list`'ten okunur (kayıt yoksa sorar), her alt görev kendi worktree'sinde (`pist worktree`) çalışır; yeni branch seçilen ortamın canlı ref’inden çözülen sabit commit SHA’sıyla açılır ve HEAD doğrulanır. Mevcut worktree ve yerel değişiklikler korunur.
+Development prompt'u sabit başlangıç kuralları içerir: microservis başına bir development alt görevi, kesin Content Type ve servis kanıtı, `ted work development-preflight` ile tam canlı SHA ve epic hedefi doğrulanır. Genel subtask/PIST fallback yolu bu akışta kullanılmaz; her alt görev kendi doğrulanmış worktree'sinde çalışır; yeni branch seçilen ortamın canlı ref’inden çözülen sabit commit SHA’sıyla açılır ve HEAD doğrulanır. Mevcut worktree ve yerel değişiklikler korunur.
 MCP işlemleri: `ted_workspace_analysis_get(key)`, `ted_workspace_analysis_start(key,cwd?,provider?)`,
 `ted_workspace_analysis_save(key,expected_revision,draft)`,
 `ted_workspace_analysis_approve(key,expected_revision,confirmed,accept_questions?,question_reason?,provider?,mode?)`,
@@ -492,3 +492,123 @@ gerçek CLI --help/MCP tools/list kontrolü project_contract testinde,
 HTTP/CLI/MCP seçimi ve dosya güvenliği project_http testinde yer alır.
 Yeni project operasyonları için manifest, typed adapter ve negatif regresyon
 testi birlikte güncellenir.
+
+### Exact development-task preflight (opt-in)
+
+The agent/user explicitly selects all affected service keys and a configured deployment
+environment. Use only an already reviewed/current analysis. This feature does **not**
+infer affected services from prose, grant permission to merge/push/deploy, or run Git.
+
+Configure exact Jira field IDs and values from your own authorized Jira metadata. Example
+fictional values (do not copy into a real configuration without verification):
+
+```toml
+[jira.development]
+enabled = true
+issue_type = "Development Task"
+parent_types = ["Story", "Bug"]
+service_field = "customfield_12345"
+content_type_field = "customfield_12346"
+
+[jira.development.services.shop]
+service_match = { id = "17", value = "Shop" }
+content_type_match = { id = "23", value = "Development" }
+create_fields = { customfield_12345 = { id = "17" }, customfield_12346 = { id = "23" } }
+deployment_service = "Shop"
+
+[jira.development.services.shop.live.test]
+key = "shop"
+kind = "branch"
+
+[releases.repos]
+shop = "DEMO/shop"
+```
+
+Also configure the selected `[deploy]` environment JQL, strict service summary capture
+and branch pattern, and explicit `deploy.repos`. Include all additional required Jira
+creation fields in `create_fields`; no field is guessed, and Content Type must actually
+appear by name in Jira's complete creation metadata. If the existing child identity,
+baseline, branch or environment cannot be established exactly, stop.
+
+```sh
+ted work development-preflight DEMO-12 --environment test --service shop
+# Apply requires native TED dashboard approval; CLI/MCP cannot authorize it.
+```
+
+Shared MCP tools: `ted_workspace_development_preflight` and
+`ted_workspace_development_apply`; authenticated HTTP `POST /api/workspace` actions
+`development_preflight` and `development_apply`. The `confirmed` flag/revision is
+reproducible by an agent and is **not** independent human authorization. In the approved
+analysis's Development tasks panel, the person explicitly enters the exact environment and
+affected service keys, reviews the full preview, selects one service and answers the
+native TED dialog. The trusted IPC rebuilds the exact preflight from stored Work + fresh
+upstream evidence, shows the entire selected action (including exact request body, account,
+site, project, parent, Content Type, live SHA, epic branch and SHA, analysis digest and
+preflight revision) or refuses if it cannot be shown in full. It mints the shared expiring
+one-time proof; HTTP redeems that exact binding under the local dispatch/Work locks before
+the first write. CLI/MCP cannot mint or forward a proof. Windows native dialog
+validation remains required before release. No other platform can mint; no raw proof is
+stored or displayed. Do not treat enrollment or a preflight as approval. The apply action is intended for one exact approved
+service; request another preview/approval after a creation changes child evidence. Preserve
+the full service selection across approval. It can reuse a positively matched existing task
+or create exactly one missing task with the exact body. Radar rechecks actor/site/profile,
+parent/children, body and complete metadata before its one non-retried POST, repeats child
+inventory after metadata, and refuses an already-present or unknown-service development child.
+The local Work lock excludes analysis/package modifications throughout dispatch. An uncertain
+attempt leaves a durable fence; absent remote evidence is NOT permission to reissue.
+#### Single-writer authority (default deny)
+
+The optional authority is an **installation enrollment guard only**, not user approval,
+a secret, or a distributed lock. A user must designate exactly one device and one
+persistent state directory for an exact Jira API site and project. Initialize the TED state
+directory first, then run this diagnostic on the designated device:
+
+```sh
+ted work --config ted.toml development-authority --site https://jira.example.invalid/rest/api/2 --project DEMO
+```
+
+It prints only a scope-specific fingerprint (derived from a locally available OS device
+identifier and canonical state directory); never the raw OS identifier. Windows uses
+the fixed 64-bit local-machine MachineGuid registry value, macOS the fixed local
+IOPlatformUUID property, Linux /etc/machine-id; other systems fail closed. The scoped
+fingerprint compares the OS-canonical directory string exactly, with no manual case or
+Unicode folding (non-UTF-8/unavailable paths are refused); if a changed path spelling
+does not canonicalize identically, it fails closed rather than aliasing distinct paths.
+It does not write configuration or create a task. Manually set:
+
+```toml
+[jira.development.authority]
+single_writer = true
+site = "https://jira.example.invalid/rest/api/2"
+project = "DEMO"
+fingerprint = "<diagnostic result>"
+```
+
+Missing enrollment, mismatching project/site/device/state directory, unsupported or
+unreadable device identity, or missing independent human approval all block public
+mutation. Fresh site evidence must also match at dispatch. Read-only plans remain
+available and expose only readiness, not the fingerprint. Do not configure competing
+writers or copy/delete the authoritative state/fences. VM clones or spoofed machine
+identities, multiple separately enrolled devices, manual Jira operations, unrelated
+clients, or loss of the local state cannot be protected by this local guard. Multi-device
+creation is unsupported: no global uniqueness, distributed lock, or Jira-side atomic
+compare-and-create guarantee is claimed. Only the operator can preserve the
+single-writer invariant; this guard is not a security boundary against a local admin. The
+lower-level Radar CLI transport is internal (not offered in public MCP or ordinary CLI
+help), and cannot certify human approval. Existing ordinary Radar/Jira clients and
+direct OS-access credentials remain outside the TED approval boundary; do not use
+them to bypass it.
+
+Scope/approval changes or unavailable upstream evidence block the operation. An external
+actor racing the remote read and write cannot be atomically prevented by these Jira APIs;
+no server-side idempotency or compare-and-create guarantee is established. Local fences do
+not protect other devices or a manually deleted fence. Do not enable unattended cross-device
+creation until an independently verified upstream uniqueness contract or shared transaction
+fence exists; reconcile such ambiguity manually. The local package is linked only after verified child evidence.
+The generic `work subtasks --approve` path must not be used for configured development tasks.
+
+This phase returns exact baseline SHA, ref and deployment epic branch/HEAD for a separate
+Git/PR workflow. PIST's ordinary worktree prepare currently permits cached/default bases;
+do not use that fallback for this development operation. A strict verified-origin/ref/SHA
+worktree creator, actual Windows/company-field validation, and approval-bound test epic
+PR-review/merge/push remain separate acceptance items. No company calls were used in development.

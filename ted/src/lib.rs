@@ -15,6 +15,7 @@ pub mod confluence;
 pub mod daemon;
 pub mod deploy;
 pub mod deployment;
+pub mod development;
 mod doctor;
 pub mod errlog;
 pub mod file_lock;

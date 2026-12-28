@@ -538,6 +538,7 @@ fn run_gui(
             crate::desktop_terminal::terminal_dock,
             crate::desktop_terminal::analysis_approval_proof,
             crate::desktop_terminal::worklog_approval_proof,
+            crate::desktop_terminal::development_approval_proof,
         ])
         .build(tauri::generate_context!())?;
     // Only this daemon's exact origin may reach the approval command.

@@ -205,7 +205,7 @@ fn workspace_tools() -> Vec<Value> {
         entries.push(json!({
         "name":format!("ted_workspace_{name}"),"description":desc,
         "inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false},
-        "annotations":{"readOnlyHint":read_only,"destructiveHint":false,"openWorldHint":matches!(name,"issues"|"work_context"|"morning"|"resume")}
+        "annotations":{"readOnlyHint":read_only,"destructiveHint":name=="development_apply","openWorldHint":matches!(name,"issues"|"work_context"|"morning"|"resume"|"development_preflight"|"development_apply")}
     }))
     };
     tool(
@@ -248,6 +248,27 @@ fn workspace_tools() -> Vec<Value> {
         "Remove focus pin, not Jira work or sessions.",
         json!({"key":strg()}),
         &["key"],
+        false,
+    );
+    tool(
+        "development_preflight",
+        "Read-only exact approved analysis, configured service, Jira child/Content Type, live ref SHA and deployment epic target evidence. Select exact affected service keys. No Git/PR/deploy write.",
+        json!({"key":strg(),"environment":strg(),"services":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":12}}),
+        &["key", "environment", "services"],
+        true,
+    );
+    tool(
+        "development_apply",
+        "Requires independent native desktop approval; CLI/MCP cannot authorize this action. The desktop can apply ONE exact freshly reviewed service. Unknown outcomes never retried. No Git, merge, deploy or transition.",
+        json!({"key":strg(),"environment":strg(),"services":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":12},"service":strg(),"revision":strg(),"confirmed":flag()}),
+        &[
+            "key",
+            "environment",
+            "services",
+            "service",
+            "revision",
+            "confirmed",
+        ],
         false,
     );
     tool(
@@ -1088,7 +1109,54 @@ mod tests {
     }
     #[test]
     fn tools_are_typed_and_not_overridable() {
-        assert_eq!(tools().len(), 110);
+        assert_eq!(tools().len(), 112);
+        let all = tools();
+        let names: std::collections::BTreeSet<&str> = all
+            .iter()
+            .map(|t| t["name"].as_str().expect("typed name"))
+            .collect();
+        assert_eq!(names.len(), all.len(), "no duplicate tool exposure");
+        let development = names
+            .iter()
+            .copied()
+            .filter(|n| n.starts_with("ted_workspace_development_"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            development,
+            [
+                "ted_workspace_development_apply",
+                "ted_workspace_development_preflight"
+            ]
+        );
+        let confluence = names
+            .iter()
+            .copied()
+            .filter(|n| n.starts_with("ted_confluence_"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            confluence,
+            [
+                "ted_confluence_find",
+                "ted_confluence_graph_broken_links",
+                "ted_confluence_graph_build",
+                "ted_confluence_graph_neighbors",
+                "ted_confluence_graph_orphans",
+                "ted_confluence_graph_path",
+                "ted_confluence_migrate_apply",
+                "ted_confluence_migrate_preview",
+                "ted_confluence_pull",
+                "ted_confluence_push",
+                "ted_confluence_push_preview",
+                "ted_confluence_read",
+                "ted_confluence_search",
+                "ted_confluence_space",
+                "ted_confluence_spaces",
+                "ted_confluence_status",
+                "ted_confluence_wiki_init",
+                "ted_confluence_wiki_lint",
+                "ted_confluence_wiki_stale"
+            ]
+        );
         assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());
         assert!(
             decode_workspace(

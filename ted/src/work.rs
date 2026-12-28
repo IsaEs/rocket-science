@@ -360,7 +360,30 @@ impl Store {
 
     // A shared OS lock serializes read-modify-write across daemon, CLI and MCP.
     pub(crate) fn lock(&self, key: &str) -> Result<crate::file_lock::FileLock> {
-        crate::file_lock::FileLock::acquire(&self.dir(key)?.join(".work.lock"))
+        let dir = self.dir(key)?;
+        let path = dir.join(".work.lock");
+        // Most legacy edits serialize over a short local section. An exact
+        // development dispatch may hold the same lock through its bounded
+        // network request. Never wait on it in the async daemon's worker.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if let Some(lock) = crate::file_lock::FileLock::try_acquire(&path)? {
+                return Ok(lock);
+            }
+            let development = dir.join(".development.lock");
+            if development.exists()
+                && crate::file_lock::FileLock::try_acquire_in_existing_dir(&development)?.is_none()
+            {
+                anyhow::bail!(
+                    "Development dispatch in progress; retry this edit after it resolves"
+                );
+            }
+            anyhow::ensure!(
+                std::time::Instant::now() < until,
+                "Work record is busy; retry this edit"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     pub(crate) fn save(&self, work: &Work) -> Result<()> {

@@ -1569,6 +1569,7 @@ fn dashboard_url(url: &Url) -> bool {
 pub const DASHBOARD_PERMISSIONS: &[&str] = &[
     "allow-analysis-approval-proof",
     "allow-worklog-approval-proof",
+    "allow-development-approval-proof",
 ];
 
 static DIALOG_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1693,6 +1694,48 @@ pub async fn worklog_approval_proof(
     .await
     .map_err(|e| e.to_string())?;
     confirm_and_mint(&window, "TED · Yerel Worklog onayı", review, binding, epoch).await
+}
+
+/// Native proof for one exact external development-task action. The dashboard
+/// supplies only identity and expected revision, never body or dialog text.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn development_approval_proof(
+    window: Webview,
+    host: State<'_, TerminalHost>,
+    key: String,
+    environment: String,
+    services: Vec<String>,
+    service: String,
+    revision: String,
+) -> Result<String, String> {
+    let epoch = ted::approval_proof::epoch();
+    if window.label() != MAIN || !window.url().is_ok_and(|url| dashboard_url(&url)) {
+        return Err("Onay yalnızca TED penceresinden verilebilir.".into());
+    }
+    let config = std::fs::read_to_string(&host.config_path)
+        .map_err(|e| e.to_string())
+        .and_then(|t| ted::config::TedConfig::parse(&t).map_err(|e| e.to_string()))?;
+    let (binding, summary) = ted::development::approval_prepare(
+        &config,
+        &host.radar_cwd,
+        &host.state_dir,
+        &key,
+        &environment,
+        &services,
+        &service,
+        &revision,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    confirm_and_mint(
+        &window,
+        "TED · Development task onayı",
+        summary,
+        binding,
+        epoch,
+    )
+    .await
 }
 
 /// Modal OS dialog answered by the person. Windows only; elsewhere there is no

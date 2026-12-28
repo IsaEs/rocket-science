@@ -895,6 +895,58 @@ function analysisPrompt(key:string,stage:"analysis"|"development",provider="Clau
  catch{preview.focus();preview.select();msg.textContent="Metin seçildi, Ctrl+C ile kopyalayabilirsin.";}});
  return h("div",{class:"analysis-prompt"},h("div",{class:"bar"},prepare,copy),preview,msg);
 }
+type DevelopmentTaskPreview={revision:string;local_authority_ready:boolean;human_approval_required:boolean;native_dialog_supported:boolean;rows:Array<{service:string;task_action:string;task?:string|null;repo:string;baseline_sha:string;target_branch:string}>};
+function developmentTasksPanel(key:string,reload:()=>void):HTMLElement {
+ const env=h("input",{type:"text",placeholder:"test",ariaLabel:"Development hedef ortamı"});
+ const services=h("input",{type:"text",placeholder:"Servis anahtarları (virgülle)",ariaLabel:"Development servisleri"});
+ const preview=h("button",{type:"button",textContent:"Development planını doğrula"});
+ const result=h("div",{class:"small",role:"status"});
+ const planView=h("pre",{class:"small"});planView.style.cssText="white-space:pre-wrap;overflow-wrap:anywhere;max-height:24em;overflow:auto";
+ const select=h("select",{ariaLabel:"Onaylanacak tek development servisi",disabled:true});
+ const apply=h("button",{type:"button",textContent:"Seçili görevi onayla ve bağla",disabled:true});
+ const panel=h("details",{class:"analysis-review-summary"},h("summary",{textContent:"Development görevleri (kesin canlı SHA / Jira)"}),
+  h("p",{class:"muted small",textContent:"Ajanın belirlediği kesin ortamı ve tüm servis anahtarlarını gir. Bir defada yalnız bir seçili servis için yerel onay penceresi açılır. Git, merge ve deploy yapılmaz."}),
+  h("div",{class:"bar"},env,services,preview),result,planView,h("div",{class:"bar"},select,apply));
+ let snapshot:{environment:string;services:string[];plan:DevelopmentTaskPreview}|null=null;
+ const invalidate=()=>{snapshot=null;select.replaceChildren();select.disabled=true;apply.disabled=true;planView.textContent="";};
+ env.addEventListener("input",invalidate);services.addEventListener("input",invalidate);
+ const update=()=>{apply.disabled=!snapshot?.plan.local_authority_ready||!snapshot?.plan.native_dialog_supported||!(window as any).__TAURI__?.core?.invoke||!select.value;};
+ select.addEventListener("change",update);
+ preview.addEventListener("click",async()=>{
+  invalidate();preview.disabled=true;
+  const environment=env.value.trim(),chosen=services.value.split(",").map(s=>s.trim()).filter(Boolean);
+  env.disabled=services.disabled=true;
+  try{
+   if(!environment||!chosen.length)throw new Error("Kesin ortam ve servis anahtarları gerekli.");
+   const plan=await workspaceRequest<DevelopmentTaskPreview>({action:"development_preflight",key,environment,services:chosen});
+   if(!plan.revision||!Array.isArray(plan.rows))throw new Error("Geçersiz development planı.");
+   snapshot={environment,services:chosen,plan};
+   planView.textContent=JSON.stringify(plan,null,2);
+   for(const row of plan.rows){
+    if(row.task_action==="create"||row.task_action==="reuse")select.append(h("option",{value:row.service,textContent:row.service+" · "+(row.task_action==="create"?"Oluştur":"Mevcut görevi bağla")}));
+   }
+   select.disabled=select.options.length===0;
+   result.textContent=plan.local_authority_ready?"Plan doğrulandı; seçili servisi incele ve yerel pencerede onayla.":"Salt okunur plan: bu cihazda yetkili tek-yazıcı kaydı yok.";
+   update();
+  }catch(e){invalidate();showError(result,e);}finally{preview.disabled=false;env.disabled=services.disabled=false;}
+ });
+ apply.addEventListener("click",async()=>{
+  const snap=snapshot,service=select.value;
+  if(!snap||apply.disabled||!service)return;
+  apply.disabled=preview.disabled=select.disabled=env.disabled=services.disabled=true;
+  try {
+   const tauri=(window as any).__TAURI__;
+   if(!tauri?.core?.invoke)throw new Error("Görev onayı yalnız TED masaüstü penceresinden verilebilir.");
+   const params={key,environment:snap.environment,services:snap.services,service,revision:snap.plan.revision};
+   const proof=await tauri.core.invoke("development_approval_proof",params);
+   // Proof exists only in this local call; never put it in UI text or storage.
+   await workspaceRequest({action:"development_apply",...params,proof});
+   invalidate();result.textContent="Seçili görev doğrulandı ve bağlandı. Sonraki servis için yeni plan al.";
+   reload();
+  }catch(e){invalidate();showError(result,e);}finally{preview.disabled=env.disabled=services.disabled=false;}
+ });
+ return panel;
+}
 const analysisViews=new Map<string,{step:number}>();
 function analysisPanel(key:string,work:WorkState["work"],reload:(discardDraft?:boolean)=>void,verifiedReady?:boolean,developmentError?:string|null):HTMLElement {
  const state=work.analysis??emptyAnalysis();
@@ -1081,6 +1133,7 @@ function analysisPanel(key:string,work:WorkState["work"],reload:(discardDraft?:b
   if(ready)section.append(analysisPrompt(key,"development",development.agent));
   section.append(sessionCard(key,development,reload,ready));
  }
+ if(ready)section.append(developmentTasksPanel(key,reload));
  section.append(msg);return section;
 }
 const PACKAGE_STATUSES: [string, string][] = [["todo", "Yapılacak"], ["doing", "Sürüyor"], ["done", "Bitti"], ["blocked", "Engelli"]];

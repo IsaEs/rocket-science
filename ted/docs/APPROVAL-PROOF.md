@@ -62,6 +62,21 @@ a person approved. `src/approval_proof.rs` is the one shared answer.
    expiry, and CLI/MCP/HTTP each failing without writes (see `tests/analysis_mode_parity.rs`
    and `approval_proof::tests`). `Proof::AutoMint` in `analysis_work.rs` is a test-only shortcut.
 
+## Jira development task (`jira.development.apply`)
+
+The dashboard's Development tasks panel requests a read-only preflight for explicit
+environment/service keys and displays its full canonical evidence. The trusted
+`development_approval_proof` command captures the shared epoch before any read, reproduces
+that exact revision from persisted Work and fresh Radar evidence, refuses an unshowable
+action, and confirms one service with the native dialog. Binding includes the selected
+service and entire canonical preflight snapshot. At apply, TED rechecks local installation
+authority, exact fresh Jira context, approved analysis and local package under the
+per-parent dispatch lock and shared Work lock before redeeming; only then can it create
+the immutable dispatch fence and send the guarded POST. Reuse has no remote write but
+its local binding still requires a proof. CLI and MCP cannot mint or forward a proof.
+The local single-writer invariant is operational, not global uniqueness; see README.
+No Git/push/merge/deploy is authorized.
+
 ## Limits (plainly)
 
 The trust model covers agents that use TED's own surfaces (CLI, MCP, HTTP, page script). It is not a

@@ -19,6 +19,7 @@ fn main() {
             "terminal_dock",
             "analysis_approval_proof",
             "worklog_approval_proof",
+            "development_approval_proof",
         ]),
     ))
     .expect("TED desktop build metadata");

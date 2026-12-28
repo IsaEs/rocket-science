@@ -1158,6 +1158,35 @@ enum WorkCommand {
         #[arg(long, default_value_t = 4000)]
         max_chars: usize,
     },
+    /// Print a scoped local authority fingerprint; does not enroll or approve.
+    DevelopmentAuthority {
+        #[arg(long)]
+        site: String,
+        #[arg(long)]
+        project: String,
+    },
+    /// Exact, read-only development plan for explicit affected service keys (JSON).
+    DevelopmentPreflight {
+        key: String,
+        #[arg(long)]
+        environment: String,
+        #[arg(long = "service", required = true)]
+        services: Vec<String>,
+    },
+    /// Apply one exact freshly verified service preview with explicit confirmation.
+    DevelopmentApply {
+        key: String,
+        #[arg(long)]
+        environment: String,
+        #[arg(long = "service", required = true)]
+        services: Vec<String>,
+        #[arg(long)]
+        selected_service: String,
+        #[arg(long)]
+        revision: String,
+        #[arg(long)]
+        confirmed: bool,
+    },
     /// Jira sub-tasks for the plan's packages. Without --approve only shows what would be created.
     Subtasks {
         key: String,
@@ -2684,12 +2713,68 @@ async fn run(command: Command) -> Result<()> {
                         );
                     }
                 }
+                WorkCommand::DevelopmentAuthority { site, project } => {
+                    println!(
+                        "{}",
+                        ted::development::authority_fingerprint(&state_dir, &site, &project)?
+                    );
+                }
+                WorkCommand::DevelopmentPreflight {
+                    key,
+                    environment,
+                    services,
+                } => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(
+                            &ted::development::preflight(
+                                &settings,
+                                &cwd,
+                                &state_dir,
+                                &key,
+                                &environment,
+                                &services
+                            )
+                            .await?
+                        )?
+                    );
+                }
+                WorkCommand::DevelopmentApply {
+                    key,
+                    environment,
+                    services,
+                    selected_service,
+                    revision,
+                    confirmed,
+                } => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(
+                            &ted::development::apply(
+                                &settings,
+                                &cwd,
+                                &state_dir,
+                                &key,
+                                &environment,
+                                &services,
+                                &selected_service,
+                                &revision,
+                                confirmed,
+                                None
+                            )
+                            .await?
+                        )?
+                    );
+                }
                 WorkCommand::Subtasks {
                     key,
                     packages,
                     issue_type,
                     approve,
                 } => {
+                    if approve {
+                        settings.jira.development.guard_legacy_create(&issue_type)?;
+                    }
                     let proposal = store.subtask_proposal(&key, &packages)?;
                     if proposal.is_empty() {
                         println!("No package waits for a sub-task.");

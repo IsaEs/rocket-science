@@ -1,7 +1,7 @@
 {
   "identifier": "dashboard",
-  "description": "Only the TED dashboard (loopback daemon page) may mint a one-time analysis approval proof after the person clicks approve.",
+  "description": "Only the TED dashboard (loopback daemon page) may mint a one-time analysis, worklog or development approval proof after a native human confirmation.",
   "webviews": ["ted-main-ui"],
   "remote": { "urls": ["http://127.0.0.1:*/"] },
-  "permissions": ["allow-analysis-approval-proof"]
+  "permissions": ["allow-analysis-approval-proof", "allow-worklog-approval-proof", "allow-development-approval-proof"]
 }
