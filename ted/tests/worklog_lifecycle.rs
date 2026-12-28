@@ -80,7 +80,45 @@ impl Fixture {
             server,
         }
     }
+    // A direct Rust call exercises the transactional core without making
+    // an external approval claim. External adapters MUST remain denied.
+    async fn core_recovery(&self, body: Value) -> anyhow::Result<Value> {
+        let cfg = TedConfig::parse(&std::fs::read_to_string(&self.config)?)?;
+        let bridge = ted::radar_bridge::RadarBridge::new(&cfg.radar, &self.root);
+        Ok(serde_json::to_value(
+            ted::worklog::recovery_apply(
+                &bridge,
+                &Store::new(&self.state),
+                DATE,
+                &serde_json::from_value(body)?,
+            )
+            .await?,
+        )?)
+    }
+    async fn core_correction(&self, body: Value) -> anyhow::Result<Value> {
+        let cfg = TedConfig::parse(&std::fs::read_to_string(&self.config)?)?;
+        let bridge = ted::radar_bridge::RadarBridge::new(&cfg.radar, &self.root);
+        Ok(serde_json::to_value(
+            ted::worklog::correction_apply(
+                &bridge,
+                &cfg.worklog,
+                &Store::new(&self.state),
+                DATE,
+                &serde_json::from_value(body)?,
+            )
+            .await?,
+        )?)
+    }
     async fn http(&self, method: &str, suffix: &str, body: Value) -> (String, Value) {
+        self.http_date(method, DATE, suffix, body).await
+    }
+    async fn http_date(
+        &self,
+        method: &str,
+        date: &str,
+        suffix: &str,
+        body: Value,
+    ) -> (String, Value) {
         let mut s = tokio::net::TcpStream::connect(("127.0.0.1", self.port))
             .await
             .unwrap();
@@ -90,7 +128,7 @@ impl Fixture {
             body.to_string()
         };
         let req = format!(
-            "{method} /api/worklog/{DATE}{suffix} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Ted-Token: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+            "{method} /api/worklog/{date}{suffix} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Ted-Token: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
             self.port,
             self.port,
             self.token,
@@ -711,6 +749,15 @@ async fn recovery_positive_cli_http_mcp_and_no_replay() {
         let (_, exact) = f.http("POST", "/reconcile/preview", req.clone()).await;
         assert_eq!(exact["receipt_id"], "42");
         assert_eq!(exact["outcome"], "positive");
+        assert_eq!(exact["apply_available"], false);
+        assert_ne!(exact["expected"], preview["expected"]);
+        for mode in ["oversized", "duplicate-proof", "duplicate-identity"] {
+            std::fs::write(f.root.join("worklog-proof-mode"), mode).unwrap();
+            let (_, rejected) = f.http("POST", "/reconcile/preview", req.clone()).await;
+            assert_eq!(rejected["outcome"], "unknown", "{mode}: {rejected}");
+            assert!(rejected["expected"].is_null());
+        }
+        std::fs::write(f.root.join("worklog-proof-mode"), "positive").unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&f.cli(&cli_args).stdout).unwrap(),
             exact
@@ -734,6 +781,7 @@ async fn recovery_positive_cli_http_mcp_and_no_replay() {
         // Proof must be re-read at apply; a changed identity or absent ID
         // does not leak old preview approval into a local state update.
         std::fs::write(f.root.join("worklog-actor"), "other").unwrap();
+        assert!(f.core_recovery(req.clone()).await.is_err());
         assert!(
             !f.http("POST", "/reconcile/apply", req.clone())
                 .await
@@ -742,6 +790,7 @@ async fn recovery_positive_cli_http_mcp_and_no_replay() {
         );
         std::fs::remove_file(f.root.join("worklog-actor")).unwrap();
         std::fs::write(f.root.join("worklog-proof-mode"), "unknown").unwrap();
+        assert!(f.core_recovery(req.clone()).await.is_err());
         assert!(
             !f.http("POST", "/reconcile/apply", req.clone())
                 .await
@@ -749,6 +798,7 @@ async fn recovery_positive_cli_http_mcp_and_no_replay() {
                 .contains("200")
         );
         std::fs::write(f.root.join("worklog-proof-mode"), "wrong-token").unwrap();
+        assert!(f.core_recovery(req.clone()).await.is_err());
         assert!(
             !f.http("POST", "/reconcile/apply", req.clone())
                 .await
@@ -776,19 +826,25 @@ async fn recovery_positive_cli_http_mcp_and_no_replay() {
         }
         assert!(!f.cli(&args).status.success());
         args.push("--yes");
-        let reconciled: Value = if backend == "tempo" {
-            let mut actual = req.clone();
-            actual["date"] = json!(DATE);
-            f.mcp("ted_worklog_reconcile_apply", actual).unwrap()
-        } else {
-            let out = f.cli(&args);
-            assert!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            serde_json::from_slice(&out.stdout).unwrap()
-        };
+        /* external apply is denied, even if copied from exact preview */
+        assert!(!f.cli(&args).status.success());
+        let mut actual = req.clone();
+        actual["date"] = json!(DATE);
+        assert!(f.mcp("ted_worklog_reconcile_apply", actual).is_err());
+        assert!(
+            f.http("POST", "/reconcile/apply", req.clone())
+                .await
+                .0
+                .contains("403")
+        );
+        assert_eq!(f.http("GET", "/inventory", Value::Null).await.1, inv);
+        let mut stale = req.clone();
+        stale["expected"] = json!("0".repeat(64));
+        assert!(f.core_recovery(stale).await.is_err());
+        std::fs::write(f.root.join("worklog-proof-mode"), "wrong-id").unwrap();
+        assert!(f.core_recovery(req.clone()).await.is_err());
+        std::fs::write(f.root.join("worklog-proof-mode"), "positive").unwrap();
+        let reconciled = f.core_recovery(req.clone()).await.unwrap();
         let (_, final_inv) = f.http("GET", "/inventory", Value::Null).await;
         assert_eq!(reconciled, final_inv);
         assert_eq!(reconciled["entries"][0]["status"], "sent");
@@ -895,15 +951,40 @@ async fn correction_only_verified_no_dispatch_preserves_history_and_requires_new
         );
         std::fs::remove_file(f.root.join("worklog-actor")).unwrap();
         assert_eq!(f.attempts(), 1);
-        let final_view = if backend == "jira" {
-            let mut mcp_apply = apply.clone();
-            mcp_apply["date"] = json!(DATE);
-            f.mcp("ted_worklog_correct_apply", mcp_apply).unwrap()
-        } else {
-            let (status, body) = f.http("POST", "/correct/apply", apply.clone()).await;
-            assert!(status.contains("200"), "{status} {body}");
-            body
-        };
+        let mut exact_mcp = apply.clone();
+        exact_mcp["date"] = json!(DATE);
+        assert!(f.mcp("ted_worklog_correct_apply", exact_mcp).is_err());
+        assert!(
+            f.http("POST", "/correct/apply", apply.clone())
+                .await
+                .0
+                .contains("403")
+        );
+        assert!(
+            !f.cli(&[
+                "correct-apply",
+                "--issue",
+                "DEMO-2",
+                "--minutes",
+                "45",
+                "--comment",
+                "changed",
+                "--expected",
+                view["expected"].as_str().unwrap(),
+                "--yes"
+            ])
+            .status
+            .success()
+        );
+        assert_eq!(f.http("GET", "", Value::Null).await.1, draft);
+        assert_eq!(view["apply_available"], false);
+        let mut changed = apply.clone();
+        changed["comment"] = json!("different");
+        assert!(f.core_correction(changed).await.is_err());
+        let mut wrong_domain = apply.clone();
+        wrong_domain["expected"] = original_preview["expected"].clone();
+        assert!(f.core_correction(wrong_domain).await.is_err());
+        let final_view = f.core_correction(apply.clone()).await.unwrap();
         assert_eq!(final_view["correction_count"], 1);
         let (_, after) = f.http("GET", "", Value::Null).await;
         assert_eq!(after["entries"][0]["receipt"], first_receipt);
@@ -944,6 +1025,14 @@ async fn correction_only_verified_no_dispatch_preserves_history_and_requires_new
         assert_eq!(sent["entries"][0]["receipt"], first_receipt);
         assert_eq!(sent["entries"][1]["status"], "sent");
         assert_eq!(sent["corrections"][0]["receipt_before"], failed_receipt);
+        // A corrupt retained digest is not silently accepted as a valid history.
+        let path = f.state.join("worklog").join(format!("{DATE}.json"));
+        let raw = std::fs::read(&path).unwrap();
+        let mut corrupt: Value = serde_json::from_slice(&raw).unwrap();
+        corrupt["corrections"][0]["confirmation"] = json!("0".repeat(64));
+        std::fs::write(&path, serde_json::to_vec(&corrupt).unwrap()).unwrap();
+        assert!(Store::new(&f.state).load(DATE).is_err());
+        std::fs::write(path, raw).unwrap();
         f.close().await;
     }
 }
@@ -997,42 +1086,108 @@ async fn recovery_apply_claim_conflict_and_stale_revision_no_mutation() {
             .lines()
             .count()
     };
+    let req = json!({"issue":"DEMO-1","jira_id":"42","confirmed":true,"expected":expected});
+    let stale =
+        json!({"issue":"DEMO-1","jira_id":"42","confirmed":true,"expected":exact["expected"]});
+    assert!(f.core_recovery(stale).await.is_err());
     let baseline = count();
     std::fs::write(f.root.join("worklog-proof-delay"), "").unwrap();
-    let mut child = f
-        .cli_command(&[
-            "reconcile-apply",
-            "--issue",
-            "DEMO-1",
-            "--jira-id",
-            "42",
-            "--expected",
-            expected,
-            "--yes",
-        ])
-        .spawn()
-        .unwrap();
-    for _ in 0..100 {
-        if count() > baseline {
-            break;
+    let first = f.core_recovery(req.clone());
+    let second = async {
+        for _ in 0..100 {
+            if count() > baseline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(count() > baseline);
-    assert!(
-        !f.http(
-            "POST",
-            "/reconcile/apply",
-            json!({"issue":"DEMO-1","jira_id":"42","confirmed":true,"expected":expected})
-        )
-        .await
-        .0
-        .contains("200")
-    );
-    assert!(child.wait().unwrap().success());
+        assert!(count() > baseline);
+        assert!(f.core_recovery(req.clone()).await.is_err());
+    };
+    let (result, ()) = tokio::join!(first, second);
+    assert!(result.is_ok());
     assert_eq!(f.attempts(), 1);
     let (_, view) = f.http("GET", "/inventory", Value::Null).await;
     assert_eq!(view["entries"][0]["status"], "sent");
     assert_eq!(view["entries"][1]["status"], "draft");
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_rejects_malformed_date_before_state_access_or_remote_evidence() {
+    let f = Fixture::new("jira").await;
+    let store = Store::new(&f.state);
+    let before = f.http("GET", "/inventory", Value::Null).await.1;
+    for date in [
+        "2026-02-30",
+        "2026-2-03",
+        "2026-13-01",
+        "..%2Fother",
+        "%2e%2e%2fother",
+        "2026-12-15%2F..",
+    ] {
+        assert!(store.load(date).is_err());
+        assert!(store.claim(date).is_err());
+        assert!(
+            !f.http_date("GET", date, "/inventory", Value::Null)
+                .await
+                .0
+                .contains("200")
+        );
+        assert!(
+            !f.http_date(
+                "POST",
+                date,
+                "/reconcile/preview",
+                json!({"issue":"DEMO-1","jira_id":"42"})
+            )
+            .await
+            .0
+            .contains("200")
+        );
+        assert!(
+            !f.http_date(
+                "POST",
+                date,
+                "/reconcile/apply",
+                json!({"issue":"DEMO-1","jira_id":"42","expected":"0".repeat(64),"confirmed":true})
+            )
+            .await
+            .0
+            .contains("200")
+        );
+        assert!(
+            !f.http_date(
+                "POST",
+                date,
+                "/correct/preview",
+                json!({"issue":"DEMO-1","minutes":45,"comment":"test"})
+            )
+            .await
+            .0
+            .contains("200")
+        );
+        assert!(!f.http_date("POST", date, "/correct/apply", json!({"issue":"DEMO-1","minutes":45,"comment":"test","expected":"0".repeat(64),"confirmed":true})).await.0.contains("200"));
+        assert!(
+            f.mcp("ted_worklog_inventory", json!({"date":date}))
+                .is_err()
+        );
+        assert!(
+            f.mcp(
+                "ted_worklog_reconcile_preview",
+                json!({"date":date,"issue":"DEMO-1","jira_id":"42"})
+            )
+            .is_err()
+        );
+        assert!(
+            f.mcp(
+                "ted_worklog_correct_preview",
+                json!({"date":date,"issue":"DEMO-1","minutes":45,"comment":"test"})
+            )
+            .is_err()
+        );
+    }
+    assert!(!f.root.join("worklog-proof-reads").exists());
+    assert_eq!(f.http("GET", "/inventory", Value::Null).await.1, before);
+    assert_eq!(f.attempts(), 0);
     f.close().await;
 }

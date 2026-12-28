@@ -2325,6 +2325,7 @@ async fn run(command: Command) -> Result<()> {
                     yes,
                 } => {
                     let date = date.unwrap_or_else(worklog::today);
+                    worklog::require_external_recovery_approval()?;
                     let result = worklog::recovery_apply(
                         &bridge,
                         &store,
@@ -2369,6 +2370,7 @@ async fn run(command: Command) -> Result<()> {
                     yes,
                 } => {
                     let date = date.unwrap_or_else(worklog::today);
+                    worklog::require_external_recovery_approval()?;
                     let result = worklog::correction_apply(
                         &bridge,
                         &settings.worklog,

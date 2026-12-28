@@ -21,10 +21,11 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 mod recovery;
+pub(crate) use recovery::PositiveProof;
 pub use recovery::{
     CorrectionApply, CorrectionPreview, CorrectionRequest, Inventory, InventoryRow, RecoveryApply,
     RecoveryPreview, RecoveryRequest, correction_apply, correction_preview, inventory,
-    recovery_apply, recovery_preview,
+    recovery_apply, recovery_preview, require_external_recovery_approval,
 };
 
 const COMMIT_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
@@ -435,6 +436,17 @@ impl CommitCache {
     }
 }
 
+const MAX_DRAFT_BYTES: u64 = 16 * 1024 * 1024;
+
+fn bounded_draft_bytes(draft: &Draft) -> Result<Vec<u8>> {
+    let bytes = serde_json::to_vec_pretty(draft)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_DRAFT_BYTES,
+        "Worklog draft exceeds state size budget"
+    );
+    Ok(bytes)
+}
+
 impl Store {
     pub fn new(state_dir: &Path) -> Self {
         Self {
@@ -506,7 +518,6 @@ impl Store {
     }
     fn load_from(&self, dir: &Dir, date: &str) -> Result<Option<Draft>> {
         let path = self.path(date)?;
-        const MAX_DRAFT_BYTES: u64 = 16 * 1024 * 1024;
         let text = match optional_regular(dir, &format!("{date}.json"))? {
             Some(file) => {
                 let mut text = String::new();
@@ -545,6 +556,13 @@ impl Store {
                             && c.new_payload.backend == c.receipt_before.payload.backend
                             && c.new_payload.context == c.receipt_before.payload.context
                             && c.draft_revision.len() == 64
+                            && c.confirmation
+                                == digest(&(
+                                    "worklog-no-dispatch-correction-v1",
+                                    &c.draft_revision,
+                                    &c.receipt_before,
+                                    &c.new_payload,
+                                ))?
                             && c.confirmation.len() == 64
                             && c.draft_revision
                                 .bytes()
@@ -619,7 +637,7 @@ impl Store {
         atomic_write(
             &claim.dir,
             &format!("{}.json", draft.date),
-            &serde_json::to_vec_pretty(draft)?,
+            &bounded_draft_bytes(draft)?,
             || claim.validate(self, &draft.date),
         )
     }
@@ -651,7 +669,7 @@ impl Store {
         atomic_write(
             &claim.dir,
             &format!("{}.json", draft.date),
-            &serde_json::to_vec_pretty(draft)?,
+            &bounded_draft_bytes(draft)?,
             || {
                 let found = self
                     .load_claimed(&draft.date, claim)?

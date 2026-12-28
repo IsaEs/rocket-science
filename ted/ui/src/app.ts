@@ -1588,15 +1588,15 @@ async function prepareDraft(body: HTMLElement, button: HTMLButtonElement): Promi
   }
 }
 
-function confirmWorklogPreview(detail: string, observeOnly=false, localOnly=false): Promise<boolean> {
+function confirmWorklogPreview(detail: string, observeOnly=false, localOnly=false, readOnly=false): Promise<boolean> {
   return new Promise(resolve => {
     const dialog = h("dialog", {class: "worklog-preview-dialog", ariaLabel: "Kesin worklog önizlemesi"});
-    const cancel = h("button", {type: "button", textContent: "İptal"});
+    const cancel = h("button", {type: "button", textContent: readOnly ? "Kapat" : "İptal"});
     const apply = h("button", {type: "button", class: "primary", textContent: localOnly ? "Yerel değişikliği onayla" : observeOnly ? "Sadece mevcut kaydı doğrula" : "Bu kayıtları onayla ve gönder"});
     cancel.addEventListener("click", () => dialog.close("cancel"));
     apply.addEventListener("click", () => dialog.close("confirmed"));
     dialog.addEventListener("close", () => { const ok = dialog.returnValue === "confirmed"; dialog.remove(); resolve(ok); }, {once: true});
-    dialog.append(h("h3", {textContent: "Kesin worklog önizlemesi"}), h("pre", {textContent: detail}), h("div", {class: "bar"}, cancel, apply));
+    dialog.append(h("h3", {textContent: "Kesin worklog önizlemesi"}), h("pre", {textContent: detail}), h("div", {class: "bar"}, cancel, ...(readOnly ? [] : [apply])));
     document.body.append(dialog);
     dialog.showModal();
     cancel.focus();
@@ -1651,13 +1651,13 @@ function drawDraft(body: HTMLElement, draft: Draft): void {
           }
           verify.disabled = true; busy(true);
           try {
-            const view = await api<{outcome:string; expected?:string|null; receipt_id?:string|null; backend:string; context:{profile:string; site:string; actor:string}; date:string; issue:string; message:string}>(`/worklog/${draft.date}/reconcile/preview`,{method:"POST",body:JSON.stringify(req)});
+            const view = await api<{outcome:string; apply_available?:boolean; expected?:string|null; receipt_id?:string|null; backend:string; context:{profile:string; site:string; actor:string}; date:string; issue:string; message:string}>(`/worklog/${draft.date}/reconcile/preview`,{method:"POST",body:JSON.stringify(req)});
             if (view.outcome !== "positive" || !view.expected || !view.receipt_id) {
               message.className = "warn"; message.textContent = "Kesin mevcut kayıt kanıtı yok. Bu gün engelli kalır; yeniden gönderme."; return;
             }
             if (!await confirmWorklogPreview(`Sadece yerel kayıt uzlaştırılacak. Jira/Tempo'ya yeni worklog yazılmayacak.
 ${view.backend} · ${view.context.profile} · ${view.context.actor} · ${view.context.site}
-${view.issue} · ${view.date} · Uzak ID: ${view.receipt_id}`, true, true)) return;
+${view.issue} · ${view.date} · Uzak ID: ${view.receipt_id}${view.apply_available===true ? "" : "\nGüvenilir insan onayı bağlanana kadar değişiklik uygulanamaz."}`, true, true, view.apply_available!==true)) return;
             await api(`/worklog/${draft.date}/reconcile/apply`, {method:"POST",body:JSON.stringify({...req,expected:view.expected,confirmed:true})});
             drawDraft(body, await api<Draft>(`/worklog/${draft.date}`)); void refreshStatus();
           } catch (error) {
@@ -1684,9 +1684,9 @@ ${view.issue} · ${view.date} · Uzak ID: ${view.receipt_id}`, true, true)) retu
         const req={issue:entry.key,minutes,comment:newComment.value};
         correct.disabled=true;busy(true);
         try {
-          const view = await api<{expected:string; previous:unknown; replacement:unknown}>(`/worklog/${draft.date}/correct/preview`, {method:"POST",body:JSON.stringify(req)});
+          const view = await api<{expected:string; apply_available?:boolean; previous:unknown; replacement:unknown}>(`/worklog/${draft.date}/correct/preview`, {method:"POST",body:JSON.stringify(req)});
           const detail = "Önceki kaydın gönderilmediği doğrulandı. Eski belge saklanacak, yalnız yeni yerel taslak hazırlanacak. Ayrı gönderim önizlemesi ve onay gerekir.\n\nÖnceki:\n"+JSON.stringify(view.previous,null,2)+"\n\nYeni:\n"+JSON.stringify(view.replacement,null,2);
-          if (!await confirmWorklogPreview(detail,true,true)) return;
+          if (!await confirmWorklogPreview(detail+(view.apply_available===true ? "" : "\nGüvenilir insan onayı bağlanana kadar değişiklik uygulanamaz."),true,true,view.apply_available!==true)) return;
           await api(`/worklog/${draft.date}/correct/apply`, {method:"POST",body:JSON.stringify({...req,expected:view.expected,confirmed:true})});
           drawDraft(body, await api<Draft>(`/worklog/${draft.date}`)); void refreshStatus();
         } catch (error) {

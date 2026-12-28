@@ -2207,6 +2207,9 @@ async fn apply_reconciliation(
     UrlPath(date): UrlPath<String>,
     Json(body): Json<worklog::RecoveryApply>,
 ) -> Response {
+    if let Err(err) = worklog::require_external_recovery_approval() {
+        return error(StatusCode::FORBIDDEN, &err.to_string());
+    }
     let _guard = app.worklog_lock.lock().await;
     match worklog::recovery_apply(&app.bridge(), &app.store, &date, &body).await {
         Ok(view) => Json(view).into_response(),
@@ -2231,6 +2234,9 @@ async fn apply_correction(
     UrlPath(date): UrlPath<String>,
     Json(body): Json<worklog::CorrectionApply>,
 ) -> Response {
+    if let Err(err) = worklog::require_external_recovery_approval() {
+        return error(StatusCode::FORBIDDEN, &err.to_string());
+    }
     let _guard = app.worklog_lock.lock().await;
     match worklog::correction_apply(&app.bridge(), &app.config.worklog, &app.store, &date, &body)
         .await

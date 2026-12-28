@@ -2,6 +2,13 @@
 //! All local changes are revision-bound and use the original durable day claim.
 use super::*;
 
+/// Temporary, explicit fail-closed adapter fence. The preview digest proves
+/// freshness, not human intent. Remove this deny only when the common trusted
+/// human approval contract is wired to every external apply adapter.
+pub fn require_external_recovery_approval() -> Result<()> {
+    bail!("Worklog local apply unavailable until trusted human approval is connected")
+}
+
 /// Read-only status inventory: metadata only, no raw worklog comment, actor
 /// token, or remote read. A legacy uncertain row has no immutable proof.
 #[derive(Debug, Serialize)]
@@ -80,7 +87,7 @@ pub fn inventory(store: &Store, date: &str) -> Result<Inventory> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PositiveProof {
+pub(crate) struct PositiveProof {
     worklog_proof: u32,
     context: Identity,
     token: String,
@@ -99,6 +106,7 @@ pub struct RecoveryPreview {
     pub outcome: &'static str,
     pub receipt_id: Option<String>,
     pub expected: Option<String>,
+    pub apply_available: bool,
     pub message: &'static str,
 }
 #[derive(Debug, Deserialize)]
@@ -234,6 +242,7 @@ async fn recovery_preview_inner(
             "No exact positive evidence. State remains blocked; absence, malformed data and failed reads never authorize a resend."
         },
         expected,
+        apply_available: false,
     })
 }
 pub async fn recovery_preview(
@@ -333,6 +342,7 @@ pub struct CorrectionPreview {
     pub issue: String,
     pub revision: String,
     pub expected: String,
+    pub apply_available: bool,
     pub previous: Payload,
     pub replacement: Payload,
 }
@@ -441,6 +451,7 @@ async fn prepare_correction(
             issue: req.issue.clone(),
             revision,
             expected,
+            apply_available: false,
             previous: receipt.payload.clone(),
             replacement,
         },

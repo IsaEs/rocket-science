@@ -93,11 +93,9 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   assert.equal(recoveryWrites.length,0);
   proofPositive=true;await verify.click();await modal.waitFor();
   assert.ok((await modal.locator("pre").textContent()).includes("Uzak ID: 42"));
-  await modal.getByRole("button",{name:"İptal"}).click();await modal.waitFor({state:"detached"});
+  assert.equal(await modal.getByRole("button",{name:"Yerel değişikliği onayla"}).count(),0);
+  await modal.getByRole("button",{name:"Kapat"}).click();await modal.waitFor({state:"detached"});
   assert.equal(recoveryWrites.length,0);
-  await verify.click();await modal.getByRole("button",{name:"Yerel değişikliği onayla"}).click();
-  await page.getByText("Uzak kayıt ID: 42",{exact:true}).waitFor();
-  assert.equal(recoveryWrites.length,1);
   // Separate fixture: only an explicitly proven no-dispatch receipt is
   // editable through the separate correction preview. New send not invoked.
   draft.entries[0].status="failed";draft.entries[0].receipt={payload:{backend:"jira"},outcome:"not_dispatched"};draft.revision="no-dispatch";
@@ -105,9 +103,10 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   await page.getByLabel("Düzeltilmiş süre (dk)").fill("45");
   await page.getByLabel("Düzeltilmiş açıklama").fill("corrected");
   await page.getByRole("button",{name:"Gönderilmemiş taslağı düzelt",exact:true}).click();
-  await modal.getByRole("button",{name:"Yerel değişikliği onayla"}).click();
-  await page.getByText("taslak",{exact:true}).waitFor();
-  assert.equal(correctionWrites.length,1);assert.equal(sends.length,2);
+  await modal.waitFor();
+  assert.equal(await modal.getByRole("button",{name:"Yerel değişikliği onayla"}).count(),0);
+  await modal.getByRole("button",{name:"Kapat"}).click();await modal.waitFor({state:"detached"});
+  assert.equal(correctionWrites.length,0);assert.equal(sends.length,2);
   assert.ok(await page.getByRole("button",{name:"Yeniden hazırla",exact:true}).isDisabled());
   assert.deepEqual(errors,[]);
   console.log("Worklog exact visible scrollable preview, cancel, revision token and uncertain lock PASS");

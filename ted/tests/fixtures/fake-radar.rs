@@ -341,6 +341,13 @@ fn main() {
         if std::path::Path::new("worklog-proof-delay").exists() {thread::sleep(Duration::from_secs(2));}
         let actor=fs::read_to_string("worklog-actor").unwrap_or_else(|_|"fixture".into());
         let mode=fs::read_to_string("worklog-proof-mode").unwrap_or_default();
+        if mode == "oversized" { println!("{}", "x".repeat(65537)); return; }
+        if mode == "duplicate-proof" || mode == "duplicate-identity" {
+            let prefix = if mode == "duplicate-proof" { "\"outcome\":\"unknown\"," } else { "" };
+            let actor_prefix = if mode == "duplicate-identity" { "\"actor\":\"other\"," } else { "" };
+            println!(r#"{{{prefix}"worklog_proof":1,"context":{{{actor_prefix}"profile":"fixture","site":"https://jira.example/rest/api/2","actor":"{}"}},"token":"{token}","backend":"{backend}","issue":"{issue}","outcome":"positive","receipt_id":"42"}}"#,actor.trim());
+            return;
+        }
         let possible=mode=="positive" || mode=="wrong-id" || mode=="wrong-token";
         let token=if mode=="wrong-token" {"bad"} else {token};
         let id=if mode=="wrong-id" {"99"} else {"42"};
