@@ -24,7 +24,7 @@ native command captures the shared approval epoch before preparation, recomputes
 stored revision, original receipt (including authenticated backend/profile/site/actor,
 date/start/duration/comment/attributes), current positive remote ID or replacement payload,
 original/canonical local path and effect under the day claim, compares the reviewed digest, and
-rejects oversized/ambiguous text rather than shortening it. Receipt token is a SHA-256 payload digest, not authentication. Legacy free-form diagnostics may contain secrets, so the review shows their digest and explicitly states they are preserved exactly in history; it never returns their raw text in the new preview. Credential-like attributes or URL credentials reject the effect instead of hiding any business payload value. The proof is opaque, memory-only,
+rejects oversized/ambiguous text rather than shortening it. Receipt token is a SHA-256 payload digest, not authentication. Legacy free-form diagnostics (including arbitrary uncertain receipt outcome/blocker fields) may contain secrets: inventory and review expose only recognized enum labels, canonical receipt IDs, or unknown-legacy labels. The review binds original diagnostics by SHA-256 and explicitly states they are preserved exactly in history; it never returns their raw text in the new preview. Credential-like attributes or URL credentials reject the effect instead of hiding any business payload value. The proof is opaque, memory-only,
 one-time and expiring; replay, forged proof, wrong purpose and changes in the approved effect
 fail closed. Apply recomputes under the claim, redeems and rechecks the pinned stored revision
 before atomic local persistence. Existing main send behavior is unchanged.

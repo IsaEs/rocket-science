@@ -60,6 +60,39 @@ fn review_payload_safe(payload: &Payload) -> Result<()> {
     Ok(())
 }
 
+// Local legacy receipts may carry arbitrary remote diagnostics in free-form
+// fields (especially Uncertain). Never serialize a whole Receipt into a new
+// read surface. Only publish known enum labels; bind the raw values via the
+// draft revision and diagnostics digest, and preserve them in local history.
+fn visible_backend(value: &str) -> &'static str {
+    match value {
+        "jira" => "jira",
+        "tempo" => "tempo",
+        _ => "unknown_legacy",
+    }
+}
+fn visible_outcome(value: &str) -> &'static str {
+    match value {
+        "attempted" => "attempted",
+        "confirmed" => "confirmed",
+        "observed" => "observed",
+        "not_dispatched" => "not_dispatched",
+        "rate_limited" => "rate_limited",
+        "blocked" => "blocked",
+        _ => "unknown_legacy",
+    }
+}
+fn visible_blocked_reason(value: &str) -> &'static str {
+    match value {
+        "ambiguous_search" => "ambiguous_search",
+        "existing_marker_conflict" => "existing_marker_conflict",
+        _ => "unknown_legacy",
+    }
+}
+fn visible_receipt_id(receipt: &Receipt) -> Option<&str> {
+    receipt.id.as_deref().filter(|id| canonical_positive_id(id))
+}
+
 /// Reviewed full effect from a single stored draft. No client-provided
 /// summary is ever trusted by the native approval or the apply route.
 struct LocalApproval {
@@ -95,13 +128,31 @@ fn local_approval(
     let (dev, ino) = identity(&dir.dir_metadata()?);
     let revision = draft.revision()?;
     review_payload_safe(&receipt.payload)?;
-    let receipt_json = serde_json::to_string(receipt)?;
+    ensure!(
+        receipt.reconciled_from.is_none() && receipt.token == digest(&receipt.payload)?,
+        "Invalid attempted receipt for approval"
+    );
+    // The business payload remains complete; arbitrary diagnostic classifications
+    // are projected and their original values bound below.
+    let receipt_json = serde_json::to_string(&serde_json::json!({
+        "payload": &receipt.payload,
+        "token": &receipt.token,
+        "outcome": visible_outcome(&receipt.outcome),
+        "id": visible_receipt_id(receipt),
+        "blocked_reason": receipt.blocked_reason.as_deref().map(visible_blocked_reason),
+    }))?;
     let old_entry = serde_json::to_string(&(entry.status, &entry.comment))?;
     // Legacy diagnostic strings can embed arbitrary stderr/remote bodies,
     // including credentials. Preserve them exactly in history and bind them
     // through their digest and the full draft revision; never expose them in
     // the new preview, IPC summary, or proof. They are not a business effect.
-    let diagnostics = digest(&(&entry.error, &entry.note))?;
+    let diagnostics = digest(&(
+        &entry.error,
+        &entry.note,
+        &receipt.outcome,
+        &receipt.blocked_reason,
+        &receipt.id,
+    ))?;
     let (purpose, change) = match effect {
         LocalEffect::Reconcile(id) => (
             "worklog.reconcile.local",
@@ -123,7 +174,7 @@ fn local_approval(
     // Compact JSON retains exact strings/escaping and all receipt facts,
     // including account/profile/site, attributes, token, date and offset.
     let review = format!(
-        "TED Worklog · yalnız yerel değişiklik\n{} · {} · rev {}\nDosya: {}\nGerçek yol: {}\nEski durum/açıklama: {}\nHata/not aynen geçmişte korunur (hassas metin gösterilmez); SHA-256 {}\nEski makbuz: {}\n{}Diğer satırlar değişmez. Bu gün otomatik yeniden gönderilmez; yeni gönderim ayrı onay gerektirir. Jira/Tempo'ya yazılmaz.\nOnaylıyor musunuz? Varsayılan Hayır.",
+        "TED Worklog · yalnız yerel değişiklik\n{} · {} · rev {}\nDosya: {}\nGerçek yol: {}\nEski durum/açıklama: {}\nHata/not ve eski makbuz tanıları geçmişte aynen korunur (hassas metin gösterilmez); SHA-256 {}\nEski makbuz: {}\n{}Diğer satırlar değişmez. Bu gün otomatik yeniden gönderilmez; yeni gönderim ayrı onay gerektirir. Jira/Tempo'ya yazılmaz.\nOnaylıyor musunuz? Varsayılan Hayır.",
         draft.date,
         issue,
         revision,
@@ -293,13 +344,24 @@ pub fn inventory(store: &Store, date: &str) -> Result<Inventory> {
             issue: entry.key.clone(),
             minutes: entry.minutes,
             status: entry.status,
-            receipt_backend: entry.receipt.as_ref().map(|r| r.payload.backend.clone()),
-            receipt_outcome: entry.receipt.as_ref().map(|r| r.outcome.clone()),
-            receipt_id: entry.receipt.as_ref().and_then(|r| r.id.clone()),
+            receipt_backend: entry
+                .receipt
+                .as_ref()
+                .map(|r| visible_backend(&r.payload.backend).into()),
+            receipt_outcome: entry
+                .receipt
+                .as_ref()
+                .map(|r| visible_outcome(&r.outcome).into()),
+            receipt_id: entry
+                .receipt
+                .as_ref()
+                .and_then(visible_receipt_id)
+                .map(str::to_owned),
             blocked_reason: entry
                 .receipt
                 .as_ref()
-                .and_then(|r| r.blocked_reason.clone()),
+                .and_then(|r| r.blocked_reason.as_deref())
+                .map(|r| visible_blocked_reason(r).into()),
             next_action: match (entry.status, &entry.receipt) {
                 (EntryStatus::Uncertain | EntryStatus::Blocked, Some(r))
                     if r.payload.backend == "tempo" =>

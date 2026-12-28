@@ -759,15 +759,24 @@ async fn recovery_positive_cli_http_mcp_and_no_replay() {
         // Legacy Radar stderr may have contained arbitrary credentials.
         // The new preview must not copy this text to IPC or any tool.
         let diagnostic = "fixture secret Authorization: Bearer never-display-this";
+        let legacy_outcome = "fixture outcome password=never-display-outcome";
+        let legacy_blocked = "fixture blocker Authorization: Bearer never-display-blocker";
         let path = f.state.join("worklog").join(format!("{DATE}.json"));
         let mut with_diagnostic: Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         with_diagnostic["entries"][0]["error"] = json!(diagnostic);
+        with_diagnostic["entries"][0]["receipt"]["outcome"] = json!(legacy_outcome);
+        with_diagnostic["entries"][0]["receipt"]["blocked_reason"] = json!(legacy_blocked);
         std::fs::write(&path, serde_json::to_vec(&with_diagnostic).unwrap()).unwrap();
 
         std::fs::remove_file(f.root.join("worklog-lost-reply")).unwrap();
         let (_, inv) = f.http("GET", "/inventory", Value::Null).await;
         assert_eq!(inv["full_day_blocked"], true);
+        assert_eq!(inv["entries"][0]["receipt_outcome"], "unknown_legacy");
+        assert_eq!(inv["entries"][0]["blocked_reason"], "unknown_legacy");
+        for secret in [diagnostic, legacy_outcome, legacy_blocked] {
+            assert!(!inv.to_string().contains(secret));
+        }
         let cli = f.cli(&["inventory"]);
         assert!(
             cli.status.success(),
@@ -802,7 +811,10 @@ async fn recovery_positive_cli_http_mcp_and_no_replay() {
         assert_eq!(exact["outcome"], "positive");
         assert_eq!(exact["apply_available"], true);
         assert!(exact["review"].as_str().unwrap().contains("fixture"));
-        assert!(!exact.to_string().contains(diagnostic));
+        for secret in [diagnostic, legacy_outcome, legacy_blocked] {
+            assert!(!exact.to_string().contains(secret));
+        }
+        assert!(exact["review"].as_str().unwrap().contains("unknown_legacy"));
         assert!(
             exact["review"]
                 .as_str()
@@ -979,7 +991,11 @@ async fn recovery_positive_cli_http_mcp_and_no_replay() {
         let receipt = &final_draft["entries"][0]["receipt"];
         assert_eq!(receipt["payload"], old_receipt["payload"]);
         assert_eq!(receipt["token"], old_receipt["token"]);
-        assert_eq!(receipt["reconciled_from"]["prior_outcome"], "attempted");
+        assert_eq!(receipt["reconciled_from"]["prior_outcome"], legacy_outcome);
+        assert_eq!(
+            receipt["reconciled_from"]["prior_blocked_reason"],
+            legacy_blocked
+        );
         assert_eq!(receipt["reconciled_from"]["prior_error"], diagnostic);
         assert_eq!(
             receipt["reconciled_from"]["draft_revision"],
