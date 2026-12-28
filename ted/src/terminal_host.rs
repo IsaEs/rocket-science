@@ -5,10 +5,13 @@
 //! * It is the same `ted` binary (`ted terminal-host run`), started from a
 //!   private copy under `<state>/terminal-host/`, so replacing the installed
 //!   `ted.exe` during an update is never blocked by a running host.
-//! * IPC is newline-delimited JSON over a loopback TCP socket. The port and a
-//!   random token live in `host.json` (owner-only on Unix, per-user profile on
-//!   Windows). Every connection must start with a `hello` carrying the token
-//!   and the protocol number; a different protocol is refused explicitly.
+//! * IPC is newline-delimited JSON over a per-user local endpoint chosen by
+//!   the kernel's access control, not by a secret: a Windows named pipe with a
+//!   DACL for the current user's SID only, or a 0600 Unix socket in a 0700
+//!   directory (see `terminal_host_transport`). No TCP port exists. A random
+//!   token in `host.json` is only a second, defence-in-depth check; every
+//!   connection starts with `hello{token, protocol}` and a different protocol
+//!   is refused explicitly.
 //! * Output is kept in a bounded ring with absolute byte offsets, so a client
 //!   reconnecting later resumes without loss or duplication, or replays the
 //!   retained scrollback.
@@ -20,13 +23,13 @@
 
 use crate::agent_live;
 use crate::file_lock::FileLock;
+use crate::terminal_host_transport as transport;
 use anyhow::{Context, Result};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, VecDeque},
     io::{BufRead, BufReader, Read, Write},
-    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -46,6 +49,8 @@ pub const HISTORY_DIR: &str = "terminal-history";
 pub const MAX_SESSIONS: usize = 8;
 /// Output retained per session inside the host (absolute offsets keep counting).
 pub const SCROLLBACK: usize = 4 * 1024 * 1024;
+/// Simultaneous open connections to the host (unauthenticated ones included).
+const MAX_CONNECTIONS: usize = 16;
 const MAX_LINE: usize = 256 * 1024;
 const MAX_READ: usize = 64 * 1024;
 const MAX_WRITE: usize = 64 * 1024;
@@ -132,7 +137,8 @@ pub struct HostInfo {
     pub protocol: u32,
     pub version: String,
     pub pid: u32,
-    pub port: u16,
+    /// Unix socket path or Windows pipe name.
+    pub endpoint: String,
     pub token: String,
     pub exe: String,
     pub started_at: String,
@@ -150,21 +156,29 @@ enum Request {
     List,
     Read {
         id: String,
+        #[serde(default)]
+        launch: Option<String>,
         from: u64,
         max: usize,
     },
     Write {
         id: String,
+        #[serde(default)]
+        launch: Option<String>,
         data: String,
     },
     Resize {
         id: String,
+        #[serde(default)]
+        launch: Option<String>,
         cols: u16,
         rows: u16,
     },
     /// Explicit close: ends the child and forgets the session.
     Close {
         id: String,
+        #[serde(default)]
+        launch: Option<String>,
     },
     /// Stops the host. Refused while a child is alive unless `force`.
     Shutdown {
@@ -184,6 +198,9 @@ pub struct LiveSpec {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SpawnSpec {
     pub id: String,
+    /// Unique per launch. Every later request names it, so a request meant for an
+    /// earlier process of the same id can never act on a newer one.
+    pub launch: String,
     pub program: String,
     pub args: Vec<String>,
     pub cwd: String,
@@ -196,6 +213,7 @@ pub struct SpawnSpec {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SessionInfo {
     pub id: String,
+    pub launch: String,
     pub pid: u32,
     pub alive: bool,
     pub exit_code: Option<u32>,
@@ -335,7 +353,7 @@ fn read_line(reader: &mut impl BufRead) -> std::io::Result<Option<String>> {
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
-fn send_line<T: Serialize>(stream: &mut TcpStream, value: &T) -> std::io::Result<()> {
+fn send_line<T: Serialize>(stream: &mut impl Write, value: &T) -> std::io::Result<()> {
     let mut line = serde_json::to_vec(value).map_err(std::io::Error::other)?;
     line.push(b'\n');
     stream.write_all(&line)?;
@@ -378,6 +396,7 @@ impl Ring {
 }
 
 struct Session {
+    launch: String,
     pid: u32,
     child: Box<dyn Child + Send + Sync>,
     master: Box<dyn MasterPty + Send>,
@@ -392,6 +411,10 @@ struct Session {
 }
 
 impl Session {
+    /// Requests that name a launch must name this process' launch.
+    fn matches(&self, launch: &Option<String>) -> bool {
+        launch.as_ref().is_none_or(|l| *l == self.launch)
+    }
     fn refresh(&mut self, state_dir: &Path) {
         if self.exit_code.is_none()
             && let Ok(Some(status)) = self.child.try_wait()
@@ -411,6 +434,7 @@ impl Session {
             .unwrap_or((0, 0));
         SessionInfo {
             id: id.into(),
+            launch: self.launch.clone(),
             pid: self.pid,
             alive: self.exit_code.is_none(),
             exit_code: self.exit_code,
@@ -442,6 +466,8 @@ struct Host {
     sessions: Mutex<BTreeMap<String, Session>>,
     last_activity: Mutex<Instant>,
     clients: Mutex<usize>,
+    /// Open connections, authenticated or not (bounded).
+    connections: std::sync::atomic::AtomicUsize,
     stop: AtomicBool,
 }
 
@@ -462,8 +488,8 @@ impl Host {
     }
 
     fn spawn(&self, spec: SpawnSpec) -> Reply {
-        if !safe_id(&spec.id) {
-            return Reply::fail("invalid", "invalid session id");
+        if !safe_id(&spec.id) || !safe_id(&spec.launch) {
+            return Reply::fail("invalid", "invalid session or launch id");
         }
         let Ok(mut sessions) = self.sessions.lock() else {
             return Reply::fail("failed", "session lock poisoned");
@@ -471,6 +497,14 @@ impl Host {
         if let Some(existing) = sessions.get_mut(&spec.id) {
             let info = existing.info(&spec.id, &self.state_dir);
             if info.alive {
+                // A different request for a live id is a client bug, not a reuse.
+                if info.cwd != spec.cwd {
+                    return Reply::fail(
+                        "conflict",
+                        "a running terminal with this id uses another directory",
+                    );
+                }
+                // The caller adopts the running process (and its launch id).
                 return Reply {
                     ok: true,
                     existed: Some(true),
@@ -569,6 +603,7 @@ impl Host {
             _ => None,
         };
         Ok(Session {
+            launch: spec.launch.clone(),
             pid,
             child,
             master: pair.master,
@@ -602,13 +637,21 @@ impl Host {
                     ..Reply::default()
                 }
             }
-            Request::Read { id, from, max } => {
+            Request::Read {
+                id,
+                launch,
+                from,
+                max,
+            } => {
                 let Ok(mut sessions) = self.sessions.lock() else {
                     return Reply::fail("failed", "session lock poisoned");
                 };
                 let Some(s) = sessions.get_mut(&id) else {
                     return Reply::fail("not_found", "terminal not found");
                 };
+                if !s.matches(&launch) {
+                    return Reply::fail("stale", "terminal was restarted");
+                }
                 s.refresh(&self.state_dir);
                 let Ok(ring) = s.ring.lock() else {
                     return Reply::fail("failed", "output lock poisoned");
@@ -624,7 +667,7 @@ impl Host {
                     ..Reply::default()
                 }
             }
-            Request::Write { id, data } => {
+            Request::Write { id, launch, data } => {
                 let Some(bytes) = b64_decode(&data).filter(|b| b.len() <= MAX_WRITE) else {
                     return Reply::fail("invalid", "input is not valid or too long");
                 };
@@ -633,18 +676,29 @@ impl Host {
                 };
                 match sessions.get(&id) {
                     None => Reply::fail("not_found", "terminal not found"),
+                    Some(s) if !s.matches(&launch) => {
+                        Reply::fail("stale", "terminal was restarted")
+                    }
                     Some(s) => match s.input.try_send(bytes) {
                         Ok(()) => Reply::ok(),
                         Err(_) => Reply::fail("busy", "input queue full or closed"),
                     },
                 }
             }
-            Request::Resize { id, cols, rows } => {
+            Request::Resize {
+                id,
+                launch,
+                cols,
+                rows,
+            } => {
                 let Ok(mut sessions) = self.sessions.lock() else {
                     return Reply::fail("failed", "session lock poisoned");
                 };
                 match sessions.get_mut(&id) {
                     None => Reply::fail("not_found", "terminal not found"),
+                    Some(s) if !s.matches(&launch) => {
+                        Reply::fail("stale", "terminal was restarted")
+                    }
                     Some(s) => match s.master.resize(pty_size(cols, rows)) {
                         Ok(()) => {
                             s.cols = cols;
@@ -655,19 +709,23 @@ impl Host {
                     },
                 }
             }
-            Request::Close { id } => {
-                let session = self.sessions.lock().ok().and_then(|mut s| s.remove(&id));
-                match session {
-                    None => Reply::fail("not_found", "terminal not found"),
-                    Some(mut s) => {
-                        let exited = s.end(&self.state_dir);
-                        Reply {
-                            ok: exited,
-                            code: (!exited).then(|| "failed".into()),
-                            error: (!exited).then(|| "child could not be ended".into()),
-                            ..Reply::default()
-                        }
-                    }
+            Request::Close { id, launch } => {
+                let Ok(mut sessions) = self.sessions.lock() else {
+                    return Reply::fail("failed", "session lock poisoned");
+                };
+                let Some(s) = sessions.get_mut(&id) else {
+                    return Reply::fail("not_found", "terminal not found");
+                };
+                if !s.matches(&launch) {
+                    return Reply::fail("stale", "terminal was restarted");
+                }
+                // The session is forgotten only after the OS confirmed the exit;
+                // otherwise it stays so the child is never orphaned.
+                if s.end(&self.state_dir) {
+                    sessions.remove(&id);
+                    Reply::ok()
+                } else {
+                    Reply::fail("failed", "child could not be ended")
                 }
             }
             Request::Shutdown { force } => {
@@ -704,10 +762,9 @@ impl Host {
             .unwrap_or(0)
     }
 
-    fn serve_connection(self: &Arc<Self>, mut stream: TcpStream) {
-        let _ = stream.set_nodelay(true);
+    fn serve_connection(self: &Arc<Self>, mut stream: transport::Stream) {
         // Unauthenticated peers get a few seconds, then are dropped.
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        stream.set_read_timeout(Some(Duration::from_secs(5)));
         let Ok(clone) = stream.try_clone() else {
             return;
         };
@@ -744,7 +801,7 @@ impl Host {
         if !authed {
             return;
         }
-        let _ = stream.set_read_timeout(None);
+        stream.set_read_timeout(None);
         if let Ok(mut n) = self.clients.lock() {
             *n += 1;
         }
@@ -790,12 +847,13 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 /// another host already owns this state directory.
 pub fn serve(state_dir: &Path, idle_exit: Duration) -> Result<bool> {
     let dir = state_dir.join(DIR);
-    std::fs::create_dir_all(&dir)?;
+    harden_dir(&dir)?;
+    harden_dir(&state_dir.join(HISTORY_DIR))?;
     let Some(_lock) = FileLock::try_acquire(&dir.join(LOCK_FILE))? else {
         return Ok(false);
     };
-    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
-    listener.set_nonblocking(true)?;
+    let (listener, endpoint) = transport::bind(&dir, state_dir)
+        .with_context(|| "cannot create the private terminal host endpoint")?;
     let mut random = [0u8; 32];
     getrandom::fill(&mut random).map_err(|e| anyhow::anyhow!("no random source: {e}"))?;
     let token: String = random.iter().map(|b| format!("{b:02x}")).collect();
@@ -803,7 +861,7 @@ pub fn serve(state_dir: &Path, idle_exit: Duration) -> Result<bool> {
         protocol: PROTOCOL,
         version: crate::selfupdate::version().into(),
         pid: std::process::id(),
-        port: listener.local_addr()?.port(),
+        endpoint: endpoint.clone(),
         token: token.clone(),
         exe: std::env::current_exe()
             .map(|p| p.display().to_string())
@@ -817,24 +875,41 @@ pub fn serve(state_dir: &Path, idle_exit: Duration) -> Result<bool> {
         sessions: Mutex::new(BTreeMap::new()),
         last_activity: Mutex::new(Instant::now()),
         clients: Mutex::new(0),
+        connections: std::sync::atomic::AtomicUsize::new(0),
         stop: AtomicBool::new(false),
     });
-    loop {
-        if host.stop.load(Ordering::SeqCst) {
-            break;
-        }
-        match listener.accept() {
-            Ok((stream, peer)) => {
-                if peer.ip().is_loopback() {
-                    let _ = stream.set_nonblocking(false);
-                    let host = Arc::clone(&host);
-                    thread::spawn(move || host.serve_connection(stream));
+    // Blocking accept on its own thread; the main loop watches idleness/stop and
+    // wakes it with one last connection when it is time to leave.
+    {
+        let host = Arc::clone(&host);
+        thread::spawn(move || {
+            loop {
+                let accepted = listener.accept();
+                if host.stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                match accepted {
+                    Ok(stream) => {
+                        let open = host.connections.fetch_add(1, Ordering::SeqCst);
+                        if open >= MAX_CONNECTIONS {
+                            host.connections.fetch_sub(1, Ordering::SeqCst);
+                            continue;
+                        }
+                        let host = Arc::clone(&host);
+                        thread::spawn(move || {
+                            host.serve_connection(stream);
+                            host.connections.fetch_sub(1, Ordering::SeqCst);
+                        });
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(100)),
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(25));
-            }
-            Err(_) => thread::sleep(Duration::from_millis(100)),
+        });
+    }
+    loop {
+        thread::sleep(Duration::from_millis(25));
+        if host.stop.load(Ordering::SeqCst) {
+            break;
         }
         let idle = host
             .last_activity
@@ -843,9 +918,11 @@ pub fn serve(state_dir: &Path, idle_exit: Duration) -> Result<bool> {
             .unwrap_or_default();
         let clients = host.clients.lock().map(|n| *n).unwrap_or(0);
         if clients == 0 && idle >= idle_exit && host.live_children() == 0 {
+            host.stop.store(true, Ordering::SeqCst);
             break;
         }
     }
+    let _ = transport::connect(&endpoint, std::process::id());
     // Only remove the identity file this host wrote.
     if std::fs::read(info_path(state_dir))
         .ok()
@@ -858,16 +935,17 @@ pub fn serve(state_dir: &Path, idle_exit: Duration) -> Result<bool> {
 }
 
 /// Entry point of `ted terminal-host run`: confines children to this process'
-/// lifetime on Windows, then serves.
+/// lifetime on Windows, then serves. Failing to confine is fatal: a host whose
+/// children could outlive it would orphan terminals nobody can reach.
 pub fn run_process(state_dir: &Path) -> Result<()> {
-    confine_children();
+    confine_children()?;
     serve(state_dir, IDLE_EXIT).map(|_| ())
 }
 
 /// Windows: a kill-on-close job object so no child outlives the host, even if
 /// the host crashes. The GUI is not in this job, so it ending never touches it.
 #[cfg(windows)]
-fn confine_children() {
+fn confine_children() -> Result<()> {
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
@@ -879,7 +957,7 @@ fn confine_children() {
     unsafe {
         let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
         if job.is_null() {
-            return;
+            return Err(std::io::Error::last_os_error()).context("CreateJobObject failed");
         }
         let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -888,15 +966,21 @@ fn confine_children() {
             JobObjectExtendedLimitInformation,
             (&raw const limits).cast(),
             std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        ) != 0
+        ) == 0
         {
-            let _ = AssignProcessToJobObject(job, GetCurrentProcess());
+            return Err(std::io::Error::last_os_error()).context("SetInformationJobObject failed");
+        }
+        if AssignProcessToJobObject(job, GetCurrentProcess()) == 0 {
+            return Err(std::io::Error::last_os_error()).context("AssignProcessToJobObject failed");
         }
     }
+    Ok(())
 }
 
 #[cfg(not(windows))]
-fn confine_children() {}
+fn confine_children() -> Result<()> {
+    Ok(())
+}
 
 // ----------------------------------------------------------------- client
 
@@ -934,8 +1018,8 @@ pub fn read_info(state_dir: &Path) -> Option<HostInfo> {
 }
 
 struct Conn {
-    stream: TcpStream,
-    reader: BufReader<TcpStream>,
+    stream: transport::Stream,
+    reader: BufReader<transport::Stream>,
 }
 
 pub struct Client {
@@ -945,12 +1029,11 @@ pub struct Client {
 }
 
 fn open(info: &HostInfo) -> Result<Conn, ConnectError> {
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, info.port));
-    let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(800))
-        .map_err(|_| ConnectError::NotRunning)?;
-    let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let stream = transport::connect(&info.endpoint, info.pid).map_err(|e| match e {
+        transport::OpenError::Absent => ConnectError::NotRunning,
+        transport::OpenError::Foreign(why) => ConnectError::Other(why),
+    })?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)));
     let reader = BufReader::new(
         stream
             .try_clone()
@@ -1029,11 +1112,14 @@ impl Client {
         &self.info
     }
 
-    fn call(&self, request: &Request, retry: bool) -> Result<Reply, String> {
-        let mut guard = self.conn.lock().map_err(|_| "terminal host lock")?;
+    fn call(&self, request: &Request, retry: bool) -> Result<Reply, CallError> {
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| CallError::NotSent("terminal host lock".into()))?;
         for attempt in 0..2 {
             if guard.is_none() {
-                *guard = Some(open(&self.info).map_err(|e| e.to_string())?);
+                *guard = Some(open(&self.info).map_err(|e| CallError::NotSent(e.to_string()))?);
             }
             let conn = guard.as_mut().expect("connection was just opened");
             match exchange(conn, request) {
@@ -1042,16 +1128,18 @@ impl Client {
                     *guard = None;
                     // Only requests without side effects are repeated.
                     if attempt == 1 || !retry {
-                        return Err(format!("terminal host unreachable: {e}"));
+                        return Err(CallError::Uncertain(format!(
+                            "terminal host unreachable: {e}"
+                        )));
                     }
                 }
             }
         }
-        Err("terminal host unreachable".into())
+        Err(CallError::Uncertain("terminal host unreachable".into()))
     }
 
     fn ok(&self, request: &Request, retry: bool) -> Result<Reply, String> {
-        let reply = self.call(request, retry)?;
+        let reply = self.call(request, retry).map_err(|e| e.to_string())?;
         if reply.ok {
             Ok(reply)
         } else {
@@ -1059,14 +1147,43 @@ impl Client {
         }
     }
 
-    /// Returns the session and whether a live one already existed.
-    pub fn spawn(&self, spec: SpawnSpec) -> Result<(SessionInfo, bool), String> {
-        let reply = self.ok(&Request::Spawn(spec), false)?;
-        let existed = reply.existed.unwrap_or(false);
-        reply
-            .session
-            .map(|s| (s, existed))
-            .ok_or_else(|| "terminal host sent no session".into())
+    /// Starts (or adopts) the session. Only `Refused` and `NotSent` prove that no
+    /// process was started; `Uncertain` may have started one, so the caller must
+    /// not start another anywhere else.
+    pub fn spawn(&self, spec: SpawnSpec) -> Result<(SessionInfo, bool), SpawnError> {
+        let launch = spec.launch.clone();
+        let id = spec.id.clone();
+        match self.call(&Request::Spawn(spec), false) {
+            Ok(reply) if reply.ok => {
+                let existed = reply.existed.unwrap_or(false);
+                reply
+                    .session
+                    .map(|s| (s, existed))
+                    .ok_or_else(|| SpawnError::Uncertain("terminal host sent no session".into()))
+            }
+            Ok(reply) if reply.code.as_deref() == Some("conflict") => Err(SpawnError::Conflict(
+                reply.error.unwrap_or_else(|| "conflicting terminal".into()),
+            )),
+            Ok(reply) => Err(SpawnError::Refused(
+                reply
+                    .error
+                    .unwrap_or_else(|| "terminal host refused".into()),
+            )),
+            Err(CallError::NotSent(e)) => Err(SpawnError::NotSent(e)),
+            Err(CallError::Uncertain(e)) => {
+                // The request may have been executed: look for exactly this launch.
+                for _ in 0..3 {
+                    thread::sleep(Duration::from_millis(200));
+                    if let Ok(list) = self.list()
+                        && let Some(found) =
+                            list.into_iter().find(|s| s.id == id && s.launch == launch)
+                    {
+                        return Ok((found, false));
+                    }
+                }
+                Err(SpawnError::Uncertain(e))
+            }
+        }
     }
 
     pub fn list(&self) -> Result<Vec<SessionInfo>, String> {
@@ -1074,10 +1191,11 @@ impl Client {
     }
 
     /// Output from absolute offset `from`.
-    pub fn read(&self, id: &str, from: u64) -> Result<ReadOutput, String> {
+    pub fn read(&self, id: &str, launch: &str, from: u64) -> Result<ReadOutput, String> {
         let reply = self.ok(
             &Request::Read {
                 id: id.into(),
+                launch: Some(launch.into()),
                 from,
                 max: MAX_READ,
             },
@@ -1095,10 +1213,11 @@ impl Client {
         })
     }
 
-    pub fn write(&self, id: &str, data: &[u8]) -> Result<(), String> {
+    pub fn write(&self, id: &str, launch: &str, data: &[u8]) -> Result<(), String> {
         self.ok(
             &Request::Write {
                 id: id.into(),
+                launch: Some(launch.into()),
                 data: b64_encode(data),
             },
             false,
@@ -1106,10 +1225,11 @@ impl Client {
         .map(|_| ())
     }
 
-    pub fn resize(&self, id: &str, cols: u16, rows: u16) -> Result<(), String> {
+    pub fn resize(&self, id: &str, launch: &str, cols: u16, rows: u16) -> Result<(), String> {
         self.ok(
             &Request::Resize {
                 id: id.into(),
+                launch: Some(launch.into()),
                 cols,
                 rows,
             },
@@ -1119,10 +1239,19 @@ impl Client {
     }
 
     /// Explicit close: the child is ended. A session that is already gone is fine.
-    pub fn close(&self, id: &str) -> Result<(), String> {
-        let reply = self.call(&Request::Close { id: id.into() }, false)?;
+    pub fn close(&self, id: &str, launch: &str) -> Result<(), String> {
+        let reply = self
+            .call(
+                &Request::Close {
+                    id: id.into(),
+                    launch: Some(launch.into()),
+                },
+                false,
+            )
+            .map_err(|e| e.to_string())?;
         match (reply.ok, reply.code.as_deref()) {
-            (true, _) | (_, Some("not_found")) => Ok(()),
+            // Gone, or already replaced by a newer launch: nothing of ours is left.
+            (true, _) | (_, Some("not_found" | "stale")) => Ok(()),
             _ => Err(reply
                 .error
                 .unwrap_or_else(|| "terminal could not be closed".into())),
@@ -1133,13 +1262,52 @@ impl Client {
         self.ok(&Request::Shutdown { force }, false).map(|_| ())
     }
 
-    /// True when the host still accepts connections.
-    pub fn reachable(&self) -> bool {
-        open(&self.info).is_ok()
+    /// True when the host process is positively gone (so no child of it survives:
+    /// on Windows they die with its job). A host that merely does not answer is
+    /// not gone.
+    pub fn host_gone(&self) -> bool {
+        matches!(agent_live::probe(self.info.pid), agent_live::Probe::Absent)
     }
 
     pub fn state_dir(&self) -> &Path {
         &self.state_dir
+    }
+}
+
+/// Why a request could not be completed.
+#[derive(Debug)]
+enum CallError {
+    /// The request never reached the host.
+    NotSent(String),
+    /// It may have been executed.
+    Uncertain(String),
+}
+impl std::fmt::Display for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotSent(e) | Self::Uncertain(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum SpawnError {
+    /// No connection: nothing was started.
+    NotSent(String),
+    /// The host answered and refused: nothing was started.
+    Refused(String),
+    /// The answer was lost: a process may exist. Never start another elsewhere.
+    Uncertain(String),
+    /// A live process with this id exists but was started differently.
+    Conflict(String),
+}
+impl std::fmt::Display for SpawnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotSent(e) | Self::Refused(e) | Self::Uncertain(e) | Self::Conflict(e) => {
+                write!(f, "{e}")
+            }
+        }
     }
 }
 
@@ -1155,26 +1323,22 @@ pub struct ReadOutput {
 /// starts the host from it, detached from this process.
 pub fn start_host(state_dir: &Path, exe: &Path) -> Result<()> {
     let dir = state_dir.join(DIR);
-    std::fs::create_dir_all(&dir)?;
-    let meta = std::fs::metadata(exe).with_context(|| format!("cannot read {}", exe.display()))?;
-    let modified = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs());
-    let version: String = crate::selfupdate::version()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '.')
-        .collect();
-    let name = format!(
-        "ted-host-{version}-{}-{modified}{}",
-        meta.len(),
-        std::env::consts::EXE_SUFFIX
-    );
+    harden_dir(&dir)?;
+    // Named by content: a different or tampered file can never pass as the copy.
+    let digest = file_digest(exe).with_context(|| format!("cannot read {}", exe.display()))?;
+    let name = format!("ted-host-{}{}", &digest[..16], std::env::consts::EXE_SUFFIX);
     let copy = dir.join(&name);
-    if !copy.is_file() {
+    if copy.exists() && file_digest(&copy).ok().as_deref() != Some(digest.as_str()) {
+        std::fs::remove_file(&copy).context("a host copy with the wrong content is in the way")?;
+    }
+    if !copy.exists() {
         let staged = dir.join(format!("{name}.part"));
+        let _ = std::fs::remove_file(&staged);
         std::fs::copy(exe, &staged)?;
+        if file_digest(&staged)? != digest {
+            let _ = std::fs::remove_file(&staged);
+            anyhow::bail!("the copied terminal host does not match the installed TED");
+        }
         std::fs::rename(&staged, &copy)?;
     }
     cleanup_old_copies(&dir, &name);
@@ -1201,6 +1365,64 @@ pub fn start_host(state_dir: &Path, exe: &Path) -> Result<()> {
     command
         .spawn()
         .with_context(|| format!("cannot start the terminal host {}", copy.display()))?;
+    Ok(())
+}
+
+fn file_digest(path: &Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+/// Creates `dir` private to the current user: not a link/reparse point, mode 0700
+/// on Unix, and on Windows an ACL without inheritance granting only this user.
+fn harden_dir(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let meta = std::fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        anyhow::bail!("{} must be a plain directory", dir.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            anyhow::bail!("{} must not be a reparse point", dir.display());
+        }
+        let sid = crate::terminal_host_transport::current_user_sid()
+            .context("cannot read the current user SID")?;
+        let status = crate::background_process::command("icacls")
+            .arg(dir)
+            .args(["/inheritance:r", "/grant:r"])
+            .arg(format!("*{sid}:(OI)(CI)F"))
+            .stdin(std::process::Stdio::null())
+            .output()
+            .context("icacls could not run")?;
+        if !status.status.success() {
+            anyhow::bail!(
+                "icacls could not restrict {}: {}",
+                dir.display(),
+                String::from_utf8_lossy(&status.stdout).trim()
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1236,12 +1458,38 @@ pub fn protocol_of(exe: &Path) -> Option<u32> {
 /// can keep driving running terminals only when it speaks the host's protocol;
 /// otherwise the update waits until they end.
 pub fn update_gate(state_dir: &Path, staged: &Path) -> Result<(), String> {
+    desktop_gate(state_dir)?;
     gate_decision(&status(state_dir), protocol_of(staged))
+}
+
+/// Terminals that live inside a running desktop (the pre-host kind) die with it,
+/// so an update waits for them; an unreadable count counts as "some".
+fn desktop_gate(state_dir: &Path) -> Result<(), String> {
+    let running = FileLock::try_acquire_in_existing_dir(&state_dir.join("desktop.lock"))
+        .map(|lock| lock.is_none())
+        .unwrap_or(true);
+    if !running {
+        return Ok(());
+    }
+    match std::fs::read_to_string(state_dir.join("desktop.sessions"))
+        .ok()
+        .and_then(|t| t.trim().parse::<usize>().ok())
+    {
+        Some(0) => Ok(()),
+        Some(n) => Err(format!(
+            "ertelendi: TED penceresinde {n} uygulama içi terminal var ve güncellemeyle kapanır; önce kapatın"
+        )),
+        None => Err("ertelendi: açık TED penceresindeki terminal sayısı okunamadı".into()),
+    }
 }
 
 fn gate_decision(host: &HostStatus, new_protocol: Option<u32>) -> Result<(), String> {
     match host.state {
         "none" => Ok(()),
+        "compatible" if !host.live_known => Err(
+            "ertelendi: terminal hostundaki açık oturumlar okunamadı; okunana kadar güncelleme yapılmaz"
+                .to_string(),
+        ),
         "compatible" if host.live_sessions == 0 => Ok(()),
         "compatible" if new_protocol.is_some() && new_protocol == host.host_protocol => Ok(()),
         "compatible" => Err(format!(
@@ -1264,21 +1512,24 @@ pub struct HostStatus {
     /// `none`, `compatible` or `incompatible`.
     pub state: &'static str,
     pub live_sessions: usize,
+    /// False when the count could not be read: callers must assume terminals run.
+    pub live_known: bool,
     pub host_version: Option<String>,
     pub host_protocol: Option<u32>,
 }
 
 pub fn status(state_dir: &Path) -> HostStatus {
     match Client::connect(state_dir) {
-        Ok(client) => HostStatus {
-            state: "compatible",
-            live_sessions: client
-                .list()
-                .map(|l| l.iter().filter(|s| s.alive).count())
-                .unwrap_or(0),
-            host_version: Some(client.info.version.clone()),
-            host_protocol: Some(client.info.protocol),
-        },
+        Ok(client) => {
+            let live = client.list().map(|l| l.iter().filter(|s| s.alive).count());
+            HostStatus {
+                state: "compatible",
+                live_known: live.is_ok(),
+                live_sessions: live.unwrap_or(0),
+                host_version: Some(client.info.version.clone()),
+                host_protocol: Some(client.info.protocol),
+            }
+        }
         Err(ConnectError::Incompatible {
             host_protocol,
             host_version,
@@ -1286,11 +1537,13 @@ pub fn status(state_dir: &Path) -> HostStatus {
             state: "incompatible",
             // Unknown from here; callers must treat it as "may be running".
             live_sessions: 0,
+            live_known: false,
             host_version: Some(host_version),
             host_protocol: Some(host_protocol),
         },
         Err(_) => HostStatus {
             state: "none",
+            live_known: true,
             live_sessions: 0,
             host_version: None,
             host_protocol: None,
@@ -1331,6 +1584,7 @@ mod tests {
     fn host(state: &'static str, live: usize, protocol: u32) -> HostStatus {
         HostStatus {
             state,
+            live_known: true,
             live_sessions: live,
             host_version: Some("x".into()),
             host_protocol: Some(protocol),
@@ -1345,6 +1599,9 @@ mod tests {
         assert!(gate_decision(&host("compatible", 2, 1), Some(2)).is_err());
         assert!(gate_decision(&host("compatible", 2, 1), None).is_err());
         assert!(gate_decision(&host("incompatible", 0, 9), Some(1)).is_err());
+        let mut unknown = host("compatible", 0, 1);
+        unknown.live_known = false;
+        assert!(gate_decision(&unknown, Some(1)).is_err());
     }
 
     #[test]

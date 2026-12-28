@@ -1,8 +1,6 @@
 //! Real PTY children under a real host: reconnecting keeps pid and output,
 //! explicit close ends the child, mismatched protocol/token are refused.
 use std::{
-    io::{BufRead, BufReader, Write},
-    net::TcpStream,
     path::Path,
     thread,
     time::{Duration, Instant},
@@ -30,6 +28,7 @@ fn child(id: &str, cwd: &Path) -> SpawnSpec {
     };
     SpawnSpec {
         id: id.into(),
+        launch: format!("launch-{id}"),
         program: program.into(),
         args,
         cwd: cwd.display().to_string(),
@@ -46,12 +45,14 @@ fn read_until(client: &Client, id: &str, from: &mut u64, all: &mut Vec<u8>, need
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut answered = 0;
     while Instant::now() < deadline {
-        let out = client.read(id, *from).unwrap();
+        let out = client.read(id, &format!("launch-{id}"), *from).unwrap();
         *from = out.next;
         all.extend(out.bytes);
         let text = String::from_utf8_lossy(all).into_owned();
         while answered < text.matches("\x1b[6n").count() {
-            client.write(id, b"\x1b[1;1R").unwrap();
+            client
+                .write(id, &format!("launch-{id}"), b"\x1b[1;1R")
+                .unwrap();
             answered += 1;
         }
         if text.contains(needle) {
@@ -95,7 +96,7 @@ fn sessions_survive_a_reconnect_and_explicit_close_ends_them() {
     let (mut from_b, mut out_b) = (0u64, Vec::new());
     read_until(&first, "sess-a", &mut from_a, &mut out_a, "READY");
     read_until(&first, "sess-b", &mut from_b, &mut out_b, "READY");
-    first.write("sess-a", b"one\r").unwrap();
+    first.write("sess-a", "launch-sess-a", b"one\r").unwrap();
     read_until(&first, "sess-a", &mut from_a, &mut out_a, "GOT:one");
 
     // The window goes away: only the connection is dropped.
@@ -106,13 +107,17 @@ fn sessions_survive_a_reconnect_and_explicit_close_ends_them() {
     let again_a = sessions.iter().find(|s| s.id == "sess-a").unwrap();
     assert_eq!(again_a.pid, a.pid, "same child process after reconnect");
     assert!(again_a.alive);
+    // A conflicting request for a live id is refused, not silently reused.
+    let mut other = child("sess-a", state.path());
+    other.cwd = state.path().display().to_string();
+    assert!(second.spawn(other).is_err());
     // A second spawn for a live id never starts another process.
     let (same, existed) = second.spawn(child("sess-a", cwd.path())).unwrap();
     assert!(existed);
     assert_eq!(same.pid, a.pid);
 
     // Continuing from the old offset: no loss, no duplicate.
-    second.write("sess-a", b"two\r").unwrap();
+    second.write("sess-a", "launch-sess-a", b"two\r").unwrap();
     read_until(&second, "sess-a", &mut from_a, &mut out_a, "GOT:two");
     let text = String::from_utf8_lossy(&out_a);
     assert_eq!(text.matches("GOT:one").count(), 1);
@@ -123,9 +128,9 @@ fn sessions_survive_a_reconnect_and_explicit_close_ends_them() {
     read_until(&second, "sess-a", &mut replay_from, &mut replay, "GOT:two");
     assert!(String::from_utf8_lossy(&replay).contains("READY"));
 
-    second.resize("sess-b", 100, 30).unwrap();
+    second.resize("sess-b", "launch-sess-b", 100, 30).unwrap();
     // Explicit close ends exactly that child; the other keeps running.
-    second.close("sess-a").unwrap();
+    second.close("sess-a", "launch-sess-a").unwrap();
     let left = second.list().unwrap();
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].id, "sess-b");
@@ -149,15 +154,18 @@ fn sessions_survive_a_reconnect_and_explicit_close_ends_them() {
     ));
 }
 
+#[cfg(unix)]
 #[test]
 fn wrong_token_and_protocol_are_refused() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
     let state = tempfile::tempdir().unwrap();
     let server = host(state.path(), Duration::from_secs(600));
     let client = wait_for_host(state.path());
     let info = client.info().clone();
 
     let ask = |line: String| -> serde_json::Value {
-        let mut s = TcpStream::connect(("127.0.0.1", info.port)).unwrap();
+        let mut s = UnixStream::connect(&info.endpoint).unwrap();
         s.write_all(line.as_bytes()).unwrap();
         s.write_all(b"\n").unwrap();
         let mut reply = String::new();
@@ -174,10 +182,18 @@ fn wrong_token_and_protocol_are_refused() {
     assert_eq!(bad_protocol["code"], "protocol_mismatch");
     assert_eq!(bad_protocol["host_protocol"], ted::terminal_host::PROTOCOL);
     // Requests before authentication are dropped without an answer.
-    let mut s = TcpStream::connect(("127.0.0.1", info.port)).unwrap();
+    let mut s = UnixStream::connect(&info.endpoint).unwrap();
     s.write_all(b"{\"op\":\"list\"}\n").unwrap();
     let mut reply = String::new();
     assert_eq!(BufReader::new(s).read_line(&mut reply).unwrap(), 0);
+
+    // The endpoint is private to this user: socket 0600 in a 0700 directory.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(Path::new(&info.endpoint)), 0o600);
+        assert_eq!(mode(Path::new(&info.endpoint).parent().unwrap()), 0o700);
+    }
 
     // A host of another protocol is reported, not driven.
     let mut forged = info.clone();
@@ -231,5 +247,116 @@ fn the_ted_binary_starts_its_own_detached_host_from_a_private_copy() {
     drop(client);
     let again = Client::connect_or_start(state.path(), exe).unwrap();
     assert_eq!(again.list().unwrap()[0].pid, info.pid);
+    again.shutdown(true).unwrap();
+}
+
+#[test]
+fn a_stale_launch_id_never_acts_on_a_newer_process() {
+    let state = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let server = host(state.path(), Duration::from_secs(600));
+    let client = wait_for_host(state.path());
+    let (info, _) = client.spawn(child("sess-g", cwd.path())).unwrap();
+    assert!(client.read("sess-g", "launch-old", 0).is_err());
+    assert!(client.write("sess-g", "launch-old", b"x\r").is_err());
+    assert!(client.resize("sess-g", "launch-old", 90, 30).is_err());
+    // A close aimed at an older launch is a no-op: the running child survives.
+    client.close("sess-g", "launch-old").unwrap();
+    let list = client.list().unwrap();
+    assert!(list[0].alive && list[0].pid == info.pid);
+    // The same id with another directory is a conflict, never a second process.
+    let mut other = child("sess-g", state.path());
+    other.launch = "launch-new".into();
+    assert!(matches!(
+        client.spawn(other),
+        Err(ted::terminal_host::SpawnError::Conflict(_))
+    ));
+    // The same request again adopts the running process and its launch id.
+    let (again, existed) = client.spawn(child("sess-g", cwd.path())).unwrap();
+    assert!(existed && again.pid == info.pid && again.launch == "launch-sess-g");
+    client.shutdown(true).unwrap();
+    server.join().unwrap();
+}
+
+/// N -> N+1 and back: replacing the installed TED never touches the running
+/// host (it runs a content-named private copy), and either GUI build reattaches
+/// to the same child process.
+#[test]
+fn replacing_the_installed_binary_keeps_the_host_and_its_child() {
+    let state = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let installed = bin
+        .path()
+        .join(format!("ted{}", std::env::consts::EXE_SUFFIX));
+    let original = std::fs::read(env!("CARGO_BIN_EXE_ted")).unwrap();
+    std::fs::write(&installed, &original).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // GUI N starts the host and a child.
+    let n = Client::connect_or_start(state.path(), &installed).unwrap();
+    let host_exe = n.info().exe.clone();
+    let host_pid = n.info().pid;
+    let (info, _) = n.spawn(child("sess-u", cwd.path())).unwrap();
+    let (mut from, mut all) = (0, Vec::new());
+    read_until(&n, "sess-u", &mut from, &mut all, "READY");
+    drop(n);
+
+    // The update replaces the installed file (N+1 differs in content).
+    let mut next = original.clone();
+    next.extend_from_slice(b"\0n+1");
+    std::fs::write(&installed, &next).unwrap();
+    let n1 = Client::connect_or_start(state.path(), &installed).unwrap();
+    assert_eq!(n1.info().pid, host_pid, "the same host serves N+1");
+    assert_eq!(n1.info().exe, host_exe, "the host still runs its own copy");
+    assert_eq!(n1.list().unwrap()[0].pid, info.pid);
+    n1.write("sess-u", "launch-sess-u", b"after-update\r")
+        .unwrap();
+    read_until(&n1, "sess-u", &mut from, &mut all, "GOT:after-update");
+    drop(n1);
+
+    // Rollback to N: same host, same child, output continues without a repeat.
+    std::fs::write(&installed, &original).unwrap();
+    let back = Client::connect_or_start(state.path(), &installed).unwrap();
+    assert_eq!(back.info().pid, host_pid);
+    assert_eq!(back.list().unwrap()[0].pid, info.pid);
+    back.write("sess-u", "launch-sess-u", b"rolled-back\r")
+        .unwrap();
+    read_until(&back, "sess-u", &mut from, &mut all, "GOT:rolled-back");
+    let text = String::from_utf8_lossy(&all);
+    for needle in ["READY", "GOT:after-update", "GOT:rolled-back"] {
+        assert_eq!(text.matches(needle).count(), 1, "{needle} in {text:?}");
+    }
+    back.shutdown(true).unwrap();
+}
+
+#[test]
+fn a_tampered_host_copy_is_replaced_before_it_is_run() {
+    let state = tempfile::tempdir().unwrap();
+    let exe = Path::new(env!("CARGO_BIN_EXE_ted"));
+    let client = Client::connect_or_start(state.path(), exe).unwrap();
+    let copy = std::path::PathBuf::from(&client.info().exe);
+    client.shutdown(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Client::connect(state.path()).is_ok() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(50));
+    }
+    // The old host process may still be winding down; wait until the file is free.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::fs::write(&copy, b"not a program").is_err() {
+        assert!(Instant::now() < deadline, "host copy stayed busy");
+        thread::sleep(Duration::from_millis(100));
+    }
+    let again = Client::connect_or_start(state.path(), exe).unwrap();
+    assert_eq!(
+        std::fs::read(&copy).unwrap(),
+        std::fs::read(exe).unwrap(),
+        "the tampered copy was replaced by the verified one"
+    );
     again.shutdown(true).unwrap();
 }

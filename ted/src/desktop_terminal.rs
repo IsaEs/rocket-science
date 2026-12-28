@@ -312,6 +312,8 @@ pub fn initial_status_layout(total: u32, scale: f64) -> (u32, u32) {
 /// A tab whose process lives in the persistent terminal host, not in this app.
 struct RemoteTab {
     selection: Selection,
+    /// Launch id of the host process this tab belongs to; every request names it.
+    launch: String,
     /// Absolute offset in the host's output of the next byte to show.
     cursor: u64,
     exit_code: Option<u32>,
@@ -397,6 +399,7 @@ impl TerminalHost {
                     s.id,
                     RemoteTab {
                         selection,
+                        launch: s.launch.clone(),
                         cursor: s.seq_start,
                         exit_code: s.exit_code,
                         last_output: std::time::Instant::now(),
@@ -1163,6 +1166,7 @@ fn start_terminal(
         Some(client) => {
             let spec = ted::terminal_host::SpawnSpec {
                 id: session_id.clone(),
+                launch: new_launch_id(),
                 program: cli.program.to_string_lossy().into_owned(),
                 args: cli
                     .prefix
@@ -1187,12 +1191,21 @@ fn start_terminal(
             };
             match client.spawn(spec) {
                 Ok((info, existed)) => Some((info, existed)),
+                // The answer was lost, so a process may exist: never start a
+                // second one inside the app. Starting again adopts the running one.
+                Err(
+                    ted::terminal_host::SpawnError::Uncertain(e)
+                    | ted::terminal_host::SpawnError::Conflict(e),
+                ) => {
+                    return Err(format!(
+                        "Terminal hostundan yanıt alınamadı ({e}). Süreç açılmış olabilir; ikinci bir süreç başlatılmadı. Biraz sonra aynı oturumu tekrar başlatın, açıksa ona bağlanır."
+                    ));
+                }
+                // Proven not started (no connection, or the host refused).
                 Err(e) => {
-                    // A lost host is restarted for the next terminal; this one
-                    // still opens, inside the app.
                     inner.client = None;
                     inner.error = Some(format!(
-                        "Kalıcı terminal hostu yanıt vermedi ({e}); bu terminal uygulamayla birlikte kapanacak."
+                        "Kalıcı terminal hostu kullanılamadı ({e}); bu terminal uygulamayla birlikte kapanacak."
                     ));
                     None
                 }
@@ -1209,6 +1222,7 @@ fn start_terminal(
             session_id.clone(),
             RemoteTab {
                 selection: selection.clone(),
+                launch: info.launch.clone(),
                 // A fresh process shows everything it printed; an already
                 // running one is replayed from the oldest retained byte.
                 cursor: info_cursor(&info),
@@ -1274,6 +1288,18 @@ fn start_terminal(
     Ok(StartOutcome { started, selection })
 }
 
+/// Unique per launch of a host process (see `SpawnSpec::launch`).
+fn new_launch_id() -> String {
+    let mut bytes = [0u8; 16];
+    if getrandom::fill(&mut bytes).is_err() {
+        bytes = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos()))
+        .to_le_bytes();
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn info_cursor(info: &ted::terminal_host::SessionInfo) -> u64 {
     info.seq_start
 }
@@ -1323,7 +1349,7 @@ fn poll_remote(
     id: &str,
     tab: &mut RemoteTab,
 ) -> Result<Output, String> {
-    match client.read(id, tab.cursor) {
+    match client.read(id, &tab.launch, tab.cursor) {
         Ok(out) => {
             tab.cursor = out.next;
             if !out.bytes.is_empty() {
@@ -1343,7 +1369,10 @@ fn poll_remote(
         Err(e) => {
             // A host that is gone (or forgot this finished session) ends the tab;
             // the saved output history stays.
-            if e.contains("terminal not found") || !client.reachable() {
+            if e.contains("terminal not found")
+                || e.contains("terminal was restarted")
+                || client.host_gone()
+            {
                 tab.exit_code = tab.exit_code.or(Some(1));
                 return Ok(Output {
                     bytes: Vec::new(),
@@ -1395,8 +1424,9 @@ pub fn terminal_write(
     }
     match (inner.remote.get(&session_id), inner.client.clone()) {
         (Some(tab), Some(client)) if tab.exit_code.is_none() => {
+            let launch = tab.launch.clone();
             drop(inner);
-            client.write(&session_id, data.as_bytes())
+            client.write(&session_id, &launch, data.as_bytes())
         }
         (Some(_), _) => Err("Terminal girdi kuyruğu dolu veya kapalı.".into()),
         _ => Err("Terminal bulunamadı".into()),
@@ -1417,9 +1447,10 @@ pub fn terminal_resize(
         return t.master.resize(size(cols, rows)).map_err(error);
     }
     match (inner.remote.get(&session_id), inner.client.clone()) {
-        (Some(_), Some(client)) => {
+        (Some(tab), Some(client)) => {
+            let launch = tab.launch.clone();
             drop(inner);
-            client.resize(&session_id, cols, rows)
+            client.resize(&session_id, &launch, cols, rows)
         }
         _ => Err("Terminal bulunamadı".into()),
     }
@@ -1438,14 +1469,15 @@ pub fn terminal_close(
         let inner = lock(&host)?;
         inner
             .remote
-            .contains_key(&session_id)
-            .then(|| inner.client.clone())
-            .flatten()
+            .get(&session_id)
+            .zip(inner.client.clone())
+            .map(|(tab, client)| (client, tab.launch.clone()))
     };
-    if let Some(client) = remote_client
-        && let Err(e) = client.close(&session_id)
-        // A host that already exited has nothing left to end.
-        && client.reachable()
+    if let Some((client, launch)) = remote_client
+        && let Err(e) = client.close(&session_id, &launch)
+        // Only a host that is positively gone has nothing left to end; one that
+        // merely does not answer may still hold the process.
+        && !client.host_gone()
     {
         return Err(e);
     }
@@ -1760,6 +1792,7 @@ mod tests {
         let (info, _) = client
             .spawn(ted::terminal_host::SpawnSpec {
                 id: "abc-1".into(),
+                launch: "launch-1".into(),
                 program: program.into(),
                 args,
                 cwd: cwd.path().display().to_string(),
