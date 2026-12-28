@@ -173,6 +173,18 @@ impl<'a> JiraClient<'a> {
         match self.exact_create_fields(project, issue_type).await {
             Ok((meta, subtask)) => {
                 let mut result = field_check(&meta, fields, true);
+                let missing = meta
+                    .iter()
+                    .filter(|(id, _, required)| *required && !development_present(&fields[id]))
+                    .map(|(id, name, _)| json!({"id":id,"name":name}))
+                    .collect::<Vec<_>>();
+                result["missing_required"] = json!(missing);
+                result["ok"] = json!(
+                    missing.is_empty()
+                        && result["unknown_fields"]
+                            .as_array()
+                            .is_some_and(Vec::is_empty)
+                );
                 result["metadata_complete"] = json!(true);
                 result["subtask"] = json!(subtask);
                 result["field_names"] = json!(meta
@@ -584,16 +596,82 @@ impl<'a> JiraClient<'a> {
                 && development_present(&body["fields"][&guard.content_type_field]),
             "Development creation body changed or required value missing"
         );
-        let issue_fields = format!(
-            "issuetype,{},{}",
-            guard.service_field, guard.content_type_field
+        let actual = exact
+            .exact_development_inventory(
+                issue.project,
+                parent,
+                &guard.service_field,
+                &guard.content_type_field,
+            )
+            .await?;
+        ensure!(
+            actual == guard.inventory,
+            "Development child inventory changed after approval"
         );
-        let parent_data = exact
+        let selected_service = &body["fields"][&guard.service_field];
+        for child in actual["children"]
+            .as_array()
+            .context("Missing exact children")?
+        {
+            if child["type"]
+                .as_str()
+                .is_some_and(|t| t.eq_ignore_ascii_case(issue.issue_type))
+            {
+                ensure!(development_present(&child["service"]) && !development_matches(selected_service, &child["service"]), "An existing development child has the selected or unknown service; no duplicate creation");
+            }
+        }
+        let check = exact
+            .development_check(issue.project, issue.issue_type, &body["fields"])
+            .await;
+        ensure!(
+            check == guard.check
+                && check["checked"] == true
+                && check["ok"] == true
+                && check["metadata_complete"] == true
+                && check["subtask"] == true
+                && check["field_names"][&guard.content_type_field]
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("Content Type")),
+            "Development create metadata changed or is incomplete"
+        );
+        // Recheck immediately after metadata. Another machine may have
+        // created a child while this process was validating the screen.
+        ensure!(
+            exact.worklog_context().await? == guard.context,
+            "Jira actor/site/profile changed before dispatch"
+        );
+        ensure!(
+            exact
+                .exact_development_inventory(
+                    issue.project,
+                    parent,
+                    &guard.service_field,
+                    &guard.content_type_field
+                )
+                .await?
+                == actual,
+            "Development child inventory changed immediately before dispatch"
+        );
+        // Same client, no redirects and no cache. The remote API has no
+        // transaction spanning child inventory reads and creation.
+        let req = live.post(&endpoint).bearer_auth(&*self.token).json(&body);
+        live.send_json(req, "Jira").await
+    }
+
+    async fn exact_development_inventory(
+        &self,
+        project: &str,
+        parent: &str,
+        service_field: &str,
+        content_type_field: &str,
+    ) -> Result<Value> {
+        let issue_fields = format!("issuetype,{},{}", service_field, content_type_field);
+        let parent_data = self
             .view_issue_with_extra_fields(parent, Some("issuetype"))
             .await?;
         ensure!(
             parent_data["key"] == parent
-                && parent_data["id"].is_string()
+                && development_id(&parent_data["id"])
                 && parent_data["fields"]["issuetype"]["subtask"] == false
                 && parent_data["fields"]["issuetype"]["name"].is_string(),
             "Parent task evidence changed"
@@ -611,7 +689,7 @@ impl<'a> JiraClient<'a> {
                 .as_str()
                 .filter(|s| {
                     s.len() <= 80
-                        && s.starts_with(&format!("{}-", issue.project))
+                        && s.starts_with(&format!("{}-", project))
                         && s.split_once('-').is_some_and(|(_, num)| {
                             !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit())
                         })
@@ -624,44 +702,25 @@ impl<'a> JiraClient<'a> {
         }
         let mut children = vec![];
         for key in keys {
-            let row = exact
+            let row = self
                 .view_issue_with_extra_fields(key, Some(&issue_fields))
                 .await?;
             let fields = &row["fields"];
             ensure!(
                 row["key"] == key
-                    && row["id"].is_string()
+                    && development_id(&row["id"])
                     && fields["parent"]["key"] == parent
                     && fields["issuetype"]["subtask"] == true
                     && fields["issuetype"]["name"].is_string(),
                 "Development child identity changed"
             );
-            children.push(json!({"key":key,"id":row["id"],"type":fields["issuetype"]["name"],
-                "service":fields[&guard.service_field],"content_type":fields[&guard.content_type_field]}));
+            children.push(
+                json!({"key":key,"id":row["id"],"type":fields["issuetype"]["name"],
+                "service":fields[service_field],"content_type":fields[content_type_field]}),
+            );
         }
         let actual = json!({"parent_id":parent_data["id"],"parent_type":parent_data["fields"]["issuetype"]["name"],"children":children});
-        ensure!(
-            actual == guard.inventory,
-            "Development child inventory changed after approval"
-        );
-        let check = exact
-            .development_check(issue.project, issue.issue_type, &body["fields"])
-            .await;
-        ensure!(
-            check == guard.check
-                && check["checked"] == true
-                && check["ok"] == true
-                && check["metadata_complete"] == true
-                && check["subtask"] == true
-                && check["field_names"][&guard.content_type_field]
-                    .as_str()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("Content Type")),
-            "Development create metadata changed or is incomplete"
-        );
-        // Same client, no redirects and no cache. The remote API has no
-        // transaction spanning child inventory reads and creation.
-        let req = live.post(&endpoint).bearer_auth(&*self.token).json(&body);
-        live.send_json(req, "Jira").await
+        Ok(actual)
     }
 
     fn create_body(&self, issue: &CreateIssueRequest<'_>) -> Result<(String, Value)> {
@@ -1444,8 +1503,24 @@ impl<'a> ServiceTool for JiraClient<'a> {
     }
 }
 
-/// Jira dev-status yanıtındaki depo/commit ağacını düz listeye çevirir.
-/// `meta`: (field id, name, required without default).
+fn development_id(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|s| !s.is_empty() && s.len() <= 80 && s.bytes().all(|b| b.is_ascii_digit()))
+}
+fn development_matches(write: &Value, read: &Value) -> bool {
+    match (write, read) {
+        (Value::Object(w), Value::Object(r)) => {
+            !w.is_empty()
+                && w.iter()
+                    .all(|(k, v)| r.get(k).is_some_and(|rv| development_matches(v, rv)))
+        }
+        (Value::Array(w), Value::Array(r)) => {
+            w.len() == r.len() && w.iter().zip(r).all(|(w, r)| development_matches(w, r))
+        }
+        _ => write == read,
+    }
+}
 fn development_present(value: &Value) -> bool {
     match value {
         Value::Null => false,
@@ -1456,6 +1531,7 @@ fn development_present(value: &Value) -> bool {
     }
 }
 
+/// `meta`: (field id, name, required without default).
 fn field_check(meta: &[(String, String, bool)], fields: &Value, create: bool) -> Value {
     let given = fields.as_object();
     let has = |id: &str| given.is_some_and(|g| g.contains_key(id));
@@ -1487,6 +1563,7 @@ fn field_check(meta: &[(String, String, bool)], fields: &Value, create: bool) ->
     })
 }
 
+/// Jira dev-status yanıtındaki depo/commit ağacını düz listeye çevirir.
 pub fn flatten_dev_commits(data: &Value, from: Option<&str>, to: Option<&str>) -> Vec<Value> {
     let mut commits = Vec::new();
     for detail in data["detail"].as_array().into_iter().flatten() {

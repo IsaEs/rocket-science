@@ -1070,7 +1070,7 @@ mod tests {
     }
     #[test]
     fn tools_are_typed_and_not_overridable() {
-        assert_eq!(tools().len(), 99);
+        assert_eq!(tools().len(), 101);
         assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());
         assert!(
             decode_workspace(

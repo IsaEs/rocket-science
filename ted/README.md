@@ -213,7 +213,7 @@ kaydını kullanır. Önceki onaylı özet yeni onaya kadar saklanır. İş plan
 mevcut oturumlar ve eski timeline girdileri korunur; yalnız yeni yerel analiz
 olayları eklenir. Jira veri/akışları değiştirilmez. TED otomatik
 doğrudan model API çağırmaz; yalnız onaylı ilk analiz CLI açılışında sabit yönerge ile başlar. Jira geçişi veya alt görev oluşturmaz.
-Development prompt'u sabit başlangıç kuralları içerir: microservis başına bir development alt görevi (eksikler yalnız onayınla `ted work subtasks --approve` ile açılır), servisin canlı sürümü `radar live list`'ten okunur (kayıt yoksa sorar), her alt görev kendi worktree'sinde (`pist worktree`) çalışır; yeni branch seçilen ortamın canlı ref’inden çözülen sabit commit SHA’sıyla açılır ve HEAD doğrulanır. Mevcut worktree ve yerel değişiklikler korunur.
+Development prompt'u sabit başlangıç kuralları içerir: microservis başına bir development alt görevi, kesin Content Type ve servis kanıtı, `ted work development-preflight` ile tam canlı SHA ve epic hedefi doğrulanır. Genel subtask/PIST fallback yolu bu akışta kullanılmaz; her alt görev kendi doğrulanmış worktree'sinde çalışır; yeni branch seçilen ortamın canlı ref’inden çözülen sabit commit SHA’sıyla açılır ve HEAD doğrulanır. Mevcut worktree ve yerel değişiklikler korunur.
 MCP işlemleri: `ted_workspace_analysis_get(key)`, `ted_workspace_analysis_start(key,cwd?,provider?)`,
 `ted_workspace_analysis_save(key,expected_revision,draft)`,
 `ted_workspace_analysis_approve(key,expected_revision,confirmed,accept_questions?,question_reason?,provider?)`,
@@ -493,15 +493,23 @@ ted work development-apply DEMO-12 --environment test --service shop --selected-
 
 Shared MCP tools: `ted_workspace_development_preflight` and
 `ted_workspace_development_apply`; authenticated HTTP `POST /api/workspace` actions
-`development_preflight` and `development_apply`. The apply action is one exact approved
+`development_preflight` and `development_apply`. **Draft integration blocker:** the current
+`confirmed` flag/revision is reproducible by an agent; it is not independent human
+authorization. Keep the write path out of release until the shared human approval proof
+is enforced at dispatch. The apply action is intended for one exact approved
 service; request another preview/approval after a creation changes child evidence. Preserve
 the full service selection across approval. It can reuse a positively matched existing task
 or create exactly one missing task with the exact body. Radar rechecks actor/site/profile,
-parent/children, body and complete metadata before its one non-retried POST. An uncertain
+parent/children, body and complete metadata before its one non-retried POST, repeats child
+inventory after metadata, and refuses an already-present or unknown-service development child.
+The local Work lock excludes analysis/package modifications throughout dispatch. An uncertain
 attempt leaves a durable fence; absent remote evidence is NOT permission to reissue.
 Scope/approval changes or unavailable upstream evidence block the operation. An external
-actor racing the remote read and write cannot be atomically prevented by Jira; reconcile
-such ambiguity manually. The local package is linked only after verified child evidence.
+actor racing the remote read and write cannot be atomically prevented by these Jira APIs;
+no server-side idempotency or compare-and-create guarantee is established. Local fences do
+not protect other devices or a manually deleted fence. Do not enable unattended cross-device
+creation until an independently verified upstream uniqueness contract or shared transaction
+fence exists; reconcile such ambiguity manually. The local package is linked only after verified child evidence.
 The generic `work subtasks --approve` path must not be used for configured development tasks.
 
 This phase returns exact baseline SHA, ref and deployment epic branch/HEAD for a separate

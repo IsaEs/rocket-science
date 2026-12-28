@@ -318,11 +318,19 @@ fn local_packages(work: &Work, repo: &str, child: Option<&str>) -> Result<Value>
     }
 }
 
+fn jira_id(v: &Value) -> bool {
+    v.as_str().is_some_and(|s| {
+        !s.is_empty()
+            && s.len() <= 80
+            && !s.starts_with('0')
+            && s.bytes().all(|b| b.is_ascii_digit())
+    })
+}
 fn child_keys(parent: &Value, key: &str, cfg: &DevelopmentConfig) -> Result<Vec<String>> {
     check_fresh(parent)?;
     ensure!(
         parent["key"] == key
-            && parent["id"].as_str().is_some_and(|s| clean_text(s, 80))
+            && jira_id(&parent["id"])
             && parent["fields"]["issuetype"]["subtask"] == false
             && parent["fields"]["issuetype"]["name"]
                 .as_str()
@@ -358,9 +366,8 @@ fn child_identity(
     check_fresh(child)?;
     ensure!(
         child["key"] == key
-            && child["id"]
-                .as_str()
-                .is_some_and(|s| clean_text(s, 80) && s.bytes().all(|b| b.is_ascii_digit()))
+            && jira_id(&child["id"])
+            && key.split_once('-').map(|(p, _)| p) == parent.split_once('-').map(|(p, _)| p)
             && child["fields"]["parent"]["key"] == parent
             && child["fields"]["issuetype"]["subtask"] == true,
         "Jira child relation is not exact"
@@ -1121,7 +1128,11 @@ pub async fn apply(
     let bridge = RadarBridge::new(&config.radar, cwd);
     pin_current(&path, &dir)?;
     check_lock(&dir, ".development.lock", claim_id)?;
-    // Do not retain any old Work object through the network call.
+    // Keep approval/package mutation fenced through the bounded dispatch.
+    // Store::lock refuses rather than block a runtime worker during dispatch.
+    let (_work_lock, work_lock_id) = lock_file(&dir, ".work.lock")?;
+    pin_current(&path, &dir)?;
+    check_lock(&dir, ".work.lock", work_lock_id)?;
     let task = if let Some(child) = row["task"].as_str() {
         child.to_owned()
     } else {
@@ -1136,6 +1147,7 @@ pub async fn apply(
             "content_type_field":cfg.content_type_field,"check":row["create_check"],"body":body});
         attempt_file(&dir, repo, service, &plan, revision)?;
         check_lock(&dir, ".development.lock", claim_id)?;
+        check_lock(&dir, ".work.lock", work_lock_id)?;
         pin_current(&path, &dir)?;
         let result=bridge.write(WriteRequest::JiraDevelopmentCreate{
             parent:key,summary:body["fields"]["summary"].as_str().unwrap(),
@@ -1171,8 +1183,8 @@ pub async fn apply(
     };
     // Bind a verified child to the existing exact local package (or one new
     // package). A concurrent local edit must not be overwritten.
-    let (_work_lock, work_lock_id) = lock_file(&dir, ".work.lock")?;
     pin_current(&path, &dir)?;
+    check_lock(&dir, ".work.lock", work_lock_id)?;
     check_lock(&dir, ".development.lock", claim_id)?;
     let prior = regular_bytes(&dir, "work.json", WORK_LIMIT)?;
     let mut work: Work = serde_json::from_slice(&prior)?;
@@ -1240,7 +1252,7 @@ mod tests {
         cfg.validate().unwrap();
         let child = json!({"type":"Development Task","service":{"id":"10","value":"Alpha"},"content_type":{"id":"20","value":"Code"},"key":"SYN-2"});
         assert_eq!(
-            identify_services(&cfg, &[child.clone()]).unwrap()["alpha"],
+            identify_services(&cfg, std::slice::from_ref(&child)).unwrap()["alpha"],
             "SYN-2"
         );
         assert!(identify_services(&cfg, &[child.clone(), child.clone()]).is_err());

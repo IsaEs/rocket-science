@@ -819,9 +819,9 @@ mod tests {
         assert!(!development.contains("git branch feature/<ALT-GÖREV-KEY> <canlı-ref>"));
         assert!(development.contains("mevcut HEAD ve yerel değişiklikleri koruyarak"));
         assert!(development.contains("yeni HEAD bildirilen SHA ile aynı değilse"));
-        assert!(
-            development.contains("aynı paketleri ve güncel Jira alt görevlerini tekrar doğrula")
-        );
+        assert!(development.contains("ted work development-preflight"));
+        assert!(development.contains("Content Type"));
+        assert!(development.contains("yeniden önizleme/onay al"));
         assert!(
             info["development_prompt"]
                 .as_str()

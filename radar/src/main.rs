@@ -1699,6 +1699,15 @@ fn run_update(
 }
 
 fn should_forward_to_daemon(cli: &Cli) -> bool {
+    // Never deliver a newly reviewed exact creation contract through an
+    // older/background daemon or an independent profile's pooled client.
+    if matches!(
+        &cli.command,
+        Commands::Jira { action: JiraAction::Create { development_guard, development_preview, .. } }
+            if development_guard.is_some() || *development_preview
+    ) {
+        return false;
+    }
     !matches!(
         &cli.command,
         Commands::Daemon { .. }
