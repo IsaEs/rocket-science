@@ -98,7 +98,7 @@ fn fixture() -> Fx {
             .success()
     );
     let cfg = format!(
-        "version=1\n[radar]\nexecutable={}\n[workflows]\ndirectory='workflows'\n[agent]\nsession_root={}\n[[epic_integration.allow]]\nenvironment='test'\nproject='DEMO'\nrepo='svc'\nepic_ref='refs/heads/epic/example'\norigin_url={}\n",
+        "version=1\n[radar]\nexecutable={}\n[workflows]\ndirectory='workflows'\n[agent]\nsession_root={}\n[[epic_integration.allow]]\nenvironment='test'\nproject='DEMO'\nrepo='svc'\nepic_ref='refs/heads/epic/example'\norigin_url={}\nbitbucket_url='https://git.example.invalid'\n",
         toml::Value::String(fake.to_string_lossy().into_owned()),
         toml::Value::String(root.to_string_lossy().into_owned()),
         toml::Value::String(remote.to_string_lossy().into_owned())
@@ -643,4 +643,337 @@ fn a_changed_pr_between_reads_voids_the_conflict_statement() {
             .contains(&json!("refs_or_pr_changed_during_check"))
     );
     assert_never_permitted(&r);
+}
+
+fn set_jira(fx: &Fx, issue: Value, panel: Value) {
+    std::fs::write(fx.root.join("issue.json"), issue.to_string()).unwrap();
+    std::fs::write(
+        fx.root.join("prs.json"),
+        json!({"issue":"PROJ-12","pull_requests":panel}).to_string(),
+    )
+    .unwrap();
+}
+fn good_issue() -> Value {
+    json!({"key":"PROJ-12","fields":{"issuetype":{"subtask":true},
+        "parent":{"key":"PROJ-10"},"status":{"statusCategory":{"key":"indeterminate"}}}})
+}
+fn good_panel() -> Value {
+    json!([{"id":7,"project":"DEMO","repo":"svc","status":"OPEN",
+        "from":"feature/clean","to":"epic/example",
+        "url":"https://git.example.invalid/projects/DEMO/repos/svc/pull-requests/7/overview"}])
+}
+fn jira_args(fx: &Fx) -> Value {
+    let mut a = args(fx, "feature/clean", &fx.clean);
+    a["jira_subtask"] = json!("PROJ-12");
+    a["jira_story"] = json!("PROJ-10");
+    a
+}
+
+#[test]
+fn task_link_comes_only_from_jira_and_never_enables_a_proposal() {
+    let fx = fixture();
+    let before = snapshot(&fx.work);
+
+    // No Jira input or unreadable Jira: unknown, never verified.
+    let (_, none) = cli(&fx, &args(&fx, "feature/clean", &fx.clean));
+    assert_eq!(none["task_link"]["state"], "unknown");
+    assert_eq!(none["task_link_verified"], false);
+    let (_, down) = cli(&fx, &jira_args(&fx));
+    assert_eq!(down["task_link"]["state"], "unknown");
+    assert!(
+        !down["task_link"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("fixture")
+    );
+
+    // Exact link read from Jira: verified, yet no proposal, no eligibility, no merge.
+    set_jira(&fx, good_issue(), good_panel());
+    let (_, ok) = cli(&fx, &jira_args(&fx));
+    assert_eq!(ok["task_link"]["state"], "verified", "{}", ok["task_link"]);
+    assert_eq!(ok["task_link_verified"], true);
+    assert_eq!(ok["observation_complete"], true);
+    assert_eq!(ok["evidence_complete"], true);
+    assert_eq!(ok["integration_proposal"]["state"], "blocked");
+    assert_eq!(ok["proposed_steps"], json!([]));
+    assert_eq!(ok["integration_eligible"], false);
+    assert_eq!(ok["merge_permitted"], false);
+    assert_eq!(ok["writes"], "none");
+
+    // Wrong sub-task facts: mismatch, naming fields only.
+    for (path, value, field) in [
+        ("/fields/issuetype/subtask", json!(false), "not_a_subtask"),
+        ("/fields/parent/key", json!("PROJ-99"), "parent_key"),
+        (
+            "/fields/status/statusCategory/key",
+            json!("done"),
+            "status_done",
+        ),
+    ] {
+        let mut bad = good_issue();
+        *bad.pointer_mut(path).unwrap() = value;
+        set_jira(&fx, bad, good_panel());
+        let (_, r) = cli(&fx, &jira_args(&fx));
+        assert_eq!(r["task_link"]["state"], "mismatch", "{field}");
+        assert!(r["task_link"]["detail"].as_str().unwrap().contains(field));
+        assert_eq!(r["task_link_verified"], false);
+        assert_eq!(r["evidence_complete"], false);
+    }
+    // Wrong panel entry: another target, repo, source or a merged PR.
+    for (key, value, field) in [
+        ("to", json!("epic/other"), "target_branch"),
+        ("from", json!("feature/x"), "source_branch"),
+        ("status", json!("MERGED"), "pr_status"),
+    ] {
+        let mut panel = good_panel();
+        panel[0][key] = value;
+        set_jira(&fx, good_issue(), panel);
+        let (_, r) = cli(&fx, &jira_args(&fx));
+        assert_eq!(r["task_link"]["state"], "mismatch", "{field}");
+        assert!(r["task_link"]["detail"].as_str().unwrap().contains(field));
+    }
+    // Radar's stale cache (or a failed refresh) in either Jira answer is never current.
+    let mut stale_issue = good_issue();
+    stale_issue["_radar_cache"] = json!({"status": "stale"});
+    set_jira(&fx, stale_issue, good_panel());
+    let (_, s1) = cli(&fx, &jira_args(&fx));
+    assert_eq!(s1["task_link"]["state"], "unknown");
+    assert!(
+        s1["task_link"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("stale")
+    );
+    assert_eq!(s1["task_link_verified"], false);
+    std::fs::write(fx.root.join("issue.json"), good_issue().to_string()).unwrap();
+    std::fs::write(
+        fx.root.join("prs.json"),
+        json!({"issue":"PROJ-12","pull_requests":good_panel(),"_radar_cache":{"status":"stale"}})
+            .to_string(),
+    )
+    .unwrap();
+    let (_, s2) = cli(&fx, &jira_args(&fx));
+    assert_eq!(s2["task_link"]["state"], "unknown");
+    assert!(
+        s2["task_link"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("stale")
+    );
+    assert_eq!(s2["evidence_complete"], false);
+    let mut failed_refresh = good_issue();
+    failed_refresh["_error"] = json!("refresh failed");
+    set_jira(&fx, failed_refresh, good_panel());
+    assert_eq!(cli(&fx, &jira_args(&fx)).1["task_link"]["state"], "unknown");
+
+    // Status category must be a known open one: missing or unknown is not verification.
+    for cat in [json!("new"), json!("indeterminate")] {
+        let mut ok = good_issue();
+        ok["fields"]["status"]["statusCategory"]["key"] = cat;
+        set_jira(&fx, ok, good_panel());
+        assert_eq!(
+            cli(&fx, &jira_args(&fx)).1["task_link"]["state"],
+            "verified"
+        );
+    }
+    for bad in [None, Some(json!("weird")), Some(json!(null))] {
+        let mut issue = good_issue();
+        match bad {
+            Some(v) => issue["fields"]["status"]["statusCategory"]["key"] = v,
+            None => {
+                issue["fields"].as_object_mut().unwrap().remove("status");
+            }
+        }
+        set_jira(&fx, issue, good_panel());
+        let (_, r) = cli(&fx, &jira_args(&fx));
+        assert_eq!(r["task_link"]["state"], "unknown");
+        assert_eq!(r["task_link_verified"], false);
+    }
+    // Bitbucket ids are repository-local: the same id in another repo or on another
+    // host decides nothing, and contradictory duplicates are unknown.
+    let other_repo = json!({"id":7,"project":"DEMO","repo":"other","status":"MERGED",
+        "from":"x","to":"y","url":"https://git.example.invalid/projects/DEMO/repos/other/pull-requests/7"});
+    set_jira(
+        &fx,
+        good_issue(),
+        json!([other_repo, good_panel()[0].clone()]),
+    );
+    assert_eq!(
+        cli(&fx, &jira_args(&fx)).1["task_link"]["state"],
+        "verified"
+    );
+    set_jira(&fx, good_issue(), json!([other_repo.clone()]));
+    assert_eq!(cli(&fx, &jira_args(&fx)).1["task_link"]["state"], "unknown");
+    let mut contradicting = good_panel()[0].clone();
+    contradicting["to"] = json!("epic/other");
+    set_jira(
+        &fx,
+        good_issue(),
+        json!([good_panel()[0].clone(), contradicting]),
+    );
+    let (_, dup) = cli(&fx, &jira_args(&fx));
+    assert_eq!(dup["task_link"]["state"], "unknown");
+    assert!(
+        dup["task_link"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("contradicting")
+    );
+    set_jira(
+        &fx,
+        good_issue(),
+        json!([good_panel()[0].clone(), good_panel()[0].clone()]),
+    );
+    assert_eq!(
+        cli(&fx, &jira_args(&fx)).1["task_link"]["state"],
+        "verified"
+    );
+    for url in [
+        "https://evil.example.invalid/projects/DEMO/repos/svc/pull-requests/7",
+        "https://git.example.invalid.evil/projects/DEMO/repos/svc/pull-requests/7",
+        "https://git.example.invalid/projects/DEMO/repos/svc/pull-requests/77",
+        "https://git.example.invalid/projects/OTHER/repos/svc/pull-requests/7",
+        "https://git.example.invalid/projects/DEMO/repos/svc/pull-requests/7/../77/overview",
+        "https://git.example.invalid/projects/DEMO/repos/svc/pull-requests/7/%2e%2e/77/overview",
+        "https://git.example.invalid/projects/DEMO/repos/svc/pull-requests/7/overview?x=1",
+        "https://git.example.invalid/projects/DEMO/repos/svc/pull-requests/7#frag",
+        "https://git.example.invalid/projects/DEMO/repos/svc/pull-requests/7/anything",
+        "https://git.example.invalid/projects/DEMO/repos/svc/pull-requests/7/",
+    ] {
+        let mut e = good_panel()[0].clone();
+        e["url"] = json!(url);
+        set_jira(&fx, good_issue(), json!([e]));
+        let (_, r) = cli(&fx, &jira_args(&fx));
+        assert_eq!(r["task_link"]["state"], "mismatch", "{url}");
+        assert!(
+            r["task_link"]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("pr_address")
+        );
+    }
+    // Without a configured trusted Bitbucket address the link cannot be verified.
+    set_jira(&fx, good_issue(), good_panel());
+    let text = std::fs::read_to_string(fx.root.join("ted.toml")).unwrap();
+    std::fs::write(
+        fx.root.join("nobb.toml"),
+        text.replace("bitbucket_url='https://git.example.invalid'\n", ""),
+    )
+    .unwrap();
+    let mut c = ted();
+    c.current_dir(&fx.root)
+        .args(["epic-integration", "check", "--config"])
+        .arg(fx.root.join("nobb.toml"))
+        .arg("--cwd")
+        .arg(&fx.root);
+    for (k, v) in jira_args(&fx).as_object().unwrap() {
+        c.arg(format!("--{}", k.replace('_', "-"))).arg(
+            v.as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| v.to_string()),
+        );
+    }
+    let nobb: Value = serde_json::from_slice(&c.output().unwrap().stdout).unwrap();
+    assert_eq!(nobb["task_link"]["state"], "unknown");
+    assert_eq!(nobb["task_link_verified"], false);
+
+    // The PR is not in the panel (or only another one is): unknown, the panel may lag.
+    set_jira(
+        &fx,
+        good_issue(),
+        json!([{"id":8,"project":"DEMO","repo":"svc","status":"OPEN","from":"feature/clean","to":"epic/example"}]),
+    );
+    let (_, missing) = cli(&fx, &jira_args(&fx));
+    assert_eq!(missing["task_link"]["state"], "unknown");
+
+    // A key in the PR title or branch is a hint only, and PROJ-123 is not PROJ-12.
+    let repo = json!({"slug":"svc","project":{"key":"DEMO"}});
+    let pr_with_title = |title: &str| {
+        std::fs::write(
+            fx.root.join("pr.json"),
+            json!({"pull_request":{"id":7,"state":"OPEN","title":title,
+                "fromRef":{"id":"refs/heads/feature/clean","latestCommit":fx.clean,"repository":repo},
+                "toRef":{"id":"refs/heads/epic/example","latestCommit":fx.epic,"repository":repo}},
+                "changes":[]})
+            .to_string(),
+        )
+        .unwrap();
+    };
+    pr_with_title("PROJ-12: change");
+    let (_, hinted) = cli(&fx, &jira_args(&fx));
+    assert_eq!(hinted["task_link_hint"], "key_in_title_or_branch");
+    assert_eq!(hinted["task_link"]["state"], "unknown");
+    assert_eq!(hinted["task_link_verified"], false);
+    pr_with_title("PROJ-123: change");
+    let (_, other) = cli(&fx, &jira_args(&fx));
+    assert_eq!(other["task_link_hint"], "none");
+
+    // Nothing local changed.
+    set_pr(&fx, "feature/clean", &fx.clean, &fx.epic);
+    set_jira(&fx, good_issue(), good_panel());
+    assert_eq!(snapshot(&fx.work), before);
+}
+
+fn mcp_call(fx: &Fx, a: Value) -> Value {
+    let mut child = ted()
+        .args(["mcp", "--config"])
+        .arg(fx.root.join("ted.toml"))
+        .arg("--cwd")
+        .arg(&fx.root)
+        .current_dir(&fx.root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut p = child.stdin.take().unwrap();
+        for m in [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ted_epic_integration_check","arguments":a}}),
+        ] {
+            writeln!(p, "{m}").unwrap();
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    serde_json::from_str::<Value>(text.lines().last().unwrap()).unwrap()["result"].clone()
+}
+
+#[test]
+fn task_link_over_mcp_matches_cli_and_second_pass_changes_void_it() {
+    let fx = fixture();
+    set_jira(&fx, good_issue(), good_panel());
+    let a = jira_args(&fx);
+    let (_, from_cli) = cli(&fx, &a);
+    let _ = std::fs::remove_file(fx.root.join("jseen"));
+    let from_mcp = tool_ok(mcp_call(&fx, a.clone()));
+    assert_eq!(from_mcp["task_link"]["state"], "verified");
+    assert_eq!(from_mcp["task_link_verified"], true);
+    assert_eq!(strip(from_cli), strip(from_mcp));
+
+    // The sub-task changes between the passes: first read verified, re-read disagrees.
+    for second in ["moved", "gone"] {
+        let _ = std::fs::remove_file(fx.root.join("jseen"));
+        if second == "moved" {
+            let mut moved = good_issue();
+            moved["fields"]["parent"]["key"] = json!("PROJ-99");
+            std::fs::write(fx.root.join("issue2.json"), moved.to_string()).unwrap();
+        } else {
+            let _ = std::fs::remove_file(fx.root.join("issue2.json"));
+            std::fs::write(fx.root.join("issue.gone"), "1").unwrap();
+        }
+        for r in [cli(&fx, &a).1, {
+            let _ = std::fs::remove_file(fx.root.join("jseen"));
+            tool_ok(mcp_call(&fx, a.clone()))
+        }] {
+            assert_eq!(r["recheck"]["state"], "changed", "{second}");
+            assert_eq!(r["task_link_verified"], false, "{second}");
+            assert_eq!(r["evidence_complete"], false, "{second}");
+            assert_eq!(r["integration_proposal"]["state"], "blocked");
+            assert_eq!(r["merge_permitted"], false);
+            let _ = std::fs::remove_file(fx.root.join("jseen"));
+        }
+    }
 }

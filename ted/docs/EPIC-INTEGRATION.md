@@ -8,7 +8,8 @@ fetches, pushes or opens a PR. It only reports evidence.
 ```
 ted epic-integration check --repo <checkout> --environment test --project DEMO \
   --repo-slug svc --pr 42 --feature-ref refs/heads/feature/x --feature-sha <full sha> \
-  --epic-ref refs/heads/epic/example [--expected-epic-sha <sha>] [--config ted.toml]
+  --epic-ref refs/heads/epic/example [--expected-epic-sha <sha>] \
+  [--jira-subtask PROJ-12 --jira-story PROJ-10] [--config ted.toml]
 ```
 
 MCP: `ted_epic_integration_check` (same fields; `repo` must be inside the configured
@@ -23,6 +24,7 @@ project = "DEMO"
 repo = "svc"
 epic_ref = "refs/heads/epic/example"
 origin_url = "https://git.example.invalid/scm/DEMO/svc.git"
+bitbucket_url = "https://git.example.invalid"   # optional; needed for a verified task link
 ```
 
 The request must match an entry exactly. `repo` must be the Git top-level of the
@@ -41,6 +43,8 @@ fields only. A failed lookup is `unknown` (no HTTP-status guessing).
 
 ## States
 
+A PR that Radar answered from its stale cache is `pr_lookup: unknown` too.
+
 | Field | Values |
 | --- | --- |
 | `origin_identity` | `verified` |
@@ -50,12 +54,42 @@ fields only. A failed lookup is `unknown` (no HTTP-status guessing).
 | `conflict` | `clean`, `conflict` (+ `conflicted_files`), `unknown` |
 | `integration_proposal` | `not_needed`, `proposed`, `blocked` |
 
-The proposal is **always `blocked`** for now: the Jira subtask link of the PR is not
-verified here (`task_link_verified:false`), so `evidence_complete` is always `false`,
-`blocked_by` contains `task_link_unverified` and `proposed_steps` is empty. First-stage
-observations are still reported; `observation_complete` says that source push, epic, PR
-and conflict were exact and unchanged on a second read. Always:
-`integration_eligible:false`, `merge_permitted:false`, `writes:"none"`.
+## Task link (read from Jira itself)
+
+With `--jira-subtask` and `--jira-story` (the story is only the **parent issue key**; its
+issue type is not asserted), Radar's own reads decide `task_link`:
+
+- `jira view`: the issue is a sub-task, its parent key is the given one, and its status
+  category is a known open one (`new` or `indeterminate`; `done` is a mismatch, a missing
+  or unknown category is `unknown`);
+- `jira prs` (development panel): only entries of this exact project and repo with this
+  PR id count (Bitbucket ids are repository-local; the same id elsewhere decides nothing).
+  Contradicting duplicates are `unknown`. The entry's address must start with the
+  configured `bitbucket_url` + `/projects/<PROJECT>/repos/<repo>/pull-requests/<id>`, optionally followed by exactly one tab (`/overview`, `/diff`, `/commits`, `/activity`); traversal, escapes, query and fragment are rejected
+  (another host or path is a mismatch, and without a configured `bitbucket_url` the link
+  is `unknown`), the source and target branch must match and the status must be `OPEN`.
+
+An answer Radar served from its stale cache (`_radar_cache` stale, or a failed refresh) is
+never current: `unknown`. The development panel's link is derived by **Jira itself** from
+issue keys in branches, titles and commits, so `verified` means "Jira lists this PR under
+this sub-task", not that a person assigned or approved it.
+
+`verified` only when all of that holds. A wrong sub-task or panel entry is `mismatch`
+(field names only). Unreadable issue or panel, a PR missing from the panel (it may lag)
+or missing input is `unknown`. A key in the PR title or source branch is only a hint
+(`task_link_hint`, whole-token match: `PROJ-12` is not in `PROJ-123`) and never verifies.
+Both Jira reads repeat in the second pass; a sub-task that changed or vanished makes the
+pass `changed` and `task_link_verified` false. The sub-task's service mapping is not
+readable through Radar today and is not claimed.
+
+## Proposals stay off
+
+The proposal is **always `blocked`** in this step (`proposal_not_implemented` in
+`blocked_by`), `proposed_steps` is empty, `integration_eligible:false`,
+`merge_permitted:false`, `writes:"none"`. `evidence_complete` is true only when
+`observation_complete` and `task_link_verified` both hold; it is evidence, not permission.
+`observation_complete` says that source push, epic, PR and conflict were exact and
+unchanged on a second read.
 
 Freshness: refs and PR are read, the conflict check runs, then refs and PR are read
 again and must agree (`recheck`: `unchanged`/`changed`); `observed_at` shows each time.
@@ -82,8 +116,7 @@ output.
 
 ## What comes later (each behind a person's explicit approval)
 
-Verifying the Jira subtask link first (until then the proposal stays blocked and nothing
-below is offered). After that, each only with the person's explicit approval of that exact
+Proposals and eligibility are separate, later steps (nothing below is offered yet). Each only with the person's explicit approval of that exact
 operation: an isolated worktree at the epic commit, merging the feature there and resolving
 POM/version/config conflicts, and a normal push to the epic ref. No extra remote branch is
 created by default; if the normal epic push path is denied, stop and report instead of

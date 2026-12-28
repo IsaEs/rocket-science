@@ -186,6 +186,7 @@ const CONFIG_GUIDE: ConfigGuideSection[] = [
       "allow.project": "Bitbucket proje anahtarı; istek ve PR bu projeye ait olmalı.",
       "allow.repo": "Bitbucket repository slug'ı.",
       "allow.epic_ref": "Seçili epic'in tam dal adı, refs/heads/... biçiminde; desen yoktur.",
+      "allow.bitbucket_url": "İsteğe bağlı: güvenilen Bitbucket web adresi (https://host, sonda / yok). Jira geliştirme panelindeki PR adresi bununla başlamıyorsa Jira bağı doğrulanmaz.",
       "allow.origin_url": "Checkout'un güvenilen origin adresi; tam metin olarak karşılaştırılır (benzer son ekli başka yol reddedilir), ext::/fd:: gibi yardımcı taşıma yok.",
     },
     example: `[[epic_integration.allow]]\nenvironment = "test"\nproject = "PROJ"\nrepo = "app"\nepic_ref = "refs/heads/epic/example"\norigin_url = "https://git.example.invalid/scm/PROJ/app.git"`,
