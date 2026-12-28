@@ -343,6 +343,22 @@ pub fn prepare_strict(
     })?;
     let commit = resolve_start(&repo, from)
         .map_err(|e| err(format!("{id}: başlangıç '{from}' çözülemedi: {e}")))?;
+    // Yalnız yerelde var olan (push edilmemiş) commit canlı sürüm sayılmaz.
+    let on_origin = git!(
+        &repo,
+        "for-each-ref",
+        "--contains",
+        &commit,
+        "--count=1",
+        "--format=%(refname)",
+        "refs/remotes/origin",
+        "refs/tags"
+    )?;
+    if on_origin.trim().is_empty() {
+        return Err(err(format!(
+            "{id}: {commit} origin'den (branch/tag) erişilebilir değil; yalnız yerelde var"
+        )));
+    }
 
     let dir = config.worktree(profile, id);
     if dir.is_dir() {
@@ -628,6 +644,16 @@ mod tests {
             prepare_strict(&config, "PROJ-2", "shop", &newer, Some("hotfix/PROJ-2")).unwrap();
         assert_eq!(by_sha.commit.as_deref(), Some(newer.as_str()));
         assert_eq!(by_sha.branch, "hotfix/PROJ-2");
+
+        // Yalnız yerelde olan SHA: origin'den erişilemez, reddedilir.
+        git(&clone, &["commit", "-q", "--allow-empty", "-m", "local"]);
+        let local_only = git(&clone, &["rev-parse", "HEAD"]);
+        let rejected = prepare_strict(&config, "PROJ-5", "shop", &local_only, None).unwrap_err();
+        assert!(
+            rejected.to_string().contains("erişilebilir değil"),
+            "{rejected}"
+        );
+        git(&clone, &["reset", "-q", "--hard", &live]);
 
         // Yerel branch / çözülemeyen ref / geçersiz ad: fallback yok, hata.
         git(&clone, &["branch", "only-local"]);
