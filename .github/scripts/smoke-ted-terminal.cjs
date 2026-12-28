@@ -505,8 +505,8 @@ async function connect(target) {
     const state=await terminal.eval("window.__TAURI__.core.invoke('terminal_snapshot')");
     assert.equal(state.tabs.length,0);
     // A Copilot handoff must not pass a Copilot identifier or context text as
-    // argv. The first new Claude invocation uses its own exact new UUID;
-    // after it runs successfully the same record resumes that same UUID.
+    // argv. Only the native pending first launch is allowed in this draft:
+    // it uses its own exact new UUID; subsequent resume remains deferred.
     const root3=path.join(root,"handoff-workspace");
     fs.mkdirSync(root3);
     fs.writeFileSync(path.join(root3,"claude-fixture-root"),"fixture-3");
@@ -515,41 +515,99 @@ async function connect(target) {
     git3("init","-q");git3("add","claude-fixture-root");git3("commit","-q","-m","fixture");
     // Harness control files change after approval by design; keep them out of the reviewed state.
     fs.appendFileSync(path.join(root3,".git","info","exclude"),"expected-uuid\nexpected-mode\nclaude-fixture-proof\n");
+    const workspaceRequest=body=>fetch(origin+"/api/workspace",{method:"POST",headers:{"Content-Type":"application/json","X-Ted-Token":token,"Origin":origin},body:JSON.stringify(body)});
     const workspace=async body=>{
-      const r=await fetch(origin+"/api/workspace",{method:"POST",headers:{"Content-Type":"application/json","X-Ted-Token":token,"Origin":origin},body:JSON.stringify(body)});
+      const r=await workspaceRequest(body);
       if(!r.ok){const detail=await r.text().catch(()=>"");assert.fail("workspace action "+body.action+" returned "+r.status+": "+detail.slice(0,400));}
       return r.json();
+    };
+    const denyWorkspace=async (body,pattern)=>{
+      const r=await workspaceRequest(body);
+      assert.equal(r.status,400,"workspace policy refusal for "+body.action);
+      assert.match(await r.text(),pattern);
     };
     const {id:sourceId}=await workspace({action:"copilot_attach",key:"DEMO-3",external_id:"copilot-opaque-fixture",cwd:root3});
     const preview=await workspace({action:"handoff_preview",key:"DEMO-3",source_id:sourceId});
     assert.equal(preview.source_external_id,"copilot-opaque-fixture");
     const reviewed=await workspace({action:"handoff_preview",key:"DEMO-3",source_id:sourceId,context:"Reviewed synthetic summary"});
     assert.match(reviewed.approval?.token||"",/^[0-9a-f]{64}$/,"approval token; snapshot: "+JSON.stringify(reviewed.snapshot));
-    const {id:handoffId}=await workspace({action:"handoff_create",key:"DEMO-3",source_id:sourceId,context:"Reviewed synthetic summary",confirmed:true,approval:reviewed.approval.token});
+    const {id:handoffId,work:createdWork}=await workspace({action:"handoff_create",key:"DEMO-3",source_id:sourceId,context:"Reviewed synthetic summary",confirmed:true,approval:reviewed.approval.token});
+    const handoffWork=path.join(root,"state","work","DEMO-3","work.json");
+    const before=fs.readFileSync(handoffWork);
     const spec=await workspace({action:"resume_info",key:"DEMO-3",id:handoffId});
-    assert.equal(spec.new_session,true);assert.equal(spec.args[0],"--session-id");
-    const newUuid=spec.args[1];assert.match(newUuid,/^[0-9a-f-]{36}$/i);
+    const newUuid=spec.session_id;
+    assert.match(newUuid,/^[0-9a-f-]{36}$/i);
+    assert.equal(newUuid,createdWork.sessions.find(row=>row.id===handoffId).external_id);
+    assert.notEqual(newUuid,"copilot-opaque-fixture");
+    assert.equal(path.normalize(spec.cwd),path.normalize(root3));
+    assert.equal(spec.program,"TED native handoff only");
+    assert.equal(spec.new_session,true);
+    assert.equal(spec.can_launch,false);
+    assert.deepEqual(spec.args,[]);
+    assert.equal(spec.initial_prompt,undefined);
+    await denyWorkspace({action:"resume",key:"DEMO-3",id:handoffId,confirmed:false},/açık onay gerekli/);
+    await denyWorkspace({action:"resume",key:"DEMO-3",id:handoffId,confirmed:true},/supported only by the native TED terminal/);
+    assert.ok(fs.readFileSync(handoffWork).equals(before),"denied external resume preserves exact work.json");
+    assert.equal((await terminal.eval("window.__TAURI__.core.invoke('terminal_snapshot')")).tabs.length,0,"external resume did not start native terminal");
     const proof3=path.join(root3,"claude-fixture-proof");
     fs.writeFileSync(path.join(root3,"expected-uuid"),newUuid);
-    async function runHandoff(mode) {
-      fs.writeFileSync(path.join(root3,"expected-mode"),mode);
-      if(fs.existsSync(proof3))fs.unlinkSync(proof3);
-      await main.eval("location.href="+JSON.stringify(origin+"/__ted_terminal?key=DEMO-3&id="+encodeURIComponent(handoffId))+"; true");
-      await wait(()=>terminal.eval("document.getElementById('issue')?.textContent.includes('DEMO-3') && !document.getElementById('pending').hidden"),"handoff record selected");
-      await terminal.eval("document.getElementById('start').click();true");
-      await wait(()=>terminal.eval("document.querySelector('.pane:not([hidden]) .xterm-rows')?.innerText.includes('TED_CLAUDE_READY')"),"handoff Claude process ready");
-      await terminal.eval("window.__TAURI__.core.invoke('terminal_write',{sessionId:"+JSON.stringify(newUuid)+",data:'ping\\r'})");
-      await wait(()=>fs.existsSync(proof3),"handoff exact cwd and launch mode");
-      assert.equal(fs.readFileSync(proof3,"utf8"),"exact-resume-cwd-and-input");
-      await wait(()=>terminal.eval("document.getElementById('tabs')?.innerText.includes('Bitti')"),"handoff exits");
-      await terminal.eval("window.__TAURI__.core.invoke('terminal_close',{sessionId:"+JSON.stringify(newUuid)+"})");
-      await wait(()=>terminal.eval("document.querySelectorAll('#tabs button').length===0"),"handoff terminal closed");
-    }
-    await runHandoff("--session-id");
-    const resumed=await workspace({action:"resume_info",key:"DEMO-3",id:handoffId});
-    assert.equal(resumed.new_session,false);
-    assert.deepEqual(resumed.args,["--resume",newUuid]);
-    await runHandoff("--resume");
+    fs.writeFileSync(path.join(root3,"expected-mode"),"--session-id");
+    const selectHandoff=()=>main.eval("location.href="+JSON.stringify(origin+"/__ted_terminal?key=DEMO-3&id="+encodeURIComponent(handoffId))+"; true");
+    await selectHandoff();
+    await wait(()=>terminal.eval("document.getElementById('issue')?.textContent.includes('DEMO-3') && !document.getElementById('pending').hidden"),"handoff record selected");
+    const pendingHandoff=await terminal.eval("window.__TAURI__.core.invoke('terminal_snapshot')");
+    assert.equal(pendingHandoff.pending.session_id,newUuid);
+    assert.equal(pendingHandoff.pending.new_session,true);
+    assert.equal(pendingHandoff.pending.program,"claude");
+    assert.equal(path.normalize(pendingHandoff.pending.cwd),path.normalize(root3));
+    assert.deepEqual(pendingHandoff.tabs,[]);
+    await terminal.eval("document.getElementById('start').click();true");
+    await wait(()=>terminal.eval("document.querySelector('.pane:not([hidden]) .xterm-rows')?.innerText.includes('TED_CLAUDE_READY')"),"handoff Claude process ready");
+    const nativeHandoff=await terminal.eval("window.__TAURI__.core.invoke('terminal_snapshot')");
+    assert.equal(nativeHandoff.tabs.length,1);
+    assert.ok(nativeHandoff.tabs[0].running);
+    assert.equal(nativeHandoff.tabs[0].selection.session_id,newUuid);
+    const liveBytes=fs.readFileSync(handoffWork,"utf8");
+    const liveWork=JSON.parse(liveBytes),liveRow=liveWork.sessions.find(row=>row.id===handoffId);
+    const completed=liveRow.handoff.completed_process;
+    assert.equal(liveRow.handoff.launch_state,"live");
+    assert.equal(liveRow.handoff.approved_generation,liveWork.owner_generation);
+    const evidenceBytes=fs.readFileSync(path.join(root,"state","agent-live",newUuid.toLowerCase()+".json"),"utf8");
+    const evidence=JSON.parse(evidenceBytes);
+    assert.equal(evidence.native_session_id,newUuid);
+    assert.equal(evidence.provider,"claude");
+    assert.equal(evidence.kind,"workspace_session");
+    assert.equal(evidence.record_id,handoffId);
+    assert.equal(evidence.issue,"DEMO-3");
+    assert.equal(path.normalize(evidence.cwd),path.normalize(root3));
+    assert.ok(completed.pid>0&&completed.pid===evidence.pid,"exact registered process PID");
+    // Compare the u64 lexical values without Number precision loss.
+    const processTokens=bytes=>Array.from(bytes.matchAll(/"process_token"\s*:\s*(\d+)/g),match=>match[1]);
+    const liveTokens=processTokens(liveBytes),evidenceTokens=processTokens(evidenceBytes);
+    assert.ok(liveTokens.length===1&&evidenceTokens.length===1&&liveTokens[0]===evidenceTokens[0],"exact registered process creation identity");
+    assert.ok(completed.claim_token&&completed.claim_token===evidence.handoff_claim,"exact registered claim token");
+    assert.equal(completed.registered_at,evidence.registered_at);
+    assert.equal(evidence.ended_at,null);
+    await terminal.eval("window.__TAURI__.core.invoke('terminal_write',{sessionId:"+JSON.stringify(newUuid)+",data:'ping\\r'})");
+    await wait(()=>fs.existsSync(proof3),"handoff exact cwd and launch mode");
+    assert.equal(fs.readFileSync(proof3,"utf8"),"exact-resume-cwd-and-input");
+    await wait(()=>terminal.eval("document.getElementById('tabs')?.innerText.includes('Bitti')"),"handoff exits");
+    await terminal.eval("window.__TAURI__.core.invoke('terminal_close',{sessionId:"+JSON.stringify(newUuid)+"})");
+    await wait(()=>terminal.eval("document.querySelectorAll('#tabs button').length===0"),"handoff terminal closed");
+    const afterExit=fs.readFileSync(handoffWork);
+    await denyWorkspace({action:"resume_info",key:"DEMO-3",id:handoffId},/Handoff resume is deferred/);
+    await denyWorkspace({action:"resume",key:"DEMO-3",id:handoffId,confirmed:true},/Handoff resume is deferred/);
+    await selectHandoff();
+    await wait(async()=>{
+      const snapshot=await terminal.eval("window.__TAURI__.core.invoke('terminal_snapshot')");
+      return !snapshot.pending&&snapshot.tabs.length===0&&snapshot.error?.includes("Handoff resume is deferred");
+    },"native handoff re-selection refused without pending launch");
+    await wait(()=>terminal.eval("document.getElementById('pending').hidden"),"handoff start UI no longer offered");
+    const forcedStart=await terminal.eval("window.__TAURI__.core.invoke('terminal_start',{sessionId:"+JSON.stringify(newUuid)+",cols:80,rows:24}).then(()=>false,()=>true)");
+    assert.equal(forcedStart,true,"native direct start refused without pending handoff");
+    assert.equal((await terminal.eval("window.__TAURI__.core.invoke('terminal_snapshot')")).tabs.length,0);
+    assert.ok(fs.readFileSync(handoffWork).equals(afterExit),"denied re-selection and start preserve exact work.json");
+    console.log("Native pending handoff exact claim, UUID, cwd, argv, ConPTY round-trip; external and post-exit resume denied");
     // Use the real review prepare endpoint and generated local folder.
     // The isolated fake Radar returns synthetic PR/diff data, never company data.
     const reviewBase=origin+"/api/prs/DEMO/coupon-svc/42/drafts";
@@ -636,7 +694,7 @@ async function connect(target) {
     const copResume=await workspace({action:"resume_info",key:"DEMO-5",id:copId});
     assert.deepEqual(copResume.args,["--resume="+copUuid]);assert.equal(copResume.initial_prompt,undefined);
     await runCopilot("resume");
-    console.log("Actual WebView2 private dock IPC, same-window tabs, resize/maximize/hide, detach/re-dock and native close, exact Claude resume/cwd, Copilot handoff exact launch/resume, local PR review exact UUID/cwd and draft submit, ConPTY round-trips and exit PASS");
+    console.log("Actual WebView2 private dock IPC, same-window tabs, resize/maximize/hide, detach/re-dock and native close, exact Claude resume/cwd, Copilot handoff exact pending first launch and deferred resume, local PR review exact UUID/cwd and draft submit, ConPTY round-trips and exit PASS");
   } finally {
     if(probeServer){
       console.log("Loopback browser probe HTTP requests (OS acceptance checked after exit): "+probeHits);
@@ -645,4 +703,4 @@ async function connect(target) {
     }
     main.close();terminal?.close();statusView?.close();
   }
-})().catch(e=>{console.error(e);process.exitCode=1;});
+})().catch(e=>{const detail=String(e?.stack||e);console.error(token?detail.split(token).join("[redacted fixture token]"):detail);process.exitCode=1;});
