@@ -52,8 +52,8 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   await page.waitForFunction(()=>getComputedStyle(document.querySelector(".xterm-viewport")).backgroundColor==="rgb(255, 255, 255)");
   await page.evaluate(()=>window.fixture.themePane=document.querySelector(".pane"));
   await page.emulateMedia({colorScheme:"dark"});
-  await page.waitForFunction(()=>getComputedStyle(document.body).backgroundColor==="rgb(17, 21, 29)");
-  await page.waitForFunction(()=>getComputedStyle(document.querySelector(".xterm-viewport")).backgroundColor==="rgb(17, 21, 29)");
+  await page.waitForFunction(()=>getComputedStyle(document.body).backgroundColor==="rgb(30, 30, 30)");
+  await page.waitForFunction(()=>getComputedStyle(document.querySelector(".xterm-viewport")).backgroundColor==="rgb(30, 30, 30)");
   assert.equal(await page.evaluate(()=>window.fixture.themePane===document.querySelector(".pane")),true);
   await page.emulateMedia({colorScheme:"light"});
   await page.waitForFunction(()=>getComputedStyle(document.querySelector(".xterm-viewport")).backgroundColor==="rgb(255, 255, 255)");

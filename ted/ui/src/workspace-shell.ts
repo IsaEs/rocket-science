@@ -76,6 +76,7 @@ class UtilityDock {
   private contentHeight(): number { return this.dock.getBoundingClientRect().height - 32; }
   preferredHeight(): number { return this.height; }
   terminalSelected(): boolean { return this.active === "terminal"; }
+  activePanel(): UtilityPanel | null { return this.active; }
   openTerminal(): void {
     this.stopPolling(this.active);
     this.active = "terminal";
