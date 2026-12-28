@@ -9,10 +9,12 @@
 //! - Sürüm etiketi derleme anında `RELEASE_TAG` ile gömülür; etiketsiz (yerel)
 //!   derlemeler otomatik güncellenmez, `--force` ile güncellenebilir.
 //! - İndirme `curl` ile yapılır (Windows 10+ ile gelir, Windows sertifika deposunu
-//!   kullanır, `HTTPS_PROXY`'ye uyar). Yayında `SHA256SUMS` varsa özet doğrulanır.
-//! - Değiştirme: çalışan dosya `<ad>.old` olarak yeniden adlandırılır (Windows buna izin
-//!   verir), yenisi yerine taşınır. Çalışan süreç eski sürümle devam eder; bir sonraki
-//!   başlatmada yeni sürüm açılır.
+//!   kullanır, `HTTPS_PROXY`'ye uyar). Yayının `SHA256SUMS` dosyası zorunludur; yapılandırılmış HTTPS kaynak/redirect zincirine güvenilir.
+//! - Değiştirme: aynı hedefin OS kilidi altında benzersiz bir işlem dizini
+//!   açılır; önceki dosya burada korunur. Üzerine yazmayan sabit bağlantı ve
+//!   kaynak kaldırma desteklenmiyorsa işlem güvenli biçimde durur. Windows
+//!   çalışan EXE / NTFS davranışı yerel testle doğrulanmadan garanti edilmez.
+//!   Önceki dosyalar otomatik silinmez: sahipliği yalnız adından bilemeyiz.
 
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -181,8 +183,10 @@ pub fn install(source: &Source, tool: &str, tag: &str, target: &Path) -> Result<
     install_checked(source, tool, tag, target, &|_| Ok(()))
 }
 
-/// `before_replace` runs after the version check and before the final re-hash
-/// (tests use it to swap the staged file at the worst moment).
+/// The updater trusts an operator-controlled install directory. A private
+/// transaction directory is exclusively created under it; compliant updaters
+/// hold the same OS lock. This is not protection against a hostile OS user
+/// able to replace the directory or executable outside the updater.
 fn install_checked(
     source: &Source,
     tool: &str,
@@ -190,26 +194,52 @@ fn install_checked(
     target: &Path,
     before_replace: &dyn Fn(&Path) -> Result<()>,
 ) -> Result<Outcome> {
-    if has_tag(target, tag) {
-        return Ok(Outcome::AlreadyCurrent);
-    }
-    let file_name = target
-        .file_name()
-        .ok_or_else(|| format!("geçersiz hedef: {}", target.display()))?
-        .to_string_lossy()
-        .to_string();
     let _lock = UpdateLock::acquire(target)?;
-    // Unpredictable, exclusively created name: nobody can pre-place or guess it.
-    let staged = target.with_file_name(format!("{file_name}.new-{}", random_suffix()));
-    let mut created = false;
-    let result = download_verified(source, tool, tag).and_then(|(digest, bytes)| {
-        write_new(&staged, &bytes)?;
-        // From here the file is ours, and only ours is ever removed.
-        created = true;
-        copy_permissions(&staged);
-        // Nothing runs before the written file is proven to be the verified bytes.
-        check_unchanged(&staged, &digest)?;
-        let text = version_output_settled(&staged)
+    match std::fs::symlink_metadata(target) {
+        Ok(m) if regular(&m) => {
+            if has_tag(target, tag) {
+                return Ok(Outcome::AlreadyCurrent);
+            }
+        }
+        Ok(_) => return Err("hedef normal dosya değil; kurulmadı".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    let (digest, bytes) = download_verified(source, tool, tag)?;
+    let txn = transaction_dir(target)?;
+    let staged = txn.join(format!("candidate{}", std::env::consts::EXE_SUFFIX));
+    let backup = txn.join("previous");
+    let rejected = txn.join("rejected");
+    write_new(&staged, &bytes)?;
+    copy_permissions(&staged);
+    before_replace(&staged)?;
+    // No candidate execution before installation. Stream the verified file
+    // through a bounded reader immediately before replacement.
+    check_unchanged(&staged, &digest)?;
+    let previous = match std::fs::symlink_metadata(target) {
+        Ok(m) if regular(&m) => Some(file_digest(target)?),
+        Ok(_) => return Err("hedef normal dosya değil; kurulmadı".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.to_string()),
+    };
+    if let Some(previous) = &previous {
+        check_unchanged(target, previous)?;
+        rename_absent(target, &backup)?;
+        check_unchanged(&backup, previous).map_err(|e| {
+            format!(
+                "önceki dosya kimliği doğrulanamadı ({e}); kurtarma için {}",
+                backup.display()
+            )
+        })?;
+    }
+    if let Err(e) = rename_absent(&staged, target) {
+        return rollback_error(target, &backup, previous.as_deref(), e);
+    }
+    // Verify the installed bytes before the only candidate version probe.
+    // On failure preserve the transaction for diagnosis; never remove or
+    // overwrite a file not matching the exact candidate/backup digest.
+    let checked = check_unchanged(target, &digest).and_then(|()| {
+        let text = version_output_settled(target)
             .ok_or_else(|| format!("indirilen {tool} çalıştırılamadı"))?;
         if !text.starts_with(&format!("{tool} ")) || !text.contains(&format!("({tag})")) {
             return Err(format!(
@@ -217,23 +247,150 @@ fn install_checked(
                 text.trim()
             ));
         }
-        before_replace(&staged)?;
-        // And again right before the rename.
-        check_unchanged(&staged, &digest)?;
-        replace(target, &staged)
+        Ok(())
     });
-    if result.is_err() && created {
-        let _ = std::fs::remove_file(&staged);
+    if let Err(e) = checked {
+        // Do not touch unknown destination content, even to roll back.
+        check_unchanged(target, &digest).map_err(|err| {
+            format!(
+                "{e}; hedef değişti ({err}); önceki dosya varsa {} içinde",
+                backup.display()
+            )
+        })?;
+        rename_absent(target, &rejected)?;
+        return rollback_error(target, &backup, previous.as_deref(), e);
     }
-    result.map(|()| Outcome::Installed)
+    // Keep the exact backup in its exclusive transaction directory. Automatic
+    // name-based cleanup cannot establish ownership after a process restart.
+    Ok(Outcome::Installed)
 }
 
-fn check_unchanged(staged: &Path, digest: &str) -> Result<()> {
-    let on_disk = std::fs::read(staged).map_err(|e| format!("{}: {e}", staged.display()))?;
-    if sha256_hex(&on_disk) != digest {
+fn transaction_dir(target: &Path) -> Result<PathBuf> {
+    let name = target
+        .file_name()
+        .ok_or("geçersiz hedef")?
+        .to_string_lossy();
+    for _ in 0..8 {
+        let txn = target.with_file_name(format!("{name}.update-{}", random_suffix()));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&txn) {
+            Ok(()) => return Ok(txn),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", txn.display())),
+        }
+    }
+    Err("özel güncelleme dizini oluşturulamadı".into())
+}
+
+fn regular(m: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        m.is_file() && m.file_attributes() & 0x400 == 0
+    }
+    #[cfg(not(windows))]
+    {
+        m.is_file() && !m.file_type().is_symlink()
+    }
+}
+
+fn file_digest(path: &Path) -> Result<String> {
+    use std::io::Read;
+    let metadata = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !regular(&metadata) || metadata.len() > MAX_ASSET as u64 {
+        return Err(format!(
+            "{}: normal dosya veya boyut doğrulanamadı",
+            path.display()
+        ));
+    }
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let opened = file.metadata().map_err(|e| e.to_string())?;
+    if !regular(&opened) || opened.len() != metadata.len() {
+        return Err("dosya açılırken değişti".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (opened.dev(), opened.ino()) != (metadata.dev(), metadata.ino()) {
+            return Err("dosya kimliği değişti".into());
+        }
+    }
+    let mut digest = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0usize;
+    loop {
+        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+        if total > MAX_ASSET {
+            return Err("dosya boyut sınırı aşıldı".into());
+        }
+        digest.update(&buf[..n]);
+    }
+    if total as u64 != opened.len() {
+        return Err("dosya okunurken değişti".into());
+    }
+    Ok(digest
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+fn check_unchanged(path: &Path, digest: &str) -> Result<()> {
+    if file_digest(path)? != digest {
         return Err("hazırlanan dosya doğrulandıktan sonra değişti; kurulmadı".into());
     }
     Ok(())
+}
+
+fn rename_absent(from: &Path, to: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(to) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => return Err(format!("{} zaten var; üzerine yazılmadı", to.display())),
+        Err(e) => return Err(e.to_string()),
+    }
+    let source = std::fs::symlink_metadata(from).map_err(|e| e.to_string())?;
+    if !regular(&source) {
+        return Err("taşınan dosya normal dosya değil".into());
+    }
+    // Atomic no-clobber destination reservation. Same-directory filesystem
+    // hard links preserve the exact source inode; if unsupported/locked,
+    // fail closed instead of falling back to a replacing rename. The two
+    // names may coexist after a crash, but neither one's bytes are lost.
+    std::fs::hard_link(from, to)
+        .map_err(|e| format!("{} → {}: {e}", from.display(), to.display()))?;
+    std::fs::remove_file(from).map_err(|e| {
+        format!(
+            "{} kaldırılamadı ({e}); iki dosya da korundu",
+            from.display()
+        )
+    })
+}
+
+fn rollback_error(
+    target: &Path,
+    backup: &Path,
+    previous: Option<&str>,
+    error: String,
+) -> Result<Outcome> {
+    let Some(previous) = previous else {
+        return Err(error);
+    };
+    match check_unchanged(backup, previous).and_then(|()| rename_absent(backup, target)) {
+        Ok(()) => Err(format!("{error}; önceki dosya geri yüklendi")),
+        Err(e) => Err(format!(
+            "{error}; geri yükleme yapılamadı ({e}); önceki dosya {} içinde",
+            backup.display()
+        )),
+    }
 }
 
 /// One updater per target: an operating-system lock on `<ad>.update-lock`. The
@@ -248,12 +405,25 @@ impl UpdateLock {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let path = target.with_file_name(format!("{name}.update-lock"));
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) if !regular(&m) => return Err("güncelleme kilidi normal dosya değil".into()),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+        }
+        let file = options
             .open(&path)
             .map_err(|e| format!("{}: {e}", path.display()))?;
+        if !regular(&file.metadata().map_err(|e| e.to_string())?) {
+            return Err("güncelleme kilidi normal dosya değil".into());
+        }
         match file.try_lock() {
             Ok(()) => Ok(Self(file)),
             Err(std::fs::TryLockError::WouldBlock) => Err(format!(
@@ -356,91 +526,12 @@ fn expected_sum(sums: &str, name: &str) -> Option<String> {
     })
 }
 
-/// Çalışan dosyayı kenara alıp yenisini yerine koyar; hata olursa eskisini geri koyar.
-fn replace(target: &Path, staged: &Path) -> Result<()> {
-    let old = old_path(target);
-    if target.exists() {
-        std::fs::rename(target, &old)
-            .map_err(|e| format!("{} kenara alınamadı: {e}", target.display()))?;
-    }
-    if let Err(error) = std::fs::rename(staged, target) {
-        // Put the previous file back; when even that fails, say so loudly.
-        return match std::fs::rename(&old, target) {
-            Ok(()) => Err(format!("{} yerine konamadı: {error}", target.display())),
-            Err(back) => Err(format!(
-                "{} yerine konamadı ({error}) ve eski dosya geri konamadı ({back}); eski sürüm {} içinde duruyor",
-                target.display(),
-                old.display()
-            )),
-        };
-    }
-    Ok(())
-}
-
-/// `<ad>.old`; o da hâlâ çalışan bir eski süreçte kilitliyse zaman damgalı bir ad.
-fn old_path(target: &Path) -> PathBuf {
-    let name = target
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let old = target.with_file_name(format!("{name}.old"));
-    if !old.exists() || std::fs::remove_file(&old).is_ok() {
-        return old;
-    }
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or_default();
-    target.with_file_name(format!("{name}.old-{stamp}"))
-}
-
-/// Önceki güncellemelerden kalan `<ad>.old*` ve yarım kalmış `<ad>.new*` hazırlık
-/// dosyalarını siler (kilitli olanlar kalır).
+/// Legacy call sites may ask for cleanup before install. Participate in the
+/// same per-target OS lock, but never infer ownership from a filename/age.
+/// Retained recovery directories are deliberately not automatically removed.
 pub fn cleanup(target: &Path) {
-    let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else {
-        return;
-    };
-    let base = name.to_string_lossy().into_owned();
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let file = entry.file_name().to_string_lossy().into_owned();
-        if is_own_leftover(&base, &file) && !is_fresh_staging(&entry, &file) {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
-}
-
-/// A staging file younger than an hour may belong to an updater that is running
-/// right now (another process, same target): leave it.
-fn is_fresh_staging(entry: &std::fs::DirEntry, file: &str) -> bool {
-    file.contains(".new-")
-        && entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_none_or(|age| age < std::time::Duration::from_secs(3600))
-}
-
-/// Only names this updater creates: `<ad>.old`, `<ad>.old-<damga>`, `<ad>.new`,
-/// `<ad>.new-<16 hex>`. Anything else next to the executable is left alone.
-fn is_own_leftover(base: &str, file: &str) -> bool {
-    let Some(rest) = file.strip_prefix(base) else {
-        return false;
-    };
-    match rest {
-        ".old" | ".new" => true,
-        _ => {
-            if let Some(stamp) = rest.strip_prefix(".old-") {
-                !stamp.is_empty() && stamp.bytes().all(|b| b.is_ascii_digit())
-            } else if let Some(hex) = rest.strip_prefix(".new-") {
-                hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit())
-            } else {
-                false
-            }
-        }
+    if let Ok(_lock) = UpdateLock::acquire(target) {
+        // Nothing can be safely identified as owned after restart.
     }
 }
 
@@ -651,43 +742,51 @@ mod tests {
     }
 
     #[test]
-    fn replace_swaps_and_cleanup_removes_old() {
-        let dir = std::env::temp_dir().join(format!("selfupdate-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("dir");
+    fn cleanup_preserves_foreign_and_recovery_files() {
+        let dir = std::env::temp_dir().join(format!("selfupdate-cleanup-{}", random_suffix()));
+        std::fs::create_dir(&dir).unwrap();
         let target = dir.join("tool");
-        let staged = dir.join("tool.new");
-        std::fs::write(&target, "old").expect("write");
-        std::fs::write(&staged, "new").expect("write");
-        replace(&target, &staged).expect("replace");
-        assert_eq!(std::fs::read_to_string(&target).expect("read"), "new");
-        assert_eq!(
-            std::fs::read_to_string(dir.join("tool.old")).expect("read"),
-            "old"
-        );
-        assert!(!staged.exists());
-        let half = dir.join("tool.new-0123456789abcdef");
-        std::fs::write(&half, "half").expect("write");
-        // A fresh staging file may belong to an updater running right now.
+        for name in [
+            "tool",
+            "tool.old",
+            "tool.new",
+            "tool.new-0123456789abcdef",
+            "tool.old-123",
+        ] {
+            std::fs::write(dir.join(name), "keep").unwrap();
+        }
+        let lock = UpdateLock::acquire(&target).unwrap();
         cleanup(&target);
-        assert!(!dir.join("tool.old").exists());
-        assert!(half.exists(), "fresh staging file is left alone");
-        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
-        std::fs::File::options()
-            .write(true)
-            .open(&half)
-            .expect("open")
-            .set_modified(long_ago)
-            .expect("mtime");
+        assert!(UpdateLock::acquire(&target).is_err());
+        drop(lock);
         cleanup(&target);
-        assert!(!half.exists());
-        std::fs::write(dir.join("tool.new-notes.txt"), "keep").expect("write");
-        std::fs::write(dir.join("tool.newer"), "keep").expect("write");
-        cleanup(&target);
-        assert!(dir.join("tool.new-notes.txt").exists());
-        assert!(dir.join("tool.newer").exists());
-        assert!(target.exists());
-        let _ = std::fs::remove_dir_all(&dir);
+        for name in [
+            "tool",
+            "tool.old",
+            "tool.new",
+            "tool.new-0123456789abcdef",
+            "tool.old-123",
+        ] {
+            assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), "keep");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rollback_refuses_unknown_destination_or_backup() {
+        let dir = std::env::temp_dir().join(format!("selfupdate-rollback-{}", random_suffix()));
+        std::fs::create_dir(&dir).unwrap();
+        let target = dir.join("tool");
+        let backup = dir.join("previous");
+        std::fs::write(&backup, "old").unwrap();
+        let digest = file_digest(&backup).unwrap();
+        std::fs::write(&target, "foreign").unwrap();
+        assert!(rollback_error(&target, &backup, Some(&digest), "failure".into()).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "foreign");
+        std::fs::remove_file(&target).unwrap();
+        assert!(rollback_error(&target, &backup, Some(&digest), "failure".into()).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "old");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(unix)]
@@ -728,7 +827,7 @@ mod tests {
         }
 
         #[test]
-        fn verified_install_replaces_and_leaves_no_staged_file() {
+        fn verified_install_replaces_and_preserves_previous() {
             let dir = scratch("ok");
             let source = release(&dir, Some("HASH  NAME\n"));
             let target = installed(&dir);
@@ -737,12 +836,14 @@ mod tests {
                 Ok(Outcome::Installed)
             );
             assert!(has_tag(&target, "v9"));
-            let leftovers = std::fs::read_dir(&dir)
+            let txn = std::fs::read_dir(&dir)
                 .unwrap()
                 .flatten()
-                .filter(|e| e.file_name().to_string_lossy().contains(".new-"))
-                .count();
-            assert_eq!(leftovers, 0);
+                .find(|e| e.file_name().to_string_lossy().contains(".update-") && e.path().is_dir())
+                .unwrap()
+                .path();
+            assert!(txn.join("previous").is_file());
+            assert!(!txn.join("candidate").exists());
         }
 
         #[test]
@@ -757,6 +858,54 @@ mod tests {
             let err = install_checked(&source, "tool", "v9", &target, &swap).unwrap_err();
             assert!(err.contains("değişti"), "{err}");
             assert!(has_tag(&target, "v8"), "installed binary untouched");
+        }
+
+        #[test]
+        fn wrong_version_rolls_back_without_running_staged_candidate() {
+            let dir = scratch("wrong-version");
+            let source = release(&dir, Some("HASH  NAME\n"));
+            let exe = dir
+                .join("o/r/releases/download/v9")
+                .join(asset_names("tool").remove(0));
+            let target = installed(&dir);
+            let script = "#!/bin/sh\nprintf '%s' \"$0\" > \"$(dirname \"$0\")/probe-location\"\necho 'tool 0.1.0 (wrong)'\n";
+            std::fs::write(&exe, script).unwrap();
+            let digest = sha256_hex(script.as_bytes());
+            std::fs::write(
+                exe.parent().unwrap().join("SHA256SUMS"),
+                format!("{digest}  {}\n", exe.file_name().unwrap().to_string_lossy()),
+            )
+            .unwrap();
+            let err = install(&source, "tool", "v9", &target).unwrap_err();
+            assert!(err.contains("geri yüklendi"), "{err}");
+            assert!(has_tag(&target, "v8"));
+            assert_eq!(
+                std::fs::read_to_string(dir.join("probe-location")).unwrap(),
+                target.to_string_lossy()
+            );
+            let txn = std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .find(|e| e.file_name().to_string_lossy().contains(".update-") && e.path().is_dir())
+                .unwrap()
+                .path();
+            assert!(txn.join("rejected").is_file());
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn bounded_digest_rejects_oversized_and_symlink() {
+            let dir = scratch("bounded");
+            let target = dir.join("large");
+            std::fs::File::create(&target)
+                .unwrap()
+                .set_len(MAX_ASSET as u64 + 1)
+                .unwrap();
+            assert!(file_digest(&target).is_err());
+            let link = dir.join("link");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(file_digest(&link).is_err());
+            std::fs::remove_dir_all(&dir).unwrap();
         }
 
         #[test]
