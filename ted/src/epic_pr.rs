@@ -1,0 +1,630 @@
+//! Epic PR gate: a read-only verdict on one question, "may this PR proceed into
+//! this epic branch for this environment?". It never approves, pushes or merges.
+//!
+//! `[pr_gate]` answers a different question (should TED approve a PR waiting for
+//! me) and keeps doing so; this gate only reads. Both are driven by the same
+//! Bitbucket facts, so the approval itself stays in `pr_approval` and nothing here
+//! can write. The verdict is the same in CLI, MCP and HTTP because all three call
+//! [`check_value`].
+//!
+//! Rules, all of which must hold (anything else is a refusal with the reasons):
+//! - `[epic_pr] enabled = true` (default off) and the request matches an
+//!   `[[epic_pr.allow]]` entry exactly: environment, project, repository,
+//!   deployment key and epic ref. Production-like environments and anything not in
+//!   the list are refused before Bitbucket is even read.
+//! - The PR is OPEN, not a draft, and targets exactly that epic ref.
+//! - Source and target are full commit IDs. The builds are read for the exact
+//!   source commit: at least one, all successful, none missing from
+//!   `required_builds`. The review is an approval whose `lastReviewedCommit` is that
+//!   source commit, no reviewer asks for changes.
+//! - Bitbucket's merge check says `canMerge=true`, `conflicted=false`, no vetoes.
+//! - Everything is read twice; the second read is the one answered, and the two
+//!   reads must agree on the commits and on every fact above. Stale cached radar
+//!   answers count as failures.
+
+use crate::radar_bridge::{RadarBridge, ReadRequest, valid_identifier};
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+#[derive(Debug, Deserialize, Serialize, Clone, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct EpicPrConfig {
+    /// Off unless set; nothing is allowed while off.
+    pub enabled: bool,
+    /// Approvals of the exact source commit that are needed (default 1).
+    pub min_approvals: Option<u32>,
+    /// Build keys that must be present and successful. Empty: at least one build,
+    /// and every build reported for the commit must be successful.
+    pub required_builds: Vec<String>,
+    /// What may be answered "yes"; matched exactly, no patterns.
+    pub allow: Vec<EpicAllow>,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct EpicAllow {
+    pub environment: String,
+    pub project: String,
+    pub repo: String,
+    /// Your own key for what is deployed (service or deployment name).
+    pub deployment_key: String,
+    /// Target branch, exactly, e.g. `epic/example`.
+    pub epic_ref: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EpicRequest {
+    pub environment: String,
+    pub project: String,
+    pub repo: String,
+    pub deployment_key: String,
+    pub epic_ref: String,
+    pub pr: u64,
+}
+
+#[derive(Debug, Serialize, Clone, PartialEq, Eq)]
+pub struct Check {
+    pub name: &'static str,
+    pub passed: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Verdict {
+    pub allowed: bool,
+    pub request: EpicRequest,
+    pub source_commit: Option<String>,
+    pub target_commit: Option<String>,
+    pub checks: Vec<Check>,
+    /// Number of complete read rounds that agreed (0 when refused before reading).
+    pub reads: u32,
+    pub checked_at: String,
+}
+
+/// Production is never answered yes, whatever the list says. A name counts as
+/// production when one of its words is a production word (`prod-eu`, `live`);
+/// `preprod` is its own word and stays a normal, listable environment.
+pub fn is_production(environment: &str) -> bool {
+    environment
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| matches!(w, "prod" | "production" | "prd" | "live"))
+}
+
+fn plain(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'))
+        && !s.contains("..")
+}
+
+impl EpicPrConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.enabled && self.allow.is_empty() {
+            bail!("epic_pr.enabled needs at least one [[epic_pr.allow]] entry");
+        }
+        if !(1..=10).contains(&self.min_approvals.unwrap_or(1)) {
+            bail!("epic_pr.min_approvals must be 1..10");
+        }
+        if self.required_builds.iter().any(|b| b.trim().is_empty()) {
+            bail!("epic_pr.required_builds must not contain empty keys");
+        }
+        for a in &self.allow {
+            if !plain(&a.environment) || a.environment.contains('/') {
+                bail!("epic_pr.allow environment must be a plain name");
+            }
+            if is_production(&a.environment) {
+                bail!("epic_pr.allow never accepts a production environment");
+            }
+            if !valid_identifier(&a.project) || !valid_identifier(&a.repo) {
+                bail!("epic_pr.allow project and repo must be plain identifiers");
+            }
+            if !plain(&a.deployment_key) || !plain(&a.epic_ref) {
+                bail!("epic_pr.allow deployment_key and epic_ref must be plain, non-empty");
+            }
+            if a.epic_ref.starts_with('/') || a.epic_ref.ends_with('/') {
+                bail!("epic_pr.allow epic_ref must be a branch name such as epic/example");
+            }
+        }
+        Ok(())
+    }
+
+    fn matching(&self, r: &EpicRequest) -> Option<&EpicAllow> {
+        self.allow.iter().find(|a| {
+            a.environment.eq_ignore_ascii_case(&r.environment)
+                && a.project.eq_ignore_ascii_case(&r.project)
+                && a.repo.eq_ignore_ascii_case(&r.repo)
+                && a.deployment_key == r.deployment_key
+                && a.epic_ref == r.epic_ref
+        })
+    }
+}
+
+impl EpicRequest {
+    fn validate(&self) -> Result<()> {
+        if !plain(&self.environment)
+            || !valid_identifier(&self.project)
+            || !valid_identifier(&self.repo)
+            || !plain(&self.deployment_key)
+            || !plain(&self.epic_ref)
+            || self.pr == 0
+        {
+            bail!("Invalid epic PR request");
+        }
+        Ok(())
+    }
+}
+
+fn fail(name: &'static str, detail: impl Into<String>) -> Check {
+    Check {
+        name,
+        passed: false,
+        detail: detail.into(),
+    }
+}
+fn pass(name: &'static str, detail: impl Into<String>) -> Check {
+    Check {
+        name,
+        passed: true,
+        detail: detail.into(),
+    }
+}
+fn stale(v: &Value) -> bool {
+    v["_radar_cache"]["status"] == "stale" || v.get("_error").is_some()
+}
+
+/// One complete read of everything the verdict depends on.
+struct Observation {
+    pr: Value,
+    merge: Value,
+    builds: Value,
+}
+
+async fn observe(bridge: &RadarBridge<'_>, r: &EpicRequest) -> Result<Observation> {
+    let raw = bridge
+        .read(ReadRequest::BitbucketPr {
+            project: &r.project,
+            repo: &r.repo,
+            pr: r.pr,
+        })
+        .await?;
+    let pr = raw["pull_request"].clone();
+    let source = commit(&pr["fromRef"]["latestCommit"]);
+    let merge = bridge
+        .read(ReadRequest::BitbucketMergeStatus {
+            project: &r.project,
+            repo: &r.repo,
+            pr: r.pr,
+        })
+        .await?;
+    // Without a valid source commit there is nothing to ask builds about; the
+    // evaluation then fails on the commit check.
+    let builds = match source.as_deref() {
+        Some(c) => {
+            bridge
+                .read(ReadRequest::BitbucketBuilds { commit: c })
+                .await?
+        }
+        None => Value::Null,
+    };
+    Ok(Observation { pr, merge, builds })
+}
+
+fn commit(v: &Value) -> Option<String> {
+    v.as_str()
+        .filter(|c| crate::git_diff::validate_object_id(c).is_ok())
+        .map(str::to_ascii_lowercase)
+}
+
+fn user(v: &Value) -> String {
+    v["slug"]
+        .as_str()
+        .or_else(|| v["name"].as_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+/// Pure decision over one observation. Returns the checks and a fingerprint of
+/// every fact used, so two reads can be compared.
+fn evaluate(
+    cfg: &EpicPrConfig,
+    entry: &EpicAllow,
+    r: &EpicRequest,
+    o: &Observation,
+) -> (Vec<Check>, Value, Option<String>, Option<String>) {
+    let mut checks = Vec::new();
+    let pr = &o.pr;
+    let identity_ok = pr["id"].as_u64() == Some(r.pr)
+        && pr["toRef"]["repository"]["project"]["key"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(&r.project))
+        && pr["toRef"]["repository"]["slug"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(&r.repo));
+    checks.push(if identity_ok {
+        pass("identity", "Bitbucket answered for this exact PR")
+    } else {
+        fail("identity", "Bitbucket PR does not match project/repo/id")
+    });
+    let state = pr["state"].as_str().unwrap_or_default();
+    let draft = pr["draft"].as_bool().unwrap_or(false);
+    checks.push(if state == "OPEN" && !draft && !stale(pr) {
+        pass("open", "PR is open and not a draft")
+    } else {
+        fail("open", format!("state={state:?} draft={draft}"))
+    });
+    let target = pr["toRef"]["displayId"].as_str().unwrap_or_default();
+    let target_full = pr["toRef"]["id"].as_str();
+    checks.push(
+        if target == entry.epic_ref
+            && target_full.is_none_or(|t| t == format!("refs/heads/{}", entry.epic_ref))
+        {
+            pass("epic_ref", format!("targets {target}"))
+        } else {
+            fail("epic_ref", format!("targets {target:?}, not the epic ref"))
+        },
+    );
+    let source = commit(&pr["fromRef"]["latestCommit"]);
+    let target_commit = commit(&pr["toRef"]["latestCommit"]);
+    checks.push(if source.is_some() && target_commit.is_some() {
+        pass("commits", "exact source and target commit IDs known")
+    } else {
+        fail("commits", "source or target is not a full commit ID")
+    });
+
+    // Builds of the exact source commit.
+    let values: Vec<&Value> = o.builds["values"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .collect();
+    let state_of = |v: &Value| v["state"].as_str().unwrap_or_default().to_string();
+    let mut builds: Vec<(String, String)> = values
+        .iter()
+        .map(|v| {
+            (
+                v["key"]
+                    .as_str()
+                    .or(v["name"].as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+                state_of(v),
+            )
+        })
+        .collect();
+    builds.sort();
+    let complete = o.builds["isLastPage"] == true && !stale(&o.builds);
+    let all_ok = !builds.is_empty() && builds.iter().all(|(_, s)| s == "SUCCESSFUL");
+    let required_ok = cfg
+        .required_builds
+        .iter()
+        .all(|k| builds.iter().any(|(b, s)| b == k && s == "SUCCESSFUL"));
+    checks.push(if source.is_some() && complete && all_ok && required_ok {
+        pass(
+            "builds",
+            format!("{} build(s) successful for the source commit", builds.len()),
+        )
+    } else {
+        fail(
+            "builds",
+            if !complete {
+                "build list incomplete or from a stale cache".to_string()
+            } else if builds.is_empty() {
+                "no build for the source commit".to_string()
+            } else {
+                format!("builds not all successful or required missing: {builds:?}")
+            },
+        )
+    });
+
+    // Review of the exact source commit.
+    let author = user(&pr["author"]["user"]);
+    let mut approvals: Vec<String> = Vec::new();
+    let mut needs_work = false;
+    for rev in pr["reviewers"].as_array().into_iter().flatten() {
+        let who = user(&rev["user"]);
+        match rev["status"].as_str() {
+            Some("NEEDS_WORK") => needs_work = true,
+            Some("APPROVED")
+                if who != author
+                    && source.is_some()
+                    && rev["lastReviewedCommit"]
+                        .as_str()
+                        .map(str::to_ascii_lowercase)
+                        == source =>
+            {
+                approvals.push(who)
+            }
+            _ => {}
+        }
+    }
+    approvals.sort();
+    let need = cfg.min_approvals.unwrap_or(1) as usize;
+    checks.push(if approvals.len() >= need && !needs_work {
+        pass("review", format!("{} approval(s) of the exact source commit", approvals.len()))
+    } else {
+        fail(
+            "review",
+            format!(
+                "{} of {need} approval(s) of the exact source commit; changes requested: {needs_work}",
+                approvals.len()
+            ),
+        )
+    });
+
+    // Bitbucket's own merge verdict.
+    let m = &o.merge;
+    let vetoes = m["vetoes"].as_array();
+    checks.push(
+        if m["canMerge"] == true
+            && m["conflicted"] == false
+            && vetoes.is_some_and(|v| v.is_empty())
+            && !stale(m)
+        {
+            pass("merge_status", "canMerge, no conflict, no veto")
+        } else {
+            fail(
+                "merge_status",
+                format!(
+                    "canMerge={} conflicted={} vetoes={}",
+                    m["canMerge"],
+                    m["conflicted"],
+                    vetoes.map_or("unknown".to_string(), |v| v.len().to_string())
+                ),
+            )
+        },
+    );
+    let fingerprint = json!({
+        "state": state, "draft": draft, "target": target,
+        "source": source, "target_commit": target_commit,
+        "builds": builds, "approvals": approvals, "needs_work": needs_work,
+        "can_merge": m["canMerge"], "conflicted": m["conflicted"],
+        "vetoes": vetoes.map(Vec::len),
+    });
+    (checks, fingerprint, source, target_commit)
+}
+
+/// The verdict. Errors only for invalid requests and unreadable radar answers;
+/// a refusal is a normal answer with `allowed = false`.
+pub async fn check(
+    bridge: &RadarBridge<'_>,
+    cfg: &EpicPrConfig,
+    r: &EpicRequest,
+) -> Result<Verdict> {
+    r.validate()?;
+    let now = || chrono::Local::now().to_rfc3339();
+    let refused = |detail: String| Verdict {
+        allowed: false,
+        request: r.clone(),
+        source_commit: None,
+        target_commit: None,
+        checks: vec![fail("allow_list", detail)],
+        reads: 0,
+        checked_at: now(),
+    };
+    if !cfg.enabled {
+        return Ok(refused("[epic_pr] is not enabled".into()));
+    }
+    if is_production(&r.environment) {
+        return Ok(refused("production is never allowed".into()));
+    }
+    let Some(entry) = cfg.matching(r) else {
+        return Ok(refused(
+            "environment, repository, deployment key and epic ref are not an allowed combination"
+                .into(),
+        ));
+    };
+    let first = observe(bridge, r).await.context("First read failed")?;
+    let (_, before, ..) = evaluate(cfg, entry, r, &first);
+    // The answer comes from this second, last read.
+    let last = observe(bridge, r).await.context("Final read failed")?;
+    let (mut checks, after, source, target) = evaluate(cfg, entry, r, &last);
+    checks.push(if before == after {
+        pass(
+            "stable",
+            "two reads agree on commits, builds, reviews and merge status",
+        )
+    } else {
+        fail("stable", "the PR changed between the two reads; ask again")
+    });
+    Ok(Verdict {
+        allowed: checks.iter().all(|c| c.passed),
+        request: r.clone(),
+        source_commit: source,
+        target_commit: target,
+        checks,
+        reads: 2,
+        checked_at: now(),
+    })
+}
+
+/// Shared entry of CLI, MCP and HTTP: JSON arguments in, verdict JSON out.
+pub async fn check_value(
+    bridge: &RadarBridge<'_>,
+    cfg: &EpicPrConfig,
+    args: Value,
+) -> Result<Value> {
+    let req: EpicRequest = serde_json::from_value(args).context("Invalid epic PR request")?;
+    Ok(serde_json::to_value(check(bridge, cfg, &req).await?)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SRC: &str = "0123456789abcdef0123456789abcdef01234567";
+    const TGT: &str = "1111111111111111111111111111111111111111";
+
+    fn cfg() -> EpicPrConfig {
+        toml::from_str(
+            r#"
+enabled = true
+[[allow]]
+environment = "test"
+project = "DEMO"
+repo = "svc"
+deployment_key = "svc-a"
+epic_ref = "epic/example"
+"#,
+        )
+        .unwrap()
+    }
+    fn req() -> EpicRequest {
+        EpicRequest {
+            environment: "test".into(),
+            project: "DEMO".into(),
+            repo: "svc".into(),
+            deployment_key: "svc-a".into(),
+            epic_ref: "epic/example".into(),
+            pr: 7,
+        }
+    }
+    fn obs() -> Observation {
+        Observation {
+            pr: json!({"id":7,"state":"OPEN","draft":false,
+                "author":{"user":{"slug":"dev"}},
+                "fromRef":{"displayId":"feature/x","latestCommit":SRC},
+                "toRef":{"id":"refs/heads/epic/example","displayId":"epic/example","latestCommit":TGT,
+                    "repository":{"slug":"svc","project":{"key":"DEMO"}}},
+                "reviewers":[{"user":{"slug":"rev"},"status":"APPROVED","lastReviewedCommit":SRC}]}),
+            merge: json!({"canMerge":true,"conflicted":false,"vetoes":[]}),
+            builds: json!({"values":[{"key":"ci","state":"SUCCESSFUL"}],"isLastPage":true}),
+        }
+    }
+    fn verdict(o: &Observation) -> Vec<Check> {
+        let c = cfg();
+        evaluate(&c, c.matching(&req()).unwrap(), &req(), o).0
+    }
+    fn failed(o: &Observation) -> Vec<&'static str> {
+        verdict(o)
+            .into_iter()
+            .filter(|c| !c.passed)
+            .map(|c| c.name)
+            .collect()
+    }
+
+    #[test]
+    fn happy_path_passes_every_check() {
+        assert!(failed(&obs()).is_empty());
+    }
+
+    #[test]
+    fn production_words_are_refused_but_preprod_is_a_normal_name() {
+        for e in ["prod", "PRODUCTION", "prod-eu", "live", "eu.prd"] {
+            assert!(is_production(e), "{e}");
+        }
+        for e in ["test", "preprod", "uat", "product-demo"] {
+            assert!(!is_production(e), "{e}");
+        }
+        let mut c = cfg();
+        c.allow[0].environment = "prod".into();
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn each_fact_can_refuse_alone() {
+        let mut o = obs();
+        o.pr["state"] = json!("MERGED");
+        assert_eq!(failed(&o), ["open"]);
+        let mut o = obs();
+        o.pr["draft"] = json!(true);
+        assert_eq!(failed(&o), ["open"]);
+        let mut o = obs();
+        o.pr["toRef"]["displayId"] = json!("epic/other");
+        assert!(failed(&o).contains(&"epic_ref"));
+        let mut o = obs();
+        o.pr["fromRef"]["latestCommit"] = json!("abc");
+        assert!(failed(&o).contains(&"commits"));
+        let mut o = obs();
+        o.builds["values"][0]["state"] = json!("FAILED");
+        assert_eq!(failed(&o), ["builds"]);
+        let mut o = obs();
+        o.builds["isLastPage"] = json!(false);
+        assert_eq!(failed(&o), ["builds"]);
+        let mut o = obs();
+        o.builds["values"] = json!([]);
+        assert_eq!(failed(&o), ["builds"]);
+        let mut o = obs();
+        o.merge["canMerge"] = json!(false);
+        assert_eq!(failed(&o), ["merge_status"]);
+        let mut o = obs();
+        o.merge["conflicted"] = json!(true);
+        assert_eq!(failed(&o), ["merge_status"]);
+        let mut o = obs();
+        o.merge["vetoes"] = json!([{"summaryMessage":"x"}]);
+        assert_eq!(failed(&o), ["merge_status"]);
+        let mut o = obs();
+        o.merge.as_object_mut().unwrap().remove("vetoes");
+        assert_eq!(failed(&o), ["merge_status"]);
+        let mut o = obs();
+        o.merge["_radar_cache"] = json!({"status":"stale"});
+        assert_eq!(failed(&o), ["merge_status"]);
+    }
+
+    #[test]
+    fn review_must_be_an_approval_of_the_exact_source_commit() {
+        let mut o = obs();
+        o.pr["reviewers"][0]["lastReviewedCommit"] = json!(TGT);
+        assert_eq!(failed(&o), ["review"]);
+        let mut o = obs();
+        o.pr["reviewers"][0]["user"]["slug"] = json!("dev"); // the author
+        assert_eq!(failed(&o), ["review"]);
+        let mut o = obs();
+        o.pr["reviewers"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"user":{"slug":"other"},"status":"NEEDS_WORK","lastReviewedCommit":SRC}));
+        assert_eq!(failed(&o), ["review"]);
+    }
+
+    #[test]
+    fn required_builds_and_min_approvals_are_enforced() {
+        let mut c = cfg();
+        c.required_builds = vec!["deploy-check".into()];
+        let r = req();
+        assert!(
+            evaluate(&c, c.matching(&r).unwrap(), &r, &obs())
+                .0
+                .iter()
+                .any(|k| k.name == "builds" && !k.passed)
+        );
+        let mut c = cfg();
+        c.min_approvals = Some(2);
+        assert!(
+            evaluate(&c, c.matching(&r).unwrap(), &r, &obs())
+                .0
+                .iter()
+                .any(|k| k.name == "review" && !k.passed)
+        );
+    }
+
+    #[test]
+    fn allow_list_is_exact_and_config_is_default_off() {
+        let c = cfg();
+        for edit in [
+            |r: &mut EpicRequest| r.environment = "uat".into(),
+            |r: &mut EpicRequest| r.repo = "other".into(),
+            |r: &mut EpicRequest| r.deployment_key = "svc-b".into(),
+            |r: &mut EpicRequest| r.epic_ref = "epic/example2".into(),
+            |r: &mut EpicRequest| r.epic_ref = "epic/*".into(),
+        ] {
+            let mut r = req();
+            edit(&mut r);
+            assert!(c.matching(&r).is_none());
+        }
+        assert!(c.matching(&req()).is_some());
+        assert!(!EpicPrConfig::default().enabled);
+        assert!(
+            toml::from_str::<EpicPrConfig>("enabled = true\nunknown = 1").is_err(),
+            "unknown keys are rejected"
+        );
+        let on = EpicPrConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(on.validate().is_err(), "enabled needs an allow entry");
+        assert!(cfg().validate().is_ok());
+    }
+}
