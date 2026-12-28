@@ -542,6 +542,15 @@ enum JiraAction {
     },
     /// Exact authenticated Jira worklog destination (for TED preview).
     WorklogContext,
+    /// Verify an attempted immutable Jira worklog by explicit positive ID (read only).
+    WorklogProof {
+        #[arg(long)]
+        payload: String,
+        #[arg(long)]
+        token: String,
+        #[arg(long)]
+        id: String,
+    },
     /// Issue'ya worklog ekler (kalan tahmin değişmez)
     WorklogAdd {
         key: String,
@@ -592,6 +601,13 @@ enum DbAction {
 
 #[derive(Subcommand)]
 enum TempoAction {
+    /// Verify exactly one existing Tempo marker and all original facts (read only).
+    WorklogProof {
+        #[arg(long)]
+        payload: String,
+        #[arg(long)]
+        token: String,
+    },
     /// Tarih aralığındaki Tempo worklog kayıtlarını listeler (varsayılan: token sahibi)
     Worklogs {
         /// Başlangıç günü (YYYY-MM-DD)
@@ -2331,6 +2347,19 @@ async fn execute_cli(
                 JiraAction::WorklogContext => {
                     print_json(&serde_json::to_value(jira.worklog_context().await?)?)?;
                 }
+                JiraAction::WorklogProof { payload, token, id } => {
+                    print_json(
+                        &tools::worklog_contract::recover_positive(
+                            &http,
+                            cfg,
+                            "jira",
+                            &payload,
+                            &token,
+                            Some(&id),
+                        )
+                        .await?,
+                    )?;
+                }
                 JiraAction::WorklogAdd {
                     key,
                     date,
@@ -3338,6 +3367,14 @@ async fn execute_cli(
                             data["count"]
                         );
                     }
+                }
+                TempoAction::WorklogProof { payload, token } => {
+                    print_json(
+                        &tools::worklog_contract::recover_positive(
+                            &http, cfg, "tempo", &payload, &token, None,
+                        )
+                        .await?,
+                    )?;
                 }
                 TempoAction::WorklogAdd {
                     issue,

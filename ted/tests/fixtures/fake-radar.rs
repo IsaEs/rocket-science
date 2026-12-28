@@ -340,6 +340,32 @@ fn main() {
         );
         return;
     }
+    if args.iter().any(|arg| arg == "worklog-proof") {
+        let get=|name:&str|args.iter().find_map(|a|a.strip_prefix(&format!("{name}="))).unwrap();
+        let payload=get("--payload");
+        let token=get("--token");
+        let backend=if args.iter().any(|a|a=="tempo"){"tempo"}else{"jira"};
+        let issue=if payload.contains("\"issue\":\"DEMO-2\""){"DEMO-2"}else{"DEMO-1"};
+        let mut audit=fs::OpenOptions::new().create(true).append(true).open("worklog-proof-reads").unwrap();
+        writeln!(audit,"{backend} {issue}").unwrap();
+        if std::path::Path::new("worklog-proof-delay").exists() {thread::sleep(Duration::from_secs(2));}
+        let actor=fs::read_to_string("worklog-actor").unwrap_or_else(|_|"fixture".into());
+        let mode=fs::read_to_string("worklog-proof-mode").unwrap_or_default();
+        if mode == "oversized" { println!("{}", "x".repeat(65537)); return; }
+        if mode == "duplicate-proof" || mode == "duplicate-identity" {
+            let prefix = if mode == "duplicate-proof" { "\"outcome\":\"unknown\"," } else { "" };
+            let actor_prefix = if mode == "duplicate-identity" { "\"actor\":\"other\"," } else { "" };
+            println!(r#"{{{prefix}"worklog_proof":1,"context":{{{actor_prefix}"profile":"fixture","site":"https://jira.example/rest/api/2","actor":"{}"}},"token":"{token}","backend":"{backend}","issue":"{issue}","outcome":"positive","receipt_id":"42"}}"#,actor.trim());
+            return;
+        }
+        let possible=mode=="positive" || mode=="wrong-id" || mode=="wrong-token";
+        let token=if mode=="wrong-token" {"bad"} else {token};
+        let id=if mode=="wrong-id" {"99"} else {"42"};
+        let outcome=if possible {"positive"} else {"unknown"};
+        let id=if possible {format!("{id:?}")} else {"null".into()};
+        println!(r#"{{"worklog_proof":1,"context":{{"profile":"fixture","site":"https://jira.example/rest/api/2","actor":"{}"}},"token":"{token}","backend":"{backend}","issue":"{issue}","outcome":"{outcome}","receipt_id":{id}}}"#,actor.trim());
+        return;
+    }
     if args.iter().any(|arg| arg == "worklog-context") {
         if std::path::Path::new("worklog-context-delay").exists() {
             fs::write("worklog-context-waiting","").unwrap();

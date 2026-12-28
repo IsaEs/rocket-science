@@ -1386,7 +1386,7 @@ fn ted_mcp_confluence_uses_typed_bridge_and_denies_unapproved_operations() {
         .collect();
     assert_eq!(replies.len(), 7);
     let tools = replies[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 105);
+    assert_eq!(tools.len(), 110);
     for name in [
         "list",
         "inspect",

@@ -476,6 +476,7 @@ pub fn run(
                 port,
                 &state_dir,
                 &config,
+                &cwd,
                 Arc::clone(&hidden),
                 Arc::clone(&done),
                 Arc::clone(&explicit_quit),
@@ -511,6 +512,7 @@ fn run_gui(
     port: u16,
     state_dir: &Path,
     config_path: &Path,
+    radar_cwd: &Path,
     hidden: Arc<AtomicBool>,
     worker_done: Arc<AtomicBool>,
     explicit_quit: Arc<AtomicBool>,
@@ -519,6 +521,7 @@ fn run_gui(
     let terminal_host = crate::desktop_terminal::TerminalHost::new(
         state_dir.to_path_buf(),
         config_path.to_path_buf(),
+        radar_cwd.to_path_buf(),
         Arc::clone(&hidden),
     );
     let app = tauri::Builder::default()
@@ -533,8 +536,22 @@ fn run_gui(
             crate::desktop_terminal::terminal_resize,
             crate::desktop_terminal::terminal_close,
             crate::desktop_terminal::terminal_dock,
+            crate::desktop_terminal::analysis_approval_proof,
+            crate::desktop_terminal::worklog_approval_proof,
         ])
         .build(tauri::generate_context!())?;
+    // Only this daemon's exact origin may reach the approval command.
+    crate::desktop_terminal::set_dashboard_port(port);
+    app.add_capability(
+        serde_json::json!({
+            "identifier": "dashboard",
+            "description": "Dashboard may ask for a one-time analysis approval proof.",
+            "webviews": [crate::desktop_terminal::MAIN],
+            "remote": { "urls": [format!("http://127.0.0.1:{port}/")] },
+            "permissions": crate::desktop_terminal::DASHBOARD_PERMISSIONS
+        })
+        .to_string(),
+    )?;
     let terminal_app = app.handle().clone();
     let (external_tx, external_rx) = mpsc::sync_channel::<Url>(16);
     let external_stop = Arc::new(AtomicBool::new(false));

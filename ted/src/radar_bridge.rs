@@ -340,6 +340,34 @@ impl<'a> RadarBridge<'a> {
             .await
     }
 
+    /// Dedicated read-only proof command, not worklog-add or a raw write
+    /// disguised as an observation. Any old/incompatible Radar fails closed.
+    pub(crate) async fn worklog_proof(
+        &self,
+        backend: &str,
+        payload: &str,
+        token: &str,
+        id: Option<&str>,
+    ) -> Result<Value> {
+        ensure_exact_worklog_proof_args(backend, payload, token, id)?;
+        let mut args = vec![
+            backend.into(),
+            "worklog-proof".into(),
+            format!("--payload={payload}"),
+            format!("--token={token}"),
+        ];
+        if let Some(id) = id {
+            args.push(format!("--id={id}"));
+        }
+        self.exec_checked(args, &[], |data| {
+            if data["worklog_proof"] != 1 {
+                bail!("Unsupported Radar worklog proof version");
+            }
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn read(&self, request: ReadRequest<'_>) -> Result<Value> {
         let args = request.args()?;
         self.exec_checked(args, &[], |data| request.validate_response(data))
@@ -453,6 +481,18 @@ impl<'a> RadarBridge<'a> {
 
     async fn exec_inner(&self, args: Vec<String>, ok_codes: &[i32]) -> Result<Value> {
         self.config.validate()?;
+        let exact_proof = args.get(1).is_some_and(|arg| arg == "worklog-proof")
+            && matches!(args.first().map(String::as_str), Some("jira" | "tempo"));
+        let output_limit = if exact_proof {
+            self.config.max_output_bytes.min(64 * 1024)
+        } else {
+            self.config.max_output_bytes
+        };
+        let timeout_seconds = if exact_proof {
+            self.config.timeout_seconds.min(30)
+        } else {
+            self.config.timeout_seconds
+        };
         let mut command =
             crate::background_process::async_command(self.config.resolved_executable());
         command.arg("--json").arg("--fresh");
@@ -478,11 +518,11 @@ impl<'a> RadarBridge<'a> {
         let wait = async {
             tokio::try_join!(
                 child.wait(),
-                read_limited(stdout, self.config.max_output_bytes),
+                read_limited(stdout, output_limit),
                 read_limited(stderr, STDERR_LIMIT)
             )
         };
-        let result = timeout(Duration::from_secs(self.config.timeout_seconds), wait).await;
+        let result = timeout(Duration::from_secs(timeout_seconds), wait).await;
         let (status, stdout, stderr) = match result {
             Ok(Ok(output)) => output,
             Ok(Err(error)) => {
@@ -491,15 +531,19 @@ impl<'a> RadarBridge<'a> {
             }
             Err(_) => {
                 let _ = child.kill().await;
-                bail!(
-                    "Radar command timed out after {} seconds",
-                    self.config.timeout_seconds
-                );
+                bail!("Radar command timed out after {} seconds", timeout_seconds);
             }
         };
         if !status.success() && !status.code().is_some_and(|code| ok_codes.contains(&code)) {
             let message = String::from_utf8_lossy(&stderr);
             bail!("Radar exited with {status}: {}", message.trim());
+        }
+        if exact_proof {
+            // Deserialize the typed envelope BEFORE parsing into Value:
+            // duplicate fields in the proof/identity must not disappear.
+            let proof: crate::worklog::PositiveProof = serde_json::from_slice(&stdout)
+                .context("Radar returned invalid worklog proof JSON")?;
+            return Ok(serde_json::to_value(proof)?);
         }
         serde_json::from_slice(&stdout).context("Radar returned invalid JSON")
     }
@@ -1294,6 +1338,24 @@ impl WriteRequest<'_> {
             }
         }
     }
+}
+
+fn ensure_exact_worklog_proof_args(
+    backend: &str,
+    payload: &str,
+    token: &str,
+    id: Option<&str>,
+) -> Result<()> {
+    if payload.len() > 32 * 1024
+        || token.len() != 64
+        || !token.bytes().all(|b| b.is_ascii_hexdigit())
+        || !(backend == "tempo" && id.is_none()
+            || backend == "jira"
+                && id.is_some_and(|s| s.parse::<u64>().is_ok_and(|n| n > 0 && n.to_string() == s)))
+    {
+        bail!("Invalid exact worklog proof request");
+    }
+    Ok(())
 }
 
 fn validate_worklog(

@@ -147,6 +147,7 @@ fn tools() -> Vec<Value> {
         false,
     );
     entries.extend(crate::mcp_approvals::tools());
+    entries.extend(crate::mcp_worklog::tools());
     entries.extend(crate::mcp_compare::tools());
     entries.extend(crate::mcp_pr::tools());
     entries.extend(crate::mcp_monitoring::tools());
@@ -342,8 +343,8 @@ fn workspace_tools() -> Vec<Value> {
     );
     tool(
         "analysis_approve",
-        "Only after the user reviews the exact current analysis and explicitly approves development: save approval and prepare a linked Claude or Copilot development UUID in the same cwd. If unresolved questions remain, user must explicitly accept them with their reason. Never launch or transition Jira.",
-        json!({"key":strg(),"expected_revision":{"type":"integer","minimum":0},"confirmed":flag(),"accept_questions":flag(),"question_reason":strg(),"provider":{"type":"string","enum":["claude","copilot"]}}),
+        "Always fails closed for agents: only the user can approve, in the TED desktop window (one-time proof minted there; none exists for MCP/CLI). Do not ask for or relay approval. Original text: only after the user reviews the exact current analysis and explicitly approves development: save approval and prepare manual development instructions. mode same_session reuses the exact analysis record (same provider, default when compatible); new_session reserves a distinct UUID in the original cwd, required for different providers. Existing choice is retained. If unresolved questions remain, user must explicitly accept them with their reason. Never launch or transition Jira.",
+        json!({"key":strg(),"expected_revision":{"type":"integer","minimum":0},"confirmed":flag(),"accept_questions":flag(),"question_reason":strg(),"provider":{"type":"string","enum":["claude","copilot"]},"mode":{"type":"string","enum":["same_session","new_session"]}}),
         &["key", "expected_revision", "confirmed"],
         false,
     );
@@ -589,6 +590,8 @@ fn decode_workspace(name: &str, mut args: Value) -> Result<crate::workspace::Req
     if a.contains_key("action") {
         bail!("action araç adından belirlenir");
     }
+    // Approval proofs exist only inside the desktop window, never in tool input.
+    a.remove("proof");
     a.insert(
         "action".into(),
         json!(name.trim_start_matches("ted_workspace_")),
@@ -643,6 +646,9 @@ async fn handle_with_cache(
             let result = async {
                 if name.starts_with("ted_approvals_") {
                     return crate::mcp_approvals::call(name, args, config, cwd, state_dir).await;
+                }
+                if name.starts_with("ted_worklog_") {
+                    return crate::mcp_worklog::call(name, args, config, cwd, state_dir).await;
                 }
                 if name.starts_with("ted_review_session_") {
                     return review_session_call(name, args, state_dir);
@@ -957,9 +963,37 @@ mod tests {
         )
         .await;
         assert_eq!(denied["isError"], true);
-        let accepted=invoke("ted_workspace_analysis_approve",json!({"key":key,"expected_revision":1,"confirmed":true,"accept_questions":true,"question_reason":"fixture accepted"})).await;
-        assert_eq!(accepted["isError"], false);
-        let dev_id = data(&accepted)["id"].clone();
+        // An agent cannot approve through MCP, even when it invents a proof field.
+        let forged=invoke("ted_workspace_analysis_approve",json!({"key":key,"expected_revision":1,"confirmed":true,"accept_questions":true,"question_reason":"fixture accepted","mode":"new_session","proof":"0123456789abcdef0123456789abcdef"})).await;
+        assert_eq!(forged["isError"], true);
+        // The person's approval, as the desktop window would give it.
+        let store = crate::work::Store::new(dir);
+        let proof = crate::approval_proof::mint(
+            store
+                .analysis_approval_binding(
+                    key,
+                    1,
+                    crate::workspace::CliProvider::Claude,
+                    crate::analysis_work::DevelopmentMode::NewSession,
+                    true,
+                    "fixture accepted",
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let (_, dev_id) = store
+            .analysis_approve_mode(
+                key,
+                1,
+                true,
+                true,
+                "fixture accepted",
+                None,
+                Some(crate::analysis_work::DevelopmentMode::NewSession),
+                Some(&proof),
+            )
+            .unwrap();
+        let dev_id = json!(dev_id);
         assert_ne!(start_id, dev_id);
         let spec = invoke("ted_workspace_resume_info", json!({"key":key,"id":dev_id})).await;
         assert_eq!(data(&spec)["args"][0], "--session-id");
@@ -1054,7 +1088,7 @@ mod tests {
     }
     #[test]
     fn tools_are_typed_and_not_overridable() {
-        assert_eq!(tools().len(), 105);
+        assert_eq!(tools().len(), 110);
         assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());
         assert!(
             decode_workspace(

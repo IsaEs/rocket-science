@@ -220,6 +220,37 @@ impl RadarHttp {
         self.send_upstream(request, service, Some(max_bytes)).await
     }
 
+    /// Worklog reconciliation's read-only POST search is a narrowly scoped
+    /// exception to the GET/HEAD bounded reader. Never use it for a write URL.
+    /// No cache, redirects (caller uses exact_worklog_copy), or error bodies.
+    pub(crate) async fn send_worklog_proof_json(
+        &self,
+        req: RequestBuilder,
+        max_bytes: usize,
+    ) -> Result<Value> {
+        let request = req
+            .build()
+            .map_err(|_| anyhow!("Invalid worklog proof request"))?;
+        anyhow::ensure!(
+            request.method() == reqwest::Method::GET
+                || (request.method() == reqwest::Method::POST
+                    && request
+                        .url()
+                        .path()
+                        .ends_with("/rest/tempo-timesheets/4/worklogs/search")),
+            "Worklog proof may only read",
+        );
+        let text = self
+            .send_upstream(request, "Worklog proof", Some(max_bytes))
+            .await?;
+        // The log reader preserves lossy UTF-8 for display; evidence must
+        // instead fail closed even if a replacement character could match.
+        anyhow::ensure!(!text.contains('�'), "Invalid UTF-8 worklog evidence");
+        serde_json::from_str::<UniqueJson>(&text)
+            .map(|v| v.0)
+            .context("Invalid or ambiguous worklog evidence JSON")
+    }
+
     async fn send_text_with_cache_state(
         &self,
         req: RequestBuilder,
@@ -513,6 +544,69 @@ impl RadarHttp {
         }
 
         Ok((body, None))
+    }
+}
+
+/// Evidence JSON must not use a duplicate key to hide contradictory facts
+/// (Value normally accepts the last occurrence). Strict only for proof reads,
+/// not the legacy Radar display/parser contract.
+struct UniqueJson(Value);
+impl<'de> serde::Deserialize<'de> for UniqueJson {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::{self, MapAccess, SeqAccess, Visitor};
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = UniqueJson;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("JSON with unique object keys")
+            }
+            fn visit_bool<E: de::Error>(self, v: bool) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueJson(Value::Bool(v)))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueJson(Value::from(v)))
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueJson(Value::from(v)))
+            }
+            fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<Self::Value, E> {
+                serde_json::Number::from_f64(v)
+                    .map(|n| UniqueJson(Value::Number(n)))
+                    .ok_or_else(|| E::custom("Invalid evidence number"))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueJson(Value::String(v.into())))
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueJson(Value::String(v)))
+            }
+            fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueJson(Value::Null))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(UniqueJson(v)) = a.next_element::<UniqueJson>()? {
+                    out.push(v)
+                }
+                Ok(UniqueJson(Value::Array(out)))
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut out = serde_json::Map::new();
+                while let Some((k, UniqueJson(v))) = a.next_entry::<String, UniqueJson>()? {
+                    if out.insert(k, v).is_some() {
+                        return Err(de::Error::custom("Duplicate worklog evidence field"));
+                    }
+                }
+                Ok(UniqueJson(Value::Object(out)))
+            }
+        }
+        d.deserialize_any(V)
     }
 }
 
