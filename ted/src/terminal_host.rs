@@ -1039,6 +1039,31 @@ impl std::fmt::Display for ConnectError {
 }
 impl std::error::Error for ConnectError {}
 
+/// Acquire only an existing plain lock file; never create state while probing.
+fn existing_host_lock(state_dir: &Path) -> Result<Option<FileLock>, ConnectError> {
+    let lock_path = state_dir.join(DIR).join(LOCK_FILE);
+    let metadata = match std::fs::symlink_metadata(&lock_path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(ConnectError::Other(format!(
+                "terminal host lock could not be checked: {e}"
+            )));
+        }
+    };
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(ConnectError::Other(
+            "terminal host lock is not a plain file".into(),
+        ));
+    }
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .and_then(FileLock::try_from_file)
+        .map_err(|e| ConnectError::Other(format!("terminal host lock could not be checked: {e}")))
+}
+
 /// Identity errors are not absence. If no record exists, only an absent host
 /// directory (first launch) or a positively free, existing host lock can prove
 /// that no cooperating host owns this state. This probe creates no files.
@@ -1072,33 +1097,7 @@ fn checked_info(state_dir: &Path) -> Result<HostInfo, ConnectError> {
             match std::fs::symlink_metadata(&dir) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(ConnectError::NotRunning),
                 Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
-                    let lock_path = dir.join(LOCK_FILE);
-                    let metadata = match std::fs::symlink_metadata(&lock_path) {
-                        Ok(meta) => meta,
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            return Err(ConnectError::IdentityPending);
-                        }
-                        Err(e) => {
-                            return Err(ConnectError::Other(format!(
-                                "terminal host lock could not be checked: {e}"
-                            )));
-                        }
-                    };
-                    if !metadata.is_file() || metadata.file_type().is_symlink() {
-                        return Err(ConnectError::Other(
-                            "terminal host lock is not a plain file".into(),
-                        ));
-                    }
-                    let lock = std::fs::OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .open(lock_path)
-                        .and_then(FileLock::try_from_file)
-                        .map_err(|e| {
-                            ConnectError::Other(format!(
-                                "terminal host lock could not be checked: {e}"
-                            ))
-                        })?;
+                    let lock = existing_host_lock(state_dir)?;
                     match lock {
                         Some(_guard)
                             if std::fs::symlink_metadata(&path)
@@ -1190,16 +1189,26 @@ impl Client {
         }
         let conn = match open(&info) {
             Ok(conn) => conn,
-            // The endpoint is missing: that proves absence only when the recorded
-            // process is gone too. A live process behind an unreachable endpoint
-            // may still own terminals.
-            Err(ConnectError::NotRunning)
-                if !matches!(agent_live::probe(info.pid), agent_live::Probe::Absent) =>
-            {
-                return Err(ConnectError::Other(format!(
-                    "terminal host (pid {}) is alive but not reachable",
-                    info.pid
-                )));
+            // An absent endpoint and old PID are not enough: a replacement may
+            // already own the lock but have yet to publish its new identity.
+            Err(ConnectError::NotRunning) => {
+                if !matches!(agent_live::probe(info.pid), agent_live::Probe::Absent) {
+                    return Err(ConnectError::Other(format!(
+                        "terminal host (pid {}) may be alive but not reachable",
+                        info.pid
+                    )));
+                }
+                let Some(_guard) = existing_host_lock(state_dir)? else {
+                    return Err(ConnectError::IdentityPending);
+                };
+                // Hold the lock while verifying the previously observed
+                // generation has not changed and the PID is still absent.
+                if checked_info(state_dir).is_ok_and(|current| current == info)
+                    && matches!(agent_live::probe(info.pid), agent_live::Probe::Absent)
+                {
+                    return Err(ConnectError::NotRunning);
+                }
+                return Err(ConnectError::IdentityPending);
             }
             Err(e) => return Err(e),
         };
@@ -1806,6 +1815,46 @@ mod tests {
             "none",
             "free existing lock proves cooperating host absent"
         );
+    }
+
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn stale_identity_requires_free_existing_lock_to_prove_absence() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path().join(DIR);
+        std::fs::create_dir(&dir).unwrap();
+        // No real process is created or killed; confirm the synthetic PID is absent.
+        let pid = i32::MAX as u32;
+        assert_eq!(agent_live::probe(pid), agent_live::Probe::Absent);
+        let info = HostInfo {
+            endpoint: dir.join("not-present.sock").display().to_string(),
+            token: "0".repeat(64),
+            protocol: PROTOCOL,
+            pid,
+            version: "x".into(),
+            exe: String::new(),
+            started_at: String::new(),
+        };
+        std::fs::write(info_path(state.path()), serde_json::to_vec(&info).unwrap()).unwrap();
+        assert_eq!(status(state.path()).state, "unknown");
+        assert!(!dir.join(LOCK_FILE).exists());
+        let lock = FileLock::try_acquire(&dir.join(LOCK_FILE))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            Client::connect(state.path()),
+            Err(ConnectError::IdentityPending)
+        ));
+        let pending = status(state.path());
+        assert_eq!(pending.state, "unknown");
+        assert!(!pending.live_known);
+        assert!(gate_decision(&pending, Some(PROTOCOL)).is_err());
+        drop(lock);
+        assert!(matches!(
+            Client::connect(state.path()),
+            Err(ConnectError::NotRunning)
+        ));
+        assert_eq!(status(state.path()).state, "none");
     }
 
     #[test]
