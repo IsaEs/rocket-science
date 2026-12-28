@@ -49,6 +49,7 @@ pub mod sessions;
 pub mod statusbar;
 pub mod story;
 pub mod support;
+pub mod terminal_host;
 pub mod trace;
 pub mod triage;
 pub mod update;

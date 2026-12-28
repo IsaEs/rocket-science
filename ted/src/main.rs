@@ -62,6 +62,28 @@ enum ClaudeMcpCommand {
 }
 
 #[derive(Subcommand)]
+enum TerminalHostAction {
+    /// Run the host in this process (started by TED from its private copy).
+    #[command(hide = true)]
+    Run {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
+    /// Print the host state and number of running terminals as JSON.
+    Status {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
+    /// Stop the host. Refused while terminals run, unless --force (which ends them).
+    Stop {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum Command {
     /// Launch TED's desktop window and keep monitoring in the system tray.
     Desktop {
@@ -77,6 +99,11 @@ enum Command {
         quit: bool,
         #[arg(long, hide = true)]
         keep_session: bool,
+    },
+    /// Persistent terminal host: owns the terminal tabs' processes so they survive closing or updating TED.
+    TerminalHost {
+        #[command(subcommand)]
+        action: TerminalHostAction,
     },
     /// Çevrimdışı kullanım kılavuzu; config, örnekler ve güvenlik.
     Manual {
@@ -1272,6 +1299,18 @@ async fn run(command: Command) -> Result<()> {
     match command {
         Command::Desktop { .. } => bail!("Desktop must run on the main thread"),
         Command::Manual { topic } => print!("{}", manual::render(topic)),
+        Command::TerminalHost { action } => match action {
+            TerminalHostAction::Run { state_dir } => ted::terminal_host::run_process(&state_dir)?,
+            TerminalHostAction::Status { state_dir } => emit(&serde_json::to_value(
+                ted::terminal_host::status(&state_dir),
+            )?)?,
+            TerminalHostAction::Stop { state_dir, force } => {
+                match ted::terminal_host::Client::connect(&state_dir) {
+                    Ok(client) => client.shutdown(force).map_err(|e| anyhow::anyhow!(e))?,
+                    Err(e) => bail!("{e}"),
+                }
+            }
+        },
         Command::Project {
             config,
             cwd,
