@@ -878,6 +878,21 @@ mod tests {
                     .is_none(),
                 "desktop fence still held after refusal"
             );
+            // Exact replace helper's rollback branch: staging disappeared
+            // after verification. Run only on the synthetic executable under
+            // both target and desktop locks, and require restoration.
+            let target_lock = UpdateLock::acquire(&second).unwrap();
+            let original = std::fs::read(&second).unwrap();
+            let missing = dir.path().join("missing-stage");
+            assert!(replace(&second, &missing).is_err());
+            assert_eq!(std::fs::read(&second).unwrap(), original);
+            assert!(
+                crate::file_lock::FileLock::try_acquire(&lock_path)
+                    .unwrap()
+                    .is_none(),
+                "desktop fence still held after rollback"
+            );
+            drop(target_lock);
             drop(guard);
             assert!(
                 crate::file_lock::FileLock::try_acquire(&lock_path)
