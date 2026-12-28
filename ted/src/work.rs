@@ -794,7 +794,7 @@ impl Store {
             .find(|p| p.id == id)
             .with_context(|| format!("No package {id} on {key}"))?;
         let material = branch.is_some_and(|b| b != current.branch);
-        if branch.is_some() {
+        if let Some(requested_branch) = branch {
             if status.is_some() || pr_url.is_some() || note.is_some() {
                 bail!("Branch bağını durum/not/PR değişikliklerinden ayrı onaylayın");
             }
@@ -813,7 +813,7 @@ impl Store {
             {
                 bail!("Paketin kayıtlı alt görevi ve servisi birebir doğrulanmalı");
             }
-            if !branch_matches_child(branch.expect("branch present"), &current.subtask) {
+            if !branch_matches_child(requested_branch, &current.subtask) {
                 bail!("Branch kayıtlı alt görev anahtarını tam bir token olarak içermeli");
             }
             if work.ambiguous_package_identity()
