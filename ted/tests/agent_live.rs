@@ -2484,27 +2484,45 @@ fn handoff_uuid_alias_attach_and_unknown_inventory_fail_closed() {
             .attach_claude("DEMO-1", &alias, &repo, None, None, None)
             .is_err()
     );
-    // Otherwise harmless-looking corrupt input cannot prove absence.
+    // A corrupt unrelated record never blocks ordinary work...
     std::fs::write(
         state.join("work").join("DEMO-3").join("work.json"),
         "{ not json",
     )
     .unwrap();
     let other = "8bafb3ab-7ab1-4cd6-b0f4-000000000001";
+    assert!(
+        store
+            .attach_claude("DEMO-2", other, &repo, None, None, None)
+            .is_ok()
+    );
+    // ...but a handoff UUID already recorded elsewhere is still refused.
+    assert!(
+        store
+            .attach_claude("DEMO-2", &uuid, &repo, None, None, None)
+            .is_err()
+    );
+    // A handoff start needs a complete ownership inventory: it refuses, names the file and
+    // says how to fix it.
+    let repo2 = tree(root, "repo2");
+    git_init(&repo2);
+    save(
+        &state,
+        "DEMO-4",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo2)],
+    );
+    let token4 = store
+        .handoff_preview("DEMO-4", "s1", Some("other text"))
+        .unwrap()["approval"]["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let err = store
-        .attach_claude("DEMO-2", other, &repo, None, None, None)
+        .handoff_create("DEMO-4", "s1", "other text", true, &token4)
         .unwrap_err()
         .to_string();
-    assert!(err.contains("DEMO-3"), "{err}");
-    // A corrupt record that holds session/handoff data refuses, naming the file.
-    std::fs::write(
-        state.join("work").join("DEMO-3").join("work.json"),
-        format!("{{ broken \"external_id\": \"{uuid}\""),
-    )
-    .unwrap();
-    let err = store
-        .attach_claude("DEMO-2", &uuid, &repo, None, None, None)
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("DEMO-3") && err.contains("work.json"), "{err}");
+    assert!(
+        err.contains("DEMO-3") && err.contains("work.json") && err.contains("onar"),
+        "{err}"
+    );
 }

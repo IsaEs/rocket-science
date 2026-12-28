@@ -906,7 +906,7 @@ impl Store {
         // Re-attaching a handoff would claim a checkout without a
         // generation-bound native process proof. Defer it, even for an
         // ended target. Case aliases must never create an ordinary row.
-        self.validate_claude_uuid_owner(key, &w, external_id, None, true)?;
+        self.validate_claude_uuid_owner(key, &w, external_id, None, true, false)?;
         if w.sessions
             .iter()
             .any(|s| s.external_id.eq_ignore_ascii_case(external_id) && s.handoff.is_some())
@@ -1294,7 +1294,7 @@ impl Store {
                 break id;
             }
         };
-        self.validate_claude_uuid_owner(key, &w, &external_id, None, false)?;
+        self.validate_claude_uuid_owner(key, &w, &external_id, None, false, true)?;
         w.sessions.push(AgentSession {
             id: id.clone(),
             agent: "Claude".into(),
@@ -1528,39 +1528,71 @@ impl Store {
 
     /// Unknown/corrupt records cannot be assumed unrelated to a checkout or
     /// UUID. Textual needles are not proof of absence (JSON escapes, aliases).
-    fn other_records(&self, current: &str) -> Result<Vec<Work>> {
-        let keys = self
-            .keys()
-            .context("İş kayıtları dizini okunamadı; izinleri kontrol edin")?;
-        ensure!(keys.len() <= 1000, "İş kaydı sayısı tarama sınırını aştı");
+    ///
+    /// `strict` (handoff creation/claim/rollback) refuses on any unreadable or corrupt record,
+    /// naming the file and how to fix it. Ordinary work (`strict == false`) is never blocked by an
+    /// unrelated record: such records are skipped, because a handoff start is the only thing
+    /// that needs a complete ownership inventory.
+    fn other_records(&self, current: &str, strict: bool) -> Result<Vec<Work>> {
+        let keys = match self.keys() {
+            Ok(keys) => keys,
+            Err(_) if !strict => return Ok(Vec::new()),
+            Err(e) => {
+                return Err(e).context(
+                    "İş kayıtları dizini okunamadı; state_dir/work izinlerini kontrol edin (yeni aktarım başlatılamaz, diğer işler etkilenmez)",
+                );
+            }
+        };
+        if keys.len() > 1000 {
+            ensure!(
+                !strict,
+                "İş kaydı sayısı tarama sınırını aştı; eski işleri arşivleyin"
+            );
+            return Ok(Vec::new());
+        }
         let mut out = Vec::new();
         let mut total_bytes = 0usize;
         for k in keys.into_iter().filter(|k| k != current) {
-            let path = self.dir(&k)?.join("work.json");
-            const MAX_RECORD_BYTES: u64 = 4 * 1024 * 1024;
-            use std::io::Read;
-            let file = std::fs::File::open(&path)
-                .with_context(|| format!("{} okunamıyor", path.display()))?;
-            let mut text = String::new();
-            file.take(MAX_RECORD_BYTES + 1).read_to_string(&mut text)?;
-            ensure!(
-                text.len() as u64 <= MAX_RECORD_BYTES,
-                "Work ownership record exceeds budget: {}",
-                path.display()
-            );
-            total_bytes = total_bytes.saturating_add(text.len());
-            ensure!(
-                total_bytes <= 32 * 1024 * 1024,
-                "Work ownership scan exceeds total byte budget"
-            );
-            let w: Work = serde_json::from_str(&text).with_context(|| {
-                format!(
-                    "{} bozuk; kayıt onarılmadan sahiplik doğrulanamaz",
+            let record = (|| -> Result<Work> {
+                let path = self.dir(&k)?.join("work.json");
+                const MAX_RECORD_BYTES: u64 = 4 * 1024 * 1024;
+                use std::io::Read;
+                let file = std::fs::File::open(&path).with_context(|| {
+                    format!(
+                        "{} okunamıyor; dosya izinlerini düzeltin veya kaydı yedekten geri alın",
+                        path.display()
+                    )
+                })?;
+                let mut text = String::new();
+                file.take(MAX_RECORD_BYTES + 1).read_to_string(&mut text)?;
+                ensure!(
+                    text.len() as u64 <= MAX_RECORD_BYTES,
+                    "{} sahiplik kaydı sınırı aşıyor; dosyayı küçültün veya arşivleyin",
                     path.display()
-                )
-            })?;
-            ensure!(w.key == k, "Work record key mismatch {}", path.display());
-            out.push(w);
+                );
+                total_bytes = total_bytes.saturating_add(text.len());
+                ensure!(
+                    total_bytes <= 32 * 1024 * 1024,
+                    "Sahiplik taraması toplam bayt sınırını aştı; eski işleri arşivleyin"
+                );
+                let w: Work = serde_json::from_str(&text).with_context(|| {
+                    format!(
+                        "{} bozuk; JSON'u onarın veya yedekten geri alın (yeni aktarım başlatılamaz, diğer işler etkilenmez)",
+                        path.display()
+                    )
+                })?;
+                ensure!(
+                    w.key == k,
+                    "{} başka bir işin anahtarını içeriyor; dosyayı onarın",
+                    path.display()
+                );
+                Ok(w)
+            })();
+            match record {
+                Ok(w) => out.push(w),
+                Err(e) if strict => return Err(e),
+                Err(_) => {}
+            }
         }
         Ok(out)
     }
@@ -1587,6 +1619,7 @@ impl Store {
         uuid: &str,
         holder: Option<&str>,
         attach: bool,
+        strict: bool,
     ) -> Result<()> {
         let matches: Vec<_> = current
             .sessions
@@ -1607,7 +1640,7 @@ impl Store {
                 "Handoff UUID cannot be attached; native first launch only"
             );
         }
-        for other in self.other_records(key)? {
+        for other in self.other_records(key, strict)? {
             ensure!(
                 !other
                     .sessions
@@ -1681,7 +1714,7 @@ impl Store {
         if let Some(found) = pending(current) {
             return Ok(Some(found));
         }
-        for w in self.other_records(&current.key)? {
+        for w in self.other_records(&current.key, true)? {
             if let Some(found) = pending(&w) {
                 return Ok(Some(found));
             }
@@ -1805,6 +1838,7 @@ impl Store {
                 &row.external_id.to_ascii_lowercase(),
                 Some(id),
                 false,
+                row.handoff.is_some(),
             )?;
         }
         let Some(h) = row.handoff.as_ref() else {
@@ -1884,6 +1918,7 @@ impl Store {
                 &row.external_id.to_ascii_lowercase(),
                 Some(id),
                 false,
+                false,
             )?;
         }
         Ok(())
@@ -1898,6 +1933,7 @@ impl Store {
                 w,
                 &row.external_id.to_ascii_lowercase(),
                 Some(&row.id),
+                false,
                 false,
             )?;
         }
