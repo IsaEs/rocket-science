@@ -1385,7 +1385,22 @@ fn ted_mcp_confluence_uses_typed_bridge_and_denies_unapproved_operations() {
         .collect();
     assert_eq!(replies.len(), 7);
     let tools = replies[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 99);
+    assert_eq!(tools.len(), 101);
+    for (name, read_only) in [
+        ("ted_workspace_development_preflight", true),
+        ("ted_workspace_development_apply", false),
+    ] {
+        let matches = tools
+            .iter()
+            .filter(|tool| tool["name"] == name)
+            .collect::<Vec<_>>();
+        assert_eq!(matches.len(), 1, "exactly one typed tool: {name}");
+        let tool = matches[0];
+        assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+        assert_eq!(tool["annotations"]["readOnlyHint"], read_only);
+        assert_eq!(tool["annotations"]["destructiveHint"], !read_only);
+        assert_eq!(tool["annotations"]["openWorldHint"], true);
+    }
     for name in [
         "list",
         "inspect",
