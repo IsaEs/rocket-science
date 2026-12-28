@@ -3545,7 +3545,7 @@ function analysisPanel(key, work, reload, bindingPending = false) {
         window.setTimeout(() => void poll(), 4500);
     }
     if (bindingPending)
-        section.append(h("p", { class: "muted small", textContent: "Paket bağları değişti. İş planı ve paketler bölümünde güncel bağları inceleyip onaylamadan development açılamaz." }));
+        section.append(h("p", { class: "muted small", textContent: "Paket bağları eksik, belirsiz veya değişti. İş planı ve paketler bölümünde her paket için servis, benzersiz alt görev ve alt görev anahtarını içeren branch tamamlanıp onaylanmadan development açılamaz." }));
     if (development) {
         section.append(h("h4", { textContent: development.agent + " development oturumu" }));
         if (ready)
@@ -3657,7 +3657,7 @@ async function drawWork(key, box, analysisBox, summary, discardAnalysisDraft = f
                     sel.addEventListener("change", () => {
                         api(`/work/${encodeURIComponent(key)}/packages/${encodeURIComponent(p.id)}`, { method: "POST", body: JSON.stringify({ status: sel.value }) }).catch((e) => showError(msg, e));
                     });
-                    const branch = h("input", { type: "text", value: p.branch, ariaLabel: `Paket ${p.id} branch`, placeholder: "Tam feature branch" });
+                    const branch = h("input", { type: "text", value: p.branch, ariaLabel: `Paket ${p.id} branch`, placeholder: "Alt görev anahtarını içeren branch" });
                     const unique = work.packages.filter(q => q.repo.toLowerCase() === p.repo.toLowerCase()).length === 1 && work.packages.filter(q => q.subtask?.toLowerCase() === p.subtask?.toLowerCase()).length === 1;
                     const canBind = !!bindingDigest && !!p.repo && !!p.subtask && unique && p.subtask !== key;
                     const bind = h("button", { type: "button", textContent: "Branch bağla", disabled: true });

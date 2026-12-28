@@ -37,6 +37,26 @@ pub fn valid_branch(value: &str) -> bool {
             .all(|c| c.is_alphanumeric() || "-_./".contains(c))
 }
 
+/// Local naming policy only: the recorded child key must occur as a complete
+/// ASCII-alphanumeric token in the branch. This is not a live Jira/Git proof.
+pub fn branch_matches_child(branch: &str, child: &str) -> bool {
+    if !valid_branch(branch) || !valid_issue_key(child) {
+        return false;
+    }
+    let branch = branch.to_ascii_uppercase();
+    branch.match_indices(child).any(|(start, value)| {
+        let end = start + value.len();
+        branch[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric())
+            && branch[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_alphanumeric())
+    })
+}
+
 pub const STATUSES: [&str; 4] = ["todo", "doing", "done", "blocked"];
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -207,8 +227,38 @@ impl Work {
         })
     }
 
+    /// The caller holds the story lock. All material identity changes, even
+    /// preapproval planning, advance the same monotonic generation. Status,
+    /// note and PR link are deliberately outside identity.
+    fn record_identity_transition(&mut self, before: &str, explicit_binding: bool) -> Result<()> {
+        if self.identity_digest() == before {
+            return Ok(());
+        }
+        self.package_binding_revision = self
+            .package_binding_revision
+            .checked_add(1)
+            .context("Paket bağ revizyonu sınırı")?;
+        if explicit_binding
+            || self.package_reviewed_identity.is_some()
+            || self.analysis.as_ref().is_some_and(|a| a.approval.is_some())
+        {
+            self.package_binding_pending = true;
+        }
+        Ok(())
+    }
+
+    fn complete_package_identities(&self) -> bool {
+        !self.ambiguous_package_identity()
+            && self.packages.iter().all(|p| {
+                !p.id.trim().is_empty()
+                    && !p.repo.trim().is_empty()
+                    && p.subtask != self.key
+                    && branch_matches_child(&p.branch, &p.subtask)
+            })
+    }
+
     pub fn package_bindings_need_review(&self) -> bool {
-        self.ambiguous_package_identity()
+        !self.complete_package_identities()
             || self.package_binding_pending
             || self
                 .package_reviewed_identity
@@ -263,6 +313,9 @@ pub fn check_result(key: &str, result: &PlanResult) -> Vec<String> {
             problems.push(format!("packages[{i}]: title is empty"));
         } else if !seen.insert(p.title.trim().to_lowercase()) {
             problems.push(format!("packages[{i}]: title {:?} is repeated", p.title));
+        }
+        if !p.branch.is_empty() && !valid_branch(&p.branch) {
+            problems.push(format!("packages[{i}]: invalid branch"));
         }
     }
     problems
@@ -531,6 +584,7 @@ impl Store {
         }
         let _lock = self.lock(key)?;
         let mut work = self.load(key)?;
+        let before = work.identity_digest();
         for p in result.packages {
             let title = p.title.trim().to_string();
             if work
@@ -552,6 +606,7 @@ impl Store {
                 subtask: String::new(),
             });
         }
+        work.record_identity_transition(&before, false)?;
         write_atomic(
             &self.dir(key)?.join("plan.md"),
             result.plan_md.trim().as_bytes(),
@@ -622,28 +677,56 @@ impl Store {
                 .context("radar did not return the new issue key")?
                 .to_string();
             // Save after every sub-task so a later failure never loses a created key.
-            let _lock = self.lock(key)?;
-            let mut work = self.load(key)?;
-            if let Some(p) = work.packages.iter_mut().find(|p| p.id == pkg.id) {
-                p.subtask = sub.clone();
-            }
-            self.save(&work)?;
-            self.log(
-                key,
-                "package",
-                &format!("Created sub-task {sub}: {}", pkg.title),
-            );
+            self.record_created_subtask(key, &pkg.id, &sub)?;
             created.push((pkg.id.clone(), sub));
         }
         Ok(created)
+    }
+
+    /// Records the exact receipt from the existing Jira create-subtask path;
+    /// never overwrites a conflicting recorded child.
+    fn record_created_subtask(&self, key: &str, id: &str, sub: &str) -> Result<()> {
+        let _lock = self.lock(key)?;
+        let mut work = self.load(key)?;
+        let before = work.identity_digest();
+        if !valid_issue_key(sub) || sub == key {
+            bail!("Invalid child receipt {sub} for {key}");
+        }
+        let Some(p) = work.packages.iter_mut().find(|p| p.id == id) else {
+            self.log(key, "package", &format!("Created child receipt {sub}, package {id} unavailable; reconcile, do not recreate"));
+            bail!("Child {sub} was created; package {id} missing, reconcile without retry");
+        };
+        if !p.subtask.is_empty() && p.subtask != sub {
+            self.log(key, "package", &format!("Created child receipt {sub} conflicts with recorded child {}; reconcile, do not recreate",p.subtask));
+            bail!("Child {sub} was created, but recorded child differs; reconcile without retry");
+        }
+        if p.subtask == sub {
+            return Ok(());
+        }
+        p.subtask = sub.into();
+        if let Err(e) = work
+            .record_identity_transition(&before, false)
+            .and_then(|_| self.save(&work))
+        {
+            self.log(key, "package", &format!("Created child receipt {sub}; local recording failed for {id}, reconcile without retry"));
+            bail!(
+                "Child {sub} was created but could not be recorded; reconcile without retry: {e}"
+            );
+        }
+        self.log(key, "package", &format!("Created sub-task {sub}: {id}"));
+        Ok(())
     }
 
     pub fn add_package(&self, key: &str, title: &str, repo: &str, branch: &str) -> Result<Work> {
         if title.trim().is_empty() {
             bail!("Package title is empty");
         }
+        if !branch.is_empty() && !valid_branch(branch) {
+            bail!("Geçersiz branch adı");
+        }
         let _lock = self.lock(key)?;
         let mut work = self.load(key)?;
+        let before = work.identity_digest();
         let id = next_id("p", work.packages.iter().map(|x| x.id.clone()));
         work.packages.push(Package {
             id,
@@ -655,6 +738,7 @@ impl Store {
             note: String::new(),
             subtask: String::new(),
         });
+        work.record_identity_transition(&before, false)?;
         self.save(&work)?;
         self.log(key, "package", &format!("Added package: {title}"));
         Ok(work)
@@ -729,6 +813,9 @@ impl Store {
             {
                 bail!("Paketin kayıtlı alt görevi ve servisi birebir doğrulanmalı");
             }
+            if !branch_matches_child(branch.expect("branch present"), &current.subtask) {
+                bail!("Branch kayıtlı alt görev anahtarını tam bir token olarak içermeli");
+            }
             if work.ambiguous_package_identity()
                 || work.packages.iter().filter(|p| p.id == id).count() != 1
                 || work
@@ -758,13 +845,7 @@ impl Store {
         if branch.is_some() && !material {
             return Ok(work);
         }
-        if material {
-            work.package_binding_revision = work
-                .package_binding_revision
-                .checked_add(1)
-                .context("Paket bağ revizyonu sınırı")?;
-            work.package_binding_pending = true;
-        }
+        let before = work.identity_digest();
         let p = work
             .packages
             .iter_mut()
@@ -790,6 +871,7 @@ impl Store {
         } else {
             format!("{} {} → {}", p.id, p.title, p.status)
         };
+        work.record_identity_transition(&before, material)?;
         self.save(&work)?;
         self.log(key, "package", &line);
         Ok(work)
@@ -814,22 +896,10 @@ impl Store {
         {
             bail!("Önce güncel analiz revizyonunu onaylayın");
         }
-        if work.ambiguous_package_identity() {
-            bail!("Paket listesi belirsiz: yinelenen servis, alt görev veya paket kimliği");
-        }
-        let mut services = std::collections::BTreeSet::new();
-        let mut children = std::collections::BTreeSet::new();
-        for p in work.packages.iter().filter(|p| !p.repo.is_empty()) {
-            if !services.insert(p.repo.to_ascii_lowercase())
-                || !valid_issue_key(&p.subtask)
-                || p.subtask == key
-                || !children.insert(p.subtask.to_ascii_uppercase())
-                || !valid_branch(&p.branch)
-            {
-                bail!(
-                    "Paket listesi belirsiz veya eksik: her servis için kayıtlı benzersiz alt görev ve branch gerekli"
-                );
-            }
+        if !work.complete_package_identities() {
+            bail!(
+                "Paket listesi belirsiz veya eksik: her paket için benzersiz servis, kayıtlı alt görev ve alt görev anahtarını tam token olarak içeren branch gerekir"
+            );
         }
         if !work.package_bindings_need_review() {
             return Ok(work);
@@ -1466,6 +1536,68 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn branch_token_and_preapproval_identity_transition() {
+        for valid in [
+            "DEMO-11",
+            "feature/demo-11",
+            "feature/DEMO-11_fix",
+            "feature/DEMO-11-fix",
+        ] {
+            assert!(branch_matches_child(valid, "DEMO-11"), "{valid}");
+        }
+        for invalid in [
+            "feature/DEMO-112",
+            "feature/xDEMO-11",
+            "feature/DEMO-11x",
+            "feature/öDEMO-11",
+            "feature/unrelated",
+            "-DEMO-11",
+        ] {
+            assert!(!branch_matches_child(invalid, "DEMO-11"), "{invalid}");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(tmp.path());
+        assert!(store.add_package("DEMO-1", "Bad", "svc", "-bad").is_err());
+        let before = store
+            .add_package("DEMO-1", "Planned", "svc", "feature/DEMO-11")
+            .unwrap();
+        assert_eq!(before.package_binding_revision, 1);
+        assert!(!before.package_binding_pending);
+        store
+            .record_created_subtask("DEMO-1", "p1", "DEMO-11")
+            .unwrap();
+        let child = store.load("DEMO-1").unwrap();
+        assert_eq!(child.package_binding_revision, 2);
+        assert!(!child.package_binding_pending);
+        assert!(!child.package_bindings_need_review());
+        store
+            .record_created_subtask("DEMO-1", "p1", "DEMO-11")
+            .unwrap();
+        assert_eq!(
+            store.load("DEMO-1").unwrap().package_binding_digest(),
+            child.package_binding_digest()
+        );
+        assert!(
+            store
+                .record_created_subtask("DEMO-1", "p1", "DEMO-12")
+                .is_err()
+        );
+        let after = store.load("DEMO-1").unwrap();
+        assert_eq!(after.packages[0].subtask, "DEMO-11");
+        assert_eq!(
+            after.package_binding_digest(),
+            child.package_binding_digest()
+        );
+        assert!(
+            store
+                .timeline("DEMO-1")
+                .unwrap()
+                .iter()
+                .any(|e| e.text.contains("DEMO-12") && e.text.contains("reconcile"))
+        );
+    }
 
     #[test]
     fn packages_sessions_and_submit() {

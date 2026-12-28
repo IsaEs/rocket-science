@@ -813,7 +813,14 @@ mod tests {
             "read-only does not persist"
         );
         store.add_note(key, "old note").unwrap();
-        store.add_package(key, "Existing work", "repo", "").unwrap();
+        store
+            .add_package(key, "Existing work", "repo", "feature/DEMO-11")
+            .unwrap();
+        // Legacy complete binding fixture: the history/revision assertions below
+        // still exercise the old approved workflow without an incomplete child.
+        let mut seeded = store.load(key).unwrap();
+        seeded.packages[0].subtask = "DEMO-11".into();
+        store.save(&seeded).unwrap();
         let (_, copilot) = store
             .attach_copilot(key, "prior-copilot-id", &cwd, None)
             .unwrap();

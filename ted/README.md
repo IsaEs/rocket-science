@@ -456,7 +456,7 @@ paketin kayıtlı `id`, `repo`, `subtask` ve `branch` değerlerini gösterir. Ö
 ve yeni tam branch adını kullanıcı incelemelidir. Tek servise ait kayıtlı, benzersiz alt
 görev gerekir; aynı serviste/alt görevde birden çok paket varsa işlem durur. Boş branch
 ilk kez bağlanabilir, ancak alt görev kayıtlı değilse önce mevcut paket/alt görev akışı
-ile bu kimliği netleştirin. Bu işlem Jira'dan canlı alt görev onayı almaz.
+ile bu kimliği netleştirin. Branch adı kayıtlı alt görev anahtarını tam token olarak içermelidir (örn. DEMO-11, DEMO-112 değil); bu yalnız yerel ad politikasıdır, Jira/Git kimlik kanıtı değildir. Bu işlem Jira'dan canlı alt görev onayı almaz.
 
 ```sh
 ted work package set DEMO-1 p1 --branch feature/DEMO-11 --expected-binding <digest> --expected-subtask DEMO-11 --expected-repo svc --confirm-binding
@@ -468,7 +468,7 @@ Aynı alanlar MCP `ted_workspace_package_set` ve auth HTTP
 `POST /api/work/KEY/packages/ID` veya `POST /api/workspace` (`action: package_set`)
 üzerinden geçerlidir. `expected_binding`, `expected_subtask`, `expected_repo`,
 `confirm_binding: true` alanlarını ayrı branch işleminde gönderin. Durum/not/PR URL
-güncellemeleri eski şekilde kullanılabilir; bağ revizyonunu değiştirmez. Değişen bağ
+güncellemeleri eski şekilde kullanılabilir; bağ revizyonunu değiştirmez. Paket ekleme, plan gönderiminde yeni paket ve Jira alt görev makbuzu da bağ revizyonunu artırır; mevcut analiz onayından sonra bu değişiklikler yeniden inceleme gerektirir. Önceki onaysız planlama akışı korunur. Her paket için servis, benzersiz kayıtlı alt görev ve eşleşen branch tamamlanmadan development açılamaz. Değişen bağ
 önceki analiz onayını saklar fakat yeni development yönergesi/açılışı engellenir.
 Güncel onaylı analiz ve tüm paket bağları tekrar incelendikten sonra
 `ted_workspace_package_review` veya auth HTTP workspace `package_review` işlemi
