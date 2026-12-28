@@ -31,7 +31,8 @@ struct Entry {
     expires: Instant,
 }
 
-static TABLE: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+type Table = Mutex<Vec<Entry>>;
+static TABLE: Table = Mutex::new(Vec::new());
 
 fn sha(parts: &[&str]) -> [u8; 32] {
     let mut h = Sha256::new();
@@ -58,10 +59,14 @@ fn hex(bytes: &[u8]) -> String {
 
 /// Called only from the trusted desktop IPC command (and tests).
 pub fn mint(binding: [u8; 32]) -> Result<String> {
+    mint_in(&TABLE, binding, TTL)
+}
+
+fn mint_in(table: &Table, binding: [u8; 32], ttl: Duration) -> Result<String> {
     let mut raw = [0u8; 16];
     getrandom::fill(&mut raw).map_err(|_| anyhow::anyhow!("Onay kanıtı üretilemedi"))?;
     let proof = hex(&raw);
-    let mut table = TABLE
+    let mut table = table
         .lock()
         .map_err(|_| anyhow::anyhow!("Onay kanıtı kilidi"))?;
     let now = Instant::now();
@@ -72,14 +77,26 @@ pub fn mint(binding: [u8; 32]) -> Result<String> {
     table.push(Entry {
         proof: sha(&[&proof]),
         binding,
-        expires: now + TTL,
+        expires: now + ttl,
     });
     Ok(proof)
 }
 
+/// Drops every pending proof (explicit cancel). A daemon restart does the same.
+pub fn cancel_all() {
+    if let Ok(mut t) = TABLE.lock() {
+        t.clear();
+    }
+}
+
 /// Consumes the proof. Fails closed when it is missing, unknown, expired, used,
-/// or issued for anything other than this exact binding.
+/// or issued for anything other than this exact binding. A request that is
+/// rejected before this call (stale revision, bad input) does not burn a proof.
 pub fn redeem(proof: Option<&str>, binding: [u8; 32]) -> Result<()> {
+    redeem_in(&TABLE, proof, binding)
+}
+
+fn redeem_in(table: &Table, proof: Option<&str>, binding: [u8; 32]) -> Result<()> {
     let denied = || {
         anyhow::anyhow!(
             "Analiz onayı yalnız kullanıcıdan gelebilir: TED masaüstünde analizi inceleyip Onayla'ya basın (CLI, MCP ve ajanlar onaylayamaz)"
@@ -89,7 +106,7 @@ pub fn redeem(proof: Option<&str>, binding: [u8; 32]) -> Result<()> {
         return Err(denied());
     };
     let wanted = sha(&[proof]);
-    let mut table = TABLE.lock().map_err(|_| denied())?;
+    let mut table = table.lock().map_err(|_| denied())?;
     let now = Instant::now();
     table.retain(|e| e.expires > now);
     let Some(pos) = table.iter().position(|e| e.proof == wanted) else {
@@ -130,14 +147,15 @@ mod tests {
         }
     }
     #[test]
-    fn proof_expires() {
+    fn proof_expires_and_can_be_cancelled_on_a_private_table() {
+        let local = Table::new(Vec::new());
         let base = b("a", "1", "{}", "claude");
-        let p = mint(base).unwrap();
-        TABLE
-            .lock()
-            .unwrap()
-            .iter_mut()
-            .for_each(|e| e.expires = Instant::now());
-        assert!(redeem(Some(&p), base).is_err());
+        let p = mint_in(&local, base, Duration::ZERO).unwrap();
+        assert!(redeem_in(&local, Some(&p), base).is_err(), "expired");
+        let p = mint_in(&local, base, TTL).unwrap();
+        local.lock().unwrap().clear();
+        assert!(redeem_in(&local, Some(&p), base).is_err(), "cancelled");
+        let p = mint_in(&local, base, TTL).unwrap();
+        redeem_in(&local, Some(&p), base).unwrap();
     }
 }

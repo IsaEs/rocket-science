@@ -327,14 +327,37 @@ enum Proof<'a> {
     AutoMint,
 }
 
+/// Everything the person approves, recomputed from stored state on both sides:
+/// exact draft, revision, who may continue (provider, mode, original session
+/// UUID/cwd/repo/branch, any existing development record) and the accepted
+/// open-question reason.
 fn approval_binding(
     key: &str,
     state: &AnalysisState,
     provider: CliProvider,
     mode: DevelopmentMode,
-    source_id: &str,
+    source: &AgentSession,
+    development: Option<&AgentSession>,
+    accept_questions: bool,
+    reason: &str,
 ) -> [u8; 32] {
     let draft = serde_json::to_string(&state.draft).unwrap_or_default();
+    let identity = |s: &AgentSession| {
+        format!(
+            "{}|{}|{}|{}|{}|{}",
+            s.id,
+            s.agent,
+            s.external_id,
+            s.cwd
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            s.repo,
+            s.branch
+        )
+    };
+    let source_identity = identity(source);
+    let development_identity = development.map(identity).unwrap_or_default();
     crate::approval_proof::binding(
         "analysis.approve",
         &[
@@ -343,7 +366,10 @@ fn approval_binding(
             &draft,
             &format!("{provider:?}"),
             &format!("{mode:?}"),
-            source_id,
+            &source_identity,
+            &development_identity,
+            &accept_questions.to_string(),
+            reason.trim(),
         ],
     )
 }
@@ -618,6 +644,8 @@ impl Store {
         expected_revision: u64,
         provider: CliProvider,
         mode: DevelopmentMode,
+        accept_questions: bool,
+        reason: &str,
     ) -> Result<[u8; 32]> {
         let w = self.load(key)?;
         let state = w
@@ -632,7 +660,16 @@ impl Store {
         }
         let source =
             session_for(&w, AnalysisStage::Analysis).context("Önce analiz oturumunu hazırlayın")?;
-        Ok(approval_binding(key, state, provider, mode, &source.id))
+        Ok(approval_binding(
+            key,
+            state,
+            provider,
+            mode,
+            source,
+            session_for(&w, AnalysisStage::Development),
+            accept_questions,
+            reason,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -759,7 +796,16 @@ impl Store {
             .as_ref()
             .map(|b| b.provider)
             .unwrap_or_else(|| provider.unwrap_or(source_provider));
-        let digest = approval_binding(key, state, effective_provider, selected_mode, &source_id);
+        let digest = approval_binding(
+            key,
+            state,
+            effective_provider,
+            selected_mode,
+            source,
+            existing_new,
+            accept_questions,
+            reason,
+        );
         match proof {
             Proof::Given(p) => crate::approval_proof::redeem(p, digest)?,
             #[cfg(test)]
@@ -941,7 +987,7 @@ mod tests {
         };
         let bind = |rev, provider, mode| {
             store
-                .analysis_approval_binding(key, rev, provider, mode)
+                .analysis_approval_binding(key, rev, provider, mode, true, "r")
                 .unwrap()
         };
         // No proof, forged proof.
@@ -959,6 +1005,36 @@ mod tests {
         assert!(approve(Some(&p), CliProvider::Claude, same).is_err());
         let p = mint(bind(1, CliProvider::Claude, DevelopmentMode::NewSession)).unwrap();
         assert!(approve(Some(&p), CliProvider::Claude, same).is_err());
+        // Proof minted for one accepted-question reason does not cover another, or none.
+        let p = mint(bind(1, CliProvider::Claude, same)).unwrap();
+        assert!(
+            store
+                .analysis_approve_mode(
+                    key,
+                    1,
+                    true,
+                    true,
+                    "other reason",
+                    Some(CliProvider::Claude),
+                    Some(same),
+                    Some(&p)
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .analysis_approve_mode(
+                    key,
+                    1,
+                    true,
+                    false,
+                    "",
+                    Some(CliProvider::Claude),
+                    Some(same),
+                    Some(&mint(bind(1, CliProvider::Claude, same)).unwrap())
+                )
+                .is_err()
+        );
         let p = mint(bind(1, CliProvider::Claude, same)).unwrap();
         // The draft changes after the person approved: revision and hash differ.
         store

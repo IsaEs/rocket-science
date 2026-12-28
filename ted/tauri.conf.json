@@ -7,7 +7,7 @@
   "app": {
     "withGlobalTauri": true,
     "windows": [],
-    "security": { "capabilities": ["terminal", "dashboard"], "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data:; object-src 'none'; frame-src 'none'" }
+    "security": { "capabilities": ["terminal"], "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data:; object-src 'none'; frame-src 'none'" }
   },
   "bundle": { "active": false, "icon": ["icons/icon.png", "icons/icon.ico"] }
 }

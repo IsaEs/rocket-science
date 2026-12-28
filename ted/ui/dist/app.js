@@ -3518,8 +3518,9 @@ function analysisPanel(key, work, reload, verifiedReady, developmentError) {
                 const tauri = window.__TAURI__;
                 if (!tauri?.core?.invoke)
                     throw new Error("Analiz onayı yalnız TED masaüstü penceresinde verilebilir.");
-                const proof = await tauri.core.invoke("analysis_approval_proof", { key, expectedRevision: state.revision, provider: devProvider.value, mode: devMode.value });
-                await workspaceRequest({ action: "analysis_approve", key, expected_revision: state.revision, confirmed: review.checked, accept_questions: accept.checked, question_reason: reason.value, provider: devProvider.value, mode: devMode.value, proof });
+                const asked = { expected_revision: state.revision, accept_questions: accept.checked, question_reason: reason.value, provider: devProvider.value, mode: devMode.value };
+                const proof = await tauri.core.invoke("analysis_approval_proof", { key, expectedRevision: asked.expected_revision, provider: asked.provider, mode: asked.mode, acceptQuestions: asked.accept_questions, questionReason: asked.question_reason });
+                await workspaceRequest({ action: "analysis_approve", key, confirmed: review.checked, ...asked, proof });
                 reload();
             }
             catch (e) {

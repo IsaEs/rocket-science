@@ -330,7 +330,7 @@ enabled=false
     let store = ted::work::Store::new(&root.join("state"));
     let mint = |provider, mode| {
         let binding = store
-            .analysis_approval_binding(key, 1, provider, mode)
+            .analysis_approval_binding(key, 1, provider, mode, false, "")
             .unwrap();
         ted::approval_proof::mint(binding).unwrap()
     };
@@ -455,7 +455,14 @@ enabled=false
     );
     let p2 = ted::approval_proof::mint(
         store
-            .analysis_approval_binding(key, 2, CliProvider::Copilot, DevelopmentMode::SameSession)
+            .analysis_approval_binding(
+                key,
+                2,
+                CliProvider::Copilot,
+                DevelopmentMode::SameSession,
+                false,
+                "",
+            )
             .unwrap(),
     )
     .unwrap();

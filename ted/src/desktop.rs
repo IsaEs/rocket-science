@@ -536,6 +536,18 @@ fn run_gui(
             crate::desktop_terminal::analysis_approval_proof,
         ])
         .build(tauri::generate_context!())?;
+    // Only this daemon's exact origin may reach the approval command.
+    crate::desktop_terminal::set_dashboard_port(port);
+    app.add_capability(
+        serde_json::json!({
+            "identifier": "dashboard",
+            "description": "Dashboard may ask for a one-time analysis approval proof.",
+            "webviews": [crate::desktop_terminal::MAIN],
+            "remote": { "urls": [format!("http://127.0.0.1:{port}/")] },
+            "permissions": ["allow-analysis-approval-proof"]
+        })
+        .to_string(),
+    )?;
     let terminal_app = app.handle().clone();
     let (external_tx, external_rx) = mpsc::sync_channel::<Url>(16);
     let external_stop = Arc::new(AtomicBool::new(false));

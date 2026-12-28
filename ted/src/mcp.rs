@@ -966,6 +966,8 @@ mod tests {
                     1,
                     crate::workspace::CliProvider::Claude,
                     crate::analysis_work::DevelopmentMode::NewSession,
+                    true,
+                    "fixture accepted",
                 )
                 .unwrap(),
         )

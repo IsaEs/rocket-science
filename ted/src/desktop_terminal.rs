@@ -1538,26 +1538,40 @@ mod tests {
     }
 }
 
+static DASHBOARD_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+/// The loopback port of this process's own daemon; set once before windows exist.
+pub fn set_dashboard_port(port: u16) {
+    DASHBOARD_PORT.store(port, std::sync::atomic::Ordering::SeqCst);
+}
+
 fn dashboard_url(url: &Url) -> bool {
+    let port = DASHBOARD_PORT.load(std::sync::atomic::Ordering::SeqCst);
     url.scheme() == "http"
         && url.host_str() == Some("127.0.0.1")
-        && url.port().is_some()
+        && port != 0
+        && url.port() == Some(port)
         && url.username().is_empty()
         && url.password().is_none()
         && url.path() == "/"
 }
 
 /// Mints the one-time proof for one exact analysis approval. Callable only by the
-/// TED dashboard webview (capability `dashboard`), i.e. by the person clicking
-/// "Onayla"; CLI, MCP, HTTP clients and agents have no way to reach it.
+/// TED dashboard webview on this daemon's exact origin (runtime capability
+/// `dashboard`). Page script alone is not enough: a native confirmation dialog,
+/// built here from stored state (not from page text), must be answered "Yes".
+/// CLI, MCP, HTTP clients and agents have no way to reach this command.
 #[tauri::command]
-pub fn analysis_approval_proof(
+#[allow(clippy::too_many_arguments)]
+pub async fn analysis_approval_proof(
     window: Webview,
     host: State<'_, TerminalHost>,
     key: String,
     expected_revision: u64,
     provider: ted::workspace::CliProvider,
     mode: ted::analysis_work::DevelopmentMode,
+    accept_questions: bool,
+    question_reason: String,
 ) -> Result<String, String> {
     if window.label() != MAIN || !window.url().is_ok_and(|url| dashboard_url(&url)) {
         return Err("Analiz onayı yalnızca TED penceresinden verilebilir.".into());
@@ -1568,7 +1582,56 @@ pub fn analysis_approval_proof(
     let store =
         ted::work::Store::new(&host.state_dir).with_session_root(&config.agent.session_root);
     let binding = store
-        .analysis_approval_binding(&key, expected_revision, provider, mode)
+        .analysis_approval_binding(
+            &key,
+            expected_revision,
+            provider,
+            mode,
+            accept_questions,
+            &question_reason,
+        )
         .map_err(|e| e.to_string())?;
+    let summary = format!(
+        "{key} · analiz r{expected_revision}\nSağlayıcı: {provider:?} · mod: {mode:?}\nAçık soru kabulü: {}\n\nBu analizi onaylayıp development yönergesini hazırlamak istiyor musunuz?",
+        if accept_questions {
+            question_reason.trim()
+        } else {
+            "yok"
+        }
+    );
+    let confirmed = tauri::async_runtime::spawn_blocking(move || native_confirm(&summary))
+        .await
+        .map_err(|e| e.to_string())?;
+    if !confirmed {
+        return Err(
+            "Onay verilmedi (yerel onay penceresi yanıtlanmadı veya bu platformda yok).".into(),
+        );
+    }
     ted::approval_proof::mint(binding).map_err(|e| e.to_string())
+}
+
+/// Modal OS dialog answered by the person. Windows only; elsewhere there is no
+/// trusted local approval channel, so approval fails closed.
+#[cfg(windows)]
+fn native_confirm(text: &str) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IDYES, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW,
+    };
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (text, title) = (wide(text), wide("TED · Analiz onayı"));
+    // SAFETY: both buffers are NUL-terminated and outlive the blocking call.
+    let answer = unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST,
+        )
+    };
+    answer == IDYES
+}
+
+#[cfg(not(windows))]
+fn native_confirm(_text: &str) -> bool {
+    false
 }
