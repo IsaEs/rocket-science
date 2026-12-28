@@ -54,9 +54,10 @@ ileri yönde akışla tarar; tam kronolojik gruplama için tüm seçilen dosyala
 - **Canlı, sürüm seçili:** seçilen sürümün commit'i `~/.pist/tags` altına ayrı bir klon olarak açılır ve build
   edilir. Jar commit başına bir kez üretilir; sonraki başlatmalar beklemez. Ana klonundaki açık
   branch'e, değişikliklere ve worktree listesine dokunulmaz.
-- **Feature:** `.worktrees/<profil>/<servis>` varsa o, yoksa branch adında profil geçen worktree
-  (ör. profil `PROJ-123`, branch `feature/PROJ-123-sepet`) build edilir. Commit'lemediğin
-  değişiklikler de dahildir. Her başlatmada yeniden build edilir.
+- **Feature:** bağlı profil/servis worktree'si veya Ayarlarda açıkça seçilmiş kayıtlı legacy
+  worktree doğrulanarak build edilir. Eksik branch kaydı ya da yanlış repo/branch varsa
+  otomatik fallback yoktur. Commit'lemediğin değişiklikler de dahildir. Eski worktree'yi
+  taşımadan bağlama ve açık legacy tanımı için [AYARLAR.md](docs/AYARLAR.md).
 
 Ayar ve veri klasörü `~/.pist` (Windows'ta `%USERPROFILE%\.pist`); `PIST_HOME` ile değişir.
 

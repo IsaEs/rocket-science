@@ -273,6 +273,10 @@ fn start_expect_is_validated_over_cli_and_mcp() {
             4,
             r#"{"profile":"PROJ-1","services":["shop"],"expect":{"other":"b"}}"#,
         ),
+        call(
+            5,
+            r#"{"profile":"PROJ-1","services":["shop"],"expect":null}"#,
+        ),
     ];
     let mut stdin = mcp.stdin.take().unwrap();
     for r in &requests {
@@ -289,4 +293,115 @@ fn start_expect_is_validated_over_cli_and_mcp() {
         assert_eq!(reply["result"]["isError"], true, "{reply}");
     }
     let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn unbound_and_legacy_prepare_cli_mcp_parity() {
+    use std::{fs, io::Write, path::Path};
+    let home = std::env::temp_dir().join(format!("pist-legacy-cli-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&home);
+    let origin = home.join("origin");
+    let repos = home.join("workspace/repos");
+    let repo = repos.join("shop");
+    fs::create_dir_all(&origin).unwrap();
+    fs::create_dir_all(&repos).unwrap();
+    let git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "user.name=t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&origin, &["init", "-q", "-b", "main"]);
+    git(&origin, &["commit", "-qm", "base", "--allow-empty"]);
+    git(&repos, &["clone", "-q", origin.to_str().unwrap(), "shop"]);
+    let path = home.join("workspace/.worktrees/STORY-1/shop");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            "feature/CHILD-1",
+            path.to_str().unwrap(),
+            "main",
+        ],
+    );
+    let base = format!(
+        "workspace = '{}'\n[services.shop]\nport = 18000\n",
+        home.join("workspace").display()
+    );
+    let pist = || {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_pist"));
+        c.env("PIST_HOME", &home)
+            .env("LIVE_VERSIONS_FILE", home.join("live.toml"));
+        c
+    };
+    let run_cli = || {
+        pist()
+            .args(["worktree", "STORY-1", "shop", "--json"])
+            .output()
+            .unwrap()
+    };
+    let run_mcp = || {
+        let mut child = pist()
+            .arg("mcp")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(),r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"worktree","arguments":{{"profile":"STORY-1","services":["shop"]}}}}}}"#).unwrap();
+        let out = child.wait_with_output().unwrap();
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    fs::write(home.join("pist.toml"), &base).unwrap();
+    let cli = run_cli();
+    assert!(!cli.status.success());
+    assert!(String::from_utf8_lossy(&cli.stdout).contains("branch kaydı yok"));
+    let mcp = run_mcp();
+    assert_eq!(mcp["result"]["isError"], true, "{mcp}");
+    assert!(mcp.to_string().contains("branch kaydı yok"), "{mcp}");
+    assert!(!path.with_file_name(".branch-shop").exists());
+    fs::write(
+        home.join("pist.toml"),
+        format!(
+            "{base}\n[worktree.legacy.STORY-1.shop]\npath = '{}'\nbranch = 'feature/CHILD-1'\n",
+            path.display()
+        ),
+    )
+    .unwrap();
+    let cli = run_cli();
+    assert!(
+        cli.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    let cli: serde_json::Value = serde_json::from_slice(&cli.stdout).unwrap();
+    assert_eq!(cli["shop"]["branch"], "feature/CHILD-1");
+    let mcp = run_mcp();
+    assert_eq!(mcp["result"]["isError"], false, "{mcp}");
+    let result: serde_json::Value =
+        serde_json::from_str(mcp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(result["shop"]["branch"], "feature/CHILD-1");
+    assert!(!path.with_file_name(".branch-shop").exists());
+    git(&path, &["checkout", "-qb", "feature/OTHER"]);
+    let cli = run_cli();
+    assert!(!cli.status.success());
+    assert_eq!(run_mcp()["result"]["isError"], true);
+    let _ = fs::remove_dir_all(&home);
 }

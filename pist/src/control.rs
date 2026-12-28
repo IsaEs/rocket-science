@@ -130,13 +130,13 @@ pub fn names(value: &Value) -> io::Result<Vec<String>> {
 
 /// `expect`: servis -> beklenen branch. Yazım hatası/null/başlatılmayan servis sessiz kalmaz.
 fn expectations(
-    value: &Value,
+    value: Option<&Value>,
     services: &[String],
 ) -> io::Result<std::collections::BTreeMap<String, String>> {
     let mut out = std::collections::BTreeMap::new();
     match value {
-        Value::Null => {}
-        Value::Object(map) => {
+        None => {}
+        Some(Value::Object(map)) => {
             for (service, branch) in map {
                 let service = config::name(service).map_err(err)?;
                 if !services.contains(&service) {
@@ -190,7 +190,24 @@ pub fn apply(runner: &Arc<Runner>, request: &Value) -> io::Result<Value> {
                     "'{profile}' profilinde servis yok; servis adlarını verin"
                 )));
             }
-            let expect = expectations(&request["expect"], &services)?;
+            let mut unique = std::collections::BTreeSet::new();
+            if services.iter().any(|id| !unique.insert(id)) {
+                return Err(err("aynı servis birden fazla kez başlatılamaz"));
+            }
+            let expect = expectations(request.get("expect"), &services)?;
+            // Validate the whole batch before replacing any existing service.
+            // Individual starts still revalidate if state changed in between.
+            if services.len() > 1 {
+                for service in &services {
+                    Runner::preflight_start(
+                        &config,
+                        &state,
+                        &profile,
+                        service,
+                        expect.get(service).map(String::as_str),
+                    )?;
+                }
+            }
             for service in &services {
                 runner.start_expect(
                     config.clone(),
