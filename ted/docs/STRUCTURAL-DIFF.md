@@ -12,13 +12,23 @@ karşılaştırılmaz; sadece Git'teki değişmez, doğrulanmış commit blob'la
 - Aynı dosya içindeki bildirimler kapsam, isim ve tip imzası parmak izi ile
   eşleştirilir. İmza çakışması belirsizdir: ilgili semboller atlanır ve
   sonuç kısmi gösterilir. İsim/başka sınıfa taşıma silme+ekleme olarak
-  gösterilir; otomatik rename/move çıkarımı yoktur. Sadece aynı sözdizimine
+  gösterilir; genel rename/move çıkarımı yoktur. Sadece aynı sözdizimine
   sahip eşleşmiş sembollerin birbirlerine göre sıra değişimi `reordered` olur.
 - Sınıf satırı altındaki değişikliği de temsil edebilir; desteklenen metot
   satırları ayrıntıdır. Java alanları, başlangıç blokları ve enum sabitlerinin
   gövdesindeki bazı metotlar ayrı satır olmayabilir: üst sınıf/enum satırı
   değişir. Sembol dışı değişiklikler (ör. import veya üst düzey değişkenler)
   ayrıca uyarı olarak gösterilir. Tüm ayrıntılar için normal Git diff.
+- **Olası ad değişimi** (düşük güven): aynı dosya ve aynı kapsamdaki,
+  tekil ve somut fonksiyon/metot bildiriminin yalnız isim token'ı
+  çıkarıldığında kalan baytları iki commit'te birebir eşitse, ayrı bir aday
+  satırı gösterilir. Orijinal `removed`/`added` satırları korunur. Aynı
+  parmak iziyle birden çok bildirim (değişmeyen bir bildirim dahil), boş
+  veya yalnız yorum gövdesi, constructor, imza bildirimi, başka kapsama
+  taşıma, farklı gövde ve kısmi parse bu yaklaşımda aday değildir.
+  İsim dışındaki boşluk değişikliği bile adayın çıkmamasına yol açabilir:
+  bu yaklaşım bilinçli olarak yanlış eşleştirmeyi azaltır, tüm rename'leri
+  bulduğunu veya davranışın değişmediğini iddia etmez.
 - Yeni/silinen yolda Git blob'u bulunmayan taraf `source_presence` ile
   açıkça gösterilir; dosya rename/move çıkarımı yapılmaz. Bu bilgi
   desteklenmeyen veya parse edilemeyen dosyalarda da doğrulanmış Git
@@ -48,6 +58,14 @@ immutable commit revizyonu, satır aralığı, sembol adı/türü ve hash bulunu
 Kaynak metni, literal, AST metni, uzak URL veya token dönmez. Ağ/fetch, shell,
 index, Git yazımı, file save yoktur. Sınırlı parse işçisi istek iptalinde
 durdurma sinyali alır; ayrıca deadline mevcuttur.
+Yanıta eklenen `rename_candidates` (en çok 20 satır) yalnız
+`evidence: unique_same_scope_exact_declaration_except_name`,
+`confidence: low`, önce/sonra sembol konumları ve her konum için tam
+commit SHA/yol taşır; kaynak veya dahili parmak izi yoktur.
+`rename_candidate_status: checked|truncated|unavailable`. `checked`
+yalnız bu dar kurala göre taramanın tamamlandığını söyler, aday yoksa
+"rename yok" anlamına gelmez. PR inceleme özeti v1 değişmedi; karar
+vermeden dosyanın yapısal ve normal Git farklarını birlikte açın.
 
 ## Parser seçimi ve lisans
 

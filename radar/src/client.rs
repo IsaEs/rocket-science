@@ -3,7 +3,7 @@ use crate::cache::{
 };
 use crate::config::{CacheConfig, NetworkConfig};
 use anyhow::{anyhow, Context, Result};
-use reqwest::{Client, Request, RequestBuilder};
+use reqwest::{Client, Request, RequestBuilder, Response};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -202,6 +202,24 @@ impl RadarHttp {
             .map(|(body, _)| body)
     }
 
+    /// Logs must be fresh and bounded whether the upstream uses Content-Length,
+    /// chunked or compressed transport. This route never reads/writes the cache.
+    pub(crate) async fn send_bounded_text(
+        &self,
+        req: RequestBuilder,
+        service: &str,
+        max_bytes: usize,
+    ) -> Result<String> {
+        let request = req
+            .build()
+            .map_err(|_| anyhow!("{service} isteği oluşturulamadı"))?;
+        anyhow::ensure!(
+            is_read(&request),
+            "Sınırlı metin isteği yalnız okumayı destekler"
+        );
+        self.send_upstream(request, service, Some(max_bytes)).await
+    }
+
     async fn send_text_with_cache_state(
         &self,
         req: RequestBuilder,
@@ -253,7 +271,7 @@ impl RadarHttp {
             }
         }
 
-        let body = self.send_upstream(request, service).await?;
+        let body = self.send_upstream(request, service, None).await?;
         if let (Some(cache), Some(key), Some((tier, resource))) =
             (&self.cache, cache_key.as_deref(), policy)
         {
@@ -314,7 +332,7 @@ impl RadarHttp {
         self.refresh_count.fetch_add(1, Ordering::AcqRel);
         tokio::spawn(async move {
             let _refresh_guard = refresh_guard;
-            match http.send_upstream(request, &service).await {
+            match http.send_upstream(request, &service, None).await {
                 Ok(body) => {
                     if let (Some(cache), Some((tier, resource))) = (&http.cache, policy) {
                         if let Err(err) = cache.put_at_generation(
@@ -354,7 +372,12 @@ impl RadarHttp {
         }
     }
 
-    async fn send_upstream(&self, request: Request, service: &str) -> Result<String> {
+    async fn send_upstream(
+        &self,
+        request: Request,
+        service: &str,
+        max_body_bytes: Option<usize>,
+    ) -> Result<String> {
         let _permit = self
             .request_limit
             .acquire()
@@ -370,12 +393,15 @@ impl RadarHttp {
                 // Writes and streamed bodies are sent once; passing the limit disables retry.
                 _ => {
                     return self
-                        .execute_once(request, service, MAX_RATE_LIMIT_RETRIES)
+                        .execute_once(request, service, MAX_RATE_LIMIT_RETRIES, max_body_bytes)
                         .await
                         .map(|(body, _)| body);
                 }
             };
-            match self.execute_once(current, service, attempt).await? {
+            match self
+                .execute_once(current, service, attempt, max_body_bytes)
+                .await?
+            {
                 (body, None) => return Ok(body),
                 (_, Some(wait)) => {
                     attempt += 1;
@@ -395,6 +421,7 @@ impl RadarHttp {
         request: Request,
         service: &str,
         attempt: u32,
+        max_body_bytes: Option<usize>,
     ) -> Result<(String, Option<Duration>)> {
         #[cfg(test)]
         if let Some(handler) = &self.mock {
@@ -406,19 +433,27 @@ impl RadarHttp {
                 return Err(HttpStatusError {
                     status: status_code,
                     retry_after: None,
-                    message: format!("{service} HTTP {status_code}: {}", short_error_body(&body)),
+                    message: if max_body_bytes.is_some() {
+                        format!("{service} HTTP {status_code}")
+                    } else {
+                        format!("{service} HTTP {status_code}: {}", short_error_body(&body))
+                    },
                 }
                 .into());
+            }
+            if let Some(limit) = max_body_bytes {
+                anyhow::ensure!(body.len() <= limit, body_limit_error(service, limit));
             }
             return Ok((body, None));
         }
 
         let reads = is_read(&request);
-        let resp = self
-            .client
-            .execute(request)
-            .await
-            .with_context(|| format!("{service} isteği gönderilemedi"))?;
+        let result = self.client.execute(request).await;
+        let resp = if max_body_bytes.is_some() {
+            result.map_err(|_| anyhow!("{service} isteği gönderilemedi"))?
+        } else {
+            result.with_context(|| format!("{service} isteği gönderilemedi"))?
+        };
         let status = resp.status();
         let has_retry_header = resp.headers().contains_key(reqwest::header::RETRY_AFTER);
         let retry_header = resp
@@ -445,10 +480,16 @@ impl RadarHttp {
         {
             return Ok((String::new(), Some(backoff(attempt, retry_after))));
         }
-        let body = resp
-            .text()
-            .await
-            .with_context(|| format!("{service} yanıtı okunamadı"))?;
+        let body = match (max_body_bytes, status.is_success()) {
+            (Some(limit), true) => read_bounded_text(resp, service, limit).await?,
+            // Failed log responses may contain secrets or arbitrarily large
+            // pages. Keep trusted status/Retry-After, never read their bodies.
+            (Some(_), false) => String::new(),
+            (None, _) => resp
+                .text()
+                .await
+                .with_context(|| format!("{service} yanıtı okunamadı"))?,
+        };
 
         if !status.is_success() {
             let wait = if status.as_u16() == 429 {
@@ -462,12 +503,88 @@ impl RadarHttp {
             return Err(HttpStatusError {
                 status: status.as_u16(),
                 retry_after: retry_header,
-                message: format!("{service} HTTP {status}: {}{wait}", short_error_body(&body)),
+                message: if max_body_bytes.is_some() {
+                    format!("{service} HTTP {status}{wait}")
+                } else {
+                    format!("{service} HTTP {status}: {}{wait}", short_error_body(&body))
+                },
             }
             .into());
         }
 
         Ok((body, None))
+    }
+}
+
+/// Shared post-auth successful-body reader for static and OAuth logs. Reqwest
+/// decodes HTTP compression before yielding chunks; enforce the actual byte
+/// count, not just the optional advertised length. Radar disables reqwest's
+/// charset feature, so preserve its existing lossy UTF-8 text behavior.
+pub(crate) async fn read_bounded_text(
+    mut response: Response,
+    service: &str,
+    max_bytes: usize,
+) -> Result<String> {
+    anyhow::ensure!(
+        response
+            .content_length()
+            .is_none_or(|n| n <= max_bytes as u64),
+        body_limit_error(service, max_bytes)
+    );
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| anyhow!("{service} yanıtı okunamadı"))?
+    {
+        anyhow::ensure!(
+            chunk.len() <= max_bytes.saturating_sub(bytes.len()),
+            body_limit_error(service, max_bytes)
+        );
+        let next = bytes.len() + chunk.len();
+        if next > bytes.capacity() {
+            // Grow geometrically up to the cap, not beyond it.
+            let capacity = next
+                .checked_next_power_of_two()
+                .unwrap_or(max_bytes)
+                .min(max_bytes);
+            bytes
+                .try_reserve_exact(capacity - bytes.len())
+                .map_err(|_| anyhow!("{service} yanıtı bellek sınırı"))?;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let text = match String::from_utf8(bytes) {
+        Ok(valid) => valid,
+        Err(invalid) => String::from_utf8_lossy(invalid.as_bytes()).into_owned(),
+    };
+    anyhow::ensure!(
+        text.len() <= max_bytes,
+        body_limit_error(service, max_bytes)
+    );
+    Ok(text)
+}
+
+#[derive(Debug)]
+pub(crate) struct BoundedBodyError {
+    service: String,
+    max_bytes: usize,
+}
+impl std::fmt::Display for BoundedBodyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} yanıtı {} bayt sınırını aştı; tam yanıt okunamadı",
+            self.service, self.max_bytes
+        )
+    }
+}
+impl std::error::Error for BoundedBodyError {}
+
+fn body_limit_error(service: &str, max_bytes: usize) -> BoundedBodyError {
+    BoundedBodyError {
+        service: service.to_owned(),
+        max_bytes,
     }
 }
 
@@ -767,6 +884,160 @@ mod tests {
             super::short_error_body("<html>no title</html>"),
             "HTML yanıtı"
         );
+    }
+
+    async fn serve_response(raw: Vec<u8>) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut reader = BufReader::new(reader);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            // Bounded reader may close before draining an oversized response.
+            let _ = writer.write_all(&raw).await;
+            let _ = writer.shutdown().await;
+        });
+        (format!("http://{address}/log"), server)
+    }
+
+    fn local_http() -> super::RadarHttp {
+        super::RadarHttp::new(&crate::config::NetworkConfig {
+            accept_invalid_certs: false,
+            timeout_seconds: 3,
+            bypass_proxy: true,
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn bounded_log_reader_preserves_small_lossy_utf8_and_rejects_oversize_or_short_body() {
+        // UTF-8 sequence crossing HTTP chunks, BOM and malformed sequence.
+        // Both paths share the post-auth decoder; do not weaken OAuth TLS.
+        let mut raw =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+        raw.extend_from_slice(b"4\r\n\xef\xbb\xbf\xc3\r\n3\r\n\xa7\xff\n\r\n0\r\n\r\n");
+        let expected = String::from_utf8_lossy(b"\xef\xbb\xbf\xc3\xa7\xff\n").into_owned();
+        let (url, server) = serve_response(raw.clone()).await;
+        let http = local_http();
+        assert_eq!(
+            http.send_bounded_text(http.get(&url), "OpenShift Logs", expected.len())
+                .await
+                .unwrap(),
+            expected
+        );
+        server.await.unwrap();
+        let (url, server) = serve_response(raw).await;
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+            .unwrap()
+            .get(url)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            super::read_bounded_text(response, "OpenShift Logs", expected.len())
+                .await
+                .unwrap(),
+            expected
+        );
+        server.await.unwrap();
+
+        for (raw, limit, expected_error) in [
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nprivate-x".to_vec(), 8, "bayt sınırını aştı"),
+            (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\npriv\r\n5\r\nate-x\r\n0\r\n\r\n".to_vec(), 8, "bayt sınırını aştı"),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\npriv".to_vec(), 8, "yanıtı okunamadı"),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n\xff\xff\xff\xff".to_vec(), 8, "bayt sınırını aştı"),
+        ] {
+            let (url, server) = serve_response(raw).await;
+            let err = http.send_bounded_text(http.get(&url), "OpenShift Logs", limit).await.unwrap_err();
+            assert!(err.to_string().contains(expected_error), "{err:#}");
+            assert!(!format!("{err:#}").contains("priv"));
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_log_reader_rejects_decompressed_body_and_keeps_trusted_status() {
+        use std::io::Write;
+        let http = local_http();
+        let mut compressed = Vec::new();
+        {
+            let mut writer = brotli::CompressorWriter::new(&mut compressed, 4096, 3, 20);
+            writer.write_all(&vec![b'x'; 4096]).unwrap();
+        }
+        assert!(compressed.len() < 128);
+        let mut raw = format!("HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", compressed.len()).into_bytes();
+        raw.extend_from_slice(&compressed);
+        let (url, server) = serve_response(raw).await;
+        let err = http
+            .send_bounded_text(http.get(&url), "OpenShift Logs", 128)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("bayt sınırını aştı"), "{err}");
+        server.await.unwrap();
+        for code in [401, 403, 503] {
+            let raw = format!("HTTP/1.1 {code} Denied\r\nContent-Length: 999999999\r\nConnection: close\r\n\r\nsecret-fixture").into_bytes();
+            let (url, server) = serve_response(raw).await;
+            let err = http
+                .send_bounded_text(http.get(&url), "OpenShift Logs", 8)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<super::HttpStatusError>().unwrap().status,
+                code
+            );
+            assert!(!format!("{err:#}").contains("secret-fixture"));
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_text_keeps_read_retry_and_does_not_retry_forbidden() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let count = attempts.clone();
+        let http = super::RadarHttp::with_mock(Arc::new(move |_| {
+            if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                (429, "secret".into())
+            } else {
+                (200, "valid".into())
+            }
+        }));
+        assert_eq!(
+            http.send_bounded_text(http.get("http://fixture/log"), "OpenShift Logs", 5)
+                .await
+                .unwrap(),
+            "valid"
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let http = super::RadarHttp::with_mock(Arc::new(move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            (403, "private-fixture".into())
+        }));
+        let err = http
+            .send_bounded_text(http.get("http://fixture/log"), "OpenShift Logs", 5)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<super::HttpStatusError>().unwrap().status,
+            403
+        );
+        assert!(!err.to_string().contains("private-fixture"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

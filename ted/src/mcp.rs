@@ -256,6 +256,13 @@ fn workspace_tools() -> Vec<Value> {
         true,
     );
     tool(
+        "project_memory",
+        "Bounded local metadata index for exactly one Jira issue: recorded analysis decision revision, packages, sessions and recent event timestamps/kinds; free-form text and provider IDs omitted. No remote, Git, process, or authorization evidence.",
+        json!({"key":strg(),"limit":{"type":"integer","minimum":1,"maximum":crate::project_memory::MAX_LIMIT,"default":crate::project_memory::DEFAULT_LIMIT}}),
+        &["key"],
+        true,
+    );
+    tool(
         "work_context",
         "Read Jira and local work; optionally fetch linked PRs. Local records available even if Jira is offline.",
         json!({"key":strg(),"include_dev":flag()}),
@@ -1042,7 +1049,7 @@ mod tests {
     }
     #[test]
     fn tools_are_typed_and_not_overridable() {
-        assert_eq!(tools().len(), 97);
+        assert_eq!(tools().len(), 99);
         assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());
         assert!(
             decode_workspace(

@@ -240,7 +240,7 @@ async fn recorded_agent_inventory_parity_read_only_and_bounded() {
                 && r["liveness"]["evidence"].is_null()
                 && r["liveness"]["observed_at"].is_null())
     );
-    assert_eq!(direct["resource_usage"], "unavailable");
+    assert_eq!(direct["resource_usage"], "verified_native_process_snapshot");
     assert_eq!(direct["native_uuid_uniqueness"], "not_globally_verified");
     assert_eq!(direct["terminal_controls"], "unavailable_in_inventory");
     assert!(

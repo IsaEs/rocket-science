@@ -1,0 +1,142 @@
+# Native WebView2 ABBA is expensive: only its own harness changes or explicit
+# developer dispatch opt in. Ordinary TED/SearchText PRs use Performance baseline.
+name: Native Windows performance
+on:
+  workflow_dispatch:
+    inputs:
+      reference_sha:
+        description: "Optional exact compatible reference commit SHA (empty = same-binary repeatability)"
+        required: false
+        type: string
+      extended_native_soak:
+        description: "Also report a 60-second idle + 30-minute native soak"
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - ".github/workflows/native-performance.yml"
+      - ".github/scripts/performance-native*"
+      - ".github/scripts/test_performance_native.py"
+      - ".github/scripts/smoke-windows-ted-desktop.ps1"
+      - "ted/tests/project_history_perf.rs"
+
+concurrency:
+  group: native-performance-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  windows-native:
+    runs-on: windows-latest
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: ted
+          cache-on-failure: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Verify native report invariants
+        run: python -m unittest discover -s .github/scripts -p test_performance_native.py
+      - run: npm ci --prefix ted/ui
+      - run: npm run build --prefix ted/ui
+      - run: git diff --exit-code ted/ui/dist ted/desktop-assets/vendor
+      - run: cargo build --release --locked --manifest-path ted/Cargo.toml
+      - name: Create native result directory
+        shell: pwsh
+        run: New-Item -ItemType Directory -Path native-perf-results -Force | Out-Null
+      - name: Select exact native reference (PR base or explicit dispatch SHA)
+        id: reference
+        shell: pwsh
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || inputs.reference_sha }}
+        run: |
+          if ($env:BASE_SHA) {
+            if ($env:BASE_SHA -notmatch '^[0-9a-fA-F]{40}$') { throw 'Reference must be an exact commit SHA.' }
+            "sha=$env:BASE_SHA" >> $env:GITHUB_OUTPUT
+          }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.reference.outputs.sha != ''
+        with:
+          ref: ${{ steps.reference.outputs.sha }}
+          path: .native-perf-reference
+          persist-credentials: false
+      - name: Compile reference TED before same-run native comparison
+        if: steps.reference.outputs.sha != ''
+        shell: pwsh
+        env:
+          REFERENCE_SHA: ${{ steps.reference.outputs.sha }}
+          CARGO_TARGET_DIR: ${{ runner.temp }}/native-perf-reference-target
+        run: |
+          $actual = (git -C .native-perf-reference rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actual -ne $env:REFERENCE_SHA) { throw 'Reference checkout identity mismatch.' }
+          npm ci --prefix .native-perf-reference/ted/ui
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run build --prefix .native-perf-reference/ted/ui
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked --manifest-path .native-perf-reference/ted/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Exact live-history and selected-file diff (report-only, same-run)
+        shell: pwsh
+        env:
+          REFERENCE_SHA: ${{ steps.reference.outputs.sha }}
+          TED_HISTORY_PERF_OUT: ${{ github.workspace }}/native-perf-results/history-diff.json
+        run: |
+          if ($env:REFERENCE_SHA) {
+            $env:TED_HISTORY_BASELINE_EXE = (Resolve-Path (Join-Path $env:RUNNER_TEMP 'native-perf-reference-target/release/ted.exe')).Path
+          }
+          cargo test --release --locked --manifest-path ted/Cargo.toml --test project_history_perf live_diff_perf_report_only -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Native WebView2 startup, process tree and soak (ABBA, report only)
+        shell: pwsh
+        env:
+          REFERENCE_SHA: ${{ steps.reference.outputs.sha }}
+          EXTENDED_SOAK: ${{ inputs.extended_native_soak || false }}
+        run: |
+          $candidate = (Resolve-Path ted/target/release/ted.exe).Path
+          $reference = $candidate
+          if ($env:REFERENCE_SHA) { $reference = (Resolve-Path (Join-Path $env:RUNNER_TEMP 'native-perf-reference-target/release/ted.exe')).Path }
+          $referenceCommit = if ($env:REFERENCE_SHA) { $env:REFERENCE_SHA } else { $env:GITHUB_SHA }
+          [ordered]@{
+            reference_commit=$referenceCommit
+            candidate_commit=$env:GITHUB_SHA
+            reference_sha256=(Get-FileHash -LiteralPath $reference -Algorithm SHA256).Hash.ToLowerInvariant()
+            candidate_sha256=(Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash.ToLowerInvariant()
+            os=$env:RUNNER_OS
+            architecture=$env:RUNNER_ARCH
+          } | ConvertTo-Json | Set-Content -LiteralPath native-perf-results/native-comparison-context.json -Encoding utf8NoBOM
+          $sequence = 0
+          foreach ($count in @(500,2000)) {
+            foreach ($label in @('A','B','B','A')) {
+              $sequence++
+              $exe = if ($label -eq 'A') { $reference } else { $candidate }
+              $out = "native-perf-results/native-{0:D2}-{1}.json" -f $sequence,$label
+              # New process and profile per run, no concurrent compilation.
+              & pwsh -NoProfile -File .github/scripts/smoke-windows-ted-desktop.ps1 -Exe $exe -PerformanceResult $out -IssueCount $count -IdleSeconds 10 -SoakSeconds 15
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
+          if ($env:EXTENDED_SOAK -eq 'true') {
+            & pwsh -NoProfile -File .github/scripts/smoke-windows-ted-desktop.ps1 -Exe $candidate -PerformanceResult native-perf-results/native-extended.json -IssueCount 2000 -IdleSeconds 60 -SoakSeconds 1800
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          python .github/scripts/performance-native-report.py --results native-perf-results --out native-perf-results/native-report.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: windows-native-perf
+          path: native-perf-results/
+          if-no-files-found: error

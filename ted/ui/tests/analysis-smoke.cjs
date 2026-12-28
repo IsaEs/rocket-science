@@ -16,8 +16,11 @@ const path=require("node:path"),fs=require("node:fs");
   const analysisUuid="8bafb3ab-7ab1-4cd6-b0f4-ff10ff231111";
   const developmentUuid="8bafb3ab-7ab1-4cd6-b0f4-ff10ff231222";
   const base={agent:"Claude",url:"",package:"",started_at:"2026-12-23T05:00:00Z",ended_at:null,note:"",cwd};
-  const ready=()=>!!work.analysis?.approval&&work.analysis.revision===work.analysis.approval.revision;
+  let invalidTarget=false;
+  const ready=()=>!invalidTarget&&!!work.analysis?.approval&&work.analysis.revision===work.analysis.approval.revision;
+  const targetError=()=>invalidTarget?"Özgün analiz oturumu hedefi değişti":null;
   const shell=path.join(__dirname,".."), requests=[], errors=[];
+  let failRefreshAfterSave=false, failNextWorkRead=false;
   page.on("pageerror",e=>errors.push(e.message));
   await page.route("**/*",async r=>{
    const url=new URL(r.request().url());if(url.hostname!=="ted.test")return r.abort();
@@ -28,7 +31,10 @@ const path=require("node:path"),fs=require("node:fs");
    if(url.pathname==="/api/issues")return send({tasks:[issue]});
    if(url.pathname==="/api/issues/DEMO-1")return send({error:"Fixture Jira detail unavailable"},502);
    if(url.pathname==="/api/issues/DEMO-1/dev")return send({prs:[],warnings:[]});
-   if(url.pathname==="/api/work/DEMO-1")return send({work,plan:"Old plan",events:[{at:"2026-12-22T10:00:00Z",kind:"note",text:"Prior local note remains"}]});
+   if(url.pathname==="/api/work/DEMO-1"){
+    if(failNextWorkRead){failNextWorkRead=false;return send({error:"Synthetic reload failure"},502);}
+    return send({work,development_ready:ready(),development_error:targetError(),plan:"Old plan",events:[{at:"2026-12-22T10:00:00Z",kind:"note",text:"Prior local note remains"}]});
+   }
    if(url.pathname!=="/api/workspace")return send({},404);
    const req=r.request().postDataJSON();requests.push(req);
    switch(req.action){
@@ -38,12 +44,13 @@ const path=require("node:path"),fs=require("node:fs");
      work.analysis={revision:0,draft:{...blank},updated_at:null,approval:null};
      sessions.push({...base,agent:"Copilot",id:"s1",external_id:analysisUuid,analysis_session:{stage:"analysis",launched:false}});
      return send({id:"s1",work});
-    case "analysis_get":return send({analysis:work.analysis,ready:ready(),
+    case "analysis_get":return send({analysis:work.analysis,ready:ready(),development_error:targetError(),
       analysis_prompt:"Claude ile iş kurallarını çıkar, TED MCP analysis_save ile kaydet. Kod değiştirme.",
       development_prompt:ready()?`Onaylı r${work.analysis.revision}: ${work.analysis.draft.requirements}; ${work.analysis.approval.question_reason}`:null});
     case "analysis_save":
      assert.equal(req.expected_revision,work.analysis.revision);
      work.analysis={...work.analysis,revision:work.analysis.revision+1,draft:req.draft,updated_at:"2026-12-23T05:10:00Z"};
+     if(failRefreshAfterSave){failRefreshAfterSave=false;failNextWorkRead=true;}
      return send(work);
     case "analysis_approve":
      assert.equal(req.expected_revision,work.analysis.revision);assert.equal(req.confirmed,true);
@@ -80,12 +87,22 @@ const path=require("node:path"),fs=require("node:fs");
   assert.equal(await panel.getByRole("textbox",{name:"Gereksinimler / iş kuralları"}).isVisible(),false);
   await panel.getByRole("button",{name:"Sonraki adım"}).click();
   assert.equal(await panel.getByRole("textbox",{name:"Gereksinimler / iş kuralları"}).isVisible(),true);
-  await panel.getByRole("button",{name:"Tüm alanları göster"}).click();
+  assert.equal(await panel.locator(".analysis-fields textarea:visible").count(),1,"one readable field only");
+  assert.equal(await panel.getByLabel("Analiz kayıt durumu").textContent(),"Henüz kaydedilmedi");
+  assert.equal(await panel.getByRole("button",{name:"Analizi kaydet"}).isDisabled(),true);
   // Simulate agent writing local structured analysis, then user reviews it.
   work.analysis={revision:1,draft:{...draft},updated_at:"2026-12-23T05:10:00Z",approval:null};
   // Local polling reflects AI draft saves without a manual refresh.
   await panel.getByText("Analiz taslağı · r1",{exact:true}).waitFor({timeout:10000});
   assert.equal(await panel.getByRole("textbox",{name:"Gereksinimler / iş kuralları"}).inputValue(),draft.requirements);
+  assert.equal(await panel.getByLabel("Analiz kayıt durumu").textContent(),"✓ Kaydedildi · r1");
+  assert.equal(await panel.getByRole("button",{name:"Kaydedildi",exact:true}).isDisabled(),true);
+  assert.equal(await panel.locator(".analysis-fields textarea:visible").count(),1);
+  assert.equal(requests.filter(r=>r.action==="analysis_save").length,0,"MCP save never requires redundant local save");
+  const box=await panel.getByRole("textbox",{name:"Gereksinimler / iş kuralları"}).boundingBox();
+  const formBox=await panel.locator(".analysis-fields").boundingBox();
+  assert.ok(box.width>=formBox.width*.9&&box.height>=180,"active field must use the available width and readable height");
+  if(process.env.TED_SCREENSHOT_DIR)await panel.locator(".analysis-draft").screenshot({path:path.join(process.env.TED_SCREENSHOT_DIR,"analysis-saved-desktop.png")});
   let advance=panel.getByRole("button",{name:"Development’a geç"});
   await panel.getByRole("checkbox",{name:"Güncel analizi inceledim"}).check();
   assert.equal(await advance.isDisabled(),true,"unresolved questions block development");
@@ -95,8 +112,17 @@ const path=require("node:path"),fs=require("node:fs");
   assert.equal(await advance.isEnabled(),true);
   await panel.getByRole("textbox",{name:"Gereksinimler / iş kuralları"}).fill("Revised business rule");
   assert.equal(await advance.isDisabled(),true,"unsaved edit invalidates review");
+  assert.equal(await panel.getByLabel("Analiz kayıt durumu").textContent(),"Kaydedilmemiş değişiklikler");
+  assert.equal(await panel.getByRole("button",{name:"Analizi kaydet"}).isEnabled(),true);
+  failRefreshAfterSave=true;
   await panel.getByRole("button",{name:"Analizi kaydet"}).click();
   await panel.getByText("Analiz taslağı · r2",{exact:true}).waitFor();
+  await panel.getByText("Analiz ekranı yenilenemedi; mevcut taslak korunuyor. Analizi yenile ile tekrar deneyin.",{exact:true}).waitFor();
+  assert.equal(await panel.getByRole("textbox",{name:"Gereksinimler / iş kuralları"}).isEditable(),true,"acknowledged save unlocks fields when reload fails");
+  await panel.getByRole("button",{name:"Analizi yenile"}).click();
+  await panel.getByText("Analiz ekranı yenilenemedi; mevcut taslak korunuyor. Analizi yenile ile tekrar deneyin.",{exact:true}).waitFor({state:"hidden"});
+  assert.equal(await panel.getByLabel("Analiz kayıt durumu").textContent(),"✓ Kaydedildi · r2");
+  assert.equal(await panel.getByRole("button",{name:"Kaydedildi",exact:true}).isDisabled(),true);
   assert.equal(await panel.getByRole("checkbox",{name:"Güncel analizi inceledim"}).isChecked(),false);
   await panel.getByRole("checkbox",{name:"Güncel analizi inceledim"}).check();
   await panel.getByRole("checkbox",{name:"Açık soruları kabul et"}).check();
@@ -125,11 +151,23 @@ const path=require("node:path"),fs=require("node:fs");
     assert.equal(await panel.getByRole("button",{name:"Development terminalini aç"}).count(),0);
     assert.equal(await panel.getByRole("button",{name:"Analiz terminalini aç"}).count(),1);
     assert.ok(await panel.getByText(/Onay hedefi: copilot/).isVisible());
+    // Approval itself remains recorded but the exact bound source may become unverified.
+    // No new development record, prompt copy or launch is allowed during the mismatch.
+    invalidTarget=true;
+    await panel.getByText("Özgün analiz oturumu hedefi değişti",{exact:true}).waitFor({timeout:10000});
+    assert.equal(await panel.getByRole("button",{name:"Onaylı özeti göster"}).count(),0);
+    assert.equal(await panel.getByRole("button",{name:"Development terminalini aç"}).count(),0);
+    assert.equal(await panel.getByRole("button",{name:"Analiz terminalini aç"}).isEnabled(),true);
+    assert.equal(await panel.getByText("Onaylı analiz · r2",{exact:true}).isVisible(),true);
+    invalidTarget=false;
+    await panel.getByRole("button",{name:"Onaylı özeti göster"}).waitFor({timeout:10000});
+
   }else{
     await panel.getByRole("button",{name:"Development terminalini aç"}).click();
     await panel.getByText("claude --session-id "+developmentUuid,{exact:true}).waitFor();
   }
   await panel.getByText("Analiz taslağı · r2",{exact:true}).click();
+  await panel.getByRole("button",{name:"Adım 5: Açık sorular",exact:true}).click();
   await panel.getByRole("textbox",{name:"Açık sorular",exact:true}).fill("");
   await panel.getByRole("button",{name:"Analizi kaydet"}).click();
   await panel.getByText("Analiz taslağı · r3",{exact:true}).waitFor();
@@ -149,11 +187,19 @@ const path=require("node:path"),fs=require("node:fs");
   // A newer MCP revision must not discard an unsaved human edit.
   const summary=panel.getByText("Analiz taslağı · r3",{exact:true});
   await summary.click();
+  await panel.getByRole("button",{name:"Adım 1: Amaç / problem",exact:true}).click();
   const local=panel.getByRole("textbox",{name:"Amaç / problem"});
   await local.fill("Unsaved human edit");
   work.analysis={...work.analysis,revision:4,draft:{...work.analysis.draft,problem:"AI suggestion"}};
   await panel.getByText("Ajan taslağı güncelledi. Kaydedilmemiş düzenlemelerin korunuyor; değerlendirmek için Analizi yenile.",{exact:true}).waitFor({timeout:10000});
   assert.equal(await local.inputValue(),"Unsaved human edit");
+  assert.equal(await panel.getByLabel("Analiz kayıt durumu").textContent(),"Ajan güncelledi · yerel taslak kaydedilmedi");
+  assert.equal(await panel.getByRole("button",{name:"Analizi kaydet"}).isDisabled(),true,"stale draft must not be posted");
+  await panel.getByRole("button",{name:"Yerel taslağı kopyala"}).click();
+  const exportBox=panel.getByRole("textbox",{name:"Kaydedilmemiş yerel taslak kopyası"});
+  assert.equal(await exportBox.isVisible(),true);
+  assert.match(await exportBox.inputValue(),/Unsaved human edit/);
+  assert.match(await exportBox.inputValue(),/Revised business rule/);
   await page.getByRole("tab",{name:"Özet",exact:true}).click();
   await page.getByRole("tab",{name:"Analiz / Development",exact:true}).click();
   assert.equal(await local.inputValue(),"Unsaved human edit","section switching retains draft");
@@ -163,6 +209,10 @@ const path=require("node:path"),fs=require("node:fs");
 
   await page.setViewportSize({width:390,height:844});
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+  page.once("dialog",d=>d.accept());
+  await panel.getByRole("button",{name:"Analizi yenile"}).click();
+  await panel.getByText("Analiz taslağı · r4",{exact:true}).waitFor();
+  assert.equal(await panel.getByRole("textbox",{name:"Amaç / problem"}).inputValue(),"AI suggestion");
   assert.deepEqual(errors,[]);
   assert.ok(requests.every(r=>!["resume","jira_transition"].includes(r.action)));
   if(process.env.TED_SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.TED_SCREENSHOT_DIR,"TED-Analiz-Development.png"),fullPage:true});

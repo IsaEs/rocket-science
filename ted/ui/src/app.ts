@@ -677,6 +677,56 @@ type AnalysisSession = {stage:"analysis"|"development";launched:boolean;source_r
 type AgentSession = { id: string; agent: string; external_id: string; url: string; package: string; started_at: string; ended_at: string | null; note: string; cwd?:string; repo?:string; branch?:string; checkpoint?:string; next_action?:string; last_seen_at?:string; run_id?:string; handoff?:CopilotHandoff; analysis_session?:AnalysisSession; cli_prepared?:boolean };
 type ResumeInfo = {session_id:string;cwd:string|null;program:string;args:string[];can_launch:boolean;new_session?:boolean;initial_prompt?:string};
 function workspaceRequest<T=unknown>(data:Record<string,unknown>):Promise<T>{return api<T>("/workspace",{method:"POST",body:JSON.stringify(data)});}
+
+type MemorySnapshot = {
+  schema_version: number,key:string,partial:boolean,
+  work:{state:string,data:null|{record_sha256:string,package_records:number,session_records:number,invalid_records:number,omitted_packages:number,omitted_sessions:number,analysis:null|{revision:number,current_approval:boolean,approval_revision:number|null,reviewed_at:string|null,open_questions:boolean},
+    packages:{id:string,status:string,subtask:string|null,pr_link_recorded:boolean}[],
+    sessions:{id:string,provider_recorded:string|null,stage:string|null,package:string|null,record_status:string,checkpoint_recorded:boolean,next_action_recorded:boolean}[]}},
+  history:{state:string,data:null|{older_bytes_omitted:boolean,incomplete_last_line:boolean,invalid_rows:number,unknown_kinds:number,omitted_rows:number,events:{at:string,kind:string,byte_offset:number}[]}},
+};
+function projectMemoryCard(key:string):HTMLElement {
+  const section=h("section",{class:"project-memory",ariaLabel:"Proje belleği"});
+  const button=h("button",{type:"button",class:"ghost",textContent:"Yerel kanıt özetini oku"});
+  const result=h("div",{class:"project-memory-result"});
+  const status=h("p",{class:"muted small",role:"status",textContent:"Yalnız bu işin kayıtları; canlı süreç, Git/PR onayı veya yetki kanıtı değil. Not ve oturum içerikleri dahil edilmez."});
+  const states:Record<string,string>={recorded:"Kayıt okundu",missing:"Kayıt yok",unavailable:"Okunamadı",oversized:"Boyut sınırı",changed:"Okurken değişti; yeniden oku",invalid:"Geçersiz kayıt"};
+  const kinds:Record<string,string>={note:"Not",plan:"Plan",package:"Paket",session:"Oturum",checkpoint:"Kontrol noktası",analysis:"Analiz",unknown:"Bilinmeyen"};
+  button.addEventListener("click",async()=>{
+    button.disabled=true;
+    result.replaceChildren();
+    status.textContent="Yerel kayıt özeti okunuyor…";
+    try{
+      const r=await workspaceRequest<MemorySnapshot>({action:"project_memory",key,limit:12});
+      if(!section.isConnected)return;
+      if(r.schema_version!==1||r.key!==key)throw new Error("Beklenmeyen kayıt özeti");
+      const w=r.work.data,hist=r.history.data;
+      status.textContent="Kayıt kanıtı · canlı süreç, Git veya PR doğrulaması değil"+(r.partial?" · Kısmi kayıt / sınır aşıldı":"");
+      const stateText=(state:string)=>Object.prototype.hasOwnProperty.call(states,state)?states[state]:"Bilinmiyor";
+      const kindText=(kind:string)=>Object.prototype.hasOwnProperty.call(kinds,kind)?kinds[kind]:"Bilinmeyen";
+      const recordedLabels:Record<string,string>={todo:"Yapılacak",doing:"Sürüyor (kayıt)",done:"Tamamlandı (kayıt)",blocked:"Engelli (kayıt)",open_recorded:"Açık kayıt",prepared_recorded:"Hazır kayıt",ended_recorded:"Kapanış kaydı",unknown:"Bilinmiyor"};
+      const recordedLabel=(value:string)=>Object.prototype.hasOwnProperty.call(recordedLabels,value)?recordedLabels[value]:"Bilinmiyor";
+      const bindings=w?h("details",{},
+        h("summary",{textContent:"Paket / oturum kayıt kanıtı"}),
+        ...(w.packages??[]).map(p=>h("div",{class:"project-memory-event"},h("strong",{textContent:p.id}),pill(recordedLabel(p.status)),p.subtask?h("span",{textContent:p.subtask}):null,p.pr_link_recorded?h("span",{class:"muted small",textContent:"PR bağlantısı kayıtlı"}):null)),
+        ...(w.sessions??[]).map(s=>h("div",{class:"project-memory-event"},h("strong",{textContent:s.id}),h("span",{textContent:s.provider_recorded||"Sağlayıcı bilinmiyor"}),s.stage?h("span",{textContent:s.stage==="analysis"?"Analiz":s.stage==="development"?"Development":"Bilinmiyor"}):null,pill(recordedLabel(s.record_status)),s.package?h("span",{textContent:s.package}):null,s.checkpoint_recorded?h("span",{class:"muted small",textContent:"Kontrol noktası kayıtlı"}):null,s.next_action_recorded?h("span",{class:"muted small",textContent:"Sıradaki adım kayıtlı"}):null)),
+        w.omitted_packages+w.omitted_sessions>0?h("p",{class:"muted small",textContent:"Sınır nedeniyle gösterilmeyen paket/oturum: "+(w.omitted_packages+w.omitted_sessions)}):null):null;
+      result.append(h("div",{class:"day-signal"},
+        h("strong",{textContent:"İş kaydı · "+stateText(r.work.state)}),
+        w?h("p",{class:"small",textContent:w.package_records+" paket · "+w.session_records+" oturum kaydı · "+w.invalid_records+" geçersiz alan/satır"}):null,
+        w?.analysis?h("p",{class:"small",textContent:"Analiz r"+w.analysis.revision+" · "+(w.analysis.current_approval?"Güncel onay kaydı":"Güncel onay yok")+(w.analysis.approval_revision!==null?" · Onay r"+w.analysis.approval_revision:"")+(w.analysis.open_questions?" · Açık soru var":"")}):null,
+        w?h("p",{class:"muted small",textContent:"work.json SHA-256: "+w.record_sha256.slice(0,12)+"…"}):null,bindings),
+        h("div",{class:"day-signal"},
+          h("strong",{textContent:"Zaman çizelgesi · "+stateText(r.history.state)}),
+          hist?h("p",{class:"muted small",textContent:(hist.older_bytes_omitted?"Yalnız son dosya bölümü. ":"")+(hist.omitted_rows?"Son "+hist.events.length+" kayıt gösteriliyor. ":"")+(hist.invalid_rows+hist.unknown_kinds>0?"Geçersiz/bilinmeyen satır: "+(hist.invalid_rows+hist.unknown_kinds)+". ":"")+(hist.incomplete_last_line?"Son satır tamamlanmamış.":"")}):null,
+          ...(hist?.events??[]).map(e=>h("div",{class:"project-memory-event"},h("time",{class:"muted small",dateTime:e.at,textContent:e.at}),h("span",{textContent:kindText(e.kind)}),h("span",{class:"muted small",textContent:"@"+e.byte_offset})))));
+    }catch(e){if(section.isConnected)showError(status,e);}
+    finally{button.disabled=false;}
+  });
+  section.append(h("div",{class:"session-head"},h("h3",{textContent:"Proje belleği"}),button),status,result);
+  return section;
+}
+
 function openWorkspaceIssue(key:string):void {if(activeScreen==="issues"&&selectedKey===key&&root.querySelector(".issue-section-tabs"))return;requestedIssue=key;show("issues");}
 type HandoffPreview={source_id:string;source_external_id:string;cwd:string|null;suggested_context:string;existing_claude_id:string|null};
 function copilotHandoffForm(key:string,s:AgentSession,reload:()=>void):HTMLElement {
@@ -835,8 +885,8 @@ function analysisPrompt(key:string,stage:"analysis"|"development",provider="Clau
  catch{preview.focus();preview.select();msg.textContent="Metin seçildi, Ctrl+C ile kopyalayabilirsin.";}});
  return h("div",{class:"analysis-prompt"},h("div",{class:"bar"},prepare,copy),preview,msg);
 }
-const analysisViews=new Map<string,{step:number,all:boolean}>();
-function analysisPanel(key:string,work:WorkState["work"],reload:()=>void,verifiedReady?:boolean,developmentError?:string|null):HTMLElement {
+const analysisViews=new Map<string,{step:number}>();
+function analysisPanel(key:string,work:WorkState["work"],reload:(discardDraft?:boolean)=>void,verifiedReady?:boolean,developmentError?:string|null):HTMLElement {
  const state=work.analysis??emptyAnalysis();
  const reviewed=analysisReady(state);
  const ready=verifiedReady??reviewed;
@@ -846,7 +896,7 @@ function analysisPanel(key:string,work:WorkState["work"],reload:()=>void,verifie
  const msg=h("div",{class:"small",role:"status"});
  let draftDirty=()=>false;
  const refresh=h("button",{type:"button",textContent:"Analizi yenile"});
- refresh.addEventListener("click",()=>{if(draftDirty()&&!confirm("Kaydedilmemiş analiz taslağı değişiklikleri var. Yenileyip bu değişiklikleri bırakmak istiyor musun?"))return;section.dataset.dirty="false";reload();});
+ refresh.addEventListener("click",()=>{if(draftDirty()&&!confirm("Kaydedilmemiş analiz taslağı değişiklikleri var. Yenileyip bu değişiklikleri bırakmak istiyor musun?"))return;reload(true);});
  const section=h("section",{class:"analysis-workspace",ariaLabel:"Analiz ve development"},
   h("div",{class:"session-head"},h("h3",{textContent:"Analiz → Development"}),pill(ready?"Onaylı · r"+state.revision:reviewed?"Onaylı analiz · hedef doğrulanamadı":source?"Analiz · r"+state.revision:"Analiz bekliyor"),refresh),
   h("p",{class:"muted small",textContent:"Ayrı Jira analiz işi gerekmiyor. Seçtiğin ajanla iş kurallarını ve kabul kriterlerini birlikte çıkar; sonuçları burada inceleyip onayla."}),
@@ -868,30 +918,34 @@ function analysisPanel(key:string,work:WorkState["work"],reload:()=>void,verifie
  if(source||work.analysis){
   const fields=new Map<keyof AnalysisDraft,HTMLTextAreaElement>();
   const labels:HTMLElement[]=[];
-  const view=analysisViews.get(key)??{step:0,all:false};
+  const view=analysisViews.get(key)??{step:0};
   analysisViews.set(key,view);
   const form=h("div",{class:"analysis-fields"});
   const steps=h("div",{class:"analysis-wizard-steps",ariaLabel:"Analiz adımları"});
-  const mode=h("button",{type:"button",class:"ghost",textContent:"Tüm alanları göster"});
   const stepInfo=h("span",{class:"muted small",ariaLive:"polite"});
+  const saveStatus=h("span",{class:"analysis-save-status",role:"status",ariaLabel:"Analiz kayıt durumu"});
+  let saving=false,remoteChanged=false;
+  const copyLocal=h("button",{type:"button",textContent:"Yerel taslağı kopyala"});
+  const localExport=h("textarea",{rows:8,readOnly:true,hidden:true,ariaLabel:"Kaydedilmemiş yerel taslak kopyası"});
+  const conflictActions=h("div",{class:"analysis-conflict-actions",hidden:true},h("p",{class:"muted small",textContent:"Yenilemeden önce kendi düzenlemelerini kopyalayabilir, güncel taslakla karşılaştırabilirsin."}),copyLocal,localExport);
   const prev=h("button",{type:"button",textContent:"Önceki adım"});
   const next=h("button",{type:"button",class:"primary",textContent:"Sonraki adım"});
   const stepBtns:HTMLButtonElement[]=[];
   for(const [k,label,hint] of ANALYSIS_FIELDS){
-    const input=h("textarea",{rows:k==="requirements"||k==="acceptance_criteria"?4:3,placeholder:hint,ariaLabel:label,maxLength:12000});
+    const input=h("textarea",{rows:10,placeholder:hint,ariaLabel:label,maxLength:12000});
     input.value=state.draft[k];fields.set(k,input);
     const row=h("label",{},h("span",{textContent:label+((["problem","requirements","acceptance_criteria"] as string[]).includes(k)?" *":"")}),h("small",{class:"muted analysis-field-hint",textContent:hint}),input);
     labels.push(row);form.append(row);
     const index=labels.length-1;
     const stepButton=h("button",{type:"button",class:"analysis-wizard-step",textContent:(index+1)+". "+label,ariaLabel:"Adım "+(index+1)+": "+label});
-    stepButton.addEventListener("click",()=>{view.step=index;view.all=false;renderStep();});
+    stepButton.addEventListener("click",()=>{if(!saving){view.step=index;renderStep();}});
     steps.append(stepButton);stepBtns.push(stepButton);
   }
   const details=h("details",{class:"analysis-draft",open:!reviewed},
-    h("summary",{textContent:"Analiz taslağı · r"+state.revision}),
-    h("p",{class:"muted small",textContent:"Her adımı sen veya izinli MCP ajanı olgunlaştırabilir. Kaydedilen ajan güncellemeleri otomatik görünür; kaydedilmemiş düzenlemelerin korunur."}),
-    h("div",{class:"bar"},stepInfo,mode),steps,form,h("div",{class:"bar analysis-wizard-controls"},prev,next));
-  const save=h("button",{type:"button",class:"primary",textContent:"Analizi kaydet",disabled:true});
+    h("summary",{},h("span",{textContent:"Analiz taslağı · r"+state.revision}),saveStatus),
+    h("p",{class:"muted small",textContent:"Adımları tek tek incele. MCP ile kaydedilen taslak otomatik güncellenir; kendi kaydedilmemiş düzenlemelerin korunur."}),
+    steps,stepInfo,form);
+  const save=h("button",{type:"button",class:"analysis-save-button primary",textContent:"Analizi kaydet",disabled:true});
   const review=h("input",{type:"checkbox",ariaLabel:"Güncel analizi inceledim"});
   const accept=h("input",{type:"checkbox",ariaLabel:"Açık soruları kabul et"});
   const reason=h("textarea",{rows:2,maxLength:4000,ariaLabel:"Açık sorularla devam etme gerekçesi",placeholder:"Hangi riskle/varsayımla devam ediyoruz?"});
@@ -917,40 +971,63 @@ function analysisPanel(key:string,work:WorkState["work"],reload:()=>void,verifie
   const hint=h("p",{class:"muted small",role:"status"});
   const draftValue=()=>Object.fromEntries([...fields].map(([k,f])=>[k,f.value])) as AnalysisDraft;
   const dirty=()=>ANALYSIS_FIELDS.some(([k])=>draftValue()[k]!==state.draft[k]);draftDirty=dirty;
+  copyLocal.addEventListener("click",async()=>{
+    const draft=draftValue();
+    localExport.value=ANALYSIS_FIELDS.map(([key,label])=>label+":\n"+draft[key]).join("\n\n");
+    localExport.hidden=false;
+    try{if(!navigator.clipboard)throw new Error("Pano kullanılamıyor");await navigator.clipboard.writeText(localExport.value);msg.textContent="Yerel taslak kopyalandı. Güncel revizyonu yenileyip karşılaştırabilirsin.";}
+    catch{localExport.focus();localExport.select();msg.textContent="Yerel taslak seçildi. Ctrl+C ile kopyalayıp saklayabilirsin.";}
+  });
   function renderStep(){
     const draft=draftValue();
-    form.classList.toggle("analysis-one-step",!view.all);
-    labels.forEach((label,i)=>label.hidden=!view.all&&i!==view.step);
+    labels.forEach((label,i)=>label.hidden=i!==view.step);
     stepBtns.forEach((b,i)=>{
       const [k,label]=ANALYSIS_FIELDS[i];const filled=!!draft[k].trim();
       b.textContent=(filled?"✓ ":"")+(i+1)+". "+label;
-      b.classList.toggle("active",!view.all&&i===view.step);
-      if(!view.all&&i===view.step)b.setAttribute("aria-current","step");else b.removeAttribute("aria-current");
+      b.classList.toggle("active",i===view.step);
+      b.disabled=saving;
+      if(i===view.step)b.setAttribute("aria-current","step");else b.removeAttribute("aria-current");
     });
     const filled=ANALYSIS_FIELDS.filter(([k])=>draft[k].trim()).length;
-    stepInfo.textContent=(view.all?"Tüm alanlar":"Adım "+(view.step+1)+"/"+labels.length)+" · "+filled+"/"+labels.length+" dolu";
-    mode.textContent=view.all?"Adım adım göster":"Tüm alanları göster";
-    mode.setAttribute("aria-pressed",String(view.all));
-    prev.hidden=next.hidden=view.all;
-    prev.disabled=view.step===0;
-    next.disabled=view.step===labels.length-1;
-    next.textContent=dirty()?"Kaydet ve ilerle":"Sonraki adım";
+    stepInfo.textContent="Adım "+(view.step+1)+"/"+labels.length+" · "+filled+"/"+labels.length+" dolu";
+    prev.disabled=saving||view.step===0;
+    next.disabled=saving||view.step===labels.length-1;
+    next.textContent=dirty()&&!remoteChanged?"Kaydet ve ilerle":"Sonraki adım";
   }
-  mode.addEventListener("click",()=>{view.all=!view.all;renderStep();});
-  prev.addEventListener("click",()=>{if(view.step>0){view.step--;renderStep();}});
+  prev.addEventListener("click",()=>{if(!saving&&view.step>0){view.step--;renderStep();}});
   const saveDraft=async(nextStep?:number)=>{
-    save.disabled=next.disabled=true;
-    try{await workspaceRequest({action:"analysis_save",key,expected_revision:state.revision,draft:draftValue()});
-      if(nextStep!==undefined)view.step=nextStep;section.dataset.dirty="false";reload();
-    }catch(e){showError(msg,e);update();}
+    if(saving||remoteChanged||!dirty())return;
+    const submitted=draftValue();
+    saving=true;update();
+    try{
+      const saved=await workspaceRequest<WorkState["work"]>({action:"analysis_save",key,expected_revision:state.revision,draft:submitted});
+      if(!saved.analysis||saved.analysis.revision!==state.revision+1||ANALYSIS_FIELDS.some(([k])=>saved.analysis!.draft[k]!==submitted[k]))throw new Error("Kaydetme yanıtı doğrulanamadı; yerel taslağı saklayıp Analizi yenile ile kontrol et.");
+      if(!section.isConnected)return;
+      if(nextStep!==undefined)view.step=nextStep;
+      // The acknowledged write is authoritative: show the new revision without
+      // waiting for the additional workspace GET. A later GET failure cannot
+      // leave controls locked or resurrect the previous approval.
+      section.replaceWith(analysisPanel(key,saved,reload));reload();
+    }catch(e){if(section.isConnected)showError(msg,e);}
+    finally{saving=false;if(section.isConnected)update();}
   };
-  next.addEventListener("click",()=>{if(view.step<labels.length-1){if(dirty())void saveDraft(view.step+1);else{view.step++;renderStep();}}});
+  next.addEventListener("click",()=>{if(!saving&&view.step<labels.length-1){if(dirty()&&!remoteChanged)void saveDraft(view.step+1);else{view.step++;renderStep();}}});
   const update=()=>{
     const draft=draftValue(), changed=dirty(), hasQuestions=!!draft.open_questions.trim(), required=!!draft.problem.trim()&&!!draft.requirements.trim()&&!!draft.acceptance_criteria.trim();
     section.dataset.dirty=String(changed);
-    save.disabled=!changed;
+    const persisted=state.revision>0;
+    saveStatus.dataset.state=saving?"saving":remoteChanged?"conflict":changed?"dirty":persisted?"saved":"empty";
+    saveStatus.textContent=saving?"Kaydediliyor…":remoteChanged?"Ajan güncelledi · yerel taslak kaydedilmedi":changed?"Kaydedilmemiş değişiklikler":persisted?"✓ Kaydedildi · r"+state.revision:"Henüz kaydedilmedi";
+    save.textContent=saving?"Kaydediliyor…":!changed&&persisted?"Kaydedildi":"Analizi kaydet";
+    save.dataset.state=saveStatus.dataset.state;
+    save.classList.toggle("primary",changed&&!remoteChanged&&!saving);
+    save.disabled=saving||remoteChanged||!changed;
+    refresh.disabled=saving;
+    for(const field of fields.values())field.readOnly=saving;
+    conflictActions.hidden=!remoteChanged;
+    if(!remoteChanged)localExport.hidden=true;
     questionReview.hidden=!hasQuestions;
-    approve.disabled=!source||changed||reviewed||!required||!review.checked||(hasQuestions&&(!accept.checked||!reason.value.trim()));
+    approve.disabled=saving||remoteChanged||!source||changed||reviewed||!required||!review.checked||(hasQuestions&&(!accept.checked||!reason.value.trim()));
     hint.textContent=changed?"Onaylamadan önce değişiklikleri kaydet.":!required?"Amaç, gereksinimler ve kabul kriterleri gerekli.":reviewed?"Bu revizyon onaylandı.":"Development’a geçmeden önce güncel taslağı incele.";
     syncDevMode();renderStep();
   };
@@ -961,7 +1038,7 @@ function analysisPanel(key:string,work:WorkState["work"],reload:()=>void,verifie
   save.addEventListener("click",()=>void saveDraft());
   approve.addEventListener("click",async()=>{approve.disabled=true;try{await workspaceRequest({action:"analysis_approve",key,expected_revision:state.revision,confirmed:review.checked,accept_questions:accept.checked,question_reason:reason.value,provider:devProvider.value,mode:devMode.value});reload();}
     catch(e){showError(msg,e);update();}});
-  details.append(h("div",{class:"bar"},save));section.append(details);
+  details.append(conflictActions,h("div",{class:"bar analysis-wizard-controls"},prev,next,h("span",{class:"analysis-action-spacer"}),save));section.append(details);
   if(state.approval){section.append(h("div",{class:"analysis-review-summary"},h("strong",{textContent:(reviewed?"Onaylı analiz":"Önceki onay · geçersiz")+" · r"+state.approval.revision}),h("p",{class:"muted small",textContent:state.approval.reviewed_at}),
     state.approval.accepted_questions?h("p",{textContent:"Açık soru kabul gerekçesi: "+state.approval.question_reason}):null));}
   if(!reviewed) section.append(h("div",{class:"analysis-review"},h("label",{class:"handoff-check"},review,h("span",{textContent:"Bu kaydedilmiş revizyonu, iş kurallarını ve kabul kriterlerini inceledim."})),questionReview,hint,devProvider,devMode,modeHint,approve,
@@ -970,12 +1047,12 @@ function analysisPanel(key:string,work:WorkState["work"],reload:()=>void,verifie
   // Local MCP saves can happen as the user chats. Never overwrite unsaved form input.
   const poll=async()=>{
     if(!section.isConnected)return;
-    if(section.closest("[hidden]")){window.setTimeout(()=>void poll(),4500);return;}
+    if(saving||section.closest("[hidden]")){window.setTimeout(()=>void poll(),4500);return;}
     try {
       const live=await workspaceRequest<AnalysisInfo>({action:"analysis_get",key});
       if(!section.isConnected)return;
-      if(live.analysis.revision!==state.revision || live.ready!==ready){
-        if(draftDirty()) msg.textContent="Ajan taslağı güncelledi. Kaydedilmemiş düzenlemelerin korunuyor; değerlendirmek için Analizi yenile.";
+      if(!saving&&(live.analysis.revision!==state.revision || live.ready!==ready)){
+        if(draftDirty()){remoteChanged=true;msg.textContent="Ajan taslağı güncelledi. Kaydedilmemiş düzenlemelerin korunuyor; değerlendirmek için Analizi yenile.";update();}
         else {reload();return;}
       }
     }catch{/* local service may be unavailable; manual refresh still works */}
@@ -999,14 +1076,14 @@ function analysisPanel(key:string,work:WorkState["work"],reload:()=>void,verifie
 const PACKAGE_STATUSES: [string, string][] = [["todo", "Yapılacak"], ["doing", "Sürüyor"], ["done", "Bitti"], ["blocked", "Engelli"]];
 
 /// Plan, work packages and agent sessions of a story (recorded with `ted work ...`).
-async function drawWork(key: string, box: HTMLElement, analysisBox: HTMLElement, summary: HTMLElement): Promise<void> {
-  const reload=()=>drawWork(key,box,analysisBox,summary);
+async function drawWork(key: string, box: HTMLElement, analysisBox: HTMLElement, summary: HTMLElement, discardAnalysisDraft=false): Promise<void> {
+  const reload=(discardDraft=false)=>drawWork(key,box,analysisBox,summary,discardDraft);
   try {
     const { work, plan, events, development_ready, development_error } = await api<WorkState>(`/work/${encodeURIComponent(key)}`);
     if(!box.isConnected)return;
     // A session refresh must not replace edits in the other visible section.
-    if(!analysisBox.querySelector("[data-dirty=true]")){
-      analysisBox.replaceChildren(analysisPanel(key,work,()=>void reload(),development_ready,development_error));
+    if(discardAnalysisDraft||!analysisBox.querySelector("[data-dirty=true]")){
+      analysisBox.replaceChildren(analysisPanel(key,work,discard=>void reload(discard),development_ready,development_error));
     }
     const readiness=work.analysis?(development_ready??analysisReady(work.analysis))?"Onaylı analiz":analysisReady(work.analysis)?"Onaylı analiz · hedef doğrulanamadı":"Analiz sürüyor":"Analiz bekliyor";
     const sessionCount=work.sessions.length;
@@ -1103,10 +1180,16 @@ async function drawWork(key: string, box: HTMLElement, analysisBox: HTMLElement,
           : h("p", { class: "muted small", textContent: "Henüz kayıt yok." }),
       ),
     );
-    box.replaceChildren(advanced, msg);
+    box.replaceChildren(projectMemoryCard(key), advanced, msg);
   } catch (error) {
     showError(box,error);
-    if(!analysisBox.querySelector("[data-dirty=true]"))showError(analysisBox,error);
+    const existingAnalysis=analysisBox.querySelector(".analysis-workspace");
+    if(existingAnalysis){
+      // A failed refresh must preserve the last acknowledged worksheet or local draft.
+      let warning=existingAnalysis.querySelector<HTMLElement>(".analysis-refresh-error");
+      if(!warning){warning=h("p",{class:"small error analysis-refresh-error",role:"status"});existingAnalysis.append(warning);}
+      warning.textContent="Analiz ekranı yenilenemedi; mevcut taslak korunuyor. Analizi yenile ile tekrar deneyin.";
+    }else showError(analysisBox,error);
     summary.replaceChildren(h("p",{class:"muted",textContent:"Yerel çalışma kayıtları okunamadı."}));
   }
 }
@@ -3786,6 +3869,7 @@ type AgentInventoryRow = {
   kind:AgentInventoryKind;id:string;issue:string|null;recorded_provider:"claude"|"copilot"|null;
   role:"analysis"|"development"|"reviewer"|null;native_session_id:string|null;identity:string;
   record_status:string;liveness:{state:"live"|"recorded"|"unknown";reason:string;observed_at:string|null;evidence:{pid:number;registered_at:string;ended_at:string|null}|null};created_at:string|null;last_recorded_at:string|null;recorded_cwd:string|null;
+  resources?:{status:string;observed_at:string|null;cpu_time_ms:number|null;resident_bytes:number|null};
   recorded_repo:string|null;recorded_branch:string|null;untrusted_data:{trust:string;checkpoint:string|null;next_action:string|null}|null;
   package:{id:string;title:string|null;subtask:string|null;status:string|null;repo:string|null;branch:string|null}|null;
   review:{project:string;repo:string;number:number;head:string;drafts:number}|null;
@@ -3829,6 +3913,14 @@ function inventoryCard(row:AgentInventoryRow):HTMLElement {
   const field=(label:string,value:string|null|undefined)=>{if(value)items.push(h("div",{class:"sub"},h("strong",{textContent:label+": "}),h("span",{textContent:value})));};
   field("Canlı durum kanıtı",liveReasons[row.liveness.reason]??row.liveness.reason);
   if(row.liveness.evidence)field("Süreç / son gözlem","PID "+row.liveness.evidence.pid+" · "+(row.liveness.observed_at?new Date(row.liveness.observed_at).toLocaleString("tr-TR"):"gözlenmedi"));
+  const sample=row.resources;
+  if(row.liveness.state==="live"&&sample?.observed_at){
+    field("Süreç kaynakları (tek PID)",[
+      "Toplam CPU: "+(sample.cpu_time_ms==null?"Bilinmiyor":(sample.cpu_time_ms/1000).toLocaleString("tr-TR",{maximumFractionDigits:3})+" sn"),
+      "RAM (resident): "+(sample.resident_bytes==null?"Bilinmiyor":(sample.resident_bytes/1048576).toLocaleString("tr-TR",{maximumFractionDigits:1})+" MiB"),
+      new Date(sample.observed_at).toLocaleString("tr-TR")
+    ].join(" · "));
+  }else field("Süreç kaynakları","Bilinmiyor · doğrulanmış ölçüm yok");
   field("Kayıt kimliği",row.id);
   field("Kayıtlı sağlayıcı / rol",provider+" / "+role);
   field("Oturum kimliği",identity+(row.native_session_id?" · "+row.native_session_id:""));
@@ -3858,7 +3950,7 @@ async function renderAgents():Promise<void>{
   const refresh=h("button",{type:"button",textContent:"Yenile / filtrele"});
   const old=h("button",{type:"button",textContent:"Eski çalışma geçmişi"});
   old.addEventListener("click",()=>void renderLegacyAgents());
-  const info=h("p",{class:"muted small",textContent:"TED’de kaydedilmiş oturum ve iş kanıtları. “Canlı” yalnız TED’in başlattığı native oturumun işletim sisteminde şu an doğrulanmış süreci demektir (PID + süreç başlangıç zamanı); eski PID/UUID veya başka işe ait kanıt canlı sayılmaz. Kaynak kullanımı ölçülmüyor ve UUID tekilliği küresel doğrulanmıyor. Bu ekran yalnız okur. Oturum açma/devam etme mevcut Jira veya PR terminal akışındadır."});
+  const info=h("p",{class:"muted small",textContent:"TED’de kaydedilmiş oturum ve iş kanıtları. “Canlı” yalnız TED’in başlattığı native oturumun işletim sisteminde şu an doğrulanmış süreci demektir (PID + süreç başlangıç zamanı); eski PID/UUID veya başka işe ait kanıt canlı sayılmaz. Yalnız doğrulanmış tek PID için anlık RAM ve birikimli CPU zamanı okunabilir; çocuk süreçler, CPU yüzdesi ve token maliyeti ölçülmez. UUID tekilliği küresel doğrulanmıyor. Bu ekran yalnız okur. Oturum açma/devam etme mevcut Jira veya PR terminal akışındadır."});
   const filterNote=h("p",{class:"muted small"});
   const warning=h("div",{role:"status"});
   const list=h("div",{class:"list"});
@@ -3898,6 +3990,8 @@ type DeployPhase = "up_to_date" | "pending" | "building" | "deploying" | "failed
 type DeployCommit = { id: string; author: string; time: number; message: string };
 type DeployOutcome = { at: number; target: string; ok: boolean; auto: boolean; message: string };
 type DeployItem = {
+  stale?: boolean;
+  checked_at?: number | null;
   env: string;
   key: string;
   service: string;
@@ -3932,18 +4026,22 @@ type DeployView = {
   settle_seconds: number;
   environments: { name: string; label: string; auto: boolean }[];
   state: { checked_at: number | null; items: DeployItem[]; errors: string[] };
+  checked?: { checked_at: number | null; items: DeployItem[]; errors: string[] };
 };
+const checkDeployTask = (i: Pick<DeployItem, "env" | "key">) => api<DeployView>(
+  `/deploy/${encodeURIComponent(i.env)}/${encodeURIComponent(i.key)}/check`, { method: "POST" });
 
 const PHASES: Record<DeployPhase, [string, string, number]> = {
   failed: ["Başarısız", "failed", 0],
-  error: ["Hata", "failed", 1],
+  error: ["Doğrulama hatası", "indeterminate", 1],
   pending: ["Deploy bekliyor", "indeterminate", 2],
   deploying: ["Deploy ediliyor", "indeterminate", 3],
   building: ["Build sürüyor", "indeterminate", 4],
   unknown: ["Doğrulanamadı", "", 5],
   up_to_date: ["Güncel", "done", 6],
 };
-function deployDisplayPhase(i: Pick<DeployItem, "phase" | "linked_build">): [string, string, number] {
+function deployDisplayPhase(i: Pick<DeployItem, "phase" | "linked_build" | "stale">): [string, string, number] {
+  if (i.stale) return ["Eski · doğrulanamadı", "indeterminate", 1];
   const b = i.linked_build;
   if (i.phase === "building" && b && !b.error && b.building === false && b.result) {
     return ["Jira / Jenkins uyuşmazlığı", "indeterminate", PHASES.building[2]];
@@ -3957,13 +4055,34 @@ async function drawIssueDeploy(box:HTMLElement, getDev:()=>Promise<DevReport|nul
   const refresh=h("button",{type:"button",textContent:"Durumu oku"});refresh.addEventListener("click",retry);
   const go=h("button",{type:"button",textContent:"Deploy ekranını aç"});go.addEventListener("click",()=>show("deploy"));
   try{
-    const [report,data]=await Promise.all([getDev(),api<DeployView>("/deploy")]);
+    const [report,initial]=await Promise.all([getDev(),api<DeployView>("/deploy")]);
+    let data=initial;
+    let checking:string|null=null;
+    let message="";
     const branch=(value:string)=>value.replace(/^refs\/heads\//,"");
-    const matched=report?data.state.items.filter(i=>i.repo&&i.branch&&report.prs.some(p=>(i.repo===p.project+"/"+p.repo)&&branch(i.branch!)===branch(p.to))):[];
-    box.replaceChildren(h("div",{class:"bar"},refresh,go),
-      h("p",{class:"muted small",textContent:"Yalnız PR hedefiyle birebir eşleşen izlenen repo/branch gösterilir. Bu, işin commit'inin deploy edildiğinin kanıtı değildir."}),
-      h("p",{class:"muted small",textContent:data.state.checked_at===null?"Son doğrulama yok.":"Son önbellek: "+new Date(data.state.checked_at*1000).toLocaleString("tr-TR")}),
-      ...(matched.length?[h("table",{},h("thead",{},h("tr",{},...["Ortam","Servis / repo","Hedef branch","Durum"].map(textContent=>h("th",{textContent})))),h("tbody",{},...matched.map(i=>h("tr",{},h("td",{textContent:i.env}),h("td",{textContent:i.service+" · "+i.repo}),h("td",{class:"mono",textContent:i.branch||"—"}),h("td",{},pill(deployDisplayPhase(i)[0],deployDisplayPhase(i)[1]))))))]:[h("p",{class:"muted",textContent:!report?"PR kanıtı okunamadı.":!data.enabled?"Deploy izleme kapalı.":"Bu işe ait doğrulanmış PR hedefiyle eşleşen ortam kaydı yok."})]));
+    const paint=()=>{
+      if(!box.isConnected)return;
+      const matched=report?data.state.items.filter(i=>i.repo&&i.branch&&report.prs.some(p=>(i.repo===p.project+"/"+p.repo)&&branch(i.branch!)===branch(p.to))):[];
+      const rows=matched.map(i=>{
+        const id=i.env+"/"+i.key;
+        const check=h("button",{type:"button",disabled:checking!==null||!data.enabled,textContent:checking===id?"Kontrol ediliyor…":"Görevi kontrol et"});
+        check.addEventListener("click",async()=>{
+          if(checking!==null)return;
+          checking=id;message="";paint();
+          try{data=await checkDeployTask(i);message=data.checked?.errors.join("\n")??"";}
+          catch(error){message=error instanceof Error?error.message:String(error);}
+          finally{checking=null;paint();}
+        });
+        return h("tr",{},h("td",{textContent:i.env}),h("td",{textContent:i.service+" · "+i.repo+" · "+i.key}),h("td",{class:"mono",textContent:i.branch||"—"}),h("td",{},pill(deployDisplayPhase(i)[0],deployDisplayPhase(i)[1]),i.checked_at?h("div",{class:"muted small",textContent:new Date(i.checked_at*1000).toLocaleString("tr-TR")}):null,i.error?h("div",{class:"error small",textContent:i.error}):null),h("td",{},check));
+      });
+      refresh.disabled=checking!==null;
+      box.replaceChildren(h("div",{class:"bar"},refresh,go),
+        h("p",{class:"muted small",textContent:"Yalnız PR hedefiyle birebir eşleşen izlenen repo/branch gösterilir. Bu, işin commit'inin deploy edildiğinin kanıtı değildir."}),
+        h("p",{class:"muted small",textContent:data.state.checked_at===null?"Toplu doğrulama yok.":"Son toplu doğrulama: "+new Date(data.state.checked_at*1000).toLocaleString("tr-TR")}),
+        ...(message?[h("p",{class:"error",textContent:message})]:[]),
+        ...(matched.length?[h("table",{},h("thead",{},h("tr",{},...["Ortam","Servis / repo","Hedef branch","Durum","Kontrol"].map(textContent=>h("th",{textContent})))),h("tbody",{},...rows))]:[h("p",{class:"muted",textContent:!report?"PR kanıtı okunamadı.":!data.enabled?"Deploy izleme kapalı.":"Bu işe ait doğrulanmış PR hedefiyle eşleşen ortam kaydı yok."})]));
+    };
+    paint();
   }catch(error){showError(box,error);box.append(h("div",{class:"bar"},refresh,go));}
 }
 
@@ -3983,6 +4102,10 @@ async function renderDeploy(): Promise<void> {
     body,
   );
   let data: DeployView | null = null;
+  let checkingId: string | null = null;
+  let fullBusy = false;
+  let deploying = false;
+  const busy = () => fullBusy || checkingId !== null || deploying;
   const short = (c: string | null) => (c ? c.slice(0, 8) : "-");
   const secAgo = (t: number | null) => (t ? ago(t * 1000) : "");
 
@@ -3991,7 +4114,8 @@ async function renderDeploy(): Promise<void> {
     auto.checked = data.auto;
     const frequency = data.interval_seconds === 3600 ? "saatte bir" : `${Math.round(data.interval_seconds / 60)} dk'da bir`;
     const window = data.poll_window_start && data.poll_window_end ? ` · ${data.poll_window_start}–${data.poll_window_end}` : "";
-    info.textContent = (data.state.checked_at ? `son kontrol ${secAgo(data.state.checked_at)} önce` : "henüz kontrol edilmedi") + " · " + frequency + window;
+    refresh.disabled = busy();
+    info.textContent = deploying ? "deploy başlatılıyor…" : fullBusy ? "kontrol ediliyor…" : (data.state.checked_at ? `son toplu kontrol ${secAgo(data.state.checked_at)} önce` : "henüz toplu kontrol edilmedi") + " · " + frequency + window;
     if (!data.enabled) {
       body.replaceChildren(emptyState("Deploy takibi kapalı", "Merge edilen PR'ların hangi ortama gittiğini izlemek için ted.toml içinde [deploy] enabled = true yapın. Örnek: ted.example.toml.", openSettingsButton()));
       return;
@@ -4012,7 +4136,7 @@ async function renderDeploy(): Promise<void> {
     const [label, kind] = deployDisplayPhase(i);
     const open = deployOpen.has(id);
     const lines: (Node | string)[] = [];
-    lines.push(h("div", { class: "sub" }, `${i.key} · ${i.status}${i.repo ? ` · ${i.repo}` : ""}${i.branch ? ` · ⎇ ${i.branch}` : ""}`));
+    lines.push(h("div", { class: "sub" }, `${i.key} · ${i.status}${i.repo ? ` · ${i.repo}` : ""}${i.branch ? ` · ⎇ ${i.branch}` : ""}${i.checked_at ? ` · görev kontrolü ${secAgo(i.checked_at)} önce` : ""}`));
     if (i.head) lines.push(h("div", { class: "sub" }, `${i.verification_required ? "Doğrulanan commit" : "deploy"}: ${short(i.deployed)} → branch: ${short(i.head)}${i.pending_count ? ` · ${i.pending_count}${i.pending_more ? "+" : ""} commit bekliyor` : ""}`));
     if (i.deploy_tag) lines.push(h("div", { class: "sub" }, "Jenkins → Git tag: ", h("code", { textContent: i.deploy_tag })));
     if (i.verification_required && i.verification_error) lines.push(h("div", { class: "sub warn", textContent: `Doğrulanamadı: ${i.verification_error}. Otomatik deploy kapalı.` }));
@@ -4020,7 +4144,7 @@ async function renderDeploy(): Promise<void> {
       h(
         "div",
         { class: "sub" },
-        `Deployed version: ${i.version ?? "—"} · Jira build: ${i.build_status ?? "—"} `,
+        `${i.stale ? "Önceki (doğrulanmamış) " : ""}Deployed version: ${i.version ?? "—"} · Jira build: ${i.build_status ?? "—"} `,
         i.build_url && safeHref(i.build_url) ? h("a", { href: safeHref(i.build_url) ?? "", target: "_blank", rel: "noopener noreferrer", textContent: "build" }) : null,
       ),
     );
@@ -4031,7 +4155,7 @@ async function renderDeploy(): Promise<void> {
       if (!b.error && b.building === false && b.result) lines.push(h("div", { class: "sub warn", textContent: "Jira hâlâ build sürüyor diyor. Link önceki build'e ait olabilir; yeni deploy Jira güncellenene kadar engelli." }));
     }
     if (i.error) lines.push(h("div", { class: "sub error", textContent: i.error }));
-    if (i.attempt) lines.push(h("div", { class: "sub warn", textContent: `${i.attempt.auto ? "Otomatik deploy" : "Deploy"} ${secAgo(i.attempt.at)} önce başlatıldı (${short(i.attempt.target)}); Jira bekleniyor` }));
+    if (i.attempt) lines.push(h("div", { class: "sub warn", textContent: `${i.attempt.auto ? "Otomatik deploy" : "Deploy"} ${secAgo(i.attempt.at)} önce başlatıldı (${short(i.attempt.target)}); toplu kontrol sonucu bekleniyor` }));
     if (i.last) lines.push(h("div", { class: `sub ${i.last.ok || i.phase === "up_to_date" ? "" : "error"}`, textContent: `${i.phase === "up_to_date" && !i.last.ok ? "Önceki deneme" : "Son deploy"}${i.last.auto ? " (otomatik)" : ""} ${secAgo(i.last.at)} önce · ${short(i.last.target)} · ${i.last.message}` }));
     if (open && i.pending.length) {
       lines.push(
@@ -4043,6 +4167,24 @@ async function renderDeploy(): Promise<void> {
       );
     }
     const actions: HTMLElement[] = [];
+    const check = h("button", { type: "button", class: "ghost", disabled: busy(), textContent: checkingId === id ? "Kontrol ediliyor…" : "Görevi kontrol et" });
+    check.addEventListener("click", async () => {
+      if (busy()) return;
+      checkingId = id;
+      draw();
+      let failure: unknown = null;
+      try {
+        data = await checkDeployTask(i);
+        if (data.checked?.errors.length) failure = new Error(data.checked.errors.join("\n"));
+      } catch (error) {
+        failure = error;
+      } finally {
+        checkingId = null;
+        draw();
+        if (failure) alertError(failure);
+      }
+    });
+    actions.push(check);
     if (i.pending.length) {
       const b = h("button", { type: "button", class: "ghost", textContent: open ? "Commitleri gizle" : "Commitler" });
       b.addEventListener("click", () => {
@@ -4054,8 +4196,8 @@ async function renderDeploy(): Promise<void> {
     }
     if (i.head && !i.attempt && i.phase !== "building" && !i.error) {
       const needs = i.phase === "pending" || i.phase === "failed" || i.phase === "unknown";
-      const b = h("button", { type: "button", class: needs ? "" : "ghost", textContent: i.pending_count ? `Deploy (${i.pending_count})` : needs ? "Deploy" : "Yeniden deploy" });
-      b.addEventListener("click", () => void deployNow(i, b));
+      const b = h("button", { type: "button", class: needs ? "" : "ghost", disabled: busy(), textContent: i.pending_count ? `Deploy (${i.pending_count})` : needs ? "Deploy" : "Yeniden deploy" });
+      b.addEventListener("click", () => void deployNow(i));
       actions.push(b);
     }
     return h(
@@ -4068,16 +4210,20 @@ async function renderDeploy(): Promise<void> {
     );
   };
 
-  const deployNow = async (i: DeployItem, button: HTMLButtonElement) => {
+  const deployNow = async (i: DeployItem) => {
+    if (busy()) return;
     const list = i.pending.slice(0, 8).map((c) => `• ${c.message}`).join("\n");
     if (!confirm(`${i.service} · ${i.env} deploy edilsin mi?\n\nJira ${i.key} üzerinden deploy geçişi tetiklenecek.${i.verification_required && (!i.deployed || i.verification_error) ? "\nUyarı: Mevcut deploy doğrulanamadı; bu elle tetiklenen bir deploy olacak." : ""}\n${i.branch ?? ""} @ ${short(i.head)}${list ? `\n\n${list}` : ""}`)) return;
-    button.disabled = true;
+    deploying = true;
+    draw();
+    let failure: unknown = null;
     try {
       data = await api<DeployView>(`/deploy/${encodeURIComponent(i.env)}/${encodeURIComponent(i.key)}`, { method: "POST" });
+    } catch (error) { failure = error; }
+    finally {
+      deploying = false;
       draw();
-    } catch (error) {
-      button.disabled = false;
-      alertError(error);
+      if (failure) alertError(failure);
     }
   };
   const alertError = (error: unknown) => {
@@ -4102,16 +4248,17 @@ async function renderDeploy(): Promise<void> {
     draw();
   });
   refresh.addEventListener("click", async () => {
-    refresh.disabled = true;
-    info.textContent = "kontrol ediliyor…";
-    try {
-      data = await api<DeployView>("/deploy/refresh", { method: "POST" });
+    if (!data || busy()) return;
+    fullBusy = true;
+    draw();
+    let failure: unknown = null;
+    try { data = await api<DeployView>("/deploy/refresh", { method: "POST" }); }
+    catch (error) { failure = error; }
+    finally {
+      fullBusy = false;
       draw();
-    } catch (error) {
-      draw();
-      alertError(error);
+      if (failure) alertError(failure);
     }
-    refresh.disabled = false;
   });
   try {
     data = await api<DeployView>("/deploy");

@@ -517,7 +517,7 @@ header nav .tab {flex-shrink:0;white-space:nowrap;}
 .analysis-step.done{font-weight:600}
 .analysis-start input{flex:1;min-width:0;max-width:100%}
 .analysis-workspace textarea{display:block;width:100%;max-width:100%;min-width:0;box-sizing:border-box;resize:vertical;font:inherit;margin:5px 0 8px;white-space:pre-wrap;overflow-wrap:anywhere}
-.analysis-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(235px,100%),1fr));gap:8px 12px}
+.analysis-fields{display:grid;grid-template-columns:minmax(0,1fr);gap:8px;margin-top:8px}
 .analysis-fields label{min-width:0;display:block}
 .analysis-fields label span{font-weight:600;font-size:.9em}
 .analysis-draft,.analysis-review,.analysis-review-summary,.analysis-prompt{margin:10px 0;padding:8px;border:1px solid var(--line);border-radius:6px;min-width:0}
@@ -532,14 +532,23 @@ header nav .tab {flex-shrink:0;white-space:nowrap;}
 .claude-mcp-row p{margin:5px 0;overflow-wrap:anywhere}
 .claude-mcp-spec{white-space:pre-wrap;overflow-wrap:anywhere;max-width:100%;padding:8px;background:var(--soft);border-radius:6px}
 
-/* Analysis worksheet: one guided step at a time; all fields remain available. */
+/* Analysis worksheet: one readable field at a time, persistent save evidence. */
 .analysis-wizard-steps{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
 .analysis-wizard-step{font-size:.85em;white-space:normal;text-align:left}
 .analysis-wizard-step.active{border-color:var(--accent);font-weight:650;color:var(--fg)}
-.analysis-fields.analysis-one-step{grid-template-columns:minmax(0,1fr)}
-.analysis-fields label[hidden],.analysis-wizard-controls button[hidden]{display:none}
+.analysis-fields label[hidden],.analysis-conflict-actions[hidden],.analysis-conflict-actions textarea[hidden]{display:none}
+.analysis-conflict-actions{padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--soft)}
+.analysis-conflict-actions p{margin:0 0 6px}
+.analysis-save-status{display:inline-block;font-size:12px;margin-inline-start:8px;padding:1px 7px;border-radius:99px;border:1px solid var(--line);color:var(--muted);max-width:100%;white-space:normal}
+.analysis-save-status[data-state="saved"]{color:var(--ok);border-color:var(--ok)}
+.analysis-save-status[data-state="dirty"],.analysis-save-status[data-state="conflict"]{color:var(--warn);border-color:var(--warn)}
+.analysis-save-status[data-state="saving"]{color:var(--accent);border-color:var(--accent)}
+.analysis-wizard-controls{margin:8px 0 0}
+.analysis-action-spacer{flex:1;min-width:0}
+.analysis-save-button:disabled{background:var(--soft);border-color:var(--line);color:var(--muted);opacity:1}
+.analysis-save-button[data-state="saved"]{color:var(--ok)}
 .analysis-field-hint{display:block;margin:4px 0}
-.analysis-one-step textarea{min-height:120px}
+.analysis-fields textarea{min-height:180px;line-height:1.6;field-sizing:content;max-height:min(55vh,520px)}
 
 .cfg-add-panel{margin:0 0 12px;padding:12px;border:1px solid var(--line);border-radius:8px}
 .cfg-add-panel>input,.cfg-add-editor>input,.cfg-add-editor>select,.cfg-add-editor>textarea{width:100%;max-width:100%;box-sizing:border-box}
@@ -835,3 +844,13 @@ html.ted-native-status body>#statusbar{display:none!important}
 .worklog-preview-dialog h3{margin-top:0}
 .worklog-preview-dialog pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:55vh;overflow:auto;margin:0 0 12px}
 .worklog-preview-dialog::backdrop{background:#0005}
+
+.trace-pages{gap:8px;justify-content:flex-end;flex-wrap:wrap;margin:0 0 4px}
+.trace-pages[hidden]{display:none}
+/* Explicit, local metadata-only project memory. */
+.project-memory{min-width:0;border:1px solid var(--line);border-radius:8px;padding:10px;margin:0 0 12px;background:var(--bg);overflow-wrap:anywhere}
+.project-memory h3{margin:0}
+.project-memory-result{display:grid;gap:6px;min-width:0}
+.project-memory-result .day-signal{margin:0;min-width:0}
+.project-memory-event{display:flex;gap:4px 10px;flex-wrap:wrap;align-items:baseline;min-width:0}
+.project-memory-event time{white-space:normal}

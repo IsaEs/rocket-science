@@ -35,6 +35,18 @@ veya klavyeyle açıp kapatabilirsin. Arama eşleşen satırları doğrudan gös
 katlanmış blokların içeriği dahil son 3000 görüntülenen (filtreye uyan) satırı panoya alır;
 diskteki log dosyasını değiştirmez.
 
+`pist logs` ve MCP `logs` diskteki son çalıştırmanın son N **eşleşen** satırını
+sondan bloklar halinde arar (dosyayı baştan belleğe almaz). Arama literal ve
+büyük/küçük harfe duyarlıdır; eşleşmeler kronolojik sırada ve maskelenerek döner. Çok
+seyrek veya hiç eşleşme yoksa tüm dosya taranabilir, ancak bellek kullanımı log
+dosyası boyutuyla büyümez. Bir sorgu en fazla 10.000 satır / toplam 4 MiB metin
+(başlık ve satır ayırıcı dahil, **tüm servisler/dosyalar toplamı**) ve tek satır en fazla 1 MiB kabul eder; sınır
+aşılırsa eksik sonucu başarılı göstermeden hata verir (arama metni en fazla
+4096 bayt). `--service`, `--grep`
+veya `-n` ile daraltın. Bu iyileştirme diskteki ham logun CLI/MCP okuyucusuna
+aittir; canlı UI tamponu değişmedi. `pist errors` ve `show` da kayıtlı logu
+ileri yönde akışla tarar; tam kronolojik gruplama için tüm seçilen dosyaları okur.
+
 ## Canlı ve feature
 
 - **Canlı, sürüm seçilmemiş:** ana klon diskte nasılsa (commit'lenmemiş değişiklikler ve yerel
@@ -57,6 +69,17 @@ Ayar ve veri klasörü `~/.pist` (Windows'ta `%USERPROFILE%\.pist`); `PIST_HOME`
 ```
 
 ## CLI
+
+`errors` ve `show` (MCP dahil) kayıtlı logları okurken yalnız aktif olayı ve
+farklı hata gruplarını bellekte tutar; `show` seçilen grubun ilk stack trace'ini
+saklar. `--all` ve `--warn` davranışları aynıdır. Güvenlik sınırları: satır
+1 MiB, olay 4 MiB veya 32.768 satır, 10.000 farklı grup, 32 MiB grup içeriği
+ve 4 MiB serileştirilmiş sonuç. Sınır aşılırsa eksik rapor değil açık hata
+döner; tarama sınırı hataları servis, kayıt dosyası ve satır numarasını
+gösterir (olay sınırında başlangıç da gösterilir). Tam dosya yolu veya log
+içeriği yazılmaz. `--service`, `--limit` ile daraltın veya `--all` kullanmayın.
+Açılışta görülen dosya boyutu taranır; tarama sırasında eklenen yeni loglar
+sonraki çağrıda görünür. [Ölçüm](benchmarks/README.md).
 
 ```sh
 pist list

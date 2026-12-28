@@ -62,7 +62,11 @@ pub fn normalize(text: &str) -> String {
         }
         out.push_str(&normalize_token(tok));
         if out.len() > 160 {
-            out.truncate(160);
+            let mut end = 160;
+            while !out.is_char_boundary(end) {
+                end -= 1;
+            }
+            out.truncate(end);
             break;
         }
     }
@@ -161,6 +165,16 @@ impl Grouper {
             }
             None => return,
         };
+        self.add_parsed(source, ts, class, msg);
+    }
+
+    pub(crate) fn add_parsed(
+        &mut self,
+        source: &str,
+        ts: Option<&str>,
+        class: String,
+        msg: String,
+    ) {
         let signature = normalize(&msg);
         let entry = self
             .groups
@@ -186,7 +200,35 @@ impl Grouper {
         }
     }
 
+    /// Merge in deterministic source order; existing first sample wins.
+    pub(crate) fn merge_from(&mut self, other: Self) {
+        for (key, value) in other.groups {
+            use std::collections::btree_map::Entry;
+            match self.groups.entry(key) {
+                Entry::Vacant(entry) => {
+                    entry.insert(value);
+                }
+                Entry::Occupied(mut entry) => {
+                    let current = entry.get_mut();
+                    current.count += value.count;
+                    current.sources.extend(value.sources);
+                    if let Some(first) = value.first {
+                        if current.first.as_ref().is_none_or(|f| &first < f) {
+                            current.first = Some(first);
+                        }
+                    }
+                    if let Some(last) = value.last {
+                        if current.last.as_ref().is_none_or(|l| &last > l) {
+                            current.last = Some(last);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Pod logunu satır satır tarar; `timestamps=true` ile gelen RFC3339 önekini ayırır.
+    #[cfg(test)] // Reference for bounded OpenShift grouping parity.
     pub fn add_log_text(&mut self, source: &str, log: &str) {
         for line in log.lines() {
             let (ts, rest) = match line.split_once(' ') {
@@ -272,6 +314,14 @@ mod tests {
             normalize("order 12345 not found for 3f2a9c1e-77aa-4b12-9c00-aa11bb22cc33"),
             "order # not found for <id>"
         );
+    }
+
+    #[test]
+    fn normalize_preserves_utf8_boundary() {
+        let text = format!("a{}", "ü".repeat(100));
+        let result = normalize(&text);
+        assert!(result.len() <= 160);
+        assert!(text.starts_with(&result));
     }
 
     #[test]
