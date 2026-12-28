@@ -160,6 +160,15 @@ impl EpicPrConfig {
                     bail!("epic_pr.allow source_repos entries must look like PROJECT/repo");
                 }
             }
+            if matches!(
+                a.epic_ref.to_ascii_lowercase().as_str(),
+                "main" | "master" | "develop" | "development" | "trunk" | "default"
+            ) || a.epic_ref.to_ascii_lowercase().starts_with("release/")
+            {
+                bail!(
+                    "epic_pr.allow epic_ref must be an epic branch, not a default or release branch"
+                );
+            }
             if a.epic_ref.starts_with('/') || a.epic_ref.ends_with('/') {
                 bail!("epic_pr.allow epic_ref must be a branch name such as epic/example");
             }
@@ -395,9 +404,11 @@ fn evaluate(
     checks.push(
         if target == entry.epic_ref
             && target_full == Some(format!("refs/heads/{}", entry.epic_ref).as_str())
-            && pr["fromRef"]["id"]
-                .as_str()
-                .is_some_and(|f| f.starts_with("refs/heads/") && f.len() > 11)
+            && pr["fromRef"]["id"].as_str().is_some_and(|f| {
+                pr["fromRef"]["displayId"]
+                    .as_str()
+                    .is_some_and(|d| !d.is_empty() && f == format!("refs/heads/{d}"))
+            })
         {
             pass("epic_ref", format!("targets {target}"))
         } else {
@@ -591,6 +602,9 @@ fn evaluate(
     });
     let fingerprint = json!({
         "state": state, "draft": draft, "from_repo": from_repo, "target": target,
+        "version": pr["version"], "from_ref": pr["fromRef"]["id"],
+        "from_display": pr["fromRef"]["displayId"], "to_ref": pr["toRef"]["id"],
+        "author": pr["author"]["user"],
         "source": source, "target_commit": target_commit,
         "builds": builds, "approvals": approvals, "needs_work": needs_work,
         "can_merge": m["canMerge"], "conflicted": m["conflicted"],
@@ -973,6 +987,25 @@ jql = "x"
             branch: "--all",
         };
         assert!(bad.args().is_err());
+    }
+
+    #[test]
+    fn epic_ref_is_never_a_default_branch_and_rounds_compare_identity() {
+        for bad in ["main", "master", "develop", "release/1.0"] {
+            let mut c = cfg();
+            c.allow[0].epic_ref = bad.into();
+            assert!(c.validate().is_err(), "{bad}");
+        }
+        let mut o = obs();
+        o.pr["fromRef"]["id"] = json!("refs/heads/other");
+        assert!(failed(&o).contains(&"epic_ref"), "id must match displayId");
+        let c = cfg();
+        let r = req();
+        let a = evaluate(&c, c.matching(&r).unwrap(), &r, &synced(&obs())).1;
+        let mut o = obs();
+        o.pr["version"] = json!(4);
+        let b = evaluate(&c, c.matching(&r).unwrap(), &r, &synced(&o)).1;
+        assert_ne!(a, b, "a version change between rounds is visible");
     }
 
     #[test]
