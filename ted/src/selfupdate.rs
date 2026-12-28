@@ -210,8 +210,8 @@ pub fn install_gated(
     let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
     let staged = target.with_file_name(format!("{file_name}.new-{suffix}"));
     let result = download_verified(source, tool, tag, &staged).and_then(|digest| {
-        let text =
-            version_output(&staged).ok_or_else(|| format!("indirilen {tool} çalıştırılamadı"))?;
+        let text = version_output_settled(&staged)
+            .ok_or_else(|| format!("indirilen {tool} çalıştırılamadı"))?;
         if !text.starts_with(&format!("{tool} ")) || !text.contains(&format!("({tag})")) {
             return Err(format!(
                 "indirilen dosya beklenen sürüm değil: '{}'",
@@ -340,20 +340,35 @@ fn old_path(target: &Path) -> PathBuf {
     target.with_file_name(format!("{name}.old-{stamp}"))
 }
 
-/// Önceki güncellemelerden kalan `<ad>.old*` dosyalarını siler (kilitli olanlar kalır).
+/// Önceki güncellemelerden kalan `<ad>.old*` ve yarım kalmış `<ad>.new*` hazırlık
+/// dosyalarını siler (kilitli olanlar kalır).
 pub fn cleanup(target: &Path) {
     let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else {
         return;
     };
-    let prefix = format!("{}.old", name.to_string_lossy());
+    let old = format!("{}.old", name.to_string_lossy());
+    let staged = format!("{}.new", name.to_string_lossy());
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
-        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if file.starts_with(&old) || file.starts_with(&staged) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
+}
+
+/// A just-written executable can briefly report "text file busy" while another
+/// thread's fork still holds its write descriptor; ask a few times.
+fn version_output_settled(exe: &Path) -> Option<String> {
+    for _ in 0..10 {
+        if let Some(text) = version_output(exe) {
+            return Some(text);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    None
 }
 
 fn version_output(exe: &Path) -> Option<String> {
@@ -487,8 +502,10 @@ mod tests {
             "old"
         );
         assert!(!staged.exists());
+        std::fs::write(dir.join("tool.new-0123456789abcdef"), "half").expect("write");
         cleanup(&target);
         assert!(!dir.join("tool.old").exists());
+        assert!(!dir.join("tool.new-0123456789abcdef").exists());
         assert!(target.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
