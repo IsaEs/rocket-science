@@ -236,9 +236,10 @@ fn check_unchanged(staged: &Path, digest: &str) -> Result<()> {
     Ok(())
 }
 
-/// One updater per target: `<ad>.update-lock`, created exclusively and removed
-/// when done. A lock older than an hour belongs to a crashed updater.
-struct UpdateLock(PathBuf);
+/// One updater per target: an operating-system lock on `<ad>.update-lock`. The
+/// system releases it when the holder exits or crashes, so there is no stale
+/// lock to wait out; the (empty) file itself may stay.
+struct UpdateLock(std::fs::File);
 
 impl UpdateLock {
     fn acquire(target: &Path) -> Result<Self> {
@@ -247,43 +248,27 @@ impl UpdateLock {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let path = target.with_file_name(format!("{name}.update-lock"));
-        for _ in 0..2 {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(_) => return Ok(Self(path)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = std::fs::metadata(&path)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.elapsed().ok())
-                        .is_some_and(|age| age > std::time::Duration::from_secs(3600));
-                    if !stale {
-                        return Err("başka bir güncelleme çalışıyor; bitince tekrar deneyin".into());
-                    }
-                    let _ = std::fs::remove_file(&path);
-                }
-                Err(e) => return Err(format!("{}: {e}", path.display())),
-            }
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self(file)),
+            Err(std::fs::TryLockError::WouldBlock) => Err(format!(
+                "başka bir güncelleme çalışıyor ({} kilitli); bitince tekrar deneyin",
+                path.display()
+            )),
+            Err(std::fs::TryLockError::Error(e)) => Err(format!("{}: {e}", path.display())),
         }
-        Err("güncelleme kilidi alınamadı".into())
     }
 }
 
 impl Drop for UpdateLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let _ = self.0.unlock();
     }
-}
-
-/// 64 random bits from the standard library's per-process random hasher keys.
-fn random_suffix() -> String {
-    use std::hash::{BuildHasher, Hasher};
-    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-    hasher.write_u32(std::process::id());
-    format!("{:016x}", hasher.finish())
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
