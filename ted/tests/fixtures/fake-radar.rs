@@ -46,6 +46,23 @@ fn main() {
         return;
     }
     fs::write("executed", "yes").unwrap();
+    // The explicit native performance fixture deliberately exceeds the Jira
+    // configured request limit: stress the real TED transformation/rendering
+    // of oversized lists, never change the production limit or fetch real data.
+    if args.windows(2).any(|a| a == ["jira", "search"]) {
+        if let Ok(count) = fs::read_to_string("native-perf-issues") {
+            let count: u32 = count.trim().parse().unwrap();
+            assert!(matches!(count, 500 | 2000));
+            print!(r#"{{"issues":["#);
+            for i in 1..=count {
+                if i > 1 { print!(","); }
+                print!(r#"{{"key":"DEMO-{i}","fields":{{"summary":"Synthetic issue {i}","status":{{"name":"Open","statusCategory":{{"key":"new"}}}},"issuetype":{{"name":"Task","subtask":false}}}}}}"#);
+            }
+            println!(r#"],"total":{count}}}"#);
+            return;
+        }
+    }
+
     if std::path::Path::new("deploy-task-requests").exists() {
         let mut out = fs::OpenOptions::new().append(true).open("deploy-task-requests").unwrap();
         writeln!(out,"{}",args.join(" ")).unwrap();

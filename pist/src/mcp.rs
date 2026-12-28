@@ -60,7 +60,7 @@ fn tools() -> Value {
                 "profile": profile,
                 "service": { "type": "string" },
                 "grep": { "type": "string", "description": "Yalnız bu metni içeren satırlar" },
-                "lines": { "type": "integer", "minimum": 1, "default": 100, "description": "Servis başına son satır sayısı" },
+                "lines": { "type": "integer", "minimum": 0, "maximum": crate::log_tail::MAX_LINES, "default": 100, "description": "Servis başına son satır sayısı; toplam 10.000 satır / 4 MiB çıktı" },
             }),
             &["profile"],
         ),
@@ -167,11 +167,19 @@ impl Server {
                 json!({ "stack": stack, "note": NOTE })
             }
             "logs" => {
+                let count = if args["lines"].is_null() {
+                    100
+                } else {
+                    args["lines"]
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .ok_or_else(|| io::Error::other("lines negatif olmayan tam sayı olmalı"))?
+                };
                 let lines = crate::tail(
                     &profile()?,
                     name(args, "service")?,
                     text(args, "grep")?,
-                    number(args, "lines", 100),
+                    count,
                 )?;
                 json!({ "lines": lines, "note": NOTE })
             }

@@ -9,6 +9,7 @@ mod form;
 mod git;
 mod jira;
 mod live;
+mod log_tail;
 mod logs;
 mod manual;
 mod mcp;
@@ -21,7 +22,7 @@ mod ted_link;
 use clap::{Parser, Subcommand};
 use config::name;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
@@ -101,7 +102,7 @@ enum Cmd {
         /// Yalnız bu metni içeren satırlar
         #[arg(short, long)]
         grep: Option<String>,
-        /// Servis başına son satır sayısı
+        /// Servis başına son satır sayısı; toplam en fazla 10.000 satır / 4 MiB
         #[arg(short = 'n', long, default_value_t = 100)]
         lines: usize,
     },
@@ -194,20 +195,6 @@ fn runs(feature: &str, only: Option<&str>, all: bool) -> io::Result<Vec<(String,
     Ok(out)
 }
 
-/// Windows konsolu UTF-8 dışı yazabilir; okunamayan baytlar satırı düşürmez.
-fn read_lines(path: &Path) -> io::Result<Vec<String>> {
-    BufReader::new(File::open(path)?)
-        .split(b'\n')
-        .map(|l| {
-            l.map(|b| {
-                String::from_utf8_lossy(&b)
-                    .trim_end_matches('\r')
-                    .to_string()
-            })
-        })
-        .collect()
-}
-
 // shortcut: Ctrl+C pist'i de kapatır, servisin kapanış logları eksik kalabilir.
 fn run(feature: &str, service: &str, command: &[String]) -> io::Result<u8> {
     let file = runner::create_log(feature, service)?;
@@ -252,26 +239,46 @@ fn collect(
     service: Option<&str>,
     all: bool,
     warn: bool,
+    stack_id: Option<&str>,
 ) -> io::Result<(Vec<logs::Group>, Vec<String>)> {
-    let mut groups = Vec::new();
+    let mut groups = logs::Aggregator::default();
     let mut unknown = Vec::new();
     for (service, files) in runs(feature, service, all)? {
-        let mut lines = 0;
+        let mut lines = false;
         let mut recognized = false;
         for path in files {
-            let text = read_lines(&path)?;
-            lines += text.len();
-            let events = logs::parse(text);
-            recognized |= events.iter().any(|e| !e.level.is_empty());
-            logs::add_errors(&mut groups, &service, &events, warn);
+            let file = File::open(&path)?;
+            let len = file.metadata()?.len();
+            let mut reader = BufReader::with_capacity(64 * 1024, file.take(len));
+            // Never include the user's absolute PIST_HOME, or raw log content.
+            // Debug formatting escapes control characters in local filenames;
+            // known credential patterns in the labels are masked as well.
+            let location = |error: io::Error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "{error} [servis {:?}, kayıt {:?}]",
+                        logs::redact(&service),
+                        logs::redact(&file_name(&path))
+                    ),
+                )
+            };
+            let (any, known) = groups
+                .read(&mut reader, &service, warn, stack_id)
+                .map_err(location)?;
+            if reader.get_ref().limit() != 0 {
+                return Err(io::Error::other(
+                    "Log okunurken kısaldı; eksik rapor döndürülmedi",
+                ));
+            }
+            lines |= any;
+            recognized |= known;
         }
-        if lines > 0 && !recognized {
+        if lines && !recognized {
             unknown.push(service);
         }
     }
-    // En son görülen hata en üstte.
-    groups.sort_by(|a, b| b.last.cmp(&a.last));
-    Ok((groups, unknown))
+    Ok((groups.finish(), unknown))
 }
 
 /// `pist check` bulguları; açık pencerede çalışan servislerin portu dolu sayılmaz.
@@ -317,21 +324,24 @@ pub(crate) fn report(
     warn: bool,
     limit: usize,
 ) -> io::Result<(usize, Vec<String>, Vec<logs::Group>)> {
-    let (mut groups, unknown) = collect(feature, service, all, warn)?;
+    let (mut groups, unknown) = collect(feature, service, all, warn, None)?;
     let total = groups.len();
     groups.truncate(limit);
     groups.iter_mut().for_each(logs::Group::redact);
+    logs::check_output(&(&groups, &unknown))?;
     Ok((total, unknown, groups))
 }
 
 /// Tek hatanın maskelenmiş stack trace'i.
 pub(crate) fn stack(feature: &str, id: &str) -> io::Result<Vec<String>> {
-    let (groups, _) = collect(feature, None, true, true)?;
+    let (groups, _) = collect(feature, None, true, true, Some(id))?;
     let group = groups
         .into_iter()
         .find(|g| g.id == id)
         .ok_or_else(|| io::Error::other(format!("'{id}' bulunamadı")))?;
-    Ok(group.stack.iter().map(|l| logs::redact(l)).collect())
+    let stack: Vec<_> = group.stack.iter().map(|l| logs::redact(l)).collect();
+    logs::check_output(&stack)?;
+    Ok(stack)
 }
 
 /// Son çalıştırmanın maskelenmiş ham satırları, `[servis] satır` biçiminde.
@@ -341,16 +351,18 @@ pub(crate) fn tail(
     grep: Option<&str>,
     lines: usize,
 ) -> io::Result<Vec<String>> {
+    log_tail::validate(lines, grep)?;
     let mut out = Vec::new();
+    let mut budget = log_tail::Budget::default();
     for (service, files) in runs(feature, service, false)? {
         for path in files {
-            let mut text = read_lines(&path)?;
-            if let Some(g) = grep {
-                text.retain(|l| l.contains(g));
-            }
-            for line in &text[text.len().saturating_sub(lines)..] {
-                out.push(format!("[{service}] {}", logs::redact(line)));
-            }
+            out.extend(log_tail::read(
+                File::open(path)?,
+                &service,
+                grep,
+                lines,
+                &mut budget,
+            )?);
         }
     }
     Ok(out)
