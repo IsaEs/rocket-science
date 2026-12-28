@@ -55,6 +55,63 @@ impl FileLock {
         }
     }
 
+    /// The desktop and conservative updater share this exact state-local lock.
+    /// Create/open it in one operation: a missing file is not proof that a
+    /// first desktop launch cannot race the updater. Existing older builds
+    /// lock the same ordinary `desktop.lock` file with fs2.
+    pub fn try_acquire_desktop(state: &Path) -> Result<Option<Self>> {
+        use cap_fs_ext::{FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
+        use cap_std::{
+            ambient_authority,
+            fs::{Dir, Metadata, OpenOptions},
+        };
+        fn plain(meta: &Metadata) -> bool {
+            if !meta.is_file() || meta.file_type().is_symlink() || meta.nlink() != 1 {
+                return false;
+            }
+            #[cfg(windows)]
+            if cap_std::fs::MetadataExt::file_attributes(meta) & 0x400 != 0 {
+                return false;
+            }
+            true
+        }
+        // The configured state directory may intentionally use an alias; pin
+        // its opened directory, and never follow a linked lock-file leaf.
+        fs::create_dir_all(state).context("Cannot create TED state directory")?;
+        let dir = Dir::open_ambient_dir(state, ambient_authority())?;
+        let name = "desktop.lock";
+        match dir.symlink_metadata(name) {
+            Ok(meta) if !plain(&meta) => anyhow::bail!("Invalid desktop lock file"),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let mut opts = OpenOptions::new();
+        opts.read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .follow(FollowSymlinks::No);
+        let file = dir.open_with(name, &opts)?;
+        let initial = file.metadata()?;
+        anyhow::ensure!(plain(&initial), "Invalid opened desktop lock file");
+        let Some(lock) = Self::try_from_file(file.into_std())? else {
+            return Ok(None);
+        };
+        let named = dir.symlink_metadata(name)?;
+        anyhow::ensure!(
+            plain(&named) && (initial.dev(), initial.ino()) == (named.dev(), named.ino()),
+            "Desktop lock identity changed"
+        );
+        let opened_dir = dir.dir_metadata()?;
+        let current_dir = Dir::open_ambient_dir(state, ambient_authority())?.dir_metadata()?;
+        anyhow::ensure!(
+            (opened_dir.dev(), opened_dir.ino()) == (current_dir.dev(), current_dir.ino()),
+            "TED state directory identity changed"
+        );
+        Ok(Some(lock))
+    }
+
     /// Waits for the lock. Only for short critical sections with no network calls.
     pub fn acquire(path: &Path) -> Result<Self> {
         let file = open(path)?;
@@ -115,6 +172,55 @@ mod tests {
         probe("held");
         drop(owner);
         probe("free");
+    }
+
+    #[test]
+    fn desktop_lock_first_creation_blocks_legacy_process_and_releases() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("not-created-yet");
+        let lock = FileLock::try_acquire_desktop(&state).unwrap().unwrap();
+        let path = state.join("desktop.lock");
+        let probe = |expected: &str| {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "file_lock::tests::child_lock_probe",
+                    "--nocapture",
+                ])
+                .env("TED_TEST_FILE_LOCK_PROBE_PATH", &path)
+                .env("TED_TEST_FILE_LOCK_PROBE_EXPECTED", expected)
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success(),
+                "legacy probe {expected} failed: {}",
+                String::from_utf8_lossy(&child.stdout)
+            );
+        };
+        probe("held");
+        drop(lock);
+        probe("free");
+        assert!(FileLock::try_acquire_desktop(&state).unwrap().is_some());
+    }
+
+    #[test]
+    fn desktop_lock_refuses_nonregular_or_linked_destination() {
+        let state = tempfile::tempdir().unwrap();
+        let path = state.path().join("desktop.lock");
+        fs::create_dir(&path).unwrap();
+        assert!(FileLock::try_acquire_desktop(state.path()).is_err());
+        fs::remove_dir(&path).unwrap();
+        let other = state.path().join("unrelated");
+        fs::write(&other, b"preserve").unwrap();
+        fs::hard_link(&other, &path).unwrap();
+        assert!(FileLock::try_acquire_desktop(state.path()).is_err());
+        fs::remove_file(&path).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&other, &path).unwrap();
+            assert!(FileLock::try_acquire_desktop(state.path()).is_err());
+        }
+        assert_eq!(fs::read(&other).unwrap(), b"preserve");
     }
 
     #[cfg(unix)]

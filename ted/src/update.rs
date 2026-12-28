@@ -160,6 +160,10 @@ pub fn run_tag(
     }
     let current = selfupdate::current_tag().map(str::to_string);
     let install = !check_only && (current.is_some() || force);
+    // Hold the same desktop lock for the complete bundle operation; acquiring
+    // it in a gate callback that returns () would release before the swap.
+    // Check-only still creates no desktop lock and never stops a process.
+    let update_guard = install.then(|| crate::terminal_host::UpdateGuard::acquire(state_dir));
     let mut tools = Vec::new();
     for (tool, path) in targets(config)? {
         let selected = manifest.selected(tool);
@@ -177,18 +181,21 @@ pub fn run_tag(
         } else if !install {
             "available".to_string()
         } else {
-            let gate = |staged: &Path| -> Result<(), String> {
-                if tool == "ted" {
-                    crate::terminal_host::update_gate(state_dir, staged)
-                } else {
-                    Ok(())
-                }
-            };
-            match selfupdate::install_gated(&source, tool, &latest, &manifest, &path, &gate) {
-                Ok(Outcome::Installed) => "installed".to_string(),
-                Ok(Outcome::AlreadyCurrent) if !running => "restart_needed".to_string(),
-                Ok(Outcome::AlreadyCurrent) => "current".to_string(),
+            match update_guard
+                .as_ref()
+                .expect("install attempted only with guard result")
+            {
                 Err(error) => format!("failed: {error}"),
+                Ok(guard) => {
+                    let gate = |_staged: &Path| guard.check();
+                    match selfupdate::install_gated(&source, tool, &latest, &manifest, &path, &gate)
+                    {
+                        Ok(Outcome::Installed) => "installed".to_string(),
+                        Ok(Outcome::AlreadyCurrent) if !running => "restart_needed".to_string(),
+                        Ok(Outcome::AlreadyCurrent) => "current".to_string(),
+                        Err(error) => format!("failed: {error}"),
+                    }
+                }
             }
         };
         let installed_version = selfupdate::version_output(&path);
@@ -277,6 +284,19 @@ impl Status {
 }
 
 fn classify(report: &Report) -> (&'static str, Option<String>) {
+    if !report.tools.iter().any(|t| {
+        t.result == "installed"
+            || (t.result.starts_with("failed") && !t.result.starts_with("failed: ertelendi"))
+    }) && let Some(deferred) = report
+        .tools
+        .iter()
+        .find(|t| t.result.starts_with("failed: ertelendi"))
+    {
+        return (
+            "deferred",
+            Some(deferred.result.trim_start_matches("failed: ").to_string()),
+        );
+    }
     let ted = report.tools.iter().find(|t| t.tool == "ted");
     // radar / pist that failed or are still behind while TED itself is fine.
     let others: Vec<String> = report
@@ -461,6 +481,23 @@ mod tests {
         let (state, detail) = classify(&r);
         assert_eq!(state, "partial");
         assert!(detail.unwrap().contains("radar: özet tutmuyor"));
+    }
+
+    #[test]
+    fn a_closed_desktop_requirement_is_visible_even_if_only_a_companion_needs_update() {
+        let mut r = report("current");
+        r.tools.push(ToolReport {
+            tool: "radar",
+            path: PathBuf::from("radar"),
+            result: "failed: ertelendi: TED masaüstü açık".into(),
+            installed_version: None,
+            installed_tag: None,
+            running_tag: None,
+        });
+        assert_eq!(
+            classify(&r),
+            ("deferred", Some("ertelendi: TED masaüstü açık".into()))
+        );
     }
 
     #[test]

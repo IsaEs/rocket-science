@@ -316,7 +316,7 @@ pub fn initial_status_layout(total: u32, scale: f64) -> (u32, u32) {
 }
 
 /// A tab whose process lives in the persistent terminal host, not in this app.
-const HOST_IN_JOB_NOTE: &str = "Bu ortamda terminal hostu uygulamanın job'ı içinde çalışıyor; terminaller TED ile birlikte kapanabilir ve güncelleme açık terminal varken ertelenir.";
+const HOST_IN_JOB_NOTE: &str = "Terminal hostunun TED'den bağımsız kalacağı doğrulanmadı; terminaller TED ile birlikte kapanabilir ve güncelleme açık terminal varken ertelenir.";
 
 struct RemoteTab {
     selection: Selection,
@@ -352,12 +352,6 @@ pub struct TerminalHost {
 }
 
 impl TerminalHost {
-    /// Number of open in-process terminal tabs (written to `desktop.sessions` for a
-    /// newer launch to read). Host-backed tabs survive that launch and are not counted.
-    pub fn open_tabs(&self) -> usize {
-        self.inner.lock().map(|inner| inner.tabs.len()).unwrap_or(0)
-    }
-
     pub fn new(state_dir: PathBuf, config_path: PathBuf, desktop_hidden: Arc<AtomicBool>) -> Self {
         // Tabs that were open when the app closed come back as dormant tabs.
         let dormant = std::fs::read(state_dir.join(TABS_FILE))

@@ -28,14 +28,13 @@ use ted::{
 const WINDOW: &str = crate::desktop_terminal::PARENT;
 const SHOW: &str = "show";
 const QUIT: &str = "quit";
-/// Open terminal tab count of the running desktop, rewritten when it changes.
+/// Obsolete count older builds used to decide whether to quit automatically.
 const SESSIONS_FILE: &str = "desktop.sessions";
 
 /// The lock is held for the entire lifetime of the native shell; a second
 /// launch requests activation rather than starting another scheduler.
 fn desktop_lock(state: &Path, request: &str) -> Result<Option<FileLock>> {
-    fs::create_dir_all(state).context("Cannot create TED state directory")?;
-    match FileLock::try_acquire(&state.join("desktop.lock"))? {
+    match FileLock::try_acquire_desktop(state)? {
         Some(lock) => Ok(Some(lock)),
         None => {
             fs::write(state.join(request), b"")?;
@@ -44,96 +43,17 @@ fn desktop_lock(state: &Path, request: &str) -> Result<Option<FileLock>> {
     }
 }
 
-/// True when no desktop holds the lock right now (the probe lock is released again).
-fn desktop_lock_free(state: &Path) -> bool {
-    FileLock::try_acquire_in_existing_dir(&state.join("desktop.lock"))
-        .is_ok_and(|lock| lock.is_some())
-}
+// A newer executable never implicitly stops an existing desktop. A count
+// written by an older process is neither fresh nor an exclusive claim. The
+// usual duplicate activation keeps it running until the person explicitly
+// chooses the tray quit action (or the explicit desktop --quit command).
 
-/// Open terminal tabs of the running desktop; `None` when its build does not report them.
-fn open_sessions(state: &Path) -> Option<usize> {
-    fs::read_to_string(state.join(SESSIONS_FILE))
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
-}
-
-/// Background agent runs still marked running. The running desktop already recovered
-/// stale records at its own start, so these are live and end with it.
-fn running_agent_runs(state: &Path) -> usize {
-    ted::agent_run::Launcher::new(state)
-        .list()
-        .map(|runs| {
-            runs.iter()
-                .filter(|r| r.status == ted::agent_run::RunStatus::Running)
-                .count()
-        })
-        .unwrap_or(0)
-}
-
-/// Asks before closing an older desktop that still has open terminal sessions.
-/// Windows shows a Yes/No box; elsewhere there is no prompt, so nothing is closed.
-#[cfg(windows)]
-fn confirm_replace(running: &str, ours: &str, terminals: Option<usize>, runs: usize) -> bool {
-    let open = match terminals {
-        Some(n) => format!("{n} açık terminal oturumu"),
-        None => "açık terminal oturumları olabilir (bu sürüm bildirmiyor)".to_string(),
-    };
-    let text = format!(
-        "Çalışan TED ({running}) içinde {open} ve {runs} çalışan ajan işi var. Yeni sürümü ({ours}) açmak için kapatılsın mı? Açık oturumlar ve çalışan işler kapanır."
-    );
-    let script = format!(
-        "Add-Type -AssemblyName PresentationFramework; [System.Windows.MessageBox]::Show('{}', 'TED', 'YesNo', 'Question')",
-        text.replace('\'', "''")
-    );
-    ted::background_process::command("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .output()
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim() == "Yes")
-        .unwrap_or(false)
-}
-
-#[cfg(not(windows))]
-fn confirm_replace(_: &str, _: &str, _: Option<usize>, _: usize) -> bool {
-    false
-}
-
-/// A second launch normally only re-shows the running desktop. When that desktop is a
-/// different (older) build, a plain activation would show the old UI again, so ask it
-/// to exit and wait for the lock. If the version cannot be read, or the old desktop
-/// does not exit, nothing is forced: the usual activation happens.
-fn replace_older_desktop(state: &Path, port: u16) {
-    if desktop_lock_free(state) {
-        return;
+fn retire_legacy_session_count(state: &Path) -> Result<()> {
+    match fs::remove_file(state.join(SESSIONS_FILE)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).context("Cannot retire legacy desktop session count"),
     }
-    let ours = ted::selfupdate::version();
-    let Some(running) = ted::daemon::running_version(state, port) else {
-        return;
-    };
-    if running == ours {
-        return;
-    }
-    // Unknown (an older build that does not report its sessions) is treated as "may have some".
-    let terminals = open_sessions(state);
-    let runs = running_agent_runs(state);
-    if (terminals != Some(0) || runs > 0) && !confirm_replace(&running, ours, terminals, runs) {
-        eprintln!("TED desktop: kept the running build {running}.");
-        return;
-    }
-    eprintln!("TED desktop: running build {running} differs from {ours}; asking it to exit.");
-    if fs::write(state.join("desktop.quit"), b"").is_err() {
-        return;
-    }
-    for _ in 0..60 {
-        thread::sleep(Duration::from_millis(250));
-        if desktop_lock_free(state) {
-            return;
-        }
-    }
-    eprintln!(
-        "TED desktop: the older build did not exit; close it from the tray (\"TED'den tamamen çık\")."
-    );
 }
 
 fn local_window_url(url: &Url, port: u16) -> bool {
@@ -417,9 +337,6 @@ pub fn run(
     } else {
         "desktop.activate"
     };
-    if !quit {
-        replace_older_desktop(&state_dir, port);
-    }
     let started = std::time::SystemTime::now();
     let Some(lock) = desktop_lock(&state_dir, request)? else {
         return Ok(());
@@ -427,6 +344,11 @@ pub fn run(
     if quit {
         bail!("No running TED desktop for this configuration");
     }
+    // We own the desktop lock, but an older executable may still be launched
+    // while this one runs. Never leave it a stale zero that grants implicit
+    // quit of the newer GUI. Clear the obsolete count before publishing a
+    // running daemon; do not write another numeric count during its lifetime.
+    retire_legacy_session_count(&state_dir)?;
     let activate = state_dir.join("desktop.activate");
     let quit_file = state_dir.join("desktop.quit");
     // Stale requests from a crashed instance do not affect a subsequent launch.
@@ -788,7 +710,6 @@ fn run_gui(
         .build()?;
     let secondary_app = app.handle().clone();
     let secondary_host = terminal_host.clone();
-    let watch_terminals = terminal_host.clone();
     secondary.on_window_event(move |event| match event {
         WindowEvent::CloseRequested { api, .. } => {
             api.prevent_close();
@@ -875,21 +796,10 @@ fn run_gui(
     let watch_hidden = Arc::clone(&hidden);
     let watch_quit = Arc::clone(&explicit_quit);
     let watch_done = Arc::clone(&worker_done);
-    let sessions_file = state_dir.join(SESSIONS_FILE);
     let watch = thread::spawn(move || {
-        let mut ticks = 0u32;
-        let mut written: Option<usize> = None;
         let mut last_model = None;
         let mut status_requested = false;
         while !stop.load(Ordering::SeqCst) {
-            // About once a second; lets a newer launch know whether closing this one loses sessions.
-            if ticks.is_multiple_of(4) {
-                let open = watch_terminals.open_tabs();
-                if written != Some(open) && fs::write(&sessions_file, open.to_string()).is_ok() {
-                    written = Some(open);
-                }
-            }
-            ticks = ticks.wrapping_add(1);
             if fs::remove_file(&quit_file).is_ok() {
                 watch_quit.store(true, Ordering::SeqCst);
             }
@@ -1027,26 +937,22 @@ mod tests {
     }
 
     #[test]
-    fn open_sessions_reads_the_count_and_defaults_to_none() {
+    fn a_new_desktop_retires_the_legacy_zero_count_before_running() {
         let state = tempfile::tempdir().unwrap();
-        assert_eq!(open_sessions(state.path()), None);
-        fs::write(state.path().join(SESSIONS_FILE), "3").unwrap();
-        assert_eq!(open_sessions(state.path()), Some(3));
-        fs::write(state.path().join(SESSIONS_FILE), "junk").unwrap();
-        assert_eq!(open_sessions(state.path()), None);
-        assert_eq!(running_agent_runs(state.path()), 0);
-    }
-
-    #[test]
-    fn lock_free_probe_follows_the_desktop_lock() {
-        let state = tempfile::tempdir().unwrap();
-        assert!(desktop_lock_free(state.path()));
         let lock = desktop_lock(state.path(), "desktop.activate")
             .unwrap()
             .unwrap();
-        assert!(!desktop_lock_free(state.path()));
+        fs::write(state.path().join(SESSIONS_FILE), "0").unwrap();
+        retire_legacy_session_count(state.path()).unwrap();
+        assert!(!state.path().join(SESSIONS_FILE).exists());
+        retire_legacy_session_count(state.path()).unwrap();
+        assert!(
+            desktop_lock(state.path(), "desktop.activate")
+                .unwrap()
+                .is_none()
+        );
+        assert!(!state.path().join("desktop.quit").exists());
         drop(lock);
-        assert!(desktop_lock_free(state.path()));
     }
 
     #[test]
@@ -1061,6 +967,10 @@ mod tests {
                 .is_none()
         );
         assert!(state.path().join("desktop.activate").is_file());
+        assert!(
+            !state.path().join("desktop.quit").exists(),
+            "a duplicate launch never requests quit"
+        );
         assert!(
             desktop_lock(state.path(), "desktop.quit")
                 .unwrap()
