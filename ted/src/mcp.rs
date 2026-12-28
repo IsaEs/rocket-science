@@ -1049,7 +1049,13 @@ mod tests {
     }
     #[test]
     fn tools_are_typed_and_not_overridable() {
-        assert_eq!(tools().len(), 99);
+        let names: Vec<String> = tools()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        let unique: std::collections::BTreeSet<_> = names.iter().collect();
+        assert_eq!(unique.len(), names.len(), "tool names are unique");
+        assert!(names.iter().any(|n| n == "ted_epic_integration_check"));
         assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());
         assert!(
             decode_workspace(

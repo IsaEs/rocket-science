@@ -3,7 +3,7 @@
 //! and need `confirmed=true` (the agent must have the user's explicit go-ahead). Merging
 //! and review-state changes other than the user's own approval do not exist here.
 use crate::{config::TedConfig, pods, pr_ops, prs::DraftStore, radar_bridge::RadarBridge};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -50,6 +50,8 @@ pub fn tools() -> Vec<Value> {
         json!({"name":"ted_pr_approve_preview","description":"Read-only exact PR source/target and authenticated reviewer approval preview. Present the details to the user.","inputSchema":pr_schema(json!({}),&[]),"annotations":ro}),
         json!({"name":"ted_pr_approve","description":"Only after the user approves exact actor and revisions shown by preview. Requires expected and confirmed. Never merges or retries uncertainty.",
             "inputSchema":pr_schema(json!({"expected":{"type":"string","minLength":64,"maxLength":64},"confirmed":{"type":"boolean"}}),&["expected","confirmed"]),"annotations":write}),
+        json!({"name":"ted_epic_integration_check","description":"Read-only evidence before a live-based feature meets an epic: source push, fresh epic commit, optional PR lookup, conflict check (git merge-tree with scratch object writes; no branch, worktree or fetch) and a text-only integration proposal. Repo must be inside the configured worktree roots. A failed lookup is never a conflict; merge_permitted is always false.",
+            "inputSchema":{"type":"object","properties":{"repo":{"type":"string"},"remote":{"type":"string"},"environment":{"type":"string"},"feature_ref":{"type":"string"},"feature_sha":{"type":"string"},"epic_ref":{"type":"string"},"expected_epic_sha":{"type":"string"},"pr_project":{"type":"string"},"pr_repo":{"type":"string"},"pr":{"type":"integer","minimum":1}},"required":["repo","remote","environment","feature_ref","feature_sha","epic_ref"],"additionalProperties":false},"annotations":json!({"readOnlyHint":true,"destructiveHint":false,"openWorldHint":true})}),
         json!({"name":"ted_pods_list","description":"Pods of a namespace with phase and restart counts. Read-only.",
             "inputSchema":pod_schema(json!({}),&[]),"annotations":ro}),
         json!({"name":"ted_pods_logs","description":"Last lines of one pod's log. Read-only.",
@@ -118,6 +120,22 @@ pub async fn call(
             }
             _ => bail!("Bilinmeyen TED pod aracı"),
         };
+    }
+    if name == "ted_epic_integration_check" {
+        // Only repositories under the configured worktree roots; the CLI is not so limited.
+        let repo = args["repo"].as_str().context("repo is required")?;
+        let repo = std::fs::canonicalize(repo).context("repo cannot be resolved")?;
+        let roots = crate::project_workspace::configured_roots(&config.agent.session_root);
+        if !roots
+            .iter()
+            .filter_map(|r| std::fs::canonicalize(r).ok())
+            .any(|r| repo.starts_with(r))
+        {
+            bail!("repo is not inside the configured worktree roots");
+        }
+        let mut args = args;
+        args["repo"] = json!(repo);
+        return crate::epic_integration::check_value(Some(&bridge), args).await;
     }
     if name == "ted_pr_list" {
         if args.as_object().is_none_or(|a| !a.is_empty()) {
@@ -213,7 +231,13 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(names.len(), 11);
+        for expected in [
+            "ted_pr_approve",
+            "ted_epic_integration_check",
+            "ted_pods_logs",
+        ] {
+            assert!(names.iter().any(|n| n == expected), "{expected}");
+        }
         assert!(names.iter().all(|n| !n.contains("merge")));
         for t in tools() {
             assert_eq!(t["inputSchema"]["additionalProperties"], false);

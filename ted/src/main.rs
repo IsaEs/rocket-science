@@ -118,6 +118,13 @@ enum Command {
         #[command(subcommand)]
         command: PrCommand,
     },
+    /// Read-only evidence before a live-based feature meets an epic branch: source
+    /// push, fresh epic commit, optional PR lookup and a no-write conflict check.
+    /// Prints JSON; a failed lookup is never a conflict; nothing is ever permitted.
+    EpicIntegration {
+        #[command(subcommand)]
+        command: EpicIntegrationCommand,
+    },
     /// Pods of the cluster namespace, read-only (through radar).
     Pods {
         #[command(subcommand)]
@@ -753,6 +760,38 @@ enum WorkflowCommand {
         inputs: PathBuf,
         #[arg(long)]
         trigger: String,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum EpicIntegrationCommand {
+    Check {
+        #[arg(long)]
+        repo: PathBuf,
+        #[arg(long)]
+        remote: String,
+        /// Non-production environment of the epic.
+        #[arg(long)]
+        environment: String,
+        #[arg(long)]
+        feature_ref: String,
+        #[arg(long)]
+        feature_sha: String,
+        #[arg(long)]
+        epic_ref: String,
+        #[arg(long)]
+        expected_epic_sha: Option<String>,
+        /// Optional PR lookup (needs --config for Radar).
+        #[arg(long)]
+        pr_project: Option<String>,
+        #[arg(long)]
+        pr_repo: Option<String>,
+        #[arg(long)]
+        pr: Option<u64>,
+        #[arg(long)]
+        config: Option<PathBuf>,
         #[arg(long, default_value = ".")]
         cwd: PathBuf,
     },
@@ -1499,6 +1538,37 @@ async fn run(command: Command) -> Result<()> {
                     .resume(&run, path.as_deref())
                     .await?,
             )?;
+        }
+        Command::EpicIntegration {
+            command:
+                EpicIntegrationCommand::Check {
+                    repo,
+                    remote,
+                    environment,
+                    feature_ref,
+                    feature_sha,
+                    epic_ref,
+                    expected_epic_sha,
+                    pr_project,
+                    pr_repo,
+                    pr,
+                    config,
+                    cwd,
+                },
+        } => {
+            let settings = config.map(|c| load_config(&c)).transpose()?;
+            let bridge = settings
+                .as_ref()
+                .map(|(s, _)| RadarBridge::new(&s.radar, &cwd));
+            let report = ted::epic_integration::check_value(
+                bridge.as_ref(),
+                serde_json::json!({"repo":repo,"remote":remote,"environment":environment,
+                    "feature_ref":feature_ref,"feature_sha":feature_sha,"epic_ref":epic_ref,
+                    "expected_epic_sha":expected_epic_sha,"pr_project":pr_project,
+                    "pr_repo":pr_repo,"pr":pr}),
+            )
+            .await?;
+            emit(&report)?;
         }
         Command::Pr {
             command: PrCommand::Evaluate { policy, snapshot },
