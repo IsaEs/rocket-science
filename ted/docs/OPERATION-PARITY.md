@@ -1,7 +1,7 @@
 # Operation parity (P0 audit)
 
 Static inventory of authenticated TED HTTP routes and typed request variants at main
-`b15b37a8d7168828ddbc0d32f9192e72c3330573` plus this branch's adapters.
+`04b4ac8bd5b64ada4022375e4313491d1307835e` plus local integration of #119, #138, #139 and #140 (both approval branches share frozen #146). This inventory is review evidence, not a release authorization.
 A domain operation must be reachable without clicking the UI; this does **not**
 mean every desktop pixel, raw credential, shell command or process handle must
 be exposed to agents. All surfaces must preserve configured boundaries,
@@ -23,47 +23,52 @@ company endpoint was contacted for this audit.
 | --- | --- | --- | --- | --- |
 | `GET /api/status` | — | — | native | Running desktop daemon status |
 | `GET /api/output` | — | — | gap | Bounded daemon operation log is not accessible independently |
-| `GET /api/activity` | — | — | gap | Runtime activity aggregate |  not same as recorded agent inventory |
+| `GET /api/activity` | — | — | gap | Runtime activity aggregate; not same as recorded agent inventory |
 | `GET /api/issues` | ted issues / workspace | ted_workspace_issues | qualified | Domain issue list, UI adds cached metadata |
 | `GET /api/morning` | ted morning / workspace | ted_workspace_morning | qualified | Fresh collection vs cached UI presentation |
 | `POST /api/workspace` | ted workspace | ted_workspace_* | multiplexed | See workspace actions below |
 | `POST /api/project` | ted project | ted_project_* | multiplexed | See project actions below |
 | `GET /api/issues/{key}` | ted workspace work_context | ted_workspace_work_context | qualified | Exact Jira context, not identical enriched card |
-| `GET /api/issues/{key}/dev` | ted workspace work_context (include_dev=true) | ted_workspace_work_context | qualified | Domain context |  not identical standalone UI response |
+| `GET /api/issues/{key}/dev` | ted workspace work_context (include_dev=true) | ted_workspace_work_context | qualified | Domain context; not identical standalone UI response |
 | `GET /api/work/{key}` | ted work show / workspace work_get | ted_workspace_work_get | shared | Same local work record |
-| `POST /api/work/{key}/packages/{id}` | ted work package set / workspace package_set | ted_workspace_package_set | shared | Local metadata only |
-| `POST /api/work/{key}/notes` | ted work note / workspace note | ted_workspace_note | shared | Local metadata only |
-| `GET /api/worklog/{date}` | ted worklog show | P0 #102 separate | separate | Existing local draft |
-| `PUT /api/worklog/{date}` | P0 #102 separate | P0 #102 separate | separate | Revisioned save under separate owner |
-| `GET /api/worklog/{date}/logged` | P0 #102 separate | P0 #102 separate | separate | Read actual logged entries |
-| `POST /api/worklog/{date}/prepare` | ted worklog prepare | P0 #102 separate | separate | Draft is not publication |
-| `GET /api/worklog/{date}/preview` | ted worklog preview | P0 #102 separate | separate | Exact preview binding |
-| `POST /api/worklog/{date}/send` | ted worklog send --expected --yes | P0 #102 separate | separate | No direct Radar call as substitute |
-| `GET /api/sessions/{date}` | P0 #102 separate | P0 #102 separate | separate | Daily tracking events, not provider sessions |
-| `POST /api/sessions/{date}` | P0 #102 separate | P0 #102 separate | separate | Daily tracking event |
-| `DELETE /api/sessions/{date}/{id}` | P0 #102 separate | P0 #102 separate | separate | Daily tracking removal |
-| `POST /api/sessions/{date}/{id}/apply` | P0 #102 separate | P0 #102 separate | separate | Apply daily tracking to draft |
+| `POST /api/work/{key}/packages/{id}` | ted work package set | ted_workspace_package_set | shared | Local metadata only |
+| `POST /api/work/{key}/notes` | ted work note | ted_workspace_note | shared | Local metadata only |
+| `GET /api/worklog/{date}` | ted worklog show | — | gap | Existing local draft; new recovery inventory is metadata only |
+| `PUT /api/worklog/{date}` | — | — | gap | Existing draft edit not covered by recovery adapters |
+| `GET /api/worklog/{date}/logged` | — | — | gap | Read actual logged entries |
+| `POST /api/worklog/{date}/prepare` | ted worklog prepare | — | gap | Draft is not publication |
+| `GET /api/worklog/{date}/preview` | ted worklog preview | — | gap | Exact send preview separate from correction/reconciliation preview |
+| `GET /api/worklog/{date}/inventory` | ted worklog inventory | ted_worklog_inventory | shared | Bounded safe local receipt metadata; no remote call |
+| `POST /api/worklog/{date}/reconcile/preview` | ted worklog reconcile-preview | ted_worklog_reconcile_preview | shared | Fresh bounded positive proof; unknown remains blocked |
+| `POST /api/worklog/{date}/reconcile/apply` | ted worklog reconcile-apply (denied) | ted_worklog_reconcile_apply (denied) | native | One-time native human proof required by HTTP; local-only persistence |
+| `POST /api/worklog/{date}/correct/preview` | ted worklog correct-preview | ted_worklog_correct_preview | shared | Verified no-dispatch receipt only |
+| `POST /api/worklog/{date}/correct/apply` | ted worklog correct-apply (denied) | ted_worklog_correct_apply (denied) | native | One-time native human proof required by HTTP; actual send remains separate |
+| `POST /api/worklog/{date}/send` | ted worklog send --expected --yes | — | gap | Existing send remains separate; no direct Radar call as substitute |
+| `GET /api/sessions/{date}` | — | — | gap | Daily tracking events, not provider sessions |
+| `POST /api/sessions/{date}` | — | — | gap | Daily tracking event |
+| `DELETE /api/sessions/{date}/{id}` | — | — | gap | Daily tracking removal |
+| `POST /api/sessions/{date}/{id}/apply` | — | — | gap | Apply daily tracking to draft |
 | `GET /api/settings` | local TOML | — | native | Desktop appearance and settings |
 | `PUT /api/settings` | local TOML | — | native | Desktop appearance and settings |
 | `GET /api/config` | local TOML | — | native | Raw config may contain credentials |
-| `PUT /api/config` | local TOML | — | gap | Local admin edit |  need sanitized typed revisioned adapter, not raw TOML MCP |
+| `PUT /api/config` | local TOML | — | gap | Local admin edit; need sanitized typed revisioned adapter, not raw TOML MCP |
 | `GET /api/doctor` | radar doctor (partial) | — | gap | TED runtime diagnostics |
 | `POST /api/doctor/connections` | radar doctor (partial) | — | gap | TED configured connection test |
-| `POST /api/config/validate` | ted config validate | — | gap | Local validation |  no raw config to agents |
+| `POST /api/config/validate` | ted config validate | — | gap | Local validation; no raw config to agents |
 | `POST /api/config/fields` | local TOML | — | gap | Structured admin form |
 | `POST /api/config/apply` | local TOML | — | gap | Revision and secret-preserving admin edits |
 | `GET /api/config/claude-mcp` | ted claude-mcp preview | ted_claude_mcp_preview | shared | Fixed local registration only |
 | `POST /api/config/claude-mcp` | ted claude-mcp configure | ted_claude_mcp_configure | shared | Exact preview and explicit confirmation |
-| `POST /api/support/bundle` | ted support bundle | — | native | Local support file |  never uploads |
+| `POST /api/support/bundle` | ted support bundle | — | native | Local support file; never uploads |
 | `GET /api/deploy` | ted deploy status | ted_deploy_status | qualified | Fresh read vs cached daemon state |
 | `POST /api/deploy/refresh` | ted deploy status | ted_deploy_status | qualified | No cache writes or notifications in CLI/MCP |
-| `POST /api/deploy/{env}/{key}/check` | ted deploy check ENV KEY | ted_deploy_check | qualified | Same exact task read |  CLI/MCP do not persist observation |
-| `POST /api/deploy/{env}/{key}` | ted deploy run ENV KEY --yes | — | gap | Remote mutation needs exact preview/gate |  no MCP bypass added |
+| `POST /api/deploy/{env}/{key}/check` | ted deploy check ENV KEY | ted_deploy_check | qualified | Same exact task read; CLI/MCP do not persist observation |
+| `POST /api/deploy/{env}/{key}` | ted deploy run ENV KEY --yes | — | gap | Remote mutation needs exact preview/gate; no MCP bypass added |
 | `GET /api/jenkins` | ted jenkins status | ted_jenkins_status | qualified | Fresh configured status vs cached UI |
 | `POST /api/jenkins/refresh` | ted jenkins status | ted_jenkins_status | qualified | No scheduler side effects |
 | `GET /api/jenkins/log` | ted jenkins log | ted_jenkins_log | shared | Exact job/build allowlist, bounded masking |
 | `GET /api/live` | ted live list / workspace live_versions | ted_workspace_live_versions | shared | Local baseline evidence, not actual deploy |
-| `PUT /api/live/{service}` | ted live set/unset | — | gap | Local config mutation |  needs explicit confirmation |
+| `PUT /api/live/{service}` | ted live set/unset | — | gap | Local config mutation; needs explicit confirmation |
 | `GET /api/releases/check` | ted releases last | — | gap | Local report read |
 | `POST /api/releases/check` | ted releases check | — | gap | Read Bitbucket, persist report |
 | `GET /api/triage` | ted triage status/show | — | gap | CLI local run scores, no identical MCP view |
@@ -73,23 +78,23 @@ company endpoint was contacted for this audit.
 | `GET /api/confluence/config` | — | — | gap | Sanitized configured mirror status |
 | `POST /api/confluence` | radar confluence (qualified) | ted_confluence_* | multiplexed | See Confluence actions below |
 | `GET /api/files` | — | — | gap | Global configured file browser differs from issue-verified Explorer |
-| `GET /api/files/read` | — | — | gap | Global configured file browser |  path boundary review needed |
+| `GET /api/files/read` | — | — | gap | Global configured file browser; path boundary review needed |
 | `POST /api/files/open` | native file manager | — | native | Desktop presentation |
 | `GET /api/agent` | ted agent tasks/runs/models | — | gap | MCP inventory is a different bounded view |
 | `GET /api/agent/inventory` | ted agent inventory | ted_agent_inventory | shared | Bounded recorded identity and state |
-| `POST /api/agent/runs` | ted agent run | — | native | Configured executable launch |  no unrestricted MCP process runner |
-| `GET /api/agent/runs/{id}/log` | ted agent log | — | gap | Run log separate from metadata |  needs bounded redaction |
+| `POST /api/agent/runs` | ted agent run | — | native | Configured executable launch; no unrestricted MCP process runner |
+| `GET /api/agent/runs/{id}/log` | ted agent log | — | gap | Run log separate from metadata; needs bounded redaction |
 | `POST /api/agent/runs/{id}/stop` | ted agent stop | — | native | Native process lifecycle, not generic MCP kill |
 | `GET /api/trace/config` | ted log-inspect trace-config | ted_trace_config | qualified | NEW: CLI/MCP opt-in fields and stream IDs only |
 | `POST /api/trace/search` | ted trace | ted_trace_search | qualified | NEW: aggregate only, explicit environment/stream opt-in and total deadline |
 | `GET /api/analyzer/config` | ted log-inspect analyzer-config | ted_analyzer_config | qualified | NEW: CLI/MCP query IDs only; no labels, descriptions or query text |
-| `POST /api/analyzer/queries` | — | — | gap | Local edit |  need revision/confirmation contract |
-| `DELETE /api/analyzer/queries/{id}` | — | — | gap | Local delete |  need revision/confirmation contract |
+| `POST /api/analyzer/queries` | — | — | gap | Local edit; need revision/confirmation contract |
+| `DELETE /api/analyzer/queries/{id}` | — | — | gap | Local delete; need revision/confirmation contract |
 | `POST /api/analyzer/run` | ted analyze | ted_analyzer_run | qualified | NEW: MCP aggregate only, 30s deadline; no persistent desktop job |
-| `GET /api/analyzer/jobs/{id}` | — | — | native | Desktop job poll |  synchronous external read |
+| `GET /api/analyzer/jobs/{id}` | — | — | native | Desktop job poll; synchronous external read |
 | `POST /api/analyzer/jobs/{id}/cancel` | — | — | native | Desktop job cancellation |
 | `GET /api/analyzer/reports` | ted log-inspect reports | ted_analyzer_reports | qualified | NEW: CLI/MCP opt-in report IDs/counts only; no names/notes |
-| `POST /api/analyzer/reports` | — | — | gap | Local write |  no saved report mutation newly exposed |
+| `POST /api/analyzer/reports` | — | — | gap | Local write; no saved report mutation newly exposed |
 | `GET /api/analyzer/reports/{id}` | ted log-inspect report ID | ted_analyzer_report | qualified | NEW: CLI/MCP numeric report ID, opted-in count/status only |
 | `PATCH /api/analyzer/reports/{id}` | — | — | gap | Local status/note revision fence needed |
 | `DELETE /api/analyzer/reports/{id}` | — | — | gap | Local deletion confirmation fence needed |
@@ -102,7 +107,7 @@ company endpoint was contacted for this audit.
 | `GET /api/prs/{project}/{repo}/{id}/drafts/task` | ted review status (partial) | ted_review_session_info (partial) | qualified | Review session identity, not exact PR-key query |
 | `POST /api/prs/{project}/{repo}/{id}/drafts/task` | ted review prepare | ted_review_session_prepare (partial) | gap | MCP prepares binding of an already generated task, not PR-key generation |
 | `POST /api/prs/{project}/{repo}/{id}/drafts/publish-preview` | ted pr publish-preview | ted_pr_publish_preview | shared | Exact actor/head/anchor/draft preview |
-| `POST /api/prs/{project}/{repo}/{id}/drafts/publish` | ted pr publish --expected --yes | ted_pr_publish | shared | Exact preview, explicit consent |  no retry of uncertain send |
+| `POST /api/prs/{project}/{repo}/{id}/drafts/publish` | ted pr publish --expected --yes | ted_pr_publish | shared | Exact preview, explicit consent; no retry of uncertain send |
 | `GET /api/prs/{project}/{repo}/{id}/approve-preview` | ted pr approve-preview | ted_pr_approve_preview | shared | Exact actor/source/target |
 | `POST /api/prs/{project}/{repo}/{id}/approve` | ted pr approve --expected --yes | ted_pr_approve | shared | No merge |
 | `GET /api/approvals` | ted approvals list | ted_approvals_list | shared | Approval queue |
@@ -112,12 +117,12 @@ company endpoint was contacted for this audit.
 | `POST /api/approvals/{id}/edit` | ted approvals edit | ted_approvals_edit | shared | Revision-bound local edit |
 | `GET /api/workflow-runs` | ted workflow list | ted_workflow_list | shared | Stored exact run |
 | `GET /api/workflow-runs/{id}` | ted workflow status | ted_workflow_status | shared | Stored exact run |
-| `POST /api/workflow-runs/{id}/resume` | ted workflow resume --yes | ted_workflow_resume | shared | Configured run |  existing approval steps |
+| `POST /api/workflow-runs/{id}/resume` | ted workflow resume --yes | ted_workflow_resume | shared | Configured run; existing approval steps |
 | `POST /api/workflow-runs/{id}/abandon` | ted workflow abandon --yes | ted_workflow_abandon | shared | Preserve files |
 | `POST /api/workflow/trigger` | ted workflow start --yes | ted_workflow_start | shared | Configured trigger only |
 | `GET /api/workflow/triggers` | ted workflow triggers | ted_workflow_triggers | shared | Configured trigger list |
 | `GET /api/pr-gate` | ted pr gate --dry-run (partial) | — | gap | Cached state differs from policy evaluation |
-| `POST /api/pr-gate/run` | ted pr gate | — | gap | Policy-bound remote action |  not generic approval bypass |
+| `POST /api/pr-gate/run` | ted pr gate | — | gap | Policy-bound remote action; not generic approval bypass |
 | `GET /api/compare/config` | — | — | gap | Sanitized service/comparison choices |
 | `GET /api/compare/index` | — | — | gap | Configured index status |
 | `GET /api/compare/overview` | ted compare overview | — | gap | Read-only summary candidate |
@@ -126,7 +131,7 @@ company endpoint was contacted for this audit.
 | `POST /api/compare/apply` | ted compare apply --dry-run | — | gap | Local write requires preview identity and delete gate |
 | `POST /api/compare/save-lines` | — | — | gap | Revisioned masked line editing |
 | `GET /api/compare/git/{service}/{comparison}/{side}` | ted compare git-state | ted_compare_git_state | shared | Configured side only |
-| `POST /api/compare/git/{service}/{comparison}/{side}` | ted compare git | ted_compare_git_apply (subset) | qualified | Stash/conflict allowlist |  UI other Git actions intentionally not widened |
+| `POST /api/compare/git/{service}/{comparison}/{side}` | ted compare git | ted_compare_git_apply (subset) | qualified | Stash/conflict allowlist; UI other Git actions intentionally not widened |
 | `GET /api/compare/git/{service}/{comparison}/{side}/conflict` | ted compare git conflicts | ted_compare_git_conflicts | shared | Masked conflict blocks |
 | `POST /api/compare/git/{service}/{comparison}/{side}/preview` | ted compare git --dry-run | ted_compare_git_preview | shared | Existing allowlisted local Git write previews |
 | `GET /api/compare/story/{key}` | ted compare story | — | gap | Read story config key evidence |
@@ -150,6 +155,8 @@ CLI adapter: `ted workspace --config CONFIG --cwd CWD --request REQUEST.json [--
 | `workspace:work_get` | workspace | ted_workspace_work_get | shared | Existing domain |
 | `workspace:project_memory` | workspace / work memory | ted_workspace_project_memory | shared | Bounded redacted metadata |
 | `workspace:work_context` | workspace | ted_workspace_work_context | shared | Existing domain |
+| `workspace:development_preflight` | ted work development-preflight | ted_workspace_development_preflight | shared | Exact approved-analysis/service/Jira child/live SHA/deploy target read-only evidence |
+| `workspace:development_apply` | ted work development-apply (denied) | ted_workspace_development_apply (denied) | native | Exact native human proof, fresh scope/local dispatch lock/single-writer invariant; no Git, deploy or merge |
 | `workspace:session_attach` | — (interim) | ted_workspace_session_attach | gap | Await shared human approval contract; existing MCP/HTTP unchanged |
 | `workspace:session_prepare` | workspace | ted_workspace_session_prepare | shared | Local bookkeeping only; no native launch |
 | `workspace:session_retry` | — (interim) | ted_workspace_session_retry | gap | Await shared human approval contract; existing MCP/HTTP unchanged |
@@ -157,11 +164,11 @@ CLI adapter: `ted workspace --config CONFIG --cwd CWD --request REQUEST.json [--
 | `workspace:handoff_preview` | workspace | ted_workspace_handoff_preview | shared | Existing domain |
 | `workspace:handoff_create` | — (interim) | ted_workspace_handoff_create | gap | Await shared human approval contract; existing MCP/HTTP unchanged |
 | `workspace:handoff_retry` | — (interim) | ted_workspace_handoff_retry | gap | Await shared human approval contract; existing MCP/HTTP unchanged |
-| `workspace:analysis_get` | P0 #116 separate | ted_workspace_analysis_get | separate | Dedicated analysis CLI owner; exact revision and approval |
-| `workspace:analysis_start` | P0 #116 separate | ted_workspace_analysis_start | separate | Dedicated analysis CLI owner; exact revision and approval |
-| `workspace:analysis_save` | P0 #116 separate | ted_workspace_analysis_save | separate | Dedicated analysis CLI owner; exact revision and approval |
-| `workspace:analysis_approve` | P0 #116 separate | ted_workspace_analysis_approve | separate | Dedicated analysis CLI owner; exact revision and approval |
-| `workspace:analysis_retry` | P0 #116 separate | ted_workspace_analysis_retry | separate | Dedicated analysis CLI owner; exact revision and approval |
+| `workspace:analysis_get` | ted work analysis get | ted_workspace_analysis_get | shared | Exact existing local analysis and approval read |
+| `workspace:analysis_start` | ted work analysis start | ted_workspace_analysis_start | shared | Prepare analysis metadata; no native launch |
+| `workspace:analysis_save` | ted work analysis save | ted_workspace_analysis_save | shared | Exact draft revision; no implicit approval |
+| `workspace:analysis_approve` | ted work analysis approve (denied) | ted_workspace_analysis_approve (denied) | native | Actual approval requires one-time desktop human proof; no self-approval flag |
+| `workspace:analysis_retry` | ted work analysis retry | ted_workspace_analysis_retry | shared | Existing explicitly confirmed local retry metadata; no native launch |
 | `workspace:session_checkpoint` | — (interim) | ted_workspace_session_checkpoint | gap | Await shared human approval contract; existing MCP/HTTP unchanged |
 | `workspace:session_end` | — (interim) | ted_workspace_session_end | gap | Await shared human approval contract; existing MCP/HTTP unchanged |
 | `workspace:resume_info` | workspace | ted_workspace_resume_info | shared | Existing domain |
