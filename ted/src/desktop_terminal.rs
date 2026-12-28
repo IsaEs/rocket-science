@@ -1626,8 +1626,8 @@ pub async fn analysis_approval_proof(
         .and_then(|t| ted::config::TedConfig::parse(&t).map_err(|e| e.to_string()))?;
     let store =
         ted::work::Store::new(&host.state_dir).with_session_root(&config.agent.session_root);
-    let binding = store
-        .analysis_approval_binding(
+    let (binding, preview) = store
+        .analysis_approval_prepare(
             &key,
             expected_revision,
             provider,
@@ -1635,9 +1635,6 @@ pub async fn analysis_approval_proof(
             accept_questions,
             &question_reason,
         )
-        .map_err(|e| e.to_string())?;
-    let preview = store
-        .analysis_approval_preview(&key)
         .map_err(|e| e.to_string())?;
     let summary = format!(
         "{key} · analiz r{expected_revision}\nSağlayıcı: {provider:?} · mod: {mode:?}\nAçık soru kabulü: {}\n\n{preview}\n\nBu analizi onaylayıp development yönergesini hazırlamak istiyor musunuz?",

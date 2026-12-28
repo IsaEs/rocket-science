@@ -648,6 +648,29 @@ impl Store {
         accept_questions: bool,
         reason: &str,
     ) -> Result<[u8; 32]> {
+        Ok(self
+            .analysis_approval_prepare(
+                key,
+                expected_revision,
+                provider,
+                mode,
+                accept_questions,
+                reason,
+            )?
+            .0)
+    }
+
+    /// Binding and dialog text from ONE read of the stored state, so the dialog
+    /// can never describe a different state than the proof is bound to.
+    pub fn analysis_approval_prepare(
+        &self,
+        key: &str,
+        expected_revision: u64,
+        provider: CliProvider,
+        mode: DevelopmentMode,
+        accept_questions: bool,
+        reason: &str,
+    ) -> Result<([u8; 32], String)> {
         let w = self.load(key)?;
         let state = w
             .analysis
@@ -661,7 +684,7 @@ impl Store {
         }
         let source =
             session_for(&w, AnalysisStage::Analysis).context("Önce analiz oturumunu hazırlayın")?;
-        Ok(approval_binding(
+        let binding = approval_binding(
             key,
             state,
             provider,
@@ -670,17 +693,8 @@ impl Store {
             session_for(&w, AnalysisStage::Development),
             accept_questions,
             reason,
-        ))
-    }
-
-    /// Short text for the native confirmation dialog, from stored state only.
-    pub fn analysis_approval_preview(&self, key: &str) -> Result<String> {
-        let w = self.load(key)?;
-        let d = &w
-            .analysis
-            .as_ref()
-            .context("Önce analiz taslağını hazırlayın")?
-            .draft;
+        );
+        let d = &state.draft;
         let cut = |t: &str| {
             let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
             if t.chars().count() > 160 {
@@ -689,12 +703,13 @@ impl Store {
                 t
             }
         };
-        Ok(format!(
+        let preview = format!(
             "Sorun: {}\nGereksinimler: {}\nKabul kriterleri: {}",
             cut(&d.problem),
             cut(&d.requirements),
             cut(&d.acceptance_criteria)
-        ))
+        );
+        Ok((binding, preview))
     }
 
     #[allow(clippy::too_many_arguments)]
