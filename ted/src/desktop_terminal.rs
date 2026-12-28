@@ -70,6 +70,11 @@ pub struct Output {
     bytes: Vec<u8>,
     exit_code: Option<u32>,
     dropped_bytes: usize,
+    /// Output that was printed before this window attached. The terminal view
+    /// must not answer the queries inside it (cursor position, device
+    /// attributes, colours): the program asked them long ago and would read the
+    /// answers as typed input.
+    replay: bool,
 }
 
 #[derive(Default)]
@@ -220,6 +225,7 @@ impl Terminal {
         Ok(Output {
             bytes,
             dropped_bytes,
+            replay: false,
             exit_code: self
                 .exit_code
                 .filter(|_| self.last_output.elapsed() >= std::time::Duration::from_millis(700)),
@@ -316,6 +322,8 @@ struct RemoteTab {
     launch: String,
     /// Absolute offset in the host's output of the next byte to show.
     cursor: u64,
+    /// Everything below this offset was printed before this window attached.
+    replay_until: u64,
     exit_code: Option<u32>,
     last_output: std::time::Instant,
 }
@@ -401,6 +409,7 @@ impl TerminalHost {
                         selection,
                         launch: s.launch.clone(),
                         cursor: s.seq_start,
+                        replay_until: s.seq_end,
                         exit_code: s.exit_code,
                         last_output: std::time::Instant::now(),
                     },
@@ -1226,6 +1235,7 @@ fn start_terminal(
                 // A fresh process shows everything it printed; an already
                 // running one is replayed from the oldest retained byte.
                 cursor: info_cursor(&info),
+                replay_until: if existed { info.seq_end } else { 0 },
                 exit_code: None,
                 last_output: std::time::Instant::now(),
             },
@@ -1351,6 +1361,7 @@ fn poll_remote(
 ) -> Result<Output, String> {
     match client.read(id, &tab.launch, tab.cursor) {
         Ok(out) => {
+            let replay = tab.cursor < tab.replay_until;
             tab.cursor = out.next;
             if !out.bytes.is_empty() {
                 tab.last_output = std::time::Instant::now();
@@ -1364,6 +1375,7 @@ fn poll_remote(
                 exit_code: tab.exit_code.filter(|_| quiet),
                 dropped_bytes: out.dropped as usize,
                 bytes: out.bytes,
+                replay,
             })
         }
         Err(e) => {
@@ -1378,6 +1390,7 @@ fn poll_remote(
                     bytes: Vec::new(),
                     exit_code: tab.exit_code,
                     dropped_bytes: 0,
+                    replay: false,
                 });
             }
             Err(e)
