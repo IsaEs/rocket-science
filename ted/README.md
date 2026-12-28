@@ -142,7 +142,9 @@ içinde açılır. İşletim sistemi yeniden başlayınca süreçler kalmaz. Esk
 terminaller olduğu gibi çalışır ve uygulamayla birlikte kapanır. `TED_TERMINAL_HOST=0` hostu kapatır;
 `ted terminal-host status --state-dir <dir>` / `stop [--force]` durumu gösterir veya durdurur.
 Otomatik güncelleme artık yalnız yeni sürümü duyurur; kurulum `ted update` ile açıkça yapılır.
-Güncelleme yalnız `https://` kaynaktan, yayındaki `SHA256SUMS` ile doğrulanarak kurulur. **Bilinen sınır:** yayınlar imzalı değildir; doğrulama aynı yayın kaynağına güvenir (kaynak ele geçirilirse dosya ve özet birlikte değişebilir). İmza ayrı bir iş olarak bekliyor.
+Güncelleme yalnız `https://` kaynaktan, yayındaki `SHA256SUMS` ile doğrulanarak kurulur. **Bilinen sınır:** yayınlar imzalı değildir; doğrulama aynı yayın kaynağına güvenir (kaynak ele geçirilirse dosya ve özet birlikte değişebilir). İmza ayrı bir iş olarak bekliyor. İndirme boyut ve süre sınırlıdır, curl kullanıcı ayarlarını (`-q`) okumaz, yönlendirmeler yalnız https olabilir; yönlendirilen son sunucu ayrıca sabitlenmemiştir. Aynı hedef için tek güncelleme çalışır (`<ad>.update-lock`).
+
+**Terminal hostu bilinen sınırları:** host kimliği kayıtlı pid ve uç noktaya dayanır (işletim sistemi başlangıç zamanı parmak izi yok); güncelleme kapısı ile yeni terminal başlatma arasında ortak bir kilit yok; iki sürümlü gerçek Windows GUI geçişi henüz uçtan uca denenmedi.
 Windows ConPTY ve Unix PTY,
 xterm.js ile yerelde çalışır. Aynı pencereyi paylaşan ayrı güvenilir webview yalnız terminale özel IPC kullanır; yeni HTTP/MCP shell veya terminal girdi API'si yoktur. Windows çift tıklamada OS konsolu kısa süre gösterebilir; TED masaüstü komutu yapılandırma ve daemon başlangıcından önce kendi konsolunu gizler ve ayırır, mevcut CLI terminalini etkilemez.
 Windows'ta Claude CLI native veya npm kurulumunu ve PATH'i kontrol edin.
