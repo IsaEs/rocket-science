@@ -24,6 +24,7 @@ project = "DEMO"
 repo = "svc"
 epic_ref = "refs/heads/epic/example"
 origin_url = "https://git.example.invalid/scm/DEMO/svc.git"
+bitbucket_url = "https://git.example.invalid"   # optional; needed for a verified task link
 ```
 
 The request must match an entry exactly. `repo` must be the Git top-level of the
@@ -42,6 +43,8 @@ fields only. A failed lookup is `unknown` (no HTTP-status guessing).
 
 ## States
 
+A PR that Radar answered from its stale cache is `pr_lookup: unknown` too.
+
 | Field | Values |
 | --- | --- |
 | `origin_identity` | `verified` |
@@ -53,20 +56,31 @@ fields only. A failed lookup is `unknown` (no HTTP-status guessing).
 
 ## Task link (read from Jira itself)
 
-With `--jira-subtask` and `--jira-story`, Radar's own reads decide `task_link`:
+With `--jira-subtask` and `--jira-story` (the story is only the **parent issue key**; its
+issue type is not asserted), Radar's own reads decide `task_link`:
 
-- `jira view`: the issue is a sub-task, its parent is the given story, and its status
-  category is not `done`;
-- `jira prs` (the development panel): an entry for exactly this PR id with the same
-  project and repo, source branch, target branch and status `OPEN`.
+- `jira view`: the issue is a sub-task, its parent key is the given one, and its status
+  category is a known open one (`new` or `indeterminate`; `done` is a mismatch, a missing
+  or unknown category is `unknown`);
+- `jira prs` (development panel): only entries of this exact project and repo with this
+  PR id count (Bitbucket ids are repository-local; the same id elsewhere decides nothing).
+  Contradicting duplicates are `unknown`. The entry's address must start with the
+  configured `bitbucket_url` + `/projects/<PROJECT>/repos/<repo>/pull-requests/<id>`
+  (another host or path is a mismatch, and without a configured `bitbucket_url` the link
+  is `unknown`), the source and target branch must match and the status must be `OPEN`.
+
+An answer Radar served from its stale cache (`_radar_cache` stale, or a failed refresh) is
+never current: `unknown`. The development panel's link is derived by **Jira itself** from
+issue keys in branches, titles and commits, so `verified` means "Jira lists this PR under
+this sub-task", not that a person assigned or approved it.
 
 `verified` only when all of that holds. A wrong sub-task or panel entry is `mismatch`
-(field names only). An unreadable issue or panel, a PR that is not in the panel (it may
-lag) or missing input is `unknown`. A key in the PR title or source branch is only a hint
+(field names only). Unreadable issue or panel, a PR missing from the panel (it may lag)
+or missing input is `unknown`. A key in the PR title or source branch is only a hint
 (`task_link_hint`, whole-token match: `PROJ-12` is not in `PROJ-123`) and never verifies.
-Both Jira reads repeat in the second pass, so `task_link_verified` also needs the re-read
-to agree. The service mapping of the sub-task is not readable through Radar today and is
-not claimed.
+Both Jira reads repeat in the second pass; a sub-task that changed or vanished makes the
+pass `changed` and `task_link_verified` false. The sub-task's service mapping is not
+readable through Radar today and is not claimed.
 
 ## Proposals stay off
 

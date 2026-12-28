@@ -62,6 +62,10 @@ pub struct EpicIntegrationAllow {
     pub epic_ref: String,
     /// The exact trusted `origin` URL of the checkout (compared as a whole string).
     pub origin_url: String,
+    /// Trusted Bitbucket web base (`https://host[:port][/context]`): the Jira development
+    /// panel's PR address must start with it. Without it the task link stays `unknown`.
+    #[serde(default)]
+    pub bitbucket_url: Option<String>,
 }
 
 impl EpicIntegrationConfig {
@@ -87,6 +91,15 @@ impl EpicIntegrationConfig {
                 valid_origin_url(&a.origin_url),
                 "epic_integration.allow origin_url must be one plain URL or path without helper transports"
             );
+            if let Some(b) = &a.bitbucket_url {
+                ensure!(
+                    valid_origin_url(b)
+                        && (b.starts_with("https://") || b.starts_with("http://"))
+                        && !b.ends_with('/')
+                        && !b.contains(['?', '#']),
+                    "epic_integration.allow bitbucket_url must be a plain http(s) base URL without trailing slash"
+                );
+            }
         }
         Ok(())
     }
@@ -125,7 +138,7 @@ pub struct Request {
     /// link is `unknown`.
     #[serde(default)]
     pub jira_subtask: Option<String>,
-    /// The story the sub-task must belong to.
+    /// The parent issue key the sub-task must have (its issue type is not asserted).
     #[serde(default)]
     pub jira_story: Option<String>,
 }
@@ -525,7 +538,7 @@ pub async fn check(
     verify_checkout(&req, &allow.origin_url).await?;
     let feature = req.feature_sha.to_ascii_lowercase();
 
-    let first = observe(bridge, &req, &allow.origin_url, &feature).await;
+    let first = observe(bridge, &req, allow, &feature).await;
     let resolved_epic = first
         .epic_sha
         .clone()
@@ -543,7 +556,7 @@ pub async fn check(
     let conflict_at = chrono::Local::now().to_rfc3339();
 
     // The scan can take a while: read refs and PR again and require the same answers.
-    let second = observe(bridge, &req, &allow.origin_url, &feature).await;
+    let second = observe(bridge, &req, allow, &feature).await;
     let recheck = if first.key() == second.key() {
         st("unchanged", "refs and PR agree after the conflict check")
     } else {
@@ -654,12 +667,20 @@ fn short(r: &str) -> &str {
     r.strip_prefix("refs/heads/").unwrap_or(r)
 }
 
-/// Jira's own answer: the sub-task is a sub-task of the given story and is open, and
-/// its development panel lists this exact PR (same project/repo/id, source and target
-/// branch, open). Anything unreadable is `unknown`, never a guess.
-async fn task_link(bridge: &RadarBridge<'_>, req: &Request) -> State {
-    let (Some(sub), Some(story)) = (req.jira_subtask.as_deref(), req.jira_story.as_deref()) else {
+/// Jira's own answer: the sub-task has the given parent key, is a sub-task and is open
+/// (a known open status category), and its development panel lists this exact PR: same
+/// trusted Bitbucket address, project, repo and id, source and target branch, open.
+/// Anything unreadable, unknown or contradictory is `unknown`, never a guess.
+/// (The parent's own issue type is not asserted: `jira_story` is just the parent key.)
+async fn task_link(bridge: &RadarBridge<'_>, req: &Request, bitbucket_url: Option<&str>) -> State {
+    let (Some(sub), Some(parent)) = (req.jira_subtask.as_deref(), req.jira_story.as_deref()) else {
         return st("unknown", "no jira_subtask and jira_story were given");
+    };
+    let Some(base) = bitbucket_url else {
+        return st(
+            "unknown",
+            "no trusted bitbucket_url is configured, so the panel's PR address cannot be verified",
+        );
     };
     let fields = ["issuetype".to_string()];
     let issue = match bridge
@@ -672,15 +693,28 @@ async fn task_link(bridge: &RadarBridge<'_>, req: &Request) -> State {
         Ok(v) => v,
         Err(_) => return st("unknown", "the Jira sub-task could not be read"),
     };
+    if is_stale(&issue) {
+        return st(
+            "unknown",
+            "Jira answered from Radar's stale cache; not current",
+        );
+    }
     let mut wrong = Vec::new();
     if issue["fields"]["issuetype"]["subtask"] != true {
         wrong.push("not_a_subtask");
     }
-    if issue["fields"]["parent"]["key"].as_str() != Some(story) {
-        wrong.push("parent_story");
+    if issue["fields"]["parent"]["key"].as_str() != Some(parent) {
+        wrong.push("parent_key");
     }
-    if issue["fields"]["status"]["statusCategory"]["key"].as_str() == Some("done") {
-        wrong.push("status_done");
+    match issue["fields"]["status"]["statusCategory"]["key"].as_str() {
+        Some("new" | "indeterminate") => {}
+        Some("done") => wrong.push("status_done"),
+        _ => {
+            return st(
+                "unknown",
+                "the sub-task status category is missing or not a known open category",
+            );
+        }
     }
     if !wrong.is_empty() {
         return st(
@@ -690,27 +724,66 @@ async fn task_link(bridge: &RadarBridge<'_>, req: &Request) -> State {
     }
     let prs = match bridge.read(ReadRequest::JiraPrs { key: sub }).await {
         Ok(v) => v,
-        Err(_) => {
-            return st("unknown", "the Jira development panel could not be read");
-        }
+        Err(_) => return st("unknown", "the Jira development panel could not be read"),
     };
+    if is_stale(&prs) {
+        return st(
+            "unknown",
+            "the Jira development panel came from Radar's stale cache; not current",
+        );
+    }
     let Some(list) = prs["pull_requests"].as_array() else {
         return st("unknown", "the Jira development panel answered unreadably");
     };
-    let Some(entry) = list.iter().find(|e| e["id"].as_u64() == Some(req.pr)) else {
+    let eq = |v: &Value, want: &str| v.as_str().is_some_and(|g| g.eq_ignore_ascii_case(want));
+    // Bitbucket ids are repository-local: only entries of this exact project/repo count.
+    let same_repo: Vec<&Value> = list
+        .iter()
+        .filter(|e| {
+            e["id"].as_u64() == Some(req.pr)
+                && eq(&e["project"], &req.project)
+                && eq(&e["repo"], &req.repo_slug)
+        })
+        .collect();
+    let Some(entry) = same_repo.first() else {
         return st(
             "unknown",
-            "the PR is not in the sub-task's development panel (not linked, or the panel lags)",
+            "this PR is not in the sub-task's development panel (not linked, or the panel lags)",
         );
     };
-    let eq = |v: &Value, want: &str| v.as_str().is_some_and(|g| g.eq_ignore_ascii_case(want));
+    let identity = |e: &Value| {
+        (
+            e["url"].as_str().map(str::to_string),
+            e["from"].as_str().map(str::to_string),
+            e["to"].as_str().map(str::to_string),
+            e["status"].as_str().map(str::to_ascii_uppercase),
+        )
+    };
+    if same_repo.iter().any(|e| identity(e) != identity(entry)) {
+        return st(
+            "unknown",
+            "the development panel lists this PR more than once with contradicting data",
+        );
+    }
+    // Trusted authority and path: <base>/projects/<PROJECT>/repos/<repo>/pull-requests/<id>.
+    let expected = format!(
+        "{base}/projects/{}/repos/{}/pull-requests/{}",
+        req.project, req.repo_slug, req.pr
+    )
+    .to_ascii_lowercase();
+    let url_ok = entry["url"].as_str().is_some_and(|u| {
+        let u = u.to_ascii_lowercase();
+        u == expected
+            || u.strip_prefix(&expected)
+                .is_some_and(|r| r.starts_with('/'))
+    });
+    if !url_ok {
+        return st(
+            "mismatch",
+            "panel entry differs in: pr_address (not the configured Bitbucket)",
+        );
+    }
     let mut wrong = Vec::new();
-    if !eq(&entry["project"], &req.project) {
-        wrong.push("project");
-    }
-    if !eq(&entry["repo"], &req.repo_slug) {
-        wrong.push("repo");
-    }
     if entry["from"].as_str() != Some(short(&req.feature_ref)) {
         wrong.push("source_branch");
     }
@@ -723,7 +796,7 @@ async fn task_link(bridge: &RadarBridge<'_>, req: &Request) -> State {
     if wrong.is_empty() {
         st(
             "verified",
-            "Jira lists this exact PR under the open sub-task of the story",
+            "Jira lists this exact PR under the open sub-task with the given parent key",
         )
     } else {
         st(
@@ -734,7 +807,13 @@ async fn task_link(bridge: &RadarBridge<'_>, req: &Request) -> State {
 }
 
 /// One read of the remote feature ref, the epic ref and the PR.
-async fn observe(bridge: &RadarBridge<'_>, req: &Request, origin_url: &str, feature: &str) -> Obs {
+async fn observe(
+    bridge: &RadarBridge<'_>,
+    req: &Request,
+    allow: &EpicIntegrationAllow,
+    feature: &str,
+) -> Obs {
+    let origin_url = allow.origin_url.as_str();
     let (source_push, remote_feature_sha) = match remote_ref(origin_url, &req.feature_ref).await {
         Ok(Some(s)) if s == feature => (
             st(
@@ -802,7 +881,7 @@ async fn observe(bridge: &RadarBridge<'_>, req: &Request, origin_url: &str, feat
             "the PR could not be read; Radar gives no structured status, so 404 and 5xx are not told apart",
         ),
     };
-    let task_link = task_link(bridge, req).await;
+    let task_link = task_link(bridge, req, allow.bitbucket_url.as_deref()).await;
     Obs {
         source_push,
         remote_feature_sha,

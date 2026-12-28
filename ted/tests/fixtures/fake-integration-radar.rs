@@ -13,6 +13,18 @@ fn main() {
         } else {
             ""
         };
+        // After the first `jira view`, issue.gone makes it fail and issue2.json replaces it.
+        let again = file == "issue.json" && fs::metadata("jseen").is_ok();
+        if file == "issue.json" {
+            let _ = fs::write("jseen", "1");
+        }
+        let file = if again && fs::metadata("issue.gone").is_ok() {
+            ""
+        } else if again && fs::metadata("issue2.json").is_ok() {
+            "issue2.json"
+        } else {
+            file
+        };
         match fs::read_to_string(file) {
             Ok(text) if !file.is_empty() => print!("{text}"),
             _ => {
