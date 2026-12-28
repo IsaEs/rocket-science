@@ -202,23 +202,43 @@ taslağı kaydeder; `Analizi yenile` ile gör ve gerekirse düzenle. MCP yoksa C
 özetini elle kaydet. Amaç, gereksinimler ve kabul kriterleri zorunlu; varsayımlar,
 açık sorular, karar/risk alanları ihtiyaca göre doldurulur. Bir açık soru kaldıysa
 çöz veya gerekçesiyle açıkça kabul et. Kaydedilmiş tam revizyonu inceleyip onayla,
-`Development’a geç` ile seçilen sağlayıcı için aynı özgün dizinde farklı development UUID'si
-hazırlanır; analiz oturumu ve eski iş kayıtları korunur. Onaylı özeti göster,
-kopyala ve development terminaline kendin yapıştır. Her ikisi de ilk açılışta
-`--session-id`, daha sonra `--resume` ile aynı UUID'yi kullanır. İlk açılış hiç
-konuşma oluşturmadıysa kapalı terminalden tekrar hazırlama mümkündür.
-Analiz düzenlenirse bir önceki onay geçerliliğini yitirir, development yeniden
-başlatma bloke olur (çalışan süreç durdurulmaz); yeniden onay aynı development
-kaydını kullanır. Önceki onaylı özet yeni onaya kadar saklanır. İş planı,
+`Development’a geç` ile aynı sağlayıcıda varsayılan özgün analiz oturumunda
+devam etmektir; isteğe bağlı ayrı development UUID hazırlanabilir, farklı
+sağlayıcıda ayrı oturum zorunludur. Analiz kaydı ve eski iş kayıtları korunur.
+Onaylı özeti göster, kopyala ve seçilen özgün/ayrı terminale kendin yapıştır.
+Aynı oturum seçimi yeni terminal açmaz ve sohbet geçmişi/tek yazıcı kanıtı değildir.
+İlk açık başlatma `--session-id`, daha sonra `--resume` ile aynı UUID'yi kullanır;
+ilk açılış hiç konuşma oluşturmadıysa kapalı terminalden tekrar hazırlama mümkündür.
+Analiz düzenlenirse eski onay geçersiz olur: development yönergesi kapanır,
+ayrı development kaydının yeniden başlatılması bloke edilir; özgün analiz kaydı
+analiz için kullanılabilir. Çalışan süreç durdurulmaz; yeniden onay aynı seçilmiş
+hedefi kullanır. Önceki onaylı özet yeni onaya kadar saklanır. İş planı,
 mevcut oturumlar ve eski timeline girdileri korunur; yalnız yeni yerel analiz
 olayları eklenir. Jira veri/akışları değiştirilmez. TED otomatik
 doğrudan model API çağırmaz; yalnız onaylı ilk analiz CLI açılışında sabit yönerge ile başlar. Jira geçişi veya alt görev oluşturmaz.
 Development prompt'u sabit başlangıç kuralları içerir: microservis başına bir development alt görevi, kesin Content Type ve servis kanıtı, `ted work development-preflight` ile tam canlı SHA ve epic hedefi doğrulanır. Genel subtask/PIST fallback yolu bu akışta kullanılmaz; her alt görev kendi doğrulanmış worktree'sinde çalışır; yeni branch seçilen ortamın canlı ref’inden çözülen sabit commit SHA’sıyla açılır ve HEAD doğrulanır. Mevcut worktree ve yerel değişiklikler korunur.
 MCP işlemleri: `ted_workspace_analysis_get(key)`, `ted_workspace_analysis_start(key,cwd?,provider?)`,
 `ted_workspace_analysis_save(key,expected_revision,draft)`,
-`ted_workspace_analysis_approve(key,expected_revision,confirmed,accept_questions?,question_reason?,provider?)`,
+`ted_workspace_analysis_approve(key,expected_revision,confirmed,accept_questions?,question_reason?,provider?,mode?)`,
 `ted_workspace_analysis_retry(key,id,external_id,confirmed)`. Eski revizyon üzerinden
-yazma reddedilir. Analiz onayı kullanıcıya aittir, MCP ajanı kendi başına onaylamaz.
+yazma reddedilir. Analiz onayı kullanıcıya aittir, MCP ajanı kendi başına onaylamaz. mode değerleri: `same_session` (varsayılan aynı sağlayıcı) / `new_session` (farklı sağlayıcıda zorunlu). Eski ayrı development kaydı değiştirilmeden korunur.
+
+Aynı yerel sözleşme CLI üzerinden JSON olarak da kullanılır:
+```sh
+ted work --config ted.toml analysis start DEMO-1 --provider copilot
+ted work --config ted.toml analysis get DEMO-1
+ted work --config ted.toml analysis save DEMO-1 --expected-revision 0 --draft draft.json
+# Yalnız kaydedilmiş r1'i kullanıcı incelediyse ve açıkça onayladıysa:
+ted work --config ted.toml analysis approve DEMO-1 --expected-revision 1 --confirmed --mode same-session
+```
+`draft.json` altı zorunlu anahtarı taşır: `problem`, `requirements`, `assumptions`,
+`acceptance_criteria`, `open_questions`, `decisions_risks`; isteğe bağlı alanlar boş
+metin olabilir. Açık sorular için `--accept-questions --question-reason "gerekçe"`
+zorunludur. `--mode new-session` ayrı kaydı seçer; `--provider` farklıysa gerekli.
+`--session-cwd` yalnız isteğe bağlı tam analiz dizinidir; `--cwd` Radar ayar dizinidir.
+`analysis retry KEY --id s1 --external-id UUID --confirmed` yalnız ilk açılış
+gerçekten başarısız, sohbet oluşmamış ve terminal kapalıysa kullanılır.
+Bu komutlar provider başlatmaz, otomatik prompt göndermez veya Jira geçişi yapmaz.
 
 **Copilot → Claude aktarımı.** İşler → ilgili Jira işi → Claude ve Copilot oturumları.
 Mevcut Copilot kaydı TED'den başlatıldıysa karttaki ID ve dizin korunur;

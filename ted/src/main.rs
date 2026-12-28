@@ -1,3 +1,4 @@
+mod analysis_cli;
 mod desktop;
 mod desktop_status;
 mod desktop_terminal;
@@ -1037,6 +1038,11 @@ enum AgentCommand {
 
 #[derive(Subcommand)]
 enum WorkCommand {
+    /// Structured local analysis and explicit development approval (JSON, no launch).
+    Analysis {
+        #[command(subcommand)]
+        command: analysis_cli::AnalysisCommand,
+    },
     /// Stories that have work records.
     List,
     /// Plan, packages and agent sessions of one story (JSON).
@@ -2473,6 +2479,16 @@ async fn run(command: Command) -> Result<()> {
                 Ok(())
             };
             match command {
+                WorkCommand::Analysis { command } => {
+                    let value = ted::workspace::execute(
+                        command.into_request()?,
+                        &settings,
+                        &cwd,
+                        &state_dir,
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&value)?);
+                }
                 WorkCommand::List => println!("{}", serde_json::to_string_pretty(&store.keys()?)?),
                 WorkCommand::Show { key } => {
                     let mut value = serde_json::to_value(store.load(&key)?)?;

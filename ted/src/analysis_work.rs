@@ -1,6 +1,9 @@
 //! Jira-centered analysis and development preparation. TED stores structured local
 //! drafts and explicit approvals; it does not call a model or transition Jira.
-use crate::work::{AgentSession, Store, Work, next_id, now};
+use crate::{
+    work::{AgentSession, Store, Work, next_id, now},
+    workspace::CliProvider,
+};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -73,6 +76,86 @@ fn safe_text(text: &str) -> bool {
         .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
 }
 
+/// Preparing a development instruction is not a process launch or handoff.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DevelopmentMode {
+    SameSession,
+    NewSession,
+}
+
+/// Same-session approval binds the unchanged analysis record. The evidence is
+/// local metadata, not proof of a live CLI, saved transcript or exclusive owner.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SameSessionBinding {
+    pub record_id: String,
+    pub provider: CliProvider,
+    pub external_id: String,
+    pub cwd: PathBuf,
+    canonical_cwd: PathBuf,
+    repo: String,
+    branch: String,
+}
+
+impl SameSessionBinding {
+    fn capture(w: &Work, source: &AgentSession, provider: CliProvider) -> Result<Self> {
+        if source.agent != provider.name()
+            || !crate::workspace::valid_claude_id(&source.external_id)
+            || source.handoff.is_some()
+            || source.run_id.is_some()
+            || source.cli_prepared.is_some()
+            || source
+                .analysis_session
+                .as_ref()
+                .is_none_or(|m| m.stage != AnalysisStage::Analysis || m.source_record_id.is_some())
+            || w.sessions.iter().filter(|s| s.id == source.id).count() != 1
+            || w.sessions
+                .iter()
+                .filter(|s| s.external_id.eq_ignore_ascii_case(&source.external_id))
+                .count()
+                != 1
+            || w.sessions
+                .iter()
+                .filter(|s| {
+                    s.analysis_session
+                        .as_ref()
+                        .is_some_and(|m| m.stage == AnalysisStage::Analysis)
+                })
+                .count()
+                != 1
+        {
+            bail!(
+                "Analiz oturumunun özgün sağlayıcı/UUID kaydı tekil ve doğrulanabilir değil; aynı oturum kullanılamaz"
+            );
+        }
+        let cwd = source
+            .cwd
+            .clone()
+            .context("Analiz oturumunun özgün dizini kayıtlı değil")?;
+        exact_dir(&cwd)?;
+        let canonical_cwd = cwd.canonicalize().context("Analiz dizini doğrulanamadı")?;
+        Ok(Self {
+            record_id: source.id.clone(),
+            provider,
+            external_id: source.external_id.clone(),
+            cwd,
+            canonical_cwd,
+            repo: source.repo.clone(),
+            branch: source.branch.clone(),
+        })
+    }
+
+    fn verify<'a>(&self, w: &'a Work) -> Result<&'a AgentSession> {
+        let source = session_for(w, AnalysisStage::Analysis).context("Özgün analiz kaydı yok")?;
+        let current = Self::capture(w, source, self.provider)?;
+        if &current != self || session_for(w, AnalysisStage::Development).is_some() {
+            bail!("Onaylı aynı oturum kimliği/dizini artık eşleşmiyor; kaydı doğrulayın");
+        }
+        Ok(source)
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct AnalysisApproval {
     pub revision: u64,
@@ -81,6 +164,9 @@ pub struct AnalysisApproval {
     pub draft: AnalysisDraft,
     pub accepted_questions: bool,
     pub question_reason: String,
+    /// Missing on historical approvals: those use their separate development record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_session: Option<SameSessionBinding>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
@@ -110,6 +196,26 @@ fn session_for(w: &Work, stage: AnalysisStage) -> Option<&AgentSession> {
             .as_ref()
             .is_some_and(|m| m.stage == stage)
     })
+}
+
+/// Development instructions are only available for the current approved draft
+/// and, for same-session mode, the exact bound original record.
+pub(crate) fn development_status(w: &Work) -> (bool, Option<String>) {
+    let Some(state) = &w.analysis else {
+        return (false, None);
+    };
+    if !state.ready() {
+        return (false, None);
+    }
+    if let Some(binding) = state
+        .approval
+        .as_ref()
+        .and_then(|a| a.same_session.as_ref())
+        && let Err(err) = binding.verify(w)
+    {
+        return (false, Some(err.to_string()));
+    }
+    (true, None)
 }
 
 fn new_session(
@@ -198,6 +304,10 @@ fn development_prompt(key: &str, approval: &AnalysisApproval) -> String {
         approval.revision,
         baseline = crate::workspace::LIVE_BASELINE_RULE
     );
+    if let Some(binding) = &approval.same_session {
+        prompt.push_str(&format!("Devam hedefi: mevcut {} analiz oturumu {} (UUID {}). Başka oturuma aktarma veya yeni terminal başlatma; bu yönergeyi yalnız özgün oturumda kullanıcı gönderir.\n\n",
+            binding.provider.name(), binding.record_id, binding.external_id));
+    }
     for (label, text) in approval.draft.fields() {
         prompt.push_str(label);
         prompt.push_str(":\n");
@@ -211,18 +321,100 @@ fn development_prompt(key: &str, approval: &AnalysisApproval) -> String {
     prompt
 }
 
+enum Proof<'a> {
+    Given(Option<&'a str>),
+    #[cfg(test)]
+    AutoMint,
+}
+
+/// Everything the person approves, recomputed from stored state on both sides:
+/// exact draft, revision, who may continue (provider, mode, original session
+/// UUID/cwd/repo/branch, any existing development record) and the accepted
+/// open-question reason.
+/// Longest session target the native dialog must show in full.
+const MAX_TARGET_CHARS: usize = 1200;
+
+/// Short digest of the canonical draft; the TED screen shows the same value.
+pub fn draft_digest(state: &AnalysisState) -> String {
+    let json = serde_json::to_string(&state.draft).unwrap_or_default();
+    use sha2::{Digest, Sha256};
+    Sha256::digest(json.as_bytes())
+        .iter()
+        .take(6)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn approval_binding(
+    key: &str,
+    state: &AnalysisState,
+    provider: CliProvider,
+    mode: DevelopmentMode,
+    source: &AgentSession,
+    development: Option<&AgentSession>,
+    accept_questions: bool,
+    reason: &str,
+) -> [u8; 32] {
+    let draft = serde_json::to_string(&state.draft).unwrap_or_default();
+    let mut parts = vec![
+        key.to_string(),
+        state.revision.to_string(),
+        draft,
+        format!("{provider:?}"),
+        format!("{mode:?}"),
+        accept_questions.to_string(),
+        reason.trim().to_string(),
+    ];
+    // Typed, separate fields (each is length-prefixed by `binding`); cwd is the
+    // canonical path when it resolves, the stored one otherwise.
+    for s in std::iter::once(source).chain(development) {
+        let cwd = s.cwd.as_deref().map(|p| p.to_string_lossy().into_owned());
+        let canonical = s
+            .cwd
+            .as_deref()
+            .and_then(|p| p.canonicalize().ok())
+            .map(|p| p.to_string_lossy().into_owned());
+        parts.extend([
+            s.id.clone(),
+            s.agent.clone(),
+            s.external_id.clone(),
+            cwd.unwrap_or_default(),
+            canonical.unwrap_or_default(),
+            s.repo.clone(),
+            s.branch.clone(),
+        ]);
+    }
+    parts.push(development.is_some().to_string());
+    let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+    crate::approval_proof::binding("analysis.approve", &refs)
+}
+
 impl Store {
     /// Local read-only; no Jira request, provider transcript or model call.
     pub fn analysis_get(&self, key: &str) -> Result<Value> {
         let w = self.load(key)?;
         let state = w.analysis.clone().unwrap_or_default();
+        let (ready, development_error) = development_status(&w);
+        let binding = state
+            .approval
+            .as_ref()
+            .and_then(|a| a.same_session.as_ref());
+        let development = match binding {
+            Some(_) if ready => session_for(&w, AnalysisStage::Analysis),
+            Some(_) => None,
+            None => session_for(&w, AnalysisStage::Development),
+        };
         Ok(json!({
             "analysis": state,
-            "ready": state.ready(),
+            "draft_digest": draft_digest(&state),
+            "ready": ready,
+            "development_error": development_error,
             "analysis_session":session_for(&w,AnalysisStage::Analysis),
-            "development_session":session_for(&w,AnalysisStage::Development),
+            "development_session":development,
+            "development_mode":if binding.is_some() { Some(DevelopmentMode::SameSession) } else if development.is_some() { Some(DevelopmentMode::NewSession) } else { None },
             "analysis_prompt":analysis_prompt(key,state.revision),
-            "development_prompt":state.approval.as_ref().filter(|_|state.ready()).map(|a|development_prompt(key,a)),
+            "development_prompt":state.approval.as_ref().filter(|_|ready).map(|a|development_prompt(key,a)),
         }))
     }
 
@@ -370,8 +562,10 @@ impl Store {
         Ok(w)
     }
 
-    /// Review the exact revision and prepare a linked development session in the
-    /// original analysis working directory. Never launch processes or change Jira.
+    /// Review the exact revision and prepare development instructions for the
+    /// original analysis session or a distinct linked session. Never launch
+    /// processes or change Jira.
+    #[cfg(test)]
     pub fn analysis_approve(
         &self,
         key: &str,
@@ -389,6 +583,7 @@ impl Store {
             None,
         )
     }
+    #[cfg(test)]
     pub fn analysis_approve_provider(
         &self,
         key: &str,
@@ -397,6 +592,216 @@ impl Store {
         accept_questions: bool,
         reason: &str,
         provider: Option<crate::workspace::CliProvider>,
+    ) -> Result<(Work, String)> {
+        self.analysis_approve_mode_auto(
+            key,
+            expected_revision,
+            confirmed,
+            accept_questions,
+            reason,
+            provider,
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn analysis_approve_mode_auto(
+        &self,
+        key: &str,
+        expected_revision: u64,
+        confirmed: bool,
+        accept_questions: bool,
+        reason: &str,
+        provider: Option<CliProvider>,
+        mode: Option<DevelopmentMode>,
+    ) -> Result<(Work, String)> {
+        self.approve_with(
+            key,
+            expected_revision,
+            confirmed,
+            accept_questions,
+            reason,
+            provider,
+            mode,
+            Proof::AutoMint,
+        )
+    }
+
+    /// `proof` must be the one-time proof minted by the desktop window for this
+    /// exact approval (see `approval_proof`); without it nothing is written.
+    #[allow(clippy::too_many_arguments)]
+    pub fn analysis_approve_mode(
+        &self,
+        key: &str,
+        expected_revision: u64,
+        confirmed: bool,
+        accept_questions: bool,
+        reason: &str,
+        provider: Option<CliProvider>,
+        mode: Option<DevelopmentMode>,
+        proof: Option<&str>,
+    ) -> Result<(Work, String)> {
+        self.approve_with(
+            key,
+            expected_revision,
+            confirmed,
+            accept_questions,
+            reason,
+            provider,
+            mode,
+            Proof::Given(proof),
+        )
+    }
+
+    /// Binding the desktop window mints a proof for; same digest `approve_with` redeems.
+    pub fn analysis_approval_binding(
+        &self,
+        key: &str,
+        expected_revision: u64,
+        provider: CliProvider,
+        mode: DevelopmentMode,
+        accept_questions: bool,
+        reason: &str,
+    ) -> Result<[u8; 32]> {
+        Ok(self
+            .analysis_approval_prepare(
+                key,
+                expected_revision,
+                provider,
+                mode,
+                accept_questions,
+                reason,
+                None,
+            )?
+            .0)
+    }
+
+    /// Binding and dialog text from ONE read of the stored state, so the dialog
+    /// can never describe a different state than the proof is bound to.
+    /// `expected_digest`: the digest of the draft the person reviewed on screen.
+    #[allow(clippy::too_many_arguments)]
+    pub fn analysis_approval_prepare(
+        &self,
+        key: &str,
+        expected_revision: u64,
+        provider: CliProvider,
+        mode: DevelopmentMode,
+        accept_questions: bool,
+        reason: &str,
+        expected_digest: Option<&str>,
+    ) -> Result<([u8; 32], String)> {
+        let w = self.load(key)?;
+        let state = w
+            .analysis
+            .as_ref()
+            .context("Önce analiz taslağını hazırlayın")?;
+        if state.revision != expected_revision {
+            bail!(
+                "Analiz revizyonu değişti; son r{} kaydını inceleyin",
+                state.revision
+            );
+        }
+        let source =
+            session_for(&w, AnalysisStage::Analysis).context("Önce analiz oturumunu hazırlayın")?;
+        if expected_digest.is_some_and(|d| d != draft_digest(state)) {
+            bail!("Taslak, incelediğiniz taslaktan farklı; yeniden inceleyin");
+        }
+        if reason.len() > 4000 || !safe_text(reason) {
+            bail!("Açık soru gerekçesi en fazla 4000 bayt normal metin olmalı");
+        }
+        for s in std::iter::once(source).chain(session_for(&w, AnalysisStage::Development)) {
+            let ok = s.cwd.as_deref().is_some_and(|p| p.canonicalize().is_ok())
+                && [&s.id, &s.agent, &s.external_id, &s.repo, &s.branch]
+                    .iter()
+                    .all(|t| !t.chars().any(char::is_control));
+            if !ok {
+                bail!(
+                    "Oturum hedefi güvenle gösterilemiyor (dizin çözümlenemiyor veya denetim karakteri var)"
+                );
+            }
+        }
+        let binding = approval_binding(
+            key,
+            state,
+            provider,
+            mode,
+            source,
+            session_for(&w, AnalysisStage::Development),
+            accept_questions,
+            reason,
+        );
+        let d = &state.draft;
+        let target = |s: &AgentSession| {
+            format!(
+                "{} · {} · UUID {} · dizin {} (gerçek yol {}) · repo {} · dal {}",
+                s.id,
+                s.agent,
+                s.external_id,
+                s.cwd
+                    .as_deref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                s.cwd
+                    .as_deref()
+                    .and_then(|p| p.canonicalize().ok())
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                s.repo,
+                s.branch
+            )
+        };
+        // The person reads the full draft on TED's screen; the dialog identifies it:
+        // revision + digest (shown on the screen too), the full target, and each
+        // field in full when short, else clearly marked as shortened with its length.
+        let field = |name: &str, t: &str| {
+            let t = t.trim();
+            let len = t.chars().count();
+            if len <= 600 {
+                format!("{name}:\n{t}")
+            } else {
+                format!(
+                    "{name} [KISALTILDI: ilk 400 / toplam {len} karakter]:\n{}…",
+                    t.chars().take(400).collect::<String>()
+                )
+            }
+        };
+        let preview = format!(
+            "Revizyon r{} · taslak özeti {}\nAnaliz oturumu: {}\nMevcut development kaydı: {}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}",
+            state.revision,
+            draft_digest(state),
+            target(source),
+            session_for(&w, AnalysisStage::Development)
+                .map(target)
+                .unwrap_or_else(|| "yok".into()),
+            field("Sorun", &d.problem),
+            field("Gereksinimler", &d.requirements),
+            field("Varsayımlar", &d.assumptions),
+            field("Kabul kriterleri", &d.acceptance_criteria),
+            field("Açık sorular", &d.open_questions),
+            field("Kararlar / riskler", &d.decisions_risks)
+        );
+        // Refuse only when the target itself cannot be shown in full.
+        if target(source).chars().count() > MAX_TARGET_CHARS
+            || session_for(&w, AnalysisStage::Development)
+                .is_some_and(|s| target(s).chars().count() > MAX_TARGET_CHARS)
+        {
+            bail!("Onay penceresinde hedef (UUID/dizin/repo/dal) tamamı gösterilemiyor");
+        }
+        Ok((binding, preview))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn approve_with(
+        &self,
+        key: &str,
+        expected_revision: u64,
+        confirmed: bool,
+        accept_questions: bool,
+        reason: &str,
+        provider: Option<CliProvider>,
+        mode: Option<DevelopmentMode>,
+        proof: Proof<'_>,
     ) -> Result<(Work, String)> {
         if !confirmed {
             bail!("Development'a geçmek için açık kullanıcı onayı gerekli");
@@ -434,11 +839,31 @@ impl Store {
         let source_id = source.id.clone();
         let source_provider = crate::workspace::CliProvider::for_session(source)
             .context("Analiz sağlayıcısı bilinmiyor")?;
-        if let Some(existing) = session_for(&w, AnalysisStage::Development) {
-            if provider
-                .is_some_and(|p| crate::workspace::CliProvider::for_session(existing) != Some(p))
+        let existing_same = state
+            .approval
+            .as_ref()
+            .and_then(|a| a.same_session.as_ref());
+        let existing_new = session_for(&w, AnalysisStage::Development);
+        if existing_same.is_some() && existing_new.is_some() {
+            bail!("Çelişkili development kayıtları; işlem yapılmadı");
+        }
+        let selected_mode = if let Some(binding) = existing_same {
+            if mode.is_some_and(|m| m != DevelopmentMode::SameSession)
+                || provider.is_some_and(|p| p != binding.provider)
             {
-                bail!("Mevcut development sağlayıcısı değiştirilemez; eski kayıt korunuyor");
+                bail!(
+                    "Mevcut aynı oturum seçimi/sağlayıcısı değiştirilemez; özgün kayıt korunuyor"
+                );
+            }
+            binding.verify(&w)?;
+            DevelopmentMode::SameSession
+        } else if let Some(existing) = existing_new {
+            if mode.is_some_and(|m| m != DevelopmentMode::NewSession)
+                || provider.is_some_and(|p| CliProvider::for_session(existing) != Some(p))
+            {
+                bail!(
+                    "Mevcut ayrı development oturumu/sağlayıcısı değiştirilemez; eski kayıt korunuyor"
+                );
             }
             if existing.cwd.as_deref() != Some(&cwd)
                 || existing
@@ -449,16 +874,63 @@ impl Store {
             {
                 bail!("Development kaydı özgün analiz diziniyle uyuşmuyor");
             }
-            if state.ready() {
-                if has_questions
-                    && state
-                        .approval
-                        .as_ref()
-                        .is_some_and(|a| a.question_reason != reason.trim())
-                {
-                    bail!("Bu revizyon zaten onaylandı; yeni gerekçe için analizi güncelleyin");
+            DevelopmentMode::NewSession
+        } else {
+            mode.unwrap_or(if provider.unwrap_or(source_provider) == source_provider {
+                DevelopmentMode::SameSession
+            } else {
+                DevelopmentMode::NewSession
+            })
+        };
+
+        let binding = match selected_mode {
+            DevelopmentMode::SameSession => {
+                if provider.unwrap_or(source_provider) != source_provider {
+                    bail!("Farklı sağlayıcı için yeni development oturumu gerekli");
                 }
-                return Ok((w.clone(), existing.id.clone()));
+                Some(match existing_same {
+                    Some(binding) => binding.clone(),
+                    None => SameSessionBinding::capture(&w, source, source_provider)?,
+                })
+            }
+            DevelopmentMode::NewSession => None,
+        };
+        if state.ready() && (existing_new.is_some() || existing_same.is_some()) {
+            if has_questions
+                && state
+                    .approval
+                    .as_ref()
+                    .is_some_and(|a| a.question_reason != reason.trim())
+            {
+                bail!("Bu revizyon zaten onaylandı; yeni gerekçe için analizi güncelleyin");
+            }
+            let id = binding
+                .as_ref()
+                .map(|b| b.record_id.clone())
+                .or_else(|| existing_new.map(|s| s.id.clone()))
+                .context("Development kaydı yok")?;
+            return Ok((w, id));
+        }
+        let effective_provider = binding
+            .as_ref()
+            .map(|b| b.provider)
+            .unwrap_or_else(|| provider.unwrap_or(source_provider));
+        let digest = approval_binding(
+            key,
+            state,
+            effective_provider,
+            selected_mode,
+            source,
+            existing_new,
+            accept_questions,
+            reason,
+        );
+        match proof {
+            Proof::Given(p) => crate::approval_proof::redeem(p, digest)?,
+            #[cfg(test)]
+            Proof::AutoMint => {
+                let p = crate::approval_proof::mint(digest)?;
+                crate::approval_proof::redeem(Some(&p), digest)?
             }
         }
         let approval = AnalysisApproval {
@@ -471,9 +943,12 @@ impl Store {
             } else {
                 String::new()
             },
+            same_session: binding,
         };
         let revision = approval.revision;
-        let id = if let Some(existing) = session_for(&w, AnalysisStage::Development) {
+        let id = if let Some(binding) = &approval.same_session {
+            binding.record_id.clone()
+        } else if let Some(existing) = existing_new {
             existing.id.clone()
         } else {
             new_session(
@@ -486,7 +961,12 @@ impl Store {
         };
         w.analysis.as_mut().unwrap().approval = Some(approval);
         self.save(&w)?;
-        self.log(key,"analysis",&format!("Analiz r{revision} kullanıcı tarafından onaylandı; development oturumu {id} hazır{}",if has_questions{" (açık sorular gerekçeli kabul edildi)"}else{""}));
+        let mode_label = if selected_mode == DevelopmentMode::SameSession {
+            "aynı analiz oturumu"
+        } else {
+            "ayrı development oturumu"
+        };
+        self.log(key,"analysis",&format!("Analiz r{revision} kullanıcı tarafından onaylandı; {mode_label} {id} için development yönergesi hazır{}",if has_questions{" (açık sorular gerekçeli kabul edildi)"}else{""}));
         Ok((w, id))
     }
 
@@ -608,6 +1088,412 @@ mod tests {
             .analysis_approve(key, 1, true, true, "Reviewed")
             .unwrap();
         assert_eq!(again, dev);
+    }
+
+    #[test]
+    fn approval_dialog_text_shows_everything_or_fails_closed() {
+        let t = tempfile::tempdir().unwrap();
+        let key = "DEMO-53";
+        let store = Store::new(t.path());
+        store
+            .analysis_start_provider(key, None, Some(CliProvider::Claude))
+            .unwrap();
+        store.analysis_save(key, 0, draft()).unwrap();
+        let same = DevelopmentMode::SameSession;
+        let (_, preview) = store
+            .analysis_approval_prepare(key, 1, CliProvider::Claude, same, false, "", None)
+            .unwrap();
+        assert!(preview.contains(draft().requirements.trim()) && preview.contains("UUID"));
+        assert!(
+            store
+                .analysis_approval_prepare(
+                    key,
+                    1,
+                    CliProvider::Claude,
+                    same,
+                    false,
+                    "",
+                    Some("000000000000")
+                )
+                .is_err(),
+            "digest of a different draft"
+        );
+        let digest = store.analysis_get(key).unwrap()["draft_digest"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            store
+                .analysis_approval_prepare(
+                    key,
+                    1,
+                    CliProvider::Claude,
+                    same,
+                    false,
+                    "",
+                    Some(&digest)
+                )
+                .is_ok()
+        );
+        assert!(
+            store
+                .analysis_approval_prepare(
+                    key,
+                    1,
+                    CliProvider::Claude,
+                    same,
+                    true,
+                    "bad\u{7}reason",
+                    None
+                )
+                .is_err()
+        );
+        // A realistic long draft is still approvable: shortened fields are marked.
+        store
+            .analysis_save(
+                key,
+                1,
+                AnalysisDraft {
+                    requirements: "kural ".repeat(2000),
+                    ..draft()
+                },
+            )
+            .unwrap();
+        let (_, long) = store
+            .analysis_approval_prepare(key, 2, CliProvider::Claude, same, false, "", None)
+            .unwrap();
+        assert!(
+            long.contains("KISALTILDI") && long.contains("toplam 11999") && long.contains("UUID")
+        );
+        assert!(long.chars().count() < 4500);
+        let info = store.analysis_get(key).unwrap();
+        assert!(long.contains(info["draft_digest"].as_str().unwrap()));
+    }
+
+    #[test]
+    fn approval_needs_a_matching_one_time_proof_and_writes_nothing_otherwise() {
+        use crate::approval_proof::mint;
+        let t = tempfile::tempdir().unwrap();
+        let key = "DEMO-52";
+        let store = Store::new(t.path());
+        store
+            .analysis_start_provider(key, None, Some(CliProvider::Claude))
+            .unwrap();
+        store.analysis_save(key, 0, draft()).unwrap();
+        let same = DevelopmentMode::SameSession;
+        let approve = |proof: Option<&str>, provider, mode| {
+            store.analysis_approve_mode(key, 1, true, true, "r", Some(provider), Some(mode), proof)
+        };
+        let bind = |rev, provider, mode| {
+            store
+                .analysis_approval_binding(key, rev, provider, mode, true, "r")
+                .unwrap()
+        };
+        // No proof, forged proof.
+        assert!(approve(None, CliProvider::Claude, same).is_err());
+        assert!(
+            approve(
+                Some("00000000000000000000000000000000"),
+                CliProvider::Claude,
+                same
+            )
+            .is_err()
+        );
+        // Proof for another provider / mode / revision.
+        let p = mint(bind(1, CliProvider::Copilot, same)).unwrap();
+        assert!(approve(Some(&p), CliProvider::Claude, same).is_err());
+        let p = mint(bind(1, CliProvider::Claude, DevelopmentMode::NewSession)).unwrap();
+        assert!(approve(Some(&p), CliProvider::Claude, same).is_err());
+        // Proof minted for one accepted-question reason does not cover another, or none.
+        let p = mint(bind(1, CliProvider::Claude, same)).unwrap();
+        assert!(
+            store
+                .analysis_approve_mode(
+                    key,
+                    1,
+                    true,
+                    true,
+                    "other reason",
+                    Some(CliProvider::Claude),
+                    Some(same),
+                    Some(&p)
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .analysis_approve_mode(
+                    key,
+                    1,
+                    true,
+                    false,
+                    "",
+                    Some(CliProvider::Claude),
+                    Some(same),
+                    Some(&mint(bind(1, CliProvider::Claude, same)).unwrap())
+                )
+                .is_err()
+        );
+        let p = mint(bind(1, CliProvider::Claude, same)).unwrap();
+        // The draft changes after the person approved: revision and hash differ.
+        store
+            .analysis_save(
+                key,
+                1,
+                AnalysisDraft {
+                    requirements: "changed".into(),
+                    ..draft()
+                },
+            )
+            .unwrap();
+        assert!(approve(Some(&p), CliProvider::Claude, same).is_err());
+        // Exact proof works once; the approval it made is then immutable and a replay fails.
+        let p = mint(bind(2, CliProvider::Claude, same)).unwrap();
+        let ok = store.analysis_approve_mode(
+            key,
+            2,
+            true,
+            true,
+            "r",
+            Some(CliProvider::Claude),
+            Some(same),
+            Some(&p),
+        );
+        assert!(ok.is_ok());
+        store
+            .analysis_save(
+                key,
+                2,
+                AnalysisDraft {
+                    requirements: "again".into(),
+                    ..draft()
+                },
+            )
+            .unwrap();
+        assert!(
+            store
+                .analysis_approve_mode(
+                    key,
+                    3,
+                    true,
+                    true,
+                    "r",
+                    Some(CliProvider::Claude),
+                    Some(same),
+                    Some(&p)
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .load(key)
+                .unwrap()
+                .analysis
+                .unwrap()
+                .approval
+                .is_some_and(|a| a.revision == 2)
+        );
+    }
+
+    #[test]
+    fn same_provider_default_reuses_exact_analysis_record_and_stale_draft_only_blocks_development()
+    {
+        for provider in [CliProvider::Claude, CliProvider::Copilot] {
+            let t = tempfile::tempdir().unwrap();
+            let key = "DEMO-51";
+            let store = Store::new(t.path());
+            let (w, id) = store
+                .analysis_start_provider(key, None, Some(provider))
+                .unwrap();
+            let uuid = w.sessions[0].external_id.clone();
+            let original = w.sessions[0].clone();
+            store.analysis_save(key, 0, draft()).unwrap();
+            // Explicit cross-provider same mode and stale approval are denied before writes.
+            let other = if provider == CliProvider::Claude {
+                CliProvider::Copilot
+            } else {
+                CliProvider::Claude
+            };
+            let before = store.load(key).unwrap();
+            assert!(
+                store
+                    .analysis_approve_mode_auto(
+                        key,
+                        1,
+                        true,
+                        true,
+                        "reviewed",
+                        Some(other),
+                        Some(DevelopmentMode::SameSession)
+                    )
+                    .is_err()
+            );
+            assert!(
+                store
+                    .analysis_approve_mode_auto(
+                        key,
+                        0,
+                        true,
+                        true,
+                        "reviewed",
+                        Some(provider),
+                        None
+                    )
+                    .is_err()
+            );
+            assert!(
+                store
+                    .analysis_approve_mode_auto(
+                        key,
+                        1,
+                        false,
+                        true,
+                        "reviewed",
+                        Some(provider),
+                        None
+                    )
+                    .is_err()
+            );
+            assert_eq!(store.load(key).unwrap().sessions, before.sessions);
+            let (approved, target) = store
+                .analysis_approve_provider(key, 1, true, true, "reviewed", Some(provider))
+                .unwrap();
+            assert_eq!(target, id);
+            assert_eq!(approved.sessions, vec![original]);
+            let info = store.analysis_get(key).unwrap();
+            assert_eq!(info["development_mode"], "same_session");
+            assert_eq!(info["development_session"]["external_id"], uuid);
+            assert_eq!(info["ready"], true);
+            assert!(info["development_prompt"].as_str().unwrap().contains(&uuid));
+            assert!(store.context(key).unwrap()["development_ready"] == true);
+            // Approval never launches or changes the ordinary analysis launch spec.
+            assert_eq!(
+                resume_spec(t.path(), key, &id).unwrap().args,
+                vec!["--session-id", &uuid]
+            );
+            assert!(
+                resume_spec(t.path(), key, &id)
+                    .unwrap()
+                    .initial_prompt
+                    .unwrap()
+                    .contains("Analiz aşamasında kod değişikliği")
+            );
+            mark_handoff_launched(t.path(), key, &id, &uuid).unwrap();
+            let spec = resume_spec(t.path(), key, &id).unwrap();
+            assert!(!spec.new_session);
+            assert!(spec.initial_prompt.is_none());
+            let old = store
+                .analysis_approve(key, 1, true, true, "reviewed")
+                .unwrap();
+            assert_eq!(old.1, id);
+            assert_eq!(old.0.sessions.len(), 1);
+            assert!(
+                store
+                    .analysis_approve_mode_auto(
+                        key,
+                        1,
+                        true,
+                        true,
+                        "reviewed",
+                        Some(provider),
+                        Some(DevelopmentMode::NewSession)
+                    )
+                    .is_err()
+            );
+            let mut revised = draft();
+            revised.requirements.push_str("; changed");
+            store.analysis_save(key, 1, revised).unwrap();
+            let info = store.analysis_get(key).unwrap();
+            assert_eq!(info["ready"], false);
+            assert_eq!(info["development_prompt"], Value::Null);
+            assert_eq!(info["development_session"], Value::Null);
+            assert_eq!(info["analysis_session"]["external_id"], uuid);
+            assert!(
+                resume_spec(t.path(), key, &id).is_ok(),
+                "analysis remains available with stale dev approval"
+            );
+            let (again, target) = store
+                .analysis_approve(key, 2, true, true, "new reason")
+                .unwrap();
+            assert_eq!(target, id);
+            assert_eq!(again.sessions.len(), 1);
+            assert_eq!(store.analysis_get(key).unwrap()["ready"], true);
+            // Stale local metadata must not produce an actionable development prompt.
+            let mut tampered = store.load(key).unwrap();
+            tampered.sessions[0].external_id = crate::agent_run::new_uuid();
+            store.save(&tampered).unwrap();
+            let info = store.analysis_get(key).unwrap();
+            assert_eq!(info["ready"], false);
+            assert!(info["development_error"].is_string());
+            assert_eq!(info["development_prompt"], Value::Null);
+            assert!(
+                store
+                    .analysis_approve(key, 2, true, true, "new reason")
+                    .is_err()
+            );
+            assert_eq!(store.load(key).unwrap().sessions.len(), 1);
+        }
+    }
+
+    #[test]
+    fn same_session_rejects_duplicate_or_invalid_native_identity() {
+        let t = tempfile::tempdir().unwrap();
+        let store = Store::new(t.path());
+        let key = "DEMO-52";
+        store.analysis_start_resolved(key, None).unwrap();
+        store.analysis_save(key, 0, draft()).unwrap();
+        let mut w = store.load(key).unwrap();
+        let original = w.sessions[0].clone();
+        let mut duplicate = original.clone();
+        duplicate.id = "s2".into();
+        duplicate.analysis_session = None;
+        w.sessions.push(duplicate);
+        store.save(&w).unwrap();
+        assert!(
+            store
+                .analysis_approve(key, 1, true, true, "reviewed")
+                .is_err()
+        );
+        w.sessions.pop();
+        w.sessions[0].external_id = "opaque".into();
+        store.save(&w).unwrap();
+        assert!(
+            store
+                .analysis_approve(key, 1, true, true, "reviewed")
+                .is_err()
+        );
+        assert!(
+            store
+                .load(key)
+                .unwrap()
+                .analysis
+                .unwrap()
+                .approval
+                .is_none()
+        );
+        w.sessions[0] = original;
+        store.save(&w).unwrap();
+        let (_, id) = store
+            .analysis_approve(key, 1, true, true, "reviewed")
+            .unwrap();
+        let mut w = store.load(key).unwrap();
+        let redirected = t.path().join("different-root");
+        std::fs::create_dir(&redirected).unwrap();
+        w.sessions[0].cwd = Some(redirected);
+        store.save(&w).unwrap();
+        assert_eq!(
+            store.analysis_get(key).unwrap()["development_prompt"],
+            Value::Null
+        );
+        assert!(
+            store
+                .analysis_approve(key, 1, true, true, "reviewed")
+                .is_err()
+        );
+        assert!(
+            resume_spec(t.path(), key, &id).is_ok(),
+            "read/analysis route remains intact"
+        );
     }
 
     #[test]
@@ -796,7 +1682,15 @@ mod tests {
             Value::Null
         );
         let (w, dev) = store
-            .analysis_approve(key, 1, true, true, "Proceed with agreed default threshold")
+            .analysis_approve_mode_auto(
+                key,
+                1,
+                true,
+                true,
+                "Proceed with agreed default threshold",
+                None,
+                Some(DevelopmentMode::NewSession),
+            )
             .unwrap();
         assert_eq!(w.sessions.len(), 3);
         assert_eq!(

@@ -422,6 +422,8 @@ pub enum Request {
     },
     AnalysisApprove {
         key: String,
+        #[serde(default)]
+        mode: Option<crate::analysis_work::DevelopmentMode>,
         expected_revision: u64,
         confirmed: bool,
         #[serde(default)]
@@ -430,6 +432,9 @@ pub enum Request {
         accept_questions: bool,
         #[serde(default)]
         question_reason: String,
+        /// One-time proof minted by the TED desktop window; never accepted from CLI/MCP.
+        #[serde(default)]
+        proof: Option<String>,
     },
     AnalysisRetry {
         key: String,
@@ -670,14 +675,18 @@ pub async fn execute(
             accept_questions,
             question_reason,
             provider,
+            mode,
+            proof,
         } => {
-            let (work, id) = store.analysis_approve_provider(
+            let (work, id) = store.analysis_approve_mode(
                 &key,
                 expected_revision,
                 confirmed,
                 accept_questions,
                 &question_reason,
                 provider,
+                mode,
+                proof.as_deref(),
             )?;
             Ok(json!({"id":id,"work":work}))
         }
