@@ -1416,6 +1416,19 @@ impl<'a> ServiceTool for JiraClient<'a> {
                 .await
             }
             "jira_create" => {
+                // Internal transport flags must not be interpreted as approval
+                // or silently fall through to an ordinary unguarded create.
+                ensure!(
+                    [
+                        "development_guard",
+                        "development_preview",
+                        "development-guard",
+                        "development-preview"
+                    ]
+                    .iter()
+                    .all(|key| args.get(*key).is_none()),
+                    "Internal development transport is not a public MCP mutation"
+                );
                 let labels = opt_string_array(args, "labels")?;
                 self.create_issue(&CreateIssueRequest {
                     project: req_str(args, "project")?,

@@ -100,6 +100,34 @@ async fn fixture(scenario: &'static str) -> (bool, usize) {
     });
     let result=tokio::time::timeout(Duration::from_secs(20),tokio::task::spawn_blocking(move||{
         let fields=json!({"customfield_1":{"id":"10"},"customfield_2":{"id":"20"}});
+        if scenario=="mcp_internal_guard" {
+            use std::io::Write;
+            let help=Command::new(env!("CARGO_BIN_EXE_radar")).args(["jira","create","--help"]).output().unwrap();
+            assert!(help.status.success());
+            assert!(!String::from_utf8_lossy(&help.stdout).contains("--development-guard"));
+            let mut child=Command::new(env!("CARGO_BIN_EXE_radar"))
+                .current_dir(tmp.path()).env("RADAR_SETTINGS_PATH",&settings).args(["mcp"])
+                .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+            let mut pipe=child.stdin.take().unwrap();
+            writeln!(pipe,"{}",json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).unwrap();
+            for (i,key) in ["development_guard","development_preview","development-guard","development-preview"].iter().enumerate() {
+                let mut arguments=json!({"project":"DEMO","summary":"fixture","issue_type":"Development Task","parent":"DEMO-1","fields":fields});
+                arguments[*key]=json!({});
+                writeln!(pipe,"{}",json!({"jsonrpc":"2.0","id":i+2,"method":"tools/call","params":{"name":"jira_create","arguments":arguments}})).unwrap();
+            }
+            drop(pipe);
+            let out=child.wait_with_output().unwrap();
+            let replies=String::from_utf8(out.stdout).unwrap().lines().map(|s|serde_json::from_str::<Value>(s).unwrap()).collect::<Vec<_>>();
+            let tools=replies[0]["result"]["tools"].as_array().unwrap();
+            let create=tools.iter().find(|t|t["name"]=="jira_create").unwrap();
+            assert!(create["inputSchema"]["properties"].get("development_guard").is_none());
+            for r in &replies[1..] {
+                assert!(r["result"]["isError"]==true || r.get("error").is_some(),"{r}");
+            }
+            assert_eq!(replies.len(),5);
+            return false;
+        }
+
         let cmd=|| {let mut c=Command::new(env!("CARGO_BIN_EXE_radar"));c.current_dir(tmp.path()).env("RADAR_SETTINGS_PATH",&settings).args(["--json","--fresh","--no-daemon","jira","create","--project","DEMO","--summary","Development Task: alpha","--description","fixture","--issue-type","Development Task","--parent","DEMO-1","--fields",&fields.to_string()]);c};
         let preview=cmd().args(["--development-preview","--dry-run"]).output().unwrap();
         assert!(preview.status.success(),"{}",String::from_utf8_lossy(&preview.stderr));
@@ -128,6 +156,7 @@ async fn exact_development_guard_mutates_once_and_rejects_drift() {
         "lost",
         "retry",
         "redirect",
+        "mcp_internal_guard",
     ] {
         let (ok, n) = fixture(s).await;
         assert_eq!(ok, s == "success", "{s}");

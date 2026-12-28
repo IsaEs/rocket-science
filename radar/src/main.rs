@@ -469,8 +469,8 @@ enum JiraAction {
         /// Ek Jira alanlarını içeren JSON dosyası
         #[arg(long)]
         fields_file: Option<PathBuf>,
-        /// TED exact development create guard (reviewed body, context, metadata and child inventory).
-        #[arg(long, conflicts_with = "dry_run")]
+        /// Internal TED transport contract; not independent human approval.
+        #[arg(long, hide = true, conflicts_with = "dry_run")]
         development_guard: Option<String>,
         /// Exact TED development metadata preflight; requires --dry-run.
         #[arg(long, requires = "dry_run", conflicts_with = "development_guard")]

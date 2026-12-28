@@ -541,7 +541,11 @@ identities, multiple separately enrolled devices, manual Jira operations, unrela
 clients, or loss of the local state cannot be protected by this local guard. Multi-device
 creation is unsupported: no global uniqueness, distributed lock, or Jira-side atomic
 compare-and-create guarantee is claimed. Only the operator can preserve the
-single-writer invariant; this guard is not a security boundary against a local admin.
+single-writer invariant; this guard is not a security boundary against a local admin. The
+lower-level Radar CLI transport is internal (not offered in public MCP or ordinary CLI
+help), and cannot certify human approval. Existing ordinary Radar/Jira clients and
+direct OS-access credentials remain outside the TED approval boundary; do not use
+them to bypass it.
 
 Scope/approval changes or unavailable upstream evidence block the operation. An external
 actor racing the remote read and write cannot be atomically prevented by these Jira APIs;
