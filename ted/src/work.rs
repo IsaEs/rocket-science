@@ -23,6 +23,40 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 
 pub const RESULT_VERSION: u32 = 1;
+/// A plain Git branch name that is safe as a command argument (no leading `-`, `..`, spaces).
+pub fn valid_branch(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 200
+        && !value.starts_with(['-', '/', '.'])
+        && !value.ends_with(['/', '.'])
+        && !value.ends_with(".lock")
+        && !value.contains("..")
+        && !value.contains("//")
+        && value
+            .chars()
+            .all(|c| c.is_alphanumeric() || "-_./".contains(c))
+}
+
+/// Local naming policy only: the recorded child key must occur as a complete
+/// ASCII-alphanumeric token in the branch. This is not a live Jira/Git proof.
+pub fn branch_matches_child(branch: &str, child: &str) -> bool {
+    if !valid_branch(branch) || !valid_issue_key(child) {
+        return false;
+    }
+    let branch = branch.to_ascii_uppercase();
+    branch.match_indices(child).any(|(start, value)| {
+        let end = start + value.len();
+        branch[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric())
+            && branch[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_alphanumeric())
+    })
+}
+
 pub const STATUSES: [&str; 4] = ["todo", "doing", "done", "blocked"];
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -41,6 +75,21 @@ pub struct Package {
     /// Jira sub-task created for this package (empty until approved and created).
     #[serde(default)]
     pub subtask: String,
+}
+
+impl Package {
+    /// Deliberate non-development plan item: all three execution identity fields
+    /// are exactly empty. Mixed/incomplete identity is never planning-only.
+    pub fn is_planning_only(&self) -> bool {
+        self.repo.is_empty() && self.branch.is_empty() && self.subtask.is_empty()
+    }
+
+    fn concrete_complete(&self, story: &str) -> bool {
+        !self.id.trim().is_empty()
+            && !self.repo.trim().is_empty()
+            && self.subtask != story
+            && branch_matches_child(&self.branch, &self.subtask)
+    }
 }
 
 /// Local, explicitly reviewed bridge between two provider-specific conversations.
@@ -126,6 +175,131 @@ pub struct Work {
     pub sessions: Vec<AgentSession>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analysis: Option<crate::analysis_work::AnalysisState>,
+    #[serde(default)]
+    pub package_binding_revision: u64,
+    #[serde(default)]
+    pub package_binding_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_reviewed_identity: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct BindingConsent<'a> {
+    pub expected_binding: Option<&'a str>,
+    pub expected_subtask: Option<&'a str>,
+    pub expected_repo: Option<&'a str>,
+    pub confirm_binding: bool,
+}
+
+impl Work {
+    fn identity_digest(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let rows: Vec<_> = self
+            .packages
+            .iter()
+            .map(|p| (&p.id, &p.repo, &p.subtask, &p.branch))
+            .collect();
+        format!(
+            "{:x}",
+            Sha256::digest(
+                serde_json::to_vec(&(
+                    "ted-package-identity-v1",
+                    &self.key,
+                    self.package_binding_revision,
+                    rows
+                ))
+                .expect("serializable identity")
+            )
+        )
+    }
+
+    /// An optimistic binding token, not a user authorization proof.
+    pub fn package_binding_digest(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let analysis = self.analysis.as_ref().map(|a| {
+            (
+                a.revision,
+                a.approval.as_ref().map(|v| (v.revision, &v.reviewed_at)),
+            )
+        });
+        format!(
+            "{:x}",
+            Sha256::digest(
+                serde_json::to_vec(&("ted-package-binding-v1", self.identity_digest(), analysis))
+                    .expect("serializable identity")
+            )
+        )
+    }
+
+    fn ambiguous_package_identity(&self) -> bool {
+        let mut ids = std::collections::BTreeSet::new();
+        let mut services = std::collections::BTreeSet::new();
+        let mut children = std::collections::BTreeSet::new();
+        self.packages.iter().any(|p| {
+            !ids.insert(p.id.as_str())
+                || (!p.repo.is_empty() && !services.insert(p.repo.trim().to_ascii_lowercase()))
+                || (!p.subtask.is_empty() && !children.insert(p.subtask.to_ascii_uppercase()))
+        })
+    }
+
+    /// The caller holds the story lock. All material identity changes, even
+    /// preapproval planning, advance the same monotonic generation. Status,
+    /// note and PR link are deliberately outside identity.
+    fn record_identity_transition(&mut self, before: &str, explicit_binding: bool) -> Result<()> {
+        if self.identity_digest() == before {
+            return Ok(());
+        }
+        self.package_binding_revision = self
+            .package_binding_revision
+            .checked_add(1)
+            .context("Paket bağ revizyonu sınırı")?;
+        if explicit_binding
+            || self.package_reviewed_identity.is_some()
+            || self.analysis.as_ref().is_some_and(|a| a.approval.is_some())
+        {
+            self.package_binding_pending = true;
+        }
+        Ok(())
+    }
+
+    fn complete_package_identities(&self) -> bool {
+        !self.ambiguous_package_identity()
+            && self.packages.iter().all(|p| {
+                !p.id.trim().is_empty() && (p.is_planning_only() || p.concrete_complete(&self.key))
+            })
+    }
+
+    pub fn planning_only_package_ids(&self) -> Vec<&str> {
+        self.packages
+            .iter()
+            .filter(|p| p.is_planning_only())
+            .map(|p| p.id.as_str())
+            .collect()
+    }
+
+    pub fn package_target_ready(&self, id: &str) -> bool {
+        !self.package_bindings_need_review()
+            && self
+                .packages
+                .iter()
+                .any(|p| p.id == id && p.concrete_complete(&self.key))
+    }
+
+    pub fn package_bindings_need_review(&self) -> bool {
+        !self.complete_package_identities()
+            || self.package_binding_pending
+            || self
+                .package_reviewed_identity
+                .as_ref()
+                .is_some_and(|expected| expected != &self.identity_digest())
+    }
+
+    pub fn development_ready(&self) -> bool {
+        self.analysis
+            .as_ref()
+            .is_some_and(crate::analysis_work::AnalysisState::ready)
+            && !self.package_bindings_need_review()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -167,6 +341,9 @@ pub fn check_result(key: &str, result: &PlanResult) -> Vec<String> {
             problems.push(format!("packages[{i}]: title is empty"));
         } else if !seen.insert(p.title.trim().to_lowercase()) {
             problems.push(format!("packages[{i}]: title {:?} is repeated", p.title));
+        }
+        if !p.branch.is_empty() && !valid_branch(&p.branch) {
+            problems.push(format!("packages[{i}]: invalid branch"));
         }
     }
     problems
@@ -435,6 +612,7 @@ impl Store {
         }
         let _lock = self.lock(key)?;
         let mut work = self.load(key)?;
+        let before = work.identity_digest();
         for p in result.packages {
             let title = p.title.trim().to_string();
             if work
@@ -456,6 +634,7 @@ impl Store {
                 subtask: String::new(),
             });
         }
+        work.record_identity_transition(&before, false)?;
         write_atomic(
             &self.dir(key)?.join("plan.md"),
             result.plan_md.trim().as_bytes(),
@@ -474,14 +653,25 @@ impl Store {
     pub fn subtask_proposal(&self, key: &str, only: &[String]) -> Result<Vec<Package>> {
         let work = self.load(key)?;
         for id in only {
-            if !work.packages.iter().any(|p| &p.id == id) {
-                bail!("No package {id} on {key}");
+            let p = work
+                .packages
+                .iter()
+                .find(|p| &p.id == id)
+                .with_context(|| format!("No package {id} on {key}"))?;
+            if p.repo.trim().is_empty() {
+                bail!(
+                    "Paket {id} yalnız planlama veya servis eşlemesi eksik; Jira alt görevi oluşturulmaz"
+                );
             }
         }
         Ok(work
             .packages
             .into_iter()
-            .filter(|p| p.subtask.is_empty() && (only.is_empty() || only.contains(&p.id)))
+            .filter(|p| {
+                !p.repo.trim().is_empty()
+                    && p.subtask.is_empty()
+                    && (only.is_empty() || only.contains(&p.id))
+            })
             .collect())
     }
 
@@ -497,6 +687,12 @@ impl Store {
         let project = key.split_once('-').map_or("", |(p, _)| p);
         let mut created = Vec::new();
         for pkg in proposal {
+            if pkg.repo.trim().is_empty() || !pkg.subtask.is_empty() {
+                bail!(
+                    "Paket {} için servis eksik veya alt görev zaten var; oluşturma yok",
+                    pkg.id
+                );
+            }
             let description = format!(
                 "Work package {} of {key}.{}{}",
                 pkg.id,
@@ -526,28 +722,60 @@ impl Store {
                 .context("radar did not return the new issue key")?
                 .to_string();
             // Save after every sub-task so a later failure never loses a created key.
-            let _lock = self.lock(key)?;
-            let mut work = self.load(key)?;
-            if let Some(p) = work.packages.iter_mut().find(|p| p.id == pkg.id) {
-                p.subtask = sub.clone();
-            }
-            self.save(&work)?;
-            self.log(
-                key,
-                "package",
-                &format!("Created sub-task {sub}: {}", pkg.title),
-            );
+            self.record_created_subtask(key, &pkg.id, &sub)?;
             created.push((pkg.id.clone(), sub));
         }
         Ok(created)
+    }
+
+    /// Records the exact receipt from the existing Jira create-subtask path;
+    /// never overwrites a conflicting recorded child.
+    fn record_created_subtask(&self, key: &str, id: &str, sub: &str) -> Result<()> {
+        let _lock = self.lock(key)?;
+        let mut work = self.load(key)?;
+        let before = work.identity_digest();
+        if !valid_issue_key(sub) || sub == key {
+            bail!("Invalid child receipt {sub} for {key}");
+        }
+        let Some(p) = work.packages.iter_mut().find(|p| p.id == id) else {
+            self.log(key, "package", &format!("Created child receipt {sub}, package {id} unavailable; reconcile, do not recreate"));
+            bail!("Child {sub} was created; package {id} missing, reconcile without retry");
+        };
+        if p.repo.trim().is_empty() {
+            self.log(key, "package", &format!("Created child receipt {sub} but package {id} has no service; reconcile, do not recreate"));
+            bail!("Child {sub} was created but service is missing; reconcile without retry");
+        }
+        if !p.subtask.is_empty() && p.subtask != sub {
+            self.log(key, "package", &format!("Created child receipt {sub} conflicts with recorded child {}; reconcile, do not recreate",p.subtask));
+            bail!("Child {sub} was created, but recorded child differs; reconcile without retry");
+        }
+        if p.subtask == sub {
+            return Ok(());
+        }
+        p.subtask = sub.into();
+        if let Err(e) = work
+            .record_identity_transition(&before, false)
+            .and_then(|_| self.save(&work))
+        {
+            self.log(key, "package", &format!("Created child receipt {sub}; local recording failed for {id}, reconcile without retry"));
+            bail!(
+                "Child {sub} was created but could not be recorded; reconcile without retry: {e}"
+            );
+        }
+        self.log(key, "package", &format!("Created sub-task {sub}: {id}"));
+        Ok(())
     }
 
     pub fn add_package(&self, key: &str, title: &str, repo: &str, branch: &str) -> Result<Work> {
         if title.trim().is_empty() {
             bail!("Package title is empty");
         }
+        if !branch.is_empty() && !valid_branch(branch) {
+            bail!("Geçersiz branch adı");
+        }
         let _lock = self.lock(key)?;
         let mut work = self.load(key)?;
+        let before = work.identity_digest();
         let id = next_id("p", work.packages.iter().map(|x| x.id.clone()));
         work.packages.push(Package {
             id,
@@ -559,6 +787,7 @@ impl Store {
             note: String::new(),
             subtask: String::new(),
         });
+        work.record_identity_transition(&before, false)?;
         self.save(&work)?;
         self.log(key, "package", &format!("Added package: {title}"));
         Ok(work)
@@ -571,7 +800,35 @@ impl Store {
         status: Option<&str>,
         pr_url: Option<&str>,
         note: Option<&str>,
+        branch: Option<&str>,
     ) -> Result<Work> {
+        self.set_package_guarded(
+            key,
+            id,
+            status,
+            pr_url,
+            note,
+            branch,
+            BindingConsent::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_package_guarded(
+        &self,
+        key: &str,
+        id: &str,
+        status: Option<&str>,
+        pr_url: Option<&str>,
+        note: Option<&str>,
+        branch: Option<&str>,
+        consent: BindingConsent<'_>,
+    ) -> Result<Work> {
+        if let Some(b) = branch
+            && !valid_branch(b)
+        {
+            bail!("Geçersiz branch adı: {b}");
+        }
         if let Some(s) = status
             && !STATUSES.contains(&s)
         {
@@ -580,11 +837,69 @@ impl Store {
         check_url(pr_url.unwrap_or_default())?;
         let _lock = self.lock(key)?;
         let mut work = self.load(key)?;
+        let current = work
+            .packages
+            .iter()
+            .find(|p| p.id == id)
+            .with_context(|| format!("No package {id} on {key}"))?;
+        let material = branch.is_some_and(|b| b != current.branch);
+        if let Some(requested_branch) = branch {
+            if status.is_some() || pr_url.is_some() || note.is_some() {
+                bail!("Branch bağını durum/not/PR değişikliklerinden ayrı onaylayın");
+            }
+            if !consent.confirm_binding
+                || consent.expected_binding != Some(work.package_binding_digest().as_str())
+            {
+                bail!(
+                    "Paket bağı değişti veya açık onay eksik; güncel paket listesini yeniden okuyup onaylayın"
+                );
+            }
+            if current.repo.trim().is_empty()
+                || !valid_issue_key(&current.subtask)
+                || current.subtask == key
+                || consent.expected_subtask != Some(current.subtask.as_str())
+                || consent.expected_repo != Some(current.repo.as_str())
+            {
+                bail!("Paketin kayıtlı alt görevi ve servisi birebir doğrulanmalı");
+            }
+            if !branch_matches_child(requested_branch, &current.subtask) {
+                bail!("Branch kayıtlı alt görev anahtarını tam bir token olarak içermeli");
+            }
+            if work.ambiguous_package_identity()
+                || work.packages.iter().filter(|p| p.id == id).count() != 1
+                || work
+                    .packages
+                    .iter()
+                    .filter(|p| p.repo.eq_ignore_ascii_case(&current.repo))
+                    .count()
+                    != 1
+                || work
+                    .packages
+                    .iter()
+                    .filter(|p| p.subtask.eq_ignore_ascii_case(&current.subtask))
+                    .count()
+                    != 1
+            {
+                bail!(
+                    "Aynı servis veya alt görev için birden fazla paket var; otomatik bağlama yok"
+                );
+            }
+        } else if consent.confirm_binding
+            || consent.expected_binding.is_some()
+            || consent.expected_repo.is_some()
+            || consent.expected_subtask.is_some()
+        {
+            bail!("Bağ onayı yalnız branch değişikliği için kullanılır");
+        }
+        if branch.is_some() && !material {
+            return Ok(work);
+        }
+        let before = work.identity_digest();
         let p = work
             .packages
             .iter_mut()
             .find(|p| p.id == id)
-            .with_context(|| format!("No package {id} on {key}"))?;
+            .expect("checked package");
         if let Some(s) = status {
             p.status = s.into();
         }
@@ -594,9 +909,58 @@ impl Store {
         if let Some(n) = note {
             p.note = n.into();
         }
-        let line = format!("{} {} → {}", p.id, p.title, p.status);
+        if let Some(b) = branch {
+            p.branch = b.into();
+        }
+        let line = if material {
+            format!(
+                "{}: branch bağı kullanıcı onayıyla değişti; development için paket bağı yeniden incelenmeli",
+                p.id
+            )
+        } else {
+            format!("{} {} → {}", p.id, p.title, p.status)
+        };
+        work.record_identity_transition(&before, material)?;
         self.save(&work)?;
         self.log(key, "package", &line);
+        Ok(work)
+    }
+
+    /// Review exact current package binding independently of the immutable analysis approval.
+    pub fn review_package_bindings(
+        &self,
+        key: &str,
+        expected: &str,
+        confirmed: bool,
+    ) -> Result<Work> {
+        let _lock = self.lock(key)?;
+        let mut work = self.load(key)?;
+        if !confirmed || expected != work.package_binding_digest() {
+            bail!("Güncel paket bağını açıkça inceleyip onaylayın");
+        }
+        if !work
+            .analysis
+            .as_ref()
+            .is_some_and(crate::analysis_work::AnalysisState::ready)
+        {
+            bail!("Önce güncel analiz revizyonunu onaylayın");
+        }
+        if !work.complete_package_identities() {
+            bail!(
+                "Paket listesi belirsiz veya eksik: development paketi için benzersiz servis, kayıtlı alt görev ve alt görev anahtarını tam token olarak içeren branch gerekir; üç alanı boş olan planlama paketi çalıştırılmaz"
+            );
+        }
+        if !work.package_bindings_need_review() {
+            return Ok(work);
+        }
+        work.package_reviewed_identity = Some(work.identity_digest());
+        work.package_binding_pending = false;
+        self.save(&work)?;
+        self.log(
+            key,
+            "package",
+            "Güncel paket bağları kullanıcı tarafından yeniden incelendi; analiz onayı korundu",
+        );
         Ok(work)
     }
 
@@ -630,8 +994,15 @@ impl Store {
         check_url(url)?;
         let _lock = self.lock(key)?;
         let mut work = self.load(key)?;
-        if !package.is_empty() && !work.packages.iter().any(|p| p.id == package) {
-            bail!("No package {package} on {key}");
+        if !package.is_empty() {
+            let target = work
+                .packages
+                .iter()
+                .find(|p| p.id == package)
+                .with_context(|| format!("No package {package} on {key}"))?;
+            if target.is_planning_only() {
+                bail!("Planlama paketine development oturumu bağlanmaz");
+            }
         }
         let id = next_id("s", work.sessions.iter().map(|x| x.id.clone()));
         work.sessions.push(AgentSession {
@@ -755,9 +1126,15 @@ impl Store {
         let mut w = self.load(key)?;
         if let Some(p) = package
             && !p.is_empty()
-            && !w.packages.iter().any(|x| x.id == p)
         {
-            bail!("Bilinmeyen iş paketi");
+            let target = w
+                .packages
+                .iter()
+                .find(|x| x.id == p)
+                .context("Bilinmeyen iş paketi")?;
+            if target.is_planning_only() {
+                bail!("Planlama paketine development oturumu bağlanmaz");
+            }
         }
         let id;
         if let Some(s) = w.sessions.iter_mut().find(|s| s.external_id == external_id) {
@@ -1185,7 +1562,10 @@ impl Store {
     }
 
     pub fn context(&self, key: &str) -> Result<serde_json::Value> {
-        Ok(json!({"work": self.load(key)?, "plan":self.plan(key)?, "events":self.timeline(key)?}))
+        let work = self.load(key)?;
+        Ok(
+            json!({"package_binding_digest": work.package_binding_digest(), "package_bindings_need_review":work.package_bindings_need_review(),"planning_only_packages":work.planning_only_package_ids(),"work": work, "plan":self.plan(key)?, "events":self.timeline(key)?}),
+        )
     }
 
     pub fn end_session(&self, key: &str, id: &str, note: Option<&str>) -> Result<Work> {
@@ -1220,6 +1600,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn branch_token_and_preapproval_identity_transition() {
+        for valid in [
+            "DEMO-11",
+            "feature/demo-11",
+            "feature/DEMO-11_fix",
+            "feature/DEMO-11-fix",
+        ] {
+            assert!(branch_matches_child(valid, "DEMO-11"), "{valid}");
+        }
+        for invalid in [
+            "feature/DEMO-112",
+            "feature/xDEMO-11",
+            "feature/DEMO-11x",
+            "feature/öDEMO-11",
+            "feature/unrelated",
+            "-DEMO-11",
+        ] {
+            assert!(!branch_matches_child(invalid, "DEMO-11"), "{invalid}");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(tmp.path());
+        assert!(store.add_package("DEMO-1", "Bad", "svc", "-bad").is_err());
+        let before = store
+            .add_package("DEMO-1", "Planned", "svc", "feature/DEMO-11")
+            .unwrap();
+        assert_eq!(before.package_binding_revision, 1);
+        assert!(!before.package_binding_pending);
+        store
+            .record_created_subtask("DEMO-1", "p1", "DEMO-11")
+            .unwrap();
+        let child = store.load("DEMO-1").unwrap();
+        assert_eq!(child.package_binding_revision, 2);
+        assert!(!child.package_binding_pending);
+        assert!(!child.package_bindings_need_review());
+        store
+            .record_created_subtask("DEMO-1", "p1", "DEMO-11")
+            .unwrap();
+        assert_eq!(
+            store.load("DEMO-1").unwrap().package_binding_digest(),
+            child.package_binding_digest()
+        );
+        assert!(
+            store
+                .record_created_subtask("DEMO-1", "p1", "DEMO-12")
+                .is_err()
+        );
+        let after = store.load("DEMO-1").unwrap();
+        assert_eq!(after.packages[0].subtask, "DEMO-11");
+        assert_eq!(
+            after.package_binding_digest(),
+            child.package_binding_digest()
+        );
+        assert!(
+            store
+                .timeline("DEMO-1")
+                .unwrap()
+                .iter()
+                .any(|e| e.text.contains("DEMO-12") && e.text.contains("reconcile"))
+        );
+    }
+
+    #[test]
     fn packages_sessions_and_submit() {
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::new(tmp.path());
@@ -1227,7 +1669,14 @@ mod tests {
         let w = store.add_package("DEMO-1", "Endpoint", "svc", "").unwrap();
         assert_eq!(w.packages[0].id, "p1");
         let w = store
-            .set_package("DEMO-1", "p1", Some("doing"), Some("https://x/pr/1"), None)
+            .set_package(
+                "DEMO-1",
+                "p1",
+                Some("doing"),
+                Some("https://x/pr/1"),
+                None,
+                None,
+            )
             .unwrap();
         assert_eq!(
             (w.packages[0].status.as_str(), w.packages[0].pr_url.as_str()),
@@ -1235,13 +1684,24 @@ mod tests {
         );
         assert!(
             store
-                .set_package("DEMO-1", "p1", Some("nope"), None, None)
+                .set_package("DEMO-1", "p1", Some("nope"), None, None, None)
                 .is_err()
         );
-        assert!(store.set_package("DEMO-1", "p9", None, None, None).is_err());
         assert!(
             store
-                .set_package("DEMO-1", "p1", None, Some("javascript:alert(1)"), None)
+                .set_package("DEMO-1", "p9", None, None, None, None)
+                .is_err()
+        );
+        assert!(
+            store
+                .set_package(
+                    "DEMO-1",
+                    "p1",
+                    None,
+                    Some("javascript:alert(1)"),
+                    None,
+                    None
+                )
                 .is_err()
         );
         assert!(
@@ -1323,17 +1783,94 @@ mod refine_tests {
     }
 
     #[test]
+    fn package_branch_binds_exactly_and_preserves_other_data() {
+        let dir = std::env::temp_dir().join(format!("ted-pkg-branch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::new(&dir);
+        store.add_package("DEMO-1", "Svc A", "svc-a", "").unwrap();
+        store
+            .set_package("DEMO-1", "p1", Some("doing"), None, Some("note"), None)
+            .unwrap();
+        let mut seed = store.load("DEMO-1").unwrap();
+        seed.packages[0].subtask = "DEMO-11".into();
+        store.save(&seed).unwrap();
+        let digest = seed.package_binding_digest();
+        let consent = || BindingConsent {
+            expected_binding: Some(&digest),
+            expected_subtask: Some("DEMO-11"),
+            expected_repo: Some("svc-a"),
+            confirm_binding: true,
+        };
+        assert!(
+            store
+                .set_package("DEMO-1", "p1", None, None, None, Some("feature/DEMO-11"))
+                .is_err()
+        );
+        let w = store
+            .set_package_guarded(
+                "DEMO-1",
+                "p1",
+                None,
+                None,
+                None,
+                Some("feature/DEMO-11"),
+                consent(),
+            )
+            .unwrap();
+        assert!(w.package_bindings_need_review());
+        assert_ne!(w.package_binding_digest(), digest);
+        assert!(
+            store
+                .set_package_guarded(
+                    "DEMO-1",
+                    "p1",
+                    None,
+                    None,
+                    None,
+                    Some("feature/other"),
+                    consent()
+                )
+                .is_err()
+        );
+        let p = &w.packages[0];
+        assert_eq!(
+            (
+                p.branch.as_str(),
+                p.status.as_str(),
+                p.note.as_str(),
+                p.repo.as_str()
+            ),
+            ("feature/DEMO-11", "doing", "note", "svc-a")
+        );
+        for bad in ["", "-x", "a..b", "a b", "/abs", "x.lock", "a//b"] {
+            assert!(
+                store
+                    .set_package("DEMO-1", "p1", None, None, None, Some(bad))
+                    .is_err(),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            store.load("DEMO-1").unwrap().packages[0].branch,
+            "feature/DEMO-11"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn proposal_skips_packages_with_a_subtask() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path());
-        store.add_package("ABC-1", "One", "", "").unwrap();
-        store.add_package("ABC-1", "Two", "", "").unwrap();
+        store.add_package("ABC-1", "One", "svc1", "").unwrap();
+        store.add_package("ABC-1", "Two", "svc2", "").unwrap();
+        store.add_package("ABC-1", "Planning", "", "").unwrap();
         let mut work = store.load("ABC-1").unwrap();
         work.packages[0].subtask = "ABC-9".into();
         store.save(&work).unwrap();
         let proposal = store.subtask_proposal("ABC-1", &[]).unwrap();
         assert_eq!(proposal.len(), 1);
         assert_eq!(proposal[0].title, "Two");
+        assert!(store.subtask_proposal("ABC-1", &["p3".into()]).is_err());
         assert!(store.subtask_proposal("ABC-1", &["p9".into()]).is_err());
     }
 }

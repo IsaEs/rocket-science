@@ -129,12 +129,37 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Eski düzendeki worktree'yi (alt görev profili) ebeveyn profiline Git ile taşı; yalnız açıkça istenince
+    #[command(
+        after_long_help = "Örnek: pist worktree-move PROJ-12 PROJ-1 shopping --branch feature/PROJ-12 --confirm-no-resumable-session\nKaynak worktree kayıtlı ve tam bu branch'te olmalı, hedef boş olmalı; HEAD/index/izlenmeyen dosyalar korunur, hiçbir şey silinmez veya sıfırlanmaz. Aksi halde hata verir ve dokunmaz."
+    )]
+    WorktreeMove {
+        /// Eski profil (alt görev anahtarı)
+        #[arg(value_parser = name)]
+        from_profile: String,
+        /// Yeni profil (ebeveyn hikâye anahtarı)
+        #[arg(value_parser = name)]
+        to_profile: String,
+        #[arg(value_parser = name)]
+        service: String,
+        /// Worktree'nin tam beklenen branch'i
+        #[arg(long)]
+        branch: String,
+        /// Bu klasörü cwd olarak kullanan devam ettirilebilir ajan oturumu olmadığını onaylarım
+        #[arg(long)]
+        confirm_no_resumable_session: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Açık penceredeki profilin servislerini başlat (servis verilmezse profildekiler)
     Start {
         #[arg(value_parser = name)]
         feature: String,
         #[arg(value_parser = name)]
         services: Vec<String>,
+        /// Zorunlu branch: `servis=branch` (tekrarlanabilir). O worktree'de o branch yoksa çalışmaz
+        #[arg(long = "expect", value_parser = parse_expect)]
+        expect: Vec<(String, String)>,
     },
     /// Açık penceredeki servisleri durdur (servis verilmezse hepsi)
     Stop {
@@ -430,6 +455,39 @@ pub(crate) fn prepare(
         .collect())
 }
 
+/// `worktree-move` işi (CLI ve MCP ortak): servis ayarda olmalı.
+pub(crate) fn move_worktree(
+    from_profile: &str,
+    to_profile: &str,
+    service: &str,
+    branch: &str,
+    confirmed_no_resumable_session: bool,
+) -> io::Result<git::Prepared> {
+    if !confirmed_no_resumable_session {
+        return Err(io::Error::other(
+            "taşıma, eski klasörü cwd olarak kullanan devam ettirilebilir bir ajan oturumu olmadığı açıkça onaylanmadan yapılmaz (--confirm-no-resumable-session)",
+        ));
+    }
+    let config = config::Config::load()?;
+    if !config.services.contains_key(service) && !config.libs.contains_key(service) {
+        return Err(io::Error::other(format!(
+            "'{service}' pist.toml içinde yok"
+        )));
+    }
+    git::move_worktree(&config, from_profile, to_profile, service, branch)
+}
+
+/// `--expect servis=branch`
+fn parse_expect(value: &str) -> Result<(String, String), String> {
+    let (service, branch) = value
+        .split_once('=')
+        .ok_or("servis=branch biçiminde olmalı")?;
+    if !git::is_ref(branch) {
+        return Err("geçersiz branch adı".into());
+    }
+    Ok((name(service)?, branch.to_string()))
+}
+
 /// Açık pencereye istek; pencere yoksa anlaşılır hata.
 fn window(request: serde_json::Value) -> io::Result<serde_json::Value> {
     control::send(&request)?.ok_or_else(|| {
@@ -592,10 +650,55 @@ fn execute(command: Cmd) -> io::Result<u8> {
                 return Ok(1);
             }
         }
-        Cmd::Start { feature, services } => {
-            let result = window(serde_json::json!({
+        Cmd::WorktreeMove {
+            from_profile,
+            to_profile,
+            service,
+            branch,
+            confirm_no_resumable_session,
+            json,
+        } => {
+            let moved = move_worktree(
+                &from_profile,
+                &to_profile,
+                &service,
+                &branch,
+                confirm_no_resumable_session,
+            )?;
+            if json {
+                writeln!(out, "{}", serde_json::json!(moved))?;
+            } else {
+                writeln!(
+                    out,
+                    "{service}: {} ⎇ {} (taşındı{})",
+                    moved.dir.display(),
+                    moved.branch,
+                    if moved.dirty { ", kirli" } else { "" }
+                )?;
+            }
+        }
+        Cmd::Start {
+            feature,
+            services,
+            expect,
+        } => {
+            let mut seen = std::collections::BTreeSet::new();
+            if let Some((service, _)) = expect.iter().find(|(s, _)| !seen.insert(s.clone())) {
+                return Err(io::Error::other(format!(
+                    "--expect: '{service}' birden fazla kez verildi"
+                )));
+            }
+            let expect: serde_json::Map<String, serde_json::Value> = expect
+                .into_iter()
+                .map(|(service, branch)| (service, serde_json::json!(branch)))
+                .collect();
+            let mut request = serde_json::json!({
                 "op": "start", "profile": feature, "services": services
-            }))?;
+            });
+            if !expect.is_empty() {
+                request["expect"] = serde_json::Value::Object(expect);
+            }
+            let result = window(request)?;
             writeln!(out, "başlatılıyor: {}", list_of(&result["started"]))?;
         }
         Cmd::Stop { services } => {

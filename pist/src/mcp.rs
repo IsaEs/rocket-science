@@ -81,8 +81,9 @@ fn tools() -> Value {
         ),
         tool(
             "start",
-            "Profilin servislerini başlatır (services verilmezse profildekiler). Build arka planda sürer; durumu list ile izle, hataları errors ile oku.",
-            json!({ "profile": profile, "services": services }),
+            "Profilin servislerini başlatır (services verilmezse profildekiler). Build arka planda sürer; durumu list ile izle, hataları errors ile oku. `expect`: servis -> beklenen branch (örn. TED paketindeki branch); o worktree'de o branch yoksa veya bağlı kayıt eksik/farklıysa çalıştırmaz.",
+            json!({ "profile": profile, "services": services,
+                "expect": { "type": "object", "additionalProperties": { "type": "string" }, "description": "servis -> beklenen branch" } }),
             &["profile"],
         ),
         tool(
@@ -254,9 +255,16 @@ impl Server {
                 }
                 results
             }
-            "start" => self.control(json!({
-                "op": "start", "profile": profile()?, "services": args["services"]
-            }))?,
+            "start" => {
+                only_keys(args, &["profile", "services", "expect"])?;
+                let mut request = json!({
+                    "op": "start", "profile": profile()?, "services": args["services"]
+                });
+                if args.get("expect").is_some() {
+                    request["expect"] = args["expect"].clone();
+                }
+                self.control(request)?
+            }
             "stop" => self.control(json!({ "op": "stop", "services": args["services"] }))?,
             other => return Err(io::Error::other(format!("bilinmeyen araç: {other}"))),
         })

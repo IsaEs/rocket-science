@@ -213,7 +213,7 @@ kaydını kullanır. Önceki onaylı özet yeni onaya kadar saklanır. İş plan
 mevcut oturumlar ve eski timeline girdileri korunur; yalnız yeni yerel analiz
 olayları eklenir. Jira veri/akışları değiştirilmez. TED otomatik
 doğrudan model API çağırmaz; yalnız onaylı ilk analiz CLI açılışında sabit yönerge ile başlar. Jira geçişi veya alt görev oluşturmaz.
-Development prompt'u sabit başlangıç kuralları içerir: microservis başına bir development alt görevi (eksikler yalnız onayınla `ted work subtasks --approve` ile açılır), servisin canlı sürümü `radar live list`'ten okunur (kayıt yoksa sorar), her alt görev kendi worktree'sinde (`pist worktree`) çalışır; yeni branch seçilen ortamın canlı ref’inden çözülen sabit commit SHA’sıyla, katı modla (`pist worktree <KEY> <servis> --from <SHA> --origin-url <url>`, fallback yok; beklenen origin URL’si `[agent.repos.<servis>] origin_url` ayarından, yoksa `path` klonundan okunup “ayarla doğrulanmadı” notuyla prompt’a yazılır (`path` yedeği yanlış klona karşı koruma sağlamaz; yalnız ayarlı `origin_url` sağlar), kimlik bilgisi asla yazılmaz) açılır ve HEAD doğrulanır. Mevcut worktree ve yerel değişiklikler korunur.
+Development prompt'u sabit başlangıç kuralları içerir: microservis başına bir development alt görevi (eksikler yalnız onayınla `ted work subtasks --approve` ile açılır), servisin canlı sürümü `radar live list`'ten okunur (kayıt yoksa sorar), her alt görev kendi worktree'sinde (`pist worktree`) çalışır; yeni branch seçilen ortamın canlı ref’inden çözülen sabit commit SHA’sıyla, katı modla (`pist worktree <ÜST-KEY> <servis> --from <SHA> --origin-url <url> --branch <paketteki branch>`; paket branch'i aşağıdaki exact digest/child/repo + açık onay korumalı `ted work package set` ile bağlanır ve ayrı paket incelemesi gerekir; fallback yok; beklenen origin URL’si `[agent.repos.<servis>] origin_url` ayarından, yoksa `path` klonundan okunup “ayarla doğrulanmadı” notuyla prompt’a yazılır (`path` yedeği yanlış klona karşı koruma sağlamaz; yalnız ayarlı `origin_url` sağlar), kimlik bilgisi asla yazılmaz) açılır ve HEAD doğrulanır. Mevcut worktree ve yerel değişiklikler korunur. Yalnız planlama paketleri development hedefi değildir. TED yalnız onaylı work kaydından komut örneği üretir, Pist sürecini doğrudan başlatmaz: ajan her prepare/start öncesinde güncel digest ve ready durumunu yeniden doğrular, yalnız Pist ayarında [services] altında çalıştırılabilir olarak tanımlanan tek servis için `pist start <ÜST-KEY> <servis> --expect <servis>=<tam-paket-branch>` (MCP start: profile, services ve expect eşlemesi) kullanır; yalnız [libs] girdisi için katı worktree hazırlığı yapılabilir, doğrudan start yapılmaz; eski digest veya belirsizlikte durur. Pist yerel worktree/legacy bağını doğrular; GUI tek başına TED onayı değildir. Mevcut worktree katı benimsemesi veya eski yerin taşınması açık kullanıcı kararı ve kaydedilmiş/devam ettirilebilir cwd incelemesi gerektirir; taşıma yalnız CLI kullanıcı eylemidir. Bu, ayrı iki yerel araç arasında prompt/ajan sözleşmesidir, atomik canlı Jira/Git/insan onayı ispatı veya typed TED→Pist execution bridge değildir.
 MCP işlemleri: `ted_workspace_analysis_get(key)`, `ted_workspace_analysis_start(key,cwd?,provider?)`,
 `ted_workspace_analysis_save(key,expected_revision,draft)`,
 `ted_workspace_analysis_approve(key,expected_revision,confirmed,accept_questions?,question_reason?,provider?)`,
@@ -448,3 +448,39 @@ gerçek CLI --help/MCP tools/list kontrolü project_contract testinde,
 HTTP/CLI/MCP seçimi ve dosya güvenliği project_http testinde yer alır.
 Yeni project operasyonları için manifest, typed adapter ve negatif regresyon
 testi birlikte güncellenir.
+
+### Paket branch bağını güncelleme (yerel, açık onay)
+
+`ted work show KEY` ve `ted_workspace_work_get` güncel `package_binding_digest` ile
+paketin kayıtlı `id`, `repo`, `subtask` ve `branch` değerlerini gösterir. Önce bunları
+ve yeni tam branch adını kullanıcı incelemelidir. Tek servise ait kayıtlı, benzersiz alt
+görev gerekir; aynı serviste/alt görevde birden çok paket varsa işlem durur. Boş branch
+ilk kez bağlanabilir, ancak alt görev kayıtlı değilse önce mevcut paket/alt görev akışı
+ile bu kimliği netleştirin. Branch adı kayıtlı alt görev anahtarını tam token olarak içermelidir (örn. DEMO-11, DEMO-112 değil); bu yalnız yerel ad politikasıdır, Jira/Git kimlik kanıtı değildir. Bu işlem Jira'dan canlı alt görev onayı almaz.
+
+```sh
+ted work package set DEMO-1 p1 --branch feature/DEMO-11 --expected-binding <digest> --expected-subtask DEMO-11 --expected-repo svc --confirm-binding
+ted work show DEMO-1
+ted work package review DEMO-1 --expected-binding <new-digest> --confirm-binding
+```
+
+Aynı alanlar MCP `ted_workspace_package_set` ve auth HTTP
+`POST /api/work/KEY/packages/ID` veya `POST /api/workspace` (`action: package_set`)
+üzerinden geçerlidir. `expected_binding`, `expected_subtask`, `expected_repo`,
+`confirm_binding: true` alanlarını ayrı branch işleminde gönderin. Durum/not/PR URL
+güncellemeleri eski şekilde kullanılabilir; bağ revizyonunu değiştirmez. Paket ekleme, plan gönderiminde yeni paket ve Jira alt görev makbuzu da bağ revizyonunu artırır; mevcut analiz onayından sonra bu değişiklikler yeniden inceleme gerektirir. Önceki onaysız planlama akışı korunur. Her development paketi için servis, benzersiz kayıtlı alt görev ve eşleşen branch tamamlanmadan development açılamaz. Repo, branch ve alt görev alanlarının üçü de tam boş olan paket yalnız planlama kaydıdır; ayrı development hedefi değildir, Jira alt görevi oluşturulamaz, branch bağlanamaz, hedef oturum açılamaz. Karışık/eksik kimlikler planlama sayılmaz. `planning_only_packages` listesi CLI/MCP/HTTP okuma çıktılarında bu kimlikleri belirtir. Plan maddeleri exact incelemede görünür fakat tam development paketlerinin yeniden onaylanmasını engellemez. Değişen bağ
+önceki analiz onayını saklar fakat yeni development yönergesi/açılışı engellenir.
+Güncel onaylı analiz ve tüm paket bağları tekrar incelendikten sonra
+`ted_workspace_package_review` veya auth HTTP workspace `package_review` işlemi
+aynı digest ve `confirm_binding:true` ile engeli kaldırır. UI'daki İş planı ve paketler
+bölümünde aynı işlemler vardır. Digest eş zamanlı/stale düzenlemeyi önler; onay bayrağı
+tek başına insan kimliğinin veya Jira child bağının kriptografik kanıtı değildir.
+
+**Eksik eski kayıtların durumu:** kayıtlı repo var ve henüz alt görev oluşturulmamışsa
+`ted work subtasks KEY --package ID` ile mevcut önizleme/onay akışını kullanın;
+makbuz yerel pakete bağlandığında yukarıdaki branch incelemesi uygulanabilir. Daha
+önce Jira'da oluşturulmuş ama TED'de kayıtlı olmayan alt görevi tahmin etmeyin veya
+yeniden oluşturmayın. Development kimliği kısmen dolu ancak repo eksik, mevcut child bağlantısı kayıtlı değil ya da
+aynı serviste birden çok paket varsa bu sürümün güvenli bir eşleme/düzeltme işlemi yoktur.
+Geliştirme bloke kalır; kullanıcının doğrulanmış paket/child eşlemesini ayrı bir destekli
+işlemle kaydetme geliştirmesi gerekir. `work.json` dosyasını elle değiştirmeyin.

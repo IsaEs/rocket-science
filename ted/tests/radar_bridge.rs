@@ -1390,6 +1390,11 @@ fn ted_mcp_confluence_uses_typed_bridge_and_denies_unapproved_operations() {
     assert_eq!(unique.len(), names.len(), "tool names are unique");
     assert!(names.contains(&"ted_epic_pr_check"));
     assert!(names.contains(&"ted_epic_integration_check"));
+    assert_eq!(names.len(), 102);
+    assert!(
+        names.contains(&"ted_workspace_package_set")
+            && names.contains(&"ted_workspace_package_review")
+    );
     for name in [
         "list",
         "inspect",

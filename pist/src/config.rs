@@ -146,6 +146,17 @@ pub struct Worktree {
     pub base: Option<String>,
     /// Yeni branch'in adı; `{profile}` profil adıyla değişir. Varsayılan `feature/{profile}`.
     pub branch: Option<String>,
+    /// Explicitly authorized legacy worktree per exact profile and service.
+    #[serde(default)]
+    pub legacy: BTreeMap<String, BTreeMap<String, LegacyWorktree>>,
+}
+
+/// A local, manually selected existing registered worktree. No discovery fallback.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LegacyWorktree {
+    pub path: PathBuf,
+    pub branch: String,
 }
 
 /// "Canlı sürümler" listesinde ne görüneceği.
@@ -210,6 +221,32 @@ impl Config {
         for id in config.libs.keys() {
             check(id)?;
         }
+        for (profile, services) in &config.worktree.legacy {
+            check(profile)?;
+            if profile == LIVE_PROFILE {
+                return Err(err("legacy worktree canlı profile bağlanamaz"));
+            }
+            for (id, legacy) in services {
+                check(id)?;
+                if !config.services.contains_key(id) && !config.libs.contains_key(id) {
+                    return Err(err(format!(
+                        "legacy {profile}/{id}: bilinmeyen servis/kütüphane"
+                    )));
+                }
+                if !legacy.path.is_absolute()
+                    || !crate::git::is_ref(&legacy.branch)
+                    || legacy.branch.starts_with("refs/")
+                    || legacy.branch.ends_with('.')
+                    || legacy.branch.split('/').any(|part| {
+                        part.is_empty() || part.starts_with('.') || part.ends_with(".lock")
+                    })
+                {
+                    return Err(err(format!(
+                        "legacy {profile}/{id}: mutlak yol ve tam branch adı gerekli"
+                    )));
+                }
+            }
+        }
         Ok(config)
     }
 
@@ -262,6 +299,10 @@ impl Config {
             .as_deref()
             .unwrap_or("feature/{profile}")
             .replace("{profile}", profile)
+    }
+
+    pub fn legacy_tree(&self, profile: &str, id: &str) -> Option<&LegacyWorktree> {
+        self.worktree.legacy.get(profile)?.get(id)
     }
 
     pub fn worktree(&self, profile: &str, id: &str) -> PathBuf {
@@ -339,7 +380,9 @@ impl State {
         let mut members = self.profiles.get(profile).cloned().unwrap_or_default();
         if profile != LIVE_PROFILE {
             for id in config.services.keys() {
-                if config.worktree(profile, id).is_dir() {
+                if config.worktree(profile, id).is_dir()
+                    || config.legacy_tree(profile, id).is_some()
+                {
                     members.entry(id.clone()).or_insert(Source::Feature);
                 }
             }
