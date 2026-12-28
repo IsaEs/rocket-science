@@ -5753,9 +5753,12 @@ async function renderConfig(): Promise<void> {
     showError(target,error);
     return;
   }
-  let saved = file.text;
+  let saved = "";
   const editor = h("textarea", { spellcheck: false });
   editor.value = file.text;
+  // A textarea normalizes CRLF to LF; compare against what it actually holds, or a hand-written Windows file looks edited on open.
+  saved = editor.value;
+  const crlf = file.text.includes("\r\n");
   editor.rows = 32;
   editor.style.fontFamily = "ui-monospace, monospace";
   editor.style.whiteSpace = "pre";
@@ -6171,9 +6174,9 @@ async function renderConfig(): Promise<void> {
     saving=true;busy(true);formBox.inert=addPanel.inert=true;editor.readOnly=true;
     try {
       await flushDeploySource();
-      const text=editor.value;
+      const text=crlf?editor.value.replace(/\r?\n/g,"\r\n"):editor.value;
       const r = await api<ConfigSaved>("/config", { method: "PUT", body: JSON.stringify({text,restart}) });
-      saved = text;
+      saved = editor.value;
       fillSections(r.sections);
       if(r.requires_reopen){
         say("Kaydedildi. Port veya state_dir değişti; açık ajanları korumak için TED'i kendin kapatıp yeniden aç. Eski kayıtlar taşınmadı.","warn small");
