@@ -778,8 +778,8 @@ enum PrCommand {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Read-only verdict whether a PR may proceed into an allow-listed epic branch
-    /// (`[epic_pr]`, off by default). Prints JSON; exit code 2 when refused.
+    /// Read-only PR technical advisory for an allow-listed epic branch.
+    /// Deployment mapping is unknown; prints JSON and exits 2 (not authorized).
     EpicCheck {
         #[arg(long)]
         config: PathBuf,

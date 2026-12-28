@@ -1329,9 +1329,23 @@ impl<'a> BitbucketClient<'a> {
                     service,
                 )
                 .await?;
+            // Validate each upstream page before aggregating. In particular,
+            // never discard a stale-cache marker or manufacture complete
+            // evidence from a mismatched cursor/size.
+            if page["_radar_cache"]["status"] == "stale" || page.get("_error").is_some() {
+                anyhow::bail!("{service}: stale or erroneous page");
+            }
             let Some(items) = page["values"].as_array() else {
                 anyhow::bail!("{service}: sayfa 'values' içermiyor");
             };
+            if page["start"].as_u64() != Some(start) {
+                anyhow::bail!("{service}: upstream page start does not match requested cursor");
+            }
+            if page["size"].as_u64() != Some(items.len() as u64) || items.len() as u64 > PAGE_SIZE {
+                anyhow::bail!(
+                    "{service}: upstream page size is missing, mismatched or exceeds bound"
+                );
+            }
             values.extend(items.iter().cloned());
             match page["isLastPage"].as_bool() {
                 Some(true) => return Ok(values),
@@ -1339,8 +1353,9 @@ impl<'a> BitbucketClient<'a> {
                 None => anyhow::bail!("{service}: isLastPage bilgisi yok"),
             }
             let next = page["nextPageStart"].as_u64().unwrap_or(0);
-            if next <= start {
-                anyhow::bail!("{service}: sayfalama imleci ilerlemiyor");
+            if items.is_empty() || next <= start || next < start.saturating_add(items.len() as u64)
+            {
+                anyhow::bail!("{service}: sayfalama imleci ilerlemiyor veya sayfa boş/çakışıyor");
             }
             start = next;
         }

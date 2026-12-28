@@ -2411,7 +2411,7 @@ fn paged_mock(total: usize, key: &'static str) -> RadarHttp {
             .collect();
         (
             200,
-            json!({ "values": values, "isLastPage": end >= total, "nextPageStart": end })
+            json!({ "values": values, "start":start,"size":values.len(), "isLastPage": end >= total, "nextPageStart": end })
                 .to_string(),
         )
     }))
@@ -2452,4 +2452,92 @@ async fn paging_beyond_the_cap_fails_instead_of_truncating() {
     let profile = mock_profile("https://bitbucket.local");
     let bb = BitbucketClient::new(&http, profile.bitbucket.as_ref().unwrap()).unwrap();
     assert!(bb.build_status_all("abc123").await.is_err());
+}
+
+#[tokio::test]
+async fn exact_epic_paging_never_launders_partial_or_stale_upstream_pages() {
+    // Exercise both all-builds and exact-branch readers with the same shared
+    // pager. A malformed later page must fail the entire read, not leave a
+    // plausible first-page success.
+    for scenario in [
+        "stale",
+        "error",
+        "wrong_start",
+        "no_start",
+        "wrong_size",
+        "no_size",
+        "oversized",
+        "missing_last",
+        "no_cursor",
+        "same_cursor",
+        "overlap",
+        "empty_nonfinal",
+    ] {
+        for branch in [false, true] {
+            let http = RadarHttp::with_mock(Arc::new(move |req| {
+                let q: std::collections::HashMap<String, String> = req
+                    .url()
+                    .query_pairs()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect();
+                let start = q["start"].parse::<u64>().unwrap();
+                let items = vec![
+                    json!({"id":"refs/heads/feature/exact","displayId":"feature/exact","latestCommit":"a".repeat(40),"key":"ci","state":"SUCCESSFUL"}),
+                ];
+                let mut page = json!({"values":items,"start":start,"size":1,"isLastPage":start>0,"nextPageStart":start+1});
+                // Most bad cases are on the final page, after a valid first
+                // page, to catch aggregation that accidentally hides defects.
+                if start > 0 {
+                    match scenario {
+                        "stale" => page["_radar_cache"] = json!({"status":"stale"}),
+                        "error" => page["_error"] = json!("synthetic failure"),
+                        "wrong_start" => page["start"] = json!(start + 10),
+                        "no_start" => {
+                            page.as_object_mut().unwrap().remove("start");
+                        }
+                        "wrong_size" => page["size"] = json!(2),
+                        "no_size" => {
+                            page.as_object_mut().unwrap().remove("size");
+                        }
+                        "oversized" => {
+                            page["values"] = json!(vec![json!({"key":"ci"}); 101]);
+                            page["size"] = json!(101);
+                        }
+                        "missing_last" => {
+                            page.as_object_mut().unwrap().remove("isLastPage");
+                        }
+                        "no_cursor" => {
+                            page["isLastPage"] = json!(false);
+                            page.as_object_mut().unwrap().remove("nextPageStart");
+                        }
+                        "same_cursor" => {
+                            page["isLastPage"] = json!(false);
+                            page["nextPageStart"] = json!(start);
+                        }
+                        "overlap" => {
+                            page["isLastPage"] = json!(false);
+                            page["values"] = json!([{"key":"ci"},{"key":"ci2"}]);
+                            page["size"] = json!(2);
+                            page["nextPageStart"] = json!(start + 1);
+                        }
+                        "empty_nonfinal" => {
+                            page["isLastPage"] = json!(false);
+                            page["values"] = json!([]);
+                            page["size"] = json!(0);
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                (200, page.to_string())
+            }));
+            let profile = mock_profile("https://bitbucket.local");
+            let bb = BitbucketClient::new(&http, profile.bitbucket.as_ref().unwrap()).unwrap();
+            let value = if branch {
+                bb.exact_branch("CORE", "pay", "feature/exact").await
+            } else {
+                bb.build_status_all("abc123").await
+            };
+            assert!(value.is_err(), "{scenario}, branch={branch}: {value:?}");
+        }
+    }
 }

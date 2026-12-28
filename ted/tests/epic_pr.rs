@@ -190,12 +190,21 @@ async fn epic_verdict_is_identical_on_cli_mcp_and_http_and_refuses_safely() {
     assert_eq!(spec["annotations"]["readOnlyHint"], true);
     assert_eq!(spec["inputSchema"]["additionalProperties"], false);
 
-    // Allowed: all three surfaces agree, two full read rounds (3 radar reads each).
+    // All technical checks passed, but deployment mapping is unknown.
+    // Every surface must still refuse eligibility.
     std::fs::write(root.join("scenario"), "ok").unwrap();
     let c = cli(root, &[]);
-    assert!(c.status.success(), "{}", String::from_utf8_lossy(&c.stderr));
+    assert_eq!(
+        c.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&c.stderr)
+    );
     let from_cli: Value = serde_json::from_slice(&c.stdout).unwrap();
-    assert_eq!(from_cli["allowed"], true, "{from_cli}");
+    assert_eq!(from_cli["allowed"], false, "{from_cli}");
+    assert_eq!(from_cli["technical_checks_passed"], true);
+    assert_eq!(from_cli["deployment_mapping_status"], "unknown");
+    assert!(names(&from_cli).contains(&"deployment_mapping".to_string()));
     assert_eq!(from_cli["reads"], 2);
     assert_eq!(from_cli["git_or_merge_authorized"], false);
     assert_eq!(from_cli["deployment_key_verified"], false);
@@ -236,14 +245,22 @@ async fn epic_verdict_is_identical_on_cli_mcp_and_http_and_refuses_safely() {
         assert_eq!(c.status.code(), Some(2), "{scenario}");
         let v: Value = serde_json::from_slice(&c.stdout).unwrap();
         assert_eq!(v["allowed"], false);
+        assert_eq!(v["technical_checks_passed"], false);
+        assert_eq!(v["deployment_mapping_status"], "unknown");
+        assert_eq!(v["git_or_merge_authorized"], false);
         assert!(names(&v).contains(&failed.to_string()), "{scenario}: {v}");
         let _ = std::fs::remove_file(root.join("calls")); // "changing" counts reads
         let m = tool_ok(rpc(root, "ted_epic_pr_check", body("test")));
         assert_eq!(m["allowed"], false);
+        assert_eq!(m["technical_checks_passed"], false);
+        assert_eq!(m["deployment_mapping_status"], "unknown");
         assert_eq!(names(&m), names(&v), "{scenario}");
         let _ = std::fs::remove_file(root.join("calls"));
         let (s, h) = http(port, token, "/epic-pr/check", Some(body("test"))).await;
         assert_eq!(s, 200);
+        assert_eq!(h["allowed"], false);
+        assert_eq!(h["technical_checks_passed"], false);
+        assert_eq!(h["deployment_mapping_status"], "unknown");
         assert_eq!(names(&h), names(&v), "{scenario}");
     }
 

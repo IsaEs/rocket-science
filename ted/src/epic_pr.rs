@@ -1,5 +1,6 @@
-//! Epic PR gate: a read-only verdict on one question, "may this PR proceed into
-//! this epic branch for this environment?". It never approves, pushes or merges.
+//! Epic PR advisory: evaluates technical PR evidence for an allow-listed test
+//! environment. Jira deployment-task mapping remains unknown, so it never
+//! returns allowed=true, approves, pushes or merges.
 //!
 //! `[pr_gate]` answers a different question (should TED approve a PR waiting for
 //! me) and keeps doing so; this gate only reads. Both are driven by the same
@@ -82,11 +83,15 @@ pub struct Check {
 
 #[derive(Debug, Serialize)]
 pub struct Verdict {
+    /// Always false until an actual Jira deployment task is verified.
     pub allowed: bool,
+    /// Technical read-only checks, distinct from eligibility/authorization.
+    pub technical_checks_passed: bool,
     pub request: EpicRequest,
     /// Always false: `deployment_key` is only matched as a label, never checked
     /// against a Jira deployment task.
     pub deployment_key_verified: bool,
+    pub deployment_mapping_status: &'static str,
     pub deployment_key_note: &'static str,
     /// Always false: this verdict is a read, never permission to push or merge.
     pub git_or_merge_authorized: bool,
@@ -102,14 +107,13 @@ pub struct Verdict {
     pub checked_at: String,
 }
 
-const KEY_NOTE: &str = "deployment_key is only matched as a label against your allow-list; it was not checked against any Jira deployment task. A caller that deploys must check the task itself.";
+const KEY_NOTE: &str = "Deployment mapping is unknown: deployment_key is only an allow-list label, not a verified Jira deployment task. A caller must check the task itself. No permission to proceed is given.";
 
-const NOTICE: &str =
-    "Holds only for the source commit and the moment it was read; check again right before acting.";
+const NOTICE: &str = "Technical evidence only, for the source commit and moment it was read. Deployment eligibility unknown; no permission to act.";
 
 fn notice(source: Option<&str>, read_at: &str) -> String {
     format!(
-        "Holds only for source commit {} as read at {read_at}; check again right before acting.",
+        "Technical evidence only for source commit {} as read at {read_at}; deployment eligibility unknown; no permission to act.",
         source.unwrap_or("(unknown)")
     )
 }
@@ -630,13 +634,18 @@ pub async fn check(
     let now = || chrono::Local::now().to_rfc3339();
     let refused = |detail: String| Verdict {
         allowed: false,
+        technical_checks_passed: false,
         git_or_merge_authorized: false,
         deployment_key_verified: false,
+        deployment_mapping_status: "unknown",
         deployment_key_note: KEY_NOTE,
         request: r.clone(),
         source_commit: None,
         target_commit: None,
-        checks: vec![fail("allow_list", detail)],
+        checks: vec![
+            fail("allow_list", detail),
+            fail("deployment_mapping", KEY_NOTE),
+        ],
         read_at: now(),
         valid_only_for: NOTICE.into(),
         reads: 0,
@@ -674,10 +683,16 @@ pub async fn check(
         fail("stable", "the PR changed between the two reads; ask again")
     });
     let source_for_notice = source.clone();
+    let technical_checks_passed = checks.iter().all(|c| c.passed);
+    // A successful technical advisory is not deployment eligibility. Until a
+    // Jira deployment mapping is proven, explicitly refuse every verdict.
+    checks.push(fail("deployment_mapping", KEY_NOTE));
     Ok(Verdict {
-        allowed: checks.iter().all(|c| c.passed),
+        allowed: false,
+        technical_checks_passed,
         git_or_merge_authorized: false,
         deployment_key_verified: false,
+        deployment_mapping_status: "unknown",
         deployment_key_note: KEY_NOTE,
         request: r.clone(),
         source_commit: source,
