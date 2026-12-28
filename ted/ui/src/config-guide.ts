@@ -140,6 +140,9 @@ const CONFIG_GUIDE: ConfigGuideSection[] = [
     fields: {
       enabled: "Varsayılan false. true ise en az bir auto_approve kuralı gerekir; PR ekranındaki çalışma anahtarı etkili olabilir.",
       interval_minutes: "PR kontrol aralığı, 1–240 dakika; varsayılan 5.",
+      workdays: "ISO günleri, 1=Pzt, 7=Paz; varsayılan [1,2,3,4,5].",
+      poll_window_start: "Otomatik onay başlangıcı (yerel saat), varsayılan 08:00.",
+      poll_window_end: "Otomatik onay bitişi (hariç), 24:00=gece yarısı; varsayılan 24:00.",
       notify: "Otomatik onay veya yeni hata bildirimi, varsayılan true.",
       limit: "Her kontrolde okunacak PR'lar, 1–100; varsayılan 50.",
       "rules.id": "Kuralın benzersiz ve boş olmayan adı.",
@@ -153,7 +156,7 @@ const CONFIG_GUIDE: ConfigGuideSection[] = [
       "rules.comment.author_pattern": "Yorum sahibinin slug, kullanıcı veya görünen adına karşı regex.",
       "rules.comment.text_pattern": "Yorum metninin karşılaması gereken regex.",
     },
-    example: `[pr_gate]\nenabled = false\ninterval_minutes = 5\n\n[[pr_gate.rules]]\nid = "release-manual"\ntarget_pattern = '^release/'\ndecision = "review"\n\n[[pr_gate.rules]]\nid = "small-change"\nsource_pattern = '^bugfix/'\ntarget_pattern = '^epic/'\ndecision = "auto_approve"\nlimits = { max_files = 3, max_changed_lines = 20 }`,
+    example: `[pr_gate]\nenabled = false\ninterval_minutes = 5\nworkdays = [1, 2, 3, 4, 5]\npoll_window_start = "08:00"\npoll_window_end = "24:00"\n\n[[pr_gate.rules]]\nid = "release-manual"\ntarget_pattern = '^release/'\ndecision = "review"\n\n[[pr_gate.rules]]\nid = "small-change"\nsource_pattern = '^bugfix/'\ntarget_pattern = '^epic/'\ndecision = "auto_approve"\nlimits = { max_files = 3, max_changed_lines = 20 }`,
     note: "Önce kapalı ve elle inceleme moduyla deneyin. Radar kapalı/taslak/kendi PR'ınız, çatışma veya başarısız/devam eden build gibi güvenlik kontrollerini ayrıca uygular.",
   },
   {

@@ -3175,6 +3175,7 @@ type GateItem = {
 type GateHistory = { at: string; repo: string; id: number; title: string; to: string; approved: boolean; message: string; source?:string|null };
 type Gate = {
   available: boolean; on: boolean; interval_minutes: number; error: string | null;
+  schedule?: { workdays: number[]; start: string; end: string; allowed_now: boolean };
   rules: {
     id: string; target_pattern: string; source_pattern?: string | null; decision: string;
     limits?: { max_files?: number | null; max_changed_lines?: number | null } | null;
@@ -3234,6 +3235,9 @@ async function drawGate(box: HTMLElement): Promise<void> {
     ]
       .filter(Boolean)
       .join(", ");
+  const schedule = gate.schedule;
+  const dayLabels = ["", "Pzt", "Sal", "Çar", "Per", "Cum", "Cmt", "Paz"];
+  const window = schedule ? `${schedule.workdays.map(d => dayLabels[d] ?? "?").join(", ")} · ${schedule.start}–${schedule.end === "24:00" ? "00:00 (gece)" : schedule.end} · yerel saat` : "";
   const rules = gate.rules.filter((r) => r.decision === "auto_approve").map((r) => r.id).join(", ");
   const ruleList = h(
     "ol",
@@ -3275,6 +3279,7 @@ async function drawGate(box: HTMLElement): Promise<void> {
         h("span", { class: "muted small", textContent: `${gate.on ? "açık" : "kapalı"} · ${rules} · ${checked} · bugün ${approvedToday} onay` }),
       ),
       h("div", { class: "bar" }, h("label", { class: "toggle" }, box_, ` Her ${gate.interval_minutes} dk'da kurala uyan PR'ları onayla`), h("span", { class: "grow" }), run),
+      schedule ? h("p", { class: "muted small", textContent: window + (schedule.allowed_now ? " · zaman aralığı açık" : " · zaman aralığı dışında, otomatik onay duraklatıldı") + ". Tekil manuel PR onayı her zaman kullanılabilir." }) : null,
       gate.error ? h("p", { class: "error", textContent: gate.error }) : null,
       h("details", {}, h("summary", { class: "small", textContent: "Kurallar (ilk eşleşen kazanır)" }), ruleList),
       h("p", { class: "muted small", textContent: "radar onaydan önce PR'ın açık, taslak olmadığını, sizin açmadığınızı, conflict olmadığını ve build'lerin geçtiğini kontrol eder; geçmeyenler sonraki kontrolde tekrar denenir. Yorum yazılmaz, decline yapılmaz." }),
