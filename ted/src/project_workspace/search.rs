@@ -1340,14 +1340,18 @@ pub(in crate::project_workspace) mod tests {
         assert_eq!(tiny["unverified"], json!({"files":1,"hits":1}));
         assert!(reasons(&tiny).contains(&"bytes".to_owned()));
         assert_eq!(tiny["complete"], false);
-        // Scan finishes, then the hook burns the rest of the budget: nothing verifiable.
+        // Scan finishes, then the hook burns more than the whole budget: nothing
+        // verifiable. The budget is generous and the hook outlasts it, so a slow
+        // runner (Git start-up) cannot spend the budget during the scan; the
+        // production 2 s budget and the fail-closed assertions are unchanged.
+        let budget = Duration::from_secs(8);
         let slow: Arc<dyn Fn() + Send + Sync> =
-            Arc::new(|| std::thread::sleep(Duration::from_millis(400)));
+            Arc::new(move || std::thread::sleep(budget + Duration::from_millis(500)));
         let late = fx
             .with_limits(
                 "needle",
                 Limits {
-                    budget: Duration::from_millis(300),
+                    budget,
                     before_revalidate: Some(slow),
                     ..Limits::default()
                 },
