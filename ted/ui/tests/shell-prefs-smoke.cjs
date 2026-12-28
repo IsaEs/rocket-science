@@ -28,6 +28,8 @@ const fs = require("node:fs"), path = require("node:path");
   await toggle.click();assert.equal(await theme(),"dark","obsidian cycles back to auto");
   assert.equal(await page.evaluate(()=>document.documentElement.dataset.themePref),"auto");
   const width=()=>page.locator("#sidebar").evaluate(e=>Math.round(e.getBoundingClientRect().width));
+  // The grid animates for 140ms; wait for the laid-out width to settle instead of sleeping.
+  const settled=async(want)=>{await page.waitForFunction(w=>Math.round(document.getElementById("sidebar").getBoundingClientRect().width)===w,want,{timeout:3000});};
   assert.ok(await width()>150);
   await page.keyboard.press("Control+b");
   await page.waitForFunction(()=>document.getElementById("sidebar").getBoundingClientRect().width<60);
@@ -50,8 +52,8 @@ const fs = require("node:fs"), path = require("node:path");
   await page.mouse.move(box.x+3,box.y+200);await page.mouse.down();await page.mouse.move(box.x+103,box.y+200,{steps:5});await page.mouse.up();
   assert.ok(await width()>=280&&await width()<=300,"drag widened sidebar: "+await width());
   await page.reload();assert.ok(await width()>=280,"width is remembered: "+await width());
-  await page.locator("#sidebar-resize").dblclick();await page.waitForTimeout(300);assert.equal(await width(),188);
-  await page.locator("#sidebar-resize").focus();await page.keyboard.press("ArrowRight");await page.waitForTimeout(300);assert.equal(await width(),204);
+  await page.locator("#sidebar-resize").dblclick();await settled(188);assert.equal(await width(),188);
+  await page.locator("#sidebar-resize").focus();await page.keyboard.press("ArrowRight");await settled(204);assert.equal(await width(),204);
   // Focus mode.
   await page.keyboard.press("Control+Alt+z");
   assert.equal(await page.locator("#sidebar").isVisible(),false);assert.equal(await page.locator("#zen-exit").isVisible(),true);
