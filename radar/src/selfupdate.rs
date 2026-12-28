@@ -359,12 +359,15 @@ fn transaction_dir(target: &Path) -> Result<PathBuf> {
         .to_string_lossy();
     for _ in 0..8 {
         let txn = target.with_file_name(format!("{name}.update-{}", random_suffix()));
-        let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let builder = {
             use std::os::unix::fs::DirBuilderExt;
+            let mut builder = std::fs::DirBuilder::new();
             builder.mode(0o700);
-        }
+            builder
+        };
+        #[cfg(not(unix))]
+        let builder = std::fs::DirBuilder::new();
         match builder.create(&txn) {
             Ok(()) => {
                 #[cfg(unix)]
