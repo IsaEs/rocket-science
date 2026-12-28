@@ -1539,6 +1539,22 @@ fn handoff_rollback_restores_exact_bytes_keeps_the_new_record_and_is_fenced() {
     // A second rollback has nothing to do and never overwrites the kept record.
     assert!(args("1", true).is_err());
     assert_eq!(std::fs::read(&kept).unwrap(), after);
+    // The restored record repeats generation 0, but an approval taken before the rollback can
+    // never be replayed against it (monotonic epoch).
+    assert!(
+        store
+            .handoff_create("DEMO-1", "s1", "text", true, &token)
+            .is_err(),
+        "stale approval must not survive a rollback"
+    );
+    let fresh = store.handoff_preview("DEMO-1", "s1", Some("text")).unwrap()["approval"]["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(fresh, token);
+    store
+        .handoff_create("DEMO-1", "s1", "text", true, &fresh)
+        .unwrap();
 }
 
 #[test]
@@ -2164,4 +2180,73 @@ fn rollback(
         &ted::work::digest_of(&bytes),
         confirmed,
     )
+}
+
+#[cfg(unix)]
+#[test]
+fn staged_sibling_blob_and_inherited_git_env_cannot_redirect_the_snapshot() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = tree(root, "repo");
+    git_init(&repo);
+    let sub = tree(&repo, "pkg");
+    let sibling = tree(&repo, "other");
+    std::fs::write(sibling.join("f.txt"), "v1").unwrap();
+    let git = |dir: &Path, args: &[&str]| {
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "{args:?}");
+    };
+    git(&repo, &["add", "other/f.txt"]);
+    let state = root.join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &sub)],
+    );
+    let store = ted::work::Store::new(&state);
+    let token = |store: &ted::work::Store| {
+        store.handoff_preview("DEMO-1", "s1", Some("text")).unwrap()["approval"]["token"]
+            .as_str()
+            .map(str::to_string)
+    };
+    let first = token(&store).unwrap();
+    // Same worktree bytes and same status line, different staged blob in a sibling directory.
+    std::fs::write(sibling.join("f.txt"), "v2").unwrap();
+    git(&repo, &["add", "other/f.txt"]);
+    std::fs::write(sibling.join("f.txt"), "v1").unwrap();
+    let second = token(&store).unwrap();
+    assert_ne!(
+        first, second,
+        "staged sibling blob must change the snapshot"
+    );
+    // An inherited GIT_DIR pointing at another repository must not select the evidence.
+    let decoy = tree(root, "decoy");
+    git_init(&decoy);
+    let (cfg, _) = config(root, 45998);
+    let run = |env: bool| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_ted"));
+        c.args(["agent", "handoff", "preview", "--config"])
+            .arg(&cfg)
+            .args(["--issue", "DEMO-1", "--source", "s1"])
+            .env("TED_TOOLS_LOG_DIR", root.join("error-logs"));
+        if env {
+            c.env("GIT_DIR", decoy.join(".git"))
+                .env("GIT_WORK_TREE", &decoy);
+        }
+        let out = c.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        v["approval"]["token"].as_str().map(str::to_string)
+    };
+    assert_eq!(run(true), run(false));
 }

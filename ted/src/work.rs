@@ -794,6 +794,18 @@ impl Store {
         {
             bail!("Bilinmeyen iş paketi");
         }
+        // An approved handoff target that was never launched cannot be started by attaching
+        // its UUID: the same gate as every other first launch applies (the issue lock is held).
+        if let Some(pending) = w
+            .sessions
+            .iter()
+            .find(|s| {
+                s.external_id == external_id && s.handoff.as_ref().is_some_and(|h| !h.launched)
+            })
+            .map(|s| s.id.clone())
+        {
+            self.preflight_loaded(&w, key, &pending)?;
+        }
         let id;
         if let Some(s) = w.sessions.iter_mut().find(|s| s.external_id == external_id) {
             if !s.agent.to_ascii_lowercase().contains("claude") {
@@ -1030,8 +1042,12 @@ impl Store {
             }
             proposed.push(c);
         }
-        let snapshot =
-            crate::handoff_snapshot::compute(&self.state_dir(), key, s, w.owner_generation);
+        let snapshot = crate::handoff_snapshot::compute(
+            &self.state_dir(),
+            key,
+            s,
+            self.fenced_generation(key, w.owner_generation),
+        );
         // The final approval is bound to the exact reviewed payload, not only the source state.
         let approval = match (&snapshot.hash, reviewed_context) {
             (Some(hash), Some(context)) => Some(json!({
@@ -1106,8 +1122,12 @@ impl Store {
         }
         // Re-verified under the claim (store lock): any change since the preview
         // (HEAD, dirty bytes, checkpoint, owner generation, source evidence) means zero writes.
-        let current =
-            crate::handoff_snapshot::compute(&self.state_dir(), key, &source, w.owner_generation);
+        let current = crate::handoff_snapshot::compute(
+            &self.state_dir(),
+            key,
+            &source,
+            self.fenced_generation(key, w.owner_generation),
+        );
         let Some(hash) = current.hash.as_deref() else {
             bail!(
                 "Aktarım anlık görüntüsü doğrulanamadı ({}); onay verilemez, yeni önizleme alın",
@@ -1142,9 +1162,10 @@ impl Store {
         }
         // A pending (not yet launched, not ended) handoff target anywhere on this checkout
         // already holds it, even though no process exists yet to show as a live claim.
-        if let Some(top) = crate::handoff_snapshot::canonical_toplevel(cwd)
-            && let Some((other_key, other_id)) = self.pending_handoff_on(&top, &w)
-        {
+        let Some(top) = crate::handoff_snapshot::canonical_toplevel(cwd) else {
+            bail!("Kaynak Git deposu doğrulanamadı; aktarım yazılmadı");
+        };
+        if let Some((other_key, other_id)) = self.pending_handoff_on(&top, &w)? {
             bail!(
                 "Aynı depoda bekleyen başka bir aktarım var ({other_key}/{other_id}); onu başlatın, bitirin veya geri alın"
             );
@@ -1300,6 +1321,11 @@ impl Store {
             file.write_all(&current_bytes)
                 .and_then(|()| file.sync_all())?;
         }
+        // Epoch first: a crash after this only invalidates earlier approvals, never reuses them.
+        write_atomic(
+            &dir.join("handoff-epoch"),
+            (self.handoff_epoch(key) + 1).to_string().as_bytes(),
+        )?;
         write_atomic(&dir.join("work.json"), &bytes)?;
         // The restored record is the new baseline; a later handoff must take a fresh recovery point.
         let _ = std::fs::remove_file(dir.join("work.pre-handoff.json"));
@@ -1323,10 +1349,10 @@ impl Store {
             .and_then(|w| w.sessions.into_iter().find(|s| s.id == source_id))
             .and_then(|s| s.cwd)
         else {
-            return Ok(None);
+            bail!("Kaynak oturumun çalışma dizini bilinmiyor; aktarım talebi verilemez");
         };
         let Some(top) = crate::handoff_snapshot::canonical_toplevel(&cwd) else {
-            return Ok(None);
+            bail!("Kaynak Git deposu doğrulanamadı; aktarım talebi verilemez");
         };
         let digest = Sha256::digest(top.to_string_lossy().to_lowercase().as_bytes());
         let name: String = digest.iter().take(12).map(|b| format!("{b:02x}")).collect();
@@ -1339,7 +1365,7 @@ impl Store {
 
     /// An approved handoff target on `top` that was never launched and never ended. Bounded scan
     /// over the issue records; `current` is the (locked) record of the issue being written.
-    fn pending_handoff_on(&self, top: &Path, current: &Work) -> Option<(String, String)> {
+    fn pending_handoff_on(&self, top: &Path, current: &Work) -> Result<Option<(String, String)>> {
         let pending = |w: &Work| {
             w.sessions
                 .iter()
@@ -1354,14 +1380,42 @@ impl Store {
                 .map(|s| (w.key.clone(), s.id.clone()))
         };
         if let Some(found) = pending(current) {
-            return Some(found);
+            return Ok(Some(found));
         }
-        self.keys()
-            .ok()?
-            .into_iter()
-            .take(1000)
-            .filter(|k| k != &current.key)
-            .find_map(|k| self.load(&k).ok().and_then(|w| pending(&w)))
+        // Fail closed: an unreadable record, an unreadable listing or a listing past the scan
+        // budget means the claim inventory is incomplete, so no new claim may be granted.
+        const SCAN_LIMIT: usize = 1000;
+        let keys = self
+            .keys()
+            .context("İş kayıtları listelenemedi; aktarım talebi verilemez")?;
+        if keys.len() > SCAN_LIMIT {
+            bail!("İş kaydı sayısı tarama sınırını aştı; aktarım talebi verilemez");
+        }
+        for k in keys.into_iter().filter(|k| k != &current.key) {
+            let w = self
+                .load(&k)
+                .with_context(|| format!("{k} kaydı okunamadı; aktarım talebi verilemez"))?;
+            if let Some(found) = pending(&w) {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Restoring a record resets its own `owner_generation` to 0, so that number alone can repeat
+    /// (handoff, rollback, handoff). A monotonic per-issue epoch, bumped on every rollback and
+    /// never reset, is folded into everything an approval binds to: an approval from before a
+    /// rollback can never be replayed against the same-looking record afterwards.
+    fn handoff_epoch(&self, key: &str) -> u64 {
+        self.dir(key)
+            .ok()
+            .and_then(|d| std::fs::read_to_string(d.join("handoff-epoch")).ok())
+            .and_then(|t| t.trim().parse().ok())
+            .unwrap_or(0)
+    }
+
+    fn fenced_generation(&self, key: &str, generation: u64) -> u64 {
+        (self.handoff_epoch(key) << 32) | (generation & 0xffff_ffff)
     }
 
     fn preserve_pre_handoff(&self, key: &str) -> Result<()> {
@@ -1396,6 +1450,46 @@ impl Store {
     /// a newer handoff (owner generation), a live/contested source or unverifiable evidence.
     pub fn handoff_preflight(&self, key: &str, id: &str) -> Result<()> {
         let w = self.load(key)?;
+        self.preflight_loaded(&w, key, id)
+    }
+
+    /// Atomically validate and claim the first launch of an approved handoff target: under the
+    /// issue lock the gate runs and `launched` is set, so a second concurrent launcher (or an
+    /// explicit attach) finds the claim taken. Returns true when this call took the claim; the
+    /// caller releases it with `handoff_launch_state(.., false)` if the process never starts.
+    pub fn handoff_claim_launch(&self, key: &str, id: &str) -> Result<bool> {
+        let _lock = self.lock(key)?;
+        let mut w = self.load(key)?;
+        let Some(h) = w
+            .sessions
+            .iter()
+            .find(|s| s.id == id)
+            .and_then(|s| s.handoff.as_ref())
+        else {
+            return Ok(false);
+        };
+        if h.launched {
+            return Ok(false);
+        }
+        self.preflight_loaded(&w, key, id)?;
+        if let Some(h) = w
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == id)
+            .and_then(|s| s.handoff.as_mut())
+        {
+            h.launched = true;
+        }
+        self.save(&w)?;
+        self.log(
+            key,
+            "session",
+            &format!("Claude {id} aktarım açılışı talep edildi"),
+        );
+        Ok(true)
+    }
+
+    fn preflight_loaded(&self, w: &Work, key: &str, id: &str) -> Result<()> {
         let Some(target) = w.sessions.iter().find(|s| s.id == id) else {
             bail!("Oturum bulunamadı");
         };
@@ -1403,7 +1497,7 @@ impl Store {
             return Ok(());
         };
         if h.approved_snapshot.is_empty() {
-            return Ok(()); // created before approvals were recorded; nothing to compare
+            bail!("Aktarım onay kaydı eksik; yeni önizleme ve onayla yeniden oluşturun");
         }
         let source = w
             .sessions
@@ -1419,7 +1513,7 @@ impl Store {
             &self.state_dir(),
             key,
             source,
-            w.owner_generation.saturating_sub(1),
+            self.fenced_generation(key, w.owner_generation.saturating_sub(1)),
         );
         if now.hash.is_none() {
             bail!(

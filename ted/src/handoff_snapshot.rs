@@ -64,10 +64,25 @@ pub fn canonical_toplevel(cwd: &Path) -> Option<PathBuf> {
 
 /// Read-only git call with a hard time and output budget; failure or overrun is `None`.
 fn git(cwd: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let mut child = Command::new("git")
+    let mut command = Command::new("git");
+    // Inherited repository selectors (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, ...) would
+    // silently point the evidence at another repository: only `-C <dir>` may choose it.
+    for (name, _) in std::env::vars_os() {
+        if name
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("GIT_")
+        {
+            command.env_remove(&name);
+        }
+    }
+    let mut child = command
+        .arg("-c")
+        .arg("core.fsmonitor=false")
         .arg("-C")
         .arg(cwd)
         .args(args)
+        .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
@@ -103,7 +118,10 @@ fn git(cwd: &Path, args: &[&str]) -> Option<Vec<u8>> {
 
 /// Path + status code + exact content hash of every changed or untracked file.
 /// The status text alone is not enough: unchanged status with changed bytes must differ.
-fn dirty_fingerprint(cwd: &Path) -> Option<(String, usize)> {
+fn dirty_fingerprint(top: &Path) -> Option<(String, usize)> {
+    // Every Git call runs at the verified repository root, never at a subdirectory: a nested
+    // cwd would list only its own part of the index and miss staged changes in siblings.
+    let cwd = top;
     let status = git(
         cwd,
         &[
@@ -131,8 +149,7 @@ fn dirty_fingerprint(cwd: &Path) -> Option<(String, usize)> {
     // Status paths are relative to the repository root, not to a subdirectory cwd. Files are
     // read through a capability handle on that root: a path that would leave it (a symlinked
     // parent or a retarget mid-read) fails closed instead of being followed.
-    let top = canonical_toplevel(cwd)?;
-    let root = Dir::open_ambient_dir(&top, ambient_authority()).ok()?;
+    let root = Dir::open_ambient_dir(top, ambient_authority()).ok()?;
     let mut files = 0usize;
     let mut total = 0u64;
     for entry in status.split(|b| *b == 0).filter(|e| !e.is_empty()) {
@@ -214,7 +231,10 @@ pub fn compute(
         .and_then(|b| String::from_utf8(b).ok())
         .map(|s| s.trim().to_string())
         .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()));
-    let dirty = cwd.and_then(dirty_fingerprint);
+    // One verified root for all evidence; it must be the same before and after the reads.
+    let root = cwd.and_then(canonical_toplevel);
+    let dirty = root.as_deref().and_then(dirty_fingerprint);
+    let dirty = dirty.filter(|_| cwd.and_then(canonical_toplevel) == root);
     let text = |args: &[&str]| {
         cwd.and_then(|p| git(p, args))
             .and_then(|b| String::from_utf8(b).ok())

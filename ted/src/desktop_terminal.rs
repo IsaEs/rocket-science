@@ -1107,15 +1107,44 @@ fn start_terminal(
             session_id.clone(),
         )
     });
-    let cli = cli_program(&selection.program).map_err(error)?;
+    // First launch of an approved handoff target: validate and claim atomically so two
+    // windows (or an attach) cannot both start it; released again if nothing starts.
+    let claimed = launch
+        .as_ref()
+        .is_some_and(|(kind, ..)| *kind == SelectionKind::Jira)
+        && ted::work::Store::new(&host.state_dir)
+            .handoff_claim_launch(&selection.key, &selection.id)
+            .map_err(error)?;
+    let release = |claimed: bool| {
+        if claimed {
+            let _ = ted::work::Store::new(&host.state_dir).handoff_launch_state(
+                &selection.key,
+                &selection.id,
+                &session_id,
+                false,
+            );
+        }
+    };
+    let cli = match cli_program(&selection.program) {
+        Ok(cli) => cli,
+        Err(e) => {
+            release(claimed);
+            return Err(error(e));
+        }
+    };
     let mut command = CommandBuilder::new(cli.program);
     command.args(cli.prefix);
     command.args(args);
     command.cwd(&selection.cwd);
     command.env("TERM", "xterm-256color");
     let history = safe_id(&session_id).then(|| host.history_path(&session_id));
-    let mut terminal =
-        Terminal::spawn(selection.clone(), command, cols, rows, history).map_err(error)?;
+    let mut terminal = match Terminal::spawn(selection.clone(), command, cols, rows, history) {
+        Ok(t) => t,
+        Err(e) => {
+            release(claimed);
+            return Err(error(e));
+        }
+    };
     // Verified live-state evidence for the Agent Manager. A failure never
     // blocks the session; the row then simply stays `recorded`.
     let live_error = terminal.child.process_id().map(|pid| {

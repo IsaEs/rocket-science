@@ -145,6 +145,17 @@ pub fn resume_spec(state_dir: &Path, key: &str, id: &str) -> Result<Resume> {
     // An approved handoff target is re-validated against what was reviewed (E2b); the same
     // gate serves resume info and the actual launch.
     Store::new(state_dir).handoff_preflight(key, id)?;
+    // The superseded owner of a handoff cannot be resumed: ownership moved to the target
+    // (only a rollback gives it back).
+    if w.sessions.iter().any(|t| {
+        t.handoff
+            .as_ref()
+            .is_some_and(|h| h.source_record_id == s.id)
+    }) {
+        bail!(
+            "Bu oturum Claude'a devredildi; yeni sahibin oturumu kullanılmalı veya aktarım geri alınmalı"
+        );
+    }
     if !valid_claude_id(&s.external_id) {
         bail!("Bu kayıt tam yerel sağlayıcı UUID'si içermiyor; özgün kayıt korunuyor.");
     }
@@ -240,8 +251,17 @@ fn resume(state_dir: &Path, key: &str, id: &str, confirmed: bool) -> Result<Valu
     if !confirmed {
         bail!("Oturumu açmak için açık onay gerekli");
     }
-    // Re-validate at the launch boundary, not only when the spec was read.
-    Store::new(state_dir).handoff_preflight(key, id)?;
+    // Re-validate at the launch boundary and take the first-launch claim atomically; the
+    // claim is released again if the process never starts.
+    let claimed = Store::new(state_dir).handoff_claim_launch(key, id)?;
+    let release = |claimed: bool| {
+        if claimed
+            && let Some(w) = Store::new(state_dir).load(key).ok()
+            && let Some(s) = w.sessions.iter().find(|s| s.id == id)
+        {
+            let _ = Store::new(state_dir).handoff_launch_state(key, id, &s.external_id, false);
+        }
+    };
     // A resume is the only interactive command here. Never launch arbitrary recorded commands.
     #[cfg(windows)]
     if spec.can_launch {
@@ -254,20 +274,27 @@ fn resume(state_dir: &Path, key: &str, id: &str, confirmed: bool) -> Result<Valu
         } else {
             crate::claude_mcp_setup::discover_claude_cli(&home)
         }
-        .context("İstenen CLI bulunamadı")?;
-        std::process::Command::new(cli.program)
+        .ok_or_else(|| {
+            release(claimed);
+            anyhow::anyhow!("İstenen CLI bulunamadı")
+        })?;
+        if let Err(e) = std::process::Command::new(cli.program)
             .args(cli.prefix)
             .args(spec.launch_args())
             .current_dir(spec.cwd.as_ref().unwrap())
             .creation_flags(0x00000010)
             .spawn()
-            .context("CLI terminali açılamadı")?;
+        {
+            release(claimed);
+            return Err(anyhow::Error::new(e).context("CLI terminali açılamadı"));
+        }
         if spec.new_session {
             mark_handoff_launched(state_dir, key, id, &spec.session_id)
                 .context("CLI süreci açıldı, ancak oturum kaydı güncellenemedi")?;
         }
         return Ok(json!({"launched":true,"resume":spec}));
     }
+    release(claimed);
     Ok(
         json!({"launched":false,"resume":spec,"message":"Komutu kayıtlı yerel dizinde terminalde çalıştırın ve gerekiyorsa gerçek sağlayıcı UUID’yi bağlayın; TED burada süreç başlatmadı."}),
     )
@@ -1110,6 +1137,30 @@ mod tests {
         assert!(resume_spec(tmp.path(), key, &target_id).is_err());
         std::fs::remove_file(work_cwd.join("late.txt")).unwrap();
         assert!(resume_spec(tmp.path(), key, &target_id).is_ok());
+        // The superseded Copilot owner can no longer be resumed either.
+        assert!(resume_spec(tmp.path(), key, &source_id).is_err());
+        // Explicitly attaching the target's UUID is a launch too: it passes the same gate.
+        std::fs::write(work_cwd.join("late.txt"), "changed after approval").unwrap();
+        assert!(
+            store
+                .attach_claude(key, &uuid, &work_cwd, None, None, None)
+                .is_err()
+        );
+        assert!(
+            !store.load(key).unwrap().sessions[1]
+                .handoff
+                .as_ref()
+                .unwrap()
+                .launched
+        );
+        assert!(store.handoff_claim_launch(key, &target_id).is_err());
+        std::fs::remove_file(work_cwd.join("late.txt")).unwrap();
+        // The first launch claim is exclusive: only one caller wins it.
+        assert!(store.handoff_claim_launch(key, &target_id).unwrap());
+        assert!(!store.handoff_claim_launch(key, &target_id).unwrap());
+        store
+            .handoff_launch_state(key, &target_id, &uuid, false)
+            .unwrap();
         // The superseded Copilot owner can no longer write a checkpoint.
         assert!(
             store
