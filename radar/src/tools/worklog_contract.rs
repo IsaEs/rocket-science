@@ -320,6 +320,9 @@ pub fn positive_id(value: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+mod recovery;
+pub use recovery::recover_positive;
+
 #[cfg(test)]
 mod tests {
     use super::*;

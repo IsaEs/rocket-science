@@ -20,6 +20,13 @@ use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+mod recovery;
+pub use recovery::{
+    CorrectionApply, CorrectionPreview, CorrectionRequest, Inventory, InventoryRow, RecoveryApply,
+    RecoveryPreview, RecoveryRequest, correction_apply, correction_preview, inventory,
+    recovery_apply, recovery_preview,
+};
+
 const COMMIT_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +100,20 @@ pub struct Receipt {
     id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     blocked_reason: Option<String>,
+    /// Prior attempted receipt facts, retained after a positive reconciliation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reconciled_from: Option<ReconciledFrom>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReconciledFrom {
+    prior_outcome: String,
+    prior_id: Option<String>,
+    prior_blocked_reason: Option<String>,
+    prior_error: Option<String>,
+    prior_note: Option<String>,
+    draft_revision: String,
+    confirmation: String,
 }
 #[derive(Debug, Serialize)]
 pub struct Preview {
@@ -124,7 +145,24 @@ pub struct Draft {
     /// At most one deferred automatic retry on the same day.
     #[serde(default)]
     pub auto_rate_retries: u8,
+    /// Immutable previous receipts replaced by an explicitly confirmed
+    /// correction of a verified no-dispatch attempt. Never deleted on edit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    corrections: Vec<CorrectionRecord>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorrectionRecord {
+    issue: String,
+    receipt_before: Receipt,
+    prior_error: Option<String>,
+    prior_note: Option<String>,
+    new_payload: Payload,
+    draft_revision: String,
+    confirmation: String,
+}
+const MAX_CORRECTIONS: usize = 64;
 
 impl Draft {
     pub fn total_minutes(&self) -> u32 {
@@ -132,9 +170,11 @@ impl Draft {
     }
 
     pub fn has_sent_entries(&self) -> bool {
-        self.entries
-            .iter()
-            .any(|e| e.status != EntryStatus::Draft || e.receipt.is_some())
+        !self.corrections.is_empty()
+            || self
+                .entries
+                .iter()
+                .any(|e| e.status != EntryStatus::Draft || e.receipt.is_some())
     }
     pub fn revision(&self) -> Result<String> {
         digest(self)
@@ -466,12 +506,52 @@ impl Store {
     }
     fn load_from(&self, dir: &Dir, date: &str) -> Result<Option<Draft>> {
         let path = self.path(date)?;
-        match read_regular(dir, &format!("{date}.json"))? {
+        const MAX_DRAFT_BYTES: u64 = 16 * 1024 * 1024;
+        let text = match optional_regular(dir, &format!("{date}.json"))? {
+            Some(file) => {
+                let mut text = String::new();
+                file.take(MAX_DRAFT_BYTES + 1).read_to_string(&mut text)?;
+                ensure!(
+                    text.len() as u64 <= MAX_DRAFT_BYTES,
+                    "Worklog draft exceeds state size budget"
+                );
+                Some(text)
+            }
+            None => None,
+        };
+        match text {
             Some(text) => {
                 let mut draft: Draft = serde_json::from_str(&text)
                     .with_context(|| format!("Invalid draft file {}", path.display()))?;
                 if draft.date != date {
                     bail!("Worklog draft date mismatch");
+                }
+                ensure!(
+                    draft.corrections.len() <= MAX_CORRECTIONS,
+                    "Worklog correction history limit"
+                );
+                for c in &draft.corrections {
+                    ensure!(
+                        c.receipt_before.outcome == "not_dispatched"
+                            && c.receipt_before.id.is_none()
+                            && c.receipt_before.blocked_reason.is_none()
+                            && c.receipt_before.reconciled_from.is_none()
+                            && c.receipt_before.token == digest(&c.receipt_before.payload)?
+                            && valid_issue_key(&c.issue)
+                            && c.receipt_before.payload.issue == c.issue
+                            && c.receipt_before.payload.date == date
+                            && c.new_payload.issue == c.issue
+                            && c.new_payload.date == date
+                            && c.new_payload.backend == c.receipt_before.payload.backend
+                            && c.new_payload.context == c.receipt_before.payload.context
+                            && c.draft_revision.len() == 64
+                            && c.confirmation.len() == 64
+                            && c.draft_revision
+                                .bytes()
+                                .chain(c.confirmation.bytes())
+                                .all(|b| b.is_ascii_hexdigit()),
+                        "Invalid worklog correction history"
+                    );
                 }
                 let mut keys = std::collections::HashSet::new();
                 for entry in &mut draft.entries {
@@ -486,6 +566,20 @@ impl Store {
                             || receipt.payload.comment != entry.comment.trim()
                         {
                             bail!("Worklog receipt mismatch");
+                        }
+                        if let Some(history) = &receipt.reconciled_from {
+                            ensure!(
+                                entry.status == EntryStatus::Sent
+                                    && receipt.outcome == "observed"
+                                    && history.draft_revision.len() == 64
+                                    && history.confirmation.len() == 64
+                                    && history
+                                        .draft_revision
+                                        .bytes()
+                                        .chain(history.confirmation.bytes())
+                                        .all(|b| b.is_ascii_hexdigit()),
+                                "Invalid reconciled worklog history"
+                            );
                         }
                         match (entry.status, receipt.outcome.as_str()) {
                             (EntryStatus::Sent, "confirmed" | "observed")
@@ -890,6 +984,7 @@ pub async fn prepare(
         auto_send_attempted: false,
         retry_not_before: None,
         auto_rate_retries: 0,
+        corrections: vec![],
     })
 }
 
@@ -1481,6 +1576,7 @@ pub async fn send(
                 outcome: "attempted".into(),
                 id: None,
                 blocked_reason: prior_reason.clone(),
+                reconciled_from: None,
             });
             store.save_claimed(draft, claim)?;
             claim.validate(store, &draft.date)?;
@@ -1771,6 +1867,7 @@ mod tests {
             auto_send_attempted: false,
             retry_not_before: None,
             auto_rate_retries: 0,
+            corrections: vec![],
             entries: vec![
                 Entry {
                     key: "A-1".into(),
@@ -2101,6 +2198,7 @@ mod tests {
             outcome: "attempted".into(),
             id: None,
             blocked_reason: None,
+            reconciled_from: None,
         });
         store.save(&draft).unwrap();
         let claim = store.claim(&draft.date).unwrap();

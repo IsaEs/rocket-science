@@ -123,6 +123,33 @@ impl Fixture {
     fn cli(&self, args: &[&str]) -> Output {
         self.cli_command(args).output().unwrap()
     }
+    fn mcp(&self, name: &str, args: Value) -> Result<Value, String> {
+        use std::io::Write;
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ted"))
+            .args(["mcp", "--config"])
+            .arg(&self.config)
+            .arg("--cwd")
+            .arg(&self.root)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{}",json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let body = result["result"]["content"][0]["text"].as_str().unwrap();
+        if result["result"]["isError"] == true {
+            Err(body.into())
+        } else {
+            Ok(serde_json::from_str(body).unwrap())
+        }
+    }
     fn attempts(&self) -> usize {
         std::fs::read_to_string(self.root.join("worklog-attempts"))
             .unwrap_or_default()
@@ -631,4 +658,381 @@ async fn worklog_confirmed_post_local_persistence_failure_retries_only_local_fil
         assert_eq!(f.attempts(), 1);
         f.close().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_positive_cli_http_mcp_and_no_replay() {
+    for backend in ["jira", "tempo"] {
+        let f = Fixture::new(backend).await;
+        let (_, preview) = f.http("GET", "/preview", Value::Null).await;
+        std::fs::write(f.root.join("worklog-lost-reply"), "").unwrap();
+        let (_, draft) = f
+            .http(
+                "POST",
+                "/send",
+                json!({"expected":preview["expected"],"confirmed":true}),
+            )
+            .await;
+        assert_eq!(draft["entries"][0]["status"], "uncertain");
+        let old_receipt = draft["entries"][0]["receipt"].clone();
+        assert_eq!(f.attempts(), 1);
+        std::fs::remove_file(f.root.join("worklog-lost-reply")).unwrap();
+        let (_, inv) = f.http("GET", "/inventory", Value::Null).await;
+        assert_eq!(inv["full_day_blocked"], true);
+        let cli = f.cli(&["inventory"]);
+        assert!(
+            cli.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cli.stderr)
+        );
+        assert_eq!(serde_json::from_slice::<Value>(&cli.stdout).unwrap(), inv);
+        assert_eq!(
+            f.mcp("ted_worklog_inventory", json!({"date":DATE}))
+                .unwrap(),
+            inv
+        );
+        assert!(inv["entries"][0].get("comment").is_none());
+        let mut req = json!({"issue":"DEMO-1"});
+        let mut cli_args = vec!["reconcile-preview", "--issue", "DEMO-1"];
+        if backend == "jira" {
+            assert!(
+                !f.cli(&["reconcile-preview", "--issue", "DEMO-1"])
+                    .status
+                    .success()
+            );
+            req["jira_id"] = json!("42");
+            cli_args.extend(["--jira-id", "42"]);
+        }
+        let (_, unknown) = f.http("POST", "/reconcile/preview", req.clone()).await;
+        assert_eq!(unknown["outcome"], "unknown");
+        assert!(unknown["expected"].is_null());
+        assert!(!f.cli(&["preview"]).status.success());
+        std::fs::write(f.root.join("worklog-proof-mode"), "positive").unwrap();
+        let (_, exact) = f.http("POST", "/reconcile/preview", req.clone()).await;
+        assert_eq!(exact["receipt_id"], "42");
+        assert_eq!(exact["outcome"], "positive");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&f.cli(&cli_args).stdout).unwrap(),
+            exact
+        );
+        let mut mcp_req = req.clone();
+        mcp_req["date"] = json!(DATE);
+        assert_eq!(
+            f.mcp("ted_worklog_reconcile_preview", mcp_req.clone())
+                .unwrap(),
+            exact
+        );
+        req["expected"] = exact["expected"].clone();
+        req["confirmed"] = json!(false);
+        assert!(
+            !f.http("POST", "/reconcile/apply", req.clone())
+                .await
+                .0
+                .contains("200")
+        );
+        req["confirmed"] = json!(true);
+        // Proof must be re-read at apply; a changed identity or absent ID
+        // does not leak old preview approval into a local state update.
+        std::fs::write(f.root.join("worklog-actor"), "other").unwrap();
+        assert!(
+            !f.http("POST", "/reconcile/apply", req.clone())
+                .await
+                .0
+                .contains("200")
+        );
+        std::fs::remove_file(f.root.join("worklog-actor")).unwrap();
+        std::fs::write(f.root.join("worklog-proof-mode"), "unknown").unwrap();
+        assert!(
+            !f.http("POST", "/reconcile/apply", req.clone())
+                .await
+                .0
+                .contains("200")
+        );
+        std::fs::write(f.root.join("worklog-proof-mode"), "wrong-token").unwrap();
+        assert!(
+            !f.http("POST", "/reconcile/apply", req.clone())
+                .await
+                .0
+                .contains("200")
+        );
+        std::fs::write(f.root.join("worklog-proof-mode"), "positive").unwrap();
+        assert_eq!(f.attempts(), 1);
+        let (_, still) = f.http("GET", "/inventory", Value::Null).await;
+        assert_eq!(still, inv);
+        // MCP and CLI apply cannot use a mismatched/stale approval.
+        let mut incorrect = req.clone();
+        incorrect["date"] = json!(DATE);
+        incorrect["expected"] = json!("0".repeat(64));
+        assert!(f.mcp("ted_worklog_reconcile_apply", incorrect).is_err());
+        let mut args = vec![
+            "reconcile-apply",
+            "--issue",
+            "DEMO-1",
+            "--expected",
+            req["expected"].as_str().unwrap(),
+        ];
+        if backend == "jira" {
+            args.extend(["--jira-id", "42"]);
+        }
+        assert!(!f.cli(&args).status.success());
+        args.push("--yes");
+        let reconciled: Value = if backend == "tempo" {
+            let mut actual = req.clone();
+            actual["date"] = json!(DATE);
+            f.mcp("ted_worklog_reconcile_apply", actual).unwrap()
+        } else {
+            let out = f.cli(&args);
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            serde_json::from_slice(&out.stdout).unwrap()
+        };
+        let (_, final_inv) = f.http("GET", "/inventory", Value::Null).await;
+        assert_eq!(reconciled, final_inv);
+        assert_eq!(reconciled["entries"][0]["status"], "sent");
+        assert_eq!(reconciled["entries"][0]["receipt_id"], "42");
+        assert_eq!(reconciled["entries"][0]["reconciled"], true);
+        assert_eq!(reconciled["full_day_blocked"], false);
+        let (_, final_draft) = f.http("GET", "", Value::Null).await;
+        let receipt = &final_draft["entries"][0]["receipt"];
+        assert_eq!(receipt["payload"], old_receipt["payload"]);
+        assert_eq!(receipt["token"], old_receipt["token"]);
+        assert_eq!(receipt["reconciled_from"]["prior_outcome"], "attempted");
+        assert_eq!(
+            receipt["reconciled_from"]["draft_revision"],
+            inv["revision"]
+        );
+        assert_eq!(final_draft["auto_send_attempted"], true);
+        assert_eq!(final_draft["auto_rate_retries"], 1);
+        assert_eq!(f.attempts(), 1);
+        assert!(!f.cli(&args).status.success());
+        assert_eq!(f.attempts(), 1);
+        f.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn correction_only_verified_no_dispatch_preserves_history_and_requires_new_send_preview() {
+    for backend in ["jira", "tempo"] {
+        let f = Fixture::new(backend).await;
+        let (_, original_preview) = f.http("GET", "/preview", Value::Null).await;
+        // The first remote operation is confirmed. The second is definitely
+        // not dispatched. Correction must preserve the first receipt/timeline.
+        std::fs::write(f.root.join("worklog-no-dispatch"), "DEMO-2").unwrap();
+        let (_, draft) = f
+            .http(
+                "POST",
+                "/send",
+                json!({"expected":original_preview["expected"],"confirmed":true}),
+            )
+            .await;
+        assert_eq!(draft["entries"][0]["status"], "sent");
+        assert_eq!(draft["entries"][1]["status"], "failed");
+        assert_eq!(draft["entries"][1]["receipt"]["outcome"], "not_dispatched");
+        assert_eq!(f.attempts(), 1);
+        let first_receipt = draft["entries"][0]["receipt"].clone();
+        let failed_receipt = draft["entries"][1]["receipt"].clone();
+        assert!(
+            !f.cli(&[
+                "correct-preview",
+                "--issue",
+                "DEMO-1",
+                "--minutes",
+                "45",
+                "--comment",
+                "changed"
+            ])
+            .status
+            .success()
+        );
+        let req = json!({"issue":"DEMO-2","minutes":45,"comment":"changed"});
+        let (_, view) = f.http("POST", "/correct/preview", req.clone()).await;
+        assert_eq!(view["replacement"]["minutes"], 45);
+        assert_eq!(view["previous"]["minutes"], 60);
+        let cmd = f.cli(&[
+            "correct-preview",
+            "--issue",
+            "DEMO-2",
+            "--minutes",
+            "45",
+            "--comment",
+            "changed",
+        ]);
+        assert!(
+            cmd.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cmd.stderr)
+        );
+        assert_eq!(serde_json::from_slice::<Value>(&cmd.stdout).unwrap(), view);
+        let mut mcp = req.clone();
+        mcp["date"] = json!(DATE);
+        assert_eq!(
+            f.mcp("ted_worklog_correct_preview", mcp.clone()).unwrap(),
+            view
+        );
+        let mut apply = req.clone();
+        apply["expected"] = view["expected"].clone();
+        apply["confirmed"] = json!(false);
+        assert!(
+            !f.http("POST", "/correct/apply", apply.clone())
+                .await
+                .0
+                .contains("200")
+        );
+        apply["confirmed"] = json!(true);
+        let mut bad = mcp.clone();
+        bad["expected"] = json!("0".repeat(64));
+        bad["confirmed"] = json!(true);
+        assert!(f.mcp("ted_worklog_correct_apply", bad).is_err());
+        std::fs::write(f.root.join("worklog-actor"), "other").unwrap();
+        assert!(
+            !f.http("POST", "/correct/apply", apply.clone())
+                .await
+                .0
+                .contains("200")
+        );
+        std::fs::remove_file(f.root.join("worklog-actor")).unwrap();
+        assert_eq!(f.attempts(), 1);
+        let final_view = if backend == "jira" {
+            let mut mcp_apply = apply.clone();
+            mcp_apply["date"] = json!(DATE);
+            f.mcp("ted_worklog_correct_apply", mcp_apply).unwrap()
+        } else {
+            let (status, body) = f.http("POST", "/correct/apply", apply.clone()).await;
+            assert!(status.contains("200"), "{status} {body}");
+            body
+        };
+        assert_eq!(final_view["correction_count"], 1);
+        let (_, after) = f.http("GET", "", Value::Null).await;
+        assert_eq!(after["entries"][0]["receipt"], first_receipt);
+        assert_eq!(after["entries"][1]["status"], "draft");
+        assert!(after["entries"][1]["receipt"].is_null());
+        assert_eq!(after["corrections"][0]["receipt_before"], failed_receipt);
+        assert_eq!(after["corrections"][0]["new_payload"]["minutes"], 45);
+        assert_eq!(after["corrections"][0]["new_payload"]["comment"], "changed");
+        assert_eq!(after["auto_send_attempted"], true);
+        assert_eq!(after["auto_rate_retries"], 1);
+        assert!(!f.cli(&["prepare", "--force"]).status.success());
+        assert!(
+            !f.cli(&[
+                "send",
+                "--expected",
+                original_preview["expected"].as_str().unwrap(),
+                "--yes"
+            ])
+            .status
+            .success()
+        );
+        assert_eq!(f.attempts(), 1);
+        // A newly confirmed exact send preview may send only the draft, not
+        // the previously confirmed row. Correction itself sent nothing.
+        std::fs::remove_file(f.root.join("worklog-no-dispatch")).unwrap();
+        let (_, next) = f.http("GET", "/preview", Value::Null).await;
+        assert_eq!(next["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(next["entries"][0]["issue"], "DEMO-2");
+        assert_eq!(next["entries"][0]["minutes"], 45);
+        let (_, sent) = f
+            .http(
+                "POST",
+                "/send",
+                json!({"expected":next["expected"],"confirmed":true}),
+            )
+            .await;
+        assert_eq!(f.attempts(), 2);
+        assert_eq!(sent["entries"][0]["receipt"], first_receipt);
+        assert_eq!(sent["entries"][1]["status"], "sent");
+        assert_eq!(sent["corrections"][0]["receipt_before"], failed_receipt);
+        f.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_apply_claim_conflict_and_stale_revision_no_mutation() {
+    let f = Fixture::new("jira").await;
+    let (_, preview) = f.http("GET", "/preview", Value::Null).await;
+    std::fs::write(f.root.join("worklog-lost-reply"), "").unwrap();
+    let (_, draft) = f
+        .http(
+            "POST",
+            "/send",
+            json!({"expected":preview["expected"],"confirmed":true}),
+        )
+        .await;
+    assert_eq!(draft["entries"][0]["status"], "uncertain");
+    std::fs::remove_file(f.root.join("worklog-lost-reply")).unwrap();
+    std::fs::write(f.root.join("worklog-proof-mode"), "positive").unwrap();
+    let (_, exact) = f
+        .http(
+            "POST",
+            "/reconcile/preview",
+            json!({"issue":"DEMO-1","jira_id":"42"}),
+        )
+        .await;
+    // Any newly saved draft revision invalidates the prior confirmation.
+    let (status,_)=f.http("PUT","",json!({"revision":draft["revision"],"entries":[{"key":"DEMO-1","minutes":60,"comment":"first"},{"key":"DEMO-2","minutes":60,"comment":"changed"}]})).await;
+    assert!(status.contains("200"));
+    assert!(
+        !f.http(
+            "POST",
+            "/reconcile/apply",
+            json!({"issue":"DEMO-1","jira_id":"42","confirmed":true,"expected":exact["expected"]})
+        )
+        .await
+        .0
+        .contains("200")
+    );
+    let (_, fresh) = f
+        .http(
+            "POST",
+            "/reconcile/preview",
+            json!({"issue":"DEMO-1","jira_id":"42"}),
+        )
+        .await;
+    let expected = fresh["expected"].as_str().unwrap();
+    let count = || {
+        std::fs::read_to_string(f.root.join("worklog-proof-reads"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    let baseline = count();
+    std::fs::write(f.root.join("worklog-proof-delay"), "").unwrap();
+    let mut child = f
+        .cli_command(&[
+            "reconcile-apply",
+            "--issue",
+            "DEMO-1",
+            "--jira-id",
+            "42",
+            "--expected",
+            expected,
+            "--yes",
+        ])
+        .spawn()
+        .unwrap();
+    for _ in 0..100 {
+        if count() > baseline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(count() > baseline);
+    assert!(
+        !f.http(
+            "POST",
+            "/reconcile/apply",
+            json!({"issue":"DEMO-1","jira_id":"42","confirmed":true,"expected":expected})
+        )
+        .await
+        .0
+        .contains("200")
+    );
+    assert!(child.wait().unwrap().success());
+    assert_eq!(f.attempts(), 1);
+    let (_, view) = f.http("GET", "/inventory", Value::Null).await;
+    assert_eq!(view["entries"][0]["status"], "sent");
+    assert_eq!(view["entries"][1]["status"], "draft");
+    f.close().await;
 }

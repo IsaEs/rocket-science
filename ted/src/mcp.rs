@@ -147,6 +147,7 @@ fn tools() -> Vec<Value> {
         false,
     );
     entries.extend(crate::mcp_approvals::tools());
+    entries.extend(crate::mcp_worklog::tools());
     entries.extend(crate::mcp_compare::tools());
     entries.extend(crate::mcp_pr::tools());
     entries.extend(crate::mcp_monitoring::tools());
@@ -643,6 +644,9 @@ async fn handle_with_cache(
                 if name.starts_with("ted_approvals_") {
                     return crate::mcp_approvals::call(name, args, config, cwd, state_dir).await;
                 }
+                if name.starts_with("ted_worklog_") {
+                    return crate::mcp_worklog::call(name, args, config, cwd, state_dir).await;
+                }
                 if name.starts_with("ted_review_session_") {
                     return review_session_call(name, args, state_dir);
                 }
@@ -1049,7 +1053,7 @@ mod tests {
     }
     #[test]
     fn tools_are_typed_and_not_overridable() {
-        assert_eq!(tools().len(), 99);
+        assert_eq!(tools().len(), 104);
         assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());
         assert!(
             decode_workspace(

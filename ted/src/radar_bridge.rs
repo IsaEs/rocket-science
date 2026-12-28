@@ -340,6 +340,34 @@ impl<'a> RadarBridge<'a> {
             .await
     }
 
+    /// Dedicated read-only proof command, not worklog-add or a raw write
+    /// disguised as an observation. Any old/incompatible Radar fails closed.
+    pub(crate) async fn worklog_proof(
+        &self,
+        backend: &str,
+        payload: &str,
+        token: &str,
+        id: Option<&str>,
+    ) -> Result<Value> {
+        ensure_exact_worklog_proof_args(backend, payload, token, id)?;
+        let mut args = vec![
+            backend.into(),
+            "worklog-proof".into(),
+            format!("--payload={payload}"),
+            format!("--token={token}"),
+        ];
+        if let Some(id) = id {
+            args.push(format!("--id={id}"));
+        }
+        self.exec_checked(args, &[], |data| {
+            if data["worklog_proof"] != 1 {
+                bail!("Unsupported Radar worklog proof version");
+            }
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn read(&self, request: ReadRequest<'_>) -> Result<Value> {
         let args = request.args()?;
         self.exec_checked(args, &[], |data| request.validate_response(data))
@@ -1294,6 +1322,24 @@ impl WriteRequest<'_> {
             }
         }
     }
+}
+
+fn ensure_exact_worklog_proof_args(
+    backend: &str,
+    payload: &str,
+    token: &str,
+    id: Option<&str>,
+) -> Result<()> {
+    if payload.len() > 32 * 1024
+        || token.len() != 64
+        || !token.bytes().all(|b| b.is_ascii_hexdigit())
+        || !(backend == "tempo" && id.is_none()
+            || backend == "jira"
+                && id.is_some_and(|s| s.parse::<u64>().is_ok_and(|n| n > 0 && n.to_string() == s)))
+    {
+        bail!("Invalid exact worklog proof request");
+    }
+    Ok(())
 }
 
 fn validate_worklog(

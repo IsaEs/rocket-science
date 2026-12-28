@@ -664,6 +664,59 @@ enum WorklogCommand {
         #[arg(long)]
         date: Option<String>,
     },
+    /// Read saved receipt status without remote operations or state changes.
+    Inventory {
+        #[arg(long)]
+        date: Option<String>,
+    },
+    /// Read-only exact remote evidence; absent/ambiguous is always unknown.
+    ReconcilePreview {
+        #[arg(long)]
+        date: Option<String>,
+        #[arg(long)]
+        issue: String,
+        #[arg(long)]
+        jira_id: Option<String>,
+    },
+    /// Explicitly record a freshly rechecked positive ID locally, never dispatch.
+    ReconcileApply {
+        #[arg(long)]
+        date: Option<String>,
+        #[arg(long)]
+        issue: String,
+        #[arg(long)]
+        jira_id: Option<String>,
+        #[arg(long)]
+        expected: String,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Preview a correction of a verified no-dispatch receipt; read only.
+    CorrectPreview {
+        #[arg(long)]
+        date: Option<String>,
+        #[arg(long)]
+        issue: String,
+        #[arg(long)]
+        minutes: u32,
+        #[arg(long)]
+        comment: String,
+    },
+    /// Preserve the old receipt and prepare a fresh draft, not a worklog send.
+    CorrectApply {
+        #[arg(long)]
+        date: Option<String>,
+        #[arg(long)]
+        issue: String,
+        #[arg(long)]
+        minutes: u32,
+        #[arg(long)]
+        comment: String,
+        #[arg(long)]
+        expected: String,
+        #[arg(long)]
+        yes: bool,
+    },
     /// Send only an explicitly confirmed exact preview.
     Send {
         #[arg(long)]
@@ -2241,6 +2294,96 @@ async fn run(command: Command) -> Result<()> {
                         .context("No worklog draft")?;
                     let preview = worklog::preview(&bridge, &settings.worklog, &draft).await?;
                     println!("{}", serde_json::to_string_pretty(&preview)?);
+                }
+                WorklogCommand::Inventory { date } => {
+                    let date = date.unwrap_or_else(worklog::today);
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&worklog::inventory(&store, &date)?)?
+                    );
+                }
+                WorklogCommand::ReconcilePreview {
+                    date,
+                    issue,
+                    jira_id,
+                } => {
+                    let date = date.unwrap_or_else(worklog::today);
+                    let result = worklog::recovery_preview(
+                        &bridge,
+                        &store,
+                        &date,
+                        &worklog::RecoveryRequest { issue, jira_id },
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&result)?);
+                }
+                WorklogCommand::ReconcileApply {
+                    date,
+                    issue,
+                    jira_id,
+                    expected,
+                    yes,
+                } => {
+                    let date = date.unwrap_or_else(worklog::today);
+                    let result = worklog::recovery_apply(
+                        &bridge,
+                        &store,
+                        &date,
+                        &worklog::RecoveryApply {
+                            issue,
+                            jira_id,
+                            expected,
+                            confirmed: yes,
+                        },
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&result)?);
+                }
+                WorklogCommand::CorrectPreview {
+                    date,
+                    issue,
+                    minutes,
+                    comment,
+                } => {
+                    let date = date.unwrap_or_else(worklog::today);
+                    let result = worklog::correction_preview(
+                        &bridge,
+                        &settings.worklog,
+                        &store,
+                        &date,
+                        &worklog::CorrectionRequest {
+                            issue,
+                            minutes,
+                            comment,
+                        },
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&result)?);
+                }
+                WorklogCommand::CorrectApply {
+                    date,
+                    issue,
+                    minutes,
+                    comment,
+                    expected,
+                    yes,
+                } => {
+                    let date = date.unwrap_or_else(worklog::today);
+                    let result = worklog::correction_apply(
+                        &bridge,
+                        &settings.worklog,
+                        &store,
+                        &date,
+                        &worklog::CorrectionApply {
+                            issue,
+                            minutes,
+                            comment,
+                            expected,
+                            confirmed: yes,
+                        },
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&result)?);
                 }
                 WorklogCommand::Send {
                     date,

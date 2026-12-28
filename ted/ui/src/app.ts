@@ -55,6 +55,7 @@ type Entry = {
   status: EntryStatus;
   error?: string;
   note?: string;
+  receipt?: { payload: { backend: string }; id?: string | null; outcome: string; reconciled_from?: unknown };
 };
 type Draft = {
   revision: string;
@@ -65,6 +66,7 @@ type Draft = {
   warnings: string[];
   entries: Entry[];
   retry_not_before?: number | null;
+  corrections?: unknown[];
 };
 type Live = { path: string; services: Record<string, string> };
 type Scored = { key: string; score: number; readiness: string; missing: string[]; escapes: string[]; note: string };
@@ -1586,11 +1588,11 @@ async function prepareDraft(body: HTMLElement, button: HTMLButtonElement): Promi
   }
 }
 
-function confirmWorklogPreview(detail: string, observeOnly=false): Promise<boolean> {
+function confirmWorklogPreview(detail: string, observeOnly=false, localOnly=false): Promise<boolean> {
   return new Promise(resolve => {
     const dialog = h("dialog", {class: "worklog-preview-dialog", ariaLabel: "Kesin worklog önizlemesi"});
     const cancel = h("button", {type: "button", textContent: "İptal"});
-    const apply = h("button", {type: "button", class: "primary", textContent: observeOnly ? "Sadece mevcut kaydı doğrula" : "Bu kayıtları onayla ve gönder"});
+    const apply = h("button", {type: "button", class: "primary", textContent: localOnly ? "Yerel değişikliği onayla" : observeOnly ? "Sadece mevcut kaydı doğrula" : "Bu kayıtları onayla ve gönder"});
     cancel.addEventListener("click", () => dialog.close("cancel"));
     apply.addEventListener("click", () => dialog.close("confirmed"));
     dialog.addEventListener("close", () => { const ok = dialog.returnValue === "confirmed"; dialog.remove(); resolve(ok); }, {once: true});
@@ -1621,6 +1623,78 @@ function drawDraft(body: HTMLElement, draft: Draft): void {
     const record = { entry, minutes, comment, removed: false };
     rows.push(record);
     const remove = h("button", { type: "button", textContent: "Sil", disabled: locked });
+    const recoveryRow = h("div", { class: "bar" });
+    if (entry.status === "sent" && entry.receipt?.id) {
+      recoveryRow.append(h("span", {class: "muted", textContent: `Uzak kayıt ID: ${entry.receipt.id}`}));
+    }
+    if (entry.status === "uncertain" || entry.status === "blocked") {
+      if (!entry.receipt) {
+        recoveryRow.append(h("span", {class: "muted", textContent: "Özgün gönderim kanıtı yok; otomatik uzlaştırılamaz."}));
+      } else {
+        const jira = entry.receipt.payload.backend === "jira";
+        const jiraId = h("input", {type: "text", inputMode: "numeric", placeholder: "Jira worklog ID", size: 12, value: entry.receipt.id ?? ""});
+        if (jira) recoveryRow.append(jiraId);
+        const verify = h("button", {type: "button", textContent: "Mevcut kaydı doğrula"});
+        verify.addEventListener("click", async () => {
+          if (isBusy) return;
+          // Do not silently lose unsaved edits to other entries on redraw.
+          const current = edits();
+          if (current.length !== draft.entries.length || current.some((e,i)=> e.key!==draft.entries[i].key || e.minutes!==draft.entries[i].minutes || e.comment!==draft.entries[i].comment)) {
+            message.className = "warn"; message.textContent = "Önce taslak değişikliklerini kaydet."; return;
+          }
+          const req: {issue:string; jira_id?:string} = {issue:entry.key};
+          if (jira) {
+            if (!/^[1-9][0-9]*$/.test(jiraId.value.trim())) {
+              message.className = "warn"; message.textContent = "Jira için pozitif uzak worklog ID gir."; return;
+            }
+            req.jira_id = jiraId.value.trim();
+          }
+          verify.disabled = true; busy(true);
+          try {
+            const view = await api<{outcome:string; expected?:string|null; receipt_id?:string|null; backend:string; context:{profile:string; site:string; actor:string}; date:string; issue:string; message:string}>(`/worklog/${draft.date}/reconcile/preview`,{method:"POST",body:JSON.stringify(req)});
+            if (view.outcome !== "positive" || !view.expected || !view.receipt_id) {
+              message.className = "warn"; message.textContent = "Kesin mevcut kayıt kanıtı yok. Bu gün engelli kalır; yeniden gönderme."; return;
+            }
+            if (!await confirmWorklogPreview(`Sadece yerel kayıt uzlaştırılacak. Jira/Tempo'ya yeni worklog yazılmayacak.
+${view.backend} · ${view.context.profile} · ${view.context.actor} · ${view.context.site}
+${view.issue} · ${view.date} · Uzak ID: ${view.receipt_id}`, true, true)) return;
+            await api(`/worklog/${draft.date}/reconcile/apply`, {method:"POST",body:JSON.stringify({...req,expected:view.expected,confirmed:true})});
+            drawDraft(body, await api<Draft>(`/worklog/${draft.date}`)); void refreshStatus();
+          } catch (error) {
+            message.className = "error"; message.textContent = String((error as Error).message);
+          } finally { verify.disabled = false; busy(false); }
+        });
+        recoveryRow.append(verify);
+      }
+    }
+    if (entry.status === "failed" && entry.receipt?.outcome === "not_dispatched") {
+      const newMinutes = h("input", {type:"number",min:"1",max:"1440",value:String(entry.minutes),size:5,ariaLabel:"Düzeltilmiş süre (dk)"});
+      const newComment = h("input", {type:"text",value:entry.comment,maxLength:4000,ariaLabel:"Düzeltilmiş açıklama"});
+      const correct = h("button", {type:"button",textContent:"Gönderilmemiş taslağı düzelt"});
+      correct.addEventListener("click", async () => {
+        if (isBusy) return;
+        const current = edits();
+        if (current.length !== draft.entries.length || current.some((e,i)=>e.key!==draft.entries[i].key || e.minutes!==draft.entries[i].minutes || e.comment!==draft.entries[i].comment)) {
+          message.className="warn"; message.textContent="Önce taslak değişikliklerini kaydet."; return;
+        }
+        const minutes = Number(newMinutes.value);
+        if (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440) {
+          message.className="warn"; message.textContent="Düzeltilmiş süre 1–1440 dakika olmalı."; return;
+        }
+        const req={issue:entry.key,minutes,comment:newComment.value};
+        correct.disabled=true;busy(true);
+        try {
+          const view = await api<{expected:string; previous:unknown; replacement:unknown}>(`/worklog/${draft.date}/correct/preview`, {method:"POST",body:JSON.stringify(req)});
+          const detail = "Önceki kaydın gönderilmediği doğrulandı. Eski belge saklanacak, yalnız yeni yerel taslak hazırlanacak. Ayrı gönderim önizlemesi ve onay gerekir.\n\nÖnceki:\n"+JSON.stringify(view.previous,null,2)+"\n\nYeni:\n"+JSON.stringify(view.replacement,null,2);
+          if (!await confirmWorklogPreview(detail,true,true)) return;
+          await api(`/worklog/${draft.date}/correct/apply`, {method:"POST",body:JSON.stringify({...req,expected:view.expected,confirmed:true})});
+          drawDraft(body, await api<Draft>(`/worklog/${draft.date}`)); void refreshStatus();
+        } catch (error) {
+          message.className="error"; message.textContent=String((error as Error).message);
+        } finally { correct.disabled=false;busy(false); }
+      });
+      recoveryRow.append(newMinutes,newComment,correct);
+    }
     const tr = h(
       "tr",
       {},
@@ -1639,7 +1713,7 @@ function drawDraft(body: HTMLElement, draft: Draft): void {
       ),
       h("td", {}, minutes),
       h("td", {}, comment, entry.error ? h("div", { class: "error", textContent: entry.error }) : null, entry.note ? h("div", { class: "muted", textContent: entry.note }) : null),
-      h("td", {}, pill(entry.status === "sent" ? "gönderildi" : entry.status === "failed" ? "hata" : entry.status === "uncertain" ? "belirsiz; tekrar gönderme" : entry.status === "blocked" ? "ön kontrol engeli; POST yok" : "taslak", entry.status)),
+      h("td", {}, pill(entry.status === "sent" ? "gönderildi" : entry.status === "failed" ? "hata" : entry.status === "uncertain" ? "belirsiz; tekrar gönderme" : entry.status === "blocked" ? "ön kontrol engeli; POST yok" : "taslak", entry.status), recoveryRow),
       h("td", {}, remove),
     );
     remove.addEventListener("click", () => {
@@ -1680,7 +1754,7 @@ function drawDraft(body: HTMLElement, draft: Draft): void {
   const save = h("button", { type: "button", textContent: "Kaydet" });
   const hasBlocked = draft.entries.some(e=>e.status==="blocked");
   const send = h("button", { type: "button", class: "primary", textContent: hasBlocked ? "Engelli kaydı yeniden kontrol et" : draft.entries.some(e => e.status === "failed") ? "Kalanları gönder" : "Gönder" });
-  const hasSent = draft.entries.some((e) => e.status !== "draft");
+  const hasSent = Boolean(draft.corrections?.length) || draft.entries.some((e) => e.status !== "draft");
   const hasUncertain = draft.entries.some(e => e.status === "uncertain");
   const rebuild = h("button", { type: "button", textContent: "Yeniden hazırla", disabled: hasSent });
   const cooldown = () => Math.max(0, (draft.retry_not_before ?? 0) * 1000 - Date.now());

@@ -4,7 +4,8 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
 (async()=>{
  const browser=await chromium.launch({headless:true,...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE?{executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE}:{})});
  try {
-  let observeMode=false;
+  let observeMode=false,proofPositive=false;
+  const recoveryWrites=[],correctionWrites=[];
   const page=await browser.newPage({viewport:{width:1100,height:800}});
   const root=path.join(__dirname,".."),errors=[],sends=[];
   page.on("pageerror",e=>errors.push(e.message));
@@ -22,6 +23,25 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
    if(u.pathname.startsWith("/api/sessions/"))return json({sessions:[]});
    if(u.pathname.endsWith("/logged"))return json({logged:[]});
    if(u.pathname.startsWith("/api/worklog/")){
+    if(u.pathname.endsWith("/reconcile/preview")) {
+     assert.deepEqual(req.postDataJSON(),{issue:"DEMO-1",jira_id:"42"});
+     return json({date,issue:"DEMO-1",backend:"jira",context:{profile:"fixture",site:"https://jira.example/rest/api/2",actor:"me"},outcome:proofPositive?"positive":"unknown",receipt_id:proofPositive?"42":null,expected:proofPositive?token:null});
+    }
+    if(u.pathname.endsWith("/reconcile/apply")){
+     recoveryWrites.push(req.postDataJSON());assert.deepEqual(recoveryWrites.at(-1),{issue:"DEMO-1",jira_id:"42",expected:token,confirmed:true});
+     draft.entries[0].status="sent";draft.entries[0].receipt.id="42";draft.revision="recovered";
+     return json({date,revision:draft.revision,entries:[]});
+    }
+    if(u.pathname.endsWith("/correct/preview")){
+     assert.deepEqual(req.postDataJSON(),{issue:"DEMO-1",minutes:45,comment:"corrected"});
+     return json({expected:token,previous:{minutes:60,comment:long},replacement:{minutes:45,comment:"corrected"}});
+    }
+    if(u.pathname.endsWith("/correct/apply")){
+     correctionWrites.push(req.postDataJSON());assert.deepEqual(correctionWrites.at(-1),{issue:"DEMO-1",minutes:45,comment:"corrected",expected:token,confirmed:true});
+     draft.entries[0]={...draft.entries[0],status:"draft",receipt:undefined,minutes:45,comment:"corrected"};
+     draft.corrections=[{}];draft.revision="corrected";
+     return json({date,revision:draft.revision,entries:[]});
+    }
     if(u.pathname.endsWith("/preview"))return json({expected:token,observe_only:observeMode,entries:[{backend:"tempo",context:{profile:"fixture",site:"https://jira.example/rest/api/2",actor:"me"},issue:"DEMO-1",date,start:"08:00",utc_offset:"",minutes:60,comment:draft.entries[0].comment,attributes:[["_Account_","a"]],marker:"[ted:2026-12-15:DEMO-1]"}]});
     if(u.pathname.endsWith("/send")){
      sends.push(req.postDataJSON());assert.deepEqual(sends.at(-1),{expected:token,confirmed:true});
@@ -62,6 +82,33 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   await modal.getByRole("button",{name:"Sadece mevcut kaydı doğrula"}).click();
   await page.getByText("Verified existing worklog; not written again",{exact:true}).waitFor();
   assert.equal(sends.length,2);
+  // Recovery of a previously uncertain Jira receipt is read-only until
+  // explicit local confirmation. Unknown evidence preserves the send fence.
+  draft.entries[0].status="uncertain";draft.entries[0].receipt={payload:{backend:"jira"},outcome:"attempted"};draft.entries[0].note="";draft.revision="uncertain-proof";
+  await page.reload();await page.getByRole("button",{name:"Worklog",exact:true}).click();
+  await page.getByPlaceholder("Jira worklog ID").fill("42");
+  const verify=page.getByRole("button",{name:"Mevcut kaydı doğrula",exact:true});
+  await verify.click();await page.getByText("Kesin mevcut kayıt kanıtı yok.",{exact:false}).waitFor();
+  assert.ok(await page.getByRole("button",{name:"Gönder",exact:true}).isDisabled());
+  assert.equal(recoveryWrites.length,0);
+  proofPositive=true;await verify.click();await modal.waitFor();
+  assert.ok((await modal.locator("pre").textContent()).includes("Uzak ID: 42"));
+  await modal.getByRole("button",{name:"İptal"}).click();await modal.waitFor({state:"detached"});
+  assert.equal(recoveryWrites.length,0);
+  await verify.click();await modal.getByRole("button",{name:"Yerel değişikliği onayla"}).click();
+  await page.getByText("Uzak kayıt ID: 42",{exact:true}).waitFor();
+  assert.equal(recoveryWrites.length,1);
+  // Separate fixture: only an explicitly proven no-dispatch receipt is
+  // editable through the separate correction preview. New send not invoked.
+  draft.entries[0].status="failed";draft.entries[0].receipt={payload:{backend:"jira"},outcome:"not_dispatched"};draft.revision="no-dispatch";
+  await page.reload();await page.getByRole("button",{name:"Worklog",exact:true}).click();
+  await page.getByLabel("Düzeltilmiş süre (dk)").fill("45");
+  await page.getByLabel("Düzeltilmiş açıklama").fill("corrected");
+  await page.getByRole("button",{name:"Gönderilmemiş taslağı düzelt",exact:true}).click();
+  await modal.getByRole("button",{name:"Yerel değişikliği onayla"}).click();
+  await page.getByText("taslak",{exact:true}).waitFor();
+  assert.equal(correctionWrites.length,1);assert.equal(sends.length,2);
+  assert.ok(await page.getByRole("button",{name:"Yeniden hazırla",exact:true}).isDisabled());
   assert.deepEqual(errors,[]);
   console.log("Worklog exact visible scrollable preview, cancel, revision token and uncertain lock PASS");
  }finally{await browser.close();}

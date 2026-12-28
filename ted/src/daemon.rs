@@ -618,6 +618,17 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/worklog/{date}/logged", get(logged_worklogs))
         .route("/worklog/{date}/prepare", post(prepare_draft))
         .route("/worklog/{date}/preview", get(preview_worklog))
+        .route("/worklog/{date}/inventory", get(worklog_inventory))
+        .route(
+            "/worklog/{date}/reconcile/preview",
+            post(preview_reconciliation),
+        )
+        .route(
+            "/worklog/{date}/reconcile/apply",
+            post(apply_reconciliation),
+        )
+        .route("/worklog/{date}/correct/preview", post(preview_correction))
+        .route("/worklog/{date}/correct/apply", post(apply_correction))
         .route("/worklog/{date}/send", post(send_draft))
         .route("/sessions/{date}", get(list_sessions).post(add_session))
         .route(
@@ -2172,6 +2183,62 @@ async fn get_draft(State(app): State<Arc<App>>, UrlPath(date): UrlPath<String>) 
     }
 }
 
+async fn worklog_inventory(
+    State(app): State<Arc<App>>,
+    UrlPath(date): UrlPath<String>,
+) -> Response {
+    match worklog::inventory(&app.store, &date) {
+        Ok(view) => Json(view).into_response(),
+        Err(err) => failure(err),
+    }
+}
+async fn preview_reconciliation(
+    State(app): State<Arc<App>>,
+    UrlPath(date): UrlPath<String>,
+    Json(body): Json<worklog::RecoveryRequest>,
+) -> Response {
+    match worklog::recovery_preview(&app.bridge(), &app.store, &date, &body).await {
+        Ok(view) => Json(view).into_response(),
+        Err(err) => failure(err),
+    }
+}
+async fn apply_reconciliation(
+    State(app): State<Arc<App>>,
+    UrlPath(date): UrlPath<String>,
+    Json(body): Json<worklog::RecoveryApply>,
+) -> Response {
+    let _guard = app.worklog_lock.lock().await;
+    match worklog::recovery_apply(&app.bridge(), &app.store, &date, &body).await {
+        Ok(view) => Json(view).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+async fn preview_correction(
+    State(app): State<Arc<App>>,
+    UrlPath(date): UrlPath<String>,
+    Json(body): Json<worklog::CorrectionRequest>,
+) -> Response {
+    match worklog::correction_preview(&app.bridge(), &app.config.worklog, &app.store, &date, &body)
+        .await
+    {
+        Ok(view) => Json(view).into_response(),
+        Err(err) => failure(err),
+    }
+}
+async fn apply_correction(
+    State(app): State<Arc<App>>,
+    UrlPath(date): UrlPath<String>,
+    Json(body): Json<worklog::CorrectionApply>,
+) -> Response {
+    let _guard = app.worklog_lock.lock().await;
+    match worklog::correction_apply(&app.bridge(), &app.config.worklog, &app.store, &date, &body)
+        .await
+    {
+        Ok(view) => Json(view).into_response(),
+        Err(err) => failure(err),
+    }
+}
 async fn logged_worklogs(State(app): State<Arc<App>>, UrlPath(date): UrlPath<String>) -> Response {
     if !crate::radar_bridge::valid_date(&date) {
         return error(StatusCode::BAD_REQUEST, "Date must use YYYY-MM-DD");
