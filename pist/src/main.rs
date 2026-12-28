@@ -682,6 +682,12 @@ fn execute(command: Cmd) -> io::Result<u8> {
             services,
             expect,
         } => {
+            let mut seen = std::collections::BTreeSet::new();
+            if let Some((service, _)) = expect.iter().find(|(s, _)| !seen.insert(s.clone())) {
+                return Err(io::Error::other(format!(
+                    "--expect: '{service}' birden fazla kez verildi"
+                )));
+            }
             let expect: serde_json::Map<String, serde_json::Value> = expect
                 .into_iter()
                 .map(|(service, branch)| (service, serde_json::json!(branch)))

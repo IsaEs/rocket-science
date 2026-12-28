@@ -236,6 +236,15 @@ fn start_expect_is_validated_over_cli_and_mcp() {
             .unwrap();
         assert!(!out.status.success(), "{bad}");
     }
+    // Aynı servis iki kez verilirse "sonuncu kazanır" yerine hata.
+    let out = pist()
+        .args([
+            "start", "PROJ-1", "shop", "--expect", "shop=a", "--expect", "shop=b",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("birden fazla"));
     let mut mcp = pist()
         .arg("mcp")
         .stdin(std::process::Stdio::piped())
