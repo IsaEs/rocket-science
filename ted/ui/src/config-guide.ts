@@ -190,7 +190,7 @@ const CONFIG_GUIDE: ConfigGuideSection[] = [
       "allow.origin_url": "Checkout'un güvenilen origin adresi; tam metin olarak karşılaştırılır (benzer son ekli başka yol reddedilir), ext::/fd:: gibi yardımcı taşıma yok.",
     },
     example: `[[epic_integration.allow]]\nenvironment = "test"\nproject = "PROJ"\nrepo = "app"\nepic_ref = "refs/heads/epic/example"\norigin_url = "https://git.example.invalid/scm/PROJ/app.git"`,
-    note: "Çıktıda merge_permitted ve integration_eligible her zaman false'tur; Jira alt görev bağı doğrulanmaz (task_link_verified false), bu yüzden öneri her zaman blocked kalır. CLI: ted epic-integration check; MCP: ted_epic_integration_check.",
+    note: "Çıktıda merge_permitted ve integration_eligible her zaman false'tur; Jira alt görev bağı, istekte iki Jira anahtarı ve güvenilen bitbucket_url varsa Jira geliştirme panelinden doğrulanabilir; bu yalnız kanıttır, insan onayı değildir. Öneri her zaman blocked kalır. CLI: ted epic-integration check; MCP: ted_epic_integration_check.",
   },
   {
     id: "worklog", title: "Worklog · günlük süre ve Tempo 429",
