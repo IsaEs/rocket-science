@@ -485,7 +485,9 @@ pub async fn execute(
     state_dir: &Path,
 ) -> Result<Value> {
     use Request::*;
-    let store = Store::new(state_dir).with_session_root(&config.agent.session_root);
+    let store = Store::new(state_dir)
+        .with_session_root(&config.agent.session_root)
+        .with_origin_hints(crate::agent_run::origin_hints(&config.agent.repos));
     match req {
         Overview => overview(config, state_dir),
         LiveVersions => {

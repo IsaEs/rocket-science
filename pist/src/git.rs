@@ -10,12 +10,19 @@ use std::process::Command;
 
 fn run(repo: &Path, args: &[&OsStr]) -> io::Result<String> {
     let mut command = Command::new("git");
-    command
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        // Pencereden çalışırken şifre sorusu cevapsız kalıp asılı durmasın.
-        .env("GIT_TERMINAL_PROMPT", "0");
+    command.arg("-C").arg(repo).args(args);
+    // Dışarıdan gelen GIT_DIR, GIT_WORK_TREE, GIT_CONFIG_* vb. başka repoya yönlendirmesin.
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("GIT_")
+        {
+            command.env_remove(key);
+        }
+    }
+    // Pencereden çalışırken şifre sorusu cevapsız kalıp asılı durmasın.
+    command.env("GIT_TERMINAL_PROMPT", "0");
     crate::runner::hide_window(&mut command);
     let output = command
         .output()
@@ -26,7 +33,7 @@ fn run(repo: &Path, args: &[&OsStr]) -> io::Result<String> {
         Err(err(format!(
             "git ({}): {}",
             repo.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
+            mask_urls(String::from_utf8_lossy(&output.stderr).trim())
         )))
     }
 }
@@ -311,6 +318,28 @@ pub fn prepare(config: &Config, profile: &str, id: &str) -> io::Result<Prepared>
     })
 }
 
+/// Metindeki `scheme://kullanıcı:parola@host` kalıplarından kimlik bilgisini siler.
+pub fn mask_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("://") {
+        let (head, tail) = rest.split_at(at + 3);
+        out.push_str(head);
+        let end = tail
+            .find(|c: char| c.is_whitespace() || "/'\"".contains(c))
+            .unwrap_or(tail.len());
+        let authority = &tail[..end];
+        out.push_str(
+            authority
+                .rsplit_once('@')
+                .map_or(authority, |(_, host)| host),
+        );
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Tam commit SHA'sı mı (40 veya 64 onaltılık hane)?
 fn is_sha(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.chars().all(|c| c.is_ascii_hexdigit())
@@ -325,6 +354,67 @@ fn default_base(repo: &Path) -> String {
         "HEAD"
     }
     .to_string()
+}
+
+/// URL'deki `kullanıcı:parola@` kısmını atar: karşılaştırmayı bozmasın, mesajlara sızmasın.
+pub fn strip_userinfo(url: &str) -> String {
+    match url.split_once("://") {
+        Some((scheme, rest)) => {
+            let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+            let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+            if path.is_empty() && !rest.contains('/') {
+                format!("{scheme}://{host}")
+            } else {
+                format!("{scheme}://{host}/{path}")
+            }
+        }
+        None => url.to_string(),
+    }
+}
+
+/// Repo başına kilit: aynı anda iki katı çağrı ortak çalışma alanını ezmesin.
+struct RepoLock(PathBuf);
+
+impl RepoLock {
+    fn acquire(repo: &Path) -> io::Result<Self> {
+        let common = git!(repo, "rev-parse", "--git-common-dir")?;
+        let path = repo.join(common.trim()).join("pist-strict.lock");
+        let started = std::time::Instant::now();
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(_) => return Ok(Self(path)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    // Çökmüş bir çağrıdan kalan kilit 10 dakikadan sonra geçersiz sayılır.
+                    let stale = std::fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age > std::time::Duration::from_secs(600));
+                    if stale {
+                        let _ = std::fs::remove_file(&path);
+                    } else if started.elapsed() > std::time::Duration::from_secs(60) {
+                        return Err(err(format!(
+                            "{} kilitli: başka bir pist worktree işlemi sürüyor",
+                            repo.display()
+                        )));
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl Drop for RepoLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// `prepare_strict` girdisi.
@@ -375,6 +465,7 @@ pub fn prepare_strict(
     if !repo.is_dir() {
         return Err(err(format!("repo yok: {}", repo.display())));
     }
+    let _lock = RepoLock::acquire(&repo)?;
     let from = spec.from;
     if !is_sha(from) && !is_full_ref(from) {
         return Err(err(format!(
@@ -387,13 +478,12 @@ pub fn prepare_strict(
     if !is_ref(&name) || name.starts_with("refs/") {
         return Err(err(format!("geçersiz branch adı: {name}")));
     }
-    let url = git!(&repo, "config", "--get", "remote.origin.url")
+    let url = git!(&repo, "remote", "get-url", "origin")
         .map_err(|_| err(format!("{id}: origin tanımlı değil")))?;
-    if url.trim() != spec.origin_url {
+    let (found, expected) = (strip_userinfo(url.trim()), strip_userinfo(spec.origin_url));
+    if found != expected {
         return Err(err(format!(
-            "{id}: origin URL'si beklenenle uyuşmuyor (bulunan '{}', beklenen '{}')",
-            url.trim(),
-            spec.origin_url
+            "{id}: origin URL'si beklenenle uyuşmuyor (bulunan '{found}', beklenen '{expected}')"
         )));
     }
     // Katı çalışma alanını sıfırla ve uzaktan taze doldur.
@@ -814,6 +904,56 @@ mod tests {
             .warning
             .is_some());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn userinfo_is_stripped_from_urls() {
+        assert_eq!(
+            strip_userinfo("https://user:secret@git.example.com/scm/p/r.git"),
+            "https://git.example.com/scm/p/r.git"
+        );
+        assert_eq!(strip_userinfo("https://token@host"), "https://host");
+        assert_eq!(
+            strip_userinfo("https://host/a@b/r.git"),
+            "https://host/a@b/r.git"
+        );
+        assert_eq!(strip_userinfo("git@host:p/r.git"), "git@host:p/r.git");
+        assert_eq!(strip_userinfo("/local/path"), "/local/path");
+    }
+
+    #[test]
+    fn credentials_are_masked_and_lock_is_exclusive() {
+        assert_eq!(
+            mask_urls("fatal: unable to access 'https://u:p@host/r.git/': 403 via ssh://k@h:22/x"),
+            "fatal: unable to access 'https://host/r.git/': 403 via ssh://h:22/x"
+        );
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let repo = std::env::temp_dir().join(format!("pist-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(&repo).unwrap();
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        let first = RepoLock::acquire(&repo).unwrap();
+        let path = first.0.clone();
+        assert!(path.exists());
+        // Kilit varken ikinci alıcı bekler; bırakılınca alır.
+        let waiter = {
+            let repo = repo.clone();
+            std::thread::spawn(move || RepoLock::acquire(&repo).map(|l| l.0.clone()))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!waiter.is_finished());
+        drop(first);
+        assert_eq!(waiter.join().unwrap().unwrap(), path);
+        assert!(!path.exists());
+        std::fs::remove_dir_all(repo).unwrap();
     }
 
     #[test]

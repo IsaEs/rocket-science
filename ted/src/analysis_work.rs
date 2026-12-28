@@ -187,17 +187,24 @@ const DEVELOPMENT_RULES: &str = "Development başlangıç kuralları (sırayla u
 1. Etkilenen microservisleri analizden/Jira bağlamından çıkar ve listeyi bana göster; emin değilsen sor.\n\
 2. Her microservis için ayrı bir development alt görevi (sub-task) olmalı. Story altındaki mevcut alt görevleri `radar jira subtasks <KEY>` ile oku; hangi alt görevin hangi servise ait olduğu başlıktan/açıklamadan belli değilse bana sor, tahmin etme. Eksik servisler için önce `ted work package add <KEY> \"<başlık>\" --repo <servis-repo>` ile yerel paket ekle, sonra `ted work subtasks <KEY> --package <paket-id>` ile sadece neyin açılacağını göster. Alt görevleri ben açıkça onaylamadan `--approve` ile OLUŞTURMA; onayım gelince aynı paketleri ve güncel Jira alt görevlerini tekrar doğrula. Değişiklik/çakışma varsa yeni önizleme göster ve tekrar onay al.\n\
 3. Her servisin ve hedef ortamın canlı sürüm kaydını yukarıdaki salt okunur MCP ile veya izinli `radar live list` ile oku (ortak LIVE_VERSIONS_FILE, varsayılan ~/.live-versions.toml). Kesin kayıt anahtarı eksik/belirsizse bana sor; varsayılan branch'e düşme.\n\
-4. Her alt görev kendi worktree'sinde çalışır. Önce mevcut branch/worktree durumunu kontrol et. Bu alt göreve ait mevcut çalışma varsa repo, branch ve dizini doğrula; mevcut HEAD ve yerel değişiklikleri koruyarak devam et, yeniden oluşturma veya canlı SHA’ya eşitleme. Eşleşme belirsizse bana sor. Gerçekten yeni çalışma için servisin doğru klonunda izinli `git fetch` başarılı olduktan sonra seçilen tam ref’i tekil commit SHA’sına çöz ve bildir. Worktree’yi yalnız bu sabit SHA’dan, katı modla aç: `pist worktree <ALT-GÖREV-KEY> <servis> --from <tam-commit-SHA> --origin-url <servisin beklenen origin URL’si>` (URL birebir eşleşmeli; fallback yok, fetch/ref hatasında hata verir; kendin `git branch` veya `git worktree` ile açma, başka yerde açılmış klasörü kabul etme). Dönen repo, dizin, branch ve yeni worktree HEAD’ini doğrula; yeni HEAD bildirilen SHA ile aynı değilse dur ve bana sor, otomatik reset/rebase yapma. Başka alt görevin worktree'sine dokunma, bir servisin değişikliğini diğerinin worktree'sinde yapma.\n\
+4. Her alt görev kendi worktree'sinde çalışır. Önce mevcut branch/worktree durumunu kontrol et. Bu alt göreve ait mevcut çalışma varsa repo, branch ve dizini doğrula; mevcut HEAD ve yerel değişiklikleri koruyarak devam et, yeniden oluşturma veya canlı SHA’ya eşitleme. Eşleşme belirsizse bana sor. Gerçekten yeni çalışma için servisin doğru klonunda izinli `git fetch` başarılı olduktan sonra seçilen tam ref’i tekil commit SHA’sına çöz ve bildir. Worktree’yi yalnız bu sabit SHA’dan, katı modla aç: `pist worktree <ALT-GÖREV-KEY> <servis> --from <tam-commit-SHA> --origin-url <aşağıdaki listedeki servisin beklenen origin URL’si>` (URL birebir eşleşmeli; fallback yok, fetch/ref hatasında hata verir; kendin `git branch` veya `git worktree` ile açma, başka yerde açılmış klasörü kabul etme). Dönen repo, dizin, branch ve yeni worktree HEAD’ini doğrula; yeni HEAD bildirilen SHA ile aynı değilse dur ve bana sor, otomatik reset/rebase yapma. Başka alt görevin worktree'sine dokunma, bir servisin değişikliğini diğerinin worktree'sinde yapma.\n\
 5. Her alt görevde yalnızca o servisin kapsamını geliştir, test et ve sonucu `ted work package set` ile yerel pakete not düş. PR/merge, deploy ve Jira geçişini ayrıca istemedikçe yapma.\n\
 Bu komutlar (radar, ted, pist) çalışmıyorsa veya yetkin yoksa bunu aşmaya çalışma; hangi adımın yapılamadığını söyle.\n";
 
-fn development_prompt(key: &str, approval: &AnalysisApproval) -> String {
+fn development_prompt(key: &str, approval: &AnalysisApproval, origins: &str) -> String {
     let mut prompt = format!(
         "Jira işi {key} için TED'de onayladığım analiz r{} sürümüne göre development'a geç. Aynı yerel çalışma dizinindeyiz. Bu TED iş klasörü ise önce ilgili kod deposunu iş bağlamından/config’ten doğrula; belirsizse sor, yanlış depoda işlem yapma. Önce mevcut Git durumunu doğrula. {baseline} TED MCP varsa ted_workspace_analysis_get ile güncel onaylı sürümü kontrol et. Revizyon onayı geçersizleştiyse dur ve bana sor. Aşağıdaki kapsam/kriterleri baz al, varsayımları ve açık soruların kabul gerekçesini göz önünde tut. Kapsam dışı değişiklik, PR/merge, deploy veya Jira geçişini ayrıca açıkça istemedikçe yapma. Test ve ilerleme sonuçlarını rapor et.\n\n{DEVELOPMENT_RULES}\nOnaylanan analiz (r{}):\n",
         approval.revision,
         approval.revision,
         baseline = crate::workspace::LIVE_BASELINE_RULE
     );
+    if origins.is_empty() {
+        prompt.push_str("Beklenen origin URL’leri TED ayarında yok (agent.repos); `--origin-url` değerini bana sor, tahmin etme.\n\n");
+    } else {
+        prompt.push_str("`--origin-url` için TED’in bildirdiği beklenen origin URL’leri (kimlik bilgisi içermez; bu servis listede yoksa bana sor):\n");
+        prompt.push_str(origins);
+        prompt.push('\n');
+    }
     for (label, text) in approval.draft.fields() {
         prompt.push_str(label);
         prompt.push_str(":\n");
@@ -222,7 +229,7 @@ impl Store {
             "analysis_session":session_for(&w,AnalysisStage::Analysis),
             "development_session":session_for(&w,AnalysisStage::Development),
             "analysis_prompt":analysis_prompt(key,state.revision),
-            "development_prompt":state.approval.as_ref().filter(|_|state.ready()).map(|a|development_prompt(key,a)),
+            "development_prompt":state.approval.as_ref().filter(|_|state.ready()).map(|a|development_prompt(key,a,&self.origin_hints)),
         }))
     }
 

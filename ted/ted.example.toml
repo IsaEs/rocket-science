@@ -320,6 +320,14 @@ keep_builds = 10          # locally observed builds, not remote history
 #   ted review prepare ... --run     ted work prepare KEY --run [--terminal]
 [agent]
 session_root = ""            # Optional absolute parent of repos and .worktrees; new CLI sessions only
+# Expected clone identity per service for strict `pist worktree --from ... --origin-url ...`.
+# The development prompt names these URLs (credentials in them are dropped and never shown).
+# `origin_url` is treated as confirmed. Without it, `path` (a local clone) is read with
+# `git remote get-url origin` and the prompt says it came from the repository, not from config.
+# [agent.repos.order]
+# origin_url = "https://git.example.com/scm/PROJ/order-service.git"
+# [agent.repos.billing]
+# path = "/work/repos/billing"
 # command = ["copilot", "-p", "TASK.md dosyasındaki görevi uygula"]
 # Claude Code (uses your own gateway setup; sessions show in VS Code / `claude --resume`):
 # command = ["claude", "--session-id", "{session}", "-p", "TASK.md dosyasındaki görevi uygula"]

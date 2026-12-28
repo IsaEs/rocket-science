@@ -85,3 +85,71 @@ fn window_commands_explain_and_mcp_answers() {
     assert_eq!(replies[2]["result"]["isError"], false, "{}", replies[2]);
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[test]
+fn strict_worktree_rejects_loose_input_over_cli_and_mcp() {
+    use std::io::Write;
+    let home = std::env::temp_dir().join(format!("pist-strict-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let pist = || {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_pist"));
+        c.env("PIST_HOME", &home)
+            .env("LIVE_VERSIONS_FILE", home.join("live.toml"));
+        c
+    };
+    // CLI: --from ile --origin-url birlikte; --branch --from olmadan olmaz.
+    let out = pist()
+        .args(["worktree", "PROJ-1", "shop", "--from", "refs/heads/x"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let out = pist()
+        .args(["worktree", "PROJ-1", "shop", "--branch", "b"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+
+    let mut mcp = pist()
+        .arg("mcp")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let call = |id: u32, args: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"worktree","arguments":{args}}}}}"#
+        )
+    };
+    let requests = [
+        call(1, r#"{"profile":"PROJ-1","services":["shop"],"from":null}"#),
+        call(2, r#"{"profile":"PROJ-1","services":["shop"],"frm":"x"}"#),
+        call(
+            3,
+            r#"{"profile":"PROJ-1","services":["shop"],"from":"refs/heads/x"}"#,
+        ),
+        call(
+            4,
+            r#"{"profile":"PROJ-1","services":["shop"],"branch":"b"}"#,
+        ),
+        call(
+            5,
+            r#"{"profile":"PROJ-1","services":["shop"],"from":5,"origin_url":"u"}"#,
+        ),
+    ];
+    let mut stdin = mcp.stdin.take().unwrap();
+    for r in &requests {
+        writeln!(stdin, "{r}").unwrap();
+    }
+    drop(stdin);
+    let out = mcp.wait_with_output().unwrap();
+    let replies: Vec<serde_json::Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies.len(), requests.len());
+    for reply in &replies {
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
