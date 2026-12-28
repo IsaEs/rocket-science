@@ -98,9 +98,10 @@ fn fixture() -> Fx {
             .success()
     );
     let cfg = format!(
-        "version=1\n[radar]\nexecutable={}\n[workflows]\ndirectory='workflows'\n[agent]\nsession_root={}\n[[epic_integration.allow]]\nenvironment='test'\nproject='DEMO'\nrepo='svc'\nepic_ref='refs/heads/epic/example'\n",
+        "version=1\n[radar]\nexecutable={}\n[workflows]\ndirectory='workflows'\n[agent]\nsession_root={}\n[[epic_integration.allow]]\nenvironment='test'\nproject='DEMO'\nrepo='svc'\nepic_ref='refs/heads/epic/example'\norigin_url={}\n",
         toml::Value::String(fake.to_string_lossy().into_owned()),
-        toml::Value::String(root.to_string_lossy().into_owned())
+        toml::Value::String(root.to_string_lossy().into_owned()),
+        toml::Value::String(remote.to_string_lossy().into_owned())
     );
     std::fs::write(root.join("ted.toml"), cfg).unwrap();
     let fx = Fx {
@@ -160,6 +161,7 @@ fn tool_ok(r: Value) -> Value {
 }
 fn strip(mut v: Value) -> Value {
     v.as_object_mut().unwrap().remove("checked_at");
+    v.as_object_mut().unwrap().remove("observed_at");
     // The MCP surface canonicalizes the path (a `\\?\` form on Windows); the rest must match.
     v["request"].as_object_mut().unwrap().remove("repo");
     v
@@ -175,6 +177,15 @@ fn snapshot(work: &Path) -> String {
     )
 }
 fn assert_never_permitted(r: &Value) {
+    assert_eq!(r["evidence_complete"], false); // the Jira link is never verified here
+    assert_eq!(r["integration_proposal"]["state"], "blocked");
+    assert_eq!(r["proposed_steps"], json!([]));
+    assert!(
+        r["blocked_by"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("task_link_unverified"))
+    );
     assert_eq!(r["merge_permitted"], false);
     assert_eq!(r["integration_eligible"], false);
     assert_eq!(r["task_link_verified"], false);
@@ -193,8 +204,9 @@ fn exact_evidence_is_needed_for_a_proposal_and_nothing_is_written() {
     assert_eq!(clean["epic_sha"], fx.epic);
     assert_eq!(clean["pr_lookup"]["state"], "found");
     assert_eq!(clean["conflict"]["state"], "clean");
-    assert_eq!(clean["evidence_complete"], true);
-    assert_eq!(clean["integration_proposal"]["state"], "not_needed");
+    assert_eq!(clean["observation_complete"], true);
+    assert_eq!(clean["recheck"]["state"], "unchanged");
+    assert!(clean["observed_at"]["recheck"].is_string());
     assert_never_permitted(&clean);
 
     // A conflict on an unpushed feature is observed, but no proposal is made.
@@ -203,14 +215,14 @@ fn exact_evidence_is_needed_for_a_proposal_and_nothing_is_written() {
     assert_eq!(unpushed["source_push"]["state"], "not_pushed");
     assert_eq!(unpushed["conflict"]["state"], "conflict");
     assert_eq!(unpushed["conflicted_files"], json!(["pom.xml"]));
-    assert_eq!(unpushed["integration_proposal"]["state"], "blocked");
-    assert_eq!(unpushed["evidence_complete"], false);
-    assert_eq!(unpushed["proposed_steps"], json!([]));
+    assert_eq!(unpushed["observation_complete"], false);
+    assert_never_permitted(&unpushed);
     git(&fx.work, &["push", "-q", "origin", "feature/conflict"]);
     let (_, conflict) = cli(&fx, &args(&fx, "feature/conflict", &fx.conflict));
     assert_eq!(conflict["source_push"]["state"], "pushed");
-    assert_eq!(conflict["integration_proposal"]["state"], "proposed");
-    assert!(conflict["proposed_steps"].as_array().unwrap().len() >= 5);
+    // Even exact conflict evidence makes no proposal while the Jira link is unverified.
+    assert_eq!(conflict["observation_complete"], true);
+    assert_eq!(conflict["integration_proposal"]["state"], "blocked");
     assert_never_permitted(&conflict);
     git(
         &fx.work,
@@ -474,4 +486,92 @@ fn mcp_matches_cli_and_is_limited_to_configured_roots() {
             .extend(extra.as_object().unwrap().clone());
         assert_eq!(call(c)["isError"], true, "{extra}");
     }
+}
+
+#[test]
+fn lookalike_origin_and_annotated_tag_objects_are_not_accepted() {
+    let fx = fixture();
+    // Same DEMO/svc.git suffix, different place: only the configured origin is trusted.
+    let evil = fx.root.join("evil").join("DEMO").join("svc.git");
+    std::fs::create_dir_all(evil.parent().unwrap()).unwrap();
+    git(
+        &fx.root,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            fx.root.join("DEMO").join("svc.git").to_str().unwrap(),
+            evil.to_str().unwrap(),
+        ],
+    );
+    git(
+        &fx.work,
+        &["remote", "set-url", "origin", evil.to_str().unwrap()],
+    );
+    let (ok, out) = cli(&fx, &args(&fx, "feature/clean", &fx.clean));
+    assert!(!ok && out.is_null(), "a lookalike origin must be refused");
+    git(
+        &fx.work,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            fx.root.join("DEMO").join("svc.git").to_str().unwrap(),
+        ],
+    );
+    // A helper-transport origin cannot even be configured.
+    let text = std::fs::read_to_string(fx.root.join("ted.toml")).unwrap();
+    std::fs::write(
+        fx.root.join("bad.toml"),
+        text.replace(
+            &format!(
+                "origin_url={}",
+                toml::Value::String(
+                    fx.root
+                        .join("DEMO")
+                        .join("svc.git")
+                        .to_string_lossy()
+                        .into_owned()
+                )
+            ),
+            "origin_url='ext::sh -c id'",
+        ),
+    )
+    .unwrap();
+    let o = ted()
+        .current_dir(&fx.root)
+        .args(["epic-integration", "check", "--config"])
+        .arg(fx.root.join("bad.toml"))
+        .arg("--cwd")
+        .arg(&fx.root)
+        .args(["--repo"])
+        .arg(&fx.work)
+        .args([
+            "--environment",
+            "test",
+            "--project",
+            "DEMO",
+            "--repo-slug",
+            "svc",
+            "--pr",
+            "7",
+            "--feature-ref",
+            "refs/heads/feature/clean",
+            "--feature-sha",
+        ])
+        .arg(&fx.clean)
+        .args(["--epic-ref", "refs/heads/epic/example"])
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+
+    // An annotated tag object is not a commit: no peeling, no conflict statement.
+    git(&fx.work, &["tag", "-a", "-m", "synthetic", "t1", &fx.clean]);
+    let tag = git(&fx.work, &["rev-parse", "t1"]);
+    assert_ne!(tag, fx.clean);
+    let (_, r) = cli(&fx, &args(&fx, "feature/clean", &tag));
+    assert_ne!(r["conflict"]["state"], "clean");
+    assert_ne!(r["conflict"]["state"], "conflict");
+    assert_eq!(r["observation_complete"], false);
+    assert_never_permitted(&r);
 }

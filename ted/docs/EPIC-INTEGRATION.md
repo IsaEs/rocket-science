@@ -22,11 +22,14 @@ environment = "test"
 project = "DEMO"
 repo = "svc"
 epic_ref = "refs/heads/epic/example"
+origin_url = "https://git.example.invalid/scm/DEMO/svc.git"
 ```
 
 The request must match an entry exactly. `repo` must be the Git top-level of the
-checkout and its `origin` URL must end in `<project>/<repo_slug>`; otherwise the
-request is refused (an error, not a report). Production-like environments and
+checkout and its `origin` URL must equal the configured `origin_url` as a whole string
+(a lookalike with the same `DEMO/svc.git` ending elsewhere is refused); helper
+transports (`ext::`, `fd::`) cannot be configured. Otherwise the request is refused
+(an error, not a report). Production-like environments and
 non-`refs/heads/` refs are refused too.
 
 ## The PR is required evidence
@@ -47,10 +50,17 @@ fields only. A failed lookup is `unknown` (no HTTP-status guessing).
 | `conflict` | `clean`, `conflict` (+ `conflicted_files`), `unknown` |
 | `integration_proposal` | `not_needed`, `proposed`, `blocked` |
 
-`proposed` only when `source_push=pushed`, `epic=resolved`, `pr_lookup=found` and the
-conflict is `clean`/`conflict`; otherwise `blocked` with no steps. `evidence_complete`
-says that all of that held. Always: `integration_eligible:false`, `merge_permitted:false`,
-`task_link_verified:false`, `writes:"none"`.
+The proposal is **always `blocked`** for now: the Jira subtask link of the PR is not
+verified here (`task_link_verified:false`), so `evidence_complete` is always `false`,
+`blocked_by` contains `task_link_unverified` and `proposed_steps` is empty. First-stage
+observations are still reported; `observation_complete` says that source push, epic, PR
+and conflict were exact and unchanged on a second read. Always:
+`integration_eligible:false`, `merge_permitted:false`, `writes:"none"`.
+
+Freshness: refs and PR are read, the conflict check runs, then refs and PR are read
+again and must agree (`recheck`: `unchanged`/`changed`); `observed_at` shows each time.
+A moved ref or PR makes the conflict `unknown`. Commits must be exact commit objects
+(`git cat-file -t` is `commit`); an annotated tag object is never peeled.
 
 ## How the conflict check stays read-only
 
@@ -64,10 +74,10 @@ output.
 
 ## What comes later (each behind a person's explicit approval)
 
-Isolated worktree at the epic commit, merging the feature there and resolving
-POM/version/config conflicts, a normal push to the epic ref, or (only if branch policy
-requires it) a temporary integration branch and PR. `proposed_steps` lists them as text;
-this check does none of them.
+Verifying the Jira subtask link, then an isolated worktree at the epic commit, merging
+the feature there and resolving POM/version/config conflicts, a normal push to the epic
+ref (if that exact path is denied: stop and report, no workflow change), or only if
+branch policy requires it a temporary branch and PR. This check does none of them.
 
 Related: `[epic_pr]` (#147/#152) is a separate read-only advisory on a PR; neither
 authorizes a merge.

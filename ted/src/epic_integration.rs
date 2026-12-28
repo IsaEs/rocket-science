@@ -60,6 +60,8 @@ pub struct EpicIntegrationAllow {
     pub repo: String,
     /// Full ref of the epic branch, `refs/heads/...`.
     pub epic_ref: String,
+    /// The exact trusted `origin` URL of the checkout (compared as a whole string).
+    pub origin_url: String,
 }
 
 impl EpicIntegrationConfig {
@@ -81,11 +83,15 @@ impl EpicIntegrationConfig {
                 valid_head_ref(&a.epic_ref),
                 "epic_integration.allow epic_ref must be a full refs/heads/ name"
             );
+            ensure!(
+                valid_origin_url(&a.origin_url),
+                "epic_integration.allow origin_url must be one plain URL or path without helper transports"
+            );
         }
         Ok(())
     }
-    fn matching(&self, r: &Request) -> bool {
-        self.allow.iter().any(|a| {
+    fn matching(&self, r: &Request) -> Option<&EpicIntegrationAllow> {
+        self.allow.iter().find(|a| {
             a.environment.eq_ignore_ascii_case(&r.environment)
                 && a.project.eq_ignore_ascii_case(&r.project)
                 && a.repo.eq_ignore_ascii_case(&r.repo_slug)
@@ -131,6 +137,13 @@ fn st(state: &'static str, detail: impl Into<String>) -> State {
 }
 
 #[derive(Debug, Serialize)]
+pub struct Observed {
+    pub refs_and_pr: String,
+    pub conflict: String,
+    pub recheck: String,
+}
+
+#[derive(Debug, Serialize)]
 pub struct Report {
     pub request: Request,
     pub origin_identity: &'static str,
@@ -146,8 +159,16 @@ pub struct Report {
     pub integration_proposal: State,
     /// Steps a person would approve one by one; nothing here has been done.
     pub proposed_steps: Vec<&'static str>,
-    /// True only when source push, epic, PR and conflict state are all exact.
+    /// True only when the Git/PR observations are exact AND the task link is verified
+    /// (so currently always false).
     pub evidence_complete: bool,
+    /// Source push, epic, PR and conflict were all exact and unchanged on re-read.
+    pub observation_complete: bool,
+    /// Fixed reasons why no proposal is made.
+    pub blocked_by: Vec<&'static str>,
+    /// When each observation was made, and the re-read that must agree.
+    pub observed_at: Observed,
+    pub recheck: State,
     /// Always false: observation is not eligibility; nothing here grants authority.
     pub integration_eligible: bool,
     /// Always false: this report is evidence, never permission to merge or push.
@@ -277,18 +298,17 @@ async fn remote_ref(repo: &Path, full_ref: &str) -> Result<Option<String>> {
     Ok(found)
 }
 
-/// `origin` must be this Bitbucket project/repository: its last two path segments.
-fn origin_matches(url: &str, project: &str, repo: &str) -> bool {
-    let trimmed = url.trim().trim_end_matches('/');
-    let trimmed = trimmed.strip_suffix(".git").unwrap_or(trimmed);
-    let mut parts = trimmed.rsplit(['/', '\\', ':']);
-    let (Some(r), Some(p)) = (parts.next(), parts.next()) else {
-        return false;
-    };
-    r.eq_ignore_ascii_case(repo) && p.eq_ignore_ascii_case(project)
+/// A configured origin is one plain string: no whitespace/control characters, no leading
+/// dash and no helper transports (`ext::`, `fd::`, any `name::address`).
+fn valid_origin_url(url: &str) -> bool {
+    !url.is_empty()
+        && url.len() <= 2048
+        && !url.starts_with('-')
+        && !url.contains("::")
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
-async fn verify_checkout(r: &Request) -> Result<()> {
+async fn verify_checkout(r: &Request, origin_url: &str) -> Result<()> {
     ensure!(r.repo.is_dir(), "repo is not a directory");
     let top = run(&r.repo, &["rev-parse", "--show-toplevel"], None).await?;
     ensure!(top.code == Some(0), "repo is not a Git checkout");
@@ -296,8 +316,8 @@ async fn verify_checkout(r: &Request) -> Result<()> {
     ensure!(same, "repo must be the Git top-level of the checkout");
     let url = run(&r.repo, &["remote", "get-url", REMOTE], None).await?;
     ensure!(
-        url.code == Some(0) && origin_matches(&url.stdout, &r.project, &r.repo_slug),
-        "origin is not the requested project/repository"
+        url.code == Some(0) && url.stdout.trim_end_matches(['\n', '\r']) == origin_url,
+        "origin is not the configured trusted origin of this repository"
     );
     Ok(())
 }
@@ -385,15 +405,12 @@ async fn conflict_check(repo: &Path, feature: &str, epic: &str) -> (State, Vec<S
         std::fs::create_dir_all(&info)?;
         std::fs::write(info.join("alternates"), format!("{}\n", objects.display()))?;
         for sha in [feature, epic] {
-            let present = run(
-                &bare,
-                &["cat-file", "-e", &format!("{sha}^{{commit}}")],
-                Some(&scratch),
-            )
-            .await?;
-            if present.code != Some(0) {
+            // Exact object type, no peeling: an annotated tag object is not a commit.
+            let kind = run(&bare, &["cat-file", "-t", sha], Some(&scratch)).await?;
+            if kind.code != Some(0) {
                 return Ok::<_, anyhow::Error>(None);
             }
+            ensure!(kind.stdout.trim() == "commit", "the object is not a commit");
         }
         let out = run(
             &bare,
@@ -434,18 +451,9 @@ async fn conflict_check(repo: &Path, feature: &str, epic: &str) -> (State, Vec<S
             )
         }
         Ok(Some(_)) => unknown("the merge could not be decided"),
-        Err(_) => unknown("the conflict check could not run"),
+        Err(_) => unknown("a commit is not a plain commit object or the check could not run"),
     }
 }
-
-const STEPS: [&str; 6] = [
-    "Prepare an isolated local worktree at the exact epic commit (existing clean epic checkout or detached HEAD); leave the feature branch, its HEAD and working tree untouched.",
-    "Merge the exact feature commit onto the epic there and resolve environment-specific POM/version/config conflicts only in that context.",
-    "Review the exact diff, tests and merge parents; re-read both remote refs and stop if either moved.",
-    "Only with the person's explicit approval of this exact operation and only if branch policy allows it: a normal fast-forward push to the epic ref, never force, no implicit retry.",
-    "Only if branch policy requires a PR and the server cannot resolve the conflicts: propose a temporary integration branch and PR, again after explicit approval.",
-    "Never rebase or merge the epic into the feature, never deploy; this report is no approval for any of it.",
-];
 
 pub async fn check(
     bridge: &RadarBridge<'_>,
@@ -472,14 +480,110 @@ pub async fn check(
     if let Some(e) = &req.expected_epic_sha {
         crate::git_diff::validate_object_id(e)?;
     }
-    ensure!(
-        cfg.matching(&req),
-        "this environment, repository and epic ref are not in [[epic_integration.allow]]"
-    );
-    verify_checkout(&req).await?;
+    let allow = cfg.matching(&req).context(
+        "this environment, repository and epic ref are not in [[epic_integration.allow]]",
+    )?;
+    verify_checkout(&req, &allow.origin_url).await?;
     let feature = req.feature_sha.to_ascii_lowercase();
 
-    // Source push: the exact feature commit on its remote ref.
+    let first = observe(bridge, &req, &feature).await;
+    let resolved_epic = first
+        .epic_sha
+        .clone()
+        .filter(|_| first.epic.state == "resolved");
+    let (mut conflict, conflicted_files) = match resolved_epic.as_deref() {
+        Some(e) => conflict_check(&req.repo, &feature, e).await,
+        None => (
+            st(
+                "unknown",
+                "no resolved epic commit, so no conflict statement is made",
+            ),
+            vec![],
+        ),
+    };
+    let conflict_at = chrono::Local::now().to_rfc3339();
+
+    // The scan can take a while: read refs and PR again and require the same answers.
+    let second = observe(bridge, &req, &feature).await;
+    let recheck = if first.key() == second.key() {
+        st("unchanged", "refs and PR agree after the conflict check")
+    } else {
+        conflict = st(
+            "unknown",
+            "a ref or the PR changed during the check; no conflict statement is made",
+        );
+        st("changed", "refs or PR differ on the second read")
+    };
+
+    let observation_complete = first.source_push.state == "pushed"
+        && first.epic.state == "resolved"
+        && first.pr_lookup.state == "found"
+        && matches!(conflict.state, "clean" | "conflict")
+        && recheck.state == "unchanged";
+    let mut blocked_by = vec!["task_link_unverified"];
+    if !observation_complete {
+        blocked_by.push("observation_incomplete");
+    }
+    if recheck.state == "changed" {
+        blocked_by.push("refs_or_pr_changed_during_check");
+    }
+    let integration_proposal = st(
+        "blocked",
+        "no proposal: the Jira subtask link of the PR is not verified here, and a failed, stale or mismatched observation is not a conflict and not permission",
+    );
+
+    Ok(Report {
+        request: req,
+        origin_identity: "verified",
+        source_push: first.source_push,
+        remote_feature_sha: first.remote_feature_sha,
+        epic: first.epic,
+        epic_sha: first.epic_sha,
+        pr_lookup: first.pr_lookup,
+        task_link_verified: false,
+        conflict,
+        conflicted_files,
+        integration_proposal,
+        proposed_steps: vec![],
+        evidence_complete: false,
+        observation_complete,
+        blocked_by,
+        observed_at: Observed {
+            refs_and_pr: first.at,
+            conflict: conflict_at,
+            recheck: second.at,
+        },
+        recheck,
+        integration_eligible: false,
+        merge_permitted: false,
+        writes: "none",
+        checked_at: chrono::Local::now().to_rfc3339(),
+    })
+}
+
+struct Obs {
+    source_push: State,
+    remote_feature_sha: Option<String>,
+    epic: State,
+    epic_sha: Option<String>,
+    pr_lookup: State,
+    at: String,
+}
+
+impl Obs {
+    fn key(&self) -> (&str, &Option<String>, &str, &Option<String>, &str) {
+        (
+            self.source_push.state,
+            &self.remote_feature_sha,
+            self.epic.state,
+            &self.epic_sha,
+            self.pr_lookup.state,
+        )
+    }
+}
+
+/// One read of the remote feature ref, the epic ref and the PR.
+async fn observe(bridge: &RadarBridge<'_>, req: &Request, feature: &str) -> Obs {
     let (source_push, remote_feature_sha) = match remote_ref(&req.repo, &req.feature_ref).await {
         Ok(Some(s)) if s == feature => (
             st(
@@ -496,10 +600,8 @@ pub async fn check(
             Some(s),
         ),
         Ok(None) => (st("not_pushed", "the remote has no such feature ref"), None),
-        Err(e) => (st("unknown", format!("{e}")), None),
+        Err(_) => (st("unknown", "the remote could not be read"), None),
     };
-
-    // Epic target, fresh.
     let (epic, epic_sha) = match remote_ref(&req.repo, &req.epic_ref).await {
         Ok(Some(s)) => match req
             .expected_epic_sha
@@ -513,10 +615,8 @@ pub async fn check(
             _ => (st("resolved", "current remote epic commit"), Some(s)),
         },
         Ok(None) => (st("not_found", "the remote has no such epic ref"), None),
-        Err(e) => (st("unresolved", format!("{e}")), None),
+        Err(_) => (st("unresolved", "the remote could not be read"), None),
     };
-
-    // Required PR, exact.
     let resolved_epic = epic_sha.as_deref().filter(|_| epic.state == "resolved");
     let pr_lookup = match bridge
         .read(ReadRequest::BitbucketPr {
@@ -526,71 +626,20 @@ pub async fn check(
         })
         .await
     {
-        Ok(v) => verify_pr(&v["pull_request"], &req, &feature, resolved_epic),
+        Ok(v) => verify_pr(&v["pull_request"], req, feature, resolved_epic),
         Err(_) => st(
             "unknown",
             "the PR could not be read; Radar gives no structured status, so 404 and 5xx are not told apart",
         ),
     };
-
-    let (conflict, conflicted_files) = match resolved_epic {
-        Some(e) => conflict_check(&req.repo, &feature, e).await,
-        None => (
-            st(
-                "unknown",
-                "no resolved epic commit, so no conflict statement is made",
-            ),
-            vec![],
-        ),
-    };
-
-    let evidence_complete = source_push.state == "pushed"
-        && epic.state == "resolved"
-        && pr_lookup.state == "found"
-        && matches!(conflict.state, "clean" | "conflict");
-    let (integration_proposal, proposed_steps) = match (evidence_complete, conflict.state) {
-        (true, "clean") => (
-            st(
-                "not_needed",
-                "no conflict: use the existing remote PR/merge path, no extra branch",
-            ),
-            vec![],
-        ),
-        (true, _) => (
-            st(
-                "proposed",
-                "conflicts exist: integrate in an isolated local worktree on the exact epic commit; needs explicit approval",
-            ),
-            STEPS.to_vec(),
-        ),
-        (false, _) => (
-            st(
-                "blocked",
-                "evidence is incomplete or inexact; a failed or mismatched lookup is not a conflict and not permission",
-            ),
-            vec![],
-        ),
-    };
-
-    Ok(Report {
-        request: req,
-        origin_identity: "verified",
+    Obs {
         source_push,
         remote_feature_sha,
         epic,
         epic_sha,
         pr_lookup,
-        task_link_verified: false,
-        conflict,
-        conflicted_files,
-        integration_proposal,
-        proposed_steps,
-        evidence_complete,
-        integration_eligible: false,
-        merge_permitted: false,
-        writes: "none",
-        checked_at: chrono::Local::now().to_rfc3339(),
-    })
+        at: chrono::Local::now().to_rfc3339(),
+    }
 }
 
 /// Shared entry of CLI and MCP.
@@ -627,22 +676,25 @@ mod tests {
             "/tmp/x/DEMO/svc.git",
             "C:\\x\\DEMO\\svc.git",
         ] {
-            assert!(origin_matches(ok, "DEMO", "svc"), "{ok}");
+            assert!(valid_origin_url(ok), "{ok}");
         }
         for bad in [
-            "https://git.example.invalid/scm/DEMO/other.git",
-            "svc.git",
-            "https://x/OTHER/svc.git",
+            "",
+            "-oProxy=x",
+            "ext::sh -c id",
+            "fd::3",
+            "https://x/a b.git",
+            "https://x/a\nb.git",
         ] {
-            assert!(!origin_matches(bad, "DEMO", "svc"), "{bad}");
+            assert!(!valid_origin_url(bad), "{bad}");
         }
         let cfg: EpicIntegrationConfig = toml::from_str(
-            "[[allow]]\nenvironment='test'\nproject='DEMO'\nrepo='svc'\nepic_ref='refs/heads/epic/x'\n",
+            "[[allow]]\nenvironment='test'\nproject='DEMO'\nrepo='svc'\nepic_ref='refs/heads/epic/x'\norigin_url='https://git.example.invalid/scm/DEMO/svc.git'\n",
         )
         .unwrap();
         assert!(cfg.validate().is_ok());
         let prod: EpicIntegrationConfig = toml::from_str(
-            "[[allow]]\nenvironment='prod'\nproject='DEMO'\nrepo='svc'\nepic_ref='refs/heads/epic/x'\n",
+            "[[allow]]\nenvironment='prod'\nproject='DEMO'\nrepo='svc'\nepic_ref='refs/heads/epic/x'\norigin_url='https://git.example.invalid/scm/DEMO/svc.git'\n",
         )
         .unwrap();
         assert!(prod.validate().is_err());
