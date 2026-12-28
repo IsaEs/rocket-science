@@ -1556,11 +1556,56 @@ fn dashboard_url(url: &Url) -> bool {
         && url.path() == "/"
 }
 
-/// Mints the one-time proof for one exact analysis approval. Callable only by the
-/// TED dashboard webview on this daemon's exact origin (runtime capability
-/// `dashboard`). Page script alone is not enough: a native confirmation dialog,
-/// built here from stored state (not from page text), must be answered "Yes".
-/// CLI, MCP, HTTP clients and agents have no way to reach this command.
+/// Permissions of the run-time `dashboard` capability: one per approval command.
+/// Add the command here and in `build.rs` (nothing else is copied per action).
+pub const DASHBOARD_PERMISSIONS: &[&str] = &["allow-analysis-approval-proof"];
+
+static DIALOG_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LAST_DENIED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+const DENIED_PAUSE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Shared tail of every approval command: only the dashboard webview of this
+/// daemon, one native dialog at a time, a short pause after a "No", then the
+/// proof for `binding`. `summary` must be built from stored state, never from
+/// page text.
+pub async fn confirm_and_mint(
+    window: &Webview,
+    title: &str,
+    summary: String,
+    binding: [u8; 32],
+) -> Result<String, String> {
+    use std::sync::atomic::Ordering;
+    if window.label() != MAIN || !window.url().is_ok_and(|url| dashboard_url(&url)) {
+        return Err("Onay yalnızca TED penceresinden verilebilir.".into());
+    }
+    if LAST_DENIED
+        .lock()
+        .ok()
+        .and_then(|t| *t)
+        .is_some_and(|t| t.elapsed() < DENIED_PAUSE)
+    {
+        return Err("Az önce reddedildi; birkaç saniye sonra yeniden deneyin.".into());
+    }
+    if DIALOG_OPEN.swap(true, Ordering::SeqCst) {
+        return Err("Başka bir onay penceresi açık.".into());
+    }
+    let title = title.to_string();
+    let confirmed = tauri::async_runtime::spawn_blocking(move || native_confirm(&title, &summary))
+        .await
+        .map_err(|e| e.to_string());
+    DIALOG_OPEN.store(false, Ordering::SeqCst);
+    if !confirmed? {
+        if let Ok(mut t) = LAST_DENIED.lock() {
+            *t = Some(std::time::Instant::now());
+        }
+        return Err(
+            "Onay verilmedi (yerel onay penceresi yanıtlanmadı veya bu platformda yok).".into(),
+        );
+    }
+    ted::approval_proof::mint(binding).map_err(|e| e.to_string())
+}
+
+/// Mints the one-time proof for one exact analysis approval (dashboard only).
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn analysis_approval_proof(
@@ -1574,7 +1619,7 @@ pub async fn analysis_approval_proof(
     question_reason: String,
 ) -> Result<String, String> {
     if window.label() != MAIN || !window.url().is_ok_and(|url| dashboard_url(&url)) {
-        return Err("Analiz onayı yalnızca TED penceresinden verilebilir.".into());
+        return Err("Onay yalnızca TED penceresinden verilebilir.".into());
     }
     let config = std::fs::read_to_string(&host.config_path)
         .map_err(|e| e.to_string())
@@ -1591,34 +1636,29 @@ pub async fn analysis_approval_proof(
             &question_reason,
         )
         .map_err(|e| e.to_string())?;
+    let preview = store
+        .analysis_approval_preview(&key)
+        .map_err(|e| e.to_string())?;
     let summary = format!(
-        "{key} · analiz r{expected_revision}\nSağlayıcı: {provider:?} · mod: {mode:?}\nAçık soru kabulü: {}\n\nBu analizi onaylayıp development yönergesini hazırlamak istiyor musunuz?",
+        "{key} · analiz r{expected_revision}\nSağlayıcı: {provider:?} · mod: {mode:?}\nAçık soru kabulü: {}\n\n{preview}\n\nBu analizi onaylayıp development yönergesini hazırlamak istiyor musunuz?",
         if accept_questions {
             question_reason.trim()
         } else {
             "yok"
         }
     );
-    let confirmed = tauri::async_runtime::spawn_blocking(move || native_confirm(&summary))
-        .await
-        .map_err(|e| e.to_string())?;
-    if !confirmed {
-        return Err(
-            "Onay verilmedi (yerel onay penceresi yanıtlanmadı veya bu platformda yok).".into(),
-        );
-    }
-    ted::approval_proof::mint(binding).map_err(|e| e.to_string())
+    confirm_and_mint(&window, "TED · Analiz onayı", summary, binding).await
 }
 
 /// Modal OS dialog answered by the person. Windows only; elsewhere there is no
 /// trusted local approval channel, so approval fails closed.
 #[cfg(windows)]
-fn native_confirm(text: &str) -> bool {
+fn native_confirm(title: &str, text: &str) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         IDYES, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW,
     };
     let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-    let (text, title) = (wide(text), wide("TED · Analiz onayı"));
+    let (text, title) = (wide(text), wide(title));
     // SAFETY: both buffers are NUL-terminated and outlive the blocking call.
     let answer = unsafe {
         MessageBoxW(
@@ -1632,6 +1672,6 @@ fn native_confirm(text: &str) -> bool {
 }
 
 #[cfg(not(windows))]
-fn native_confirm(_text: &str) -> bool {
+fn native_confirm(_title: &str, _text: &str) -> bool {
     false
 }

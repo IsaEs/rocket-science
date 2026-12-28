@@ -544,7 +544,7 @@ fn run_gui(
             "description": "Dashboard may ask for a one-time analysis approval proof.",
             "webviews": [crate::desktop_terminal::MAIN],
             "remote": { "urls": [format!("http://127.0.0.1:{port}/")] },
-            "permissions": ["allow-analysis-approval-proof"]
+            "permissions": crate::desktop_terminal::DASHBOARD_PERMISSIONS
         })
         .to_string(),
     )?;

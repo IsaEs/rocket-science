@@ -672,6 +672,30 @@ impl Store {
         ))
     }
 
+    /// Short text for the native confirmation dialog, from stored state only.
+    pub fn analysis_approval_preview(&self, key: &str) -> Result<String> {
+        let w = self.load(key)?;
+        let d = &w
+            .analysis
+            .as_ref()
+            .context("Önce analiz taslağını hazırlayın")?
+            .draft;
+        let cut = |t: &str| {
+            let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+            if t.chars().count() > 160 {
+                format!("{}…", t.chars().take(160).collect::<String>())
+            } else {
+                t
+            }
+        };
+        Ok(format!(
+            "Sorun: {}\nGereksinimler: {}\nKabul kriterleri: {}",
+            cut(&d.problem),
+            cut(&d.requirements),
+            cut(&d.acceptance_criteria)
+        ))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn approve_with(
         &self,

@@ -26,8 +26,8 @@ a person approved. `src/approval_proof.rs` is the one shared answer.
   stored state. A different value, another feature's purpose, replay or expiry fails. A proof
   that reaches `redeem` is burned even on mismatch; a request rejected earlier (stale revision,
   bad input, missing questions) does not reach `redeem` and burns nothing.
-- **Cancel / restart.** `approval_proof::cancel_all()` drops all pending proofs; a daemon
-  restart does the same (memory only).
+- **Cancel / restart.** `approval_proof::cancel_all()` drops all pending proofs; the daemon
+  calls it on a settings reload and a process restart empties the table (memory only).
 - **Fail closed.** `ted work analysis approve`, MCP `analysis_approve` and HTTP without a valid
   proof write nothing. Other processes have an empty table, so they can never succeed. Without
   the desktop window (browser or headless) there is no approval.
@@ -37,10 +37,14 @@ a person approved. `src/approval_proof.rs` is the one shared answer.
 1. Choose a `purpose` string (`worklog.send`, `jira.apply`, ...) and the exact values the
    person approves; build `approval_proof::binding(purpose, &[...])` in one function used by
    both sides, from the stored state, not from client input.
-2. Add a Tauri command next to `analysis_approval_proof` (copy its window check), list it in
-   `build.rs`, and add its `allow-...` permission to `capabilities/dashboard.json`. The UI calls
-   `window.__TAURI__.core.invoke(...)` on the user's click and sends the returned proof in the
-   HTTP request body (`proof`).
+2. Add a Tauri command next to `analysis_approval_proof` that rebuilds the binding from stored
+   state, builds a short summary from stored state (never page text) and ends with
+   `desktop_terminal::confirm_and_mint(&window, title, summary, binding)`. That helper does the
+   dashboard/port check, allows one dialog at a time, pauses 5 s after a "No", shows the native
+   dialog and mints. Register the command in `build.rs`, in `generate_handler!` (desktop.rs)
+   and in `DASHBOARD_PERMISSIONS` (desktop_terminal.rs; the run-time capability uses it). The
+   UI calls `window.__TAURI__.core.invoke(...)` on the click, using the same values for the
+   invoke and the HTTP request, and sends the returned proof in the body (`proof`).
 3. In the daemon handler, call `approval_proof::redeem(proof, binding)` after all validation and
    before the first write or outbound call. Re-check state under the existing lock after
    redeem if the action can race (approval vs dispatch): the binding covers the content, the
