@@ -7787,9 +7787,11 @@ async function renderConfig() {
         showError(target, error);
         return;
     }
-    let saved = file.text;
+    let saved = "";
     const editor = h("textarea", { spellcheck: false });
     editor.value = file.text;
+    // A textarea normalizes CRLF to LF; compare against what it actually holds, or a hand-written Windows file looks edited on open.
+    saved = editor.value;
     editor.rows = 32;
     editor.style.fontFamily = "ui-monospace, monospace";
     editor.style.whiteSpace = "pre";
