@@ -84,6 +84,10 @@ pub struct Check {
 pub struct Verdict {
     pub allowed: bool,
     pub request: EpicRequest,
+    /// Always false: `deployment_key` is only matched as a label, never checked
+    /// against a Jira deployment task.
+    pub deployment_key_verified: bool,
+    pub deployment_key_note: &'static str,
     /// Always false: this verdict is a read, never permission to push or merge.
     pub git_or_merge_authorized: bool,
     pub source_commit: Option<String>,
@@ -97,6 +101,8 @@ pub struct Verdict {
     pub reads: u32,
     pub checked_at: String,
 }
+
+const KEY_NOTE: &str = "deployment_key is only matched as a label against your allow-list; it was not checked against any Jira deployment task. A caller that deploys must check the task itself.";
 
 const NOTICE: &str =
     "Holds only for the source commit and the moment it was read; check again right before acting.";
@@ -625,6 +631,8 @@ pub async fn check(
     let refused = |detail: String| Verdict {
         allowed: false,
         git_or_merge_authorized: false,
+        deployment_key_verified: false,
+        deployment_key_note: KEY_NOTE,
         request: r.clone(),
         source_commit: None,
         target_commit: None,
@@ -669,6 +677,8 @@ pub async fn check(
     Ok(Verdict {
         allowed: checks.iter().all(|c| c.passed),
         git_or_merge_authorized: false,
+        deployment_key_verified: false,
+        deployment_key_note: KEY_NOTE,
         request: r.clone(),
         source_commit: source,
         target_commit: target,

@@ -31,6 +31,9 @@ Each entry must map to your `[deploy]` configuration: `environment` is a
 `[[deploy.environments]]` name and `PROJECT/repo` is listed in `deploy.repos`
 (config error otherwise; `deploy.enabled` may stay off, only the mapping is
 read). `deployment_key` is your own opaque label and is only matched exactly.
+**It is not verified against any Jira deployment task**: every verdict says
+`deployment_key_verified: false` with a note, and a caller that deploys must check
+the task itself. Linking it to `[deploy]` tasks is an open design question (issue #150).
 Matching is exact: no patterns. Production-like environment names (a word of
 the name is `prod`, `production`, `prd` or `live`) are refused in the config and
 at request time; `preprod` is an ordinary name you may list.
@@ -68,7 +71,7 @@ ted pr epic-check --config ted.toml --environment test --project PROJ --repo app
 
 MCP tool `ted_epic_pr_check` and `POST /api/epic-pr/check` take the same six
 fields and return the same JSON (`allowed`, `checks[]`, `source_commit`,
-`target_commit`, `read_at`, `valid_only_for`, `reads`, `checked_at`). A "yes"
+`target_commit`, `read_at`, `valid_only_for`, `deployment_key_verified` (always false), `reads`, `checked_at`). A "yes"
 holds only for that source commit at `read_at`; whoever acts on it must check
 again right before acting. A refusal is a normal answer; invalid
 or unknown fields are errors. Needs radar with `bb merge-status`.

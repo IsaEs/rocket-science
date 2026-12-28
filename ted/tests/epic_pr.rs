@@ -198,6 +198,13 @@ async fn epic_verdict_is_identical_on_cli_mcp_and_http_and_refuses_safely() {
     assert_eq!(from_cli["allowed"], true, "{from_cli}");
     assert_eq!(from_cli["reads"], 2);
     assert_eq!(from_cli["git_or_merge_authorized"], false);
+    assert_eq!(from_cli["deployment_key_verified"], false);
+    assert!(
+        from_cli["deployment_key_note"]
+            .as_str()
+            .unwrap()
+            .contains("must check the task itself")
+    );
     let source = from_cli["source_commit"].as_str().unwrap();
     assert!(
         from_cli["valid_only_for"]
