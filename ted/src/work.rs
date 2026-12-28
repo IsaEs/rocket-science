@@ -1060,6 +1060,9 @@ impl Store {
         {
             bail!("Aktarım metni 1-20000 bayt olmalı ve komut kontrol karakterleri içermemeli");
         }
+        // Per-worktree claim lock (outer), then the per-issue lock: two issues, two requests
+        // or two processes can never claim one Git checkout at the same time.
+        let _worktree_lock = self.worktree_claim_lock(key, source_id)?;
         let _lock = self.lock(key)?;
         let mut w = self.load(key)?;
         let source = w
@@ -1128,6 +1131,15 @@ impl Store {
                     .unwrap_or("unknown")
             ),
             _ => {}
+        }
+        // A pending (not yet launched, not ended) handoff target anywhere on this checkout
+        // already holds it, even though no process exists yet to show as a live claim.
+        if let Some(top) = crate::handoff_snapshot::canonical_toplevel(cwd)
+            && let Some((other_key, other_id)) = self.pending_handoff_on(&top, &w)
+        {
+            bail!(
+                "Aynı depoda bekleyen başka bir aktarım var ({other_key}/{other_id}); onu başlatın, bitirin veya geri alın"
+            );
         }
         let id = next_id("s", w.sessions.iter().map(|x| x.id.clone()));
         let external_id = loop {
@@ -1262,6 +1274,59 @@ impl Store {
             &format!("Aktarım geri alındı (generation {expected_generation} → 0)"),
         );
         Ok(())
+    }
+
+    fn worktree_claim_lock(
+        &self,
+        key: &str,
+        source_id: &str,
+    ) -> Result<Option<crate::file_lock::FileLock>> {
+        use sha2::{Digest, Sha256};
+        let Some(cwd) = self
+            .load(key)
+            .ok()
+            .and_then(|w| w.sessions.into_iter().find(|s| s.id == source_id))
+            .and_then(|s| s.cwd)
+        else {
+            return Ok(None);
+        };
+        let Some(top) = crate::handoff_snapshot::canonical_toplevel(&cwd) else {
+            return Ok(None);
+        };
+        let digest = Sha256::digest(top.to_string_lossy().to_lowercase().as_bytes());
+        let name: String = digest.iter().take(12).map(|b| format!("{b:02x}")).collect();
+        let dir = self.state_dir().join("handoff-locks");
+        std::fs::create_dir_all(&dir)?;
+        Ok(Some(crate::file_lock::FileLock::acquire(
+            &dir.join(format!("{name}.lock")),
+        )?))
+    }
+
+    /// An approved handoff target on `top` that was never launched and never ended. Bounded scan
+    /// over the issue records; `current` is the (locked) record of the issue being written.
+    fn pending_handoff_on(&self, top: &Path, current: &Work) -> Option<(String, String)> {
+        let pending = |w: &Work| {
+            w.sessions
+                .iter()
+                .find(|s| {
+                    s.ended_at.is_none()
+                        && s.handoff.as_ref().is_some_and(|h| !h.launched)
+                        && s.cwd
+                            .as_deref()
+                            .and_then(crate::handoff_snapshot::canonical_toplevel)
+                            .is_some_and(|t| t == top)
+                })
+                .map(|s| (w.key.clone(), s.id.clone()))
+        };
+        if let Some(found) = pending(current) {
+            return Some(found);
+        }
+        self.keys()
+            .ok()?
+            .into_iter()
+            .take(1000)
+            .filter(|k| k != &current.key)
+            .find_map(|k| self.load(&k).ok().and_then(|w| pending(&w)))
     }
 
     fn preserve_pre_handoff(&self, key: &str) -> Result<()> {

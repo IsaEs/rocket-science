@@ -1743,3 +1743,66 @@ fn mcp_and_cli_agree_on_every_handoff_gate() {
     assert!(via_mcp(&id).is_err());
     assert!(via_cli(&id).is_err());
 }
+
+#[test]
+fn two_issues_cannot_claim_one_checkout_and_a_pending_handoff_holds_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = tree(root, "repo");
+    git_init(&repo);
+    let state = root.join("state");
+    for (key, uuid) in [("DEMO-1", U_LIVE), ("DEMO-2", U_OTHER)] {
+        save(
+            &state,
+            key,
+            vec![session("s1", "GitHub Copilot", uuid, &repo)],
+        );
+    }
+    let store = ted::work::Store::new(&state);
+    let token = |key: &str| {
+        store.handoff_preview(key, "s1", Some("text")).unwrap()["approval"]["token"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let (t1, t2) = (token("DEMO-1"), token("DEMO-2"));
+    // Racing claimants on different issues: exactly one wins.
+    let results: Vec<bool> = std::thread::scope(|scope| {
+        let handles: Vec<_> = [("DEMO-1", t1.clone()), ("DEMO-2", t2.clone())]
+            .into_iter()
+            .map(|(key, t)| {
+                let state = state.clone();
+                scope.spawn(move || {
+                    ted::work::Store::new(&state)
+                        .handoff_create(key, "s1", "text", true, &t)
+                        .is_ok()
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert_eq!(results.iter().filter(|ok| **ok).count(), 1, "{results:?}");
+    let (winner, loser) = if results[0] {
+        ("DEMO-1", "DEMO-2")
+    } else {
+        ("DEMO-2", "DEMO-1")
+    };
+    // The pending target keeps holding the checkout until it is launched or ended.
+    let fresh = token(loser);
+    assert!(
+        store
+            .handoff_create(loser, "s1", "text", true, &fresh)
+            .is_err()
+    );
+    let w = store.load(winner).unwrap();
+    let target = w.sessions.iter().find(|s| s.handoff.is_some()).unwrap();
+    store
+        .end_session(winner, &target.id, Some("abandoned before launch"))
+        .unwrap();
+    let fresh = token(loser);
+    assert!(
+        store
+            .handoff_create(loser, "s1", "text", true, &fresh)
+            .is_ok()
+    );
+}
