@@ -5,7 +5,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use ted::terminal_host::{Client, ConnectError, SpawnSpec, serve};
+use ted::terminal_host::{Client, ConnectError, SpawnSpec, serve, serve_with};
 
 fn child(id: &str, cwd: &Path) -> SpawnSpec {
     let (program, args) = if cfg!(windows) {
@@ -364,4 +364,29 @@ fn a_tampered_host_copy_is_replaced_before_it_is_run() {
         "the tampered copy was replaced by the verified one"
     );
     again.shutdown(true).unwrap();
+}
+
+#[test]
+fn a_host_started_inside_the_callers_job_says_it_does_not_survive_the_app() {
+    let state = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let path = state.path().to_path_buf();
+    let server = thread::spawn(move || {
+        assert!(serve_with(&path, Duration::from_secs(600), false).unwrap());
+    });
+    let client = wait_for_host(state.path());
+    assert!(!client.info().survives_app_exit, "recorded in host.json");
+    client.spawn(child("job-a", cwd.path())).unwrap();
+    let status = ted::terminal_host::status(state.path());
+    assert_eq!(status.survives_app_exit, Some(false));
+    assert_eq!(status.live_sessions, 1);
+    client.shutdown(true).unwrap();
+    server.join().unwrap();
+
+    // The normal host records that it survives.
+    let server = host(state.path(), Duration::from_secs(600));
+    let client = wait_for_host(state.path());
+    assert!(client.info().survives_app_exit);
+    client.shutdown(true).unwrap();
+    server.join().unwrap();
 }
