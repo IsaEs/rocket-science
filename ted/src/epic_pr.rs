@@ -216,6 +216,10 @@ struct Observation {
     pr: Value,
     merge: Value,
     builds: Value,
+    /// Heads of the source and target branches, read from the branch lists.
+    heads: Option<(String, String)>,
+    /// The PR read once more after merge status, builds and branches.
+    pr_final: Value,
 }
 
 async fn observe(bridge: &RadarBridge<'_>, r: &EpicRequest) -> Result<Observation> {
@@ -245,7 +249,72 @@ async fn observe(bridge: &RadarBridge<'_>, r: &EpicRequest) -> Result<Observatio
         }
         None => Value::Null,
     };
-    Ok(Observation { pr, merge, builds })
+    let heads = branch_heads(bridge, r, &pr).await?;
+    let pr_final = bridge
+        .read(ReadRequest::BitbucketPr {
+            project: &r.project,
+            repo: &r.repo,
+            pr: r.pr,
+        })
+        .await?["pull_request"]
+        .clone();
+    Ok(Observation {
+        pr,
+        merge,
+        builds,
+        heads,
+        pr_final,
+    })
+}
+
+/// Actual heads of the source and target branches, from Bitbucket's branch lists
+/// (not from the PR's own advertised commits). `None` when a branch is not found.
+async fn branch_heads(
+    bridge: &RadarBridge<'_>,
+    r: &EpicRequest,
+    pr: &Value,
+) -> Result<Option<(String, String)>> {
+    let head = async |project: &str, repo: &str, branch: &str| -> Result<Option<String>> {
+        if branch.is_empty() || !valid_identifier(project) || !valid_identifier(repo) {
+            return Ok(None);
+        }
+        let list = bridge
+            .read(ReadRequest::BitbucketBranches {
+                project,
+                repo,
+                filter: branch,
+            })
+            .await?;
+        if stale(&list) {
+            return Ok(None);
+        }
+        let hits: Vec<&Value> = list["values"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|b| b["displayId"].as_str() == Some(branch))
+            .collect();
+        Ok(match hits.as_slice() {
+            [one] => commit(&one["latestCommit"]),
+            _ => None, // missing or ambiguous
+        })
+    };
+    let from = &pr["fromRef"];
+    let source = head(
+        from["repository"]["project"]["key"]
+            .as_str()
+            .unwrap_or_default(),
+        from["repository"]["slug"].as_str().unwrap_or_default(),
+        from["displayId"].as_str().unwrap_or_default(),
+    )
+    .await?;
+    let target = head(
+        &r.project,
+        &r.repo,
+        pr["toRef"]["displayId"].as_str().unwrap_or_default(),
+    )
+    .await?;
+    Ok(source.zip(target))
 }
 
 fn commit(v: &Value) -> Option<String> {
@@ -364,7 +433,13 @@ fn evaluate(
         })
         .collect();
     builds.sort();
-    let complete = o.builds["isLastPage"] == true && !stale(&o.builds);
+    let keys: std::collections::BTreeSet<&String> = builds.iter().map(|(k, _)| k).collect();
+    let paged = o.builds["isLastPage"] == true
+        && o.builds["start"].as_u64().is_none_or(|s| s == 0)
+        && o.builds["size"]
+            .as_u64()
+            .is_none_or(|n| n == builds.len() as u64);
+    let complete = paged && keys.len() == builds.len() && !stale(&o.builds);
     let all_ok = !builds.is_empty() && builds.iter().all(|(_, s)| s == "SUCCESSFUL");
     let required_ok = cfg
         .required_builds
@@ -379,7 +454,7 @@ fn evaluate(
         fail(
             "builds",
             if !complete {
-                "build list incomplete or from a stale cache".to_string()
+                "build list incomplete, paged, duplicated or from a stale cache".to_string()
             } else if builds.is_empty() {
                 "no build for the source commit".to_string()
             } else {
@@ -446,6 +521,34 @@ fn evaluate(
             )
         },
     );
+    checks.push(match (&o.heads, &source, &target_commit) {
+        (Some((s, t)), Some(sc), Some(tc)) if s == sc && t == tc => pass(
+            "branch_heads",
+            "branch lists show the same source and target heads",
+        ),
+        _ => fail(
+            "branch_heads",
+            "actual source/target branch heads are missing or differ from the PR's commits",
+        ),
+    });
+    let final_ok = o.pr_final["id"] == o.pr["id"]
+        && o.pr_final["state"] == o.pr["state"]
+        && o.pr_final["draft"] == o.pr["draft"]
+        && o.pr_final["fromRef"]["latestCommit"] == o.pr["fromRef"]["latestCommit"]
+        && o.pr_final["toRef"]["latestCommit"] == o.pr["toRef"]["latestCommit"]
+        && o.pr_final["toRef"]["displayId"] == o.pr["toRef"]["displayId"]
+        && o.pr_final["reviewers"] == o.pr["reviewers"];
+    checks.push(if final_ok {
+        pass(
+            "final_snapshot",
+            "the PR read again after builds and merge check is unchanged",
+        )
+    } else {
+        fail(
+            "final_snapshot",
+            "the PR changed while builds and merge status were read",
+        )
+    });
     let fingerprint = json!({
         "state": state, "draft": draft, "from_repo": from_repo, "target": target,
         "source": source, "target_commit": target_commit,
@@ -566,6 +669,9 @@ purpose = "test"
         }
     }
     fn obs() -> Observation {
+        obs_raw() // pr_final stays Null: the helpers below mirror `pr` unless a test sets it
+    }
+    fn obs_raw() -> Observation {
         Observation {
             pr: json!({"id":7,"state":"OPEN","draft":false,
                 "author":{"user":{"slug":"dev"}},
@@ -575,12 +681,27 @@ purpose = "test"
                     "repository":{"slug":"svc","project":{"key":"DEMO"}}},
                 "reviewers":[{"user":{"slug":"rev"},"status":"APPROVED","lastReviewedCommit":SRC}]}),
             merge: json!({"canMerge":true,"conflicted":false,"vetoes":[]}),
-            builds: json!({"values":[{"key":"ci","state":"SUCCESSFUL"}],"isLastPage":true}),
+            builds: json!({"values":[{"key":"ci","state":"SUCCESSFUL"}],"isLastPage":true,"size":1,"start":0}),
+            heads: Some((SRC.into(), TGT.into())),
+            pr_final: Value::Null,
+        }
+    }
+    fn synced(o: &Observation) -> Observation {
+        Observation {
+            pr: o.pr.clone(),
+            merge: o.merge.clone(),
+            builds: o.builds.clone(),
+            heads: o.heads.clone(),
+            pr_final: if o.pr_final.is_null() {
+                o.pr.clone()
+            } else {
+                o.pr_final.clone()
+            },
         }
     }
     fn verdict(o: &Observation) -> Vec<Check> {
         let c = cfg();
-        evaluate(&c, c.matching(&req()).unwrap(), &req(), o).0
+        evaluate(&c, c.matching(&req()).unwrap(), &req(), &synced(o)).0
     }
     fn failed(o: &Observation) -> Vec<&'static str> {
         verdict(o)
@@ -629,7 +750,7 @@ purpose = "test"
         c.assume_no_drafts = true;
         let r = req();
         assert!(
-            evaluate(&c, c.matching(&r).unwrap(), &r, &o)
+            evaluate(&c, c.matching(&r).unwrap(), &r, &synced(&o))
                 .0
                 .iter()
                 .all(|k| k.passed)
@@ -683,7 +804,7 @@ purpose = "test"
         o.pr["fromRef"]["repository"]["slug"] = json!("fork");
         let r = req();
         assert!(
-            evaluate(&c, c.matching(&r).unwrap(), &r, &o)
+            evaluate(&c, c.matching(&r).unwrap(), &r, &synced(&o))
                 .0
                 .iter()
                 .all(|k| k.passed)
@@ -705,7 +826,7 @@ purpose = "test"
             .as_array_mut()
             .unwrap()
             .push(json!({"user":{},"status":"APPROVED","lastReviewedCommit":SRC}));
-        let (checks, ..) = evaluate(&c, c.matching(&r).unwrap(), &r, &o);
+        let (checks, ..) = evaluate(&c, c.matching(&r).unwrap(), &r, &synced(&o));
         assert!(checks.iter().any(|k| k.name == "review" && !k.passed));
         let mut o = obs();
         o.pr["toRef"].as_object_mut().unwrap().remove("id");
@@ -716,6 +837,35 @@ purpose = "test"
         let mut c = cfg();
         c.allow[0].purpose = "deploy".into();
         assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn branch_heads_final_snapshot_and_build_lists_are_proven() {
+        let mut o = obs();
+        o.heads = Some((TGT.into(), TGT.into()));
+        assert_eq!(failed(&o), ["branch_heads"]);
+        let mut o = obs();
+        o.heads = None;
+        assert_eq!(failed(&o), ["branch_heads"]);
+        let mut o = obs();
+        o.pr_final = o.pr.clone();
+        o.pr_final["fromRef"]["latestCommit"] = json!(TGT);
+        assert_eq!(failed(&o), ["final_snapshot"]);
+        let mut o = obs();
+        o.pr_final = o.pr.clone();
+        o.pr_final["reviewers"] = json!([]);
+        assert_eq!(failed(&o), ["final_snapshot"]);
+        let mut o = obs();
+        o.builds["values"] = json!([
+            {"key":"ci","state":"SUCCESSFUL"},{"key":"ci","state":"FAILED"}]);
+        o.builds["size"] = json!(2);
+        assert_eq!(failed(&o), ["builds"]);
+        let mut o = obs();
+        o.builds["size"] = json!(5);
+        assert_eq!(failed(&o), ["builds"]);
+        let mut o = obs();
+        o.builds["start"] = json!(25);
+        assert_eq!(failed(&o), ["builds"]);
     }
 
     #[test]
@@ -740,7 +890,7 @@ purpose = "test"
         c.required_builds = vec!["deploy-check".into()];
         let r = req();
         assert!(
-            evaluate(&c, c.matching(&r).unwrap(), &r, &obs())
+            evaluate(&c, c.matching(&r).unwrap(), &r, &synced(&obs()))
                 .0
                 .iter()
                 .any(|k| k.name == "builds" && !k.passed)
@@ -748,7 +898,7 @@ purpose = "test"
         let mut c = cfg();
         c.min_approvals = Some(2);
         assert!(
-            evaluate(&c, c.matching(&r).unwrap(), &r, &obs())
+            evaluate(&c, c.matching(&r).unwrap(), &r, &synced(&obs()))
                 .0
                 .iter()
                 .any(|k| k.name == "review" && !k.passed)

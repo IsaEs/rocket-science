@@ -48,7 +48,11 @@ All must hold, otherwise `allowed = false` with the failed checks:
 4. At least `min_approvals` reviewers approved the exact source commit
    (`lastReviewedCommit`), not the author, and nobody asked for changes.
 5. Bitbucket's merge check says `canMerge=true`, `conflicted=false`, no vetoes.
-6. PR, merge status and builds are read twice. The second read is the one
+6. The actual heads of the source and target branches are read from the branch
+   lists and must equal the PR's commits; the PR is read once more after builds,
+   branches and merge status and must be unchanged. Build lists must be complete
+   (last page, `start` 0, `size` matching) with unique keys.
+7. PR, merge status and builds are read twice (the first read must pass too). The second read is the one
    answered, and both reads must agree. Stale cached radar answers fail.
 
 ## Use

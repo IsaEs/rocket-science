@@ -206,7 +206,7 @@ async fn epic_verdict_is_identical_on_cli_mcp_and_http_and_refuses_safely() {
             .contains(source)
     );
     assert!(from_cli["read_at"].is_string());
-    assert_eq!(calls(root), 6);
+    assert_eq!(calls(root), 12);
     let from_mcp = tool_ok(rpc(root, "ted_epic_pr_check", body("test")));
     let (status, from_http) = http(port, token, "/epic-pr/check", Some(body("test"))).await;
     assert_eq!(status, 200);
@@ -221,6 +221,7 @@ async fn epic_verdict_is_identical_on_cli_mcp_and_http_and_refuses_safely() {
         ("draft", "open"),
         ("changing", "stable"),
         ("fork", "source_repo"),
+        ("headmismatch", "branch_heads"),
     ] {
         std::fs::write(root.join("scenario"), scenario).unwrap();
         let _ = std::fs::remove_file(root.join("calls"));

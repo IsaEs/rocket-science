@@ -10,7 +10,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let scenario = fs::read_to_string("scenario").unwrap_or_default();
     let scenario = scenario.trim();
-    let op = args.iter().find(|a| matches!(a.as_str(), "view-pr" | "merge-status" | "builds")).cloned().unwrap_or_default();
+    let op = args.iter().find(|a| matches!(a.as_str(), "view-pr" | "merge-status" | "builds" | "branches")).cloned().unwrap_or_default();
     let mut calls = fs::OpenOptions::new().create(true).append(true).open("calls").unwrap();
     writeln!(calls, "{}", args.join(" ")).unwrap();
     let prs = fs::read_to_string("calls").unwrap().lines().filter(|l| l.contains("view-pr")).count();
@@ -25,6 +25,11 @@ fn main() {
         "merge-status" => {
             let can = scenario != "conflict";
             println!(r#"{{"canMerge":{can},"conflicted":{},"vetoes":[]}}"#, !can);
+        }
+        "branches" => {
+            let filter = args.windows(2).find(|p| p[0] == "--filter").map(|p| p[1].clone()).unwrap_or_default();
+            let head = if filter == "epic/example" { TGT } else if scenario == "headmismatch" { TGT } else { SRC };
+            println!(r#"{{"values":[{{"displayId":"{filter}","latestCommit":"{head}"}}],"isLastPage":true}}"#);
         }
         "builds" => {
             let state = if scenario == "failed" { "FAILED" } else { "SUCCESSFUL" };
