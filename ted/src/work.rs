@@ -95,7 +95,7 @@ impl CopilotHandoff {
         self.launch_state = Some(state);
         self.launched = state != LaunchState::Pending;
         if state != LaunchState::Starting {
-            self.claim_is_resume = false;
+            self.claim_from = None;
             self.claimed_at = 0;
         }
         self.claim_token = token;
@@ -120,10 +120,10 @@ pub struct CopilotHandoff {
     /// Token of the holder of the `starting` claim; only that holder may release or complete it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub claim_token: String,
-    /// The `starting` claim is a resume of a target that already ran: a failed start goes back
-    /// to `live` (the UUID exists), not to `pending`.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub claim_is_resume: bool,
+    /// The state the record had before the current `starting` claim; a start that failed
+    /// before any process existed returns exactly there (never to a weaker state).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_from: Option<LaunchState>,
     /// Unix seconds when the current `starting` claim was taken (0 = unknown/older record).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub claimed_at: u64,
@@ -904,7 +904,7 @@ impl Store {
         }
         // The same Claude UUID attached from another issue must not slip past a handoff target
         // that owns it: scan every other issue (fail closed on unreadable records).
-        for ow in self.other_records(key, &[external_id.to_string()])? {
+        for ow in self.other_records(key)? {
             if ow
                 .sessions
                 .iter()
@@ -1319,7 +1319,7 @@ impl Store {
                 launched: false,
                 launch_state: Some(LaunchState::Pending),
                 claim_token: String::new(),
-                claim_is_resume: false,
+                claim_from: None,
                 claimed_at: 0,
                 approved_snapshot: approval.into(),
                 approved_head: current.worktree_head.clone().unwrap_or_default(),
@@ -1493,11 +1493,12 @@ impl Store {
         )?))
     }
 
-    /// Every other issue record, fail-closed only where it matters: a record that cannot be
-    /// parsed is skipped when its raw text cannot concern any of `needles` (UUID, checkout path),
-    /// and refused - naming the file - when it could; a record that cannot be read at all, or an
-    /// unreadable listing, stops the scan with how to fix it.
-    fn other_records(&self, current: &str, needles: &[String]) -> Result<Vec<Work>> {
+    /// Every other issue record. A record that cannot be parsed is skipped unless its raw text
+    /// holds a `"handoff"` key or a session UUID field (`"external_id"`): then it could concern
+    /// any UUID or checkout and the scan refuses, naming the file. A record that cannot be read
+    /// at all, or an unreadable listing, stops the scan with how to fix it. (No path matching:
+    /// Windows canonical paths and their JSON escaping do not compare as text.)
+    fn other_records(&self, current: &str) -> Result<Vec<Work>> {
         let keys = self.keys().context(
             "İş kayıtları dizini okunamadı; dizin izinlerini kontrol edin (ted state_dir/work)",
         )?;
@@ -1516,10 +1517,9 @@ impl Store {
             match serde_json::from_str::<Work>(&text) {
                 Ok(w) => out.push(w),
                 Err(_) => {
-                    let lower = text.to_lowercase();
-                    if needles.iter().any(|n| lower.contains(&n.to_lowercase())) {
+                    if text.contains("\"handoff\"") || text.contains("\"external_id\"") {
                         bail!(
-                            "{} bozuk ve bu UUID/depoyla ilgili olabilir; dosyayı onarın veya yedekten geri alın",
+                            "{} bozuk ve oturum/aktarım kaydı içeriyor; dosyayı onarın veya yedekten geri alın",
                             path.display()
                         );
                     }
@@ -1557,7 +1557,7 @@ impl Store {
         if let Some(found) = pending(current) {
             return Ok(Some(found));
         }
-        for w in self.other_records(&current.key, &[top.to_string_lossy().into_owned()])? {
+        for w in self.other_records(&current.key)? {
             if let Some(found) = pending(&w) {
                 return Ok(Some(found));
             }
@@ -1643,13 +1643,12 @@ impl Store {
             LaunchState::Pending => {}
             // A resume of a started target: only once the OS verified the earlier process is gone
             // (`ended_at` is the agent's own statement, not proof). Same fenced claim.
-            LaunchState::Live
+            // An `interrupted` record (cleared by the person) needs the same evidence.
+            LaunchState::Live | LaunchState::Interrupted
                 if w.sessions.iter().find(|s| s.id == id).is_some_and(|s| {
                     crate::agent_inventory::session_liveness(&self.state_dir(), key, s)
                         .exit_verified
                 }) => {}
-            // The person already cleared this record with the evidence in front of them.
-            LaunchState::Interrupted => {}
             _ => return Ok(LaunchClaim::AlreadyLaunched),
         }
         self.preflight_loaded(&w, key, id)?;
@@ -1660,7 +1659,7 @@ impl Store {
             .find(|s| s.id == id)
             .and_then(|s| s.handoff.as_mut())
         {
-            h.claim_is_resume = matches!(h.state(), LaunchState::Live | LaunchState::Interrupted);
+            h.claim_from = Some(h.state());
             h.claimed_at = unix_now();
             h.set_state(LaunchState::Starting, token.clone());
         }
@@ -1752,23 +1751,20 @@ impl Store {
         uuid: &str,
         token: &str,
     ) -> Result<()> {
-        let resume = self
+        let before = self
             .load(key)?
             .sessions
             .iter()
             .find(|s| s.id == id)
             .and_then(|s| s.handoff.as_ref())
-            .is_some_and(|h| h.claim_is_resume);
+            .and_then(|h| h.claim_from)
+            .unwrap_or(LaunchState::Pending);
         self.handoff_cas(
             key,
             id,
             Some(uuid),
             &[LaunchState::Starting],
-            if resume {
-                LaunchState::Live
-            } else {
-                LaunchState::Pending
-            },
+            before,
             Some(token),
         )
         .map(|_| ())

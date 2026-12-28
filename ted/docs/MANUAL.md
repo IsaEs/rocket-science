@@ -271,8 +271,10 @@ clear-start --issue K --id s2` yalnız kanıtı gösterir ve hiçbir şeyi deği
 kayıt `pending`e dönmez: `interrupted` olur, `--resume` ile aynı UUID'yi sürdürür ve doğrulanmış
 çıkışa kadar tutuluyor sayılır; `starting` kaydı en az 2 dakika sonra temizlenebilir. Açılışı
 reddedilen hedef için neden ve `resume-info` komutu hata metninde verilir. ended_at veya attach
-ile bağlanan hedef `live` olur. Bozuk bir iş kaydı yalnız aynı UUID/depoyla ilgili olabiliyorsa
-(dosya adıyla) engeller. Başka işteki aktarım hedefi,
+ile bağlanan hedef `live` olur. Bozuk bir iş kaydı yalnız oturum/aktarım verisi ("handoff" veya "external_id" anahtarı)
+içeriyorsa, dosya adıyla, engeller; diğerleri atlanır. Bilinen sınır: çökmüş bir `starting`
+kaydının TED içinden temizlenmesi #146'daki insan onayı gelene kadar yoktur; o zamana kadar
+hedef tutuluyor sayılır, çıkış doğrulanınca devam eder veya aktarım `rollback` ile geri alınır. Başka işteki aktarım hedefi,
 doğrulanmış çıkışa kadar pending/starting/live olarak o deponun claim'ini tutar. Durumu
 olmayan eski kayıtlar: launched=true → live, false → pending. Index'te assume-unchanged veya
 skip-worktree girdisi varsa anlık görüntü alınamaz (fail-closed).

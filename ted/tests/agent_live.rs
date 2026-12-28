@@ -2447,10 +2447,10 @@ fn attach_after_end_holds_the_checkout_and_a_corrupt_record_only_blocks_what_it_
             .attach_claude("DEMO-2", other, &repo, None, None, None)
             .is_ok()
     );
-    // A corrupt record that mentions the same UUID refuses, naming the file.
+    // A corrupt record that holds session/handoff data refuses, naming the file.
     std::fs::write(
         state.join("work").join("DEMO-3").join("work.json"),
-        format!("{{ broken {uuid}"),
+        format!("{{ broken \"external_id\": \"{uuid}\""),
     )
     .unwrap();
     let err = store

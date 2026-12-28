@@ -1296,13 +1296,11 @@ mod tests {
                 .launch_refusal(key, &target_id)
                 .contains("resume-info")
         );
-        let LaunchClaim::Claimed(held) = store.handoff_claim_launch(key, &target_id).unwrap()
-        else {
-            panic!("resume claim expected");
-        };
-        store
-            .handoff_release_claim(key, &target_id, &uuid, &held)
-            .unwrap();
+        // A resume claim from `interrupted` needs the same verified exit as from `live`.
+        assert_eq!(
+            store.handoff_claim_launch(key, &target_id).unwrap(),
+            LaunchClaim::AlreadyLaunched
+        );
         store.end_session(key, &target_id, None).unwrap();
         // `ended` plus attach: attach makes the checkout held again (live), never leaves it free.
         let (w, id) = store
