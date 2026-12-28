@@ -82,10 +82,12 @@ output.
 
 ## What comes later (each behind a person's explicit approval)
 
-Verifying the Jira subtask link, then an isolated worktree at the epic commit, merging
-the feature there and resolving POM/version/config conflicts, a normal push to the epic
-ref (if that exact path is denied: stop and report, no workflow change), or only if
-branch policy requires it a temporary branch and PR. This check does none of them.
+Verifying the Jira subtask link first (until then the proposal stays blocked and nothing
+below is offered). After that, each only with the person's explicit approval of that exact
+operation: an isolated worktree at the epic commit, merging the feature there and resolving
+POM/version/config conflicts, and a normal push to the epic ref. No extra remote branch is
+created by default; if the normal epic push path is denied, stop and report instead of
+changing the workflow. This check does none of them.
 
 Related: `[epic_pr]` (#147/#152) is a separate read-only advisory on a PR; neither
 authorizes a merge.

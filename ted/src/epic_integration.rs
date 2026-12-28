@@ -512,7 +512,7 @@ pub async fn check(
         .epic_sha
         .clone()
         .filter(|_| first.epic.state == "resolved");
-    let (mut conflict, conflicted_files) = match resolved_epic.as_deref() {
+    let (mut conflict, mut conflicted_files) = match resolved_epic.as_deref() {
         Some(e) => conflict_check(&req.repo, &feature, e).await,
         None => (
             st(
@@ -533,6 +533,7 @@ pub async fn check(
             "unknown",
             "a ref or the PR changed during the check; no conflict statement is made",
         );
+        conflicted_files.clear();
         st("changed", "refs or PR differ on the second read")
     };
 

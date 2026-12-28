@@ -5,7 +5,11 @@ use std::{fs, process};
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "view-pr") {
-        match fs::read_to_string("pr.json") {
+        // With pr2.json present, the second and later reads answer with it (the PR changed
+        // while the conflict check ran).
+        let second = fs::metadata("seen").is_ok() && fs::metadata("pr2.json").is_ok();
+        let _ = fs::write("seen", "1");
+        match fs::read_to_string(if second { "pr2.json" } else { "pr.json" }) {
             Ok(text) => print!("{text}"),
             Err(_) => {
                 eprintln!("fixture: Bitbucket unavailable");

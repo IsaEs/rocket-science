@@ -602,3 +602,26 @@ fn lookalike_origin_and_annotated_tag_objects_are_not_accepted() {
     assert_eq!(r["observation_complete"], false);
     assert_never_permitted(&r);
 }
+
+#[test]
+fn a_changed_pr_between_reads_voids_the_conflict_statement() {
+    let fx = fixture();
+    set_pr(&fx, "feature/conflict", &fx.conflict, &fx.epic);
+    git(&fx.work, &["push", "-q", "origin", "feature/conflict"]);
+    let merged = std::fs::read_to_string(fx.root.join("pr.json"))
+        .unwrap()
+        .replace("\"OPEN\"", "\"MERGED\"");
+    std::fs::write(fx.root.join("pr2.json"), merged).unwrap();
+    let (_, r) = cli(&fx, &args(&fx, "feature/conflict", &fx.conflict));
+    assert_eq!(r["recheck"]["state"], "changed");
+    assert_eq!(r["conflict"]["state"], "unknown");
+    assert_eq!(r["conflicted_files"], json!([]));
+    assert_eq!(r["observation_complete"], false);
+    assert!(
+        r["blocked_by"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("refs_or_pr_changed_during_check"))
+    );
+    assert_never_permitted(&r);
+}
