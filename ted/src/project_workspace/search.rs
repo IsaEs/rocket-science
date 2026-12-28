@@ -47,6 +47,9 @@ pub(super) struct Limits {
     /// Test seam: runs after the scan and before hits are revalidated.
     #[cfg(test)]
     pub(super) before_revalidate: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    /// Test seam: expire the revalidation deadline only after the text scan.
+    #[cfg(test)]
+    pub(super) expire_before_revalidate: bool,
     /// Test seam: runs before the final identity check.
     #[cfg(test)]
     pub(super) before_final: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
@@ -62,6 +65,8 @@ impl Default for Limits {
             budget: Duration::from_secs(2),
             #[cfg(test)]
             before_revalidate: None,
+            #[cfg(test)]
+            expire_before_revalidate: false,
             #[cfg(test)]
             before_final: None,
         }
@@ -535,6 +540,12 @@ fn scan(
     if let Some(hook) = &limits.before_revalidate {
         hook();
     }
+    #[cfg(test)]
+    let final_deadline = if limits.expire_before_revalidate {
+        Instant::now()
+    } else {
+        final_deadline
+    };
     let (stale, unverified, reread_files, reread) =
         revalidate(&tree, &dir, &mut hits, limits, final_deadline, &mut partial);
     Ok(Scan {
@@ -1340,25 +1351,27 @@ pub(in crate::project_workspace) mod tests {
         assert_eq!(tiny["unverified"], json!({"files":1,"hits":1}));
         assert!(reasons(&tiny).contains(&"bytes".to_owned()));
         assert_eq!(tiny["complete"], false);
-        // Scan finishes, then the hook burns more than the whole budget: nothing
-        // verifiable. The budget is generous and the hook outlasts it, so a slow
-        // runner (Git start-up) cannot spend the budget during the scan; the
-        // production 2 s budget and the fail-closed assertions are unchanged.
-        let budget = Duration::from_secs(8);
-        let slow: Arc<dyn Fn() + Send + Sync> =
-            Arc::new(move || std::thread::sleep(budget + Duration::from_millis(500)));
+        // Give Git ample scan time, then expire only the revalidation deadline
+        // at the seam after both matches were found. Exercise the real
+        // deadline comparison without wall-clock sleep or production changes.
         let late = fx
             .with_limits(
                 "needle",
                 Limits {
-                    budget,
-                    before_revalidate: Some(slow),
+                    budget: Duration::from_secs(15),
+                    expire_before_revalidate: true,
                     ..Limits::default()
                 },
             )
             .await;
         assert!(late["matches"].as_array().unwrap().is_empty());
         assert_eq!(late["unverified"], json!({"files":2,"hits":2}));
+        assert_eq!(
+            late["scanned"]["files"], 2,
+            "both source files were scanned"
+        );
+        assert_eq!(late["revalidated"], json!({"files":0,"bytes":0}));
+        assert_eq!(late["complete"], false);
         assert!(reasons(&late).contains(&"time".to_owned()));
     }
 
