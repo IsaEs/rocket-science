@@ -482,6 +482,19 @@ fn confine(config: &Config, repo: &Path, dir: &Path, common: &Path) -> io::Resul
     Ok(())
 }
 
+/// Katı fetch argümanları: URL içermez, yalnız uzak adı `origin`.
+fn fetch_args(ns: &str) -> Vec<String> {
+    [
+        "fetch".to_string(),
+        "--quiet".into(),
+        "--no-tags".into(),
+        "origin".into(),
+        format!("+refs/heads/*:{ns}/heads/*"),
+        format!("+refs/tags/*:{ns}/tags/*"),
+    ]
+    .to_vec()
+}
+
 /// Repo başına işletim sistemi dosya kilidi: süreç ölünce kendiliğinden düşer, yaş kuralı yok.
 /// Kilit dosyası silinmez; bir çağrı bitince yalnız kilit bırakılır.
 struct RepoLock {
@@ -622,24 +635,19 @@ pub fn prepare_strict(
         repo: repo.clone(),
         root: NS_ROOT,
     };
-    // Aynı URL değeri hem doğrulandı hem fetch edilir (ayrı "origin" okuması yok).
-    run_timeout(
-        &repo,
-        &[
-            OsStr::new("fetch"),
-            OsStr::new("--quiet"),
-            OsStr::new("--no-tags"),
-            OsStr::new(url.trim()),
-            OsStr::new(&format!("+refs/heads/*:{ns}/heads/*")),
-            OsStr::new(&format!("+refs/tags/*:{ns}/tags/*")),
-        ],
-        Some(FETCH_LIMIT),
-    )
-    .map_err(|e| {
+    // Fetch `origin` adıyla yapılır (URL, süreç listesinde argüman olarak görünmesin); fetch
+    // sonrası URL yeniden okunur, doğrulanan değerden farklıysa reddedilir.
+    let fetch = fetch_args(&ns);
+    let fetch: Vec<&OsStr> = fetch.iter().map(OsStr::new).collect();
+    run_timeout(&repo, &fetch, Some(FETCH_LIMIT)).map_err(|e| {
         err(format!(
             "{id}: katı mod, fetch başarısız (fallback yok): {e}"
         ))
     })?;
+    let after = git!(&repo, "remote", "get-url", "origin")?;
+    if after.trim() != url.trim() {
+        return Err(err(format!("{id}: fetch sırasında origin URL'si değişti")));
+    }
 
     let commit = if is_sha(from) {
         let spec = format!("{from}^{{commit}}");
@@ -1059,6 +1067,29 @@ mod tests {
         // Strict modda geçici ref'ler kalmaz.
         assert!(git(&clone, &["for-each-ref", NS_ROOT]).is_empty());
 
+        // Kimlik bilgili URL: fetch argümanlarında geçmez, hata mesajına sızmaz.
+        assert!(fetch_args("refs/pist-strict/1")
+            .iter()
+            .all(|a| !a.contains("://")));
+        git(
+            &clone,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://user:s3cret@127.0.0.1:9/x.git",
+            ],
+        );
+        let cred = Strict {
+            origin_url: "https://127.0.0.1:9/x.git",
+            ..spec("refs/heads/develop")
+        };
+        let failed = go("PROJ-8", &cred).unwrap_err().to_string();
+        assert!(
+            failed.contains("fetch başarısız") && !failed.contains("s3cret"),
+            "{failed}"
+        );
+        git(&clone, &["remote", "set-url", "origin", &url]);
         // Fetch başarısızsa strict hata verir (URL aynı kalsın diye uzak klasör taşınır).
         let moved = root.join("origin-moved");
         std::fs::rename(&origin, &moved).unwrap();
