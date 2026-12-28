@@ -160,6 +160,8 @@ fn tool_ok(r: Value) -> Value {
 }
 fn strip(mut v: Value) -> Value {
     v.as_object_mut().unwrap().remove("checked_at");
+    // The MCP surface canonicalizes the path (a `\\?\` form on Windows); the rest must match.
+    v["request"].as_object_mut().unwrap().remove("repo");
     v
 }
 /// Everything that must not change: refs, objects, index, HEAD.
