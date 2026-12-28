@@ -29,12 +29,17 @@ Matching is exact: no patterns. Production-like environment names (a word of
 the name is `prod`, `production`, `prd` or `live`) are refused in the config and
 at request time; `preprod` is an ordinary name you may list.
 
+Environment names are never guessed: a name like `prod2` is not special, the
+exact allow-list is what protects you, so list only environments you mean.
+
 ## Rules
 
 All must hold, otherwise `allowed = false` with the failed checks:
 
 1. The request equals an `[[epic_pr.allow]]` entry (checked before any Bitbucket read).
-2. The PR is `OPEN`, not a draft, and targets exactly `epic_ref`.
+2. The PR is `OPEN`, not a draft, and targets exactly `epic_ref`. It must come
+   from the same repository as its target; a fork is refused unless the entry
+   names it in `source_repos = ["PROJ/fork"]`.
 3. Source and target are full commit IDs; the builds read for the exact source
    commit are complete, at least one, all `SUCCESSFUL` (and every `required_builds` key present).
 4. At least `min_approvals` reviewers approved the exact source commit
@@ -52,5 +57,7 @@ ted pr epic-check --config ted.toml --environment test --project PROJ --repo app
 
 MCP tool `ted_epic_pr_check` and `POST /api/epic-pr/check` take the same six
 fields and return the same JSON (`allowed`, `checks[]`, `source_commit`,
-`target_commit`, `reads`, `checked_at`). A refusal is a normal answer; invalid
+`target_commit`, `read_at`, `valid_only_for`, `reads`, `checked_at`). A "yes"
+holds only for that source commit at `read_at`; whoever acts on it must check
+again right before acting. A refusal is a normal answer; invalid
 or unknown fields are errors. Needs radar with `bb merge-status`.

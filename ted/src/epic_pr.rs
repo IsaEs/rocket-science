@@ -51,6 +51,10 @@ pub struct EpicAllow {
     pub deployment_key: String,
     /// Target branch, exactly, e.g. `epic/example`.
     pub epic_ref: String,
+    /// Forks whose PRs may be answered, as `PROJECT/repo`. Empty: the PR must come
+    /// from the same repository as its target.
+    #[serde(default)]
+    pub source_repos: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
@@ -78,9 +82,23 @@ pub struct Verdict {
     pub source_commit: Option<String>,
     pub target_commit: Option<String>,
     pub checks: Vec<Check>,
+    /// Moment of the final read this verdict is based on.
+    pub read_at: String,
+    /// Always says what the verdict is worth; callers must read it.
+    pub valid_only_for: String,
     /// Number of complete read rounds that agreed (0 when refused before reading).
     pub reads: u32,
     pub checked_at: String,
+}
+
+const NOTICE: &str =
+    "Holds only for the source commit and the moment it was read; check again right before acting.";
+
+fn notice(source: Option<&str>, read_at: &str) -> String {
+    format!(
+        "Holds only for source commit {} as read at {read_at}; check again right before acting.",
+        source.unwrap_or("(unknown)")
+    )
 }
 
 /// Production is never answered yes, whatever the list says. A name counts as
@@ -123,6 +141,14 @@ impl EpicPrConfig {
             }
             if !plain(&a.deployment_key) || !plain(&a.epic_ref) {
                 bail!("epic_pr.allow deployment_key and epic_ref must be plain, non-empty");
+            }
+            for s in &a.source_repos {
+                let ok = s
+                    .split_once('/')
+                    .is_some_and(|(p, r)| valid_identifier(p) && valid_identifier(r));
+                if !ok {
+                    bail!("epic_pr.allow source_repos entries must look like PROJECT/repo");
+                }
             }
             if a.epic_ref.starts_with('/') || a.epic_ref.ends_with('/') {
                 bail!("epic_pr.allow epic_ref must be a branch name such as epic/example");
@@ -266,6 +292,28 @@ fn evaluate(
             fail("epic_ref", format!("targets {target:?}, not the epic ref"))
         },
     );
+    let from_repo = format!(
+        "{}/{}",
+        pr["fromRef"]["repository"]["project"]["key"]
+            .as_str()
+            .unwrap_or_default(),
+        pr["fromRef"]["repository"]["slug"]
+            .as_str()
+            .unwrap_or_default()
+    );
+    let same_repo = from_repo.eq_ignore_ascii_case(&format!("{}/{}", r.project, r.repo));
+    let named = entry
+        .source_repos
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(&from_repo));
+    checks.push(if same_repo || named {
+        pass("source_repo", format!("source repository {from_repo}"))
+    } else {
+        fail(
+            "source_repo",
+            format!("source repository {from_repo:?} is not the target repository and not in source_repos"),
+        )
+    });
     let source = commit(&pr["fromRef"]["latestCommit"]);
     let target_commit = commit(&pr["toRef"]["latestCommit"]);
     checks.push(if source.is_some() && target_commit.is_some() {
@@ -377,7 +425,7 @@ fn evaluate(
         },
     );
     let fingerprint = json!({
-        "state": state, "draft": draft, "target": target,
+        "state": state, "draft": draft, "from_repo": from_repo, "target": target,
         "source": source, "target_commit": target_commit,
         "builds": builds, "approvals": approvals, "needs_work": needs_work,
         "can_merge": m["canMerge"], "conflicted": m["conflicted"],
@@ -401,6 +449,8 @@ pub async fn check(
         source_commit: None,
         target_commit: None,
         checks: vec![fail("allow_list", detail)],
+        read_at: now(),
+        valid_only_for: NOTICE.into(),
         reads: 0,
         checked_at: now(),
     };
@@ -420,6 +470,7 @@ pub async fn check(
     let (_, before, ..) = evaluate(cfg, entry, r, &first);
     // The answer comes from this second, last read.
     let last = observe(bridge, r).await.context("Final read failed")?;
+    let read_at = chrono::Local::now().to_rfc3339();
     let (mut checks, after, source, target) = evaluate(cfg, entry, r, &last);
     checks.push(if before == after {
         pass(
@@ -429,12 +480,15 @@ pub async fn check(
     } else {
         fail("stable", "the PR changed between the two reads; ask again")
     });
+    let source_for_notice = source.clone();
     Ok(Verdict {
         allowed: checks.iter().all(|c| c.passed),
         request: r.clone(),
         source_commit: source,
         target_commit: target,
         checks,
+        read_at: read_at.clone(),
+        valid_only_for: notice(source_for_notice.as_deref(), &read_at),
         reads: 2,
         checked_at: now(),
     })
@@ -485,7 +539,8 @@ epic_ref = "epic/example"
         Observation {
             pr: json!({"id":7,"state":"OPEN","draft":false,
                 "author":{"user":{"slug":"dev"}},
-                "fromRef":{"displayId":"feature/x","latestCommit":SRC},
+                "fromRef":{"displayId":"feature/x","latestCommit":SRC,
+                    "repository":{"slug":"svc","project":{"key":"DEMO"}}},
                 "toRef":{"id":"refs/heads/epic/example","displayId":"epic/example","latestCommit":TGT,
                     "repository":{"slug":"svc","project":{"key":"DEMO"}}},
                 "reviewers":[{"user":{"slug":"rev"},"status":"APPROVED","lastReviewedCommit":SRC}]}),
@@ -561,6 +616,32 @@ epic_ref = "epic/example"
         let mut o = obs();
         o.merge["_radar_cache"] = json!({"status":"stale"});
         assert_eq!(failed(&o), ["merge_status"]);
+    }
+
+    #[test]
+    fn source_repository_is_pinned_unless_a_fork_is_named() {
+        let mut o = obs();
+        o.pr["fromRef"]["repository"]["slug"] = json!("fork");
+        assert_eq!(failed(&o), ["source_repo"]);
+        o.pr["fromRef"]["repository"]
+            .as_object_mut()
+            .unwrap()
+            .remove("slug");
+        assert_eq!(failed(&o), ["source_repo"]);
+        let mut c = cfg();
+        c.allow[0].source_repos = vec!["demo/fork".into()];
+        assert!(c.validate().is_ok());
+        let mut o = obs();
+        o.pr["fromRef"]["repository"]["slug"] = json!("fork");
+        let r = req();
+        assert!(
+            evaluate(&c, c.matching(&r).unwrap(), &r, &o)
+                .0
+                .iter()
+                .all(|k| k.passed)
+        );
+        c.allow[0].source_repos = vec!["bad".into()];
+        assert!(c.validate().is_err());
     }
 
     #[test]

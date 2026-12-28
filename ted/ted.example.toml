@@ -249,6 +249,7 @@ enabled = false
 # repo = "app"
 # deployment_key = "app-a"          # your own key for what is deployed
 # epic_ref = "epic/example"         # target branch, exact
+# source_repos = []                 # forks that may be answered, "PROJ/fork"; default: same repo only
 
 # Optional: self-update. Release builds check the release they came from at start and
 # every interval_hours, install new ted/radar/pist binaries next to ted.exe and restart

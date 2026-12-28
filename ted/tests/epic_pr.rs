@@ -130,7 +130,9 @@ fn calls(root: &Path) -> usize {
         .unwrap_or(0)
 }
 fn stable(mut v: Value) -> Value {
-    v.as_object_mut().unwrap().remove("checked_at");
+    for k in ["checked_at", "read_at", "valid_only_for"] {
+        v.as_object_mut().unwrap().remove(k);
+    }
     v
 }
 fn names(v: &Value) -> Vec<String> {
@@ -195,6 +197,14 @@ async fn epic_verdict_is_identical_on_cli_mcp_and_http_and_refuses_safely() {
     let from_cli: Value = serde_json::from_slice(&c.stdout).unwrap();
     assert_eq!(from_cli["allowed"], true, "{from_cli}");
     assert_eq!(from_cli["reads"], 2);
+    let source = from_cli["source_commit"].as_str().unwrap();
+    assert!(
+        from_cli["valid_only_for"]
+            .as_str()
+            .unwrap()
+            .contains(source)
+    );
+    assert!(from_cli["read_at"].is_string());
     assert_eq!(calls(root), 6);
     let from_mcp = tool_ok(rpc(root, "ted_epic_pr_check", body("test")));
     let (status, from_http) = http(port, token, "/epic-pr/check", Some(body("test"))).await;
@@ -209,6 +219,7 @@ async fn epic_verdict_is_identical_on_cli_mcp_and_http_and_refuses_safely() {
         ("unreviewed", "review"),
         ("draft", "open"),
         ("changing", "stable"),
+        ("fork", "source_repo"),
     ] {
         std::fs::write(root.join("scenario"), scenario).unwrap();
         let _ = std::fs::remove_file(root.join("calls"));
