@@ -16,6 +16,9 @@
 //!   Desteklenmiyorsa işlem güvenli biçimde durur. Windows
 //!   çalışan EXE / NTFS davranışı yerel testle doğrulanmadan garanti edilmez.
 //!   Önceki dosyalar otomatik silinmez: sahipliği yalnız adından bilemeyiz.
+//! - Dış komutun çıkışı ve pipe kapanışı tek süre sınırındadır. Unix process
+//!   group / Windows Job iptali en iyi çabadır (Windows ataması spawn sonrası);
+//!   gruptan kaçan süreçler ve okuyucular EOF'a kadar kalabilir, çağrıyı bekletmez.
 
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -606,81 +609,181 @@ const MAX_ASSET: usize = 256 * 1024 * 1024;
 const MAX_TEXT: usize = 1024 * 1024;
 const MAX_ERR: usize = 4096;
 
-/// Runs `command` with piped output read up to the given caps and killed at the
-/// deadline. Exceeding a cap or the deadline is an error; nothing grows without
-/// bound and nothing runs for ever.
+/// Read at most `cap + 1` bytes. A partial read due to an I/O error is
+/// never treated as valid output (including checksum/probe text).
+fn bounded_read(mut stream: impl std::io::Read, cap: usize) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut data = Vec::new();
+    stream
+        .by_ref()
+        .take(cap as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| format!("çıktı okunamadı: {e}"))?;
+    if data.len() > cap {
+        return Err("çıktı sınırı aşıldı".into());
+    }
+    Ok(data)
+}
+
+fn pipe_reader(
+    stream: impl std::io::Read + Send + 'static,
+    cap: usize,
+) -> Result<std::sync::mpsc::Receiver<Result<Vec<u8>>>> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .spawn(move || {
+            let _ = tx.send(bounded_read(stream, cap));
+        })
+        .map_err(|e| format!("çıktı okuyucu başlatılamadı: {e}"))?;
+    Ok(rx)
+}
+
+fn poll_pipe(
+    rx: &std::sync::mpsc::Receiver<Result<Vec<u8>>>,
+    result: &mut Option<Vec<u8>>,
+) -> Result<()> {
+    use std::sync::mpsc::TryRecvError;
+    if result.is_none() {
+        match rx.try_recv() {
+            Ok(data) => *result = Some(data?),
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => return Err("çıktı okuyucu durdu".into()),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+struct ProcessJob(*mut std::ffi::c_void);
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateJobObjectW(
+        attributes: *const std::ffi::c_void,
+        name: *const u16,
+    ) -> *mut std::ffi::c_void;
+    fn AssignProcessToJobObject(job: *mut std::ffi::c_void, process: *mut std::ffi::c_void) -> i32;
+    fn TerminateJobObject(job: *mut std::ffi::c_void, code: u32) -> i32;
+    fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+}
+
+#[cfg(windows)]
+impl ProcessJob {
+    fn new() -> Result<Self> {
+        // SAFETY: null attributes/name create an unnamed, non-inheritable job.
+        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if job.is_null() {
+            return Err(format!(
+                "iş grubu oluşturulamadı: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(Self(job))
+    }
+    fn attach(&self, child: &std::process::Child) -> Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        // SAFETY: both handles are valid and owned for the call. Assignment is
+        // best effort after spawn: a child that escaped before assignment is
+        // not proven contained. Refuse to continue if assignment fails.
+        if unsafe { AssignProcessToJobObject(self.0, child.as_raw_handle()) } == 0 {
+            return Err(format!(
+                "iş grubuna alınamadı: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProcessJob {
+    fn drop(&mut self) {
+        // SAFETY: this is our exclusive unnamed job handle; terminate members
+        // before closing. No guarantee for escaped children or abrupt death.
+        unsafe {
+            TerminateJobObject(self.0, 1);
+            CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn cancel_group(child: &std::process::Child) {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    if let Ok(pid) = i32::try_from(child.id()) {
+        // SAFETY: the command was started in its own process group and its
+        // leader has not been reaped. Negative PID addresses only that group.
+        // SIGKILL is best effort; processes that escaped the group may survive.
+        unsafe { kill(-pid, 9) };
+    }
+}
+
+/// Runs `command` with bounded output and one deadline through output drain.
+/// We never join a pipe reader: a descendant can hold an inherited pipe open
+/// after its parent exits. Cancellation tries the owned group/job and direct
+/// child; escaped descendants may survive, but cannot block this call.
 fn run_limited(
     mut command: Command,
     out_cap: usize,
     limit: std::time::Duration,
 ) -> Result<(bool, Vec<u8>, Vec<u8>)> {
-    use std::io::Read;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    #[cfg(windows)]
+    let job = ProcessJob::new()?;
+    let deadline = std::time::Instant::now() + limit;
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(curl_missing)?;
-    let over = Arc::new(AtomicBool::new(false));
-    let reader =
-        |stream: Option<Box<dyn Read + Send>>, cap: usize, flag: Option<Arc<AtomicBool>>| {
-            std::thread::spawn(move || {
-                let mut data = Vec::new();
-                if let Some(stream) = stream {
-                    let _ = stream.take(cap as u64 + 1).read_to_end(&mut data);
-                    if data.len() > cap {
-                        data.truncate(cap);
-                        if let Some(flag) = flag {
-                            flag.store(true, Ordering::SeqCst);
-                        }
-                    }
-                }
-                data
-            })
-        };
-    let out = reader(
-        child
-            .stdout
-            .take()
-            .map(|s| Box::new(s) as Box<dyn Read + Send>),
-        out_cap,
-        Some(Arc::clone(&over)),
-    );
-    let err = reader(
-        child
-            .stderr
-            .take()
-            .map(|s| Box::new(s) as Box<dyn Read + Send>),
-        MAX_ERR,
-        None,
-    );
-    let deadline = std::time::Instant::now() + limit;
-    let status = loop {
-        if over.load(Ordering::SeqCst) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("çıktı sınırı aşıldı".into());
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
+    let result = (|| {
+        #[cfg(windows)]
+        job.attach(&child)?;
+        let out = pipe_reader(child.stdout.take().ok_or("stdout yok")?, out_cap)?;
+        let err = pipe_reader(child.stderr.take().ok_or("stderr yok")?, MAX_ERR)?;
+        let (mut stdout, mut stderr) = (None, None);
+        loop {
+            if std::time::Instant::now() >= deadline {
                 return Err("süre doldu".into());
             }
-            Err(e) => return Err(e.to_string()),
+            poll_pipe(&out, &mut stdout)?;
+            poll_pipe(&err, &mut stderr)?;
+            // Do not reap the group leader while either pipe is still open:
+            // on Unix this keeps its PID reserved for group cancellation.
+            if stdout.is_some() && stderr.is_some() {
+                if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                    return Ok((
+                        status.success(),
+                        stdout.take().unwrap(),
+                        stderr.take().unwrap(),
+                    ));
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
-    };
-    let out = out.join().unwrap_or_default();
-    let err = err.join().unwrap_or_default();
-    if over.load(Ordering::SeqCst) {
-        return Err("çıktı sınırı aşıldı".into());
+    })();
+    if result.is_err() {
+        #[cfg(unix)]
+        cancel_group(&child);
+        #[cfg(windows)]
+        drop(job);
+        let _ = child.kill();
+        // A failed kill or uninterruptible I/O must not extend the deadline;
+        // reap the direct child off the calling thread if it is not ready.
+        if !matches!(child.try_wait(), Ok(Some(_))) {
+            let _ = std::thread::Builder::new().spawn(move || {
+                let _ = child.wait();
+            });
+        }
     }
-    Ok((status.success(), out, err))
+    result
 }
 
 fn version_output(exe: &Path) -> Option<String> {
@@ -793,6 +896,91 @@ mod tests {
         if cfg!(windows) {
             assert!(names.contains(&"radar.exe".to_string()));
         }
+    }
+
+    #[test]
+    fn bounded_reader_refuses_partial_io_error_and_oversize() {
+        struct FailsAfterOneByte(bool);
+        impl std::io::Read for FailsAfterOneByte {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0 {
+                    return Err(std::io::Error::other("synthetic read failure"));
+                }
+                self.0 = true;
+                buf[0] = b'x';
+                Ok(1)
+            }
+        }
+        assert!(bounded_read(FailsAfterOneByte(false), 4).is_err());
+        assert!(bounded_read(&b"abcde"[..], 4).is_err());
+        assert_eq!(bounded_read(&b"abcd"[..], 4).unwrap(), b"abcd");
+    }
+
+    // The same test executable is a local Windows fixture. The parent creates
+    // an inheriting descendant after the job has had time to attach, then
+    // exits. No real executable update or network is involved.
+    #[cfg(windows)]
+    #[test]
+    #[allow(clippy::zombie_processes)] // This fixture intentionally exits before its child.
+    fn windows_pipe_fixture() {
+        use std::time::Duration;
+        let Ok(mode) = std::env::var("PIST_RADAR_PIPE_TEST_MODE") else {
+            return;
+        };
+        let dir = PathBuf::from(std::env::var_os("PIST_RADAR_PIPE_TEST_DIR").unwrap());
+        match mode.as_str() {
+            "parent" => {
+                std::thread::sleep(Duration::from_millis(200));
+                let _child = Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "selfupdate::tests::windows_pipe_fixture",
+                        "--nocapture",
+                    ])
+                    .env("PIST_RADAR_PIPE_TEST_MODE", "child")
+                    .spawn()
+                    .unwrap();
+                // Do not wait: this intentionally retains inherited pipes in
+                // the descendant beyond the directly spawned parent's exit.
+            }
+            "child" => {
+                std::fs::write(dir.join("started"), b"yes").unwrap();
+                std::thread::sleep(Duration::from_secs(4));
+                std::fs::write(dir.join("survived"), b"yes").unwrap();
+            }
+            _ => panic!("invalid fixture mode"),
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_job_and_pipe_deadline_for_exited_parent() {
+        use std::time::{Duration, Instant};
+        let dir = std::env::temp_dir().join(format!("selfupdate-job-{}", random_suffix()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "selfupdate::tests::windows_pipe_fixture",
+                "--nocapture",
+            ])
+            .env("PIST_RADAR_PIPE_TEST_MODE", "parent")
+            .env("PIST_RADAR_PIPE_TEST_DIR", &dir);
+        let started = Instant::now();
+        let error = run_limited(command, 4096, Duration::from_secs(2)).unwrap_err();
+        assert!(error.contains("süre"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert!(
+            dir.join("started").is_file(),
+            "synthetic descendant actually started"
+        );
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(
+            !dir.join("survived").exists(),
+            "job member survived timeout"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -982,6 +1170,42 @@ mod tests {
             hang.args(["-c", "sleep 30"]);
             let err = run_limited(hang, 1000, std::time::Duration::from_millis(200)).unwrap_err();
             assert!(err.contains("süre"), "{err}");
+        }
+
+        #[test]
+        fn parent_exit_cannot_extend_pipe_deadline() {
+            use std::time::{Duration, Instant};
+            let dir = scratch("pipe-descendant");
+            let started_file = dir.join("started");
+            let escaped_file = dir.join("still-running");
+            let mut command = Command::new("sh");
+            // The parent exits immediately while its background child holds
+            // stdout/stderr. A successful parent exit is not EOF or success.
+            command
+                .args([
+                    "-c",
+                    "(printf started > \"$1\"; sleep 2; printf survived > \"$2\") & exit 0",
+                    "sh",
+                ])
+                .arg(&started_file)
+                .arg(&escaped_file);
+            let started = Instant::now();
+            let err = run_limited(command, 1000, Duration::from_millis(500)).unwrap_err();
+            assert!(err.contains("süre"), "{err}");
+            assert!(started.elapsed() < Duration::from_secs(2));
+            assert!(started_file.is_file(), "background child actually started");
+            // It should not be able to execute more commands after cancellation.
+            std::thread::sleep(Duration::from_millis(1700));
+            assert!(!escaped_file.exists(), "owned descendant was not cancelled");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[test]
+        fn stderr_overflow_is_not_success() {
+            let mut command = Command::new("sh");
+            command.args(["-c", "yes >&2"]);
+            let err = run_limited(command, 1000, std::time::Duration::from_secs(5)).unwrap_err();
+            assert!(err.contains("sınır"), "{err}");
         }
 
         #[test]
