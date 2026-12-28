@@ -1904,6 +1904,83 @@ mod tests {
         );
     }
 
+    /// A host that ends with the app (started inside its job) takes its terminals
+    /// down when the app is replaced, so the count other launches read must
+    /// include them; a host that survives is not counted.
+    fn open_tabs_with_host(survives: bool) -> usize {
+        let state = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let dir = state.path().to_path_buf();
+        let server = thread::spawn(move || {
+            ted::terminal_host::serve_with(&dir, std::time::Duration::from_secs(600), survives)
+                .unwrap()
+        });
+        let client = loop {
+            match ted::terminal_host::Client::connect(state.path()) {
+                Ok(c) => break c,
+                Err(_) => thread::sleep(std::time::Duration::from_millis(50)),
+            }
+        };
+        let (program, args): (&str, Vec<String>) = if cfg!(windows) {
+            (
+                "powershell.exe",
+                vec![
+                    "-NoProfile".into(),
+                    "-Command".into(),
+                    "Start-Sleep 60".into(),
+                ],
+            )
+        } else {
+            ("/bin/sh", vec!["-c".into(), "sleep 60".into()])
+        };
+        client
+            .spawn(ted::terminal_host::SpawnSpec {
+                id: "abc-9".into(),
+                launch: "launch-9".into(),
+                program: program.into(),
+                args,
+                cwd: cwd.path().display().to_string(),
+                env: vec![],
+                cols: 80,
+                rows: 24,
+                live: None,
+            })
+            .unwrap();
+        let selection = Selection {
+            kind: SelectionKind::Jira,
+            key: "DEMO-9".into(),
+            id: "s9".into(),
+            session_id: "abc-9".into(),
+            program: "claude".into(),
+            cwd: cwd.path().into(),
+            new_session: false,
+            initial_prompt: None,
+            review_prompt: None,
+        };
+        std::fs::write(
+            state.path().join(TABS_FILE),
+            serde_json::to_vec(&vec![selection]).unwrap(),
+        )
+        .unwrap();
+        drop(client);
+        let host = TerminalHost::new(
+            state.path().into(),
+            state.path().join("ted.toml"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let count = host.open_tabs();
+        let client = host.inner.lock().unwrap().client.clone().expect("attached");
+        client.shutdown(true).unwrap();
+        server.join().unwrap();
+        count
+    }
+
+    #[test]
+    fn remote_terminals_of_a_host_that_ends_with_the_app_are_counted() {
+        assert_eq!(open_tabs_with_host(false), 1);
+        assert_eq!(open_tabs_with_host(true), 0);
+    }
+
     #[test]
     fn restarted_app_reattaches_to_the_same_host_process() {
         let state = tempfile::tempdir().unwrap();
