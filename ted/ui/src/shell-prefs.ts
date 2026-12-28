@@ -64,8 +64,12 @@ function initShellPrefs(): void {
 
 // Sidebar width (drag the right edge, arrows when focused, double click resets).
 const SHELL_SIDEBAR_MIN = 150, SHELL_SIDEBAR_MAX = 360, SHELL_SIDEBAR_DEFAULT = 188;
+// The width we asked for. The laid-out width lags it while the 140ms grid transition runs,
+// so drag-end and arrow keys must start from this target, never from a mid-animation measurement.
+let shellSidebarTarget: number | null = null;
 function setShellSidebarWidth(width: number, persist: boolean): void {
   const clamped = Math.round(Math.max(SHELL_SIDEBAR_MIN, Math.min(SHELL_SIDEBAR_MAX, width)));
+  shellSidebarTarget = clamped;
   document.body.style.setProperty("--sb-w", clamped + "px");
   if (persist) shellStore("ted.sidebar.width", String(clamped));
 }
@@ -74,7 +78,7 @@ function initShellSidebarResize(): void {
   if (!handle) return;
   const saved = Number(shellStored("ted.sidebar.width"));
   if (saved >= SHELL_SIDEBAR_MIN && saved <= SHELL_SIDEBAR_MAX) setShellSidebarWidth(saved, false);
-  const current = () => Math.round(document.getElementById("sidebar")!.getBoundingClientRect().width);
+  const current = () => shellSidebarTarget ?? Math.round(document.getElementById("sidebar")!.getBoundingClientRect().width);
   let drag: { id: number; x: number; width: number } | null = null;
   handle.addEventListener("pointerdown", e => {
     if (e.button !== 0) return;
