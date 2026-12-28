@@ -142,6 +142,11 @@ pub struct HostInfo {
     pub token: String,
     pub exe: String,
     pub started_at: String,
+    /// False when the host runs inside the job of the program that started it
+    /// (breakaway was refused): it then ends with that job, and terminals may
+    /// close together with the app. A record without the field counts as false.
+    #[serde(default)]
+    pub survives_app_exit: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -865,6 +870,12 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 /// Runs the host until it is idle or told to stop. Returns `Ok(false)` when
 /// another host already owns this state directory.
 pub fn serve(state_dir: &Path, idle_exit: Duration) -> Result<bool> {
+    serve_with(state_dir, idle_exit, true)
+}
+
+/// `survives_app_exit` is recorded in `host.json`; `false` when the host had to
+/// start inside the caller's job.
+pub fn serve_with(state_dir: &Path, idle_exit: Duration, survives_app_exit: bool) -> Result<bool> {
     let dir = state_dir.join(DIR);
     harden_dir(&dir)?;
     harden_dir(&state_dir.join(HISTORY_DIR))?;
@@ -886,6 +897,7 @@ pub fn serve(state_dir: &Path, idle_exit: Duration) -> Result<bool> {
             .map(|p| p.display().to_string())
             .unwrap_or_default(),
         started_at: chrono::Utc::now().to_rfc3339(),
+        survives_app_exit,
     };
     write_private(&info_path(state_dir), &serde_json::to_vec_pretty(&info)?)?;
     let host = Arc::new(Host {
@@ -956,9 +968,9 @@ pub fn serve(state_dir: &Path, idle_exit: Duration) -> Result<bool> {
 /// Entry point of `ted terminal-host run`: confines children to this process'
 /// lifetime on Windows, then serves. Failing to confine is fatal: a host whose
 /// children could outlive it would orphan terminals nobody can reach.
-pub fn run_process(state_dir: &Path) -> Result<()> {
+pub fn run_process(state_dir: &Path, in_caller_job: bool) -> Result<()> {
     confine_children()?;
-    serve(state_dir, IDLE_EXIT).map(|_| ())
+    serve_with(state_dir, IDLE_EXIT, !in_caller_job).map(|_| ())
 }
 
 /// Windows: a kill-on-close job object so no child outlives the host, even if
@@ -1464,7 +1476,9 @@ pub struct ReadOutput {
 
 /// Copies `exe` to a private, version-keyed file under the state directory and
 /// starts the host from it, detached from this process.
-pub fn start_host(state_dir: &Path, exe: &Path) -> Result<()> {
+/// Starts the host. Returns whether it can outlive the app: `false` when the
+/// caller's job did not allow breakaway and the host runs inside that job.
+pub fn start_host(state_dir: &Path, exe: &Path) -> Result<bool> {
     let dir = state_dir.join(DIR);
     harden_dir(&dir)?;
     // Named by content: a different or tampered file can never pass as the copy.
@@ -1506,7 +1520,7 @@ pub fn start_host(state_dir: &Path, exe: &Path) -> Result<()> {
         command.process_group(0);
     }
     match command.spawn() {
-        Ok(_) => Ok(()),
+        Ok(_) => Ok(true),
         // The caller runs inside a job that does not allow its processes to leave
         // it. That is the environment's policy and is not worked around: the host
         // starts inside the same job and lives as long as the job does.
@@ -1514,9 +1528,11 @@ pub fn start_host(state_dir: &Path, exe: &Path) -> Result<()> {
         Err(e) if e.raw_os_error() == Some(5) => {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x0000_0008 | 0x0000_0200);
+            // The host records this in host.json and the app says so.
+            command.arg("--in-caller-job");
             command
                 .spawn()
-                .map(|_| ())
+                .map(|_| false)
                 .with_context(|| format!("cannot start the terminal host {}", copy.display()))
         }
         Err(e) => {
@@ -1663,6 +1679,12 @@ fn gate_decision(host: &HostStatus, new_protocol: Option<u32>) -> Result<(), Str
                 .to_string(),
         ),
         "compatible" if host.live_sessions == 0 => Ok(()),
+        // A host that ends with the app (started inside its job, or an old record
+        // without the field) would take the open terminals down with the restart.
+        "compatible" if host.survives_app_exit != Some(true) => Err(format!(
+            "ertelendi: {} açık terminal var ve terminal hostu uygulamayla birlikte kapanabilir (host uygulamanın job'ı içinde başladı); terminaller bitince tekrar deneyin",
+            host.live_sessions
+        )),
         "compatible" if new_protocol.is_some() && new_protocol == host.host_protocol => Ok(()),
         "compatible" => Err(format!(
             "ertelendi: {} açık terminal var ve yeni sürümün terminal protokolü ({}) host ile ({}) uyumsuz; terminaller bitince tekrar deneyin",
@@ -1688,6 +1710,9 @@ pub struct HostStatus {
     pub live_known: bool,
     pub host_version: Option<String>,
     pub host_protocol: Option<u32>,
+    /// `Some(false)`: the host ends with the app that started it (job fallback or
+    /// an old record), so terminals are not safe across a restart.
+    pub survives_app_exit: Option<bool>,
 }
 
 pub fn status(state_dir: &Path) -> HostStatus {
@@ -1700,6 +1725,7 @@ pub fn status(state_dir: &Path) -> HostStatus {
                 live_sessions: live.unwrap_or(0),
                 host_version: Some(client.info.version.clone()),
                 host_protocol: Some(client.info.protocol),
+                survives_app_exit: Some(client.info.survives_app_exit),
             }
         }
         Err(ConnectError::Incompatible {
@@ -1712,6 +1738,7 @@ pub fn status(state_dir: &Path) -> HostStatus {
             live_known: false,
             host_version: Some(host_version),
             host_protocol: Some(host_protocol),
+            survives_app_exit: None,
         },
         // Anything but a proven absence: a host may be running and owning terminals.
         Err(ConnectError::Other(_) | ConnectError::IdentityPending) => HostStatus {
@@ -1720,6 +1747,7 @@ pub fn status(state_dir: &Path) -> HostStatus {
             live_known: false,
             host_version: None,
             host_protocol: None,
+            survives_app_exit: None,
         },
         Err(ConnectError::NotRunning) => HostStatus {
             state: "none",
@@ -1727,6 +1755,7 @@ pub fn status(state_dir: &Path) -> HostStatus {
             live_sessions: 0,
             host_version: None,
             host_protocol: None,
+            survives_app_exit: None,
         },
     }
 }
@@ -1768,6 +1797,7 @@ mod tests {
             live_sessions: live,
             host_version: Some("x".into()),
             host_protocol: Some(protocol),
+            survives_app_exit: Some(true),
         }
     }
 
@@ -1779,6 +1809,14 @@ mod tests {
         assert!(gate_decision(&host("compatible", 2, 1), Some(2)).is_err());
         assert!(gate_decision(&host("compatible", 2, 1), None).is_err());
         assert!(gate_decision(&host("incompatible", 0, 9), Some(1)).is_err());
+        // Terminals that would end with the app are never updated under.
+        let mut inside_job = host("compatible", 2, 1);
+        inside_job.survives_app_exit = Some(false);
+        assert!(gate_decision(&inside_job, Some(1)).is_err());
+        inside_job.survives_app_exit = None;
+        assert!(gate_decision(&inside_job, Some(1)).is_err());
+        inside_job.live_sessions = 0;
+        assert!(gate_decision(&inside_job, Some(1)).is_ok());
         let mut unknown = host("compatible", 0, 1);
         unknown.live_known = false;
         assert!(gate_decision(&unknown, Some(1)).is_err());
@@ -1802,6 +1840,7 @@ mod tests {
             version: "x".into(),
             exe: String::new(),
             started_at: String::new(),
+            survives_app_exit: true,
         };
         std::fs::create_dir_all(info_path(dir.path()).parent().unwrap()).unwrap();
         std::fs::write(info_path(dir.path()), serde_json::to_vec(&info).unwrap()).unwrap();
@@ -1856,6 +1895,7 @@ mod tests {
             version: "x".into(),
             exe: String::new(),
             started_at: String::new(),
+            survives_app_exit: true,
         };
         std::fs::write(info_path(state.path()), serde_json::to_vec(&info).unwrap()).unwrap();
         assert_eq!(status(state.path()).state, "unknown");
@@ -1877,6 +1917,23 @@ mod tests {
             Err(ConnectError::NotRunning)
         ));
         assert_eq!(status(state.path()).state, "none");
+    }
+
+    #[test]
+    fn a_host_record_without_the_field_does_not_survive_the_app() {
+        let old = r#"{"protocol":1,"version":"x","pid":1,"endpoint":"e","token":"t","exe":"","started_at":""}"#;
+        let info: HostInfo = serde_json::from_str(old).unwrap();
+        assert!(!info.survives_app_exit);
+        let new = HostInfo {
+            survives_app_exit: true,
+            ..info
+        };
+        let text = serde_json::to_string(&new).unwrap();
+        assert!(
+            serde_json::from_str::<HostInfo>(&text)
+                .unwrap()
+                .survives_app_exit
+        );
     }
 
     #[test]

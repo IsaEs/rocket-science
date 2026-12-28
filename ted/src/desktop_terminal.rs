@@ -316,6 +316,8 @@ pub fn initial_status_layout(total: u32, scale: f64) -> (u32, u32) {
 }
 
 /// A tab whose process lives in the persistent terminal host, not in this app.
+const HOST_IN_JOB_NOTE: &str = "Bu ortamda terminal hostu uygulamanın job'ı içinde çalışıyor; terminaller TED ile birlikte kapanabilir ve güncelleme açık terminal varken ertelenir.";
+
 struct RemoteTab {
     selection: Selection,
     /// Launch id of the host process this tab belongs to; every request names it.
@@ -416,6 +418,9 @@ impl TerminalHost {
                 );
             }
         }
+        if !client.info().survives_app_exit {
+            inner.error = Some(HOST_IN_JOB_NOTE.to_string());
+        }
         inner.client = Some(Arc::new(client));
     }
 
@@ -442,6 +447,9 @@ impl TerminalHost {
             .map_err(|e| format!(
                 "Terminal hostuna bağlanılamadı ({e}); uygulama içinde ikinci bir süreç başlatılmadı. Biraz sonra tekrar deneyin."
             ))?;
+        if !client.info().survives_app_exit {
+            inner.error = Some(HOST_IN_JOB_NOTE.to_string());
+        }
         let client = Arc::new(client);
         inner.client = Some(Arc::clone(&client));
         Ok(Some(client))

@@ -68,6 +68,9 @@ enum TerminalHostAction {
     Run {
         #[arg(long)]
         state_dir: PathBuf,
+        /// The host was started inside the caller's job (breakaway refused).
+        #[arg(long)]
+        in_caller_job: bool,
     },
     /// Print the terminal protocol number of this binary (used by update checks).
     #[command(hide = true)]
@@ -1307,7 +1310,10 @@ async fn run(command: Command) -> Result<()> {
         Command::Manual { topic } => print!("{}", manual::render(topic)),
         Command::TerminalHost { action } => match action {
             TerminalHostAction::Protocol => println!("{}", ted::terminal_host::PROTOCOL),
-            TerminalHostAction::Run { state_dir } => ted::terminal_host::run_process(&state_dir)?,
+            TerminalHostAction::Run {
+                state_dir,
+                in_caller_job,
+            } => ted::terminal_host::run_process(&state_dir, in_caller_job)?,
             TerminalHostAction::Status { state_dir } => emit(&serde_json::to_value(
                 ted::terminal_host::status(&state_dir),
             )?)?,
