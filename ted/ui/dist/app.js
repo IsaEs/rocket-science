@@ -3518,6 +3518,10 @@ function analysisPanel(key, work, reload, verifiedReady, developmentError) {
                 const tauri = window.__TAURI__;
                 if (!tauri?.core?.invoke)
                     throw new Error("Analiz onayı yalnız TED masaüstü penceresinde verilebilir.");
+                const live = await workspaceRequest({ action: "analysis_get", key });
+                if (live.analysis.revision !== state.revision)
+                    throw new Error("Analiz revizyonu değişti; yeniden incele.");
+                msg.textContent = "Onay penceresi açıldı: r" + state.revision + " · taslak özeti " + (live.draft_digest ?? "?") + " — pencerede aynı özeti doğrula.";
                 const asked = { expected_revision: state.revision, accept_questions: accept.checked, question_reason: reason.value, provider: devProvider.value, mode: devMode.value };
                 const proof = await tauri.core.invoke("analysis_approval_proof", { key, expectedRevision: asked.expected_revision, provider: asked.provider, mode: asked.mode, acceptQuestions: asked.accept_questions, questionReason: asked.question_reason });
                 await workspaceRequest({ action: "analysis_approve", key, confirmed: review.checked, ...asked, proof });

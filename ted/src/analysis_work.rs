@@ -331,8 +331,19 @@ enum Proof<'a> {
 /// exact draft, revision, who may continue (provider, mode, original session
 /// UUID/cwd/repo/branch, any existing development record) and the accepted
 /// open-question reason.
-/// Longest effect text the native dialog shows in full.
-const MAX_DIALOG_CHARS: usize = 3500;
+/// Longest session target the native dialog must show in full.
+const MAX_TARGET_CHARS: usize = 1200;
+
+/// Short digest of the canonical draft; the TED screen shows the same value.
+pub fn draft_digest(state: &AnalysisState) -> String {
+    let json = serde_json::to_string(&state.draft).unwrap_or_default();
+    use sha2::{Digest, Sha256};
+    Sha256::digest(json.as_bytes())
+        .iter()
+        .take(6)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
 
 #[allow(clippy::too_many_arguments)]
 fn approval_binding(
@@ -395,6 +406,7 @@ impl Store {
         };
         Ok(json!({
             "analysis": state,
+            "draft_digest": draft_digest(&state),
             "ready": ready,
             "development_error": development_error,
             "analysis_session":session_for(&w,AnalysisStage::Analysis),
@@ -712,22 +724,42 @@ impl Store {
                 s.branch
             )
         };
+        // The person reads the full draft on TED's screen; the dialog identifies it:
+        // revision + digest (shown on the screen too), the full target, and each
+        // field in full when short, else clearly marked as shortened with its length.
+        let field = |name: &str, t: &str| {
+            let t = t.trim();
+            let len = t.chars().count();
+            if len <= 600 {
+                format!("{name}:\n{t}")
+            } else {
+                format!(
+                    "{name} [KISALTILDI: ilk 400 / toplam {len} karakter]:\n{}…",
+                    t.chars().take(400).collect::<String>()
+                )
+            }
+        };
         let preview = format!(
-            "Analiz oturumu: {}\nMevcut development kaydı: {}\n\nSorun:\n{}\n\nGereksinimler:\n{}\n\nVarsayımlar:\n{}\n\nKabul kriterleri:\n{}\n\nAçık sorular:\n{}\n\nKararlar / riskler:\n{}",
+            "Revizyon r{} · taslak özeti {}\nAnaliz oturumu: {}\nMevcut development kaydı: {}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}",
+            state.revision,
+            draft_digest(state),
             target(source),
             session_for(&w, AnalysisStage::Development)
                 .map(target)
                 .unwrap_or_else(|| "yok".into()),
-            d.problem.trim(),
-            d.requirements.trim(),
-            d.assumptions.trim(),
-            d.acceptance_criteria.trim(),
-            d.open_questions.trim(),
-            d.decisions_risks.trim()
+            field("Sorun", &d.problem),
+            field("Gereksinimler", &d.requirements),
+            field("Varsayımlar", &d.assumptions),
+            field("Kabul kriterleri", &d.acceptance_criteria),
+            field("Açık sorular", &d.open_questions),
+            field("Kararlar / riskler", &d.decisions_risks)
         );
-        // Never approve what the person could not read in full.
-        if preview.chars().count() > MAX_DIALOG_CHARS {
-            bail!("Analiz onay penceresinde tamamı gösterilemeyecek kadar uzun; taslağı kısaltın");
+        // Refuse only when the target itself cannot be shown in full.
+        if target(source).chars().count() > MAX_TARGET_CHARS
+            || session_for(&w, AnalysisStage::Development)
+                .is_some_and(|s| target(s).chars().count() > MAX_TARGET_CHARS)
+        {
+            bail!("Onay penceresinde hedef (UUID/dizin/repo/dal) tamamı gösterilemiyor");
         }
         Ok((binding, preview))
     }
@@ -1045,21 +1077,26 @@ mod tests {
             .analysis_approval_prepare(key, 1, CliProvider::Claude, same, false, "")
             .unwrap();
         assert!(preview.contains(draft().requirements.trim()) && preview.contains("UUID"));
+        // A realistic long draft is still approvable: shortened fields are marked.
         store
             .analysis_save(
                 key,
                 1,
                 AnalysisDraft {
-                    requirements: "x".repeat(4000),
+                    requirements: "kural ".repeat(2000),
                     ..draft()
                 },
             )
             .unwrap();
+        let (_, long) = store
+            .analysis_approval_prepare(key, 2, CliProvider::Claude, same, false, "")
+            .unwrap();
         assert!(
-            store
-                .analysis_approval_prepare(key, 2, CliProvider::Claude, same, false, "")
-                .is_err()
+            long.contains("KISALTILDI") && long.contains("toplam 11999") && long.contains("UUID")
         );
+        assert!(long.chars().count() < 4500);
+        let info = store.analysis_get(key).unwrap();
+        assert!(long.contains(info["draft_digest"].as_str().unwrap()));
     }
 
     #[test]

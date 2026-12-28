@@ -16,9 +16,11 @@ a person approved. `src/approval_proof.rs` is the one shared answer.
   origin (capability added at run time with the real port; `capabilities/dashboard.json` is only
   a template and is not enabled in `tauri.conf.json`), re-checks label, URL and port, then shows
   a modal OS dialog (Windows `MessageBoxW`, default answer No) built from one read of stored
-  state: the full draft (all six fields), key, revision, provider, mode, the accepted-question
-  reason and the original session/development target (UUID, cwd, repo, branch). If the text
-  is too long to show in full the request fails closed; nothing is silently truncated. Page script alone cannot mint; "Yes" is needed. Where
+  state: revision + short draft digest (the TED screen shows the same digest), provider, mode,
+  the accepted-question reason, the full original session/development target (UUID, cwd, repo,
+  branch) and each draft field (in full up to 600 characters, otherwise marked KISALTILDI with
+  its real length). The person reads the whole draft on the TED screen; the dialog identifies
+  it. Only a target that cannot be shown in full fails closed. Page script alone cannot mint; "Yes" is needed. Where
   there is no native dialog (non-Windows) approval fails closed. CLI, stdio MCP and HTTP
   clients cannot call the command.
 - **Bound.** `binding(purpose, parts)` hashes the action name plus every value the person saw.
