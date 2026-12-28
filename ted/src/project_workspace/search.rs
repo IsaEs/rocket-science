@@ -880,6 +880,18 @@ pub(in crate::project_workspace) mod tests {
         assert!(!found.to_string().contains("pem") && !found.to_string().contains("Gen.java"));
     }
 
+    // These tests establish semantics on tiny real worktree fixtures, not latency.
+    // Git process startup on a busy Windows CI runner can consume the production
+    // two-second wall-clock budget even for an empty query result. Exercise the
+    // same search/revalidation pipeline with a generous test-only deadline;
+    // dedicated zero/expired-deadline tests independently prove fail-closed behavior.
+    fn semantic_limits() -> Limits {
+        Limits {
+            budget: Duration::from_secs(15),
+            ..Limits::default()
+        }
+    }
+
     #[tokio::test]
     async fn credential_lines_are_hidden_entirely_even_escaped_or_multiline() {
         let fx = Fx::new(&[(
@@ -908,7 +920,12 @@ pub(in crate::project_workspace) mod tests {
             "SYNTH_NEXT",
             "Authorization",
         ] {
-            let found = fx.search(needle, None).await.unwrap();
+            let found = fx.with_limits(needle, semantic_limits()).await;
+            assert_eq!(
+                found["complete"], true,
+                "{needle}: search incomplete ({})",
+                found["partial_reasons"]
+            );
             assert!(!found["matches"].as_array().unwrap().is_empty(), "{needle}");
             for hit in found["matches"].as_array().unwrap() {
                 assert_eq!(hit["masked"], true, "{needle}");
@@ -929,7 +946,12 @@ pub(in crate::project_workspace) mod tests {
             }
             assert!(found.get("query").is_none(), "query is not echoed");
         }
-        let plain = fx.search("int ok", None).await.unwrap();
+        let plain = fx.with_limits("int ok", semantic_limits()).await;
+        assert_eq!(
+            plain["complete"], true,
+            "plain search incomplete ({})",
+            plain["partial_reasons"]
+        );
         assert_eq!(plain["matches"][0]["masked"], false);
         assert_eq!(plain["matches"][0]["text"], "  int ok = 1;");
     }
@@ -1242,19 +1264,28 @@ pub(in crate::project_workspace) mod tests {
             ("A.java", b"class A { int needle; }\n"),
             ("Latin5.java", b"class L { String s = \"\xFD\"; }\n"),
         ]);
-        let found = fx.search("needle", None).await.unwrap();
+        let found = fx.with_limits("needle", semantic_limits()).await;
         assert_eq!(paths(&found), ["A.java"]);
         assert_eq!(found["complete"], false);
+        assert_eq!(
+            found["partial"], false,
+            "must be incomplete only because a relevant file was skipped"
+        );
         assert_eq!(found["skipped"]["non_utf8"], 1);
         let clean = Fx::new(&[("A.java", b"class A { int needle; }\n")]);
-        assert_eq!(
-            clean.search("needle", None).await.unwrap()["complete"],
-            true
-        );
-        assert_eq!(
-            clean.search("absent", None).await.unwrap()["complete"],
-            true
-        );
+        for query in ["needle", "absent"] {
+            let result = clean.with_limits(query, semantic_limits()).await;
+            assert_eq!(
+                result["complete"], true,
+                "{query}: search incomplete ({})",
+                result["partial_reasons"]
+            );
+            if query == "needle" {
+                assert_eq!(paths(&result), ["A.java"]);
+            } else {
+                assert!(paths(&result).is_empty());
+            }
+        }
     }
 
     #[tokio::test]
