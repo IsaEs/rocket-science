@@ -270,11 +270,14 @@ impl Store {
         let state = w.analysis.clone().unwrap_or_default();
         Ok(json!({
             "analysis": state,
-            "ready": state.ready(),
+            "ready": w.development_ready(),
+            "package_binding_digest":w.package_binding_digest(),
+            "package_bindings_need_review":w.package_bindings_need_review(),
+            "planning_only_packages":w.planning_only_package_ids(),
             "analysis_session":session_for(&w,AnalysisStage::Analysis),
             "development_session":session_for(&w,AnalysisStage::Development),
             "analysis_prompt":analysis_prompt(key,state.revision),
-            "development_prompt":state.approval.as_ref().filter(|_|state.ready()).map(|a|development_prompt(key,a,&self.origin_hints,&w.packages)),
+            "development_prompt":state.approval.as_ref().filter(|_|w.development_ready()).map(|a|development_prompt(key,a,&self.origin_hints,&w.packages)),
         }))
     }
 
@@ -811,7 +814,14 @@ mod tests {
             "read-only does not persist"
         );
         store.add_note(key, "old note").unwrap();
-        store.add_package(key, "Existing work", "repo", "").unwrap();
+        store
+            .add_package(key, "Existing work", "repo", "feature/DEMO-11")
+            .unwrap();
+        // Legacy complete binding fixture: the history/revision assertions below
+        // still exercise the old approved workflow without an incomplete child.
+        let mut seeded = store.load(key).unwrap();
+        seeded.packages[0].subtask = "DEMO-11".into();
+        store.save(&seeded).unwrap();
         let (_, copilot) = store
             .attach_copilot(key, "prior-copilot-id", &cwd, None)
             .unwrap();

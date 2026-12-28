@@ -1114,6 +1114,23 @@ enum PackageCommand {
         /// Exact task branch for this existing package (used by strict `pist worktree --branch`).
         #[arg(long)]
         branch: Option<String>,
+        /// Exact package_binding_digest from ted work show.
+        #[arg(long)]
+        expected_binding: Option<String>,
+        #[arg(long)]
+        expected_subtask: Option<String>,
+        #[arg(long)]
+        expected_repo: Option<String>,
+        #[arg(long)]
+        confirm_binding: bool,
+    },
+    /// Re-review exact package bindings after a branch change; does not alter analysis approval.
+    Review {
+        key: String,
+        #[arg(long)]
+        expected_binding: String,
+        #[arg(long)]
+        confirm_binding: bool,
     },
 }
 
@@ -2449,7 +2466,13 @@ async fn run(command: Command) -> Result<()> {
             match command {
                 WorkCommand::List => println!("{}", serde_json::to_string_pretty(&store.keys()?)?),
                 WorkCommand::Show { key } => {
-                    let mut value = serde_json::to_value(store.load(&key)?)?;
+                    let work = store.load(&key)?;
+                    let mut value = serde_json::to_value(&work)?;
+                    value["package_binding_digest"] = work.package_binding_digest().into();
+                    value["package_bindings_need_review"] =
+                        work.package_bindings_need_review().into();
+                    value["planning_only_packages"] =
+                        serde_json::json!(work.planning_only_package_ids());
                     value["plan_file"] = store
                         .dir(&key)?
                         .join("plan.md")
@@ -2538,14 +2561,36 @@ async fn run(command: Command) -> Result<()> {
                             pr_url,
                             note,
                             branch,
+                            expected_binding,
+                            expected_subtask,
+                            expected_repo,
+                            confirm_binding,
                         },
-                } => print(&store.set_package(
+                } => print(&store.set_package_guarded(
                     &key,
                     &id,
                     status.as_deref(),
                     pr_url.as_deref(),
                     note.as_deref(),
                     branch.as_deref(),
+                    ted::work::BindingConsent {
+                        expected_binding: expected_binding.as_deref(),
+                        expected_subtask: expected_subtask.as_deref(),
+                        expected_repo: expected_repo.as_deref(),
+                        confirm_binding,
+                    },
+                )?)?,
+                WorkCommand::Package {
+                    command:
+                        PackageCommand::Review {
+                            key,
+                            expected_binding,
+                            confirm_binding,
+                        },
+                } => print(&store.review_package_bindings(
+                    &key,
+                    &expected_binding,
+                    confirm_binding,
                 )?)?,
                 WorkCommand::Session {
                     command:

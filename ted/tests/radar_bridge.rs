@@ -1385,7 +1385,16 @@ fn ted_mcp_confluence_uses_typed_bridge_and_denies_unapproved_operations() {
         .collect();
     assert_eq!(replies.len(), 7);
     let tools = replies[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 99);
+    assert_eq!(tools.len(), 100);
+    let names: std::collections::BTreeSet<_> = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names.len(), 100);
+    assert!(
+        names.contains("ted_workspace_package_set")
+            && names.contains("ted_workspace_package_review")
+    );
     for name in [
         "list",
         "inspect",

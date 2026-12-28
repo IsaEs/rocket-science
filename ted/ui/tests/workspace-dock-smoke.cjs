@@ -47,7 +47,12 @@ const assert = require("node:assert/strict"), fs = require("node:fs"), path = re
     await page.getByText("Fixture story",{exact:true}).waitFor();
     assert.equal(await page.locator('[data-split-scope="issues"] .split-detail-pane').isVisible(),false);
     await page.getByText("Fixture story",{exact:true}).click();
-    await page.getByText("Fixture package",{exact:true}).waitFor();
+    const overview=page.getByRole("tabpanel",{name:"Özet",exact:true});
+    await overview.getByText("Fixture package",{exact:true}).waitFor();
+    assert.equal(await tab("Özet").getAttribute("aria-selected"),"true");
+    const sessionsPanel=page.locator("#"+await tab("Oturumlar").getAttribute("aria-controls"));
+    await sessionsPanel.getByText("Fixture package",{exact:true}).waitFor({state:"attached"});
+    assert.equal(await sessionsPanel.isVisible(),false,"package editor is mounted only in the hidden Oturumlar panel");
     if(process.env.TED_SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.TED_SCREENSHOT_DIR,"TED-gercek-calisma-alani.png")});
     assert.equal(calls.includes("/api/issues/DEMO-1/dev"),false,"PR lookup is lazy");
     await tab("Deploy").click();
