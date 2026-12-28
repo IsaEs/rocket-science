@@ -369,14 +369,14 @@ fn workspace_tools() -> Vec<Value> {
     );
     tool(
         "resume_info",
-        "Show exact provider resume command (or --session-id for prepared first startup) and original local working directory; no execution.",
+        "Show exact provider resume command (or --session-id for prepared first startup) and original local working directory; handoff targets return metadata only, with no launch argv. No execution.",
         json!({"key":strg(),"id":strg()}),
         &["key", "id"],
         true,
     );
     tool(
         "resume",
-        "Open the exact local Claude or Copilot session in a visible Windows terminal only after explicit user approval; prepared handoff or analysis/development session uses its own fresh UUID. Other platforms return instructions. Only fixed startup guidance is sent for a new session; approved development/handoff text stays manual.",
+        "Open the exact local Claude or Copilot session in a visible Windows terminal only after explicit user approval; prepared analysis/development session uses its own fresh UUID. Handoff targets cannot launch here; only a pending first launch in the native TED terminal is supported. Other platforms return instructions for ordinary sessions. Only fixed startup guidance is sent for a new session; approved development/handoff text stays manual.",
         json!({"key":strg(),"id":strg(),"confirmed":flag()}),
         &["key", "id", "confirmed"],
         false,
@@ -1076,12 +1076,38 @@ mod tests {
         assert_eq!(created["isError"], false);
         let created = payload(&created);
         let target = &created["id"];
+        let work_path = dir.join("work").join(key).join("work.json");
+        let before = std::fs::read(&work_path).unwrap();
         let resume = invoke("ted_workspace_resume_info", json!({"key":key,"id":target})).await;
         assert_eq!(resume["isError"], false);
         let spec = payload(&resume);
-        assert_eq!(spec["args"][0], "--session-id");
-        assert_eq!(spec["args"].as_array().unwrap().len(), 2);
-        assert_ne!(spec["args"][1], "opaque-id");
+        // Pending handoff metadata is readable, but only the bundled native
+        // terminal may obtain its launch argv and acquire the checkout claim.
+        // Explicit approval through the external API must still refuse.
+        assert_eq!(created["work"]["sessions"][1]["id"], *target);
+        assert_eq!(
+            spec["session_id"],
+            created["work"]["sessions"][1]["external_id"]
+        );
+        assert_ne!(spec["session_id"], "opaque-id");
+        assert_eq!(spec["cwd"], json!(repo));
+        assert_eq!(spec["program"], "TED native handoff only");
+        assert_eq!(spec["new_session"], true);
+        assert_eq!(spec["can_launch"], false);
+        assert_eq!(spec["args"], json!([]));
+        assert!(spec.get("initial_prompt").is_none());
+        for confirmed in [false, true] {
+            let denied = invoke(
+                "ted_workspace_resume",
+                json!({"key":key,"id":target,"confirmed":confirmed}),
+            )
+            .await;
+            assert_eq!(denied["isError"], true);
+        }
+        let source_resume =
+            invoke("ted_workspace_resume_info", json!({"key":key,"id":source})).await;
+        assert_eq!(source_resume["isError"], true);
+        assert_eq!(std::fs::read(work_path).unwrap(), before);
         let context = invoke("ted_workspace_work_get", json!({"key":key})).await;
         let context = payload(&context);
         assert_eq!(context["work"]["sessions"].as_array().unwrap().len(), 2);
