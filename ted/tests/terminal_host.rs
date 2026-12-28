@@ -50,7 +50,7 @@ fn read_until(client: &Client, id: &str, from: &mut u64, all: &mut Vec<u8>, need
         *from = out.next;
         all.extend(out.bytes);
         let text = String::from_utf8_lossy(all).into_owned();
-        for _ in answered..text.matches("\x1b[6n").count() {
+        while answered < text.matches("\x1b[6n").count() {
             client.write(id, b"\x1b[1;1R").unwrap();
             answered += 1;
         }
@@ -64,10 +64,9 @@ fn read_until(client: &Client, id: &str, from: &mut u64, all: &mut Vec<u8>, need
 
 fn host(state: &Path, idle: Duration) -> thread::JoinHandle<()> {
     let state = state.to_path_buf();
-    let handle = thread::spawn(move || {
+    thread::spawn(move || {
         assert!(serve(&state, idle).unwrap());
-    });
-    handle
+    })
 }
 
 fn wait_for_host(state: &Path) -> Client {
