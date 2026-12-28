@@ -420,13 +420,19 @@ impl TerminalHost {
     }
 
     /// The host connection for a new terminal, starting the host when needed.
-    /// `None` (with a note for the user) falls back to an in-process terminal.
-    fn client_for_start(&self, inner: &mut Inner) -> Option<Arc<ted::terminal_host::Client>> {
+    /// `Ok(None)` (with a note for the user) falls back to an in-process terminal,
+    /// but only when no host is running. A host that is alive and not usable
+    /// (another version, not answering, not ours) is an error: its terminals
+    /// must not be shadowed by a second, in-app copy.
+    fn client_for_start(
+        &self,
+        inner: &mut Inner,
+    ) -> Result<Option<Arc<ted::terminal_host::Client>>, String> {
         if !Self::host_enabled() {
-            return None;
+            return Ok(None);
         }
         if let Some(client) = &inner.client {
-            return Some(Arc::clone(client));
+            return Ok(Some(Arc::clone(client)));
         }
         let started = std::env::current_exe()
             .map_err(|e| e.to_string())
@@ -438,13 +444,19 @@ impl TerminalHost {
             Ok(client) => {
                 let client = Arc::new(client);
                 inner.client = Some(Arc::clone(&client));
-                Some(client)
+                Ok(Some(client))
             }
             Err(e) => {
+                // Falling back is only safe when no host process can be alive.
+                if ted::terminal_host::status(&self.state_dir).state != "none" {
+                    return Err(format!(
+                        "Terminal hostuna bağlanılamadı ({e}). Çalışan bir host olabilir; terminal uygulama içinde açılmadı. Biraz sonra tekrar deneyin."
+                    ));
+                }
                 inner.error = Some(format!(
                     "Kalıcı terminal hostu kullanılamadı ({e}); bu terminal uygulamayla birlikte kapanacak."
                 ));
-                None
+                Ok(None)
             }
         }
     }
@@ -1171,7 +1183,7 @@ fn start_terminal(
         )
     });
     let cli = cli_program(&selection.program).map_err(error)?;
-    let remote = match host.client_for_start(&mut inner) {
+    let remote = match host.client_for_start(&mut inner)? {
         Some(client) => {
             let spec = ted::terminal_host::SpawnSpec {
                 id: session_id.clone(),
@@ -1210,8 +1222,17 @@ fn start_terminal(
                         "Terminal hostundan yanıt alınamadı ({e}). Süreç açılmış olabilir; ikinci bir süreç başlatılmadı. Biraz sonra aynı oturumu tekrar başlatın, açıksa ona bağlanır."
                     ));
                 }
-                // Proven not started (no connection, or the host refused).
+                // Proven not started (no connection, or the host refused). Even so,
+                // the id must not exist in the host: a second copy would shadow it.
                 Err(e) => {
+                    match client.list() {
+                        Ok(list) if !list.iter().any(|s| s.id == session_id) => {}
+                        _ => {
+                            return Err(format!(
+                                "Terminal hostu bu oturumu doğrulayamadı ({e}); uygulama içinde ikinci bir süreç başlatılmadı. Biraz sonra tekrar deneyin."
+                            ));
+                        }
+                    }
                     inner.client = None;
                     inner.error = Some(format!(
                         "Kalıcı terminal hostu kullanılamadı ({e}); bu terminal uygulamayla birlikte kapanacak."

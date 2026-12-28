@@ -112,6 +112,10 @@ fn sessions_survive_a_reconnect_and_explicit_close_ends_them() {
     let mut other = child("sess-a", state.path());
     other.cwd = state.path().display().to_string();
     assert!(second.spawn(other).is_err());
+    // Another program under the same id and directory is not adopted either.
+    let mut different = child("sess-a", cwd.path());
+    different.program = if cfg!(windows) { "cmd.exe" } else { "/bin/cat" }.into();
+    assert!(second.spawn(different).is_err());
     // A second spawn for a live id never starts another process.
     let (same, existed) = second.spawn(child("sess-a", cwd.path())).unwrap();
     assert!(existed);
