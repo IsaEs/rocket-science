@@ -43,17 +43,18 @@ fn child(id: &str, cwd: &Path) -> SpawnSpec {
 /// releasing output; a raw fixture must answer like a terminal does.
 fn read_until(client: &Client, id: &str, from: &mut u64, all: &mut Vec<u8>, needle: &str) {
     let deadline = Instant::now() + Duration::from_secs(20);
-    let mut answered = 0;
     while Instant::now() < deadline {
         let out = client.read(id, &format!("launch-{id}"), *from).unwrap();
         *from = out.next;
+        // Answer each cursor request exactly once, even across several calls on the
+        // same buffer: a repeated reply would be typed into the child as input.
+        let before = String::from_utf8_lossy(all).matches("\x1b[6n").count();
         all.extend(out.bytes);
         let text = String::from_utf8_lossy(all).into_owned();
-        while answered < text.matches("\x1b[6n").count() {
+        for _ in before..text.matches("\x1b[6n").count() {
             client
                 .write(id, &format!("launch-{id}"), b"\x1b[1;1R")
                 .unwrap();
-            answered += 1;
         }
         if text.contains(needle) {
             return;
