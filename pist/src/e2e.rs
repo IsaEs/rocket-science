@@ -146,11 +146,11 @@ fn tag_is_live_and_worktree_is_feature() {
     git_in(&shopping_repo, &["init", "-q", "-b", "main"]);
     commit(&shopping_repo, "ShoppingLive");
     git_in(&shopping_repo, &["tag", "v1"]);
-    let config = Config::parse(&format!(
+    let config_text = format!(
         "workspace = '{}'\n[services.app]\nport = {port}\nbuild = '{BUILD}'\n[services.shopping]\nport = {shopping_port}\nbuild = '{BUILD}'\n",
         root.join("work").display(),
-    ))
-    .unwrap();
+    );
+    let config = Config::parse(&config_text).unwrap();
     config::write_atomic(
         &config::home().unwrap().join("vm/app.vmoptions"),
         b"# yorum\n-Dflag=from-vmoptions\n",
@@ -179,6 +179,42 @@ fn tag_is_live_and_worktree_is_feature() {
     live(&runner);
     wait_for(&runner, Phase::Running);
     wait_output(&runner, "Live from-vmoptions");
+    // An invalid feature start must leave the exact existing live PID and
+    // generation untouched. No log relabel, restart, kill or live fallback.
+    let active = runner.process_identity("app").unwrap();
+    let invalid = runner
+        .start(config.clone(), &state, "PROJ-1", "app")
+        .unwrap_err();
+    assert!(invalid.to_string().contains("worktree yok"));
+    let mut off = State::default();
+    off.profiles
+        .entry("PROJ-1".into())
+        .or_default()
+        .insert("app".into(), Source::Off);
+    let rejected = runner
+        .start(config.clone(), &off, "PROJ-1", "app")
+        .unwrap_err();
+    assert!(rejected.to_string().contains("kapalı"));
+    assert_eq!(runner.process_identity("app"), Some(active));
+    assert_eq!(runner.statuses()["app"].profile, config::LIVE_PROFILE);
+    assert_eq!(runner.statuses()["app"].log_profile, config::LIVE_PROFILE);
+    assert!(crate::runner::port_open(port));
+    // The shared CLI/MCP control entry point must preflight a whole batch
+    // before its first existing service can be replaced.
+    fs::write(config::home().unwrap().join("pist.toml"), &config_text).unwrap();
+    let mut batch = State::default();
+    batch.profiles.entry("BATCH-1".into()).or_default().extend([
+        ("app".into(), Source::Live),
+        ("shopping".into(), Source::Feature),
+    ]);
+    batch.save().unwrap();
+    let result = crate::control::apply(
+        &runner,
+        &serde_json::json!({"op":"start","profile":"BATCH-1","services":["app","shopping"]}),
+    );
+    assert!(result.unwrap_err().to_string().contains("worktree yok"));
+    assert_eq!(runner.process_identity("app"), Some(active));
+    assert!(crate::runner::port_open(port));
     runner.stop("app");
     wait_closed(port);
 
@@ -205,11 +241,11 @@ fn tag_is_live_and_worktree_is_feature() {
     runner.stop("app");
     wait_closed(port);
 
-    runner
+    assert!(runner
         .start(config.clone(), &state, "PROJ-1", "app")
-        .unwrap();
-    wait_for(&runner, Phase::Failed);
-    assert!(runner.statuses()["app"].detail.contains("worktree yok"));
+        .unwrap_err()
+        .to_string()
+        .contains("worktree yok"));
 
     // Canlı build kullanıcının reposuna worktree eklemez.
     let trees = Command::new("git")
@@ -403,7 +439,7 @@ fn managed_loss_and_explicit_legacy_actual_feature_runner() {
         fs::remove_file(dir.join("run-proof")).unwrap();
     };
     let blocked = |config: &Config, expect: Option<&str>| {
-        runner
+        assert!(runner
             .start_expect(
                 config.clone(),
                 &state,
@@ -411,8 +447,7 @@ fn managed_loss_and_explicit_legacy_actual_feature_runner() {
                 "app",
                 expect.map(str::to_string),
             )
-            .unwrap();
-        wait_for(&runner, Phase::Failed);
+            .is_err());
         assert!(!made.dir.join("build-proof").exists());
     };
     run_and_assert(
@@ -534,12 +569,11 @@ fn managed_loss_and_explicit_legacy_actual_feature_runner() {
         ],
     );
     assert!(git::feature_dir(&library_config, "STORY-1", "shared", &repos.join("shared")).is_err());
-    runner
+    let rejected = runner
         .start(library_config, &state, "STORY-1", "app")
-        .unwrap();
-    wait_for(&runner, Phase::Failed);
+        .unwrap_err();
+    assert!(rejected.to_string().contains("branch kaydı yok"));
     assert!(!lib.join("lib-proof").exists());
     assert!(!legacy_dir.join("service-proof").exists());
-    assert!(runner.statuses()["app"].detail.contains("branch kaydı yok"));
     let _ = fs::remove_dir_all(&root);
 }

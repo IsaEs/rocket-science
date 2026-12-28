@@ -69,22 +69,24 @@ fn lines(runner: Shared, after: u64) -> Vec<Line> {
 }
 
 #[tauri::command]
-fn start(runner: Shared, profile: String, service: String) -> Result<()> {
-    let config = Config::load().map_err(text)?;
-    let state = State::load().map_err(text)?;
-    runner
-        .inner()
-        .start(config, &state, &profile, &service)
-        .map_err(text)
+async fn start(runner: Shared<'_>, profile: String, service: String) -> Result<()> {
+    let runner = runner.inner().clone();
+    blocking(move || runner.start(Config::load()?, &State::load()?, &profile, &service)).await
 }
 
 /// Servisin portunu tutan yabancı süreçleri kapatıp servisi yeniden başlatır.
-#[tauri::command(async)]
-fn free_port_and_start(runner: Shared, profile: String, service: String) -> Result<()> {
-    let config = Config::load().map_err(text)?;
-    let port = config.service(&service).map_err(text)?.port;
-    crate::ports::free(port);
-    start(runner, profile, service)
+#[tauri::command]
+async fn free_port_and_start(runner: Shared<'_>, profile: String, service: String) -> Result<()> {
+    let runner = runner.inner().clone();
+    blocking(move || {
+        let config = Config::load()?;
+        let state = State::load()?;
+        Runner::preflight_start(&config, &state, &profile, &service, None)?;
+        let port = config.service(&service)?.port;
+        crate::ports::free(port);
+        runner.start(config, &state, &profile, &service)
+    })
+    .await
 }
 
 #[tauri::command(async)]

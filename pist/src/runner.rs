@@ -263,7 +263,120 @@ struct Job {
     expect: Option<String>,
 }
 
+/// Read-only source selection, used both before replacing an active process
+/// and again in the worker. Git can be changed outside Pist; preflight is
+/// not a reservation of a worktree across the entire build.
+fn feature_source(
+    config: &Config,
+    profile: &str,
+    service: &str,
+    expect: Option<&str>,
+) -> io::Result<PathBuf> {
+    git::feature_dir_expect(config, profile, service, &config.repo(service), expect)?.ok_or_else(
+        || {
+            err(format!(
+                "worktree yok: {}",
+                config.worktree(profile, service).display()
+            ))
+        },
+    )
+}
+
+fn revalidate_feature_dir(job: &Job, dir: &Path) -> io::Result<()> {
+    if job.source == Source::Feature
+        && feature_source(
+            &job.config,
+            &job.profile,
+            &job.service,
+            job.expect.as_deref(),
+        )? != dir
+    {
+        return Err(err(
+            "feature worktree yolu build sırasında değişti; kullanılmadı",
+        ));
+    }
+    Ok(())
+}
+
+struct StartSelection {
+    source: Source,
+    version: Option<String>,
+    port: u16,
+}
+
+fn start_selection(
+    config: &Config,
+    state: &State,
+    profile: &str,
+    service: &str,
+    expect: Option<&str>,
+) -> io::Result<StartSelection> {
+    config::name(profile).map_err(err)?;
+    let configured = config.service(service)?;
+    let port = configured.port;
+    let source = match state.members(config, profile).get(service) {
+        Some(Source::Feature) => Source::Feature,
+        Some(Source::Off) => {
+            return Err(err(format!(
+                "{profile}/{service}: servis bu profilde kapalı; başlatılmadı"
+            )))
+        }
+        Some(Source::Live) => Source::Live,
+        None if profile == config::LIVE_PROFILE => Source::Live,
+        None => {
+            return Err(err(format!(
+                "{profile}/{service}: profil için kaynak seçilmemiş; canlıya otomatik düşülmedi"
+            )))
+        }
+    };
+    if expect.is_some() && source != Source::Feature {
+        return Err(err(format!("{service}: beklenen branch verildi ama servis '{profile}' profilinde feature kaynağı değil")));
+    }
+    let version = (source == Source::Live)
+        .then(|| state.live.get(service).cloned())
+        .flatten();
+    match source {
+        Source::Feature => {
+            feature_source(config, profile, service, expect)?;
+            // The JVM feature build resolves configured library worktrees
+            // before starting Maven. Do that read-only check now as well.
+            // A custom run command never builds those libraries.
+            if configured.run.is_none() {
+                for id in config.libs.keys() {
+                    git::feature_dir(config, profile, id, &config.repo(id))?;
+                }
+            }
+        }
+        Source::Live => {
+            let repo = config.repo(service);
+            if let Some(version) = version.as_deref() {
+                git::commit(&repo, version)?;
+            } else if !repo.is_dir() {
+                return Err(err(format!("repo yok: {}", repo.display())));
+            }
+        }
+        Source::Off => unreachable!("Off was rejected above"),
+    }
+    Ok(StartSelection {
+        source,
+        version,
+        port,
+    })
+}
+
 impl Runner {
+    /// Read-only preflight for callers that may otherwise stop existing
+    /// processes (batch start or explicit port release).
+    pub fn preflight_start(
+        config: &Config,
+        state: &State,
+        profile: &str,
+        service: &str,
+        expect: Option<&str>,
+    ) -> io::Result<()> {
+        start_selection(config, state, profile, service, expect).map(drop)
+    }
+
     pub fn lines_after(&self, seq: u64) -> Vec<Line> {
         let buffer = lock(&self.buffer);
         let mut lines: Vec<Line> = buffer
@@ -276,6 +389,13 @@ impl Runner {
             .collect();
         lines.reverse();
         lines
+    }
+
+    #[cfg(test)]
+    pub(crate) fn process_identity(&self, service: &str) -> Option<(u64, u32)> {
+        let slots = lock(&self.slots);
+        let slot = slots.get(service)?;
+        Some((slot.generation, slot.pid?))
     }
 
     pub fn statuses(&self) -> BTreeMap<String, Status> {
@@ -344,23 +464,11 @@ impl Runner {
         service: &str,
         expect: Option<String>,
     ) -> io::Result<()> {
-        config::name(profile).map_err(err)?;
-        let port = config.service(service)?.port;
-        let source = match state.members(&config, profile).get(service) {
-            Some(Source::Feature) => Source::Feature,
-            None if profile != config::LIVE_PROFILE => {
-                return Err(err(format!("{profile}/{service}: profil için kaynak seçilmemiş; canlıya otomatik düşülmedi")));
-            }
-            _ => Source::Live,
-        };
-        let version = (source == Source::Live)
-            .then(|| state.live.get(service).cloned())
-            .flatten();
-        if expect.is_some() && source != Source::Feature {
-            return Err(err(format!(
-                "{service}: beklenen branch verildi ama servis '{profile}' profilinde feature kaynağı değil"
-            )));
-        }
+        let StartSelection {
+            source,
+            version,
+            port,
+        } = start_selection(&config, state, profile, service, expect.as_deref())?;
         self.activate(profile)?;
         let generation = {
             let mut slots = lock(&self.slots);
@@ -619,16 +727,20 @@ impl Runner {
                         self.step(job, sink, build, &dir, &env)?;
                     }
                 }
+                revalidate_feature_dir(job, &dir)?;
                 let mut command = shell(&run.replace("{port}", &port));
                 command.current_dir(dir);
                 command
             }
             None => {
                 let jar = match job.source {
-                    Source::Live | Source::Off => self.live_jar(job, sink, service, &env)?,
+                    Source::Live => self.live_jar(job, sink, service, &env)?,
+                    Source::Off => return Err(err("kapalı servis başlatılamaz")),
                     Source::Feature => {
                         let dir = self.source_dir(job, sink)?;
-                        self.build(job, sink, service, &dir, &env)?
+                        let jar = self.build(job, sink, service, &dir, &env)?;
+                        revalidate_feature_dir(job, &dir)?;
+                        jar
                     }
                 };
                 self.java(job, service, &jar)?
@@ -658,20 +770,12 @@ impl Runner {
         let repo = job.config.repo(&job.service);
         match job.source {
             Source::Feature => {
-                let dir = git::feature_dir_expect(
+                let dir = feature_source(
                     &job.config,
                     &job.profile,
                     &job.service,
-                    &repo,
                     job.expect.as_deref(),
-                )?
-                .ok_or_else(|| {
-                    err(format!(
-                        "worktree yok: {} veya branch adında '{}' geçen bir worktree",
-                        job.config.worktree(&job.profile, &job.service).display(),
-                        job.profile
-                    ))
-                })?;
+                )?;
                 if job.config.legacy_tree(&job.profile, &job.service).is_some() {
                     lock(sink).note("INFO", "Açık legacy worktree tanımı doğrulandı");
                 }
@@ -684,7 +788,8 @@ impl Runner {
                 }
                 Ok(dir)
             }
-            Source::Live | Source::Off => {
+            Source::Off => Err(err("kapalı servis başlatılamaz")),
+            Source::Live => {
                 // Sürüm seçilmemişse repo diskte nasılsa öyle çalışır.
                 let Some(version) = job.version.as_deref() else {
                     if !repo.is_dir() {
@@ -751,6 +856,9 @@ impl Runner {
         env: &BTreeMap<String, String>,
     ) -> io::Result<PathBuf> {
         let _turn = lock(&self.building);
+        // Waiting for the build queue may take time. Revalidate after acquiring
+        // it, not just when start was requested.
+        revalidate_feature_dir(job, dir)?;
         // Servisin kendi JDK'sı varsa Maven da onunla çalışsın.
         let mut env = env.clone();
         let java = service.java.as_deref().or(job.config.java.as_deref());
@@ -766,7 +874,7 @@ impl Runner {
             for (id, lib) in &job.config.libs {
                 let repo = job.config.repo(id);
                 if let Some(dir) = git::feature_dir(&job.config, &job.profile, id, &repo)? {
-                    libs.push((dir, lib));
+                    libs.push((id, dir, lib));
                 }
             }
         }
@@ -792,10 +900,18 @@ impl Runner {
                 script.to_string()
             }
         };
-        for (lib_dir, lib) in libs {
+        for (id, lib_dir, lib) in libs {
+            if git::feature_dir(&job.config, &job.profile, id, &job.config.repo(id))?.as_deref()
+                != Some(lib_dir.as_path())
+            {
+                return Err(err(format!(
+                    "{id}: kütüphane worktree yolu build sırasında değişti; kullanılmadı"
+                )));
+            }
             let script = lib.build.as_deref().unwrap_or("mvn -q -DskipTests install");
             self.step(job, sink, &maven(script), &lib_dir, &env)?;
         }
+        revalidate_feature_dir(job, dir)?;
         let script = service
             .build
             .as_deref()

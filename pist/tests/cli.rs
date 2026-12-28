@@ -273,6 +273,10 @@ fn start_expect_is_validated_over_cli_and_mcp() {
             4,
             r#"{"profile":"PROJ-1","services":["shop"],"expect":{"other":"b"}}"#,
         ),
+        call(
+            5,
+            r#"{"profile":"PROJ-1","services":["shop"],"expect":null}"#,
+        ),
     ];
     let mut stdin = mcp.stdin.take().unwrap();
     for r in &requests {

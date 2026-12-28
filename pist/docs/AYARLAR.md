@@ -190,6 +190,10 @@ branch = "feature/PROJ-456"
 4. Feature servislerini seçip başlatın; aynı doğrulama ortak kütüphanelerin
    build'i için de uygulanır. Eksik/uyuşmayan kayıt UI'da engel olarak görünür;
    CLI/MCP'den verilen beklenen branch yalnızca ek doğrulamadır.
+   Kapalı servis doğrudan başlatılamaz; kaynak/branch ve gereken kütüphaneler
+   doğrulanmadan çalışan servis durdurulmaz. Build işçisi sıraya girdikten
+   sonra yeniden doğrular; ayrı bir Git sürecinin build sırasında dosyaları
+   değiştirmesini kilitlemez.
 
 ## vmoptions dosyaları
 
