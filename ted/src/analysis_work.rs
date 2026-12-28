@@ -944,6 +944,30 @@ mod tests {
     }
 
     #[test]
+    fn legacy_work_without_binding_fields_loads_and_waits_for_review() {
+        let t = tempfile::tempdir().unwrap();
+        let store = Store::new(t.path());
+        let dir = store.dir("DEMO-1").unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("work.json"),
+            r#"{"key":"DEMO-1","packages":[
+              {"id":"p1","title":"plan only","repo":"","branch":"","status":"todo","pr_url":"","note":"","subtask":""},
+              {"id":"p2","title":"old","repo":"svc","branch":"","status":"todo","pr_url":"","note":"","subtask":""}]}"#,
+        )
+        .unwrap();
+        let w = store.load("DEMO-1").unwrap();
+        assert_eq!(w.packages.len(), 2);
+        assert_eq!(w.planning_only_package_ids(), vec!["p1"]);
+        assert!(
+            w.package_bindings_need_review(),
+            "branchless service package needs review"
+        );
+        assert!(!w.development_ready());
+        assert_eq!(store.analysis_get("DEMO-1").unwrap()["ready"], false);
+    }
+
+    #[test]
     fn staged_work_preserves_history_and_gates_exact_revision() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path();
