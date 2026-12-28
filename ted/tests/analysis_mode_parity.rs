@@ -1,4 +1,4 @@
-//! Local-only analysis approval parity across actual stdio MCP and authenticated HTTP.
+//! Local-only analysis approval parity across actual CLI, stdio MCP and authenticated HTTP.
 use serde_json::{Value, json};
 use std::{
     io::Write,
@@ -41,6 +41,23 @@ fn mcp(cfg: &Path, cwd: &Path, name: &str, args: Value) -> Result<Value, String>
     }
 }
 
+fn cli(cfg: &Path, cwd: &Path, args: &[&str]) -> Result<Value, String> {
+    let out = Command::new(env!("CARGO_BIN_EXE_ted"))
+        .args(["work", "--config"])
+        .arg(cfg)
+        .arg("--cwd")
+        .arg(cwd)
+        .arg("analysis")
+        .args(args)
+        .output()
+        .unwrap();
+    if out.status.success() {
+        Ok(serde_json::from_slice(&out.stdout).unwrap())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+}
+
 async fn http(port: u16, token: &str, origin: &str, url: &str, body: Option<Value>) -> String {
     let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
@@ -64,7 +81,7 @@ fn parse(response: String) -> Value {
     serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn same_session_approval_matches_http_and_stdio_mcp_without_launch_or_duplicate() {
+async fn same_session_approval_matches_cli_http_and_stdio_mcp_without_launch_or_duplicate() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -113,6 +130,7 @@ enabled=false
     let origin = format!("http://127.0.0.1:{port}");
     let uri = "/api/workspace";
     let key = "DEMO-61";
+    let cli_start = cli(&cfg_path, root, &["start", key, "--provider", "copilot"]).unwrap();
     let start = parse(
         http(
             port,
@@ -123,6 +141,7 @@ enabled=false
         )
         .await,
     );
+    assert_eq!(cli_start, start);
     let id = start["id"].clone();
     let source = start["work"]["sessions"][0].clone();
     let draft = json!({"problem":"Problem","requirements":"Rule","assumptions":"","acceptance_criteria":"Evidence","open_questions":"","decisions_risks":""});
@@ -138,6 +157,93 @@ enabled=false
     );
     let work_path = root.join("state/work/DEMO-61/work.json");
     let prior = std::fs::read(&work_path).unwrap();
+    let draft_path = root.join("draft.json");
+    std::fs::write(&draft_path, serde_json::to_vec(&draft).unwrap()).unwrap();
+    let draft_path_str = draft_path.to_str().unwrap();
+    let unchanged = cli(
+        &cfg_path,
+        root,
+        &[
+            "save",
+            key,
+            "--expected-revision",
+            "1",
+            "--draft",
+            draft_path_str,
+        ],
+    )
+    .unwrap();
+    assert_eq!(unchanged["analysis"]["revision"], 1);
+    assert_eq!(std::fs::read(&work_path).unwrap(), prior);
+    // Bad file input and missing explicit approval must fail without mutation.
+    let oversized = root.join("oversized.json");
+    std::fs::write(&oversized, vec![b' '; 256 * 1024 + 1]).unwrap();
+    assert!(
+        cli(
+            &cfg_path,
+            root,
+            &[
+                "save",
+                key,
+                "--expected-revision",
+                "1",
+                "--draft",
+                oversized.to_str().unwrap()
+            ]
+        )
+        .is_err()
+    );
+    for args in [
+        vec![
+            "approve",
+            key,
+            "--expected-revision",
+            "1",
+            "--mode",
+            "same-session",
+        ],
+        vec![
+            "approve",
+            key,
+            "--expected-revision",
+            "0",
+            "--confirmed",
+            "--mode",
+            "same-session",
+        ],
+        vec![
+            "approve",
+            key,
+            "--expected-revision",
+            "1",
+            "--confirmed",
+            "--mode",
+            "same-session",
+            "--provider",
+            "claude",
+        ],
+        vec![
+            "approve",
+            key,
+            "--expected-revision",
+            "1",
+            "--confirmed",
+            "--mode",
+            "invalid",
+        ],
+        vec![
+            "save",
+            key,
+            "--expected-revision",
+            "0",
+            "--draft",
+            draft_path_str,
+        ],
+    ] {
+        assert!(cli(&cfg_path, root, &args).is_err());
+        assert_eq!(std::fs::read(&work_path).unwrap(), prior);
+    }
+
     let approval = json!({"key":key,"expected_revision":1,"confirmed":true,"provider":"copilot","mode":"same_session"});
     // Unknown mode, stale revision, missing confirmation and cross-provider same mode all fail before writes.
     for invalid in [
@@ -184,9 +290,26 @@ enabled=false
     );
     assert_eq!(std::fs::read(&work_path).unwrap(), prior);
 
+    let cli_approved = cli(
+        &cfg_path,
+        root,
+        &[
+            "approve",
+            key,
+            "--expected-revision",
+            "1",
+            "--confirmed",
+            "--provider",
+            "copilot",
+            "--mode",
+            "same-session",
+        ],
+    )
+    .unwrap();
     let mcp_approved = mcp(&cfg_path, root, "ted_workspace_analysis_approve", approval).unwrap();
     let http_approved = parse(http(port, token, &origin, uri, Some(http_body)).await);
     assert_eq!(http_approved, mcp_approved);
+    assert_eq!(cli_approved, http_approved);
     assert_eq!(mcp_approved["id"], id);
     assert_eq!(mcp_approved["work"]["sessions"], json!([source]));
     let http_info = parse(
@@ -207,6 +330,8 @@ enabled=false
     )
     .unwrap();
     assert_eq!(http_info, mcp_info);
+    assert_eq!(cli(&cfg_path, root, &["get", key]).unwrap(), http_info);
+
     assert_eq!(http_info["ready"], true);
     assert_eq!(http_info["development_mode"], "same_session");
     assert_eq!(http_info["development_session"], source);
@@ -215,13 +340,29 @@ enabled=false
     assert_eq!(context["development_ready"], true);
     let mut changed = draft;
     changed["requirements"] = json!("Updated");
-    mcp(
+    std::fs::write(&draft_path, serde_json::to_vec(&changed).unwrap()).unwrap();
+    let updated = cli(
+        &cfg_path,
+        root,
+        &[
+            "save",
+            key,
+            "--expected-revision",
+            "1",
+            "--draft",
+            draft_path_str,
+        ],
+    )
+    .unwrap();
+    assert_eq!(updated["analysis"]["revision"], 2);
+    let mcp_updated = mcp(
         &cfg_path,
         root,
         "ted_workspace_analysis_save",
-        json!({"key":key,"expected_revision":1,"draft":changed}),
+        json!({"key":key,"expected_revision":2,"draft":changed}),
     )
     .unwrap();
+    assert_eq!(mcp_updated, updated);
     let stale = parse(
         http(
             port,
@@ -233,6 +374,7 @@ enabled=false
         .await,
     );
     assert_eq!(stale["ready"], false);
+    assert_eq!(cli(&cfg_path, root, &["get", key]).unwrap(), stale);
     assert_eq!(stale["development_prompt"], Value::Null);
     assert_eq!(stale["development_session"], Value::Null);
     assert_eq!(stale["analysis_session"], source);
@@ -257,6 +399,27 @@ enabled=false
     let reapproved = parse(http(port,token,&origin,uri,Some(json!({"action":"analysis_approve","key":key,"expected_revision":2,"confirmed":true}))).await);
     assert_eq!(reapproved["id"], id);
     assert_eq!(reapproved["work"]["sessions"], json!([source]));
+    let retry_args = [
+        "retry",
+        key,
+        "--id",
+        id.as_str().unwrap(),
+        "--external-id",
+        source["external_id"].as_str().unwrap(),
+    ];
+    let before_retry = std::fs::read(&work_path).unwrap();
+    assert!(cli(&cfg_path, root, &retry_args).is_err());
+    let mut confirmed_retry = retry_args.to_vec();
+    confirmed_retry.push("--confirmed");
+    assert_eq!(
+        cli(&cfg_path, root, &confirmed_retry).unwrap(),
+        json!({"ok":true})
+    );
+    assert_eq!(
+        std::fs::read(&work_path).unwrap(),
+        before_retry,
+        "retry of unlaunched session is idempotent and never launches"
+    );
     stop_tx.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(10), daemon)
         .await

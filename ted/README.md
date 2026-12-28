@@ -223,6 +223,23 @@ MCP işlemleri: `ted_workspace_analysis_get(key)`, `ted_workspace_analysis_start
 `ted_workspace_analysis_retry(key,id,external_id,confirmed)`. Eski revizyon üzerinden
 yazma reddedilir. Analiz onayı kullanıcıya aittir, MCP ajanı kendi başına onaylamaz. mode değerleri: `same_session` (varsayılan aynı sağlayıcı) / `new_session` (farklı sağlayıcıda zorunlu). Eski ayrı development kaydı değiştirilmeden korunur.
 
+Aynı yerel sözleşme CLI üzerinden JSON olarak da kullanılır:
+```sh
+ted work --config ted.toml analysis start DEMO-1 --provider copilot
+ted work --config ted.toml analysis get DEMO-1
+ted work --config ted.toml analysis save DEMO-1 --expected-revision 0 --draft draft.json
+# Yalnız kaydedilmiş r1'i kullanıcı incelediyse ve açıkça onayladıysa:
+ted work --config ted.toml analysis approve DEMO-1 --expected-revision 1 --confirmed --mode same-session
+```
+`draft.json` altı zorunlu anahtarı taşır: `problem`, `requirements`, `assumptions`,
+`acceptance_criteria`, `open_questions`, `decisions_risks`; isteğe bağlı alanlar boş
+metin olabilir. Açık sorular için `--accept-questions --question-reason "gerekçe"`
+zorunludur. `--mode new-session` ayrı kaydı seçer; `--provider` farklıysa gerekli.
+`--session-cwd` yalnız isteğe bağlı tam analiz dizinidir; `--cwd` Radar ayar dizinidir.
+`analysis retry KEY --id s1 --external-id UUID --confirmed` yalnız ilk açılış
+gerçekten başarısız, sohbet oluşmamış ve terminal kapalıysa kullanılır.
+Bu komutlar provider başlatmaz, otomatik prompt göndermez veya Jira geçişi yapmaz.
+
 **Copilot → Claude aktarımı.** İşler → ilgili Jira işi → Claude ve Copilot oturumları.
 Mevcut Copilot kaydı TED'den başlatıldıysa karttaki ID ve dizin korunur;
 diğer oturumlarda Copilot'un kendi ID'sini ve özgün yerel dizinini bağlayın.
