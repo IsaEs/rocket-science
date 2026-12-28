@@ -1505,10 +1505,71 @@ pub fn start_host(state_dir: &Path, exe: &Path) -> Result<()> {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    command
-        .spawn()
-        .with_context(|| format!("cannot start the terminal host {}", copy.display()))?;
+    command.spawn().with_context(|| {
+        // Keep the original CreateProcess error as the cause. On Windows an
+        // inherited Job can deny CREATE_BREAKAWAY_FROM_JOB (as can unrelated
+        // executable access policy). Read its limits for diagnosis only: do
+        // not retry without the flag, change the Job, or run a local PTY.
+        #[cfg(windows)]
+        {
+            format!(
+                "cannot start the terminal host {} ({})",
+                copy.display(),
+                current_windows_job_diagnostic()
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            format!("cannot start the terminal host {}", copy.display())
+        }
+    })?;
     Ok(())
+}
+
+#[cfg(windows)]
+fn current_windows_job_diagnostic() -> String {
+    use windows_sys::Win32::System::JobObjects::{
+        IsProcessInJob, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, QueryInformationJobObject,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: each query writes only to its correctly sized initialized output;
+    // the process handle is a pseudo-handle and a null Job handle requests the
+    // caller's membership/innermost job. Neither query changes process policy.
+    unsafe {
+        let mut in_job = 0;
+        if IsProcessInJob(GetCurrentProcess(), std::ptr::null_mut(), &mut in_job) == 0 {
+            return format!(
+                "Windows job membership unknown: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        if in_job == 0 {
+            return "Windows job membership: none".into();
+        }
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        if QueryInformationJobObject(
+            std::ptr::null_mut(),
+            JobObjectExtendedLimitInformation,
+            (&raw mut limits).cast(),
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            return format!(
+                "Windows job membership: yes; innermost limits unknown: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        let flags = limits.BasicLimitInformation.LimitFlags;
+        format!(
+            "Windows job membership: yes; innermost breakaway={}, silent_breakaway={}, kill_on_close={}; ancestor limits unknown",
+            flags & JOB_OBJECT_LIMIT_BREAKAWAY_OK != 0,
+            flags & JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK != 0,
+            flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE != 0,
+        )
+    }
 }
 
 fn file_digest(path: &Path) -> std::io::Result<String> {

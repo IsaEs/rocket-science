@@ -355,6 +355,15 @@ async function connect(target) {
         console.error("Host identity (metadata only): "+JSON.stringify({pid:identity.pid,protocol:identity.protocol,version:identity.version}));
       } catch (e) { console.error("Host identity unavailable: "+safe(e.code||e.message)); }
       try {
+        // Read-only ACL inspection of this exact synthetic copied binary and
+        // its parent; no ACL changes or attempts to evade execution policy.
+        const copies=fs.readdirSync(hostDir).filter(n=>/^ted-host-[a-f0-9]{16}\.exe$/.test(n));
+        for(const target of [hostDir,...copies.slice(0,1).map(n=>path.join(hostDir,n))]) {
+          const acl=execFileSync("icacls.exe",[target],{encoding:"utf8",timeout:5000,windowsHide:true});
+          console.error("Isolated host ACL: "+safe(acl));
+        }
+      } catch (e) { console.error("Isolated host ACL unavailable: "+safe(e.code||e.message)); }
+      try {
         const history=path.join(root,"state","terminal-history",uuid+".log");
         const fd=fs.openSync(history,"r");
         try {
