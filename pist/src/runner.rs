@@ -259,6 +259,8 @@ struct Job {
     source: Source,
     version: Option<String>,
     generation: u64,
+    /// Çağıranın (örn. TED paketinin) beklediği branch; verilirse zorunlu doğrulanır.
+    expect: Option<String>,
 }
 
 impl Runner {
@@ -330,6 +332,18 @@ impl Runner {
         profile: &str,
         service: &str,
     ) -> io::Result<()> {
+        self.start_expect(config, state, profile, service, None)
+    }
+
+    /// `expect`: feature kaynağında zorunlu tutulan branch (kayıt eksik/farklıysa çalışmaz).
+    pub fn start_expect(
+        self: &Arc<Self>,
+        config: Config,
+        state: &State,
+        profile: &str,
+        service: &str,
+        expect: Option<String>,
+    ) -> io::Result<()> {
         config::name(profile).map_err(err)?;
         let port = config.service(service)?.port;
         let source = match state.members(&config, profile).get(service) {
@@ -339,6 +353,11 @@ impl Runner {
         let version = (source == Source::Live)
             .then(|| state.live.get(service).cloned())
             .flatten();
+        if expect.is_some() && source != Source::Feature {
+            return Err(err(format!(
+                "{service}: beklenen branch verildi ama servis '{profile}' profilinde feature kaynağı değil"
+            )));
+        }
         self.activate(profile)?;
         let generation = {
             let mut slots = lock(&self.slots);
@@ -378,6 +397,7 @@ impl Runner {
             source,
             version,
             generation,
+            expect,
         };
         let runner = self.clone();
         thread::spawn(move || runner.work(job));
@@ -635,14 +655,30 @@ impl Runner {
         let repo = job.config.repo(&job.service);
         match job.source {
             Source::Feature => {
-                let dir = git::feature_dir(&job.config, &job.profile, &job.service, &repo)?
-                    .ok_or_else(|| {
-                        err(format!(
-                            "worktree yok: {} veya branch adında '{}' geçen bir worktree",
-                            job.config.worktree(&job.profile, &job.service).display(),
-                            job.profile
-                        ))
-                    })?;
+                let dir = git::feature_dir_expect(
+                    &job.config,
+                    &job.profile,
+                    &job.service,
+                    &repo,
+                    job.expect.as_deref(),
+                )?
+                .ok_or_else(|| {
+                    err(format!(
+                        "worktree yok: {} veya branch adında '{}' geçen bir worktree",
+                        job.config.worktree(&job.profile, &job.service).display(),
+                        job.profile
+                    ))
+                })?;
+                if job.expect.is_none() && git::is_unbound(&job.config, &job.profile, &job.service)
+                {
+                    lock(sink).note(
+                        "UYARI",
+                        &format!(
+                            "{}: bu profilin branch'i bağlı değil, kontrol edilmedi (--expect veya `pist worktree --branch` ile bağlayın)",
+                            job.service
+                        ),
+                    );
+                }
                 // Arayüz hangi branch'in çalıştığını göstersin.
                 let branch = git::current_branch(&dir);
                 if let Some(slot) = lock(&self.slots).get_mut(&job.service) {

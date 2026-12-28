@@ -216,3 +216,68 @@ fn worktree_move_is_cli_only_and_needs_explicit_confirmation() {
     assert_eq!(replies[1]["result"]["isError"], true, "{}", replies[1]);
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[test]
+fn start_expect_is_validated_over_cli_and_mcp() {
+    use std::io::Write;
+    let home = std::env::temp_dir().join(format!("pist-expect-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let pist = || {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_pist"));
+        c.env("PIST_HOME", &home)
+            .env("LIVE_VERSIONS_FILE", home.join("live.toml"));
+        c
+    };
+    for bad in ["shop", "shop=--x", "shop=a..b"] {
+        let out = pist()
+            .args(["start", "PROJ-1", "shop", "--expect", bad])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{bad}");
+    }
+    let mut mcp = pist()
+        .arg("mcp")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let call = |id: u32, args: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"start","arguments":{args}}}}}"#
+        )
+    };
+    let requests = [
+        call(
+            1,
+            r#"{"profile":"PROJ-1","services":["shop"],"expectt":{"shop":"b"}}"#,
+        ),
+        call(
+            2,
+            r#"{"profile":"PROJ-1","services":["shop"],"expect":"shop=b"}"#,
+        ),
+        call(
+            3,
+            r#"{"profile":"PROJ-1","services":["shop"],"expect":{"shop":"--x"}}"#,
+        ),
+        call(
+            4,
+            r#"{"profile":"PROJ-1","services":["shop"],"expect":{"other":"b"}}"#,
+        ),
+    ];
+    let mut stdin = mcp.stdin.take().unwrap();
+    for r in &requests {
+        writeln!(stdin, "{r}").unwrap();
+    }
+    drop(stdin);
+    let out = mcp.wait_with_output().unwrap();
+    let replies: Vec<serde_json::Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies.len(), requests.len());
+    for reply in &replies {
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}

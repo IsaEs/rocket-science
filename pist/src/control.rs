@@ -128,6 +128,38 @@ pub fn names(value: &Value) -> io::Result<Vec<String>> {
     }
 }
 
+/// `expect`: servis -> beklenen branch. Yazım hatası/null/başlatılmayan servis sessiz kalmaz.
+fn expectations(
+    value: &Value,
+    services: &[String],
+) -> io::Result<std::collections::BTreeMap<String, String>> {
+    let mut out = std::collections::BTreeMap::new();
+    match value {
+        Value::Null => {}
+        Value::Object(map) => {
+            for (service, branch) in map {
+                let service = config::name(service).map_err(err)?;
+                if !services.contains(&service) {
+                    return Err(err(format!(
+                        "expect: '{service}' başlatılan servisler arasında yok"
+                    )));
+                }
+                let branch = branch
+                    .as_str()
+                    .filter(|b| crate::git::is_ref(b))
+                    .ok_or_else(|| {
+                        err(format!(
+                            "expect: '{service}' için geçerli bir branch adı verin"
+                        ))
+                    })?;
+                out.insert(service, branch.to_string());
+            }
+        }
+        _ => return Err(err("expect, servis -> branch nesnesi olmalı")),
+    }
+    Ok(out)
+}
+
 /// `start`, `stop`, `status` işlemleri; pencerede de `pist mcp`'nin kendi sürecinde de aynı.
 pub fn apply(runner: &Arc<Runner>, request: &Value) -> io::Result<Value> {
     match request["op"].as_str() {
@@ -158,8 +190,15 @@ pub fn apply(runner: &Arc<Runner>, request: &Value) -> io::Result<Value> {
                     "'{profile}' profilinde servis yok; servis adlarını verin"
                 )));
             }
+            let expect = expectations(&request["expect"], &services)?;
             for service in &services {
-                runner.start(config.clone(), &state, &profile, service)?;
+                runner.start_expect(
+                    config.clone(),
+                    &state,
+                    &profile,
+                    service,
+                    expect.get(service).cloned(),
+                )?;
             }
             Ok(json!({ "started": services }))
         }

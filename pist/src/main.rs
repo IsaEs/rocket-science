@@ -157,6 +157,9 @@ enum Cmd {
         feature: String,
         #[arg(value_parser = name)]
         services: Vec<String>,
+        /// Zorunlu branch: `servis=branch` (tekrarlanabilir). O worktree'de o branch yoksa çalışmaz
+        #[arg(long = "expect", value_parser = parse_expect)]
+        expect: Vec<(String, String)>,
     },
     /// Açık penceredeki servisleri durdur (servis verilmezse hepsi)
     Stop {
@@ -474,6 +477,17 @@ pub(crate) fn move_worktree(
     git::move_worktree(&config, from_profile, to_profile, service, branch)
 }
 
+/// `--expect servis=branch`
+fn parse_expect(value: &str) -> Result<(String, String), String> {
+    let (service, branch) = value
+        .split_once('=')
+        .ok_or("servis=branch biçiminde olmalı")?;
+    if !git::is_ref(branch) {
+        return Err("geçersiz branch adı".into());
+    }
+    Ok((name(service)?, branch.to_string()))
+}
+
 /// Açık pencereye istek; pencere yoksa anlaşılır hata.
 fn window(request: serde_json::Value) -> io::Result<serde_json::Value> {
     control::send(&request)?.ok_or_else(|| {
@@ -663,10 +677,22 @@ fn execute(command: Cmd) -> io::Result<u8> {
                 )?;
             }
         }
-        Cmd::Start { feature, services } => {
-            let result = window(serde_json::json!({
+        Cmd::Start {
+            feature,
+            services,
+            expect,
+        } => {
+            let expect: serde_json::Map<String, serde_json::Value> = expect
+                .into_iter()
+                .map(|(service, branch)| (service, serde_json::json!(branch)))
+                .collect();
+            let mut request = serde_json::json!({
                 "op": "start", "profile": feature, "services": services
-            }))?;
+            });
+            if !expect.is_empty() {
+                request["expect"] = serde_json::Value::Object(expect);
+            }
+            let result = window(request)?;
             writeln!(out, "başlatılıyor: {}", list_of(&result["started"]))?;
         }
         Cmd::Stop { services } => {
