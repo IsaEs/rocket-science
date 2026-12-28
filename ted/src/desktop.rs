@@ -650,9 +650,22 @@ fn run_gui(
     let size = window.inner_size()?;
     let (dashboard_height, _) =
         crate::desktop_terminal::initial_status_layout(size.height, window.scale_factor()?);
+    let theme_app = window.app_handle().clone();
     let dashboard = WebviewBuilder::new(crate::desktop_terminal::MAIN, WebviewUrl::External(url))
         .initialization_script(DESKTOP_NAVIGATION)
         .on_navigation(move |url| {
+            if let Some(theme) = crate::desktop_status::theme_url(url, port) {
+                // Applied from a short-lived thread on the main loop, never
+                // re-entrantly from inside this navigation callback.
+                let app = theme_app.clone();
+                thread::spawn(move || {
+                    let inner = app.clone();
+                    let _ = app.run_on_main_thread(move || {
+                        crate::desktop_status::apply_theme(&inner, theme)
+                    });
+                });
+                return false;
+            }
             if let Some(selection) = crate::desktop_terminal::selection_url(url, port) {
                 if let Err(e) = terminal_tx.try_send(UiAction::Terminal(selection)) {
                     eprintln!("TED terminal request queue unavailable: {e}");
