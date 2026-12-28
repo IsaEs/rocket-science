@@ -7662,6 +7662,84 @@ const DOCTOR_SERVICES = {
     jira: "Jira", confluence: "Confluence", bitbucket: "Bitbucket", sonarqube: "SonarQube",
     fortify: "Fortify", jenkins: "Jenkins", openshift: "OpenShift", graylog: "Graylog",
 };
+const UPDATE_STATE = {
+    unknown: ["Henüz kontrol edilmedi", ""],
+    up_to_date: ["Güncel", "done"],
+    available: ["Yeni sürüm hazır", "indeterminate"],
+    deferred: ["Ertelendi", "indeterminate"],
+    installed_restart_needed: ["Kuruldu, yeniden açın", "done"],
+    failed: ["Başarısız", "failed"],
+};
+function updatesPanel() {
+    const body = h("div", { ariaLive: "polite" });
+    const check = h("button", { type: "button", textContent: "Güncellemeleri kontrol et" });
+    const install = h("button", { type: "button", class: "primary", textContent: "İndir ve kur", hidden: true });
+    let armed;
+    const disarm = () => {
+        window.clearTimeout(armed);
+        armed = undefined;
+        install.textContent = "İndir ve kur";
+    };
+    const draw = (status) => {
+        const [label, tone] = UPDATE_STATE[status.state] ?? UPDATE_STATE.unknown;
+        const host = status.terminal_host;
+        const hostText = !host || host.state === "none"
+            ? "Çalışan terminal hostu yok."
+            : host.state === "incompatible"
+                ? `Terminal hostu (${host.host_version ?? "?"}) bu sürümle uyumsuz; açık terminal olabilir.`
+                : !host.live_known
+                    ? "Terminal hostu çalışıyor; açık terminal sayısı okunamadı."
+                    : `Terminal hostu çalışıyor: ${host.live_sessions} açık terminal. Güncelleme ve yeniden açma bunları kapatmaz.`;
+        const notes = status.notes_url && status.notes_url.startsWith("https://")
+            ? h("a", { href: status.notes_url, target: "_blank", rel: "noopener noreferrer", textContent: "Sürüm notları" })
+            : null;
+        install.hidden = status.state !== "available";
+        body.replaceChildren(...compact([
+            h("div", { class: "srow" }, h("div", { class: "grow" }, h("strong", { textContent: "Kurulu TED" }), h("div", { class: "muted small", textContent: status.installed_version + (status.installed_tag ? "" : " · yerel derleme") })), pill(label, tone)),
+            h("div", { class: "srow" }, h("div", { class: "grow" }, h("strong", { textContent: "Son yayın" }), h("div", { class: "muted small", textContent: status.latest ?? "Bilinmiyor" })), ...compact([notes])),
+            status.checked_at ? h("p", { class: "muted small", textContent: "Son kontrol: " + new Date(status.checked_at).toLocaleString("tr-TR") }) : null,
+            status.detail ? h("p", { class: "small", textContent: status.detail }) : null,
+            status.state === "installed_restart_needed"
+                ? h("p", { class: "small", textContent: "Yeni sürüm kuruldu. TED’i kapatıp yeniden açın; çalışan terminaller host sayesinde korunur." })
+                : null,
+            h("p", { class: "muted small", textContent: hostText }),
+            h("p", { class: "muted small", textContent: "Kurulum yalnızca yayımlanmış sürümü ve SHA256SUMS özetini doğruladıktan sonra yapılır; kendiliğinden kurulmaz ve yeniden başlatılmaz. Çevrimdışıysanız kontrol başarısız olur ve mevcut sürüm çalışmaya devam eder." }),
+        ]));
+    };
+    const load = async (path, method) => {
+        check.disabled = true;
+        install.disabled = true;
+        try {
+            draw(await api(path, method === "POST" ? { method } : undefined));
+        }
+        catch (error) {
+            showError(body, error);
+        }
+        finally {
+            check.disabled = false;
+            install.disabled = false;
+        }
+    };
+    check.addEventListener("click", () => {
+        disarm();
+        body.replaceChildren(h("p", { class: "muted", textContent: "Yayınlar kontrol ediliyor…" }));
+        void load("/update/check", "POST");
+    });
+    // Installing replaces ted.exe: a second click within a few seconds confirms.
+    install.addEventListener("click", () => {
+        if (armed === undefined) {
+            install.textContent = "Emin misiniz? Tekrar tıklayın";
+            armed = window.setTimeout(disarm, 6000);
+            return;
+        }
+        disarm();
+        body.replaceChildren(h("p", { class: "muted", textContent: "İndiriliyor, özet ve sürüm doğrulanıyor…" }));
+        void load("/update/install", "POST");
+    });
+    const section = h("section", { class: "card" }, h("h2", { textContent: "Güncellemeler" }), h("div", { class: "bar" }, check, install), body);
+    void load("/update", "GET");
+    return section;
+}
 function doctorPanel() {
     const local = h("div", { ariaLive: "polite" });
     const remote = h("div", { ariaLive: "polite" });
@@ -8315,7 +8393,7 @@ async function renderConfig() {
     });
     editor.addEventListener("input", () => { editFailed = false; say(editor.value === saved ? "" : "Kaydedilmemiş değişiklik var."); });
     const hint = h("p", { class: "muted small", textContent: "Yorumlar korunur. Kaydetmeden önce dosya doğrulanır; geçersizse yazılmaz. Önceki hâl config-backups/ klasörüne yedeklenir (son 10). Ctrl+S kaydeder." });
-    target.replaceChildren(h("div", { class: "bar" }, h("strong", { textContent: "ted.toml" }), modeBar, h("span", { class: "muted small", textContent: file.path }), h("span", { class: "grow" }), jump, check, save, saveRestart, reload, support), msg, formIntro, formBar, addPanel, formBox, guide, editor, hint, claudeMcpPanel(), doctorPanel());
+    target.replaceChildren(h("div", { class: "bar" }, h("strong", { textContent: "ted.toml" }), modeBar, h("span", { class: "muted small", textContent: file.path }), h("span", { class: "grow" }), jump, check, save, saveRestart, reload, support), msg, formIntro, formBar, addPanel, formBox, guide, editor, hint, updatesPanel(), claudeMcpPanel(), doctorPanel());
     const lastMode = localStorage.getItem("ted.config.mode");
     setMode(lastMode === "file" || lastMode === "guide" ? lastMode : "form");
 }

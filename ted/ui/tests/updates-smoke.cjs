@@ -1,0 +1,54 @@
+// Synthetic Settings regression for the Updates card; no network, no real install.
+const {chromium}=require(process.env.TED_PLAYWRIGHT_MODULE||"playwright");
+const assert=require("node:assert/strict");
+const fs=require("node:fs"),path=require("node:path");
+(async()=>{
+ const browser=await chromium.launch({headless:true,...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE?{executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE}:{})});
+ try{
+  const page=await browser.newPage({viewport:{width:1280,height:900}});
+  const errors=[],calls=[];page.on("pageerror",e=>errors.push(e.message));
+  const shell=path.join(__dirname,"..");
+  let status={installed_version:"0.9.0 (v2026.12.27)",installed_tag:"v2026.12.27",latest:null,state:"unknown",detail:null,notes_url:null,checked_at:null,tools:[],terminal_host:{state:"compatible",live_sessions:2,live_known:true,host_version:"0.9.0",host_protocol:1}};
+  await page.route("**/*",async route=>{
+   const url=new URL(route.request().url());if(url.hostname!=="ted.test")return route.abort();
+   const assets={"/":["index.html","text/html"],"/app.js":["dist/app.js","text/javascript"],"/style.css":["style.css","text/css"]};
+   const asset=assets[url.pathname];if(asset)return route.fulfill({contentType:asset[1],body:fs.readFileSync(path.join(shell,asset[0]))});
+   const send=(json,s=200)=>route.fulfill({json,status:s});
+   switch(url.pathname){
+    case "/api/status":return send({today:"2026-12-28",backend:"tempo",run_at:"16:50",auto_send:false,notify:false});
+    case "/api/workspace":return send({focus:[],focus_sessions:[],sessions:[],session_count:0,warnings:[],deploy:{enabled:false,fresh:false,checked_at:null,items:[]}});
+    case "/api/config":return send({path:"C:/ted.toml",text:"version = 1",sections:[],runtime_id:"r"});
+    case "/api/config/fields":return send({fields:[]});
+    case "/api/doctor":return send({tools:[],ted_config:"present",workflows:"present",pist_config:"present",radar_config:"present",radar_services:[]});
+    case "/api/update":calls.push("GET /update");return send(status);
+    case "/api/update/check":
+     calls.push(route.request().method()+" /update/check");
+     status={...status,latest:"v2026.12.28",state:"available",checked_at:"2026-12-28T08:00:00Z",notes_url:"https://github.com/o/r/releases/tag/v2026.12.28"};return send(status);
+    case "/api/update/install":
+     calls.push(route.request().method()+" /update/install");
+     status={...status,state:"deferred",detail:"ertelendi: 2 açık terminal var"};return send(status);
+    default:return send({},404);
+   }
+  });
+  await page.goto("http://ted.test/#token=fixture");
+  await page.getByRole("button",{name:"Ayarlar",exact:true}).click();
+  const card=page.locator("section.card").filter({has:page.getByRole("heading",{name:"Güncellemeler"})});
+  await card.waitFor();
+  await card.getByText("Henüz kontrol edilmedi",{exact:true}).waitFor();
+  await card.getByText("2 açık terminal",{exact:false}).waitFor();
+  assert.deepEqual(calls,["GET /update"],"opening Settings only reads the stored status");
+  assert.equal(await card.getByRole("button",{name:"İndir ve kur"}).isHidden(),true,"nothing to install yet");
+  await card.getByRole("button",{name:"Güncellemeleri kontrol et"}).click();
+  await card.getByText("Yeni sürüm hazır",{exact:true}).waitFor();
+  const notes=card.getByRole("link",{name:"Sürüm notları"});
+  assert.equal(await notes.getAttribute("rel"),"noopener noreferrer");
+  const install=card.getByRole("button",{name:"İndir ve kur"});
+  await install.click();
+  assert.deepEqual(calls,["GET /update","POST /update/check"],"one click only arms the install");
+  await card.getByRole("button",{name:"Emin misiniz? Tekrar tıklayın"}).click();
+  await card.getByText("ertelendi: 2 açık terminal var",{exact:true}).waitFor();
+  assert.deepEqual(calls,["GET /update","POST /update/check","POST /update/install"]);
+  assert.deepEqual(errors,[]);
+  console.log("Updates card: stored status only on open, explicit check, two-step install, deferral shown PASS");
+ }finally{await browser.close();}
+})().catch(e=>{console.error(e);process.exit(1);});
