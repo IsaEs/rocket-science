@@ -1278,6 +1278,17 @@ fn nested_directories_contest_only_within_one_git_checkout() {
         "contested"
     );
 
+    // Sibling packages of one checkout share one working tree: contested.
+    let temp = tempfile::tempdir().unwrap();
+    let repo = tree(temp.path(), "repo");
+    git_init(&repo);
+    let pkg_a = tree(&repo, "pkg-a");
+    let pkg_b = tree(&repo, "pkg-b");
+    assert_eq!(
+        basis_with_other_claim(temp.path(), &pkg_a, &pkg_b),
+        "contested"
+    );
+
     // A sibling worktree/checkout is a different working tree: allowed (positive control).
     let temp = tempfile::tempdir().unwrap();
     let a = tree(temp.path(), "a");
