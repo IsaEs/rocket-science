@@ -30,7 +30,8 @@ a person approved. `src/approval_proof.rs` is the one shared answer.
   stored state. A different value, another feature's purpose, replay or expiry fails. A proof
   that reaches `redeem` is burned even on mismatch; a request rejected earlier (stale revision,
   bad input, missing questions) does not reach `redeem` and burns nothing.
-- **Epoch.** The dialog captures `approval_proof::epoch()` first and mints with
+- **Reviewed draft.** The page compares all six live draft fields with what it rendered for review and passes the digest to the command, which refuses a different draft.
+- **Epoch.** The command captures `approval_proof::epoch()` before reading config or state and mints with
   `mint_in_epoch`, so a dialog that outlives `cancel_all` mints nothing.
 - **Cancel / restart.** `approval_proof::cancel_all()` drops all pending proofs; the daemon
   calls it on a settings reload and a process restart empties the table (memory only).
@@ -69,5 +70,5 @@ defence against a hostile process running as the same OS user: that process can 
 No MAC or key stored where that user can read it would change this, so none is claimed.
 `work.json` has no authenticated approval receipt. Already-approved revisions return their
 existing result without proof (no write); that is a read of existing state, not an approval.
-The proof is returned to the page and sent in the HTTP body; it is short-lived, one-time and
+The proof is returned to the trusted dashboard page only (not to HTTP clients, CLI or MCP) and sent in the HTTP body; it is short-lived, one-time and
 bound, but a future step could run the approved action inside the desktop process instead.

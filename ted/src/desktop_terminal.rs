@@ -1573,6 +1573,7 @@ pub async fn confirm_and_mint(
     title: &str,
     summary: String,
     binding: [u8; 32],
+    epoch: u64,
 ) -> Result<String, String> {
     use std::sync::atomic::Ordering;
     if window.label() != MAIN || !window.url().is_ok_and(|url| dashboard_url(&url)) {
@@ -1590,7 +1591,6 @@ pub async fn confirm_and_mint(
         return Err("Başka bir onay penceresi açık.".into());
     }
     let title = title.to_string();
-    let epoch = ted::approval_proof::epoch();
     let confirmed = tauri::async_runtime::spawn_blocking(move || native_confirm(&title, &summary))
         .await
         .map_err(|e| e.to_string());
@@ -1618,7 +1618,10 @@ pub async fn analysis_approval_proof(
     mode: ted::analysis_work::DevelopmentMode,
     accept_questions: bool,
     question_reason: String,
+    expected_digest: String,
 ) -> Result<String, String> {
+    // Before any config/state read: a cancel after this point voids this dialog.
+    let epoch = ted::approval_proof::epoch();
     if window.label() != MAIN || !window.url().is_ok_and(|url| dashboard_url(&url)) {
         return Err("Onay yalnızca TED penceresinden verilebilir.".into());
     }
@@ -1635,6 +1638,7 @@ pub async fn analysis_approval_proof(
             mode,
             accept_questions,
             &question_reason,
+            Some(&expected_digest),
         )
         .map_err(|e| e.to_string())?;
     let summary = format!(
@@ -1645,7 +1649,7 @@ pub async fn analysis_approval_proof(
             "yok"
         }
     );
-    confirm_and_mint(&window, "TED · Analiz onayı", summary, binding).await
+    confirm_and_mint(&window, "TED · Analiz onayı", summary, binding, epoch).await
 }
 
 /// Modal OS dialog answered by the person. Windows only; elsewhere there is no

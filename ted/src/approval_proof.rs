@@ -173,12 +173,9 @@ mod tests {
         assert!(redeem_in(&local, Some(&p), base).is_err(), "cancelled");
         let p = mint_in(&local, base, TTL, None).unwrap();
         redeem_in(&local, Some(&p), base).unwrap();
-        let before = epoch();
-        cancel_all();
-        assert!(
-            mint_in_epoch(base, before).is_err(),
-            "dialog outlived a cancel"
-        );
-        assert!(mint_in_epoch(base, epoch()).is_ok());
+        // A dialog that started before a cancel (older epoch) mints nothing.
+        // (Private table: never touch the global one from parallel tests.)
+        assert!(mint_in(&local, base, TTL, Some(epoch().wrapping_add(1))).is_err());
+        assert!(mint_in(&local, base, TTL, Some(epoch())).is_ok());
     }
 }

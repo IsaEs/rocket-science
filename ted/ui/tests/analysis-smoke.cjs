@@ -22,7 +22,7 @@ const path=require("node:path"),fs=require("node:fs");
   const shell=path.join(__dirname,".."), requests=[], errors=[];
   let failRefreshAfterSave=false, failNextWorkRead=false;
   page.on("pageerror",e=>errors.push(e.message));
-  await page.addInitScript(()=>{window.__TAURI__={core:{invoke:async(cmd,a)=>{if(cmd!=="analysis_approval_proof"||!a.key||typeof a.expectedRevision!=="number"||!a.provider||!a.mode||typeof a.acceptQuestions!=="boolean"||typeof a.questionReason!=="string")throw new Error("bad proof request");return "0123456789abcdef0123456789abcdef";}}};});
+  await page.addInitScript(()=>{window.__TAURI__={core:{invoke:async(cmd,a)=>{if(cmd!=="analysis_approval_proof"||!a.key||typeof a.expectedRevision!=="number"||!a.provider||!a.mode||typeof a.acceptQuestions!=="boolean"||typeof a.questionReason!=="string"||!a.expectedDigest)throw new Error("bad proof request");return "0123456789abcdef0123456789abcdef";}}};});
   await page.route("**/*",async r=>{
    const url=new URL(r.request().url());if(url.hostname!=="ted.test")return r.abort();
    const files={"/":["index.html","text/html"],"/app.js":["dist/app.js","text/javascript"],"/style.css":["style.css","text/css"]},f=files[url.pathname];
@@ -45,7 +45,7 @@ const path=require("node:path"),fs=require("node:fs");
      work.analysis={revision:0,draft:{...blank},updated_at:null,approval:null};
      sessions.push({...base,agent:"Copilot",id:"s1",external_id:analysisUuid,analysis_session:{stage:"analysis",launched:false}});
      return send({id:"s1",work});
-    case "analysis_get":return send({analysis:work.analysis,ready:ready(),development_error:targetError(),
+    case "analysis_get":return send({draft_digest:"0123456789ab",analysis:work.analysis,ready:ready(),development_error:targetError(),
       analysis_prompt:"Claude ile iş kurallarını çıkar, TED MCP analysis_save ile kaydet. Kod değiştirme.",
       development_prompt:ready()?`Onaylı r${work.analysis.revision}: ${work.analysis.draft.requirements}; ${work.analysis.approval.question_reason}`:null});
     case "analysis_save":

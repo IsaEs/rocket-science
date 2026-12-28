@@ -369,17 +369,18 @@ fn approval_binding(
     // Typed, separate fields (each is length-prefixed by `binding`); cwd is the
     // canonical path when it resolves, the stored one otherwise.
     for s in std::iter::once(source).chain(development) {
-        let cwd = s.cwd.as_deref().map(|p| {
-            p.canonicalize()
-                .unwrap_or_else(|_| p.to_path_buf())
-                .display()
-                .to_string()
-        });
+        let cwd = s.cwd.as_deref().map(|p| p.to_string_lossy().into_owned());
+        let canonical = s
+            .cwd
+            .as_deref()
+            .and_then(|p| p.canonicalize().ok())
+            .map(|p| p.to_string_lossy().into_owned());
         parts.extend([
             s.id.clone(),
             s.agent.clone(),
             s.external_id.clone(),
             cwd.unwrap_or_default(),
+            canonical.unwrap_or_default(),
             s.repo.clone(),
             s.branch.clone(),
         ]);
@@ -671,12 +672,15 @@ impl Store {
                 mode,
                 accept_questions,
                 reason,
+                None,
             )?
             .0)
     }
 
     /// Binding and dialog text from ONE read of the stored state, so the dialog
     /// can never describe a different state than the proof is bound to.
+    /// `expected_digest`: the digest of the draft the person reviewed on screen.
+    #[allow(clippy::too_many_arguments)]
     pub fn analysis_approval_prepare(
         &self,
         key: &str,
@@ -685,6 +689,7 @@ impl Store {
         mode: DevelopmentMode,
         accept_questions: bool,
         reason: &str,
+        expected_digest: Option<&str>,
     ) -> Result<([u8; 32], String)> {
         let w = self.load(key)?;
         let state = w
@@ -699,6 +704,23 @@ impl Store {
         }
         let source =
             session_for(&w, AnalysisStage::Analysis).context("Önce analiz oturumunu hazırlayın")?;
+        if expected_digest.is_some_and(|d| d != draft_digest(state)) {
+            bail!("Taslak, incelediğiniz taslaktan farklı; yeniden inceleyin");
+        }
+        if reason.len() > 4000 || !safe_text(reason) {
+            bail!("Açık soru gerekçesi en fazla 4000 bayt normal metin olmalı");
+        }
+        for s in std::iter::once(source).chain(session_for(&w, AnalysisStage::Development)) {
+            let ok = s.cwd.as_deref().is_some_and(|p| p.canonicalize().is_ok())
+                && [&s.id, &s.agent, &s.external_id, &s.repo, &s.branch]
+                    .iter()
+                    .all(|t| !t.chars().any(char::is_control));
+            if !ok {
+                bail!(
+                    "Oturum hedefi güvenle gösterilemiyor (dizin çözümlenemiyor veya denetim karakteri var)"
+                );
+            }
+        }
         let binding = approval_binding(
             key,
             state,
@@ -712,13 +734,18 @@ impl Store {
         let d = &state.draft;
         let target = |s: &AgentSession| {
             format!(
-                "{} · {} · UUID {} · dizin {} · repo {} · dal {}",
+                "{} · {} · UUID {} · dizin {} (gerçek yol {}) · repo {} · dal {}",
                 s.id,
                 s.agent,
                 s.external_id,
                 s.cwd
                     .as_deref()
-                    .map(|p| p.display().to_string())
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                s.cwd
+                    .as_deref()
+                    .and_then(|p| p.canonicalize().ok())
+                    .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default(),
                 s.repo,
                 s.branch
@@ -1074,9 +1101,53 @@ mod tests {
         store.analysis_save(key, 0, draft()).unwrap();
         let same = DevelopmentMode::SameSession;
         let (_, preview) = store
-            .analysis_approval_prepare(key, 1, CliProvider::Claude, same, false, "")
+            .analysis_approval_prepare(key, 1, CliProvider::Claude, same, false, "", None)
             .unwrap();
         assert!(preview.contains(draft().requirements.trim()) && preview.contains("UUID"));
+        assert!(
+            store
+                .analysis_approval_prepare(
+                    key,
+                    1,
+                    CliProvider::Claude,
+                    same,
+                    false,
+                    "",
+                    Some("000000000000")
+                )
+                .is_err(),
+            "digest of a different draft"
+        );
+        let digest = store.analysis_get(key).unwrap()["draft_digest"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            store
+                .analysis_approval_prepare(
+                    key,
+                    1,
+                    CliProvider::Claude,
+                    same,
+                    false,
+                    "",
+                    Some(&digest)
+                )
+                .is_ok()
+        );
+        assert!(
+            store
+                .analysis_approval_prepare(
+                    key,
+                    1,
+                    CliProvider::Claude,
+                    same,
+                    true,
+                    "bad\u{7}reason",
+                    None
+                )
+                .is_err()
+        );
         // A realistic long draft is still approvable: shortened fields are marked.
         store
             .analysis_save(
@@ -1089,7 +1160,7 @@ mod tests {
             )
             .unwrap();
         let (_, long) = store
-            .analysis_approval_prepare(key, 2, CliProvider::Claude, same, false, "")
+            .analysis_approval_prepare(key, 2, CliProvider::Claude, same, false, "", None)
             .unwrap();
         assert!(
             long.contains("KISALTILDI") && long.contains("toplam 11999") && long.contains("UUID")
