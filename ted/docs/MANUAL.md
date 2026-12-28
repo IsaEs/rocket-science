@@ -257,6 +257,11 @@ yükler; mevcut dosya work.post-handoff-<generation>-<özet>.json olarak saklan�
 üzerine yazılmaz ve aktarımdan sonra yazılanlar geri yüklenen kayıtta yer almaz.
 Eski bir sürüm owner generation alanını bilmez ve yeniden yazarken siler; aktarımdan
 sonra eski sürüme dönmeyin, önce rollback-plan'a bakın.
+resume-info yalnız komutu bildirir; süreci harici bir başlatıcı açar ve TED orada ilk açılış
+talebini (claim) alamaz. Kapı yine de uygulanır (preflight onaydan sonraki kayıt/dizin
+değişimini reddeder; UUID'yi bağlayan attach aynı kapıdan geçer) ama iki harici başlatıcının
+aynı hedefi aynı anda açmasını TED engelleyemez: tek başlatma için TED'in kendi terminalini
+(talebi atomik alır) veya resume komutunu kullanın.
 Her satırda liveness.state (live/recorded/unknown) ve reason bulunur; live yalnız TED'in
 başlattığı native sürecin PID + süreç oluşturma jetonu işletim sisteminde şimdi
 doğrulandığında ve sağlayıcı/kayıt/iş/worktree/UUID eşleştiğinde olur.
