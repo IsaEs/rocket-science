@@ -1,5 +1,6 @@
 pub mod agent_inventory;
 pub mod agent_live;
+mod agent_resource;
 pub mod agent_run;
 pub mod analysis_work;
 pub mod analyzer;
@@ -61,4 +62,5 @@ pub mod workflow_runner;
 pub mod worklog;
 pub mod workspace;
 
+pub mod project_memory;
 pub mod project_workspace;

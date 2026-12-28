@@ -25,6 +25,9 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
    if(u.pathname===base+"/approve"&&req.method()==="POST"){
     const body=req.postDataJSON();posts.push({path:u.pathname,body});
     assert.deepEqual(body,{expected,confirmed:true});
+    // Reflect the verified approval on the subsequent list/detail reload.
+    // The short-lived success note is replaced by the refreshed PR panel.
+    item.group="Onayladıklarım";item.my_review="approved";item.approvals=1;item.approval_source="manual";detail.can_approve=false;
     return json({approved:true,dispatched:true,revision_verified:true});
    }
    if(u.pathname===base+"/drafts/publish-preview"&&req.method()==="POST"){
@@ -82,9 +85,10 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   const approve=page.getByRole("button",{name:"Onayla",exact:true});
   await Promise.all([page.waitForEvent("dialog").then(async d=>{assert.ok(d.message().includes(head)&&d.message().includes(target)&&d.message().includes("me")&&d.message().includes("Synthetic running build"));await d.dismiss();}),approve.click()]);
   assert.equal(posts.filter(c=>c.path.endsWith("/approve")).length,0);
-  await Promise.all([page.waitForEvent("dialog").then(async d=>{assert.ok(d.message().includes(head)&&d.message().includes(target));await d.accept();}),approve.click()]);
-  await page.waitForFunction(()=>!document.querySelector("button[disabled]") || document.body.textContent.includes("Onay gönderildi"));
-  await page.waitForTimeout(100);
+  const [response]=await Promise.all([page.waitForResponse(r=>new URL(r.url()).pathname===base+"/approve"&&r.request().method()==="POST"),page.waitForEvent("dialog").then(async d=>{assert.ok(d.message().includes(head)&&d.message().includes(target));await d.accept();}),approve.click()]);
+  assert.equal(response.ok(),true);
+  await page.getByRole("region",{name:"Review durumu"}).getByText("✓ Sen onayladın",{exact:true}).waitFor();
+  assert.equal(await approve.isVisible(),false,"refreshed approved PR cannot send a duplicate approval");
   assert.equal(posts.filter(c=>c.path.endsWith("/approve")).length,1);
   assert.deepEqual(errors,[]);
   console.log("PR publication exact visible preview, selection/edit invalidation, only confirmed token POST PASS");

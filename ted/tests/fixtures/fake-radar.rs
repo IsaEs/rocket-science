@@ -46,6 +46,27 @@ fn main() {
         return;
     }
     fs::write("executed", "yes").unwrap();
+    // The explicit native performance fixture deliberately exceeds the Jira
+    // configured request limit: stress the real TED transformation/rendering
+    // of oversized lists, never change the production limit or fetch real data.
+    if args.windows(2).any(|a| a == ["jira", "search"]) {
+        if let Ok(count) = fs::read_to_string("native-perf-issues") {
+            let count: u32 = count.trim().parse().unwrap();
+            assert!(matches!(count, 500 | 2000));
+            print!(r#"{{"issues":["#);
+            for i in 1..=count {
+                if i > 1 { print!(","); }
+                print!(r#"{{"key":"DEMO-{i}","fields":{{"summary":"Synthetic issue {i}","status":{{"name":"Open","statusCategory":{{"key":"new"}}}},"issuetype":{{"name":"Task","subtask":false}}}}}}"#);
+            }
+            println!(r#"],"total":{count}}}"#);
+            return;
+        }
+    }
+
+    if std::path::Path::new("deploy-task-requests").exists() {
+        let mut out = fs::OpenOptions::new().append(true).open("deploy-task-requests").unwrap();
+        writeln!(out,"{}",args.join(" ")).unwrap();
+    }
     if args.ends_with(&["jenkins".into(),"endpoint".into()]) {
         if std::path::Path::new("jenkins-endpoint-unavailable").exists() { process::exit(1); }
         let base=fs::read_to_string("jenkins-endpoint").unwrap_or_else(|_|"https://ci.example".into());
@@ -447,8 +468,22 @@ fn deploy(args: &[String]) -> bool {
     let has = |w: &str| args.iter().any(|a| a == w);
     let read = |f: &str, d: &str| fs::read_to_string(f).unwrap_or_else(|_| d.to_string());
     let base = "aaaaaaa000000000000000000000000000000000";
+    let targeted = args.windows(2).any(|p| p == ["--jql", r#"(type = Deployment OR summary ~ "ORDER BY") AND key = "DEMO-5""#] || p == ["--jql", r#"(type = Deployment) AND key = "DEMO-5""#]);
+    if targeted {
+        assert!(args.windows(2).any(|p| p == ["--limit","2"]));
+        match read("deploy-task-mode", "").as_str() {
+            "missing" => { println!(r#"{{"issues":[],"total":0}}"#); return true; }
+            "wrong-key" => { println!(r#"{{"issues":[{{"key":"DEMO-9","fields":{{}}}}]}}"#); return true; }
+            "duplicate" => { println!(r#"{{"issues":[{{"key":"DEMO-5","fields":{{}}}},{{"key":"DEMO-5","fields":{{}}}}]}}"#); return true; }
+            "bad-fields" => { println!(r#"{{"issues":[{{"key":"DEMO-5","fields":null}}]}}"#); return true; }
+            "failure" => { eprintln!("fixture Jira unavailable"); process::exit(1); }
+            "slow" => thread::sleep(Duration::from_secs(4)),
+            "deadline" => thread::sleep(Duration::from_secs(35)),
+            _ => {}
+        }
+    }
     let test_deploy = args.windows(2).any(|p| p == ["--jql", "type = Deployment AND project = DEMO"]);
-    if test_deploy || args.windows(2).any(|p| p == ["--jql", "type = Deployment"]) {
+    if targeted || test_deploy || args.windows(2).any(|p| p == ["--jql", "type = Deployment"]) {
         let version = read("deploy-version", "app-1.0-aaaaaaa");
         let build = read("deploy-build", "SUCCESS");
         let build_url = if test_deploy { read("deploy-test-build-url", "") } else { read("deploy-build-url", "") };

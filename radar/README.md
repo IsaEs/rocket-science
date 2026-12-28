@@ -218,9 +218,47 @@ radar --profile test db --db sessions query "SELECT * FROM `app` LIMIT 5"
 `--range` saniye) ve OpenShift namespace'indeki çalışan pod'ların son `--tail`
 satırında aynı anda arar. Sonuçlar zamana göre tek akışta birleşir; aynı
 kaynaktan art arda gelen aynı satır `[xN]` olarak sıkıştırılır. `--pod-filter`
-pod adına göre daraltır (en fazla 40 pod taranır, fazlası raporda belirtilir),
-`--skip-pods` yalnız Graylog'u arar. Bir kaynak hata verirse diğerinin sonucu
-yine gösterilir. MCP'de `radar_trace` aracı aynı parametreleri alır.
+pod adına göre daraltır (ada göre kararlı sırayla en fazla 40 pod seçilir,
+fazlası raporda belirtilir), `--skip-pods` yalnız Graylog'u arar. Bir kaynak
+hata verirse diğerinin sonucu yine gösterilir. MCP'de `radar_trace` aracı aynı
+parametreleri alır.
+
+- `oc logs` / MCP `oc_logs` ve timestamp'li pod okumaları, statik token veya
+  OAuth kullanılırken aynı **4 MiB** açılmış yanıt ve UTF-8 metin bayt sınırına
+  sahiptir. Chunked/sıkıştırılmış yanıt da gerçek okunan baytlarla sınanır.
+  Sınırı aşan veya yarım kalan yanıt kısmi başarı sayılmaz; açık hata döner,
+  `--tail` azaltılabilir. Mevcut UTF-8 replacement davranışı korunur.
+  Loglar cache'e alınmaz; HTTP hata gövdeleri okumaya/çıktıya dahil edilmez.
+  HTTP 401/403 durumu korunur, statik 429 okuma retry politikası ve OAuth
+  401 token yenileme/403'te yeniden giriş yapmama kuralı değişmez.
+- Trace için canlı pod listesi cache dışı ve 8 MiB açılmış/UTF-8 yanıt ile
+  sınırlıdır; liste sınırı aşılırsa pod kaynağı hata verir. Trace OpenShift
+  aşaması (liste dahil) 45 saniye; tek pod 15 saniye ile
+  sınırlıdır (daha kısa network timeout yine geçerli). Her trace için en
+  çok 4 eşzamanlı log isteği, max 40 pod; boşalan istek yuvası beklemeden
+  doldurulur, sonuçlar pod adına göre birleştirilir. Pod başına en çok 2.000 eşleşme ve 1 MiB, toplam
+  pod olayları en çok 10.000 eşleşme ve 6 MiB JSON event baytı. Bu sınırı
+  aşan pod'un eşleşmeleri tam kanıt olmadığından bütünüyle reddedilir;
+  diğer pod'ların ve Graylog'un sonucu korunur.
+- `openshift.status: ok` listeleme başarılı ve rapor üretilmiş demektir;
+  hiçbir hata olmadığını garanti etmez. `complete: false`,
+  `partial_reasons` ve `failed_pods[].reason/attempted` kontrol edilmeli.
+  `pods_scanned` istek başlatılanları sayar; `pods_selected`,
+  `pods_attempted`, `pods_succeeded`, `pods_unattempted` ayrı görünür.
+  `truncated` 40 pod seçimi sınırını ifade eder. Bekleme bütçesi dolunca
+  başlanmayan pod'lar da `failed_pods` içinde `attempted: false` görünür.
+  Liste kısmi veya bir satır geçersizse eksik kanıt belirtilir.
+- `oc exceptions` aynı canlı liste/istek/zaman ve pod sayısı sınırlarını
+  kullanır. Önceden olduğu gibi servis öneki eşleşen pod'ları (Running
+  olmayan dahil) gruplar. Pod başına 2.000 eşleşen satır/1 MiB; toplam
+  10.000 satır/6 MiB kabul edilir. Bir pod sınırı aşarsa o pod'un tüm
+  kayıtları reddedilir ve neden açıkça raporlanır. Gruplama sayıları/örnekleri
+  korunur, pod adı sırasıyla deterministiktir; JSON `complete`, `partial_reasons`,
+  `failed_pods[]` ve `pods_*` kapsam sayıları eklenir. Kısmi sıfır sonuç
+  terminalde exception olmadığının doğrulanmadığını belirtir. Bu komut
+  mevcut CLI yüzeyidir; bu değişiklik yeni MCP aracı eklemez.
+  Tam eşleşme yok iddiası ancak ilgili kaynak kanıtı tamamlandıysa yapılabilir.
+  Graylog kendi ayrı arama semantiği ve sınırlarıyla çalışır.
 
 ## Worklog ve Tempo
 

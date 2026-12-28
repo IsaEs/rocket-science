@@ -53,7 +53,7 @@ pub fn tools() -> Vec<Value> {
         json!({"name":"ted_pods_list","description":"Pods of a namespace with phase and restart counts. Read-only.",
             "inputSchema":pod_schema(json!({}),&[]),"annotations":ro}),
         json!({"name":"ted_pods_logs","description":"Last lines of one pod's log. Read-only.",
-            "inputSchema":pod_schema(json!({"pod":{"type":"string"}}),&["pod"]),"annotations":ro}),
+            "inputSchema":pod_schema(json!({"pod":{"type":"string"},"container":{"type":"string","description":"Container name for multi-container pods (empty: cluster default)"}}),&["pod"]),"annotations":ro}),
         json!({"name":"ted_pods_exceptions","description":"Exception groups of pods whose names start with the given services (max 10). Read-only.",
             "inputSchema":pod_schema(json!({"services":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":10}}),&["services"]),"annotations":ro}),
     ]
@@ -87,6 +87,8 @@ struct PodArgs {
     #[serde(default)]
     pod: String,
     #[serde(default)]
+    container: String,
+    #[serde(default)]
     services: Vec<String>,
 }
 fn default_tail() -> u32 {
@@ -103,9 +105,14 @@ pub async fn call(
     let bridge = RadarBridge::new(&config.radar, cwd);
     if name.starts_with("ted_pods_") {
         let a: PodArgs = serde_json::from_value(args)?;
+        if name != "ted_pods_logs" && !a.container.is_empty() {
+            bail!("Container is only accepted by ted_pods_logs");
+        }
         return match name {
             "ted_pods_list" => pods::list(&bridge, &a.namespace).await,
-            "ted_pods_logs" => pods::logs(&bridge, &a.pod, &a.namespace, a.tail).await,
+            "ted_pods_logs" => {
+                pods::logs(&bridge, &a.pod, &a.namespace, a.tail, &a.container).await
+            }
             "ted_pods_exceptions" => {
                 pods::exceptions(&bridge, &a.services, &a.namespace, a.tail).await
             }

@@ -65,11 +65,17 @@ Varsayılan yalnız istek üzerine çalışır. Ayna yolu `[confluence].mirror_d
 açık onay zorunludur. Yerel kirli dosyalar çekme sırasında ezilmez.
 Windows aynı config ile MCP: `ted.exe mcp --config ted.toml --cwd .`.
 19 `ted_confluence_*` + 26 `ted_workspace_*` aracı UI ile ortak kod kullanır. Compare git işlemleri için 4 `ted_compare_git_*` aracı (durum, conflict görünümü, önizleme, onaylı uygulama; yalnız stash ve conflict çözümü, `confirmed=true` gerekir, push/checkout/commit yok). PR için `ted_pr_list/detail/diff/drafts/publish_preview/approve_preview` (okuma), `ted_pr_publish` (exact preview token + confirmed) ve `ted_pr_approve` (exact preview token + confirmed; merge yok) ile pod için `ted_pods_list/logs/exceptions` araçları; aynı işlemler CLI'da `ted pr list|show|diff|drafts|publish-preview|publish|approve-preview|approve` ve `ted pods list|logs|exceptions` (yazanlar `--yes` ister; [exact yayın önizlemesi](docs/PR-PUBLICATION.md), [exact PR onayı](docs/PR-APPROVAL.md)).
-Deploy ve Jenkins salt okunur araçları: `ted_deploy_status({})`, `ted_jenkins_status({})`
+Deploy ve Jenkins salt okunur araçları: `ted_deploy_status({})`, `ted_deploy_check({env,key})`, `ted_jenkins_status({})`
 ve `ted_jenkins_log({job,build,lines?})`. Bunlar CLI'daki `ted deploy status --json`,
+`ted deploy check <env> <key> --json`,
 `ted jenkins status --json` ve `ted jenkins log <job> <build> --lines 100 --json`
 ile aynı yapılandırılmış veriyi döndürür. Durum sorguları anlık gözlemdir;
-hata/son doğrulama zamanını kontrol edin. CLI/MCP daemon durumunu kaydetmez,
+hata/son doğrulama zamanını kontrol edin. Servisler → Deploy ve ilgili işin
+Deploy tablosunda Görevi kontrol et yalnız seçilen görevi yeniler; diğer
+satırları veya toplu kontrol zamanını değiştirmez. Görev kontrolü en fazla 30 saniye
+sürer; daemon meşgulse en fazla 2 saniye sırada bekler. Son kanıt okunamazsa
+eski/doğrulanmamış gösterilir; etkin deploy denemesini ve bildirimi toplu kontrol
+sonuçlandırır. CLI/MCP daemon durumunu kaydetmez,
 bildirim veya deploy başlatmaz. Jenkins logu yalnız izlenen job veya doğrulanan
 doğrudan etkin klasör çocuğu ve sayısal build için, job metadata'sındaki tam
 `fullName` eşleşmesi doğrulandıktan sonra okunur. Klasör keşfinde bozuk/kaçış
@@ -149,7 +155,7 @@ veya review metadata'sından gelir; repo/branch/dizin kayıtlı bağlamdır, wor
 doğrulaması veya canlı süreç kanıtı değildir. Checkpoint, sonraki adım, paket,
 Jira alt görev, analiz revizyon onayı ve yerel review sonucu (yayın onayı
 değil) mevcut olduğunda gösterilir. Canlı durum yalnız TED'in kendi başlattığı native oturumlar için
-doğrulanır (aşağıda); kaynak kullanımı, küresel UUID tekilliği ve
+doğrulanır (aşağıda); kaynak örneği yalnız doğrulanmış, çakışmasız PID için alınır; küresel UUID tekilliği ve
 tanımlanmamış roller bilinmiyor. Workflow kaydı tek başına bir ajan değildir.
 
 Aynı salt okunur sözleşme `ted agent inventory --config ted.toml --issue DEMO-1`

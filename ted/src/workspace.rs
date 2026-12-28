@@ -340,6 +340,11 @@ pub enum Request {
     WorkGet {
         key: String,
     },
+    ProjectMemory {
+        key: String,
+        #[serde(default = "default_memory_limit")]
+        limit: usize,
+    },
     WorkContext {
         key: String,
         #[serde(default)]
@@ -472,6 +477,9 @@ pub enum Request {
         pr_url: Option<String>,
     },
 }
+fn default_memory_limit() -> usize {
+    crate::project_memory::DEFAULT_LIMIT
+}
 fn identity(explicit: Option<String>) -> Result<String> {
     let id = explicit
         .or_else(|| std::env::var("CLAUDE_CODE_SESSION_ID").ok())
@@ -508,6 +516,14 @@ pub async fn execute(
         FocusAdd { key } => focus_edit(state_dir, &key, true),
         FocusRemove { key } => focus_edit(state_dir, &key, false),
         WorkGet { key } => store.context(&key),
+        ProjectMemory { key, limit } => {
+            let state_dir = state_dir.to_owned();
+            let memory = tokio::task::spawn_blocking(move || {
+                crate::project_memory::snapshot(&state_dir, &key, limit)
+            })
+            .await??;
+            Ok(serde_json::to_value(memory)?)
+        }
         WorkContext { key, include_dev } => {
             let mut context = store.context(&key)?;
             let bridge = RadarBridge::new(&config.radar, cwd);
