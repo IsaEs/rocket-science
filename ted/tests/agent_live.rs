@@ -1325,3 +1325,127 @@ fn opaque_provider_ids_are_legacy_sources_not_unknown_evidence() {
         "no_evidence"
     );
 }
+
+// Real native child with uncontested evidence across all three public surfaces.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verified_resource_snapshot_only_for_exact_registered_process() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let state = root.join("state");
+    let cwd = root.join("fixture");
+    std::fs::create_dir_all(&cwd).unwrap();
+    save(
+        &state,
+        "DEMO-1",
+        vec![
+            session("s1", "Claude", U_LIVE, &cwd),
+            session("s2", "Claude", U_NONE, &cwd),
+        ],
+    );
+    let mut processes = Fixture { children: vec![] };
+    start(
+        &mut processes.children,
+        &state,
+        U_LIVE,
+        "DEMO-1",
+        "s1",
+        &cwd,
+    );
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let (config_path, text) = config(root, port);
+    let assert_metrics = |value: &Value| {
+        let rows = value["rows"].as_array().unwrap();
+        let live = rows.iter().find(|r| r["id"] == "s1").unwrap();
+        let none = rows.iter().find(|r| r["id"] == "s2").unwrap();
+        assert_eq!(live["liveness"]["state"], "live");
+        assert!(
+            matches!(
+                live["resources"]["status"].as_str(),
+                Some("sampled" | "partial")
+            ),
+            "{live}"
+        );
+        assert!(live["resources"]["cpu_time_ms"].is_u64(), "{live}");
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        assert!(
+            live["resources"]["resident_bytes"]
+                .as_u64()
+                .is_some_and(|n| n > 0),
+            "{live}"
+        );
+        assert!(live["resources"]["observed_at"].is_string());
+        assert_eq!(none["resources"]["status"], "unverified_process");
+        assert!(none["resources"]["cpu_time_ms"].is_null());
+        assert!(none["resources"]["resident_bytes"].is_null());
+        assert!(none["resources"]["observed_at"].is_null());
+        assert!(!value.to_string().contains("process_token"));
+    };
+    let evidence_path = evidence_path(&state, U_LIVE);
+    let original = std::fs::read(&evidence_path).unwrap();
+    assert_metrics(&cli(&config_path, &["--issue", "DEMO-1"]).unwrap());
+    assert_metrics(&mcp(&config_path, json!({"issue":"DEMO-1"})).unwrap());
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let daemon = tokio::spawn(daemon::run_desktop(
+        Options {
+            config: TedConfig::parse(&text).unwrap(),
+            config_path: config_path.clone(),
+            radar_cwd: root.to_path_buf(),
+            state_dir: state.clone(),
+            open_browser: false,
+            keep_session: false,
+        },
+        ready_tx,
+        stop_rx,
+    ));
+    let url = tokio::task::spawn_blocking(move || ready_rx.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .unwrap();
+    let token = url.split_once("#token=").unwrap().1;
+    assert!(
+        http(port, "bad", "/api/agent/inventory?issue=DEMO-1")
+            .await
+            .starts_with("HTTP/1.1 401")
+    );
+    assert_metrics(&body(
+        http(port, token, "/api/agent/inventory?issue=DEMO-1").await,
+    ));
+    assert_eq!(std::fs::read(&evidence_path).unwrap(), original);
+    stop_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), daemon)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    // An altered creation token makes the same PID a reused identity, never sampled.
+    let mut bad: Value = serde_json::from_slice(&original).unwrap();
+    bad["process_token"] = json!(bad["process_token"].as_u64().unwrap() ^ 1);
+    std::fs::write(&evidence_path, serde_json::to_vec(&bad).unwrap()).unwrap();
+    let reused = cli(&config_path, &["--issue", "DEMO-1"]).unwrap();
+    let row = reused["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "s1")
+        .unwrap();
+    assert_eq!(row["liveness"]["reason"], "pid_reused");
+    assert!(row["resources"]["cpu_time_ms"].is_null());
+    assert!(row["resources"]["resident_bytes"].is_null());
+    // Exited child is not sampled, even with the original token restored.
+    std::fs::write(&evidence_path, original).unwrap();
+    processes.children[0].kill().unwrap();
+    processes.children[0].wait().unwrap();
+    let ended = cli(&config_path, &["--issue", "DEMO-1"]).unwrap();
+    let row = ended["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "s1")
+        .unwrap();
+    assert_eq!(row["liveness"]["reason"], "process_not_found");
+    assert!(row["resources"]["cpu_time_ms"].is_null());
+    assert!(row["resources"]["resident_bytes"].is_null());
+}

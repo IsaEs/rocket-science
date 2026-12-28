@@ -1,4 +1,4 @@
-use crate::client::RadarHttp;
+use crate::client::{read_bounded_text, RadarHttp};
 use crate::config::ServiceEndpoint;
 use crate::tools::{opt_str, opt_u32, req_str, McpToolSpec, ServiceTool};
 use anyhow::{anyhow, bail, Result};
@@ -9,6 +9,10 @@ use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
+
+/// Standalone and timestamped log reads share the same decoded-body limit.
+const MAX_LOG_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TRACE_POD_LIST_BYTES: usize = 8 * 1024 * 1024;
 
 pub struct OpenShiftClient<'a> {
     http: &'a RadarHttp,
@@ -72,6 +76,22 @@ impl<'a> OpenShiftClient<'a> {
         }
     }
 
+    /// Trace selects live pods from a bounded list, never stale cache. The
+    /// ordinary oc_pods topology API retains its existing cache behavior.
+    pub(crate) async fn list_pods_for_trace(&self, namespace: &str) -> Result<Value> {
+        let ns = crate::tools::path_segment(self.resolve_namespace(Some(namespace)));
+        let endpoint = format!("{}/api/v1/namespaces/{ns}/pods", self.api_base);
+        let text = self
+            .read_bounded(
+                &endpoint,
+                &[],
+                "OpenShift Pod List",
+                MAX_TRACE_POD_LIST_BYTES,
+            )
+            .await?;
+        serde_json::from_str(&text).map_err(|_| anyhow!("OpenShift API geçersiz JSON döndürdü"))
+    }
+
     pub async fn pod_logs(
         &self,
         pod: &str,
@@ -114,21 +134,30 @@ impl<'a> OpenShiftClient<'a> {
     }
 
     async fn read_logs(&self, endpoint: &str, params: &[(&str, &str)]) -> Result<String> {
+        self.read_bounded(endpoint, params, "OpenShift Logs", MAX_LOG_BYTES)
+            .await
+    }
+
+    async fn read_bounded(
+        &self,
+        endpoint: &str,
+        params: &[(&str, &str)],
+        service: &str,
+        max_bytes: usize,
+    ) -> Result<String> {
         match &self.auth {
             OpenShiftAuth::Static(token) => {
                 self.http
-                    .send_text(
+                    .send_bounded_text(
                         self.http.get(endpoint).bearer_auth(&**token).query(params),
-                        "OpenShift Logs",
+                        service,
+                        max_bytes,
                     )
                     .await
             }
-            OpenShiftAuth::OAuth(login) => login
-                .read(endpoint, params)
-                .await?
-                .text()
-                .await
-                .map_err(|_| anyhow!("OpenShift log yanıtı okunamadı")),
+            OpenShiftAuth::OAuth(login) => {
+                read_bounded_text(login.read(endpoint, params).await?, service, max_bytes).await
+            }
         }
     }
 
@@ -536,7 +565,7 @@ impl<'a> ServiceTool for OpenShiftClient<'a> {
             },
             McpToolSpec {
                 name: "oc_logs",
-                description: "Belirtilen OpenShift pod'unun son log satırlarını getirir.",
+                description: "Belirtilen OpenShift pod'unun son log satırlarını getirir (4 MiB sınırı aşılırsa açık hata; tail değerini azaltın).",
                 input_schema: json!({
                     "type": "object",
                     "properties": {

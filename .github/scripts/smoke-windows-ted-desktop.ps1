@@ -1,4 +1,10 @@
-param([Parameter(Mandatory)] [string] $Exe)
+param(
+    [Parameter(Mandatory)] [string] $Exe,
+    [string] $PerformanceResult = '',
+    [ValidateSet(500,2000)] [int] $IssueCount = 2000,
+    [ValidateRange(5,120)] [int] $IdleSeconds = 60,
+    [ValidateRange(5,1800)] [int] $SoakSeconds = 60
+)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
@@ -190,6 +196,61 @@ try {
             $ciProfile.SetValue($binaryName, (Join-Path $root 'webview'), [Microsoft.Win32.RegistryValueKind]::String)
         } finally { $hklm.Dispose() }
     }
+    if ($PerformanceResult) {
+        # Same executable copy, unique profile, isolated environment and scoped
+        # WebView2 policy as smoke; measure actual visible first launch.
+        . (Join-Path $PSScriptRoot 'performance-native-processes.ps1')
+        Set-Content -LiteralPath (Join-Path $root 'native-perf-issues') -Value $IssueCount -Encoding ascii
+        $started = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        $desktop = Start-Ted @()
+        $desktopOut = $desktop.StandardOutput.ReadToEndAsync()
+        $desktopErr = $desktop.StandardError.ReadToEndAsync()
+        $start = [Diagnostics.ProcessStartInfo]::new()
+        $start.FileName = (Get-Command node -ErrorAction Stop).Source
+        $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
+        $start.RedirectStandardOutput = $true
+        $start.RedirectStandardError = $true
+        foreach ($arg in @((Join-Path $PSScriptRoot 'performance-native.cjs'), $root, $port, $debugPort, $started, $IdleSeconds, $SoakSeconds, $IssueCount)) {
+            $start.ArgumentList.Add([string]$arg)
+        }
+        $driver = [Diagnostics.Process]::Start($start)
+        $driverOut = $driver.StandardOutput.ReadToEndAsync()
+        $driverErr = $driver.StandardError.ReadToEndAsync()
+        $samples = [Collections.Generic.List[object]]::new()
+        $known = [Collections.Generic.HashSet[string]]::new()
+        $visibleAt = $null
+        $deadline = [DateTimeOffset]::UtcNow.AddSeconds($IdleSeconds + $SoakSeconds + 180)
+        try {
+            while (-not $driver.HasExited) {
+                if ([DateTimeOffset]::UtcNow -gt $deadline) { throw 'Native benchmark driver exceeded its bounded deadline.' }
+                if ($null -eq $visibleAt -and [TedWindow]::VisibleTedWindow($desktop.Id) -ne [IntPtr]::Zero) {
+                    $visibleAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $started
+                }
+                $samples.Add((Get-NativePerfSample $desktop $known))
+                Start-Sleep -Milliseconds 1000
+            }
+            if ($driver.ExitCode -ne 0) { throw ("Native benchmark failed: " + $driverErr.GetAwaiter().GetResult()) }
+            if ($null -eq $visibleAt) { throw 'Owned real native desktop window never observed.' }
+            $ui = $driverOut.GetAwaiter().GetResult() | ConvertFrom-Json -AsHashtable
+            # Explicit quit, not killing an unrelated process by name.
+            Request-Desktop @('--quit')
+            if (-not $desktop.WaitForExit(30000) -or $desktop.ExitCode -ne 0) { throw 'Performance fixture failed to exit cleanly.' }
+            $raw = [ordered]@{
+                schema_version=1; started_epoch_ms=$started
+                native_window_first_observed_ms=$visibleAt
+                logical_processors=[Environment]::ProcessorCount
+                binary_sha256=(Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
+                windows_version=[Environment]::OSVersion.VersionString
+                ui=$ui; samples=@($samples.ToArray())
+            }
+            $raw | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $PerformanceResult -Encoding utf8NoBOM
+        } finally {
+            if (-not $driver.HasExited) { $driver.Kill($true); $driver.WaitForExit() }
+            $driver.Dispose()
+        }
+        return
+    }
     $desktop = Start-Ted @('--hidden')
     $desktopOut = $desktop.StandardOutput.ReadToEndAsync()
     $desktopErr = $desktop.StandardError.ReadToEndAsync()
@@ -255,10 +316,10 @@ finally {
             $desktop.Kill($true)
             $desktop.WaitForExit()
         }
-        if ($null -ne $desktopOut -and $desktopOut.IsCompleted) {
+        if (-not $PerformanceResult -and $null -ne $desktopOut -and $desktopOut.IsCompleted) {
             Write-Host ("TED stdout: " + $desktopOut.GetAwaiter().GetResult())
         }
-        if ($null -ne $desktopErr -and $desktopErr.IsCompleted) {
+        if (-not $PerformanceResult -and $null -ne $desktopErr -and $desktopErr.IsCompleted) {
             Write-Host ("TED stderr: " + $desktopErr.GetAwaiter().GetResult())
         }
         $desktop.Dispose()

@@ -623,6 +623,15 @@ enum DeployCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Check just one configured deployment task; never sends a Jira transition.
+    Check {
+        /// Environment name from `[[deploy.environments]]`.
+        env: String,
+        /// Exact Jira deployment-task key.
+        key: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Start a deploy of a task now through the configured Jira transitions.
     Run {
         /// Environment name from `[[deploy.environments]]`.
@@ -882,6 +891,9 @@ enum PodsCommand {
         namespace: String,
         #[arg(long, default_value_t = 300)]
         tail: u32,
+        /// Container name for a multi-container pod (empty: cluster default).
+        #[arg(long, default_value = "")]
+        container: String,
         pod: String,
     },
     /// Exception groups of pods whose names start with the given services.
@@ -1029,6 +1041,12 @@ enum WorkCommand {
     List,
     /// Plan, packages and agent sessions of one story (JSON).
     Show { key: String },
+    /// Bounded, redacted local project-memory evidence for exactly one Jira issue (JSON).
+    Memory {
+        key: String,
+        #[arg(long, default_value_t = ted::project_memory::DEFAULT_LIMIT)]
+        limit: usize,
+    },
     /// Write the story and TASK.md for an agent to plan it; prints the folder.
     Prepare {
         key: String,
@@ -1666,8 +1684,9 @@ async fn run(command: Command) -> Result<()> {
                     namespace,
                     tail,
                     pod,
+                    container,
                     ..
-                } => ted::pods::logs(&bridge, &pod, &namespace, tail).await?,
+                } => ted::pods::logs(&bridge, &pod, &namespace, tail, &container).await?,
                 PodsCommand::Exceptions {
                     namespace,
                     tail,
@@ -1885,6 +1904,41 @@ async fn run(command: Command) -> Result<()> {
                                     .map(|e| format!(" ({e})"))
                                     .unwrap_or_default()
                             );
+                        }
+                    }
+                }
+                DeployCommand::Check { env, key, json } => {
+                    let state = ted::deploy::read_task_status(
+                        &bridge,
+                        cfg,
+                        &previous,
+                        &env,
+                        &key,
+                        ted::deploy::now(),
+                    )
+                    .await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&state)?);
+                    } else {
+                        for error in &state.errors {
+                            eprintln!("{error}");
+                        }
+                        for item in &state.items {
+                            println!(
+                                "{} {} {} {:?}: {} -> {}",
+                                item.env,
+                                item.key,
+                                item.service,
+                                item.phase,
+                                item.deployed.as_deref().unwrap_or("-"),
+                                item.head.as_deref().unwrap_or("-")
+                            );
+                            for error in [&item.error, &item.verification_error]
+                                .into_iter()
+                                .flatten()
+                            {
+                                eprintln!("{error}");
+                            }
                         }
                     }
                 }
@@ -2400,6 +2454,14 @@ async fn run(command: Command) -> Result<()> {
                         .to_string()
                         .into();
                     println!("{}", serde_json::to_string_pretty(&value)?);
+                }
+                WorkCommand::Memory { key, limit } => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&ted::project_memory::snapshot(
+                            &state_dir, &key, limit
+                        )?)?
+                    );
                 }
                 WorkCommand::Note { key, text } => store.add_note(&key, &text)?,
                 WorkCommand::Timeline { key } => {

@@ -19,7 +19,7 @@ python .github/scripts/performance-baseline.py --radar radar/target/release/rada
 ```
 
 GitHub Actions içindeki **Performance baseline** workflow'u temiz Windows runner'da
-iki JSON artefakt üretir. Benchmark dosyaları değişen PR'larda otomatik çalışır;
+JSON artefaktları üretir. Baseline veya arama benchmark dosyaları değişen PR'larda otomatik çalışır;
 main'e girdikten sonra manuel olarak da başlatılabilir. Python 3.11+ gereklidir. Unix'te daemon socket'i
 özel XDG runtime dizininde tutulur; Windows pipe kullanıcıya özeldir. Windows
 kişisel bilgisayarda IPC ölçümü atlanır. `--isolated-windows-ipc` yalnızca temiz,
@@ -131,13 +131,84 @@ p95 > %20 **ve** anlamlı mutlak fark (UI +20 ms, CLI +30 ms) regresyonu
 engelleyebilir. Bunlar ilk eşikler; ölçüm gürültüsü yüksekse gate değil rapor.
 Mutlak Windows budget'ları gerçek baseline olmadan zorunlu kılmayın.
 
-Eksik: Native Windows WebView2 first usable paint, process-tree RSS/CPU,
-8 saat idle ve 30 dakika soak, large PR diff/5000+ file tree, 10/50 eşzamanlı
+Eksik: gerçek OS paint/present ölçümü, 8 saat idle, large PR diff/5000+ file tree, 10/50 eşzamanlı
 MCP ve 50/300ms gecikmeli loopback, Jenkins/Bitbucket servis latency
 modeli (kurumsal erişim varsaymadan), kontrollü VDI staging. Kesin network,
 TLS, proxy, Windows endpoint security/AV maliyetini bu Mac fixture ölçümü
 temsil etmez. Canlı sistem testleri ayrı ve salt okunur, yetkilendirilmiş
 ortamda yapılmalıdır.
+
+## Native Windows WebView2 / process tree (report-only)
+
+Mevcut native desktop smoke harness'ı ayrı bir performans kipinde çalışır:
+her gözlem yeni TED process'i, benzersiz WebView2 profili ve yalnız yerel
+fixture Radar/Claude ile yapılır. Asıl desktop binary, daemon ve ConPTY
+kullanılır; paket içinde yeni bir debug/benchmark yolu veya bağımlılık yoktur.
+CDP yalnız geçici localhost fixture portunda; normal config ve token kullanılmaz.
+500/2000 Jira satırı özellikle normal Jira list limitini aşan **stress fixture**;
+gerçek Jira limitini/depolamasını veya sunucu performansını temsil etmez.
+
+Ayrı **Native Windows performance** workflow'u (native-performance.yml) yalnız
+kendi workflow/native harness dosyaları değiştiğinde veya manuel dispatch
+ile çalışır. Normal UI, daemon ve SearchText PR'ları ikinci referans derlemesi
+ve ABBA'dan geçmez. Ortak fixture veya runtime değişikliklerini native
+ölçmek için gerektiğinde bu workflow'u ayrıca dispatch edin.
+
+Windows CI'da iki corpus için sırayla A/B/B/A (aynı runner, iki örnek/etiket)
+çalışır. A PR'ın tam base SHA'sından derlenen TED, B aday build'idir.
+Native workflow dispatch'te reference_sha boşsa aynı aday iki etikette ölçülerek
+tekrarlanabilirlik/gürültü gözlenir; verilirse tam 40 haneli commit için
+referans derlenir. Eski reference commit, güncel native harness'ın beklediği
+Jira liste/alan şekli, DOM selector'ları veya terminal/dock sözleşmelerini
+desteklemiyorsa karşılaştırma işlevsel uyumsuzlukta durur; bu bir gecikme
+regresyonu değildir. Uyumlu bir reference seçin veya boş bırakarak tek binary
+tekrarlanabilirliğini ölçün. İki tekrar istatistiksel anlamlılık veya kalıcı eşik
+için yeterli değildir. Her test için standart kısa 10 sn idle / 15 sn
+soak kullanılır; extended_native_soak seçilirse adayda ayrıca 60 saniye idle
+ve 30 dakika gerçek terminal + UI soak ölçülür.
+
+Artefakt adı windows-native-perf, dizini native-perf-results/ (normal
+windows-perf-baseline artefaktından ayrıdır).
+
+- native-01-A.json, native-02-B.json, native-03-B.json, native-04-A.json
+  (500); native-05-A.json, native-06-B.json, native-07-B.json, native-08-A.json
+  (2000): zaman damgaları, ham örnekler,
+  p50/p95/raw latency, toplam gerçek fixture eylem sayısı. İlk kullanılabilir
+  native görünüm process başlangıcından DOM ve iki rAF gözlemine kadar;
+  gerçek OS present/ekran zamanı veya soğuk disk cache değildir. UI liste/filtre
+  süreleri WebView2 içinde monotonic clock/rAF ile; terminal/dock hareketleri
+  CDP round-trip ve 50 ms readiness poll içeren gözlem süresidir.
+  Native pencerenin ilk gözlemi ayrıca raporlanır (örnekleme çözünürlüğü).
+- native-report.json: aynı process kimliği (PID + creation time) çiftleri
+  ile elle hesaplanan sampled CPU, bir logical core ve tüm makineye göre
+  normalize, idle/soak ayrı. Sonlandırılan/kısa yaşayan process'lerin
+  örneklenemeyen CPU'su dahil değil: **alt sınır**, tam accounting değil.
+  Process-tree toplamı sadece fixture TED ve gözlenen descendants;
+  isimle tüm makinedeki WebView2/Radar'ı toplamıyoruz.
+- Working set toplamı paylaşılan sayfaları birden çok sayabilir; private
+  bytes committed private memory'dir, fiziksel RAM değil. Tepe örneklenen
+  değerdir, anlık maksimum garantisi yoktur. İlk/son %20 pencere median
+  farkı soak büyümesini ve gözlem maliyeti p95'in yanı sıra sample count,
+  ölçülmüş süre ve görülen process exit sayısı raporlar.
+- native-comparison-context.json: kaynak commit, iki binary SHA256,
+  runner OS/architecture. Native rapor her corpus için iki run p95'ini,
+  spread ve B-A farkını, ayrıca idle/soak CPU, RAM ve eylem/sn farkını
+  raporlar. Timing/CPU/RAM için gate yok; yalnız
+  eksik/bozuk native kanıt, yanlış satır sayısı, terminal veya UI işlev
+  invarianti hata sayılır.
+
+Kendi Windows şirket/VDI ortamınızda çalıştırmayın. Temiz izole test
+makinesinde (Node 22, Rust, PowerShell 7 ve mevcut WebView2 runtime):
+
+~~~powershell
+pwsh -NoProfile -File .github/scripts/smoke-windows-ted-desktop.ps1 -Exe ted/target/release/ted.exe -PerformanceResult native.json -IssueCount 2000 -IdleSeconds 60 -SoakSeconds 1800
+~~~
+
+Bu ölçümler **yerel sentetik yük**, Windows native runtime ve süreç ağacının
+tekrarlanabilir gözlemidir; şirket proxy/TLS, endpoint güvenlik yazılımı,
+gerçek Pod/Jenkins/Bitbucket veya VDI latency kanıtı değildir. Root
+process dışına kaçan veya örnekler arasında yaşayan child process'
+görülmeyebilir; kısa Radar çağrılarının CPU payı düşük görünebilir.
 
 ## `project search-text` (report-only)
 

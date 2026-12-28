@@ -639,6 +639,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/support/bundle", post(support_bundle))
         .route("/deploy", get(deploy_state))
         .route("/deploy/refresh", post(deploy_refresh))
+        .route("/deploy/{env}/{key}/check", post(deploy_check))
         .route("/deploy/{env}/{key}", post(deploy_now))
         .route("/jenkins", get(jenkins_state))
         .route("/jenkins/refresh", post(jenkins_refresh))
@@ -1574,6 +1575,8 @@ struct PodQuery {
     namespace: String,
     #[serde(default)]
     pod: String,
+    #[serde(default)]
+    container: String,
     /// Comma separated pod name prefixes.
     #[serde(default)]
     services: String,
@@ -1593,7 +1596,7 @@ async fn pods_list(State(app): State<Arc<App>>, Query(q): Query<PodQuery>) -> Re
 }
 
 async fn pods_logs(State(app): State<Arc<App>>, Query(q): Query<PodQuery>) -> Response {
-    match crate::pods::logs(&app.bridge(), &q.pod, &q.namespace, q.tail).await {
+    match crate::pods::logs(&app.bridge(), &q.pod, &q.namespace, q.tail, &q.container).await {
         Ok(v) => Json(v).into_response(),
         Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
     }
@@ -2877,6 +2880,75 @@ async fn deploy_refresh(State(app): State<Arc<App>>) -> Response {
         Ok(state) => Json(deploy_view(&app, &state).await).into_response(),
         Err(err) => failure(err),
     }
+}
+
+/// Check just one configured deployment task, never start a deploy or notify.
+async fn deploy_check(
+    State(app): State<Arc<App>>,
+    UrlPath((env, key)): UrlPath<(String, String)>,
+) -> Response {
+    let cfg = &app.config.deploy;
+    if let Err(err) = deploy::validate_task(cfg, &env, &key) {
+        return error(StatusCode::BAD_REQUEST, &err.to_string());
+    }
+    // A busy full scan must not leave the per-task request queued indefinitely.
+    // All selected-row reads and the save stay serialized with deploy mutations.
+    let Ok(_guard) =
+        tokio::time::timeout(std::time::Duration::from_secs(2), app.deploy_lock.lock()).await
+    else {
+        return error(
+            StatusCode::CONFLICT,
+            "Deploy kontrolü meşgul; görev doğrulanmadı, yeniden deneyin.",
+        );
+    };
+    let mut state = app.deploy_store.load();
+    let op = app
+        .output
+        .start(
+            crate::output::Channel::Deploy,
+            "Görev deploy kontrolü",
+            None,
+        )
+        .for_deploy(&key, &env);
+    let result =
+        deploy::read_task_status(&app.bridge(), cfg, &state, &env, &key, deploy::now()).await;
+    let checked = match result {
+        Ok(checked) => checked,
+        Err(err) => {
+            op.finish(
+                crate::output::Status::Error,
+                Some("Görev kontrolü başarısız"),
+            );
+            return failure(err);
+        }
+    };
+    deploy::apply_task_status(&mut state, &checked);
+    if !checked.items.is_empty()
+        && let Err(err) = app.deploy_store.save(&state)
+    {
+        op.finish(
+            crate::output::Status::Error,
+            Some("Görev durumu kaydedilemedi"),
+        );
+        return failure(err);
+    }
+    let valid = checked.errors.is_empty()
+        && checked.items.len() == 1
+        && checked
+            .items
+            .iter()
+            .all(|i| i.error.is_none() && i.verification_error.is_none());
+    op.finish(
+        if valid {
+            crate::output::Status::Success
+        } else {
+            crate::output::Status::Error
+        },
+        (!valid).then_some("Görev doğrulanamadı; Deploy ayrıntısına bakın"),
+    );
+    let mut view = deploy_view(&app, &state).await;
+    view["checked"] = json!(checked);
+    Json(view).into_response()
 }
 
 /// A deploy the user asked for in the UI (after confirming it there).

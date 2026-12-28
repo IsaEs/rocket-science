@@ -744,7 +744,11 @@ sırayla, doğrudan belirtilen joblar yalnız bir kez okunur. Build tetiklenmez.
   konsol sonu. Jenkins'ten toplu build geçmişi çekilmez.
 - CLI: `ted jenkins --config ted.toml status --json`, `ted jenkins --config ted.toml log JOB BUILD --lines 100 --json`.
 - MCP: `ted_jenkins_status({})`, `ted_jenkins_log({job,build,lines?})` ve
-  `ted_deploy_status({})` (CLI `ted deploy status --json`). CLI/MCP
+  `ted_deploy_status({})` (CLI `ted deploy status --json`),
+  `ted_deploy_check({env,key})` (CLI `ted deploy check ENV JIRA-KEY --json`).
+  Servisler → Deploy veya işin Deploy tablosunda **Görevi kontrol et** sadece ilgili
+  ortam ve Jira deploy görevini doğrular; toplu kontrol zamanını ve diğer satırları
+  değiştirmez. CLI/MCP
   durum okumaları daemon durumunu kaydetmez, bildirim ve deploy başlatmaz.
 - Ayarlı job/klasörün ve her okunan çocuğun Jenkins `fullName` alanı tam
   eşleşmelidir. Keşif tek doğrudan seviyedir; bozuk/kaçış içeren adlar ve

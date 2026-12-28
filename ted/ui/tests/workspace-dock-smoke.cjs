@@ -5,6 +5,7 @@ const assert = require("node:assert/strict"), fs = require("node:fs"), path = re
   const browser=await chromium.launch({headless:true,...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE?{executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE}:{})});
   try{
     const page=await browser.newPage({viewport:{width:1440,height:900}});
+    let staleDeploy=false;
     const errors=[],calls=[];page.on("pageerror",e=>errors.push(e.message));
     const root=path.join(__dirname,"..");
     const issue=(key,summary)=>({key,summary,status:"Open",status_category:"new",issue_type:"Story",priority:"",updated:"",children:[]});
@@ -22,7 +23,14 @@ const assert = require("node:assert/strict"), fs = require("node:fs"), path = re
       if(/^\/api\/issues\/DEMO-\d$/.test(u.pathname))return reply({...issue(u.pathname.split("/").pop(),"Fixture"),subtasks:[],comments:[],description:"Sample detail"});
       if(/^\/api\/work\/DEMO-\d$/.test(u.pathname))return reply({work:{sessions:[],packages:[{id:"p1",title:"Fixture package",repo:"service-one",branch:"feature/DEMO-1",status:"doing",pr_url:"",note:""}],plan_updated_at:null},plan:"",events:[]});
       if(u.pathname==="/api/issues/DEMO-1/dev")return reply({prs:[{project:"DEMO",repo:"service-one",id:1,title:"Fixture PR",status:"OPEN",author:"Fixture",from:"feature/DEMO-1",to:"epic/DEPLOY-1",updated:"",url:"",issues:["DEMO-1"],can_diff:false}],warnings:[]});
-      if(u.pathname==="/api/deploy")return reply({enabled:true,auto:false,interval_seconds:60,settle_seconds:300,environments:[{name:"test",label:"TEST",auto:false}],state:{checked_at:1766680000,errors:[],items:[{env:"test",repo:"DEMO/service-one",branch:"epic/DEPLOY-1",service:"service-one",key:"DEPLOY-1",phase:"building",status:"Ready",head:"abcdef01",version:"fixture-1",build_status:"Build Ongoing",build_url:"https://ci.example/job/deploy/77/",linked_build:{number:77,checked_at:1766680000,result:"SUCCESS",building:false,error:null},pending:[],pending_count:0},{env:"unrelated",repo:"DEMO/service-one",branch:"epic/OTHER",service:"service-one",key:"DEPLOY-2",phase:"up_to_date"}]}});
+      if(u.pathname==="/api/deploy" || u.pathname==="/api/deploy/test/DEPLOY-1/check"){
+        const check=u.pathname.endsWith("/check");
+        if(check)assert.equal(r.request().method(),"POST");
+        const item={env:"test",repo:"DEMO/service-one",branch:"epic/DEPLOY-1",service:"service-one",key:"DEPLOY-1",phase:"building",status:"Ready",head:"abcdef01",version:check?"fresh-fixture":"fixture-1",build_status:"Build Ongoing",build_url:"https://ci.example/job/deploy/77/",linked_build:{number:77,checked_at:1766680000,result:"SUCCESS",building:false,error:null},pending:[],pending_count:0,checked_at:check?1766681234:null};
+        if(staleDeploy && check)Object.assign(item,{stale:true,phase:"error",error:"Görev yeniden doğrulanamadı; durum eski",head:null,linked_build:null,version:"fresh-fixture"});
+        const other={env:"test",repo:"DEMO/service-two",branch:"epic/OTHER",service:"service-two",key:"DEPLOY-2",phase:staleDeploy?"failed":"up_to_date",status:"Ready",pending:[],pending_count:0};
+        return reply({enabled:true,auto:false,interval_seconds:60,settle_seconds:300,environments:[{name:"test",label:"TEST",auto:false}],state:{checked_at:1766680000,errors:[],items:[item,other]},...(check?{checked:{checked_at:1766681234,errors:[],items:[item]}}:{})});
+      }
       if(u.pathname==="/api/trace/config")return reply({range_seconds:900,search_fields:[{label:"Correlation",field:"correlation"}],detail_fields:[{label:"Correlation",field:"correlation"}],environments:[{name:"test",graylog_environment:"test",streams:[]}]});
       if(u.pathname==="/api/trace/search"){assert.equal(r.request().postDataJSON().value,"fixture-id");return reply(trace);}
       if(u.pathname==="/api/output")return reply({active:[],history:[]});
@@ -45,7 +53,12 @@ const assert = require("node:assert/strict"), fs = require("node:fs"), path = re
     await tab("Deploy").click();
     await page.getByText("epic/DEPLOY-1",{exact:true}).waitFor();
     assert.equal(await page.getByText("epic/OTHER",{exact:true}).count(),0);
-    assert.match(await page.getByRole("tabpanel",{name:"Deploy"}).innerText(),/kanıtı değildir/);
+    const deployTab=page.getByRole("tabpanel",{name:"Deploy"});
+    assert.match(await deployTab.innerText(),/kanıtı değildir/);
+    await deployTab.getByRole("button",{name:"Görevi kontrol et",exact:true}).click();
+    await deployTab.getByRole("button",{name:"Görevi kontrol et",exact:true}).waitFor();
+    assert.equal(calls.filter(p=>p==="/api/deploy/test/DEPLOY-1/check").length,1);
+    assert.equal(calls.filter(p=>p==="/api/deploy/refresh").length,0);
     await tab("PR'lar").click();await page.getByText("Fixture PR",{exact:true}).waitFor();
     assert.equal(calls.filter(p=>p==="/api/issues/DEMO-1/dev").length,1,"PR evidence shared");
     await button("Trace").click();
@@ -125,6 +138,20 @@ const assert = require("node:assert/strict"), fs = require("node:fs"), path = re
     assert.match(await row.innerText(),/Jira linkindeki Jenkins #77: SUCCESS/);
     assert.match(await row.innerText(),/önceki build'e ait olabilir/);
     assert.equal(await row.getByRole("button",{name:/Deploy/i}).count(),0,"mismatch cannot trigger deploy");
+    const otherRow=page.locator(".row.deploy").filter({hasText:"service-two"});
+    await otherRow.waitFor();
+    const beforeOther=await otherRow.innerText();
+    await row.getByRole("button",{name:"Görevi kontrol et",exact:true}).click();
+    await row.getByText(/fresh-fixture/).waitFor();
+    assert.equal(await otherRow.innerText(),beforeOther,"other deployment row stays unchanged");
+    assert.equal(calls.filter(p=>p==="/api/deploy/test/DEPLOY-1/check").length,2);
+    staleDeploy=true;
+    await row.getByRole("button",{name:"Görevi kontrol et",exact:true}).click();
+    await row.getByText("Eski · doğrulanamadı",{exact:true}).waitFor();
+    await otherRow.getByText("Başarısız",{exact:true}).waitFor();
+    assert.match(await row.innerText(),/Önceki \(doğrulanmamış\)/);
+    assert.equal(await row.getByRole("button",{name:/Deploy/i}).count(),0);
+    assert.equal(calls.filter(p=>p==="/api/deploy/refresh").length,0);
     assert.deepEqual(errors,[]);
     console.log("Workspace: one-click navigation, empty pane, persisted issues, lazy exact PR/deploy evidence, Trace/Output state, resize, command palette, mobile PASS");
   } finally{await browser.close();}

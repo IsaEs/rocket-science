@@ -23,6 +23,7 @@ use serde_json::{Map, Value};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -439,6 +440,12 @@ struct JenkinsReads {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Item {
+    /// Most recent observation of this task (independent from a complete scan).
+    #[serde(default)]
+    pub checked_at: Option<i64>,
+    /// A failed membership read or deadline left the task evidence stale.
+    #[serde(default)]
+    pub stale: bool,
     pub env: String,
     pub key: String,
     pub service: String,
@@ -1187,6 +1194,269 @@ async fn pending_commits(
     Ok(())
 }
 
+/// Resolve Jenkins only from configuration, never a Jira-provided host.
+async fn resolve_jenkins_config(
+    radar: &RadarBridge<'_>,
+    cfg: &DeployConfig,
+    errors: &mut Vec<String>,
+) -> DeployConfig {
+    // Resolve once per scan from the configured Radar profile, not from a
+    // Jira-provided host. A missing/invalid endpoint fails closed before reads.
+    let mut resolved = cfg.clone();
+    if cfg.commit_source == CommitSource::JenkinsTag && cfg.jenkins_base_url.is_empty() {
+        match radar.jenkins_endpoint().await {
+            Ok(base) if valid_jenkins_base(&base) => resolved.jenkins_base_url = base,
+            Ok(base) => errors.push(format!("Radar'ın Jenkins adresi geçersiz ({base}); Jenkins sorgusu yapılmadı.")),
+            Err(err) => errors.push(format!("Radar aktif profilinde Jenkins ana adresi alınamadı: {err:#}; Jenkins sorgusu yapılmadı.")),
+        }
+    }
+    resolved
+}
+
+/// Remove only a top-level ORDER BY suffix. JQL strings, escapes and nested
+/// expressions must not be altered when intersecting a configured environment
+/// with one exact task key. A malformed predicate fails closed.
+fn task_jql(jql: &str, key: &str) -> Result<String> {
+    if key.len() > 80 || !crate::radar_bridge::valid_issue_key(key) {
+        bail!("Invalid Jira issue key");
+    }
+    let bytes = jql.as_bytes();
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut i = 0;
+    let mut order = bytes.len();
+    while i < bytes.len() {
+        let c = bytes[i];
+        if let Some(q) = quote {
+            if c == b'\\' {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+        } else {
+            match c {
+                b'\'' | b'"' => quote = Some(c),
+                b'(' => depth += 1,
+                b')' => {
+                    depth = depth.checked_sub(1).context("Invalid environment JQL")?;
+                }
+                _ => {}
+            }
+            if depth == 0
+                && quote.is_none()
+                && (i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b')')
+                && bytes
+                    .get(i..i + 5)
+                    .is_some_and(|b| b.eq_ignore_ascii_case(b"ORDER"))
+                && bytes.get(i + 5).is_some_and(u8::is_ascii_whitespace)
+            {
+                let mut next = i + 5;
+                while bytes.get(next).is_some_and(u8::is_ascii_whitespace) {
+                    next += 1;
+                }
+                if bytes
+                    .get(next..next + 2)
+                    .is_some_and(|b| b.eq_ignore_ascii_case(b"BY"))
+                    && bytes.get(next + 2).is_some_and(u8::is_ascii_whitespace)
+                {
+                    order = i;
+                    break;
+                }
+            }
+        }
+        i += 1;
+    }
+    if quote.is_some() || depth != 0 {
+        bail!("Invalid environment JQL");
+    }
+    let predicate = jql[..order].trim();
+    // ORDER BY alone is a valid all-issues query. Otherwise keep the complete
+    // configured predicate parenthesized; OR cannot escape the key restriction.
+    if predicate.is_empty() {
+        if order == bytes.len() {
+            bail!("Invalid environment JQL");
+        }
+        Ok(format!("key = \"{key}\""))
+    } else {
+        Ok(format!("({predicate}) AND key = \"{key}\""))
+    }
+}
+
+pub fn validate_task(cfg: &DeployConfig, env: &str, key: &str) -> Result<()> {
+    if !cfg.enabled {
+        bail!("Deploy tracking is off: set [deploy] enabled = true");
+    }
+    let environment = cfg.environment(env).context("Unknown deploy environment")?;
+    task_jql(&environment.jql, key)?;
+    Ok(())
+}
+
+/// One fresh, configuration-scoped read. The Jira search must prove that the
+/// exact task still belongs to this environment, before any branch/build read.
+/// No notifications, deploy triggers or state-file writes.
+pub async fn read_task_status(
+    radar: &RadarBridge<'_>,
+    cfg: &DeployConfig,
+    previous: &State,
+    env: &str,
+    key: &str,
+    now: i64,
+) -> Result<State> {
+    validate_task(cfg, env, key)?;
+    // Bound the entire task observation, rather than multiplying Radar's
+    // individual request timeout by the configured repository count.
+    match tokio::time::timeout(
+        Duration::from_secs(30),
+        read_task_status_inner(radar, cfg, previous, env, key, now),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Ok(stale_task_status(
+            previous,
+            env,
+            key,
+            now,
+            vec![format!(
+                "{env} / {key}: Görev kontrolü 30 saniyelik süre sınırını aştı."
+            )],
+        )),
+    }
+}
+
+fn stale_task_status(
+    previous: &State,
+    env: &str,
+    key: &str,
+    now: i64,
+    errors: Vec<String>,
+) -> State {
+    let items = previous
+        .items
+        .iter()
+        .find(|i| i.env == env && i.key == key)
+        .map(|old| {
+            // Keep history and lifecycle; never allow old evidence to authorize a
+            // deployment. checked_at still records the last successful observation.
+            let mut stale = old.clone();
+            stale.stale = true;
+            stale.error = Some(format!(
+                "Görev yeniden doğrulanamadı; durum eski: {}",
+                errors.join("; ")
+            ));
+            stale.linked_build = None;
+            stale.head = None;
+            stale.deployed = None;
+            stale.deploy_tag = None;
+            stale.pending.clear();
+            stale.pending_count = 0;
+            stale.pending_more = false;
+            stale.phase = Phase::Error;
+            stale
+        })
+        .into_iter()
+        .collect();
+    State {
+        checked_at: Some(now),
+        items,
+        errors,
+    }
+}
+
+async fn read_task_status_inner(
+    radar: &RadarBridge<'_>,
+    cfg: &DeployConfig,
+    previous: &State,
+    env: &str,
+    key: &str,
+    now: i64,
+) -> Result<State> {
+    let environment = cfg.environment(env).context("Unknown deploy environment")?;
+    let jql = task_jql(&environment.jql, key)?;
+    let fields = cfg.fields();
+    let old = previous.items.iter().find(|i| i.env == env && i.key == key);
+    let mut state = State {
+        checked_at: Some(now),
+        ..State::default()
+    };
+    let found = radar
+        .read(ReadRequest::JiraSearch {
+            jql: &jql,
+            fields: &fields,
+            // One exact key; a second row signals an invalid response.
+            limit: 2,
+        })
+        .await;
+    let issue = match found {
+        Ok(data) => match data["issues"].as_array().map(Vec::as_slice) {
+            Some([issue])
+                if issue["key"].as_str() == Some(key)
+                    && issue["fields"].is_object()
+                    && data
+                        .get("total")
+                        .is_none_or(|total| total.as_u64() == Some(1)) =>
+            {
+                Some(issue.clone())
+            }
+            Some([]) => {
+                state.errors.push(format!(
+                    "{env} / {key}: Görev bu ortamın ayarlı Jira sorgusunda bulunamadı."
+                ));
+                None
+            }
+            _ => {
+                state.errors.push(format!(
+                    "{env} / {key}: Jira tek ve birebir eşleşen görev döndürmedi."
+                ));
+                None
+            }
+        },
+        Err(err) => {
+            state
+                .errors
+                .push(format!("{env} / {key}: Jira araması başarısız: {err:#}"));
+            None
+        }
+    };
+    if let Some(issue) = issue {
+        let resolved = resolve_jenkins_config(radar, cfg, &mut state.errors).await;
+        let item = observe(
+            radar,
+            &resolved,
+            env,
+            key,
+            &issue["fields"],
+            old,
+            now,
+            None,
+            &mut JenkinsReads::default(),
+        )
+        .await;
+        state.items.push(item);
+    } else {
+        return Ok(stale_task_status(previous, env, key, now, state.errors));
+    }
+    Ok(state)
+}
+
+/// Apply only the selected row under the existing daemon deploy lock; do not
+/// make other observations appear fresh or postpone a scheduled full scan.
+pub fn apply_task_status(previous: &mut State, checked: &State) {
+    for item in &checked.items {
+        if let Some(old) = previous
+            .items
+            .iter_mut()
+            .find(|i| i.env == item.env && i.key == item.key)
+        {
+            *old = item.clone();
+        } else {
+            previous.items.push(item.clone());
+        }
+    }
+}
+
 /// Reads Jira and Bitbucket and returns the new state plus notification events.
 /// Never changes anything outside ted.
 pub async fn refresh(
@@ -1200,16 +1470,7 @@ pub async fn refresh(
         ..State::default()
     };
     let mut events = Vec::new();
-    // Resolve once per scan from the configured Radar profile, not from a
-    // Jira-provided host. A missing/invalid endpoint fails closed before reads.
-    let mut resolved = cfg.clone();
-    if cfg.commit_source == CommitSource::JenkinsTag && cfg.jenkins_base_url.is_empty() {
-        match radar.jenkins_endpoint().await {
-            Ok(base) if valid_jenkins_base(&base) => resolved.jenkins_base_url = base,
-            Ok(base) => state.errors.push(format!("Radar'ın Jenkins adresi geçersiz ({base}); Jenkins sorgusu yapılmadı.")),
-            Err(err) => state.errors.push(format!("Radar aktif profilinde Jenkins ana adresi alınamadı: {err:#}; Jenkins sorgusu yapılmadı.")),
-        }
-    }
+    let resolved = resolve_jenkins_config(radar, cfg, &mut state.errors).await;
     let cfg = &resolved;
     let fields = cfg.fields();
     // Temporary per-refresh cache: a shared successful build's console is read
@@ -1270,7 +1531,7 @@ pub async fn refresh(
                 &issue["fields"],
                 old,
                 now,
-                &mut events,
+                Some(&mut events),
                 &mut jenkins_reads,
             )
             .await;
@@ -1302,11 +1563,12 @@ async fn observe(
     f: &Value,
     old: Option<&Item>,
     now: i64,
-    events: &mut Vec<Event>,
+    events: Option<&mut Vec<Event>>,
     jenkins_reads: &mut JenkinsReads,
 ) -> Item {
     let summary = text(&f["summary"]).unwrap_or_default();
     let mut item = Item {
+        checked_at: Some(now),
         env: env.to_string(),
         key: key.to_string(),
         service: cfg.service(&summary),
@@ -1420,7 +1682,15 @@ async fn observe(
             item.error = Some(format!("Commitler okunamadı: {err:#}"));
         }
     }
-    settle_attempt(cfg, &mut item, now, events);
+    if let Some(events) = events {
+        settle_attempt(cfg, &mut item, now, events);
+    } else if item.build == Build::Running
+        && let Some(attempt) = &mut item.attempt
+    {
+        // Preserve running evidence, but leave terminal settlement and its
+        // notification to the full scheduler. A scoped read never consumes it.
+        attempt.saw_running = true;
+    }
     item.phase = item.phase();
     item
 }
@@ -1625,6 +1895,37 @@ async fn run_transitions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_scope_preserves_boolean_jql_and_quoted_order_by() {
+        assert_eq!(
+            task_jql(
+                r#"type = Deployment OR summary ~ "ORDER BY" order   by updated DESC"#,
+                "DEMO-5"
+            )
+            .unwrap(),
+            r#"(type = Deployment OR summary ~ "ORDER BY") AND key = "DEMO-5""#
+        );
+        assert_eq!(
+            task_jql(
+                r#"project in (DEMO, OTHER) AND summary ~ 'a ORDER BY b'"#,
+                "DEMO-5"
+            )
+            .unwrap(),
+            r#"(project in (DEMO, OTHER) AND summary ~ 'a ORDER BY b') AND key = "DEMO-5""#
+        );
+        assert_eq!(
+            task_jql("ORDER BY updated DESC", "DEMO-5").unwrap(),
+            r#"key = "DEMO-5""#
+        );
+        assert_eq!(
+            task_jql("project in (DEMO, OTHER)ORDER BY updated DESC", "DEMO-5").unwrap(),
+            r#"(project in (DEMO, OTHER)) AND key = "DEMO-5""#
+        );
+        assert!(task_jql("(project = DEMO", "DEMO-5").is_err());
+        assert!(task_jql("summary ~ 'unterminated", "DEMO-5").is_err());
+        assert!(task_jql("project = DEMO", "DEMO-5 OR project = ANY").is_err());
+    }
 
     fn cfg() -> DeployConfig {
         DeployConfig {

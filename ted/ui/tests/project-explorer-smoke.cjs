@@ -12,7 +12,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   const issue={key,summary:"Fixture story",status:"Open",status_category:"new",issue_type:"Story",priority:"",updated:"",children:[]};
   let text="package demo.booking;\r\n\r\npublic class Demo {\r\n  int value = 1;\r\n\r\n  public boolean validate(String reference) {\r\n    if (reference == null || reference.isBlank()) {\r\n      return false;\r\n    }\r\n    return reference.length() >= 6;\r\n  }\r\n\r\n  public String format(String reference) {\r\n    return reference.trim().toUpperCase();\r\n  }\r\n}\r\n",rev="1".repeat(64),conflict=false,skipTrees=false;
   const filePath="src/Demo.java",searchCalls=[],symbolCalls=[];let readDelay=0;
-  const baseSha="0".repeat(40),commitSha=repo.head;let delayDiff=false;
+  const baseSha="0".repeat(40),commitSha=repo.head;let delayDiff=false,corruptRenameCandidate=false;
   const baselines=[{key:"booking",reference:"refs/tags/live-1"},{key:"booking-test",reference:"refs/tags/test-1"}];
   const committed=[{path:"src/Committed.java",status:"A",old_path:null}];
   const read=()=>({path:filePath,text,revision:rev,size:text.length,line_ending:"crlf",editable:true,branch:repo.branch,head:repo.head});
@@ -47,7 +47,9 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
       if(req.action==="structural_commit_diff")assert.equal(req.commit,commitSha);
       const at={id:"abc1234567",kind:"method_declaration",name:"Fixture.pay",line:3,end_line:5,arity:1,path:req.path};
       const evidence={tree:req.tree,path:req.path,base_sha:baseSha,head_sha:repo.head,from_sha:baseSha,to_sha:commitSha,uncommitted_excluded:true,source_presence:{before:false,after:true},language:"java"};
-      return send(req.action==="structural_commit_diff"?{...evidence,status:"unknown",reason:"parse_error",side:"after",line:4,changes:[]}:{...evidence,status:"compared",changes:[{kind:"added",before:null,after:{...at,revision:commitSha}}],unclassified_syntax_changes:true});
+      const before={...at,id:"abc1234568",name:"Fixture.previousPay",revision:baseSha};
+      const after={...at,revision:commitSha};
+      return send(req.action==="structural_commit_diff"?{...evidence,status:"unknown",reason:"parse_error",side:"after",line:4,changes:[]}:{...evidence,source_presence:{before:true,after:true},status:"compared",changes:[{kind:"added",before:null,after},{kind:"removed",before,after:null}],rename_candidate_status:"checked",rename_candidates:[{before,after:corruptRenameCandidate?{...after,revision:"f".repeat(40)}:after,evidence:"unique_same_scope_exact_declaration_except_name",confidence:"low"}],unclassified_syntax_changes:true});
     }
     if(["review_summary","review_commit_summary"].includes(req.action)){
       const expectedBase=req.baseline==="booking"?"2".repeat(40):baseSha;
@@ -159,12 +161,23 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   assert.equal(calls.filter(c=>c.action==="structural_diff").length,0,"structural parsing is optional");
   await button("Yapısal fark").click();
   await page.getByText("Fixture.pay",{exact:true}).waitFor();
-  await page.getByText("Önce (00000000): Bu revizyonda dosya yok.",{exact:true}).waitFor();
+  await page.getByText("Fixture.previousPay → Fixture.pay",{exact:true}).waitFor();
+  await page.getByText("Düşük güven · ad dışındaki bildirim baytları aynı",{exact:true}).waitFor();
+  await page.getByText(/Davranışsal eşdeğerlik veya kesin rename kanıtı değildir/).waitFor();
+  await page.getByText("Fixture.previousPay",{exact:true}).waitFor();
+  await page.getByText("Silindi",{exact:true}).waitFor();
   await page.getByText(/Alanlar, başlangıç blokları/).waitFor();
   await page.getByText(/Semboller dışında sözdizimi/).waitFor();
   await page.getByText(/çalışma ağacındaki kaydedilmiş\/kaydedilmemiş düzenlemeler dahil değil/).waitFor();
   assert.ok((await page.getByLabel("Yapısal fark sonucu").innerText()).includes("L3–5"));
   await button("Git diff").click();
+  assert.ok((await page.locator(".project-diff").innerText()).includes("+committed value"));
+  corruptRenameCandidate=true;
+  await button("Yapısal fark").click();
+  await page.getByText(/Yeniden adlandırma adayının Git kanıtı geçersiz/).waitFor();
+  assert.equal(await page.getByText("Fixture.previousPay → Fixture.pay",{exact:true}).count(),0);
+  await button("Git diff").click();
+  corruptRenameCandidate=false;
   assert.ok((await page.locator(".project-diff").innerText()).includes("+committed value"));
   await button("Commitler (1)").click();
   await page.getByRole("button",{name:"Commit aç: 11111111",exact:true}).click();
@@ -304,12 +317,21 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   // Symbol search: same tab, separate mode, own API action; never shows source text.
   await page.getByRole("button",{name:"Sembol",exact:true}).click();
   const sbox=page.getByLabel("Projede sembol ara");
+  // Mode changes retain the previous query and schedule an immediate search.
+  // Observe that valid request/result before exercising invalid input; otherwise
+  // the carried-over "badhit" can race the next fill on a busy browser.
+  assert.equal(await sbox.inputValue(),"badhit","switching mode preserves the query");
+  await page.getByText("2 sembol",{exact:true}).waitFor();
+  assert.deepEqual(symbolCalls,[{query:"badhit",kind:undefined}]);
   await sbox.fill("two words");
-  await page.getByText(/boşluk veya kontrol karakteri içeremez/).waitFor();await page.waitForTimeout(450);
-  assert.deepEqual(symbolCalls,[],"invalid symbol name is never sent");
+  await page.getByText(/boşluk veya kontrol karakteri içeremez/).waitFor();
+  await sbox.press("Enter"); // Explicit submission must also reject invalid input.
+  await page.getByText(/boşluk veya kontrol karakteri içeremez/).waitFor();
+  await page.waitForTimeout(450); // Beyond the 300ms input debounce.
+  assert.deepEqual(symbolCalls,[{query:"badhit",kind:undefined}],"invalid symbol name is never sent");
   await sbox.fill("Demo");
   await page.getByText("2 sembol",{exact:true}).waitFor();
-  assert.deepEqual(symbolCalls,[{query:"Demo",kind:undefined}]);
+  assert.deepEqual(symbolCalls,[{query:"badhit",kind:undefined},{query:"Demo",kind:undefined}]);
   assert.ok(await page.getByText("Tam",{exact:true}).isVisible());
   const symbols=page.getByRole("region",{name:"Kod arama sonuçları"});
   assert.ok((await symbols.innerText()).includes("Demo.validate"),"container shown");
