@@ -1273,6 +1273,95 @@ impl<'a> BitbucketClient<'a> {
         self.http.send_json(req, "Bitbucket Search").await
     }
 
+    /// Every build status of a commit, paged to the end. One complete list
+    /// (`start` 0, `size`, `isLastPage` true) or an error; never a truncated list.
+    pub async fn build_status_all(&self, commit_hash: &str) -> Result<Value> {
+        let endpoint = format!(
+            "{}/rest/build-status/1.0/commits/{}",
+            self.root_url,
+            commit_hash.trim()
+        );
+        let values = self
+            .all_pages(&endpoint, &[], "Bitbucket Build Status")
+            .await?;
+        Ok(json!({ "values": values, "size": values.len(), "start": 0, "isLastPage": true }))
+    }
+
+    /// The branch whose `displayId` is exactly `name`, found by paging through
+    /// every filter match. `values` holds that one branch (or none).
+    pub async fn exact_branch(&self, project: &str, repo: &str, name: &str) -> Result<Value> {
+        let endpoint = format!(
+            "{}/projects/{}/repos/{}/branches",
+            self.api_base,
+            path_segment(project),
+            path_segment(repo)
+        );
+        let all = self
+            .all_pages(&endpoint, &[("filterText", name)], "Bitbucket Branches")
+            .await?;
+        let values: Vec<Value> = all
+            .into_iter()
+            .filter(|b| b["displayId"].as_str() == Some(name))
+            .collect();
+        Ok(json!({ "values": values, "size": values.len(), "start": 0, "isLastPage": true }))
+    }
+
+    /// Pages of 100 until `isLastPage`; fails instead of truncating above the cap.
+    async fn all_pages(
+        &self,
+        endpoint: &str,
+        extra: &[(&str, &str)],
+        service: &str,
+    ) -> Result<Vec<Value>> {
+        const PAGE_SIZE: u64 = 100;
+        const MAX_PAGES: usize = 50;
+        let mut values = Vec::new();
+        let mut start = 0_u64;
+        for _ in 0..MAX_PAGES {
+            let page: Value = self
+                .http
+                .send_json(
+                    self.http
+                        .get(endpoint)
+                        .bearer_auth(&*self.token)
+                        .query(&[("start", start), ("limit", PAGE_SIZE)])
+                        .query(extra),
+                    service,
+                )
+                .await?;
+            // Validate each upstream page before aggregating. In particular,
+            // never discard a stale-cache marker or manufacture complete
+            // evidence from a mismatched cursor/size.
+            if page["_radar_cache"]["status"] == "stale" || page.get("_error").is_some() {
+                anyhow::bail!("{service}: stale or erroneous page");
+            }
+            let Some(items) = page["values"].as_array() else {
+                anyhow::bail!("{service}: sayfa 'values' içermiyor");
+            };
+            if page["start"].as_u64() != Some(start) {
+                anyhow::bail!("{service}: upstream page start does not match requested cursor");
+            }
+            if page["size"].as_u64() != Some(items.len() as u64) || items.len() as u64 > PAGE_SIZE {
+                anyhow::bail!(
+                    "{service}: upstream page size is missing, mismatched or exceeds bound"
+                );
+            }
+            values.extend(items.iter().cloned());
+            match page["isLastPage"].as_bool() {
+                Some(true) => return Ok(values),
+                Some(false) => {}
+                None => anyhow::bail!("{service}: isLastPage bilgisi yok"),
+            }
+            let next = page["nextPageStart"].as_u64().unwrap_or(0);
+            if items.is_empty() || next <= start || next < start.saturating_add(items.len() as u64)
+            {
+                anyhow::bail!("{service}: sayfalama imleci ilerlemiyor veya sayfa boş/çakışıyor");
+            }
+            start = next;
+        }
+        anyhow::bail!("{service}: {MAX_PAGES} sayfadan fazla sonuç, liste tam okunamadı")
+    }
+
     pub async fn build_status(&self, commit_hash: &str) -> Result<Value> {
         let endpoint = format!(
             "{}/rest/build-status/1.0/commits/{}",

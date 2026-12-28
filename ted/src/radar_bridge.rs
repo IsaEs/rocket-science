@@ -50,6 +50,18 @@ pub enum ReadRequest<'a> {
     BitbucketBuilds {
         commit: &'a str,
     },
+    /// Every build of a commit, all pages (radar `bb builds --all`): one complete
+    /// list or an error.
+    BitbucketBuildsAll {
+        commit: &'a str,
+    },
+    /// The one branch whose name is exactly `branch`, all pages searched
+    /// (radar `bb branches --exact`).
+    BitbucketBranchExact {
+        project: &'a str,
+        repo: &'a str,
+        branch: &'a str,
+    },
     JiraSearch {
         jql: &'a str,
         fields: &'a str,
@@ -557,6 +569,34 @@ impl ReadRequest<'_> {
                 crate::git_diff::validate_object_id(commit)?;
                 Ok(vec!["bb".into(), "builds".into(), (*commit).into()])
             }
+            Self::BitbucketBuildsAll { commit } => {
+                crate::git_diff::validate_object_id(commit)?;
+                Ok(vec![
+                    "bb".into(),
+                    "builds".into(),
+                    "--all".into(),
+                    (*commit).into(),
+                ])
+            }
+            Self::BitbucketBranchExact {
+                project,
+                repo,
+                branch,
+            } => {
+                if !valid_identifier(project) || !valid_identifier(repo) || !valid_ref(branch) {
+                    bail!("Invalid Bitbucket project, repository or branch name");
+                }
+                Ok(vec![
+                    "bb".into(),
+                    "branches".into(),
+                    "--project".into(),
+                    (*project).into(),
+                    "--repo".into(),
+                    (*repo).into(),
+                    "--exact".into(),
+                    (*branch).into(),
+                ])
+            }
             Self::JiraSearch { jql, fields, limit } => {
                 if jql.trim().is_empty() || jql.contains('\n') {
                     bail!("JQL must be a non-empty single line");
@@ -933,6 +973,16 @@ impl ReadRequest<'_> {
             Self::BitbucketActivities { .. } => {
                 if !data["activities"].is_array() {
                     bail!("Radar returned invalid Bitbucket PR activities");
+                }
+            }
+            Self::BitbucketBuildsAll { .. } | Self::BitbucketBranchExact { .. } => {
+                if !data["values"].is_array()
+                    || data["isLastPage"] != true
+                    || data["start"].as_u64() != Some(0)
+                    || data["size"].as_u64()
+                        != Some(data["values"].as_array().map_or(0, |v| v.len() as u64))
+                {
+                    bail!("Radar returned an incomplete list; update Radar");
                 }
             }
             Self::BitbucketBuilds { .. } => {

@@ -27,9 +27,9 @@ fn main() {
             println!(r#"{{"canMerge":{can},"conflicted":{},"vetoes":[]}}"#, !can);
         }
         "branches" => {
-            let filter = args.windows(2).find(|p| p[0] == "--filter").map(|p| p[1].clone()).unwrap_or_default();
+            let filter = args.windows(2).find(|p| p[0] == "--exact").map(|p| p[1].clone()).unwrap_or_default();
             let head = if filter == "epic/example" { TGT } else if scenario == "headmismatch" { TGT } else { SRC };
-            println!(r#"{{"values":[{{"id":"refs/heads/{filter}","displayId":"{filter}","latestCommit":"{head}"}}],"isLastPage":true}}"#);
+            println!(r#"{{"values":[{{"id":"refs/heads/{filter}","displayId":"{filter}","latestCommit":"{head}"}}],"isLastPage":true,"size":1,"start":0}}"#);
         }
         "builds" => {
             let state = if scenario == "failed" { "FAILED" } else { "SUCCESSFUL" };

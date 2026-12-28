@@ -1,5 +1,6 @@
-//! Epic PR gate: a read-only verdict on one question, "may this PR proceed into
-//! this epic branch for this environment?". It never approves, pushes or merges.
+//! Epic PR advisory: evaluates technical PR evidence for an allow-listed test
+//! environment. Jira deployment-task mapping remains unknown, so it never
+//! returns allowed=true, approves, pushes or merges.
 //!
 //! `[pr_gate]` answers a different question (should TED approve a PR waiting for
 //! me) and keeps doing so; this gate only reads. Both are driven by the same
@@ -82,8 +83,16 @@ pub struct Check {
 
 #[derive(Debug, Serialize)]
 pub struct Verdict {
+    /// Always false until an actual Jira deployment task is verified.
     pub allowed: bool,
+    /// Technical read-only checks, distinct from eligibility/authorization.
+    pub technical_checks_passed: bool,
     pub request: EpicRequest,
+    /// Always false: `deployment_key` is only matched as a label, never checked
+    /// against a Jira deployment task.
+    pub deployment_key_verified: bool,
+    pub deployment_mapping_status: &'static str,
+    pub deployment_key_note: &'static str,
     /// Always false: this verdict is a read, never permission to push or merge.
     pub git_or_merge_authorized: bool,
     pub source_commit: Option<String>,
@@ -98,12 +107,13 @@ pub struct Verdict {
     pub checked_at: String,
 }
 
-const NOTICE: &str =
-    "Holds only for the source commit and the moment it was read; check again right before acting.";
+const KEY_NOTE: &str = "Deployment mapping is unknown: deployment_key is only an allow-list label, not a verified Jira deployment task. A caller must check the task itself. No permission to proceed is given.";
+
+const NOTICE: &str = "Technical evidence only, for the source commit and moment it was read. Deployment eligibility unknown; no permission to act.";
 
 fn notice(source: Option<&str>, read_at: &str) -> String {
     format!(
-        "Holds only for source commit {} as read at {read_at}; check again right before acting.",
+        "Technical evidence only for source commit {} as read at {read_at}; deployment eligibility unknown; no permission to act.",
         source.unwrap_or("(unknown)")
     )
 }
@@ -159,6 +169,15 @@ impl EpicPrConfig {
                 if !ok {
                     bail!("epic_pr.allow source_repos entries must look like PROJECT/repo");
                 }
+            }
+            if matches!(
+                a.epic_ref.to_ascii_lowercase().as_str(),
+                "main" | "master" | "develop" | "development" | "trunk" | "default"
+            ) || a.epic_ref.to_ascii_lowercase().starts_with("release/")
+            {
+                bail!(
+                    "epic_pr.allow epic_ref must be an epic branch, not a default or release branch"
+                );
             }
             if a.epic_ref.starts_with('/') || a.epic_ref.ends_with('/') {
                 bail!("epic_pr.allow epic_ref must be a branch name such as epic/example");
@@ -263,7 +282,7 @@ async fn observe(bridge: &RadarBridge<'_>, r: &EpicRequest) -> Result<Observatio
     let builds = match source.as_deref() {
         Some(c) => {
             bridge
-                .read(ReadRequest::BitbucketBuilds { commit: c })
+                .read(ReadRequest::BitbucketBuildsAll { commit: c })
                 .await?
         }
         None => Value::Null,
@@ -298,14 +317,14 @@ async fn branch_heads(
             return Ok(None);
         }
         let list = bridge
-            .read(ReadRequest::BitbucketBranches {
+            .read(ReadRequest::BitbucketBranchExact {
                 project,
                 repo,
-                filter: branch,
+                branch,
             })
             .await?;
-        if stale(&list) || list["isLastPage"] != true {
-            return Ok(None); // partial or stale evidence is no evidence
+        if stale(&list) {
+            return Ok(None);
         }
         let hits: Vec<&Value> = list["values"]
             .as_array()
@@ -395,9 +414,11 @@ fn evaluate(
     checks.push(
         if target == entry.epic_ref
             && target_full == Some(format!("refs/heads/{}", entry.epic_ref).as_str())
-            && pr["fromRef"]["id"]
-                .as_str()
-                .is_some_and(|f| f.starts_with("refs/heads/") && f.len() > 11)
+            && pr["fromRef"]["id"].as_str().is_some_and(|f| {
+                pr["fromRef"]["displayId"]
+                    .as_str()
+                    .is_some_and(|d| !d.is_empty() && f == format!("refs/heads/{d}"))
+            })
         {
             pass("epic_ref", format!("targets {target}"))
         } else {
@@ -591,6 +612,9 @@ fn evaluate(
     });
     let fingerprint = json!({
         "state": state, "draft": draft, "from_repo": from_repo, "target": target,
+        "version": pr["version"], "from_ref": pr["fromRef"]["id"],
+        "from_display": pr["fromRef"]["displayId"], "to_ref": pr["toRef"]["id"],
+        "author": pr["author"]["user"],
         "source": source, "target_commit": target_commit,
         "builds": builds, "approvals": approvals, "needs_work": needs_work,
         "can_merge": m["canMerge"], "conflicted": m["conflicted"],
@@ -610,11 +634,18 @@ pub async fn check(
     let now = || chrono::Local::now().to_rfc3339();
     let refused = |detail: String| Verdict {
         allowed: false,
+        technical_checks_passed: false,
         git_or_merge_authorized: false,
+        deployment_key_verified: false,
+        deployment_mapping_status: "unknown",
+        deployment_key_note: KEY_NOTE,
         request: r.clone(),
         source_commit: None,
         target_commit: None,
-        checks: vec![fail("allow_list", detail)],
+        checks: vec![
+            fail("allow_list", detail),
+            fail("deployment_mapping", KEY_NOTE),
+        ],
         read_at: now(),
         valid_only_for: NOTICE.into(),
         reads: 0,
@@ -652,9 +683,17 @@ pub async fn check(
         fail("stable", "the PR changed between the two reads; ask again")
     });
     let source_for_notice = source.clone();
+    let technical_checks_passed = checks.iter().all(|c| c.passed);
+    // A successful technical advisory is not deployment eligibility. Until a
+    // Jira deployment mapping is proven, explicitly refuse every verdict.
+    checks.push(fail("deployment_mapping", KEY_NOTE));
     Ok(Verdict {
-        allowed: checks.iter().all(|c| c.passed),
+        allowed: false,
+        technical_checks_passed,
         git_or_merge_authorized: false,
+        deployment_key_verified: false,
+        deployment_mapping_status: "unknown",
+        deployment_key_note: KEY_NOTE,
         request: r.clone(),
         source_commit: source,
         target_commit: target,
@@ -949,6 +988,49 @@ jql = "x"
         let mut o = obs();
         o.pr_final = json!({"_error":"x"});
         assert_eq!(failed(&o), ["final_snapshot"]);
+    }
+
+    #[test]
+    fn exact_radar_reads_use_complete_forms() {
+        let c = "0123456789abcdef0123456789abcdef01234567";
+        let all = ReadRequest::BitbucketBuildsAll { commit: c };
+        assert_eq!(all.args().unwrap(), ["bb", "builds", "--all", c]);
+        let b = ReadRequest::BitbucketBranchExact {
+            project: "DEMO",
+            repo: "svc",
+            branch: "epic/example",
+        };
+        assert!(
+            b.args()
+                .unwrap()
+                .windows(2)
+                .any(|w| w == ["--exact", "epic/example"])
+        );
+        let bad = ReadRequest::BitbucketBranchExact {
+            project: "DEMO",
+            repo: "svc",
+            branch: "--all",
+        };
+        assert!(bad.args().is_err());
+    }
+
+    #[test]
+    fn epic_ref_is_never_a_default_branch_and_rounds_compare_identity() {
+        for bad in ["main", "master", "develop", "release/1.0"] {
+            let mut c = cfg();
+            c.allow[0].epic_ref = bad.into();
+            assert!(c.validate().is_err(), "{bad}");
+        }
+        let mut o = obs();
+        o.pr["fromRef"]["id"] = json!("refs/heads/other");
+        assert!(failed(&o).contains(&"epic_ref"), "id must match displayId");
+        let c = cfg();
+        let r = req();
+        let a = evaluate(&c, c.matching(&r).unwrap(), &r, &synced(&obs())).1;
+        let mut o = obs();
+        o.pr["version"] = json!(4);
+        let b = evaluate(&c, c.matching(&r).unwrap(), &r, &synced(&o)).1;
+        assert_ne!(a, b, "a version change between rounds is visible");
     }
 
     #[test]
