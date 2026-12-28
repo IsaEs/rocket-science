@@ -29,7 +29,11 @@ const fs = require("node:fs"), path = require("node:path");
   assert.equal(await page.evaluate(()=>document.documentElement.dataset.themePref),"auto");
   const width=()=>page.locator("#sidebar").evaluate(e=>Math.round(e.getBoundingClientRect().width));
   // The grid animates for 140ms; wait for the laid-out width to settle instead of sleeping.
-  const settled=async(want)=>{await page.waitForFunction(w=>Math.round(document.getElementById("sidebar").getBoundingClientRect().width)===w,want,{timeout:3000});};
+  const settled=async(want)=>{await page.waitForFunction(w=>{
+   const grid=document.getElementById("workspace");
+   return Math.round(document.getElementById("sidebar").getBoundingClientRect().width)===w
+    && grid.getAnimations().every(a=>a.playState==="finished"||a.playState==="idle");
+  },want,{timeout:3000});};
   assert.ok(await width()>150);
   await page.keyboard.press("Control+b");
   await page.waitForFunction(()=>document.getElementById("sidebar").getBoundingClientRect().width<60);
@@ -47,7 +51,9 @@ const fs = require("node:fs"), path = require("node:path");
   await page.locator("#sidebar [data-view=approvals] .tab-badge").waitFor();
   assert.equal(await page.locator("#sidebar [data-view=approvals] .tab-badge").textContent(),"3");
   assert.ok(await page.getByRole("button",{name:"Onaylar",exact:true}).count()>=1,"badge does not change the accessible name");
-  // Sidebar drag + keyboard + reset.
+  // Sidebar drag + keyboard + reset. Wait for the expanded grid (and moving
+  // resize handle) to finish its transition before measuring pointer geometry.
+  await settled(188);
   const box=await page.locator("#sidebar-resize").boundingBox();
   await page.mouse.move(box.x+3,box.y+200);await page.mouse.down();await page.mouse.move(box.x+103,box.y+200,{steps:5});await page.mouse.up();
   assert.ok(await width()>=280&&await width()<=300,"drag widened sidebar: "+await width());
