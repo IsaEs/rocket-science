@@ -464,6 +464,9 @@ pub enum Request {
         status: Option<String>,
         note: Option<String>,
         pr_url: Option<String>,
+        /// Exact task branch for an existing package (e.g. the child task's feature branch).
+        #[serde(default)]
+        branch: Option<String>,
     },
 }
 fn default_memory_limit() -> usize {
@@ -692,12 +695,14 @@ pub async fn execute(
             status,
             note,
             pr_url,
+            branch,
         } => Ok(json!(store.set_package(
             &key,
             &id,
             status.as_deref(),
             pr_url.as_deref(),
-            note.as_deref()
+            note.as_deref(),
+            branch.as_deref()
         )?)),
     }
 }

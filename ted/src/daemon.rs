@@ -2125,6 +2125,8 @@ async fn get_work(State(app): State<Arc<App>>, UrlPath(key): UrlPath<String>) ->
 struct PackagePatch {
     status: Option<String>,
     note: Option<String>,
+    #[serde(default)]
+    branch: Option<String>,
 }
 
 async fn set_work_package(
@@ -2139,6 +2141,7 @@ async fn set_work_package(
             body.status.as_deref(),
             None,
             body.note.as_deref(),
+            body.branch.as_deref(),
         )
     })
     .await;

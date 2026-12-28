@@ -397,8 +397,8 @@ fn workspace_tools() -> Vec<Value> {
     );
     tool(
         "package_set",
-        "Update local package status/note/PR URL only.",
-        json!({"key":strg(),"id":strg(),"status":strg(),"note":strg(),"pr_url":strg()}),
+        "Update local package status/note/PR URL/branch only. `branch` binds the exact task branch of an existing package.",
+        json!({"key":strg(),"id":strg(),"status":strg(),"note":strg(),"pr_url":strg(),"branch":strg()}),
         &["key", "id"],
         false,
     );

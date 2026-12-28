@@ -129,6 +129,25 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Eski düzendeki worktree'yi (alt görev profili) ebeveyn profiline Git ile taşı; yalnız açıkça istenince
+    #[command(
+        after_long_help = "Örnek: pist worktree-move PROJ-12 PROJ-1 shopping --branch feature/PROJ-12\nKaynak worktree kayıtlı ve tam bu branch'te olmalı, hedef boş olmalı; HEAD/index/izlenmeyen dosyalar korunur, hiçbir şey silinmez veya sıfırlanmaz. Aksi halde hata verir ve dokunmaz."
+    )]
+    WorktreeMove {
+        /// Eski profil (alt görev anahtarı)
+        #[arg(value_parser = name)]
+        from_profile: String,
+        /// Yeni profil (ebeveyn hikâye anahtarı)
+        #[arg(value_parser = name)]
+        to_profile: String,
+        #[arg(value_parser = name)]
+        service: String,
+        /// Worktree'nin tam beklenen branch'i
+        #[arg(long)]
+        branch: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Açık penceredeki profilin servislerini başlat (servis verilmezse profildekiler)
     Start {
         #[arg(value_parser = name)]
@@ -430,6 +449,22 @@ pub(crate) fn prepare(
         .collect())
 }
 
+/// `worktree-move` işi (CLI ve MCP ortak): servis ayarda olmalı.
+pub(crate) fn move_worktree(
+    from_profile: &str,
+    to_profile: &str,
+    service: &str,
+    branch: &str,
+) -> io::Result<git::Prepared> {
+    let config = config::Config::load()?;
+    if !config.services.contains_key(service) && !config.libs.contains_key(service) {
+        return Err(io::Error::other(format!(
+            "'{service}' pist.toml içinde yok"
+        )));
+    }
+    git::move_worktree(&config, from_profile, to_profile, service, branch)
+}
+
 /// Açık pencereye istek; pencere yoksa anlaşılır hata.
 fn window(request: serde_json::Value) -> io::Result<serde_json::Value> {
     control::send(&request)?.ok_or_else(|| {
@@ -590,6 +625,26 @@ fn execute(command: Cmd) -> io::Result<u8> {
             }
             if failed > 0 {
                 return Ok(1);
+            }
+        }
+        Cmd::WorktreeMove {
+            from_profile,
+            to_profile,
+            service,
+            branch,
+            json,
+        } => {
+            let moved = move_worktree(&from_profile, &to_profile, &service, &branch)?;
+            if json {
+                writeln!(out, "{}", serde_json::json!(moved))?;
+            } else {
+                writeln!(
+                    out,
+                    "{service}: {} ⎇ {} (taşındı{})",
+                    moved.dir.display(),
+                    moved.branch,
+                    if moved.dirty { ", kirli" } else { "" }
+                )?;
             }
         }
         Cmd::Start { feature, services } => {

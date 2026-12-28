@@ -1111,6 +1111,9 @@ enum PackageCommand {
         pr_url: Option<String>,
         #[arg(long)]
         note: Option<String>,
+        /// Exact task branch for this existing package (used by strict `pist worktree --branch`).
+        #[arg(long)]
+        branch: Option<String>,
     },
 }
 
@@ -2534,6 +2537,7 @@ async fn run(command: Command) -> Result<()> {
                             status,
                             pr_url,
                             note,
+                            branch,
                         },
                 } => print(&store.set_package(
                     &key,
@@ -2541,6 +2545,7 @@ async fn run(command: Command) -> Result<()> {
                     status.as_deref(),
                     pr_url.as_deref(),
                     note.as_deref(),
+                    branch.as_deref(),
                 )?)?,
                 WorkCommand::Session {
                     command:

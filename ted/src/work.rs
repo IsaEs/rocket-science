@@ -23,6 +23,20 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 
 pub const RESULT_VERSION: u32 = 1;
+/// A plain Git branch name that is safe as a command argument (no leading `-`, `..`, spaces).
+pub fn valid_branch(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 200
+        && !value.starts_with(['-', '/', '.'])
+        && !value.ends_with(['/', '.'])
+        && !value.ends_with(".lock")
+        && !value.contains("..")
+        && !value.contains("//")
+        && value
+            .chars()
+            .all(|c| c.is_alphanumeric() || "-_./".contains(c))
+}
+
 pub const STATUSES: [&str; 4] = ["todo", "doing", "done", "blocked"];
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -571,7 +585,13 @@ impl Store {
         status: Option<&str>,
         pr_url: Option<&str>,
         note: Option<&str>,
+        branch: Option<&str>,
     ) -> Result<Work> {
+        if let Some(b) = branch
+            && !valid_branch(b)
+        {
+            bail!("Geçersiz branch adı: {b}");
+        }
         if let Some(s) = status
             && !STATUSES.contains(&s)
         {
@@ -593,6 +613,9 @@ impl Store {
         }
         if let Some(n) = note {
             p.note = n.into();
+        }
+        if let Some(b) = branch {
+            p.branch = b.into();
         }
         let line = format!("{} {} → {}", p.id, p.title, p.status);
         self.save(&work)?;
@@ -1227,7 +1250,14 @@ mod tests {
         let w = store.add_package("DEMO-1", "Endpoint", "svc", "").unwrap();
         assert_eq!(w.packages[0].id, "p1");
         let w = store
-            .set_package("DEMO-1", "p1", Some("doing"), Some("https://x/pr/1"), None)
+            .set_package(
+                "DEMO-1",
+                "p1",
+                Some("doing"),
+                Some("https://x/pr/1"),
+                None,
+                None,
+            )
             .unwrap();
         assert_eq!(
             (w.packages[0].status.as_str(), w.packages[0].pr_url.as_str()),
@@ -1235,13 +1265,24 @@ mod tests {
         );
         assert!(
             store
-                .set_package("DEMO-1", "p1", Some("nope"), None, None)
+                .set_package("DEMO-1", "p1", Some("nope"), None, None, None)
                 .is_err()
         );
-        assert!(store.set_package("DEMO-1", "p9", None, None, None).is_err());
         assert!(
             store
-                .set_package("DEMO-1", "p1", None, Some("javascript:alert(1)"), None)
+                .set_package("DEMO-1", "p9", None, None, None, None)
+                .is_err()
+        );
+        assert!(
+            store
+                .set_package(
+                    "DEMO-1",
+                    "p1",
+                    None,
+                    Some("javascript:alert(1)"),
+                    None,
+                    None
+                )
                 .is_err()
         );
         assert!(
@@ -1320,6 +1361,43 @@ mod refine_tests {
         let mut same = json!("x".repeat(20));
         trim_strings(&mut same, 0);
         assert_eq!(same.as_str().unwrap().len(), 20);
+    }
+
+    #[test]
+    fn package_branch_binds_exactly_and_preserves_other_data() {
+        let dir = std::env::temp_dir().join(format!("ted-pkg-branch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::new(&dir);
+        store.add_package("DEMO-1", "Svc A", "svc-a", "").unwrap();
+        store
+            .set_package("DEMO-1", "p1", Some("doing"), None, Some("note"), None)
+            .unwrap();
+        let w = store
+            .set_package("DEMO-1", "p1", None, None, None, Some("feature/DEMO-11"))
+            .unwrap();
+        let p = &w.packages[0];
+        assert_eq!(
+            (
+                p.branch.as_str(),
+                p.status.as_str(),
+                p.note.as_str(),
+                p.repo.as_str()
+            ),
+            ("feature/DEMO-11", "doing", "note", "svc-a")
+        );
+        for bad in ["", "-x", "a..b", "a b", "/abs", "x.lock", "a//b"] {
+            assert!(
+                store
+                    .set_package("DEMO-1", "p1", None, None, None, Some(bad))
+                    .is_err(),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            store.load("DEMO-1").unwrap().packages[0].branch,
+            "feature/DEMO-11"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
