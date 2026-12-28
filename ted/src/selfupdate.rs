@@ -118,7 +118,8 @@ pub fn check(source: &Source) -> Result<Status> {
 
 /// `releases/latest` yönlendirmesinin vardığı `releases/tag/<etiket>` adresinden etiketi alır.
 pub fn latest_tag(source: &Source) -> Result<String> {
-    let output = curl(source)
+    let mut command = curl(source);
+    command
         .args([
             "-sSLI",
             "-o",
@@ -126,16 +127,15 @@ pub fn latest_tag(source: &Source) -> Result<String> {
             "-w",
             "%{http_code} %{url_effective}",
         ])
-        .arg(source.url("latest"))
-        .output()
-        .map_err(curl_missing)?;
-    let text = String::from_utf8_lossy(&output.stdout);
+        .arg(source.url("latest"));
+    let (success, stdout, stderr) = run_limited(command, 4096, std::time::Duration::from_secs(60))?;
+    let text = String::from_utf8_lossy(&stdout);
     let (code, url) = text.trim().split_once(' ').unwrap_or(("", ""));
-    if !output.status.success() || code != "200" {
+    if !success || code != "200" {
         return Err(format!(
             "{} okunamadı (HTTP {code}): {}",
             source.url("latest"),
-            String::from_utf8_lossy(&output.stderr).trim()
+            String::from_utf8_lossy(&stderr).trim()
         ));
     }
     tag_from_url(url).ok_or_else(|| format!("{}: henüz yayın yok", source.repo))
@@ -204,12 +204,20 @@ pub fn install_gated(
         .ok_or_else(|| format!("geçersiz hedef: {}", target.display()))?
         .to_string_lossy()
         .to_string();
+    let _lock = UpdateLock::acquire(target)?;
     // Unpredictable, exclusively created name: nobody can pre-place or guess it.
     let mut random = [0u8; 8];
     getrandom::fill(&mut random).map_err(|e| format!("rastgele ad üretilemedi: {e}"))?;
     let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
     let staged = target.with_file_name(format!("{file_name}.new-{suffix}"));
-    let result = download_verified(source, tool, tag, &staged).and_then(|digest| {
+    let mut created = false;
+    let result = download_verified(source, tool, tag).and_then(|(digest, bytes)| {
+        write_new(&staged, &bytes)?;
+        // From here the file is ours, and only ours is ever removed.
+        created = true;
+        copy_permissions(&staged);
+        // Nothing runs before the written file is proven to be the verified bytes.
+        check_unchanged(&staged, &digest)?;
         let text = version_output_settled(&staged)
             .ok_or_else(|| format!("indirilen {tool} çalıştırılamadı"))?;
         if !text.starts_with(&format!("{tool} ")) || !text.contains(&format!("({tag})")) {
@@ -219,17 +227,64 @@ pub fn install_gated(
             ));
         }
         gate(&staged)?;
-        // The file that was run and gated must still be exactly the verified bytes.
-        let on_disk = std::fs::read(&staged).map_err(|e| format!("{}: {e}", staged.display()))?;
-        if sha256_hex(&on_disk) != digest {
-            return Err("hazırlanan dosya doğrulandıktan sonra değişti; kurulmadı".into());
-        }
+        // And again right before the rename.
+        check_unchanged(&staged, &digest)?;
         replace(target, &staged)
     });
-    if result.is_err() {
+    if result.is_err() && created {
         let _ = std::fs::remove_file(&staged);
     }
     result.map(|()| Outcome::Installed)
+}
+
+fn check_unchanged(staged: &Path, digest: &str) -> Result<()> {
+    let on_disk = std::fs::read(staged).map_err(|e| format!("{}: {e}", staged.display()))?;
+    if sha256_hex(&on_disk) != digest {
+        return Err("hazırlanan dosya doğrulandıktan sonra değişti; kurulmadı".into());
+    }
+    Ok(())
+}
+
+/// One updater per target: `<ad>.update-lock`, created exclusively and removed
+/// when done. A lock older than an hour belongs to a crashed updater.
+struct UpdateLock(PathBuf);
+
+impl UpdateLock {
+    fn acquire(target: &Path) -> Result<Self> {
+        let name = target
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let path = target.with_file_name(format!("{name}.update-lock"));
+        for _ in 0..2 {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(_) => return Ok(Self(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = std::fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age > std::time::Duration::from_secs(3600));
+                    if !stale {
+                        return Err("başka bir güncelleme çalışıyor; bitince tekrar deneyin".into());
+                    }
+                    let _ = std::fs::remove_file(&path);
+                }
+                Err(e) => return Err(format!("{}: {e}", path.display())),
+            }
+        }
+        Err("güncelleme kilidi alınamadı".into())
+    }
+}
+
+impl Drop for UpdateLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -239,25 +294,25 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Downloads into memory, verifies the digest of exactly those bytes, then writes
-/// them to `staged` (created exclusively). Returns the verified digest.
-fn download_verified(source: &Source, tool: &str, tag: &str, staged: &Path) -> Result<String> {
+/// Downloads into memory (size and time limited) and verifies the digest of
+/// exactly those bytes. Returns the verified digest and the bytes.
+fn download_verified(source: &Source, tool: &str, tag: &str) -> Result<(String, Vec<u8>)> {
     let mut last_error = String::new();
     for name in asset_names(tool) {
         let url = source.url(&format!("download/{tag}/{name}"));
-        let output = curl(source)
-            .args(["-fsSL", "--retry", "2"])
-            .arg(&url)
-            .output()
-            .map_err(curl_missing)?;
-        if !output.status.success() {
-            last_error = format!("{url}: {}", String::from_utf8_lossy(&output.stderr).trim());
+        let mut command = curl(source);
+        command
+            .args(["-fsSL", "--retry", "2", "--max-filesize"])
+            .arg(MAX_ASSET.to_string())
+            .arg(&url);
+        let (success, stdout, stderr) =
+            run_limited(command, MAX_ASSET, std::time::Duration::from_secs(660))?;
+        if !success {
+            last_error = format!("{url}: {}", String::from_utf8_lossy(&stderr).trim());
             continue;
         }
-        let digest = verify_checksum(source, tag, &name, &output.stdout)?;
-        write_new(staged, &output.stdout)?;
-        copy_permissions(staged);
-        return Ok(digest);
+        let digest = verify_checksum(source, tag, &name, &stdout)?;
+        return Ok((digest, stdout));
     }
     Err(format!(
         "{tag} yayınında {tool} dosyası bulunamadı ({last_error})"
@@ -278,18 +333,18 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// `SHA256SUMS` of the release must list `name` with the digest of `bytes`.
 fn verify_checksum(source: &Source, tag: &str, name: &str, bytes: &[u8]) -> Result<String> {
-    let output = curl(source)
+    let mut command = curl(source);
+    command
         .args(["-fsSL"])
-        .arg(source.url(&format!("download/{tag}/SHA256SUMS")))
-        .output()
-        .map_err(curl_missing)?;
+        .arg(source.url(&format!("download/{tag}/SHA256SUMS")));
+    let (success, stdout, _) = run_limited(command, MAX_TEXT, std::time::Duration::from_secs(60))?;
     // Fail closed: a release without its checksum list is not installed.
-    if !output.status.success() {
+    if !success {
         return Err(format!(
             "{tag} yayınında SHA256SUMS okunamadı; özet doğrulanamadığı için kurulmadı"
         ));
     }
-    let sums = String::from_utf8_lossy(&output.stdout);
+    let sums = String::from_utf8_lossy(&stdout);
     let expected =
         expected_sum(&sums, name).ok_or_else(|| format!("SHA256SUMS içinde {name} yok"))?;
     let actual = sha256_hex(bytes);
@@ -317,8 +372,15 @@ fn replace(target: &Path, staged: &Path) -> Result<()> {
             .map_err(|e| format!("{} kenara alınamadı: {e}", target.display()))?;
     }
     if let Err(error) = std::fs::rename(staged, target) {
-        let _ = std::fs::rename(&old, target);
-        return Err(format!("{} yerine konamadı: {error}", target.display()));
+        // Put the previous file back; when even that fails, say so loudly.
+        return match std::fs::rename(&old, target) {
+            Ok(()) => Err(format!("{} yerine konamadı: {error}", target.display())),
+            Err(back) => Err(format!(
+                "{} yerine konamadı ({error}) ve eski dosya geri konamadı ({back}); eski sürüm {} içinde duruyor",
+                target.display(),
+                old.display()
+            )),
+        };
     }
     Ok(())
 }
@@ -352,10 +414,22 @@ pub fn cleanup(target: &Path) {
     };
     for entry in entries.flatten() {
         let file = entry.file_name().to_string_lossy().into_owned();
-        if is_own_leftover(&base, &file) {
+        if is_own_leftover(&base, &file) && !is_fresh_staging(&entry, &file) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
+}
+
+/// A staging file younger than an hour may belong to an updater that is running
+/// right now (another process, same target): leave it.
+fn is_fresh_staging(entry: &std::fs::DirEntry, file: &str) -> bool {
+    file.contains(".new-")
+        && entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_none_or(|age| age < std::time::Duration::from_secs(3600))
 }
 
 /// Only names TED itself creates: `<ad>.old`, `<ad>.old-<damga>`, `<ad>.new`,
@@ -390,21 +464,101 @@ fn version_output_settled(exe: &Path) -> Option<String> {
     None
 }
 
+/// Largest release asset accepted.
+const MAX_ASSET: usize = 256 * 1024 * 1024;
+const MAX_TEXT: usize = 1024 * 1024;
+const MAX_ERR: usize = 4096;
+
+/// Runs `command` with piped output read up to the given caps and killed at the
+/// deadline. Exceeding a cap or the deadline is an error; nothing grows without
+/// bound and nothing runs for ever.
+fn run_limited(
+    mut command: Command,
+    out_cap: usize,
+    limit: std::time::Duration,
+) -> Result<(bool, Vec<u8>, Vec<u8>)> {
+    use std::io::Read;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(curl_missing)?;
+    let over = Arc::new(AtomicBool::new(false));
+    let reader =
+        |stream: Option<Box<dyn Read + Send>>, cap: usize, flag: Option<Arc<AtomicBool>>| {
+            std::thread::spawn(move || {
+                let mut data = Vec::new();
+                if let Some(stream) = stream {
+                    let _ = stream.take(cap as u64 + 1).read_to_end(&mut data);
+                    if data.len() > cap {
+                        data.truncate(cap);
+                        if let Some(flag) = flag {
+                            flag.store(true, Ordering::SeqCst);
+                        }
+                    }
+                }
+                data
+            })
+        };
+    let out = reader(
+        child
+            .stdout
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+        out_cap,
+        Some(Arc::clone(&over)),
+    );
+    let err = reader(
+        child
+            .stderr
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+        MAX_ERR,
+        None,
+    );
+    let deadline = std::time::Instant::now() + limit;
+    let status = loop {
+        if over.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("çıktı sınırı aşıldı".into());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("süre doldu".into());
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    let out = out.join().unwrap_or_default();
+    let err = err.join().unwrap_or_default();
+    if over.load(Ordering::SeqCst) {
+        return Err("çıktı sınırı aşıldı".into());
+    }
+    Ok((status.success(), out, err))
+}
+
 fn version_output(exe: &Path) -> Option<String> {
-    let output = hidden(Command::new(exe))
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+    let mut command = hidden(Command::new(exe));
+    command.arg("--version").stdin(Stdio::null());
+    let (ok, out, _) = run_limited(command, 4096, std::time::Duration::from_secs(15)).ok()?;
+    ok.then(|| String::from_utf8_lossy(&out).trim().to_string())
 }
 
 fn curl(source: &Source) -> Command {
     let mut command = hidden(Command::new("curl"));
     command
+        // First argument: ignore any user/system curlrc (it could add a proxy or
+        // redirect policy of its own).
+        .arg("-q")
         .args(["--connect-timeout", "15", "--max-time", "600"])
         // HTTPS only, also across redirects (tests alone may read a file:// tree).
         .args(["--proto", if cfg!(test) { "=https,file" } else { "=https" }])
@@ -521,10 +675,21 @@ mod tests {
             "old"
         );
         assert!(!staged.exists());
-        std::fs::write(dir.join("tool.new-0123456789abcdef"), "half").expect("write");
+        let half = dir.join("tool.new-0123456789abcdef");
+        std::fs::write(&half, "half").expect("write");
+        // A fresh staging file may belong to an updater running right now.
         cleanup(&target);
         assert!(!dir.join("tool.old").exists());
-        assert!(!dir.join("tool.new-0123456789abcdef").exists());
+        assert!(half.exists(), "fresh staging file is left alone");
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        std::fs::File::options()
+            .write(true)
+            .open(&half)
+            .expect("open")
+            .set_modified(long_ago)
+            .expect("mtime");
+        cleanup(&target);
+        assert!(!half.exists());
         std::fs::write(dir.join("tool.new-notes.txt"), "keep").expect("write");
         std::fs::write(dir.join("tool.newer"), "keep").expect("write");
         cleanup(&dir.join("tool"));
@@ -603,6 +768,28 @@ mod tests {
             let err = install_gated(&source, "ted", "v9", &target, &swap).unwrap_err();
             assert!(err.contains("değişti"), "{err}");
             assert!(has_tag(&target, "v8"), "installed binary untouched");
+        }
+
+        #[test]
+        fn a_second_updater_for_the_same_target_is_refused() {
+            let dir = tempfile::tempdir().unwrap();
+            let target = installed(dir.path());
+            let first = UpdateLock::acquire(&target).expect("first");
+            assert!(UpdateLock::acquire(&target).is_err());
+            drop(first);
+            assert!(UpdateLock::acquire(&target).is_ok());
+        }
+
+        #[test]
+        fn child_output_and_time_are_bounded() {
+            let mut flood = Command::new("sh");
+            flood.args(["-c", "yes"]);
+            let err = run_limited(flood, 1000, std::time::Duration::from_secs(10)).unwrap_err();
+            assert!(err.contains("sınır"), "{err}");
+            let mut hang = Command::new("sh");
+            hang.args(["-c", "sleep 30"]);
+            let err = run_limited(hang, 1000, std::time::Duration::from_millis(200)).unwrap_err();
+            assert!(err.contains("süre"), "{err}");
         }
 
         #[test]

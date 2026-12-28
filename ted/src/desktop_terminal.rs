@@ -70,6 +70,11 @@ pub struct Output {
     bytes: Vec<u8>,
     exit_code: Option<u32>,
     dropped_bytes: usize,
+    /// Output that was printed before this window attached. The terminal view
+    /// must not answer the queries inside it (cursor position, device
+    /// attributes, colours): the program asked them long ago and would read the
+    /// answers as typed input.
+    replay: bool,
 }
 
 #[derive(Default)]
@@ -220,6 +225,7 @@ impl Terminal {
         Ok(Output {
             bytes,
             dropped_bytes,
+            replay: false,
             exit_code: self
                 .exit_code
                 .filter(|_| self.last_output.elapsed() >= std::time::Duration::from_millis(700)),
@@ -316,6 +322,8 @@ struct RemoteTab {
     launch: String,
     /// Absolute offset in the host's output of the next byte to show.
     cursor: u64,
+    /// Everything below this offset was printed before this window attached.
+    replay_until: u64,
     exit_code: Option<u32>,
     last_output: std::time::Instant,
 }
@@ -401,6 +409,7 @@ impl TerminalHost {
                         selection,
                         launch: s.launch.clone(),
                         cursor: s.seq_start,
+                        replay_until: s.seq_end,
                         exit_code: s.exit_code,
                         last_output: std::time::Instant::now(),
                     },
@@ -411,13 +420,19 @@ impl TerminalHost {
     }
 
     /// The host connection for a new terminal, starting the host when needed.
-    /// `None` (with a note for the user) falls back to an in-process terminal.
-    fn client_for_start(&self, inner: &mut Inner) -> Option<Arc<ted::terminal_host::Client>> {
+    /// `Ok(None)` (with a note for the user) falls back to an in-process terminal,
+    /// but only when no host is running. A host that is alive and not usable
+    /// (another version, not answering, not ours) is an error: its terminals
+    /// must not be shadowed by a second, in-app copy.
+    fn client_for_start(
+        &self,
+        inner: &mut Inner,
+    ) -> Result<Option<Arc<ted::terminal_host::Client>>, String> {
         if !Self::host_enabled() {
-            return None;
+            return Ok(None);
         }
         if let Some(client) = &inner.client {
-            return Some(Arc::clone(client));
+            return Ok(Some(Arc::clone(client)));
         }
         let started = std::env::current_exe()
             .map_err(|e| e.to_string())
@@ -429,13 +444,19 @@ impl TerminalHost {
             Ok(client) => {
                 let client = Arc::new(client);
                 inner.client = Some(Arc::clone(&client));
-                Some(client)
+                Ok(Some(client))
             }
             Err(e) => {
+                // Falling back is only safe when no host process can be alive.
+                if ted::terminal_host::status(&self.state_dir).state != "none" {
+                    return Err(format!(
+                        "Terminal hostuna bağlanılamadı ({e}). Çalışan bir host olabilir; terminal uygulama içinde açılmadı. Biraz sonra tekrar deneyin."
+                    ));
+                }
                 inner.error = Some(format!(
                     "Kalıcı terminal hostu kullanılamadı ({e}); bu terminal uygulamayla birlikte kapanacak."
                 ));
-                None
+                Ok(None)
             }
         }
     }
@@ -1162,7 +1183,7 @@ fn start_terminal(
         )
     });
     let cli = cli_program(&selection.program).map_err(error)?;
-    let remote = match host.client_for_start(&mut inner) {
+    let remote = match host.client_for_start(&mut inner)? {
         Some(client) => {
             let spec = ted::terminal_host::SpawnSpec {
                 id: session_id.clone(),
@@ -1201,8 +1222,17 @@ fn start_terminal(
                         "Terminal hostundan yanıt alınamadı ({e}). Süreç açılmış olabilir; ikinci bir süreç başlatılmadı. Biraz sonra aynı oturumu tekrar başlatın, açıksa ona bağlanır."
                     ));
                 }
-                // Proven not started (no connection, or the host refused).
+                // Proven not started (no connection, or the host refused). Even so,
+                // the id must not exist in the host: a second copy would shadow it.
                 Err(e) => {
+                    match client.list() {
+                        Ok(list) if !list.iter().any(|s| s.id == session_id) => {}
+                        _ => {
+                            return Err(format!(
+                                "Terminal hostu bu oturumu doğrulayamadı ({e}); uygulama içinde ikinci bir süreç başlatılmadı. Biraz sonra tekrar deneyin."
+                            ));
+                        }
+                    }
                     inner.client = None;
                     inner.error = Some(format!(
                         "Kalıcı terminal hostu kullanılamadı ({e}); bu terminal uygulamayla birlikte kapanacak."
@@ -1226,6 +1256,7 @@ fn start_terminal(
                 // A fresh process shows everything it printed; an already
                 // running one is replayed from the oldest retained byte.
                 cursor: info_cursor(&info),
+                replay_until: if existed { info.seq_end } else { 0 },
                 exit_code: None,
                 last_output: std::time::Instant::now(),
             },
@@ -1351,6 +1382,7 @@ fn poll_remote(
 ) -> Result<Output, String> {
     match client.read(id, &tab.launch, tab.cursor) {
         Ok(out) => {
+            let replay = tab.cursor < tab.replay_until;
             tab.cursor = out.next;
             if !out.bytes.is_empty() {
                 tab.last_output = std::time::Instant::now();
@@ -1364,6 +1396,7 @@ fn poll_remote(
                 exit_code: tab.exit_code.filter(|_| quiet),
                 dropped_bytes: out.dropped as usize,
                 bytes: out.bytes,
+                replay,
             })
         }
         Err(e) => {
@@ -1378,6 +1411,7 @@ fn poll_remote(
                     bytes: Vec::new(),
                     exit_code: tab.exit_code,
                     dropped_bytes: 0,
+                    replay: false,
                 });
             }
             Err(e)

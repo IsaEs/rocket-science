@@ -156,13 +156,17 @@ function addTab(selection,restored=false){
     // The process died with the app: show what it printed, offer to resume.
     button.textContent=selection.key+" · Kapalı";
     invoke("terminal_history",{sessionId:id}).then(bytes=>{
-      if(bytes.length)term.write(Uint8Array.from(bytes));
+      t.replaying=true;
+      const done=()=>{t.replaying=false;};
+      if(bytes.length)term.write(Uint8Array.from(bytes),done);else done();
       term.writeln("\r\n[TED yeniden açıldı · Süreç uygulamayla birlikte kapanmıştı. Önceki çıktı yukarıda; 'Oturumu devam ettir' ile aynı oturuma devam edebilirsin.]");
     }).catch(e=>message(e));
   }
   // Never interpret terminal output as HTML, never register a URL-opening handler.
   term.onData(data=>{
-    if(t.exited||starting)return;
+    // Replies the terminal view generates while old output is replayed (cursor
+    // position, device attributes, colour queries) are not input of the user.
+    if(t.exited||starting||t.replaying)return;
     t.send=t.send.then(()=>invoke("terminal_write",{sessionId:id,data})).catch(e=>message(e));
   });
   term.onResize(()=>{if(visibleIds().includes(id))resize(t);});
@@ -233,7 +237,10 @@ async function poll(){
       // Ignore a late read from an earlier PTY of the same UUID.
       if(starting||tabs.get(id)!==t)continue;
       if(out.dropped_bytes){t.term.reset();t.term.writeln("[TED · Arka plan çıktısının "+out.dropped_bytes+" baytı bellek sınırını aştı. Oturum geçmişi korunuyor.]");}
-      if(out.bytes.length)await new Promise(resolve=>t.term.write(Uint8Array.from(out.bytes),resolve));
+      if(out.bytes.length){
+        t.replaying=out.replay===true;
+        try{await new Promise(resolve=>t.term.write(Uint8Array.from(out.bytes),resolve));}finally{t.replaying=false;}
+      }
       if(!starting&&tabs.get(id)===t&&out.exit_code!==null&&out.bytes.length===0){
         t.exited=true;updateCollapsedCount();t.button.textContent=t.selection.key+" · Bitti";
         t.term.writeln("\r\n[CLI kapandı · çıkış "+out.exit_code+". Oturum kaydı korunuyor.]");

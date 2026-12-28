@@ -23,7 +23,9 @@ enum Inner {
     #[cfg(unix)]
     Unix(std::os::unix::net::UnixStream),
     #[cfg(windows)]
-    Pipe(std::fs::File),
+    /// The file and the read timeout in milliseconds (0 = wait for ever), shared
+    /// by clones.
+    Pipe(std::fs::File, std::sync::Arc<std::sync::atomic::AtomicU64>),
 }
 
 impl Stream {
@@ -32,12 +34,15 @@ impl Stream {
             #[cfg(unix)]
             Inner::Unix(s) => s.try_clone().map(|s| Self(Inner::Unix(s))),
             #[cfg(windows)]
-            Inner::Pipe(f) => f.try_clone().map(|f| Self(Inner::Pipe(f))),
+            Inner::Pipe(f, t) => f
+                .try_clone()
+                .map(|f| Self(Inner::Pipe(f, std::sync::Arc::clone(t)))),
         }
     }
 
-    /// Best effort: named pipes have no read timeout, but only the same user can
-    /// connect to one.
+    /// Unix: socket timeout. Windows: reads poll `PeekNamedPipe` until data, a
+    /// closed peer or the deadline, so a hung host never blocks the caller for
+    /// ever (the call then fails like a lost connection).
     pub fn set_read_timeout(&self, timeout: Option<Duration>) {
         match &self.0 {
             #[cfg(unix)]
@@ -45,9 +50,10 @@ impl Stream {
                 let _ = s.set_read_timeout(timeout);
             }
             #[cfg(windows)]
-            Inner::Pipe(_) => {
-                let _ = timeout;
-            }
+            Inner::Pipe(_, t) => t.store(
+                timeout.map_or(0, |d| (d.as_millis() as u64).max(1)),
+                std::sync::atomic::Ordering::Relaxed,
+            ),
         }
     }
 }
@@ -58,7 +64,16 @@ impl Read for Stream {
             #[cfg(unix)]
             Inner::Unix(s) => s.read(buf),
             #[cfg(windows)]
-            Inner::Pipe(f) => f.read(buf),
+            Inner::Pipe(f, t) => {
+                let limit = t.load(std::sync::atomic::Ordering::Relaxed);
+                if limit > 0 && !imp::wait_readable(f, Duration::from_millis(limit))? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "terminal host did not answer in time",
+                    ));
+                }
+                f.read(buf)
+            }
         }
     }
 }
@@ -69,7 +84,7 @@ impl Write for Stream {
             #[cfg(unix)]
             Inner::Unix(s) => s.write(buf),
             #[cfg(windows)]
-            Inner::Pipe(f) => f.write(buf),
+            Inner::Pipe(f, _) => f.write(buf),
         }
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -77,7 +92,7 @@ impl Write for Stream {
             #[cfg(unix)]
             Inner::Unix(s) => s.flush(),
             #[cfg(windows)]
-            Inner::Pipe(f) => f.flush(),
+            Inner::Pipe(f, _) => f.flush(),
         }
     }
 }
@@ -199,11 +214,42 @@ mod imp {
             Pipes::{
                 ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeServerProcessId,
                 PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
-                PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+                PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, PeekNamedPipe,
             },
             Threading::{GetCurrentProcess, OpenProcessToken},
         },
     };
+
+    /// True when a read will not block: data is waiting, or the peer is gone (the
+    /// read then reports end of stream). False once `limit` has passed.
+    pub fn wait_readable(file: &std::fs::File, limit: Duration) -> io::Result<bool> {
+        let deadline = std::time::Instant::now() + limit;
+        loop {
+            let mut available = 0u32;
+            // SAFETY: the handle belongs to `file`; only the byte count is requested.
+            let ok = unsafe {
+                PeekNamedPipe(
+                    file.as_raw_handle().cast(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut available,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                // Broken pipe and friends: let the read report it.
+                return Ok(true);
+            }
+            if available > 0 {
+                return Ok(true);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
 
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -330,9 +376,10 @@ mod imp {
                 .lock()
                 .map_err(|_| io::Error::other("pipe lock"))? = self.create(false)? as usize;
             // SAFETY: the handle is owned by exactly this File from now on.
-            Ok(Stream(Inner::Pipe(unsafe {
-                std::fs::File::from_raw_handle(handle.cast())
-            })))
+            Ok(Stream(Inner::Pipe(
+                unsafe { std::fs::File::from_raw_handle(handle.cast()) },
+                Default::default(),
+            )))
         }
     }
 
@@ -395,7 +442,7 @@ mod imp {
                 "pipe is served by process {server_pid}, expected {expected_pid}"
             )));
         }
-        Ok(Stream(Inner::Pipe(file)))
+        Ok(Stream(Inner::Pipe(file, Default::default())))
     }
 }
 

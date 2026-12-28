@@ -403,6 +403,8 @@ struct Session {
     input: SyncSender<Vec<u8>>,
     ring: Arc<Mutex<Ring>>,
     cwd: String,
+    /// What this process is, for adoption: program and the agent record it serves.
+    identity: String,
     cols: u16,
     rows: u16,
     started_at: String,
@@ -410,10 +412,26 @@ struct Session {
     live: Option<agent_live::Registration>,
 }
 
+/// Program and agent record of a request. Arguments are left out on purpose:
+/// starting and resuming the same task use different ones.
+fn identity_of(spec: &SpawnSpec) -> String {
+    let program = Path::new(&spec.program)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    match &spec.live {
+        Some(live) => format!(
+            "{program}|{}|{}|{}",
+            live.provider, live.kind, live.record_id
+        ),
+        None => program,
+    }
+}
+
 impl Session {
-    /// Requests that name a launch must name this process' launch.
+    /// A request must name this process' launch; an absent one is refused.
     fn matches(&self, launch: &Option<String>) -> bool {
-        launch.as_ref().is_none_or(|l| *l == self.launch)
+        launch.as_ref().is_some_and(|l| *l == self.launch)
     }
     fn refresh(&mut self, state_dir: &Path) {
         if self.exit_code.is_none()
@@ -498,10 +516,10 @@ impl Host {
             let info = existing.info(&spec.id, &self.state_dir);
             if info.alive {
                 // A different request for a live id is a client bug, not a reuse.
-                if info.cwd != spec.cwd {
+                if info.cwd != spec.cwd || existing.identity != identity_of(&spec) {
                     return Reply::fail(
                         "conflict",
-                        "a running terminal with this id uses another directory",
+                        "a running terminal with this id is another program, task or directory",
                     );
                 }
                 // The caller adopts the running process (and its launch id).
@@ -610,6 +628,7 @@ impl Host {
             input,
             ring,
             cwd: spec.cwd.clone(),
+            identity: identity_of(spec),
             cols: spec.cols,
             rows: spec.rows,
             started_at: chrono::Utc::now().to_rfc3339(),
@@ -1045,7 +1064,8 @@ fn open(info: &HostInfo) -> Result<Conn, ConnectError> {
         protocol: PROTOCOL,
         client_version: crate::selfupdate::version().into(),
     };
-    let reply = exchange(&mut conn, &hello).map_err(|_| ConnectError::NotRunning)?;
+    let reply = exchange(&mut conn, &hello)
+        .map_err(|e| ConnectError::Other(format!("terminal host did not answer: {e}")))?;
     if reply.ok {
         return Ok(conn);
     }
@@ -1081,7 +1101,21 @@ impl Client {
                 host_version: info.version,
             });
         }
-        let conn = open(&info)?;
+        let conn = match open(&info) {
+            Ok(conn) => conn,
+            // The endpoint is missing: that proves absence only when the recorded
+            // process is gone too. A live process behind an unreachable endpoint
+            // may still own terminals.
+            Err(ConnectError::NotRunning)
+                if !matches!(agent_live::probe(info.pid), agent_live::Probe::Absent) =>
+            {
+                return Err(ConnectError::Other(format!(
+                    "terminal host (pid {}) is alive but not reachable",
+                    info.pid
+                )));
+            }
+            Err(e) => return Err(e),
+        };
         Ok(Self {
             state_dir: state_dir.to_path_buf(),
             info,
@@ -1408,6 +1442,13 @@ fn harden_dir(dir: &Path) -> Result<()> {
         }
         let sid = crate::terminal_host_transport::current_user_sid()
             .context("cannot read the current user SID")?;
+        // Drop every explicit entry someone may have added earlier (and let the
+        // children inherit again), then keep only the current user on the folder.
+        let _ = crate::background_process::command("icacls")
+            .arg(dir)
+            .args(["/reset", "/T", "/C", "/Q"])
+            .stdin(std::process::Stdio::null())
+            .output();
         let status = crate::background_process::command("icacls")
             .arg(dir)
             .args(["/inheritance:r", "/grant:r"])
@@ -1485,7 +1526,7 @@ fn desktop_gate(state_dir: &Path) -> Result<(), String> {
 
 fn gate_decision(host: &HostStatus, new_protocol: Option<u32>) -> Result<(), String> {
     match host.state {
-        "none" => Ok(()),
+        "none" if host.live_known => Ok(()),
         "compatible" if !host.live_known => Err(
             "ertelendi: terminal hostundaki açık oturumlar okunamadı; okunana kadar güncelleme yapılmaz"
                 .to_string(),
@@ -1500,7 +1541,7 @@ fn gate_decision(host: &HostStatus, new_protocol: Option<u32>) -> Result<(), Str
         )),
         // Its sessions cannot be counted from here: never assume there are none.
         _ => Err(format!(
-            "ertelendi: çalışan terminal hostu (sürüm {}) bu TED ile uyumsuz; açık terminal olabilir, kapanınca tekrar deneyin",
+            "ertelendi: çalışan terminal hostu (sürüm {}) bu TED ile uyumsuz veya yanıt vermiyor; açık terminal olabilir, kapanınca tekrar deneyin",
             host.host_version.as_deref().unwrap_or("?")
         )),
     }
@@ -1541,7 +1582,15 @@ pub fn status(state_dir: &Path) -> HostStatus {
             host_version: Some(host_version),
             host_protocol: Some(host_protocol),
         },
-        Err(_) => HostStatus {
+        // Anything but a proven absence: a host may be running and owning terminals.
+        Err(ConnectError::Other(_)) => HostStatus {
+            state: "unknown",
+            live_sessions: 0,
+            live_known: false,
+            host_version: None,
+            host_protocol: None,
+        },
+        Err(ConnectError::NotRunning) => HostStatus {
             state: "none",
             live_known: true,
             live_sessions: 0,
@@ -1602,6 +1651,30 @@ mod tests {
         let mut unknown = host("compatible", 0, 1);
         unknown.live_known = false;
         assert!(gate_decision(&unknown, Some(1)).is_err());
+        // A process that is there but cannot be asked is never "no host".
+        let mut silent = host("unknown", 0, 1);
+        silent.live_known = false;
+        assert!(gate_decision(&silent, Some(1)).is_err());
+    }
+
+    #[test]
+    fn a_dead_record_is_absence_but_an_unreachable_live_host_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        // No record at all: nothing runs.
+        assert_eq!(status(dir.path()).state, "none");
+        // A record that names this (live) process but no endpoint: not "none".
+        let info = HostInfo {
+            endpoint: dir.path().join("nothing.sock").display().to_string(),
+            token: "t".into(),
+            protocol: PROTOCOL,
+            pid: std::process::id(),
+            version: "x".into(),
+            exe: String::new(),
+            started_at: String::new(),
+        };
+        std::fs::create_dir_all(info_path(dir.path()).parent().unwrap()).unwrap();
+        std::fs::write(info_path(dir.path()), serde_json::to_vec(&info).unwrap()).unwrap();
+        assert_ne!(status(dir.path()).state, "none");
     }
 
     #[test]
