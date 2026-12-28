@@ -983,4 +983,220 @@ mod tests {
             assert!(has_tag(&target, "v8"));
         }
     }
+
+    // Windows port of install_flow: real PE fixtures compiled with rustc, file:/// release source.
+    // The checks under test (SHA256SUMS, manifest digest, staged-file recheck, desktop lease,
+    // exact rollback) are the production ones; nothing is stubbed out.
+    #[cfg(windows)]
+    mod install_flow_win {
+        use super::super::*;
+        use std::sync::OnceLock;
+
+        static FIX: OnceLock<PathBuf> = OnceLock::new();
+        fn fixtures() -> &'static PathBuf {
+            FIX.get_or_init(|| {
+                let dir = std::env::temp_dir().join(format!("ted-updfix-{}", std::process::id()));
+                std::fs::create_dir_all(&dir).unwrap();
+                for (name, tag, extra) in [("v8", "v8", ""), ("v9", "v9", ""), ("v9evil", "v9", "// different bytes\n")] {
+                    let src = dir.join(format!("{name}.rs"));
+                    std::fs::write(&src, format!("{extra}fn main(){{ if std::env::args().any(|a| a==\"--version\") {{ println!(\"ted 0.9.0 ({tag})\"); }} else {{ std::thread::sleep(std::time::Duration::from_secs(25)); }} }}\n")).unwrap();
+                    let st = Command::new("rustc").args(["--edition=2021", "-O"]).arg(&src).arg("-o").arg(dir.join(format!("{name}.exe"))).status().unwrap();
+                    assert!(st.success());
+                }
+                dir
+            })
+        }
+        fn url_base(dir: &Path) -> String {
+            format!("file:///{}", dir.display().to_string().replace('\\', "/"))
+        }
+        fn release(dir: &Path, sums: Option<&str>) -> Source {
+            let tag_dir = dir.join("o/r/releases/download/v9");
+            std::fs::create_dir_all(&tag_dir).unwrap();
+            let name = asset_names("ted").remove(0);
+            let exe = tag_dir.join(&name);
+            std::fs::copy(fixtures().join("v9.exe"), &exe).unwrap();
+            let digest = sha256_hex(&std::fs::read(&exe).unwrap());
+            if let Some(sums) = sums {
+                let line = sums.replace("HASH", &digest).replace("NAME", &name);
+                std::fs::write(tag_dir.join("SHA256SUMS"), line).unwrap();
+            }
+            Source {
+                base: url_base(dir),
+                repo: "o/r".into(),
+                proxy: None,
+            }
+        }
+        fn installed(dir: &Path) -> PathBuf {
+            let target = dir.join("ted-installed.exe");
+            std::fs::copy(fixtures().join("v8.exe"), &target).unwrap();
+            target
+        }
+
+        #[test]
+        fn win_verified_install_replaces_and_a_refusing_gate_leaves_the_old_binary() {
+            let dir = tempfile::tempdir().unwrap();
+            let source = release(dir.path(), Some("HASH  NAME\n"));
+            let target = installed(dir.path());
+            let err = install_gated(
+                &source,
+                "ted",
+                "v9",
+                &fetch_manifest(&source, "v9").unwrap(),
+                &target,
+                &|_| Err("ertelendi".into()),
+            )
+            .unwrap_err();
+            assert_eq!(err, "ertelendi");
+            assert!(has_tag(&target, "v8"), "old binary untouched");
+            let leftovers = std::fs::read_dir(dir.path())
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().contains(".new-"))
+                .count();
+            assert_eq!(leftovers, 0, "no staged file is left behind");
+            assert_eq!(
+                install_gated(
+                    &source,
+                    "ted",
+                    "v9",
+                    &fetch_manifest(&source, "v9").unwrap(),
+                    &target,
+                    &|_| Ok(())
+                ),
+                Ok(Outcome::Installed)
+            );
+            assert!(has_tag(&target, "v9"));
+        }
+
+        #[test]
+        fn win_desktop_lease_held_through_swap_refusal_and_exact_rollback() {
+            let dir = tempfile::tempdir().unwrap();
+            let source = release(dir.path(), Some("HASH  NAME\n"));
+            let target = installed(dir.path());
+            let state = dir.path().join("state");
+            let lock_path = state.join("desktop.lock");
+            let guard = crate::terminal_host::UpdateGuard::acquire(&state).unwrap();
+            let manifest = fetch_manifest(&source, "v9").unwrap();
+            let gate = |_: &Path| -> Result<()> {
+                assert!(
+                    crate::file_lock::FileLock::try_acquire(&lock_path)
+                        .unwrap()
+                        .is_none()
+                );
+                guard.check()
+            };
+            assert_eq!(
+                install_gated(&source, "ted", "v9", &manifest, &target, &gate),
+                Ok(Outcome::Installed)
+            );
+            assert!(has_tag(&target, "v9"));
+            assert!(
+                crate::file_lock::FileLock::try_acquire(&lock_path)
+                    .unwrap()
+                    .is_none(),
+                "held after replacement"
+            );
+            let second = installed(dir.path());
+            let refuse = |_: &Path| -> Result<()> { Err("fixture refusal".into()) };
+            assert_eq!(
+                install_gated(&source, "ted", "v9", &manifest, &second, &refuse).unwrap_err(),
+                "fixture refusal"
+            );
+            assert!(has_tag(&second, "v8"));
+            let target_lock = UpdateLock::acquire(&second).unwrap();
+            let original = std::fs::read(&second).unwrap();
+            let missing = dir.path().join("missing-stage");
+            assert!(replace(&second, &missing).is_err());
+            assert_eq!(std::fs::read(&second).unwrap(), original, "exact rollback");
+            assert!(
+                crate::file_lock::FileLock::try_acquire(&lock_path)
+                    .unwrap()
+                    .is_none(),
+                "held after rollback"
+            );
+            drop(target_lock);
+            drop(guard);
+            assert!(
+                crate::file_lock::FileLock::try_acquire(&lock_path)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+
+        #[test]
+        fn win_changed_manifest_and_swapped_stage_are_never_installed() {
+            let dir = tempfile::tempdir().unwrap();
+            let source = release(dir.path(), Some("HASH  NAME\n"));
+            let checked = fetch_manifest(&source, "v9").unwrap();
+            let target = installed(dir.path());
+            let name = asset_names("ted").remove(0);
+            let tag_dir = dir.path().join("o/r/releases/download/v9");
+            let evil = std::fs::read(fixtures().join("v9evil.exe")).unwrap();
+            std::fs::write(tag_dir.join(&name), &evil).unwrap();
+            std::fs::write(
+                tag_dir.join("SHA256SUMS"),
+                format!("{}  {name}\n", sha256_hex(&evil)),
+            )
+            .unwrap();
+            let err =
+                install_gated(&source, "ted", "v9", &checked, &target, &|_| Ok(())).unwrap_err();
+            assert!(err.contains("tutmuyor"), "{err}");
+            assert!(has_tag(&target, "v8"));
+            let dir2 = tempfile::tempdir().unwrap();
+            let source2 = release(dir2.path(), Some("HASH  NAME\n"));
+            let target2 = installed(dir2.path());
+            let swap = |staged: &Path| -> Result<()> {
+                std::fs::copy(fixtures().join("v9evil.exe"), staged)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            };
+            let err = install_gated(
+                &source2,
+                "ted",
+                "v9",
+                &fetch_manifest(&source2, "v9").unwrap(),
+                &target2,
+                &swap,
+            )
+            .unwrap_err();
+            assert!(err.contains("değişti"), "{err}");
+            assert!(has_tag(&target2, "v8"), "installed binary untouched");
+        }
+
+        #[test]
+        fn win_second_updater_refused_and_missing_checksums_never_install() {
+            let dir = tempfile::tempdir().unwrap();
+            let target = installed(dir.path());
+            let first = UpdateLock::acquire(&target).expect("first");
+            assert!(UpdateLock::acquire(&target).is_err());
+            drop(first);
+            assert!(UpdateLock::acquire(&target).is_ok());
+            let source = release(dir.path(), None);
+            let err = install(&source, "ted", "v9", &target).unwrap_err();
+            assert!(err.contains("SHA256SUMS"), "{err}");
+        }
+
+        #[test]
+        fn win_replacing_a_running_executable_is_allowed_by_windows() {
+            let dir = tempfile::tempdir().unwrap();
+            let source = release(dir.path(), Some("HASH  NAME\n"));
+            let target = installed(dir.path());
+            let mut running = Command::new(&target).spawn().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let res = install_gated(
+                &source,
+                "ted",
+                "v9",
+                &fetch_manifest(&source, "v9").unwrap(),
+                &target,
+                &|_| Ok(()),
+            );
+            let still_running = running.try_wait().unwrap().is_none();
+            running.kill().ok();
+            running.wait().ok();
+            assert_eq!(res, Ok(Outcome::Installed));
+            assert!(still_running, "the old process keeps running");
+            assert!(has_tag(&target, "v9"));
+        }
+    }
 }
