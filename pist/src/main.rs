@@ -108,7 +108,7 @@ enum Cmd {
     },
     /// Jira task'ı (profil) için servislerin worktree'lerini aç: pist worktree PROJ-123 shopping
     #[command(
-        after_long_help = "Örnek: pist worktree PROJ-123 shopping --json\nAna klonda git fetch yapabilir; yeni yerel branch/worktree açar. Var olan worktree korunur."
+        after_long_help = "Örnek: pist worktree PROJ-123 shopping --json\nAna klonda git fetch yapabilir; yeni yerel branch/worktree açar. Var olan worktree korunur.\nKatı mod: pist worktree PROJ-123 shopping --from origin/release/1.4 [--branch ad]. Fallback yok: fetch/ref hatasında durur, tam o commit'te açar, push yapmaz."
     )]
     Worktree {
         #[arg(value_parser = name)]
@@ -116,6 +116,13 @@ enum Cmd {
         /// Verilmezse profilde Feature işaretli servisler
         #[arg(value_parser = name)]
         services: Vec<String>,
+        /// Katı mod: başlangıç noktası, tam SHA veya uzak ref (origin/<ad>, tag). Tek servisle
+        /// kullanılır; fallback yok, fetch/ref hatasında durur, push yapmaz
+        #[arg(long)]
+        from: Option<String>,
+        /// Katı modda yeni branch adı ([worktree] branch şablonu varsayılan)
+        #[arg(long, requires = "from")]
+        branch: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -372,6 +379,7 @@ pub(crate) fn tail(
 pub(crate) fn prepare(
     feature: &str,
     services: Vec<String>,
+    strict: Option<(&str, Option<&str>)>,
 ) -> io::Result<Vec<(String, Result<git::Prepared, String>)>> {
     let config = config::Config::load()?;
     let mut services = services;
@@ -396,10 +404,19 @@ pub(crate) fn prepare(
             return Err(io::Error::other(format!("'{id}' pist.toml içinde yok")));
         }
     }
+    if strict.is_some() && services.len() != 1 {
+        return Err(io::Error::other(
+            "katı mod (from) tam olarak bir servisle kullanılır: başlangıç SHA'sı repoya özeldir",
+        ));
+    }
     Ok(services
         .into_iter()
         .map(|id| {
-            let result = git::prepare(&config, feature, &id).map_err(|e| e.to_string());
+            let result = match strict {
+                Some((from, branch)) => git::prepare_strict(&config, feature, &id, from, branch),
+                None => git::prepare(&config, feature, &id),
+            }
+            .map_err(|e| e.to_string());
             (id, result)
         })
         .collect())
@@ -515,9 +532,15 @@ fn execute(command: Cmd) -> io::Result<u8> {
         Cmd::Worktree {
             feature,
             services,
+            from,
+            branch,
             json,
         } => {
-            let results = prepare(&feature, services)?;
+            let results = prepare(
+                &feature,
+                services,
+                from.as_deref().map(|f| (f, branch.as_deref())),
+            )?;
             let failed = results.iter().filter(|(_, r)| r.is_err()).count();
             if json {
                 let value: serde_json::Map<String, serde_json::Value> = results
@@ -541,6 +564,9 @@ fn execute(command: Cmd) -> io::Result<u8> {
                                 _ => "yeni branch",
                             };
                             writeln!(out, "{id}: {} ⎇ {} ({how})", p.dir.display(), p.branch)?;
+                            if let Some(w) = &p.warning {
+                                writeln!(out, "{id}: UYARI {w}")?;
+                            }
                         }
                         Err(e) => writeln!(out, "{id}: HATA {e}")?,
                     }

@@ -72,8 +72,10 @@ fn tools() -> Value {
         ),
         tool(
             "worktree",
-            "Profil (Jira task'ı) için servislerin worktree'lerini açar. Adında profil geçen branch varsa onu, yoksa base'ten yeni branch açar. Var olana dokunmaz.",
-            json!({ "profile": profile, "services": services }),
+            "Profil (Jira task'ı) için servislerin worktree'lerini açar. Adında profil geçen branch varsa onu, yoksa base'ten yeni branch açar. Var olana dokunmaz. `from` (tam SHA veya origin ref/tag) verilirse katı mod: tek servis, fallback yok, fetch/ref hatasında durur, tam o commit'ten yeni branch açar, push yapmaz.",
+            json!({ "profile": profile, "services": services,
+                "from": { "type": "string", "description": "Katı mod başlangıcı: tam SHA veya origin/<ad>, tag" },
+                "branch": { "type": "string", "description": "Katı modda yeni branch adı (yoksa [worktree] branch şablonu)" } }),
             &["profile"],
         ),
         tool(
@@ -186,17 +188,20 @@ impl Server {
             "check" => json!({ "findings": crate::checks()? }),
             "worktree" => {
                 let services = control::names(&args["services"])?;
-                let results: serde_json::Map<String, Value> =
-                    crate::prepare(&profile()?, services)?
-                        .into_iter()
-                        .map(|(id, r)| {
-                            let v = match r {
-                                Ok(p) => json!(p),
-                                Err(e) => json!({ "error": e }),
-                            };
-                            (id, v)
-                        })
-                        .collect();
+                let results: serde_json::Map<String, Value> = crate::prepare(
+                    &profile()?,
+                    services,
+                    text(args, "from")?.map(|from| (from, text(args, "branch").ok().flatten())),
+                )?
+                .into_iter()
+                .map(|(id, r)| {
+                    let v = match r {
+                        Ok(p) => json!(p),
+                        Err(e) => json!({ "error": e }),
+                    };
+                    (id, v)
+                })
+                .collect();
                 Value::Object(results)
             }
             "start" => self.control(json!({

@@ -87,6 +87,10 @@ Eski sürümde seçimler `~/.pist/state.json`'daydı; dosya yoksa ilk açılış
 Adında profil geçen bir branch zaten varsa (yerelde veya `origin`'de) yeni branch açılmaz, o kullanılır.
 Birden fazla varsa hata verir; worktree'yi elle aç.
 
+`fetch origin` başarısız olursa normal mod yereldeki (eski olabilir) ref'lerle devam eder ve sonuçta `warning` yazar.
+
+**Katı mod** (`pist worktree PROJ-1 shop --from origin/release/1.4 [--branch ad]`, MCP `worktree` için `from`/`branch`): fallback yok. Başlangıç tam SHA veya `origin` ref/tag olmalı; yerel branch, `origin/HEAD` ve `HEAD` kullanılmaz. Fetch başarısızsa, ref çözülemezse, branch zaten varsa veya var olan worktree başlangıçtan türemiyorsa hata verir. Tam o commit'ten yeni branch açar, hiçbir şey push etmez. Tek servisle kullanılır.
+
 ```toml
 [worktree]
 base = "origin/develop"
