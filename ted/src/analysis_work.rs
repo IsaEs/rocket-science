@@ -183,21 +183,129 @@ pub(crate) fn analysis_prompt(key: &str, revision: u64) -> String {
 /// Fixed rules for starting development: one development sub-task, one worktree and one
 /// branch per microservice, based on that service's live version. Generic on purpose:
 /// service names, issue types and hosts come from the user's config and Jira.
-const DEVELOPMENT_RULES: &str = "Development başlangıç kuralları (sırayla uygula):\n\
-1. Etkilenen microservisleri analizden/Jira bağlamından çıkar ve listeyi bana göster; emin değilsen sor.\n\
-2. Her microservis için ayrı bir development alt görevi (sub-task) olmalı. Story altındaki mevcut alt görevleri `radar jira subtasks <KEY>` ile oku; hangi alt görevin hangi servise ait olduğu başlıktan/açıklamadan belli değilse bana sor, tahmin etme. Eksik servisler için önce `ted work package add <KEY> \"<başlık>\" --repo <servis-repo>` ile yerel paket ekle, sonra `ted work subtasks <KEY> --package <paket-id>` ile sadece neyin açılacağını göster. Alt görevleri ben açıkça onaylamadan `--approve` ile OLUŞTURMA; onayım gelince aynı paketleri ve güncel Jira alt görevlerini tekrar doğrula. Değişiklik/çakışma varsa yeni önizleme göster ve tekrar onay al.\n\
+const DEVELOPMENT_RULES_TEMPLATE: &str = "Development başlangıç kuralları (sırayla uygula):\n\
+1. Etkilenen microservisleri analizden/Jira bağlamından çıkar ve listeyi bana göster; emin değilsen sor. TED paket listesindeki repo, Pist'teki tam servis/kütüphane adı olmalı; benzer isim veya depo slug'ından eşleme tahmin etme. Yalnız planlama kayıtları (repo, alt görev ve branch üçü de boş; planning_only_packages) development hedefi değildir; onlar için Jira alt görevi, worktree, branch, build veya oturum açma.\n\
+2. Her development microservisi için ayrı ve benzersiz alt görev (sub-task) ve tam kayıtlı branch olmalı. Story altındaki mevcut alt görevleri `radar jira subtasks {KEY}` ile oku; hangi alt görevin hangi servise ait olduğu belirsizse bana sor. Var olan ama TED'de kayıtlı olmayan alt görevi yeniden oluşturma veya work.json düzenleme; güvenli eşleme yoksa dur. Eksik servis için yerel paket hazırlama ve `ted work subtasks {KEY} --package <paket-id>` önizlemesi mümkündür; alt görevi ben açıkça onaylamadan --approve ile OLUŞTURMA; onayım gelince aynı paketleri ve güncel Jira alt görevlerini tekrar doğrula. Değişiklik/çakışma varsa yeni önizleme göster ve tekrar onay al.\n\
 3. Her servisin ve hedef ortamın canlı sürüm kaydını yukarıdaki salt okunur MCP ile veya izinli `radar live list` ile oku (ortak LIVE_VERSIONS_FILE, varsayılan ~/.live-versions.toml). Kesin kayıt anahtarı eksik/belirsizse bana sor; varsayılan branch'e düşme.\n\
-4. Her alt görev kendi worktree'sinde çalışır. Önce mevcut branch/worktree durumunu kontrol et. Bu alt göreve ait mevcut çalışma varsa repo, branch ve dizini doğrula; mevcut HEAD ve yerel değişiklikleri koruyarak devam et, yeniden oluşturma veya canlı SHA’ya eşitleme. Eşleşme belirsizse bana sor. Gerçekten yeni çalışma için servisin doğru klonunda izinli `git fetch` başarılı olduktan sonra seçilen tam ref’i tekil commit SHA’sına çöz ve bildir. Adında alt görev anahtarı geçen branch’i yalnız bu sabit SHA’dan aç (ör. `git branch feature/<ALT-GÖREV-KEY> <tam-commit-SHA>`), ardından `pist worktree <ALT-GÖREV-KEY> <servis>` ile hazırla. Dönen repo, dizin, branch ve yeni worktree HEAD’ini doğrula; yeni HEAD bildirilen SHA ile aynı değilse dur ve bana sor, otomatik reset/rebase yapma. Başka alt görevin worktree'sine dokunma, bir servisin değişikliğini diğerinin worktree'sinde yapma.\n\
-5. Her alt görevde yalnızca o servisin kapsamını geliştir, test et ve sonucu `ted work package set` ile yerel pakete not düş. PR/merge, deploy ve Jira geçişini ayrıca istemedikçe yapma.\n\
-Bu komutlar (radar, ted, pist) çalışmıyorsa veya yetkin yoksa bunu aşmaya çalışma; hangi adımın yapılamadığını söyle.\n";
+4. Her worktree/çalıştırma/build öncesinde `ted_workspace_work_get` ve `ted_workspace_analysis_get` yeniden oku. MCP yoksa `ted work show {KEY}` ile paket/digest oku ve TED arayüzünde benim güncel development onayını doğrulamamı iste. Gördüğün package_binding_digest aşağıdaki onaylı digest ile birebir aynı, analysis_get ready=true (veya kullanıcı tarafından güncel TED onayı doğrulanmış) ve package_bindings_need_review=false olmalı. Güncel paketten benzersiz id, kayıtlı child, tam servis ve branch seç; aynı servis/alt görev için birden çok belirsiz paket, boş/yanlış alan, digest veya branch değişikliği varsa hiçbir Git/Pist eylemi yapma, bana sor ve yeni onaylı yönergeyi al. Branch değişecekse önce güncel digest, paket id, eski/yeni branch, child ve servisi bana göster. Yalnız açık onayımı aldıktan sonra ayrı işlem olarak `ted work package set {KEY} <paket-id> --branch <yeni-ad> --expected-binding <güncel-digest> --expected-subtask <kayıtlı-child> --expected-repo <tam-servis> --confirm-binding` (MCP package_set aynı alanlar, confirm_binding:true) kullan; child anahtarı branch'te tam token olmalı. Eski analiz onayı korunur, development bloke olur. Yeni digest ve tüm paket bağlarını bana tekrar göster; benim ayrı açık onayımı almadan `ted work package review {KEY} --expected-binding <yeni-digest> --confirm-binding` veya MCP package_review çağırma. Onayı kendin varsayma; onaylandıktan sonra analysis_get'teki yeni yönergeyi oku. Sadece bayrak kullanmak insan onayı kanıtı değildir.\n\
+5. Her alt görev kendi worktree'sinde çalışır. Önce mevcut branch/worktree durumunu kontrol et. Bu alt göreve ait mevcut çalışma varsa repo, branch ve dizini doğrula; mevcut HEAD ve yerel değişiklikleri koruyarak devam et, yeniden oluşturma veya canlı SHA’ya eşitleme. Gerçekten yeni çalışma için servisin doğru klonunda izinli `git fetch` başarılı olduktan sonra seçilen tam ref’i tekil commit SHA’sına çöz ve bildir. Worktree’yi yalnız bu sabit SHA’dan, katı modla aç; Pist profili ÜST hikâyenin anahtarıdır, alt görevin branch’i açıkça verilir: `pist worktree {KEY} <servis> --from <tam-commit-SHA> --origin-url <aşağıdaki listedeki servisin beklenen origin URL’si> --branch <paketteki branch>` (URL birebir eşleşmeli; fallback yok, fetch/ref hatasında hata verir; kendin git branch veya git worktree ile açma). Geleneksel ebeveyn klasöründeki mevcut iş ancak doğru canlı SHA'dan türemiş, doğru repo ve tam branch doğrulanmışsa aynı katı komutla benim açık onayımdan sonra bağlanabilir; otomatik benimseme/adopt yok. Farklı yerdeki geçerli eski worktree için kullanıcıya tam path/branch ile [worktree.legacy.<profil>.<servis>] ayarını incelet; kendin ayarı değiştirme, legacy ile bağlı kayıt çelişiyorsa dur. Eski düzende alt görev anahtarıyla açılmış bir worktree (.worktrees/<ALT-GÖREV-KEY>/<servis>) varsa taşıma, silme, reset veya yeniden oluşturma yapma; durumu bildir, taşımayı yalnız ben kendim `pist worktree-move <ALT-GÖREV-KEY> {KEY} <servis> --branch <ad> --confirm-no-resumable-session` ile yaparım, sen çalıştırma (MCP’de bu araç yoktur). Bağlama/taşıma öncesinde work_get/oturum kayıtlarında saklanmış cwd (özgün ve kanonik) üzerinden eski klasörü kullanan devam ettirilebilir oturumları kontrol et; varsa veya belirsizse işlemi ertele, oturum kayıtlarını yeniden yazma. Yeni oluşturulan worktree için dönen repo, dizin ve branch ile HEAD'i doğrula; yeni HEAD bildirilen SHA ile aynı değilse dur ve bana sor, otomatik reset/rebase yapma. Mevcut işin ileri HEAD'ini geri alma.\n\
+6. Pist ayarında gerçekten [services] altında kayıtlı çalıştırılabilir servisi seç; yalnız [libs] altında tanımlı kütüphanenin katı worktree hazırlığı mümkündür, ama kütüphane doğrudan start hedefi değildir. Seçtiğin tek development paketinin servisini Pist ile çalıştırırken/derlerken her defasında güncel tam branch'i açıkça beklenen olarak ver: `pist start {KEY} <servis> --expect <servis>=<paketteki branch>` veya Pist MCP start profile={KEY}, services=[tam-servis], expect={tam-servis:tam-branch}. Beklenen branch'in bağlı/legacy kayıtla uyuşması gerekir; kayıt eksik/okunamaz/farklıysa dur, fallback veya boş expect kullanma; birden fazla servisi otomatik başlatma. TED bu komutu çalıştırmaz, Pist yerel kayıtları denetler; GUI'deki yerel branch kaydı TED'in güncel paket onayının kanıtı değildir. Kapsamındaki servisi geliştir/test et ve sonucu branch'e dokunmadan `ted work package set` ile yerel not/durum olarak kaydet. PR/merge, deploy ve Jira geçişini ayrıca istemedikçe yapma.\n\
+Bu komutlar (radar, ted, pist) veya MCP erişilemezse yetkiyi aşmaya çalışma; hangi adımın yapılamadığını söyle.\n";
 
-fn development_prompt(key: &str, approval: &AnalysisApproval) -> String {
+fn valid_pist_service(service: &str) -> bool {
+    !service.is_empty()
+        && !service.starts_with(['.', '-'])
+        && service
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
+
+/// One line per package with its sub-task, service and task branch, plus explicit flags where a
+/// choice would otherwise need a guess (no heuristic: the user decides).
+fn package_lines(packages: &[crate::work::Package]) -> String {
+    let mut out = String::from("Paket listesi (alt görev → servis → branch):\n");
+    let mut per_service = std::collections::BTreeMap::<&str, usize>::new();
+    for p in packages.iter().filter(|p| !p.repo.is_empty()) {
+        *per_service.entry(p.repo.as_str()).or_default() += 1;
+    }
+    for p in packages {
+        if p.is_planning_only() {
+            out.push_str(&format!("- {} | yalnız planlama (çalıştırılmaz)\n", p.id));
+            continue;
+        }
+        let task = if p.subtask.is_empty() {
+            "alt görev yok"
+        } else {
+            p.subtask.as_str()
+        };
+        let repo = if p.repo.is_empty() {
+            "servis belirsiz"
+        } else if valid_pist_service(&p.repo) {
+            p.repo.as_str()
+        } else {
+            "servis kimliği Pist biçiminde değil; kullanıcıya sor"
+        };
+        let branch = if p.branch.is_empty() {
+            "branch bağlanmamış"
+        } else {
+            p.branch.as_str()
+        };
+        let flag = match per_service.get(p.repo.as_str()) {
+            Some(n) if *n > 1 && !p.repo.is_empty() => {
+                " — UYARI: aynı serviste birden fazla paket var; hangisi olduğunu seçme, bana sor"
+            }
+            _ => "",
+        };
+        out.push_str(&format!("- {} | {task} | {repo} | {branch}{flag}\n", p.id));
+    }
+    out.push('\n');
+    out
+}
+
+/// Generated command *hints*, not an execution adapter or permission proof.
+/// Only current ready work with complete unique locally recorded bindings
+/// yields the explicit profile/service/branch pair. SHA and origin still need
+/// independent read-only validation by the caller before any prepare.
+fn managed_pist_hints(work: &Work) -> String {
+    let mut out = String::new();
+    if !work.development_ready() || !crate::radar_bridge::valid_issue_key(&work.key) {
+        return out;
+    }
+    for package in &work.packages {
+        if !work.package_target_ready(&package.id) {
+            continue;
+        }
+        let service = &package.repo;
+        // Same lexical constraints as Pist's name parser; a repo slug or URL
+        // is never converted into an assumed local service name.
+        if !valid_pist_service(service) {
+            out.push_str(&format!(
+                "{}: Pist servis adı doğrulanamıyor; bana sor, komut yok.\n",
+                package.id
+            ));
+            continue;
+        }
+        let branch = &package.branch;
+        out.push_str(&format!(
+            "{} / {} için yalnız güncel onay tekrar doğrulanınca komut örneği (SHA/origin yer tutucu, otomatik çalışmaz):\n  pist worktree {} {} --from <tam-commit-SHA> --origin-url <onaylı-origin-URL> --branch {}\n  Yalnız ayarlı çalıştırılabilir [services] girdisi için start (library-only [libs] için doğrudan start yok):\n  pist start {} {} --expect {}={}\n",
+            package.id, package.subtask, work.key, service, branch, work.key, service, service, branch
+        ));
+        let prepare = json!({"profile":work.key,"services":[service],"from":"<tam-commit-SHA>","origin_url":"<onaylı-origin-URL>","branch":branch});
+        let start = json!({"profile":work.key,"services":[service],"expect":{(service):branch}});
+        out.push_str(&format!("  Pist MCP worktree argümanları (yer tutucuları doğrula): {prepare}\n  Aşağıdaki MCP start da yalnız ayarlı [services] girdisi için; [libs] için çağırma.\n  Pist MCP start argümanları: {start}\n"));
+    }
+    out.push('\n');
+    out
+}
+
+fn development_prompt(
+    key: &str,
+    approval: &AnalysisApproval,
+    origins: &str,
+    work: &Work,
+) -> String {
+    let rules = DEVELOPMENT_RULES_TEMPLATE.replace("{KEY}", key);
     let mut prompt = format!(
-        "Jira işi {key} için TED'de onayladığım analiz r{} sürümüne göre development'a geç. Aynı yerel çalışma dizinindeyiz. Bu TED iş klasörü ise önce ilgili kod deposunu iş bağlamından/config’ten doğrula; belirsizse sor, yanlış depoda işlem yapma. Önce mevcut Git durumunu doğrula. {baseline} TED MCP varsa ted_workspace_analysis_get ile güncel onaylı sürümü kontrol et. Revizyon onayı geçersizleştiyse dur ve bana sor. Aşağıdaki kapsam/kriterleri baz al, varsayımları ve açık soruların kabul gerekçesini göz önünde tut. Kapsam dışı değişiklik, PR/merge, deploy veya Jira geçişini ayrıca açıkça istemedikçe yapma. Test ve ilerleme sonuçlarını rapor et.\n\n{DEVELOPMENT_RULES}\nOnaylanan analiz (r{}):\n",
+        "Jira işi {key} için TED'de onayladığım analiz r{} sürümüne göre development'a geç. Aynı yerel çalışma dizinindeyiz. Bu TED iş klasörü ise önce ilgili kod deposunu iş bağlamından/config’ten doğrula; belirsizse sor, yanlış depoda işlem yapma. Önce mevcut Git durumunu doğrula. {baseline} TED MCP varsa ted_workspace_analysis_get ile güncel onaylı sürümü kontrol et. Revizyon onayı geçersizleştiyse dur ve bana sor. Aşağıdaki kapsam/kriterleri baz al, varsayımları ve açık soruların kabul gerekçesini göz önünde tut. Kapsam dışı değişiklik, PR/merge, deploy veya Jira geçişini ayrıca açıkça istemedikçe yapma. Test ve ilerleme sonuçlarını rapor et.\n\n{rules}\nOnaylanan analiz (r{}):\n",
         approval.revision,
         approval.revision,
         baseline = crate::workspace::LIVE_BASELINE_RULE
     );
+    prompt.push_str(&format!(
+        "Onaylı paket bağ digest'i: {}\n\n",
+        work.package_binding_digest()
+    ));
+    if !work.packages.is_empty() {
+        prompt.push_str(&package_lines(&work.packages));
+        prompt.push_str(&managed_pist_hints(work));
+    }
+    if origins.is_empty() {
+        prompt.push_str("Beklenen origin URL’leri TED ayarında yok (agent.repos); `--origin-url` değerini bana sor, tahmin etme.\n\n");
+    } else {
+        prompt.push_str("`--origin-url` için TED’in bildirdiği beklenen origin URL’leri (kimlik bilgisi içermez; bu servis listede yoksa bana sor):\n");
+        prompt.push_str(origins);
+        prompt.push('\n');
+    }
     for (label, text) in approval.draft.fields() {
         prompt.push_str(label);
         prompt.push_str(":\n");
@@ -215,14 +323,20 @@ impl Store {
     /// Local read-only; no Jira request, provider transcript or model call.
     pub fn analysis_get(&self, key: &str) -> Result<Value> {
         let w = self.load(key)?;
+        if w.key != key {
+            bail!("İş kaydı beklenen hikâye anahtarıyla uyuşmuyor");
+        }
         let state = w.analysis.clone().unwrap_or_default();
         Ok(json!({
             "analysis": state,
-            "ready": state.ready(),
+            "ready": w.development_ready(),
+            "package_binding_digest":w.package_binding_digest(),
+            "package_bindings_need_review":w.package_bindings_need_review(),
+            "planning_only_packages":w.planning_only_package_ids(),
             "analysis_session":session_for(&w,AnalysisStage::Analysis),
             "development_session":session_for(&w,AnalysisStage::Development),
             "analysis_prompt":analysis_prompt(key,state.revision),
-            "development_prompt":state.approval.as_ref().filter(|_|state.ready()).map(|a|development_prompt(key,a)),
+            "development_prompt":state.approval.as_ref().filter(|_|w.development_ready()).map(|a|development_prompt(key,a,&self.origin_hints,&w)),
         }))
     }
 
@@ -714,6 +828,146 @@ mod tests {
     }
 
     #[test]
+    fn package_lines_flag_missing_branches_and_ambiguous_services() {
+        let pkg = |id: &str, subtask: &str, repo: &str, branch: &str| crate::work::Package {
+            id: id.into(),
+            title: id.into(),
+            repo: repo.into(),
+            branch: branch.into(),
+            status: "todo".into(),
+            pr_url: String::new(),
+            note: String::new(),
+            subtask: subtask.into(),
+        };
+        let text = package_lines(&[
+            pkg("p1", "DEMO-11", "svc-a", "feature/DEMO-11"),
+            pkg("p2", "DEMO-12", "svc-b", ""),
+            pkg("p3", "DEMO-13", "svc-c", "feature/DEMO-13"),
+            pkg("p4", "DEMO-14", "svc-c", "feature/DEMO-14"),
+        ]);
+        assert!(text.contains("- p1 | DEMO-11 | svc-a | feature/DEMO-11\n"));
+        assert!(text.contains("- p2 | DEMO-12 | svc-b | branch bağlanmamış\n"));
+        assert_eq!(
+            text.matches("UYARI: aynı serviste birden fazla paket")
+                .count(),
+            2
+        );
+        assert!(
+            !text
+                .lines()
+                .any(|l| l.contains("svc-a") && l.contains("UYARI"))
+        );
+    }
+
+    #[test]
+    fn managed_command_hints_require_exact_ready_package_and_current_digest() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path());
+        let key = "DEMO-71";
+        store.analysis_start(key, temp.path()).unwrap();
+        store.analysis_save(key, 0, draft()).unwrap();
+        store
+            .add_package(key, "Concrete", "svc-a", "feature/DEMO-72")
+            .unwrap();
+        store.add_package(key, "Plan", "", "").unwrap();
+        let mut work = store.load(key).unwrap();
+        work.packages[0].subtask = "DEMO-72".into();
+        store.save(&work).unwrap();
+        store
+            .analysis_approve(key, 1, true, true, "Reviewed")
+            .unwrap();
+        let info = store.analysis_get(key).unwrap();
+        assert_eq!(info["ready"], true);
+        let prompt = info["development_prompt"].as_str().unwrap();
+        assert!(prompt.contains("pist worktree DEMO-71 svc-a --from <tam-commit-SHA> --origin-url <onaylı-origin-URL> --branch feature/DEMO-72"));
+        assert!(prompt.contains("pist start DEMO-71 svc-a --expect svc-a=feature/DEMO-72"));
+        assert!(prompt.contains("- p2 | yalnız planlama (çalıştırılmaz)"));
+        assert_eq!(prompt.matches("pist start DEMO-71 svc-a").count(), 1);
+        let mcp_start = prompt
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("Pist MCP start argümanları: "))
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(mcp_start).unwrap(),
+            json!({"profile":"DEMO-71","services":["svc-a"],"expect":{"svc-a":"feature/DEMO-72"}})
+        );
+        let mcp_prepare = prompt
+            .lines()
+            .find_map(|l| {
+                l.trim()
+                    .strip_prefix("Pist MCP worktree argümanları (yer tutucuları doğrula): ")
+            })
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(mcp_prepare).unwrap(),
+            json!({"profile":"DEMO-71","services":["svc-a"],"from":"<tam-commit-SHA>","origin_url":"<onaylı-origin-URL>","branch":"feature/DEMO-72"})
+        );
+        let old = info["package_binding_digest"].as_str().unwrap();
+        store
+            .set_package_guarded(
+                key,
+                "p1",
+                None,
+                None,
+                None,
+                Some("feature/DEMO-72-new"),
+                crate::work::BindingConsent {
+                    expected_binding: Some(old),
+                    expected_subtask: Some("DEMO-72"),
+                    expected_repo: Some("svc-a"),
+                    confirm_binding: true,
+                },
+            )
+            .unwrap();
+        let changed = store.analysis_get(key).unwrap();
+        assert_ne!(changed["package_binding_digest"], old);
+        assert_eq!(changed["ready"], false);
+        assert!(changed["development_prompt"].is_null());
+        assert!(store.review_package_bindings(key, old, true).is_err());
+        store
+            .review_package_bindings(
+                key,
+                changed["package_binding_digest"].as_str().unwrap(),
+                true,
+            )
+            .unwrap();
+        let new = store.analysis_get(key).unwrap();
+        let p = new["development_prompt"].as_str().unwrap();
+        assert!(p.contains("pist start DEMO-71 svc-a --expect svc-a=feature/DEMO-72-new"));
+        assert!(!p.contains("svc-a=feature/DEMO-72\n"));
+        store
+            .add_package(key, "Duplicate", "svc-a", "feature/DEMO-73")
+            .unwrap();
+        let ambiguous = store.analysis_get(key).unwrap();
+        assert_eq!(ambiguous["ready"], false);
+        assert!(ambiguous["development_prompt"].is_null());
+    }
+
+    #[test]
+    fn legacy_work_without_binding_fields_loads_and_waits_for_review() {
+        let t = tempfile::tempdir().unwrap();
+        let store = Store::new(t.path());
+        let dir = store.dir("DEMO-1").unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("work.json"),
+            r#"{"key":"DEMO-1","packages":[
+              {"id":"p1","title":"plan only","repo":"","branch":"","status":"todo","pr_url":"","note":"","subtask":""},
+              {"id":"p2","title":"old","repo":"svc","branch":"","status":"todo","pr_url":"","note":"","subtask":""}]}"#,
+        )
+        .unwrap();
+        let w = store.load("DEMO-1").unwrap();
+        assert_eq!(w.packages.len(), 2);
+        assert_eq!(w.planning_only_package_ids(), vec!["p1"]);
+        assert!(
+            w.package_bindings_need_review(),
+            "branchless service package needs review"
+        );
+        assert!(!w.development_ready());
+        assert_eq!(store.analysis_get("DEMO-1").unwrap()["ready"], false);
+    }
+
+    #[test]
     fn staged_work_preserves_history_and_gates_exact_revision() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path();
@@ -727,7 +981,14 @@ mod tests {
             "read-only does not persist"
         );
         store.add_note(key, "old note").unwrap();
-        store.add_package(key, "Existing work", "repo", "").unwrap();
+        store
+            .add_package(key, "Existing work", "repo", "feature/DEMO-11")
+            .unwrap();
+        // Legacy complete binding fixture: the history/revision assertions below
+        // still exercise the old approved workflow without an incomplete child.
+        let mut seeded = store.load(key).unwrap();
+        seeded.packages[0].subtask = "DEMO-11".into();
+        store.save(&seeded).unwrap();
         let (_, copilot) = store
             .attach_copilot(key, "prior-copilot-id", &cwd, None)
             .unwrap();
@@ -815,7 +1076,26 @@ mod tests {
         assert_eq!(info["ready"], true);
         let development = info["development_prompt"].as_str().unwrap();
         assert!(development.contains("r1"));
-        assert!(development.contains("git branch feature/<ALT-GÖREV-KEY> <tam-commit-SHA>"));
+        // Parent story key is the Pist profile; the child's task branch is named explicitly.
+        assert!(development.contains(&format!(
+            "pist worktree {key} <servis> --from <tam-commit-SHA> --origin-url"
+        )));
+        assert!(development.contains("--branch <paketteki branch>"));
+        assert!(development.contains("pist worktree DEMO-1 repo --from <tam-commit-SHA> --origin-url <onaylı-origin-URL> --branch feature/DEMO-11"));
+        assert!(development.contains("pist start DEMO-1 repo --expect repo=feature/DEMO-11"));
+        assert!(development.contains(info["package_binding_digest"].as_str().unwrap()));
+        assert!(development.contains("--expected-binding <güncel-digest>"));
+        assert!(development.contains("--expected-subtask <kayıtlı-child>"));
+        assert!(development.contains("--expected-repo <tam-servis>"));
+        assert!(development.contains("benim ayrı açık onayımı almadan"));
+        assert!(development.contains("planning_only_packages"));
+        assert!(development.contains("boş expect kullanma"));
+        assert!(development.contains("aynı servis/alt görev için birden çok belirsiz paket"));
+        assert!(development.contains(
+            "yalnız [libs] altında tanımlı kütüphanenin katı worktree hazırlığı mümkündür"
+        ));
+        assert!(development.contains("Yalnız ayarlı çalıştırılabilir [services] girdisi için start (library-only [libs] için doğrudan start yok)"));
+        assert!(!development.contains("pist worktree <ALT-GÖREV-KEY>"));
         assert!(!development.contains("git branch feature/<ALT-GÖREV-KEY> <canlı-ref>"));
         assert!(development.contains("mevcut HEAD ve yerel değişiklikleri koruyarak"));
         assert!(development.contains("yeni HEAD bildirilen SHA ile aynı değilse"));

@@ -47,9 +47,18 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
     return {inside:inside(title)&&inside(badge)&&(!act||inside(act)),separate:apart(title,badge)&&(!act||apart(badge,act)&&apart(title,act)),overflow:card.scrollWidth>card.clientWidth+1};
    }));
   }
-  for(const width of [1440,1000,740,390]){
-   await page.setViewportSize({width,height:950});
-   assert.ok((await geometry()).every(g=>g.inside&&g.separate&&!g.overflow),"no overlapping title, badge, action or overflow at "+width);
+  for(const theme of ["light","dark","obsidian"]){
+   const toggle=page.locator("#theme-toggle");
+   for(let i=0;i<4 && await page.evaluate(()=>document.documentElement.dataset.theme)!==theme;i++)await toggle.click();
+   assert.equal(await page.evaluate(()=>document.documentElement.dataset.theme),theme);
+   for(const width of [1440,1000,823,740,390]){
+    await page.setViewportSize({width,height:950});
+    assert.ok((await geometry()).every(g=>g.inside&&g.separate&&!g.overflow),"no overlapping title, badge, action or overflow at "+theme+" "+width);
+   }
+   if(process.env.TED_SCREENSHOT_DIR){
+    await page.setViewportSize({width:1000,height:950});
+    await panel.screenshot({path:path.join(process.env.TED_SCREENSHOT_DIR,"TED-Bekleyen-Kararlar-"+theme+".png")});
+   }
   }
   await page.setViewportSize({width:1440,height:950});
   await panel.getByRole("button",{name:"Review ve build sinyallerini getir"}).click();

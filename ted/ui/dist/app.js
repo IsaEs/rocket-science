@@ -129,6 +129,9 @@ const CONFIG_GUIDE = [
         fields: {
             enabled: "Varsayılan false. true ise en az bir auto_approve kuralı gerekir; PR ekranındaki çalışma anahtarı etkili olabilir.",
             interval_minutes: "PR kontrol aralığı, 1–240 dakika; varsayılan 5.",
+            workdays: "ISO günleri, 1=Pzt, 7=Paz; varsayılan [1,2,3,4,5].",
+            poll_window_start: "Otomatik onay başlangıcı (yerel saat), varsayılan 08:00.",
+            poll_window_end: "Otomatik onay bitişi (hariç), 24:00=gece yarısı; varsayılan 24:00.",
             notify: "Otomatik onay veya yeni hata bildirimi, varsayılan true.",
             limit: "Her kontrolde okunacak PR'lar, 1–100; varsayılan 50.",
             "rules.id": "Kuralın benzersiz ve boş olmayan adı.",
@@ -142,8 +145,41 @@ const CONFIG_GUIDE = [
             "rules.comment.author_pattern": "Yorum sahibinin slug, kullanıcı veya görünen adına karşı regex.",
             "rules.comment.text_pattern": "Yorum metninin karşılaması gereken regex.",
         },
-        example: `[pr_gate]\nenabled = false\ninterval_minutes = 5\n\n[[pr_gate.rules]]\nid = "release-manual"\ntarget_pattern = '^release/'\ndecision = "review"\n\n[[pr_gate.rules]]\nid = "small-change"\nsource_pattern = '^bugfix/'\ntarget_pattern = '^epic/'\ndecision = "auto_approve"\nlimits = { max_files = 3, max_changed_lines = 20 }`,
+        example: `[pr_gate]\nenabled = false\ninterval_minutes = 5\nworkdays = [1, 2, 3, 4, 5]\npoll_window_start = "08:00"\npoll_window_end = "24:00"\n\n[[pr_gate.rules]]\nid = "release-manual"\ntarget_pattern = '^release/'\ndecision = "review"\n\n[[pr_gate.rules]]\nid = "small-change"\nsource_pattern = '^bugfix/'\ntarget_pattern = '^epic/'\ndecision = "auto_approve"\nlimits = { max_files = 3, max_changed_lines = 20 }`,
         note: "Önce kapalı ve elle inceleme moduyla deneyin. Radar kapalı/taslak/kendi PR'ınız, çatışma veya başarısız/devam eden build gibi güvenlik kontrollerini ayrıca uygular.",
+    },
+    {
+        id: "epic_pr", title: "Epic PR · salt-okunur teknik inceleme",
+        description: "Bir PR'ın teknik durumunu iki kez okur. Jira deploy görevi doğrulanmadığından teknik kontroller başarılı olsa bile allowed=false; onaylamaz, push, merge veya deploy etmez.",
+        fields: {
+            enabled: "Varsayılan false. true ise en az bir allow girdisi gerekir; kapalıyken her istek reddedilir.",
+            min_approvals: "Tam kaynak commit'ini onaylayan farklı reviewer sayısı, 1–10; varsayılan 1.",
+            assume_no_drafts: "Varsayılan false: Bitbucket `draft` alanını göndermiyorsa PR reddedilir. Yalnız taslak PR desteği olmayan eski sunucularda true yapın.",
+            required_builds: "Başarılı olması gereken build anahtarları. Boşsa kaynak commit için raporlanan tüm build'ler başarılı olmalı ve en az bir build bulunmalı.",
+            "allow.environment": "[[deploy.environments]] içindeki bir ortam adı olmak zorunda (serbest metin takma ad yok); prod/production/prd/live sözcüğü içeren adlar her zaman reddedilir.",
+            "allow.project": "Bitbucket proje anahtarı.",
+            "allow.repo": "Bitbucket repository slug'ı; deploy.repos içinde PROJE/repo olarak listelenmiş olmalı.",
+            "allow.deployment_key": "Tam eşleşen etiket; gerçek Jira deploy görevi olarak doğrulanmaz.",
+            "allow.epic_ref": "Hedef dal, tam adıyla (örn. epic/example); desen yoktur.",
+            "allow.purpose": "Zorunlu ve yalnız \"test\" olabilir: kapı sadece açıkça tanımlı test dağıtımları içindir.",
+            "allow.source_repos": "Kaynak dalı fork'tan gelen PR'lar için izinli `PROJE/repo` listesi. Boşsa PR hedefle aynı repodan gelmelidir.",
+        },
+        example: `[deploy]\nrepos = ["PROJ/app"]\n\n[[deploy.environments]]\nname = "test"\njql = "project = PROJ"\n\n[epic_pr]\nenabled = false\nmin_approvals = 1\n\n[[epic_pr.allow]]\nenvironment = "test"\nproject = "PROJ"\nrepo = "app"\ndeployment_key = "app-a"\nepic_ref = "epic/example"\npurpose = "test"`,
+        note: "Teknik kanıt yalnız okunan commit ve an içindir. deployment_mapping_status=unknown; allowed ve git_or_merge_authorized her zaman false. CLI: ted pr epic-check; MCP: ted_epic_pr_check; HTTP: POST /api/epic-pr/check.",
+    },
+    {
+        id: "epic_integration", title: "Epic entegrasyonu · salt-okunur kanıt",
+        description: "Live tabanlı bir feature dalı seçili epic dalına gelmeden önce kanıt toplar: kaynak push, taze epic commit'i, tam PR ve çakışma durumu. Hiçbir şey yazmaz, fetch/push/merge etmez; izin listesi boşsa her istek reddedilir.",
+        fields: {
+            "allow.environment": "Epic'in ait olduğu test/DEV ortamı adı; prod/production/prd/live sözcüğü içeren adlar reddedilir.",
+            "allow.project": "Bitbucket proje anahtarı; istek ve PR bu projeye ait olmalı.",
+            "allow.repo": "Bitbucket repository slug'ı.",
+            "allow.epic_ref": "Seçili epic'in tam dal adı, refs/heads/... biçiminde; desen yoktur.",
+            "allow.bitbucket_url": "İsteğe bağlı: güvenilen Bitbucket web adresi (https://host, sonda / yok). Jira geliştirme panelindeki PR adresi bununla başlamıyorsa Jira bağı doğrulanmaz.",
+            "allow.origin_url": "Checkout'un güvenilen origin adresi; tam metin olarak karşılaştırılır (benzer son ekli başka yol reddedilir), ext::/fd:: gibi yardımcı taşıma yok.",
+        },
+        example: `[[epic_integration.allow]]\nenvironment = "test"\nproject = "PROJ"\nrepo = "app"\nepic_ref = "refs/heads/epic/example"\norigin_url = "https://git.example.invalid/scm/PROJ/app.git"`,
+        note: "Çıktıda merge_permitted ve integration_eligible her zaman false'tur; Jira alt görev bağı, istekte iki Jira anahtarı ve güvenilen bitbucket_url varsa Jira geliştirme panelinden doğrulanabilir; bu yalnız kanıttır, insan onayı değildir. Öneri her zaman blocked kalır. CLI: ted epic-integration check; MCP: ted_epic_integration_check.",
     },
     {
         id: "worklog", title: "Worklog · günlük süre ve Tempo 429",
@@ -298,12 +334,13 @@ const CONFIG_GUIDE = [
             mode: "background (varsayılan, etkileşimsiz çıktı) veya terminal (etkileşimli pencere).",
             auto_run: "Eski config uyumluluğu için okunur fakat yeni kokpit UI'si otomatik model başlatmaz; Claude MCP üzerinden yönetilir.",
             terminal: "Özel terminal başlatıcı argümanları; {dir} ve {script} çözülür. TED böyle bir pencerenin kapanışını izleyemez.",
+            repos: "Servis adına göre klon kimliği (`[agent.repos.<servis>]`: origin_url, path). Development prompt'u katı `pist worktree --from ... --origin-url` için beklenen URL'yi buradan yazar. origin_url ayarda doğrulanmış sayılır (içindeki kimlik bilgisi atılır, asla gösterilmez); yoksa path klonunun `git remote get-url origin` değeri okunur ve prompt'ta \"ayarla doğrulanmadı\" diye işaretlenir. path yedeği yanlış klona karşı koruma sağlamaz; yalnız ayarlı origin_url sağlar.",
             "ai.base_url": "OpenAI uyumlu gateway URL'si, boşsa entegrasyon kapalı. Mevcut Claude kurulumu bunu gerektirmez.",
             "ai.model": "Varsayılan model; boşsa ilk [[agent.ai.models]] kaydı.",
             "ai.models.name": "Gateway'in gerçek model adı; elle listelenir.",
             "ai.models.token_env": "Model token'ını tutan ortam değişkeninin ADI (örn. TED_AI_TOKEN_MODEL_A); tokenın kendisi değil. TED süreci bu değişkeni görmelidir.",
         },
-        example: `[agent]\ncommand = ["copilot", "-p", "TASK.md dosyasındaki görevi uygula"]\nname = "Copilot"\nmode = "background"\nauto_run = false\n\n[agent.ai]\nbase_url = "https://ai.example.invalid/v1"\nmodel = "model-a"\n[[agent.ai.models]]\nname = "model-a"\ntoken_env = "TED_AI_TOKEN_MODEL_A"`,
+        example: `[agent]\ncommand = ["copilot", "-p", "TASK.md dosyasındaki görevi uygula"]\nname = "Copilot"\nmode = "background"\nauto_run = false\n\n[agent.repos.order]\norigin_url = "https://git.example.invalid/scm/PROJ/order-service.git"\n\n[agent.ai]\nbase_url = "https://ai.example.invalid/v1"\nmodel = "model-a"\n[[agent.ai.models]]\nname = "model-a"\ntoken_env = "TED_AI_TOKEN_MODEL_A"`,
         note: "Önce güvendiğiniz komutu auto_run=false ile deneyin. Gerçek token değerlerini config, örnek veya ekran görüntüsüne yazmayın.",
     },
     {
@@ -3309,9 +3346,10 @@ function analysisPrompt(key, stage, provider = "Claude") {
     return h("div", { class: "analysis-prompt" }, h("div", { class: "bar" }, prepare, copy), preview, msg);
 }
 const analysisViews = new Map();
-function analysisPanel(key, work, reload) {
+function analysisPanel(key, work, reload, bindingPending = false) {
     const state = work.analysis ?? emptyAnalysis();
-    const ready = analysisReady(state);
+    const approved = analysisReady(state);
+    const ready = approved && !bindingPending;
     const source = work.sessions.find(s => s.analysis_session?.stage === "analysis");
     const development = work.sessions.find(s => s.analysis_session?.stage === "development");
     const msg = h("div", { class: "small", role: "status" });
@@ -3446,7 +3484,7 @@ function analysisPanel(key, work, reload) {
                 // The acknowledged write is authoritative: show the new revision without
                 // waiting for the additional workspace GET. A later GET failure cannot
                 // leave controls locked or resurrect the previous approval.
-                section.replaceWith(analysisPanel(key, saved, reload));
+                section.replaceWith(analysisPanel(key, saved, reload, bindingPending));
                 reload();
             }
             catch (e) {
@@ -3484,8 +3522,8 @@ function analysisPanel(key, work, reload) {
             if (!remoteChanged)
                 localExport.hidden = true;
             questionReview.hidden = !hasQuestions;
-            approve.disabled = saving || remoteChanged || !source || changed || ready || !required || !review.checked || (hasQuestions && (!accept.checked || !reason.value.trim()));
-            hint.textContent = changed ? "Onaylamadan önce değişiklikleri kaydet." : !required ? "Amaç, gereksinimler ve kabul kriterleri gerekli." : ready ? "Bu revizyon onaylandı." : "Development’a geçmeden önce güncel taslağı incele.";
+            approve.disabled = saving || remoteChanged || !source || changed || approved || !required || !review.checked || (hasQuestions && (!accept.checked || !reason.value.trim()));
+            hint.textContent = changed ? "Onaylamadan önce değişiklikleri kaydet." : !required ? "Amaç, gereksinimler ve kabul kriterleri gerekli." : approved ? (bindingPending ? "Analiz onayı korundu; paket bağlarını yeniden incele." : "Bu revizyon onaylandı.") : "Development’a geçmeden önce güncel taslağı incele.";
             renderStep();
         };
         for (const field of fields.values())
@@ -3508,9 +3546,9 @@ function analysisPanel(key, work, reload) {
         details.append(conflictActions, h("div", { class: "bar analysis-wizard-controls" }, prev, next, h("span", { class: "analysis-action-spacer" }), save));
         section.append(details);
         if (state.approval) {
-            section.append(h("div", { class: "analysis-review-summary" }, h("strong", { textContent: (ready ? "Onaylı analiz" : "Önceki onay · geçersiz") + " · r" + state.approval.revision }), h("p", { class: "muted small", textContent: state.approval.reviewed_at }), state.approval.accepted_questions ? h("p", { textContent: "Açık soru kabul gerekçesi: " + state.approval.question_reason }) : null));
+            section.append(h("div", { class: "analysis-review-summary" }, h("strong", { textContent: (approved ? "Onaylı analiz" : "Önceki onay · geçersiz") + " · r" + state.approval.revision }), h("p", { class: "muted small", textContent: state.approval.reviewed_at }), state.approval.accepted_questions ? h("p", { textContent: "Açık soru kabul gerekçesi: " + state.approval.question_reason }) : null));
         }
-        if (!ready)
+        if (!approved)
             section.append(h("div", { class: "analysis-review" }, h("label", { class: "handoff-check" }, review, h("span", { textContent: "Bu kaydedilmiş revizyonu, iş kurallarını ve kabul kriterlerini inceledim." })), questionReview, hint, devProvider, approve, h("p", { class: "muted small", textContent: "Bu işlem yalnız yerel onay ve seçilen development kaydını hazırlar; Jira geçişi veya otomatik gönderim yapmaz." })));
         update();
         // Local MCP saves can happen as the user chats. Never overwrite unsaved form input.
@@ -3542,6 +3580,8 @@ function analysisPanel(key, work, reload) {
         };
         window.setTimeout(() => void poll(), 4500);
     }
+    if (bindingPending)
+        section.append(h("p", { class: "muted small", textContent: "Paket bağları eksik, belirsiz veya değişti. İş planı ve paketler bölümünde her development paketi için servis, benzersiz alt görev ve alt görev anahtarını içeren branch tamamlanıp onaylanmadan development açılamaz." }));
     if (development) {
         section.append(h("h4", { textContent: development.agent + " development oturumu" }));
         if (ready)
@@ -3556,14 +3596,14 @@ const PACKAGE_STATUSES = [["todo", "Yapılacak"], ["doing", "Sürüyor"], ["done
 async function drawWork(key, box, analysisBox, summary, discardAnalysisDraft = false) {
     const reload = (discardDraft = false) => drawWork(key, box, analysisBox, summary, discardDraft);
     try {
-        const { work, plan, events } = await api(`/work/${encodeURIComponent(key)}`);
+        const { work, plan, events, package_binding_digest: bindingDigest, package_bindings_need_review: bindingPending } = await api(`/work/${encodeURIComponent(key)}`);
         if (!box.isConnected)
             return;
         // A session refresh must not replace edits in the other visible section.
         if (discardAnalysisDraft || !analysisBox.querySelector("[data-dirty=true]")) {
-            analysisBox.replaceChildren(analysisPanel(key, work, discard => void reload(discard)));
+            analysisBox.replaceChildren(analysisPanel(key, work, discard => void reload(discard), !!bindingPending));
         }
-        const readiness = work.analysis ? analysisReady(work.analysis) ? "Onaylı analiz" : "Analiz sürüyor" : "Analiz bekliyor";
+        const readiness = bindingPending ? "Paket bağları inceleme bekliyor" : work.analysis ? analysisReady(work.analysis) ? "Onaylı analiz" : "Analiz sürüyor" : "Analiz bekliyor";
         const sessionCount = work.sessions.length;
         const latestSession = [...work.sessions].reverse().find(s => !s.ended_at && s.next_action?.trim());
         const resumeLatest = h("button", { type: "button", class: "primary", textContent: "Oturumları aç" });
@@ -3629,14 +3669,52 @@ async function drawWork(key, box, analysisBox, summary, discardAnalysisDraft = f
             }
         });
         const sessions = h("section", { class: "session-section" }, h("div", { class: "session-head" }, h("h3", { textContent: "Claude ve Copilot oturumları" }), pill(String(work.sessions.filter(s => !s.analysis_session).length) + " kayıt")), h("p", { class: "muted small", textContent: "Sohbet geçmişleri kendi sağlayıcılarında kalır. TED oturum bağlantılarını ve yalnız onayladığın aktarım metnini saklar." }), h("div", { class: "bar" }, sessionProvider, prepareSession), h("details", { class: "session-attach" }, h("summary", { textContent: "Farklı çalışma dizini (isteğe bağlı)" }), newCwd), ...[...work.sessions].reverse().filter(s => !s.analysis_session).map(s => sessionCard(key, s, () => void reload())), h("details", { class: "session-attach" }, h("summary", { textContent: "Mevcut Claude oturumu bağla / eski dizini tamamla" }), h("div", { class: "bar" }, sid, cwd, attach)), h("details", { class: "session-attach" }, h("summary", { textContent: "Mevcut Copilot oturumunu bağla / eski dizini tamamla" }), h("div", { class: "bar" }, copilotId, copilotCwd, copilotAttach)));
-        const advanced = h("details", { class: "adv", open: work.sessions.length > 0 || events.length > 0 || work.packages.length > 0 || Boolean(plan) }, h("summary", { textContent: "Oturumlar, plan ve zaman çizelgesi" }), sessions, h("h3", { textContent: "İş planı ve paketler" }), h("p", { class: "small" }, filesLink(`work/${key}`)), ...(plan ? [h("details", {}, h("summary", { textContent: `Plan${work.plan_updated_at ? ` (${work.plan_updated_at.slice(0, 16).replace("T", " ")})` : ""}` }), h("pre", { class: "mono", textContent: plan }))] : []), ...(work.packages.length
+        const advanced = h("details", { class: "adv", open: work.sessions.length > 0 || events.length > 0 || work.packages.length > 0 || Boolean(plan) }, h("summary", { textContent: "Oturumlar, plan ve zaman çizelgesi" }), sessions, h("h3", { textContent: "İş planı ve paketler" }), h("p", { class: "small" }, filesLink(`work/${key}`)), ...(bindingPending && bindingDigest ? [(() => {
+                const review = h("button", { type: "button", textContent: "Paket bağlarını onayla", disabled: !work.analysis || !analysisReady(work.analysis) });
+                review.addEventListener("click", async () => {
+                    const list = work.packages.map(p => `${p.id} · ${!p.repo && !p.branch && !p.subtask ? "Yalnız planlama (çalıştırılmaz)" : `${p.subtask || "?"} · ${p.repo || "?"} · ${p.branch || "?"}`}`).join("\n");
+                    if (!confirm("Bu güncel paket bağlarını inceledim ve onaylıyorum:\n" + list))
+                        return;
+                    review.disabled = true;
+                    try {
+                        await workspaceRequest({ action: "package_review", key, expected_binding: bindingDigest, confirm_binding: true });
+                        await reload();
+                    }
+                    catch (e) {
+                        showError(msg, e);
+                        review.disabled = false;
+                    }
+                });
+                return h("div", { class: "bar" }, h("span", { class: "muted small", textContent: "Analiz onayı korunur; yalnız güncel paket bağları yeniden incelenir." }), review);
+            })()] : []), ...(plan ? [h("details", {}, h("summary", { textContent: `Plan${work.plan_updated_at ? ` (${work.plan_updated_at.slice(0, 16).replace("T", " ")})` : ""}` }), h("pre", { class: "mono", textContent: plan }))] : []), ...(work.packages.length
             ? [
                 h("table", {}, ...work.packages.map((p) => {
                     const sel = h("select", { ariaLabel: "Durum" }, ...PACKAGE_STATUSES.map(([v, l]) => h("option", { value: v, textContent: l, selected: v === p.status })));
                     sel.addEventListener("change", () => {
                         api(`/work/${encodeURIComponent(key)}/packages/${encodeURIComponent(p.id)}`, { method: "POST", body: JSON.stringify({ status: sel.value }) }).catch((e) => showError(msg, e));
                     });
-                    return h("tr", {}, h("td", { class: "key", textContent: p.id }), h("td", { textContent: p.title + (p.repo ? ` (${p.repo}${p.branch ? `:${p.branch}` : ""})` : "") }), h("td", {}, sel), h("td", {}, p.pr_url ? h("a", { href: p.pr_url, target: "_blank", rel: "noreferrer", textContent: "PR" }) : null));
+                    const branch = h("input", { type: "text", value: p.branch, ariaLabel: `Paket ${p.id} branch`, placeholder: "Alt görev anahtarını içeren branch" });
+                    const unique = work.packages.filter(q => q.repo.toLowerCase() === p.repo.toLowerCase()).length === 1 && work.packages.filter(q => q.subtask?.toLowerCase() === p.subtask?.toLowerCase()).length === 1;
+                    const planningOnly = !p.repo && !p.branch && !p.subtask;
+                    const canBind = !!bindingDigest && !!p.repo && !!p.subtask && unique && p.subtask !== key;
+                    const bind = h("button", { type: "button", textContent: "Branch bağla", disabled: true });
+                    branch.disabled = !canBind;
+                    branch.addEventListener("input", () => { bind.disabled = !canBind || !branch.value.trim() || branch.value.trim() === p.branch; });
+                    bind.addEventListener("click", async () => {
+                        const next = branch.value.trim();
+                        if (!confirm(`${p.id} · ${p.subtask} · ${p.repo}\n${p.branch || "(bağ yok)"} → ${next}\nBu yerel branch bağını değiştirmeyi onaylıyor musun? Development yeniden paket incelemesi gerektirecek.`))
+                            return;
+                        bind.disabled = true;
+                        try {
+                            await api(`/work/${encodeURIComponent(key)}/packages/${encodeURIComponent(p.id)}`, { method: "POST", body: JSON.stringify({ branch: next, expected_binding: bindingDigest, expected_subtask: p.subtask, expected_repo: p.repo, confirm_binding: true }) });
+                            await reload();
+                        }
+                        catch (e) {
+                            showError(msg, e);
+                            bind.disabled = false;
+                        }
+                    });
+                    return h("tr", {}, h("td", { class: "key", textContent: p.id }), h("td", {}, h("b", { textContent: p.title }), h("p", { class: "muted small", textContent: [p.repo, p.subtask, p.branch].filter(Boolean).join(" · ") }), h("details", {}, h("summary", { textContent: "Branch bağı" }), h("div", { class: "bar" }, branch, bind), !canBind ? h("p", { class: "muted small", textContent: planningOnly ? "Yalnız planlama · alt görev, branch veya development oturumu açılmaz." : "Bağ için güncel kayıt, benzersiz servis ve kayıtlı alt görev gerekir." }) : null)), h("td", {}, sel), h("td", {}, p.pr_url ? h("a", { href: p.pr_url, target: "_blank", rel: "noreferrer", textContent: "PR" }) : null));
                 })),
             ]
             : []), h("section", { class: "work-timeline", ariaLabel: "Zaman çizelgesi" }, h("h4", { textContent: "Zaman çizelgesi" }), h("div", { class: "bar work-timeline-note" }, note, addNote), events.length
@@ -5369,6 +5447,9 @@ async function drawGate(box) {
     ]
         .filter(Boolean)
         .join(", ");
+    const schedule = gate.schedule;
+    const dayLabels = ["", "Pzt", "Sal", "Çar", "Per", "Cum", "Cmt", "Paz"];
+    const window = schedule ? `${schedule.workdays.map(d => dayLabels[d] ?? "?").join(", ")} · ${schedule.start}–${schedule.end === "24:00" ? "00:00 (gece)" : schedule.end} · yerel saat` : "";
     const rules = gate.rules.filter((r) => r.decision === "auto_approve").map((r) => r.id).join(", ");
     const ruleList = h("ol", { class: "small" }, ...gate.rules.map((r) => h("li", {}, h("b", { textContent: r.id }), ` → ${r.decision === "auto_approve" ? "otomatik onay" : "review"}: ${ruleText(r)}`)));
     const checked = gate.state.checked_at ? `son kontrol ${ago(Date.parse(gate.state.checked_at))} önce` : "henüz kontrol edilmedi";
@@ -5377,7 +5458,7 @@ async function drawGate(box) {
     const approvedToday = gate.state.history.filter((x) => x.source !== "manual" && x.approved && new Date(x.at).toDateString() === today).length;
     const rows = items.map((i) => h("div", { class: "row" }, h("span", { class: "key", textContent: `#${i.id}` }), h("span", { textContent: i.title }), pill(GATE_STATUS[i.status][0], GATE_STATUS[i.status][1]), h("span", { class: "sub", textContent: `${i.repo} · ${i.author} · ${i.from} → ${i.to}${i.message ? ` · ${i.message}` : ""}` })));
     const history = gate.state.history.filter(x => x.source !== "manual" && x.source !== "observed").slice(0, 30).map((x) => h("div", { class: "row" }, h("span", { class: "key", textContent: `#${x.id}` }), h("span", { textContent: `${x.repo}: ${x.title}` }), pill(x.approved ? "Onaylandı" : "Onaylanmadı", x.approved ? "done" : "failed"), h("span", { class: "sub", textContent: `${ago(Date.parse(x.at))} önce · → ${x.to}${x.approved ? "" : ` · ${x.message}`}` })));
-    box.replaceChildren(h("details", { class: "gate" }, h("summary", {}, h("b", { textContent: "Otomatik onay " }), h("span", { class: "muted small", textContent: `${gate.on ? "açık" : "kapalı"} · ${rules} · ${checked} · bugün ${approvedToday} onay` })), h("div", { class: "bar" }, h("label", { class: "toggle" }, box_, ` Her ${gate.interval_minutes} dk'da kurala uyan PR'ları onayla`), h("span", { class: "grow" }), run), gate.error ? h("p", { class: "error", textContent: gate.error }) : null, h("details", {}, h("summary", { class: "small", textContent: "Kurallar (ilk eşleşen kazanır)" }), ruleList), h("p", { class: "muted small", textContent: "radar onaydan önce PR'ın açık, taslak olmadığını, sizin açmadığınızı, conflict olmadığını ve build'lerin geçtiğini kontrol eder; geçmeyenler sonraki kontrolde tekrar denenir. Yorum yazılmaz, decline yapılmaz." }), h("div", { class: "list" }, ...(rows.length ? rows : [h("p", { class: "muted pad", textContent: "Kurala uyan açık PR yok." })])), history.length ? h("details", {}, h("summary", { textContent: "Onay geçmişi" }), h("div", { class: "list" }, ...history)) : null));
+    box.replaceChildren(h("details", { class: "gate" }, h("summary", {}, h("b", { textContent: "Otomatik onay " }), h("span", { class: "muted small", textContent: `${gate.on ? "açık" : "kapalı"} · ${rules} · ${checked} · bugün ${approvedToday} onay` })), h("div", { class: "bar" }, h("label", { class: "toggle" }, box_, ` Her ${gate.interval_minutes} dk'da kurala uyan PR'ları onayla`), h("span", { class: "grow" }), run), schedule ? h("p", { class: "muted small", textContent: window + (schedule.allowed_now ? " · zaman aralığı açık" : " · zaman aralığı dışında, otomatik onay duraklatıldı") + ". Tekil manuel PR onayı her zaman kullanılabilir." }) : null, gate.error ? h("p", { class: "error", textContent: gate.error }) : null, h("details", {}, h("summary", { class: "small", textContent: "Kurallar (ilk eşleşen kazanır)" }), ruleList), h("p", { class: "muted small", textContent: "radar onaydan önce PR'ın açık, taslak olmadığını, sizin açmadığınızı, conflict olmadığını ve build'lerin geçtiğini kontrol eder; geçmeyenler sonraki kontrolde tekrar denenir. Yorum yazılmaz, decline yapılmaz." }), h("div", { class: "list" }, ...(rows.length ? rows : [h("p", { class: "muted pad", textContent: "Kurala uyan açık PR yok." })])), history.length ? h("details", {}, h("summary", { textContent: "Onay geçmişi" }), h("div", { class: "list" }, ...history)) : null));
 }
 const REVIEW_GROUPS = ["Benden review bekleyen", "Onayladıklarım", "Benim açtıklarım"];
 const REVIEW_LABEL = {

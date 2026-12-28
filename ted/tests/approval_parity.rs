@@ -1379,7 +1379,7 @@ async fn direct_pr_approval_preview_lock_and_replay_across_surfaces() {
     drop(listener);
     let other_day = (chrono::Local::now().weekday().num_days_from_monday() + 3) % 7 + 1;
     let cfg = format!(
-        "version=1\n[radar]\nexecutable={}\n[daemon]\nport={port}\nstate_dir='state'\n[workflows]\ndirectory='workflows'\nrunner=false\n[worklog]\nworkdays=[{other_day}]\nauto_send=false\nnotify=false\n[update]\nenabled=false\n[deploy]\nenabled=false\n[prs]\nuser_slug='me'\n[pr_gate]\nenabled=false\n[[pr_gate.rules]]\nid='fixture'\ntarget_pattern='^release/'\ndecision='auto_approve'\nlimits={{max_files=100,max_changed_lines=100}}\n[jenkins]\nenabled=false\n",
+        "version=1\n[radar]\nexecutable={}\n[daemon]\nport={port}\nstate_dir='state'\n[workflows]\ndirectory='workflows'\nrunner=false\n[worklog]\nworkdays=[{other_day}]\nauto_send=false\nnotify=false\n[update]\nenabled=false\n[deploy]\nenabled=false\n[prs]\nuser_slug='me'\n[pr_gate]\nenabled=false\nworkdays=[1,2,3,4,5,6,7]\npoll_window_start='00:00'\npoll_window_end='24:00'\n[[pr_gate.rules]]\nid='fixture'\ntarget_pattern='^release/'\ndecision='auto_approve'\nlimits={{max_files=100,max_changed_lines=100}}\n[jenkins]\nenabled=false\n",
         toml::Value::String(fake.to_string_lossy().into_owned())
     );
     let cfg_path = root.join("ted.toml");
@@ -1726,7 +1726,7 @@ async fn automatic_exact_gate_receipt_blocks_manual_retry_and_lost_auto() {
     let fake = radar(root);
     let config = root.join("ted.toml");
     let text = format!(
-        "version=1\n[radar]\nexecutable={}\n[daemon]\nstate_dir='state'\n[workflows]\ndirectory='workflows'\n[prs]\nuser_slug='me'\n[pr_gate]\nenabled=false\n[[pr_gate.rules]]\nid='fixture'\ntarget_pattern='^release/'\ndecision='auto_approve'\nlimits={{max_files=100,max_changed_lines=100}}\n",
+        "version=1\n[radar]\nexecutable={}\n[daemon]\nstate_dir='state'\n[workflows]\ndirectory='workflows'\n[prs]\nuser_slug='me'\n[pr_gate]\nenabled=false\nworkdays=[1,2,3,4,5,6,7]\npoll_window_start='00:00'\npoll_window_end='24:00'\n[[pr_gate.rules]]\nid='fixture'\ntarget_pattern='^release/'\ndecision='auto_approve'\nlimits={{max_files=100,max_changed_lines=100}}\n",
         toml::Value::String(fake.to_string_lossy().into_owned())
     );
     std::fs::write(&config, text).unwrap();
@@ -1802,7 +1802,7 @@ async fn automatic_gate_rechecks_complete_policy_evidence_after_preview() {
         let config = root.join("ted.toml");
         std::fs::write(root.join("pr-policy-comment"), scenario).unwrap();
         let text = format!(
-            "version=1\n[radar]\nexecutable={}\n[daemon]\nstate_dir='state'\n[workflows]\ndirectory='workflows'\n[prs]\nuser_slug='me'\n[pr_gate]\nenabled=false\n[[pr_gate.rules]]\nid='fixture'\ntarget_pattern='^release/'\ndecision='auto_approve'\ncomment={{author_pattern='^ai-reviewer$',text_pattern='^approve$'}}\nlimits={{max_files=100,max_changed_lines=100}}\n",
+            "version=1\n[radar]\nexecutable={}\n[daemon]\nstate_dir='state'\n[workflows]\ndirectory='workflows'\n[prs]\nuser_slug='me'\n[pr_gate]\nenabled=false\nworkdays=[1,2,3,4,5,6,7]\npoll_window_start='00:00'\npoll_window_end='24:00'\n[[pr_gate.rules]]\nid='fixture'\ntarget_pattern='^release/'\ndecision='auto_approve'\ncomment={{author_pattern='^ai-reviewer$',text_pattern='^approve$'}}\nlimits={{max_files=100,max_changed_lines=100}}\n",
             toml::Value::String(fake.to_string_lossy().into_owned())
         );
         std::fs::write(&config, text).unwrap();
@@ -1836,4 +1836,94 @@ async fn automatic_gate_rechecks_complete_policy_evidence_after_preview() {
             );
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn automatic_gate_closed_window_denies_cli_and_http_but_manual_and_dry_run_work() {
+    use chrono::Datelike;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let fake = radar(root);
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let other_day = (chrono::Local::now().weekday().num_days_from_monday() + 3) % 7 + 1;
+    let cfg = format!(
+        "version=1\n[radar]\nexecutable={}\n[daemon]\nport={port}\nstate_dir='state'\n[workflows]\ndirectory='workflows'\nrunner=false\n[worklog]\nworkdays=[{other_day}]\nauto_send=false\nnotify=false\n[update]\nenabled=false\n[deploy]\nenabled=false\n[prs]\nuser_slug='me'\n[pr_gate]\nenabled=true\nworkdays=[{other_day}]\npoll_window_start='00:00'\npoll_window_end='24:00'\n[[pr_gate.rules]]\nid='fixture'\ntarget_pattern='^release/'\ndecision='auto_approve'\nlimits={{max_files=100,max_changed_lines=100}}\n[jenkins]\nenabled=false\n",
+        toml::Value::String(fake.to_string_lossy().into_owned())
+    );
+    let config_path = root.join("ted.toml");
+    std::fs::write(&config_path, &cfg).unwrap();
+    let state_dir = root.join("state");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(daemon::run_desktop(
+        Options {
+            config: TedConfig::parse(&cfg).unwrap(),
+            config_path,
+            radar_cwd: root.to_owned(),
+            state_dir: state_dir.clone(),
+            open_browser: false,
+            keep_session: false,
+        },
+        tx,
+        stop_rx,
+    ));
+    let url = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .unwrap();
+    let token = url.split_once("#token=").unwrap().1;
+    let count = || {
+        std::fs::read_to_string(root.join("pr-approve-writes"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let (status, view) = http(port, token, "/pr-gate", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(view["on"], true);
+    assert_eq!(view["schedule"]["allowed_now"], false);
+    assert_eq!(view["schedule"]["workdays"], json!([other_day]));
+    assert_eq!(view["schedule"]["end"], "24:00");
+    let (status, denied) = http(port, token, "/pr-gate/run", Some(json!({}))).await;
+    assert_eq!(status, 400, "{denied}");
+    let closed = pr_cli(root, &["gate"]);
+    assert!(!closed.status.success());
+    assert!(String::from_utf8_lossy(&closed.stderr).contains("zaman aralığı dışında"));
+    assert_eq!(count(), 0);
+    assert!(
+        ted::pr_gate::Store::new(&state_dir)
+            .load()
+            .checked_at
+            .is_none()
+    );
+    let dry = ok_json(pr_cli(root, &["gate", "--dry-run"]));
+    assert_eq!(dry[0]["status"], "would_approve");
+    assert_eq!(count(), 0);
+    let preview = ok_json(pr_cli(
+        root,
+        &["approve-preview", "DEMO", "coupon-svc", "42"],
+    ));
+    assert_eq!(preview["eligible"], true);
+    let result = ok_json(pr_cli(
+        root,
+        &[
+            "approve",
+            "DEMO",
+            "coupon-svc",
+            "42",
+            "--expected",
+            &expected(&preview),
+            "--yes",
+        ],
+    ));
+    assert_eq!(result["approved"], true);
+    assert_eq!(count(), 1);
+    stop_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }

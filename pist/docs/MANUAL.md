@@ -91,8 +91,9 @@ Etkili (process/dosya/branch değişikliği):
   pist stop shopping
 
 worktree mevcut ana klonda git fetch yapabilir. Profil adıyla eşleşen
-branch varsa kullanır; yeni feature branch'i açabilir. Mevcut worktree'ye
-dokunmaz. start, stop ve status açık masaüstü penceresiyle 127.0.0.1
+branch varsa yalnız yeni bir worktree açarken kullanabilir. Mevcut kayıtsız
+worktree'yi sessizce bağlamaz; katı SHA/origin/branch doğrulaması veya açık
+profil/servis legacy tanımı gerekir (AYARLAR.md). Mevcut dosyalara dokunmaz. start, stop ve status açık masaüstü penceresiyle 127.0.0.1
 üzerinden, yerel control.json anahtarıyla konuşur; pencere kapalıysa
 bunları CLI ile çağırmadan önce pist'i açın.
 start servis adı verilmezse profildekileri; stop servis verilmezse

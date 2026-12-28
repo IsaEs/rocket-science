@@ -87,6 +87,12 @@ Eski sürümde seçimler `~/.pist/state.json`'daydı; dosya yoksa ilk açılış
 Adında profil geçen bir branch zaten varsa (yerelde veya `origin`'de) yeni branch açılmaz, o kullanılır.
 Birden fazla varsa hata verir; worktree'yi elle aç.
 
+`fetch origin` başarısız olursa normal mod yereldeki (eski olabilir) ref'lerle devam eder ve sonuçta `warning` yazar.
+
+**Katı mod** (`pist worktree PROJ-1 shop --from refs/heads/release/1.4 --origin-url <url> [--branch ad]`; MCP `worktree` için `from`/`origin_url`/`branch`): fallback yok. `origin` URL'si verilenle birebir aynı olmalı. Başlangıç tam SHA veya tam nitelikli uzak ref (`refs/heads/..`, `refs/tags/..`) olmalı; kısa ad, `origin/HEAD`, `HEAD`, yerel branch ve yerel tag kabul edilmez. Her çağrıda uzak branch/tag'ler `refs/pist-strict/` altına taze çekilir (fetch başarısızsa hata); SHA bu duyurulan ref'lerden erişilebilir olmalı. Yeni branch zaten varsa hata verir. `.worktrees/<profil>/<ad>` varsa: symlink olmayan, bu reponun kayıtlı worktree'si, tam görev branch'inde ve başlangıçtan türemiş olmalı; kirliyse sonuçta `dirty` yazar, dosyalara dokunulmaz. Açtıktan sonra HEAD/branch/kayıt doğrulanır. Hiçbir şey push etmez; tek servisle kullanılır. Katı modda `refs/replace` kapalıdır, `info/grafts` varsa reddedilir ve başlangıç commit'inin gerçek commit nesnesi olduğu doğrulanır. Fetch `origin` adıyla yapılır (URL argüman olarak geçmez, kimlik bilgisi süreç listesine sızmaz) ve fetch sonrası URL yeniden okunup doğrulanan değerle aynı olmadığı sürece reddedilir (URL'nin fetch sırasında sessizce değişmesine karşı tespit, değişmezlik garantisi değil); girdi SHA ise tam bir commit nesnesinin SHA'sı olmalı, annotated tag nesnesi reddedilir; geçici ref'ler çağrıya özel klasörde tutulup bitince silinir. Worktree yolundaki hiçbir ara klasör symlink olamaz, kanonik yol çalışma alanında ve aynı git dizininde kalmalıdır (açmadan önce ve sonra denetlenir). Servis adı açıkça verilmelidir (profil varsayılanı yok). Git çıktısı 8 MiB ile sınırlıdır. Bilinen sınır: zaman aşımı doğrudan git sürecini öldürür, SSH/credential yardımcıları gibi alt süreç ağaçlarını değil. **Ebeveyn profil + alt görev branch'i** (`--branch`): profil ebeveyn hikâyenin anahtarıdır (`.worktrees/<ebeveyn>/<servis>`), branch alt görevinkidir. Katı `worktree` ve `worktree-move` bu eşleşmeyi `.worktrees/<profil>/.branch-<servis>` dosyasına yazar; kayıt iki yerde tutulur (yanında ve reponun ortak git dizinindeki `pist-bindings/` altında): biri silinse de bağlılık sürer, çelişen veya okunamayan kayıt hata verir. Bağlı bir profilde çalıştırma/build öncesi klasörün o reponun kayıtlı worktree'si (symlink/bağımsız klon değil), aynı ortak git dizininde ve fiilen bağlı branch'te olduğu doğrulanır; uyuşmazlık veya eksik klasör hata verir, başka klasöre düşülmez. `pist start <profil> <servis> --expect <servis>=<branch>` (MCP `start` için `expect`) çağıranın (örn. TED paketinin) beklediği branch'i verir: bağlı veya açık legacy kayıtla aynı olmalı; tek başına izin vermez. Her iki branch kaydı da eksikse mevcut klasör/aday çalıştırılmaz; başka branch veya bağımsız klona düşülmez. Eski düzende (alt görev anahtarıyla açılmış) bir worktree otomatik taşınmaz: ebeveyn altında aynı branch'i açmak hata verir ve `pist worktree-move <eski-profil> <yeni-profil> <servis> --branch <ad>` önerir (yalnız CLI; MCP'de bilerek yok: taşıma kullanıcının başlattığı bir adımdır ve araç açıklaması ajanı durdurmaz. Bu, CLI/MCP eşitliğinin kayıtlı istisnasıdır; `--confirm-no-resumable-session` onayı da gerekir). Taşıma yalnız kullanıcı isteğiyle çalışır, Git'in `worktree move` komutunu kullanır; kaynak kayıtlı ve tam o branch'te, hedef boş olmalı; HEAD/index/izlenmeyen dosyalar korunur, kirli worktree taşınır ama sıfırlanmaz. Devam ettirilebilir bir ajan oturumunun kayıtlı cwd'si eski klasörse taşımayı erteleyin (TED oturum kayıtlarını yeniden yazmaz).
+
+Aynı repoda eşzamanlı katı çağrılar işletim sistemi dosya kilidiyle sıraya girer (süreç ölünce kilit düşer); fetch 120 sn ile sınırlıdır. Git çağrılarında yalnız repoyu/config'i yönlendiren `GIT_*` değişkenleri (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_NAMESPACE`, `GIT_CEILING_DIRECTORIES`, `GIT_CONFIG*`) temizlenir; `GIT_SSH*`, `GIT_ASKPASS`, `GIT_SSL_*`, proxy ve `GIT_TERMINAL_PROMPT` korunur.
+
 ```toml
 [worktree]
 base = "origin/develop"
@@ -157,15 +163,37 @@ Bunlar `pist.toml`'a yazılmaz; penceredeki **Grupla / gizle** ile ayarlanır ve
 
 ## Feature profili: worktree'den çalıştırma
 
-1. `workspace`, `.worktrees` klasörünü içeren klasör olmalı. pist şuraya bakar:
-   `<workspace>/.worktrees/<profil adı>/<servis adı>`. Orada yoksa, reponun worktree'lerinden
-   branch adında profil adı geçen tek olanı alır.
-2. Sol altta profil adını yaz (ör. `PROJ-123`). `.worktrees/PROJ-123/<servis adı>` klasörü olan
-   servisler kendiliğinden **Feature** olarak seçili gelir; **Seçilenleri başlat**. Worktree her
-   başlatmada build edilir. İşaretini kaldırdığın servis yeniden otomatik seçilmez.
-   Feature yaptığın servisin worktree'si yoksa satırdaki **Worktree aç** onu açar (bkz. `[worktree]`).
-3. Worktree'deki klasör bir servis değil de başka servisin bağımlılığıysa (ortak kütüphane),
-   `[services.<ad>]` yerine `[libs.<ad>]` yaz; feature servislerinden önce `mvn install` edilir.
+1. Pist bağlı worktree'yi profil/servis için doğrular. Her iki branch kaydı da
+   eksikse mevcut klasör veya profil adını içeren worktree otomatik çalıştırılmaz.
+   Yeni bir klasör açarken Worktree aç mevcut normal base/branch ayarlarını
+   kullanır ve Git repo/branch doğrulamasından sonra yeni branch'i bağlar; bu
+   el ile profil hazırlığı, katı canlı SHA doğrulaması yerine geçmez.
+2. Eski geçerli geleneksel worktree'yi taşımadan bağlamak için (doğru canlı SHA,
+   güvenilir origin ve mevcut tam branch ile) katı komut kullanılır:
+   `pist worktree PROJ-123 shopping --from <tam-SHA> --origin-url <URL> --branch feature/PROJ-456`.
+   HEAD, index ve izlenmeyen dosyalar korunur; yanlış branch/repo reddedilir.
+3. Bilerek farklı bir yerde açılmış eski worktree için Ayarlar → Dosya
+   kısmına kullanıcı olarak tam profil/servis eşleşmesini yazın:
+
+```toml
+[worktree.legacy.PROJ-123.shopping]
+path = "C:/work/legacy-shopping"
+branch = "feature/PROJ-456"
+```
+
+   Yol mutlak olmalı, belirtilen servis veya kütüphanenin ayarlı Git reposuna
+   kayıtlı bağlı worktree ve gerçekten o branch'te olmalıdır. Ana klon, bağımsız klon, detached
+   HEAD veya sadece profil adını içeren branch kabul edilmez. Bir bağlı kayıt
+   ile legacy tanımı aynı anda kullanılamaz; katı bağlama veya taşıma öncesi
+   kullanıcı legacy tanımını kaldırmalıdır. Bu ayar tek profil/servis içindir,
+   global gevşetme yoktur.
+4. Feature servislerini seçip başlatın; aynı doğrulama ortak kütüphanelerin
+   build'i için de uygulanır. Eksik/uyuşmayan kayıt UI'da engel olarak görünür;
+   CLI/MCP'den verilen beklenen branch yalnızca ek doğrulamadır.
+   Kapalı servis doğrudan başlatılamaz; kaynak/branch ve gereken kütüphaneler
+   doğrulanmadan çalışan servis durdurulmaz. Build işçisi sıraya girdikten
+   sonra yeniden doğrular; ayrı bir Git sürecinin build sırasında dosyaları
+   değiştirmesini kilitlemez.
 
 ## vmoptions dosyaları
 

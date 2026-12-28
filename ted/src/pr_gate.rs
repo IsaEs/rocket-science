@@ -12,7 +12,7 @@ use crate::pr_policy::{
 };
 use crate::radar_bridge::{RadarBridge, ReadRequest};
 use anyhow::{Context, Result, bail};
-use chrono::Local;
+use chrono::{Datelike, Local, NaiveTime, Timelike, Weekday};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -26,6 +26,12 @@ pub struct PrGateConfig {
     pub enabled: bool,
     /// How often the daemon checks PRs waiting for your review.
     pub interval_minutes: u32,
+    /// ISO weekdays (1=Monday, 7=Sunday) for automatic approval.
+    pub workdays: Vec<u8>,
+    /// Local wall-clock start (inclusive).
+    pub poll_window_start: String,
+    /// Local wall-clock end (exclusive); 24:00 denotes the end of that day.
+    pub poll_window_end: String,
     /// Desktop notification after an automatic approval (or a new failure).
     pub notify: bool,
     /// PRs read per run (Bitbucket dashboard, role reviewer).
@@ -39,6 +45,9 @@ impl Default for PrGateConfig {
         Self {
             enabled: false,
             interval_minutes: 5,
+            workdays: vec![1, 2, 3, 4, 5],
+            poll_window_start: "08:00".into(),
+            poll_window_end: "24:00".into(),
             notify: true,
             limit: 50,
             rules: Vec::new(),
@@ -51,6 +60,7 @@ impl PrGateConfig {
         if !(1..=240).contains(&self.interval_minutes) || !(1..=100).contains(&self.limit) {
             bail!("pr_gate.interval_minutes must be 1..240 and pr_gate.limit 1..100");
         }
+        self.window()?;
         PrPolicy::from_rules(self.rules.clone()).context("Invalid [[pr_gate.rules]]")?;
         if self.enabled
             && !self
@@ -59,6 +69,55 @@ impl PrGateConfig {
                 .any(|r| r.decision == RuleDecision::AutoApprove)
         {
             bail!("pr_gate.enabled needs at least one auto_approve rule");
+        }
+        Ok(())
+    }
+
+    fn window(&self) -> Result<(u32, u32)> {
+        if self.workdays.is_empty() || self.workdays.iter().any(|day| !(1..=7).contains(day)) {
+            bail!("pr_gate.workdays must list ISO weekdays 1-7");
+        }
+        let parse = |value: &str| -> Result<u32> {
+            let time = NaiveTime::parse_from_str(value, "%H:%M")
+                .context("pr_gate poll window must use HH:MM (local time)")?;
+            if time.format("%H:%M").to_string() != value {
+                bail!("pr_gate poll window must use HH:MM (local time)");
+            }
+            Ok(time.num_seconds_from_midnight())
+        };
+        let start = parse(&self.poll_window_start)?;
+        let end = if self.poll_window_end == "24:00" {
+            24 * 60 * 60
+        } else {
+            parse(&self.poll_window_end)?
+        };
+        if start >= end {
+            bail!("pr_gate.poll_window_start must be before poll_window_end");
+        }
+        Ok((start, end))
+    }
+
+    pub fn allowed_at(&self, day: Weekday, time: NaiveTime) -> bool {
+        self.workdays.contains(&(day.number_from_monday() as u8))
+            && self.window().is_ok_and(|(start, end)| {
+                let seconds = time.num_seconds_from_midnight();
+                start <= seconds && seconds < end
+            })
+    }
+
+    pub fn allowed_now(&self) -> bool {
+        let now = Local::now();
+        self.allowed_at(now.weekday(), now.time())
+    }
+
+    pub(crate) fn require_allowed_now(&self) -> Result<()> {
+        if !self.allowed_now() {
+            bail!(
+                "Otomatik PR onayı zaman aralığı dışında (yerel saat {}–{}; günler {:?}). Tekil manuel onay kullanılabilir.",
+                self.poll_window_start,
+                self.poll_window_end,
+                self.workdays
+            );
         }
         Ok(())
     }
@@ -577,11 +636,17 @@ pub async fn run(
     store: &Store,
     dry_run: bool,
 ) -> Result<(GateState, Outcome)> {
+    if !dry_run {
+        cfg.require_allowed_now()?;
+    }
     let state_dir = store
         .path
         .parent()
         .context("Missing gate state directory")?;
     let _claim = crate::pr_approval::claim(state_dir)?;
+    if !dry_run {
+        cfg.require_allowed_now()?;
+    }
     let policy = PrPolicy::from_rules(cfg.rules.clone())?;
     let data = bridge
         .read(ReadRequest::BitbucketDashboardPrs {
@@ -593,9 +658,16 @@ pub async fn run(
     let mut history = before.history.clone();
     let mut outcome = Outcome::default();
     let mut items = Vec::new();
+    let mut closed_early = false;
     let now = || Local::now().to_rfc3339();
 
     for pr in data["values"].as_array().into_iter().flatten() {
+        // Stop processing the batch after the window closes; no new approvals
+        // or per-PR lookups. Preserve completed receipts and the last snapshot.
+        if !dry_run && !cfg.allowed_now() {
+            closed_early = true;
+            break;
+        }
         let mut snapshot = PrSnapshot::from_bitbucket(pr, me);
         let mut item = GateItem {
             project: text(&pr["toRef"]["repository"]["project"]["key"]),
@@ -765,7 +837,7 @@ pub async fn run(
                                 "message":"Approval observed or blocked by preflight"}));
                         }
                         recheck_policy(bridge,&identity,&policy,evidence.as_ref(),(needs_comments,needs_stats),evaluation.rule).await?;
-                        crate::pr_approval::apply_locked(bridge,&_claim,&identity,false).await
+                        crate::pr_approval::apply_locked(bridge,&_claim,&identity,false,Some(cfg)).await
                     }.await;
                     let label = format!("{} #{}: {}", item.repo, item.id, item.title);
                     let mut actual_auto = false;
@@ -852,9 +924,23 @@ pub async fn run(
         }
         items.push(item);
     }
+    if closed_early {
+        for previous in &before.items {
+            if items.len() >= cfg.limit as usize {
+                break;
+            }
+            if !items.iter().any(|item| item.key() == previous.key()) {
+                items.push(previous.clone());
+            }
+        }
+    }
     history.truncate(HISTORY);
     let state = GateState {
-        checked_at: Some(now()),
+        checked_at: if closed_early {
+            before.checked_at
+        } else {
+            Some(now())
+        },
         dry_run,
         items,
         history,
@@ -895,6 +981,51 @@ decision = "review"
             "toRef": {"displayId": target, "latestCommit": "b".repeat(40),
                        "repository": {"slug": "svc", "project": {"key": "P"}}},
         })
+    }
+
+    #[test]
+    fn default_window_weekday_boundaries_and_midnight() {
+        let c = PrGateConfig::default();
+        let t = |h, m, s| NaiveTime::from_hms_opt(h, m, s).unwrap();
+        for day in [
+            Weekday::Mon,
+            Weekday::Tue,
+            Weekday::Wed,
+            Weekday::Thu,
+            Weekday::Fri,
+        ] {
+            assert!(!c.allowed_at(day, t(7, 59, 59)));
+            assert!(c.allowed_at(day, t(8, 0, 0)));
+            assert!(c.allowed_at(day, t(23, 59, 59)));
+            assert!(!c.allowed_at(day, t(0, 0, 0)));
+        }
+        for day in [Weekday::Sat, Weekday::Sun] {
+            assert!(!c.allowed_at(day, t(8, 0, 0)));
+            assert!(!c.allowed_at(day, t(23, 59, 59)));
+        }
+        let legacy: PrGateConfig = toml::from_str("enabled = false").unwrap();
+        assert_eq!(legacy.workdays, c.workdays);
+        assert_eq!(legacy.poll_window_end, "24:00");
+    }
+
+    #[test]
+    fn custom_windows_validate_and_fail_closed() {
+        let mut c = PrGateConfig {
+            poll_window_end: "12:00".into(),
+            ..Default::default()
+        };
+        assert!(c.allowed_at(Weekday::Mon, NaiveTime::from_hms_opt(11, 59, 59).unwrap()));
+        assert!(!c.allowed_at(Weekday::Mon, NaiveTime::from_hms_opt(12, 0, 0).unwrap()));
+        for end in ["", "00:00", "8:00", "25:00", "24:01", "08:00"] {
+            c.poll_window_end = end.into();
+            assert!(c.validate().is_err(), "{end}");
+            assert!(!c.allowed_at(Weekday::Mon, NaiveTime::from_hms_opt(10, 0, 0).unwrap()));
+        }
+        c.poll_window_end = "24:00".into();
+        c.workdays = vec![0, 8];
+        assert!(c.validate().is_err());
+        c.workdays.clear();
+        assert!(c.validate().is_err());
     }
 
     #[test]

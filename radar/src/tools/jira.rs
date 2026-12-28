@@ -451,14 +451,20 @@ impl<'a> JiraClient<'a> {
         let from = from.map(validate_date).transpose()?;
         let to = to.map(validate_date).transpose()?;
         let data = self.dev_status(key, "repository").await?;
-        Ok(json!({ "issue": key, "commits": flatten_dev_commits(&data, from, to) }))
+        Ok(carry_stale_marker(
+            json!({ "issue": key, "commits": flatten_dev_commits(&data, from, to) }),
+            &data,
+        ))
     }
 
     /// Jira'nın development panelindeki (Bitbucket) pull request'leri getirir; durumdan
     /// bağımsız (OPEN, MERGED, DECLINED) hepsi döner, en son güncellenen başta.
     pub async fn issue_prs(&self, key: &str) -> Result<Value> {
         let data = self.dev_status(key, "pullrequest").await?;
-        Ok(json!({ "issue": key, "pull_requests": flatten_dev_prs(&data) }))
+        Ok(carry_stale_marker(
+            json!({ "issue": key, "pull_requests": flatten_dev_prs(&data) }),
+            &data,
+        ))
     }
 
     async fn dev_status(&self, key: &str, data_type: &str) -> Result<Value> {
@@ -469,6 +475,7 @@ impl<'a> JiraClient<'a> {
             .bearer_auth(&*self.token)
             .query(&[("fields", "summary")]);
         let issue = self.http.send_json(req, "Jira").await?;
+        let issue_stale = issue["_radar_cache"]["status"] == "stale";
         let id = issue["id"]
             .as_str()
             .ok_or_else(|| anyhow!("Jira issue id okunamadı ({key})"))?;
@@ -479,7 +486,14 @@ impl<'a> JiraClient<'a> {
             ("applicationType", "stash"),
             ("dataType", data_type),
         ]);
-        self.http.send_json(req, "Jira").await
+        let mut data = self.http.send_json(req, "Jira").await?;
+        // A stale id lookup taints the whole answer, like a stale panel does.
+        if issue_stale {
+            if let Value::Object(object) = &mut data {
+                object.insert("_radar_cache".to_string(), json!({ "status": "stale" }));
+            }
+        }
+        Ok(data)
     }
 
     /// Issue worklog kayıtlarını getirir; tarih aralığı verilirse `started` gününe göre süzer.
@@ -1196,6 +1210,17 @@ fn parse_pr_url(url: &str) -> Option<(String, String, u64)> {
     Some((project, (*repo).to_string(), id))
 }
 
+/// The flattened development-panel answer must not hide that the source was served from
+/// the stale cache: callers that need current facts check `_radar_cache`.
+fn carry_stale_marker(mut result: Value, source: &Value) -> Value {
+    if source["_radar_cache"]["status"] == "stale" {
+        if let Value::Object(object) = &mut result {
+            object.insert("_radar_cache".to_string(), json!({ "status": "stale" }));
+        }
+    }
+    result
+}
+
 /// Jira dev-status `pullrequest` yanıtını düz listeye çevirir; Bitbucket adresi
 /// çözülemeyen kayıtlar `project`/`repo`/`id` olmadan döner.
 pub fn flatten_dev_prs(data: &Value) -> Vec<Value> {
@@ -1236,6 +1261,16 @@ pub fn flatten_dev_prs(data: &Value) -> Vec<Value> {
 mod tests {
     use super::{flatten_dev_commits, flatten_dev_prs, parse_pr_url};
     use serde_json::json;
+
+    #[test]
+    fn stale_marker_survives_flattening() {
+        use super::carry_stale_marker;
+        let stale = json!({"detail": [], "_radar_cache": {"status": "stale"}});
+        let out = carry_stale_marker(json!({"issue": "A-1", "pull_requests": []}), &stale);
+        assert_eq!(out["_radar_cache"]["status"], "stale");
+        let fresh = carry_stale_marker(json!({"issue": "A-1"}), &json!({"detail": []}));
+        assert!(fresh.get("_radar_cache").is_none());
+    }
 
     #[test]
     fn dev_prs_are_flattened_newest_first_with_repo_from_url() {

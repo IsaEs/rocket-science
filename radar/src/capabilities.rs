@@ -53,6 +53,7 @@ const READ: &[&str] = &[
     "bb diff",
     "bb builds",
     "bb view-pr",
+    "bb merge-status",
     "bb pr-comments",
     "bb review-status",
     "oc pods",
