@@ -383,9 +383,11 @@ fn a_host_started_inside_the_callers_job_says_it_does_not_survive_the_app() {
     client.shutdown(true).unwrap();
     server.join().unwrap();
 
-    // The normal host records that it survives.
-    let server = host(state.path(), Duration::from_secs(600));
-    let client = wait_for_host(state.path());
+    // The normal host records that it survives (own state dir: a pipe name of a
+    // host that just ended can stay reserved for a moment on Windows).
+    let other = tempfile::tempdir().unwrap();
+    let server = host(other.path(), Duration::from_secs(600));
+    let client = wait_for_host(other.path());
     assert!(client.info().survives_app_exit);
     client.shutdown(true).unwrap();
     server.join().unwrap();
