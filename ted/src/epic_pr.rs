@@ -487,7 +487,12 @@ fn evaluate(
     }
     let approvals: Vec<String> = approvals.into_iter().collect();
     let need = cfg.min_approvals.unwrap_or(1) as usize;
-    checks.push(if approvals.len() >= need && !needs_work {
+    checks.push(if author.is_empty() {
+        fail(
+            "review",
+            "PR author has no identity, so the author's own approval cannot be excluded",
+        )
+    } else if approvals.len() >= need && !needs_work {
         pass("review", format!("{} approval(s) of the exact source commit", approvals.len()))
     } else {
         fail(
@@ -872,6 +877,9 @@ purpose = "test"
     fn review_must_be_an_approval_of_the_exact_source_commit() {
         let mut o = obs();
         o.pr["reviewers"][0]["lastReviewedCommit"] = json!(TGT);
+        assert_eq!(failed(&o), ["review"]);
+        let mut o = obs();
+        o.pr["author"] = json!({"user":{}});
         assert_eq!(failed(&o), ["review"]);
         let mut o = obs();
         o.pr["reviewers"][0]["user"]["slug"] = json!("dev"); // the author
