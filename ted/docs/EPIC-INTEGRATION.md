@@ -6,41 +6,68 @@ merges or rebases anything into it, never creates a branch or worktree, never
 fetches, pushes or opens a PR. It only reports evidence.
 
 ```
-ted epic-integration check --repo <checkout> --remote origin --environment test \
-  --feature-ref refs/heads/feature/x --feature-sha <full sha> \
-  --epic-ref refs/heads/epic/example [--expected-epic-sha <sha>] \
-  [--pr-project PROJ --pr-repo app --pr 42 --config ted.toml]
+ted epic-integration check --repo <checkout> --environment test --project DEMO \
+  --repo-slug svc --pr 42 --feature-ref refs/heads/feature/x --feature-sha <full sha> \
+  --epic-ref refs/heads/epic/example [--expected-epic-sha <sha>] [--config ted.toml]
 ```
 
 MCP: `ted_epic_integration_check` (same fields; `repo` must be inside the configured
-worktree roots). Both print the same JSON.
+worktree roots). Both print the same JSON. The remote is always `origin`.
 
-## States (each has its own evidence)
+## Allow-list (default: refuse everything)
+
+```toml
+[[epic_integration.allow]]
+environment = "test"
+project = "DEMO"
+repo = "svc"
+epic_ref = "refs/heads/epic/example"
+```
+
+The request must match an entry exactly. `repo` must be the Git top-level of the
+checkout and its `origin` URL must end in `<project>/<repo_slug>`; otherwise the
+request is refused (an error, not a report). Production-like environments and
+non-`refs/heads/` refs are refused too.
+
+## The PR is required evidence
+
+The Bitbucket PR is read through Radar and must be `OPEN` with: the same id, source ref
+and source commit as the request, the epic ref as target with the target commit equal to
+the freshly read epic SHA, and the same project/repo on both sides. A mismatch names the
+fields only. A failed lookup is `unknown` (no HTTP-status guessing).
+
+## States
 
 | Field | Values |
 | --- | --- |
-| `source_push` | `pushed` (remote feature ref is the exact commit), `different`, `not_pushed`, `unknown` (remote unreadable) |
-| `epic` | `resolved` (fresh remote commit in `epic_sha`), `stale` (moved since `expected_epic_sha`), `not_found`, `unresolved` |
-| `pr_lookup` | `not_requested`, `found`, `mismatch`, `not_found` (404), `remote_error` (5xx), `unknown` |
+| `origin_identity` | `verified` |
+| `source_push` | `pushed`, `different`, `not_pushed`, `unknown` |
+| `epic` | `resolved` (`epic_sha`), `stale`, `not_found`, `unresolved` |
+| `pr_lookup` | `found`, `mismatch`, `unknown` |
 | `conflict` | `clean`, `conflict` (+ `conflicted_files`), `unknown` |
-| `integration_proposal` | `not_needed`, `proposed` (text steps only), `blocked` |
+| `integration_proposal` | `not_needed`, `proposed`, `blocked` |
 
-`conflict` is decided by `git merge-tree --write-tree` of the exact feature commit onto
-the exact epic commit, with object writes redirected to a throw-away directory: no
-ref, index, worktree or repository object changes. If either commit is missing
-locally the answer is `unknown` ("fetch first"); nothing is fetched.
+`proposed` only when `source_push=pushed`, `epic=resolved`, `pr_lookup=found` and the
+conflict is `clean`/`conflict`; otherwise `blocked` with no steps. `evidence_complete`
+says that all of that held. Always: `integration_eligible:false`, `merge_permitted:false`,
+`task_link_verified:false`, `writes:"none"`.
 
-A failed lookup (404, 500, timeout, unresolved SHA, missing object) is **evidence
-error**, never a conflict and never permission. `merge_permitted` is always `false`
-and `writes` is always `"none"`. Production-like environment names are refused, refs
-must be full `refs/heads/...`, the remote must be a configured name (no URLs).
+## How the conflict check stays read-only
+
+`git merge-tree --write-tree` runs in a throw-away bare repository that only borrows the
+real object store through `objects/info/alternates`. All `GIT_*` variables are removed,
+system/global config and attributes are nulled and `HOME` points at the scratch directory,
+so no repo config, `.gitattributes` merge driver or hook can run. Refs, index, HEAD and
+object count of the checkout are unchanged. A missing local object is `unknown`
+("fetch first"); nothing is fetched. Reports carry fixed phrases, never raw Git or Radar
+output.
 
 ## What comes later (each behind a person's explicit approval)
 
-Preparing the isolated worktree at the epic commit, merging the feature onto it and
-resolving POM/version/config conflicts there, a normal fast-forward push to the epic
-ref, or (only if branch policy requires it) a temporary integration branch and PR.
-The proposal's `proposed_steps` list them; this check does none of them.
+Isolated worktree at the epic commit, merging the feature there and resolving
+POM/version/config conflicts, a normal push to the epic ref, or (only if branch policy
+requires it) a temporary integration branch and PR. `proposed_steps` lists them as text;
+this check does none of them.
 
 Related: `[epic_pr]` (#147/#152) is a separate read-only advisory on a PR; neither
 authorizes a merge.

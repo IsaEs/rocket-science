@@ -6,13 +6,25 @@
 //!
 //! - `source_push`: is the exact feature commit on the remote feature ref?
 //! - `epic`: the exact current target commit of the selected epic ref, read fresh.
-//! - `pr_lookup` (optional): does Bitbucket know the PR, and is it this commit?
+//! - `pr_lookup` (required): is there exactly this open PR, from this feature ref
+//!   and commit, into this epic ref? Any difference or failure is reported without
+//!   guessing; Radar gives no structured HTTP status, so a failure is `unknown`.
 //! - `conflict`: would merging the exact feature commit onto the exact epic
 //!   commit conflict? Answered by `git merge-tree --write-tree` with its object
 //!   writes redirected to a throw-away directory: no branch, worktree, index or
 //!   repository object is touched, and nothing is fetched.
-//! - `integration_proposal`: text only. Creating a worktree or branch, pushing
-//!   and opening PRs are separate steps that need a person's explicit approval.
+//! - `integration_proposal`: text only, and only when every observation is exact
+//!   (pushed source, resolved epic, verified PR, known conflict state). Creating a
+//!   worktree or branch, pushing and opening PRs are separate steps that need a
+//!   person's explicit approval.
+//!
+//! Safety: the request must name an exact `[[epic_integration.allow]]` entry
+//! (non-production environment, project, repository, epic ref); the checkout must be
+//! the Git top-level and its `origin` must be that project/repository. The conflict
+//! computation runs in a throw-away bare repository that borrows the objects
+//! through `objects/info/alternates`, with a blank Git environment: no repository
+//! config, attributes, merge drivers or hooks of the checkout can run.
+//! Reports contain fixed phrases only, never raw Git or Radar output.
 //!
 //! A failed lookup (404, 500, timeout, unresolved SHA, missing object) is an
 //! *evidence error* (`unknown`/`unresolved`), never a conflict and never
@@ -30,16 +42,70 @@ use std::{
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const OUTPUT_LIMIT: usize = 1024 * 1024;
+const REMOTE: &str = "origin";
+
+/// What may be checked at all; empty means every request is refused.
+#[derive(Debug, Deserialize, Serialize, Clone, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct EpicIntegrationConfig {
+    pub allow: Vec<EpicIntegrationAllow>,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct EpicIntegrationAllow {
+    /// Non-production environment the epic belongs to.
+    pub environment: String,
+    pub project: String,
+    pub repo: String,
+    /// Full ref of the epic branch, `refs/heads/...`.
+    pub epic_ref: String,
+}
+
+impl EpicIntegrationConfig {
+    pub fn validate(&self) -> Result<()> {
+        for a in &self.allow {
+            ensure!(
+                !a.environment.is_empty()
+                    && a.environment
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                    && !is_production(&a.environment),
+                "epic_integration.allow environment must be a plain non-production name"
+            );
+            ensure!(
+                valid_identifier(&a.project) && valid_identifier(&a.repo),
+                "epic_integration.allow project and repo must be plain identifiers"
+            );
+            ensure!(
+                valid_head_ref(&a.epic_ref),
+                "epic_integration.allow epic_ref must be a full refs/heads/ name"
+            );
+        }
+        Ok(())
+    }
+    fn matching(&self, r: &Request) -> bool {
+        self.allow.iter().any(|a| {
+            a.environment.eq_ignore_ascii_case(&r.environment)
+                && a.project.eq_ignore_ascii_case(&r.project)
+                && a.repo.eq_ignore_ascii_case(&r.repo_slug)
+                && a.epic_ref == r.epic_ref
+        })
+    }
+}
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
-    /// Local repository (the feature worktree or any checkout of the repository).
+    /// Local checkout: must be the Git top-level of the repository.
     pub repo: PathBuf,
-    /// Configured remote name, never a URL.
-    pub remote: String,
-    /// Non-production environment the epic belongs to (production is refused).
+    /// Non-production environment of the epic.
     pub environment: String,
+    /// Bitbucket project key and repository slug; `origin` must be this repository.
+    pub project: String,
+    pub repo_slug: String,
+    /// The PR from the feature into the epic; it must exist before any integration.
+    pub pr: u64,
     /// Full ref of the feature branch, `refs/heads/...`.
     pub feature_ref: String,
     /// Exact feature commit.
@@ -49,13 +115,6 @@ pub struct Request {
     /// Epic commit the caller saw earlier; a different current value is `stale`.
     #[serde(default)]
     pub expected_epic_sha: Option<String>,
-    /// Optional Bitbucket PR to look up.
-    #[serde(default)]
-    pub pr_project: Option<String>,
-    #[serde(default)]
-    pub pr_repo: Option<String>,
-    #[serde(default)]
-    pub pr: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -74,16 +133,23 @@ fn st(state: &'static str, detail: impl Into<String>) -> State {
 #[derive(Debug, Serialize)]
 pub struct Report {
     pub request: Request,
+    pub origin_identity: &'static str,
     pub source_push: State,
     pub remote_feature_sha: Option<String>,
     pub epic: State,
     pub epic_sha: Option<String>,
     pub pr_lookup: State,
+    /// Always false: the Jira subtask link of the PR is not checked here.
+    pub task_link_verified: bool,
     pub conflict: State,
     pub conflicted_files: Vec<String>,
     pub integration_proposal: State,
     /// Steps a person would approve one by one; nothing here has been done.
     pub proposed_steps: Vec<&'static str>,
+    /// True only when source push, epic, PR and conflict state are all exact.
+    pub evidence_complete: bool,
+    /// Always false: observation is not eligibility; nothing here grants authority.
+    pub integration_eligible: bool,
     /// Always false: this report is evidence, never permission to merge or push.
     pub merge_permitted: bool,
     /// Always "none": nothing local or remote was written.
@@ -114,30 +180,56 @@ fn valid_head_ref(r: &str) -> bool {
 struct Out {
     code: Option<i32>,
     stdout: String,
-    stderr: String,
 }
 
-async fn run(repo: &Path, args: &[&str], envs: &[(&str, &Path)]) -> Result<Out> {
+/// Runs git. `isolated` gives a blank Git environment (no config files, attributes,
+/// hooks or inherited GIT_* variables); otherwise only the repository location
+/// variables are removed, as the checkout's own remote settings are needed.
+async fn run(dir: &Path, args: &[&str], isolated: Option<&Path>) -> Result<Out> {
     let mut command = crate::background_process::async_command("git");
+    command.arg("--no-pager");
     command
-        .arg("--no-pager")
         .args(args)
-        .current_dir(repo)
+        .current_dir(dir)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_OBJECT_DIRECTORY")
-        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-        .env_remove("GIT_INDEX_FILE")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    for (k, v) in envs {
-        command.env(k, v);
+    if let Some(home) = isolated {
+        for (name, _) in std::env::vars_os() {
+            if name
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("GIT_")
+                && name != "GIT_EXEC_PATH"
+            {
+                command.env_remove(name);
+            }
+        }
+        let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        command
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", null)
+            .env("GIT_CONFIG_SYSTEM", null)
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .env("GIT_TEMPLATE_DIR", "")
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", home)
+            .env("USERPROFILE", home);
+    } else {
+        for v in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_INDEX_FILE",
+        ] {
+            command.env_remove(v);
+        }
     }
     let mut child = command.spawn().context("Cannot start git")?;
     let stdout = child.stdout.take().context("Git stdout is unavailable")?;
@@ -151,91 +243,123 @@ async fn run(repo: &Path, args: &[&str], envs: &[(&str, &Path)]) -> Result<Out> 
     })
     .await;
     match done {
-        Ok(Ok((status, out, err))) => Ok(Out {
+        Ok(Ok((status, out, _stderr))) => Ok(Out {
             code: status.code(),
             stdout: String::from_utf8_lossy(&out).into_owned(),
-            stderr: String::from_utf8_lossy(&err).trim().to_string(),
         }),
-        Ok(Err(e)) => {
+        Ok(Err(_)) => {
             let _ = child.kill().await;
-            Err(e).context("Failed to read git output")
+            bail!("git output could not be read")
         }
         Err(_) => {
             let _ = child.kill().await;
-            bail!("Git timed out after 30 seconds")
+            bail!("git timed out")
         }
     }
 }
 
 /// Exact remote value of one ref: `Ok(Some(sha))`, `Ok(None)` when the remote
 /// answered and has no such ref, `Err` when the remote could not be read.
-async fn remote_ref(repo: &Path, remote: &str, full_ref: &str) -> Result<Option<String>> {
-    let out = run(repo, &["ls-remote", "--refs", remote, full_ref], &[]).await?;
-    ensure!(
-        out.code == Some(0),
-        "ls-remote failed ({}): {}",
-        out.code.map_or("signal".into(), |c| c.to_string()),
-        out.stderr
-    );
+async fn remote_ref(repo: &Path, full_ref: &str) -> Result<Option<String>> {
+    let out = run(repo, &["ls-remote", "--refs", REMOTE, full_ref], None).await?;
+    ensure!(out.code == Some(0), "the remote could not be read");
     let mut found = None;
     for line in out.stdout.lines() {
         let Some((sha, name)) = line.split_once('\t') else {
-            bail!("ls-remote returned an unreadable line");
+            bail!("the remote answered unreadably");
         };
         if name == full_ref {
-            ensure!(found.is_none(), "ls-remote returned the ref twice");
-            crate::git_diff::validate_object_id(sha)?;
+            ensure!(found.is_none(), "the remote answered the ref twice");
+            crate::git_diff::validate_object_id(sha).context("the remote answered unreadably")?;
             found = Some(sha.to_ascii_lowercase());
         }
     }
     Ok(found)
 }
 
-async fn has_commit(repo: &Path, sha: &str) -> bool {
-    run(repo, &["cat-file", "-e", &format!("{sha}^{{commit}}")], &[])
-        .await
-        .is_ok_and(|o| o.code == Some(0))
+/// `origin` must be this Bitbucket project/repository: its last two path segments.
+fn origin_matches(url: &str, project: &str, repo: &str) -> bool {
+    let trimmed = url.trim().trim_end_matches('/');
+    let trimmed = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    let mut parts = trimmed.rsplit(['/', '\\', ':']);
+    let (Some(r), Some(p)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    r.eq_ignore_ascii_case(repo) && p.eq_ignore_ascii_case(project)
 }
 
-fn classify_pr_error(message: &str) -> State {
-    let m = message.to_ascii_lowercase();
-    let five = m
-        .split(|c: char| !c.is_ascii_digit())
-        .any(|n| n.len() == 3 && n.starts_with('5'));
-    if m.contains("404") || m.contains("not found") {
-        st("not_found", message)
-    } else if five {
-        st("remote_error", message)
+async fn verify_checkout(r: &Request) -> Result<()> {
+    ensure!(r.repo.is_dir(), "repo is not a directory");
+    let top = run(&r.repo, &["rev-parse", "--show-toplevel"], None).await?;
+    ensure!(top.code == Some(0), "repo is not a Git checkout");
+    let same = std::fs::canonicalize(top.stdout.trim()).ok() == std::fs::canonicalize(&r.repo).ok();
+    ensure!(same, "repo must be the Git top-level of the checkout");
+    let url = run(&r.repo, &["remote", "get-url", REMOTE], None).await?;
+    ensure!(
+        url.code == Some(0) && origin_matches(&url.stdout, &r.project, &r.repo_slug),
+        "origin is not the requested project/repository"
+    );
+    Ok(())
+}
+
+/// Exact PR evidence. Differences are named by field, never by raw output.
+fn verify_pr(pr: &Value, r: &Request, feature: &str, epic: Option<&str>) -> State {
+    let same = |v: &Value, want: &str| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(want));
+    let mut wrong = Vec::new();
+    if pr["id"].as_u64() != Some(r.pr) {
+        wrong.push("id");
+    }
+    if pr["state"] != "OPEN" {
+        wrong.push("state");
+    }
+    if pr["fromRef"]["id"] != r.feature_ref.as_str() {
+        wrong.push("source_ref");
+    }
+    if !same(&pr["fromRef"]["latestCommit"], feature) {
+        wrong.push("source_commit");
+    }
+    if pr["toRef"]["id"] != r.epic_ref.as_str() {
+        wrong.push("target_ref");
+    }
+    for side in ["fromRef", "toRef"] {
+        if !same(&pr[side]["repository"]["project"]["key"], &r.project)
+            || !same(&pr[side]["repository"]["slug"], &r.repo_slug)
+        {
+            wrong.push(if side == "fromRef" {
+                "source_repo"
+            } else {
+                "target_repo"
+            });
+        }
+    }
+    if let Some(e) = epic
+        && !same(&pr["toRef"]["latestCommit"], e)
+    {
+        wrong.push("target_commit");
+    }
+    if wrong.is_empty() {
+        st(
+            "found",
+            "open PR from the exact feature commit into the exact epic ref",
+        )
     } else {
-        st("unknown", message)
+        st("mismatch", format!("differs in: {}", wrong.join(", ")))
     }
 }
 
+/// Merge the exact feature commit onto the exact epic commit in a scratch bare
+/// repository that only borrows the objects. Returns the state and conflicted files.
 async fn conflict_check(repo: &Path, feature: &str, epic: &str) -> (State, Vec<String>) {
-    for (name, sha) in [("feature", feature), ("epic", epic)] {
-        if !has_commit(repo, sha).await {
-            return (
-                st(
-                    "unknown",
-                    format!(
-                        "the {name} commit is not in the local repository; nothing was fetched (read-only), fetch it first"
-                    ),
-                ),
-                vec![],
-            );
-        }
-    }
-    let common = match run(repo, &["rev-parse", "--git-common-dir"], &[]).await {
-        Ok(o) if o.code == Some(0) => {
-            let p = PathBuf::from(o.stdout.trim());
-            if p.is_absolute() { p } else { repo.join(p) }
-        }
-        _ => {
-            return (
-                st("unknown", "cannot locate the repository object store"),
-                vec![],
-            );
-        }
+    let unknown = |why: &str| (st("unknown", why.to_string()), vec![]);
+    let objects = match run(
+        repo,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        None,
+    )
+    .await
+    {
+        Ok(o) if o.code == Some(0) => PathBuf::from(o.stdout.trim()).join("objects"),
+        _ => return unknown("the repository object store could not be located"),
     };
     let scratch = std::env::temp_dir().join(format!(
         "ted-merge-tree-{}-{}",
@@ -244,33 +368,59 @@ async fn conflict_check(repo: &Path, feature: &str, epic: &str) -> (State, Vec<S
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos())
     ));
-    if std::fs::create_dir_all(&scratch).is_err() {
-        return (st("unknown", "cannot create a scratch directory"), vec![]);
+    let bare = scratch.join("repo.git");
+    let result = async {
+        std::fs::create_dir_all(&scratch)?;
+        let init = run(
+            &scratch,
+            &["init", "--bare", "-q", "--template=", "repo.git"],
+            Some(&scratch),
+        )
+        .await?;
+        ensure!(
+            init.code == Some(0),
+            "scratch repository could not be created"
+        );
+        let info = bare.join("objects").join("info");
+        std::fs::create_dir_all(&info)?;
+        std::fs::write(info.join("alternates"), format!("{}\n", objects.display()))?;
+        for sha in [feature, epic] {
+            let present = run(
+                &bare,
+                &["cat-file", "-e", &format!("{sha}^{{commit}}")],
+                Some(&scratch),
+            )
+            .await?;
+            if present.code != Some(0) {
+                return Ok::<_, anyhow::Error>(None);
+            }
+        }
+        let out = run(
+            &bare,
+            &[
+                "merge-tree",
+                "--write-tree",
+                "--name-only",
+                "--no-messages",
+                epic,
+                feature,
+            ],
+            Some(&scratch),
+        )
+        .await?;
+        Ok(Some(out))
     }
-    let objects = common.join("objects");
-    let out = run(
-        repo,
-        &[
-            "merge-tree",
-            "--write-tree",
-            "--name-only",
-            "--no-messages",
-            epic,
-            feature,
-        ],
-        &[
-            ("GIT_OBJECT_DIRECTORY", scratch.as_path()),
-            ("GIT_ALTERNATE_OBJECT_DIRECTORIES", objects.as_path()),
-        ],
-    )
     .await;
     let _ = std::fs::remove_dir_all(&scratch);
-    match out {
-        Ok(o) if o.code == Some(0) => (
+    match result {
+        Ok(None) => unknown(
+            "a commit is not in the local repository; nothing was fetched (read-only), fetch it first",
+        ),
+        Ok(Some(o)) if o.code == Some(0) => (
             st("clean", "feature merges onto the epic without conflicts"),
             vec![],
         ),
-        Ok(o) if o.code == Some(1) => {
+        Ok(Some(o)) if o.code == Some(1) => {
             let files: Vec<String> = o
                 .stdout
                 .lines()
@@ -283,18 +433,8 @@ async fn conflict_check(repo: &Path, feature: &str, epic: &str) -> (State, Vec<S
                 files,
             )
         }
-        Ok(o) => (
-            st(
-                "unknown",
-                format!(
-                    "merge-tree could not decide (exit {}): {}",
-                    o.code.map_or("signal".into(), |c| c.to_string()),
-                    o.stderr
-                ),
-            ),
-            vec![],
-        ),
-        Err(e) => (st("unknown", format!("{e:#}")), vec![]),
+        Ok(Some(_)) => unknown("the merge could not be decided"),
+        Err(_) => unknown("the conflict check could not run"),
     }
 }
 
@@ -307,7 +447,11 @@ const STEPS: [&str; 6] = [
     "Never rebase or merge the epic into the feature, never deploy; this report is no approval for any of it.",
 ];
 
-pub async fn check(bridge: Option<&RadarBridge<'_>>, req: Request) -> Result<Report> {
+pub async fn check(
+    bridge: &RadarBridge<'_>,
+    cfg: &EpicIntegrationConfig,
+    req: Request,
+) -> Result<Report> {
     ensure!(
         !is_production(&req.environment) && !req.environment.is_empty(),
         "Production or unnamed environments are refused"
@@ -320,34 +464,23 @@ pub async fn check(bridge: Option<&RadarBridge<'_>>, req: Request) -> Result<Rep
         req.feature_ref != req.epic_ref,
         "feature and epic ref must differ"
     );
+    ensure!(
+        valid_identifier(&req.project) && valid_identifier(&req.repo_slug) && req.pr > 0,
+        "project, repo_slug and pr must be valid"
+    );
     crate::git_diff::validate_object_id(&req.feature_sha)?;
     if let Some(e) = &req.expected_epic_sha {
         crate::git_diff::validate_object_id(e)?;
     }
     ensure!(
-        req.remote
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-            && !req.remote.is_empty()
-            && !req.remote.starts_with(['-', '.']),
-        "remote must be a configured remote name"
+        cfg.matching(&req),
+        "this environment, repository and epic ref are not in [[epic_integration.allow]]"
     );
-    ensure!(req.repo.is_dir(), "repo is not a directory");
-    let remotes = run(&req.repo, &["remote"], &[]).await?;
-    ensure!(
-        remotes.code == Some(0) && remotes.stdout.lines().any(|r| r == req.remote),
-        "remote is not configured in this repository"
-    );
+    verify_checkout(&req).await?;
     let feature = req.feature_sha.to_ascii_lowercase();
 
     // Source push: the exact feature commit on its remote ref.
-    let (source_push, remote_feature_sha) = match remote_ref(
-        &req.repo,
-        &req.remote,
-        &req.feature_ref,
-    )
-    .await
-    {
+    let (source_push, remote_feature_sha) = match remote_ref(&req.repo, &req.feature_ref).await {
         Ok(Some(s)) if s == feature => (
             st(
                 "pushed",
@@ -358,16 +491,16 @@ pub async fn check(bridge: Option<&RadarBridge<'_>>, req: Request) -> Result<Rep
         Ok(Some(s)) => (
             st(
                 "different",
-                "the remote feature ref points at another commit; the pushed branch moved or differs",
+                "the remote feature ref points at another commit",
             ),
             Some(s),
         ),
         Ok(None) => (st("not_pushed", "the remote has no such feature ref"), None),
-        Err(e) => (st("unknown", format!("{e:#}")), None),
+        Err(e) => (st("unknown", format!("{e}")), None),
     };
 
     // Epic target, fresh.
-    let (epic, epic_sha) = match remote_ref(&req.repo, &req.remote, &req.epic_ref).await {
+    let (epic, epic_sha) = match remote_ref(&req.repo, &req.epic_ref).await {
         Ok(Some(s)) => match req
             .expected_epic_sha
             .as_deref()
@@ -380,51 +513,29 @@ pub async fn check(bridge: Option<&RadarBridge<'_>>, req: Request) -> Result<Rep
             _ => (st("resolved", "current remote epic commit"), Some(s)),
         },
         Ok(None) => (st("not_found", "the remote has no such epic ref"), None),
-        Err(e) => (st("unresolved", format!("{e:#}")), None),
+        Err(e) => (st("unresolved", format!("{e}")), None),
     };
 
-    // Optional PR lookup.
-    let pr_lookup = match (&req.pr_project, &req.pr_repo, req.pr) {
-        (None, None, None) => st("not_requested", "no PR given"),
-        (Some(p), Some(r), Some(id)) if valid_identifier(p) && valid_identifier(r) && id > 0 => {
-            match bridge {
-                None => st("unknown", "PR lookup needs a configured Radar"),
-                Some(b) => match b
-                    .read(ReadRequest::BitbucketPr {
-                        project: p,
-                        repo: r,
-                        pr: id,
-                    })
-                    .await
-                {
-                    Ok(v) => {
-                        let pr = &v["pull_request"];
-                        let from = pr["fromRef"]["latestCommit"].as_str().unwrap_or_default();
-                        if from.eq_ignore_ascii_case(&feature) {
-                            st(
-                                "found",
-                                "the PR's source commit is the exact feature commit",
-                            )
-                        } else {
-                            st(
-                                "mismatch",
-                                format!(
-                                    "the PR's source commit is {from:?}, not the feature commit"
-                                ),
-                            )
-                        }
-                    }
-                    Err(e) => classify_pr_error(&format!("{e:#}")),
-                },
-            }
-        }
-        _ => bail!("pr_project, pr_repo and pr go together and must be valid"),
+    // Required PR, exact.
+    let resolved_epic = epic_sha.as_deref().filter(|_| epic.state == "resolved");
+    let pr_lookup = match bridge
+        .read(ReadRequest::BitbucketPr {
+            project: &req.project,
+            repo: &req.repo_slug,
+            pr: req.pr,
+        })
+        .await
+    {
+        Ok(v) => verify_pr(&v["pull_request"], &req, &feature, resolved_epic),
+        Err(_) => st(
+            "unknown",
+            "the PR could not be read; Radar gives no structured status, so 404 and 5xx are not told apart",
+        ),
     };
 
-    // Conflict check against the exact epic commit.
-    let (conflict, conflicted_files) = match &epic_sha {
-        Some(e) if matches!(epic.state, "resolved") => conflict_check(&req.repo, &feature, e).await,
-        _ => (
+    let (conflict, conflicted_files) = match resolved_epic {
+        Some(e) => conflict_check(&req.repo, &feature, e).await,
+        None => (
             st(
                 "unknown",
                 "no resolved epic commit, so no conflict statement is made",
@@ -433,25 +544,29 @@ pub async fn check(bridge: Option<&RadarBridge<'_>>, req: Request) -> Result<Rep
         ),
     };
 
-    let (integration_proposal, proposed_steps) = match conflict.state {
-        "clean" => (
+    let evidence_complete = source_push.state == "pushed"
+        && epic.state == "resolved"
+        && pr_lookup.state == "found"
+        && matches!(conflict.state, "clean" | "conflict");
+    let (integration_proposal, proposed_steps) = match (evidence_complete, conflict.state) {
+        (true, "clean") => (
             st(
                 "not_needed",
                 "no conflict: use the existing remote PR/merge path, no extra branch",
             ),
             vec![],
         ),
-        "conflict" => (
+        (true, _) => (
             st(
                 "proposed",
                 "conflicts exist: integrate in an isolated local worktree on the exact epic commit; needs explicit approval",
             ),
             STEPS.to_vec(),
         ),
-        _ => (
+        (false, _) => (
             st(
                 "blocked",
-                "evidence is incomplete; a failed lookup is not a conflict and not permission",
+                "evidence is incomplete or inexact; a failed or mismatched lookup is not a conflict and not permission",
             ),
             vec![],
         ),
@@ -459,15 +574,19 @@ pub async fn check(bridge: Option<&RadarBridge<'_>>, req: Request) -> Result<Rep
 
     Ok(Report {
         request: req,
+        origin_identity: "verified",
         source_push,
         remote_feature_sha,
         epic,
         epic_sha,
         pr_lookup,
+        task_link_verified: false,
         conflict,
         conflicted_files,
         integration_proposal,
         proposed_steps,
+        evidence_complete,
+        integration_eligible: false,
         merge_permitted: false,
         writes: "none",
         checked_at: chrono::Local::now().to_rfc3339(),
@@ -475,9 +594,13 @@ pub async fn check(bridge: Option<&RadarBridge<'_>>, req: Request) -> Result<Rep
 }
 
 /// Shared entry of CLI and MCP.
-pub async fn check_value(bridge: Option<&RadarBridge<'_>>, args: Value) -> Result<Value> {
+pub async fn check_value(
+    bridge: &RadarBridge<'_>,
+    cfg: &EpicIntegrationConfig,
+    args: Value,
+) -> Result<Value> {
     let req: Request = serde_json::from_value(args).context("Invalid epic integration request")?;
-    Ok(json!(check(bridge, req).await?))
+    Ok(json!(check(bridge, cfg, req).await?))
 }
 
 #[cfg(test)]
@@ -485,7 +608,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn refs_environments_and_errors_are_classified_strictly() {
+    fn refs_origin_environments_and_config_are_strict() {
         assert!(valid_head_ref("refs/heads/epic/example"));
         for bad in [
             "epic/x",
@@ -498,14 +621,68 @@ mod tests {
             assert!(!valid_head_ref(bad), "{bad}");
         }
         assert!(is_production("prod-eu") && is_production("live") && !is_production("preprod"));
-        assert_eq!(
-            classify_pr_error("Bitbucket returned 404 Not Found").state,
-            "not_found"
-        );
-        assert_eq!(
-            classify_pr_error("Bitbucket returned 500").state,
-            "remote_error"
-        );
-        assert_eq!(classify_pr_error("timeout").state, "unknown");
+        for ok in [
+            "https://git.example.invalid/scm/DEMO/svc.git",
+            "ssh://git@git.example.invalid:7999/demo/SVC.git",
+            "/tmp/x/DEMO/svc.git",
+            "C:\\x\\DEMO\\svc.git",
+        ] {
+            assert!(origin_matches(ok, "DEMO", "svc"), "{ok}");
+        }
+        for bad in [
+            "https://git.example.invalid/scm/DEMO/other.git",
+            "svc.git",
+            "https://x/OTHER/svc.git",
+        ] {
+            assert!(!origin_matches(bad, "DEMO", "svc"), "{bad}");
+        }
+        let cfg: EpicIntegrationConfig = toml::from_str(
+            "[[allow]]\nenvironment='test'\nproject='DEMO'\nrepo='svc'\nepic_ref='refs/heads/epic/x'\n",
+        )
+        .unwrap();
+        assert!(cfg.validate().is_ok());
+        let prod: EpicIntegrationConfig = toml::from_str(
+            "[[allow]]\nenvironment='prod'\nproject='DEMO'\nrepo='svc'\nepic_ref='refs/heads/epic/x'\n",
+        )
+        .unwrap();
+        assert!(prod.validate().is_err());
+        assert!(EpicIntegrationConfig::default().allow.is_empty());
+    }
+
+    #[test]
+    fn pr_must_match_exactly() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let epic = "1111111111111111111111111111111111111111";
+        let req = Request {
+            repo: ".".into(),
+            environment: "test".into(),
+            project: "DEMO".into(),
+            repo_slug: "svc".into(),
+            pr: 7,
+            feature_ref: "refs/heads/feature/x".into(),
+            feature_sha: sha.into(),
+            epic_ref: "refs/heads/epic/x".into(),
+            expected_epic_sha: None,
+        };
+        let pr = json!({"id":7,"state":"OPEN",
+            "fromRef":{"id":"refs/heads/feature/x","latestCommit":sha,"repository":{"slug":"svc","project":{"key":"DEMO"}}},
+            "toRef":{"id":"refs/heads/epic/x","latestCommit":epic,"repository":{"slug":"svc","project":{"key":"DEMO"}}}});
+        assert_eq!(verify_pr(&pr, &req, sha, Some(epic)).state, "found");
+        for (path, value, field) in [
+            ("/id", json!(8), "id"),
+            ("/state", json!("MERGED"), "state"),
+            ("/fromRef/id", json!("refs/heads/other"), "source_ref"),
+            ("/fromRef/latestCommit", json!(epic), "source_commit"),
+            ("/toRef/id", json!("refs/heads/epic/y"), "target_ref"),
+            ("/toRef/repository/slug", json!("other"), "target_repo"),
+            ("/fromRef/repository/slug", json!("fork"), "source_repo"),
+            ("/toRef/latestCommit", json!(sha), "target_commit"),
+        ] {
+            let mut bad = pr.clone();
+            *bad.pointer_mut(path).unwrap() = value;
+            let got = verify_pr(&bad, &req, sha, Some(epic));
+            assert_eq!(got.state, "mismatch", "{field}");
+            assert!(got.detail.contains(field), "{field}: {}", got.detail);
+        }
     }
 }

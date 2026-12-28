@@ -46,12 +46,13 @@ struct Fx {
     conflict: String,
 }
 
-/// base -> epic edits pom.xml; `clean` edits another file; `conflict` edits pom.xml differently.
+/// base -> epic edits pom.xml; `clean` edits another file; `conflict` edits pom.xml
+/// differently. The bare remote lives at `DEMO/svc.git` so `origin` names DEMO/svc.
 fn fixture() -> Fx {
     let tmp = tempfile::tempdir().unwrap();
     // Not canonicalized: on Windows that yields a `\\?\` path Git reads as a host name.
     let root = tmp.path().to_path_buf();
-    let remote = root.join("remote.git");
+    let remote = root.join("DEMO").join("svc.git");
     std::fs::create_dir_all(&remote).unwrap();
     git(&remote, &["init", "-q", "--bare", "-b", "main"]);
     let work = root.join("work");
@@ -82,7 +83,27 @@ fn fixture() -> Fx {
     git(&work, &["commit", "-qam", "conflict"]);
     let conflict = git(&work, &["rev-parse", "HEAD"]);
     git(&work, &["checkout", "-q", "feature/clean"]);
-    Fx {
+    // Fake Radar and config.
+    let fake = root.join(format!("fake-radar{}", std::env::consts::EXE_SUFFIX));
+    assert!(
+        Command::new("rustc")
+            .args([
+                "--edition=2021",
+                "tests/fixtures/fake-integration-radar.rs",
+                "-o"
+            ])
+            .arg(&fake)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let cfg = format!(
+        "version=1\n[radar]\nexecutable={}\n[workflows]\ndirectory='workflows'\n[agent]\nsession_root={}\n[[epic_integration.allow]]\nenvironment='test'\nproject='DEMO'\nrepo='svc'\nepic_ref='refs/heads/epic/example'\n",
+        toml::Value::String(fake.to_string_lossy().into_owned()),
+        toml::Value::String(root.to_string_lossy().into_owned())
+    );
+    std::fs::write(root.join("ted.toml"), cfg).unwrap();
+    let fx = Fx {
         _tmp: tmp,
         root,
         work,
@@ -90,17 +111,36 @@ fn fixture() -> Fx {
         epic,
         clean,
         conflict,
-    }
+    };
+    set_pr(&fx, "feature/clean", &fx.clean, &fx.epic);
+    fx
+}
+
+fn set_pr(fx: &Fx, branch: &str, source: &str, target: &str) {
+    let repo = json!({"slug":"svc","project":{"key":"DEMO"}});
+    std::fs::write(
+        fx.root.join("pr.json"),
+        json!({"pull_request":{"id":7,"state":"OPEN",
+            "fromRef":{"id":format!("refs/heads/{branch}"),"latestCommit":source,"repository":repo},
+            "toRef":{"id":"refs/heads/epic/example","latestCommit":target,"repository":repo}},
+            "changes":[]})
+        .to_string(),
+    )
+    .unwrap();
 }
 
 fn args(fx: &Fx, branch: &str, sha: &str) -> Value {
-    json!({"repo":fx.work,"remote":"origin","environment":"test",
+    json!({"repo":fx.work,"environment":"test","project":"DEMO","repo_slug":"svc","pr":7,
         "feature_ref":format!("refs/heads/{branch}"),"feature_sha":sha,
         "epic_ref":"refs/heads/epic/example"})
 }
-fn cli(a: &Value) -> (bool, Value) {
+fn cli(fx: &Fx, a: &Value) -> (bool, Value) {
     let mut c = ted();
-    c.args(["epic-integration", "check"]);
+    c.current_dir(&fx.root)
+        .args(["epic-integration", "check", "--config"])
+        .arg(fx.root.join("ted.toml"))
+        .arg("--cwd")
+        .arg(&fx.root);
     for (k, v) in a.as_object().unwrap() {
         let v = v
             .as_str()
@@ -132,83 +172,173 @@ fn snapshot(work: &Path) -> String {
         git(work, &["rev-parse", "HEAD"]),
     )
 }
+fn assert_never_permitted(r: &Value) {
+    assert_eq!(r["merge_permitted"], false);
+    assert_eq!(r["integration_eligible"], false);
+    assert_eq!(r["task_link_verified"], false);
+    assert_eq!(r["writes"], "none");
+}
 
 #[test]
-fn clean_conflict_and_missing_evidence_stay_separate_and_nothing_is_written() {
+fn exact_evidence_is_needed_for_a_proposal_and_nothing_is_written() {
     let fx = fixture();
     let before = snapshot(&fx.work);
 
-    let (_, clean) = cli(&args(&fx, "feature/clean", &fx.clean));
+    let (_, clean) = cli(&fx, &args(&fx, "feature/clean", &fx.clean));
+    assert_eq!(clean["origin_identity"], "verified");
     assert_eq!(clean["source_push"]["state"], "pushed");
     assert_eq!(clean["epic"]["state"], "resolved");
     assert_eq!(clean["epic_sha"], fx.epic);
+    assert_eq!(clean["pr_lookup"]["state"], "found");
     assert_eq!(clean["conflict"]["state"], "clean");
+    assert_eq!(clean["evidence_complete"], true);
     assert_eq!(clean["integration_proposal"]["state"], "not_needed");
-    assert_eq!(clean["pr_lookup"]["state"], "not_requested");
-    assert_eq!(clean["merge_permitted"], false);
-    assert_eq!(clean["writes"], "none");
+    assert_never_permitted(&clean);
 
-    let (_, conflict) = cli(&args(&fx, "feature/conflict", &fx.conflict));
-    assert_eq!(conflict["source_push"]["state"], "not_pushed");
-    assert_eq!(conflict["conflict"]["state"], "conflict");
-    assert_eq!(conflict["conflicted_files"], json!(["pom.xml"]));
+    // A conflict on an unpushed feature is observed, but no proposal is made.
+    set_pr(&fx, "feature/conflict", &fx.conflict, &fx.epic);
+    let (_, unpushed) = cli(&fx, &args(&fx, "feature/conflict", &fx.conflict));
+    assert_eq!(unpushed["source_push"]["state"], "not_pushed");
+    assert_eq!(unpushed["conflict"]["state"], "conflict");
+    assert_eq!(unpushed["conflicted_files"], json!(["pom.xml"]));
+    assert_eq!(unpushed["integration_proposal"]["state"], "blocked");
+    assert_eq!(unpushed["evidence_complete"], false);
+    assert_eq!(unpushed["proposed_steps"], json!([]));
+    git(&fx.work, &["push", "-q", "origin", "feature/conflict"]);
+    let (_, conflict) = cli(&fx, &args(&fx, "feature/conflict", &fx.conflict));
+    assert_eq!(conflict["source_push"]["state"], "pushed");
     assert_eq!(conflict["integration_proposal"]["state"], "proposed");
     assert!(conflict["proposed_steps"].as_array().unwrap().len() >= 5);
-    assert_eq!(conflict["merge_permitted"], false);
+    assert_never_permitted(&conflict);
+    git(
+        &fx.work,
+        &["push", "-q", "origin", "--delete", "feature/conflict"],
+    );
+
+    // PR evidence: a mismatch or a failed lookup blocks the proposal, never guesses.
+    set_pr(&fx, "feature/clean", &fx.conflict, &fx.epic); // PR points at another commit
+    let (_, mismatch) = cli(&fx, &args(&fx, "feature/clean", &fx.clean));
+    assert_eq!(mismatch["pr_lookup"]["state"], "mismatch");
+    assert!(
+        mismatch["pr_lookup"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("source_commit")
+    );
+    assert_eq!(mismatch["integration_proposal"]["state"], "blocked");
+    std::fs::remove_file(fx.root.join("pr.json")).unwrap();
+    let (_, missing) = cli(&fx, &args(&fx, "feature/clean", &fx.clean));
+    assert_eq!(missing["pr_lookup"]["state"], "unknown");
+    assert!(
+        !missing["pr_lookup"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("fixture")
+    );
+    assert_eq!(missing["conflict"]["state"], "clean");
+    assert_eq!(missing["integration_proposal"]["state"], "blocked");
+    set_pr(&fx, "feature/clean", &fx.clean, &fx.epic);
 
     // A different commit on the pushed feature ref is reported, not hidden.
-    let (_, moved) = cli(&args(&fx, "feature/clean", &fx.conflict));
+    let (_, moved) = cli(&fx, &args(&fx, "feature/clean", &fx.conflict));
     assert_eq!(moved["source_push"]["state"], "different");
+    assert_eq!(moved["integration_proposal"]["state"], "blocked");
 
-    // Stale: the caller expected an older epic commit.
+    // Stale epic, absent epic ref and unreadable remote: blocked, never a conflict.
     let mut stale = args(&fx, "feature/clean", &fx.clean);
     stale["expected_epic_sha"] = json!(fx.base);
-    let (_, stale) = cli(&stale);
+    let (_, stale) = cli(&fx, &stale);
     assert_eq!(stale["epic"]["state"], "stale");
     assert_eq!(stale["conflict"]["state"], "unknown");
     assert_eq!(stale["integration_proposal"]["state"], "blocked");
-
-    // Epic ref absent on the remote: not found, never a conflict.
-    let mut gone = args(&fx, "feature/clean", &fx.clean);
-    gone["epic_ref"] = json!("refs/heads/epic/missing");
-    let (_, gone) = cli(&gone);
-    assert_eq!(gone["epic"]["state"], "not_found");
-    assert_eq!(gone["conflict"]["state"], "unknown");
-
-    // Unreadable remote: unresolved/unknown, blocked, never a conflict.
     git(
         &fx.work,
         &[
             "remote",
             "set-url",
             "origin",
-            fx.root.join("nope.git").to_str().unwrap(),
+            fx.root.join("DEMO").join("gone.git").to_str().unwrap(),
         ],
     );
-    let (_, down) = cli(&args(&fx, "feature/clean", &fx.clean));
+    let (ok, down) = cli(&fx, &args(&fx, "feature/clean", &fx.clean));
+    // The origin identity no longer matches DEMO/svc, so the request is refused outright.
+    assert!(!ok && down.is_null());
+    let moved_remote = fx.root.join("DEMO").join("svc.git");
+    std::fs::rename(&moved_remote, fx.root.join("DEMO").join("svc-off")).unwrap();
+    git(
+        &fx.work,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            moved_remote.to_str().unwrap(),
+        ],
+    );
+    let (_, down) = cli(&fx, &args(&fx, "feature/clean", &fx.clean));
     assert_eq!(down["source_push"]["state"], "unknown");
     assert_eq!(down["epic"]["state"], "unresolved");
     assert_eq!(down["conflict"]["state"], "unknown");
     assert_eq!(down["integration_proposal"]["state"], "blocked");
-    assert_eq!(down["merge_permitted"], false);
-    git(
-        &fx.work,
-        &[
-            "remote",
-            "set-url",
-            "origin",
-            fx.root.join("remote.git").to_str().unwrap(),
-        ],
-    );
+    for field in ["source_push", "epic"] {
+        let detail = down[field]["detail"].as_str().unwrap();
+        assert!(
+            !detail.contains("fatal") && !detail.contains(fx.root.to_str().unwrap()),
+            "{detail}"
+        );
+    }
+    assert_never_permitted(&down);
+    std::fs::rename(fx.root.join("DEMO").join("svc-off"), &moved_remote).unwrap();
 
     // Nothing changed locally: refs, object count, index, HEAD.
     assert_eq!(snapshot(&fx.work), before);
 }
 
 #[test]
-fn missing_local_commit_and_bad_input_are_evidence_errors_or_refusals() {
+fn local_merge_drivers_never_run_and_missing_objects_are_unknown() {
     let fx = fixture();
-    // A clone that never fetched the epic: the commit is remote-only.
+    let marker = fx.root.join("driver-ran");
+    let marker_sh = marker.to_string_lossy().replace('\\', "/");
+    write(&fx.work, ".git/info/attributes", "pom.xml merge=marker\n");
+    git(
+        &fx.work,
+        &[
+            "config",
+            "merge.marker.driver",
+            &format!("echo ran > '{marker_sh}'; exit 1"),
+        ],
+    );
+    // Control: Git itself runs the configured driver on this conflict.
+    git(
+        &fx.work,
+        &["checkout", "-q", "-b", "control", "feature/conflict"],
+    );
+    let status = Command::new("git")
+        .args(["merge", "--no-commit", "--no-ff", "epic/example"])
+        .current_dir(&fx.work)
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .status()
+        .unwrap();
+    let _ = status;
+    let _ = Command::new("git")
+        .args(["merge", "--abort"])
+        .current_dir(&fx.work)
+        .status();
+    let control_ran = marker.exists();
+    let _ = std::fs::remove_file(&marker);
+    git(&fx.work, &["checkout", "-q", "feature/clean"]);
+    set_pr(&fx, "feature/conflict", &fx.conflict, &fx.epic);
+    git(&fx.work, &["push", "-q", "origin", "feature/conflict"]);
+    let (_, r) = cli(&fx, &args(&fx, "feature/conflict", &fx.conflict));
+    assert_eq!(r["conflict"]["state"], "conflict");
+    assert!(
+        !marker.exists(),
+        "an external merge driver ran (control ran: {control_ran})"
+    );
+
+    // A clone that never fetched the epic: the commit is remote-only, so unknown.
     let lone = fx.root.join("lone");
     std::fs::create_dir_all(&lone).unwrap();
     git(&lone, &["init", "-q", "-b", "main"]);
@@ -218,13 +348,13 @@ fn missing_local_commit_and_bad_input_are_evidence_errors_or_refusals() {
             "remote",
             "add",
             "origin",
-            fx.root.join("remote.git").to_str().unwrap(),
+            fx.root.join("DEMO").join("svc.git").to_str().unwrap(),
         ],
     );
     git(&lone, &["fetch", "-q", "origin", "feature/clean"]);
     let mut a = args(&fx, "feature/clean", &fx.clean);
     a["repo"] = json!(lone);
-    let (_, r) = cli(&a);
+    let (_, r) = cli(&fx, &a);
     assert_eq!(r["epic"]["state"], "resolved");
     assert_eq!(r["conflict"]["state"], "unknown");
     assert!(
@@ -233,44 +363,68 @@ fn missing_local_commit_and_bad_input_are_evidence_errors_or_refusals() {
             .unwrap()
             .contains("nothing was fetched")
     );
+    assert_eq!(r["integration_proposal"]["state"], "blocked");
+}
 
+#[test]
+fn refusals_are_errors_not_reports() {
+    let fx = fixture();
     for bad in [
         json!({"environment":"prod"}),
         json!({"environment":"live-eu"}),
+        json!({"environment":"uat"}), // not in the allow-list
+        json!({"project":"OTHER"}),
         json!({"feature_ref":"feature/clean"}),
         json!({"epic_ref":"refs/tags/v1"}),
-        json!({"remote":"https://example.invalid/x.git"}),
-        json!({"remote":"nothere"}),
+        json!({"epic_ref":"refs/heads/epic/other"}), // not in the allow-list
         json!({"feature_sha":"abc"}),
+        json!({"pr":0}),
     ] {
         let mut a = args(&fx, "feature/clean", &fx.clean);
         a.as_object_mut()
             .unwrap()
             .extend(bad.as_object().unwrap().clone());
-        let (ok, _) = cli(&a);
-        assert!(!ok, "{bad}");
+        let (ok, out) = cli(&fx, &a);
+        assert!(!ok && out.is_null(), "{bad}");
     }
-    // PR lookup needs Radar: without config it is unknown, not a guess.
+    // Not the Git top-level, and an origin that is another repository.
+    let sub = fx.work.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
     let mut a = args(&fx, "feature/clean", &fx.clean);
-    a.as_object_mut().unwrap().extend(
-        json!({"pr_project":"DEMO","pr_repo":"svc","pr":7})
-            .as_object()
-            .unwrap()
-            .clone(),
+    a["repo"] = json!(sub);
+    assert!(!cli(&fx, &a).0);
+    git(
+        &fx.work,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            fx.root.join("DEMO").join("other.git").to_str().unwrap(),
+        ],
     );
-    let (_, r) = cli(&a);
-    assert_eq!(r["pr_lookup"]["state"], "unknown");
-    assert_eq!(r["conflict"]["state"], "clean");
+    assert!(!cli(&fx, &args(&fx, "feature/clean", &fx.clean)).0);
+    // An empty allow-list refuses everything.
+    let text = std::fs::read_to_string(fx.root.join("ted.toml")).unwrap();
+    std::fs::write(
+        fx.root.join("ted.toml"),
+        text.split("[[epic_integration.allow]]").next().unwrap(),
+    )
+    .unwrap();
+    git(
+        &fx.work,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            fx.root.join("DEMO").join("svc.git").to_str().unwrap(),
+        ],
+    );
+    assert!(!cli(&fx, &args(&fx, "feature/clean", &fx.clean)).0);
 }
 
 #[test]
 fn mcp_matches_cli_and_is_limited_to_configured_roots() {
     let fx = fixture();
-    let cfg = format!(
-        "version=1\n[radar]\nexecutable='nonexistent-fixture'\n[workflows]\ndirectory='workflows'\n[agent]\nsession_root={}\n",
-        toml::Value::String(fx.root.to_string_lossy().into_owned())
-    );
-    std::fs::write(fx.root.join("ted.toml"), &cfg).unwrap();
     let call = |a: Value| {
         let mut child = ted()
             .args(["mcp", "--config"])
@@ -297,8 +451,8 @@ fn mcp_matches_cli_and_is_limited_to_configured_roots() {
         let text = String::from_utf8(out.stdout).unwrap();
         serde_json::from_str::<Value>(text.lines().last().unwrap()).unwrap()["result"].clone()
     };
-    let a = args(&fx, "feature/conflict", &fx.conflict);
-    let (_, from_cli) = cli(&a);
+    let a = args(&fx, "feature/clean", &fx.clean);
+    let (_, from_cli) = cli(&fx, &a);
     let from_mcp = tool_ok(call(a.clone()));
     assert_eq!(strip(from_cli), strip(from_mcp));
     // Outside the configured root: refused before any Git runs.
@@ -306,11 +460,16 @@ fn mcp_matches_cli_and_is_limited_to_configured_roots() {
     let mut b = a.clone();
     b["repo"] = json!(outside.path());
     assert_eq!(call(b)["isError"], true);
-    // Unknown fields and production are errors on MCP too.
-    let mut c = a.clone();
-    c["merge"] = json!(true);
-    assert_eq!(call(c)["isError"], true);
-    let mut d = a.clone();
-    d["environment"] = json!("production");
-    assert_eq!(call(d)["isError"], true);
+    // Unknown fields, production and the removed `remote` field are errors on MCP too.
+    for extra in [
+        json!({"merge":true}),
+        json!({"environment":"production"}),
+        json!({"remote":"origin"}),
+    ] {
+        let mut c = a.clone();
+        c.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        assert_eq!(call(c)["isError"], true, "{extra}");
+    }
 }

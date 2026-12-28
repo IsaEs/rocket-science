@@ -157,6 +157,18 @@ const CONFIG_GUIDE: ConfigGuideSection[] = [
     note: "Önce kapalı ve elle inceleme moduyla deneyin. Radar kapalı/taslak/kendi PR'ınız, çatışma veya başarısız/devam eden build gibi güvenlik kontrollerini ayrıca uygular.",
   },
   {
+    id: "epic_integration", title: "Epic entegrasyonu · salt-okunur kanıt",
+    description: "Live tabanlı bir feature dalı seçili epic dalına gelmeden önce kanıt toplar: kaynak push, taze epic commit'i, tam PR ve çakışma durumu. Hiçbir şey yazmaz, fetch/push/merge etmez; izin listesi boşsa her istek reddedilir.",
+    fields: {
+      "allow.environment": "Epic'in ait olduğu test/DEV ortamı adı; prod/production/prd/live sözcüğü içeren adlar reddedilir.",
+      "allow.project": "Bitbucket proje anahtarı; checkout'un origin'i bu proje/repo olmalı.",
+      "allow.repo": "Bitbucket repository slug'ı.",
+      "allow.epic_ref": "Seçili epic'in tam dal adı, refs/heads/... biçiminde; desen yoktur.",
+    },
+    example: `[[epic_integration.allow]]\nenvironment = "test"\nproject = "PROJ"\nrepo = "app"\nepic_ref = "refs/heads/epic/example"`,
+    note: "Çıktıda merge_permitted ve integration_eligible her zaman false'tur; Jira alt görev bağı doğrulanmaz (task_link_verified false). CLI: ted epic-integration check; MCP: ted_epic_integration_check.",
+  },
+  {
     id: "worklog", title: "Worklog · günlük süre ve Tempo 429",
     description: "Jira/Tempo iş kayıtlarını hazırlayan günlük zamanlayıcı. Otomatik gönderim gerçek kayıt yazar; önce taslağı inceleyin.",
     fields: {

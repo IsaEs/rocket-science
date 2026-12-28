@@ -50,8 +50,8 @@ pub fn tools() -> Vec<Value> {
         json!({"name":"ted_pr_approve_preview","description":"Read-only exact PR source/target and authenticated reviewer approval preview. Present the details to the user.","inputSchema":pr_schema(json!({}),&[]),"annotations":ro}),
         json!({"name":"ted_pr_approve","description":"Only after the user approves exact actor and revisions shown by preview. Requires expected and confirmed. Never merges or retries uncertainty.",
             "inputSchema":pr_schema(json!({"expected":{"type":"string","minLength":64,"maxLength":64},"confirmed":{"type":"boolean"}}),&["expected","confirmed"]),"annotations":write}),
-        json!({"name":"ted_epic_integration_check","description":"Read-only evidence before a live-based feature meets an epic: source push, fresh epic commit, optional PR lookup, conflict check (git merge-tree with scratch object writes; no branch, worktree or fetch) and a text-only integration proposal. Repo must be inside the configured worktree roots. A failed lookup is never a conflict; merge_permitted is always false.",
-            "inputSchema":{"type":"object","properties":{"repo":{"type":"string"},"remote":{"type":"string"},"environment":{"type":"string"},"feature_ref":{"type":"string"},"feature_sha":{"type":"string"},"epic_ref":{"type":"string"},"expected_epic_sha":{"type":"string"},"pr_project":{"type":"string"},"pr_repo":{"type":"string"},"pr":{"type":"integer","minimum":1}},"required":["repo","remote","environment","feature_ref","feature_sha","epic_ref"],"additionalProperties":false},"annotations":json!({"readOnlyHint":true,"destructiveHint":false,"openWorldHint":true})}),
+        json!({"name":"ted_epic_integration_check","description":"Read-only evidence before a live-based feature meets an epic: exact source push, fresh epic commit, exact PR, conflict check in a scratch repository (no checkout config, driver or hook runs; nothing fetched) and a text-only integration proposal that stays blocked unless all evidence is exact. Needs an exact [[epic_integration.allow]] entry; repo must be a Git top-level inside the configured worktree roots and its origin the requested project/repository. merge_permitted and integration_eligible are always false.",
+            "inputSchema":{"type":"object","properties":{"repo":{"type":"string"},"environment":{"type":"string"},"project":{"type":"string"},"repo_slug":{"type":"string"},"pr":{"type":"integer","minimum":1},"feature_ref":{"type":"string"},"feature_sha":{"type":"string"},"epic_ref":{"type":"string"},"expected_epic_sha":{"type":"string"}},"required":["repo","environment","project","repo_slug","pr","feature_ref","feature_sha","epic_ref"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":true}}),
         json!({"name":"ted_pods_list","description":"Pods of a namespace with phase and restart counts. Read-only.",
             "inputSchema":pod_schema(json!({}),&[]),"annotations":ro}),
         json!({"name":"ted_pods_logs","description":"Last lines of one pod's log. Read-only.",
@@ -135,7 +135,7 @@ pub async fn call(
         }
         let mut args = args;
         args["repo"] = json!(repo);
-        return crate::epic_integration::check_value(Some(&bridge), args).await;
+        return crate::epic_integration::check_value(&bridge, &config.epic_integration, args).await;
     }
     if name == "ted_pr_list" {
         if args.as_object().is_none_or(|a| !a.is_empty()) {

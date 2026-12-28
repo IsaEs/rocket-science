@@ -580,6 +580,18 @@ mod tests {
             (include_str!("prs.rs"), "PrConfig", "prs", ""),
             (include_str!("pr_gate.rs"), "PrGateConfig", "pr_gate", ""),
             (
+                include_str!("epic_integration.rs"),
+                "EpicIntegrationConfig",
+                "epic_integration",
+                "",
+            ),
+            (
+                include_str!("epic_integration.rs"),
+                "EpicIntegrationAllow",
+                "epic_integration",
+                "allow.",
+            ),
+            (
                 include_str!("pr_policy.rs"),
                 "RuleSpec",
                 "pr_gate",

@@ -768,13 +768,18 @@ enum WorkflowCommand {
 #[derive(Subcommand)]
 enum EpicIntegrationCommand {
     Check {
+        /// Git top-level of the checkout.
         #[arg(long)]
         repo: PathBuf,
-        #[arg(long)]
-        remote: String,
-        /// Non-production environment of the epic.
+        /// Non-production environment of the epic (needs an [[epic_integration.allow]] entry).
         #[arg(long)]
         environment: String,
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        repo_slug: String,
+        #[arg(long)]
+        pr: u64,
         #[arg(long)]
         feature_ref: String,
         #[arg(long)]
@@ -783,15 +788,8 @@ enum EpicIntegrationCommand {
         epic_ref: String,
         #[arg(long)]
         expected_epic_sha: Option<String>,
-        /// Optional PR lookup (needs --config for Radar).
         #[arg(long)]
-        pr_project: Option<String>,
-        #[arg(long)]
-        pr_repo: Option<String>,
-        #[arg(long)]
-        pr: Option<u64>,
-        #[arg(long)]
-        config: Option<PathBuf>,
+        config: PathBuf,
         #[arg(long, default_value = ".")]
         cwd: PathBuf,
     },
@@ -1543,29 +1541,27 @@ async fn run(command: Command) -> Result<()> {
             command:
                 EpicIntegrationCommand::Check {
                     repo,
-                    remote,
                     environment,
+                    project,
+                    repo_slug,
+                    pr,
                     feature_ref,
                     feature_sha,
                     epic_ref,
                     expected_epic_sha,
-                    pr_project,
-                    pr_repo,
-                    pr,
                     config,
                     cwd,
                 },
         } => {
-            let settings = config.map(|c| load_config(&c)).transpose()?;
-            let bridge = settings
-                .as_ref()
-                .map(|(s, _)| RadarBridge::new(&s.radar, &cwd));
+            let (settings, _) = load_config(&config)?;
+            let bridge = RadarBridge::new(&settings.radar, &cwd);
             let report = ted::epic_integration::check_value(
-                bridge.as_ref(),
-                serde_json::json!({"repo":repo,"remote":remote,"environment":environment,
-                    "feature_ref":feature_ref,"feature_sha":feature_sha,"epic_ref":epic_ref,
-                    "expected_epic_sha":expected_epic_sha,"pr_project":pr_project,
-                    "pr_repo":pr_repo,"pr":pr}),
+                &bridge,
+                &settings.epic_integration,
+                serde_json::json!({"repo":repo,"environment":environment,"project":project,
+                    "repo_slug":repo_slug,"pr":pr,"feature_ref":feature_ref,
+                    "feature_sha":feature_sha,"epic_ref":epic_ref,
+                    "expected_epic_sha":expected_epic_sha}),
             )
             .await?;
             emit(&report)?;
