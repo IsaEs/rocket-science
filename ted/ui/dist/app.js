@@ -129,6 +129,9 @@ const CONFIG_GUIDE = [
         fields: {
             enabled: "Varsayılan false. true ise en az bir auto_approve kuralı gerekir; PR ekranındaki çalışma anahtarı etkili olabilir.",
             interval_minutes: "PR kontrol aralığı, 1–240 dakika; varsayılan 5.",
+            workdays: "ISO günleri, 1=Pzt, 7=Paz; varsayılan [1,2,3,4,5].",
+            poll_window_start: "Otomatik onay başlangıcı (yerel saat), varsayılan 08:00.",
+            poll_window_end: "Otomatik onay bitişi (hariç), 24:00=gece yarısı; varsayılan 24:00.",
             notify: "Otomatik onay veya yeni hata bildirimi, varsayılan true.",
             limit: "Her kontrolde okunacak PR'lar, 1–100; varsayılan 50.",
             "rules.id": "Kuralın benzersiz ve boş olmayan adı.",
@@ -142,7 +145,7 @@ const CONFIG_GUIDE = [
             "rules.comment.author_pattern": "Yorum sahibinin slug, kullanıcı veya görünen adına karşı regex.",
             "rules.comment.text_pattern": "Yorum metninin karşılaması gereken regex.",
         },
-        example: `[pr_gate]\nenabled = false\ninterval_minutes = 5\n\n[[pr_gate.rules]]\nid = "release-manual"\ntarget_pattern = '^release/'\ndecision = "review"\n\n[[pr_gate.rules]]\nid = "small-change"\nsource_pattern = '^bugfix/'\ntarget_pattern = '^epic/'\ndecision = "auto_approve"\nlimits = { max_files = 3, max_changed_lines = 20 }`,
+        example: `[pr_gate]\nenabled = false\ninterval_minutes = 5\nworkdays = [1, 2, 3, 4, 5]\npoll_window_start = "08:00"\npoll_window_end = "24:00"\n\n[[pr_gate.rules]]\nid = "release-manual"\ntarget_pattern = '^release/'\ndecision = "review"\n\n[[pr_gate.rules]]\nid = "small-change"\nsource_pattern = '^bugfix/'\ntarget_pattern = '^epic/'\ndecision = "auto_approve"\nlimits = { max_files = 3, max_changed_lines = 20 }`,
         note: "Önce kapalı ve elle inceleme moduyla deneyin. Radar kapalı/taslak/kendi PR'ınız, çatışma veya başarısız/devam eden build gibi güvenlik kontrollerini ayrıca uygular.",
     },
     {
@@ -5369,6 +5372,9 @@ async function drawGate(box) {
     ]
         .filter(Boolean)
         .join(", ");
+    const schedule = gate.schedule;
+    const dayLabels = ["", "Pzt", "Sal", "Çar", "Per", "Cum", "Cmt", "Paz"];
+    const window = schedule ? `${schedule.workdays.map(d => dayLabels[d] ?? "?").join(", ")} · ${schedule.start}–${schedule.end === "24:00" ? "00:00 (gece)" : schedule.end} · yerel saat` : "";
     const rules = gate.rules.filter((r) => r.decision === "auto_approve").map((r) => r.id).join(", ");
     const ruleList = h("ol", { class: "small" }, ...gate.rules.map((r) => h("li", {}, h("b", { textContent: r.id }), ` → ${r.decision === "auto_approve" ? "otomatik onay" : "review"}: ${ruleText(r)}`)));
     const checked = gate.state.checked_at ? `son kontrol ${ago(Date.parse(gate.state.checked_at))} önce` : "henüz kontrol edilmedi";
@@ -5377,7 +5383,7 @@ async function drawGate(box) {
     const approvedToday = gate.state.history.filter((x) => x.source !== "manual" && x.approved && new Date(x.at).toDateString() === today).length;
     const rows = items.map((i) => h("div", { class: "row" }, h("span", { class: "key", textContent: `#${i.id}` }), h("span", { textContent: i.title }), pill(GATE_STATUS[i.status][0], GATE_STATUS[i.status][1]), h("span", { class: "sub", textContent: `${i.repo} · ${i.author} · ${i.from} → ${i.to}${i.message ? ` · ${i.message}` : ""}` })));
     const history = gate.state.history.filter(x => x.source !== "manual" && x.source !== "observed").slice(0, 30).map((x) => h("div", { class: "row" }, h("span", { class: "key", textContent: `#${x.id}` }), h("span", { textContent: `${x.repo}: ${x.title}` }), pill(x.approved ? "Onaylandı" : "Onaylanmadı", x.approved ? "done" : "failed"), h("span", { class: "sub", textContent: `${ago(Date.parse(x.at))} önce · → ${x.to}${x.approved ? "" : ` · ${x.message}`}` })));
-    box.replaceChildren(h("details", { class: "gate" }, h("summary", {}, h("b", { textContent: "Otomatik onay " }), h("span", { class: "muted small", textContent: `${gate.on ? "açık" : "kapalı"} · ${rules} · ${checked} · bugün ${approvedToday} onay` })), h("div", { class: "bar" }, h("label", { class: "toggle" }, box_, ` Her ${gate.interval_minutes} dk'da kurala uyan PR'ları onayla`), h("span", { class: "grow" }), run), gate.error ? h("p", { class: "error", textContent: gate.error }) : null, h("details", {}, h("summary", { class: "small", textContent: "Kurallar (ilk eşleşen kazanır)" }), ruleList), h("p", { class: "muted small", textContent: "radar onaydan önce PR'ın açık, taslak olmadığını, sizin açmadığınızı, conflict olmadığını ve build'lerin geçtiğini kontrol eder; geçmeyenler sonraki kontrolde tekrar denenir. Yorum yazılmaz, decline yapılmaz." }), h("div", { class: "list" }, ...(rows.length ? rows : [h("p", { class: "muted pad", textContent: "Kurala uyan açık PR yok." })])), history.length ? h("details", {}, h("summary", { textContent: "Onay geçmişi" }), h("div", { class: "list" }, ...history)) : null));
+    box.replaceChildren(h("details", { class: "gate" }, h("summary", {}, h("b", { textContent: "Otomatik onay " }), h("span", { class: "muted small", textContent: `${gate.on ? "açık" : "kapalı"} · ${rules} · ${checked} · bugün ${approvedToday} onay` })), h("div", { class: "bar" }, h("label", { class: "toggle" }, box_, ` Her ${gate.interval_minutes} dk'da kurala uyan PR'ları onayla`), h("span", { class: "grow" }), run), schedule ? h("p", { class: "muted small", textContent: window + (schedule.allowed_now ? " · zaman aralığı açık" : " · zaman aralığı dışında, otomatik onay duraklatıldı") + ". Tekil manuel PR onayı her zaman kullanılabilir." }) : null, gate.error ? h("p", { class: "error", textContent: gate.error }) : null, h("details", {}, h("summary", { class: "small", textContent: "Kurallar (ilk eşleşen kazanır)" }), ruleList), h("p", { class: "muted small", textContent: "radar onaydan önce PR'ın açık, taslak olmadığını, sizin açmadığınızı, conflict olmadığını ve build'lerin geçtiğini kontrol eder; geçmeyenler sonraki kontrolde tekrar denenir. Yorum yazılmaz, decline yapılmaz." }), h("div", { class: "list" }, ...(rows.length ? rows : [h("p", { class: "muted pad", textContent: "Kurala uyan açık PR yok." })])), history.length ? h("details", {}, h("summary", { textContent: "Onay geçmişi" }), h("div", { class: "list" }, ...history)) : null));
 }
 const REVIEW_GROUPS = ["Benden review bekleyen", "Onayladıklarım", "Benim açtıklarım"];
 const REVIEW_LABEL = {

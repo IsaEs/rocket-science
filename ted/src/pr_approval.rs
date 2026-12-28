@@ -334,10 +334,26 @@ pub(crate) async fn apply_locked(
     claim: &GateClaim,
     identity: &Identity,
     manual: bool,
+    auto_window: Option<&crate::pr_gate::PrGateConfig>,
 ) -> Result<Value> {
     let mut ledger = Ledger::load(&claim.state_dir)?;
     ledger.permit(identity)?;
+    if !manual {
+        auto_window
+            .context("Automatic approval requires a time window")?
+            .require_allowed_now()?;
+    }
     ledger.record(identity, manual, Status::Attempted)?;
+    // Ledger I/O may cross midnight. Recheck immediately before dispatch,
+    // record an explicit no-dispatch receipt, and never interrupt an in-flight write.
+    if !manual
+        && let Err(err) = auto_window
+            .context("Automatic approval requires a time window")?
+            .require_allowed_now()
+    {
+        ledger.record(identity, manual, Status::NotDispatched)?;
+        return Err(err);
+    }
     let report = bridge
         .approve_checked(identity.request(manual, false))
         .await

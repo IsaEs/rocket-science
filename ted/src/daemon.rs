@@ -2635,6 +2635,12 @@ async fn gate_state(State(app): State<Arc<App>>) -> Response {
         "available": cfg.has_auto_rules(),
         "on": app.settings.lock().await.pr_gate(),
         "interval_minutes": cfg.interval_minutes,
+        "schedule": {
+            "workdays": cfg.workdays,
+            "start": cfg.poll_window_start,
+            "end": cfg.poll_window_end,
+            "allowed_now": cfg.allowed_now(),
+        },
         "rules": cfg.rules,
         "error": *app.gate_error.lock().await,
         "state": app.gate_store.load(),
@@ -2648,6 +2654,9 @@ async fn gate_run(State(app): State<Arc<App>>) -> Response {
             StatusCode::BAD_REQUEST,
             "ted.toml içinde [[pr_gate.rules]] auto_approve kuralı yok",
         );
+    }
+    if let Err(err) = app.config.pr_gate.require_allowed_now() {
+        return error(StatusCode::BAD_REQUEST, &err.to_string());
     }
     match run_gate(&app).await {
         Ok(()) => gate_state(State(app)).await,
@@ -2702,7 +2711,7 @@ async fn gate_loop(app: Arc<App>) {
     let mut interval = tokio::time::interval(every);
     loop {
         interval.tick().await;
-        if !app.settings.lock().await.pr_gate() {
+        if !app.settings.lock().await.pr_gate() || !app.config.pr_gate.allowed_now() {
             continue;
         }
         if let Err(err) = run_gate(&app).await {

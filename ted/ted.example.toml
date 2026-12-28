@@ -213,6 +213,9 @@ review_instructions = ""               # copied into the review task file for th
 [pr_gate]
 enabled = false            # default of the UI switch
 interval_minutes = 5
+workdays = [1, 2, 3, 4, 5] # Monday–Friday (ISO weekdays)
+poll_window_start = "08:00"  # local time, inclusive
+poll_window_end = "24:00"    # local time, exclusive (midnight)
 notify = true
 
 # [[pr_gate.rules]]
