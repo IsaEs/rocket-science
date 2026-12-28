@@ -54,6 +54,8 @@ pub struct EpicAllow {
     pub deployment_key: String,
     /// Target branch, exactly, e.g. `epic/example`.
     pub epic_ref: String,
+    /// Must be `"test"`: this gate is only for explicitly configured test deployments.
+    pub purpose: String,
     /// Forks whose PRs may be answered, as `PROJECT/repo`. Empty: the PR must come
     /// from the same repository as its target.
     #[serde(default)]
@@ -82,6 +84,8 @@ pub struct Check {
 pub struct Verdict {
     pub allowed: bool,
     pub request: EpicRequest,
+    /// Always false: this verdict is a read, never permission to push or merge.
+    pub git_or_merge_authorized: bool,
     pub source_commit: Option<String>,
     pub target_commit: Option<String>,
     pub checks: Vec<Check>,
@@ -135,6 +139,9 @@ impl EpicPrConfig {
         for a in &self.allow {
             if !plain(&a.environment) || a.environment.contains('/') {
                 bail!("epic_pr.allow environment must be a plain name");
+            }
+            if a.purpose != "test" {
+                bail!("epic_pr.allow purpose must be \"test\"");
             }
             if is_production(&a.environment) {
                 bail!("epic_pr.allow never accepts a production environment");
@@ -296,7 +303,10 @@ fn evaluate(
     let target_full = pr["toRef"]["id"].as_str();
     checks.push(
         if target == entry.epic_ref
-            && target_full.is_none_or(|t| t == format!("refs/heads/{}", entry.epic_ref))
+            && target_full == Some(format!("refs/heads/{}", entry.epic_ref).as_str())
+            && pr["fromRef"]["id"]
+                .as_str()
+                .is_some_and(|f| f.starts_with("refs/heads/") && f.len() > 11)
         {
             pass("epic_ref", format!("targets {target}"))
         } else {
@@ -380,12 +390,13 @@ fn evaluate(
 
     // Review of the exact source commit.
     let author = user(&pr["author"]["user"]);
-    let mut approvals: Vec<String> = Vec::new();
+    let mut approvals = std::collections::BTreeSet::new();
     let mut needs_work = false;
     for rev in pr["reviewers"].as_array().into_iter().flatten() {
         let who = user(&rev["user"]);
         match rev["status"].as_str() {
             Some("NEEDS_WORK") => needs_work = true,
+            _ if who.is_empty() => {} // unidentified reviewers never count
             Some("APPROVED")
                 if who != author
                     && source.is_some()
@@ -394,12 +405,12 @@ fn evaluate(
                         .map(str::to_ascii_lowercase)
                         == source =>
             {
-                approvals.push(who)
+                approvals.insert(who);
             }
             _ => {}
         }
     }
-    approvals.sort();
+    let approvals: Vec<String> = approvals.into_iter().collect();
     let need = cfg.min_approvals.unwrap_or(1) as usize;
     checks.push(if approvals.len() >= need && !needs_work {
         pass("review", format!("{} approval(s) of the exact source commit", approvals.len()))
@@ -456,6 +467,7 @@ pub async fn check(
     let now = || chrono::Local::now().to_rfc3339();
     let refused = |detail: String| Verdict {
         allowed: false,
+        git_or_merge_authorized: false,
         request: r.clone(),
         source_commit: None,
         target_commit: None,
@@ -478,11 +490,16 @@ pub async fn check(
         ));
     };
     let first = observe(bridge, r).await.context("First read failed")?;
-    let (_, before, ..) = evaluate(cfg, entry, r, &first);
+    let (first_checks, before, ..) = evaluate(cfg, entry, r, &first);
     // The answer comes from this second, last read.
     let last = observe(bridge, r).await.context("Final read failed")?;
     let read_at = chrono::Local::now().to_rfc3339();
     let (mut checks, after, source, target) = evaluate(cfg, entry, r, &last);
+    checks.push(if first_checks.iter().all(|c| c.passed) {
+        pass("first_read", "the first read passed every check too")
+    } else {
+        fail("first_read", "the first read already failed a check")
+    });
     checks.push(if before == after {
         pass(
             "stable",
@@ -494,6 +511,7 @@ pub async fn check(
     let source_for_notice = source.clone();
     Ok(Verdict {
         allowed: checks.iter().all(|c| c.passed),
+        git_or_merge_authorized: false,
         request: r.clone(),
         source_commit: source,
         target_commit: target,
@@ -532,6 +550,7 @@ project = "DEMO"
 repo = "svc"
 deployment_key = "svc-a"
 epic_ref = "epic/example"
+purpose = "test"
 "#,
         )
         .unwrap()
@@ -550,7 +569,7 @@ epic_ref = "epic/example"
         Observation {
             pr: json!({"id":7,"state":"OPEN","draft":false,
                 "author":{"user":{"slug":"dev"}},
-                "fromRef":{"displayId":"feature/x","latestCommit":SRC,
+                "fromRef":{"id":"refs/heads/feature/x","displayId":"feature/x","latestCommit":SRC,
                     "repository":{"slug":"svc","project":{"key":"DEMO"}}},
                 "toRef":{"id":"refs/heads/epic/example","displayId":"epic/example","latestCommit":TGT,
                     "repository":{"slug":"svc","project":{"key":"DEMO"}}},
@@ -670,6 +689,32 @@ epic_ref = "epic/example"
                 .all(|k| k.passed)
         );
         c.allow[0].source_repos = vec!["bad".into()];
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn reviewers_must_be_distinct_identified_and_refs_full() {
+        let mut c = cfg();
+        c.min_approvals = Some(2);
+        let r = req();
+        let mut o = obs();
+        // Same reviewer twice, and one without identity: still one approval.
+        let rev = o.pr["reviewers"][0].clone();
+        o.pr["reviewers"].as_array_mut().unwrap().push(rev);
+        o.pr["reviewers"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"user":{},"status":"APPROVED","lastReviewedCommit":SRC}));
+        let (checks, ..) = evaluate(&c, c.matching(&r).unwrap(), &r, &o);
+        assert!(checks.iter().any(|k| k.name == "review" && !k.passed));
+        let mut o = obs();
+        o.pr["toRef"].as_object_mut().unwrap().remove("id");
+        assert!(failed(&o).contains(&"epic_ref"));
+        let mut o = obs();
+        o.pr["fromRef"]["id"] = json!("refs/tags/v1");
+        assert!(failed(&o).contains(&"epic_ref"));
+        let mut c = cfg();
+        c.allow[0].purpose = "deploy".into();
         assert!(c.validate().is_err());
     }
 

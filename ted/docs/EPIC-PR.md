@@ -24,6 +24,7 @@ project = "PROJ"
 repo = "app"
 deployment_key = "app-a"
 epic_ref = "epic/example"
+purpose = "test"                # required, only value allowed
 ```
 
 Matching is exact: no patterns. Production-like environment names (a word of

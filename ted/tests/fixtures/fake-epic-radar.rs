@@ -20,7 +20,7 @@ fn main() {
             let draft = scenario == "draft";
             let from_slug = if scenario == "fork" { "fork" } else { "svc" };
             let status = if scenario == "unreviewed" { "UNAPPROVED" } else { "APPROVED" };
-            println!(r#"{{"pull_request":{{"id":7,"state":"OPEN","draft":{draft},"author":{{"user":{{"slug":"dev"}}}},"fromRef":{{"displayId":"feature/x","latestCommit":"{src}","repository":{{"slug":"{from_slug}","project":{{"key":"DEMO"}}}}}},"toRef":{{"id":"refs/heads/epic/example","displayId":"epic/example","latestCommit":"{TGT}","repository":{{"slug":"svc","project":{{"key":"DEMO"}}}}}},"reviewers":[{{"user":{{"slug":"rev"}},"status":"{status}","lastReviewedCommit":"{src}"}}]}},"changes":[]}}"#);
+            println!(r#"{{"pull_request":{{"id":7,"state":"OPEN","draft":{draft},"author":{{"user":{{"slug":"dev"}}}},"fromRef":{{"id":"refs/heads/feature/x","displayId":"feature/x","latestCommit":"{src}","repository":{{"slug":"{from_slug}","project":{{"key":"DEMO"}}}}}},"toRef":{{"id":"refs/heads/epic/example","displayId":"epic/example","latestCommit":"{TGT}","repository":{{"slug":"svc","project":{{"key":"DEMO"}}}}}},"reviewers":[{{"user":{{"slug":"rev"}},"status":"{status}","lastReviewedCommit":"{src}"}}]}},"changes":[]}}"#);
         }
         "merge-status" => {
             let can = scenario != "conflict";

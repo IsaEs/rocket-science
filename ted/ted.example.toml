@@ -250,6 +250,7 @@ enabled = false
 # repo = "app"
 # deployment_key = "app-a"          # your own key for what is deployed
 # epic_ref = "epic/example"         # target branch, exact
+# purpose = "test"                  # required; this gate is only for test deployments
 # source_repos = []                 # forks that may be answered, "PROJ/fork"; default: same repo only
 
 # Optional: self-update. Release builds check the release they came from at start and
