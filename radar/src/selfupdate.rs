@@ -326,17 +326,20 @@ fn old_path(target: &Path) -> PathBuf {
     target.with_file_name(format!("{name}.old-{stamp}"))
 }
 
-/// Önceki güncellemelerden kalan `<ad>.old*` dosyalarını siler (kilitli olanlar kalır).
+/// Önceki güncellemelerden kalan `<ad>.old*` ve yarım kalmış `<ad>.new*` hazırlık
+/// dosyalarını siler (kilitli olanlar kalır).
 pub fn cleanup(target: &Path) {
     let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else {
         return;
     };
-    let prefix = format!("{}.old", name.to_string_lossy());
+    let old = format!("{}.old", name.to_string_lossy());
+    let staged = format!("{}.new", name.to_string_lossy());
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
-        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if file.starts_with(&old) || file.starts_with(&staged) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -484,8 +487,10 @@ mod tests {
             "old"
         );
         assert!(!staged.exists());
+        std::fs::write(dir.join("tool.new-0123456789abcdef"), "half").expect("write");
         cleanup(&target);
         assert!(!dir.join("tool.old").exists());
+        assert!(!dir.join("tool.new-0123456789abcdef").exists());
         assert!(target.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
