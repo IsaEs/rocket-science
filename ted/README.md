@@ -475,3 +475,12 @@ Güncel onaylı analiz ve tüm paket bağları tekrar incelendikten sonra
 aynı digest ve `confirm_binding:true` ile engeli kaldırır. UI'daki İş planı ve paketler
 bölümünde aynı işlemler vardır. Digest eş zamanlı/stale düzenlemeyi önler; onay bayrağı
 tek başına insan kimliğinin veya Jira child bağının kriptografik kanıtı değildir.
+
+**Eksik eski kayıtların durumu:** kayıtlı repo var ve henüz alt görev oluşturulmamışsa
+`ted work subtasks KEY --package ID` ile mevcut önizleme/onay akışını kullanın;
+makbuz yerel pakete bağlandığında yukarıdaki branch incelemesi uygulanabilir. Daha
+önce Jira'da oluşturulmuş ama TED'de kayıtlı olmayan alt görevi tahmin etmeyin veya
+yeniden oluşturmayın. Repo kimliği eksik, mevcut child bağlantısı kayıtlı değil ya da
+aynı serviste birden çok paket varsa bu sürümün güvenli bir eşleme/düzeltme işlemi yoktur.
+Geliştirme bloke kalır; kullanıcının doğrulanmış paket/child eşlemesini ayrı bir destekli
+işlemle kaydetme geliştirmesi gerekir. `work.json` dosyasını elle değiştirmeyin.
