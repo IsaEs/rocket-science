@@ -81,7 +81,7 @@ impl Source {
         let base = non_empty(base).unwrap_or_else(|| DEFAULT_BASE.to_string());
         // Release files are code that gets executed: never over plain HTTP. Tests
         // alone may use a local file:// tree.
-        if !base.starts_with("https://") && !(cfg!(test) && base.starts_with("file://")) {
+        if !(base.starts_with("https://") || cfg!(test) && base.starts_with("file://")) {
             return Err(format!("geçersiz adres '{base}': https:// ile başlamalı"));
         }
         Ok(Source {
