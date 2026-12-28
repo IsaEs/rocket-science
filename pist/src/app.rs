@@ -37,7 +37,7 @@ fn snapshot(runner: Shared) -> Result<Value> {
             })
         })
         .collect();
-    let profiles: BTreeMap<&String, BTreeMap<String, Source>> = state
+    let mut profiles: BTreeMap<&String, BTreeMap<String, Source>> = state
         .profiles
         .iter()
         .map(|(name, saved)| {
@@ -45,6 +45,13 @@ fn snapshot(runner: Shared) -> Result<Value> {
             (name, members.unwrap_or_else(|| saved.clone()))
         })
         .collect();
+    if let Some(config) = &config {
+        for name in config.worktree.legacy.keys() {
+            profiles
+                .entry(name)
+                .or_insert_with(|| state.members(config, name));
+        }
+    }
     Ok(json!({
         "error": error,
         "services": services,
@@ -154,15 +161,19 @@ async fn worktrees(profile: String) -> Result<BTreeMap<String, Value>> {
         });
         let mut out = BTreeMap::new();
         for id in services.chain(config.libs.keys()) {
-            let dir = git::feature_dir(&config, &profile, id, &config.repo(id))?;
-            let tree = match dir {
-                Some(dir) => json!({
+            let tree = match git::feature_dir(&config, &profile, id, &config.repo(id)) {
+                Ok(Some(dir)) => json!({
                     "found": true,
                     "branch": git::current_branch(&dir),
                     "dir": dir.display().to_string(),
                 }),
-                None => json!({
+                Ok(None) => json!({
                     "found": false,
+                    "dir": config.worktree(&profile, id).display().to_string(),
+                }),
+                Err(e) => json!({
+                    "found": false,
+                    "blocked": e.to_string(),
                     "dir": config.worktree(&profile, id).display().to_string(),
                 }),
             };

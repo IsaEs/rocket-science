@@ -348,6 +348,9 @@ impl Runner {
         let port = config.service(service)?.port;
         let source = match state.members(&config, profile).get(service) {
             Some(Source::Feature) => Source::Feature,
+            None if profile != config::LIVE_PROFILE => {
+                return Err(err(format!("{profile}/{service}: profil için kaynak seçilmemiş; canlıya otomatik düşülmedi")));
+            }
             _ => Source::Live,
         };
         let version = (source == Source::Live)
@@ -669,15 +672,8 @@ impl Runner {
                         job.profile
                     ))
                 })?;
-                if job.expect.is_none() && git::is_unbound(&job.config, &job.profile, &job.service)
-                {
-                    lock(sink).note(
-                        "UYARI",
-                        &format!(
-                            "{}: bu profilin branch'i bağlı değil, kontrol edilmedi (--expect veya `pist worktree --branch` ile bağlayın)",
-                            job.service
-                        ),
-                    );
+                if job.config.legacy_tree(&job.profile, &job.service).is_some() {
+                    lock(sink).note("INFO", "Açık legacy worktree tanımı doğrulandı");
                 }
                 // Arayüz hangi branch'in çalıştığını göstersin.
                 let branch = git::current_branch(&dir);
