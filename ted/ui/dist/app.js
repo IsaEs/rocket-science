@@ -549,6 +549,7 @@ class UtilityDock {
     contentHeight() { return this.dock.getBoundingClientRect().height - 32; }
     preferredHeight() { return this.height; }
     terminalSelected() { return this.active === "terminal"; }
+    activePanel() { return this.active; }
     openTerminal() {
         this.stopPolling(this.active);
         this.active = "terminal";
@@ -679,6 +680,140 @@ class IssueTabHistory {
             localStorage.setItem("ted.issue-tabs", JSON.stringify({ keys: this.keys, active: this.active }));
         }
         catch { /* optional */ }
+    }
+}
+const SHELL_THEMES = [["auto", "Otomatik"], ["light", "Aydınlık"], ["dark", "Koyu"], ["obsidian", "Obsidian"]];
+const shellDarkQuery = window.matchMedia("(prefers-color-scheme: dark)");
+function shellStored(key) {
+    try {
+        return localStorage.getItem(key);
+    }
+    catch {
+        return null;
+    }
+}
+function shellStore(key, value) {
+    try {
+        localStorage.setItem(key, value);
+    }
+    catch { /* optional preference */ }
+}
+function shellThemePref() {
+    const saved = shellStored("ted.theme");
+    return SHELL_THEMES.some(([id]) => id === saved) ? saved : "auto";
+}
+function applyShellTheme() {
+    const pref = shellThemePref();
+    const effective = pref === "auto" ? (shellDarkQuery.matches ? "dark" : "light") : pref;
+    const root = document.documentElement;
+    root.dataset.theme = effective;
+    root.dataset.themePref = pref;
+    // The desktop host mirrors the resolved theme into its native footer and terminal dock.
+    if (window.__TED_NATIVE_STATUS__ && root.dataset.sentTheme !== effective) {
+        root.dataset.sentTheme = effective;
+        window.location.href = "/__ted_theme?theme=" + effective;
+    }
+    const button = document.getElementById("theme-toggle");
+    if (button) {
+        const name = SHELL_THEMES.find(([id]) => id === pref)?.[1] ?? "";
+        button.title = "Tema: " + name + " (değiştirmek için tıkla)";
+        button.setAttribute("aria-label", "Tema: " + name);
+    }
+}
+function setShellTheme(theme) {
+    shellStore("ted.theme", theme);
+    applyShellTheme();
+}
+function cycleShellTheme() {
+    const index = SHELL_THEMES.findIndex(([id]) => id === shellThemePref());
+    setShellTheme(SHELL_THEMES[(index + 1) % SHELL_THEMES.length][0]);
+}
+function setShellSidebar(collapsed) {
+    document.body.classList.toggle("sb-collapsed", collapsed);
+    document.getElementById("sidebar-toggle")?.setAttribute("aria-pressed", String(!collapsed));
+    shellStore("ted.sidebar", collapsed ? "collapsed" : "open");
+}
+function toggleShellSidebar() {
+    setShellSidebar(!document.body.classList.contains("sb-collapsed"));
+}
+function initShellPrefs() {
+    applyShellTheme();
+    shellDarkQuery.addEventListener("change", applyShellTheme);
+    document.getElementById("theme-toggle")?.addEventListener("click", cycleShellTheme);
+    document.getElementById("sidebar-toggle")?.addEventListener("click", toggleShellSidebar);
+    setShellSidebar(shellStored("ted.sidebar") === "collapsed");
+    initShellSidebarResize();
+    // Native docks may finish loading after the first report: resend twice.
+    for (const delay of [2000, 6000])
+        window.setTimeout(() => { delete document.documentElement.dataset.sentTheme; applyShellTheme(); }, delay);
+    // Animate layout changes only after the first paint, never the initial restore.
+    requestAnimationFrame(() => requestAnimationFrame(() => document.body.classList.add("shell-ready")));
+    document.getElementById("zen-exit")?.addEventListener("click", () => setShellZen(false));
+}
+// Sidebar width (drag the right edge, arrows when focused, double click resets).
+const SHELL_SIDEBAR_MIN = 150, SHELL_SIDEBAR_MAX = 360, SHELL_SIDEBAR_DEFAULT = 188;
+function setShellSidebarWidth(width, persist) {
+    const clamped = Math.round(Math.max(SHELL_SIDEBAR_MIN, Math.min(SHELL_SIDEBAR_MAX, width)));
+    document.body.style.setProperty("--sb-w", clamped + "px");
+    if (persist)
+        shellStore("ted.sidebar.width", String(clamped));
+}
+function initShellSidebarResize() {
+    const handle = document.getElementById("sidebar-resize");
+    if (!handle)
+        return;
+    const saved = Number(shellStored("ted.sidebar.width"));
+    if (saved >= SHELL_SIDEBAR_MIN && saved <= SHELL_SIDEBAR_MAX)
+        setShellSidebarWidth(saved, false);
+    const current = () => Math.round(document.getElementById("sidebar").getBoundingClientRect().width);
+    let drag = null;
+    handle.addEventListener("pointerdown", e => {
+        if (e.button !== 0)
+            return;
+        drag = { id: e.pointerId, x: e.clientX, width: current() };
+        handle.setPointerCapture(e.pointerId);
+        document.body.classList.add("sb-resizing");
+    });
+    handle.addEventListener("pointermove", e => { if (drag && drag.id === e.pointerId)
+        setShellSidebarWidth(drag.width + e.clientX - drag.x, false); });
+    const end = (e) => {
+        if (!drag || drag.id !== e.pointerId)
+            return;
+        drag = null;
+        document.body.classList.remove("sb-resizing");
+        setShellSidebarWidth(current(), true);
+    };
+    handle.addEventListener("pointerup", end);
+    handle.addEventListener("pointercancel", end);
+    handle.addEventListener("dblclick", () => { setShellSidebarWidth(SHELL_SIDEBAR_DEFAULT, true); });
+    handle.addEventListener("keydown", e => {
+        if (e.key !== "ArrowLeft" && e.key !== "ArrowRight")
+            return;
+        e.preventDefault();
+        setShellSidebarWidth(current() + (e.key === "ArrowRight" ? 16 : -16), true);
+    });
+}
+// Focus mode hides the title bar, sidebar, tab strip and status bar; the bottom dock stays put.
+function setShellZen(on) {
+    document.body.classList.toggle("zen", on);
+    const exit = document.getElementById("zen-exit");
+    if (exit)
+        exit.hidden = !on;
+}
+function toggleShellZen() { setShellZen(!document.body.classList.contains("zen")); }
+// Thin progress line while a user-visible request is in flight. Quick calls never flash it.
+let shellBusyCount = 0;
+let shellBusyTimer;
+function shellBusy(delta) {
+    shellBusyCount = Math.max(0, shellBusyCount + delta);
+    if (shellBusyCount === 0) {
+        window.clearTimeout(shellBusyTimer);
+        shellBusyTimer = undefined;
+        document.body.classList.remove("busy");
+    }
+    else if (shellBusyTimer === undefined) {
+        shellBusyTimer = window.setTimeout(() => { shellBusyTimer = undefined; if (shellBusyCount > 0)
+            document.body.classList.add("busy"); }, 250);
     }
 }
 // Existing Trace query and detail UI, mounted independently from the workspace.
@@ -2301,6 +2436,7 @@ class ProjectExplorer {
 /// <reference path="config-guide.ts" />
 /// <reference path="split-layout.ts" />
 /// <reference path="workspace-shell.ts" />
+/// <reference path="shell-prefs.ts" />
 /// <reference path="trace-panel.ts" />
 /// <reference path="output-panel.ts" />
 /// <reference path="project-explorer.ts" />
@@ -2327,12 +2463,22 @@ async function api(path, init = {}) {
     headers.set("X-Ted-Token", token);
     if (init.body)
         headers.set("Content-Type", "application/json");
-    const response = await fetch(`/api${path}`, { ...init, headers });
-    const body = await response.json().catch(() => ({}));
-    if (!response.ok) {
-        throw new ApiError(String(body.error ?? response.statusText), response.status);
+    // Background polling stays out of the progress line.
+    const tracked = !/^\/(status|activity)(\?|\/|$)/.test(path);
+    if (tracked)
+        shellBusy(1);
+    try {
+        const response = await fetch(`/api${path}`, { ...init, headers });
+        const body = await response.json().catch(() => ({}));
+        if (!response.ok) {
+            throw new ApiError(String(body.error ?? response.statusText), response.status);
+        }
+        return body;
     }
-    return body;
+    finally {
+        if (tracked)
+            shellBusy(-1);
+    }
 }
 function h(tag, props = {}, ...children) {
     const el = document.createElement(tag);
@@ -6183,6 +6329,13 @@ function setConnection(ok) {
 function showPendingApprovals(pending) {
     sbApprovals.hidden = !pending;
     sbApprovals.textContent = `${pending} onay bekliyor`;
+    // Activity-bar style badge on the sidebar entry (hidden from the accessible name).
+    const tab = document.querySelector('#sidebar [data-view="approvals"]');
+    if (tab) {
+        tab.querySelector(".tab-badge")?.remove();
+        if (pending > 0)
+            tab.append(h("span", { class: "tab-badge", ariaHidden: "true", textContent: pending > 99 ? "99+" : String(pending) }));
+    }
 }
 // Names of running operations only (no history). One request at a time, bounded by a timeout,
 // and none while the Output tab shows the same data or the window is hidden.
@@ -6466,7 +6619,15 @@ function renderIssueTabs() {
             else
                 renderIssueTabs();
         });
-        return h("div", { class: "issue-tab" + (selected ? " active" : "") }, open, close);
+        const tabElement = h("div", { class: "issue-tab" + (selected ? " active" : "") }, open, close);
+        // Middle click closes a tab, like an editor.
+        tabElement.addEventListener("mousedown", e => { if (e.button === 1)
+            e.preventDefault(); });
+        tabElement.addEventListener("auxclick", e => { if (e.button === 1) {
+            e.preventDefault();
+            close.click();
+        } });
+        return tabElement;
     }));
 }
 function show(name, leaveConfirmed = false) {
@@ -6516,23 +6677,75 @@ if (isDesktop) {
     desktopTerminal.hidden = false;
     desktopTerminal.addEventListener("click", () => utilityDock.terminalSelected() ? utilityDock.select(null) : openNativeTerminal());
 }
-// Search cached issues and deterministic screen commands, never poll remote systems.
+function paletteFuzzy(query, text) {
+    if (!query)
+        return [];
+    const hay = text.toLocaleLowerCase("tr"), needle = query.toLocaleLowerCase("tr");
+    const at = hay.indexOf(needle);
+    if (at >= 0)
+        return Array.from({ length: needle.length }, (_, i) => at + i);
+    const hits = [];
+    let from = 0;
+    for (const ch of needle) {
+        if (ch === " ")
+            continue;
+        const found = hay.indexOf(ch, from);
+        if (found < 0)
+            return null;
+        hits.push(found);
+        from = found + 1;
+    }
+    // Scattered letters are not a match: the hits must stay reasonably close together.
+    return hits.length > 1 && hits[hits.length - 1] - hits[0] + 1 > hits.length * 2 + 1 ? null : hits;
+}
+function paletteScore(hits, textLength) {
+    if (!hits.length)
+        return 0;
+    const span = hits[hits.length - 1] - hits[0] + 1;
+    return span * 4 + hits[0] + textLength / 20 - (hits.every((h, i) => i === 0 || h === hits[i - 1] + 1) ? 30 : 0);
+}
+function paletteLabel(text, hits) {
+    const out = h("span", { class: "pk-label" });
+    const marked = new Set(hits);
+    let run = "", on = false;
+    const flush = () => { if (!run)
+        return; out.append(on ? h("mark", { textContent: run }) : document.createTextNode(run)); run = ""; };
+    Array.from(text).forEach((ch, i) => { const m = marked.has(i); if (m !== on) {
+        flush();
+        on = m;
+    } run += ch; });
+    flush();
+    return out;
+}
 function setupCommandPalette() {
     const dialog = document.getElementById("command-palette");
     const query = document.getElementById("command-query");
     const results = document.getElementById("command-results");
-    const commands = [
-        ["Günüm", () => show("today")], ["İşler", () => show("issues")], ["Proje / Explorer", () => show("project")], ["PR'lar", () => show("prs")],
-        ["Deploy / Servisler", () => show("deploy")], ["Jenkins", () => show("jenkins")],
-        ["Hata Takibi · Analiz", () => show("errors")], ["Pod logları", () => utilityDock.select("pods")],
-        ["Karşılaştır", () => show("compare")], ["Worklog", () => show("worklog")],
-        ["Onaylar", () => show("approvals")], ["Dokümanlar", () => show("confluence")],
-        ["Dosyalar", () => show("files")], ["Ayarlar", () => show("config")], ["Canlı sürümler", () => show("live")],
-        ["Trace", () => utilityDock.select("trace")], ["Output", () => utilityDock.select("output")],
-        ...(isDesktop ? [["Terminal", () => openNativeTerminal()]] : []),
+    results.setAttribute("role", "listbox");
+    const hint = h("div", { class: "pk-foot", textContent: "↑↓ gezin · Enter seç · Esc kapat · > yazarak komutlar" });
+    dialog.append(hint);
+    const screens = [
+        ["Günüm", "today", "Alt+1"], ["İşler", "issues", "Alt+2"], ["Proje / Explorer", "project", "Alt+3"], ["PR'lar", "prs", "Alt+4"],
+        ["Deploy / Servisler", "deploy", "Alt+5"], ["Jenkins", "jenkins"], ["Hata Takibi · Analiz", "errors"], ["Karşılaştır", "compare"],
+        ["Worklog", "worklog", "Alt+6"], ["Onaylar", "approvals", "Alt+7"], ["Dokümanlar", "confluence", "Alt+8"], ["Dosyalar", "files", "Alt+9"],
+        ["Ayarlar", "config", "Ctrl+,"], ["Canlı sürümler", "live"],
+    ];
+    const screenItems = screens.map(([label, id, key]) => ({ label, group: "Ekranlar", hint: key, run: () => show(id) }));
+    const panelItems = [
+        { label: "Pod logları", group: "Paneller", run: () => utilityDock.select("pods") },
+        { label: "Trace", group: "Paneller", run: () => utilityDock.select("trace") },
+        { label: "Output", group: "Paneller", run: () => utilityDock.select("output") },
+        ...(isDesktop ? [{ label: "Terminal", group: "Paneller", run: () => openNativeTerminal() }] : []),
+    ];
+    const commandItems = [
+        { label: "Kenar çubuğunu aç/kapat", group: "Komutlar", hint: "Ctrl+B", run: toggleShellSidebar },
+        { label: "Alt paneli aç/kapat", group: "Komutlar", hint: "Ctrl+J", run: () => utilityDock.select(utilityDock.activePanel() === null ? lastDockPanel : null) },
+        { label: "Odak modu (Zen) aç/kapat", group: "Komutlar", hint: "Ctrl+Alt+Z", run: toggleShellZen },
+        { label: "Tema: sıradakine geç", group: "Komutlar", run: cycleShellTheme },
+        ...SHELL_THEMES.map(([id, name]) => ({ label: "Tema: " + name, group: "Komutlar", run: () => setShellTheme(id) })),
     ];
     const draw = () => {
-        const q = query.value.trim().toLocaleLowerCase("tr");
+        const raw = query.value, commandsOnly = raw.trimStart().startsWith(">"), q = (commandsOnly ? raw.trimStart().slice(1) : raw).trim();
         let searchable = tasks;
         if (!searchable.length) {
             try {
@@ -6540,42 +6753,94 @@ function setupCommandPalette() {
             }
             catch { /* optional cache */ }
         }
-        const matches = [...commands.filter(([name]) => name.toLocaleLowerCase("tr").includes(q)),
-            ...searchable.filter(t => q && [t.key, t.summary].some(v => v.toLocaleLowerCase("tr").includes(q))).slice(0, 12).map(t => [t.key + " · " + t.summary, () => openWorkspaceIssue(t.key)])];
-        const key = query.value.trim().toUpperCase();
-        if (/^[A-Z][A-Z0-9_-]*-\d+$/.test(key) && !searchable.some(t => t.key === key))
-            matches.unshift([key + " · Jira işini aç", () => openWorkspaceIssue(key)]);
-        results.replaceChildren(...matches.map(([name, action]) => {
-            const btn = h("button", { type: "button", textContent: name });
-            btn.addEventListener("click", () => { dialog.close(); action(); });
-            return btn;
-        }), ...(matches.length ? [] : [h("p", { class: "muted", textContent: "Eşleşme yok." })]));
+        let pool;
+        if (commandsOnly)
+            pool = [...commandItems, ...screenItems.map(i => ({ ...i, group: "Git" })), ...panelItems];
+        else {
+            pool = [...screenItems, ...panelItems];
+            if (q)
+                pool.push(...commandItems);
+            else {
+                const recent = issueTabs.entries().slice().reverse().map(key => ({ label: key + " · " + (searchable.find(t => t.key === key)?.summary ?? "Jira işi"), group: "Son açılanlar", run: () => openWorkspaceIssue(key) }));
+                pool = [...recent.slice(0, 5), ...pool];
+            }
+            pool.push(...searchable.filter(t => q && [t.key, t.summary].some(v => paletteFuzzy(q, v)))
+                .slice(0, 40).map(t => ({ label: t.key + " · " + t.summary, group: "İşler", run: () => openWorkspaceIssue(t.key) })));
+            const key = raw.trim().toUpperCase();
+            if (/^[A-Z][A-Z0-9_-]*-\d+$/.test(key) && !searchable.some(t => t.key === key))
+                pool.unshift({ label: key + " · Jira işini aç", group: "İşler", run: () => openWorkspaceIssue(key) });
+        }
+        const scored = pool.map((item, order) => { const hits = paletteFuzzy(q, item.label); return hits ? { item, hits, order, score: paletteScore(hits, item.label.length) } : null; })
+            .filter((m) => m !== null);
+        if (q)
+            scored.sort((x, y) => x.score - y.score || x.order - y.order);
+        const shown = (q ? scored.slice(0, 30) : scored);
+        const nodes = [];
+        let lastGroup = "";
+        shown.forEach(({ item, hits }, i) => {
+            if (!q && item.group !== lastGroup) {
+                nodes.push(h("div", { class: "pk-group", role: "presentation", textContent: item.group }));
+            }
+            lastGroup = item.group;
+            const btn = h("button", { type: "button", role: "option", id: "pk-" + i, class: "pk-item" }, paletteLabel(item.label, hits), ...(q && item.group !== "Ekranlar" ? [h("span", { class: "pk-kind", textContent: item.group })] : []), ...(item.hint ? [h("kbd", { textContent: item.hint })] : []));
+            btn.addEventListener("click", () => { dialog.close(); item.run(); });
+            btn.addEventListener("mousemove", () => setActive(i));
+            nodes.push(btn);
+        });
+        results.replaceChildren(...nodes, ...(shown.length ? [] : [h("p", { class: "muted pad", textContent: "Eşleşme yok." })]));
+        active = -1;
+        setActive(0);
     };
-    const open = () => { if (dialog.open)
-        return; query.value = ""; draw(); dialog.showModal(); query.focus(); };
-    document.getElementById("command-toggle").addEventListener("click", open);
+    let active = -1;
+    const options = () => Array.from(results.querySelectorAll("button.pk-item"));
+    const setActive = (index) => {
+        const list = options();
+        if (!list.length) {
+            query.removeAttribute("aria-activedescendant");
+            return;
+        }
+        active = Math.max(0, Math.min(index, list.length - 1));
+        list.forEach((b, i) => { b.classList.toggle("active", i === active); b.setAttribute("aria-selected", String(i === active)); });
+        query.setAttribute("aria-activedescendant", list[active].id);
+        list[active].scrollIntoView({ block: "nearest" });
+    };
+    const open = (prefix = "") => { if (dialog.open)
+        return; query.value = prefix; draw(); dialog.showModal(); query.focus(); };
+    document.getElementById("command-toggle").addEventListener("click", () => open());
     document.getElementById("command-close").addEventListener("click", () => dialog.close());
     query.addEventListener("input", draw);
     dialog.addEventListener("keydown", e => {
-        if (e.key === "Enter" && document.activeElement === query) {
+        if (e.key === "Escape") {
             e.preventDefault();
-            results.querySelector("button")?.click();
+            dialog.close();
         }
-        if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-            const choices = Array.from(results.querySelectorAll("button"));
-            const index = choices.indexOf(document.activeElement);
+        else if (e.key === "Enter") {
             e.preventDefault();
-            const next = index + (e.key === "ArrowDown" ? 1 : -1);
-            if (next < 0)
-                query.focus();
-            else
-                choices[Math.min(next, choices.length - 1)]?.focus();
+            options()[Math.max(active, 0)]?.click();
+        }
+        else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+            e.preventDefault();
+            const n = options().length;
+            if (n)
+                setActive(e.key === "ArrowDown" ? (active + 1) % n : (active - 1 + n) % n);
         }
     });
-    document.addEventListener("keydown", e => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        open();
-    } });
+    document.addEventListener("keydown", e => {
+        const mod = e.ctrlKey || e.metaKey;
+        if (mod && e.key.toLowerCase() === "k") {
+            e.preventDefault();
+            open();
+        }
+        else if (mod && e.shiftKey && e.key.toLowerCase() === "p") {
+            e.preventDefault();
+            if (dialog.open) {
+                query.value = ">";
+                draw();
+            }
+            else
+                open(">");
+        }
+    });
 }
 const showOutput = createOutputPanel(document.getElementById("output-panel"), () => utilityDock.select(null), paintOps);
 const showPods = createPodsPanel(document.getElementById("pods-panel"), () => utilityDock.select(null));
@@ -6609,6 +6874,48 @@ window.addEventListener("ted:native-dock-layout", () => { if (nativeDockWindow._
 if (isDesktop && nativeDockWindow.__TED_NATIVE_DOCK__)
     utilityDock.nativeChanged(nativeDockWindow.__TED_NATIVE_DOCK__);
 setupCommandPalette();
+initShellPrefs();
+// Editor-style shortcuts. Alt+digit (not Ctrl) because browsers reserve Ctrl+digit for their own tabs.
+let lastDockPanel = "output";
+const shellViewOrder = ["today", "issues", "project", "prs", "services", "worklog", "approvals", "confluence", "files"];
+shellViewOrder.forEach((view, i) => {
+    const tab = document.querySelector("#sidebar [data-view=\"" + view + "\"]");
+    if (tab)
+        tab.title = (tab.textContent ?? "").trim() + " (Alt+" + (i + 1) + ")";
+});
+document.addEventListener("keydown", e => {
+    if (e.defaultPrevented || e.shiftKey)
+        return;
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && !e.altKey && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        toggleShellSidebar();
+    }
+    else if (mod && !e.altKey && e.key.toLowerCase() === "j") {
+        e.preventDefault();
+        const active = utilityDock.activePanel();
+        if (active === "output" || active === "trace" || active === "pods") {
+            lastDockPanel = active;
+            utilityDock.select(null);
+        }
+        else if (active === null)
+            utilityDock.select(lastDockPanel);
+    }
+    else if (mod && e.altKey && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        toggleShellZen();
+    }
+    else if (e.key === "Escape" && document.body.classList.contains("zen") && !document.querySelector("dialog[open]"))
+        setShellZen(false);
+    else if (mod && !e.altKey && e.key === ",") {
+        e.preventDefault();
+        show("config");
+    }
+    else if (e.altKey && !mod && /^[1-9]$/.test(e.key) && shellViewOrder[Number(e.key) - 1]) {
+        e.preventDefault();
+        show(shellViewOrder[Number(e.key) - 1]);
+    }
+});
 let reportedPanel = null;
 let panelSignal;
 utilityDock.onChange = active => {
