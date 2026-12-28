@@ -57,6 +57,12 @@ pub fn targets(config: &TedConfig) -> Result<Vec<(&'static str, PathBuf)>> {
         targets.push(("radar", radar));
     }
     if let Some(dir) = ted.parent() {
+        // The windowless desktop starter travels with ted. It is listed even when
+        // missing so an update brings it to installs that predate it.
+        targets.push((
+            "ted-desktop",
+            dir.join(format!("ted-desktop{}", std::env::consts::EXE_SUFFIX)),
+        ));
         let pist = [
             format!("pist{}", std::env::consts::EXE_SUFFIX),
             "pist-windows-x86_64.exe".to_string(),
@@ -82,6 +88,8 @@ pub fn run(config: &TedConfig, check_only: bool, force: bool) -> Result<Report> 
     let mut tools = Vec::new();
     for (tool, path) in targets(config)? {
         selfupdate::cleanup(&path);
+        // An optional companion that is not installed and not in the release is not an error.
+        let optional_missing = tool == "ted-desktop" && !path.is_file();
         let up_to_date = if tool == "ted" {
             current.as_deref() == Some(latest.as_str())
         } else {
@@ -95,9 +103,13 @@ pub fn run(config: &TedConfig, check_only: bool, force: bool) -> Result<Report> 
             match selfupdate::install(&source, tool, &latest, &path) {
                 Ok(Outcome::Installed) => "installed".to_string(),
                 Ok(Outcome::AlreadyCurrent) => "current".to_string(),
+                Err(_) if optional_missing => continue,
                 Err(error) => format!("failed: {error}"),
             }
         };
+        if optional_missing && result == "available" {
+            continue;
+        }
         tools.push(ToolReport { tool, path, result });
     }
     Ok(Report {
@@ -105,4 +117,32 @@ pub fn run(config: &TedConfig, check_only: bool, force: bool) -> Result<Report> 
         latest,
         tools,
     })
+}
+
+#[cfg(test)]
+mod starter_tests {
+    use super::*;
+
+    #[test]
+    fn the_desktop_starter_is_a_target_next_to_ted_even_when_missing() {
+        let config = TedConfig::parse(
+            "version = 1\n[radar]\nexecutable = 'nonexistent'\n[workflows]\ndirectory = 'workflows'\n[daemon]\nport = 4455\n[worklog]\nauto_send = false\nnotify = false\n[update]\nenabled = false\n[pr_gate]\nenabled = false\n[deploy]\nenabled = false\n[jenkins]\nenabled = false\n",
+        )
+        .unwrap();
+        let targets = targets(&config).unwrap();
+        let ted = std::env::current_exe().unwrap();
+        let starter = targets
+            .iter()
+            .find(|(tool, _)| *tool == "ted-desktop")
+            .expect("ted-desktop target");
+        assert_eq!(starter.1.parent(), ted.parent());
+        assert!(
+            starter
+                .1
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("ted-desktop")
+        );
+    }
 }

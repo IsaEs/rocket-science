@@ -6,11 +6,12 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$tools = @('pist', 'radar', 'ted')
+# ted-desktop is the windowless desktop starter: version only, no CLI. Sorted like `ls` in the C locale.
+$tools = @('pist', 'radar', 'ted-desktop', 'ted')
 $expected = @($tools | ForEach-Object { "$_.exe" })
 $actual = @(Get-ChildItem -LiteralPath $InputDirectory -Force | Select-Object -ExpandProperty Name)
 if ($actual.Count -ne $expected.Count -or (Compare-Object $expected $actual -CaseSensitive)) {
-    throw 'Windows artifacts must contain exactly pist.exe, radar.exe and ted.exe.'
+    throw 'Windows artifacts must contain exactly pist.exe, radar.exe, ted-desktop.exe and ted.exe.'
 }
 
 function Invoke-SmokeCommand([string] $Exe, [string] $Flag, [string] $HomeDirectory) {
@@ -73,12 +74,23 @@ try {
 
         # No-arg startup opens GUIs or launches a daemon. These documentation paths exit
         # before loading tool configuration, contacting systems, or checking updates.
-        $manifestSource = Join-Path $PSScriptRoot "../../$name/Cargo.toml"
+        $crate = if ($name -eq 'ted-desktop') { 'ted' } else { $name }
+        $manifestSource = Join-Path $PSScriptRoot "../../$crate/Cargo.toml"
         $packageVersion = [Regex]::Match((Get-Content -LiteralPath $manifestSource -Raw), '(?m)^version\s*=\s*"([^"]+)"')
         if (-not $packageVersion.Success) { throw "No package version found for $name." }
         $version = Invoke-SmokeCommand $exe '--version' $root
         $expectedVersion = "$name $($packageVersion.Groups[1].Value) ($Tag)"
         if ($version -cne $expectedVersion) { throw "Expected '$expectedVersion' for $file, got '$version'." }
+        if ($name -eq 'ted-desktop') {
+            # Windows GUI subsystem: must not own a console, and must be a different file than ted.exe.
+            $bytes = [IO.File]::ReadAllBytes($exe)
+            $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+            $subsystem = [BitConverter]::ToUInt16($bytes, $peOffset + 24 + 68)
+            if ($subsystem -ne 2) { throw "ted-desktop.exe must use the Windows GUI subsystem (2), got $subsystem." }
+            Write-Host "Verified $version (GUI subsystem)."
+            $manifest.Add("$hash  $file")
+            continue
+        }
         $help = Invoke-SmokeCommand $exe '--help' $root
         # Clap can use argv[0] for Usage (e.g. pist.exe or ted.exe on Windows),
         # even though its version string uses the canonical tool name.

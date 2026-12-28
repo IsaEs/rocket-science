@@ -79,10 +79,13 @@ jobs:
         run: |
           mkdir -p dist
           cp target/release/ted.exe dist/ted.exe
+          cp target/release/ted-desktop.exe dist/ted-desktop.exe
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ted-windows-x86_64
-          path: ted/dist/ted.exe
+          path: |
+            ted/dist/ted.exe
+            ted/dist/ted-desktop.exe
           if-no-files-found: error
 
   macos:

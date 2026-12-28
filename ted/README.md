@@ -133,7 +133,7 @@ Claude uygulamasında açıksa önce orada normal çıkış yapın. Sekmeler ayn
 Claude UUID ile tekrar açılır, panel kapatılınca
 gizlenir ve çalışan oturumlar kalır. Aktif terminali kapatmak Claude sürecini
 durdurur, sohbeti veya TED kayıtlarını silmez. Windows ConPTY ve Unix PTY,
-xterm.js ile yerelde çalışır. Aynı pencereyi paylaşan ayrı güvenilir webview yalnız terminale özel IPC kullanır; yeni HTTP/MCP shell veya terminal girdi API'si yoktur. Windows çift tıklamada OS konsolu kısa süre gösterebilir; TED masaüstü komutu yapılandırma ve daemon başlangıcından önce kendi konsolunu gizler ve ayırır, mevcut CLI terminalini etkilemez.
+xterm.js ile yerelde çalışır. Aynı pencereyi paylaşan ayrı güvenilir webview yalnız terminale özel IPC kullanır; yeni HTTP/MCP shell veya terminal girdi API'si yoktur. `ted.exe` bir konsol programıdır; Windows ona çift tıklamada kodu çalışmadan önce kısa süre bir konsol penceresi açar. Pencere istemiyorsanız masaüstünü `ted-desktop.exe` ile başlatın (kısayolu buna çevirin): konsolsuz küçük bir başlatıcıdır, yanındaki `ted.exe desktop`'ı ayrık başlatır ve çıkar; CLI'ye dokunmaz. `ted update` onu `ted.exe` ile birlikte yükler ve aynı SHA256SUMS denetimini uygular. TED masaüstü komutu yapılandırma ve daemon başlangıcından önce kendi konsolunu gizler ve ayırır, mevcut CLI terminalini etkilemez.
 Windows'ta Claude CLI native veya npm kurulumunu ve PATH'i kontrol edin.
 Dizini olmayan eski kayıt için aynı UUID ile orijinal klasörü bağlayın.
 Tarayıcı/CLI'de mevcut harici terminal davranışı korunur. TED masaüstünde Bitbucket, Jira ve diğer HTTP(S) dış bağlantıları sistemin varsayılan web tarayıcısında açılır; TED oturum anahtarı veya panel bağlantısı harici tarayıcıya aktarılmaz.
