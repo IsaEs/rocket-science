@@ -11,8 +11,9 @@
 //! - İndirme `curl` ile yapılır (Windows 10+ ile gelir, Windows sertifika deposunu
 //!   kullanır, `HTTPS_PROXY`'ye uyar). Yayının `SHA256SUMS` dosyası zorunludur; yapılandırılmış HTTPS kaynak/redirect zincirine güvenilir.
 //! - Değiştirme: aynı hedefin OS kilidi altında benzersiz bir işlem dizini
-//!   açılır; önceki dosya burada korunur. Üzerine yazmayan sabit bağlantı ve
-//!   kaynak kaldırma desteklenmiyorsa işlem güvenli biçimde durur. Windows
+//!   açılır; önceki dosya burada korunur. Windows'ta değiştirmeyen MoveFileExW,
+//!   Unix'te üzerine yazmayan sabit bağlantı ve kaynak kaldırma kullanılır.
+//!   Desteklenmiyorsa işlem güvenli biçimde durur. Windows
 //!   çalışan EXE / NTFS davranışı yerel testle doğrulanmadan garanti edilmez.
 //!   Önceki dosyalar otomatik silinmez: sahipliği yalnız adından bilemeyiz.
 
@@ -361,18 +362,67 @@ fn rename_absent(from: &Path, to: &Path) -> Result<()> {
     if !regular(&source) {
         return Err("taşınan dosya normal dosya değil".into());
     }
-    // Atomic no-clobber destination reservation. Same-directory filesystem
-    // hard links preserve the exact source inode; if unsupported/locked,
-    // fail closed instead of falling back to a replacing rename. The two
-    // names may coexist after a crash, but neither one's bytes are lost.
+    move_no_replace(from, to)
+}
+
+#[cfg(not(windows))]
+fn move_no_replace(from: &Path, to: &Path) -> Result<()> {
+    // The destination reservation never replaces a foreign file. If the
+    // filesystem does not support hard links, or the old file is locked,
+    // fail closed. Both names may survive a crash, but bytes are preserved.
     std::fs::hard_link(from, to)
         .map_err(|e| format!("{} → {}: {e}", from.display(), to.display()))?;
+    sync_parent(to)?;
     std::fs::remove_file(from).map_err(|e| {
         format!(
             "{} kaldırılamadı ({e}); iki dosya da korundu",
             from.display()
         )
-    })
+    })?;
+    sync_parent(from)
+}
+
+#[cfg(windows)]
+fn move_no_replace(from: &Path, to: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+    }
+    let wide = |p: &Path| -> Result<Vec<u16>> {
+        let mut units: Vec<u16> = p.as_os_str().encode_wide().collect();
+        if units.contains(&0) {
+            return Err("geçersiz dosya adı".into());
+        }
+        units.push(0);
+        Ok(units)
+    };
+    let (from_w, to_w) = (wide(from)?, wide(to)?);
+    // No MOVEFILE_REPLACE_EXISTING or MOVEFILE_COPY_ALLOWED: an existing
+    // destination or cross-volume move fails rather than overwrites.
+    // SAFETY: NUL-terminated UTF-16 buffers outlive this call.
+    if unsafe { MoveFileExW(from_w.as_ptr(), to_w.as_ptr(), 0) } == 0 {
+        return Err(format!(
+            "{} → {}: {}",
+            from.display(),
+            to.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn sync_parent(path: &Path) -> Result<()> {
+    let parent = path.parent().ok_or("üst dizin bulunamadı")?;
+    std::fs::File::open(parent)
+        .and_then(|file| file.sync_all())
+        .map_err(|e| format!("{} eşzamanlanamadı: {e}", parent.display()))
+}
+
+#[cfg(all(not(unix), not(windows)))]
+fn sync_parent(_path: &Path) -> Result<()> {
+    Ok(())
 }
 
 fn rollback_error(
