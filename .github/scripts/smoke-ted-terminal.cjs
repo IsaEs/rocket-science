@@ -337,7 +337,47 @@ async function connect(target) {
     assert.ok(Math.abs(dockHeight+reduced-fullHeight)<=4,"dashboard and terminal share client content above permanent footer");
     await footer(false);
     await terminal.eval("document.getElementById('start').click();true");
-    await wait(()=>terminal.eval("document.querySelector('.xterm-rows')?.innerText.includes('TED_CLAUDE_READY')"),"actual ConPTY stdout");
+    try {
+      await wait(()=>terminal.eval("document.querySelector('.xterm-rows')?.innerText.includes('TED_CLAUDE_READY')"),"actual ConPTY stdout");
+    } catch (failure) {
+      // The fixture uses an isolated account profile and only synthetic CLI
+      // processes. Distinguish failed native start, a live host without PTY
+      // output, and a rendered-output failure; never dump a host identity,
+      // daemon URL, or raw auth token. Keep the original stdout assertion.
+      const safe = value => String(value ?? "").split(token).join("[redacted]").replace(/\b[a-f0-9]{48,64}\b/gi,"[redacted]").slice(0,1800);
+      try {
+        const dom = await terminal.eval("({message:document.getElementById('message')?.textContent,busy:document.getElementById('start')?.getAttribute('aria-busy'),pending:!document.getElementById('pending')?.hidden,tabs:document.querySelectorAll('#tabs button').length,stdout:document.querySelector('.xterm-rows')?.innerText.slice(-800)})");
+        console.error("Native terminal diagnostic: "+safe(JSON.stringify(dom)));
+      } catch (e) { console.error("Native terminal diagnostic unavailable: "+safe(e.message)); }
+      const hostDir=path.join(root,"state","terminal-host");
+      try {
+        const identity=JSON.parse(fs.readFileSync(path.join(hostDir,"host.json"),"utf8"));
+        console.error("Host identity (metadata only): "+JSON.stringify({pid:identity.pid,protocol:identity.protocol,version:identity.version}));
+      } catch (e) { console.error("Host identity unavailable: "+safe(e.code||e.message)); }
+      try {
+        const history=path.join(root,"state","terminal-history",uuid+".log");
+        const fd=fs.openSync(history,"r");
+        try {
+          const size=fs.fstatSync(fd).size, buf=Buffer.alloc(Math.min(size,1024));
+          fs.readSync(fd,buf,0,buf.length,size-buf.length);
+          console.error("Synthetic history bytes: "+size+" tail: "+safe(buf.toString("utf8")));
+        } finally { fs.closeSync(fd); }
+      } catch (e) { console.error("Synthetic history unavailable: "+safe(e.code||e.message)); }
+      try {
+        const dir=path.join(root,"home",".ted-tools","logs");
+        for (const name of fs.readdirSync(dir).filter(n=>/^ted-\d{4}-\d{2}-\d{2}\.jsonl$/.test(n)).sort().slice(-1)) {
+          const fd=fs.openSync(path.join(dir,name),"r");
+          try {
+            const size=fs.fstatSync(fd).size, buf=Buffer.alloc(Math.min(size,4096));
+            fs.readSync(fd,buf,0,buf.length,size-buf.length);
+            for(const line of buf.toString("utf8").split("\n").slice(-5)) {
+              try {const entry=JSON.parse(line);console.error("Isolated TED error: "+safe(JSON.stringify(entry.error)));} catch { /* truncated line */ }
+            }
+          } finally {fs.closeSync(fd);}
+        }
+      } catch (e) { console.error("Isolated TED error log unavailable: "+safe(e.code||e.message)); }
+      throw failure;
+    }
     // A second session creates a new tab without stopping the first child.
     await main.eval("location.href="+JSON.stringify(origin+"/__ted_terminal?key=DEMO-2&id="+encodeURIComponent(id2))+"; true");
     await wait(()=>terminal.eval("document.getElementById('issue')?.textContent.includes('DEMO-2')"),"second Jira session shown");
