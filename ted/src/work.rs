@@ -241,6 +241,8 @@ pub(crate) fn next_id(prefix: &str, ids: impl Iterator<Item = String>) -> String
 pub struct Store {
     root: PathBuf,
     pub(crate) session_root: Option<PathBuf>,
+    /// Expected origin URL lines for the development prompt (see `agent_run::origin_hints`).
+    pub(crate) origin_hints: String,
 }
 
 impl Store {
@@ -249,7 +251,13 @@ impl Store {
         Self {
             root: std::path::absolute(&root).unwrap_or(root),
             session_root: None,
+            origin_hints: String::new(),
         }
+    }
+
+    pub fn with_origin_hints(mut self, hints: String) -> Self {
+        self.origin_hints = hints;
+        self
     }
 
     /// Applies only when preparing a new interactive session, never when resuming.

@@ -72,8 +72,11 @@ fn tools() -> Value {
         ),
         tool(
             "worktree",
-            "Profil (Jira task'ı) için servislerin worktree'lerini açar. Adında profil geçen branch varsa onu, yoksa base'ten yeni branch açar. Var olana dokunmaz.",
-            json!({ "profile": profile, "services": services }),
+            "Profil (Jira task'ı) için servislerin worktree'lerini açar. Adında profil geçen branch varsa onu, yoksa base'ten yeni branch açar. Var olana dokunmaz. `from` (tam SHA, refs/heads/<ad> veya refs/tags/<ad>) + `origin_url` verilirse katı mod: tek servis, origin URL birebir kontrol edilir, fallback yok, fetch/ref hatasında durur, tam o commit'ten yeni branch açar, push yapmaz.",
+            json!({ "profile": profile, "services": services,
+                "from": { "type": "string", "description": "Katı mod başlangıcı: tam SHA, refs/heads/<ad> veya refs/tags/<ad>" },
+                "origin_url": { "type": "string", "description": "Katı mod: beklenen remote.origin.url (birebir)" },
+                "branch": { "type": "string", "description": "Katı modda yeni branch adı (yoksa [worktree] branch şablonu)" } }),
             &["profile"],
         ),
         tool(
@@ -96,6 +99,42 @@ fn text<'a>(args: &'a Value, key: &str) -> io::Result<Option<&'a str>> {
         Value::Null => Ok(None),
         Value::String(s) => Ok(Some(s)),
         _ => Err(io::Error::other(format!("{key} metin olmalı"))),
+    }
+}
+
+/// `from`, `origin_url`, `branch`: yanlış tip, açık `null`, eksik eş değer sessizce yok sayılmaz.
+fn strict_args(args: &Value) -> io::Result<Option<crate::git::Strict<'_>>> {
+    for key in ["from", "origin_url", "branch"] {
+        if args.get(key).is_some_and(Value::is_null) {
+            return Err(io::Error::other(format!("{key} null olamaz; vermeyin")));
+        }
+    }
+    let (from, url, branch) = (
+        text(args, "from")?,
+        text(args, "origin_url")?,
+        text(args, "branch")?,
+    );
+    match (from, url) {
+        (Some(from), Some(origin_url)) => Ok(Some(crate::git::Strict {
+            from,
+            origin_url,
+            branch,
+        })),
+        (None, None) if branch.is_none() => Ok(None),
+        _ => Err(io::Error::other(
+            "from, origin_url (ve ops. branch) birlikte verilir",
+        )),
+    }
+}
+
+/// Şemadaki `additionalProperties: false` burada da uygulanır (yazım hatası sessiz kalmasın).
+fn only_keys(args: &Value, allowed: &[&str]) -> io::Result<()> {
+    let object = args
+        .as_object()
+        .ok_or_else(|| io::Error::other("arguments nesne olmalı"))?;
+    match object.keys().find(|k| !allowed.contains(&k.as_str())) {
+        Some(k) => Err(io::Error::other(format!("bilinmeyen alan: {k}"))),
+        None => Ok(()),
     }
 }
 
@@ -185,19 +224,35 @@ impl Server {
             }
             "check" => json!({ "findings": crate::checks()? }),
             "worktree" => {
+                only_keys(
+                    args,
+                    &["profile", "services", "from", "origin_url", "branch"],
+                )?;
+                let strict = strict_args(args)?;
                 let services = control::names(&args["services"])?;
+                let mut failed = 0;
                 let results: serde_json::Map<String, Value> =
-                    crate::prepare(&profile()?, services)?
+                    crate::prepare(&profile()?, services, strict)?
                         .into_iter()
                         .map(|(id, r)| {
                             let v = match r {
                                 Ok(p) => json!(p),
-                                Err(e) => json!({ "error": e }),
+                                Err(e) => {
+                                    failed += 1;
+                                    json!({ "error": e })
+                                }
                             };
                             (id, v)
                         })
                         .collect();
-                Value::Object(results)
+                let results = Value::Object(results);
+                if failed > 0 {
+                    // CLI'daki çıkış kodu 1 gibi: istemci başarısızlığı isError ile görür.
+                    return Err(io::Error::other(format!(
+                        "{failed} servis hazırlanamadı: {results}"
+                    )));
+                }
+                results
             }
             "start" => self.control(json!({
                 "op": "start", "profile": profile()?, "services": args["services"]

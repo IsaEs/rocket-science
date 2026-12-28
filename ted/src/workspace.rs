@@ -659,7 +659,9 @@ pub async fn execute(
             store.handoff_launch_state(&key, &id, &external_id, false)?;
             Ok(json!({"ok":true}))
         }
-        AnalysisGet { key } => store.analysis_get(&key),
+        AnalysisGet { key } => store
+            .with_origin_hints(crate::agent_run::origin_hints(&config.agent.repos))
+            .analysis_get(&key),
         AnalysisStart { key, cwd, provider } => {
             let (work, id) = store.analysis_start_provider(&key, cwd.as_deref(), provider)?;
             Ok(json!({"id":id,"work":work}))

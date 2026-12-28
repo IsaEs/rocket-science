@@ -293,11 +293,11 @@ const DEVELOPMENT_RULES: &str = "Development başlangıç kuralları (sırayla u
 1. Etkilenen microservisleri analizden/Jira bağlamından çıkar ve listeyi bana göster; emin değilsen sor.\n\
 2. Her microservis için ayrı development alt görevi olmalı; mevcut görevi yalnız kesin servis ve Content Type kanıtı varsa yeniden kullan. Etkilenen servis anahtarları ile hedef ortamı bana göster; sonra `ted work development-preflight <KEY> --environment <ortam> --service <servis>` (her etkilenen servis için --service), veya `ted_workspace_development_preflight` ile salt okunur planı al. Planı, tam canlı SHA, Deployment epic hedefi, gerekli Jira alanları ve mevcut/eksik görevleri bana göster. Bu planı TED masaüstündeki Development görevleri panelinde benim inceleyip tek servisi yerel onay penceresinde onaylamam gerekiyor; CLI/MCP confirmed bayrağı onay değildir ve görev açmaz. Aynı ortamı ve önizlemede seçilen tüm servisleri koru. Sonraki servis için yeniden önizleme/onay al. Content Type, servis eşleşmesi veya exact kaydı belirsizse dur ve bana sor; eski toplu sub-task oluşturma yoluyla aşma. Bilinmeyen dispatch girişimi varsa yeniden oluşturma.\n\
 3. Her servisin ve hedef ortamın canlı sürüm kaydını yukarıdaki salt okunur MCP ile veya izinli `radar live list` ile oku (ortak LIVE_VERSIONS_FILE, varsayılan ~/.live-versions.toml). Kesin kayıt anahtarı eksik/belirsizse bana sor; varsayılan branch'e düşme.\n\
-4. Her alt görev kendi worktree'sinde çalışır. Önce mevcut branch/worktree durumunu kontrol et. Bu alt göreve ait mevcut çalışma varsa repo, branch ve dizini doğrula; mevcut HEAD ve yerel değişiklikleri koruyarak devam et, yeniden oluşturma veya canlı SHA’ya eşitleme. Eşleşme belirsizse bana sor. Gerçekten yeni çalışma için servisin doğru klonunda izinli `git fetch` başarılı olduktan sonra seçilen tam ref’i tekil commit SHA’sına çöz ve bildir. Adında alt görev anahtarı geçen branch’i yalnız bu sabit SHA’dan aç (ör. `git branch feature/<ALT-GÖREV-KEY> <tam-commit-SHA>`), ardından yerel Git ile tam branch/SHA/worktree doğrulandıktan sonra aç. Mevcut PIST genel prepare, fetch başarısızsa yerel kopyaya veya varsayılan base’e düşebilir; bu akışta doğrulanmadan kullanma. Dönen repo, dizin, branch ve yeni worktree HEAD’ini doğrula; yeni HEAD bildirilen SHA ile aynı değilse dur ve bana sor, otomatik reset/rebase yapma. Başka alt görevin worktree'sine dokunma, bir servisin değişikliğini diğerinin worktree'sinde yapma.\n\
+4. Her alt görev kendi worktree'sinde çalışır. Önce mevcut branch/worktree durumunu kontrol et. Bu alt göreve ait mevcut çalışma varsa repo, branch ve dizini doğrula; mevcut HEAD ve yerel değişiklikleri koruyarak devam et, yeniden oluşturma veya canlı SHA’ya eşitleme. Eşleşme belirsizse bana sor. Gerçekten yeni çalışma için servisin doğru klonunda izinli `git fetch` başarılı olduktan sonra seçilen tam ref’i tekil commit SHA’sına çöz ve bildir. Beklenen origin kimliğini ayar ve preflight repo kanıtından doğrula; yerel klondan okunan doğrulanmamış ipucu tek başına yetmez, belirsizse bana sor. Worktree’yi yalnız bu sabit SHA’dan, katı modla aç: `pist worktree <ALT-GÖREV-KEY> <servis> --from <tam-commit-SHA> --origin-url <aşağıdaki listedeki servisin beklenen origin URL’si>` (URL birebir eşleşmeli; fallback yok, fetch/ref hatasında hata verir; kendin `git branch` veya `git worktree` ile açma, başka yerde açılmış klasörü kabul etme). Dönen repo, dizin, branch ve yeni worktree HEAD’ini doğrula; yeni HEAD bildirilen SHA ile aynı değilse dur ve bana sor, otomatik reset/rebase yapma. Başka alt görevin worktree'sine dokunma, bir servisin değişikliğini diğerinin worktree'sinde yapma.\n\
 5. Her alt görevde yalnızca o servisin kapsamını geliştir, test et ve sonucu `ted work package set` ile yerel pakete not düş. PR/merge, deploy ve Jira geçişini ayrıca istemedikçe yapma.\n\
 Bu komutlar (radar, ted, pist) çalışmıyorsa veya yetkin yoksa bunu aşmaya çalışma; hangi adımın yapılamadığını söyle.\n";
 
-fn development_prompt(key: &str, approval: &AnalysisApproval) -> String {
+fn development_prompt(key: &str, approval: &AnalysisApproval, origins: &str) -> String {
     let mut prompt = format!(
         "Jira işi {key} için TED'de onayladığım analiz r{} sürümüne göre development'a geç. Aynı yerel çalışma dizinindeyiz. Bu TED iş klasörü ise önce ilgili kod deposunu iş bağlamından/config’ten doğrula; belirsizse sor, yanlış depoda işlem yapma. Önce mevcut Git durumunu doğrula. {baseline} TED MCP varsa ted_workspace_analysis_get ile güncel onaylı sürümü kontrol et. Revizyon onayı geçersizleştiyse dur ve bana sor. Aşağıdaki kapsam/kriterleri baz al, varsayımları ve açık soruların kabul gerekçesini göz önünde tut. Kapsam dışı değişiklik, PR/merge, deploy veya Jira geçişini ayrıca açıkça istemedikçe yapma. Test ve ilerleme sonuçlarını rapor et.\n\n{DEVELOPMENT_RULES}\nOnaylanan analiz (r{}):\n",
         approval.revision,
@@ -307,6 +307,13 @@ fn development_prompt(key: &str, approval: &AnalysisApproval) -> String {
     if let Some(binding) = &approval.same_session {
         prompt.push_str(&format!("Devam hedefi: mevcut {} analiz oturumu {} (UUID {}). Başka oturuma aktarma veya yeni terminal başlatma; bu yönergeyi yalnız özgün oturumda kullanıcı gönderir.\n\n",
             binding.provider.name(), binding.record_id, binding.external_id));
+    }
+    if origins.is_empty() {
+        prompt.push_str("Beklenen origin URL’leri TED ayarında yok (agent.repos); `--origin-url` değerini bana sor, tahmin etme.\n\n");
+    } else {
+        prompt.push_str("`--origin-url` için TED’in bildirdiği beklenen origin URL’leri (kimlik bilgisi içermez; bu servis listede yoksa bana sor):\n");
+        prompt.push_str(origins);
+        prompt.push('\n');
     }
     for (label, text) in approval.draft.fields() {
         prompt.push_str(label);
@@ -414,7 +421,7 @@ impl Store {
             "development_session":development,
             "development_mode":if binding.is_some() { Some(DevelopmentMode::SameSession) } else if development.is_some() { Some(DevelopmentMode::NewSession) } else { None },
             "analysis_prompt":analysis_prompt(key,state.revision),
-            "development_prompt":state.approval.as_ref().filter(|_|ready).map(|a|development_prompt(key,a)),
+            "development_prompt":state.approval.as_ref().filter(|_|ready).map(|a|development_prompt(key,a,&self.origin_hints)),
         }))
     }
 
@@ -1709,7 +1716,9 @@ mod tests {
         assert_eq!(info["ready"], true);
         let development = info["development_prompt"].as_str().unwrap();
         assert!(development.contains("r1"));
-        assert!(development.contains("git branch feature/<ALT-GÖREV-KEY> <tam-commit-SHA>"));
+        assert!(development.contains(
+            "pist worktree <ALT-GÖREV-KEY> <servis> --from <tam-commit-SHA> --origin-url"
+        ));
         assert!(!development.contains("git branch feature/<ALT-GÖREV-KEY> <canlı-ref>"));
         assert!(development.contains("mevcut HEAD ve yerel değişiklikleri koruyarak"));
         assert!(development.contains("yeni HEAD bildirilen SHA ile aynı değilse"));
