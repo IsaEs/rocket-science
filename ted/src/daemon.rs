@@ -892,20 +892,34 @@ async fn update_status(State(app): State<Arc<App>>) -> Response {
 
 /// Read-only check against the published releases; installs and restarts nothing.
 async fn update_check(State(app): State<Arc<App>>) -> Response {
-    update_action(app, true).await
+    update_action(app, true, None).await
 }
 
-/// Installs the verified release on the user's explicit request. TED is not
-/// restarted here: the user restarts it when ready ("installed_restart_needed").
-async fn update_install(State(app): State<Arc<App>>) -> Response {
-    update_action(app, false).await
+/// Installs only the exact source/tag/manifest shown by the last successful
+/// check. No new independent approval mechanism; existing release gates remain.
+async fn update_install(
+    State(app): State<Arc<App>>,
+    Json(request): Json<crate::update::ExpectedRelease>,
+) -> Response {
+    let checked = crate::update::status(&app.state_dir).expected_release();
+    if !request.valid() || checked.as_ref() != Some(&request) {
+        return error(
+            StatusCode::CONFLICT,
+            "Onaylanan sürüm veya manifest son denetimle eşleşmiyor; önce güncellemeleri tekrar denetleyin",
+        );
+    }
+    update_action(app, false, Some(request)).await
 }
 
-async fn update_action(app: Arc<App>, check_only: bool) -> Response {
+async fn update_action(
+    app: Arc<App>,
+    check_only: bool,
+    expect: Option<crate::update::ExpectedRelease>,
+) -> Response {
     let (config, state_dir) = (app.config.clone(), app.state_dir.clone());
     let force = false;
     let run = tokio::task::spawn_blocking(move || {
-        crate::update::run(&config, &state_dir, check_only, force)
+        crate::update::run_tag(&config, &state_dir, check_only, force, expect.as_ref())
     })
     .await;
     match run {

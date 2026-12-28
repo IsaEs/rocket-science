@@ -151,6 +151,7 @@ fn tools() -> Vec<Value> {
     entries.extend(crate::mcp_pr::tools());
     entries.extend(crate::mcp_monitoring::tools());
     entries.push(crate::agent_inventory::tool());
+    entries.push(json!({"name":"ted_update_status","description":"Read-only: installed TED version, the last recorded release check (latest tag, state available/up_to_date/deferred/installed_restart_needed/failed, release notes link) and the terminal host state with running terminal count. Makes no network request, writes nothing, never installs or restarts; installing an update is the user's own action in TED's Settings or `ted update`.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}));
     entries.extend(workspace_tools());
     entries.extend(project_tools());
     entries.extend(crate::mcp_workflow::tools());
@@ -673,6 +674,12 @@ async fn handle_with_cache(
                 if crate::mcp_monitoring::handles(name) {
                     return crate::mcp_monitoring::call(name, args, config, cwd, state_dir).await;
                 }
+                if name == "ted_update_status" {
+                    if args.as_object().is_none_or(|a| !a.is_empty()) {
+                        bail!("ted_update_status accepts no arguments");
+                    }
+                    return Ok(serde_json::to_value(crate::update::status(state_dir))?);
+                }
                 if name == "ted_agent_inventory" {
                     if !args.is_object() {
                         bail!("arguments must be an object");
@@ -1049,7 +1056,7 @@ mod tests {
     }
     #[test]
     fn tools_are_typed_and_not_overridable() {
-        assert_eq!(tools().len(), 99);
+        assert_eq!(tools().len(), 100);
         assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());
         assert!(
             decode_workspace(
@@ -1108,5 +1115,20 @@ mod tests {
             .is_ok()
         );
         assert!(decode("ted_confluence_shell", json!({})).is_err());
+    }
+
+    #[test]
+    fn update_status_tool_is_read_only_and_makes_no_requests() {
+        let tool = tools()
+            .into_iter()
+            .find(|t| t["name"] == "ted_update_status")
+            .expect("tool is listed");
+        assert_eq!(tool["annotations"]["readOnlyHint"], true);
+        assert_eq!(tool["annotations"]["destructiveHint"], false);
+        assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+        let dir = tempfile::tempdir().unwrap();
+        let status = serde_json::to_value(crate::update::status(dir.path())).unwrap();
+        assert_eq!(status["state"], "unknown");
+        assert!(!dir.path().join("update-status.json").exists());
     }
 }
