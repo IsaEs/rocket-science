@@ -1,7 +1,7 @@
 # Operation parity (P0 audit)
 
 Static inventory of authenticated TED HTTP routes and typed request variants at main
-`04b4ac8bd5b64ada4022375e4313491d1307835e` plus local integration of #119, #138, #139 and #140 (both approval branches share frozen #146). This inventory is review evidence, not a release authorization.
+`04b4ac8bd5b64ada4022375e4313491d1307835e` plus local integration of #119, #138, #139 and #140 (both approval branches share frozen #146), #142, #147/#152, #149 and #158. This inventory is review evidence, not a release authorization.
 A domain operation must be reachable without clicking the UI; this does **not**
 mean every desktop pixel, raw credential, shell command or process handle must
 be exposed to agents. All surfaces must preserve configured boundaries,
@@ -122,7 +122,8 @@ company endpoint was contacted for this audit.
 | `POST /api/workflow/trigger` | ted workflow start --yes | ted_workflow_start | shared | Configured trigger only |
 | `GET /api/workflow/triggers` | ted workflow triggers | ted_workflow_triggers | shared | Configured trigger list |
 | `GET /api/pr-gate` | ted pr gate --dry-run (partial) | — | gap | Cached state differs from policy evaluation |
-| `POST /api/pr-gate/run` | ted pr gate | — | gap | Policy-bound remote action; not generic approval bypass |
+| `POST /api/pr-gate/run` | ted pr gate | — | gap | Policy-bound automatic remote approval within configured weekday/time window; no generic approval bypass |
+| `POST /api/epic-pr/check` | ted pr epic-check | ted_epic_pr_check | shared | Read-only technical advisory, exact allow-list; deployment mapping unknown, allowed=false, no merge/push/deploy authorization |
 | `GET /api/compare/config` | — | — | gap | Sanitized service/comparison choices |
 | `GET /api/compare/index` | — | — | gap | Configured index status |
 | `GET /api/compare/overview` | ted compare overview | — | gap | Read-only summary candidate |
