@@ -833,6 +833,12 @@ fn task_link_comes_only_from_jira_and_never_enables_a_proposal() {
         "https://git.example.invalid.evil/projects/DEMO/repos/svc/pull-requests/7",
         "https://git.example.invalid/projects/DEMO/repos/svc/pull-requests/77",
         "https://git.example.invalid/projects/OTHER/repos/svc/pull-requests/7",
+        "https://git.example.invalid/projects/DEMO/repos/svc/pull-requests/7/../77/overview",
+        "https://git.example.invalid/projects/DEMO/repos/svc/pull-requests/7/%2e%2e/77/overview",
+        "https://git.example.invalid/projects/DEMO/repos/svc/pull-requests/7/overview?x=1",
+        "https://git.example.invalid/projects/DEMO/repos/svc/pull-requests/7#frag",
+        "https://git.example.invalid/projects/DEMO/repos/svc/pull-requests/7/anything",
+        "https://git.example.invalid/projects/DEMO/repos/svc/pull-requests/7/",
     ] {
         let mut e = good_panel()[0].clone();
         e["url"] = json!(url);

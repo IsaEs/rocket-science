@@ -65,7 +65,7 @@ issue type is not asserted), Radar's own reads decide `task_link`:
 - `jira prs` (development panel): only entries of this exact project and repo with this
   PR id count (Bitbucket ids are repository-local; the same id elsewhere decides nothing).
   Contradicting duplicates are `unknown`. The entry's address must start with the
-  configured `bitbucket_url` + `/projects/<PROJECT>/repos/<repo>/pull-requests/<id>`
+  configured `bitbucket_url` + `/projects/<PROJECT>/repos/<repo>/pull-requests/<id>`, optionally followed by exactly one tab (`/overview`, `/diff`, `/commits`, `/activity`); traversal, escapes, query and fragment are rejected
   (another host or path is a mismatch, and without a configured `bitbucket_url` the link
   is `unknown`), the source and target branch must match and the status must be `OPEN`.
 

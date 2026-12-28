@@ -771,11 +771,14 @@ async fn task_link(bridge: &RadarBridge<'_>, req: &Request, bitbucket_url: Optio
         req.project, req.repo_slug, req.pr
     )
     .to_ascii_lowercase();
+    // Exactly the canonical PR path, optionally followed by one known tab; no traversal,
+    // escapes, query or fragment (the panel URL is only ever compared as a whole).
     let url_ok = entry["url"].as_str().is_some_and(|u| {
         let u = u.to_ascii_lowercase();
         u == expected
-            || u.strip_prefix(&expected)
-                .is_some_and(|r| r.starts_with('/'))
+            || u.strip_prefix(&expected).is_some_and(|rest| {
+                matches!(rest, "/overview" | "/diff" | "/commits" | "/activity")
+            })
     });
     if !url_ok {
         return st(
