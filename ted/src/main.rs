@@ -183,7 +183,7 @@ enum Command {
         #[command(subcommand)]
         command: project_cli::ProjectCommand,
     },
-    /// Typed work cockpit operations, same domain as UI/MCP (no native launch).
+    /// Typed work cockpit reads and nondestructive session preparation (no native launch).
     Workspace {
         #[arg(long)]
         config: PathBuf,
@@ -192,7 +192,7 @@ enum Command {
         /// Reviewed UTF-8 JSON request (max 64 KiB), or '-' for stdin.
         #[arg(long)]
         request: PathBuf,
-        /// Explicitly approve the exact local mutation; independent domain confirmations still apply.
+        /// Allow creation of local session preparation metadata; never proves human approval.
         #[arg(long)]
         yes: bool,
     },
@@ -2892,16 +2892,9 @@ async fn run(command: Command) -> Result<()> {
                     ("ted_analyzer_report", serde_json::json!({"id":id}))
                 }
             };
-            emit(
-                &ted::mcp_log_inspection::call(
-                    name,
-                    args,
-                    &settings,
-                    std::path::Path::new("."),
-                    &state_dir,
-                )
-                .await?,
-            )?;
+            emit(&ted::mcp_log_inspection::local_view(
+                name, args, &settings, &state_dir,
+            )?)?;
         }
         Command::Analyze {
             config,

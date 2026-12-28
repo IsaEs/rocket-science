@@ -87,11 +87,14 @@ ayarlanır. Log 1–2000 satır / 64 KiB ile
 sınırlı ve bilinen gizli bilgi kalıpları maskelenerek döner. Maskelenmemiş
 başka hassas veriler barındırabilir. `truncated=true` TED'in ilave kestiğini gösterir.
 [İşlem sözleşmesi](docs/contracts/deploy-jenkins-read.json).
-Trace ve Analyzer okuma işlemleri UI, CLI ve MCP'de aynı domain kodunu kullanır.
+Trace ve Analyzer okuma işlemleri aynı domain kodunu kullanır; MCP yalnız güvenli özet döndürür, yerel CLI/UI ayrıntıyı korur.
 `ted_trace_config`, `ted_trace_search`, `ted_analyzer_config`,
 `ted_analyzer_run`, `ted_analyzer_reports`, `ted_analyzer_report` araçları
-salt okunurdur. Analyzer çalışması MCP/CLI'da eşzamanlıdır, UI arka plan işini
-başlatmaz veya rapor kaydetmez; sonuçta kısmi veri ve uyarılara bakın.
+salt okunurdur. MCP varsayılan olarak kapalıdır: yalnız açıkça
+`mcp_summary = true` ayarlanmış, adı ve stream listesi belirli ortamda
+çalışır. Ham log, sorgu, URL, not, credential ve uyarı metni aktarmaz;
+sayım/kısmi sonuç bilgisi verir, toplam 30 saniye sınırı vardır.
+Analyzer çalışması eşzamanlıdır; UI işi başlatmaz veya rapor kaydetmez.
 CLI örnekleri:
 
 ```text
@@ -103,8 +106,7 @@ ted analyze --config ted.toml --query QUERY_ID --from 2026-01-01T00:00:00Z --to 
 ted workspace --config ted.toml --cwd . --request request.json
 ```
 
-Workspace isteği örneği: `{"action":"work_get","key":"PROJ-123"}`. Yerel
-değişikliklerde `--yes` ve domain'in istediği ayrı `confirmed` zorunludur.
+Workspace isteği örneği: `{"action":"work_get","key":"PROJ-123"}`. CLI yalnız okuma ve yeni yerel oturum hazırlamaya izin verir; hazırlama için `--yes` gerekir. Diğer değişiklikler ortak insan onayı sözleşmesi tamamlanana kadar kapalıdır.
 Bu komut yeni terminal açmaz, analiz onayını atlamaz, genel HTTP istemcisi
 değildir. Tam işlem envanteri, eksik adaptörler, yerel/masaüstü sınırları:
 [CLI/MCP/HTTP parity matrix](docs/OPERATION-PARITY.md).

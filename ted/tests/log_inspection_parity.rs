@@ -113,6 +113,7 @@ async fn trace_and_analyzer_read_contract_across_entrypoints() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let radar = fake_radar(root);
+    std::fs::write(root.join("sensitive-graylog-fixture"), "").unwrap();
     let cfg_path = root.join("ted.toml");
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -139,7 +140,12 @@ limit=2
 [[trace.environments]]
 name="Fixture"
 graylog_environment="test"
-streams=[{{id="s1",label="One"}},{{id="s2",label="Two"}}]
+mcp_summary=true
+streams=[{{id="s1",label="One"}},{{id="s2",label="Two"}},{{id="bad",label="Bad"}}]
+[[trace.environments]]
+name="Production"
+graylog_environment="prod"
+streams=[{{id="s1"}}]
 [analyzer]
 window_seconds=60
 min_window_seconds=60
@@ -153,7 +159,7 @@ max_requests=1
     // Persist a synthetic UI-added query to prove both remote scan entrypoints
     // use the effective query inventory, not just [analyzer] config defaults.
     let query=ted::analyzer::QueryStore::new(&state).upsert(&config.analyzer,serde_json::from_value(json!({
-        "id":"","label":"Fixture errors","query":"level:[0 TO 3]","description":"fixture only"
+        "id":"","label":"Fixture errors","query":"level:[0 TO 3]","description":"FIXTURE_SECRET_DESCRIPTION"
     })).unwrap()).unwrap();
 
     let tools = rpc(
@@ -221,7 +227,13 @@ max_requests=1
             ui,
             cli(&cfg_path, root, "log-inspect", &[operation]).unwrap()
         );
-        assert_eq!(ui, mcp(&cfg_path, root, name, json!({})).unwrap());
+        let summary = mcp(&cfg_path, root, name, json!({})).unwrap();
+        assert_eq!(summary["summary_only"], true);
+        assert_eq!(summary["environments"].as_array().unwrap().len(), 1);
+        assert_eq!(summary["environments"][0]["name"], "Fixture");
+        assert!(!summary.to_string().contains("Production"));
+        assert!(!summary.to_string().contains("graylog_environment"));
+        assert!(!summary.to_string().contains("FIXTURE_SECRET_DESCRIPTION"));
         if operation == "analyzer-config" {
             assert!(
                 ui["queries"]
@@ -233,8 +245,7 @@ max_requests=1
         }
     }
 
-    // Truncation, deduplication and failed stream evidence must survive all
-    // adapters (no adapter-specific normalization or lost warnings).
+    // CLI/HTTP retain detailed evidence; MCP only exposes safe aggregate counts.
     let request = json!({"value":"abc-1","field":"correlationId","environment":"Fixture","streams":["s1","s2","bad"],"range_seconds":900});
     let ui = parse(
         http(
@@ -250,6 +261,8 @@ max_requests=1
     assert_eq!(ui["truncated"], true);
     assert!(ui["groups"][0]["complete"] == true);
     assert_eq!(ui["warnings"].as_array().unwrap().len(), 2);
+    assert!(ui.to_string().contains("FIXTURE_SECRET_WARNING"));
+    assert!(ui.to_string().contains("FIXTURE_SECRET_BODY"));
     assert_eq!(
         ui,
         cli(
@@ -274,10 +287,14 @@ max_requests=1
         )
         .unwrap()
     );
-    assert_eq!(
-        ui,
-        mcp(&cfg_path, root, "ted_trace_search", request.clone()).unwrap()
-    );
+    let summary = mcp(&cfg_path, root, "ted_trace_search", request.clone()).unwrap();
+    assert_eq!(summary["total"], ui["total"]);
+    assert_eq!(summary["warning_count"], 2);
+    assert_eq!(summary["complete_groups"], 1);
+    assert_eq!(summary["partial"], true);
+    assert!(!summary.to_string().contains("abc-1"));
+    assert!(!summary.to_string().contains("FIXTURE_SECRET"));
+    assert_eq!(summary.as_object().unwrap().len(), 8);
 
     let from = "2026-12-15T10:00:00Z";
     let to = "2026-12-15T10:02:00Z";
@@ -328,10 +345,15 @@ max_requests=1
             .unwrap()
         )
     );
-    assert_eq!(
-        ui,
-        strip_timing(mcp(&cfg_path, root, "ted_analyzer_run", scan.clone()).unwrap())
-    );
+    let summary = mcp(&cfg_path, root, "ted_analyzer_run", scan.clone()).unwrap();
+    assert_eq!(summary["scanned"], ui["scanned"]);
+    assert_eq!(summary["partial"], true);
+    assert_eq!(summary["requests"], 1);
+    assert_eq!(summary["groups"], 1);
+    assert!(!summary.to_string().contains("Duplicate"));
+    assert!(!summary.to_string().contains("/orders"));
+    assert!(!summary.to_string().contains("FIXTURE_SECRET"));
+    assert_eq!(summary.as_object().unwrap().len(), 8);
 
     // Synchronous CLI/MCP scans never create reports. An authenticated UI save
     // is the only mutation in this fixture; both read adapters return it exactly.
@@ -342,7 +364,7 @@ max_requests=1
             token,
             &origin,
             "/api/analyzer/reports",
-            Some(json!({"job":job_id,"name":"Fixture report"})),
+            Some(json!({"job":job_id,"name":"FIXTURE_SECRET_REPORT"})),
         )
         .await,
     );
@@ -354,18 +376,21 @@ max_requests=1
         list,
         cli(&cfg_path, root, "log-inspect", &["reports"]).unwrap()
     );
-    assert_eq!(
-        list,
-        mcp(&cfg_path, root, "ted_analyzer_reports", json!({})).unwrap()
-    );
+    let summaries = mcp(&cfg_path, root, "ted_analyzer_reports", json!({})).unwrap();
+    assert_eq!(summaries[0]["id"], id);
+    assert_eq!(summaries[0]["groups"], 1);
+    assert!(!summaries.to_string().contains("FIXTURE_SECRET"));
     assert_eq!(
         report,
         cli(&cfg_path, root, "log-inspect", &["report", id]).unwrap()
     );
-    assert_eq!(
-        report,
-        mcp(&cfg_path, root, "ted_analyzer_report", json!({"id":id})).unwrap()
-    );
+    let details = mcp(&cfg_path, root, "ted_analyzer_report", json!({"id":id})).unwrap();
+    assert_eq!(details["id"], id);
+    assert_eq!(details["groups"], 1);
+    assert_eq!(details["scanned"], 1);
+    assert!(!details.to_string().contains("FIXTURE_SECRET"));
+    assert!(!details.to_string().contains("Duplicate"));
+    assert!(!details.to_string().contains("/orders"));
     assert_eq!(
         report,
         parse(
@@ -390,6 +415,27 @@ max_requests=1
         .is_err()
     );
     assert_eq!(before, std::fs::read(&report_path).unwrap());
+
+    // Existing local reports from non-opted-in environments are invisible to MCP.
+    let mut reports: Value = serde_json::from_slice(&before).unwrap();
+    let mut prod = reports[0].clone();
+    prod["id"] = json!("99");
+    prod["environment"] = json!("Production");
+    prod["name"] = json!("FIXTURE_SECRET_PROD");
+    reports.as_array_mut().unwrap().push(prod);
+    std::fs::write(&report_path, serde_json::to_vec(&reports).unwrap()).unwrap();
+    let summaries = mcp(&cfg_path, root, "ted_analyzer_reports", json!({})).unwrap();
+    assert_eq!(summaries.as_array().unwrap().len(), 1);
+    assert!(mcp(&cfg_path, root, "ted_analyzer_report", json!({"id":"99"})).is_err());
+    // Oversize store fails closed without exposing raw contents or file path.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&report_path)
+        .unwrap()
+        .set_len(16 * 1024 * 1024 + 1)
+        .unwrap();
+    assert!(mcp(&cfg_path, root, "ted_analyzer_reports", json!({})).is_err());
+    std::fs::write(&report_path, &before).unwrap();
 
     // No failed auth, invalid range/selector or extra authority parameter
     // reaches the synthetic Radar process; marker is removed before testing.
@@ -418,6 +464,57 @@ max_requests=1
         )
         .await
         .starts_with("HTTP/1.1 403")
+    );
+    // Default config has no opt-in; explicit prod and unknown stream are denied before Radar.
+    let disabled = root.join("disabled.toml");
+    std::fs::write(
+        &disabled,
+        toml.replace("mcp_summary=true", "mcp_summary=false"),
+    )
+    .unwrap();
+    assert!(mcp(&disabled, root, "ted_trace_search", request.clone()).is_err());
+    assert!(mcp(&disabled, root, "ted_analyzer_run", scan.clone()).is_err());
+    assert_eq!(
+        mcp(&disabled, root, "ted_analyzer_reports", json!({})).unwrap(),
+        json!([])
+    );
+    assert!(mcp(&disabled, root, "ted_analyzer_report", json!({"id":id})).is_err());
+    assert!(
+        mcp(
+            &cfg_path,
+            root,
+            "ted_trace_search",
+            json!({"value":"abc","field":"correlationId","environment":"Production"})
+        )
+        .is_err()
+    );
+    assert!(
+        mcp(
+            &cfg_path,
+            root,
+            "ted_analyzer_run",
+            json!({"query_id":query.id,"environment":"Production","days":1})
+        )
+        .is_err()
+    );
+    assert!(mcp(&cfg_path, root, "ted_trace_search",json!({"value":"abc","field":"correlationId","environment":"Fixture","streams":["unknown"]})).is_err());
+    assert!(
+        mcp(
+            &cfg_path,
+            root,
+            "ted_trace_search",
+            json!({"value":"abc","environment":"Fixture"})
+        )
+        .is_err()
+    );
+    assert!(
+        mcp(
+            &cfg_path,
+            root,
+            "ted_analyzer_run",
+            json!({"query_id":query.id,"environment":"Fixture","streams":["unknown"]})
+        )
+        .is_err()
     );
     for invalid in [
         json!({"value":"abc","environment":"unknown"}),
@@ -548,7 +645,11 @@ async fn workspace_cli_uses_shared_typed_operations_without_launch_or_unconfirme
     let focus = json!({"action":"focus_add","key":key});
     assert!(send(focus.clone(), false).is_err());
     assert!(!focus_file.exists());
-    assert_eq!(send(focus, true).unwrap()["keys"], json!([key]));
+    assert!(send(focus.clone(), true).is_err());
+    assert_eq!(
+        parse(http(port, token, &origin, "/api/workspace", Some(focus)).await)["keys"],
+        json!([key])
+    );
     let request = json!({"action":"overview"});
     let cli_overview = send(request.clone(), false).unwrap();
     assert_eq!(
@@ -564,7 +665,8 @@ async fn workspace_cli_uses_shared_typed_operations_without_launch_or_unconfirme
     let attach =
         json!({"action":"copilot_attach","key":key,"cwd":root,"external_id":"opaque-fixture-id"});
     assert!(send(attach.clone(), false).is_err());
-    let attached = send(attach, true).unwrap();
+    assert!(send(attach.clone(), true).is_err());
+    let attached = parse(http(port, token, &origin, "/api/workspace", Some(attach)).await);
     let source = attached["id"].as_str().unwrap();
     let info = json!({"action":"work_get","key":key});
     let work = send(info.clone(), false).unwrap();
@@ -603,7 +705,8 @@ async fn workspace_cli_uses_shared_typed_operations_without_launch_or_unconfirme
     let create = json!({"action":"handoff_create","key":key,"source_id":source,"context":"fixture summary","confirmed":true});
     assert!(send(create.clone(), false).is_err());
     assert_eq!(work, send(info.clone(), false).unwrap());
-    let created = send(create, true).unwrap();
+    assert!(send(create.clone(), true).is_err());
+    let created = parse(http(port, token, &origin, "/api/workspace", Some(create)).await);
     let id = created["id"].as_str().unwrap();
     let resume = json!({"action":"resume_info","key":key,"id":id});
     let spec = send(resume.clone(), false).unwrap();
@@ -663,7 +766,22 @@ async fn workspace_cli_uses_shared_typed_operations_without_launch_or_unconfirme
     assert_eq!(before, send(info, false).unwrap());
     assert_eq!(cli_overview["focus"], json!(["DEMO-9"]));
     let remove = json!({"action":"focus_remove","key":key});
-    assert_eq!(send(remove, true).unwrap()["keys"], json!([]));
+    assert!(send(remove, true).is_err());
+    assert!(send(json!({"action":"session_end","key":key,"id":id}), true).is_err());
+    assert!(
+        send(
+            json!({"action":"package_set","key":key,"id":"p1","status":"done"}),
+            true
+        )
+        .is_err()
+    );
+    assert_eq!(
+        before,
+        send(json!({"action":"work_get","key":key}), false).unwrap()
+    );
+    let prepare = json!({"action":"session_prepare","key":key,"provider":"claude","cwd":root});
+    assert!(send(prepare.clone(), false).is_err());
+    assert!(send(prepare, true).is_ok());
     assert!(!root.join("approval-writes").exists());
     stop_tx.send(()).unwrap();
     daemon.await.unwrap().unwrap();

@@ -14,6 +14,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -829,6 +830,29 @@ pub struct ReportStore {
     path: PathBuf,
 }
 
+// Agent views must not load arbitrarily large or linked local report/query
+// stores. Legacy human UI/CLI store behavior remains unchanged.
+fn bounded_local_list<T: serde::de::DeserializeOwned>(path: &Path, limit: u64) -> Result<Vec<T>> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(value) => value,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => bail!("MCP analyzer local store unavailable"),
+    };
+    if !meta.file_type().is_file() || meta.len() > limit {
+        bail!("MCP analyzer local store exceeds bounds or is not a regular file");
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .map_err(|_| anyhow::anyhow!("MCP analyzer local store unavailable"))?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| anyhow::anyhow!("MCP analyzer local store unavailable"))?;
+    if bytes.len() as u64 > limit {
+        bail!("MCP analyzer local store exceeds bounds");
+    }
+    serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("MCP analyzer local store invalid"))
+}
+
 impl ReportStore {
     pub fn new(state_dir: &Path) -> Self {
         Self {
@@ -841,6 +865,15 @@ impl ReportStore {
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default()
+    }
+
+    pub(crate) fn agent_reports(&self) -> Result<Vec<Report>> {
+        let mut reports = bounded_local_list(&self.path, 16 * 1024 * 1024)?;
+        if reports.len() > MAX_REPORTS {
+            bail!("MCP analyzer report count exceeds bounds");
+        }
+        reports.shrink_to_fit();
+        Ok(reports)
     }
 
     fn save(&self, reports: &[Report]) -> Result<()> {
@@ -1024,11 +1057,27 @@ impl QueryStore {
 
     /// The settings with the user's queries appended (settings-file ids win).
     pub fn effective(&self, cfg: &AnalyzerConfig) -> AnalyzerConfig {
+        Self::merge(cfg, self.load())
+    }
+
+    pub(crate) fn agent_effective(&self, cfg: &AnalyzerConfig) -> Result<AnalyzerConfig> {
+        let mut list: Vec<AnalyzerQuery> = bounded_local_list(&self.path, 512 * 1024)?;
+        if list.len() > MAX_USER_QUERIES {
+            bail!("MCP analyzer query count exceeds bounds");
+        }
+        list.retain(|q| q.validate().is_ok());
+        for q in &mut list {
+            q.user = true;
+        }
+        Ok(Self::merge(cfg, list))
+    }
+
+    fn merge(cfg: &AnalyzerConfig, list: Vec<AnalyzerQuery>) -> AnalyzerConfig {
         let mut merged = cfg.clone();
         for q in &mut merged.queries {
             q.user = false;
         }
-        for q in self.load() {
+        for q in list {
             if !merged.queries.iter().any(|c| c.id == q.id) {
                 merged.queries.push(q);
             }

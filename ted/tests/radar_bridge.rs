@@ -913,6 +913,7 @@ async fn trace_search_merges_streams_dedupes_and_reports_failed_stream() {
         environments: vec![TraceEnvironment {
             name: "Test".into(),
             graylog_environment: "test".into(),
+            mcp_summary: false,
             streams: vec![TraceStream {
                 id: "s1".into(),
                 label: "App".into(),

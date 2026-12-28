@@ -30,7 +30,7 @@ pub fn request(path: &Path, yes: bool) -> Result<Request> {
     );
     let req: Request = serde_json::from_slice(&bytes).context("Invalid workspace request")?;
 
-    // Local edits use --yes in addition to any field-level confirmation required
+    // Local nondestructive preparation uses --yes in addition to any field-level confirmation required
     // by the shared domain. The CLI never synthesizes confirmed=true.
     let write = match &req {
         Request::Overview
@@ -42,21 +42,9 @@ pub fn request(path: &Path, yes: bool) -> Result<Request> {
         | Request::WorkContext { .. }
         | Request::HandoffPreview { .. }
         | Request::ResumeInfo { .. } => false,
-        Request::FocusAdd { .. }
-        | Request::FocusRemove { .. }
-        | Request::SessionAttach { .. }
-        | Request::SessionPrepare { .. }
-        | Request::SessionRetry { .. }
-        | Request::CopilotAttach { .. }
-        | Request::HandoffCreate { .. }
-        | Request::HandoffRetry { .. }
-        | Request::SessionCheckpoint { .. }
-        | Request::SessionEnd { .. }
-        | Request::Note { .. }
-        | Request::PackageAdd { .. }
-        | Request::PackageSet { .. } => true,
+        Request::SessionPrepare { .. } => true,
         _ => bail!(
-            "This workspace CLI does not launch native sessions or change analysis; use the dedicated approved workflow"
+            "This workspace CLI permits reads and local session preparation only; other mutations require the dedicated approved workflow"
         ),
     };
     if write && !yes {

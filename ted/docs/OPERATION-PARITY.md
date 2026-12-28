@@ -80,17 +80,17 @@ company endpoint was contacted for this audit.
 | `POST /api/agent/runs` | ted agent run | — | native | Configured executable launch |  no unrestricted MCP process runner |
 | `GET /api/agent/runs/{id}/log` | ted agent log | — | gap | Run log separate from metadata |  needs bounded redaction |
 | `POST /api/agent/runs/{id}/stop` | ted agent stop | — | native | Native process lifecycle, not generic MCP kill |
-| `GET /api/trace/config` | ted log-inspect trace-config | ted_trace_config | shared | NEW: sanitized configured fields |
-| `POST /api/trace/search` | ted trace | ted_trace_search | shared | NEW: same bounded grouped transaction results |
-| `GET /api/analyzer/config` | ted log-inspect analyzer-config | ted_analyzer_config | shared | NEW: effective UI-saved queries |
+| `GET /api/trace/config` | ted log-inspect trace-config | ted_trace_config | qualified | NEW: MCP opt-in fields and stream IDs only |
+| `POST /api/trace/search` | ted trace | ted_trace_search | qualified | NEW: aggregate only, explicit environment/stream opt-in and total deadline |
+| `GET /api/analyzer/config` | ted log-inspect analyzer-config | ted_analyzer_config | qualified | NEW: MCP query IDs only; no labels, descriptions or query text |
 | `POST /api/analyzer/queries` | — | — | gap | Local edit |  need revision/confirmation contract |
 | `DELETE /api/analyzer/queries/{id}` | — | — | gap | Local delete |  need revision/confirmation contract |
-| `POST /api/analyzer/run` | ted analyze | ted_analyzer_run | qualified | NEW: synchronous equivalent results, not desktop jobs |
+| `POST /api/analyzer/run` | ted analyze | ted_analyzer_run | qualified | NEW: MCP aggregate only, 30s deadline; no persistent desktop job |
 | `GET /api/analyzer/jobs/{id}` | — | — | native | Desktop job poll |  synchronous external read |
 | `POST /api/analyzer/jobs/{id}/cancel` | — | — | native | Desktop job cancellation |
-| `GET /api/analyzer/reports` | ted log-inspect reports | ted_analyzer_reports | shared | NEW: read saved report summaries |
+| `GET /api/analyzer/reports` | ted log-inspect reports | ted_analyzer_reports | qualified | NEW: MCP opt-in report IDs/counts only; no names/notes |
 | `POST /api/analyzer/reports` | — | — | gap | Local write |  no saved report mutation newly exposed |
-| `GET /api/analyzer/reports/{id}` | ted log-inspect report ID | ted_analyzer_report | shared | NEW: exact report ID, no path |
+| `GET /api/analyzer/reports/{id}` | ted log-inspect report ID | ted_analyzer_report | qualified | NEW: MCP numeric report ID, opted-in count/status only |
 | `PATCH /api/analyzer/reports/{id}` | — | — | gap | Local status/note revision fence needed |
 | `DELETE /api/analyzer/reports/{id}` | — | — | gap | Local deletion confirmation fence needed |
 | `GET /api/prs` | ted pr list | ted_pr_list | shared | Exact configured user list |
@@ -137,7 +137,7 @@ company endpoint was contacted for this audit.
 
 ## Workspace actions
 
-CLI adapter: `ted workspace --config CONFIG --cwd CWD --request REQUEST.json [--yes]`. Standard input is `--request -`; exact UTF-8 JSON, max 64 KiB. Use `action` and the typed variant fields. All local edits require `--yes` in addition to any domain-level confirmation; neither is supplied automatically.
+CLI adapter: `ted workspace --config CONFIG --cwd CWD --request REQUEST.json [--yes]`. Standard input is `--request -`; exact UTF-8 JSON, max 64 KiB. Use `action` and the typed variant fields. Only nondestructive SessionPrepare is permitted with `--yes`; all other mutations are withheld pending a shared human-approval contract. No self-asserted flag is treated as human proof.
 
 | Action | CLI | MCP | Status | Boundary |
 | --- | --- | --- | --- | --- |
@@ -145,30 +145,30 @@ CLI adapter: `ted workspace --config CONFIG --cwd CWD --request REQUEST.json [--
 | `workspace:live_versions` | workspace | ted_workspace_live_versions | shared | Existing domain |
 | `workspace:issues` | workspace | ted_workspace_issues | shared | Existing domain |
 | `workspace:morning` | workspace | ted_workspace_morning | shared | Existing domain |
-| `workspace:focus_add` | workspace | ted_workspace_focus_add | shared | Existing domain |
-| `workspace:focus_remove` | workspace | ted_workspace_focus_remove | shared | Existing domain |
+| `workspace:focus_add` | — (interim) | ted_workspace_focus_add | gap | Await shared human approval contract; existing MCP/HTTP unchanged |
+| `workspace:focus_remove` | — (interim) | ted_workspace_focus_remove | gap | Await shared human approval contract; existing MCP/HTTP unchanged |
 | `workspace:work_get` | workspace | ted_workspace_work_get | shared | Existing domain |
 | `workspace:project_memory` | workspace / work memory | ted_workspace_project_memory | shared | Bounded redacted metadata |
 | `workspace:work_context` | workspace | ted_workspace_work_context | shared | Existing domain |
-| `workspace:session_attach` | workspace | ted_workspace_session_attach | shared | Local bookkeeping only; no native launch |
+| `workspace:session_attach` | — (interim) | ted_workspace_session_attach | gap | Await shared human approval contract; existing MCP/HTTP unchanged |
 | `workspace:session_prepare` | workspace | ted_workspace_session_prepare | shared | Local bookkeeping only; no native launch |
-| `workspace:session_retry` | workspace | ted_workspace_session_retry | shared | Local bookkeeping only; no native launch |
-| `workspace:copilot_attach` | workspace | ted_workspace_copilot_attach | shared | Local bookkeeping only; no native launch |
+| `workspace:session_retry` | — (interim) | ted_workspace_session_retry | gap | Await shared human approval contract; existing MCP/HTTP unchanged |
+| `workspace:copilot_attach` | — (interim) | ted_workspace_copilot_attach | gap | Await shared human approval contract; existing MCP/HTTP unchanged |
 | `workspace:handoff_preview` | workspace | ted_workspace_handoff_preview | shared | Existing domain |
-| `workspace:handoff_create` | workspace | ted_workspace_handoff_create | shared | Local bookkeeping only; no native launch |
-| `workspace:handoff_retry` | workspace | ted_workspace_handoff_retry | shared | Local bookkeeping only; no native launch |
+| `workspace:handoff_create` | — (interim) | ted_workspace_handoff_create | gap | Await shared human approval contract; existing MCP/HTTP unchanged |
+| `workspace:handoff_retry` | — (interim) | ted_workspace_handoff_retry | gap | Await shared human approval contract; existing MCP/HTTP unchanged |
 | `workspace:analysis_get` | P0 #116 separate | ted_workspace_analysis_get | separate | Dedicated analysis CLI owner; exact revision and approval |
 | `workspace:analysis_start` | P0 #116 separate | ted_workspace_analysis_start | separate | Dedicated analysis CLI owner; exact revision and approval |
 | `workspace:analysis_save` | P0 #116 separate | ted_workspace_analysis_save | separate | Dedicated analysis CLI owner; exact revision and approval |
 | `workspace:analysis_approve` | P0 #116 separate | ted_workspace_analysis_approve | separate | Dedicated analysis CLI owner; exact revision and approval |
 | `workspace:analysis_retry` | P0 #116 separate | ted_workspace_analysis_retry | separate | Dedicated analysis CLI owner; exact revision and approval |
-| `workspace:session_checkpoint` | workspace | ted_workspace_session_checkpoint | shared | Local bookkeeping only; no native launch |
-| `workspace:session_end` | workspace | ted_workspace_session_end | shared | Local bookkeeping only; no native launch |
+| `workspace:session_checkpoint` | — (interim) | ted_workspace_session_checkpoint | gap | Await shared human approval contract; existing MCP/HTTP unchanged |
+| `workspace:session_end` | — (interim) | ted_workspace_session_end | gap | Await shared human approval contract; existing MCP/HTTP unchanged |
 | `workspace:resume_info` | workspace | ted_workspace_resume_info | shared | Existing domain |
 | `workspace:resume` | resume_info (instructions only) | ted_workspace_resume | native | Existing explicitly confirmed native Windows terminal; no new launch adapter |
-| `workspace:note` | workspace | ted_workspace_note | shared | Existing domain |
-| `workspace:package_add` | workspace | ted_workspace_package_add | shared | Existing domain |
-| `workspace:package_set` | workspace | ted_workspace_package_set | shared | Existing domain |
+| `workspace:note` | — (interim) | ted_workspace_note | gap | Await shared human approval contract; existing MCP/HTTP unchanged |
+| `workspace:package_add` | — (interim) | ted_workspace_package_add | gap | Await shared human approval contract; existing MCP/HTTP unchanged |
+| `workspace:package_set` | — (interim) | ted_workspace_package_set | gap | Await shared human approval contract; existing MCP/HTTP unchanged |
 
 ## Project actions
 
@@ -263,12 +263,36 @@ cargo test --locked --manifest-path ted/Cargo.toml --test log_inspection_parity
 
 The new executable integration test crosses actual CLI, STDIO MCP and
 authenticated loopback HTTP. Synthetic Radar fixtures, temporary isolated
-state, no company endpoints. Read results match including partial/truncated
-warnings; malformed/foreign inputs are refused, wrong token and Origin are
-rejected, local edits require explicit confirmation and cannot launch native
-processes. The inventory checker guarantees route/variant *coverage*, not
+state, no company endpoints. Human CLI/HTTP read results match. MCP output uses a strict aggregate allowlist and preserves counts/partial flags without warning strings, arbitrary labels or raw evidence; malformed/foreign inputs are refused, wrong token and Origin are
+rejected, default-denied or out-of-scope MCP requests never dispatch Radar; local CLI only prepares new session metadata with --yes and never launches native processes or approves work. The inventory checker guarantees route/variant *coverage*, not
 semantic equivalence for every existing row. See existing domain tests for
 other shared rows; a static shared label alone is not a new runtime test.
+
+### Agent log-summary policy
+
+MCP log summaries are disabled by default, including the default Radar
+Graylog profile, and enabled only by an administrator on one explicitly named
+environment with nonempty allowed stream IDs. Example (illustrative only):
+
+```toml
+[[trace.environments]]
+name = "Synthetic Test"
+graylog_environment = "test"
+mcp_summary = true
+streams = [{id = "test-stream"}]
+```
+
+Don't opt in production by default. Agent callers cannot change the flag, use
+unknown streams or issue a raw Graylog query. The MCP result is a whitelist of
+counts, booleans and bounded configured metadata only; it never forwards raw
+logs, queries, request data, IDs from logs, group keys, unrestricted text,
+warning strings, credentials, report names, or user notes. Error text is
+generic. Existing local CLI and authenticated desktop UI retain their original
+detail. Agent report metadata is restricted to opted-in named environments.
+Additional MCP-only limits: 16 streams, 32 analyzer requests, 1,000-message stop threshold (batch granularity), 8,192 initial windows, 1 MiB per Radar response and bounded local query/report stores (512 KiB/16 MiB). The total 30s async deadline drops outstanding Radar subprocess futures, which own
+kill-on-drop children; direct/no-daemon reads avoid leaving detached Radar
+requests scheduled locally. Server-side remote requests already dispatched
+cannot be recalled by killing the local process. No new daemon job is spawned.
 
 Highest-value remaining work after separate P0 branches: compare read views
 with mandatory masking, release/triage/agent bounded observations, local
