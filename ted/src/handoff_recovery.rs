@@ -204,6 +204,71 @@ impl RecoverySnapshot {
         Ok(())
     }
 }
+/// Bounded rollback is only supported for an unchanged ordinary-session
+/// baseline plus a single explicitly bound handoff target. Restoring the
+/// whole backup otherwise could erase a new ordinary writer or rewind its
+/// launch identity while a process on another checkout is still running.
+/// No multi-checkout transaction or process-lifetime lease is inferred.
+pub(crate) fn rollback_source<'a>(
+    current: &'a Work,
+    old: &Work,
+) -> Result<&'a crate::work::AgentSession> {
+    let mut ids = BTreeSet::new();
+    ensure!(
+        current
+            .sessions
+            .iter()
+            .all(|s| safe_record_id(&s.id) && ids.insert(&s.id)),
+        "Ambiguous or invalid current session record ID"
+    );
+    ids.clear();
+    ensure!(
+        old.sessions
+            .iter()
+            .all(|s| safe_record_id(&s.id) && ids.insert(&s.id)),
+        "Ambiguous or invalid recovery session record ID"
+    );
+    let ordinary: Vec<_> = current
+        .sessions
+        .iter()
+        .filter(|s| s.handoff.is_none())
+        .collect();
+    ensure!(
+        ordinary == old.sessions.iter().collect::<Vec<_>>(),
+        "Rollback would remove or change an ordinary session; reconcile it explicitly"
+    );
+    let targets: Vec<_> = current
+        .sessions
+        .iter()
+        .filter(|s| s.handoff.is_some())
+        .collect();
+    ensure!(
+        targets.len() == 1 && current.owner_generation == 1,
+        "Rollback of multiple handoffs or a changed generation requires a wider transaction"
+    );
+    let target = targets[0];
+    let h = target.handoff.as_ref().context("Handoff target missing")?;
+    let source = ordinary
+        .into_iter()
+        .find(|s| s.id == h.source_record_id)
+        .context("Handoff source missing from recovery baseline")?;
+    ensure!(
+        h.approved_generation == current.owner_generation
+            && h.source_provider == "copilot"
+            && source.is_copilot()
+            && !source.external_id.is_empty()
+            && h.source_external_id == source.external_id
+            && crate::workspace::CliProvider::for_session(target)
+                == Some(crate::workspace::CliProvider::Claude)
+            && target.cwd == source.cwd
+            && target.repo == source.repo
+            && target.branch == source.branch
+            && target.package == source.package,
+        "Handoff source, target or owner generation changed"
+    );
+    Ok(source)
+}
+
 fn safe_record_id(s: &str) -> bool {
     s.strip_prefix('s')
         .is_some_and(|d| !d.is_empty() && d.len() <= 10 && d.bytes().all(|b| b.is_ascii_digit()))
@@ -273,9 +338,24 @@ pub fn inspect(root: &Path, key: &str, expected_generation: Option<u64>) -> Resu
             "pending_snapshot_observation":pending_snapshot,
             "rollback_process_observation":process_gate}));
     }
+    let (ordinary_scope, source_ownership_observation) = match snapshot.old_work(key) {
+        Ok(Some(ref old)) if work.owner_generation != 0 => match rollback_source(&work, old) {
+            Ok(source) => {
+                let ownership = crate::agent_inventory::source_ownership(root, key, source);
+                ("unchanged_bound_source", ownership.handoff_basis)
+            }
+            Err(_) => ("blocked_changed_or_multiple_sessions", "not_applicable"),
+        },
+        _ => ("not_applicable", "not_applicable"),
+    };
     let rollback = if rows.is_empty() || work.owner_generation == 0 {
         "not_applicable"
-    } else if backup_status != "baseline_present" || epoch == MAX_FENCE || process_block {
+    } else if backup_status != "baseline_present"
+        || epoch == MAX_FENCE
+        || process_block
+        || ordinary_scope != "unchanged_bound_source"
+        || matches!(source_ownership_observation, "live_owner" | "contested")
+    {
         "blocked_by_observed_evidence"
     } else {
         "requires_locked_admission_and_human_review"
@@ -283,7 +363,8 @@ pub fn inspect(root: &Path, key: &str, expected_generation: Option<u64>) -> Resu
     snapshot.recheck(root, key)?;
     Ok(
         json!({"contract":1,"issue":key,"owner_generation":work.owner_generation,"epoch":epoch,
-        "next_epoch_available":epoch<MAX_FENCE,"backup_status":backup_status,"targets":rows,
+        "next_epoch_available":epoch<MAX_FENCE,"backup_status":backup_status,"targets":rows,"ordinary_session_scope":ordinary_scope,
+        "source_ownership_observation":source_ownership_observation,
         "rollback_observation":rollback,"checkout_claim_not_verified_here":true,
         "observation_only":true,"write_authorized":false,"launch_authorized":false,
         "notes":["Read-only recovery evidence, not a reservation, native human approval, rollback digest or authority to launch/clear/restore.",

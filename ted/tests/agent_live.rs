@@ -4017,3 +4017,146 @@ fn handoff_recovery_does_not_follow_linked_state_files() {
         assert!(ted::handoff_recovery::inspect(&alias, "DEMO-1", None).is_err());
     }
 }
+
+#[test]
+fn rollback_refuses_to_orphan_post_handoff_ordinary_writer_without_writes() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = tree(temp.path(), "repo");
+    let other = tree(temp.path(), "other");
+    git_init(&repo);
+    git_init(&other);
+    let state = temp.path().join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo)],
+    );
+    let store = ted::work::Store::new(&state);
+    let p = store.handoff_preview("DEMO-1", "s1", Some("text")).unwrap();
+    store
+        .handoff_create(
+            "DEMO-1",
+            "s1",
+            "text",
+            true,
+            p["approval"]["token"].as_str().unwrap(),
+        )
+        .unwrap();
+    let (w, id) = store
+        .start_session_with_launch(
+            "DEMO-1",
+            "Claude",
+            U_OTHER,
+            "",
+            "",
+            "",
+            Some(other.clone()),
+            None,
+        )
+        .unwrap();
+    let mut fixture = Fixture { children: vec![] };
+    start(
+        &mut fixture.children,
+        &state,
+        U_OTHER,
+        "DEMO-1",
+        &id,
+        &other,
+    );
+    let ordinary = w.sessions.iter().find(|s| s.id == id).unwrap();
+    assert_eq!(
+        ted::agent_inventory::source_ownership(&state, "DEMO-1", ordinary).handoff_basis,
+        "live_owner"
+    );
+    let plan = store.handoff_rollback_plan("DEMO-1").unwrap();
+    assert_eq!(plan["ordinary_session_scope_matches"], false);
+    let observation = ted::handoff_recovery::inspect(&state, "DEMO-1", Some(1)).unwrap();
+    assert_eq!(
+        observation["ordinary_session_scope"],
+        "blocked_changed_or_multiple_sessions"
+    );
+    assert_eq!(
+        observation["rollback_observation"],
+        "blocked_by_observed_evidence"
+    );
+    let dir = state.join("work/DEMO-1");
+    let before = handoff_files(&dir);
+    let evidence = std::fs::read(evidence_path(&state, U_OTHER)).unwrap();
+    assert!(
+        store
+            .handoff_rollback("DEMO-1", 1, plan["digest"].as_str().unwrap(), true)
+            .is_err(),
+        "rollback orphaned an unrelated verified running session"
+    );
+    assert_eq!(handoff_files(&dir), before);
+    assert_eq!(
+        std::fs::read(evidence_path(&state, U_OTHER)).unwrap(),
+        evidence
+    );
+    assert!(fixture.children[0].try_wait().unwrap().is_none());
+}
+
+#[test]
+fn rollback_refuses_changed_source_generation_and_live_source_without_writes() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = tree(temp.path(), "repo");
+    git_init(&repo);
+    let state = temp.path().join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo)],
+    );
+    let store = ted::work::Store::new(&state);
+    let p = store.handoff_preview("DEMO-1", "s1", Some("text")).unwrap();
+    store
+        .handoff_create(
+            "DEMO-1",
+            "s1",
+            "text",
+            true,
+            p["approval"]["token"].as_str().unwrap(),
+        )
+        .unwrap();
+    let dir = state.join("work/DEMO-1");
+    let path = dir.join("work.json");
+    let valid = std::fs::read(&path).unwrap();
+    let refuse = || {
+        let plan = store.handoff_rollback_plan("DEMO-1").unwrap();
+        let before = handoff_files(&dir);
+        assert!(
+            store
+                .handoff_rollback("DEMO-1", 1, plan["digest"].as_str().unwrap(), true)
+                .is_err()
+        );
+        assert_eq!(handoff_files(&dir), before);
+    };
+    let mut row: Value = serde_json::from_slice(&valid).unwrap();
+    row["sessions"][1]["handoff"]["approved_generation"] = json!(0);
+    std::fs::write(&path, row.to_string()).unwrap();
+    refuse();
+    row = serde_json::from_slice(&valid).unwrap();
+    row["sessions"][0]["checkpoint"] = json!("new ordinary source checkpoint");
+    std::fs::write(&path, row.to_string()).unwrap();
+    refuse();
+    std::fs::write(&path, &valid).unwrap();
+    let mut fixture = Fixture {
+        children: vec![sleeper()],
+    };
+    let mut source_spec = spec(U_LIVE, "DEMO-1", "s1", &repo);
+    source_spec.provider = "copilot".into();
+    agent_live::register(&state, &source_spec, fixture.children[0].id()).unwrap();
+    let w = store.load("DEMO-1").unwrap();
+    assert_eq!(
+        ted::agent_inventory::source_ownership(&state, "DEMO-1", &w.sessions[0]).handoff_basis,
+        "live_owner"
+    );
+    refuse();
+    let observation = ted::handoff_recovery::inspect(&state, "DEMO-1", Some(1)).unwrap();
+    assert_eq!(observation["source_ownership_observation"], "live_owner");
+    assert_eq!(
+        observation["rollback_observation"],
+        "blocked_by_observed_evidence"
+    );
+    assert!(fixture.children[0].try_wait().unwrap().is_none());
+}

@@ -1773,6 +1773,7 @@ impl Store {
         crate::handoff_recovery::next_fence(epoch)?;
         let old = snapshot.old_work(key)?.context("Recovery point missing")?;
         let backup = snapshot.backup.as_ref().context("Recovery point missing")?;
+        let ordinary_scope_ok = crate::handoff_recovery::rollback_source(&current, &old).is_ok();
         let kept: Vec<&str> = old.sessions.iter().map(|s| s.id.as_str()).collect();
         let dropped: Vec<&str> = current
             .sessions
@@ -1788,9 +1789,10 @@ impl Store {
             "digest_contract": "rollback-v2",
             "digest": rollback_digest(&snapshot.current.bytes, &backup.bytes, epoch),
             "restore_generation": old.owner_generation,
+            "ordinary_session_scope_matches": ordinary_scope_ok,
             "sessions_removed_by_restore": dropped,
             "sessions_in_backup": kept,
-            "note": "Restoring drops everything written after the first handoff (including checkpoints on any session); the current file is kept as work.post-handoff-<generation>-<digest>.json"
+            "note": "Ordinary sessions must match the recovery baseline; changed or additional ordinary sessions block rollback. Restoring other post-handoff metadata uses the baseline; the current file is kept as work.post-handoff-<generation>-<digest>.json"
         }))
     }
 
@@ -1875,7 +1877,22 @@ impl Store {
                 );
             }
         }
-        snapshot.old_work(key)?.context("Geri dönüş kaydı yok")?;
+        let old = snapshot.old_work(key)?.context("Geri dönüş kaydı yok")?;
+        let source = crate::handoff_recovery::rollback_source(&current, &old)?;
+        ensure!(
+            source
+                .cwd
+                .as_deref()
+                .and_then(crate::handoff_snapshot::canonical_toplevel)
+                .as_ref()
+                == Some(&locked_top),
+            "Rollback source checkout changed"
+        );
+        let ownership = crate::agent_inventory::source_ownership(&self.state_dir(), key, source);
+        ensure!(
+            !matches!(ownership.handoff_basis, "live_owner" | "contested"),
+            "Rollback source checkout ownership is live or contested"
+        );
         let bytes = &snapshot
             .backup
             .as_ref()
