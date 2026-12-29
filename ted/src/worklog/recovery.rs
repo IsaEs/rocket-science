@@ -66,6 +66,28 @@ pub(crate) struct PositiveProof {
     receipt_id: Option<String>,
 }
 
+/// Allowlisted diagnostic categories, never raw provider errors or authority.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryDiagnosis {
+    ExactPositiveObservation,
+    ExactPositivePreflightBlocked,
+    RemoteFactsUnverified,
+    ProofUnavailable,
+    ProofBindingMismatch,
+}
+
+/// A proposed *future* local review, not an executable action or approval.
+#[derive(Debug, Serialize)]
+pub struct LocalReviewPlan {
+    pub action: &'static str,
+    pub unchanged_status: EntryStatus,
+    pub native_confirmation_required: bool,
+    pub local_write_available: bool,
+    pub remote_write_available: bool,
+    pub day_unlock_available: bool,
+}
+
 #[derive(Debug, Serialize)]
 pub struct RecoveryPreview {
     pub date: String,
@@ -79,6 +101,8 @@ pub struct RecoveryPreview {
     pub retry_allowed: bool,
     pub full_day_blocked: bool,
     pub evidence: &'static str,
+    pub diagnosis: RecoveryDiagnosis,
+    pub review_plan: Option<LocalReviewPlan>,
     pub message: &'static str,
 }
 
@@ -153,29 +177,49 @@ pub async fn recovery_preview(
         "Stored worklog proof payload exceeds limit"
     );
     let context_digest = digest(&payload.context)?;
-    let proof = bridge
+    let observation = bridge
         .worklog_proof(
             backend,
             &payload_json,
             &receipt.token,
             request.jira_id.as_deref(),
         )
-        .await
-        .ok()
-        .filter(|p| {
-            p.worklog_proof == 2
-                && p.context_digest == context_digest
-                && p.token == receipt.token
-                && p.backend == payload.backend
-                && p.issue == entry.key
-                && p.outcome == "positive"
+        .await;
+    // Separate an unavailable/malformed proof transport from a parsed but
+    // mismatched envelope or a correctly bound unknown observation. None
+    // of these distinctions proves absence, failure to dispatch or retry.
+    let (proof, diagnosis) = match observation {
+        Err(_) => (None, RecoveryDiagnosis::ProofUnavailable),
+        Ok(p)
+            if p.worklog_proof != 2
+                || p.context_digest != context_digest
+                || p.token != receipt.token
+                || p.backend != payload.backend
+                || p.issue != entry.key =>
+        {
+            (None, RecoveryDiagnosis::ProofBindingMismatch)
+        }
+        Ok(p) if p.outcome == "unknown" && p.receipt_id.is_none() => {
+            (None, RecoveryDiagnosis::RemoteFactsUnverified)
+        }
+        Ok(p)
+            if p.outcome == "positive"
                 && p.receipt_id.as_deref().is_some_and(positive_id)
                 && (backend != "jira" || p.receipt_id == request.jira_id)
                 && receipt
                     .id
                     .as_ref()
-                    .is_none_or(|id| p.receipt_id.as_ref() == Some(id))
-        });
+                    .is_none_or(|id| p.receipt_id.as_ref() == Some(id)) =>
+        {
+            let diagnosis = if entry.status == EntryStatus::Uncertain {
+                RecoveryDiagnosis::ExactPositiveObservation
+            } else {
+                RecoveryDiagnosis::ExactPositivePreflightBlocked
+            };
+            (Some(p), diagnosis)
+        }
+        Ok(_) => (None, RecoveryDiagnosis::ProofBindingMismatch),
+    };
 
     // Fresh positive evidence for an older saved revision must not be shown
     // as a current observation when another process edits/sends the draft.
@@ -186,6 +230,18 @@ pub async fn recovery_preview(
     );
 
     let positive = proof.is_some();
+    // Even a fresh exact positive observation cannot mutate the receipt,
+    // classify it as sent, clear the day fence or authorize a dispatch.
+    // Native human authority and a separate atomic local review are absent.
+    let review_plan =
+        (diagnosis == RecoveryDiagnosis::ExactPositiveObservation).then_some(LocalReviewPlan {
+            action: "record_positive_observation_only",
+            unchanged_status: entry.status,
+            native_confirmation_required: true,
+            local_write_available: false,
+            remote_write_available: false,
+            day_unlock_available: false,
+        });
     Ok(RecoveryPreview {
         date: draft.date.clone(),
         issue: entry.key.clone(),
@@ -198,6 +254,8 @@ pub async fn recovery_preview(
         retry_allowed: false,
         full_day_blocked: draft.manual_recheck_required(),
         evidence: "fresh_exact_read_only_observation_not_approval",
+        diagnosis,
+        review_plan,
         message: if positive {
             "Exact current positive evidence observed; no local reconciliation performed. Day remains blocked; no resend permission."
         } else {

@@ -1295,6 +1295,9 @@ enum WorkCommand {
         key: String,
         #[arg(long = "service", required = true)]
         services: Vec<String>,
+        /// Require all recorded concrete service packages, no unresolved planning-only row.
+        #[arg(long)]
+        require_complete_scope: bool,
         #[arg(long)]
         expected_revision: u64,
         #[arg(long)]
@@ -2911,6 +2914,7 @@ async fn run(command: Command) -> Result<()> {
                 WorkCommand::DevelopmentPreflight {
                     key,
                     services,
+                    require_complete_scope,
                     expected_revision,
                     expected_draft_digest,
                     expected_binding,
@@ -2919,6 +2923,7 @@ async fn run(command: Command) -> Result<()> {
                         ted::workspace::Request::DevelopmentPreflight {
                             key,
                             services,
+                            require_complete_scope,
                             expected_revision,
                             expected_draft_digest,
                             expected_binding,

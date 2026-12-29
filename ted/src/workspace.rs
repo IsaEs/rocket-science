@@ -345,6 +345,8 @@ pub enum Request {
     DevelopmentPreflight {
         key: String,
         services: Vec<String>,
+        #[serde(default)]
+        require_complete_scope: bool,
         expected_revision: u64,
         expected_draft_digest: String,
         expected_binding: String,
@@ -576,6 +578,7 @@ pub async fn execute(
         DevelopmentPreflight {
             key,
             services,
+            require_complete_scope,
             expected_revision,
             expected_draft_digest,
             expected_binding,
@@ -587,6 +590,7 @@ pub async fn execute(
                 crate::development_preflight::PlanRequest {
                     key,
                     services,
+                    require_complete_scope,
                     expected_revision,
                     expected_draft_digest,
                     expected_binding,
