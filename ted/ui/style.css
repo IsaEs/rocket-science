@@ -1011,3 +1011,9 @@ p.error[role="alert"] { padding: 10px 14px; border: 1px solid color-mix(in srgb,
 .deploy-detail-body > .actions:empty { display: none; }
 .deploy-issue-link { display: inline; }
 .deploy-issue-link:focus-visible, .deploy-compact-details summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* Local Confluence reader: text-only Markdown and bounded copyable excerpt. */
+.cf-local-document {max-height:66vh;overflow:auto;overflow-wrap:anywhere;line-height:1.55;padding:12px;background:var(--soft);border-radius:6px}
+.cf-local-document p {white-space:pre-wrap;margin:8px 0}
+.cf-local-document pre {white-space:pre-wrap;overflow-wrap:anywhere;background:var(--bg);padding:8px;border:1px solid var(--line)}
+.cf-local-document h1,.cf-local-document h2,.cf-local-document h3 {margin:12px 0 6px}
+.cf-excerpt {width:100%;min-height:12em;box-sizing:border-box;resize:vertical;font:inherit}

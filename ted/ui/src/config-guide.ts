@@ -35,8 +35,9 @@ const CONFIG_GUIDE: ConfigGuideSection[] = [
     fields: {
       mirror_dir: "İsteğe bağlı ayna klasörü; tam Windows yolu (C:/work/confluence-mirror) veya Radar çalışma dizinine göre göreli yol. Yoksa RADAR_MIRROR_DIR; ikisi de yoksa ayna işlemleri kapalı.",
       allow_push: "Varsayılan false. true yalnız önizleme özetiyle birebir eşleşen, açıkça onaylanmış, sürüm kontrollü push'a izin verir. Force ve ham blok silme yok.",
+      allow_local_agent_reads: "Varsayılan false. Sınırlı yerel sayfa/arama alıntısı için açık mutlak mirror_dir ve aynı köke Radar profil opt-in gerekir. STDIO MCP ayrıca --allow-local-mirror başlangıç onayı ister.",
     },
-    example: `[confluence]\nmirror_dir = "C:/work/confluence-mirror"\nallow_push = false`,
+    example: `[confluence]\nmirror_dir = "C:/work/confluence-mirror"\nallow_push = false\nallow_local_agent_reads = false`,
     note: "TED MCP: ted mcp --config ted.toml --cwd .; aynı ayarlar, Confluence ve çalışma kokpiti işlemleri. Ayar değişikliği sonrası TED ve MCP'yi yeniden başlatın.",
   },
   {
