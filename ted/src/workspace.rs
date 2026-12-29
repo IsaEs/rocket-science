@@ -147,7 +147,11 @@ pub fn resume_spec(state_dir: &Path, key: &str, id: &str) -> Result<Resume> {
         .context("Oturum bulunamadı")?;
     let provider =
         CliProvider::for_session(s).context("CLI sağlayıcısı bilinmiyor; özgün kayıt korunuyor")?;
-    Store::new(state_dir).verify_resume_uuid(key, &w, s)?;
+    // Ordinary sessions resume as before (older TED versions may have recorded one provider UUID
+    // under several stories); only a handoff target needs its UUID to be exclusively owned.
+    if s.handoff.is_some() {
+        Store::new(state_dir).verify_resume_uuid(key, &w, s)?;
+    }
     // An approved handoff target is re-validated against what was reviewed (E2b); the same
     // gate serves resume info and the actual launch.
     Store::new(state_dir).preflight_loaded(&w, key, id)?;
