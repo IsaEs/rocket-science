@@ -43,7 +43,7 @@ async fn config_save_reloads_owned_daemon_twice_with_same_token_and_clean_stop()
     let cfg_path = root.path().join("ted.toml");
     let state = root.path().join("state");
     let original = format!(
-        "version=1\n[radar]\nexecutable='radar'\n[workflows]\ndirectory='workflows'\n[daemon]\nport={port}\nstate_dir='state'\n[worklog]\nauto_send=false\nnotify=false\nrun_at='23:59'\n[update]\nenabled=false\n"
+        "version=1\n[radar]\nexecutable='radar'\n[workflows]\ndirectory='workflows'\n[daemon]\nport={port}\nstate_dir='state'\n[worklog]\nauto_send=false\nnotify=false\nrun_at='23:59'\n[update]\nenabled=false\nrepo='fixture/repo'\nbase='https://invalid.invalid'\n"
     );
     std::fs::write(&cfg_path, &original).unwrap();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
@@ -153,7 +153,11 @@ async fn config_save_reloads_owned_daemon_twice_with_same_token_and_clean_stop()
     assert!(!same.status.success());
     // Source ID is deliberately synthetic; accepted digest reaches the existing
     // source validation, which refuses before any network request.
-    assert!(String::from_utf8_lossy(&same.stderr).contains("sürüm/kaynak/manifest geçersiz"));
+    assert!(
+        String::from_utf8_lossy(&same.stderr).contains("sürüm/kaynak/manifest geçersiz"),
+        "{:?}",
+        same
+    );
     assert_eq!(
         serde_json::from_slice::<Value>(&std::fs::read(&status_path).unwrap()).unwrap(),
         checked
