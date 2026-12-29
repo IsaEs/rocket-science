@@ -4160,3 +4160,131 @@ fn rollback_refuses_changed_source_generation_and_live_source_without_writes() {
     );
     assert!(fixture.children[0].try_wait().unwrap().is_none());
 }
+
+#[test]
+fn unresolved_git_checkout_cannot_bypass_durable_handoff_reservation() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = tree(temp.path(), "repo");
+    let outside = tree(temp.path(), "outside");
+    git_init(&repo);
+    let state = temp.path().join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo)],
+    );
+    let mut ordinary = session("s1", "Claude", U_OTHER, &repo);
+    ordinary.as_object_mut().unwrap().remove("analysis_session");
+    save(&state, "DEMO-2", vec![ordinary]);
+    let store = ted::work::Store::new(&state);
+    let p = store.handoff_preview("DEMO-1", "s1", Some("text")).unwrap();
+    store
+        .handoff_create(
+            "DEMO-1",
+            "s1",
+            "text",
+            true,
+            p["approval"]["token"].as_str().unwrap(),
+        )
+        .unwrap();
+    let selected = ted::workspace::resume_spec(&state, "DEMO-2", "s1").unwrap();
+    assert!(store.verify_ordinary_launch("DEMO-2", "s1").is_err());
+    let before1 = handoff_files(&state.join("work/DEMO-1"));
+    let before2 = handoff_files(&state.join("work/DEMO-2"));
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["config", "core.worktree"])
+            .arg(&outside)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        ted::handoff_snapshot::canonical_toplevel(&repo).is_none(),
+        "Git identity must be unresolved"
+    );
+    assert!(
+        store
+            .guard_ordinary_launch(
+                "DEMO-2",
+                "s1",
+                Some((&selected.session_id, selected.program, &repo))
+            )
+            .is_err(),
+        "ordinary launch admission failed open for an unresolved Git checkout with an existing durable reservation"
+    );
+    assert_eq!(before1, handoff_files(&state.join("work/DEMO-1")));
+    assert_eq!(before2, handoff_files(&state.join("work/DEMO-2")));
+}
+
+#[test]
+fn ordinary_non_git_admission_requires_disjoint_verified_reservations() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = tree(temp.path(), "repo");
+    let outside = tree(temp.path(), "outside");
+    git_init(&repo);
+    let state = temp.path().join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo)],
+    );
+    save(
+        &state,
+        "DEMO-2",
+        vec![session("s1", "GitHub Copilot", U_OTHER, &outside)],
+    );
+    save(
+        &state,
+        "DEMO-3",
+        vec![session("s1", "GitHub Copilot", U_EXITED, temp.path())],
+    );
+    save(
+        &state,
+        "DEMO-4",
+        vec![session("s1", "GitHub Copilot", U_REUSED, &repo)],
+    );
+    let store = ted::work::Store::new(&state);
+    let p = store.handoff_preview("DEMO-1", "s1", Some("text")).unwrap();
+    store
+        .handoff_create(
+            "DEMO-1",
+            "s1",
+            "text",
+            true,
+            p["approval"]["token"].as_str().unwrap(),
+        )
+        .unwrap();
+    assert!(
+        store
+            .guard_ordinary_launch("DEMO-2", "s1", None)
+            .unwrap()
+            .is_none(),
+        "genuine disjoint non-Git path remains usable"
+    );
+    assert!(
+        store.guard_ordinary_launch("DEMO-3", "s1", None).is_err(),
+        "non-Git ancestor contains the reserved checkout"
+    );
+    // Removing the .git marker cannot transform a previously reserved
+    // directory into an allowed ordinary non-Git launch.
+    std::fs::rename(repo.join(".git"), repo.join(".git-away")).unwrap();
+    assert!(ted::handoff_snapshot::canonical_toplevel(&repo).is_none());
+    assert!(
+        store.guard_ordinary_launch("DEMO-4", "s1", None).is_err(),
+        "reservation survives unresolved Git metadata"
+    );
+    assert!(
+        store.guard_ordinary_launch("DEMO-2", "s1", None).is_err(),
+        "cannot prove disjointness from unresolved reservation"
+    );
+    std::fs::rename(repo.join(".git-away"), repo.join(".git")).unwrap();
+    assert!(
+        store
+            .guard_ordinary_launch("DEMO-2", "s1", None)
+            .unwrap()
+            .is_none()
+    );
+}
