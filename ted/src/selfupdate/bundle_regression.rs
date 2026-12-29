@@ -476,7 +476,7 @@ fn abrupt_bundle_intent_child() {
     let source = Source::resolve(Some("fixture/repo"), Some(&local_uri(&root)), None).unwrap();
     let manifest = fetch_manifest(&source, N1).unwrap();
     let guard = crate::terminal_host::UpdateGuard::acquire(&state).unwrap();
-    let _ = bundle::install_with_hook(
+    let result = bundle::install_with_hook(
         &source,
         N1,
         &manifest,
@@ -492,7 +492,7 @@ fn abrupt_bundle_intent_child() {
             Ok(())
         },
     );
-    panic!("crash point not reached");
+    panic!("crash point not reached: {result:?}");
 }
 
 #[test]

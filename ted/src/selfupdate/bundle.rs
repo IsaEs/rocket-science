@@ -144,7 +144,7 @@ fn absent(dir: &Dir, name: &OsStr) -> Result<()> {
 
 /// Never replace an existing destination. Both directories are already
 /// pinned. Windows renames the exact opened source handle relative to the
-/// destination directory handle; Unix uses no-replace dirfd operations.
+/// destination directory handle via NT API; Unix uses no-replace dirfd operations.
 /// Same-user mutation of a source name between Unix identity checks remains
 /// outside the cooperative lease; subsequent exact fact checks fail closed.
 fn move_owned_no_replace(
@@ -217,12 +217,22 @@ fn native_move_no_replace(
 ) -> Result<()> {
     use cap_std::fs::OpenOptionsExt;
     use std::os::windows::{ffi::OsStrExt, io::AsRawHandle};
-    use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FileRenameInfo, SetFileInformationByHandle,
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_RENAME_INFORMATION, FileRenameInformation, NtSetInformationFile,
     };
-    // Relative single file name; never allow an alternate data stream.
-    let mut wide: Vec<u16> = to_name.encode_wide().collect();
+    use windows_sys::Win32::{
+        Foundation::RtlNtStatusToDosError,
+        Storage::FileSystem::{
+            DELETE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            SYNCHRONIZE,
+        },
+        System::IO::IO_STATUS_BLOCK,
+    };
+    // NT FileRenameInformation accepts a counted leaf relative to an
+    // existing root directory handle. The Win32 FileRenameInfo wrapper
+    // rejects this form with ERROR_INVALID_PARAMETER on actual Windows CI.
+    // No absolute-name or replace-existing fallback is permitted.
+    let wide: Vec<u16> = to_name.encode_wide().collect();
     if wide.is_empty() || wide.iter().any(|u| matches!(*u, 0 | 0x2f | 0x5c | 0x3a)) {
         return Err("Geçersiz paket dosya adı".into());
     }
@@ -230,53 +240,65 @@ fn native_move_no_replace(
         .len()
         .checked_mul(2)
         .ok_or("Paket dosya adı çok uzun")?;
-    wide.push(0);
     let mut options = OpenOptions::new();
+    // No overlapped flag: cap-primitives opens with synchronous nonalert I/O.
     options
         .read(true)
         .follow(FollowSymlinks::No)
-        .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+        .access_mode(DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
     let file = from.open_with(from_name, &options).map_err(err)?;
     let meta = file.metadata().map_err(err)?;
     if !regular(&meta) || id(&meta) != expected {
         return Err("Taşınacak paket dosyası kimliği değişti".into());
     }
-    // FILE_RENAME_INFO is a variable-length structure. Allocate aligned,
-    // zeroed storage for the header and UTF-16 leaf including terminator.
-    let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    // Allocate aligned, fully initialized bytes including struct padding.
+    let offset = std::mem::offset_of!(FILE_RENAME_INFORMATION, FileName);
     let total = offset
-        .checked_add(wide.len() * 2)
+        .checked_add(bytes)
         .ok_or("Paket dosya adı çok uzun")?
-        .max(std::mem::size_of::<FILE_RENAME_INFO>());
-    let mut storage =
-        vec![FILE_RENAME_INFO::default(); total.div_ceil(std::mem::size_of::<FILE_RENAME_INFO>())];
-    let info = &mut storage[0];
-    info.Anonymous.ReplaceIfExists = false;
-    info.RootDirectory = to.as_raw_handle();
-    info.FileNameLength = bytes.try_into().map_err(err)?;
-    // SAFETY: aligned owned storage has enough space for header and name;
-    // the source/destination handles live through the call. ReplaceIfExists
-    // false provides no-clobber semantics on the same volume.
-    let ok = unsafe {
+        .max(std::mem::size_of::<FILE_RENAME_INFORMATION>());
+    let len = total.try_into().map_err(err)?;
+    let mut storage = vec![0u64; total.div_ceil(std::mem::size_of::<u64>())];
+    let mut io = IO_STATUS_BLOCK::default();
+    // SAFETY: existing synchronous source handle and directory capability
+    // stay live; aligned allocation contains the initialized variable-length
+    // native structure. Native FileRenameInformation uses ReplaceIfExists=false,
+    // a real directory handle and the exact counted relative UTF-16 leaf.
+    let status = unsafe {
+        let info = &mut *storage.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
+        info.Anonymous.ReplaceIfExists = false;
+        info.RootDirectory = to.as_raw_handle();
+        info.FileNameLength = bytes.try_into().map_err(err)?;
         std::ptr::copy_nonoverlapping(
             wide.as_ptr(),
             (storage.as_mut_ptr() as *mut u8).add(offset).cast::<u16>(),
             wide.len(),
         );
-        SetFileInformationByHandle(
+        NtSetInformationFile(
             file.as_raw_handle(),
-            FileRenameInfo,
+            &mut io,
             storage.as_ptr().cast(),
-            total.try_into().map_err(err)?,
+            len,
+            FileRenameInformation,
         )
     };
-    if ok != 0 {
+    // Synchronous source handle: successful return must be terminal success,
+    // never a pending or warning status. The actual destination fact is then
+    // revalidated by the caller before proceeding.
+    if status == 0 && unsafe { io.Anonymous.Status } == 0 {
         Ok(())
     } else {
+        let status = if status == 0 {
+            unsafe { io.Anonymous.Status }
+        } else {
+            status
+        };
+        // SAFETY: converts a returned NTSTATUS, not a pointer or handle.
+        let code = unsafe { RtlNtStatusToDosError(status) };
         Err(format!(
-            "Paket dosyası üzerine yazmadan taşınamadı: {}",
-            std::io::Error::last_os_error()
+            "Paket dosyası üzerine yazmadan taşınamadı: {} (NTSTATUS {status:#010x})",
+            std::io::Error::from_raw_os_error(code as i32)
         ))
     }
 }
@@ -566,6 +588,49 @@ impl Stage {
     }
 }
 
+// cap-primitives directory handles on Windows deny FILE_SHARE_DELETE. Close
+// the owned stage handle first, then reopen its leaf relative to the pinned
+// parent with DELETE access and verify exact identity before deleting by
+// handle. The OS refuses nonempty directories; no recursive/path fallback.
+#[cfg(windows)]
+fn remove_owned_empty_stage(parent: &Dir, name: &OsStr, expected: Id) -> Result<()> {
+    use cap_std::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, SYNCHRONIZE,
+        SetFileInformationByHandle,
+    };
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .follow(FollowSymlinks::No)
+        .access_mode(DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+    let directory = parent.open_with(name, &options).map_err(err)?;
+    let meta = directory.metadata().map_err(err)?;
+    if !plain(&meta) || !meta.is_dir() || id(&meta) != expected {
+        return Err("Paket temizleme dizini kimliği değişti".into());
+    }
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: the verified directory handle is live and excludes other
+    // delete handles; Windows rejects disposition for nonempty directories.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            directory.as_raw_handle(),
+            FileDispositionInfo,
+            (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(err(std::io::Error::last_os_error()));
+    }
+    drop(directory);
+    Ok(())
+}
+
 impl Drop for Stage {
     fn drop(&mut self) {
         if self.preserve || self.scope().is_err() {
@@ -578,9 +643,17 @@ impl Drop for Stage {
         {
             let _ = self.dir.remove_file(&self.candidate_name);
         }
-        // remove_dir never deletes unknown child files.
+        // Empty-directory removal never deletes unknown child files.
         if self.scope().is_ok() {
+            #[cfg(not(windows))]
             let _ = self.parent.remove_dir(&self.name);
+            #[cfg(windows)]
+            if let Ok(replacement) = self.parent.try_clone() {
+                // The original stage handle denies delete sharing; close it.
+                // Reopening verifies the exact physical directory again.
+                drop(std::mem::replace(&mut self.dir, replacement));
+                let _ = remove_owned_empty_stage(&self.parent, &self.name, self.dir_id);
+            }
         }
     }
 }
@@ -1107,12 +1180,45 @@ mod tests {
         let expected = fact(&from, src).unwrap();
         // Call the OS primitive directly, so a preflight absence check isn't
         // the only tested no-clobber protection.
-        assert!(native_move_no_replace(&from, src, expected.identity, &to, dst).is_err());
+        let collision =
+            native_move_no_replace(&from, src, expected.identity, &to, dst).unwrap_err();
+        #[cfg(windows)]
+        assert!(
+            collision.contains("0xc0000035"),
+            "expected native name collision, got {collision}"
+        );
+        #[cfg(not(windows))]
+        assert!(!collision.is_empty());
         assert_eq!(fs::read(to_path.join("dest")).unwrap(), b"foreign");
         assert_eq!(fact(&from, src).unwrap(), expected);
         fs::remove_file(to_path.join("dest")).unwrap();
         move_owned_no_replace(&from, src, &expected, &to, dst).unwrap();
         assert_eq!(fact(&to, dst).unwrap(), expected);
         assert!(!from_path.join("source").exists());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn native_stage_cleanup_only_removes_exact_empty_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = Dir::open_ambient_dir(temp.path(), ambient_authority()).unwrap();
+        let name = OsStr::new("owned-stage");
+        parent.create_dir(name).unwrap();
+        let expected = id(&parent.symlink_metadata(name).unwrap());
+        fs::write(temp.path().join(name).join("unknown"), b"must survive").unwrap();
+        assert!(remove_owned_empty_stage(&parent, name, expected).is_err());
+        assert_eq!(
+            fs::read(temp.path().join(name).join("unknown")).unwrap(),
+            b"must survive"
+        );
+        fs::remove_file(temp.path().join(name).join("unknown")).unwrap();
+        fs::rename(temp.path().join(name), temp.path().join("original-stage")).unwrap();
+        parent.create_dir(name).unwrap();
+        let different = id(&parent.symlink_metadata(name).unwrap());
+        assert_ne!(expected, different);
+        assert!(remove_owned_empty_stage(&parent, name, expected).is_err());
+        assert!(temp.path().join(name).is_dir());
+        remove_owned_empty_stage(&parent, name, different).unwrap();
+        assert!(!temp.path().join(name).exists());
+        assert!(temp.path().join("original-stage").is_dir());
     }
 }
