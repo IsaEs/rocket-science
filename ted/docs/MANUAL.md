@@ -42,6 +42,34 @@ Config dosyasının tamamı: ted manual ayarlar.
   ted update çalıştırın. Açık veya durumu bilinmeyen masaüstü/hostta kurulum
   ertelenir; hiçbir süreç otomatik kapatılmaz. Aynı yapılandırma için
   masaüstü kilidi ve terminal başlatma kilidi kurulum boyunca tutulur.
+  TED/Radar/Pist'in mevcut yapılandırılmış hedefleri paket olarak değerlendirilir:
+  tüm hedefler ayrı, bağlantısız ve doğru araç olmalı, bütün hedef kilitleri
+  deterministik sırada alınır; tüm seçilen release dosyaları SHA256 ve sürüm
+  ile doğrulanıp aynı hedef dizininde exclusive hazırlanmadan ilk değişim yapılmaz.
+  Senkron değiştirme hatasında yalnız bu işlemin doğrulanan yedekleri geri konur;
+  bilinmeyen dosya üzerine yazılmaz. Kurtarma doğrulanamazsa durum partial
+  olur, kurulu sürüm bilinmiyor gösterilir. İlk dosya değişiminden önce state
+  dizininde exclusive, boyutu sınırlı ve sync edilmiş `update-bundle-intent.json`
+  kaydı yazılır: tam hedef listesi, özgün ve aday SHA/kimlikleri, kurtarma
+  dizinleri, kaynak, sürüm ve manifest özeti. Süreç kesilir veya doğrulanmış
+  geri alma tamamlanamazsa kayıt korunur; bozuk/eski kayıt da yeni kontrol,
+  kurulum ve yeniden denetimden onay üretmeyi engeller. Otomatik kayıt silme,
+  yeniden deneme veya kurtarma yoktur. Uzman incelemesiyle tüm hedefler ve
+  yedekler doğrulanana kadar güncelleme durur. Mutlak yapılandırılmış Radar
+  hedefi kayıp olsa da listeden atılmaz; onaylanan hedef yolları değişirse
+  kurulum reddedilir. Onay ayrıca tam yapılandırılmış/kanonik hedef yolları,
+  dizin ve dosya kimliği ile mevcut SHA256 kanıtını bağlayan hedef özetini
+  içerir. Eski özet bulunmayan kontroller yeniden yapılır; aynı yayın/manifest
+  ile başka hedef kontrolü eski onayı geçersiz kılar. UI özet ve hedef
+  yollarını gösterir; CLI son kayıtlı kontrolün hedef özetini yazdırır. `ted update --target-digest <özet>`
+  önceki kontrolde görülen hedef özetini açıkça onaylar; yalnız `ted update`
+  o anki son geçerli kayıtlı kontrolü onaylar. Her iki yol kilit altında
+  aynı hedef ve onay kaydını yeniden doğrular.
+  Başarılı değişimde özgün
+  dosya *.bundle-<rastgele>/previous.exe (platform uzantısı) altında korunur.
+  Bu bir güç kesintisine dayanıklı çok dosyalı atomik transaction değildir;
+  bağımsız eski sürümler/başka düzenleyiciler veya harici süreçler için ortak
+  yaşam boyu lease sağlamaz, aktif terminal politikası değişmemiştir.
   Eski (başlatma kilidini desteklemeyen) hostta açık terminal görünmese
   dahi hostun kendiliğinden sonlanmasını bekleyin. `ted update --status`
   ve `ted_update_status` için `terminal_host.spawn_admission_fenced`
