@@ -17,6 +17,7 @@ pub mod runner;
 pub mod scan;
 pub mod selfupdate;
 pub mod ted_link;
+pub mod ui_api;
 
 use clap::{Parser, Subcommand};
 use config::name;
