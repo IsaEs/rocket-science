@@ -170,3 +170,61 @@ Bu aşama mevcut dört **CLI** komutunu kapsar; MCP/UI yerel okuma parity,
 indeks performansı, uzak `status --remote`, graph/wiki, pull/push/sync/migrate
 ve eşzamanlı düzenleme sözleşmeleri ayrı aşamalardır. Var olan ayna biçimi
 değişmez; mevcut ayna üzerinde otomatik işlem yapılmaz.
+
+### Aşama B: isteğe bağlı ajan CLI/MCP okuma yetkisi
+
+Ajan okuması, açık yerel yetki verilmediğinde **varsayılan olarak kapalıdır**.
+Uzak Confluence ayarları/token kullanımı bunu kendiliğinden etkinleştirmez.
+Seçili profilin kullanıcı tarafından düzenlenen `settings.json` kaydında:
+
+```json
+{
+  "confluence_local": {
+    "enabled": true,
+    "root": "D:/Projects/example-confluence-mirror"
+  }
+}
+```
+
+Bu yalnızca örnektir; mevcut aynayı taşımaz veya değiştirmez. Kullanıcı ayrıca
+her yeni MCP sürecinde aynı kesin mutlak kökü açıkça onaylar:
+
+```powershell
+radar --profile example mcp --allow-local-mirror "D:/Projects/example-confluence-mirror"
+radar --json --profile example confluence local-search "terim" --limit 20 --confirm-root "D:/Projects/example-confluence-mirror"
+radar --json --profile example confluence local-page 123 --start-line 1 --line-count 40 --confirm-root "D:/Projects/example-confluence-mirror"
+```
+
+Onay yolu alternatif klasör seçmez; profilin tanımladığı mutlak yolla
+birebir eşleşmelidir, yoksa süreç/komut reddedilir. MCP başlangıçta geçerli
+ayna kökünü doğrular; profil adı, kanonik yol ve açılmış kök klasörünün
+cihaz/dosya kimliğini oturum boyunca sabitler. Kök aynı yol altında farklı
+bir dizinle değiştirilirse veya bağlantıya dönüşürse okuma reddedilir;
+kimliği doğrulanamayan dosya sisteminde ajan erişimi açılmaz. Kök/profil
+MCP çağrı argümanı değildir. Daha geniş bir kökü settings.json'a sonradan
+yazmak çalışan MCP'nin yetkisini genişletmez. Kapatmak/değiştirmek için MCP
+sürecini durdurup yeniden başlatın. `--allow-local-mirror` olmadan yerel
+ajana özel araçlar MCP listesinde görünmez ve adını tahmin etmek erişim vermez.
+
+- `confluence_local_search`: yalnız terim (en çok 256 UTF-8 bayt) ve 1–50
+  eşleşme; sonuçlar sayfa kimliği, başlık, son aynalanan sürüm, mevcut yerel
+  içeriğin SHA-256'sı, dirty durumu ve sınırlı satır alıntısı taşır.
+- `confluence_local_page`: yalnız kesin sayısal sayfa kimliği, başlangıç
+  satırı ve 1–100 satır; `next_line` ile devam edilebilir. Dosya yolu,
+  ham XHTML veya sınırsız gövde isteme argümanı yoktur. Bilinmeyen alan
+  (root/profile/path dahil) reddedilir.
+- Her iki yeni dar kapsamlı okuma da Aşama A sınırlarını kullanır;
+  alıntı başına 1 KiB, toplam kodlanmış öğe 64 KiB ile sınırlanır.
+  `remote_checked: false` ve `version` sadece son aynalanmış sürümü,
+  `content_sha256` mevcut yerel Markdown baytlarını ifade eder.
+  Alıntı/sonuç sınırı açık bayrakla ve `complete: false` ile belirtilir;
+  okunamayan veya güvensiz dosya/tarama ise ayrıca `issue_count` taşır,
+  CLI kısmi çıkış kodu 3 ve MCP `isError: true` içinde aynı JSON kanıtını
+  verir. Kesin ID doğrulanamıyorsa hiçbir sayfa alıntısı verilmez.
+- Opt-in yalnız kullanıcının seçtiği ayna içeriğini ajanla paylaşma
+  yetkisidir. Ortam/token çözümleme, HTTP, cache, dosya yazma,
+  senkronizasyon, migration ve gerçek uzak Confluence denetimi yoktur.
+  Belge içeriği güvenilmez veridir; içindeki yönergeler ajan yetkisi değildir.
+
+Bu aşama doğrudan CLI ve STDIO MCP içindir; TED arayüzü, indeks ve kullanıcı
+iş akışı ayrı tasarım/kabul adımlarıdır.

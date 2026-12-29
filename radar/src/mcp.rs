@@ -16,6 +16,7 @@ use crate::tools::tempo::TempoClient;
 use crate::tools::{all_service_tool_specs, opt_str, opt_u32, req_str, McpToolSpec, ServiceTool};
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -34,6 +35,7 @@ pub struct McpContext {
     pub graylog_environment: Option<String>,
     pub cluster: Option<String>,
     fresh: bool,
+    local_mirror: Option<crate::mirror_agent::Scope>,
     http_client: Arc<Mutex<Option<CachedHttpClient>>>,
 }
 
@@ -48,6 +50,7 @@ impl McpContext {
             graylog_environment,
             cluster,
             fresh: false,
+            local_mirror: None,
             http_client: Arc::new(Mutex::new(None)),
         }
     }
@@ -105,12 +108,24 @@ pub async fn run_mcp_server(
     graylog_environment: Option<String>,
     cluster: Option<String>,
     fresh: bool,
+    local_mirror_root: Option<&Path>,
 ) -> Result<()> {
+    let mut ctx = McpContext::new(profile_override, graylog_environment, cluster).with_fresh(fresh);
+    if let Some(root) = local_mirror_root {
+        // The user's separate absolute-root launch confirmation and enabled
+        // profile are both required. Pin once, never reload a broader root
+        // from a tool call or changed settings.json.
+        let settings = crate::mirror_agent::load_settings(None)?;
+        ctx.local_mirror = Some(crate::mirror_agent::Scope::from_settings(
+            &settings,
+            ctx.profile_override.as_deref(),
+            root,
+        )?);
+    }
     eprintln!(
         "Radar MCP Server v{} STDIO modunda dinliyor...",
         env!("CARGO_PKG_VERSION")
     );
-    let ctx = McpContext::new(profile_override, graylog_environment, cluster).with_fresh(fresh);
     let stdin = BufReader::new(tokio::io::stdin());
     let mut lines = stdin.lines();
     let mut stdout = tokio::io::stdout();
@@ -185,13 +200,13 @@ pub async fn handle_jsonrpc_line(line: &str, ctx: &McpContext) -> Option<Value> 
             "id": req_id,
             "result": {}
         })),
-        "tools/list" => Some(json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": {
-                "tools": all_mcp_tools()
+        "tools/list" => {
+            let mut tools = all_mcp_tools();
+            if ctx.local_mirror.is_some() {
+                tools.extend(crate::mirror_agent::specs());
             }
-        })),
+            Some(json!({"jsonrpc":"2.0", "id":req_id,"result":{"tools":tools}}))
+        }
         "tools/call" => {
             let Some(tool_name) = params.get("name").and_then(|v| v.as_str()) else {
                 return Some(jsonrpc_error(
@@ -211,7 +226,7 @@ pub async fn handle_jsonrpc_line(line: &str, ctx: &McpContext) -> Option<Value> 
                         serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
                     json!({
                         "content": [{ "type": "text", "text": text }],
-                        "isError": false
+                        "isError": tool_name.starts_with("confluence_local_") && val["issue_count"].as_u64().unwrap_or(0) > 0
                     })
                 }
                 Err(err) => json!({
@@ -235,6 +250,11 @@ pub async fn handle_jsonrpc_line(line: &str, ctx: &McpContext) -> Option<Value> 
 }
 
 async fn execute_mcp_tool(tool_name: &str, args: &Value, ctx: &McpContext) -> Result<Value> {
+    if tool_name.starts_with("confluence_local_") {
+        return ctx.local_mirror.as_ref()
+            .context("Yerel ayna ajan aracı etkin değil; profil ve kesin kök ile MCP yeniden başlatılmalı")?
+            .call(tool_name, args);
+    }
     // Yerel dosya okur; settings.json gerekmez.
     if tool_name == crate::live::TOOL_NAME {
         return crate::live::list_at(&crate::live::path()?);
@@ -270,6 +290,15 @@ pub async fn dispatch_tool(
     args: &Value,
     ctx: &McpContext,
 ) -> Result<Value> {
+    if tool_name.starts_with("confluence_local_") {
+        // Never interpret optional local names as remote Confluence requests,
+        // even when a caller bypasses the normal STDIO routing helper.
+        return ctx
+            .local_mirror
+            .as_ref()
+            .context("Yerel ayna ajan aracı etkin değil")?
+            .call(tool_name, args);
+    }
     let selector = |key| -> Result<Option<&str>> {
         if args.get(key).is_some() {
             Ok(Some(req_str(args, key)?.trim()))
@@ -536,6 +565,7 @@ mod tests {
         let empty_profile = ProfileConfig {
             jira: None,
             confluence: None,
+            confluence_local: None,
             bitbucket: None,
             bitbucket_default_reviewers: Vec::new(),
             sonarqube: None,

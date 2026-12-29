@@ -35,6 +35,8 @@ const READ: &[&str] = &[
     "confluence status",
     "confluence find",
     "confluence show",
+    "confluence local-search",
+    "confluence local-page",
     "confluence diff",
     "confluence graph build",
     "confluence graph neighbors",
@@ -223,6 +225,9 @@ pub fn document() -> Value {
         },
         "commands": commands,
         "mcp_tools": tools,
+        "mcp_optional_tools": crate::mirror_agent::specs().into_iter().map(|spec| json!({
+            "name": spec.name, "access":"read", "requires": "explicit profile opt-in and mcp --allow-local-mirror ABSOLUTE_ROOT"
+        })).collect::<Vec<_>>(),
     })
 }
 

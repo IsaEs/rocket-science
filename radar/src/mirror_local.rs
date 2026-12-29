@@ -135,13 +135,11 @@ fn single_link_identity(file: &File) -> Result<(u64, u128)> {
 fn single_link_identity(file: &File) -> Result<(u64, u128)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        FileIdInfo, FileStandardInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
-        FILE_STANDARD_INFO,
+        FileStandardInfo, GetFileInformationByHandleEx, FILE_STANDARD_INFO,
     };
     let mut standard = FILE_STANDARD_INFO::default();
-    let mut id = FILE_ID_INFO::default();
-    // SAFETY: file owns a live handle, both structures are writable buffers
-    // of the stated lengths, and fields are used only on success.
+    // SAFETY: file owns a live handle, and standard is a writable buffer
+    // of the stated length. Fields are used only on success.
     if unsafe {
         GetFileInformationByHandleEx(
             file.as_raw_handle(),
@@ -162,6 +160,18 @@ fn single_link_identity(file: &File) -> Result<(u64, u128)> {
     {
         bail!("Hardlink veya normal olmayan dosya reddedildi");
     }
+    windows_file_identity(file)
+}
+
+#[cfg(windows)]
+fn windows_file_identity(file: &File) -> Result<(u64, u128)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
+    };
+    let mut id = FILE_ID_INFO::default();
+    // SAFETY: file owns a live handle and id is a valid writable structure;
+    // its fields are inspected only if the call succeeds.
     if unsafe {
         GetFileInformationByHandleEx(
             file.as_raw_handle(),
@@ -186,6 +196,75 @@ fn single_link_identity(_file: &File) -> Result<(u64, u128)> {
     bail!("Bu platformda dosya kimliği/link sayısı doğrulanamıyor")
 }
 
+/// Hold the startup directory handle so file IDs cannot be reused while the
+/// agent scope is alive, and verify its identity against the path on reads.
+#[derive(Debug)]
+pub(crate) struct AgentRoot {
+    path: PathBuf,
+    identity: (u64, u128),
+    _handle: File,
+}
+
+fn directory_handle(path: &Path) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0220_0000); // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_dir() || link_like(&meta) {
+        bail!("Ajan ayna kökü normal, bağlantısız klasör değil");
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn directory_file_identity(file: &File) -> Result<(u64, u128)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    if !meta.is_dir() || link_like(&meta) {
+        bail!("Ajan ayna kökü doğrulanamadı");
+    }
+    Ok((meta.dev(), u128::from(meta.ino())))
+}
+
+#[cfg(windows)]
+fn directory_file_identity(file: &File) -> Result<(u64, u128)> {
+    windows_file_identity(file)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn directory_file_identity(_file: &File) -> Result<(u64, u128)> {
+    bail!("Bu platformda ayna kökü kimliği doğrulanamıyor")
+}
+
+fn verify_directory_identity(path: &Path, meta: &Metadata, expected: (u64, u128)) -> Result<()> {
+    #[cfg(unix)]
+    let actual = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), u128::from(meta.ino()))
+    };
+    #[cfg(not(unix))]
+    let actual = {
+        let _ = meta;
+        directory_file_identity(&directory_handle(path)?)?
+    };
+    let _ = path;
+    if actual != expected {
+        bail!("Ajan oturumunda sabitlenmiş ayna kökü kimliği değişti");
+    }
+    Ok(())
+}
+
 struct LocatedPage {
     path: PathBuf,
     meta: PageMeta,
@@ -195,6 +274,7 @@ struct LocatedPage {
 struct Reader {
     selected: PathBuf,
     root: PathBuf,
+    pinned_identity: Option<(u64, u128)>,
     bytes: usize,
     entries: usize,
     issue_count: usize,
@@ -203,15 +283,30 @@ struct Reader {
 
 impl Reader {
     fn new(dir: &Path) -> Result<Self> {
+        Self::new_internal(dir, None)
+    }
+
+    fn new_pinned(root: &AgentRoot) -> Result<Self> {
+        Self::new_internal(&root.path, Some(root.identity))
+    }
+
+    fn new_internal(dir: &Path, pinned_identity: Option<(u64, u128)>) -> Result<Self> {
         let selected: PathBuf = dir.components().collect();
         let meta = fs::symlink_metadata(&selected).context("Ayna klasörü okunamadı")?;
         if link_like(&meta) || !meta.is_dir() {
             bail!("Ayna kökü normal bir klasör olmalı (symlink/junction değil)");
         }
         let root = selected.canonicalize().context("Ayna kökü çözümlenemedi")?;
+        if let Some(expected) = pinned_identity {
+            if root != selected {
+                bail!("Ajan oturumunda sabitlenmiş ayna kökü değişti");
+            }
+            verify_directory_identity(&root, &meta, expected)?;
+        }
         let mut reader = Self {
             selected,
             root,
+            pinned_identity,
             bytes: 0,
             entries: 0,
             issue_count: 0,
@@ -234,6 +329,9 @@ impl Reader {
         let root_meta = fs::symlink_metadata(&self.root).context("Ayna kökü artık okunamıyor")?;
         if link_like(&root_meta) || !root_meta.is_dir() || self.root.canonicalize()? != self.root {
             bail!("Ayna kökü değişti");
+        }
+        if let Some(expected) = self.pinned_identity {
+            verify_directory_identity(&self.root, &root_meta, expected)?;
         }
         if rel.as_os_str().is_empty() {
             return Ok(Some(root_meta));
@@ -743,6 +841,132 @@ pub(super) fn diff(dir: &Path, cwd: &Path, target: &str) -> Result<Value> {
         value["complete"] = json!(false);
     }
     Ok(value)
+}
+
+const AGENT_EXCERPT_BYTES: usize = 1024;
+const AGENT_OUTPUT_BYTES: usize = 64 * 1024;
+
+pub(super) fn pin_agent_root(dir: &Path) -> Result<AgentRoot> {
+    let path = Reader::new(dir)?.root;
+    let handle = directory_handle(&path)?;
+    let identity = directory_file_identity(&handle)?;
+    let scope = AgentRoot {
+        path,
+        identity,
+        _handle: handle,
+    };
+    // Validate marker again under the held directory identity.
+    Reader::new_pinned(&scope)?;
+    Ok(scope)
+}
+
+/// Same Stage A bounded reader, but an intentionally narrower result contract:
+/// no arbitrary path, no raw XHTML, no unrestricted page body, citations by
+/// exact ID/version/current content SHA and line.
+pub(super) fn agent_search(root: &AgentRoot, term: &str, limit: usize) -> Result<Value> {
+    let mut reader = Reader::new_pinned(root)?;
+    let pages = reader.pages();
+    let needle = term.to_lowercase();
+    let mut hits = Vec::new();
+    let mut bytes = 0usize;
+    let mut limit_reached = false;
+    let mut output_limited = false;
+    let mut excerpt_truncated = false;
+    'outer: for (path, meta) in pages {
+        let content = match reader.read_text(&path.join("page.md"), PAGE_LIMIT) {
+            Ok(content) => content,
+            Err(e) => {
+                reader.issue(&path.join("page.md"), e);
+                continue;
+            }
+        };
+        let mut hash = None;
+        for (idx, line) in content.lines().enumerate() {
+            if !line.to_lowercase().contains(&needle) {
+                continue;
+            }
+            let hash = hash.get_or_insert_with(|| sha_hex(&content));
+            let (excerpt, truncated) = clipped(line, AGENT_EXCERPT_BYTES);
+            excerpt_truncated |= truncated;
+            let (title, title_truncated) = clipped(&meta.title, AGENT_EXCERPT_BYTES);
+            let hit = json!({
+                "page_id": meta.id, "title": title, "title_truncated": title_truncated,
+                "version": meta.version, "content_sha256": hash, "dirty": *hash != meta.content_hash,
+                "line": idx + 1, "excerpt": excerpt, "excerpt_truncated": truncated
+            });
+            let len = serde_json::to_string(&hit)?.len();
+            if bytes.saturating_add(len) > AGENT_OUTPUT_BYTES {
+                output_limited = true;
+                break 'outer;
+            }
+            bytes += len;
+            hits.push(hit);
+            if hits.len() == limit {
+                limit_reached = true;
+                break 'outer;
+            }
+        }
+    }
+    let mut response = json!({"count":hits.len(),"hits":hits,"limit_reached":limit_reached,
+        "output_limited":output_limited,"excerpt_truncated":excerpt_truncated});
+    reader
+        .checked(Path::new(""))?
+        .ok_or_else(|| anyhow!("Ajan ayna kökü kayboldu"))?;
+    reader.evidence(&mut response);
+    response["remote_checked"] = json!(false);
+    if limit_reached || output_limited || excerpt_truncated {
+        response["complete"] = json!(false);
+    }
+    Ok(response)
+}
+
+pub(super) fn agent_page(
+    root: &AgentRoot,
+    page_id: &str,
+    start_line: usize,
+    count: usize,
+) -> Result<Value> {
+    let mut reader = Reader::new_pinned(root)?;
+    // Exact numeric IDs only, validated by Scope; no path from caller.
+    let LocatedPage { path, meta, .. } = reader.locate(&root.path, page_id)?;
+    let content = reader.read_text(&path.join("page.md"), PAGE_LIMIT)?;
+    let content_hash = sha_hex(&content);
+    let total = content.lines().count();
+    if start_line > total.max(1) {
+        bail!("İstenen başlangıç satırı yerel sayfanın dışında");
+    }
+    let mut lines = Vec::new();
+    let mut bytes = 0usize;
+    let mut output_limited = false;
+    let mut excerpt_truncated = false;
+    for (idx, line) in content.lines().enumerate().skip(start_line - 1).take(count) {
+        let (excerpt, truncated) = clipped(line, AGENT_EXCERPT_BYTES);
+        excerpt_truncated |= truncated;
+        let row = json!({"line":idx+1,"excerpt":excerpt,"excerpt_truncated":truncated});
+        let len = serde_json::to_string(&row)?.len();
+        if bytes.saturating_add(len) > AGENT_OUTPUT_BYTES {
+            output_limited = true;
+            break;
+        }
+        bytes += len;
+        lines.push(row);
+    }
+    let next = start_line.saturating_add(lines.len());
+    let (title, title_truncated) = clipped(&meta.title, AGENT_EXCERPT_BYTES);
+    let mut response = json!({"page_id":meta.id,"title":title,"title_truncated":title_truncated,
+        "version":meta.version,"dirty":content_hash != meta.content_hash,"content_sha256":content_hash,
+        "start_line":start_line,"lines":lines,"total_lines":total,
+        "next_line": (next <= total).then_some(next), "output_limited":output_limited,
+        "excerpt_truncated":excerpt_truncated});
+    reader
+        .checked(Path::new(""))?
+        .ok_or_else(|| anyhow!("Ajan ayna kökü kayboldu"))?;
+    reader.evidence(&mut response);
+    response["remote_checked"] = json!(false);
+    if output_limited || excerpt_truncated {
+        response["complete"] = json!(false);
+    }
+    Ok(response)
 }
 
 #[cfg(test)]
