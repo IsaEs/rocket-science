@@ -546,7 +546,16 @@ $("deleteProfile").onclick = async () => {
 $("startAll").onclick = () => startMany(selected());
 $("stopAll").onclick = () => stopMany(Object.keys(data.status));
 
+// Keep the first/focused service responsive without starting one git process
+// per row on constrained Windows desktops. A replaced/closed view drops queued
+// work, while in-flight reads settle before a new batch or fetch starts.
+const VERSION_WORKERS = 3;
+let versionGeneration = 0;
+let versionLoad = Promise.resolve();
+let versionFetching = false;
 function versionRows(focus) {
+  const generation = ++versionGeneration;
+  const tasks = [];
   const set = members();
   const ordered = data.services.filter(shown).sort((a, b) => inProfile(set, b.name) - inProfile(set, a.name));
   const rows = ordered.map((service) => {
@@ -554,17 +563,22 @@ function versionRows(focus) {
     const select = el("select", { ariaLabel: `${service.name} canlı sürümü` },
       el("option", { value: saved, textContent: saved || "Yükleniyor…" }));
     const note = el("span", { textContent: service.name });
-    invoke("versions", { service: service.name }).then((versions) => {
-      const all = saved && !versions.includes(saved) ? [saved, ...versions] : versions;
-      select.replaceChildren(el("option", { value: "", textContent: "Repodaki açık hali" }),
-        ...all.map((v) => el("option", { value: v, textContent: v })));
-      select.value = saved;
-      if (service.name === focus) select.focus();
-      if (!versions.length) note.textContent = `${service.name}: filtreye uyan tag/branch yok`;
-    }).catch((e) => {
-      note.textContent = `${service.name}: ${e}`;
-      select.replaceChildren(el("option", { value: saved, textContent: saved || "Alınamadı" }));
-    });
+    tasks.push({ name: service.name, run: async () => {
+      try {
+        const versions = await invoke("versions", { service: service.name });
+        if (generation !== versionGeneration || !$("versions").open) return;
+        const all = saved && !versions.includes(saved) ? [saved, ...versions] : versions;
+        select.replaceChildren(el("option", { value: "", textContent: "Repodaki açık hali" }),
+          ...all.map((v) => el("option", { value: v, textContent: v })));
+        select.value = saved;
+        if (service.name === focus) select.focus();
+        if (!versions.length) note.textContent = `${service.name}: filtreye uyan tag/branch yok`;
+      } catch (e) {
+        if (generation !== versionGeneration || !$("versions").open) return;
+        note.textContent = `${service.name}: ${e}`;
+        select.replaceChildren(el("option", { value: saved, textContent: saved || "Alınamadı" }));
+      }
+    } });
     select.onchange = async () => {
       await invoke("set_live", { service: service.name, version: select.value })
         .catch((e) => (note.textContent = `${service.name}: ${e}`));
@@ -574,22 +588,47 @@ function versionRows(focus) {
   });
   $("versionRows").replaceChildren(...(rows.length ? rows
     : [el("p", { textContent: "Henüz servis yok." })]));
+  // Prioritize the service the user clicked without changing visible ordering.
+  tasks.sort((a, b) => Number(b.name === focus) - Number(a.name === focus));
+  versionLoad = versionLoad.then(async () => {
+    let next = 0;
+    const worker = async () => {
+      while (generation === versionGeneration && $("versions").open && next < tasks.length) {
+        await tasks[next++].run();
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(VERSION_WORKERS, tasks.length) }, worker));
+  });
+  return versionLoad;
 }
 function openVersions(focus) {
-  $("fetchResult").textContent = "";
-  $("versions").showModal();
-  versionRows(focus);
+  if (!versionFetching) $("fetchResult").textContent = "";
+  if (!$("versions").open) $("versions").showModal();
+  if (!versionFetching) versionRows(focus);
 }
+$("versions").addEventListener("close", () => {
+  if (!$("versions").open) ++versionGeneration;
+});
 $("openVersions").onclick = () => openVersions();
 $("fetch").onclick = async () => {
+  if (versionFetching) return;
+  versionFetching = true;
+  $("fetch").disabled = true;
+  ++versionGeneration;
+  $("versionRows").querySelectorAll("select").forEach(select => { select.disabled = true; });
   $("fetchResult").textContent = "Alınıyor…";
   try {
+    // Stop queued reads and wait for the current bounded batch to finish.
+    await versionLoad;
     const failed = await invoke("fetch");
     $("fetchResult").textContent = failed.length ? failed.join(" | ") : "Güncel";
   } catch (e) {
     $("fetchResult").textContent = String(e);
+  } finally {
+    versionFetching = false;
+    $("fetch").disabled = false;
+    if ($("versions").open) versionRows();
   }
-  versionRows();
 };
 
 async function saveLayout(groups, hidden) {
