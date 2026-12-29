@@ -430,13 +430,21 @@ fn same_approved_package_preflight_and_live_proof_use_exact_pist_key() {
         );
         String::from_utf8(output.stdout).unwrap().trim().to_owned()
     };
-    let origin = f.root.join("remote.git");
-    let seed = f.root.join("seed");
-    let clone = f.root.join("repos/beta-app");
+    // The preflight fixture owns a canonical root for no-follow record
+    // checks; on Windows that includes a verbatim \?\ prefix. Git for
+    // Windows/MSYS rejects that syntax in repository arguments. Use the
+    // ordinary absolute TempDir path for the Git fixture/transport only,
+    // as package_live_proof.rs does, and verify both identify the same root.
+    let git_root = f._temp.path();
+    assert!(git_root.is_absolute());
+    assert_eq!(git_root.canonicalize().unwrap(), f.root);
+    let origin = git_root.join("remote.git");
+    let seed = git_root.join("seed");
+    let clone = git_root.join("repos/beta-app");
     std::fs::create_dir_all(&seed).unwrap();
     std::fs::create_dir_all(clone.parent().unwrap()).unwrap();
     git(
-        &f.root,
+        git_root,
         &["init", "--bare", "-b", "main", origin.to_str().unwrap()],
     );
     git(&seed, &["init", "-b", "main"]);
@@ -453,23 +461,23 @@ fn same_approved_package_preflight_and_live_proof_use_exact_pist_key() {
     );
     git(&seed, &["push", "origin", "main", "release/live"]);
     git(
-        &f.root,
+        git_root,
         &["clone", origin.to_str().unwrap(), clone.to_str().unwrap()],
     );
     let fictional = "https://fixture.invalid/scm/BT/beta.git";
     git(&clone, &["remote", "set-url", "origin", fictional]);
     let quote = |p: &Path| toml::Value::String(p.to_string_lossy().into_owned()).to_string();
-    let pist = f.root.join("pist");
+    let pist = git_root.join("pist");
     std::fs::create_dir_all(&pist).unwrap();
     std::fs::write(
         pist.join("pist.toml"),
         format!(
             "workspace={}\nrepos='repos'\n[services.beta-app]\nport=12345\n",
-            quote(&f.root)
+            quote(git_root)
         ),
     )
     .unwrap();
-    let live = f.root.join("live.toml");
+    let live = git_root.join("live.toml");
     std::fs::write(
         &live,
         "version=1\n[services]\nbeta-app='origin/release/live'\n",
@@ -481,7 +489,7 @@ fn same_approved_package_preflight_and_live_proof_use_exact_pist_key() {
         quote(&clone)
     );
     std::fs::write(&f.config, &full_config).unwrap();
-    let bin = f.root.join("bin");
+    let bin = git_root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let wrapper = bin.join(format!("git{}", std::env::consts::EXE_SUFFIX));
     assert!(
@@ -500,12 +508,12 @@ fn same_approved_package_preflight_and_live_proof_use_exact_pist_key() {
         std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
     )
     .unwrap();
-    let observations = f.root.join("observations");
+    let observations = git_root.join("observations");
     let request = json!({"action":"package_live_proof","key":"DEMO-1","package":"p2","expected_revision":2,"expected_binding":work.package_binding_digest(),"live_key":"beta-app"});
     let request_file = f.root.join("proof.json");
     std::fs::write(&request_file, request.to_string()).unwrap();
     let result = Command::new(env!("CARGO_BIN_EXE_ted"))
-        .current_dir(&f.root)
+        .current_dir(git_root)
         .args(["workspace", "--config"])
         .arg(&f.config)
         .arg("--request")
@@ -513,8 +521,8 @@ fn same_approved_package_preflight_and_live_proof_use_exact_pist_key() {
         .env("PATH", path)
         .env("PIST_HOME", pist)
         .env("LIVE_VERSIONS_FILE", live)
-        .env("HOME", &f.root)
-        .env("USERPROFILE", &f.root)
+        .env("HOME", git_root)
+        .env("USERPROFILE", git_root)
         .env("FIXTURE_REAL_GIT", &real_git)
         .env("FIXTURE_LOCAL_REMOTE", &origin)
         .env("FIXTURE_OBSERVATIONS", &observations)
