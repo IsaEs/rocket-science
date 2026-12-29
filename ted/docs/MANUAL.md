@@ -377,3 +377,44 @@ Terminal düğmesinin yanındaki **Output**, TED daemon’ının son 500 tamamla
 ### Yerel proje belleği (salt okunur)
 
 Seçili Jira işinin sınırlandırılmış kayıt kanıtı: İşler → Oturumlar → Proje belleği. CLI: `ted work --config ted.toml memory KEY --limit 30`; MCP: `ted_workspace_project_memory(key,limit?)`. Serbest metin ve sağlayıcı kimliği çıkarılır; Git/PR/canlı süreç kanıtı veya onay değildir. [Ayrıntılar ve sınırlar](PROJECT-MEMORY.md).
+
+### Birleşik branch-öncesi iş akışı kanıtı (salt okunur)
+
+Geliştirme alt görevi **zaten mevcut** ve paket/onay bağı güncelken
+`ted_workspace_workflow_readiness` ya da aynı JSON ile
+`ted workspace --config ted.toml --request readiness.json`
+(auth HTTP: `POST /api/workspace`, TED oturum tokenı) tek paket için
+birleşik yan yana kanıt verir:
+
+```json
+{"action":"workflow_readiness","key":"DEMO-1","package":"p1","expected_revision":2,"expected_draft_digest":"<güncel-analiz-digest>","expected_binding":"<güncel-paket-digest>","live_key":"svc","environment":"dev","epic_ref":"refs/heads/epic/DEMO-99_dev"}
+```
+
+MCP'de action yoktur. İsteğe bağlı `expected_epic_sha` tam önceki
+gözlem SHA'sıdır. Tam Pist servis anahtarı, `jira.development.services`,
+`releases.repos` (hem paket hem live anahtarı), `agent.repos` içindeki
+kimlik bilgisiz HTTPS origin ve `epic_integration.allow` içindeki açık,
+üretim dışı ortam/depo/ref/origin bağı birebir eşleşmelidir. Yeni
+bir servis, ortam, branch veya origin tahmin edilmez. Local path origin
+bu birleşik işlemde kabul edilmez.
+
+Önce Jira parent/Development Task type+service+Content Type ve aktör/site
+kapsamı okunur; aynı onaylı iş kaydı SHA'sına bağlı canlı/epic Git
+gözlemleri alınır; Jira ve yerel kayıt yeniden doğrulanır. İki Git
+uzak ref ilanı hem canlı nesneyi hem epic SHA'yı hem görünür eski görev
+branch'inin bulunmadığını birlikte kontrol eder. Epic canlı kaynak
+veya görev branch'i olamaz. Canlı ana klon/yerel tracking/tag kanıtı
+mevcut salt-okunur `package_live_proof` kapılarını aynen kullanır.
+Epic SHA yalnız uzak gözlemdir; epic yerel nesnesi, PR, conflict,
+deploy veya merge kanıtı değildir. Mevcut/blocked/done paket ya da
+PR kaydı, eski bağ, eksik/uyuşmayan Jira kanıtı veya değişen ref
+reddedilir. Toplam 180 s sınır; hata halinde tam kanıt verilmez.
+
+Başarı `exact_observations_match`, `evidence_complete:true`
+yalnız sıralı tekrar doğrulanmış gözlemdir; atomik snapshot, rezervasyon,
+branch/worktree yaratma veya kullanıcı yetkisi değildir. Tüm yazma,
+Jira create, merge/push/deploy/provider başlatma ve apply bayrakları false.
+Henüz PR yoksa eski epic PR advisory yolu çağrılmaz: PR ve sonraki teknik
+kontroller ayrı aşamadır. Canlı dosyadaki ref deploy edilmiş sürüm kanıtı
+olarak sunulmaz. Yerel iş dosyası, Git ref/config/index ve Jira değişmez;
+yalnız bounded read, geçici Git gözlem alanı ve normal tanı akışı.

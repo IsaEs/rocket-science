@@ -295,6 +295,12 @@ fn repo_identity(origin: &str) -> Option<String> {
     let project = parts.next()?;
     (local_name(project) && local_name(repo)).then(|| format!("{project}/{repo}"))
 }
+pub(crate) fn configured_https_repo(origin: &str) -> Option<String> {
+    valid_origin(origin)
+        .then(|| repo_identity(origin))
+        .flatten()
+}
+
 fn live_ref(
     bytes: &[u8],
     service: &str,
@@ -515,6 +521,7 @@ struct Advertisement {
     reference: String,
     object: String,
     commit: String,
+    epic_sha: Option<String>,
 }
 fn parse_advertisement(out: &str, candidates: &[String]) -> Result<Advertisement> {
     let mut rows = BTreeMap::new();
@@ -559,13 +566,61 @@ fn parse_advertisement(out: &str, candidates: &[String]) -> Result<Advertisement
         reference: reference.clone(),
         object,
         commit,
+        epic_sha: None,
     })
 }
+
+/// Internal pre-branch target, admitted by the exact configured epic allow
+/// identity before invoking the proof. No endpoint or checkout from callers.
+pub(crate) struct EpicTarget<'a> {
+    pub reference: &'a str,
+    pub expected_sha: Option<&'a str>,
+}
+
+fn split_epic_advertisement(
+    out: &str,
+    candidates: &[String],
+    epic: Option<&EpicTarget<'_>>,
+) -> Result<Advertisement> {
+    let Some(epic) = epic else {
+        return parse_advertisement(out, candidates);
+    };
+    let mut baseline = String::new();
+    let mut epic_sha = None;
+    for line in out.lines() {
+        let (sha, name) = line.split_once('\t').context("Uzak ref çıktısı geçersiz")?;
+        if name == epic.reference {
+            ensure!(
+                full_sha(sha) && sha.bytes().any(|b| b != b'0') && epic_sha.is_none(),
+                "Epic uzak nesne kanıtı çelişkili"
+            );
+            epic_sha = Some(sha.to_ascii_lowercase());
+        } else {
+            baseline.push_str(line);
+            baseline.push('\n');
+        }
+    }
+    let sha = epic_sha.context("Tam epic branch uzakta bulunamadı")?;
+    ensure!(
+        epic.expected_sha
+            .is_none_or(|expected| expected.eq_ignore_ascii_case(&sha)),
+        "Beklenen epic SHA değişti; yeniden gözlem gerekli"
+    );
+    let mut parsed = parse_advertisement(&baseline, candidates)?;
+    ensure!(
+        parsed.commit.len() == sha.len(),
+        "Epic/canlı SHA biçimi çelişkili"
+    );
+    parsed.epic_sha = Some(sha);
+    Ok(parsed)
+}
+
 async fn advertise(
     origin: &str,
     candidates: &[String],
     package: &PackageIdentity,
     scratch: &Scratch,
+    epic: Option<&EpicTarget<'_>>,
 ) -> Result<Advertisement> {
     // One remote advertisement checks the live ref and detects any visible
     // existing task branch; do not infer absence from stale local tracking
@@ -573,6 +628,18 @@ async fn advertise(
     // this exact same query.
     let task_ref = format!("refs/heads/{}", package.branch);
     let mut patterns = candidates.to_vec();
+    if let Some(epic) = epic {
+        ensure!(
+            epic.reference != task_ref
+                && !candidates.iter().any(|r| r == epic.reference)
+                && epic
+                    .reference
+                    .strip_prefix("refs/heads/")
+                    .is_some_and(valid_refname),
+            "Epic, görev ve canlı ref kimlikleri bağımsız olmalı"
+        );
+        patterns.push(epic.reference.into());
+    }
     if !patterns.contains(&task_ref) {
         patterns.push(task_ref.clone());
     }
@@ -591,7 +658,7 @@ async fn advertise(
             .is_some_and(|(_, name)| name == task_ref)),
         "Uzak görev branch'i zaten var; mevcut çalışmayı koruyun"
     );
-    parse_advertisement(&out, candidates)
+    split_epic_advertisement(&out, candidates, epic)
 }
 async fn new_branch(path: &Path, package: &PackageIdentity, scratch: &Scratch) -> Result<()> {
     let branch = format!("refs/heads/{}", package.branch);
@@ -668,6 +735,14 @@ async fn local_snapshot(path: &Path, a: &Advertisement, scratch: &Scratch) -> Re
     Ok(())
 }
 
+pub(crate) struct ProofRequest<'a> {
+    pub key: &'a str,
+    pub package: &'a str,
+    pub expected_revision: u64,
+    pub expected_binding: &'a str,
+    pub live_key: &'a str,
+}
+
 pub(crate) async fn prove(
     config: &TedConfig,
     state: &Path,
@@ -682,26 +757,47 @@ pub(crate) async fn prove(
         prove_inner(
             config,
             state,
-            key,
-            package,
-            expected_revision,
-            expected_binding,
-            live_key,
+            ProofRequest {
+                key,
+                package,
+                expected_revision,
+                expected_binding,
+                live_key,
+            },
+            None,
         ),
     )
     .await
     .context("Canlı kanıt toplam zaman sınırı")?
 }
 
+pub(crate) async fn prove_with_epic(
+    config: &TedConfig,
+    state: &Path,
+    request: ProofRequest<'_>,
+    epic: &EpicTarget<'_>,
+) -> Result<Value> {
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        prove_inner(config, state, request, Some(epic)),
+    )
+    .await
+    .context("Canlı/epic kanıt toplam zaman sınırı")?
+}
+
 async fn prove_inner(
     config: &TedConfig,
     state: &Path,
-    key: &str,
-    package: &str,
-    expected_revision: u64,
-    expected_binding: &str,
-    live_key: &str,
+    request: ProofRequest<'_>,
+    epic: Option<&EpicTarget<'_>>,
 ) -> Result<Value> {
+    let ProofRequest {
+        key,
+        package,
+        expected_revision,
+        expected_binding,
+        live_key,
+    } = request;
     ensure!(
         key.len() <= 80
             && crate::radar_bridge::valid_issue_key(key)
@@ -736,6 +832,12 @@ async fn prove_inner(
         .as_deref()
         .filter(|s| valid_origin(s))
         .context("Açık, kimlik bilgisiz HTTPS origin veya mutlak yerel repo yolu gerekli")?;
+    if epic.is_some() {
+        ensure!(
+            configured_https_repo(origin).is_some(),
+            "Epic evidence requires a configured credential-free HTTPS repository"
+        );
+    }
     let agent_path = agent
         .path
         .as_ref()
@@ -759,12 +861,12 @@ async fn prove_inner(
     let scratch = Scratch::new()?;
     checkout(&clone, origin, &scratch).await?;
     new_branch(&clone, &identity, &scratch).await?;
-    let before = advertise(origin, &candidates, &identity, &scratch).await?;
+    let before = advertise(origin, &candidates, &identity, &scratch, epic).await?;
     local_snapshot(&clone, &before, &scratch).await?;
-    let after = advertise(origin, &candidates, &identity, &scratch).await?;
+    let after = advertise(origin, &candidates, &identity, &scratch, epic).await?;
     ensure!(
         before == after,
-        "Uzak canlı ref doğrulama sırasında değişti"
+        "Uzak canlı/epic ref doğrulama sırasında değişti"
     );
     checkout(&clone, origin, &scratch).await?;
     local_snapshot(&clone, &after, &scratch).await?;
@@ -785,15 +887,20 @@ async fn prove_inner(
             )? == identity,
         "Paket/ayar/canlı kayıt kanıtı değişti; tekrar doğrulayın"
     );
-    Ok(
-        json!({"schema":1,"story":key,"package":package,"analysis_revision":expected_revision,
+    let mut proof = json!({"schema":1,"story":key,"package":package,"analysis_revision":expected_revision,
         "package_binding_digest":expected_binding,"subtask":identity.subtask,"service":identity.service,
         "branch":identity.branch,"pist_kind":kind,"live_key":live_key,"configured_ref":reference,
         "remote_ref":after.reference,"remote_object_sha":after.object,"commit_sha":after.commit,
         "origin_verified":true,"local_snapshot_matches":true,"remote_rechecked":true,"task_branch_advertised":false,
         "checked_at":chrono::Utc::now().to_rfc3339(),"worktree_preparation_authorized":false,"write_authorized":false,"deploy_proven":false,"writes":"none",
-        "note":"Snapshot only. Re-run before explicit authorized Pist strict worktree preparation; does not authorize or create a worktree."}),
-    )
+        "note":"Snapshot only. Re-run before explicit authorized Pist strict worktree preparation; does not authorize or create a worktree."});
+    if let Some(epic) = epic {
+        use sha2::{Digest, Sha256};
+        proof["work_snapshot_digest"] = json!(format!("{:x}", Sha256::digest(&work_bytes)));
+        proof["epic_ref"] = json!(epic.reference);
+        proof["epic_sha"] = json!(after.epic_sha.context("Epic gözlemi eksik")?);
+    }
+    Ok(proof)
 }
 
 #[cfg(test)]

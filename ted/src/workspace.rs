@@ -349,6 +349,18 @@ pub enum Request {
         expected_draft_digest: String,
         expected_binding: String,
     },
+    WorkflowReadiness {
+        key: String,
+        package: String,
+        expected_revision: u64,
+        expected_draft_digest: String,
+        expected_binding: String,
+        live_key: String,
+        environment: String,
+        epic_ref: String,
+        #[serde(default)]
+        expected_epic_sha: Option<String>,
+    },
     ProjectMemory {
         key: String,
         #[serde(default = "default_memory_limit")]
@@ -519,7 +531,7 @@ pub async fn execute(
     // Exact proof uses only its one configured repository. Do not run origin
     // hint discovery in unrelated repositories before this read-only request.
     let store = Store::new(state_dir).with_session_root(&config.agent.session_root);
-    let store = if matches!(&req, PackageLiveProof { .. }) {
+    let store = if matches!(&req, PackageLiveProof { .. } | WorkflowReadiness { .. }) {
         store
     } else {
         store.with_origin_hints(crate::agent_run::origin_hints(&config.agent.repos))
@@ -578,6 +590,35 @@ pub async fn execute(
                     expected_revision,
                     expected_draft_digest,
                     expected_binding,
+                },
+            )
+            .await
+        }
+        WorkflowReadiness {
+            key,
+            package,
+            expected_revision,
+            expected_draft_digest,
+            expected_binding,
+            live_key,
+            environment,
+            epic_ref,
+            expected_epic_sha,
+        } => {
+            crate::development_preflight::readiness(
+                config,
+                cwd,
+                state_dir,
+                crate::development_preflight::ReadinessRequest {
+                    key,
+                    package,
+                    expected_revision,
+                    expected_draft_digest,
+                    expected_binding,
+                    live_key,
+                    environment,
+                    epic_ref,
+                    expected_epic_sha,
                 },
             )
             .await

@@ -10,6 +10,7 @@ fn main() {
     let real = env::var_os("FIXTURE_REAL_GIT").unwrap();
     // Locate the command after fixture-owned fixed Git options. No fallback
     // to fetch/push or helper transports, even if production regresses.
+    let mut drift_epic = false;
     let mut i = 0;
     while i < args.len() {
         if args[i] == "-c" {
@@ -31,10 +32,14 @@ fn main() {
             }
             args[i + 2] = env::var_os("FIXTURE_LOCAL_REMOTE").unwrap();
             use std::io::Write;
+            let observations = env::var_os("FIXTURE_OBSERVATIONS").unwrap();
+            let count = std::fs::read_to_string(&observations).unwrap_or_default().lines().count();
+            drift_epic = count % 2 == 1 && env::var_os("FIXTURE_EPIC_DRIFT_FILE")
+                .is_some_and(|p| std::path::Path::new(&p).is_file());
             let mut marker = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(env::var_os("FIXTURE_OBSERVATIONS").unwrap())
+                .open(observations)
                 .unwrap();
             writeln!(marker, "local advertisement").unwrap();
         }
@@ -44,6 +49,27 @@ fn main() {
         Some("remote") if args.get(i + 1).is_some_and(|v| v == "get-url") => {}
         Some("rev-parse" | "for-each-ref" | "cat-file") => {}
         _ => process::exit(91),
+    }
+    if drift_epic {
+        use std::io::Write;
+        let output = Command::new(real).args(args).output().unwrap();
+        if output.status.success() {
+            // Contradict only the second epic advertisement in this fake
+            // transport. No fixture or real ref needs to be modified.
+            let text = String::from_utf8(output.stdout).unwrap();
+            for line in text.lines() {
+                if let Some((sha,"refs/heads/epic/DEMO-99_dev")) = line.split_once('\t') {
+                    let mut sha = sha.as_bytes().to_vec();
+                    sha[0] = if sha[0] == b'a' { b'b' } else { b'a' };
+                    writeln!(std::io::stdout(),"{}\trefs/heads/epic/DEMO-99_dev",String::from_utf8(sha).unwrap()).unwrap();
+                } else {
+                    writeln!(std::io::stdout(),"{line}").unwrap();
+                }
+            }
+        } else {
+            std::io::stderr().write_all(&output.stderr).unwrap();
+        }
+        process::exit(output.status.code().unwrap_or(92));
     }
     let status = Command::new(real).args(args).status().unwrap();
     process::exit(status.code().unwrap_or(92));

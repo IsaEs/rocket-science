@@ -211,7 +211,7 @@ fn workspace_tools() -> Vec<Value> {
         entries.push(json!({
         "name":format!("ted_workspace_{name}"),"description":desc,
         "inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false},
-        "annotations":{"readOnlyHint":read_only,"destructiveHint":false,"openWorldHint":matches!(name,"issues"|"work_context"|"morning"|"resume"|"development_preflight"|"package_live_proof")}
+        "annotations":{"readOnlyHint":read_only,"destructiveHint":false,"openWorldHint":matches!(name,"issues"|"work_context"|"morning"|"resume"|"development_preflight"|"package_live_proof"|"workflow_readiness")}
     }))
     };
     tool(
@@ -238,6 +238,22 @@ fn workspace_tools() -> Vec<Value> {
             "expected_revision",
             "expected_binding",
             "live_key",
+        ],
+        true,
+    );
+    tool(
+        "workflow_readiness",
+        "Read-only exact pre-branch evidence for one reviewed concrete package: rechecks Jira Development Task child/type/service/Content Type, configured non-production epic target and two fresh live/epic ref observations. No branch creation, worktree, PR, deploy, merge, push or provider launch authority. No caller checkout/endpoint.",
+        json!({"key":strg(),"package":strg(),"expected_revision":{"type":"integer","minimum":0},"expected_draft_digest":strg(),"expected_binding":strg(),"live_key":strg(),"environment":strg(),"epic_ref":strg(),"expected_epic_sha":strg()}),
+        &[
+            "key",
+            "package",
+            "expected_revision",
+            "expected_draft_digest",
+            "expected_binding",
+            "live_key",
+            "environment",
+            "epic_ref",
         ],
         true,
     );
@@ -1194,7 +1210,7 @@ mod tests {
         assert_eq!(unique.len(), names.len(), "tool names are unique");
         assert!(names.iter().any(|n| n == "ted_epic_pr_check"));
         assert!(names.iter().any(|n| n == "ted_epic_integration_check"));
-        assert_eq!(names.len(), 113);
+        assert_eq!(names.len(), 114);
         let live_proof = tools()
             .into_iter()
             .find(|t| t["name"] == "ted_workspace_package_live_proof")
@@ -1202,6 +1218,15 @@ mod tests {
         assert_eq!(live_proof["annotations"]["readOnlyHint"], true);
         assert_eq!(live_proof["annotations"]["openWorldHint"], true);
         assert_eq!(live_proof["inputSchema"]["additionalProperties"], false);
+        let readiness = tools()
+            .into_iter()
+            .find(|t| t["name"] == "ted_workspace_workflow_readiness")
+            .unwrap();
+        assert_eq!(readiness["annotations"]["readOnlyHint"], true);
+        assert_eq!(readiness["annotations"]["openWorldHint"], true);
+        assert_eq!(readiness["annotations"]["destructiveHint"], false);
+        assert_eq!(readiness["inputSchema"]["additionalProperties"], false);
+
         assert!(names.iter().any(|n| n == "ted_workspace_package_set"));
         assert!(names.iter().any(|n| n == "ted_workspace_package_review"));
         assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());

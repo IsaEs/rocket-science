@@ -115,6 +115,43 @@ impl EpicIntegrationConfig {
         }
         Ok(())
     }
+    /// Pre-branch read only: exact configured target, not PR/integration
+    /// approval or deployment mapping. The package origin must independently
+    /// match the observed configured main clone in the live proof.
+    pub(crate) fn prebranch_target(
+        &self,
+        environment: &str,
+        project: &str,
+        repo: &str,
+        epic_ref: &str,
+        feature_ref: &str,
+        origin: &str,
+    ) -> Result<()> {
+        self.validate()?;
+        ensure!(
+            valid_identifier(project)
+                && valid_identifier(repo)
+                && valid_head_ref(feature_ref)
+                && !protected_ref(feature_ref)
+                && !self
+                    .allow
+                    .iter()
+                    .any(|a| a.project.eq_ignore_ascii_case(project)
+                        && a.repo.eq_ignore_ascii_case(repo)
+                        && a.epic_ref == feature_ref),
+            "Feature ref is not independent of configured epic/default/release refs"
+        );
+        ensure!(
+            self.allow.iter().any(|a| a.environment == environment
+                && a.project == project
+                && a.repo == repo
+                && a.epic_ref == epic_ref
+                && a.origin_url == origin),
+            "Exact configured non-production epic target, repository and origin required"
+        );
+        Ok(())
+    }
+
     fn matching(&self, r: &Request) -> Option<&EpicIntegrationAllow> {
         self.allow.iter().find(|a| {
             a.environment.eq_ignore_ascii_case(&r.environment)
