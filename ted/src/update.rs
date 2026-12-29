@@ -104,12 +104,11 @@ pub fn run_with_target_digest(
             anyhow!("Önce ted update --check ile sürüm ve SHA256SUMS manifestini doğrulayın")
         })?)
     };
-    if let Some(digest) = target_digest {
-        if !valid_digest(digest)
-            || expected.as_ref().map(|e| e.target_digest.as_str()) != Some(digest)
-        {
-            return Err(anyhow!("Onaylanan hedef özeti son denetimle eşleşmiyor"));
-        }
+    if let Some(digest) = target_digest
+        && (!valid_digest(digest)
+            || expected.as_ref().map(|e| e.target_digest.as_str()) != Some(digest))
+    {
+        return Err(anyhow!("Onaylanan hedef özeti son denetimle eşleşmiyor"));
     }
     run_tag(config, state_dir, check_only, force, expected.as_ref())
 }
