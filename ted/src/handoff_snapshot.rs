@@ -81,7 +81,7 @@ pub fn canonical_toplevel(cwd: &Path) -> Option<PathBuf> {
 
 /// Read-only git call with a hard time and output budget; failure or overrun is `None`.
 fn git(cwd: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let mut command = crate::background_process::command("git");
+    let mut command = crate::background_process::tool_command("git");
     // Inherited repository selectors (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, ...) would
     // silently point the evidence at another repository: only `-C <dir>` may choose it.
     for (name, _) in std::env::vars_os() {
