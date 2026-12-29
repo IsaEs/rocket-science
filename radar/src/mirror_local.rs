@@ -104,17 +104,17 @@ fn open_regular(path: &Path) -> io::Result<File> {
 }
 
 fn same_file(a: &Metadata, b: &Metadata) -> bool {
-    if a.len() != b.len() || a.modified().ok() != b.modified().ok() {
-        return false;
-    }
+    let same_metadata = a.len() == b.len() && a.modified().ok() == b.modified().ok();
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if a.dev() != b.dev() || a.ino() != b.ino() {
-            return false;
-        }
+        same_metadata && a.dev() == b.dev() && a.ino() == b.ino()
     }
-    true
+    #[cfg(not(unix))]
+    {
+        // Windows checks full file identity separately on opened handles.
+        same_metadata
+    }
 }
 
 /// Positive single-link identity from the opened file, not a pathname. Windows
