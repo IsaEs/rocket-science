@@ -3476,6 +3476,34 @@ function sameSessionPrompt(key, state, record, candidate, draftDigest, bindingDi
     });
     return { element: h("div", { class: "analysis-prompt" }, h("div", { class: "bar" }, start, copy), preview, msg), refresh };
 }
+// A post-approval *preview*, never a target-authority mutation. Existing
+// approval modes cannot be reassigned safely until the durable writer fence
+// can prove the old target has no pending/live/unknown dispatch. A prepared
+// session's launched=false is not that proof (launch may precede its write).
+function postApprovalTargetPreview(mode, sessions, ready, showCurrent = () => { }) {
+    const selected = h("select", { ariaLabel: "Development hedefi önizlemesi" }, h("option", { value: "same_session", textContent: "Aynı analiz oturumu" + (mode === "same_session" ? " · onaylı hedef" : " · alternatif") }), h("option", { value: "new_session", textContent: "Ayrı development oturumu" + (mode === "new_session" ? " · onaylı hedef" : " · alternatif") }));
+    selected.value = mode;
+    const body = h("div", { class: "small", role: "status" });
+    const render = () => {
+        const choice = selected.value;
+        const targets = sessions.filter(s => s.analysis_session?.stage === (choice === "same_session" ? "analysis" : "development"));
+        const target = targets.length === 1 ? targets[0] : undefined;
+        const alternative = choice !== mode;
+        showCurrent(!alternative);
+        const exact = target && target.cwd && (target.agent === "Claude" || target.agent === "Copilot") &&
+            /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(target.external_id) &&
+            sessions.filter(s => s.id === target.id).length === 1 && sessions.filter(s => s.external_id.toLowerCase() === target.external_id.toLowerCase()).length === 1;
+        const status = alternative ? "Alternatif önizleme · onaylı hedef değişmedi" : ready ? "Mevcut onaylı hedef" : "Mevcut hedef · güncel doğrulama gerekli";
+        body.replaceChildren(...compact([h("strong", { textContent: status }),
+            h("p", { class: "muted small session-path", textContent: exact ? target.agent + " · " + target.id + " · " + target.external_id + " · " + target.cwd :
+                    choice === "new_session" && targets.length === 0 ? "Ayrı development kaydı henüz yok; bu önizleme kayıt oluşturmaz." : "Özgün oturum kimliği/dizini doğrulanabilir kayıt olarak görünmüyor." }),
+            alternative ? h("p", { class: "muted small", textContent: "Hedef değişikliği şu an bloke: önceki oturumun bekleyen, çalışan veya belirsiz yazıcısı olmadığı doğrulanmalı ve yeni hedef ayrıca yerel olarak onaylanmalı. Hazırlanmış görünen kayıt da bunu kanıtlamaz. Mevcut onay ve tüm oturum kayıtları korunuyor." }) : null,
+            h("p", { class: "muted small", textContent: "Bu seçim yalnız önizlemedir; mevcut onay, terminal, yönerge ve kayıt değişmez. Kayıt, çalışan süreç veya geçmiş kanıtı değildir." })]));
+    };
+    selected.addEventListener("change", render);
+    render();
+    return h("div", { class: "analysis-review analysis-target-preview" }, h("label", {}, h("strong", { textContent: "Development hedefi · önizleme" }), selected), body);
+}
 const analysisViews = new Map();
 function analysisPanel(key, work, reload, bindingPending = false, verifiedReady, developmentError, candidate, draftDigest, bindingDigest) {
     const state = work.analysis ?? emptyAnalysis();
@@ -3752,14 +3780,18 @@ function analysisPanel(key, work, reload, bindingPending = false, verifiedReady,
         section.append(h("p", { class: "muted small", textContent: "Paket bağları eksik, belirsiz veya değişti. İş planı ve paketler bölümünde her development paketi için servis, benzersiz alt görev ve alt görev anahtarını içeren branch tamamlanıp onaylanmadan development açılamaz." }));
     if (same) {
         const continuation = h("section", { class: "analysis-continuation" }, h("h4", { textContent: "Aynı analiz oturumunda development" }), h("p", { class: "muted small session-path", textContent: "Onay hedefi: " + same.provider + " · " + same.record_id + " · " + same.external_id + " · " + same.cwd + " · " + same.canonical_cwd }), h("p", { class: "muted small", textContent: "Onaylı geliştirme yönergesini göster/kopyala, aynı açık analiz terminalinde devam et. TED terminal açmaz veya metni otomatik göndermez; oturumun açık olduğu ve sohbet geçmişi doğrulanmış sayılmaz." }));
+        const currentActions = h("div", {});
+        if (approved && record)
+            continuation.append(postApprovalTargetPreview("same_session", work.sessions, ready && verifiedReady === true, current => { currentActions.hidden = !current; }));
+        continuation.append(currentActions);
         if (ready && verifiedReady === true && record && candidate && sameEligible && sameBindingMatches(same, candidate.binding) && draftDigest && bindingDigest && /^[0-9a-f]{64}$/.test(draftDigest) && /^[0-9a-f]{64}$/.test(bindingDigest)) {
             const action = sameSessionPrompt(key, state, record, candidate, draftDigest, bindingDigest, () => continuationBlocked());
             refreshContinuation = action.refresh;
-            continuation.append(action.element);
+            currentActions.append(action.element);
             refreshContinuation();
         }
         else
-            continuation.append(h("p", { class: "muted small", textContent: developmentError || (bindingPending ? "Paket bağlarını yeniden incele." : "Development yönergesi için güncel analiz ve özgün oturum hedefini doğrula.") + " Analiz kaydı korunur." }));
+            currentActions.append(h("p", { class: "muted small", textContent: developmentError || (bindingPending ? "Paket bağlarını yeniden incele." : "Development yönergesi için güncel analiz ve özgün oturum hedefini doğrula.") + " Analiz kaydı korunur." }));
         // Keep this explicit continuation next to the original analysis session,
         // before the optionally collapsed analysis draft, not below all six fields.
         const draft = section.querySelector(".analysis-draft");
@@ -3767,9 +3799,16 @@ function analysisPanel(key, work, reload, bindingPending = false, verifiedReady,
     }
     else if (development) {
         section.append(h("h4", { textContent: development.agent + " development oturumu" }));
+        const currentActions = h("div", {});
+        if (approved && record)
+            section.append(postApprovalTargetPreview("new_session", work.sessions, ready && verifiedReady === true, current => { currentActions.hidden = !current; }));
         if (ready)
-            section.append(analysisPrompt(key, "development", development.agent));
-        section.append(sessionCard(key, development, reload, ready));
+            currentActions.append(analysisPrompt(key, "development", development.agent));
+        currentActions.append(sessionCard(key, development, reload, ready));
+        section.append(currentActions);
+    }
+    else if (approved && record) {
+        section.append(postApprovalTargetPreview("new_session", work.sessions, false));
     }
     section.append(msg);
     return section;
