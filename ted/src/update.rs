@@ -4,12 +4,14 @@ use crate::config::TedConfig;
 use crate::selfupdate::{self, Outcome, Source};
 use anyhow::{Result, anyhow};
 use serde::Serialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
     pub current: Option<String>,
     pub latest: String,
+    pub manifest_sha256: String,
+    pub source_id: String,
     pub tools: Vec<ToolReport>,
 }
 
@@ -17,8 +19,13 @@ pub struct Report {
 pub struct ToolReport {
     pub tool: &'static str,
     pub path: PathBuf,
-    /// `installed`, `current`, `available` (check only) or `failed: ...`.
+    /// `installed`, `restart_needed` (TED on disk is new, this process is old),
+    /// `current`, `available` (check only) or `failed: ...`.
     pub result: String,
+    pub installed_version: Option<String>,
+    pub installed_tag: Option<String>,
+    /// Only TED's current process is measurable; companion process versions are unknown.
+    pub running_tag: Option<String>,
 }
 
 impl Report {
@@ -26,7 +33,7 @@ impl Report {
     pub fn ted_installed(&self) -> bool {
         self.tools
             .iter()
-            .any(|t| t.tool == "ted" && t.result == "installed")
+            .any(|t| t.tool == "ted" && matches!(t.result.as_str(), "installed" | "restart_needed"))
     }
 
     pub fn installed(&self) -> Vec<&'static str> {
@@ -74,35 +81,522 @@ pub fn targets(config: &TedConfig) -> Result<Vec<(&'static str, PathBuf)>> {
 /// Blocking: checks the latest release and, unless `check_only`, installs it for every
 /// target that does not already report that tag. A local (untagged) ted only installs
 /// with `force`.
-pub fn run(config: &TedConfig, check_only: bool, force: bool) -> Result<Report> {
+pub fn run(config: &TedConfig, state_dir: &Path, check_only: bool, force: bool) -> Result<Report> {
+    let expected = if check_only {
+        None
+    } else {
+        Some(status(state_dir).expected_release().ok_or_else(|| {
+            anyhow!("Önce ted update --check ile sürüm ve SHA256SUMS manifestini doğrulayın")
+        })?)
+    };
+    run_tag(config, state_dir, check_only, force, expected.as_ref())
+}
+
+/// A release tag is a plain name; nothing else is ever put into a URL.
+pub fn valid_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag != "."
+        && tag != ".."
+        && tag.len() <= 64
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+pub fn valid_digest(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+#[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ExpectedRelease {
+    pub tag: String,
+    pub manifest_sha256: String,
+    pub source_id: String,
+}
+
+impl ExpectedRelease {
+    pub fn valid(&self) -> bool {
+        valid_tag(&self.tag) && valid_digest(&self.manifest_sha256) && valid_digest(&self.source_id)
+    }
+}
+
+/// Check the latest release, or install only the previously checked exact
+/// tag, source and manifest bytes. All tools use this one immutable manifest.
+pub fn run_tag(
+    config: &TedConfig,
+    state_dir: &Path,
+    check_only: bool,
+    force: bool,
+    expect: Option<&ExpectedRelease>,
+) -> Result<Report> {
     let source = source(config)?;
-    let latest = selfupdate::latest_tag(&source).map_err(|e| anyhow!(e))?;
+    let source_id = selfupdate::source_id(&source);
+    let latest = if check_only {
+        selfupdate::latest_tag(&source).map_err(|e| anyhow!(e))?
+    } else {
+        let exact = expect
+            .filter(|e| e.valid() && e.source_id == source_id)
+            .ok_or_else(|| {
+                anyhow!("Onaylanan sürüm/kaynak/manifest geçersiz; önce tekrar kontrol edin")
+            })?;
+        // Do not accept a caller-supplied digest that was never checked.
+        if status(state_dir).expected_release().as_ref() != Some(exact) {
+            return Err(anyhow!("Onaylanan sürüm/manifest son denetimle eşleşmiyor"));
+        }
+        exact.tag.clone()
+    };
+    if !valid_tag(&latest) {
+        return Err(anyhow!("geçersiz sürüm etiketi"));
+    }
+    let manifest = selfupdate::fetch_manifest(&source, &latest).map_err(|e| anyhow!(e))?;
+    if let Some(exact) = expect {
+        manifest
+            .verify_digest(&exact.manifest_sha256)
+            .map_err(|e| anyhow!(e))?;
+    }
     let current = selfupdate::current_tag().map(str::to_string);
     let install = !check_only && (current.is_some() || force);
+    // Hold the same desktop lock for the complete bundle operation; acquiring
+    // it in a gate callback that returns () would release before the swap.
+    // Check-only still creates no desktop lock and never stops a process.
+    let update_guard = install.then(|| crate::terminal_host::UpdateGuard::acquire(state_dir));
     let mut tools = Vec::new();
     for (tool, path) in targets(config)? {
-        selfupdate::cleanup(&path);
-        let up_to_date = if tool == "ted" {
-            current.as_deref() == Some(latest.as_str())
-        } else {
-            selfupdate::has_tag(&path, &latest)
-        };
-        let result = if up_to_date {
+        let selected = manifest.selected(tool);
+        // Exact bytes, not merely --version tag, classify the installation.
+        let on_disk = selected
+            .as_ref()
+            .is_ok_and(|(_, expected)| selfupdate::installed_checksum_matches(&path, expected));
+        let running = tool != "ted" || current.as_deref() == Some(latest.as_str());
+        let mut result = if let Err(error) = selected {
+            format!("failed: {error}")
+        } else if on_disk && running {
             "current".to_string()
+        } else if on_disk {
+            "restart_needed".to_string()
         } else if !install {
             "available".to_string()
         } else {
-            match selfupdate::install(&source, tool, &latest, &path) {
-                Ok(Outcome::Installed) => "installed".to_string(),
-                Ok(Outcome::AlreadyCurrent) => "current".to_string(),
+            match update_guard
+                .as_ref()
+                .expect("install attempted only with guard result")
+            {
                 Err(error) => format!("failed: {error}"),
+                Ok(guard) => {
+                    let gate = |_staged: &Path| guard.check();
+                    match selfupdate::install_gated(&source, tool, &latest, &manifest, &path, &gate)
+                    {
+                        Ok(Outcome::Installed) => "installed".to_string(),
+                        Ok(Outcome::AlreadyCurrent) if !running => "restart_needed".to_string(),
+                        Ok(Outcome::AlreadyCurrent) => "current".to_string(),
+                        Err(error) => format!("failed: {error}"),
+                    }
+                }
             }
         };
-        tools.push(ToolReport { tool, path, result });
+        let installed_version = selfupdate::version_output(&path);
+        let installed_tag = installed_version.as_deref().and_then(observed_tag);
+        if matches!(result.as_str(), "current" | "installed" | "restart_needed")
+            && installed_tag.as_deref() != Some(latest.as_str())
+        {
+            result = "failed: Diskteki dosya beklenen sürümü bildirmiyor".into();
+        }
+        tools.push(ToolReport {
+            tool,
+            path,
+            result,
+            installed_version,
+            installed_tag,
+            running_tag: if tool == "ted" { current.clone() } else { None },
+        });
     }
-    Ok(Report {
+    let report = Report {
         current,
         latest,
+        manifest_sha256: manifest.digest,
+        source_id,
         tools,
-    })
+    };
+    record(config, state_dir, &report)?;
+    Ok(report)
+}
+
+fn observed_tag(version: &str) -> Option<String> {
+    let (_, tail) = version.rsplit_once(" (")?;
+    let tag = tail.strip_suffix(')')?;
+    valid_tag(tag).then(|| tag.to_owned())
+}
+
+const STATUS_FILE: &str = "update-status.json";
+
+/// What Settings / `ted update --status` show: kept on disk by every check.
+#[derive(Debug, Clone, Serialize, serde::Deserialize, Default)]
+pub struct Status {
+    /// Last observed on-disk TED version; unknown until an executable was probed.
+    pub installed_version: String,
+    pub installed_tag: Option<String>,
+    #[serde(default)]
+    pub running_version: String,
+    #[serde(default)]
+    pub running_tag: Option<String>,
+    pub latest: Option<String>,
+    #[serde(default)]
+    pub manifest_sha256: Option<String>,
+    #[serde(default)]
+    pub source_id: Option<String>,
+    /// `up_to_date`, `available`, `deferred`, `installed_restart_needed`, `partial`,
+    /// `failed` or `unknown`.
+    pub state: String,
+    pub detail: Option<String>,
+    pub notes_url: Option<String>,
+    pub checked_at: Option<String>,
+    pub tools: Vec<ToolStatus>,
+    /// Live state, never stored.
+    #[serde(skip_deserializing)]
+    pub terminal_host: Option<crate::terminal_host::HostStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct ToolStatus {
+    pub tool: String,
+    pub result: String,
+    #[serde(default)]
+    pub installed_version: Option<String>,
+    #[serde(default)]
+    pub installed_tag: Option<String>,
+    #[serde(default)]
+    pub running_tag: Option<String>,
+}
+
+impl Status {
+    pub fn expected_release(&self) -> Option<ExpectedRelease> {
+        let expected = ExpectedRelease {
+            tag: self.latest.clone()?,
+            manifest_sha256: self.manifest_sha256.clone()?,
+            source_id: self.source_id.clone()?,
+        };
+        expected.valid().then_some(expected)
+    }
+}
+
+fn classify(report: &Report) -> (&'static str, Option<String>) {
+    if !report.tools.iter().any(|t| {
+        t.result == "installed"
+            || (t.result.starts_with("failed") && !t.result.starts_with("failed: ertelendi"))
+    }) && let Some(deferred) = report
+        .tools
+        .iter()
+        .find(|t| t.result.starts_with("failed: ertelendi"))
+    {
+        return (
+            "deferred",
+            Some(deferred.result.trim_start_matches("failed: ").to_string()),
+        );
+    }
+    let ted = report.tools.iter().find(|t| t.tool == "ted");
+    // radar / pist that failed or are still behind while TED itself is fine.
+    let others: Vec<String> = report
+        .tools
+        .iter()
+        .filter(|t| t.tool != "ted" && t.result.starts_with("failed"))
+        .map(|t| format!("{}: {}", t.tool, t.result.trim_start_matches("failed: ")))
+        .collect();
+    let partial = |state: &'static str| {
+        if others.is_empty() {
+            (state, None)
+        } else {
+            ("partial", Some(others.join("; ")))
+        }
+    };
+    match ted.map(|t| t.result.as_str()) {
+        Some("installed" | "restart_needed") => partial("installed_restart_needed"),
+        Some("current") if report.tools.iter().any(|t| t.result == "available") => {
+            partial("available")
+        }
+        Some("current") => partial("up_to_date"),
+        Some("available") => ("available", None),
+        Some(other) if other.starts_with("failed: ertelendi") => (
+            "deferred",
+            Some(other.trim_start_matches("failed: ").to_string()),
+        ),
+        Some(other) => ("failed", Some(other.to_string())),
+        None => ("unknown", None),
+    }
+}
+
+/// Stores the outcome of a check/install; never fails the caller's work.
+pub fn record(config: &TedConfig, state_dir: &Path, report: &Report) -> Result<()> {
+    let (state, detail) = classify(report);
+    let status = Status {
+        installed_version: report
+            .tools
+            .iter()
+            .find(|t| t.tool == "ted")
+            .and_then(|t| t.installed_version.clone())
+            .unwrap_or_else(|| "Bilinmiyor".into()),
+        installed_tag: report
+            .tools
+            .iter()
+            .find(|t| t.tool == "ted")
+            .and_then(|t| t.installed_tag.clone()),
+        running_version: selfupdate::version().to_string(),
+        running_tag: selfupdate::current_tag().map(str::to_string),
+        latest: Some(report.latest.clone()),
+        manifest_sha256: Some(report.manifest_sha256.clone()),
+        source_id: Some(report.source_id.clone()),
+        state: state.into(),
+        detail,
+        notes_url: source(config)
+            .ok()
+            .map(|s| selfupdate::release_url(&s, &report.latest)),
+        checked_at: Some(chrono::Utc::now().to_rfc3339()),
+        tools: report
+            .tools
+            .iter()
+            .map(|t| ToolStatus {
+                tool: t.tool.into(),
+                result: t.result.clone(),
+                installed_version: t.installed_version.clone(),
+                installed_tag: t.installed_tag.clone(),
+                running_tag: t.running_tag.clone(),
+            })
+            .collect(),
+        terminal_host: None,
+    };
+    std::fs::create_dir_all(state_dir)?;
+    let path = state_dir.join(STATUS_FILE);
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&status)?)?;
+    std::fs::rename(tmp, path)?;
+    Ok(())
+}
+
+/// Last recorded check plus the live terminal host state. Reads only; no network.
+pub fn status(state_dir: &Path) -> Status {
+    let mut status: Status = std::fs::read(state_dir.join(STATUS_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_else(|| Status {
+            state: "unknown".into(),
+            ..Status::default()
+        });
+    refresh_running(
+        &mut status,
+        selfupdate::version(),
+        selfupdate::current_tag(),
+    );
+    status.terminal_host = Some(crate::terminal_host::status(state_dir));
+    status
+}
+
+/// The installed fields describe the last verified observation, not a new
+/// disk probe. Refresh only the running-process evidence on this read path.
+fn refresh_running(status: &mut Status, version: &str, tag: Option<&str>) {
+    status.running_version = version.to_string();
+    status.running_tag = tag.map(str::to_string);
+    let checked = status.expected_release().is_some();
+    if !checked {
+        status.installed_version = "Bilinmiyor".into();
+        status.installed_tag = None;
+    }
+    let observed_latest = checked
+        && tag.is_some()
+        && status.latest.as_deref() == tag
+        && status.installed_tag.as_deref() == tag;
+    let mut restarted = false;
+    for tool in &mut status.tools {
+        if tool.tool != "ted" {
+            continue;
+        }
+        tool.running_tag = status.running_tag.clone();
+        if !checked {
+            tool.installed_version = None;
+            tool.installed_tag = None;
+        }
+        if observed_latest
+            && tool.installed_tag.as_deref() == tag
+            && tool.installed_version.is_some()
+            && matches!(tool.result.as_str(), "installed" | "restart_needed")
+        {
+            tool.result = "current".into();
+            restarted = true;
+        }
+    }
+    if restarted && status.state == "installed_restart_needed" {
+        status.state = "up_to_date".into();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn report(result: &str) -> Report {
+        Report {
+            current: None,
+            latest: "v1".into(),
+            manifest_sha256: "a".repeat(64),
+            source_id: "b".repeat(64),
+            tools: vec![ToolReport {
+                tool: "ted",
+                path: PathBuf::from("ted"),
+                result: result.into(),
+                installed_version: None,
+                installed_tag: None,
+                running_tag: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn classifies_the_ted_result_for_the_settings_screen() {
+        assert_eq!(classify(&report("available")).0, "available");
+        assert_eq!(classify(&report("current")).0, "up_to_date");
+        assert_eq!(classify(&report("installed")).0, "installed_restart_needed");
+        let (state, detail) = classify(&report("failed: ertelendi: 2 açık terminal"));
+        assert_eq!(state, "deferred");
+        assert_eq!(detail.as_deref(), Some("ertelendi: 2 açık terminal"));
+        assert_eq!(classify(&report("failed: özet tutmuyor")).0, "failed");
+        assert_eq!(
+            classify(&report("restart_needed")).0,
+            "installed_restart_needed"
+        );
+    }
+
+    #[test]
+    fn a_failed_radar_or_pist_is_not_hidden_behind_a_good_ted() {
+        let mut r = report("current");
+        r.tools.push(ToolReport {
+            tool: "radar",
+            path: PathBuf::from("radar"),
+            result: "failed: özet tutmuyor".into(),
+            installed_version: None,
+            installed_tag: None,
+            running_tag: None,
+        });
+        let (state, detail) = classify(&r);
+        assert_eq!(state, "partial");
+        assert!(detail.unwrap().contains("radar: özet tutmuyor"));
+    }
+
+    #[test]
+    fn a_closed_desktop_requirement_is_visible_even_if_only_a_companion_needs_update() {
+        let mut r = report("current");
+        r.tools.push(ToolReport {
+            tool: "radar",
+            path: PathBuf::from("radar"),
+            result: "failed: ertelendi: TED masaüstü açık".into(),
+            installed_version: None,
+            installed_tag: None,
+            running_tag: None,
+        });
+        assert_eq!(
+            classify(&r),
+            ("deferred", Some("ertelendi: TED masaüstü açık".into()))
+        );
+    }
+
+    #[test]
+    fn release_tags_are_plain_names() {
+        assert!(valid_tag("v2026.12.28.1"));
+        assert!(!valid_tag(""));
+        assert!(!valid_tag("v1/../../x"));
+        assert!(!valid_tag("v1?x=1"));
+        assert!(!valid_tag(&"a".repeat(65)));
+    }
+
+    #[test]
+    fn legacy_status_and_incomplete_manifest_are_not_installable() {
+        let old: Status = serde_json::from_value(serde_json::json!({
+            "installed_version":"old", "installed_tag":"v1", "latest":"v2",
+            "state":"available", "detail":null, "notes_url":null, "checked_at":null, "tools":[]
+        }))
+        .unwrap();
+        assert!(old.expected_release().is_none());
+        let mut checked = old;
+        checked.manifest_sha256 = Some("a".repeat(64));
+        checked.source_id = Some("b".repeat(64));
+        assert_eq!(checked.expected_release().unwrap().tag, "v2");
+        checked.manifest_sha256 = Some("z".repeat(64));
+        assert!(checked.expected_release().is_none());
+        let mut r = report("current");
+        r.tools.push(ToolReport {
+            tool: "radar",
+            path: PathBuf::from("radar"),
+            result: "available".into(),
+            installed_version: None,
+            installed_tag: None,
+            running_tag: None,
+        });
+        assert_eq!(classify(&r).0, "available");
+    }
+
+    #[test]
+    fn restart_refreshes_ted_row_only_with_recorded_installed_evidence() {
+        let make = || Status {
+            installed_version: "ted 1 (v1)".into(),
+            installed_tag: Some("v1".into()),
+            latest: Some("v1".into()),
+            manifest_sha256: Some("a".repeat(64)),
+            source_id: Some("b".repeat(64)),
+            state: "installed_restart_needed".into(),
+            tools: vec![
+                ToolStatus {
+                    tool: "ted".into(),
+                    result: "restart_needed".into(),
+                    installed_version: Some("ted 1 (v1)".into()),
+                    installed_tag: Some("v1".into()),
+                    running_tag: Some("v0".into()),
+                },
+                ToolStatus {
+                    tool: "radar".into(),
+                    result: "failed: fixture".into(),
+                    installed_version: None,
+                    installed_tag: None,
+                    running_tag: None,
+                },
+            ],
+            ..Status::default()
+        };
+        let mut success = make();
+        success.tools[1].result = "current".into();
+        refresh_running(&mut success, "1 (v1)", Some("v1"));
+        assert_eq!(success.state, "up_to_date");
+        assert_eq!(success.tools[0].result, "current");
+        assert_eq!(success.tools[0].running_tag.as_deref(), Some("v1"));
+        assert_eq!(success.tools[1].result, "current");
+        assert!(success.tools[1].running_tag.is_none());
+        let mut partial = make();
+        partial.state = "partial".into();
+        refresh_running(&mut partial, "1 (v1)", Some("v1"));
+        assert_eq!(partial.state, "partial");
+        assert_eq!(partial.tools[0].result, "current");
+        assert_eq!(partial.tools[1].result, "failed: fixture");
+        let mut unknown = make();
+        unknown.tools[0].installed_tag = None;
+        refresh_running(&mut unknown, "1 (v1)", Some("v1"));
+        assert_eq!(unknown.state, "installed_restart_needed");
+        assert_eq!(unknown.tools[0].result, "restart_needed");
+        let mut legacy = make();
+        legacy.manifest_sha256 = None;
+        refresh_running(&mut legacy, "1 (v1)", Some("v1"));
+        assert_eq!(legacy.state, "installed_restart_needed");
+        assert!(legacy.installed_tag.is_none());
+        assert!(legacy.tools[0].installed_tag.is_none());
+    }
+
+    #[test]
+    fn status_without_a_check_is_unknown_and_reads_no_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = status(dir.path());
+        assert_eq!(status.state, "unknown");
+        assert_eq!(status.terminal_host.unwrap().state, "none");
+        assert!(!dir.path().join(STATUS_FILE).exists());
+        let json = serde_json::to_value(super::status(dir.path())).unwrap();
+        assert_eq!(json["terminal_host"]["state"], "none");
+    }
 }

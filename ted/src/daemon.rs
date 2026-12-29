@@ -557,40 +557,34 @@ async fn bind(port: u16) -> Result<tokio::net::TcpListener> {
 }
 
 /// Checks for a new release shortly after start and then every `update.interval_hours`.
-/// Installs ted, radar and pist; when ted itself was replaced, waits for running
-/// worklog and git actions, then restarts the daemon.
+/// Read-only: it never installs, writes files or restarts. A new release is only
+/// announced (once per tag); installing is the user's explicit `ted update` /
+/// update button, so open terminals and running work are never interrupted.
 async fn updater(app: Arc<App>) {
     tokio::time::sleep(Duration::from_secs(20)).await;
     let every = Duration::from_secs(u64::from(app.config.update.interval_hours) * 3600);
+    let mut announced: Option<String> = None;
     loop {
         let config = app.config.clone();
-        let result =
-            tokio::task::spawn_blocking(move || crate::update::run(&config, false, false)).await;
+        let state_dir = app.state_dir.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            crate::update::run(&config, &state_dir, true, false)
+        })
+        .await;
         match result {
             Ok(Ok(report)) => {
-                for tool in &report.tools {
-                    if tool.result.starts_with("failed") {
-                        eprintln!("Update {}: {}", tool.tool, tool.result);
-                    }
-                }
-                let installed = report.installed();
-                if !installed.is_empty() {
-                    println!("Updated to {}: {}", report.latest, installed.join(", "));
+                let newer = report
+                    .tools
+                    .iter()
+                    .any(|t| t.tool == "ted" && t.result == "available");
+                if newer && announced.as_deref() != Some(report.latest.as_str()) {
+                    announced = Some(report.latest.clone());
+                    println!("New release available: {}", report.latest);
                     crate::notify::show(
-                        format!("Güncellendi: {}", report.latest),
-                        if report.ted_installed() {
-                            format!("{} kuruldu; TED yeniden başlıyor.", installed.join(", "))
-                        } else {
-                            format!("{} kuruldu.", installed.join(", "))
-                        },
+                        format!("Yeni sürüm hazır: {}", report.latest),
+                        "Kurmak için `ted update` çalıştır; açık terminaller ve işler kendiliğinden kapanmaz.".to_string(),
                     )
                     .await;
-                }
-                if report.ted_installed() {
-                    let _worklog = app.worklog_lock.lock().await;
-                    let _git = app.git_lock.lock().await;
-                    app.restart.notify_one();
-                    return;
                 }
             }
             Ok(Err(error)) => eprintln!("Update check failed: {error:#}"),
@@ -629,6 +623,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/settings", get(get_settings).put(put_settings))
         .route("/config", get(get_config).put(put_config))
         .route("/doctor", get(local_doctor))
+        .route("/update", get(update_status))
+        .route("/update/check", post(update_check))
+        .route("/update/install", post(update_install))
         .route("/doctor/connections", post(doctor_connections))
         .route("/config/validate", post(validate_config))
         .route("/config/fields", post(config_fields))
@@ -892,6 +889,50 @@ async fn output_snapshot(State(app): State<Arc<App>>) -> Json<crate::output::Sna
 /// Cheap status-bar summary: running operation names only, no history.
 async fn activity_summary(State(app): State<Arc<App>>) -> Json<serde_json::Value> {
     Json(json!({ "active": app.output.active_actions() }))
+}
+
+/// Stored result of the last update check and the live terminal host state (no network).
+async fn update_status(State(app): State<Arc<App>>) -> Response {
+    Json(crate::update::status(&app.state_dir)).into_response()
+}
+
+/// Read-only check against the published releases; installs and restarts nothing.
+async fn update_check(State(app): State<Arc<App>>) -> Response {
+    update_action(app, true, None).await
+}
+
+/// Installs only the exact source/tag/manifest shown by the last successful
+/// check. No new independent approval mechanism; existing release gates remain.
+async fn update_install(
+    State(app): State<Arc<App>>,
+    Json(request): Json<crate::update::ExpectedRelease>,
+) -> Response {
+    let checked = crate::update::status(&app.state_dir).expected_release();
+    if !request.valid() || checked.as_ref() != Some(&request) {
+        return error(
+            StatusCode::CONFLICT,
+            "Onaylanan sürüm veya manifest son denetimle eşleşmiyor; önce güncellemeleri tekrar denetleyin",
+        );
+    }
+    update_action(app, false, Some(request)).await
+}
+
+async fn update_action(
+    app: Arc<App>,
+    check_only: bool,
+    expect: Option<crate::update::ExpectedRelease>,
+) -> Response {
+    let (config, state_dir) = (app.config.clone(), app.state_dir.clone());
+    let force = false;
+    let run = tokio::task::spawn_blocking(move || {
+        crate::update::run_tag(&config, &state_dir, check_only, force, expect.as_ref())
+    })
+    .await;
+    match run {
+        Ok(Ok(_)) => Json(crate::update::status(&app.state_dir)).into_response(),
+        Ok(Err(e)) => failure(e),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
 }
 
 async fn local_doctor(State(app): State<Arc<App>>) -> Response {

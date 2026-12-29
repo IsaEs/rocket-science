@@ -33,7 +33,10 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
         data.pending=null;
         return {started,selection};
       }
-      if(name==="terminal_read")return {bytes:[],exit_code:null};
+      if(name==="terminal_read"){
+        const next=(data.reads||{})[args.sessionId]?.shift();
+        return next||{bytes:[],exit_code:null};
+      }
       if(name==="terminal_close")data.tabs=data.tabs.filter(t=>t.session_id!==args.sessionId);
       if(name==="terminal_dock"){
         if(args.action==="hide"){data.dock.visible=false;data.dock.collapsed=true;}
@@ -160,6 +163,26 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   assert.equal(await page.locator("#analysis-start-note").isVisible(),true);
   await page.getByRole("button",{name:"Yeni Copilot oturumunu başlat"}).click();
   await page.getByRole("button",{name:"DEMO-4 · Copilot"}).waitFor();
+  // Replayed output (printed before this window attached) carries old terminal
+  // queries. The view must not answer them: the answers would reach the running
+  // program as typed input. The same query in live output is answered normally.
+  const queries=Array.from(new TextEncoder().encode("\x1b[6n\x1b[c\x1b]11;?\x07\x1b[?6n"));
+  const writes=()=>page.evaluate(()=>window.fixture.calls.filter(c=>c.name==="terminal_write"&&c.args.sessionId==="fixture-4").length);
+  await page.getByRole("button",{name:"DEMO-4 · Copilot"}).click();
+  const before=await writes();
+  await page.evaluate(q=>{window.fixture.reads={"fixture-4":[{bytes:q,exit_code:null,dropped_bytes:0,replay:true}]};},queries);
+  await page.waitForFunction(()=>window.fixture.reads["fixture-4"].length===0);
+  await page.waitForTimeout(400);
+  assert.equal(await writes(),before,"replayed queries are not answered");
+  // A key typed while a long replay is still being drawn is not a reply: it goes through.
+  const filler=Array.from(new TextEncoder().encode("line of old output\r\n".repeat(40000)));
+  await page.evaluate(b=>{window.fixture.reads={"fixture-4":[{bytes:b,exit_code:null,dropped_bytes:0,replay:true}]};},filler);
+  await page.waitForFunction(()=>window.fixture.reads["fixture-4"].length===0);
+  await page.locator(".xterm-helper-textarea").last().focus();
+  await page.keyboard.type("z");
+  await page.waitForFunction(()=>window.fixture.calls.some(c=>c.name==="terminal_write"&&c.args.sessionId==="fixture-4"&&c.args.data==="z"));
+  await page.evaluate(q=>{window.fixture.reads={"fixture-4":[{bytes:q,exit_code:null,dropped_bytes:0,replay:false}]};},queries);
+  await page.waitForFunction(b=>window.fixture.calls.filter(c=>c.name==="terminal_write"&&c.args.sessionId==="fixture-4"&&c.args.data!=="z").length>b,before);
   assert.deepEqual(errors,[]);
   console.log("Packaged Claude UI: two tabs, select, stdin, dock resize/maximize/hide, detach/redock preserves panes and pending, resume dedup, close PASS");
  }finally{await browser.close();}
