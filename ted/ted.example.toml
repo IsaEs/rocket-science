@@ -13,6 +13,7 @@ directory = "workflows"
 [confluence]
 # mirror_dir = "C:/work/confluence-mirror"  # or RADAR_MIRROR_DIR; no default directory
 allow_push = false  # explicitly enable only if you intend to write reviewed mirror changes
+allow_local_agent_reads = false  # bounded excerpts only; exact absolute mirror_dir and Radar profile opt-in required
 
 # Optional: Jira list in `ted daemon` UI and `ted issues`. Sub-tasks are shown under their main task.
 [jira]

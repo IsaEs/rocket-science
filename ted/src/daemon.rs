@@ -1692,7 +1692,7 @@ async fn confluence_config(State(app): State<Arc<App>>) -> Response {
             .filter(|p| !p.is_empty())
             .map(PathBuf::from)
     });
-    Json(json!({"mirror_configured":mirror.is_some(), "mirror_dir":mirror, "allow_push":cfg.allow_push})).into_response()
+    Json(json!({"mirror_configured":mirror.is_some(), "mirror_dir":mirror, "allow_push":cfg.allow_push,"allow_local_agent_reads":cfg.allow_local_agent_reads})).into_response()
 }
 
 async fn confluence_action(

@@ -63,8 +63,8 @@ fn tools() -> Vec<Value> {
     );
     tool(
         "find",
-        "Search local mirror Markdown.",
-        json!({"term":string(),"limit":limit()}),
+        "Legacy name: bounded local excerpts only with explicit TED/Radar local mirror opt-in and launch root. Prefer ted_confluence_local_search; limit 1–50.",
+        json!({"term":{"type":"string","minLength":1,"maxLength":256},"limit":{"type":"integer","minimum":1,"maximum":50}}),
         &["term", "limit"],
         true,
     );
@@ -606,8 +606,19 @@ fn decode_workspace(name: &str, mut args: Value) -> Result<crate::workspace::Req
     );
     Ok(serde_json::from_value(args)?)
 }
+fn local_agent_tools() -> [Value; 2] {
+    [
+        json!({"name":"ted_confluence_local_search","description":"Bounded local mirror excerpts and citations, launch-pinned Radar scope. Never remote.","inputSchema":{"type":"object","properties":{"term":{"type":"string","minLength":1,"maxLength":256},"limit":{"type":"integer","minimum":1,"maximum":50}},"required":["term","limit"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}),
+        json!({"name":"ted_confluence_local_page","description":"Bounded line excerpts from an exact local page ID; mirrored version and current content SHA. Never remote.","inputSchema":{"type":"object","properties":{"page_id":{"type":"string","pattern":"^[0-9]{1,30}$"},"start_line":{"type":"integer","minimum":1,"maximum":1000000},"line_count":{"type":"integer","minimum":1,"maximum":100}},"required":["page_id","start_line","line_count"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}),
+    ]
+}
 fn decode(name: &str, mut args: Value) -> Result<ConfluenceRequest> {
-    if !name.starts_with("ted_confluence_") || !tools().iter().any(|v| v["name"] == name) {
+    if !name.starts_with("ted_confluence_")
+        || !tools()
+            .iter()
+            .chain(local_agent_tools().iter())
+            .any(|v| v["name"] == name)
+    {
         bail!("Bilinmeyen TED MCP aracı");
     }
     let Some(a) = args.as_object_mut() else {
@@ -629,6 +640,7 @@ async fn handle_with_cache(
     cwd: &Path,
     state_dir: &Path,
     cache: &ReadCache,
+    local_scope: Option<&mut crate::confluence_agent::LocalMirrorSession>,
 ) -> Option<Value> {
     let req: Value = match serde_json::from_str(line) {
         Ok(v) => v,
@@ -644,7 +656,13 @@ async fn handle_with_cache(
             json!({"protocolVersion":"2024-11-05","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"ted","version":env!("CARGO_PKG_VERSION")}})
         }
         Some("ping") => json!({}),
-        Some("tools/list") => json!({"tools":tools()}),
+        Some("tools/list") => {
+            let mut available = tools();
+            if local_scope.is_some() {
+                available.extend(local_agent_tools());
+            }
+            json!({"tools":available})
+        }
         Some("tools/call") => {
             let name = req["params"]["name"].as_str().unwrap_or("");
             let args = req["params"]
@@ -740,15 +758,23 @@ async fn handle_with_cache(
                     .await;
                 }
                 let request = decode(name, args)?;
+                // The legacy find tool must not bypass the new bounded local
+                // authority by calling the unredacted desktop Find route.
+                let request = match request {
+                    ConfluenceRequest::Find { term, limit } => ConfluenceRequest::LocalSearch { term, limit },
+                    request => request,
+                };
                 let _lock = crate::confluence::operation_lock(state_dir)?;
-                RadarBridge::new(&config.radar, cwd)
-                    .confluence(&request, &config.confluence)
-                    .await
+                if request.agent_call()?.is_some() {
+                    let scope = local_scope.context("Yerel ajan alıntıları için açık TED/Radar opt-in ve --allow-local-mirror başlangıç onayı gerekli")?;
+                    return scope.call(&request).await;
+                }
+                RadarBridge::new(&config.radar, cwd).confluence(&request, &config.confluence).await
             }
             .await;
             match result {
                 Ok(v) => {
-                    json!({"content":[{"type":"text","text":serde_json::to_string_pretty(&v).unwrap_or_default()}],"isError":false})
+                    json!({"content":[{"type":"text","text":serde_json::to_string_pretty(&v).unwrap_or_default()}],"isError":name.starts_with("ted_confluence_") && v["source"] == "local_mirror" && (v["issue_count"].as_u64().unwrap_or(0) > 0 || v["too_large"] == true)})
                 }
                 Err(e) => {
                     json!({"content":[{"type":"text","text":format!("{e:#}")}],"isError":true})
@@ -768,13 +794,28 @@ pub async fn run(
     config_path: &Path,
     cwd: &Path,
     state_dir: &Path,
+    allow_local_mirror: Option<&Path>,
 ) -> Result<()> {
+    let mut scope = match allow_local_mirror {
+        Some(root) => {
+            Some(crate::confluence_agent::LocalMirrorSession::start(config, cwd, root).await?)
+        }
+        None => None,
+    };
     let cache = ReadCache::new(Duration::from_secs(config.daemon.cache_seconds));
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut out = tokio::io::stdout();
     while let Some(line) = lines.next_line().await? {
-        if let Some(response) =
-            handle_with_cache(&line, config, config_path, cwd, state_dir, &cache).await
+        if let Some(response) = handle_with_cache(
+            &line,
+            config,
+            config_path,
+            cwd,
+            state_dir,
+            &cache,
+            scope.as_mut(),
+        )
+        .await
         {
             let mut bytes = serde_json::to_vec(&response)?;
             bytes.push(b'\n');
@@ -793,7 +834,7 @@ async fn handle(
     state_dir: &Path,
 ) -> Option<Value> {
     let cache = ReadCache::new(Duration::from_secs(config.daemon.cache_seconds));
-    handle_with_cache(line, config, config_path, cwd, state_dir, &cache).await
+    handle_with_cache(line, config, config_path, cwd, state_dir, &cache, None).await
 }
 
 #[cfg(test)]

@@ -92,6 +92,33 @@ enum TerminalHostAction {
 }
 
 #[derive(Subcommand)]
+enum ConfluenceLocalCommand {
+    Status,
+    Find {
+        term: String,
+        #[arg(long, default_value_t = 50)]
+        limit: u32,
+    },
+    Show {
+        id: String,
+    },
+    Diff {
+        id: String,
+    },
+    LocalSearch {
+        term: String,
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+    },
+    LocalPage {
+        page_id: String,
+        #[arg(long, default_value_t = 1)]
+        start_line: u32,
+        #[arg(long, default_value_t = 40)]
+        line_count: u32,
+    },
+}
+#[derive(Subcommand)]
 enum Command {
     /// Launch TED's desktop window and keep monitoring in the system tray.
     Desktop {
@@ -125,6 +152,18 @@ enum Command {
         config: Option<PathBuf>,
         #[arg(long, default_value = ".")]
         cwd: PathBuf,
+        /// Explicit launch confirmation: exact configured absolute local mirror.
+        #[arg(long, value_name = "ABSOLUTE_ROOT")]
+        allow_local_mirror: Option<PathBuf>,
+    },
+    /// Read configured local Confluence mirror, never remote or write.
+    Confluence {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        #[command(subcommand)]
+        command: ConfluenceLocalCommand,
     },
     /// Claude Code kullanıcı kapsamı MCP yapılandırması (TED/Radar/Pist, yalnız yerel).
     ClaudeMcp {
@@ -1501,13 +1540,55 @@ async fn run(command: Command) -> Result<()> {
             .await?;
             emit(&result)?;
         }
-        Command::Mcp { config, cwd } => {
+        Command::Mcp {
+            config,
+            cwd,
+            allow_local_mirror,
+        } => {
             let path = match config {
                 Some(p) => p,
                 None => default_config_path()?,
             };
             let (settings, state_dir) = load_config(&path)?;
-            ted::mcp::run(&settings, &path, &cwd, &state_dir).await?;
+            ted::mcp::run(
+                &settings,
+                &path,
+                &cwd,
+                &state_dir,
+                allow_local_mirror.as_deref(),
+            )
+            .await?;
+        }
+        Command::Confluence {
+            config,
+            cwd,
+            command,
+        } => {
+            use ted::confluence::ConfluenceRequest as R;
+            let (settings, state_dir) = load_config(&config)?;
+            let request = match command {
+                ConfluenceLocalCommand::Status => R::Status { remote: false },
+                ConfluenceLocalCommand::Find { term, limit } => R::Find { term, limit },
+                ConfluenceLocalCommand::Show { id } => R::Show { id },
+                ConfluenceLocalCommand::Diff { id } => R::Diff { id },
+                ConfluenceLocalCommand::LocalSearch { term, limit } => {
+                    R::LocalSearch { term, limit }
+                }
+                ConfluenceLocalCommand::LocalPage {
+                    page_id,
+                    start_line,
+                    line_count,
+                } => R::LocalPage {
+                    page_id,
+                    start_line,
+                    line_count,
+                },
+            };
+            let result = ted::confluence::read_local(&request, &settings, &cwd, &state_dir).await?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+            if result["issue_count"].as_u64().unwrap_or(0) > 0 || result["too_large"] == true {
+                bail!("Yerel ayna kısmi/belirsiz; JSON kanıtını inceleyin");
+            }
         }
         Command::ClaudeMcp {
             config,
