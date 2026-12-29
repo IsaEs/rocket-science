@@ -20,6 +20,7 @@ $result = [ordered]@{
     schema=1; report_only=$true; native_windows_pilot=$true
     production_migration_authorized=$false; comparable_to_ted_app=$false
     matched_viewport_stratum=$false; viewport_comparisons=@()
+    target_viewport_logical_px=@{viewport_width=900;viewport_height=600;list_width=900;list_height=536}
     vdi_verified=$false; native_scanout_verified=$false; gpu_mode_verified=$false
     gpui_source=$Pin; gpui_lock_sha256=$GpuiLock; ted_lock_sha256=$TedLock
     ted_head=$null; actual_gpui_head=$null; actual_gpui_lock_sha256=$null; actual_ted_lock_sha256=$null
@@ -33,7 +34,8 @@ $result = [ordered]@{
         'GPUI second-frame PRE-draw marker observes preceding dirty draw/prepaint versus WebView two requestAnimationFrame callbacks; not scanout timestamps.',
         'Startup uses external observer clock; ready-marker poll overhead is included.',
         'Process ancestry sampled counters; private committed bytes, CPU lower bounds, not exclusive RAM or renderer attribution.',
-        'Viewport/list geometry and DPI must match across arms; unmatched geometry is reported without a matched comparison.'
+        'Predetermined 900x600 logical client viewport; 900x536 list with no visible scrollbar in either arm. GPUI bounded client resize is included in startup.'
+        'Viewport/list geometry and DPI must match across arms and the predetermined target; unmatched geometry is reported without a matched comparison.'
         'No system install, no company data, no VDI or production superiority claim.'
     )
 }
@@ -248,6 +250,8 @@ public static class PilotForeground {
             }
             $ready=Wait-Event 0
             $record.ready_evidence=$ready
+            if ($Arm -eq 'gpui' -and ($null -eq $ready.calibration_frames -or
+                $ready.calibration_frames -notin (1..8))) { throw 'Bounded client calibration evidence missing.' }
             Validate-Event $ready 'ready' $Count 'DEMO-1' 0
             $record.ready_marker_ms=$watch.ElapsedMilliseconds
             Assert-OwnedForeground $child
@@ -335,12 +339,17 @@ public static class PilotForeground {
         foreach ($armRun in $stratum) {
             $observed=$armRun.ready_evidence
             $same=$true
+            $target=$true
+            foreach ($field in @('viewport_width','viewport_height','list_width','list_height')) {
+                $expected=$result.target_viewport_logical_px[$field]
+                if ([Math]::Abs([double]$observed[$field]-[double]$expected) -gt 1) { $target=$false }
+            }
             foreach ($field in @('viewport_width','viewport_height','list_width','list_height','selected_row_height')) {
                 if ([Math]::Abs([double]$observed[$field]-[double]$reference[$field]) -gt 1) { $same=$false }
             }
             if ([Math]::Abs([double]$observed.device_pixel_ratio-[double]$reference.device_pixel_ratio) -gt 0.01) { $same=$false }
-            if (-not $same) { $matched=$false }
-            $rows+=,[ordered]@{arm=$armRun.arm;order=$armRun.order;matched_reference=$same
+            if (-not $same -or -not $target) { $matched=$false }
+            $rows+=,[ordered]@{arm=$armRun.arm;order=$armRun.order;matched_reference=$same;matched_predefined_target=$target
                 viewport_width=$observed.viewport_width;viewport_height=$observed.viewport_height
                 list_width=$observed.list_width;list_height=$observed.list_height
                 device_pixel_ratio=$observed.device_pixel_ratio;row_height=$observed.selected_row_height}

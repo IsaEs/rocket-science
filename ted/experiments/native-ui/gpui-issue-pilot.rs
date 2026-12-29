@@ -3,7 +3,7 @@
 // Copied only into the pinned disposable GPUI checkout as an example.
 // Not part of TED or a shipping executable.
 use gpui::{
-    App, Bounds, Context, FocusHandle, KeyDownEvent, ScrollHandle, TitlebarOptions, Window,
+    App, Bounds, Context, Entity, FocusHandle, KeyDownEvent, ScrollHandle, TitlebarOptions, Window,
     WindowBounds, WindowOptions, div, point, prelude::*, px, rgb, size,
 };
 use gpui_platform::application;
@@ -28,6 +28,10 @@ struct Fixture {
     tasks: Vec<Row>,
 }
 
+const CLIENT_WIDTH: f32 = 900.;
+const CLIENT_HEIGHT: f32 = 600.;
+const MAX_CALIBRATION_FRAMES: usize = 8;
+
 struct Pilot {
     rows: Vec<Row>,
     visible: Vec<usize>,
@@ -38,6 +42,7 @@ struct Pilot {
     seq: usize,
     busy: bool,
     evidence: File,
+    calibration_frames: usize,
 }
 
 impl Pilot {
@@ -73,7 +78,8 @@ impl Pilot {
                 "list_height":f32::from(viewport.size.height),
                 "device_pixel_ratio":window.scale_factor(),
                 "viewport_width":f32::from(window.viewport_size().width),
-                "viewport_height":f32::from(window.viewport_size().height)
+                "viewport_height":f32::from(window.viewport_size().height),
+                "calibration_frames":self.calibration_frames
             })
         )
         .expect("fixture evidence write");
@@ -198,6 +204,29 @@ impl Render for Pilot {
     }
 }
 
+// Resize to the same predetermined *client* size as Tauri. WindowBounds
+// is outer geometry on Windows; platform resize adds actual border offsets.
+// Never adapt the dimensions to the other arm or modify marker values.
+fn observe_ready(window: &mut Window, view: Entity<Pilot>, started: Instant, frame: usize) {
+    window.on_next_frame(move |window, _| {
+        let viewport = window.viewport_size();
+        let reached_target = (f32::from(viewport.width) - CLIENT_WIDTH).abs() <= 1.
+            && (f32::from(viewport.height) - CLIENT_HEIGHT).abs() <= 1.;
+        if !reached_target && frame < MAX_CALIBRATION_FRAMES {
+            observe_ready(window, view, started, frame + 1);
+        } else {
+            // One more callback after this frame's draw/prepaint. Startup
+            // observations include the bounded client-size calibration.
+            window.on_next_frame(move |window, cx| {
+                view.update(cx, |pilot, _| {
+                    pilot.calibration_frames = frame;
+                    pilot.report("ready", started, window);
+                });
+            });
+        }
+    });
+}
+
 fn main() {
     let mut args = std::env::args_os().skip(1);
     let fixture = PathBuf::from(args.next().expect("fixture path"));
@@ -212,7 +241,7 @@ fn main() {
     assert!(matches!(fixture.tasks.len(), 500 | 2000));
     let started = Instant::now();
     application().run(move |cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
+        let bounds = Bounds::centered(None, size(px(CLIENT_WIDTH), px(CLIENT_HEIGHT)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -237,14 +266,11 @@ fn main() {
                         seq: 0,
                         busy: false,
                         evidence,
+                        calibration_frames: 0,
                     }
                 });
-                let observed = view.clone();
-                window.on_next_frame(move |window, _| {
-                    window.on_next_frame(move |window, cx| {
-                        observed.update(cx, |view, _| view.report("ready", started, window))
-                    });
-                });
+                window.resize(size(px(CLIENT_WIDTH), px(CLIENT_HEIGHT)));
+                observe_ready(window, view.clone(), started, 1);
                 view
             },
         )

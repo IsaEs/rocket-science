@@ -102,7 +102,8 @@ fn main() {
         .setup(move |app| {
             WebviewWindowBuilder::new(app, "pilot", WebviewUrl::External(url))
                 .title("WebView issue fixture")
-                .inner_size(1280., 820.)
+                .inner_size(900., 600.)
+                .center()
                 .focused(true)
                 .data_directory(profile)
                 .build()?;

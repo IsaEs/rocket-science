@@ -27,12 +27,24 @@ TED feature parity**.
   fixture JSON hash in both arms, never company/Jira data.
 - Both examples materialize all visible-by-filter rows (not a GPUI-only
   virtualized list). Same key/type/summary/status columns, 28px logical
-  row height, selection highlight and fixed requested 1280×820 client
-  viewport; report actual viewport/list geometry, row height, DPI and WebView runtime.
+  row height, selection highlight and predetermined 900×600 logical client
+  viewport (900×536 scrollable list). The prior 1280×820 request was clamped
+  differently by the hosted desktop, and the WebView native scrollbar
+  disappeared when filtering; run [52587226907](https://github.com/IsaEs/rocket-science/actions/runs/52587226907)
+  correctly failed the stable-geometry gate. Both fixtures now use hidden
+  scrollbar chrome (scrolling remains enabled, actual offset verified);
+  no width changes when the row count changes. The GPUI outer window bounds
+  are followed by one native content-size resize and at most eight
+  pre-draw calibration frames before a subsequent realized-layout marker,
+  with startup including this cost. Tauri requests the same inner size
+  directly. No dimensions are selected from measured latencies or from
+  the other arm. Report actual viewport/list geometry, row height, DPI
+  and WebView runtime.
   Each event verifies realized materialized row count and selected-row
   visibility from the laid-out UI, and stable viewport/DPI across the arm.
   Across arms and repetitions the observed logical viewport and list
-  geometry must agree to 1px (DPI ratio to 0.01); if not, mark
+  geometry must agree with the predetermined target and each other to 1px
+  (DPI ratio must agree across arms to 0.01); if not, mark
   `verified_fixture_observations_unmatched_viewport` and do not claim a
   matched comparison.
 - Actual native keyboard commands, issued only after verifying the
