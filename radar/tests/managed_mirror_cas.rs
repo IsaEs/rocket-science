@@ -701,6 +701,58 @@ fn exact_origin_version_manifest_and_generation_are_required() {
         refresh(bundle(&origin("other-instance"), "101", 2)),
     );
     reject_unchanged(&f.db, &invalid);
+    // Each source identity component must matter independently, both on the
+    // caller's plan and on the target bundle; all alternate identities are
+    // structurally valid, so a malformed-input check cannot satisfy these tests.
+    for (name, alternate) in [
+        (
+            "binding",
+            Origin {
+                binding: hash("binding", b"other"),
+                ..f.origin.clone()
+            },
+        ),
+        (
+            "instance",
+            Origin {
+                instance: hash("instance", b"other"),
+                ..f.origin.clone()
+            },
+        ),
+        (
+            "endpoint",
+            Origin {
+                endpoint_digest: hash("endpoint", b"other.invalid"),
+                ..f.origin.clone()
+            },
+        ),
+        (
+            "root",
+            Origin {
+                source_root: "999".into(),
+                ..f.origin.clone()
+            },
+        ),
+    ] {
+        alternate.validate().unwrap();
+        let mut wrong_plan = f.plan(
+            &format!("wrong-plan-{name}"),
+            "101",
+            refresh(bundle(&f.origin, "101", 2)),
+        );
+        wrong_plan.origin = alternate.clone();
+        reject_unchanged(&f.db, &wrong_plan);
+        let wrong_bundle = bundle(&alternate, "101", 2);
+        wrong_bundle.validate().unwrap();
+        reject_unchanged(
+            &f.db,
+            &f.plan(
+                &format!("wrong-target-{name}"),
+                "101",
+                refresh(wrong_bundle),
+            ),
+        );
+    }
     invalid = f.plan("wrong-page", "101", refresh(bundle(&f.origin, "102", 2)));
     reject_unchanged(&f.db, &invalid);
     invalid = f.plan("same-version", "101", refresh(bundle(&f.origin, "101", 1)));
@@ -728,6 +780,12 @@ fn exact_origin_version_manifest_and_generation_are_required() {
     assert_eq!(receipt.after.generation, 1);
     assert_eq!(snapshot(&f.db).1.pages["102"], old.pages["102"]);
     reject_unchanged(&f.db, &stale);
+    // New CAS observes the current generation/object and therefore rejects
+    // the lower source version, not merely an old request digest.
+    reject_unchanged(
+        &f.db,
+        &f.plan("lower-version", "101", refresh(bundle(&f.origin, "101", 1))),
+    );
 }
 
 #[test]
@@ -919,9 +977,17 @@ fn abrupt_exit_child() {
 
 #[test]
 fn abrupt_process_exit_then_reopen_observes_old_or_complete_new_generation() {
+    // Independent normal commit oracle: identical synthetic input, complete
+    // logical table, including every immutable object, catalog and receipt.
+    let normal = Fixture::new();
+    let plan = normal.plan("child", "101", refresh(bundle(&normal.origin, "101", 2)));
+    let initial = logical_state(&normal.db);
+    let expected_receipt = committed(apply(&normal.db, &plan, Fault::None).unwrap());
+    let expected_committed = logical_state(&normal.db);
     for committed_exit in [false, true] {
         let Fixture { _tmp, db, origin } = Fixture::new();
         let before = logical_state(&db);
+        assert_eq!(before, initial);
         drop(db);
         let mut child = Command::new(std::env::current_exe().unwrap());
         child
@@ -947,12 +1013,23 @@ fn abrupt_process_exit_then_reopen_observes_old_or_complete_new_generation() {
             let table = tx.open_table(STORE).unwrap();
             let receipt: Receipt = get(&table, &key_for_receipt("child")).unwrap();
             assert_eq!(receipt.after, head);
+            assert_eq!(receipt, expected_receipt);
             assert_eq!(
                 load_bundle(&table, &catalog.pages["101"].object)
                     .unwrap()
                     .version,
                 2
             );
+            drop(table);
+            drop(tx);
+            assert_eq!(logical_state(&db), expected_committed);
+            // Exact lost-reply replay on the independently reopened database
+            // must return the same receipt, without adding or replacing keys.
+            match apply(&db, &plan, Fault::None).unwrap() {
+                Outcome::AlreadyCommitted(replayed) => assert_eq!(replayed, expected_receipt),
+                _ => panic!("reopened exact replay republished"),
+            }
+            assert_eq!(logical_state(&db), expected_committed);
         } else {
             assert_eq!(logical_state(&db), before);
         }
