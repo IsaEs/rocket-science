@@ -370,3 +370,10 @@ değişmez; legacy lint/stale yeni hash ekini tanımaz ve biçim hatası
 olarak bildirebilir. Bu kayıtları doğrulamak için yeni provenance
 komutunu kullanın. Onların güvenli traversal ve kaynak hash migrasyonu
 ayrı kalır.
+
+## Gelecek yerel refresh/apply sözleşmesi (tasarım / HOLD)
+
+[Kaynak kimliğine bağlı, geri alınabilir yerel refresh tasarımı](confluence_sync_apply_design.md)
+mevcut #204 önizleme ve #222 salt-okunur kaynak/graf/wiki sözleşmelerine dayanır.
+Bu bir uygulama veya migration talimatı değildir; mevcut aynanın yazma yetkisi
+değişmez ve safe apply henüz kullanıma açık değildir.
