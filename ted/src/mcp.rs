@@ -687,7 +687,10 @@ async fn handle_with_cache(
                     if !args.is_object() {
                         bail!("arguments must be an object");
                     }
-                    let request: crate::worklog::InventoryRequest = serde_json::from_value(args)?;
+                    let request: crate::worklog::InventoryRequest = serde_json::from_value(args)
+                        .map_err(|_| {
+                            anyhow::anyhow!("Invalid worklog inventory arguments (date required)")
+                        })?;
                     let store = crate::worklog::Store::new(state_dir);
                     return Ok(serde_json::to_value(crate::worklog::inventory(
                         &store,

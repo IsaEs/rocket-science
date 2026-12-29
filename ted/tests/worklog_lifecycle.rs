@@ -796,6 +796,16 @@ async fn local_inventory_actual_cli_mcp_http_redacts_and_never_dispatches() {
         true
     );
     assert_eq!(f.mcp_inventory(json!([DATE]))["isError"], true);
+    for args in [
+        json!({"date":"SECRET_invalid_date"}),
+        json!({"SECRET_UNKNOWN":"value"}),
+        json!({"date":["SECRET_wrong_type"]}),
+    ] {
+        let result = f.mcp_inventory(args);
+        assert_eq!(result["isError"], true);
+        assert!(!result.to_string().contains("SECRET"));
+    }
+
     let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", f.port))
         .await
         .unwrap();
