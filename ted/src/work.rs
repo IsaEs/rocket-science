@@ -219,7 +219,7 @@ impl Work {
         let analysis = self.analysis.as_ref().map(|a| {
             (
                 a.revision,
-                a.approval.as_ref().map(|v| (v.revision, &v.reviewed_at)),
+                a.recorded_approval().map(|v| (v.revision, &v.reviewed_at)),
             )
         });
         format!(
@@ -255,7 +255,10 @@ impl Work {
             .context("Paket bağ revizyonu sınırı")?;
         if explicit_binding
             || self.package_reviewed_identity.is_some()
-            || self.analysis.as_ref().is_some_and(|a| a.approval.is_some())
+            || self
+                .analysis
+                .as_ref()
+                .is_some_and(crate::analysis_work::AnalysisState::has_approval_record)
         {
             self.package_binding_pending = true;
         }
@@ -295,10 +298,7 @@ impl Work {
     }
 
     pub fn development_ready(&self) -> bool {
-        self.analysis
-            .as_ref()
-            .is_some_and(crate::analysis_work::AnalysisState::ready)
-            && !self.package_bindings_need_review()
+        crate::analysis_work::development_status(self).0
     }
 }
 
@@ -1563,8 +1563,22 @@ impl Store {
 
     pub fn context(&self, key: &str) -> Result<serde_json::Value> {
         let work = self.load(key)?;
+        let (development_ready, development_error, same_session_candidate) = if work.key == key {
+            let (ready, error) = crate::analysis_work::development_status(&work);
+            (
+                ready,
+                error,
+                crate::analysis_work::same_session_candidate(&work),
+            )
+        } else {
+            (
+                false,
+                Some("İş kaydı beklenen hikâye anahtarıyla uyuşmuyor".to_string()),
+                None,
+            )
+        };
         Ok(
-            json!({"package_binding_digest": work.package_binding_digest(), "package_bindings_need_review":work.package_bindings_need_review(),"planning_only_packages":work.planning_only_package_ids(),"work": work, "plan":self.plan(key)?, "events":self.timeline(key)?}),
+            json!({"package_binding_digest": work.package_binding_digest(), "package_bindings_need_review":work.package_bindings_need_review(),"planning_only_packages":work.planning_only_package_ids(),"development_ready":development_ready, "development_error":development_error, "same_session_candidate":same_session_candidate, "work": work, "plan":self.plan(key)?, "events":self.timeline(key)?}),
         )
     }
 

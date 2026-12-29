@@ -829,10 +829,13 @@ function sessionCard(key:string,s:AgentSession,reload:()=>void,analysisReady=tru
 }
 type WorkEvent = { at: string; kind: string; text: string };
 type AnalysisDraft = {problem:string;requirements:string;assumptions:string;acceptance_criteria:string;open_questions:string;decisions_risks:string};
-type AnalysisApproval = {revision:number;reviewed_at:string;draft:AnalysisDraft;accepted_questions:boolean;question_reason:string};
-type AnalysisState = {revision:number;draft:AnalysisDraft;updated_at:string|null;approval:AnalysisApproval|null};
-type WorkState = { package_binding_digest?:string;package_bindings_need_review?:boolean;work: { packages: WorkPackage[]; sessions: AgentSession[]; plan_updated_at: string | null; analysis?:AnalysisState }; plan: string; events: WorkEvent[] };
-type AnalysisInfo = {analysis:AnalysisState;ready:boolean;package_binding_digest?:string;package_bindings_need_review?:boolean;analysis_prompt:string;development_prompt:string|null};
+type DevelopmentMode = "same_session"|"new_session";
+type SameSessionBinding = {record_id:string;provider:"claude"|"copilot";external_id:string;cwd:string;canonical_cwd:string};
+type SameSessionCandidate = {binding:SameSessionBinding;fingerprint:string};
+type AnalysisApproval = {revision:number;reviewed_at:string;draft:AnalysisDraft;accepted_questions:boolean;question_reason:string;same_session?:SameSessionBinding};
+type AnalysisState = {revision:number;draft:AnalysisDraft;updated_at:string|null;approval:AnalysisApproval|null;same_session_approval?:AnalysisApproval|null};
+type WorkState = { package_binding_digest?:string;package_bindings_need_review?:boolean;work: { packages: WorkPackage[]; sessions: AgentSession[]; plan_updated_at: string | null; analysis?:AnalysisState }; plan: string; events: WorkEvent[]; development_ready?:boolean; development_error?:string|null;same_session_candidate?:SameSessionCandidate|null };
+type AnalysisInfo = {analysis:AnalysisState;ready:boolean;package_binding_digest?:string;package_bindings_need_review?:boolean;analysis_prompt:string;development_prompt:string|null;development_error?:string|null;development_mode?:DevelopmentMode|null;same_session_candidate?:SameSessionCandidate|null};
 const ANALYSIS_FIELDS:[keyof AnalysisDraft,string,string][]=[
  ["problem","Amaç / problem","Neyi çözmemiz gerekiyor?"],
  ["requirements","Gereksinimler / iş kuralları","Kapsam, iş kuralları, kapsam dışı davranışlar"],
@@ -842,8 +845,13 @@ const ANALYSIS_FIELDS:[keyof AnalysisDraft,string,string][]=[
  ["decisions_risks","Kararlar / riskler","Alınan kararlar, riskler ve bağımlılıklar"],
 ];
 const emptyAnalysis=():AnalysisState=>({revision:0,draft:{problem:"",requirements:"",acceptance_criteria:"",assumptions:"",open_questions:"",decisions_risks:""},updated_at:null,approval:null});
+function recordedAnalysisApproval(state:AnalysisState):AnalysisApproval|null{
+ const legacy=state.approval,same=state.same_session_approval;
+ if((legacy&&same)||legacy?.same_session||(same&&!same.same_session))return null;
+ return legacy??same??null;
+}
 function analysisReady(state:AnalysisState):boolean {
- const a=state.approval;
+ const a=recordedAnalysisApproval(state);
  return !!a&&a.revision===state.revision&&ANALYSIS_FIELDS.every(([k])=>a.draft[k]===state.draft[k])&&
    !!state.draft.problem.trim()&&!!state.draft.requirements.trim()&&!!state.draft.acceptance_criteria.trim()&&
    (!state.draft.open_questions.trim()||a.accepted_questions&&!!a.question_reason.trim());
@@ -878,7 +886,7 @@ function analysisPrompt(key:string,stage:"analysis"|"development",provider="Clau
  prepare.addEventListener("click",async()=>{prepare.disabled=true;try{
    const info=await workspaceRequest<AnalysisInfo>({action:"analysis_get",key});
    const text=stage==="analysis"?info.analysis_prompt:info.development_prompt;
-   if(!text)throw new Error("Güncel analiz onayı yok; önce revizyonu onaylayın.");
+   if(!text)throw new Error(info.development_error||"Güncel analiz onayı yok; önce revizyonu onaylayın.");
    preview.value=text;preview.hidden=false;copy.disabled=false;msg.textContent="Metni kontrol et, "+provider+" terminaline kendin yapıştır. TED otomatik göndermez.";
  }catch(e){preview.value="";preview.hidden=true;copy.disabled=true;showError(msg,e);}finally{prepare.disabled=false;}});
  copy.addEventListener("click",async()=>{
@@ -892,10 +900,13 @@ function analysisPrompt(key:string,stage:"analysis"|"development",provider="Clau
  return h("div",{class:"analysis-prompt"},h("div",{class:"bar"},prepare,copy),preview,msg);
 }
 const analysisViews=new Map<string,{step:number}>();
-function analysisPanel(key:string,work:WorkState["work"],reload:(discardDraft?:boolean)=>void,bindingPending=false):HTMLElement {
+function analysisPanel(key:string,work:WorkState["work"],reload:(discardDraft?:boolean)=>void,bindingPending=false,verifiedReady?:boolean,developmentError?:string|null,candidate?:SameSessionCandidate|null):HTMLElement {
  const state=work.analysis??emptyAnalysis();
  const approved=analysisReady(state);
- const ready=approved&&!bindingPending;
+ const record=recordedAnalysisApproval(state);
+ const approvalConflict=!!(state.approval||state.same_session_approval)&&!record;
+ const same=record?.same_session;
+ const ready=!approvalConflict&&approved&&!bindingPending&&(verifiedReady??!same);
  const source=work.sessions.find(s=>s.analysis_session?.stage==="analysis");
  const development=work.sessions.find(s=>s.analysis_session?.stage==="development");
  const msg=h("div",{class:"small",role:"status"});
@@ -903,9 +914,9 @@ function analysisPanel(key:string,work:WorkState["work"],reload:(discardDraft?:b
  const refresh=h("button",{type:"button",textContent:"Analizi yenile"});
  refresh.addEventListener("click",()=>{if(draftDirty()&&!confirm("Kaydedilmemiş analiz taslağı değişiklikleri var. Yenileyip bu değişiklikleri bırakmak istiyor musun?"))return;reload(true);});
  const section=h("section",{class:"analysis-workspace",ariaLabel:"Analiz ve development"},
-  h("div",{class:"session-head"},h("h3",{textContent:"Analiz → Development"}),pill(ready?"Onaylı · r"+state.revision:source?"Analiz · r"+state.revision:"Analiz bekliyor"),refresh),
+  h("div",{class:"session-head"},h("h3",{textContent:"Analiz → Development"}),pill(ready?"Onaylı · r"+state.revision:approved?(bindingPending?"Onaylı analiz · paket bağı bekliyor":"Onaylı analiz · hedef doğrulanamadı"):source?"Analiz · r"+state.revision:"Analiz bekliyor"),refresh),
   h("p",{class:"muted small",textContent:"Ayrı Jira analiz işi gerekmiyor. Seçtiğin ajanla iş kurallarını ve kabul kriterlerini birlikte çıkar; sonuçları burada inceleyip onayla."}),
-  h("div",{class:"analysis-steps"},h("span",{class:ready?"analysis-step done":"analysis-step active",textContent:"1  Analiz"}),h("span",{class:ready?"analysis-step active":"analysis-step",textContent:"2  Development"})));
+  h("div",{class:"analysis-steps"},h("span",{class:approved?"analysis-step done":"analysis-step active",textContent:"1  Analiz"}),h("span",{class:ready?"analysis-step active":"analysis-step",textContent:"2  Development"})));
  if(!source){
   const paths=[...new Set(work.sessions.flatMap(s=>s.cwd?[s.cwd]:[]))];
   const input=h("input",{type:"text",placeholder:"İsteğe bağlı: farklı yerel dizin (tam yol)",ariaLabel:"Analiz çalışma dizini",value:""});
@@ -955,8 +966,23 @@ function analysisPanel(key:string,work:WorkState["work"],reload:(discardDraft?:b
   const accept=h("input",{type:"checkbox",ariaLabel:"Açık soruları kabul et"});
   const reason=h("textarea",{rows:2,maxLength:4000,ariaLabel:"Açık sorularla devam etme gerekçesi",placeholder:"Hangi riskle/varsayımla devam ediyoruz?"});
   const questionReview=h("div",{class:"analysis-questions"},h("label",{class:"handoff-check"},accept,h("span",{textContent:"Açık sorularla devam etmeyi bilinçli kabul ediyorum."})),reason);
-  const devProvider=providerPicker("Development sağlayıcısı",(development??source)?.agent.toLowerCase().includes("copilot")?"copilot":"claude");
-  devProvider.disabled=!!development;
+  const sourceProvider=source?.agent==="Copilot"?"copilot":source?.agent==="Claude"?"claude":null;
+  const sameEligible=!!candidate&&!!sourceProvider&&candidate.binding.provider===sourceProvider&&candidate.binding.record_id===source?.id&&candidate.binding.external_id===source?.external_id&&candidate.binding.cwd===source?.cwd&&!source?.ended_at&&!source?.package&&/^[0-9a-f]{64}$/.test(candidate.fingerprint);
+  const devProvider=providerPicker("Development sağlayıcısı",same?.provider??((development??source)?.agent.toLowerCase().includes("copilot")?"copilot":"claude"));
+  const lockedMode:DevelopmentMode|null=same?"same_session":development?"new_session":null;
+  devProvider.disabled=lockedMode!==null;
+  const sameOption=h("option",{value:"same_session",textContent:"Aynı analiz oturumunda devam et"});
+  const newOption=h("option",{value:"new_session",textContent:"Yeni development oturumu"});
+  const devMode=h("select",{ariaLabel:"Development oturum seçimi"},sameOption,newOption);
+  devMode.value=lockedMode??(sameEligible?"same_session":"new_session");
+  devMode.disabled=lockedMode!==null;
+  const modeHint=h("p",{class:"muted small session-path",role:"status"});
+  const syncDevMode=()=>{
+    const canSame=sameEligible&&devProvider.value===sourceProvider;
+    sameOption.disabled=!canSame&&!same;
+    if(!lockedMode&&!canSame)devMode.value="new_session";
+    modeHint.textContent=devMode.value==="same_session"?(candidate&&sameEligible?"Özgün analiz hedefi: "+candidate.binding.record_id+" · "+candidate.binding.external_id+" · "+candidate.binding.cwd+" · Kanonik: "+candidate.binding.canonical_cwd+". Yalnız onaylı metni mevcut terminale sen gönderirsin; yeni oturum açılmaz.":"Aynı analiz oturumu hedefi doğrulanamadı; Analizi yenile ile kontrol et.") :"Özgün analiz dizininde ayrı UUID hazırlanır; sağlayıcı farklıysa bu seçenek zorunludur.";
+  };
   const approve=h("button",{type:"button",class:"primary",textContent:"Development’a geç",disabled:true});
   const hint=h("p",{class:"muted small",role:"status"});
   const draftValue=()=>Object.fromEntries([...fields].map(([k,f])=>[k,f.value])) as AnalysisDraft;
@@ -997,7 +1023,7 @@ function analysisPanel(key:string,work:WorkState["work"],reload:(discardDraft?:b
       // The acknowledged write is authoritative: show the new revision without
       // waiting for the additional workspace GET. A later GET failure cannot
       // leave controls locked or resurrect the previous approval.
-      section.replaceWith(analysisPanel(key,saved,reload,bindingPending));reload();
+      section.replaceWith(analysisPanel(key,saved,reload,bindingPending,undefined,undefined,candidate));reload();
     }catch(e){if(section.isConnected)showError(msg,e);}
     finally{saving=false;if(section.isConnected)update();}
   };
@@ -1017,20 +1043,23 @@ function analysisPanel(key:string,work:WorkState["work"],reload:(discardDraft?:b
     conflictActions.hidden=!remoteChanged;
     if(!remoteChanged)localExport.hidden=true;
     questionReview.hidden=!hasQuestions;
-    approve.disabled=saving||remoteChanged||!source||changed||approved||!required||!review.checked||(hasQuestions&&(!accept.checked||!reason.value.trim()));
-    hint.textContent=changed?"Onaylamadan önce değişiklikleri kaydet.":!required?"Amaç, gereksinimler ve kabul kriterleri gerekli.":approved?(bindingPending?"Analiz onayı korundu; paket bağlarını yeniden incele.":"Bu revizyon onaylandı."):"Development’a geçmeden önce güncel taslağı incele.";
+    syncDevMode();
+    approve.disabled=approvalConflict||saving||remoteChanged||!source||changed||approved||!required||!review.checked||(devMode.value==="same_session"&&!sameEligible)||(hasQuestions&&(!accept.checked||!reason.value.trim()));
+    hint.textContent=approvalConflict?"Çelişkili analiz onay kayıtları; development bloke.":changed?"Onaylamadan önce değişiklikleri kaydet.":!required?"Amaç, gereksinimler ve kabul kriterleri gerekli.":approved?(bindingPending?"Analiz onayı korundu; paket bağlarını yeniden incele.":"Bu revizyon onaylandı."):"Development’a geçmeden önce güncel taslağı incele.";
     renderStep();
   };
   for(const field of fields.values())field.addEventListener("input",()=>{review.checked=false;accept.checked=false;update();});
   review.addEventListener("change",update);accept.addEventListener("change",update);reason.addEventListener("input",update);
+  devProvider.addEventListener("change",()=>{if(!lockedMode)devMode.value=devProvider.value===sourceProvider&&sameEligible?"same_session":"new_session";review.checked=false;update();});
+  devMode.addEventListener("change",()=>{review.checked=false;update();});
   save.addEventListener("click",()=>void saveDraft());
-  approve.addEventListener("click",async()=>{approve.disabled=true;try{await workspaceRequest({action:"analysis_approve",key,expected_revision:state.revision,confirmed:review.checked,accept_questions:accept.checked,question_reason:reason.value,provider:devProvider.value});reload();}
+  approve.addEventListener("click",async()=>{approve.disabled=true;try{await workspaceRequest({action:"analysis_approve",key,expected_revision:state.revision,confirmed:review.checked,accept_questions:accept.checked,question_reason:reason.value,provider:devProvider.value,mode:devMode.value,...(devMode.value==="same_session"&&candidate?{expected_same_session:candidate.fingerprint}:{})});reload();}
     catch(e){showError(msg,e);update();}});
   details.append(conflictActions,h("div",{class:"bar analysis-wizard-controls"},prev,next,h("span",{class:"analysis-action-spacer"}),save));section.append(details);
-  if(state.approval){section.append(h("div",{class:"analysis-review-summary"},h("strong",{textContent:(approved?"Onaylı analiz":"Önceki onay · geçersiz")+" · r"+state.approval.revision}),h("p",{class:"muted small",textContent:state.approval.reviewed_at}),
-    state.approval.accepted_questions?h("p",{textContent:"Açık soru kabul gerekçesi: "+state.approval.question_reason}):null));}
-  if(!approved) section.append(h("div",{class:"analysis-review"},h("label",{class:"handoff-check"},review,h("span",{textContent:"Bu kaydedilmiş revizyonu, iş kurallarını ve kabul kriterlerini inceledim."})),questionReview,hint,devProvider,approve,
-    h("p",{class:"muted small",textContent:"Bu işlem yalnız yerel onay ve seçilen development kaydını hazırlar; Jira geçişi veya otomatik gönderim yapmaz."})));
+  if(record){section.append(h("div",{class:"analysis-review-summary"},h("strong",{textContent:(approved?"Onaylı analiz":"Önceki onay · geçersiz")+" · r"+record.revision}),h("p",{class:"muted small",textContent:record.reviewed_at}),
+    record.accepted_questions?h("p",{textContent:"Açık soru kabul gerekçesi: "+record.question_reason}):null));}
+  if(!approved) section.append(h("div",{class:"analysis-review"},h("label",{class:"handoff-check"},review,h("span",{textContent:"Bu kaydedilmiş revizyonu, iş kurallarını ve kabul kriterlerini inceledim."})),questionReview,hint,devProvider,devMode,modeHint,approve,
+    h("p",{class:"muted small",textContent:"Bu işlem yalnız yerel onay ve seçilen development kaydını hazırlar; Jira geçişi, terminal başlatma veya otomatik gönderim yapmaz."})));
   update();
   // Local MCP saves can happen as the user chats. Never overwrite unsaved form input.
   const poll=async()=>{
@@ -1039,7 +1068,7 @@ function analysisPanel(key:string,work:WorkState["work"],reload:(discardDraft?:b
     try {
       const live=await workspaceRequest<AnalysisInfo>({action:"analysis_get",key});
       if(!section.isConnected)return;
-      if(!saving&&(live.analysis.revision!==state.revision || live.ready!==ready)){
+      if(!saving&&(live.analysis.revision!==state.revision || live.ready!==ready || live.development_error!==developmentError && !!(live.development_error||developmentError) || JSON.stringify(recordedAnalysisApproval(live.analysis))!==JSON.stringify(record) || (!!(live.analysis.approval||live.analysis.same_session_approval)&&!recordedAnalysisApproval(live.analysis))!==approvalConflict || (live.same_session_candidate?.fingerprint??null)!==(candidate?.fingerprint??null))){
         if(draftDirty()){remoteChanged=true;msg.textContent="Ajan taslağı güncelledi. Kaydedilmemiş düzenlemelerin korunuyor; değerlendirmek için Analizi yenile.";update();}
         else {reload();return;}
       }
@@ -1049,7 +1078,14 @@ function analysisPanel(key:string,work:WorkState["work"],reload:(discardDraft?:b
   window.setTimeout(()=>void poll(),4500);
  }
  if(bindingPending)section.append(h("p",{class:"muted small",textContent:"Paket bağları eksik, belirsiz veya değişti. İş planı ve paketler bölümünde her development paketi için servis, benzersiz alt görev ve alt görev anahtarını içeren branch tamamlanıp onaylanmadan development açılamaz."}));
- if(development){
+
+ if(same){
+  section.append(h("h4",{textContent:"Aynı analiz oturumunda development"}),
+    h("p",{class:"muted small session-path",textContent:"Onay hedefi: "+same.provider+" · "+same.record_id+" · "+same.external_id+" · "+same.cwd+" · "+same.canonical_cwd}),
+    h("p",{class:"muted small",textContent:"Yeni terminal veya oturum açılmaz. Yukarıdaki özgün analiz oturumunu kullan; canlılık ve sohbet geçmişi doğrulanmış sayılmaz."}));
+  if(ready)section.append(analysisPrompt(key,"development",same.provider==="copilot"?"Copilot":"Claude"));
+  else section.append(h("p",{class:"muted small",textContent:developmentError||(bindingPending?"Paket bağlarını yeniden incele.":"Development yönergesi için güncel analizi yeniden onayla.")+" Analiz kaydı korunur."}));
+ }else if(development){
   section.append(h("h4",{textContent:development.agent+" development oturumu"}));
   if(ready)section.append(analysisPrompt(key,"development",development.agent));
   section.append(sessionCard(key,development,reload,ready));
@@ -1062,13 +1098,13 @@ const PACKAGE_STATUSES: [string, string][] = [["todo", "Yapılacak"], ["doing", 
 async function drawWork(key: string, box: HTMLElement, analysisBox: HTMLElement, summary: HTMLElement, discardAnalysisDraft=false): Promise<void> {
   const reload=(discardDraft=false)=>drawWork(key,box,analysisBox,summary,discardDraft);
   try {
-    const { work, plan, events, package_binding_digest:bindingDigest, package_bindings_need_review:bindingPending } = await api<WorkState>(`/work/${encodeURIComponent(key)}`);
+    const { work, plan, events, package_binding_digest:bindingDigest, package_bindings_need_review:bindingPending, development_ready, development_error, same_session_candidate } = await api<WorkState>(`/work/${encodeURIComponent(key)}`);
     if(!box.isConnected)return;
     // A session refresh must not replace edits in the other visible section.
     if(discardAnalysisDraft||!analysisBox.querySelector("[data-dirty=true]")){
-      analysisBox.replaceChildren(analysisPanel(key,work,discard=>void reload(discard),!!bindingPending));
+      analysisBox.replaceChildren(analysisPanel(key,work,discard=>void reload(discard),!!bindingPending,development_ready,development_error,same_session_candidate));
     }
-    const readiness=bindingPending?"Paket bağları inceleme bekliyor":work.analysis?analysisReady(work.analysis)?"Onaylı analiz":"Analiz sürüyor":"Analiz bekliyor";
+    const readiness=bindingPending?"Paket bağları inceleme bekliyor":work.analysis?analysisReady(work.analysis)?(development_ready===false?"Onaylı analiz · hedef doğrulanamadı":"Onaylı analiz"):"Analiz sürüyor":"Analiz bekliyor";
     const sessionCount=work.sessions.length;
     const latestSession=[...work.sessions].reverse().find(s=>!s.ended_at&&s.next_action?.trim());
     const resumeLatest=h("button",{type:"button",class:"primary",textContent:"Oturumları aç"});

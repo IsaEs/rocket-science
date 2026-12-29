@@ -5,6 +5,7 @@ const path=require("node:path"),fs=require("node:fs");
 (async()=>{
  const browser=await chromium.launch({headless:true,...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE?{executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE}:{})});
  try{
+  for(const same of [false,true]){
   const page=await browser.newPage({viewport:{width:1440,height:950}});
   const key="DEMO-1",cwd="C:/fixture/analysis repo";
   const work={sessions:[],packages:[],plan_updated_at:null};
@@ -15,7 +16,10 @@ const path=require("node:path"),fs=require("node:fs");
   const analysisUuid="8bafb3ab-7ab1-4cd6-b0f4-ff10ff231111";
   const developmentUuid="8bafb3ab-7ab1-4cd6-b0f4-ff10ff231222";
   const base={agent:"Claude",url:"",package:"",started_at:"2026-12-23T05:00:00Z",ended_at:null,note:"",cwd};
-  const ready=()=>!!work.analysis?.approval&&work.analysis.revision===work.analysis.approval.revision;
+  let bindingPending=false,invalidTarget=false;
+  const recorded=()=>same?work.analysis?.same_session_approval:work.analysis?.approval;
+  const ready=()=>!!recorded()&&work.analysis.revision===recorded().revision&&!bindingPending&&!(same&&invalidTarget);
+  const candidate=()=>sessions.length===1&&!invalidTarget?{binding:{record_id:"s1",provider:"copilot",external_id:analysisUuid,cwd,canonical_cwd:cwd},fingerprint:"a".repeat(64)}:null;
   const shell=path.join(__dirname,".."), requests=[], errors=[];
   let failRefreshAfterSave=false, failNextWorkRead=false;
   page.on("pageerror",e=>errors.push(e.message));
@@ -30,7 +34,7 @@ const path=require("node:path"),fs=require("node:fs");
    if(url.pathname==="/api/issues/DEMO-1/dev")return send({prs:[],warnings:[]});
    if(url.pathname==="/api/work/DEMO-1"){
     if(failNextWorkRead){failNextWorkRead=false;return send({error:"Synthetic reload failure"},502);}
-    return send({work,plan:"Old plan",events:[{at:"2026-12-22T10:00:00Z",kind:"note",text:"Prior local note remains"}]});
+    return send({work,development_ready:ready(),development_error:invalidTarget?"Hedef değişti":null,same_session_candidate:candidate(),package_bindings_need_review:bindingPending,plan:"Old plan",events:[{at:"2026-12-22T10:00:00Z",kind:"note",text:"Prior local note remains"}]});
    }
    if(url.pathname!=="/api/workspace")return send({},404);
    const req=r.request().postDataJSON();requests.push(req);
@@ -41,9 +45,9 @@ const path=require("node:path"),fs=require("node:fs");
      work.analysis={revision:0,draft:{...blank},updated_at:null,approval:null};
      sessions.push({...base,agent:"Copilot",id:"s1",external_id:analysisUuid,analysis_session:{stage:"analysis",launched:false}});
      return send({id:"s1",work});
-    case "analysis_get":return send({analysis:work.analysis,ready:ready(),
+    case "analysis_get":return send({analysis:work.analysis,ready:ready(),development_error:invalidTarget?"Hedef değişti":null,same_session_candidate:candidate(),
       analysis_prompt:"Claude ile iş kurallarını çıkar, TED MCP analysis_save ile kaydet. Kod değiştirme.",
-      development_prompt:ready()?`Onaylı r${work.analysis.revision}: ${work.analysis.draft.requirements}; ${work.analysis.approval.question_reason}`:null});
+      development_prompt:ready()?`Onaylı r${work.analysis.revision}: ${work.analysis.draft.requirements}; ${recorded().question_reason}`:null});
     case "analysis_save":
      assert.equal(req.expected_revision,work.analysis.revision);
      work.analysis={...work.analysis,revision:work.analysis.revision+1,draft:req.draft,updated_at:"2026-12-23T05:10:00Z"};
@@ -52,9 +56,12 @@ const path=require("node:path"),fs=require("node:fs");
     case "analysis_approve":
      assert.equal(req.expected_revision,work.analysis.revision);assert.equal(req.confirmed,true);
      if(work.analysis.draft.open_questions){assert.equal(req.accept_questions,true);assert.ok(req.question_reason.trim());}
-     work.analysis.approval={revision:work.analysis.revision,reviewed_at:"2026-12-23T05:15:00Z",draft:{...work.analysis.draft},accepted_questions:!!work.analysis.draft.open_questions,question_reason:req.question_reason};
-     if(sessions.length===1)sessions.push({...base,id:"s2",external_id:developmentUuid,analysis_session:{stage:"development",launched:false,source_record_id:"s1"}});
-     return send({id:"s2",work});
+     assert.equal(req.mode,same?"same_session":"new_session");
+     assert.equal(req.provider,same?"copilot":"claude");
+     assert.equal(req.expected_same_session,same?candidate().fingerprint:undefined);
+     work.analysis[same?"same_session_approval":"approval"]={revision:work.analysis.revision,reviewed_at:"2026-12-23T05:15:00Z",draft:{...work.analysis.draft},accepted_questions:!!work.analysis.draft.open_questions,question_reason:req.question_reason,...(same?{same_session:{record_id:"s1",provider:"copilot",external_id:analysisUuid,cwd,canonical_cwd:cwd}}:{})};
+     if(!same&&sessions.length===1)sessions.push({...base,id:"s2",external_id:developmentUuid,analysis_session:{stage:"development",launched:false,source_record_id:"s1"}});
+     return send({id:same?"s1":"s2",work});
     case "resume_info":{
       const s=sessions.find(s=>s.id===req.id);
       if(s.analysis_session.stage==="development")assert.ok(ready());
@@ -122,26 +129,67 @@ const path=require("node:path"),fs=require("node:fs");
   await panel.getByRole("checkbox",{name:"Güncel analizi inceledim"}).check();
   await panel.getByRole("checkbox",{name:"Açık soruları kabul et"}).check();
   await panel.getByRole("textbox",{name:"Açık sorularla devam etme gerekçesi"}).fill("Accepted default threshold");
-  await panel.getByLabel("Development sağlayıcısı").selectOption("claude");
+  assert.equal(await panel.getByLabel("Development oturum seçimi").inputValue(),"same_session");
+  if(!same){
+    await panel.getByLabel("Development sağlayıcısı").selectOption("claude");
+    assert.equal(await panel.getByLabel("Development oturum seçimi").inputValue(),"new_session","cross-provider must use separate session");
+    assert.equal(await panel.getByLabel("Development oturum seçimi").locator("option[value=same_session]").isDisabled(),true);
+    await panel.getByRole("checkbox",{name:"Güncel analizi inceledim"}).check();
+  }else{
+    // Explicit same-provider separate option remains available, switching back requires a fresh review.
+    await panel.getByLabel("Development oturum seçimi").selectOption("new_session");
+    assert.equal(await advance.isDisabled(),true);
+    await panel.getByLabel("Development oturum seçimi").selectOption("same_session");
+    await panel.getByRole("checkbox",{name:"Güncel analizi inceledim"}).check();
+  }
   await panel.getByRole("button",{name:"Development’a geç"}).click();
-  await panel.getByRole("heading",{name:"Claude development oturumu"}).waitFor();
+  await panel.getByRole("heading",{name:same?"Aynı analiz oturumunda development":"Claude development oturumu"}).waitFor();
   await panel.getByText("Onaylı analiz · r2",{exact:true}).waitFor();
   await panel.getByRole("button",{name:"Onaylı özeti göster"}).click();
   await panel.getByRole("textbox",{name:"Onaylı development yönergesi"}).waitFor();
   assert.match(await panel.getByRole("textbox",{name:"Onaylı development yönergesi"}).inputValue(),/Revised business rule/);
-  await panel.getByRole("button",{name:"Development terminalini aç"}).click();
-  await panel.getByText("claude --session-id "+developmentUuid,{exact:true}).waitFor();
+  if(same){
+    assert.equal(sessions.length,1,"same-session approval must not create a new record");
+    assert.equal(await panel.getByRole("button",{name:"Development terminalini aç"}).count(),0);
+    assert.equal(await panel.getByRole("button",{name:"Analiz terminalini aç"}).count(),1);
+    assert.ok(await panel.getByText(/Onay hedefi: copilot/).isVisible());
+  }else{
+    await panel.getByRole("button",{name:"Development terminalini aç"}).click();
+    await panel.getByText("claude --session-id "+developmentUuid,{exact:true}).waitFor();
+  }
+  if(same){
+    // Revalidation on copy, not only periodic render, prevents stale manual instructions.
+    invalidTarget=true;
+    await panel.locator(".analysis-prompt").filter({hasText:"Onaylı özeti göster"}).getByRole("button",{name:"Yönergeyi kopyala"}).click();
+    await panel.getByRole("textbox",{name:"Onaylı development yönergesi"}).waitFor({state:"hidden"});
+    invalidTarget=false;
+    bindingPending=true;
+    await panel.getByRole("button",{name:"Analizi yenile"}).click();
+    await panel.getByText(/Paket bağları eksik, belirsiz veya değişti/).waitFor();
+    assert.equal(await panel.getByRole("button",{name:"Onaylı özeti göster"}).count(),0);
+    bindingPending=false;invalidTarget=true;
+    await panel.getByRole("button",{name:"Analizi yenile"}).click();
+    await panel.getByText("Hedef değişti",{exact:true}).waitFor();
+    assert.equal(await panel.getByRole("button",{name:"Onaylı özeti göster"}).count(),0);
+    invalidTarget=false;
+    await panel.getByRole("button",{name:"Analizi yenile"}).click();
+    await panel.getByRole("button",{name:"Onaylı özeti göster"}).waitFor();
+  }
   await panel.getByText("Analiz taslağı · r2",{exact:true}).click();
   await panel.getByRole("button",{name:"Adım 5: Açık sorular",exact:true}).click();
   await panel.getByRole("textbox",{name:"Açık sorular",exact:true}).fill("");
   await panel.getByRole("button",{name:"Analizi kaydet"}).click();
   await panel.getByText("Analiz taslağı · r3",{exact:true}).waitFor();
-  assert.equal(await panel.getByRole("button",{name:"Development terminalini aç"}).isDisabled(),true);
+  if(same){
+    assert.equal(await panel.getByRole("button",{name:"Analiz terminalini aç"}).isEnabled(),true,"stale approval must not block analysis");
+    assert.equal(await panel.getByRole("button",{name:"Development terminalini aç"}).count(),0);
+    assert.equal(await panel.getByLabel("Development oturum seçimi").isDisabled(),true,"approved mode remains bound on reapproval");
+  }else assert.equal(await panel.getByRole("button",{name:"Development terminalini aç"}).isDisabled(),true);
   assert.equal(await panel.getByRole("button",{name:"Onaylı özeti göster"}).count(),0);
   await panel.getByRole("checkbox",{name:"Güncel analizi inceledim"}).check();
   await panel.getByRole("button",{name:"Development’a geç"}).click();
   await panel.getByText("Onaylı analiz · r3",{exact:true}).waitFor();
-  assert.equal(sessions.length,2,"same linked development record is retained");
+  assert.equal(sessions.length,same?1:2,"same linked development target is retained");
   await page.getByRole("tab",{name:"Oturumlar",exact:true}).click();
   await page.getByText("Prior local note remains",{exact:true}).waitFor();
   await page.getByRole("tab",{name:"Analiz / Development",exact:true}).click();
@@ -173,6 +221,8 @@ const path=require("node:path"),fs=require("node:fs");
   assert.deepEqual(errors,[]);
   assert.ok(requests.every(r=>!["resume","jira_transition"].includes(r.action)));
   if(process.env.TED_SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.TED_SCREENSHOT_DIR,"TED-Analiz-Development.png"),fullPage:true});
-  console.log("Analysis without Jira subtask, explicit launch spec, collaborative draft, revision approval and unresolved-question gate PASS");
+  console.log("Analysis with "+(same?"same-session":"separate-session")+" choice, explicit launch spec, collaborative draft, revision approval and unresolved-question gate PASS");
+  await page.close();
+  }
  }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});

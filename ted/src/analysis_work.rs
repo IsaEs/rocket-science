@@ -1,6 +1,9 @@
 //! Jira-centered analysis and development preparation. TED stores structured local
 //! drafts and explicit approvals; it does not call a model or transition Jira.
-use crate::work::{AgentSession, Store, Work, next_id, now};
+use crate::{
+    work::{AgentSession, Store, Work, next_id, now},
+    workspace::CliProvider,
+};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -73,6 +76,135 @@ fn safe_text(text: &str) -> bool {
         .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
 }
 
+/// Preparing a development instruction is not a process launch or handoff.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DevelopmentMode {
+    SameSession,
+    NewSession,
+}
+
+/// Same-session approval binds the unchanged analysis record. The evidence is
+/// local metadata, not proof of a live CLI, saved transcript or exclusive owner.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SameSessionBinding {
+    pub record_id: String,
+    pub provider: CliProvider,
+    pub external_id: String,
+    pub cwd: PathBuf,
+    canonical_cwd: PathBuf,
+    repo: String,
+    branch: String,
+}
+
+impl SameSessionBinding {
+    fn capture(w: &Work, source: &AgentSession, provider: CliProvider) -> Result<Self> {
+        if source.agent != provider.name()
+            || source.id.strip_prefix('s').is_none_or(|suffix| {
+                suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit())
+            })
+            || !crate::workspace::valid_claude_id(&source.external_id)
+            || source.ended_at.is_some()
+            || !source.package.is_empty()
+            || source.handoff.is_some()
+            || source.run_id.is_some()
+            || source.cli_prepared.is_some()
+            || source
+                .analysis_session
+                .as_ref()
+                .is_none_or(|m| m.stage != AnalysisStage::Analysis || m.source_record_id.is_some())
+            || w.sessions.iter().filter(|s| s.id == source.id).count() != 1
+            || w.sessions
+                .iter()
+                .filter(|s| s.external_id.eq_ignore_ascii_case(&source.external_id))
+                .count()
+                != 1
+            || w.sessions
+                .iter()
+                .filter(|s| {
+                    s.analysis_session
+                        .as_ref()
+                        .is_some_and(|m| m.stage == AnalysisStage::Analysis)
+                })
+                .count()
+                != 1
+        {
+            bail!(
+                "Analiz oturumunun özgün sağlayıcı/UUID kaydı tekil ve doğrulanabilir değil; aynı oturum kullanılamaz"
+            );
+        }
+        let cwd = source
+            .cwd
+            .clone()
+            .context("Analiz oturumunun özgün dizini kayıtlı değil")?;
+        exact_dir(&cwd)?;
+        let canonical_cwd = cwd.canonicalize().context("Analiz dizini doğrulanamadı")?;
+        Ok(Self {
+            record_id: source.id.clone(),
+            provider,
+            external_id: source.external_id.clone(),
+            cwd,
+            canonical_cwd,
+            repo: source.repo.clone(),
+            branch: source.branch.clone(),
+        })
+    }
+
+    fn verify<'a>(&self, w: &'a Work) -> Result<&'a AgentSession> {
+        let source = session_for(w, AnalysisStage::Analysis).context("Özgün analiz kaydı yok")?;
+        let current = Self::capture(w, source, self.provider)?;
+        if &current != self || session_for(w, AnalysisStage::Development).is_some() {
+            bail!("Onaylı aynı oturum kimliği/dizini artık eşleşmiyor; kaydı doğrulayın");
+        }
+        Ok(source)
+    }
+}
+
+/// An optimistic fingerprint of the precise displayed local source, NOT
+/// authorization or process/transcript evidence. The approval revision is
+/// checked independently by the existing analysis contract.
+#[derive(Debug, Serialize)]
+pub(crate) struct SameSessionCandidate {
+    pub binding: SameSessionBinding,
+    pub fingerprint: String,
+}
+
+impl SameSessionBinding {
+    fn fingerprint(&self, key: &str) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        let bytes = serde_json::to_vec(&("ted-same-session-v1", key, self))
+            .context("Analiz oturum hedefi gösterilemiyor")?;
+        Ok(format!("{:x}", Sha256::digest(bytes)))
+    }
+}
+
+pub(crate) fn same_session_candidate(w: &Work) -> Option<SameSessionCandidate> {
+    if session_for(w, AnalysisStage::Development).is_some()
+        || w.analysis
+            .as_ref()
+            .is_some_and(|s| s.approval_conflict() || s.approval.is_some())
+    {
+        return None;
+    }
+    let source = session_for(w, AnalysisStage::Analysis)?;
+    let provider = CliProvider::for_session(source)?;
+    let binding = SameSessionBinding::capture(w, source, provider).ok()?;
+    if w.analysis
+        .as_ref()
+        .and_then(AnalysisState::recorded_approval)
+        .and_then(|a| a.same_session.as_ref())
+        .is_some_and(|old| old != &binding)
+    {
+        return None;
+    }
+    let fingerprint = binding.fingerprint(&w.key).ok()?;
+    Some(SameSessionCandidate {
+        binding,
+        fingerprint,
+    })
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct AnalysisApproval {
     pub revision: u64,
@@ -81,6 +213,9 @@ pub struct AnalysisApproval {
     pub draft: AnalysisDraft,
     pub accepted_questions: bool,
     pub question_reason: String,
+    /// Missing on historical approvals: those use their separate development record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_session: Option<SameSessionBinding>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
@@ -88,14 +223,42 @@ pub struct AnalysisState {
     pub revision: u64,
     pub draft: AnalysisDraft,
     pub updated_at: Option<String>,
+    /// Legacy separate-session approval. Must be empty in same-session mode:
+    /// older binaries ignore the new slot, so they must see no approval.
     pub approval: Option<AnalysisApproval>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_session_approval: Option<AnalysisApproval>,
 }
 
 impl AnalysisState {
+    pub(crate) fn approval_conflict(&self) -> bool {
+        match (&self.approval, &self.same_session_approval) {
+            (None, None) => false,
+            (Some(old), None) => old.same_session.is_some(),
+            (None, Some(same)) => same.same_session.is_none(),
+            (Some(_), Some(_)) => true,
+        }
+    }
+
+    /// A coherent recorded approval (which may still be stale). Do not use the
+    /// legacy slot alone for new reads, and never silently pick either of two.
+    pub fn recorded_approval(&self) -> Option<&AnalysisApproval> {
+        if self.approval_conflict() {
+            return None;
+        }
+        self.approval
+            .as_ref()
+            .or(self.same_session_approval.as_ref())
+    }
+
+    pub(crate) fn has_approval_record(&self) -> bool {
+        self.approval.is_some() || self.same_session_approval.is_some()
+    }
+
     /// Approval is valid only for the exact current draft, including its revision.
     pub fn ready(&self) -> bool {
         self.draft.required_complete()
-            && self.approval.as_ref().is_some_and(|a| {
+            && self.recorded_approval().is_some_and(|a| {
                 a.revision == self.revision
                     && a.draft == self.draft
                     && (self.draft.open_questions.trim().is_empty()
@@ -110,6 +273,31 @@ fn session_for(w: &Work, stage: AnalysisStage) -> Option<&AgentSession> {
             .as_ref()
             .is_some_and(|m| m.stage == stage)
     })
+}
+
+/// Development instructions are only available for the current approved draft
+/// and, for same-session mode, the exact bound original record.
+pub(crate) fn development_status(w: &Work) -> (bool, Option<String>) {
+    let Some(state) = &w.analysis else {
+        return (false, None);
+    };
+    if state.approval_conflict() {
+        return (
+            false,
+            Some("Çelişkili analiz onay kayıtları; işlem yapılmadı".into()),
+        );
+    }
+    if !state.ready() || w.package_bindings_need_review() {
+        return (false, None);
+    }
+    if let Some(binding) = state
+        .recorded_approval()
+        .and_then(|a| a.same_session.as_ref())
+        && let Err(err) = binding.verify(w)
+    {
+        return (false, Some(err.to_string()));
+    }
+    (true, None)
 }
 
 fn new_session(
@@ -306,6 +494,10 @@ fn development_prompt(
         prompt.push_str(origins);
         prompt.push('\n');
     }
+    if let Some(binding) = &approval.same_session {
+        prompt.push_str(&format!("Devam hedefi: mevcut {} analiz oturumu {} (UUID {}). Başka oturuma aktarma veya yeni terminal başlatma; bu yönergeyi yalnız özgün oturumda kullanıcı gönderir.\n\n",
+            binding.provider.name(), binding.record_id, binding.external_id));
+    }
     for (label, text) in approval.draft.fields() {
         prompt.push_str(label);
         prompt.push_str(":\n");
@@ -327,16 +519,32 @@ impl Store {
             bail!("İş kaydı beklenen hikâye anahtarıyla uyuşmuyor");
         }
         let state = w.analysis.clone().unwrap_or_default();
+        let (ready, development_error) = development_status(&w);
+        let binding = state
+            .recorded_approval()
+            .and_then(|a| a.same_session.as_ref());
+        let development = if state.approval_conflict() {
+            None
+        } else {
+            match binding {
+                Some(_) if ready => session_for(&w, AnalysisStage::Analysis),
+                Some(_) => None,
+                None => session_for(&w, AnalysisStage::Development),
+            }
+        };
         Ok(json!({
             "analysis": state,
-            "ready": w.development_ready(),
+            "ready": ready,
             "package_binding_digest":w.package_binding_digest(),
             "package_bindings_need_review":w.package_bindings_need_review(),
             "planning_only_packages":w.planning_only_package_ids(),
+            "development_error": development_error,
             "analysis_session":session_for(&w,AnalysisStage::Analysis),
-            "development_session":session_for(&w,AnalysisStage::Development),
+            "same_session_candidate":same_session_candidate(&w),
+            "development_session":development,
+            "development_mode":if binding.is_some() { Some(DevelopmentMode::SameSession) } else if development.is_some() { Some(DevelopmentMode::NewSession) } else { None },
             "analysis_prompt":analysis_prompt(key,state.revision),
-            "development_prompt":state.approval.as_ref().filter(|_|w.development_ready()).map(|a|development_prompt(key,a,&self.origin_hints,&w)),
+            "development_prompt":state.recorded_approval().filter(|_|ready).map(|a|development_prompt(key,a,&self.origin_hints,&w)),
         }))
     }
 
@@ -484,8 +692,9 @@ impl Store {
         Ok(w)
     }
 
-    /// Review the exact revision and prepare a linked development session in the
-    /// original analysis working directory. Never launch processes or change Jira.
+    /// Review the exact revision and prepare development instructions for the
+    /// original analysis session or a distinct linked session. Never launch
+    /// processes or change Jira.
     pub fn analysis_approve(
         &self,
         key: &str,
@@ -512,6 +721,30 @@ impl Store {
         reason: &str,
         provider: Option<crate::workspace::CliProvider>,
     ) -> Result<(Work, String)> {
+        self.analysis_approve_mode(
+            key,
+            expected_revision,
+            confirmed,
+            accept_questions,
+            reason,
+            provider,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn analysis_approve_mode(
+        &self,
+        key: &str,
+        expected_revision: u64,
+        confirmed: bool,
+        accept_questions: bool,
+        reason: &str,
+        provider: Option<CliProvider>,
+        mode: Option<DevelopmentMode>,
+        expected_same_session: Option<&str>,
+    ) -> Result<(Work, String)> {
         if !confirmed {
             bail!("Development'a geçmek için açık kullanıcı onayı gerekli");
         }
@@ -520,10 +753,16 @@ impl Store {
         }
         let _lock = self.lock(key)?;
         let mut w = self.load(key)?;
+        if w.key != key {
+            bail!("İş kaydı beklenen hikâye anahtarıyla uyuşmuyor");
+        }
         let state = w
             .analysis
             .as_ref()
             .context("Önce analiz taslağını hazırlayın")?;
+        if state.approval_conflict() {
+            bail!("Çelişkili analiz onay kayıtları; işlem yapılmadı");
+        }
         if state.revision != expected_revision {
             bail!(
                 "Analiz revizyonu değişti; son r{} kaydını inceleyin",
@@ -548,11 +787,30 @@ impl Store {
         let source_id = source.id.clone();
         let source_provider = crate::workspace::CliProvider::for_session(source)
             .context("Analiz sağlayıcısı bilinmiyor")?;
-        if let Some(existing) = session_for(&w, AnalysisStage::Development) {
-            if provider
-                .is_some_and(|p| crate::workspace::CliProvider::for_session(existing) != Some(p))
+        let existing_same = state
+            .recorded_approval()
+            .and_then(|a| a.same_session.as_ref());
+        let existing_new = session_for(&w, AnalysisStage::Development);
+        if existing_same.is_some() && existing_new.is_some() {
+            bail!("Çelişkili development kayıtları; işlem yapılmadı");
+        }
+        let selected_mode = if let Some(binding) = existing_same {
+            if mode.is_some_and(|m| m != DevelopmentMode::SameSession)
+                || provider.is_some_and(|p| p != binding.provider)
             {
-                bail!("Mevcut development sağlayıcısı değiştirilemez; eski kayıt korunuyor");
+                bail!(
+                    "Mevcut aynı oturum seçimi/sağlayıcısı değiştirilemez; özgün kayıt korunuyor"
+                );
+            }
+            binding.verify(&w)?;
+            DevelopmentMode::SameSession
+        } else if let Some(existing) = existing_new {
+            if mode.is_some_and(|m| m != DevelopmentMode::NewSession)
+                || provider.is_some_and(|p| CliProvider::for_session(existing) != Some(p))
+            {
+                bail!(
+                    "Mevcut ayrı development oturumu/sağlayıcısı değiştirilemez; eski kayıt korunuyor"
+                );
             }
             if existing.cwd.as_deref() != Some(&cwd)
                 || existing
@@ -563,17 +821,51 @@ impl Store {
             {
                 bail!("Development kaydı özgün analiz diziniyle uyuşmuyor");
             }
-            if state.ready() {
-                if has_questions
-                    && state
-                        .approval
-                        .as_ref()
-                        .is_some_and(|a| a.question_reason != reason.trim())
-                {
-                    bail!("Bu revizyon zaten onaylandı; yeni gerekçe için analizi güncelleyin");
-                }
-                return Ok((w.clone(), existing.id.clone()));
+            DevelopmentMode::NewSession
+        } else {
+            if mode == Some(DevelopmentMode::SameSession) && state.approval.is_some() {
+                bail!("Önceki ayrı development onayı aynı oturuma çevrilemez");
             }
+            mode.unwrap_or(DevelopmentMode::NewSession)
+        };
+
+        let binding = match selected_mode {
+            DevelopmentMode::SameSession => {
+                if provider.unwrap_or(source_provider) != source_provider {
+                    bail!("Farklı sağlayıcı için yeni development oturumu gerekli");
+                }
+                let binding = match existing_same {
+                    Some(binding) => binding.clone(),
+                    None => SameSessionBinding::capture(&w, source, source_provider)?,
+                };
+                if expected_same_session != Some(binding.fingerprint(key)?.as_str()) {
+                    bail!(
+                        "Aynı analiz oturumu hedefi değişti veya doğrulama eksik; güncel UUID ve dizini yeniden inceleyin"
+                    );
+                }
+                Some(binding)
+            }
+            DevelopmentMode::NewSession => {
+                if expected_same_session.is_some() {
+                    bail!("Ayrı development oturumu için aynı oturum hedefi gönderilemez");
+                }
+                None
+            }
+        };
+        if state.ready() && (existing_new.is_some() || existing_same.is_some()) {
+            if has_questions
+                && state
+                    .recorded_approval()
+                    .is_some_and(|a| a.question_reason != reason.trim())
+            {
+                bail!("Bu revizyon zaten onaylandı; yeni gerekçe için analizi güncelleyin");
+            }
+            let id = binding
+                .as_ref()
+                .map(|b| b.record_id.clone())
+                .or_else(|| existing_new.map(|s| s.id.clone()))
+                .context("Development kaydı yok")?;
+            return Ok((w, id));
         }
         let approval = AnalysisApproval {
             revision: state.revision,
@@ -585,9 +877,12 @@ impl Store {
             } else {
                 String::new()
             },
+            same_session: binding,
         };
         let revision = approval.revision;
-        let id = if let Some(existing) = session_for(&w, AnalysisStage::Development) {
+        let id = if let Some(binding) = &approval.same_session {
+            binding.record_id.clone()
+        } else if let Some(existing) = existing_new {
             existing.id.clone()
         } else {
             new_session(
@@ -598,9 +893,21 @@ impl Store {
                 provider.unwrap_or(source_provider),
             )
         };
-        w.analysis.as_mut().unwrap().approval = Some(approval);
+        let state = w.analysis.as_mut().unwrap();
+        // Keep older .28.3 binaries fail-closed: the new slot is ignored by
+        // them, and the legacy approval slot must remain empty.
+        if selected_mode == DevelopmentMode::SameSession {
+            state.same_session_approval = Some(approval);
+        } else {
+            state.approval = Some(approval);
+        }
         self.save(&w)?;
-        self.log(key,"analysis",&format!("Analiz r{revision} kullanıcı tarafından onaylandı; development oturumu {id} hazır{}",if has_questions{" (açık sorular gerekçeli kabul edildi)"}else{""}));
+        let mode_label = if selected_mode == DevelopmentMode::SameSession {
+            "aynı analiz oturumu"
+        } else {
+            "ayrı development oturumu"
+        };
+        self.log(key,"analysis",&format!("Analiz r{revision} kullanıcı tarafından onaylandı; {mode_label} {id} için development yönergesi hazır{}",if has_questions{" (açık sorular gerekçeli kabul edildi)"}else{""}));
         Ok((w, id))
     }
 
@@ -722,6 +1029,493 @@ mod tests {
             .analysis_approve(key, 1, true, true, "Reviewed")
             .unwrap();
         assert_eq!(again, dev);
+    }
+
+    #[test]
+    fn explicit_same_provider_reuses_exact_analysis_record_and_stale_draft_only_blocks_development()
+    {
+        for provider in [CliProvider::Claude, CliProvider::Copilot] {
+            let t = tempfile::tempdir().unwrap();
+            let key = "DEMO-51";
+            let store = Store::new(t.path());
+            let (w, id) = store
+                .analysis_start_provider(key, None, Some(provider))
+                .unwrap();
+            let uuid = w.sessions[0].external_id.clone();
+            let original = w.sessions[0].clone();
+            store.analysis_save(key, 0, draft()).unwrap();
+            // Explicit cross-provider same mode and stale approval are denied before writes.
+            let other = if provider == CliProvider::Claude {
+                CliProvider::Copilot
+            } else {
+                CliProvider::Claude
+            };
+            let before = store.load(key).unwrap();
+            assert!(
+                store
+                    .analysis_approve_mode(
+                        key,
+                        1,
+                        true,
+                        true,
+                        "reviewed",
+                        Some(other),
+                        Some(DevelopmentMode::SameSession),
+                        Some(&same_session_candidate(&before).unwrap().fingerprint),
+                    )
+                    .is_err()
+            );
+            assert!(
+                store
+                    .analysis_approve_mode(
+                        key,
+                        0,
+                        true,
+                        true,
+                        "reviewed",
+                        Some(provider),
+                        None,
+                        None
+                    )
+                    .is_err()
+            );
+            assert!(
+                store
+                    .analysis_approve_mode(
+                        key,
+                        1,
+                        false,
+                        true,
+                        "reviewed",
+                        Some(provider),
+                        None,
+                        None
+                    )
+                    .is_err()
+            );
+            assert_eq!(store.load(key).unwrap().sessions, before.sessions);
+            let (approved, target) = store
+                .analysis_approve_mode(
+                    key,
+                    1,
+                    true,
+                    true,
+                    "reviewed",
+                    Some(provider),
+                    Some(DevelopmentMode::SameSession),
+                    Some(&same_session_candidate(&before).unwrap().fingerprint),
+                )
+                .unwrap();
+            assert_eq!(target, id);
+            assert_eq!(approved.sessions, vec![original]);
+            let info = store.analysis_get(key).unwrap();
+            assert_eq!(info["development_mode"], "same_session");
+            assert_eq!(info["development_session"]["external_id"], uuid);
+            assert_eq!(info["ready"], true);
+            assert!(info["development_prompt"].as_str().unwrap().contains(&uuid));
+            assert!(store.context(key).unwrap()["development_ready"] == true);
+            // Approval never launches or changes the ordinary analysis launch spec.
+            assert_eq!(
+                resume_spec(t.path(), key, &id).unwrap().args,
+                vec!["--session-id", &uuid]
+            );
+            assert!(
+                resume_spec(t.path(), key, &id)
+                    .unwrap()
+                    .initial_prompt
+                    .unwrap()
+                    .contains("Analiz aşamasında kod değişikliği")
+            );
+            mark_handoff_launched(t.path(), key, &id, &uuid).unwrap();
+            let spec = resume_spec(t.path(), key, &id).unwrap();
+            assert!(!spec.new_session);
+            assert!(spec.initial_prompt.is_none());
+            let fingerprint = same_session_candidate(&store.load(key).unwrap())
+                .unwrap()
+                .fingerprint;
+            let old = store
+                .analysis_approve_mode(
+                    key,
+                    1,
+                    true,
+                    true,
+                    "reviewed",
+                    None,
+                    Some(DevelopmentMode::SameSession),
+                    Some(&fingerprint),
+                )
+                .unwrap();
+            assert_eq!(old.1, id);
+            assert_eq!(old.0.sessions.len(), 1);
+            assert!(
+                store
+                    .analysis_approve_mode(
+                        key,
+                        1,
+                        true,
+                        true,
+                        "reviewed",
+                        Some(provider),
+                        Some(DevelopmentMode::NewSession),
+                        None,
+                    )
+                    .is_err()
+            );
+            let mut revised = draft();
+            revised.requirements.push_str("; changed");
+            store.analysis_save(key, 1, revised).unwrap();
+            let info = store.analysis_get(key).unwrap();
+            assert_eq!(info["ready"], false);
+            assert_eq!(info["development_prompt"], Value::Null);
+            assert_eq!(info["development_session"], Value::Null);
+            assert_eq!(info["analysis_session"]["external_id"], uuid);
+            assert!(
+                resume_spec(t.path(), key, &id).is_ok(),
+                "analysis remains available with stale dev approval"
+            );
+            let (again, target) = store
+                .analysis_approve_mode(
+                    key,
+                    2,
+                    true,
+                    true,
+                    "new reason",
+                    None,
+                    Some(DevelopmentMode::SameSession),
+                    Some(&fingerprint),
+                )
+                .unwrap();
+            assert_eq!(target, id);
+            assert_eq!(again.sessions.len(), 1);
+            assert_eq!(store.analysis_get(key).unwrap()["ready"], true);
+            // Stale local metadata must not produce an actionable development prompt.
+            let mut tampered = store.load(key).unwrap();
+            tampered.sessions[0].external_id = crate::agent_run::new_uuid();
+            store.save(&tampered).unwrap();
+            let info = store.analysis_get(key).unwrap();
+            assert_eq!(info["ready"], false);
+            assert!(info["development_error"].is_string());
+            assert_eq!(info["development_prompt"], Value::Null);
+            assert!(
+                store
+                    .analysis_approve(key, 2, true, true, "new reason")
+                    .is_err()
+            );
+            assert_eq!(store.load(key).unwrap().sessions.len(), 1);
+        }
+    }
+
+    #[test]
+    fn same_session_rejects_duplicate_or_invalid_native_identity() {
+        let t = tempfile::tempdir().unwrap();
+        let store = Store::new(t.path());
+        let key = "DEMO-52";
+        store.analysis_start_resolved(key, None).unwrap();
+        store.analysis_save(key, 0, draft()).unwrap();
+        let mut w = store.load(key).unwrap();
+        let original = w.sessions[0].clone();
+        let fingerprint = same_session_candidate(&w).unwrap().fingerprint;
+        let mut duplicate = original.clone();
+        duplicate.id = "s2".into();
+        duplicate.analysis_session = None;
+        w.sessions.push(duplicate);
+        store.save(&w).unwrap();
+        assert!(
+            store
+                .analysis_approve_mode(
+                    key,
+                    1,
+                    true,
+                    true,
+                    "reviewed",
+                    None,
+                    Some(DevelopmentMode::SameSession),
+                    Some(&fingerprint)
+                )
+                .is_err()
+        );
+        w.sessions.pop();
+        w.sessions[0].external_id = "opaque".into();
+        store.save(&w).unwrap();
+        assert!(
+            store
+                .analysis_approve_mode(
+                    key,
+                    1,
+                    true,
+                    true,
+                    "reviewed",
+                    None,
+                    Some(DevelopmentMode::SameSession),
+                    Some(&fingerprint)
+                )
+                .is_err()
+        );
+        assert!(
+            !store
+                .load(key)
+                .unwrap()
+                .analysis
+                .unwrap()
+                .has_approval_record()
+        );
+        w.sessions[0] = original;
+        store.save(&w).unwrap();
+        let (_, id) = store
+            .analysis_approve_mode(
+                key,
+                1,
+                true,
+                true,
+                "reviewed",
+                None,
+                Some(DevelopmentMode::SameSession),
+                Some(&fingerprint),
+            )
+            .unwrap();
+        let mut w = store.load(key).unwrap();
+        let redirected = t.path().join("different-root");
+        std::fs::create_dir(&redirected).unwrap();
+        w.sessions[0].cwd = Some(redirected);
+        store.save(&w).unwrap();
+        assert_eq!(
+            store.analysis_get(key).unwrap()["development_prompt"],
+            Value::Null
+        );
+        assert!(
+            store
+                .analysis_approve_mode(
+                    key,
+                    1,
+                    true,
+                    true,
+                    "reviewed",
+                    None,
+                    Some(DevelopmentMode::SameSession),
+                    Some(&fingerprint)
+                )
+                .is_err()
+        );
+        assert!(
+            resume_spec(t.path(), key, &id).is_ok(),
+            "read/analysis route remains intact"
+        );
+    }
+
+    #[test]
+    fn same_session_approval_is_legacy_fail_closed_and_conflicting_slots_do_not_authorize() {
+        // Exact .28.3 (99624af) serialized fields and readiness rule. Older
+        // serde ignores unknown state fields, so its legacy approval must be
+        // None for a same-session approval, rather than silently ready.
+        #[derive(Deserialize)]
+        struct LegacyApproval {
+            revision: u64,
+            #[serde(rename = "reviewed_at")]
+            _reviewed_at: String,
+            draft: AnalysisDraft,
+            accepted_questions: bool,
+            question_reason: String,
+        }
+        #[derive(Deserialize)]
+        struct LegacyState {
+            revision: u64,
+            draft: AnalysisDraft,
+            #[serde(rename = "updated_at")]
+            _updated_at: Option<String>,
+            approval: Option<LegacyApproval>,
+        }
+        impl LegacyState {
+            fn ready(&self) -> bool {
+                self.draft.required_complete()
+                    && self.approval.as_ref().is_some_and(|a| {
+                        a.revision == self.revision
+                            && a.draft == self.draft
+                            && (self.draft.open_questions.trim().is_empty()
+                                || a.accepted_questions && !a.question_reason.trim().is_empty())
+                    })
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path());
+        let key = "DEMO-73";
+        let (original, _) = store.analysis_start_resolved(key, None).unwrap();
+        store.analysis_save(key, 0, draft()).unwrap();
+        let candidate = same_session_candidate(&store.load(key).unwrap()).unwrap();
+        let approve = || {
+            store.analysis_approve_mode(
+                key,
+                1,
+                true,
+                true,
+                "Reviewed",
+                None,
+                Some(DevelopmentMode::SameSession),
+                Some(&candidate.fingerprint),
+            )
+        };
+        let (approved, _) = approve().unwrap();
+        let snapshot = serde_json::to_value(approved.analysis.as_ref().unwrap()).unwrap();
+        assert!(snapshot["approval"].is_null());
+        assert_eq!(snapshot["same_session_approval"]["revision"], 1);
+        let old: LegacyState = serde_json::from_value(snapshot).unwrap();
+        assert!(!old.ready());
+        assert!(old.approval.is_none());
+        assert_eq!(old.draft, draft());
+        assert_eq!(approved.sessions, original.sessions);
+
+        // Metadata-only Project Memory still observes the recorded approval;
+        // it never learns provider paths/UUIDs from that approval.
+        let memory =
+            serde_json::to_value(crate::project_memory::snapshot(temp.path(), key, 10).unwrap())
+                .unwrap();
+        assert_eq!(memory["work"]["data"]["analysis"]["current_approval"], true);
+        assert_eq!(memory["work"]["data"]["analysis"]["approval_revision"], 1);
+        assert!(
+            !memory
+                .to_string()
+                .contains(&original.sessions[0].external_id)
+        );
+
+        // A wrong slot or two slots is invalid, including local corrupt or
+        // incompatible records. Never reapprove either automatically.
+        let mut legacy = approved
+            .analysis
+            .as_ref()
+            .unwrap()
+            .same_session_approval
+            .clone()
+            .unwrap();
+        legacy.same_session = None;
+        for conflict in [0, 1, 2] {
+            let mut bad = approved.clone();
+            let state = bad.analysis.as_mut().unwrap();
+            match conflict {
+                0 => state.approval = Some(legacy.clone()),
+                1 => state.same_session_approval = Some(legacy.clone()),
+                _ => state.approval = state.same_session_approval.take(),
+            }
+            store.save(&bad).unwrap();
+            let info = store.analysis_get(key).unwrap();
+            assert_eq!(info["ready"], false);
+            assert!(info["development_prompt"].is_null());
+            assert!(info["development_session"].is_null());
+            assert!(info["same_session_candidate"].is_null());
+            assert!(info["development_error"].is_string());
+            assert!(approve().is_err());
+            assert_eq!(store.load(key).unwrap().analysis, bad.analysis);
+            assert_eq!(store.load(key).unwrap().sessions, original.sessions);
+        }
+
+        // Unchanged legacy route still writes a valid legacy approval, and no
+        // new slot: old binaries retain the prior separate-session contract.
+        let other = "DEMO-74";
+        store.analysis_start_resolved(other, None).unwrap();
+        store.analysis_save(other, 0, draft()).unwrap();
+        let (legacy_work, _) = store
+            .analysis_approve(other, 1, true, true, "Reviewed")
+            .unwrap();
+        let serialized = serde_json::to_value(legacy_work.analysis.as_ref().unwrap()).unwrap();
+        assert!(serialized.get("same_session_approval").is_none());
+        let old: LegacyState = serde_json::from_value(serialized).unwrap();
+        assert!(old.ready());
+    }
+
+    #[test]
+    fn same_session_exact_preview_and_package_approval_remain_independent() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path());
+        let key = "DEMO-71";
+        let (started, id) = store.analysis_start(key, temp.path()).unwrap();
+        store.analysis_save(key, 0, draft()).unwrap();
+        store
+            .add_package(key, "Concrete", "svc-a", "feature/DEMO-72")
+            .unwrap();
+        let mut work = store.load(key).unwrap();
+        work.packages[0].subtask = "DEMO-72".into();
+        store.save(&work).unwrap();
+        let preview = same_session_candidate(&work).unwrap();
+        let other = temp.path().join("different");
+        std::fs::create_dir(&other).unwrap();
+        let mut changed = work.clone();
+        changed.sessions[0].cwd = Some(other);
+        store.save(&changed).unwrap();
+        let expected = Some(preview.fingerprint.as_str());
+        let approve = || {
+            store.analysis_approve_mode(
+                key,
+                1,
+                true,
+                true,
+                "Reviewed",
+                None,
+                Some(DevelopmentMode::SameSession),
+                expected,
+            )
+        };
+        assert!(approve().is_err());
+        assert_eq!(store.load(key).unwrap().analysis, changed.analysis);
+        assert_eq!(store.load(key).unwrap().sessions, changed.sessions);
+        store.save(&work).unwrap();
+        let (approved, target) = approve().unwrap();
+        assert_eq!(id, target);
+        assert_eq!(approved.sessions, started.sessions);
+        let info = store.analysis_get(key).unwrap();
+        assert_eq!(info["ready"], true);
+        let old = info["package_binding_digest"].as_str().unwrap();
+        let prompt = info["development_prompt"].as_str().unwrap();
+        assert!(prompt.contains(old));
+        assert!(prompt.contains("pist start DEMO-71 svc-a --expect svc-a=feature/DEMO-72"));
+        store
+            .set_package_guarded(
+                key,
+                "p1",
+                None,
+                None,
+                None,
+                Some("feature/DEMO-72-new"),
+                crate::work::BindingConsent {
+                    expected_binding: Some(old),
+                    expected_subtask: Some("DEMO-72"),
+                    expected_repo: Some("svc-a"),
+                    confirm_binding: true,
+                },
+            )
+            .unwrap();
+        let pending = store.analysis_get(key).unwrap();
+        assert_eq!(pending["ready"], false);
+        assert_eq!(pending["package_bindings_need_review"], true);
+        assert!(pending["development_prompt"].is_null());
+        assert!(pending["development_session"].is_null());
+        assert_eq!(store.context(key).unwrap()["development_ready"], false);
+        assert!(store.review_package_bindings(key, old, true).is_err());
+        // Re-using the analysis approval does NOT clear the package review guard.
+        approve().unwrap();
+        assert!(!store.load(key).unwrap().development_ready());
+        store
+            .review_package_bindings(
+                key,
+                pending["package_binding_digest"].as_str().unwrap(),
+                true,
+            )
+            .unwrap();
+        let reviewed = store.analysis_get(key).unwrap();
+        assert_eq!(reviewed["ready"], true);
+        assert!(
+            reviewed["development_prompt"]
+                .as_str()
+                .unwrap()
+                .contains("pist start DEMO-71 svc-a --expect svc-a=feature/DEMO-72-new")
+        );
+        // An explicit ended source must no longer be used for development.
+        let mut work = store.load(key).unwrap();
+        work.sessions[0].ended_at = Some(now());
+        store.save(&work).unwrap();
+        let invalid = store.analysis_get(key).unwrap();
+        assert_eq!(invalid["ready"], false);
+        assert!(invalid["development_prompt"].is_null());
+        assert!(invalid["same_session_candidate"].is_null());
+        assert!(approve().is_err());
     }
 
     #[test]
