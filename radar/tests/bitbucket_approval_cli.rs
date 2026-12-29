@@ -144,7 +144,17 @@ async fn check(mode: &str, scenario: &str, dry: bool) -> (Option<Value>, usize) 
                     w.shutdown().await.unwrap();
                     continue;
                 }
-                json!({"status":"APPROVED","user":{"slug":if scenario=="response_actor"{"other"}else{"me"}},"lastReviewedCommit":if scenario=="response_head"{TARGET}else{HEAD}}).to_string()
+                let mut receipt = json!({"status":"APPROVED","user":{"slug":if scenario=="response_actor"{"other"}else{"me"}},"lastReviewedCommit":if scenario=="response_head"{TARGET}else{HEAD}});
+                if scenario == "response_malformed_approved" {
+                    receipt["approved"] = json!("true");
+                }
+                if scenario == "response_conflicting_approved" {
+                    receipt["approved"] = json!(false);
+                }
+                if scenario == "response_malformed_commit" {
+                    receipt["lastReviewedCommit"] = json!(42);
+                }
+                receipt.to_string()
             } else {
                 assert!(path.ends_with("/pull-requests/42"), "{path}");
                 reads += 1;
@@ -177,6 +187,22 @@ async fn check(mode: &str, scenario: &str, dry: bool) -> (Option<Value>, usize) 
                     "late_duplicate" if reads > 1 => {
                         let duplicate = reviewer.clone();
                         pr["reviewers"].as_array_mut().unwrap().push(duplicate);
+                    }
+                    "initial_alias_after_canonical" | "late_alias_after_canonical"
+                        if scenario == "initial_alias_after_canonical" || reads > 1 =>
+                    {
+                        pr["reviewers"]
+                            .as_array_mut()
+                            .unwrap()
+                            .push(json!({"user":{"slug":"other","name":"me"},"status":"APPROVED"}))
+                    }
+                    "initial_alias_before_canonical" | "late_alias_before_canonical"
+                        if scenario == "initial_alias_before_canonical" || reads > 1 =>
+                    {
+                        pr["reviewers"].as_array_mut().unwrap().insert(
+                            0,
+                            json!({"user":{"slug":"other","name":"me"},"status":"APPROVED"}),
+                        )
                     }
                     "stale_identity" => pr["_radar_cache"] = json!({"status":"stale"}),
                     _ => {}
@@ -454,5 +480,43 @@ async fn manual_accepts_explicit_legacy_reviewer_flag_and_explains_blockers() {
                     && c["detail"].as_str().is_some_and(|v| !v.is_empty())),
             "{scenario}: {r}"
         );
+    }
+}
+
+#[tokio::test]
+async fn exact_alias_duplicates_must_not_dispatch() {
+    for mode in ["manual", "automatic"] {
+        for scenario in [
+            "initial_alias_after_canonical",
+            "initial_alias_before_canonical",
+            "late_alias_after_canonical",
+            "late_alias_before_canonical",
+        ] {
+            let (r, writes) = check(mode, scenario, false).await;
+            assert_eq!(writes, 0, "{mode}/{scenario}");
+            let r = r.unwrap();
+            assert_eq!(r["eligible"], false, "{mode}/{scenario}");
+            assert_eq!(r["dispatched"], false, "{mode}/{scenario}");
+            if scenario.starts_with("initial") {
+                let (r, writes) = check(mode, scenario, true).await;
+                assert_eq!(writes, 0);
+                assert_eq!(r.unwrap()["eligible"], false);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn exact_bad_write_receipts_must_remain_uncertain() {
+    for mode in ["manual", "automatic"] {
+        for scenario in [
+            "response_conflicting_approved",
+            "response_malformed_commit",
+            "response_malformed_approved",
+        ] {
+            let (r, writes) = check(mode, scenario, false).await;
+            assert_eq!(writes, 1, "{mode}/{scenario}");
+            assert!(r.is_none(), "{mode}/{scenario}: ambiguous receipt accepted");
+        }
     }
 }

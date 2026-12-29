@@ -1036,14 +1036,17 @@ impl<'a> BitbucketClient<'a> {
                 .await?;
             // Do not infer a definite send from a malformed/ambiguous success body.
             anyhow::ensure!(
-                reviewer_matches(&result["user"], &user_slug) && result["status"] == "APPROVED",
+                reviewer_matches(&result["user"], &user_slug)
+                    && exact_reviewer_approved(&result, false) == Some(true),
                 "Approval response does not prove the expected participant/status; reconcile remotely"
             );
             anyhow::ensure!(
-                result["lastReviewedCommit"]
-                    .as_str()
-                    .is_none_or(|s| s == exact.source),
-                "Approval response refers to a different source commit; reconcile remotely"
+                match result.get("lastReviewedCommit") {
+                    None | Some(Value::Null) => true,
+                    Some(Value::String(s)) => s == exact.source,
+                    _ => false,
+                },
+                "Approval response has invalid or different source commit evidence; reconcile remotely"
             );
             report["approved"] = json!(true);
             report["dispatched"] = json!(true);
@@ -1947,7 +1950,11 @@ fn exact_approval_identity(
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|r| reviewer_matches(&r["user"], slug))
+        .filter(|r| {
+            // Both fields are aliases used by the broad approval view. Count
+            // every matching row before requiring a unique canonical identity.
+            matches(&r["user"]["slug"], slug) || matches(&r["user"]["name"], slug)
+        })
         .collect::<Vec<_>>();
     if !full(exact.source) || !full(exact.target) || exact.from.is_empty() || exact.to.is_empty() {
         return Err((
@@ -2008,7 +2015,7 @@ fn exact_approval_identity(
     {
         return Err(("author", "Kendi PR'ınızı onaylayamazsınız."));
     }
-    if reviewers.len() != 1 {
+    if reviewers.len() != 1 || !reviewer_matches(&reviewers[0]["user"], slug) {
         return Err(("reviewer", "Doğrulanmış hesap PR'da tekil atanmış reviewer olarak bulunamadı; reviewer listesini ve Ayarlar'daki Bitbucket kullanıcı adını kontrol edin."));
     }
     if exact_reviewer_approved(reviewers[0], exact.manual).is_none() {

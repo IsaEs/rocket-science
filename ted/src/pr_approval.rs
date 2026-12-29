@@ -138,9 +138,14 @@ impl Identity {
                         .or_else(|| user["name"].as_str())
                         .is_some_and(|s| s.eq_ignore_ascii_case(&self.actor))
                     && r["result"]["status"] == "APPROVED"
-                    && r["result"]["lastReviewedCommit"]
-                        .as_str()
-                        .is_none_or(|s| s == self.source)
+                    && r["result"]
+                        .get("approved")
+                        .is_none_or(|a| a.as_bool() == Some(true))
+                    && match r["result"].get("lastReviewedCommit") {
+                        None | Some(Value::Null) => true,
+                        Some(Value::String(s)) => s == &self.source,
+                        _ => false,
+                    }
                     && r["revision_verified"]
                         == (r["result"]["lastReviewedCommit"].as_str() == Some(&self.source)),
                 "Radar write receipt is ambiguous; reconcile in Bitbucket"
