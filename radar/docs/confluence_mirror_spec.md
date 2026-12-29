@@ -276,3 +276,39 @@ sayfaların güvenli yerel Markdown baytları en fazla bir kez okunur.
   tüm sayfalar için atomik snapshot veya güncel uzak kanıt değildir.
   Yeni uzak erişim, senkronizasyon, migration, indeks, cloud paylaşımı
   veya mirror yazma yetkisi yoktur. Gerçek mirror/VDI kabulü ayrıdır.
+
+### Aşama C2 — sınırlandırılmış türetilmiş graf adayları (salt okunur)
+
+Mevcut `_graph/nodes.jsonl` ve `_graph/edges.jsonl` yalnızca
+sınırlandırılmış, link olmayan tekil dosyalar olarak okunur (dosya başına
+8 MiB, satır başına 16 KiB, en çok 20.000 düğüm/100.000 kenar).
+Bozuk JSON, yinelenen kimlik/kenar, bilinmeyen tür, eksik uç veya
+yanlış uç türü tüm graf okumasını durdurur. Eksik veya geçersiz graf
+otomatik inşa edilmez. Tek adjacency tablosu üzerinden BFS çalışır;
+her ziyaret edilen düğüm için tüm kenarlar yeniden taranmaz.
+Legacy CLI neighbors/path/orphans/broken-links aynı kullanıcının yerel
+önbellek görüntüsüdür; sonuçta kaynak/provenance açıkça işaretlenir.
+
+Ajan aracı mevcut opt-in profil ve tam kök onayını kullanır:
+
+```powershell
+radar --json --profile example confluence local-graph-neighbors 123 --depth 2 --limit 50 --confirm-root "D:/Projects/example-confluence-mirror"
+```
+
+MCP: `confluence_local_graph_neighbors(page_id,depth?,limit?)`.
+Yalnız sayısal sayfa ID'leri, mesafe ve `links_to`/`parent_of` türleri;
+en çok 3 adım, 100 sayfa (başlangıç dahil) ve 400 kenar. Başlık, yol,
+section/Jira/site kimliği, ham alanlar veya wiki içeriği verilmez.
+Sınır nedeniyle eksik sonuç `truncated:true`,
+`cached_traversal_complete:false`, CLI kod 3 ve MCP isError ile bildirilir.
+
+`cached_traversal_complete` **yalnız önbellekteki** sınırlı yürüyüşü
+anlatır; eski graf dosyalarında kaynak sürüm/hash ve atomik nesil kanıtı
+yoktur. `authoritative:false`, `source_revision_verified:false`,
+`snapshot_generation_verified:false` her zaman korunur. Kaynak
+sayfa aynı sürümde değiştirilmiş olsa da grafın güncel olduğu
+varsayılmaz. Aday ID'leri önce local-page, sonra kesin version/hash ile
+local-context üzerinden doğrulayın. Türetilmiş wiki notları yetkili
+kaynak değildir. Bu aşamada graf/wiki inşası, wiki lint/stale'in
+version-only ve recursive okumalarının yenilenmesi, kaynak-hash
+bağlı graf manifesti, sync/migration veya ağ erişimi yapılmaz.

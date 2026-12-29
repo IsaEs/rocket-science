@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 pub const SEARCH: &str = "confluence_local_search";
 pub const PAGE: &str = "confluence_local_page";
 pub const CONTEXT: &str = "confluence_local_context";
+pub const GRAPH: &str = "confluence_local_graph_neighbors";
 pub const MAX_CONTEXT_SECTIONS: usize = 8;
 pub const MAX_CONTEXT_LINES: usize = 100;
 pub const MAX_CONTEXT_SECTION_LINES: usize = 50;
@@ -137,6 +138,15 @@ impl Scope {
         Ok(value)
     }
 
+    pub fn graph_neighbors(&self, page_id: &str, depth: u32, limit: usize) -> Result<Value> {
+        if self.profile.len() > 128 || self.profile.chars().any(char::is_control) {
+            bail!("Yerel graf profil etiketi geçersiz");
+        }
+        let mut value = crate::mirror_graph::agent_neighbors(&self.root, page_id, depth, limit)?;
+        value["scope_profile"] = json!(self.profile);
+        Ok(value)
+    }
+
     pub fn call(&self, name: &str, arguments: &Value) -> Result<Value> {
         match name {
             SEARCH => {
@@ -153,6 +163,11 @@ impl Scope {
                 let args: ContextArguments = serde_json::from_value(arguments.clone())
                     .map_err(|_| anyhow!("Geçersiz yerel bağlam bölümleri"))?;
                 self.context(&args.sections)
+            }
+            GRAPH => {
+                let args: GraphArguments = serde_json::from_value(arguments.clone())
+                    .map_err(|_| anyhow!("Geçersiz yerel graf argümanları"))?;
+                self.graph_neighbors(&args.page_id, args.depth, args.limit)
             }
             _ => bail!("Bilinmeyen yerel ayna ajan aracı"),
         }
@@ -261,6 +276,22 @@ struct ContextArguments {
     sections: Vec<ContextSection>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GraphArguments {
+    page_id: String,
+    #[serde(default = "graph_depth")]
+    depth: u32,
+    #[serde(default = "graph_limit")]
+    limit: usize,
+}
+fn graph_depth() -> u32 {
+    1
+}
+fn graph_limit() -> usize {
+    50
+}
+
 pub fn specs() -> Vec<McpToolSpec> {
     vec![
         McpToolSpec {
@@ -298,6 +329,17 @@ pub fn specs() -> Vec<McpToolSpec> {
                         "line_count":{"type":"integer","minimum":1,"maximum":MAX_CONTEXT_SECTION_LINES}
                     },"required":["page_id","expected_version","expected_content_sha256","start_line","line_count"],"additionalProperties":false}
                 }},"required":["sections"],"additionalProperties":false
+            }),
+        },
+        McpToolSpec {
+            name: GRAPH,
+            description: "Opt-in pinned derived local graph candidate neighbors, numeric page IDs and page link kinds only. Bounded, no wiki/content/title/path or live source freshness; unverified legacy graph cache, never authoritative.",
+            input_schema: json!({
+                "type":"object","properties":{
+                    "page_id":{"type":"string","pattern":"^[0-9]{1,64}$"},
+                    "depth":{"type":"integer","minimum":1,"maximum":crate::mirror_graph::MAX_AGENT_DEPTH,"default":1},
+                    "limit":{"type":"integer","minimum":1,"maximum":crate::mirror_graph::MAX_AGENT_NODES,"default":50}
+                },"required":["page_id"],"additionalProperties":false
             }),
         },
     ]

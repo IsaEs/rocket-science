@@ -1265,6 +1265,27 @@ pub(super) fn agent_context(
     Ok(response)
 }
 
+/// Derived graph files are fixed names, never caller-controlled paths. No
+/// build, sync, migration or wiki write in this read route. Reuse the Stage A
+/// bounded, no-link/single-link reader and Stage B optional pinned root.
+pub(super) fn derived_graph_files(
+    dir: &Path,
+    pinned: Option<&AgentRoot>,
+) -> Result<(String, String)> {
+    let mut reader = match pinned {
+        Some(root) => Reader::new_pinned(root)?,
+        None => Reader::new(dir)?,
+    };
+    const GRAPH_FILE_MAX: usize = 8 * 1024 * 1024;
+    let nodes = reader.read_text(Path::new("_graph/nodes.jsonl"), GRAPH_FILE_MAX)?;
+    let edges = reader.read_text(Path::new("_graph/edges.jsonl"), GRAPH_FILE_MAX)?;
+    Ok((nodes, edges))
+}
+
+pub(super) fn derived_broken_links(dir: &Path) -> Result<String> {
+    Reader::new(dir)?.read_text(Path::new("_graph/broken-links.json"), 2 * 1024 * 1024)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

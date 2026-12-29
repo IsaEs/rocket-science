@@ -846,3 +846,175 @@ fn context_output_limit_and_clipped_lines_are_explicit_partial() {
         true
     );
 }
+
+fn graph_fixture(f: &Fixture, nodes: &[Value], edges: &[Value]) {
+    let graph = f.root.join("_graph");
+    fs::create_dir_all(&graph).unwrap();
+    let lines = |vs: &[Value]| {
+        vs.iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    };
+    fs::write(graph.join("nodes.jsonl"), lines(nodes)).unwrap();
+    fs::write(graph.join("edges.jsonl"), lines(edges)).unwrap();
+}
+
+#[test]
+fn derived_graph_is_opt_in_redacted_bounded_and_cli_mcp_identical() {
+    let f = Fixture::new();
+    let nodes = vec![
+        json!({"id":"page:1","type":"page","title":"SECRET_TITLE","path":"SECRET_PATH","version":3}),
+        json!({"id":"page:2","type":"page","token":"SECRET_TOKEN"}),
+        json!({"id":"page:3","type":"page"}),
+        json!({"id":"page:4","type":"page"}),
+        json!({"id":"site:SECRET_HOST","type":"site","host":"SECRET_HOST"}),
+        json!({"id":"jira:SECRET-123","type":"jira","key":"SECRET-123"}),
+    ];
+    let edges = vec![
+        json!({"from":"page:1","to":"page:2","type":"links_to","raw":"SECRET_RAW"}),
+        json!({"from":"page:3","to":"page:1","type":"parent_of"}),
+        json!({"from":"page:2","to":"page:4","type":"links_to"}),
+        json!({"from":"page:1","to":"site:SECRET_HOST","type":"links_site"}),
+        json!({"from":"page:1","to":"jira:SECRET-123","type":"mentions_jira"}),
+    ];
+    graph_fixture(&f, &nodes, &edges);
+    let graph = f.root.join("_graph");
+    let before = ["nodes.jsonl", "edges.jsonl"].map(|n| fs::read(graph.join(n)).unwrap());
+    let mut off = f.mcp(None);
+    assert!(!listed(&off.list(), "confluence_local_graph_neighbors"));
+    assert_eq!(
+        off.call("confluence_local_graph_neighbors", json!({"page_id":"1"}))["isError"],
+        true
+    );
+    let mut client = f.mcp(Some(&f.root));
+    assert!(listed(&client.list(), "confluence_local_graph_neighbors"));
+    let cli = cli_value(
+        f.cli(&["local-graph-neighbors", "1", "--depth", "2"], &f.root),
+        0,
+    );
+    let mcp = mcp_value(
+        &client.call(
+            "confluence_local_graph_neighbors",
+            json!({"page_id":"1","depth":2}),
+        ),
+        false,
+    );
+    assert_eq!(cli, mcp);
+    assert_eq!(
+        cli["nodes"],
+        json!([{"page_id":"1","distance":0},{"page_id":"2","distance":1},{"page_id":"3","distance":1},{"page_id":"4","distance":2}])
+    );
+    assert_eq!(cli["edges"].as_array().unwrap().len(), 3);
+    assert_eq!(cli["cached_traversal_complete"], true);
+    assert_eq!(cli["authoritative"], false);
+    assert_eq!(cli["source_revision_verified"], false);
+    assert!(!cli.to_string().contains("SECRET"));
+    let partial = cli_value(
+        f.cli(
+            &["local-graph-neighbors", "1", "--depth", "2", "--limit", "2"],
+            &f.root,
+        ),
+        3,
+    );
+    assert_eq!(
+        partial,
+        mcp_value(
+            &client.call(
+                "confluence_local_graph_neighbors",
+                json!({"page_id":"1","depth":2,"limit":2})
+            ),
+            true
+        )
+    );
+    assert_eq!(partial["truncated"], true);
+    assert_eq!(partial["cached_traversal_complete"], false);
+    for args in [
+        json!({"page_id":"1","path":f.outside}),
+        json!({"page_id":"../1"}),
+        json!({"page_id":"1","depth":4}),
+        json!({"page_id":"1","limit":101}),
+    ] {
+        assert_eq!(
+            client.call("confluence_local_graph_neighbors", args)["isError"],
+            true
+        );
+    }
+    assert!(!f
+        .cli(&["local-graph-neighbors", "1"], &f.outside)
+        .status
+        .success());
+    assert_eq!(
+        before,
+        ["nodes.jsonl", "edges.jsonl"].map(|n| fs::read(graph.join(n)).unwrap())
+    );
+    assert!(!f.root.join("_wiki").exists());
+    // Same version edits to a source cannot turn legacy topology into a
+    // verified graph: even before and after the edit it is advisory only.
+    fs::write(f.root.join("page/page.md"), "same version changed content").unwrap();
+    let next = mcp_value(
+        &client.call(
+            "confluence_local_graph_neighbors",
+            json!({"page_id":"1","depth":2}),
+        ),
+        false,
+    );
+    assert_eq!(cli, next);
+    assert_eq!(next["source_revision_verified"], false);
+}
+
+#[test]
+fn derived_graph_refuses_corruption_links_and_oversize_without_secret_echo() {
+    let f = Fixture::new();
+    let graph = f.root.join("_graph");
+    let nodes = vec![
+        json!({"id":"page:1","type":"page"}),
+        json!({"id":"page:2","type":"page"}),
+    ];
+    let edges = vec![json!({"from":"page:1","to":"page:2","type":"links_to"})];
+    graph_fixture(&f, &nodes, &edges);
+    let mut client = f.mcp(Some(&f.root));
+    let mut reject = |name: &str, bytes: &[u8]| {
+        let path = graph.join(name);
+        let previous = fs::read(&path).unwrap();
+        fs::write(&path, bytes).unwrap();
+        let result = client.call("confluence_local_graph_neighbors", json!({"page_id":"1"}));
+        assert_eq!(result["isError"], true);
+        assert!(!result.to_string().contains("SECRET"));
+        let cli = f.cli(&["local-graph-neighbors", "1"], &f.root);
+        assert!(!cli.status.success());
+        assert!(!String::from_utf8_lossy(&cli.stderr).contains("SECRET"));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        fs::write(path, previous).unwrap();
+    };
+    reject(
+        "nodes.jsonl",
+        b"{\"id\":\"page:1\",\"type\":\"page\"}\n{\"id\":\"page:1\",\"type\":\"page\"}\n",
+    );
+    reject(
+        "edges.jsonl",
+        b"{\"from\":\"page:1\",\"to\":\"page:99\",\"type\":\"links_to\"}\n",
+    );
+    reject("edges.jsonl", b"SECRET_MALFORMED");
+    reject("edges.jsonl", &vec![b'x'; 8 * 1024 * 1024 + 1]);
+    let edge_path = graph.join("edges.jsonl");
+    let outside = f.outside.join("secret.jsonl");
+    fs::write(&outside, b"SECRET_OUTSIDE").unwrap();
+    fs::remove_file(&edge_path).unwrap();
+    fs::hard_link(&outside, &edge_path).unwrap();
+    assert_eq!(
+        client.call("confluence_local_graph_neighbors", json!({"page_id":"1"}))["isError"],
+        true
+    );
+    assert_eq!(fs::read(&outside).unwrap(), b"SECRET_OUTSIDE");
+    #[cfg(unix)]
+    {
+        fs::remove_file(&edge_path).unwrap();
+        std::os::unix::fs::symlink(&outside, &edge_path).unwrap();
+        assert_eq!(
+            client.call("confluence_local_graph_neighbors", json!({"page_id":"1"}))["isError"],
+            true
+        );
+    }
+}
