@@ -302,9 +302,14 @@ fn read_config(path: &Path) -> Result<TedConfig, &'static str> {
         .map_err(|_| "invalid")
 }
 
-async fn collect(config: Option<&TedConfig>, ted_config: &'static str, cwd: &Path) -> LocalReport {
+async fn collect(
+    config: Option<&TedConfig>,
+    ted_config: &'static str,
+    cwd: &Path,
+    probe_pist: bool,
+) -> LocalReport {
     let radar_path = config.map(|c| radar_executable(c, cwd));
-    let pist_path = pist_executable();
+    let pist_path = probe_pist.then(pist_executable).flatten();
     let (radar, pist) = tokio::join!(
         async {
             if let Some(path) = radar_path.as_deref() {
@@ -317,7 +322,17 @@ async fn collect(config: Option<&TedConfig>, ted_config: &'static str, cwd: &Pat
                 }
             }
         },
-        version("pist", pist_path.as_deref(), cwd)
+        async {
+            if probe_pist {
+                version("pist", pist_path.as_deref(), cwd).await
+            } else {
+                Tool {
+                    name: "pist",
+                    version: None,
+                    status: "not_checked",
+                }
+            }
+        }
     );
     let (radar_config, radar_services) = if radar.status == "ready" {
         match command(
@@ -335,17 +350,21 @@ async fn collect(config: Option<&TedConfig>, ted_config: &'static str, cwd: &Pat
     } else {
         ("not_checked", Vec::new())
     };
-    let pist_config = env::var_os("PIST_HOME")
-        .map(PathBuf::from)
-        .or_else(|| user_home().map(|dir| dir.join(".pist")))
-        .map(|dir| {
-            if dir.join("pist.toml").is_file() {
-                "present"
-            } else {
-                "missing"
-            }
-        })
-        .unwrap_or("unavailable");
+    let pist_config = if probe_pist {
+        env::var_os("PIST_HOME")
+            .map(PathBuf::from)
+            .or_else(|| user_home().map(|dir| dir.join(".pist")))
+            .map(|dir| {
+                if dir.join("pist.toml").is_file() {
+                    "present"
+                } else {
+                    "missing"
+                }
+            })
+            .unwrap_or("unavailable")
+    } else {
+        "not_checked"
+    };
     let workflows = config
         .map(|config| {
             if config.workflows.directory.is_dir() {
@@ -375,14 +394,20 @@ async fn collect(config: Option<&TedConfig>, ted_config: &'static str, cwd: &Pat
 
 pub(crate) async fn local(config: &TedConfig, config_path: &Path, cwd: &Path) -> LocalReport {
     // Re-read current config only for validation. A running daemon or MCP
-    // server never adopts a new executable selected by a later file edit.
+    // server never adopts a new executable or reports old workflow directory
+    // evidence as current. These are exactly the config fields used by the
+    // local diagnostic; other Radar settings are intentionally not consulted.
+    // An invalid/stale runtime config suppresses *all* child probes.
     let result = read_config(config_path);
     match result {
-        Ok(current) if current.radar.executable == config.radar.executable => {
-            collect(Some(config), "ready", cwd).await
+        Ok(current)
+            if current.radar.executable == config.radar.executable
+                && current.workflows.directory == config.workflows.directory =>
+        {
+            collect(Some(config), "ready", cwd, true).await
         }
-        Ok(_) => collect(None, "changed", cwd).await,
-        Err(status) => collect(None, status, cwd).await,
+        Ok(_) => collect(None, "changed", cwd, false).await,
+        Err(status) => collect(None, status, cwd, false).await,
     }
 }
 
@@ -510,8 +535,10 @@ fn summarize(report: LocalReport) -> LocalSummary {
 pub async fn summary_from_file(config_path: &Path, cwd: &Path) -> LocalSummary {
     let result = read_config(config_path);
     summarize(match result {
-        Ok(config) => collect(Some(&config), "ready", cwd).await,
-        Err(status) => collect(None, status, cwd).await,
+        Ok(config) => collect(Some(&config), "ready", cwd, true).await,
+        // A freshly invoked CLI may still report the independently installed
+        // Pist when TED config is invalid or missing; Radar is not checked.
+        Err(status) => collect(None, status, cwd, true).await,
     })
 }
 

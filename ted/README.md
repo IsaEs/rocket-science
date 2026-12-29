@@ -626,7 +626,8 @@ sabit teşhislerinden (Radar/Pist `--version`, Radar
 kurulum, config oluşturma/yazma, yetki veya deployment kanıtı yoktur. Yerel
 doctor mevcut config dosyasını yalnızca 1 MiB sınırında doğrular; geçersiz,
 kayıp, linkli veya fazla büyük dosyada Radar çalıştırılmaz. Açık daemon/MCP
-başlangıçtan sonra değişen Radar executable ayarını kendiliğinden benimsemez.
+başlangıçtan sonra değişen Radar executable veya workflow dizinini kendiliğinden
+benimsemez: `changed` ve `not_checked` döner, hiçbir child probe başlatmaz.
 Çıktı sabit araç/config durumları, sayısal sürümler (varsa doğrulanmış tarih biçimli release etiketi) ve hizmet/durum adetleriyle
 sınırlı; URL, raw stderr/config, profil/instance etiketleri, özel release tag'leri
 ve credential detayları yoktur. Desktop'a özel mevcut instance etiketleri

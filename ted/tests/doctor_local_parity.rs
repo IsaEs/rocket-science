@@ -275,6 +275,35 @@ async fn local_doctor_uses_fixed_local_probes_and_exact_safe_parity() {
             assert_eq!(cli["radar_services"], json!([]));
         }
     }
+    // Editing only the workflow directory must not report old runtime
+    // evidence. Fresh CLI and MCP inspect the current directory; the daemon
+    // returns an explicit stale result without either child probe.
+    f.scenario("success");
+    let changed_workflows = f
+        .raw
+        .replace("directory=\"workflows\"", "directory=\"missing-workflows\"");
+    assert_ne!(changed_workflows, f.raw);
+    std::fs::write(&f.config, &changed_workflows).unwrap();
+    let cli = decode(f.cli(&f.config));
+    assert_eq!(cli["ted_config"], "ready");
+    assert_eq!(cli["workflows"], "missing");
+    assert_eq!(decoded_mcp(f.mcp(json!({}))), cli);
+    let calls = f.calls();
+    let (status, stale) = http(f.port, &token, "/api/doctor/summary").await;
+    assert_eq!(status, 200);
+    assert_eq!(stale["ted_config"], "changed");
+    assert_eq!(stale["workflows"], "not_checked");
+    assert_eq!(stale["radar_config"], "not_checked");
+    assert_eq!(stale["pist_config"], "not_checked");
+    assert_eq!(stale["tools"][1]["status"], "not_checked");
+    assert_eq!(stale["tools"][2]["status"], "not_checked");
+    assert_eq!(f.calls(), calls, "stale daemon must not run child probes");
+    let (status, desktop) = http(f.port, &token, "/api/doctor").await;
+    assert_eq!(status, 200);
+    assert_eq!(desktop["ted_config"], "changed");
+    assert_eq!(desktop["workflows"], "not_checked");
+    assert_eq!(desktop["tools"][2]["status"], "not_checked");
+    assert_eq!(f.calls(), calls);
     // Editing the loaded daemon config never makes it launch the new executable.
     let changed = f.raw.replace(
         &serde_json::to_string(
@@ -290,6 +319,18 @@ async fn local_doctor_uses_fixed_local_probes_and_exact_safe_parity() {
     let stale = http(f.port, &token, "/api/doctor/summary").await.1;
     assert_eq!(stale["ted_config"], "changed");
     assert_eq!(stale["radar_config"], "not_checked");
+    assert_eq!(stale["tools"][2]["status"], "not_checked");
+    assert_eq!(
+        f.calls(),
+        calls,
+        "changed executable also suppresses all probes"
+    );
+    std::fs::write(&f.config, "invalid config").unwrap();
+    let stale = http(f.port, &token, "/api/doctor/summary").await.1;
+    assert_eq!(stale["ted_config"], "invalid");
+    assert_eq!(stale["tools"][1]["status"], "not_checked");
+    assert_eq!(stale["tools"][2]["status"], "not_checked");
+    assert_eq!(f.calls(), calls);
     std::fs::write(&f.config, &f.raw).unwrap();
     let missing = f.root.join("never-created.toml");
     let cli = decode(f.cli(&missing));
