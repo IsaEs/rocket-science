@@ -16,6 +16,7 @@ pub enum Dialog {
     None,
     Versions,
     Layout,
+    Settings,
 }
 
 #[derive(Default)]
@@ -136,6 +137,9 @@ impl PistApp {
     }
 
     fn close_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.dialog == Dialog::Settings && !self.close_settings(cx) {
+            return;
+        }
         self.dialog = Dialog::None;
         self.vers.generation += 1;
         self.vers.open = None;
@@ -518,6 +522,7 @@ impl PistApp {
                     )
                     .child(table)
             }
+            Dialog::Settings => div().child(self.settings_body(p, cx)),
             Dialog::None => div(),
         };
         Some(
@@ -535,7 +540,7 @@ impl PistApp {
                 .child(
                     div()
                         .id("dialog")
-                        .w(px(820.))
+                        .w(px(if kind == Dialog::Settings { 880. } else { 820. }))
                         .max_w_full()
                         .max_h_full()
                         .p(px(18.))

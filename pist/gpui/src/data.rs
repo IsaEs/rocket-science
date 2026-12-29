@@ -11,6 +11,7 @@ pub const LOG_BUFFER: usize = 6000;
 pub struct Service {
     pub name: String,
     pub port: u64,
+    pub jar: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -58,6 +59,7 @@ impl Data {
                         .map(|x| Service {
                             name: s(x, "name").unwrap_or_default(),
                             port: x.get("port").and_then(Value::as_u64).unwrap_or(0),
+                            jar: x.get("jar").and_then(Value::as_bool).unwrap_or(false),
                         })
                         .collect()
                 })

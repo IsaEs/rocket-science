@@ -99,6 +99,12 @@ impl TextInput {
         &self.content
     }
 
+    /// Başlangıç değeri (olay yaymaz).
+    pub fn set_initial(&mut self, text: &str) {
+        self.content = text.to_owned().into();
+        self.selected_range = text.len()..text.len();
+    }
+
     pub fn is_focused(&self, window: &Window) -> bool {
         self.focus_handle.is_focused(window)
     }
@@ -768,5 +774,33 @@ impl Render for TextInput {
 impl Focusable for TextInput {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext};
+
+    #[gpui::test]
+    fn types_selects_and_submits(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        let window = cx.add_window(|_, cx| TextInput::new(cx, "", "t"));
+        let input = window.root(cx).unwrap();
+        let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
+        cx.update(|window, cx| window.focus(&input.read(cx).focus_handle.clone(), cx));
+        cx.simulate_input("İstanbul ığüşöç");
+        assert_eq!(
+            input.read_with(cx, |i, _| i.text().to_owned()),
+            "İstanbul ığüşöç"
+        );
+        cx.simulate_keystrokes("home shift-right shift-right");
+        cx.simulate_input("X");
+        assert_eq!(
+            input.read_with(cx, |i, _| i.text().to_owned()),
+            "Xtanbul ığüşöç"
+        );
+        cx.simulate_keystrokes("ctrl-a backspace");
+        assert_eq!(input.read_with(cx, |i, _| i.text().to_owned()), "");
     }
 }

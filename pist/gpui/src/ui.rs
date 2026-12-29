@@ -6,9 +6,10 @@ use crate::data::{
 use crate::text_input::{self, TextInput, TextInputEvent};
 use crate::theme::Palette;
 use gpui::{
-    App, Bounds, ClipboardItem, Context, Div, Entity, FontWeight, Hsla, MouseButton,
-    MouseMoveEvent, SharedString, Stateful, Subscription, UniformListScrollHandle, Window,
-    WindowBounds, WindowOptions, div, prelude::*, px, size, uniform_list,
+    App, Bounds, ClipboardItem, Context, Div, Entity, FollowMode, FontWeight, HighlightStyle, Hsla,
+    InteractiveText, ListAlignment, ListState, MouseButton, MouseMoveEvent, SharedString, Stateful,
+    StyledText, Subscription, UniformListScrollHandle, Window, WindowBounds, WindowOptions, div,
+    list, prelude::*, px, size, uniform_list,
 };
 use gpui_platform::application;
 use pist::config::Source;
@@ -87,18 +88,30 @@ pub struct PistApp {
     pub(crate) visible: Vec<LogLine>,
     pub(crate) log_rows: Vec<LogRow>,
     pub(crate) expanded: HashSet<u64>,
-    pub(crate) log_scroll: UniformListScrollHandle,
+    pub(crate) log_state: ListState,
+    pub(crate) log_keys: Vec<(u8, u64, u64)>,
+    pub(crate) log_nested: Vec<bool>,
     pub(crate) service_filter: String,
     pub(crate) errors_only: bool,
     pub(crate) select_open: bool,
     pub(crate) copied_until: Option<Instant>,
     pub(crate) services_h: f32,
     pub(crate) drag: Option<(f32, f32)>,
+    pub(crate) tip: Option<Tip>,
+    pub(crate) tip_gen: u64,
+    pub(crate) issues: std::collections::HashMap<String, Value>,
     pub(crate) dialog: crate::dialogs::Dialog,
+    pub(crate) settings: crate::settings::SettingsState,
     pub(crate) vers: crate::dialogs::VersionsState,
     pub(crate) group_name: Entity<TextInput>,
     pub(crate) layout_result: String,
     pub(crate) armed_group: Option<(String, Instant)>,
+}
+
+/// Jira anahtarına benzeyen profilin üzerine gelince açılan task özeti.
+pub(crate) struct Tip {
+    pub y: f32,
+    pub body: Option<Result<Value, String>>,
 }
 
 pub(crate) fn pill(p: &Palette, label: impl Into<SharedString>) -> Stateful<Div> {
@@ -166,7 +179,9 @@ impl PistApp {
             banner: None,
             refreshing: false,
             ticks: 0,
-            sections: BTreeMap::new(),
+            sections: crate::settings::load_pref("sections")
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default(),
             svc_search,
             new_profile,
             log_search,
@@ -179,14 +194,26 @@ impl PistApp {
             visible: Vec::new(),
             log_rows: Vec::new(),
             expanded: HashSet::new(),
-            log_scroll: UniformListScrollHandle::new(),
+            log_state: {
+                let s = ListState::new(0, ListAlignment::Top, px(400.));
+                s.set_follow_mode(FollowMode::Tail);
+                s
+            },
+            log_keys: Vec::new(),
+            log_nested: Vec::new(),
             service_filter: String::new(),
             errors_only: false,
             select_open: false,
             copied_until: None,
-            services_h: 0.0,
+            services_h: crate::settings::load_pref("split")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0) as f32,
             drag: None,
+            tip: None,
+            tip_gen: 0,
+            issues: Default::default(),
             dialog: crate::dialogs::Dialog::None,
+            settings: crate::settings::SettingsState::new(cx),
             vers: Default::default(),
             group_name,
             layout_result: String::new(),
@@ -626,7 +653,7 @@ impl PistApp {
     }
 
     // ---- loglar ----
-    fn rebuild_logs(&mut self, cx: &mut Context<Self>, _reset: bool) {
+    fn rebuild_logs(&mut self, cx: &mut Context<Self>, reset: bool) {
         let query = self.log_search.read(cx).text().to_lowercase();
         let filter = Filter {
             service: &self.service_filter,
@@ -642,15 +669,187 @@ impl PistApp {
         if visible.len() > LOG_RENDER_LIMIT {
             visible.drain(..visible.len() - LOG_RENDER_LIMIT);
         }
-        let follow = self.log_scroll.is_scrolled_to_end().unwrap_or(true);
-        self.log_rows = data::build_rows(&visible, !query.is_empty(), &self.expanded);
         self.visible = visible;
         let oldest = self.lines.front().map_or(u64::MAX, |l| l.seq);
         self.expanded.retain(|s| *s >= oldest);
-        if follow || _reset {
-            self.log_scroll.scroll_to_bottom();
+        self.relayout_logs(!query.is_empty(), reset, cx);
+    }
+
+    /// `visible` satırlarından görünür satırları kurar. Liste yalnız değişen sondaki satırları yeniden
+    /// ölçer: kullanıcı yukarıdaysa konum korunur, en alttaysa yeni satırlar izlenir.
+    pub(crate) fn relayout_logs(&mut self, searching: bool, reset: bool, cx: &mut Context<Self>) {
+        let rows = data::build_rows(&self.visible, searching, &self.expanded);
+        let mut keys = Vec::with_capacity(rows.len());
+        let mut nested = Vec::with_capacity(rows.len());
+        let mut inside = 0usize;
+        for r in &rows {
+            match r {
+                LogRow::Group { start, end, open } => {
+                    keys.push((
+                        1u8,
+                        self.visible[*start].seq,
+                        self.visible[*end - 1].seq * 2 + u64::from(*open),
+                    ));
+                    nested.push(false);
+                    inside = if *open { end - start } else { 0 };
+                }
+                LogRow::Line(i) => {
+                    keys.push((0u8, self.visible[*i].seq, 0));
+                    nested.push(inside > 0);
+                    inside = inside.saturating_sub(1);
+                }
+            }
         }
+        let old = std::mem::replace(&mut self.log_keys, keys);
+        let new_len = self.log_keys.len();
+        let same_head = !old.is_empty() && old.first() == self.log_keys.first();
+        if reset || !same_head {
+            self.log_state.reset(new_len);
+            self.log_state.set_follow_mode(FollowMode::Tail);
+        } else {
+            let common = old
+                .iter()
+                .zip(&self.log_keys)
+                .take_while(|(a, b)| a == b)
+                .count();
+            if common < old.len() || new_len != old.len() {
+                self.log_state.splice(common..old.len(), new_len - common);
+            }
+        }
+        self.log_rows = rows;
+        self.log_nested = nested;
         cx.notify();
+    }
+
+    fn hover_issue(&mut self, key: &str, hovered: bool, y: f32, cx: &mut Context<Self>) {
+        self.tip_gen += 1;
+        if !hovered {
+            if self.tip.take().is_some() {
+                cx.notify();
+            }
+            return;
+        }
+        let bytes = key.as_bytes();
+        let valid = key.split_once('-').is_some_and(|(a, n)| {
+            !n.is_empty()
+                && n.bytes().all(|c| c.is_ascii_digit())
+                && a.len() >= 2
+                && a.as_bytes()[0].is_ascii_uppercase()
+                && a.bytes()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+        }) && !bytes.is_empty();
+        if !valid {
+            return;
+        }
+        let (generation, key) = (self.tip_gen, key.to_owned());
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(300))
+                .await;
+            let cached = this.update(cx, |t, cx| {
+                if t.tip_gen != generation {
+                    return None;
+                }
+                let hit = t.issues.get(&key).cloned();
+                t.tip = Some(Tip {
+                    y: y - 12.0,
+                    body: hit.clone().map(Ok),
+                });
+                cx.notify();
+                Some(hit)
+            });
+            let Ok(Some(hit)) = cached else { return };
+            if hit.is_some() {
+                return;
+            }
+            let k = key.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { ui_api::jira_issue(k) })
+                .await;
+            let _ = this.update(cx, |t, cx| {
+                if t.tip_gen != generation {
+                    return;
+                }
+                if let Ok(v) = &result {
+                    t.issues.insert(key, v.clone());
+                }
+                if let Some(tip) = t.tip.as_mut() {
+                    tip.body = Some(result);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn tip_view(&self, p: &Palette) -> Option<gpui::AnyElement> {
+        let tip = self.tip.as_ref()?;
+        let body =
+            match &tip.body {
+                None => div()
+                    .text_size(px(12.))
+                    .text_color(p.muted)
+                    .child("Yükleniyor…")
+                    .into_any_element(),
+                Some(Err(e)) => div()
+                    .text_size(px(12.))
+                    .text_color(p.muted)
+                    .child(e.clone())
+                    .into_any_element(),
+                Some(Ok(v)) => {
+                    let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
+                    let meta = ["type", "status", "priority", "assignee"]
+                        .iter()
+                        .map(|k| s(k))
+                        .filter(|x| !x.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    let summary = if s("summary").is_empty() {
+                        s("key")
+                    } else {
+                        s("summary")
+                    };
+                    let stale = v.get("stale").and_then(Value::as_bool).unwrap_or(false);
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .child(div().font_weight(FontWeight::BOLD).child(summary))
+                        .child(div().text_size(px(12.)).text_color(p.muted).child(
+                            if meta.is_empty() {
+                                "—".to_owned()
+                            } else {
+                                meta
+                            },
+                        ))
+                        .when(stale, |d| {
+                            d.child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(p.muted)
+                                    .child("Eski kayıt: Jira'ya ulaşılamadı."),
+                            )
+                        })
+                        .into_any_element()
+                }
+            };
+        Some(
+            div()
+                .absolute()
+                .left(px(218.))
+                .top(px(tip.y))
+                .max_w(px(380.))
+                .px(px(10.))
+                .py(px(8.))
+                .bg(p.panel)
+                .border_1()
+                .border_color(p.line)
+                .rounded(px(8.))
+                .shadow_md()
+                .child(body)
+                .into_any_element(),
+        )
     }
 
     fn set_service_filter(&mut self, name: String, cx: &mut Context<Self>) {
@@ -737,6 +936,17 @@ impl Render for PistApp {
                     })
                     .hover(|d| d.border_color(p.accent))
                     .child(label)
+                    .on_hover({
+                        let key = name.clone();
+                        cx.listener(move |this, hovered: &bool, window, cx| {
+                            this.hover_issue(
+                                &key,
+                                *hovered,
+                                f32::from(window.mouse_position().y),
+                                cx,
+                            )
+                        })
+                    })
                     .on_click(
                         cx.listener(move |this, _, _, cx| this.select_profile(name.clone(), cx)),
                     )
@@ -763,7 +973,16 @@ impl Render for PistApp {
                     .child("Canlı sürümler")
                     .on_click(cx.listener(|this, _, _, cx| this.open_versions(None, cx))),
             )
-            .child(div().px(px(11.)).py(px(6.)).child("Ayarlar"));
+            .child(
+                div()
+                    .id("open-settings")
+                    .px(px(11.))
+                    .py(px(6.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .child("Ayarlar")
+                    .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
+            );
 
         let header = div()
             .flex()
@@ -903,21 +1122,17 @@ impl Render for PistApp {
             );
 
         let log_count = self.log_rows.len();
-        let logs = uniform_list(
-            "logs",
-            log_count,
-            cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
-                let p = Palette::of(window);
-                range.map(|ix| this.log_row(ix, &p, cx)).collect::<Vec<_>>()
-            }),
-        )
-        .track_scroll(&self.log_scroll)
+        let view = cx.entity();
+        let logs = list(self.log_state.clone(), move |ix, window, cx| {
+            let p = Palette::of(window);
+            view.update(cx, |this, cx| this.log_row(ix, &p, cx))
+        })
         .flex_1()
         .px(px(16.))
         .pt(px(4.))
         .pb(px(12.));
 
-        let at_end = self.log_scroll.is_scrolled_to_end().unwrap_or(true);
+        let at_end = self.log_state.is_following_tail();
         let filter_label = if self.service_filter.is_empty() {
             "Tüm servisler".to_owned()
         } else {
@@ -1059,7 +1274,8 @@ impl Render for PistApp {
                         .cursor_pointer()
                         .child("En alta ↓")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.log_scroll.scroll_to_bottom();
+                            this.log_state.set_follow_mode(FollowMode::Tail);
+                            this.log_state.scroll_to_end();
                             cx.notify();
                         })),
                 )
@@ -1083,7 +1299,11 @@ impl Render for PistApp {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.drag = None),
+                cx.listener(|this, _, _, _| {
+                    if this.drag.take().is_some() {
+                        crate::settings::save_pref("split", serde_json::json!(this.services_h));
+                    }
+                }),
             )
             .child(header)
             .children(banner)
@@ -1109,6 +1329,7 @@ impl Render for PistApp {
             .text_size(px(14.))
             .child(sidebar)
             .child(main)
+            .children(self.tip_view(&p))
             .children(overlay)
     }
 }
@@ -1196,6 +1417,10 @@ impl PistApp {
                                         .copied()
                                         .unwrap_or(toggle_key != "others");
                                 this.sections.insert(toggle_key.clone(), !cur);
+                                crate::settings::save_pref(
+                                    "sections",
+                                    serde_json::json!(this.sections),
+                                );
                                 this.rebuild_services(cx);
                                 cx.notify();
                             })),
@@ -1573,7 +1798,10 @@ impl PistApp {
 
     fn log_row(&mut self, ix: usize, p: &Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
         let h = px(19.2);
-        match self.log_rows[ix].clone() {
+        let Some(row) = self.log_rows.get(ix).cloned() else {
+            return div().into_any_element();
+        };
+        match row {
             LogRow::Group { start, end, open } => {
                 let service = self.visible[start].service.clone();
                 let label = format!(
@@ -1584,6 +1812,7 @@ impl PistApp {
                 div()
                     .id(("grp", ix))
                     .h(h)
+                    .my(px(1.))
                     .flex()
                     .items_center()
                     .child(
@@ -1598,12 +1827,8 @@ impl PistApp {
                             .child(label)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 data::toggle_group(&this.visible, start, end, &mut this.expanded);
-                                this.log_rows = data::build_rows(
-                                    &this.visible,
-                                    !this.log_search.read(cx).text().is_empty(),
-                                    &this.expanded,
-                                );
-                                cx.notify();
+                                let searching = !this.log_search.read(cx).text().is_empty();
+                                this.relayout_logs(searching, false, cx);
                             })),
                     )
                     .into_any_element()
@@ -1615,45 +1840,42 @@ impl PistApp {
                     "WARN" => p.warn,
                     _ => p.text,
                 };
-                let nested = self.log_rows[..ix]
-                    .iter()
-                    .rev()
-                    .take_while(|r| matches!(r, LogRow::Line(_)))
-                    .count()
-                    > 0
-                    && data::is_frame(&l.text)
-                    && self.log_search.read(cx).text().is_empty();
-                let service = l.service.clone();
-                let svc = service.clone();
-                let text = SharedString::from(l.text.clone());
+                let nested = self.log_nested.get(ix).copied().unwrap_or(false);
+                let prefix = format!("{} ", l.service);
+                let plen = prefix.len();
+                let full = SharedString::from(format!("{prefix}{}", l.text));
+                let styled = StyledText::new(full).with_highlights([(
+                    0..plen,
+                    HighlightStyle {
+                        color: Some(p.accent),
+                        ..Default::default()
+                    },
+                )]);
+                let svc = l.service.clone();
+                let view = cx.entity();
+                let interactive = InteractiveText::new(("logt", ix), styled).on_click(
+                    vec![0..plen],
+                    move |_, _, cx| {
+                        let svc = svc.clone();
+                        view.update(cx, |this, cx| {
+                            let next = if this.service_filter == svc {
+                                String::new()
+                            } else {
+                                svc
+                            };
+                            this.set_service_filter(next, cx);
+                        });
+                    },
+                );
                 div()
                     .id(("log", ix))
-                    .h(h)
-                    .flex()
-                    .items_center()
-                    .whitespace_nowrap()
+                    .min_h(h)
                     .when(nested, |d| {
                         d.ml(px(2.)).pl(px(7.)).border_l_2().border_color(p.line)
                     })
                     .text_color(color)
                     .when(data::is_cause(&l.text), |d| d.font_weight(FontWeight::BOLD))
-                    .child(
-                        div()
-                            .id(("svc", ix))
-                            .flex_none()
-                            .text_color(p.accent)
-                            .cursor_pointer()
-                            .child(format!("{service} "))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let next = if this.service_filter == svc {
-                                    String::new()
-                                } else {
-                                    svc.clone()
-                                };
-                                this.set_service_filter(next, cx);
-                            })),
-                    )
-                    .child(text)
+                    .child(interactive)
                     .into_any_element()
             }
         }
@@ -1669,6 +1891,7 @@ pub fn run() -> io::Result<()> {
     let shared = runner.clone();
     application().run(move |cx: &mut App| {
         text_input::bind_keys(cx);
+        crate::text_area::bind_keys(cx);
         let bounds = Bounds::centered(None, size(px(1240.), px(800.)), cx);
         let runner = shared.clone();
         cx.open_window(
