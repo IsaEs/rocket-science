@@ -3305,15 +3305,21 @@ function analysisRetry(key, s, reload) {
     });
     return h("div", { class: "bar" }, button, msg);
 }
-function analysisPrompt(key, stage, provider = "Claude") {
+function analysisPrompt(key, stage, provider = "Claude", gate) {
     const preview = h("textarea", { rows: 7, readOnly: true, ariaLabel: stage === "analysis" ? provider + " analiz yönergesi" : "Onaylı development yönergesi", hidden: true });
     const msg = h("p", { class: "small", role: "status" });
     const prepare = h("button", { type: "button", textContent: stage === "analysis" ? "Analiz yönergesini göster" : "Onaylı özeti göster" });
     const copy = h("button", { type: "button", textContent: "Yönergeyi kopyala", disabled: true });
+    const valid = (token) => !gate || (gate.allowed() && gate.generation() === token && prepare.isConnected);
     prepare.addEventListener("click", async () => {
+        const token = gate?.generation();
+        if (!valid(token))
+            return;
         prepare.disabled = true;
         try {
             const info = await workspaceRequest({ action: "analysis_get", key });
+            if (!valid(token))
+                return;
             const text = stage === "analysis" ? info.analysis_prompt : info.development_prompt;
             if (!text)
                 throw new Error(info.development_error || "Güncel analiz onayı yok; önce revizyonu onaylayın.");
@@ -3333,9 +3339,14 @@ function analysisPrompt(key, stage, provider = "Claude") {
         }
     });
     copy.addEventListener("click", async () => {
+        const token = gate?.generation();
+        if (!valid(token))
+            return;
         if (stage === "development") {
             try {
                 const fresh = await workspaceRequest({ action: "analysis_get", key });
+                if (!valid(token))
+                    return;
                 if (!fresh.development_prompt || fresh.development_prompt !== preview.value) {
                     preview.hidden = true;
                     preview.value = "";
@@ -3349,6 +3360,8 @@ function analysisPrompt(key, stage, provider = "Claude") {
                 return;
             }
         }
+        if (!valid(token))
+            return;
         try {
             if (!navigator.clipboard)
                 throw new Error("Pano kullanılamıyor");
@@ -3385,7 +3398,7 @@ function sameSessionPrompt(key, state, record, candidate, draftDigest, bindingDi
         if (unavailable) {
             // Dirty→clean must not resurrect a request or preview previously invalidated.
             generation++;
-            clear("Kaydedilmemiş veya değişen analiz var. Güncel onayı yeniden doğrula.");
+            clear("Analiz veya hedef önizlemesi değişti. Güncel onayı yeniden doğrula.");
         }
     };
     const currentAction = (token) => token === generation && start.isConnected && !blocked();
@@ -3782,10 +3795,10 @@ function analysisPanel(key, work, reload, bindingPending = false, verifiedReady,
         const continuation = h("section", { class: "analysis-continuation" }, h("h4", { textContent: "Aynı analiz oturumunda development" }), h("p", { class: "muted small session-path", textContent: "Onay hedefi: " + same.provider + " · " + same.record_id + " · " + same.external_id + " · " + same.cwd + " · " + same.canonical_cwd }), h("p", { class: "muted small", textContent: "Onaylı geliştirme yönergesini göster/kopyala, aynı açık analiz terminalinde devam et. TED terminal açmaz veya metni otomatik göndermez; oturumun açık olduğu ve sohbet geçmişi doğrulanmış sayılmaz." }));
         const currentActions = h("div", {});
         if (approved && record)
-            continuation.append(postApprovalTargetPreview("same_session", work.sessions, ready && verifiedReady === true, current => { currentActions.hidden = !current; }));
+            continuation.append(postApprovalTargetPreview("same_session", work.sessions, ready && verifiedReady === true, current => { currentActions.hidden = !current; refreshContinuation(); }));
         continuation.append(currentActions);
         if (ready && verifiedReady === true && record && candidate && sameEligible && sameBindingMatches(same, candidate.binding) && draftDigest && bindingDigest && /^[0-9a-f]{64}$/.test(draftDigest) && /^[0-9a-f]{64}$/.test(bindingDigest)) {
-            const action = sameSessionPrompt(key, state, record, candidate, draftDigest, bindingDigest, () => continuationBlocked());
+            const action = sameSessionPrompt(key, state, record, candidate, draftDigest, bindingDigest, () => continuationBlocked() || currentActions.hidden);
             refreshContinuation = action.refresh;
             currentActions.append(action.element);
             refreshContinuation();
@@ -3800,10 +3813,12 @@ function analysisPanel(key, work, reload, bindingPending = false, verifiedReady,
     else if (development) {
         section.append(h("h4", { textContent: development.agent + " development oturumu" }));
         const currentActions = h("div", {});
+        let previewGeneration = 0;
         if (approved && record)
-            section.append(postApprovalTargetPreview("new_session", work.sessions, ready && verifiedReady === true, current => { currentActions.hidden = !current; }));
+            section.append(postApprovalTargetPreview("new_session", work.sessions, ready && verifiedReady === true, current => { if (currentActions.hidden === current)
+                previewGeneration++; currentActions.hidden = !current; }));
         if (ready)
-            currentActions.append(analysisPrompt(key, "development", development.agent));
+            currentActions.append(analysisPrompt(key, "development", development.agent, { generation: () => previewGeneration, allowed: () => !currentActions.hidden }));
         currentActions.append(sessionCard(key, development, reload, ready));
         section.append(currentActions);
     }
