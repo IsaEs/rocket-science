@@ -456,6 +456,7 @@ fn run_gui(
             crate::desktop_terminal::terminal_close,
             crate::desktop_terminal::terminal_dock,
             crate::desktop_terminal::analysis_approve_native,
+            crate::desktop_terminal::analysis_approve_content_native,
         ])
         .build(tauri::generate_context!())?;
     crate::desktop_terminal::set_dashboard_port(port);

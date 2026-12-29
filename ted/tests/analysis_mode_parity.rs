@@ -342,7 +342,104 @@ enabled=false
     assert_eq!(std::fs::read(&work_path).unwrap(), prior);
     let store = ted::work::Store::new(&root.join("state"));
     let w = store.load(key).unwrap();
+    let content = ted::analysis_work::NativeContentApproval {
+        expected_revision: 1,
+        expected_draft_digest: ted::analysis_work::draft_digest(w.analysis.as_ref().unwrap()),
+        expected_package_digest: w.package_binding_digest(),
+        accept_questions: false,
+        question_reason: String::new(),
+    };
+    let (content_exact, _) = store
+        .native_content_approval_prepare(key, &content)
+        .unwrap();
+    let content_proof =
+        ted::approval_proof::mint_in_epoch(content_exact, ted::approval_proof::epoch()).unwrap();
+    let after_content = store
+        .native_content_approval_apply(key, &content, &content_proof)
+        .unwrap();
+    assert!(!after_content.development_ready());
+    assert_eq!(json!(after_content.sessions), json!([source]));
+    let bytes_after_content = std::fs::read(&work_path).unwrap();
+    assert!(
+        store
+            .native_content_approval_apply(key, &content, &content_proof)
+            .is_err()
+    );
+    assert_eq!(std::fs::read(&work_path).unwrap(), bytes_after_content);
+    let local = store.analysis_get(key).unwrap();
+    let content_digest = local["content_review_digest"].as_str().unwrap().to_owned();
+    assert_eq!(local["ready"], false);
+    assert_eq!(local["development_prompt"], Value::Null);
+    assert_eq!(local["development_session"], Value::Null);
+    assert!(local["analysis"]["approval"].is_null());
+    assert!(local["analysis"].get("same_session_approval").is_none());
+    assert_eq!(
+        local["analysis"]["content_approvals"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        local,
+        mcp(
+            &cfg_path,
+            root,
+            "ted_workspace_analysis_get",
+            json!({"key":key})
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        local,
+        parse(
+            http(
+                port,
+                token,
+                &origin,
+                uri,
+                Some(json!({"action":"analysis_get","key":key}))
+            )
+            .await
+        )
+    );
+    let cli = Command::new(env!("CARGO_BIN_EXE_ted"))
+        .args(["work", "--config"])
+        .arg(&cfg_path)
+        .arg("--cwd")
+        .arg(root)
+        .args(["analysis", "get", key])
+        .output()
+        .unwrap();
+    assert!(cli.status.success());
+    assert_eq!(serde_json::from_slice::<Value>(&cli.stdout).unwrap(), local);
+    let context = parse(http(port, token, &origin, "/api/work/DEMO-61", None).await);
+    assert_eq!(context["content_review_digest"], content_digest);
+    assert_eq!(context["development_ready"], false);
+    // No MCP/HTTP or CLI write authority for the new native-only operation.
+    assert!(
+        mcp(
+            &cfg_path,
+            root,
+            "ted_workspace_analysis_approve_content",
+            json!({"key":key})
+        )
+        .is_err()
+    );
+    assert!(
+        !http(
+            port,
+            token,
+            &origin,
+            uri,
+            Some(json!({"action":"analysis_approve_content","key":key}))
+        )
+        .await
+        .starts_with("HTTP/1.1 200")
+    );
+    assert_eq!(std::fs::read(&work_path).unwrap(), bytes_after_content);
     let review = ted::analysis_work::NativeApproval {
+        expected_content_digest: Some(content_digest),
         expected_revision: 1,
         expected_draft_digest: ted::analysis_work::draft_digest(w.analysis.as_ref().unwrap()),
         expected_package_digest: w.package_binding_digest(),
@@ -354,6 +451,12 @@ enabled=false
     };
     // Only the native IPC may call this in the binary, after an OS dialog.
     // This in-process synthetic fixture exercises exact redemption, not the OS dialog.
+    let mut stale_review = review.clone();
+    stale_review.expected_content_digest = None;
+    assert!(store.native_approval_prepare(key, &stale_review).is_err());
+    stale_review.expected_content_digest = Some("f".repeat(64));
+    assert!(store.native_approval_prepare(key, &stale_review).is_err());
+    assert_eq!(std::fs::read(&work_path).unwrap(), bytes_after_content);
     let (exact, _) = store.native_approval_prepare(key, &review).unwrap();
     let proof = ted::approval_proof::mint_in_epoch(exact, ted::approval_proof::epoch()).unwrap();
     let (approved, approved_id) = store.native_approval_apply(key, &review, &proof).unwrap();
@@ -434,6 +537,7 @@ enabled=false
     assert!(!http(port,token,&origin,uri,Some(json!({"action":"analysis_approve","key":key,"expected_revision":2,"confirmed":true,"mode":"same_session","expected_same_session":fingerprint}))).await.starts_with("HTTP/1.1 200"));
     let w = store.load(key).unwrap();
     let review = ted::analysis_work::NativeApproval {
+        expected_content_digest: None,
         expected_revision: 2,
         expected_draft_digest: ted::analysis_work::draft_digest(w.analysis.as_ref().unwrap()),
         expected_package_digest: w.package_binding_digest(),

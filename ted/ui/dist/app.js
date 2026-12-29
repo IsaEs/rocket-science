@@ -3518,7 +3518,7 @@ function postApprovalTargetPreview(mode, sessions, ready, showCurrent = () => { 
     return h("div", { class: "analysis-review analysis-target-preview" }, h("label", {}, h("strong", { textContent: "Development hedefi · önizleme" }), selected), body);
 }
 const analysisViews = new Map();
-function analysisPanel(key, work, reload, bindingPending = false, verifiedReady, developmentError, candidate, draftDigest, bindingDigest) {
+function analysisPanel(key, work, reload, bindingPending = false, verifiedReady, developmentError, candidate, draftDigest, bindingDigest, contentReviewDigest) {
     const state = work.analysis ?? emptyAnalysis();
     const approved = analysisReady(state);
     const record = recordedAnalysisApproval(state);
@@ -3527,6 +3527,10 @@ function analysisPanel(key, work, reload, bindingPending = false, verifiedReady,
     const ready = !approvalConflict && approved && !bindingPending && (verifiedReady ?? !same);
     const source = work.sessions.find(s => s.analysis_session?.stage === "analysis");
     const development = work.sessions.find(s => s.analysis_session?.stage === "development");
+    const content = state.content_approvals?.[(state.content_approvals?.length ?? 0) - 1];
+    const deferredContent = !record && !development && !approvalConflict;
+    const contentReady = deferredContent && !!content && !!contentReviewDigest && /^[0-9a-f]{64}$/.test(contentReviewDigest) && content.revision === state.revision && content.package_digest === bindingDigest && ANALYSIS_FIELDS.every(([k]) => content.draft[k] === state.draft[k]);
+    const needsContent = deferredContent && !contentReady;
     const sourceProvider = source?.agent === "Copilot" ? "copilot" : source?.agent === "Claude" ? "claude" : null;
     const sameEligible = !!candidate && !!sourceProvider && candidate.binding.provider === sourceProvider && candidate.binding.record_id === source?.id && candidate.binding.external_id === source?.external_id && candidate.binding.cwd === source?.cwd && !!candidate.binding.canonical_cwd && (candidate.binding.repo ?? "") === (source?.repo ?? "") && (candidate.binding.branch ?? "") === (source?.branch ?? "") && !source?.ended_at && !source?.package && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(candidate.binding.external_id) && /^[0-9a-f]{64}$/.test(candidate.fingerprint);
     const msg = h("div", { class: "small", role: "status" });
@@ -3536,7 +3540,7 @@ function analysisPanel(key, work, reload, bindingPending = false, verifiedReady,
     const refresh = h("button", { type: "button", textContent: "Analizi yenile" });
     refresh.addEventListener("click", () => { if (draftDirty() && !confirm("Kaydedilmemiş analiz taslağı değişiklikleri var. Yenileyip bu değişiklikleri bırakmak istiyor musun?"))
         return; reload(true); });
-    const section = h("section", { class: "analysis-workspace", ariaLabel: "Analiz ve development" }, h("div", { class: "session-head" }, h("h3", { textContent: "Analiz → Development" }), pill(ready ? "Onaylı · r" + state.revision : approved ? (bindingPending ? "Onaylı analiz · paket bağı bekliyor" : "Onaylı analiz · hedef doğrulanamadı") : source ? "Analiz · r" + state.revision : "Analiz bekliyor"), refresh), h("p", { class: "muted small", textContent: "Ayrı Jira analiz işi gerekmiyor. Seçtiğin ajanla iş kurallarını ve kabul kriterlerini birlikte çıkar; sonuçları burada inceleyip onayla." }), h("div", { class: "analysis-steps" }, h("span", { class: approved ? "analysis-step done" : "analysis-step active", textContent: "1  Analiz" }), h("span", { class: ready ? "analysis-step active" : "analysis-step", textContent: "2  Development" })));
+    const section = h("section", { class: "analysis-workspace", ariaLabel: "Analiz ve development" }, h("div", { class: "session-head" }, h("h3", { textContent: "Analiz → Development" }), pill(ready ? "Onaylı · r" + state.revision : approved ? (bindingPending ? "Onaylı analiz · paket bağı bekliyor" : "Onaylı analiz · hedef doğrulanamadı") : contentReady ? "İçerik onaylı · hedef bekliyor" : source ? "Analiz · r" + state.revision : "Analiz bekliyor"), refresh), h("p", { class: "muted small", textContent: "Ayrı Jira analiz işi gerekmiyor. Seçtiğin ajanla iş kurallarını ve kabul kriterlerini birlikte çıkar; sonuçları burada inceleyip onayla." }), h("div", { class: "analysis-steps" }, h("span", { class: approved ? "analysis-step done" : "analysis-step active", textContent: "1  Analiz" }), h("span", { class: ready ? "analysis-step active" : "analysis-step", textContent: "2  Development" })));
     if (!source) {
         const paths = [...new Set(work.sessions.flatMap(s => s.cwd ? [s.cwd] : []))];
         const input = h("input", { type: "text", placeholder: "İsteğe bağlı: farklı yerel dizin (tam yol)", ariaLabel: "Analiz çalışma dizini", value: "" });
@@ -3598,6 +3602,12 @@ function analysisPanel(key, work, reload, bindingPending = false, verifiedReady,
         const review = h("input", { type: "checkbox", ariaLabel: "Güncel analizi inceledim" });
         const accept = h("input", { type: "checkbox", ariaLabel: "Açık soruları kabul et" });
         const reason = h("textarea", { rows: 2, maxLength: 4000, ariaLabel: "Açık sorularla devam etme gerekçesi", placeholder: "Hangi riskle/varsayımla devam ediyoruz?" });
+        if (contentReady && content) {
+            accept.checked = content.accepted_questions;
+            accept.disabled = true;
+            reason.value = content.question_reason;
+            reason.readOnly = true;
+        }
         const questionReview = h("div", { class: "analysis-questions" }, h("label", { class: "handoff-check" }, accept, h("span", { textContent: "Açık sorularla devam etmeyi bilinçli kabul ediyorum." })), reason);
         const devProvider = providerPicker("Development sağlayıcısı", same?.provider ?? ((development ?? source)?.agent.toLowerCase().includes("copilot") ? "copilot" : "claude"));
         const lockedMode = same ? "same_session" : development ? "new_session" : null;
@@ -3607,7 +3617,10 @@ function analysisPanel(key, work, reload, bindingPending = false, verifiedReady,
         const devMode = h("select", { ariaLabel: "Development oturum seçimi" }, sameOption, newOption);
         devMode.value = lockedMode ?? (sameEligible ? "same_session" : "new_session");
         devMode.disabled = lockedMode !== null;
+        devProvider.hidden = needsContent;
+        devMode.hidden = needsContent;
         const modeHint = h("p", { class: "muted small session-path", role: "status" });
+        modeHint.hidden = needsContent;
         const syncDevMode = () => {
             const canSame = sameEligible && devProvider.value === sourceProvider;
             sameOption.disabled = !canSame && !same;
@@ -3717,14 +3730,15 @@ function analysisPanel(key, work, reload, bindingPending = false, verifiedReady,
                 localExport.hidden = true;
             questionReview.hidden = !hasQuestions;
             syncDevMode();
-            approve.textContent = devMode.value === "same_session" ? "Aynı oturumda development’a geç" : "Yeni development oturumu onayla";
+            approve.textContent = needsContent ? "Analiz içeriğini onayla" : devMode.value === "same_session" ? "Aynı oturumda development’a geç" : "Yeni development oturumu onayla";
             refreshContinuation();
-            approve.disabled = !draftDigest || !bindingDigest || !window.__TAURI__?.core?.invoke || approvalConflict || saving || remoteChanged || !source || changed || approved || !required || !review.checked || (devMode.value === "same_session" && !sameEligible) || (hasQuestions && (!accept.checked || !reason.value.trim()));
-            hint.textContent = !window.__TAURI__?.core?.invoke ? "Development onayı yalnız TED masaüstünün yerel onay penceresinde verilir." : approvalConflict ? "Çelişkili analiz onay kayıtları; development bloke." : changed ? "Onaylamadan önce değişiklikleri kaydet." : !required ? "Amaç, gereksinimler ve kabul kriterleri gerekli." : approved ? (bindingPending ? "Analiz onayı korundu; paket bağlarını yeniden incele." : "Bu revizyon onaylandı.") : "Development’a geçmeden önce güncel taslağı incele.";
+            approve.disabled = !draftDigest || !bindingDigest || !window.__TAURI__?.core?.invoke || approvalConflict || saving || remoteChanged || !source || changed || approved || !required || !review.checked || (!needsContent && devMode.value === "same_session" && !sameEligible) || (hasQuestions && (!accept.checked || !reason.value.trim()));
+            hint.textContent = !window.__TAURI__?.core?.invoke ? "Development onayı yalnız TED masaüstünün yerel onay penceresinde verilir." : approvalConflict ? "Çelişkili analiz onay kayıtları; development bloke." : changed ? "Onaylamadan önce değişiklikleri kaydet." : !required ? "Amaç, gereksinimler ve kabul kriterleri gerekli." : approved ? (bindingPending ? "Analiz onayı korundu; paket bağlarını yeniden incele." : "Bu revizyon onaylandı.") : needsContent ? "Güncel analizi onayla; development hedefini sonraki adımda seçebilirsin." : contentReady ? "Analiz içeriği onaylandı. Aynı veya ayrı development hedefini ayrıca inceleyip onayla." : "Development’a geçmeden önce güncel taslağı incele.";
             renderStep();
         };
         for (const field of fields.values())
-            field.addEventListener("input", () => { review.checked = false; accept.checked = false; update(); });
+            field.addEventListener("input", () => { review.checked = false; if (!contentReady)
+                accept.checked = false; update(); });
         review.addEventListener("change", update);
         accept.addEventListener("change", update);
         reason.addEventListener("input", update);
@@ -3738,9 +3752,15 @@ function analysisPanel(key, work, reload, bindingPending = false, verifiedReady,
                 const invoke = window.__TAURI__?.core?.invoke;
                 if (!invoke || !draftDigest || !bindingDigest || !review.checked)
                     throw new Error("Onay için güncel taslağı TED masaüstünde incele.");
-                const exact = { expected_revision: state.revision, expected_draft_digest: draftDigest, expected_package_digest: bindingDigest, expected_same_session: devMode.value === "same_session" && candidate ? candidate.fingerprint : null, accept_questions: accept.checked, question_reason: reason.value, provider: devProvider.value, mode: devMode.value };
+                const questions = !!state.draft.open_questions.trim();
+                const common = { expected_revision: state.revision, expected_draft_digest: draftDigest, expected_package_digest: bindingDigest, accept_questions: questions && accept.checked, question_reason: questions ? reason.value : "" };
                 msg.textContent = "Yerel onay penceresinde r" + state.revision + " taslak özetini doğrula: " + draftDigest;
-                await invoke("analysis_approve_native", { key, review: exact });
+                if (needsContent)
+                    await invoke("analysis_approve_content_native", { key, review: common });
+                else {
+                    const exact = { ...common, expected_content_digest: contentReady ? contentReviewDigest : null, expected_same_session: devMode.value === "same_session" && candidate ? candidate.fingerprint : null, provider: devProvider.value, mode: devMode.value };
+                    await invoke("analysis_approve_native", { key, review: exact });
+                }
                 reload();
             }
             catch (e) {
@@ -3753,8 +3773,10 @@ function analysisPanel(key, work, reload, bindingPending = false, verifiedReady,
         if (record) {
             section.append(h("div", { class: "analysis-review-summary" }, h("strong", { textContent: (approved ? "Onaylı analiz" : "Önceki onay · geçersiz") + " · r" + record.revision }), h("p", { class: "muted small", textContent: record.reviewed_at }), record.accepted_questions ? h("p", { textContent: "Açık soru kabul gerekçesi: " + record.question_reason }) : null));
         }
+        if (contentReady && content)
+            section.append(h("div", { class: "analysis-review-summary" }, h("strong", { textContent: "Onaylı analiz içeriği · r" + content.revision }), h("p", { class: "muted small", textContent: "Development hedefi henüz seçilmedi. " + content.reviewed_at })));
         if (!approved)
-            section.append(h("div", { class: "analysis-review" }, h("label", { class: "handoff-check" }, review, h("span", { textContent: "Bu kaydedilmiş revizyonu, iş kurallarını ve kabul kriterlerini inceledim." })), questionReview, hint, devProvider, devMode, modeHint, approve, h("p", { class: "muted small", textContent: "Bu işlem yalnız yerel onay ve seçilen development kaydını hazırlar; Jira geçişi, terminal başlatma veya otomatik gönderim yapmaz." })));
+            section.append(h("div", { class: "analysis-review" }, h("label", { class: "handoff-check" }, review, h("span", { textContent: "Bu kaydedilmiş revizyonu, iş kurallarını ve kabul kriterlerini inceledim." })), questionReview, hint, devProvider, devMode, modeHint, approve, h("p", { class: "muted small", textContent: needsContent ? "Bu işlem yalnız analiz içeriğini onaylar. Hedef, terminal, development yönergesi veya Jira işlemi oluşturmaz." : "Bu işlem yalnız yerel onay ve seçilen development kaydını hazırlar; Jira geçişi, terminal başlatma veya otomatik gönderim yapmaz." })));
         update();
         // Local MCP saves can happen as the user chats. Never overwrite unsaved form input.
         const poll = async () => {
@@ -3768,7 +3790,7 @@ function analysisPanel(key, work, reload, bindingPending = false, verifiedReady,
                 const live = await workspaceRequest({ action: "analysis_get", key });
                 if (!section.isConnected)
                     return;
-                if (!saving && (live.analysis.revision !== state.revision || (live.draft_digest ?? null) !== (draftDigest ?? null) || (live.package_binding_digest ?? null) !== (bindingDigest ?? null) || live.ready !== ready || live.development_error !== developmentError && !!(live.development_error || developmentError) || JSON.stringify(recordedAnalysisApproval(live.analysis)) !== JSON.stringify(record) || (!!(live.analysis.approval || live.analysis.same_session_approval) && !recordedAnalysisApproval(live.analysis)) !== approvalConflict || (live.same_session_candidate?.fingerprint ?? null) !== (candidate?.fingerprint ?? null) || (same && (live.development_mode !== "same_session" || live.package_bindings_need_review !== bindingPending || ((!!live.same_session_candidate || !!candidate) && !sameBindingMatches(live.same_session_candidate?.binding, candidate?.binding)))))) {
+                if (!saving && (live.analysis.revision !== state.revision || (live.draft_digest ?? null) !== (draftDigest ?? null) || (live.content_review_digest ?? null) !== (contentReviewDigest ?? null) || (live.package_binding_digest ?? null) !== (bindingDigest ?? null) || live.ready !== ready || live.development_error !== developmentError && !!(live.development_error || developmentError) || JSON.stringify(recordedAnalysisApproval(live.analysis)) !== JSON.stringify(record) || (!!(live.analysis.approval || live.analysis.same_session_approval) && !recordedAnalysisApproval(live.analysis)) !== approvalConflict || (live.same_session_candidate?.fingerprint ?? null) !== (candidate?.fingerprint ?? null) || (same && (live.development_mode !== "same_session" || live.package_bindings_need_review !== bindingPending || ((!!live.same_session_candidate || !!candidate) && !sameBindingMatches(live.same_session_candidate?.binding, candidate?.binding)))))) {
                     // Invalidate immediately even on a clean form, before asynchronous
                     // reload. A failed reload must not revive this old panel or request.
                     continuationStale = true;
@@ -3833,12 +3855,12 @@ const PACKAGE_STATUSES = [["todo", "Yapılacak"], ["doing", "Sürüyor"], ["done
 async function drawWork(key, box, analysisBox, summary, discardAnalysisDraft = false) {
     const reload = (discardDraft = false) => drawWork(key, box, analysisBox, summary, discardDraft);
     try {
-        const { work, plan, events, draft_digest: draftDigest, package_binding_digest: bindingDigest, package_bindings_need_review: bindingPending, development_ready, development_error, same_session_candidate } = await api(`/work/${encodeURIComponent(key)}`);
+        const { work, plan, events, draft_digest: draftDigest, content_review_digest: contentReviewDigest, package_binding_digest: bindingDigest, package_bindings_need_review: bindingPending, development_ready, development_error, same_session_candidate } = await api(`/work/${encodeURIComponent(key)}`);
         if (!box.isConnected)
             return;
         // A session refresh must not replace edits in the other visible section.
         if (discardAnalysisDraft || !analysisBox.querySelector("[data-dirty=true]")) {
-            analysisBox.replaceChildren(analysisPanel(key, work, discard => void reload(discard), !!bindingPending, development_ready, development_error, same_session_candidate, draftDigest, bindingDigest));
+            analysisBox.replaceChildren(analysisPanel(key, work, discard => void reload(discard), !!bindingPending, development_ready, development_error, same_session_candidate, draftDigest, bindingDigest, contentReviewDigest));
         }
         const readiness = bindingPending ? "Paket bağları inceleme bekliyor" : work.analysis ? analysisReady(work.analysis) ? (development_ready === false ? "Onaylı analiz · hedef doğrulanamadı" : "Onaylı analiz") : "Analiz sürüyor" : "Analiz bekliyor";
         const sessionCount = work.sessions.length;
