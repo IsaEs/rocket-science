@@ -1991,10 +1991,10 @@ fn exact_approval_identity(
             "Hedef commit veya branch değişti; PR'ı yenileyin.",
         ));
     }
-    if !author["slug"]
+    if author["slug"]
         .as_str()
         .or_else(|| author["name"].as_str())
-        .is_some_and(|s| !s.is_empty())
+        .is_none_or(|s| s.is_empty())
     {
         return Err((
             "author",
