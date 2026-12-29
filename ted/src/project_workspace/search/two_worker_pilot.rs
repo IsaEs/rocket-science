@@ -210,6 +210,11 @@ async fn read_ahead_deadline_is_partial_and_ordered() {
 }
 
 /// Dropped request stops the symbol scan at the next file in both modes.
+///
+/// Ignored in the normal suite: it samples whole-process CPU, which also counts every other test
+/// running in parallel threads (on the Windows runner it measured 250 ms for the unchanged
+/// sequential path). Run it alone: `cargo test two_worker_pilot::read_ahead_stops -- --ignored --test-threads=1`.
+#[ignore = "whole-process CPU sampling; run alone with --test-threads=1"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn read_ahead_stops_when_the_request_is_dropped() {
     let expected = corpus(20000);
