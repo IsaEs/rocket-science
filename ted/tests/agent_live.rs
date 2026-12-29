@@ -4781,3 +4781,116 @@ fn external_non_git_ancestor_attempt_blocks_nested_handoff_but_not_disjoint() {
         )
         .unwrap();
 }
+
+#[test]
+fn existing_handoff_denies_overlapping_external_nested_git_before_attempt_record() {
+    for reverse in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = tree(temp.path(), "parent-repo");
+        let nested = tree(&parent, "nested");
+        let disjoint = tree(temp.path(), "disjoint");
+        git_init(&parent);
+        git_init(&nested);
+        git_init(&disjoint);
+        // Keep the parent clean while a distinct Git checkout lives below it.
+        std::fs::write(parent.join(".gitignore"), "nested/\n").unwrap();
+        for args in [
+            vec!["add", ".gitignore"],
+            vec![
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-qm",
+                "ignore nested",
+            ],
+        ] {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&parent)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let (target, other) = if reverse {
+            (&nested, &parent)
+        } else {
+            (&parent, &nested)
+        };
+        let state = temp.path().join("state");
+        save(
+            &state,
+            "DEMO-1",
+            vec![external_session("s1", U_LIVE, target)],
+        );
+        save(
+            &state,
+            "DEMO-2",
+            vec![external_session("s1", U_OTHER, other)],
+        );
+        save(
+            &state,
+            "DEMO-3",
+            vec![external_session("s1", U_EXITED, &disjoint)],
+        );
+        let store = ted::work::Store::new(&state);
+        let p = store.handoff_preview("DEMO-1", "s1", Some("text")).unwrap();
+        let (_, target_id) = store
+            .handoff_create(
+                "DEMO-1",
+                "s1",
+                "text",
+                true,
+                p["approval"]["token"].as_str().unwrap(),
+            )
+            .unwrap();
+        let spec = ted::workspace::resume_spec(&state, "DEMO-2", "s1").unwrap();
+        assert_ne!(
+            ted::handoff_snapshot::canonical_toplevel(target),
+            ted::handoff_snapshot::canonical_toplevel(other)
+        );
+        for starting in [false, true] {
+            if starting {
+                // No provider process: the durable Starting claim alone reserves scope.
+                assert!(matches!(
+                    claim_current_handoff(&store, "DEMO-1", &target_id).unwrap(),
+                    ted::work::LaunchClaim::Claimed(_)
+                ));
+            }
+            let baseline = handoff_files(&state.join("work/DEMO-1"));
+            assert!(
+                store
+                    .begin_external_dispatch(
+                        "DEMO-2",
+                        "s1",
+                        (&spec.session_id, spec.program, spec.cwd.as_deref().unwrap())
+                    )
+                    .is_err(),
+                "overlapping external Git checkout admitted before spawn, reverse={reverse}, starting={starting}"
+            );
+            assert_eq!(handoff_files(&state.join("work/DEMO-1")), baseline);
+            assert!(
+                !state.join("handoff-external-attempts").exists(),
+                "denied external admission must not create marker"
+            );
+        }
+        let spec = ted::workspace::resume_spec(&state, "DEMO-3", "s1").unwrap();
+        drop(
+            store
+                .begin_external_dispatch(
+                    "DEMO-3",
+                    "s1",
+                    (&spec.session_id, spec.program, spec.cwd.as_deref().unwrap()),
+                )
+                .unwrap(),
+        );
+        assert_eq!(
+            handoff_files(&state.join("handoff-external-attempts")).len(),
+            1
+        );
+    }
+}

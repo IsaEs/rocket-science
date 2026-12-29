@@ -266,7 +266,7 @@ impl Scope {
     }
 }
 
-fn overlap(a: &Path, b: &Path) -> bool {
+pub(crate) fn overlap(a: &Path, b: &Path) -> bool {
     #[cfg(windows)]
     {
         // Canonical paths normally preserve spelling; also compare folded

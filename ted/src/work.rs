@@ -2193,14 +2193,20 @@ impl Store {
         Ok(None)
     }
 
-    /// Non-Git admission has no checkout lock. Refuse any pending reservation
-    /// whose scope cannot be proven disjoint, including a workspace ancestor
-    /// containing a reserved checkout and an unresolved reservation cwd.
-    fn pending_handoff_near_non_git(
+    /// Refuse any pending reservation whose scope cannot be proven disjoint.
+    /// External dispatch takes the common global admission lock before calling
+    /// this for either Git or non-Git scopes. Native non-Git ordinary admission
+    /// also uses it; it has no checkout lock and must not assume disjointness.
+    fn pending_handoff_overlapping_scope(
         &self,
-        cwd: &Path,
+        identity: &crate::handoff_snapshot::OrdinaryCheckout,
         current: &Work,
     ) -> Result<Option<(String, String)>> {
+        use crate::handoff_snapshot::{OrdinaryCheckout, ordinary_checkout};
+        let (path, id) = match identity {
+            OrdinaryCheckout::Git { top, top_id, .. } => (top, top_id),
+            OrdinaryCheckout::NonGit { cwd, cwd_id } => (cwd, cwd_id),
+        };
         let inspect = |w: &Work| -> Result<Option<(String, String)>> {
             for row in &w.sessions {
                 let Some(h) = &row.handoff else { continue };
@@ -2214,12 +2220,12 @@ impl Store {
                 if !reserved {
                     continue;
                 }
-                let top = row
-                    .cwd
-                    .as_deref()
-                    .and_then(crate::handoff_snapshot::canonical_toplevel)
+                let target = ordinary_checkout(row.cwd.as_deref())
                     .context("Handoff reservation checkout unresolved; ordinary launch denied")?;
-                if cwd.starts_with(&top) || top.starts_with(cwd) {
+                let OrdinaryCheckout::Git { top, top_id, .. } = target else {
+                    bail!("Handoff reservation checkout unresolved; ordinary launch denied");
+                };
+                if *id == top_id || crate::external_attempt::overlap(path, &top) {
                     return Ok(Some((w.key.clone(), row.id.clone())));
                 }
             }
@@ -2470,6 +2476,17 @@ impl Store {
     ) -> Result<ExternalDispatchGuard> {
         let admission = crate::external_attempt::Admission::acquire(&self.state_dir())?;
         let (checkout, identity) = self.guard_ordinary_launch_inner(key, id, Some(selected))?;
+        // Apply the same conservative ancestor/descendant scope rule in both
+        // directions, before persisting an attempt or spawning anything. The
+        // global admission lock serializes this scan with cooperating E2 claims.
+        let current = self.load(key)?;
+        if let Some((other_key, other_id)) =
+            self.pending_handoff_overlapping_scope(&identity, &current)?
+        {
+            bail!(
+                "External launch refused: overlapping checkout held by handoff {other_key}/{other_id}"
+            );
+        }
         admission.record(key, id, selected.0, selected.1, &identity)?;
         // Selection or checkout may have changed independently; never turn
         // a durable diagnostic marker into authorization to retarget.
@@ -2573,7 +2590,9 @@ impl Store {
         );
         let reservation = match &identity {
             OrdinaryCheckout::Git { top, .. } => self.pending_handoff_on(top, &w, None)?,
-            OrdinaryCheckout::NonGit { cwd, .. } => self.pending_handoff_near_non_git(cwd, &w)?,
+            OrdinaryCheckout::NonGit { .. } => {
+                self.pending_handoff_overlapping_scope(&identity, &w)?
+            }
         };
         if let Some((other_key, other_id)) = reservation {
             bail!("Ordinary launch refused: checkout held by handoff {other_key}/{other_id}");
