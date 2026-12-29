@@ -337,6 +337,14 @@ impl Lab {
         }
         let dir = &self.integrator;
         let root = &self.fx.root;
+        // Current-tip divergence alone misses an earlier epic-only crossover.
+        // Require exactly one shared merge base, and it must be reviewed live.
+        let bases = git_out(root, dir, &["merge-base", "--all", &p.source, &p.target]);
+        if !bases.status.success()
+            || !String::from_utf8(bases.stdout).is_ok_and(|v| v.trim() == p.live)
+        {
+            return Err(Denied::ContaminatedFeature);
+        }
         if p.feature_ref == EPIC
             || !p.feature_ref.starts_with("refs/heads/feature/")
             || !ancestor(root, dir, &p.live, &p.source)
@@ -727,4 +735,77 @@ fn stale_target_and_unresolved_conflict_never_push() {
     );
     assert_eq!(lab.refs(), advanced);
     assert_eq!(lab.feature_snapshot(), feature_before);
+}
+
+#[test]
+fn earlier_epic_commit_crossover_is_denied_even_when_current_tips_diverge() {
+    let mut lab = fixture();
+    let old_epic = lab.fx.epic.clone();
+    // E1 came from the live base. Advance epic E1→E2, but construct an
+    // independent-looking feature tip from E1, not from the reviewed live.
+    // Only lab setup simulates this other actor; the rehearsal must refuse.
+    lab.git(&lab.fx.work, &["switch", "-q", "epic/example"]);
+    write(&lab.fx.work, "epic-extra.txt", "E2 only\n");
+    lab.git(&lab.fx.work, &["add", "epic-extra.txt"]);
+    lab.git(&lab.fx.work, &["commit", "-qm", "E2 advances epic"]);
+    let e2 = lab.sha(&lab.fx.work, "HEAD");
+    lab.git(&lab.fx.work, &["push", "-q", "origin", "epic/example"]);
+    lab.git(
+        &lab.fx.work,
+        &["switch", "-q", "-c", "feature/crossover", &old_epic],
+    );
+    write(&lab.fx.work, "feature-extra.txt", "feature after E1\n");
+    lab.git(&lab.fx.work, &["add", "feature-extra.txt"]);
+    lab.git(
+        &lab.fx.work,
+        &["commit", "-qm", "feature accidentally based on E1"],
+    );
+    let crossover = lab.sha(&lab.fx.work, "HEAD");
+    lab.git(&lab.fx.work, &["push", "-q", "origin", "feature/crossover"]);
+    lab.git(&lab.integrator, &["fetch", "-q", "origin"]);
+    lab.fx.epic = e2.clone();
+    let p = ReviewedPr {
+        id: 7,
+        feature_ref: "refs/heads/feature/crossover".into(),
+        source: crossover,
+        target: e2,
+        live: lab.fx.base.clone(),
+    };
+    assert!(ancestor(&lab.fx.root, &lab.integrator, &p.live, &p.source));
+    assert!(ancestor(&lab.fx.root, &lab.integrator, &p.live, &p.target));
+    assert!(!ancestor(
+        &lab.fx.root,
+        &lab.integrator,
+        &p.target,
+        &p.source
+    ));
+    assert!(!ancestor(
+        &lab.fx.root,
+        &lab.integrator,
+        &p.source,
+        &p.target
+    ));
+    assert_eq!(
+        lab.git(
+            &lab.integrator,
+            &["merge-base", "--all", &p.source, &p.target]
+        ),
+        old_epic
+    );
+    assert_ne!(old_epic, p.live);
+    lab.open_pr("feature/crossover", &p.source, &p.target);
+    let report = lab.advisory("feature/crossover", &p.source);
+    assert_eq!(report["workflow_advisory"]["current_ancestry"], "diverged");
+    let refs = lab.refs();
+    let feature = lab.feature_snapshot();
+    assert!(
+        matches!(
+            lab.prepare(&p, &report, false),
+            Err(Denied::ContaminatedFeature)
+        ),
+        "earlier shared epic ancestry must be denied despite divergent tips"
+    );
+    assert!(!lab.worktree.exists());
+    assert_eq!(lab.refs(), refs);
+    assert_eq!(lab.feature_snapshot(), feature);
 }

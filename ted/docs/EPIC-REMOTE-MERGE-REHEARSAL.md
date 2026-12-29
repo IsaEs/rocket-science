@@ -22,8 +22,9 @@ cargo test --locked --test epic_integration remote_merge_rehearsal -- --test-thr
 1. Create independent feature and epic branches from synthetic live commit;
    publish the feature and require an exact open non-draft linked synthetic
    integration PR before creating an integration worktree. The PR's reviewed
-   source and target SHA, current remote refs, live ancestor, and lack of
-   shared epic ancestry in the feature are checked explicitly.
+   source and target SHA, current remote refs, and a unique `merge-base --all`
+   equal to the reviewed live SHA are checked explicitly. Merely observing
+   divergent current tips cannot exclude an earlier epic-only crossover.
 2. Start the isolated integration worktree at the **reviewed epic SHA**;
    merge the **exact feature SHA**. A conflict is never silently treated as
    clean; the test-only POM resolution must be explicitly selected, or the
