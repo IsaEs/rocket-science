@@ -14,7 +14,6 @@ use sha2::{Digest, Sha256};
 use std::{
     io::Read,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 const MAX_FILES: usize = 2000;
@@ -82,7 +81,7 @@ pub fn canonical_toplevel(cwd: &Path) -> Option<PathBuf> {
 
 /// Read-only git call with a hard time and output budget; failure or overrun is `None`.
 fn git(cwd: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let mut command = Command::new("git");
+    let mut command = crate::background_process::command("git");
     // Inherited repository selectors (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, ...) would
     // silently point the evidence at another repository: only `-C <dir>` may choose it.
     for (name, _) in std::env::vars_os() {
