@@ -610,6 +610,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/work/{key}/notes", post(add_work_note))
         .route("/worklog/{date}", get(get_draft).put(save_draft))
         .route("/worklog/{date}/inventory", get(worklog_inventory))
+        .route(
+            "/worklog/{date}/reconcile/preview",
+            post(worklog_reconcile_preview).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
         .route("/worklog/{date}/logged", get(logged_worklogs))
         .route("/worklog/{date}/prepare", post(prepare_draft))
         .route("/worklog/{date}/preview", get(preview_worklog))
@@ -2262,6 +2266,26 @@ async fn worklog_inventory(
     UrlPath(date): UrlPath<String>,
 ) -> Response {
     match blocking(&app, move |app| worklog::inventory(&app.store, &date)).await {
+        Ok(view) => Json(view).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+    }
+}
+
+async fn worklog_reconcile_preview(
+    State(app): State<Arc<App>>,
+    UrlPath(date): UrlPath<String>,
+    body: Result<Json<worklog::RecoveryRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(request)) = body else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Invalid worklog recovery arguments",
+        );
+    };
+    if date != request.date {
+        return error(StatusCode::BAD_REQUEST, "Worklog recovery date mismatch");
+    }
+    match worklog::recovery_preview(&app.bridge(), &app.store, &request).await {
         Ok(view) => Json(view).into_response(),
         Err(err) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
     }

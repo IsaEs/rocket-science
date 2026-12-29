@@ -22,6 +22,9 @@ use std::path::{Path, PathBuf};
 
 mod inventory;
 pub use inventory::{Inventory, InventoryRequest, inventory};
+mod recovery;
+pub(crate) use recovery::PositiveProof;
+pub use recovery::{RecoveryPreview, RecoveryRequest, recovery_preview};
 
 const COMMIT_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 

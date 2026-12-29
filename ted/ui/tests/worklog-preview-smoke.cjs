@@ -6,7 +6,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
  try {
   let observeMode=false;
   const page=await browser.newPage({viewport:{width:1100,height:800}});
-  const root=path.join(__dirname,".."),errors=[],sends=[];
+  const root=path.join(__dirname,".."),errors=[],sends=[],proofs=[];
   page.on("pageerror",e=>errors.push(e.message));
   const date="2026-12-15",token="a".repeat(64),long="long worklog text ".repeat(180);
   let draft={date,revision:"one",prepared_at:"",target_minutes:60,already_logged_minutes:0,warnings:[],entries:[{key:"DEMO-1",summary:"Fixture",minutes:60,comment:long,commits:0,from_jira:false,status:"draft"}]};
@@ -22,11 +22,18 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
    if(u.pathname.startsWith("/api/sessions/"))return json({sessions:[]});
    if(u.pathname.endsWith("/logged"))return json({logged:[]});
    if(u.pathname.startsWith("/api/worklog/")){
+    if(u.pathname.endsWith("/reconcile/preview")){
+      proofs.push(req.postDataJSON());
+      const backend=draft.entries[0].receipt.payload.backend;
+      assert.deepEqual(proofs.at(-1),{date,issue:"DEMO-1",revision:"three",...(backend==="jira"?{jira_id:"42"}:{})});
+      assert.equal(req.method(),"POST");
+      return json({date,issue:"DEMO-1",revision:"three",backend,outcome:"positive",receipt_id:"42",apply_available:false,retry_allowed:false});
+    }
     if(u.pathname.endsWith("/preview"))return json({expected:token,observe_only:observeMode,entries:[{backend:"tempo",context:{profile:"fixture",site:"https://jira.example/rest/api/2",actor:"me"},issue:"DEMO-1",date,start:"08:00",utc_offset:"",minutes:60,comment:draft.entries[0].comment,attributes:[["_Account_","a"]],marker:"[ted:2026-12-15:DEMO-1]"}]});
     if(u.pathname.endsWith("/send")){
      sends.push(req.postDataJSON());assert.deepEqual(sends.at(-1),{expected:token,confirmed:true});
      if(observeMode){draft.entries[0].status="sent";draft.revision="four";draft.entries[0].note="Verified existing worklog; not written again";return json(draft);}
-     draft.entries[0].status="uncertain";draft.revision="three";return route.fulfill({status:500,json:{error:"Worklog result could not be persisted; do not retry"}});
+     draft.entries[0].status="uncertain";draft.entries[0].receipt={payload:{backend:"tempo"},outcome:"attempted"};draft.revision="three";return route.fulfill({status:500,json:{error:"Worklog result could not be persisted; do not retry"}});
     }
     if(req.method()==="PUT"){const body=req.postDataJSON();assert.equal(body.revision,draft.revision);draft.entries[0].comment=body.entries[0].comment;draft.revision="two";return json(draft);}
     return json(draft);
@@ -48,6 +55,26 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   assert.equal(sends.length,1);
   assert.ok(await open.isDisabled());
   assert.ok(await page.getByRole("button",{name:"Yeniden hazırla",exact:true}).isDisabled());
+  await page.getByRole("button",{name:"Kaydı doğrula (salt okuma)",exact:true}).click();
+  await page.getByText("Uzak kayıt doğrulandı (ID 42). Yerel durum değişmedi; yeniden gönderme izni yok.",{exact:true}).waitFor();
+  assert.equal(proofs.length,1);
+  assert.equal(sends.length,1);
+  assert.ok(await open.isDisabled());
+  assert.ok(await page.getByRole("button",{name:"Yeniden hazırla",exact:true}).isDisabled());
+  // Jira requires the exact provided positive ID; missing/invalid values never call the preview.
+  draft.entries[0].receipt.payload.backend="jira";
+  await page.reload();
+  await page.getByRole("button",{name:"Worklog",exact:true}).click();
+  const jiraProof=page.getByRole("button",{name:"Kaydı doğrula (salt okuma)",exact:true});
+  await jiraProof.click();
+  await page.getByText("Jira'daki pozitif worklog ID girin.",{exact:true}).waitFor();
+  assert.equal(proofs.length,1);
+  await page.getByRole("textbox",{name:"Jira worklog ID"}).fill("42");
+  await jiraProof.click();
+  await page.getByText("Uzak kayıt doğrulandı (ID 42). Yerel durum değişmedi; yeniden gönderme izni yok.",{exact:true}).waitFor();
+  assert.equal(proofs.length,2);
+  assert.equal(sends.length,1);
+  assert.ok(await open.isDisabled());
   // Reload a separate synthetic blocked draft (not an actual reset).
   observeMode=true;draft.entries[0].status="blocked";draft.entries[0].note="";draft.revision="blocked-fixture";
   await page.reload();

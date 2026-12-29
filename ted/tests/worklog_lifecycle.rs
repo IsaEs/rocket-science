@@ -748,9 +748,13 @@ async fn local_inventory_actual_cli_mcp_http_redacts_and_never_dispatches() {
     assert_eq!(op["effect"], "read");
     assert_eq!(op["confirmation"], Value::Null);
     assert!(!listing["tools"].as_array().unwrap().iter().any(|t| {
-        t["name"]
-            .as_str()
-            .is_some_and(|name| name.starts_with("ted_worklog_") && name != "ted_worklog_inventory")
+        t["name"].as_str().is_some_and(|name| {
+            name.starts_with("ted_worklog_")
+                && !matches!(
+                    name,
+                    "ted_worklog_inventory" | "ted_worklog_reconcile_preview"
+                )
+        })
     }));
 
     assert_eq!(
@@ -895,5 +899,180 @@ async fn local_inventory_invalid_and_oversized_state_fail_closed() {
             original.to_string()
         );
     }
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_preview_parity_preserves_fence_and_never_replays() {
+    use sha2::{Digest, Sha256};
+    let f = Fixture::new("jira").await;
+    let path = f.state.join("worklog").join(format!("{DATE}.json"));
+    let mut raw: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut entries = Vec::new();
+    for (backend, key) in [("jira", "DEMO-1"), ("tempo", "DEMO-2")] {
+        let payload:ted::worklog::Payload=serde_json::from_value(json!({
+            "backend":backend,"context":{"profile":"fixture","site":"https://jira.example/rest/api/2","actor":"fixture"},
+            "issue":key,"date":DATE,"start":"09:00","utc_offset":if backend=="jira"{"+00:00"}else{""},
+            "minutes":60,"comment":"SECRET_COMMENT","attributes":[],
+            "marker":if backend=="tempo"{"[ted:2026-12-15:DEMO-2]"}else{""}
+        })).unwrap();
+        let token = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&payload).unwrap())
+        );
+        entries.push(json!({"key":key,"minutes":60,"status":"uncertain","comment":"SECRET_COMMENT","error":"SECRET_DIAGNOSTIC",
+            "receipt":{"payload":payload,"token":token,"outcome":"attempted","id":null}}));
+    }
+    raw["entries"] = json!(entries);
+    let before = serde_json::to_vec_pretty(&raw).unwrap();
+    std::fs::write(&path, &before).unwrap();
+    let (_, inventory) = f.http("GET", "/inventory", Value::Null).await;
+    let revision = inventory["revision"].as_str().unwrap();
+    let request = json!({"date":DATE,"issue":"DEMO-1","revision":revision,"jira_id":"42"});
+    let mcp = |args| {
+        f.rpc(
+            "tools/call",
+            json!({"name":"ted_worklog_reconcile_preview","arguments":args}),
+        )
+    };
+    let _claim = Store::new(&f.state).claim(DATE).unwrap(); // evidence never acquires or writes a lock.
+    std::fs::write(f.root.join("worklog-proof-mode"), "positive").unwrap();
+    let (status, http) = f.http("POST", "/reconcile/preview", request.clone()).await;
+    assert!(status.contains("200"), "{status} {http}");
+    assert_eq!(http["outcome"], "positive");
+    assert_eq!(http["receipt_id"], "42");
+    assert_eq!(http["apply_available"], false);
+    assert_eq!(http["retry_allowed"], false);
+    assert_eq!(http["full_day_blocked"], true);
+    assert_eq!(http["status"], "uncertain");
+    assert!(!http.to_string().contains("SECRET"));
+    assert!(http.get("context").is_none());
+    let cli = f.cli(&[
+        "reconcile-preview",
+        "--issue",
+        "DEMO-1",
+        "--revision",
+        revision,
+        "--jira-id",
+        "42",
+    ]);
+    assert!(
+        cli.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    assert_eq!(serde_json::from_slice::<Value>(&cli.stdout).unwrap(), http);
+    let listing = f.rpc("tools/list", json!({}));
+    let tools = listing["tools"].as_array().unwrap();
+    let tool = tools
+        .iter()
+        .find(|t| t["name"] == "ted_worklog_reconcile_preview")
+        .unwrap();
+    let contract: Value =
+        serde_json::from_str(include_str!("../docs/contracts/worklog-recovery.json")).unwrap();
+    assert_eq!(tool["name"], contract["operations"][0]["mcp"]);
+    assert_eq!(
+        tool["inputSchema"]["required"],
+        contract["operations"][0]["mcp_required"]
+    );
+    assert_eq!(
+        tool["annotations"],
+        json!({"readOnlyHint":true,"destructiveHint":false,"openWorldHint":true})
+    );
+    assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+    assert!(!tools.iter().any(|t| {
+        t["name"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("ted_worklog_")
+            && t["name"].as_str().unwrap_or_default().ends_with("apply")
+    }));
+    let result = mcp(request.clone());
+    assert_ne!(result["isError"], true);
+    assert_eq!(
+        serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap(),
+        http
+    );
+
+    let tempo = json!({"date":DATE,"issue":"DEMO-2","revision":revision});
+    let (status, value) = f.http("POST", "/reconcile/preview", tempo.clone()).await;
+    assert!(status.contains("200"), "{status} {value}");
+    assert_eq!(value["outcome"], "positive");
+    assert_eq!(value["backend"], "tempo");
+    assert_eq!(value["receipt_id"], "42");
+    for mode in [
+        "wrong-id",
+        "wrong-token",
+        "wrong-identity",
+        "old-version",
+        "duplicate-proof",
+        "duplicate-identity",
+        "oversized",
+        "exit-secret",
+        "unknown",
+    ] {
+        std::fs::write(f.root.join("worklog-proof-mode"), mode).unwrap();
+        let (status, view) = f.http("POST", "/reconcile/preview", request.clone()).await;
+        assert!(status.contains("200"), "{mode}: {status} {view}");
+        assert_eq!(view["outcome"], "unknown", "{mode}");
+        assert_eq!(view["receipt_id"], Value::Null);
+        assert_eq!(view["retry_allowed"], false);
+        assert!(!view.to_string().contains("SECRET"));
+    }
+    let count = || {
+        std::fs::read_to_string(f.root.join("worklog-proof-reads"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    let n = count();
+    for invalid in [
+        json!({"date":DATE,"issue":"DEMO-1","revision":"0".repeat(64),"jira_id":"42"}),
+        json!({"date":DATE,"issue":"DEMO-1","revision":revision}),
+        json!({"date":DATE,"issue":"DEMO-2","revision":revision,"jira_id":"42"}),
+        json!({"date":DATE,"issue":"DEMO-1","revision":revision,"jira_id":"00042"}),
+        json!({"date":DATE,"issue":"DEMO-1","revision":revision,"jira_id":"42","confirmed":true}),
+        json!({"date":DATE,"issue":"DEMO-1","revision":revision,"jira_id":"42","payload":{"comment":"SECRET"}}),
+        json!([DATE, "DEMO-1", revision, "42"]),
+    ] {
+        assert!(
+            !f.http("POST", "/reconcile/preview", invalid.clone())
+                .await
+                .0
+                .contains("200")
+        );
+        assert_eq!(mcp(invalid)["isError"], true);
+    }
+    assert_eq!(count(), n);
+    assert!(
+        !f.http("POST", "/reconcile/apply", request.clone())
+            .await
+            .0
+            .contains("200")
+    );
+    assert_eq!(f.attempts(), 0);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    // The local revision must still be current at the end of the query.
+    std::fs::write(f.root.join("worklog-proof-mode"), "positive").unwrap();
+    std::fs::write(f.root.join("worklog-proof-delay"), "yes").unwrap();
+    let (http, ()) = tokio::join!(f.http("POST", "/reconcile/preview", request), async {
+        for _ in 0..100 {
+            if count() > n {
+                raw["warnings"] = json!(["changed while remote observation was in flight"]);
+                std::fs::write(&path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("proof did not start")
+    });
+    assert!(!http.0.contains("200"), "{http:?}");
+    assert_eq!(f.attempts(), 0);
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        serde_json::to_vec_pretty(&raw).unwrap()
+    );
+    drop(_claim);
     f.close().await;
 }

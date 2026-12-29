@@ -155,6 +155,9 @@ fn tools() -> Vec<Value> {
     entries.push(json!({"name":"ted_worklog_inventory","description":"Read saved local worklog receipt classifications for an exact date; no remote calls, writes, approvals, retry permission, or raw diagnostics.",
         "inputSchema":{"type":"object","properties":{"date":string()},"required":["date"],"additionalProperties":false},
         "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}));
+    entries.push(json!({"name":"ted_worklog_reconcile_preview","description":"Read fresh exact positive evidence for one uncertain/blocked saved receipt. Require its saved inventory revision and exact issue; Jira needs an explicit positive worklog ID, Tempo forbids an ID and uses the original marker. Never applies, sends or permits retry. No raw payload or remote diagnostics.",
+        "inputSchema":{"type":"object","properties":{"date":string(),"issue":string(),"revision":string(),"jira_id":string()},"required":["date","issue","revision"],"additionalProperties":false},
+        "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":true}}));
     entries.push(json!({"name":"ted_update_status","description":"Read-only: installed TED version, the last recorded release check (latest tag, state available/up_to_date/deferred/installed_restart_needed/failed, release notes link) and the terminal host state with running terminal count and authenticated spawn-admission capability (not proof of live update support). Makes no network request, writes nothing, never installs or restarts; installing an update is the user's own action in TED's Settings or `ted update`.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}));
     entries.extend(workspace_tools());
     entries.extend(project_tools());
@@ -746,6 +749,15 @@ async fn handle_with_cache(
                         &store,
                         &request.date,
                     )?)?);
+                }
+                if name == "ted_worklog_reconcile_preview" {
+                    let request: crate::worklog::RecoveryRequest = serde_json::from_value(args)
+                        .map_err(|_| anyhow::anyhow!("Invalid worklog recovery arguments"))?;
+                    let store = crate::worklog::Store::new(state_dir);
+                    let bridge = RadarBridge::new(&config.radar, cwd);
+                    return Ok(serde_json::to_value(
+                        crate::worklog::recovery_preview(&bridge, &store, &request).await?,
+                    )?);
                 }
                 if name == "ted_update_status" {
                     if args.as_object().is_none_or(|a| !a.is_empty()) {

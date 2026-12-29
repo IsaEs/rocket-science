@@ -554,6 +554,13 @@ enum JiraAction {
     },
     /// Exact authenticated Jira worklog destination (for TED preview).
     WorklogContext,
+    /// Read exact positive worklog evidence. Immutable payload JSON via bounded stdin.
+    WorklogProof {
+        #[arg(long)]
+        token: String,
+        #[arg(long)]
+        id: String,
+    },
     /// Issue'ya worklog ekler (kalan tahmin değişmez)
     WorklogAdd {
         key: String,
@@ -604,6 +611,11 @@ enum DbAction {
 
 #[derive(Subcommand)]
 enum TempoAction {
+    /// Read exact unique existing worklog marker evidence. Immutable payload JSON via bounded stdin.
+    WorklogProof {
+        #[arg(long)]
+        token: String,
+    },
     /// Tarih aralığındaki Tempo worklog kayıtlarını listeler (varsayılan: token sahibi)
     Worklogs {
         /// Başlangıç günü (YYYY-MM-DD)
@@ -1839,7 +1851,11 @@ fn should_forward_to_daemon(cli: &Cli) -> bool {
             | Commands::Payload { .. }
     ) && !matches!(
         &cli.command,
-        Commands::Bb {
+        Commands::Jira {
+            action: JiraAction::WorklogProof { .. }
+        } | Commands::Tempo {
+            action: TempoAction::WorklogProof { .. }
+        } | Commands::Bb {
             action: BitbucketAction::CreatePr { .. }
         } | Commands::Jenkins {
             action: JenkinsAction::Endpoint
@@ -1873,6 +1889,27 @@ fn resolve_reviewer_defaults(
         .map(tools::bitbucket::parse_reviewer_list)
         .transpose()
         .map(Option::unwrap_or_default)
+}
+
+/// Keep attempted comment, attributes and identity off the command line and
+/// reject oversized/malformed stdin before using the configured service.
+fn read_worklog_proof_input() -> Result<String> {
+    use std::io::Read;
+    anyhow::ensure!(
+        !std::io::stdin().is_terminal(),
+        "Worklog proof needs piped payload JSON"
+    );
+    let mut bytes = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take(32 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| anyhow::anyhow!("Worklog proof input unavailable"))?;
+    anyhow::ensure!(
+        !bytes.is_empty() && bytes.len() <= 32 * 1024,
+        "Invalid worklog proof input length"
+    );
+    String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("Invalid worklog proof input encoding"))
 }
 
 fn prompt_for_reviewers() -> Result<Vec<String>> {
@@ -1996,6 +2033,17 @@ async fn execute_cli(
     settings_path: Option<PathBuf>,
     env_overrides: HashMap<String, Zeroizing<String>>,
 ) -> Result<()> {
+    let proof_only = matches!(
+        &cli.command,
+        Commands::Jira {
+            action: JiraAction::WorklogProof { .. }
+        } | Commands::Tempo {
+            action: TempoAction::WorklogProof { .. }
+        }
+    );
+    if settings_path.is_some() && proof_only {
+        anyhow::bail!("Worklog proof requires a direct CLI process with stdin");
+    }
     match cli.command {
         Commands::Manual { topic } => {
             let text = manual::render(topic);
@@ -2313,6 +2361,11 @@ async fn execute_cli(
         Some(path) => Settings::load_path(&path)?,
         None => Settings::load_from(&cwd)?,
     };
+    // Do not even open/create the persistent cache (which performs a write
+    // transaction) before taking the fresh no-cache proof transport copy.
+    if proof_only {
+        settings.cache.enabled = false;
+    }
     let profile_name = cli
         .profile
         .clone()
@@ -2624,6 +2677,20 @@ async fn execute_cli(
                 }
                 JiraAction::WorklogContext => {
                     print_json(&serde_json::to_value(jira.worklog_context().await?)?)?;
+                }
+                JiraAction::WorklogProof { token, id } => {
+                    let payload = read_worklog_proof_input()?;
+                    print_json(
+                        &tools::worklog_contract::recover_positive(
+                            &http,
+                            cfg,
+                            "jira",
+                            &payload,
+                            &token,
+                            Some(&id),
+                        )
+                        .await?,
+                    )?;
                 }
                 JiraAction::WorklogAdd {
                     key,
@@ -3588,6 +3655,15 @@ async fn execute_cli(
                             data["count"]
                         );
                     }
+                }
+                TempoAction::WorklogProof { token } => {
+                    let payload = read_worklog_proof_input()?;
+                    print_json(
+                        &tools::worklog_contract::recover_positive(
+                            &http, cfg, "tempo", &payload, &token, None,
+                        )
+                        .await?,
+                    )?;
                 }
                 TempoAction::WorklogAdd {
                     issue,

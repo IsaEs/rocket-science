@@ -358,6 +358,40 @@ fn main() {
         );
         return;
     }
+    if args.iter().any(|arg| arg == "worklog-proof") {
+        let get=|name:&str|args.iter().find_map(|a|a.strip_prefix(&format!("{name}="))).unwrap();
+        use std::io::Read;
+        assert!(!args.iter().any(|a|a.contains("SECRET") || a.starts_with("--payload")));
+        let mut payload=String::new();
+        std::io::stdin().read_to_string(&mut payload).unwrap();
+        assert!(payload.contains("SECRET_COMMENT") && payload.contains("\"issue\""));
+        assert!(args.iter().any(|a|a=="--no-daemon"));
+        let token=get("--token");
+        let backend=if args.iter().any(|a|a=="tempo"){"tempo"}else{"jira"};
+        let issue=if payload.contains("\"issue\":\"DEMO-2\""){"DEMO-2"}else{"DEMO-1"};
+        let mut audit=fs::OpenOptions::new().create(true).append(true).open("worklog-proof-reads").unwrap();
+        writeln!(audit,"{backend} {issue}").unwrap();
+        if std::path::Path::new("worklog-proof-delay").exists() {thread::sleep(Duration::from_secs(2));}
+        // Exact fixture identity digest (Radar hashes identity and never echoes it).
+        let context_digest = "65ad0d050236dae7f24a3fa98bc2a1e2547bb2e325f340472701954a949b98a6";
+        let mode=fs::read_to_string("worklog-proof-mode").unwrap_or_default();
+        if mode=="exit-secret" { eprintln!("SECRET_REMOTE_ERROR"); process::exit(2); }
+        if mode == "oversized" { println!("{}", "x".repeat(65537)); return; }
+        if mode == "duplicate-proof" || mode == "duplicate-identity" {
+            let prefix = if mode == "duplicate-proof" { "\"outcome\":\"unknown\"," } else { "\"context_digest\":\"bad\"," };
+            println!(r#"{{{prefix}"worklog_proof":2,"context_digest":"{context_digest}","token":"{token}","backend":"{backend}","issue":"{issue}","outcome":"positive","receipt_id":"42"}}"#);
+            return;
+        }
+        let possible=matches!(mode.as_str(),"positive"|"wrong-id"|"wrong-token"|"wrong-identity"|"old-version");
+        let token=if mode=="wrong-token" {"bad"} else {token};
+        let id=if mode=="wrong-id" {"99"} else {"42"};
+        let outcome=if possible {"positive"} else {"unknown"};
+        let id=if possible {format!("{id:?}")} else {"null".into()};
+        let version=if mode=="old-version" {1} else {2};
+        let context_digest=if mode=="wrong-identity" {"bad"} else {context_digest};
+        println!(r#"{{"worklog_proof":{version},"context_digest":"{context_digest}","token":"{token}","backend":"{backend}","issue":"{issue}","outcome":"{outcome}","receipt_id":{id}}}"#);
+        return;
+    }
     if args.iter().any(|arg| arg == "worklog-context") {
         if std::path::Path::new("worklog-context-delay").exists() {
             fs::write("worklog-context-waiting","").unwrap();

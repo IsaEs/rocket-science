@@ -805,6 +805,17 @@ enum WorklogCommand {
         #[arg(long)]
         date: Option<String>,
     },
+    /// Inspect fresh existing positive worklog evidence; never applies or retries.
+    ReconcilePreview {
+        #[arg(long)]
+        date: String,
+        #[arg(long)]
+        issue: String,
+        #[arg(long)]
+        revision: String,
+        #[arg(long)]
+        jira_id: Option<String>,
+    },
     /// Preview the exact worklog payload; no writes.
     Preview {
         #[arg(long)]
@@ -2600,6 +2611,25 @@ async fn run(command: Command) -> Result<()> {
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&worklog::inventory(&store, &date)?)?
+                    );
+                }
+                WorklogCommand::ReconcilePreview {
+                    date,
+                    issue,
+                    revision,
+                    jira_id,
+                } => {
+                    let request = worklog::RecoveryRequest {
+                        date,
+                        issue,
+                        revision,
+                        jira_id,
+                    };
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(
+                            &worklog::recovery_preview(&bridge, &store, &request).await?
+                        )?
                     );
                 }
                 WorklogCommand::Preview { date } => {
