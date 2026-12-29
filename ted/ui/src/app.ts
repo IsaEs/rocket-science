@@ -738,39 +738,59 @@ function projectMemoryCard(key:string):HTMLElement {
 
 function openWorkspaceIssue(key:string):void {if(activeScreen==="issues"&&selectedKey===key&&root.querySelector(".issue-section-tabs"))return;requestedIssue=key;show("issues");}
 type HandoffPreview={source_id:string;source_external_id:string;cwd:string|null;suggested_context:string;existing_claude_id:string|null};
-function copilotHandoffForm(key:string,s:AgentSession,reload:()=>void):HTMLElement {
- const panel=h("details",{class:"session-handoff"});
+function copilotHandoffForm(key:string,s:AgentSession,reload:()=>void,blocked=false):{button:HTMLButtonElement;panel:HTMLElement} {
+ const panel=h("section",{class:"session-handoff",hidden:true,ariaLabel:"Claude aktarım önizlemesi"});
  const body=h("div",{}),msg=h("p",{class:"small",role:"status"});
- const load=h("button",{type:"button",textContent:"Yerel özeti hazırla"});
- load.addEventListener("click",async()=>{
-   load.disabled=true;msg.replaceChildren();
+ const panelId="claude-handoff-"+key+"-"+s.id;
+ panel.id=panelId;
+ const button=h("button",{type:"button",class:"primary",textContent:"Claude’a aktar",disabled:blocked,
+   title:blocked?"Güncel development analiz onayı gerekli.":"Yerel özetin önizlemesini aç; Claude başlatılmaz.",ariaExpanded:"false"});
+ button.setAttribute("aria-controls",panelId);
+ const cancel=h("button",{type:"button",class:"ghost",textContent:"Önizlemeyi kapat"});
+ let generation=0;
+ const current=(version:number)=>generation===version&&panel.isConnected&&!panel.hidden;
+ const close=()=>{generation++;panel.hidden=true;button.setAttribute("aria-expanded","false");body.replaceChildren();msg.replaceChildren();button.disabled=blocked;button.focus();};
+ cancel.addEventListener("click",close);
+ const busy=(value:boolean)=>{button.disabled=value||blocked;cancel.disabled=value;};
+ button.addEventListener("click",async()=>{
+   if(blocked)return;
+   if(!panel.hidden){close();return;}
+   const version=++generation;
+   panel.hidden=false;button.setAttribute("aria-expanded","true");button.disabled=true;
+   body.replaceChildren();msg.textContent="Yerel aktarım özeti hazırlanıyor…";
    try {
     const draft=await workspaceRequest<HandoffPreview>({action:"handoff_preview",key,source_id:s.id});
+    if(!current(version))return;
+    msg.replaceChildren();
+    if(draft.source_id!==s.id)throw new Error("Aktarım kaydı değişti; önizlemeyi yeniden aç.");
     if(draft.existing_claude_id){body.replaceChildren(h("p",{textContent:"Aktarım zaten bağlı: Claude · "+draft.existing_claude_id+". İlgili Claude kartından devam et."}));return;}
     if(!draft.cwd||!draft.source_external_id){
       const missingId=h("input",{value:draft.source_external_id,readOnly:!!draft.source_external_id,placeholder:"Copilot session ID",ariaLabel:"Bu kaydın Copilot ID’si"});
       const missingCwd=h("input",{value:draft.cwd||"",readOnly:!!draft.cwd,placeholder:"Orijinal çalışma dizini (tam yol)",ariaLabel:"Bu kaydın çalışma dizini"});
       const complete=h("button",{type:"button",class:"primary",textContent:"Bu Copilot kaydını tamamla"});
-      complete.addEventListener("click",async()=>{complete.disabled=true;try{
+      complete.addEventListener("click",async()=>{if(!current(version))return;complete.disabled=true;busy(true);try{
         await workspaceRequest({action:"copilot_attach",key,record_id:s.id,external_id:missingId.value.trim(),cwd:missingCwd.value.trim()});
-        reload();
-      }catch(e){showError(msg,e);complete.disabled=false;}});
+        if(current(version))reload();
+      }catch(e){if(current(version)){showError(msg,e);complete.disabled=false;busy(false);}}});
       body.replaceChildren(h("p",{class:"muted",textContent:"Bu eski Copilot kaydının eksik ID/dizin bilgisini tamamla. Mevcut notlar ve özgün kayıt korunur."}),h("div",{class:"bar"},missingId,missingCwd,complete));return;
     }
     const summary=h("textarea",{rows:9,maxLength:20000,ariaLabel:"Claude aktarım metni"});summary.value=draft.suggested_context;
     const reviewed=h("input",{type:"checkbox"});
     const save=h("button",{type:"button",class:"primary",textContent:"Yeni Claude kaydı oluştur",disabled:true});
-    const check=()=>{save.disabled=!reviewed.checked||!summary.value.trim()||new TextEncoder().encode(summary.value).length>20000;};
+    let saving=false;
+    const check=()=>{save.disabled=saving||!reviewed.checked||!summary.value.trim()||new TextEncoder().encode(summary.value).length>20000;};
     reviewed.addEventListener("change",check);summary.addEventListener("input",()=>{reviewed.checked=false;check();});
-    save.addEventListener("click",async()=>{save.disabled=true;try{
-      await workspaceRequest({action:"handoff_create",key,source_id:s.id,context:summary.value,confirmed:reviewed.checked});reload();
-    }catch(e){showError(msg,e);check();}});
+    save.addEventListener("click",async()=>{if(!current(version)||save.disabled)return;saving=true;busy(true);summary.readOnly=true;reviewed.disabled=true;check();try{
+      await workspaceRequest({action:"handoff_create",key,source_id:s.id,context:summary.value,confirmed:reviewed.checked});
+      if(current(version))reload();
+    }catch(e){if(current(version)){showError(msg,e);saving=false;busy(false);summary.readOnly=false;reviewed.disabled=false;reviewed.checked=false;check();}}});
     body.replaceChildren(h("p",{class:"muted small session-path",textContent:"Çalışma dizini: "+draft.cwd}),
       h("p",{class:"muted small",textContent:"Copilot ile Claude farklı oturumlardır. Yerel kayıt önerisini düzenle, istersen Copilot’un özetini buraya yapıştır. Gizli bilgileri çıkar. TED bu metni hiçbir servise otomatik göndermez."}),
       summary,h("label",{class:"handoff-check"},reviewed,h("span",{textContent:"Metni ve dizini gözden geçirdim; yeni bir Claude UUID’si oluşturulsun."})),save);
-   }catch(e){showError(msg,e);}finally{load.disabled=false;}
+   }catch(e){if(current(version))showError(msg,e);}finally{if(current(version))button.disabled=blocked;}
  });
- panel.append(h("summary",{textContent:"Claude’a aktar"}),load,body,msg);return panel;
+ panel.append(h("div",{class:"session-head"},h("strong",{textContent:"Claude aktarım önizlemesi"}),cancel),
+   h("p",{class:"muted small",textContent:"Yalnız yerel özet ve ayrı oturum kaydı hazırlanır. Claude’u açmak ve onaylı metni göndermek ayrı, manuel adımlardır."}),body,msg);return {button,panel};
 }
 function savedHandoff(key:string,s:AgentSession,reload:()=>void):HTMLElement|null {
  const data=s.handoff;if(!data)return null;
@@ -796,6 +816,7 @@ function sessionCard(key:string,s:AgentSession,reload:()=>void,analysisReady=tru
  const status = s.ended_at ? pill("Kayıt kapalı") : pill("Açık kayıt · canlı durum bilinmiyor","indeterminate");
  const msg=h("div",{class:"small",role:"status"});
  const blocked=s.analysis_session?.stage==="development"&&!analysisReady;
+ const handoff=copilot?copilotHandoffForm(key,s,reload,blocked):null;
  const resume=h("button",{type:"button",class:"primary",textContent:s.analysis_session?.stage==="analysis"?"Analiz terminalini aç":s.analysis_session?.stage==="development"?"Development terminalini aç":s.handoff?"Claude’da aç":s.cli_prepared===false?"Yeni "+provider+" oturumu":"Devam et",disabled:!launchable||blocked});
  const copy=h("button",{type:"button",textContent:"Oturum ID kopyala",disabled:!s.external_id});
  copy.addEventListener("click",()=>{if(!navigator.clipboard){msg.textContent=s.external_id;return;}void navigator.clipboard.writeText(s.external_id).then(()=>{msg.textContent="ID kopyalandı";},()=>{msg.textContent=s.external_id;});});
@@ -821,11 +842,11 @@ function sessionCard(key:string,s:AgentSession,reload:()=>void,analysisReady=tru
    s.cwd?h("p",{class:"muted small session-path",textContent:s.cwd}):h("p",{class:"muted small",textContent:"Orijinal dizin kayıtlı değil (eski kayıt)."}),
    s.checkpoint?h("p",{textContent:s.checkpoint}):null,s.next_action?h("p",{class:"session-next",textContent:"Sıradaki: "+s.next_action}):null,
    s.note?h("details",{},h("summary",{textContent:"Eski oturum notu"}),h("p",{textContent:s.note})):null,
-   savedHandoff(key,s,reload),copilot?copilotHandoffForm(key,s,reload):null,
+   savedHandoff(key,s,reload),
    s.analysis_session?.source_record_id?h("p",{class:"muted small",textContent:"Bağlı analiz oturumu: "+s.analysis_session.source_record_id}):null,
    s.analysis_session?analysisRetry(key,s,reload):s.cli_prepared===true?cliRetry(key,s,reload):null,
    blocked?h("p",{class:"muted small",textContent:"Güncel analizi onaylayana kadar development yeniden açılamaz."}):null,
-   h("div",{class:"bar"},launchable?resume:null,copy,close,s.url&&/^https?:\/\//i.test(s.url)?h("a",{href:s.url,target:"_blank",rel:"noopener noreferrer",textContent:"Oturumu aç"}):null),msg]));
+   h("div",{class:"bar"},launchable?resume:null,handoff?.button,copy,close,s.url&&/^https?:\/\//i.test(s.url)?h("a",{href:s.url,target:"_blank",rel:"noopener noreferrer",textContent:"Oturumu aç"}):null),handoff?.panel,msg]));
  return shell;
 }
 type WorkEvent = { at: string; kind: string; text: string };
