@@ -137,6 +137,12 @@ async fn bounded<T>(deadline: Duration, future: impl Future<Output = Result<T>>)
     }
 }
 
+// Serde type/unknown-field errors may echo a caller's text verbatim. Do
+// not retain that error as a source, since MCP logs display error chains.
+fn decode_args<T: serde::de::DeserializeOwned>(args: Value) -> Result<T> {
+    serde_json::from_value(args).map_err(|_| anyhow::anyhow!("Invalid log inspection arguments"))
+}
+
 /// Shared bounded/redacted metadata contract for CLI and MCP. No remote
 /// operation or raw evidence branch is available through this entry point.
 pub fn metadata_view(
@@ -150,7 +156,7 @@ pub fn metadata_view(
     }
     match name {
         "ted_trace_config" => {
-            let _: Empty = serde_json::from_value(args)?;
+            let _: Empty = decode_args(args)?;
             let environments = environments(config);
             let fields = if environments.is_empty() {
                 Vec::new()
@@ -170,7 +176,7 @@ pub fn metadata_view(
             )
         }
         "ted_analyzer_config" => {
-            let _: Empty = serde_json::from_value(args)?;
+            let _: Empty = decode_args(args)?;
             let environments = environments(config);
             let query_ids = if environments.is_empty() {
                 Vec::new()
@@ -210,7 +216,7 @@ pub async fn call(
     radar.max_output_bytes = radar.max_output_bytes.min(MAX_MCP_RESPONSE_BYTES);
     match name {
         "ted_trace_search" => {
-            let mut request: trace::SearchRequest = serde_json::from_value(args)?;
+            let mut request: trace::SearchRequest = decode_args(args)?;
             select(config, &request.environment, &mut request.streams)?;
             if !trace::valid_field(&request.field)
                 || !config
@@ -235,7 +241,7 @@ pub async fn call(
             )
         }
         "ted_analyzer_run" => {
-            let mut request: analyzer::RunRequest = serde_json::from_value(args)?;
+            let mut request: analyzer::RunRequest = decode_args(args)?;
             select(config, &request.environment, &mut request.streams)?;
             if request.query_id.is_empty() || !trace::valid_token(&request.query_id) {
                 bail!("query_id is required");
@@ -250,10 +256,10 @@ pub async fn call(
             // Bound the synchronous window queue before entering the deadline future.
             let span = match (&request.from, &request.to) {
                 (Some(from), Some(to)) => {
-                    let from =
-                        chrono::DateTime::parse_from_rfc3339(from).context("Invalid start time")?;
-                    let to =
-                        chrono::DateTime::parse_from_rfc3339(to).context("Invalid end time")?;
+                    let from = chrono::DateTime::parse_from_rfc3339(from)
+                        .map_err(|_| anyhow::anyhow!("Invalid start time"))?;
+                    let to = chrono::DateTime::parse_from_rfc3339(to)
+                        .map_err(|_| anyhow::anyhow!("Invalid end time"))?;
                     to.timestamp() - from.timestamp()
                 }
                 (None, None) => i64::from(request.days.unwrap_or(effective.days)) * 86400,

@@ -416,6 +416,51 @@ max_requests=1
     assert!(!summary.to_string().contains("FIXTURE_SECRET"));
     assert_eq!(summary.as_object().unwrap().len(), 8);
 
+    // A complete collection can contain a transaction without its expected
+    // response event. This is a semantic trace outcome, not partial collection.
+    let incomplete = json!({"value":"abc-1","field":"correlationId","environment":"Fixture","streams":["s1"],"range_seconds":900});
+    let outcome = mcp(&cfg_path, root, "ted_trace_search", incomplete.clone()).unwrap();
+    assert_eq!(outcome["total"], 1);
+    assert_eq!(outcome["groups"], 1);
+    assert_eq!(outcome["complete_groups"], 0);
+    assert_eq!(outcome["truncated"], false);
+    assert_eq!(outcome["warning_count"], 0);
+    assert_eq!(outcome["partial"], false);
+    assert_eq!(
+        outcome,
+        parse(
+            http(
+                port,
+                token,
+                &origin,
+                "/api/log-inspect/trace-search",
+                Some(incomplete)
+            )
+            .await
+        )
+    );
+    assert_eq!(
+        outcome,
+        cli(
+            &cfg_path,
+            root,
+            "log-inspect",
+            &[
+                "trace-search",
+                "--field",
+                "correlationId",
+                "--env",
+                "Fixture",
+                "--stream",
+                "s1",
+                "--range",
+                "900",
+                "abc-1"
+            ]
+        )
+        .unwrap()
+    );
+
     // Empty stream selection means precisely the configured allowlist,
     // never an unfiltered/default-environment query; each adapter bypasses the daemon.
     std::fs::write(root.join("capture-graylog-audit"), "").unwrap();
@@ -755,6 +800,89 @@ max_requests=1
         .is_err()
     );
     assert!(!marker.exists(), "invalid calls reached Radar");
+
+    // Wrong typed strings and unknown keys must not be reflected in
+    // MCP/HTTP error text. Test both Serde error shapes for all four operations.
+    const INPUT_SECRET: &str = "FIXTURE_SECRET_INPUT_FIELD_OR_VALUE";
+    let unknown = json!({(INPUT_SECRET): true});
+    for (operation, tool, invalid) in [
+        ("trace-config", "ted_trace_config", unknown.clone()),
+        ("analyzer-config", "ted_analyzer_config", unknown.clone()),
+        ("trace-search", "ted_trace_search", unknown.clone()),
+        ("analyzer-run", "ted_analyzer_run", unknown.clone()),
+        (
+            "trace-search",
+            "ted_trace_search",
+            json!({"value":"abc","field":"correlationId","environment":"Fixture","range_seconds":INPUT_SECRET}),
+        ),
+        (
+            "analyzer-run",
+            "ted_analyzer_run",
+            json!({"query_id":query.id,"environment":"Fixture","days":INPUT_SECRET}),
+        ),
+    ] {
+        let mcp_error = mcp(&cfg_path, root, tool, invalid.clone()).unwrap_err();
+        assert!(mcp_error.contains("Invalid log inspection arguments"));
+        assert!(!mcp_error.contains(INPUT_SECRET));
+        let response = http(
+            port,
+            token,
+            &origin,
+            &format!("/api/log-inspect/{operation}"),
+            Some(invalid),
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 400"));
+        assert!(response.contains("Invalid log inspection arguments"));
+        assert!(!response.contains(INPUT_SECRET));
+    }
+    // CLI has named arguments rather than a JSON decoder. Its shared
+    // semantic rejection paths must likewise not reflect invalid field/query/time.
+    for args in [
+        vec![
+            "trace-search",
+            "--field",
+            INPUT_SECRET,
+            "--env",
+            "Fixture",
+            "abc-1",
+        ],
+        vec![
+            "trace-search",
+            "--field",
+            "correlationId",
+            "--env",
+            INPUT_SECRET,
+            "abc-1",
+        ],
+        vec![
+            "analyzer-run",
+            "--query",
+            INPUT_SECRET,
+            "--env",
+            "Fixture",
+            "--days",
+            "1",
+        ],
+        vec![
+            "analyzer-run",
+            "--query",
+            &query.id,
+            "--env",
+            "Fixture",
+            "--from",
+            INPUT_SECRET,
+            "--to",
+            to,
+        ],
+    ] {
+        let cli_error = cli(&cfg_path, root, "log-inspect", &args).unwrap_err();
+        assert!(!cli_error.contains(INPUT_SECRET));
+    }
+    assert!(
+        !marker.exists(),
+        "invalid secret-bearing calls reached Radar"
+    );
 
     // Corrupt, oversized or linked query store must fail closed without leaking its contents.
     let query_path = state.join("analyzer-queries.json");
