@@ -192,6 +192,18 @@ const path=require("node:path"),fs=require("node:fs");
   await panel.getByRole("button",{name:same?"Aynı oturumda development’a devam et":"Onaylı özeti göster",exact:true}).click();
   await panel.getByRole("textbox",{name:"Onaylı development yönergesi"}).waitFor();
   assert.match(await panel.getByRole("textbox",{name:"Onaylı development yönergesi"}).inputValue(),/Revised business rule/);
+  const pendingPreviewCopy=holdAnalysisReply();
+  const clipboardBefore=await page.evaluate(()=>window.fixtureClipboardWrites.length);
+  await panel.locator(".analysis-prompt").filter({has:page.getByRole("textbox",{name:"Onaylı development yönergesi"})}).getByRole("button",{name:"Yönergeyi kopyala"}).click();
+  await pendingPreviewCopy.started;
+  await targetPreview.selectOption(alternateMode);
+  await targetPreview.selectOption(currentMode);
+  pendingPreviewCopy.release();await pendingPreviewCopy.finished;await browserSettled();
+  assert.equal(await page.evaluate(()=>window.fixtureClipboardWrites.length),clipboardBefore,"alternate preview invalidates in-flight copy");
+  if(same){
+    await panel.getByRole("button",{name:"Aynı oturumda development’a devam et",exact:true}).click();
+    await panel.getByRole("textbox",{name:"Onaylı development yönergesi"}).waitFor();
+  }
   if(same){
     assert.equal(sessions.length,1,"same-session approval must not create a new record");
     assert.equal(await panel.getByRole("button",{name:"Development terminalini aç"}).count(),0);

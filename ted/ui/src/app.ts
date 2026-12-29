@@ -965,23 +965,27 @@ function analysisRetry(key:string,s:AgentSession,reload:()=>void):HTMLElement|nu
  });
  return h("div",{class:"bar"},button,msg);
 }
-function analysisPrompt(key:string,stage:"analysis"|"development",provider="Claude"):HTMLElement {
+function analysisPrompt(key:string,stage:"analysis"|"development",provider="Claude",gate?:{generation:()=>number;allowed:()=>boolean}):HTMLElement {
  const preview=h("textarea",{rows:7,readOnly:true,ariaLabel:stage==="analysis"?provider+" analiz yönergesi":"Onaylı development yönergesi",hidden:true});
  const msg=h("p",{class:"small",role:"status"});
  const prepare=h("button",{type:"button",textContent:stage==="analysis"?"Analiz yönergesini göster":"Onaylı özeti göster"});
  const copy=h("button",{type:"button",textContent:"Yönergeyi kopyala",disabled:true});
- prepare.addEventListener("click",async()=>{prepare.disabled=true;try{
+ const valid=(token:number|undefined)=>!gate||(gate.allowed()&&gate.generation()===token&&prepare.isConnected);
+ prepare.addEventListener("click",async()=>{const token=gate?.generation();if(!valid(token))return;prepare.disabled=true;try{
    const info=await workspaceRequest<AnalysisInfo>({action:"analysis_get",key});
+   if(!valid(token))return;
    const text=stage==="analysis"?info.analysis_prompt:info.development_prompt;
    if(!text)throw new Error(info.development_error||"Güncel analiz onayı yok; önce revizyonu onaylayın.");
    preview.value=text;preview.hidden=false;copy.disabled=false;msg.textContent="Metni kontrol et, "+provider+" terminaline kendin yapıştır. TED otomatik göndermez.";
  }catch(e){preview.value="";preview.hidden=true;copy.disabled=true;showError(msg,e);}finally{prepare.disabled=false;}});
- copy.addEventListener("click",async()=>{
+ copy.addEventListener("click",async()=>{const token=gate?.generation();if(!valid(token))return;
  if(stage==="development"){
   try{const fresh=await workspaceRequest<AnalysisInfo>({action:"analysis_get",key});
+   if(!valid(token))return;
    if(!fresh.development_prompt||fresh.development_prompt!==preview.value){preview.hidden=true;preview.value="";copy.disabled=true;msg.textContent="Onaylı analiz değişti. Yönergeyi yeniden gösterip incele.";return;}
   }catch(e){showError(msg,e);return;}
  }
+ if(!valid(token))return;
  try{if(!navigator.clipboard)throw new Error("Pano kullanılamıyor");await navigator.clipboard.writeText(preview.value);msg.textContent="Kopyalandı. "+provider+" terminaline yapıştırıp kendin gönder.";}
  catch{preview.focus();preview.select();msg.textContent="Metin seçildi, Ctrl+C ile kopyalayabilirsin.";}});
  return h("div",{class:"analysis-prompt"},h("div",{class:"bar"},prepare,copy),preview,msg);
@@ -1008,7 +1012,7 @@ function sameSessionPrompt(key:string,state:AnalysisState,record:AnalysisApprova
    if(unavailable){
      // Dirty→clean must not resurrect a request or preview previously invalidated.
      generation++;
-     clear("Kaydedilmemiş veya değişen analiz var. Güncel onayı yeniden doğrula.");
+     clear("Analiz veya hedef önizlemesi değişti. Güncel onayı yeniden doğrula.");
    }
  };
  const currentAction=(token:number)=>token===generation&&start.isConnected&&!blocked();
@@ -1295,10 +1299,10 @@ function analysisPanel(key:string,work:WorkState["work"],reload:(discardDraft?:b
     h("p",{class:"muted small session-path",textContent:"Onay hedefi: "+same.provider+" · "+same.record_id+" · "+same.external_id+" · "+same.cwd+" · "+same.canonical_cwd}),
     h("p",{class:"muted small",textContent:"Onaylı geliştirme yönergesini göster/kopyala, aynı açık analiz terminalinde devam et. TED terminal açmaz veya metni otomatik göndermez; oturumun açık olduğu ve sohbet geçmişi doğrulanmış sayılmaz."}));
   const currentActions=h("div",{});
-  if(approved&&record)continuation.append(postApprovalTargetPreview("same_session",work.sessions,ready&&verifiedReady===true,current=>{currentActions.hidden=!current;}));
+  if(approved&&record)continuation.append(postApprovalTargetPreview("same_session",work.sessions,ready&&verifiedReady===true,current=>{currentActions.hidden=!current;refreshContinuation();}));
   continuation.append(currentActions);
   if(ready&&verifiedReady===true&&record&&candidate&&sameEligible&&sameBindingMatches(same,candidate.binding)&&draftDigest&&bindingDigest&&/^[0-9a-f]{64}$/.test(draftDigest)&&/^[0-9a-f]{64}$/.test(bindingDigest)){
-   const action=sameSessionPrompt(key,state,record,candidate,draftDigest,bindingDigest,()=>continuationBlocked());
+   const action=sameSessionPrompt(key,state,record,candidate,draftDigest,bindingDigest,()=>continuationBlocked()||currentActions.hidden);
    refreshContinuation=action.refresh;currentActions.append(action.element);refreshContinuation();
   }else currentActions.append(h("p",{class:"muted small",textContent:developmentError||(bindingPending?"Paket bağlarını yeniden incele.":"Development yönergesi için güncel analiz ve özgün oturum hedefini doğrula.")+" Analiz kaydı korunur."}));
   // Keep this explicit continuation next to the original analysis session,
@@ -1307,9 +1311,9 @@ function analysisPanel(key:string,work:WorkState["work"],reload:(discardDraft?:b
   section.insertBefore(continuation,draft);
  }else if(development){
   section.append(h("h4",{textContent:development.agent+" development oturumu"}));
-  const currentActions=h("div",{});
-  if(approved&&record)section.append(postApprovalTargetPreview("new_session",work.sessions,ready&&verifiedReady===true,current=>{currentActions.hidden=!current;}));
-  if(ready)currentActions.append(analysisPrompt(key,"development",development.agent));
+  const currentActions=h("div",{});let previewGeneration=0;
+  if(approved&&record)section.append(postApprovalTargetPreview("new_session",work.sessions,ready&&verifiedReady===true,current=>{if(currentActions.hidden===current)previewGeneration++;currentActions.hidden=!current;}));
+  if(ready)currentActions.append(analysisPrompt(key,"development",development.agent,{generation:()=>previewGeneration,allowed:()=>!currentActions.hidden}));
   const expectedSource=development;
   const sourceMatches=(sessions:AgentSession[])=>{
     const matches=sessions.filter(s=>s.analysis_session?.stage==="development");
