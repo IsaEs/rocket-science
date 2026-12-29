@@ -221,7 +221,7 @@ async fn read_ahead_stops_when_the_request_is_dropped() {
     }
 }
 fn junction(link: &Path, target: &Path) -> bool {
-    std::process::Command::new("cmd")
+    crate::background_process::command("cmd")
         .args(["/C", "mklink", "/J"])
         .arg(link.to_string_lossy().replace('/', "\\"))
         .arg(target.to_string_lossy().replace('/', "\\"))
@@ -294,7 +294,7 @@ async fn read_ahead_never_follows_junctions_or_swapped_parents() {
                         swaps.fetch_add(1, Ordering::Relaxed);
                     }
                     std::thread::sleep(Duration::from_millis(10));
-                    let _ = std::process::Command::new("cmd").args(["/C", "rmdir"]).arg(live.to_string_lossy().replace('/', "\\")).output();
+                    let _ = crate::background_process::command("cmd").args(["/C", "rmdir"]).arg(live.to_string_lossy().replace('/', "\\")).output();
                     let _ = std::fs::rename(&away, &live);
                 }
                 k += 1;
