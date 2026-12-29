@@ -162,13 +162,18 @@ pub fn resume_spec(state_dir: &Path, key: &str, id: &str) -> Result<Resume> {
             "Bu oturum Claude'a devredildi; yeni sahibin oturumu kullanılmalı veya aktarım geri alınmalı"
         );
     }
-    // Supplemental handoff scope permits only a pending first native launch.
-    // No resume of an existing/unknown target until the shared checkout lease
-    // and generation-bound restart protocol are reviewed.
-    if let Some(h) = &s.handoff
-        && h.state() != crate::work::LaunchState::Pending
-    {
-        bail!("Handoff resume is deferred; only pending native first launch is supported");
+    // A handoff target starts natively (pending) or resumes natively after its own exact process
+    // was verified gone; every other state (starting, unverified live, interrupted) is refused.
+    if let Some(h) = &s.handoff {
+        match h.state() {
+            crate::work::LaunchState::Pending => {}
+            // Resume only once the exact process this handoff started is verified gone.
+            crate::work::LaunchState::Live
+                if Store::new(state_dir).completed_exit_verified(key, s) => {}
+            state => bail!(
+                "Handoff resume refused: state {state:?}; the earlier process exit is not verified"
+            ),
+        }
     }
     if !valid_claude_id(&s.external_id) {
         bail!("Bu kayıt tam yerel sağlayıcı UUID'si içermiyor; özgün kayıt korunuyor.");

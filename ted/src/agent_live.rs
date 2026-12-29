@@ -380,7 +380,7 @@ impl Registration {
 /// Record evidence for a process TED itself just spawned. Fails closed when
 /// the OS cannot confirm that the pid is a running process.
 pub fn register(state_dir: &Path, spec: &Spec, pid: u32) -> Result<Registration> {
-    register_bound(state_dir, spec, pid, None)
+    register_bound(state_dir, spec, pid, None, false)
 }
 
 /// Bind the freshly spawned native child to one durable handoff claim. No
@@ -395,7 +395,23 @@ pub fn register_handoff(
         workspace::valid_claude_id(claim_token),
         "Invalid handoff claim token"
     );
-    register_bound(state_dir, spec, pid, Some(claim_token.to_owned()))
+    register_bound(state_dir, spec, pid, Some(claim_token.to_owned()), false)
+}
+
+/// Registration of a native handoff *resume*: the UUID already has the evidence of this
+/// handoff's own earlier process; it is replaced only when that evidence belongs to a handoff
+/// launch and the OS verifies that process gone. Any other existing evidence still refuses.
+pub fn register_handoff_resume(
+    state_dir: &Path,
+    spec: &Spec,
+    pid: u32,
+    claim_token: &str,
+) -> Result<Registration> {
+    ensure!(
+        workspace::valid_claude_id(claim_token),
+        "Invalid handoff claim token"
+    );
+    register_bound(state_dir, spec, pid, Some(claim_token.to_owned()), true)
 }
 
 fn register_bound(
@@ -403,6 +419,7 @@ fn register_bound(
     spec: &Spec,
     pid: u32,
     handoff_claim: Option<String>,
+    resume: bool,
 ) -> Result<Registration> {
     file_name(&spec.native_session_id)?;
     let Probe::Present(process_token) = probe(pid) else {
@@ -427,13 +444,37 @@ fn register_bound(
     let dir = pinned(state_dir, true)?;
     let _guard = lock(&dir)?;
     if evidence.handoff_claim.is_some() {
-        ensure!(
-            matches!(
-                load(Some(&dir), &evidence.native_session_id),
-                Loaded::Missing
-            ),
-            "Handoff UUID already has process evidence"
-        );
+        let existing = load(Some(&dir), &evidence.native_session_id);
+        if resume {
+            let claim = Claim {
+                native_session_id: Some(evidence.native_session_id.clone()),
+                kind: spec.kind.clone(),
+                record_id: spec.record_id.clone(),
+                issue: spec.issue.clone(),
+                provider: Some(spec.provider.clone()),
+                cwd: Some(spec.cwd.clone()),
+            };
+            ensure!(
+                matches!(&existing, Loaded::Found(old)
+                    if old.handoff_claim.is_some()
+                        && old.provider == evidence.provider
+                        && old.kind == evidence.kind
+                        && old.record_id == evidence.record_id
+                        && old.issue == evidence.issue
+                        && old.cwd == evidence.cwd
+                        && old.ended_at.is_none()
+                        && old.pid != pid)
+                    && assess(state_dir, std::slice::from_ref(&claim))
+                        .remove(0)
+                        .exit_verified,
+                "Handoff resume needs the earlier handoff process to be verified gone"
+            );
+        } else {
+            ensure!(
+                matches!(existing, Loaded::Missing),
+                "Handoff UUID already has process evidence"
+            );
+        }
     }
     if evidence.handoff_claim.is_none() {
         ensure!(

@@ -1149,10 +1149,6 @@ fn start_terminal(
             );
         }
     };
-    if token.is_some() && !actual_new {
-        release(&token);
-        return Err("Handoff resume is deferred; no process started".into());
-    }
     let cli = match cli_program(&selection.program) {
         Ok(cli) => cli,
         Err(e) => {
@@ -1193,6 +1189,9 @@ fn start_terminal(
             cwd: selection.cwd.to_string_lossy().into_owned(),
         };
         match &token {
+            Some(t) if !actual_new => {
+                ted::agent_live::register_handoff_resume(&host.state_dir, &spec, pid, t)
+            }
             Some(t) => ted::agent_live::register_handoff(&host.state_dir, &spec, pid, t),
             None => ted::agent_live::register(&host.state_dir, &spec, pid),
         }

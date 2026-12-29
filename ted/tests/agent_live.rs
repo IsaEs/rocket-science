@@ -2430,11 +2430,26 @@ fn handoff_current_native_registration_is_the_only_rollback_exit_evidence() {
         .unwrap();
     assert!(rollback(&store, &state, 1, true).is_err());
     kill(child);
-    // Exact current bound process exit permits rollback, but never resume.
+    // The exact process exit is verified: a native resume may claim (fenced), and a claim that
+    // never spawned goes back to the previous live record.
+    let LaunchClaim::Claimed(resume_token) =
+        claim_current_handoff(&store, "DEMO-1", &target).unwrap()
+    else {
+        panic!("verified exit permits a native resume claim");
+    };
     assert_eq!(
         claim_current_handoff(&store, "DEMO-1", &target).unwrap(),
-        LaunchClaim::AlreadyLaunched
+        LaunchClaim::AlreadyLaunched,
+        "second resume claim while the first is starting"
     );
+    assert!(
+        store
+            .handoff_release_claim("DEMO-1", &target, &uuid, "forged")
+            .is_err()
+    );
+    store
+        .handoff_release_claim("DEMO-1", &target, &uuid, &resume_token)
+        .unwrap();
     // A different issue can reserve the checkout after the exact exit.
     // The old owner cannot resume or restore its source into that claim.
     save(
@@ -2454,9 +2469,9 @@ fn handoff_current_native_registration_is_the_only_rollback_exit_evidence() {
             preview2["approval"]["token"].as_str().unwrap(),
         )
         .unwrap();
-    assert_eq!(
-        claim_current_handoff(&store, "DEMO-1", &target).unwrap(),
-        LaunchClaim::AlreadyLaunched
+    assert!(
+        claim_current_handoff(&store, "DEMO-1", &target).is_err(),
+        "the checkout is held by another issue; resume cannot claim it"
     );
     assert!(
         rollback(&store, &state, 1, true).is_err(),
@@ -2844,4 +2859,88 @@ fn handoff_uuid_alias_attach_and_unknown_inventory_fail_closed() {
         err.contains("DEMO-3") && err.contains("work.json") && err.contains("onar"),
         "{err}"
     );
+}
+
+#[test]
+fn native_resume_needs_verified_exit_and_replaces_the_process_proof() {
+    use ted::work::LaunchClaim;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = tree(root, "repo");
+    git_init(&repo);
+    let state = root.join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo)],
+    );
+    let store = ted::work::Store::new(&state);
+    let preview = store.handoff_preview("DEMO-1", "s1", Some("text")).unwrap();
+    let (work, target) = store
+        .handoff_create(
+            "DEMO-1",
+            "s1",
+            "text",
+            true,
+            preview["approval"]["token"].as_str().unwrap(),
+        )
+        .unwrap();
+    let uuid = work.sessions[1].external_id.clone();
+    let start = |first: bool| {
+        let LaunchClaim::Claimed(token) = claim_current_handoff(&store, "DEMO-1", &target).unwrap()
+        else {
+            panic!("claim expected (first={first})");
+        };
+        let child = sleeper();
+        let register = if first {
+            agent_live::register_handoff
+        } else {
+            agent_live::register_handoff_resume
+        };
+        let registration = register(
+            &state,
+            &spec(&uuid, "DEMO-1", &target, &repo),
+            child.id(),
+            &token,
+        )
+        .unwrap();
+        store
+            .handoff_complete_launch("DEMO-1", &target, &uuid, &token, &registration)
+            .unwrap();
+        child
+    };
+    // A resume registration with no earlier handoff evidence is refused.
+    let stray = sleeper();
+    assert!(
+        agent_live::register_handoff_resume(
+            &state,
+            &spec(&uuid, "DEMO-1", &target, &repo),
+            stray.id(),
+            "11111111-2222-4333-8444-555555555555",
+        )
+        .is_err()
+    );
+    kill(stray);
+    let first = start(true);
+    // The first process is alive: no resume spec, no claim, no second writer.
+    assert!(ted::workspace::resume_spec(&state, "DEMO-1", &target).is_err());
+    assert_eq!(
+        claim_current_handoff(&store, "DEMO-1", &target).unwrap(),
+        LaunchClaim::AlreadyLaunched
+    );
+    kill(first);
+    // Exact exit verified: the native resume is `--resume UUID` and takes a fresh claim.
+    let spec_now = ted::workspace::resume_spec(&state, "DEMO-1", &target).unwrap();
+    assert!(!spec_now.new_session);
+    assert_eq!(spec_now.args, vec!["--resume".to_string(), uuid.clone()]);
+    let second = start(false);
+    // The new process replaced the proof: alive again, rollback refused, no third claim.
+    assert!(ted::workspace::resume_spec(&state, "DEMO-1", &target).is_err());
+    assert!(rollback(&store, &state, 1, true).is_err());
+    assert_eq!(
+        claim_current_handoff(&store, "DEMO-1", &target).unwrap(),
+        LaunchClaim::AlreadyLaunched
+    );
+    kill(second);
+    rollback(&store, &state, 1, true).unwrap();
 }

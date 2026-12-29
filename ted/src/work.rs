@@ -2072,7 +2072,7 @@ impl Store {
         }
     }
 
-    fn completed_exit_verified(&self, key: &str, session: &AgentSession) -> bool {
+    pub(crate) fn completed_exit_verified(&self, key: &str, session: &AgentSession) -> bool {
         session
             .handoff
             .as_ref()
@@ -2207,7 +2207,7 @@ impl Store {
         let checkout = if before_row
             .handoff
             .as_ref()
-            .is_some_and(|h| h.state() == LaunchState::Pending)
+            .is_some_and(|h| matches!(h.state(), LaunchState::Pending | LaunchState::Live))
         {
             Some(self.worktree_claim_lock(key, id)?)
         } else {
@@ -2268,7 +2268,16 @@ impl Store {
             ensure!(before_row.handoff.is_none(), "Handoff record changed");
             return Ok(LaunchClaim::NotHandoff);
         };
-        if h.state() != LaunchState::Pending {
+        let before_state = h.state();
+        if !matches!(before_state, LaunchState::Pending | LaunchState::Live) {
+            return Ok(LaunchClaim::AlreadyLaunched);
+        }
+        // A resume of a started target: only after the OS verified the exit of the exact process
+        // this handoff's own native launch registered (never `ended_at`, never "no evidence").
+        if before_state == LaunchState::Live
+            && (h.completed_process.is_none() || !self.completed_exit_verified(key, row))
+        {
+            // Unbound legacy record, or the exact process may still run: no second writer.
             return Ok(LaunchClaim::AlreadyLaunched);
         }
         let (_, locked_top) = checkout.as_ref().context("Handoff record changed; retry")?;
@@ -2281,17 +2290,19 @@ impl Store {
             &top == locked_top,
             "Handoff checkout changed while acquiring lock"
         );
-        ensure!(
-            h.completed_process.is_none(),
-            "Pending handoff contains earlier completed process evidence"
-        );
-        let live = crate::agent_inventory::session_liveness(&self.state_dir(), key, row);
-        ensure!(
-            live.state == crate::agent_live::LiveState::Recorded
-                && live.reason == "no_process_evidence"
-                && live.evidence.is_none(),
-            "Pending handoff UUID already has process evidence"
-        );
+        if before_state == LaunchState::Pending {
+            ensure!(
+                h.completed_process.is_none(),
+                "Pending handoff contains earlier completed process evidence"
+            );
+            let live = crate::agent_inventory::session_liveness(&self.state_dir(), key, row);
+            ensure!(
+                live.state == crate::agent_live::LiveState::Recorded
+                    && live.reason == "no_process_evidence"
+                    && live.evidence.is_none(),
+                "Pending handoff UUID already has process evidence"
+            );
+        }
         if let Some((other_key, other_id)) = self.pending_handoff_on(&top, &w, Some(id))? {
             bail!("Checkout held by {other_key}/{other_id}");
         }
@@ -2303,7 +2314,7 @@ impl Store {
             .find(|s| s.id == id)
             .and_then(|s| s.handoff.as_mut())
             .context("Handoff changed")?;
-        h.claim_from = Some(LaunchState::Pending);
+        h.claim_from = Some(before_state);
         h.claimed_at = unix_now();
         h.set_state(LaunchState::Starting, token.clone());
         self.save(&w)?;
@@ -2436,11 +2447,15 @@ impl Store {
         let h = row.handoff.as_mut().context("Handoff row missing")?;
         ensure!(
             h.state() == LaunchState::Starting
-                && h.claim_from == Some(LaunchState::Pending)
+                && match h.claim_from {
+                    Some(LaunchState::Pending) => h.completed_process.is_none(),
+                    // A resume replaces the earlier (exit-verified) process proof.
+                    Some(LaunchState::Live) => h.completed_process.is_some(),
+                    _ => false,
+                }
                 && h.claim_token == token
                 && !token.is_empty()
-                && h.approved_generation == w.owner_generation
-                && h.completed_process.is_none(),
+                && h.approved_generation == w.owner_generation,
             "Handoff launch claim changed"
         );
         let proof = crate::agent_live::verify_handoff_registration(
@@ -2480,19 +2495,29 @@ impl Store {
         let h = row.handoff.as_mut().context("Handoff row missing")?;
         ensure!(
             h.state() == LaunchState::Starting
-                && h.claim_from == Some(LaunchState::Pending)
-                && h.completed_process.is_none()
+                && matches!(h.claim_from, Some(LaunchState::Pending | LaunchState::Live))
+                && (h.claim_from == Some(LaunchState::Live)) == h.completed_process.is_some()
                 && h.claim_token == token
                 && !token.is_empty(),
             "Cannot release a different handoff claim"
         );
-        ensure!(
-            liveness.state == crate::agent_live::LiveState::Recorded
-                && liveness.reason == "no_process_evidence"
-                && liveness.evidence.is_none(),
-            "Handoff process may have started; claim remains held"
-        );
-        h.set_state(LaunchState::Pending, String::new());
+        let back = h.claim_from.unwrap_or(LaunchState::Pending);
+        if back == LaunchState::Pending {
+            ensure!(
+                liveness.state == crate::agent_live::LiveState::Recorded
+                    && liveness.reason == "no_process_evidence"
+                    && liveness.evidence.is_none(),
+                "Handoff process may have started; claim remains held"
+            );
+        } else {
+            // A resume that failed before spawning goes back to the previous `live` record;
+            // any process now shown for this UUID keeps the claim held.
+            ensure!(
+                liveness.state == crate::agent_live::LiveState::Recorded,
+                "Handoff process may have started; claim remains held"
+            );
+        }
+        h.set_state(back, String::new());
         self.save(&w)?;
         Ok(())
     }
