@@ -48,6 +48,16 @@ fn hex(bytes: impl AsRef<[u8]>) -> String {
         .collect()
 }
 
+/// Length framing keeps field boundaries unambiguous even in editable local metadata.
+fn framed_hash<'a>(fields: impl IntoIterator<Item = &'a str>) -> String {
+    let mut h = Sha256::new();
+    for field in fields {
+        h.update((field.len() as u64).to_be_bytes());
+        h.update(field.as_bytes());
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
 const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const MAX_GIT_OUTPUT: u64 = 8 * 1024 * 1024;
 
@@ -56,10 +66,18 @@ const MAX_GIT_OUTPUT: u64 = 8 * 1024 * 1024;
 pub fn canonical_toplevel(cwd: &Path) -> Option<PathBuf> {
     let raw = git(cwd, &["rev-parse", "--show-toplevel"])?;
     let text = String::from_utf8(raw).ok()?;
-    let text = text.trim();
-    (!text.is_empty())
-        .then(|| std::fs::canonicalize(text).ok())
-        .flatten()
+    // Strip the output line terminator only, never meaningful path whitespace.
+    let text = text.strip_suffix('\n')?;
+    #[cfg(windows)]
+    let text = text.strip_suffix('\r').unwrap_or(text);
+    let path = Path::new(text);
+    if !path.is_absolute() {
+        return None;
+    }
+    let top = std::fs::canonicalize(path).ok()?;
+    let cwd = std::fs::canonicalize(cwd).ok()?;
+    // A core.worktree override pointing elsewhere cannot describe this cwd.
+    cwd.starts_with(&top).then_some(top)
 }
 
 /// Read-only git call with a hard time and output budget; failure or overrun is `None`.
@@ -236,36 +254,46 @@ pub fn compute(
         .cwd
         .as_deref()
         .filter(|p| p.is_absolute() && p.is_dir());
-    let head = cwd
-        .and_then(|p| git(p, &["rev-parse", "--verify", "HEAD"]))
-        .and_then(|b| String::from_utf8(b).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()));
-    // One verified root for all evidence; it must be the same before and after the reads.
-    let root = cwd.and_then(canonical_toplevel);
-    let dirty = root.as_deref().and_then(dirty_fingerprint);
-    let dirty = dirty.filter(|_| cwd.and_then(canonical_toplevel) == root);
+    // Keep the reviewed launch spelling AND its resolved directory; changing an alias
+    // to point at a different checkout must not retain an approval even at the same HEAD.
+    // Use the resolved path for all Git reads; preserve the original spelling for launch.
+    let resolved = cwd.and_then(|p| std::fs::canonicalize(p).ok());
+    let root = resolved.as_deref().and_then(canonical_toplevel);
     let text = |args: &[&str]| {
-        cwd.and_then(|p| git(p, args))
+        resolved
+            .as_deref()
+            .and_then(|p| git(p, args))
             .and_then(|b| String::from_utf8(b).ok())
             .map(|s| s.trim().to_string())
     };
-    let toplevel = text(&["rev-parse", "--show-toplevel"]);
-    // `branch --show-current` succeeds with empty output on a detached HEAD (a stable,
-    // explicit state); a failing command is unknown, never silently "detached".
+    let head = text(&["rev-parse", "--verify", "HEAD"])
+        .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+    // Empty output is the explicit, stable detached HEAD state.
     let branch = text(&["branch", "--show-current"]);
+    let dirty = root.as_deref().and_then(dirty_fingerprint);
     let ownership = crate::agent_inventory::source_ownership(state_dir, key, source);
-    let checkpoint_hash = hex(format!("{}\0{}", source.checkpoint, source.next_action));
-    let unknown_reason = if cwd.is_none() {
+    let checkpoint_hash = framed_hash([source.checkpoint.as_str(), source.next_action.as_str()]);
+    // Recheck both directory spellings, repository root, HEAD and branch after the reads.
+    // A moving alias or a branch change with an identical commit must fail closed.
+    let stable = cwd.and_then(|p| std::fs::canonicalize(p).ok()) == resolved
+        && resolved.as_deref().and_then(canonical_toplevel) == root
+        && text(&["rev-parse", "--verify", "HEAD"]) == head
+        && text(&["branch", "--show-current"]) == branch;
+    let raw_cwd = cwd.and_then(Path::to_str);
+    let canonical_cwd = resolved.as_deref().and_then(Path::to_str);
+    let toplevel = root.as_deref().and_then(Path::to_str);
+    let unknown_reason = if raw_cwd.is_none() || canonical_cwd.is_none() {
         Some("worktree_unreadable")
     } else if head.is_none() {
         Some("head_unknown")
-    } else if toplevel.as_deref().is_none_or(str::is_empty) {
+    } else if toplevel.is_none() {
         Some("repository_identity_unknown")
     } else if branch.is_none() {
         Some("branch_unknown")
     } else if dirty.is_none() {
         Some("dirty_fingerprint_unknown")
+    } else if !stable {
+        Some("worktree_identity_changed")
     } else {
         None
     };
@@ -274,22 +302,22 @@ pub fn compute(
         None => (None, 0),
     };
     let hash = unknown_reason.is_none().then(|| {
-        hex(format!(
-            "ted-handoff-snapshot-v1\0{key}\0{}\0{}\0{}\0{}\0{}\0{}\0{owner_generation}\0{}\0{}\0{:?}",
-            source.id,
-            source.external_id,
-            source
-                .cwd
-                .as_deref()
-                .map(|p| p.to_string_lossy())
-                .unwrap_or_default(),
-            head.as_deref().unwrap_or(""),
-            dirty_fingerprint.as_deref().unwrap_or(""),
-            checkpoint_hash,
-            toplevel.as_deref().unwrap_or(""),
-            branch.as_deref().unwrap_or(""),
-            ownership,
-        ))
+        framed_hash([
+            "ted-handoff-snapshot-v2",
+            key,
+            &source.id,
+            &source.external_id,
+            &source.package,
+            raw_cwd.unwrap_or_default(),
+            canonical_cwd.unwrap_or_default(),
+            head.as_deref().unwrap_or_default(),
+            dirty_fingerprint.as_deref().unwrap_or_default(),
+            &checkpoint_hash,
+            &owner_generation.to_string(),
+            toplevel.unwrap_or_default(),
+            branch.as_deref().unwrap_or_default(),
+            &format!("{ownership:?}"),
+        ])
     });
     Snapshot {
         hash,
@@ -320,8 +348,24 @@ pub fn approval_token(
     branch: &str,
     target: &str,
 ) -> String {
-    hex(format!(
-        "ted-handoff-approval-v1\0{snapshot_hash}\0{}\0{repo}\0{branch}\0{target}",
-        hex(context)
-    ))
+    framed_hash([
+        "ted-handoff-approval-v2",
+        snapshot_hash,
+        &hex(context),
+        repo,
+        branch,
+        target,
+    ])
+}
+
+/// A newly generated target UUID and record id are bound at creation time, not
+/// invented by preview. This detects drift of the persisted target, not actor
+/// authentication (the same user can edit or forge the local record).
+pub fn target_identity(approval: &str, record_id: &str, uuid: &str) -> String {
+    framed_hash([
+        "ted-handoff-target-v1",
+        approval,
+        record_id,
+        &uuid.to_ascii_lowercase(),
+    ])
 }

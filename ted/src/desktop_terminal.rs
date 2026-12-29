@@ -114,6 +114,10 @@ struct Selection {
     cwd: PathBuf,
     new_session: bool,
     initial_prompt: Option<String>,
+    // A restored old tab must be selected again before first native handoff.
+    // This local selection revision is not sent to the frontend or persisted.
+    #[serde(skip)]
+    handoff_identity: Option<String>,
     review_prompt: Option<String>,
 }
 
@@ -461,6 +465,7 @@ impl TerminalHost {
             cwd,
             new_session: spec.new_session,
             initial_prompt: spec.initial_prompt,
+            handoff_identity: spec.native_handoff_identity,
             review_prompt: None,
         });
         Ok(())
@@ -488,6 +493,7 @@ impl TerminalHost {
             cwd: info.cwd,
             new_session: !session.launched,
             initial_prompt: None,
+            handoff_identity: None,
             review_prompt: Some(prompt),
         });
         Ok(())
@@ -1058,41 +1064,44 @@ fn start_terminal(
     }
     // Re-read the authoritative record immediately before launching. Never
     // accept a directory or command from the web frontend.
-    let (actual_id, actual_cwd, actual_new, actual_program, actual_prompt, args) = match selection
-        .kind
-    {
-        SelectionKind::Jira => {
-            let spec = ted::workspace::resume_spec(&host.state_dir, &selection.key, &selection.id)
-                .map_err(error)?;
-            let args = spec.launch_args();
-            (
-                spec.session_id,
-                spec.cwd,
-                spec.new_session,
-                spec.program,
-                spec.initial_prompt,
-                args,
-            )
-        }
-        SelectionKind::Review => {
-            let info = ted::review_task::Store::new(&host.state_dir)
-                .session_info(&selection.id)
-                .map_err(error)?;
-            let args = info.args().map_err(error)?;
-            let session = info.session.ok_or("Claude inceleme oturumu bulunamadı")?;
-            (
-                session.uuid,
-                Some(info.cwd),
-                !session.launched,
-                "claude",
-                None,
-                args,
-            )
-        }
-    };
+    let (actual_id, actual_cwd, actual_new, actual_program, actual_prompt, actual_identity, args) =
+        match selection.kind {
+            SelectionKind::Jira => {
+                let spec =
+                    ted::workspace::resume_spec(&host.state_dir, &selection.key, &selection.id)
+                        .map_err(error)?;
+                let args = spec.launch_args();
+                (
+                    spec.session_id,
+                    spec.cwd,
+                    spec.new_session,
+                    spec.program,
+                    spec.initial_prompt,
+                    spec.native_handoff_identity,
+                    args,
+                )
+            }
+            SelectionKind::Review => {
+                let info = ted::review_task::Store::new(&host.state_dir)
+                    .session_info(&selection.id)
+                    .map_err(error)?;
+                let args = info.args().map_err(error)?;
+                let session = info.session.ok_or("Claude inceleme oturumu bulunamadı")?;
+                (
+                    session.uuid,
+                    Some(info.cwd),
+                    !session.launched,
+                    "claude",
+                    None,
+                    None,
+                    args,
+                )
+            }
+        };
     if actual_id != selection.session_id
         || actual_program != selection.program
         || actual_prompt != selection.initial_prompt
+        || actual_identity != selection.handoff_identity
         || actual_new != selection.new_session
         || actual_cwd.as_ref() != Some(&selection.cwd)
         || !selection.cwd.is_dir()
@@ -1113,7 +1122,11 @@ fn start_terminal(
     // claim: a first start takes it, anything already claimed or live is refused.
     let token = if selection.kind == SelectionKind::Jira {
         match ted::work::Store::new(&host.state_dir)
-            .handoff_claim_launch(&selection.key, &selection.id)
+            .handoff_claim_launch(
+                &selection.key,
+                &selection.id,
+                selection.handoff_identity.as_deref(),
+            )
             .map_err(error)?
         {
             ted::work::LaunchClaim::Claimed(t) => Some(t),
@@ -1533,6 +1546,7 @@ mod tests {
             cwd: dir.path().into(),
             new_session: false,
             initial_prompt: None,
+            handoff_identity: None,
             review_prompt: None,
         };
         let json = serde_json::to_vec(&vec![selection]).unwrap();
@@ -1557,6 +1571,7 @@ mod tests {
             cwd: cwd.path().into(),
             new_session: false,
             initial_prompt: None,
+            handoff_identity: None,
             review_prompt: None,
         };
         let mut cmd = CommandBuilder::new(if cfg!(windows) {

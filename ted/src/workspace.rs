@@ -116,6 +116,9 @@ pub struct Resume {
     pub new_session: bool,
     #[serde(skip)]
     native_handoff: bool,
+    /// Internal immutable selection revision; never serialized to CLI/MCP/HTTP.
+    #[serde(skip)]
+    pub native_handoff_identity: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub initial_prompt: Option<String>,
 }
@@ -147,7 +150,7 @@ pub fn resume_spec(state_dir: &Path, key: &str, id: &str) -> Result<Resume> {
     Store::new(state_dir).verify_resume_uuid(key, &w, s)?;
     // An approved handoff target is re-validated against what was reviewed (E2b); the same
     // gate serves resume info and the actual launch.
-    Store::new(state_dir).handoff_preflight(key, id)?;
+    Store::new(state_dir).preflight_loaded(&w, key, id)?;
     // The superseded owner of a handoff cannot be resumed: ownership moved to the target
     // (only a rollback gives it back).
     if w.sessions.iter().any(|t| {
@@ -224,6 +227,10 @@ pub fn resume_spec(state_dir: &Path, key: &str, id: &str) -> Result<Resume> {
         can_launch,
         new_session,
         native_handoff: s.handoff.is_some(),
+        native_handoff_identity: s
+            .handoff
+            .as_ref()
+            .map(|h| h.approved_target_identity.clone()),
         initial_prompt: if new_session {
             match s.analysis_session.as_ref().map(|m| m.stage) {
                 Some(crate::analysis_work::AnalysisStage::Analysis) => {
@@ -1152,6 +1159,7 @@ mod tests {
         assert!(!h.launched);
         let uuid = target.external_id.clone();
         let spec = resume_spec(tmp.path(), key, &target_id).unwrap();
+        let native_identity = spec.native_handoff_identity.clone();
         assert!(spec.new_session);
         assert_eq!(spec.args, vec!["--session-id", &uuid]);
         assert_eq!(spec.cwd.as_ref(), Some(&work_cwd));
@@ -1180,14 +1188,24 @@ mod tests {
                 .unwrap()
                 .launched
         );
-        assert!(store.handoff_claim_launch(key, &target_id).is_err());
+        assert!(
+            store
+                .handoff_claim_launch(key, &target_id, native_identity.as_deref())
+                .is_err()
+        );
         std::fs::remove_file(work_cwd.join("late.txt")).unwrap();
         // The first launch claim is exclusive: only one caller wins it.
         use crate::work::LaunchClaim;
         // Two simultaneous launchers: exactly one gets `Claimed`, the other is told so.
         let results: Vec<LaunchClaim> = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..4)
-                .map(|_| scope.spawn(|| store.handoff_claim_launch(key, &target_id).unwrap()))
+                .map(|_| {
+                    scope.spawn(|| {
+                        store
+                            .handoff_claim_launch(key, &target_id, native_identity.as_deref())
+                            .unwrap()
+                    })
+                })
                 .collect();
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
@@ -1199,7 +1217,7 @@ mod tests {
             1
         );
         assert!(results.iter().all(|r| *r != LaunchClaim::NotHandoff));
-        assert!(store.handoff_claim_launch(key, &source_id).is_err());
+        assert!(store.handoff_claim_launch(key, &source_id, None).is_err());
         // While `starting`: no resume spec, no attach, no retry, wrong token cannot release.
         assert!(resume_spec(tmp.path(), key, &target_id).is_err());
         assert!(
@@ -1238,7 +1256,9 @@ mod tests {
                 .new_session
         );
         // A young `starting` claim cannot be cleared even with a proof (grace period).
-        let LaunchClaim::Claimed(held) = store.handoff_claim_launch(key, &target_id).unwrap()
+        let LaunchClaim::Claimed(held) = store
+            .handoff_claim_launch(key, &target_id, native_identity.as_deref())
+            .unwrap()
         else {
             panic!("claim expected");
         };
@@ -1266,7 +1286,9 @@ mod tests {
         );
         assert!(mark_handoff_launched(tmp.path(), key, &target_id, external).is_err());
         assert!(mark_handoff_launched(tmp.path(), key, &target_id, &uuid).is_err());
-        let LaunchClaim::Claimed(token) = store.handoff_claim_launch(key, &target_id).unwrap()
+        let LaunchClaim::Claimed(token) = store
+            .handoff_claim_launch(key, &target_id, native_identity.as_deref())
+            .unwrap()
         else {
             panic!("first claim expected");
         };
@@ -1300,7 +1322,9 @@ mod tests {
             .unwrap();
         assert!(resume_spec(tmp.path(), key, &target_id).is_err());
         assert_eq!(
-            store.handoff_claim_launch(key, &target_id).unwrap(),
+            store
+                .handoff_claim_launch(key, &target_id, native_identity.as_deref())
+                .unwrap(),
             LaunchClaim::AlreadyLaunched
         );
         assert!(

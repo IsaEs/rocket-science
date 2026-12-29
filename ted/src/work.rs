@@ -127,9 +127,18 @@ pub struct CopilotHandoff {
     /// Older live records without this are deliberately not releasable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_process: Option<crate::agent_live::HandoffProcess>,
-    /// Exact snapshot (`handoff_snapshot`) the human approved; empty on older records.
+    /// Legacy token slot. New handoffs leave this empty so earlier readers that
+    /// validate only HEAD and dirty bytes cannot start new pending handoffs.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub approved_snapshot: String,
+    /// Exact v2 token approved by the person. Missing on older pending records;
+    /// no automatic migration or inferred reapproval.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub approved_snapshot_v2: String,
+    /// Binds the generated Claude record/UUID to the checked approval. Older
+    /// pending records have no such evidence and must be reviewed again.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub approved_target_identity: String,
     /// What the human reviewed, re-checked before the first launch (E2b): worktree HEAD,
     /// dirty-file fingerprint and the owner generation this handoff created.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1218,11 +1227,18 @@ impl Store {
                 .is_some_and(|h| h.source_record_id == source_id)
         }) {
             // The same approved snapshot and text is the same transaction: replay-safe.
-            if existing
-                .handoff
-                .as_ref()
-                .is_some_and(|h| h.context == context && h.approved_snapshot == approval)
-            {
+            if existing.handoff.as_ref().is_some_and(|h| {
+                h.context == context
+                    && !approval.is_empty()
+                    && h.approved_snapshot.is_empty()
+                    && h.approved_snapshot_v2 == approval
+                    && h.approved_target_identity
+                        == crate::handoff_snapshot::target_identity(
+                            approval,
+                            &existing.id,
+                            &existing.external_id,
+                        )
+            }) {
                 return Ok((w.clone(), existing.id.clone()));
             }
             bail!(
@@ -1295,6 +1311,8 @@ impl Store {
             }
         };
         self.validate_claude_uuid_owner(key, &w, &external_id, None, false, true)?;
+        let approved_target_identity =
+            crate::handoff_snapshot::target_identity(approval, &id, &external_id);
         w.sessions.push(AgentSession {
             id: id.clone(),
             agent: "Claude".into(),
@@ -1322,7 +1340,9 @@ impl Store {
                 claim_from: None,
                 claimed_at: 0,
                 completed_process: None,
-                approved_snapshot: approval.into(),
+                approved_snapshot: String::new(),
+                approved_snapshot_v2: approval.into(),
+                approved_target_identity,
                 approved_head: current.worktree_head.clone().unwrap_or_default(),
                 approved_dirty: current.dirty_fingerprint.clone().unwrap_or_default(),
                 approved_generation: w.owner_generation + 1,
@@ -1785,7 +1805,12 @@ impl Store {
     /// issue lock the gate runs and `launched` is set, so a second concurrent launcher (or an
     /// explicit attach) finds the claim taken. Returns true when this call took the claim; the
     /// caller releases it with `handoff_launch_state(.., false)` if the process never starts.
-    pub fn handoff_claim_launch(&self, key: &str, id: &str) -> Result<LaunchClaim> {
+    pub fn handoff_claim_launch(
+        &self,
+        key: &str,
+        id: &str,
+        expected_handoff_identity: Option<&str>,
+    ) -> Result<LaunchClaim> {
         let before = self.load(key)?;
         let before_row = before
             .sessions
@@ -1818,6 +1843,19 @@ impl Store {
             .iter()
             .find(|s| s.id == id)
             .context("Oturum kaydı değişti")?;
+        // Match the immutable revision from the *selected* native resume spec
+        // inside the issue/checkout claim. A rollback and recreation can reuse
+        // the local sN record id with a different UUID/approved epoch. Looking up
+        // only the id here could silently claim the new target while starting
+        // the stale selection. None is an ordinary-session expectation, never
+        // an invitation to claim a newly appeared handoff.
+        ensure!(
+            row.handoff
+                .as_ref()
+                .map(|h| h.approved_target_identity.as_str())
+                == expected_handoff_identity,
+            "Handoff selection changed; select the session again"
+        );
         ensure!(
             !w.sessions.iter().any(|target| target
                 .handoff
@@ -2159,14 +2197,21 @@ impl Store {
         .map(|_| ())
     }
 
-    fn preflight_loaded(&self, w: &Work, key: &str, id: &str) -> Result<()> {
+    pub(crate) fn preflight_loaded(&self, w: &Work, key: &str, id: &str) -> Result<()> {
         let Some(target) = w.sessions.iter().find(|s| s.id == id) else {
             bail!("Oturum bulunamadı");
         };
-        let Some(h) = target.handoff.as_ref().filter(|h| !h.launched) else {
+        let Some(h) = target
+            .handoff
+            .as_ref()
+            .filter(|h| h.state() == LaunchState::Pending)
+        else {
             return Ok(());
         };
-        if h.approved_snapshot.is_empty() {
+        if !h.approved_snapshot.is_empty()
+            || h.approved_snapshot_v2.is_empty()
+            || h.approved_target_identity.is_empty()
+        {
             bail!("Aktarım onay kaydı eksik; yeni önizleme ve onayla yeniden oluşturun");
         }
         let source = w
@@ -2174,6 +2219,30 @@ impl Store {
             .iter()
             .find(|s| s.id == h.source_record_id)
             .context("Aktarımın kaynak kaydı bulunamadı; başlatma durduruldu")?;
+        // A target must still be the exact Claude row prepared from the reviewed
+        // Copilot record, including its generated UUID and original working directory.
+        // Canonical aliases are recognized by snapshot evidence, but a different
+        // recorded launch spelling is a new intent, not permission to silently retarget.
+        ensure!(
+            !h.launched
+                && target.ended_at.is_none()
+                && source.is_copilot()
+                && h.source_provider == "copilot"
+                && source.external_id == h.source_external_id
+                && crate::workspace::CliProvider::for_session(target)
+                    == Some(crate::workspace::CliProvider::Claude)
+                && target.cwd == source.cwd
+                && target.repo == source.repo
+                && target.branch == source.branch
+                && target.package == source.package
+                && h.approved_target_identity
+                    == crate::handoff_snapshot::target_identity(
+                        &h.approved_snapshot_v2,
+                        &target.id,
+                        &target.external_id,
+                    ),
+            "Aktarım kaynak/hedef kimliği değişti; yeni önizleme ve onay gerekli"
+        );
         if h.approved_generation != w.owner_generation {
             bail!(
                 "Aktarımdan sonra sahiplik değişti (owner generation); yeni önizleme ve onay gerekli"
@@ -2198,6 +2267,23 @@ impl Store {
                 "Onaydan sonra kaynak çalışma dizini değişti (HEAD veya değişiklikler); yeni önizleme ve onay gerekli"
             );
         }
+        // Generation N+1 was created by the handoff; its approved snapshot was
+        // calculated at N above. Match the *complete* original token, not merely
+        // HEAD and dirty bytes (same-HEAD branch changes, checkpoint/payload,
+        // ownership evidence and directory retargets all invalidate approval).
+        let expected = crate::handoff_snapshot::approval_token(
+            now.hash
+                .as_deref()
+                .context("Aktarım anlık görüntüsü eksik")?,
+            &h.context,
+            &source.repo,
+            &source.branch,
+            HANDOFF_TARGET,
+        );
+        ensure!(
+            expected == h.approved_snapshot_v2,
+            "Aktarım onayı bayat (kaynak, metin veya sahiplik değişti); yeni önizleme ve onay gerekli"
+        );
         match now.source.ownership.handoff_basis {
             "live_owner" => bail!("Kaynak oturum şimdi doğrulanmış canlı; başlatma durduruldu"),
             "contested" => bail!(

@@ -1380,6 +1380,323 @@ fn typed_handoff_cli_uses_the_same_gates_as_the_other_entry_points() {
     assert!(handoff_cli(&cfg, "resume-info", &["--issue", "DEMO-1", "--id", &id]).is_err());
 }
 
+fn claim_current_handoff(
+    store: &ted::work::Store,
+    key: &str,
+    id: &str,
+) -> anyhow::Result<ted::work::LaunchClaim> {
+    let work = store.load(key)?;
+    let expected = work
+        .sessions
+        .iter()
+        .find(|s| s.id == id)
+        .and_then(|s| s.handoff.as_ref())
+        .map(|h| h.approved_target_identity.as_str());
+    store.handoff_claim_launch(key, id, expected)
+}
+
+#[test]
+fn first_handoff_launch_revalidates_the_complete_approval_not_only_head_and_dirty() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = tree(root, "repo");
+    git_init(&repo);
+    let (cfg, _) = config(root, 45999);
+    let state = root.join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo)],
+    );
+    let store = ted::work::Store::new(&state);
+    let preview = store
+        .handoff_preview("DEMO-1", "s1", Some("summary"))
+        .unwrap();
+    let token = preview["approval"]["token"].as_str().unwrap();
+    let (_, id) = store
+        .handoff_create("DEMO-1", "s1", "summary", true, token)
+        .unwrap();
+    let path = state.join("work/DEMO-1/work.json");
+    let pristine = std::fs::read(&path).unwrap();
+    let saved: Value = serde_json::from_slice(&pristine).unwrap();
+    assert_eq!(
+        saved["sessions"][1]["handoff"]["approved_snapshot_v2"],
+        token
+    );
+    assert!(
+        saved["sessions"][1]["handoff"]["approved_snapshot"].is_null(),
+        "old first-launch reader must see a missing legacy token and refuse"
+    );
+    let assert_refused = || {
+        let before = std::fs::read(&path).unwrap();
+        assert!(handoff_cli(&cfg, "resume-info", &["--issue", "DEMO-1", "--id", &id]).is_err());
+        assert!(claim_current_handoff(&store, "DEMO-1", &id).is_err());
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "a failed check must not write"
+        );
+    };
+    // A new branch pointing at the identical commit has identical HEAD and dirty hash.
+    let old_branch = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["branch", "--show-current"])
+        .output()
+        .unwrap();
+    assert!(old_branch.status.success());
+    let old_branch = String::from_utf8(old_branch.stdout).unwrap();
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["checkout", "-q", "-b", "same-head-other-branch"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_refused();
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["checkout", "-q", old_branch.trim()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    // A metadata-only change to approved context/source/target is not covered by HEAD/dirty.
+    let nested = tree(&repo, "nested");
+    for (row, field, value) in [
+        (0, "checkpoint", json!("different checkpoint")),
+        (0, "repo", json!("DEMO/other")),
+        (0, "branch", json!("feature/other")),
+        (0, "external_id", json!(U_OTHER)),
+        (1, "cwd", json!(nested)),
+        (1, "repo", json!("DEMO/other")),
+        (1, "external_id", json!(U_DUP)),
+        (1, "agent", json!("Copilot")),
+        (1, "package", json!("other-scope")),
+        (1, "branch", json!("feature/other")),
+    ] {
+        let mut changed: Value = serde_json::from_slice(&pristine).unwrap();
+        changed["sessions"][row][field] = value;
+        std::fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
+        assert_refused();
+    }
+    let mut changed: Value = serde_json::from_slice(&pristine).unwrap();
+    changed["sessions"][1]["handoff"]["context"] = json!("a different summary");
+    std::fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
+    assert_refused();
+
+    // Neither an old-token record nor a mixed old+new record may authorize a start.
+    for mixed in [false, true] {
+        let mut old: Value = serde_json::from_slice(&pristine).unwrap();
+        let h = old["sessions"][1]["handoff"].as_object_mut().unwrap();
+        h.insert("approved_snapshot".into(), json!(token));
+        if !mixed {
+            h.remove("approved_snapshot_v2");
+            h.remove("approved_target_identity");
+        }
+        std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert_refused();
+        assert!(
+            store
+                .handoff_create("DEMO-1", "s1", "summary", true, token)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    // Restoring the exact approved evidence makes one real native claim possible; no
+    // provider process is launched by this test.
+    std::fs::write(&path, pristine).unwrap();
+    assert!(handoff_cli(&cfg, "resume-info", &["--issue", "DEMO-1", "--id", &id]).is_ok());
+    assert!(matches!(
+        claim_current_handoff(&store, "DEMO-1", &id).unwrap(),
+        ted::work::LaunchClaim::Claimed(_)
+    ));
+    assert!(matches!(
+        claim_current_handoff(&store, "DEMO-1", &id).unwrap(),
+        ted::work::LaunchClaim::AlreadyLaunched
+    ));
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn first_handoff_launch_rejects_alias_retarget_even_at_identical_head() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = tree(root, "repo");
+    git_init(&repo);
+    let clone = root.join("clone");
+    assert!(
+        Command::new("git")
+            .args(["clone", "-q", "--local"])
+            .arg(&repo)
+            .arg(&clone)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let alias = root.join("reviewed-alias");
+    let link = |target: &Path| {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, &alias).unwrap();
+        #[cfg(windows)]
+        assert!(
+            Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&alias)
+                .arg(target)
+                .output()
+                .unwrap()
+                .status
+                .success(),
+            "junction fixture creation failed"
+        );
+    };
+    let unlink = || {
+        #[cfg(unix)]
+        std::fs::remove_file(&alias).unwrap();
+        #[cfg(windows)]
+        std::fs::remove_dir(&alias).unwrap();
+    };
+    link(&repo);
+    let (cfg, _) = config(root, 45999);
+    let state = root.join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &alias)],
+    );
+    let store = ted::work::Store::new(&state);
+    let preview = store
+        .handoff_preview("DEMO-1", "s1", Some("summary"))
+        .unwrap();
+    let token = preview["approval"]["token"].as_str().unwrap();
+    // A legitimate attachment using an equivalent canonical spelling preserves the
+    // existing reviewed launch spelling. It must not invalidate the approval.
+    store
+        .attach_copilot("DEMO-1", U_LIVE, &repo, Some("s1"))
+        .unwrap();
+    let same = store
+        .handoff_preview("DEMO-1", "s1", Some("summary"))
+        .unwrap();
+    assert_eq!(same["approval"]["token"], token);
+    assert_eq!(same["cwd"], json!(alias));
+    let (_, id) = store
+        .handoff_create("DEMO-1", "s1", "summary", true, token)
+        .unwrap();
+    assert!(handoff_cli(&cfg, "resume-info", &["--issue", "DEMO-1", "--id", &id]).is_ok());
+    let path = state.join("work/DEMO-1/work.json");
+    let before = std::fs::read(&path).unwrap();
+    let post_create = store
+        .handoff_preview("DEMO-1", "s1", Some("summary"))
+        .unwrap();
+    unlink();
+    link(&clone);
+    let retarget = store
+        .handoff_preview("DEMO-1", "s1", Some("summary"))
+        .unwrap();
+    assert_eq!(
+        preview["snapshot"]["worktree_head"],
+        retarget["snapshot"]["worktree_head"]
+    );
+    assert_eq!(
+        preview["snapshot"]["dirty_fingerprint"],
+        retarget["snapshot"]["dirty_fingerprint"]
+    );
+    assert_ne!(
+        retarget["approval"]["token"],
+        post_create["approval"]["token"]
+    );
+    assert!(handoff_cli(&cfg, "resume-info", &["--issue", "DEMO-1", "--id", &id]).is_err());
+    assert!(claim_current_handoff(&store, "DEMO-1", &id).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    unlink();
+    link(&repo);
+    assert!(matches!(
+        claim_current_handoff(&store, "DEMO-1", &id).unwrap(),
+        ted::work::LaunchClaim::Claimed(_)
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn canonical_checkout_does_not_trim_meaningful_path_whitespace() {
+    let temp = tempfile::tempdir().unwrap();
+    let ordinary = tree(temp.path(), "repo");
+    let spaced = tree(temp.path(), "repo ");
+    git_init(&ordinary);
+    git_init(&spaced);
+    assert_eq!(
+        ted::handoff_snapshot::canonical_toplevel(&spaced),
+        Some(spaced.canonicalize().unwrap())
+    );
+}
+
+#[test]
+fn stale_native_selection_cannot_claim_recreated_target_after_rollback() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = tree(root, "repo");
+    git_init(&repo);
+    let (cfg, _) = config(root, 45999);
+    let state = root.join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo)],
+    );
+    let store = ted::work::Store::new(&state);
+    let first = store
+        .handoff_preview("DEMO-1", "s1", Some("summary"))
+        .unwrap();
+    let token = first["approval"]["token"].as_str().unwrap();
+    let (_, id) = store
+        .handoff_create("DEMO-1", "s1", "summary", true, token)
+        .unwrap();
+    let selected = ted::workspace::resume_spec(&state, "DEMO-1", &id).unwrap();
+    assert!(selected.native_handoff_identity.is_some());
+    let public = handoff_cli(&cfg, "resume-info", &["--issue", "DEMO-1", "--id", &id]).unwrap();
+    assert!(public.get("native_handoff_identity").is_none());
+    // Pending was never launched: normal rollback is allowed. The next approved
+    // generation has the same local record id but a different approval epoch/UUID.
+    rollback(&store, &state, 1, true).unwrap();
+    let second = store
+        .handoff_preview("DEMO-1", "s1", Some("summary"))
+        .unwrap();
+    let next_token = second["approval"]["token"].as_str().unwrap();
+    assert_ne!(token, next_token);
+    let (_, fresh_id) = store
+        .handoff_create("DEMO-1", "s1", "summary", true, next_token)
+        .unwrap();
+    assert_eq!(fresh_id, id);
+    let fresh = ted::workspace::resume_spec(&state, "DEMO-1", &fresh_id).unwrap();
+    assert_ne!(selected.session_id, fresh.session_id);
+    assert_ne!(
+        selected.native_handoff_identity,
+        fresh.native_handoff_identity
+    );
+    let path = state.join("work/DEMO-1/work.json");
+    let before = std::fs::read(&path).unwrap();
+    assert!(
+        store
+            .handoff_claim_launch("DEMO-1", &id, selected.native_handoff_identity.as_deref())
+            .is_err()
+    );
+    assert!(store.handoff_claim_launch("DEMO-1", &id, None).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(matches!(
+        store
+            .handoff_claim_launch("DEMO-1", &id, fresh.native_handoff_identity.as_deref())
+            .unwrap(),
+        ted::work::LaunchClaim::Claimed(_)
+    ));
+}
+
 #[test]
 fn opaque_provider_ids_are_legacy_sources_not_unknown_evidence() {
     // Copilot ids are opaque, not UUIDs: no TED evidence can exist for them, which is
@@ -2084,7 +2401,8 @@ fn handoff_current_native_registration_is_the_only_rollback_exit_evidence() {
         )
         .unwrap();
     let uuid = work.sessions[1].external_id.clone();
-    let LaunchClaim::Claimed(token) = store.handoff_claim_launch("DEMO-1", &target).unwrap() else {
+    let LaunchClaim::Claimed(token) = claim_current_handoff(&store, "DEMO-1", &target).unwrap()
+    else {
         panic!("claim");
     };
     // Synthetic child only: exact claim must register this native PID.
@@ -2114,7 +2432,7 @@ fn handoff_current_native_registration_is_the_only_rollback_exit_evidence() {
     kill(child);
     // Exact current bound process exit permits rollback, but never resume.
     assert_eq!(
-        store.handoff_claim_launch("DEMO-1", &target).unwrap(),
+        claim_current_handoff(&store, "DEMO-1", &target).unwrap(),
         LaunchClaim::AlreadyLaunched
     );
     // A different issue can reserve the checkout after the exact exit.
@@ -2137,7 +2455,7 @@ fn handoff_current_native_registration_is_the_only_rollback_exit_evidence() {
         )
         .unwrap();
     assert_eq!(
-        store.handoff_claim_launch("DEMO-1", &target).unwrap(),
+        claim_current_handoff(&store, "DEMO-1", &target).unwrap(),
         LaunchClaim::AlreadyLaunched
     );
     assert!(
@@ -2174,7 +2492,8 @@ fn handoff_starting_rollback_and_unbound_legacy_exit_fail_closed() {
         )
         .unwrap();
     let uuid = work.sessions[1].external_id.clone();
-    let LaunchClaim::Claimed(token) = store.handoff_claim_launch("DEMO-1", &target).unwrap() else {
+    let LaunchClaim::Claimed(token) = claim_current_handoff(&store, "DEMO-1", &target).unwrap()
+    else {
         panic!("claim");
     };
     // Unbound historical process proof cannot complete a new generation.
@@ -2211,7 +2530,7 @@ fn handoff_starting_rollback_and_unbound_legacy_exit_fail_closed() {
         "legacy Live has no bound completed process"
     );
     assert_eq!(
-        store.handoff_claim_launch("DEMO-1", &target).unwrap(),
+        claim_current_handoff(&store, "DEMO-1", &target).unwrap(),
         LaunchClaim::AlreadyLaunched
     );
 }
@@ -2343,7 +2662,7 @@ fn records_without_a_launch_state_read_conservatively_and_plain_sessions_are_unc
     let store = ted::work::Store::new(&state);
     // A session that never had a handoff: no claim, nothing changes.
     assert_eq!(
-        store.handoff_claim_launch("DEMO-1", "s1").unwrap(),
+        claim_current_handoff(&store, "DEMO-1", "s1").unwrap(),
         LaunchClaim::NotHandoff
     );
     let token = store.handoff_preview("DEMO-1", "s1", Some("text")).unwrap()["approval"]["token"]
@@ -2368,17 +2687,17 @@ fn records_without_a_launch_state_read_conservatively_and_plain_sessions_are_unc
     // Old record, launched=true: read as live; a claim for another start is refused.
     rewrite(true);
     assert_eq!(
-        store.handoff_claim_launch("DEMO-1", &target).unwrap(),
+        claim_current_handoff(&store, "DEMO-1", &target).unwrap(),
         LaunchClaim::AlreadyLaunched
     );
     // Old record, launched=false: pending; exactly one claim wins.
     rewrite(false);
     assert!(matches!(
-        store.handoff_claim_launch("DEMO-1", &target).unwrap(),
+        claim_current_handoff(&store, "DEMO-1", &target).unwrap(),
         LaunchClaim::Claimed(_)
     ));
     assert_eq!(
-        store.handoff_claim_launch("DEMO-1", &target).unwrap(),
+        claim_current_handoff(&store, "DEMO-1", &target).unwrap(),
         LaunchClaim::AlreadyLaunched
     );
 }
