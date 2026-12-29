@@ -208,7 +208,7 @@ fn workspace_tools() -> Vec<Value> {
         entries.push(json!({
         "name":format!("ted_workspace_{name}"),"description":desc,
         "inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false},
-        "annotations":{"readOnlyHint":read_only,"destructiveHint":false,"openWorldHint":matches!(name,"issues"|"work_context"|"morning"|"resume")}
+        "annotations":{"readOnlyHint":read_only,"destructiveHint":false,"openWorldHint":matches!(name,"issues"|"work_context"|"morning"|"resume"|"development_preflight")}
     }))
     };
     tool(
@@ -258,6 +258,19 @@ fn workspace_tools() -> Vec<Value> {
         "Read saved plan, packages, session IDs and timeline without Jira/network.",
         json!({"key":strg()}),
         &["key"],
+        true,
+    );
+    tool(
+        "development_preflight",
+        "Read-only exact Jira development child plan for explicitly configured affected services; requires approved analysis revision and exact draft/package digests from work_get. Read Jira child inventory and create-screen metadata, validate required fields and exact option IDs. Never write/create, bind packages, launch or authorize apply.",
+        json!({"key":strg(),"services":{"type":"array","items":strg(),"minItems":1,"maxItems":12,"uniqueItems":true},"expected_revision":{"type":"integer","minimum":0},"expected_draft_digest":strg(),"expected_binding":strg()}),
+        &[
+            "key",
+            "services",
+            "expected_revision",
+            "expected_draft_digest",
+            "expected_binding",
+        ],
         true,
     );
     tool(
@@ -1115,7 +1128,7 @@ mod tests {
         assert_eq!(unique.len(), names.len(), "tool names are unique");
         assert!(names.iter().any(|n| n == "ted_epic_pr_check"));
         assert!(names.iter().any(|n| n == "ted_epic_integration_check"));
-        assert_eq!(names.len(), 108);
+        assert_eq!(names.len(), 109);
         assert!(names.iter().any(|n| n == "ted_workspace_package_set"));
         assert!(names.iter().any(|n| n == "ted_workspace_package_review"));
         assert!(decode_workspace("ted_workspace_focus_add", json!({"key":"DEMO-1"})).is_ok());

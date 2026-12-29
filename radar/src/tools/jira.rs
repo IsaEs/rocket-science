@@ -1197,6 +1197,8 @@ struct CreateField {
     name: String,
     required: bool,
     has_default: bool,
+    schema: Value,
+    allowed_values: Option<Value>,
 }
 
 impl CreateField {
@@ -1222,7 +1224,107 @@ impl CreateField {
             name,
             required,
             has_default,
+            schema: value["schema"].clone(),
+            allowed_values: value.get("allowedValues").cloned(),
         })
+    }
+
+    // Additional conservative evidence for consumers that require declared value
+    // kinds, without exposing any raw create-screen option contents. This does
+    // not change the existing presence-only check or certify arbitrary Jira fields.
+    fn value_check(&self, value: &Value) -> Value {
+        let kind = self.schema["type"].as_str().unwrap_or("");
+        let item = self.schema["items"].as_str().unwrap_or("");
+        let status = match (kind, item) {
+            ("option", _) => self.option_check(std::slice::from_ref(value)),
+            ("array", "option") => match value.as_array() {
+                Some(v) if !v.is_empty() => self.option_check(v),
+                _ => "invalid",
+            },
+            // A string field with enumerated allowed values is not free text.
+            ("string", _) if self.allowed_values.is_none() => {
+                if value.as_str().is_some_and(|v| !v.trim().is_empty()) {
+                    "verified"
+                } else {
+                    "invalid"
+                }
+            }
+            ("number", _) if self.allowed_values.is_none() => {
+                if value.is_number() {
+                    "verified"
+                } else {
+                    "invalid"
+                }
+            }
+            ("integer", _) if self.allowed_values.is_none() => {
+                if value.is_i64() || value.is_u64() {
+                    "verified"
+                } else {
+                    "invalid"
+                }
+            }
+            ("boolean", _) if self.allowed_values.is_none() => {
+                if value.is_boolean() {
+                    "verified"
+                } else {
+                    "invalid"
+                }
+            }
+            _ => "unverified",
+        };
+        let kind = match (kind, item) {
+            ("option", _) => "option",
+            ("array", "option") => "option_array",
+            ("string", _) => "string",
+            ("number", _) => "number",
+            ("integer", _) => "integer",
+            ("boolean", _) => "boolean",
+            _ => "unverified",
+        };
+        json!({"kind":kind,"status":status})
+    }
+
+    fn option_check(&self, values: &[Value]) -> &'static str {
+        // Jira options are identified by their stable numeric string ID, never
+        // a display name. An incomplete/duplicate/malformed option inventory
+        // cannot establish membership. Only an explicit disabled flag of true
+        // denies that option; malformed flags deny the entire inventory.
+        let Some(allowed) = self.allowed_values.as_ref().and_then(Value::as_array) else {
+            return "unverified";
+        };
+        if allowed.is_empty() || allowed.len() > 1000 {
+            return "unverified";
+        }
+        let mut options = std::collections::BTreeMap::new();
+        for option in allowed {
+            let Ok(id) = meta_issue_id(option) else {
+                return "unverified";
+            };
+            let enabled = match option.get("disabled") {
+                None => true,
+                Some(Value::Bool(disabled)) => !disabled,
+                _ => return "unverified",
+            };
+            if options.insert(id, enabled).is_some() {
+                return "unverified";
+            }
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        if values.len() > 1000 {
+            return "invalid";
+        }
+        for value in values {
+            if value.as_object().is_none_or(|obj| obj.len() != 1) {
+                return "invalid";
+            }
+            let Ok(id) = meta_issue_id(value) else {
+                return "invalid";
+            };
+            if !seen.insert(id) || options.get(id) != Some(&true) {
+                return "invalid";
+            }
+        }
+        "verified"
     }
 }
 
@@ -1293,6 +1395,12 @@ impl CreateMetadata {
             .map(|f| json!({"id":f.id,"name":f.name,"has_default":f.has_default}))
             .collect::<Vec<_>>());
         result["scope"] = json!("field_presence_only");
+        result["value_check_version"] = json!(1);
+        result["value_checks"] = json!(self
+            .fields
+            .iter()
+            .filter_map(|f| fields.get(&f.id).map(|v| (&f.id, f.value_check(v))))
+            .collect::<std::collections::BTreeMap<_, _>>());
         result
     }
 }
