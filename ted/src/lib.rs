@@ -17,7 +17,7 @@ pub mod daemon;
 pub mod deploy;
 pub mod deployment;
 pub mod development_preflight;
-mod doctor;
+pub mod doctor;
 pub mod epic_integration;
 pub mod epic_pr;
 pub mod errlog;

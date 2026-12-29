@@ -152,6 +152,7 @@ fn tools() -> Vec<Value> {
     entries.extend(crate::mcp_monitoring::tools());
     entries.extend(crate::mcp_log_inspection::tools());
     entries.push(crate::agent_inventory::tool());
+    entries.push(json!({"name":"ted_doctor_local","description":"Read-only local TED/Radar/Pist installation summary, fixed version checks and Radar doctor (no daemon/network probe). Bounded service/status counts, instance labels and arbitrary version details redacted; no paths, config contents, credentials, writes or remote connection checks.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}));
     entries.push(json!({"name":"ted_worklog_inventory","description":"Read saved local worklog receipt classifications for an exact date; no remote calls, writes, approvals, retry permission, or raw diagnostics.",
         "inputSchema":{"type":"object","properties":{"date":string()},"required":["date"],"additionalProperties":false},
         "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}));
@@ -781,6 +782,12 @@ async fn handle_with_cache(
                     }
                     return Ok(serde_json::to_value(crate::update::status(state_dir))?);
                 }
+                if name == "ted_doctor_local" {
+                    if args.as_object().is_none_or(|a| !a.is_empty()) {
+                        bail!("ted_doctor_local accepts no arguments");
+                    }
+                    return Ok(serde_json::to_value(crate::doctor::summary(config, config_path, cwd).await)?);
+                }
                 if name == "ted_agent_inventory" {
                     if !args.is_object() {
                         bail!("arguments must be an object");
@@ -1210,7 +1217,18 @@ mod tests {
         assert_eq!(unique.len(), names.len(), "tool names are unique");
         assert!(names.iter().any(|n| n == "ted_epic_pr_check"));
         assert!(names.iter().any(|n| n == "ted_epic_integration_check"));
-        assert_eq!(names.len(), 114);
+        assert_eq!(names.len(), 115);
+        let doctor = tools()
+            .into_iter()
+            .find(|t| t["name"] == "ted_doctor_local")
+            .unwrap();
+        assert_eq!(
+            doctor["annotations"],
+            json!({"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false})
+        );
+        assert_eq!(doctor["inputSchema"]["additionalProperties"], false);
+        assert_eq!(doctor["inputSchema"]["properties"], json!({}));
+
         let live_proof = tools()
             .into_iter()
             .find(|t| t["name"] == "ted_workspace_package_live_proof")
