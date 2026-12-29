@@ -455,11 +455,20 @@ fn same_approved_package_preflight_and_live_proof_use_exact_pist_key() {
     git(&seed, &["commit", "-qm", "fixture"]);
     let expected = git(&seed, &["rev-parse", "HEAD"]);
     git(&seed, &["branch", "release/live"]);
+    git(&seed, &["checkout", "-b", "epic/DEMO-99_dev"]);
+    std::fs::write(seed.join("epic-fixture"), "epic-only").unwrap();
+    git(&seed, &["add", "epic-fixture"]);
+    git(&seed, &["commit", "-qm", "epic fixture"]);
+    let epic_sha = git(&seed, &["rev-parse", "HEAD"]);
+    git(&seed, &["checkout", "main"]);
     git(
         &seed,
         &["remote", "add", "origin", origin.to_str().unwrap()],
     );
-    git(&seed, &["push", "origin", "main", "release/live"]);
+    git(
+        &seed,
+        &["push", "origin", "main", "release/live", "epic/DEMO-99_dev"],
+    );
     git(
         git_root,
         &["clone", origin.to_str().unwrap(), clone.to_str().unwrap()],
@@ -484,7 +493,7 @@ fn same_approved_package_preflight_and_live_proof_use_exact_pist_key() {
     )
     .unwrap();
     let full_config = format!(
-        "{}\n[agent.repos.beta-app]\npath={}\norigin_url={fictional:?}\n",
+        "{}\n[agent.repos.beta-app]\npath={}\norigin_url={fictional:?}\n[[epic_integration.allow]]\nenvironment='dev'\nproject='BT'\nrepo='beta'\nepic_ref='refs/heads/epic/DEMO-99_dev'\norigin_url={fictional:?}\n",
         f.raw,
         quote(&clone)
     );
@@ -512,20 +521,27 @@ fn same_approved_package_preflight_and_live_proof_use_exact_pist_key() {
     let request = json!({"action":"package_live_proof","key":"DEMO-1","package":"p2","expected_revision":2,"expected_binding":work.package_binding_digest(),"live_key":"beta-app"});
     let request_file = f.root.join("proof.json");
     std::fs::write(&request_file, request.to_string()).unwrap();
-    let result = Command::new(env!("CARGO_BIN_EXE_ted"))
-        .current_dir(git_root)
+    let drift_file = git_root.join("epic-drift");
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ted"));
+        cmd.current_dir(git_root)
+            .env("PATH", &path)
+            .env("PIST_HOME", &pist)
+            .env("LIVE_VERSIONS_FILE", &live)
+            .env("HOME", git_root)
+            .env("USERPROFILE", git_root)
+            .env("TED_TOOLS_LOG_DIR", git_root.join("fixture-logs"))
+            .env("FIXTURE_REAL_GIT", &real_git)
+            .env("FIXTURE_LOCAL_REMOTE", &origin)
+            .env("FIXTURE_OBSERVATIONS", &observations)
+            .env("FIXTURE_EPIC_DRIFT_FILE", &drift_file);
+        cmd
+    };
+    let result = command()
         .args(["workspace", "--config"])
         .arg(&f.config)
         .arg("--request")
         .arg(&request_file)
-        .env("PATH", path)
-        .env("PIST_HOME", pist)
-        .env("LIVE_VERSIONS_FILE", live)
-        .env("HOME", git_root)
-        .env("USERPROFILE", git_root)
-        .env("FIXTURE_REAL_GIT", &real_git)
-        .env("FIXTURE_LOCAL_REMOTE", &origin)
-        .env("FIXTURE_OBSERVATIONS", &observations)
         .output()
         .unwrap();
     assert!(
@@ -540,7 +556,7 @@ fn same_approved_package_preflight_and_live_proof_use_exact_pist_key() {
     assert_eq!(proof["worktree_preparation_authorized"], false);
     assert_eq!(proof["write_authorized"], false);
     assert_eq!(
-        std::fs::read_to_string(observations)
+        std::fs::read_to_string(&observations)
             .unwrap()
             .lines()
             .count(),
@@ -563,6 +579,254 @@ fn same_approved_package_preflight_and_live_proof_use_exact_pist_key() {
     assert_eq!(plan["services"][0]["child"], proof["subtask"]);
     assert_eq!(plan["write_authorized"], false);
     assert_eq!(std::fs::read(&f.work_path).unwrap(), record);
+    assert!(!f.root.join("unexpected-jira-write").exists());
+    // One cross-evidence read joins the previously separate live/Jira
+    // observations, plus the configured epic branch. Real CLI, STDIO MCP and
+    // authenticated loopback HTTP share exactly the same typed core.
+    let readiness = json!({"action":"workflow_readiness","key":"DEMO-1","package":"p2",
+        "expected_revision":2,"expected_draft_digest":args["expected_draft_digest"],
+        "expected_binding":args["expected_binding"],"live_key":"beta-app","environment":"dev",
+        "epic_ref":"refs/heads/epic/DEMO-99_dev","expected_epic_sha":epic_sha});
+    let read_cli = |req: &Value| {
+        std::fs::write(&request_file, req.to_string()).unwrap();
+        command()
+            .args(["workspace", "--config"])
+            .arg(&f.config)
+            .arg("--request")
+            .arg(&request_file)
+            .output()
+            .unwrap()
+    };
+    let read_mcp = |req: &Value| {
+        let mut a = req.clone();
+        a.as_object_mut().unwrap().remove("action");
+        let rpc = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ted_workspace_workflow_readiness","arguments":a}});
+        let mut c = command()
+            .args(["mcp", "--config"])
+            .arg(&f.config)
+            .arg("--cwd")
+            .arg(git_root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(c.stdin.take().unwrap(), "{rpc}").unwrap();
+        let out = c.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let response: Value = serde_json::from_slice(&out.stdout).unwrap();
+        response["result"].clone()
+    };
+    let snap = || {
+        (
+            git(
+                &clone,
+                &["for-each-ref", "--format=%(refname) %(objectname)"],
+            ),
+            git(
+                &origin,
+                &["for-each-ref", "--format=%(refname) %(objectname)"],
+            ),
+            std::fs::read(clone.join(".git/config")).unwrap(),
+            std::fs::read(clone.join(".git/index")).unwrap(),
+            std::fs::read(&f.work_path).unwrap(),
+            std::fs::read(&live).unwrap(),
+            std::fs::read(pist.join("pist.toml")).unwrap(),
+        )
+    };
+    let before = snap();
+    let out = read_cli(&readiness);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let evidence: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(evidence["scope"], "pre_branch_read_only_evidence");
+    assert_eq!(evidence["status"], "exact_observations_match");
+    assert_eq!(evidence["subtask"], "DEMO-2");
+    assert_eq!(evidence["jira_content_type_id"], "21");
+    assert_eq!(evidence["jira_exact_child_rechecked"], true);
+    assert_eq!(evidence["live_commit_sha"], expected);
+    assert_eq!(evidence["epic_sha"], epic_sha);
+    assert_eq!(evidence["epic_local_object_verified"], false);
+    assert_eq!(evidence["epic_environment"], "dev");
+    assert_eq!(evidence["evidence_complete"], true);
+    for name in [
+        "write_authorized",
+        "worktree_preparation_authorized",
+        "branch_creation_authorized",
+        "jira_create_authorized",
+        "merge_authorized",
+        "deploy_authorized",
+        "push_authorized",
+        "provider_launch_authorized",
+        "deployment_proven",
+        "apply_supported",
+    ] {
+        assert_eq!(evidence[name], false, "{name}");
+    }
+    let stable = |mut v: Value| {
+        assert!(v["live_observed_at"].is_string());
+        v.as_object_mut().unwrap().remove("live_observed_at");
+        v
+    };
+    let rpc = read_mcp(&readiness);
+    assert_eq!(rpc["isError"], false, "{rpc}");
+    assert_eq!(
+        stable(evidence.clone()),
+        stable(serde_json::from_str(rpc["content"][0]["text"].as_str().unwrap()).unwrap())
+    );
+    struct Running(std::process::Child);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut daemon = Running(
+        command()
+            .args(["daemon", "--config"])
+            .arg(&f.config)
+            .arg("--cwd")
+            .arg(git_root)
+            .arg("--no-open")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let url = loop {
+        assert!(
+            daemon.0.try_wait().unwrap().is_none(),
+            "fixture daemon exited"
+        );
+        if let Ok(v) = std::fs::read_to_string(f.root.join("state/daemon.url")) {
+            break v;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "fixture daemon start timeout"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let (address, token) = url.trim().split_once("/#token=").unwrap();
+    let address = address.strip_prefix("http://").unwrap();
+    let read_http = |req: &Value, auth: &str| {
+        use std::io::Read;
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(185)))
+            .unwrap();
+        let body = req.to_string();
+        write!(stream,"POST /api/workspace HTTP/1.1\r\nHost: {address}\r\nOrigin: http://{address}\r\nX-Ted-Token: {auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        let (head, body) = response
+            .split_once("\r\n\r\n")
+            .unwrap_or_else(|| panic!("Invalid HTTP fixture response: {response:?}"));
+        (
+            head.split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse::<u16>()
+                .unwrap(),
+            serde_json::from_str::<Value>(body).unwrap_or(Value::Null),
+        )
+    };
+    let (status, http_evidence) = read_http(&readiness, token);
+    assert_eq!(status, 200, "{http_evidence}");
+    assert_eq!(stable(evidence), stable(http_evidence));
+    assert_ne!(read_http(&readiness, "wrong-token").0, 200);
+    assert_eq!(before, snap());
+    for (field, value) in [
+        ("environment", json!("prod")),
+        ("epic_ref", json!("refs/heads/epic/wrong")),
+        ("expected_epic_sha", json!("a".repeat(40))),
+        ("expected_draft_digest", json!("b".repeat(64))),
+        ("live_key", json!("beta")),
+        ("package", json!("p99")),
+    ] {
+        let mut denied = readiness.clone();
+        denied[field] = value;
+        let denied_cli = read_cli(&denied);
+        assert!(!denied_cli.status.success(), "{field}");
+        assert_eq!(read_mcp(&denied)["isError"], true, "{field}");
+        assert_ne!(read_http(&denied, token).0, 200, "{field}");
+        assert_eq!(before, snap());
+    }
+    // No expected SHA: a contradictory second observed epic advertisement
+    // must be denied by the paired observation itself on all three surfaces.
+    let mut changed = readiness.clone();
+    changed.as_object_mut().unwrap().remove("expected_epic_sha");
+    std::fs::write(&drift_file, "drift").unwrap();
+    {
+        std::fs::write(&observations, "").unwrap();
+        assert!(!read_cli(&changed).status.success());
+        assert_eq!(
+            std::fs::read_to_string(&observations)
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+        std::fs::write(&observations, "").unwrap();
+        assert_eq!(read_mcp(&changed)["isError"], true);
+        assert_eq!(
+            std::fs::read_to_string(&observations)
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+        std::fs::write(&observations, "").unwrap();
+        assert_ne!(read_http(&changed, token).0, 200);
+        assert_eq!(
+            std::fs::read_to_string(&observations)
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+    }
+    std::fs::remove_file(&drift_file).unwrap();
+    // A contradictory Jira child fails before Git; a changed actor after
+    // Git must fail the final cross-evidence recheck.
+    std::fs::write(f.root.join("scenario"), "wrong_content").unwrap();
+    std::fs::write(&observations, "").unwrap();
+    assert!(!read_cli(&readiness).status.success());
+    assert_eq!(std::fs::read_to_string(&observations).unwrap(), "");
+    std::fs::write(f.root.join("scenario"), "context_changed").unwrap();
+    let _ = std::fs::remove_file(f.root.join("context-seen"));
+    std::fs::write(&observations, "").unwrap();
+    assert_eq!(read_mcp(&readiness)["isError"], true);
+    assert_eq!(
+        std::fs::read_to_string(&observations)
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    std::fs::remove_file(f.root.join("context-seen")).unwrap();
+    std::fs::write(&observations, "").unwrap();
+    assert_ne!(read_http(&readiness, token).0, 200);
+    assert_eq!(
+        std::fs::read_to_string(&observations)
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    std::fs::remove_file(f.root.join("scenario")).unwrap();
+    drop(daemon);
+    assert_eq!(before, snap());
+    assert!(!git_root.join(".worktrees").exists());
     assert!(!f.root.join("unexpected-jira-write").exists());
     // Slug, remote identity, case aliases and unconfigured keys are never
     // accepted as a substitute for an explicit Pist service key.
