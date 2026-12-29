@@ -145,6 +145,107 @@ enabled=false
         json!({"key":key}),
     )
     .unwrap();
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ted"))
+            .args(["work", "--config"])
+            .arg(&cfg_path)
+            .arg("--cwd")
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = cli(&["analysis", "get", key]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        preview
+    );
+    let out = cli(&["analysis", "start", key, "--provider", "copilot"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["id"],
+        id
+    );
+    let draft_path = root.join("draft.json");
+    std::fs::write(&draft_path, serde_json::to_vec(&draft).unwrap()).unwrap();
+    let out = cli(&[
+        "analysis",
+        "save",
+        key,
+        "--expected-revision",
+        "1",
+        "--draft",
+        draft_path.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read(&work_path).unwrap(),
+        prior,
+        "idempotent CLI save"
+    );
+    let request_path = root.join("workspace.json");
+    std::fs::write(
+        &request_path,
+        serde_json::to_vec(&json!({"action":"work_get","key":key})).unwrap(),
+    )
+    .unwrap();
+    let generic = Command::new(env!("CARGO_BIN_EXE_ted"))
+        .args(["workspace", "--config"])
+        .arg(&cfg_path)
+        .arg("--cwd")
+        .arg(root)
+        .arg("--request")
+        .arg(&request_path)
+        .output()
+        .unwrap();
+    assert!(
+        generic.status.success(),
+        "{}",
+        String::from_utf8_lossy(&generic.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&generic.stdout).unwrap(),
+        mcp(
+            &cfg_path,
+            root,
+            "ted_workspace_work_get",
+            json!({"key":key})
+        )
+        .unwrap()
+    );
+    std::fs::write(
+        &request_path,
+        serde_json::to_vec(
+            &json!({"action":"analysis_approve","key":key,"expected_revision":1,"confirmed":true}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let denied = Command::new(env!("CARGO_BIN_EXE_ted"))
+        .args(["workspace", "--config"])
+        .arg(&cfg_path)
+        .arg("--cwd")
+        .arg(root)
+        .arg("--request")
+        .arg(&request_path)
+        .arg("--yes")
+        .output()
+        .unwrap();
+    assert!(!denied.status.success());
+    assert_eq!(std::fs::read(&work_path).unwrap(), prior);
     let fingerprint = preview["same_session_candidate"]["fingerprint"]
         .as_str()
         .unwrap();
@@ -205,9 +306,59 @@ enabled=false
     );
     assert_eq!(std::fs::read(&work_path).unwrap(), prior);
 
-    let mcp_approved = mcp(&cfg_path, root, "ted_workspace_analysis_approve", approval).unwrap();
-    let http_approved = parse(http(port, token, &origin, uri, Some(http_body)).await);
-    assert_eq!(http_approved, mcp_approved);
+    // Even an exact optimistic fingerprint is not a human proof.
+    assert!(mcp(&cfg_path, root, "ted_workspace_analysis_approve", approval).is_err());
+    assert!(
+        !http(port, token, &origin, uri, Some(http_body))
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    assert_eq!(std::fs::read(&work_path).unwrap(), prior);
+    let output = Command::new(env!("CARGO_BIN_EXE_ted"))
+        .args(["work", "--config"])
+        .arg(&cfg_path)
+        .arg("--cwd")
+        .arg(root)
+        .args([
+            "analysis",
+            "approve",
+            key,
+            "--expected-revision",
+            "1",
+            "--confirmed",
+            "--mode",
+            "same-session",
+            "--provider",
+            "copilot",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("TED masaüstündeki yerel insan onayı"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read(&work_path).unwrap(), prior);
+    let store = ted::work::Store::new(&root.join("state"));
+    let w = store.load(key).unwrap();
+    let review = ted::analysis_work::NativeApproval {
+        expected_revision: 1,
+        expected_draft_digest: ted::analysis_work::draft_digest(w.analysis.as_ref().unwrap()),
+        expected_package_digest: w.package_binding_digest(),
+        expected_same_session: Some(fingerprint.into()),
+        provider: ted::workspace::CliProvider::Copilot,
+        mode: ted::analysis_work::DevelopmentMode::SameSession,
+        accept_questions: false,
+        question_reason: String::new(),
+    };
+    // Only the native IPC may call this in the binary, after an OS dialog.
+    // This in-process synthetic fixture exercises exact redemption, not the OS dialog.
+    let (exact, _) = store.native_approval_prepare(key, &review).unwrap();
+    let proof = ted::approval_proof::mint_in_epoch(exact, ted::approval_proof::epoch()).unwrap();
+    let (approved, approved_id) = store.native_approval_apply(key, &review, &proof).unwrap();
+    assert!(store.native_approval_apply(key, &review, &proof).is_err());
+    let mcp_approved = json!({"id":approved_id,"work":approved});
     assert_eq!(mcp_approved["id"], id);
     assert_eq!(mcp_approved["work"]["sessions"], json!([source]));
     assert!(mcp_approved["work"]["analysis"]["approval"].is_null());
@@ -280,9 +431,19 @@ enabled=false
             .unwrap()
             .contains("Analiz aşamasında kod değişikliği")
     );
-    let reapproved = parse(http(port,token,&origin,uri,Some(json!({"action":"analysis_approve","key":key,"expected_revision":2,"confirmed":true,"mode":"same_session","expected_same_session":fingerprint}))).await);
-    assert_eq!(reapproved["id"], id);
-    assert_eq!(reapproved["work"]["sessions"], json!([source]));
+    assert!(!http(port,token,&origin,uri,Some(json!({"action":"analysis_approve","key":key,"expected_revision":2,"confirmed":true,"mode":"same_session","expected_same_session":fingerprint}))).await.starts_with("HTTP/1.1 200"));
+    let w = store.load(key).unwrap();
+    let review = ted::analysis_work::NativeApproval {
+        expected_revision: 2,
+        expected_draft_digest: ted::analysis_work::draft_digest(w.analysis.as_ref().unwrap()),
+        expected_package_digest: w.package_binding_digest(),
+        ..review
+    };
+    let (exact, _) = store.native_approval_prepare(key, &review).unwrap();
+    let proof = ted::approval_proof::mint_in_epoch(exact, ted::approval_proof::epoch()).unwrap();
+    let (approved, approved_id) = store.native_approval_apply(key, &review, &proof).unwrap();
+    assert_eq!(json!(approved_id), id);
+    assert_eq!(json!(approved.sessions), json!([source]));
     stop_tx.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(10), daemon)
         .await
