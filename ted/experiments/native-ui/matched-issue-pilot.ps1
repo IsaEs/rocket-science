@@ -19,6 +19,7 @@ $TedLock = 'fb041ec4548b050dd40f586963f7729fa2ebb42ab58d69fc10923573209ff499'
 $result = [ordered]@{
     schema=1; report_only=$true; native_windows_pilot=$true
     production_migration_authorized=$false; comparable_to_ted_app=$false
+    matched_viewport_stratum=$false; viewport_comparisons=@()
     vdi_verified=$false; native_scanout_verified=$false; gpu_mode_verified=$false
     gpui_source=$Pin; gpui_lock_sha256=$GpuiLock; ted_lock_sha256=$TedLock
     ted_head=$null; rustc=$null; os=[Environment]::OSVersion.VersionString
@@ -27,9 +28,10 @@ $result = [ordered]@{
     build=@{}; runs=@(); outcome='started'; failure_stage=$null
     limits=@(
         'Both arms are standalone full-list fixtures, not TED with daemon/terminal.',
-        'GPUI next-frame callback versus WebView two requestAnimationFrame callbacks are presentation observations, not scanout timestamps.',
+        'GPUI second-frame PRE-draw marker observes preceding dirty draw/prepaint versus WebView two requestAnimationFrame callbacks; not scanout timestamps.',
         'Startup uses external observer clock; ready-marker poll overhead is included.',
         'Process ancestry sampled counters; private committed bytes, CPU lower bounds, not exclusive RAM or renderer attribution.',
+        'Viewport/list geometry and DPI must match across arms; unmatched geometry is reported without a matched comparison.'
         'No system install, no company data, no VDI or production superiority claim.'
     )
 }
@@ -144,8 +146,10 @@ public static class PilotForeground {
         $null=New-Item -ItemType Directory -Path $runDir
         $output=Join-Path $runDir 'stdout.txt'
         $errors=Join-Path $runDir 'stderr.txt'
+        $markerFile=Join-Path $runDir 'markers.jsonl'
         $arguments=@(('"{0}"' -f $Fixture))
         if ($Arm -eq 'webview') { $arguments += ('"{0}"' -f (Join-Path $runDir 'profile')) }
+        $arguments += ('"{0}"' -f $markerFile)
         $record=[ordered]@{
             arm=$Arm; issue_count=$Count; order=$Order
             fixture_sha256=(Get-FileHash $Fixture -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -176,8 +180,8 @@ public static class PilotForeground {
                 do {
                     Observe-Sample
                     $found=@()
-                    if (Test-Path $output) {
-                        foreach ($line in (Get-Content -LiteralPath $output)) {
+                    if (Test-Path $markerFile) {
+                        foreach ($line in (Get-Content -LiteralPath $markerFile)) {
                             if ($line.StartsWith('PILOT ')) {
                                 try {
                                     $row=$line.Substring(6) | ConvertFrom-Json -AsHashtable -ErrorAction Stop
@@ -197,9 +201,24 @@ public static class PilotForeground {
                 if ($event.operation -ne $operation -or $event.count -ne $N -or $event.selected -ne $Selected) {
                     throw 'Fixture operation, count or selection mismatch.'
                 }
-                if ($event.observation -ne $(if($Arm -eq 'gpui'){'gpui_next_frame_callback'}else{'webview_two_animation_frames'}) -or
+                if ($event.observation -ne $(if($Arm -eq 'gpui'){'gpui_second_frame_pre_draw_marker'}else{'webview_two_animation_frames'}) -or
                     $null -eq $event.frame_observation_ms -or -not [double]::IsFinite([double]$event.frame_observation_ms) -or $event.frame_observation_ms -lt 0) { throw 'Invalid frame observation.' }
-                if ($null -eq $event.scroll_px -or -not [double]::IsFinite([double]$event.scroll_px) -or [Math]::Abs([double]$event.scroll_px - $ScrollExpected) -gt 8) { throw 'Fixture scroll observation mismatch.' }
+                if ($null -eq $event.scroll_px -or -not [double]::IsFinite([double]$event.scroll_px) -or [Math]::Abs([double]$event.scroll_px - $ScrollExpected) -gt 2) { throw 'Fixture scroll observation mismatch.' }
+                if ($event.materialized_rows -ne $N -or $event.selected_visible -isnot [bool] -or -not $event.selected_visible) {
+                    throw 'Realized row count or selected visibility mismatch.'
+                }
+                foreach ($field in @('viewport_width','viewport_height','list_width','list_height','device_pixel_ratio','selected_row_height')) {
+                    if ($null -eq $event[$field] -or -not [double]::IsFinite([double]$event[$field]) -or [double]$event[$field] -le 0) {
+                        throw 'Realized viewport, DPI or row geometry unavailable.'
+                    }
+                }
+                if ([Math]::Abs([double]$event.selected_row_height-28) -gt 1) { throw 'Realized row height differs.' }
+                if ($operation -ne 'ready') {
+                    foreach ($field in @('viewport_width','viewport_height','list_width','list_height','selected_row_height')) {
+                        if ([Math]::Abs([double]$event[$field]-[double]$record.ready_evidence[$field]) -gt 1) { throw 'Viewport changed during arm.' }
+                    }
+                    if ([Math]::Abs([double]$event.device_pixel_ratio-[double]$record.ready_evidence.device_pixel_ratio) -gt 0.01) { throw 'DPI changed during arm.' }
+                }
                 if (($operation -eq 'activate' -and $event.activated -ne $Selected) -or
                     ($operation -in @('ready','filter','clear','page_down','down') -and $null -ne $event.activated)) {
                     throw 'Fixture activation mismatch.'
@@ -283,7 +302,32 @@ public static class PilotForeground {
             Observe-Arm $arm $(if($arm -eq 'gpui'){$gpuiExe}else{$webviewExe}) $count $fixture $index
         }
     }
-    $result.outcome='verified_matched_fixture_observations'
+    # No matched comparison if actual logical content/list geometry or DPI
+    # differs between arms (window decorations can change the usable viewport).
+    $matched=$true
+    foreach ($count in @(500,2000)) {
+        $stratum=@($result.runs|Where-Object {$_.issue_count -eq $count})
+        if ($stratum.Count -ne 4) { throw 'Incomplete arm stratum.' }
+        $reference=$stratum[0].ready_evidence
+        $rows=@()
+        foreach ($armRun in $stratum) {
+            $observed=$armRun.ready_evidence
+            $same=$true
+            foreach ($field in @('viewport_width','viewport_height','list_width','list_height','selected_row_height')) {
+                if ([Math]::Abs([double]$observed[$field]-[double]$reference[$field]) -gt 1) { $same=$false }
+            }
+            if ([Math]::Abs([double]$observed.device_pixel_ratio-[double]$reference.device_pixel_ratio) -gt 0.01) { $same=$false }
+            if (-not $same) { $matched=$false }
+            $rows+=,[ordered]@{arm=$armRun.arm;order=$armRun.order;matched_reference=$same
+                viewport_width=$observed.viewport_width;viewport_height=$observed.viewport_height
+                list_width=$observed.list_width;list_height=$observed.list_height
+                device_pixel_ratio=$observed.device_pixel_ratio;row_height=$observed.selected_row_height}
+        }
+        $result.viewport_comparisons+=,[ordered]@{issue_count=$count;arms=$rows}
+    }
+    $result.matched_viewport_stratum=$matched
+    $result.outcome=if($matched){'verified_matched_geometry_fixture_observations'}else{'verified_fixture_observations_unmatched_viewport'}
+
 } catch {
     $result.failure_stage=$stage
     $result.outcome='incomplete'

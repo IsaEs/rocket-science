@@ -31,8 +31,12 @@ function draw(){
 }
 async function report(operation,start){
  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const box=list.getBoundingClientRect(), item=list.children[selected]?.getBoundingClientRect();
  const evidence={seq,operation,count:visible.length,selected:rows[visible[selected]].key,activated,
-  scroll_px:list.scrollTop,frame_observation_ms:performance.now()-start,observation:"webview_two_animation_frames",viewport_width:innerWidth,viewport_height:innerHeight,device_pixel_ratio:devicePixelRatio,runtime:operation==="ready"?navigator.userAgent:undefined};
+  scroll_px:list.scrollTop,frame_observation_ms:performance.now()-start,observation:"webview_two_animation_frames",
+  materialized_rows:list.children.length,selected_visible:!!item&&item.top>=box.top-1&&item.bottom<=box.top+list.clientHeight+1,
+  selected_row_height:item?.height,list_width:list.clientWidth,list_height:list.clientHeight,
+  viewport_width:innerWidth,viewport_height:innerHeight,device_pixel_ratio:devicePixelRatio,runtime:operation==="ready"?navigator.userAgent:undefined};
  const result=await fetch(location.pathname+"/event",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(evidence)});
  if(result.ok)busy=false;
 }

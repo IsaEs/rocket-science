@@ -10,7 +10,13 @@ use axum::{
     routing::{get, post},
 };
 use serde_json::Value;
-use std::{net::TcpListener, path::PathBuf};
+use std::{
+    fs::OpenOptions,
+    io::Write,
+    net::TcpListener,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 use tauri::{WebviewUrl, WebviewWindowBuilder};
 
 const TEMPLATE: &str = include_str!("../experiments/native-ui/webview-issue-pilot.html");
@@ -19,6 +25,13 @@ fn main() {
     let mut args = std::env::args_os().skip(1);
     let fixture = PathBuf::from(args.next().expect("fixture path"));
     let profile = PathBuf::from(args.next().expect("disposable WebView profile"));
+    let evidence = Arc::new(Mutex::new(
+        OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(PathBuf::from(args.next().expect("fixture evidence path")))
+            .expect("exclusive fixture evidence"),
+    ));
     assert!(
         !profile.exists(),
         "profile must be a new disposable directory"
@@ -54,10 +67,24 @@ fn main() {
         .route(&route, get(move || async move { Html(html) }))
         .route(
             &event_route,
-            post(|Json(value): Json<Value>| async move {
-                // The runner verifies exact sequence, operation and state.
-                println!("PILOT {value}");
-                StatusCode::NO_CONTENT
+            post(move |Json(value): Json<Value>| {
+                let evidence = evidence.clone();
+                async move {
+                    // The runner verifies exact sequence, operation and state.
+                    match evidence.lock() {
+                        Ok(mut file) => {
+                            if writeln!(file, "PILOT {value}")
+                                .and_then(|_| file.flush())
+                                .is_ok()
+                            {
+                                StatusCode::NO_CONTENT
+                            } else {
+                                StatusCode::INTERNAL_SERVER_ERROR
+                            }
+                        }
+                        _ => StatusCode::INTERNAL_SERVER_ERROR,
+                    }
+                }
             }),
         )
         .layer(DefaultBodyLimit::max(4096));

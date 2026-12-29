@@ -28,7 +28,13 @@ TED feature parity**.
 - Both examples materialize all visible-by-filter rows (not a GPUI-only
   virtualized list). Same key/type/summary/status columns, 28px logical
   row height, selection highlight and fixed requested 1280×820 client
-  viewport; report observed viewport and WebView runtime on readiness.
+  viewport; report actual viewport/list geometry, row height, DPI and WebView runtime.
+  Each event verifies realized materialized row count and selected-row
+  visibility from the laid-out UI, and stable viewport/DPI across the arm.
+  Across arms and repetitions the observed logical viewport and list
+  geometry must agree to 1px (DPI ratio to 0.01); if not, mark
+  `verified_fixture_observations_unmatched_viewport` and do not claim a
+  matched comparison.
 - Actual native keyboard commands, issued only after verifying the
   foreground HWND belongs to the exact owned fixture PID: F2 filter exact
   last key; F3 clear to original rows; PageDown selects row 25 and requests
@@ -41,11 +47,18 @@ TED feature parity**.
 - One warm-up cycle followed by eight measured cycles (40 measured
   actions) per owned process. Run both binaries ABBA for 500 and reverse
   ABBA for 2,000 on one hosted Windows runner. Actual build hashes and
-  source/fixture identity included. Three-second final settle only for
+  source/fixture identity included. Exclusive fixture-local marker JSONL files
+  avoid relying on GUI-subsystem stdout. Three-second final settle only for
   observation, not memory-leak proof.
-- GPUI event-to-next-frame callback vs WebView keydown-to-two animation
-  frames: separately labelled presentation **observations**, not a common
-  hardware scanout clock. External first-window / first-ready-marker
+- GPUI event-to-second-frame **pre-draw** marker vs WebView keydown-to-two
+  animation frames: separately labelled frame-boundary **observations**,
+  not a common hardware scanout clock. In pinned GPUI
+  [window.rs lines 2125–2166](https://github.com/zed-industries/gpui/blob/dae5f99965b8da7f845223060411f6ad9058de72/crates/gpui/src/window.rs#L2125-L2166)
+  next-frame callbacks run before that frame's draw. The first callback
+  schedules the subsequent callback after the requested dirty frame;
+  second callback rechecks realized scroll/row geometry from the preceding
+  draw/prepaint. It is explicitly still a pre-draw marker, not a timestamp
+  of hardware presentation. External first-window / first-ready-marker
   durations recorded separately, including driver polling overhead.
 - Existing ancestry/PID+birth sampling reports process-tree private
   committed bytes/CPU lower bounds, not root-only readings, exclusive RAM,
@@ -64,7 +77,9 @@ keyboard, scroll, focus or observation error, the JSON explicitly reports
 an incomplete pilot at its stage. No silent fallback or speed conclusion.
 
 Use the resulting report only after **both** implementations, both row
-counts and complete action checks pass. If a runner does not support
+counts, matching observed viewport/DPI stratum and complete action checks pass.
+If geometry is unmatched, artifact describes both arms but no matched ranking.
+If a runner does not support
 foreground input, mark that run unavailable rather than switching to an
 unmatched synthetic timer. Any real TED adoption decision still needs
 equivalent application semantics (editing, native PTY, docking, file/diff,

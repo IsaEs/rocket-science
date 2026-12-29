@@ -9,7 +9,12 @@ use gpui::{
 use gpui_platform::application;
 use serde::Deserialize;
 use serde_json::json;
-use std::{path::PathBuf, time::Instant};
+use std::{
+    fs::{File, OpenOptions},
+    io::Write,
+    path::PathBuf,
+    time::Instant,
+};
 
 #[derive(Deserialize)]
 struct Row {
@@ -32,26 +37,47 @@ struct Pilot {
     focus: FocusHandle,
     seq: usize,
     busy: bool,
+    evidence: File,
 }
 
 impl Pilot {
-    fn report(&self, operation: &str, elapsed: Instant, window: &Window) {
+    fn report(&mut self, operation: &str, elapsed: Instant, window: &Window) {
         let selected = self
             .visible
             .get(self.selected)
             .map(|idx| &self.rows[*idx].key);
-        println!(
+        // ScrollHandle child geometry is populated during prepaint. The
+        // second pre-draw callback observes the preceding dirty frame's
+        // geometry, not an assumed paint/presentation timestamp.
+        let viewport = self.scroll.bounds();
+        let offset = self.scroll.offset();
+        let row = self.scroll.bounds_for_item(self.selected);
+        let selected_visible = row.as_ref().is_some_and(|b| {
+            f32::from(b.top() + offset.y) >= f32::from(viewport.top()) - 1.
+                && f32::from(b.bottom() + offset.y) <= f32::from(viewport.bottom()) + 1.
+        });
+
+        writeln!(
+            self.evidence,
             "PILOT {}",
             json!({
                 "seq":self.seq,"operation":operation,"count":self.visible.len(),
                 "selected":selected,"activated":self.activated,
                 "scroll_px":-f32::from(self.scroll.offset().y),
                 "frame_observation_ms":elapsed.elapsed().as_secs_f64()*1000.0,
-                "observation":"gpui_next_frame_callback",
+                "observation":"gpui_second_frame_pre_draw_marker",
+                "materialized_rows":self.scroll.children_count(),
+                "selected_visible":selected_visible,
+                "selected_row_height":row.map(|b| f32::from(b.size.height)),
+                "list_width":f32::from(viewport.size.width),
+                "list_height":f32::from(viewport.size.height),
+                "device_pixel_ratio":window.scale_factor(),
                 "viewport_width":f32::from(window.viewport_size().width),
                 "viewport_height":f32::from(window.viewport_size().height)
             })
-        );
+        )
+        .expect("fixture evidence write");
+        self.evidence.flush().expect("fixture evidence flush");
     }
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -98,9 +124,14 @@ impl Pilot {
         self.seq += 1;
         self.busy = true;
         cx.notify();
-        cx.on_next_frame(window, move |view, window, _| {
-            view.report(operation, started, window);
-            view.busy = false;
+        // GPUI executes next-frame callbacks BEFORE its draw/prepaint.
+        // The following callback is at the next frame boundary after the
+        // requested dirty frame, so observed layout/visibility is realized.
+        cx.on_next_frame(window, move |_, window, cx| {
+            cx.on_next_frame(window, move |view, window, _| {
+                view.report(operation, started, window);
+                view.busy = false;
+            });
         });
     }
 }
@@ -168,7 +199,13 @@ impl Render for Pilot {
 }
 
 fn main() {
-    let fixture = PathBuf::from(std::env::args_os().nth(1).expect("fixture path"));
+    let mut args = std::env::args_os().skip(1);
+    let fixture = PathBuf::from(args.next().expect("fixture path"));
+    let evidence = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(PathBuf::from(args.next().expect("fixture evidence path")))
+        .expect("exclusive fixture evidence");
     let bytes = std::fs::read(fixture).expect("read synthetic fixture");
     assert!(bytes.len() <= 1024 * 1024);
     let fixture: Fixture = serde_json::from_slice(&bytes).expect("fixture JSON");
@@ -199,11 +236,14 @@ fn main() {
                         focus,
                         seq: 0,
                         busy: false,
+                        evidence,
                     }
                 });
                 let observed = view.clone();
-                window.on_next_frame(move |window, cx| {
-                    observed.update(cx, |view, _| view.report("ready", started, window))
+                window.on_next_frame(move |window, _| {
+                    window.on_next_frame(move |window, cx| {
+                        observed.update(cx, |view, _| view.report("ready", started, window))
+                    });
                 });
                 view
             },
