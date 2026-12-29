@@ -50,6 +50,40 @@ Config dosyasının tamamı: ted manual ayarlar.
   değildir. Farklı state dizinleri ve eski gizli terminal-host komutları
   bu süreçler arası yerel kilidin kapsamında değildir.
 
+
+## Yeni geliştirme için canlı taban kanıtı
+
+`ted_workspace_package_live_proof` veya aynı JSON ile
+`ted workspace --config ted.toml --request proof.json` (HTTP: `POST /api/workspace`, TED oturum tokenı gerekir)
+yalnızca güncel onaylı analiz revizyonu ve paket bağ digest'ine bağlı **tek yeni** paket için
+salt okunur Git kanıtı verir. Önce `ted_workspace_analysis_get` ve `ted_workspace_work_get` ile
+değerleri doğrulayın; aşağıdaki örnekte digest yer tutucudur:
+
+```json
+{"action":"package_live_proof","key":"DEMO-1","package":"p1","expected_revision":1,"expected_binding":"<güncel-digest>","live_key":"svc"}
+```
+
+MCP aracında `action` alanı kullanılmaz. Paket adı/depo tahmini yok:
+`[agent.repos.<tam-servis>]` altında açık mutlak ana klon yolu ve kimlik bilgisi
+içermeyen HTTPS origin (veya mutlak yerel Git deposu yolu) olmalı; bu yol
+Pist'in tam `[services]` veya `[libs]` girdisinin ana klonuyla eşleşmeli.
+Farklı canlı ortam kayıt anahtarı için açık ve origin repo kimliğiyle eşleşen
+`[releases.repos]` kaydı zorunludur. Varsayılan proje/ref kullanılmaz.
+Canlı seçim `origin/release/...`, `refs/heads/...` veya `refs/tags/...` olabilir;
+kısa isim yalnız tek bir uzak branch/tag varsa kabul edilir.
+
+İki güncel uzak ref gözleminin her biri görev branch'inin uzak sunucu tarafından
+ilan edilmediğini de doğrular (gizli veya erişilemeyen ref'lerin yokluğunu kanıtlamaz).
+Yerel origin-tracking ref/tag nesnesi, commit türü/annotated
+tag hedefi ile eşleşmelidir. Yerel ref eski veya nesne eksikse, yetkili fetch'i
+kullanıcıya sorun ve yeniden doğrulayın; bu araç fetch yapmaz. HEAD, ham SHA,
+belirsiz ad, yanlış origin, eski revizyon, mevcut görev branch/worktree veya legacy
+tanımında durur. HTTPS uzak okumada Git kullanıcı ayarı/credential helper/askpass/etkileşimli
+giriş çalıştırılmaz; bağlantı politikası gerektiriyorsa kanıt üretilmez. SSH ve URL
+helper transport bu ilk dar kapsamda yoktur. Dönen SHA yalnız anlık kanıttır;
+worktree açma, başlatma veya deploy yetkisi değildir. Strict Pist hazırlığı ayrıca
+açık kullanıcı onayı ve kendi güncel denetimini gerektirir. Mevcut çalışmalar korunur.
+
 ## ayarlar
 
 TED ayar dosyası TOML, version = 1. Windows yollarında C:/tools/radar.exe

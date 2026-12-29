@@ -324,6 +324,13 @@ fn overview(config: &TedConfig, state_dir: &Path) -> Result<Value> {
 pub enum Request {
     Overview,
     LiveVersions,
+    PackageLiveProof {
+        key: String,
+        package: String,
+        expected_revision: u64,
+        expected_binding: String,
+        live_key: String,
+    },
     Issues,
     Morning,
     FocusAdd {
@@ -509,15 +516,38 @@ pub async fn execute(
     state_dir: &Path,
 ) -> Result<Value> {
     use Request::*;
-    let store = Store::new(state_dir)
-        .with_session_root(&config.agent.session_root)
-        .with_origin_hints(crate::agent_run::origin_hints(&config.agent.repos));
+    // Exact proof uses only its one configured repository. Do not run origin
+    // hint discovery in unrelated repositories before this read-only request.
+    let store = Store::new(state_dir).with_session_root(&config.agent.session_root);
+    let store = if matches!(&req, PackageLiveProof { .. }) {
+        store
+    } else {
+        store.with_origin_hints(crate::agent_run::origin_hints(&config.agent.repos))
+    };
     match req {
         Overview => overview(config, state_dir),
         LiveVersions => {
             RadarBridge::new(&config.radar, cwd)
                 .read(crate::radar_bridge::ReadRequest::LiveVersions)
                 .await
+        }
+        PackageLiveProof {
+            key,
+            package,
+            expected_revision,
+            expected_binding,
+            live_key,
+        } => {
+            crate::package_live_proof::prove(
+                config,
+                state_dir,
+                &key,
+                &package,
+                expected_revision,
+                &expected_binding,
+                &live_key,
+            )
+            .await
         }
         Issues => Ok(
             json!({"tasks":issues::list(&RadarBridge::new(&config.radar,cwd),&config.jira).await?}),
