@@ -7,6 +7,8 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// Git'i başka repoya/config'e yönlendiren değişkenler. `GIT_SSH*`, `GIT_ASKPASS`, `GIT_SSL_*`,
 /// proxy ve `GIT_TERMINAL_PROMPT` gibi ağ/erişim ayarları şirket ağında gerektiği için korunur.
@@ -33,6 +35,71 @@ fn scrub_env(command: &mut Command, vars: impl Iterator<Item = std::ffi::OsStrin
     }
 }
 
+// Cap direct Git children in this Pist process, including desktop commands,
+// the runner and concurrent MCP/control requests. Not a system-wide limit:
+// Git may itself start helpers and independent Pist processes are independent.
+const GIT_PROCESS_LIMIT: usize = 4;
+const GIT_QUEUE_LIMIT: Duration = Duration::from_secs(15);
+struct GitSlots {
+    active: Mutex<usize>,
+    available: Condvar,
+    limit: usize,
+}
+impl GitSlots {
+    const fn new(limit: usize) -> Self {
+        Self {
+            active: Mutex::new(0),
+            available: Condvar::new(),
+            limit,
+        }
+    }
+    fn acquire(&self, timeout: Duration) -> io::Result<GitSlot<'_>> {
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut active, _) = self
+            .available
+            .wait_timeout_while(active, timeout, |n| *n >= self.limit)
+            .unwrap_or_else(|e| e.into_inner());
+        if *active >= self.limit {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Git işlem sırası dolu; yeni işlem başlatılmadı",
+            ));
+        }
+        *active += 1;
+        Ok(GitSlot(self))
+    }
+}
+struct GitSlot<'a>(&'a GitSlots);
+impl Drop for GitSlot<'_> {
+    fn drop(&mut self) {
+        let mut active = self.0.active.lock().unwrap_or_else(|e| e.into_inner());
+        *active -= 1;
+        self.0.available.notify_one();
+    }
+}
+static GIT_SLOTS: GitSlots = GitSlots::new(GIT_PROCESS_LIMIT);
+
+fn git_failure(repo: &Path, operation: &OsStr, stderr: &str) -> io::Error {
+    let stderr = mask_urls(stderr.trim());
+    // Only the fixed subcommand, never arguments/URL/config/env contents.
+    let op = match operation.to_str() {
+        Some("fetch") => "fetch",
+        Some("for-each-ref") => "for-each-ref",
+        Some("rev-parse") => "rev-parse",
+        Some("worktree") => "worktree",
+        Some("clone") => "clone",
+        Some("checkout") => "checkout",
+        _ => "other",
+    };
+    if stderr.contains("Out of memory") && stderr.contains("wchar_t") {
+        return err(format!(
+            "git ({}): {} [Git {}: Windows bellek ayırma hatası; işlem başarısız. Git sürümünü ve Windows commit belleğini kontrol edin; otomatik tekrar yapılmadı.]",
+            repo.display(), stderr, op
+        ));
+    }
+    err(format!("git ({}): {}", repo.display(), stderr))
+}
+
 fn run(repo: &Path, args: &[&OsStr]) -> io::Result<String> {
     run_timeout(repo, args, None)
 }
@@ -45,6 +112,19 @@ fn run_timeout(
 ) -> io::Result<String> {
     use std::io::Read;
     use std::process::Stdio;
+    let started = Instant::now();
+    let _slot = GIT_SLOTS.acquire(limit.map_or(GIT_QUEUE_LIMIT, |d| d.min(GIT_QUEUE_LIMIT)))?;
+    let limit = match limit {
+        Some(total) => Some(
+            total
+                .checked_sub(started.elapsed())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(|| {
+                    err("Git işlem sırası beklerken süre doldu; yeni işlem başlatılmadı")
+                })?,
+        ),
+        None => None,
+    };
     let mut command = Command::new("git");
     // refs/replace ve grafts sahte commit geçmişi gösteremesin.
     command
@@ -101,11 +181,11 @@ fn run_timeout(
     if status.success() {
         Ok(String::from_utf8_lossy(&stdout).into_owned())
     } else {
-        Err(err(format!(
-            "git ({}): {}",
-            repo.display(),
-            mask_urls(String::from_utf8_lossy(&stderr).trim())
-        )))
+        Err(git_failure(
+            repo,
+            args.first().copied().unwrap_or_else(|| OsStr::new("")),
+            &String::from_utf8_lossy(&stderr),
+        ))
     }
 }
 
@@ -2294,5 +2374,70 @@ mod tests {
         for bad in ["-x", "--upload-pack=x", "a..b", "a b", ""] {
             assert!(!is_ref(bad), "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod git_pressure_tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Barrier,
+    };
+    #[test]
+    fn slots_bound_parallel_children_and_release_on_drop() {
+        let slots = Arc::new(GitSlots::new(3));
+        let barrier = Arc::new(Barrier::new(13));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let threads: Vec<_> = (0..12)
+            .map(|_| {
+                let (slots, barrier, active, peak) =
+                    (slots.clone(), barrier.clone(), active.clone(), peak.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let _slot = slots.acquire(Duration::from_secs(5)).unwrap();
+                    let n = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(n, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                })
+            })
+            .collect();
+        barrier.wait();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert!(peak.load(Ordering::SeqCst) <= 3);
+        assert_eq!(*slots.active.lock().unwrap(), 0);
+        let _slot = slots.acquire(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn queue_timeout_does_not_acquire_a_slot() {
+        let slots = GitSlots::new(1);
+        let first = slots.acquire(Duration::from_millis(100)).unwrap();
+        assert!(matches!(slots.acquire(Duration::from_millis(10)),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut));
+        assert_eq!(*slots.active.lock().unwrap(), 1);
+        drop(first);
+        assert!(slots.acquire(Duration::from_millis(100)).is_ok());
+    }
+
+    #[test]
+    fn git_oom_diagnostic_preserves_failure_and_masks_credentials() {
+        let e = git_failure(Path::new("fixture"), OsStr::new("fetch"),
+            "fatal: Out of memory, (tried to allocate 4175 wchar_t's) https://user:secret@host/repo");
+        let msg = e.to_string();
+        assert!(msg.contains("4175 wchar_t"));
+        assert!(msg.contains("Git fetch"));
+        assert!(msg.contains("otomatik tekrar yapılmadı"));
+        assert!(!msg.contains("user:secret"));
+        let normal = git_failure(
+            Path::new("fixture"),
+            OsStr::new("fetch"),
+            "fatal: unknown ref",
+        );
+        assert!(!normal.to_string().contains("bellek"));
     }
 }
