@@ -1948,6 +1948,7 @@ mod tests {
             new_session: false,
             initial_prompt: None,
             review_prompt: None,
+            handoff_identity: None,
         };
         let host = TerminalHost {
             state_dir: dir.path().into(),
@@ -2169,6 +2170,7 @@ mod tests {
             new_session: false,
             initial_prompt: None,
             review_prompt: None,
+            handoff_identity: None,
         };
         std::fs::write(
             state.path().join(TABS_FILE),
