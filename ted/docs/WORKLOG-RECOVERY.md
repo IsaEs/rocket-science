@@ -65,3 +65,32 @@ Optional paired-process smoke (freshly built binaries; on Windows add .exe):
 It runs synthetic Jira and Tempo observations through the actual TED -> Radar
 subprocess protocol, checks the positive IDs, audits every HTTP path and
 asserts byte-identical saved draft contents.
+
+## Review plan (read-only, no authority or mutation)
+
+The same CLI, MCP and authenticated HTTP preview now returns an allowlisted
+`diagnosis` field:
+
+- `exact_positive_observation`: a fresh, correctly bound positive proof for
+  an immutable uncertain attempted receipt.
+- `exact_positive_preflight_blocked`: a fresh positive proof for an existing
+  preflight-blocked receipt; this is not an attempted-send attestation.
+- `remote_facts_unverified`: a valid bound unknown envelope.
+- `proof_unavailable`: no parseable result (transport, timeout, unsupported
+  or malformed proof). No raw provider errors are exposed.
+- `proof_binding_mismatch`: parsed proof disagrees with immutable revision
+  context, typed envelope version, token, backend, issue or exact ID, or
+  carries an unrecognized outcome/ID combination.
+
+Only the first category includes a proposed `review_plan` with
+`action: record_positive_observation_only`, unchanged `uncertain` status,
+native confirmation required, and local write, remote write and day unlock
+all unavailable. The proposal is bound to the response's exact date, issue,
+revision, backend and confirmed ID. It is not an approval nonce, reusable
+capability, stored attestation or authorization to mark the receipt sent.
+All other categories have a null plan. The UI displays the proposal and
+why the existing fence remains but provides no execution control. Legacy
+unrecognized outcomes are no longer presented by inventory as eligible for
+the exact receipt proof. No production write path, retry or local receipt
+update is introduced; actual native authority, atomic persistence and a
+future explicit decision remain separate, held work.
