@@ -1183,7 +1183,22 @@ fn start_terminal(
     // windows (or an attach) cannot both start it; released again if nothing starts.
     // Every Jira-kind launch (first start or resume) of a handoff target goes through the one
     // claim: a first start takes it, anything already claimed or live is refused.
-    let token = if selection.kind == SelectionKind::Jira {
+    // Keep the ordinary checkout guard until synchronous local/host dispatch and
+    // registration have finished. A durable pending/starting handoff already
+    // owns its checkout, even if there is not yet any process evidence.
+    let _ordinary_guard =
+        if selection.kind == SelectionKind::Jira && selection.handoff_identity.is_none() {
+            ted::work::Store::new(&host.state_dir)
+                .guard_ordinary_launch(
+                    &selection.key,
+                    &selection.id,
+                    Some((&selection.session_id, &selection.program, &selection.cwd)),
+                )
+                .map_err(error)?
+        } else {
+            None
+        };
+    let token = if selection.kind == SelectionKind::Jira && selection.handoff_identity.is_some() {
         match ted::work::Store::new(&host.state_dir)
             .handoff_claim_launch(
                 &selection.key,
@@ -1193,7 +1208,9 @@ fn start_terminal(
             .map_err(error)?
         {
             ted::work::LaunchClaim::Claimed(t) => Some(t),
-            ted::work::LaunchClaim::NotHandoff => None,
+            ted::work::LaunchClaim::NotHandoff => {
+                return Err("Handoff selection changed; select the session again".into());
+            }
             ted::work::LaunchClaim::AlreadyLaunched => {
                 return Err(ted::work::Store::new(&host.state_dir)
                     .launch_refusal(&selection.key, &selection.id));

@@ -307,7 +307,13 @@ fn resume(state_dir: &Path, key: &str, id: &str, confirmed: bool) -> Result<Valu
         !spec.native_handoff,
         "Handoff launch is supported only by the native TED terminal"
     );
-    Store::new(state_dir).verify_ordinary_launch(key, id)?;
+    let _ordinary_guard = Store::new(state_dir).guard_ordinary_launch(
+        key,
+        id,
+        spec.cwd
+            .as_deref()
+            .map(|cwd| (spec.session_id.as_str(), spec.program, cwd)),
+    )?;
     // A resume is the only interactive command here. Never launch arbitrary recorded commands.
     #[cfg(windows)]
     if spec.can_launch {

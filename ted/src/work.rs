@@ -1909,7 +1909,6 @@ impl Store {
         key: &str,
         source_id: &str,
     ) -> Result<(crate::file_lock::FileLock, PathBuf)> {
-        use sha2::{Digest, Sha256};
         let Some(cwd) = self
             .load(key)
             .ok()
@@ -1921,30 +1920,30 @@ impl Store {
         let Some(top) = crate::handoff_snapshot::canonical_toplevel(&cwd) else {
             bail!("Kaynak Git deposu doğrulanamadı; aktarım talebi verilemez");
         };
+        Ok((self.lock_checkout(&top)?, top))
+    }
+
+    fn lock_checkout(&self, top: &Path) -> Result<crate::file_lock::FileLock> {
+        use sha2::{Digest, Sha256};
         let digest = Sha256::digest(top.to_string_lossy().to_lowercase().as_bytes());
         let name: String = digest.iter().take(12).map(|b| format!("{b:02x}")).collect();
         let dir = self.state_dir().join("handoff-locks");
-        std::fs::create_dir_all(&dir)?;
-        Ok((
-            crate::file_lock::FileLock::acquire(&dir.join(format!("{name}.lock")))?,
-            top,
-        ))
+        crate::file_lock::FileLock::acquire(&dir.join(format!("{name}.lock")))
     }
 
     /// Unknown/corrupt records cannot be assumed unrelated to a checkout or
     /// UUID. Textual needles are not proof of absence (JSON escapes, aliases).
     ///
-    /// `strict` (handoff creation/claim/rollback) refuses on any unreadable or corrupt record,
-    /// naming the file and how to fix it. Ordinary work (`strict == false`) is never blocked by an
-    /// unrelated record: such records are skipped, because a handoff start is the only thing
-    /// that needs a complete ownership inventory.
+    /// `strict` (handoff creation/claim/rollback and ordinary Git checkout admission)
+    /// refuses on any unreadable or corrupt record, naming the file and how to fix it.
+    /// Other ordinary work (`strict == false`) skips unrelated unreadable records.
     fn other_records(&self, current: &str, strict: bool) -> Result<Vec<Work>> {
         let keys = match self.keys() {
             Ok(keys) => keys,
             Err(_) if !strict => return Ok(Vec::new()),
             Err(e) => {
                 return Err(e).context(
-                    "İş kayıtları dizini okunamadı; state_dir/work izinlerini kontrol edin (yeni aktarım başlatılamaz, diğer işler etkilenmez)",
+                    "İş kayıtları dizini okunamadı; state_dir/work izinlerini kontrol edin (checkout sahipliği doğrulanamıyor)",
                 );
             }
         };
@@ -2255,8 +2254,17 @@ impl Store {
             .iter()
             .find(|s| s.id == id)
             .context("Oturum bulunamadı")?;
-        // Maintain the checkout->issue lock order. Ordinary sessions retain
-        // their existing launch path; handoff may only first-start natively.
+        // Ordinary starts must observe a durable handoff reservation too. The
+        // actual launchers keep their ordinary guard across synchronous dispatch.
+        if before_row.handoff.is_none() {
+            ensure!(
+                expected_handoff_identity.is_none(),
+                "Handoff selection changed"
+            );
+            let _ordinary = self.guard_ordinary_launch(key, id, None)?;
+            return Ok(LaunchClaim::NotHandoff);
+        }
+        // Maintain the checkout->issue lock order.
         let checkout = if before_row
             .handoff
             .as_ref()
@@ -2318,10 +2326,7 @@ impl Store {
                 row.handoff.is_some(),
             )?;
         }
-        let Some(h) = row.handoff.as_ref() else {
-            ensure!(before_row.handoff.is_none(), "Handoff record changed");
-            return Ok(LaunchClaim::NotHandoff);
-        };
+        let h = row.handoff.as_ref().context("Handoff record changed")?;
         let before_state = h.state();
         if !matches!(before_state, LaunchState::Pending | LaunchState::Live) {
             return Ok(LaunchClaim::AlreadyLaunched);
@@ -2389,6 +2394,43 @@ impl Store {
     /// External launcher is never permitted to take a handoff claim, even
     /// if the record changed after its read-only resume information.
     pub fn verify_ordinary_launch(&self, key: &str, id: &str) -> Result<()> {
+        let _ordinary = self.guard_ordinary_launch(key, id, None)?;
+        Ok(())
+    }
+
+    /// Admission to a verified Git checkout, using the same lock as handoff
+    /// create/claim. Callers must retain the returned guard through synchronous
+    /// launch and process registration. For a known legacy launch directory,
+    /// the selected UUID/provider/cwd is re-read under the guard.
+    ///
+    /// This is not a process-lifetime lease: it does not claim evidence for
+    /// external/uncertain host launches, a crashed launcher or non-Git paths.
+    pub fn guard_ordinary_launch(
+        &self,
+        key: &str,
+        id: &str,
+        selected: Option<(&str, &str, &Path)>,
+    ) -> Result<Option<crate::file_lock::FileLock>> {
+        let before = self.load(key)?;
+        let before_row = before
+            .sessions
+            .iter()
+            .find(|s| s.id == id)
+            .context("Session missing")?;
+        let cwd = selected
+            .map(|(_, _, cwd)| cwd)
+            .or(before_row.cwd.as_deref());
+        let top = cwd.and_then(crate::handoff_snapshot::canonical_toplevel);
+        let checkout = top.as_deref().map(|t| self.lock_checkout(t)).transpose()?;
+        // Preserve the existing checkout -> Claude UUID -> issue lock order.
+        // UUID validation remains a short critical section, not a process lease.
+        let _uuid_lock = if crate::workspace::CliProvider::for_session(before_row)
+            == Some(crate::workspace::CliProvider::Claude)
+        {
+            Some(self.claude_uuid_lock(&before_row.external_id.to_ascii_lowercase())?)
+        } else {
+            None
+        };
         let _lock = self.lock(key)?;
         let w = self.load(key)?;
         let row = w
@@ -2396,6 +2438,12 @@ impl Store {
             .iter()
             .find(|s| s.id == id)
             .context("Session missing")?;
+        ensure!(
+            row.cwd == before_row.cwd
+                && row.external_id == before_row.external_id
+                && row.agent == before_row.agent,
+            "Ordinary launch selection changed"
+        );
         ensure!(row.handoff.is_none(), "Handoff is native-first-only");
         ensure!(
             !w.sessions
@@ -2416,7 +2464,29 @@ impl Store {
                 row.handoff.is_some(),
             )?;
         }
-        Ok(())
+        let current_cwd = if let Some((uuid, provider, selected_cwd)) = selected {
+            let spec = crate::workspace::resume_spec(&self.state_dir(), key, id)?;
+            ensure!(
+                spec.native_handoff_identity.is_none()
+                    && spec.session_id == uuid
+                    && spec.program == provider
+                    && spec.cwd.as_deref() == Some(selected_cwd),
+                "Ordinary launch selection changed; select the session again"
+            );
+            Some(selected_cwd)
+        } else {
+            row.cwd.as_deref()
+        };
+        ensure!(
+            current_cwd.and_then(crate::handoff_snapshot::canonical_toplevel) == top,
+            "Ordinary checkout changed while acquiring lock"
+        );
+        if let Some(top) = &top
+            && let Some((other_key, other_id)) = self.pending_handoff_on(top, &w, None)?
+        {
+            bail!("Ordinary launch refused: checkout held by handoff {other_key}/{other_id}");
+        }
+        Ok(checkout)
     }
 
     pub(crate) fn verify_resume_uuid(&self, key: &str, w: &Work, row: &AgentSession) -> Result<()> {

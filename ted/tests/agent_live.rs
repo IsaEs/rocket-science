@@ -3297,3 +3297,214 @@ fn review_resume_refuses_stale_owner_generation_before_spawn() {
         before
     );
 }
+
+#[test]
+fn ordinary_launch_refuses_checkout_reserved_by_pending_or_starting_handoff() {
+    use ted::work::LaunchClaim;
+    let temp = tempfile::tempdir().unwrap();
+    let repo = tree(temp.path(), "repo");
+    git_init(&repo);
+    let nested = repo.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let other = tree(temp.path(), "other");
+    git_init(&other);
+    let state = temp.path().join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![
+            session("s1", "GitHub Copilot", U_LIVE, &repo),
+            session("s2", "Claude", U_OTHER, &nested),
+        ],
+    );
+    save(
+        &state,
+        "DEMO-2",
+        vec![session("s1", "GitHub Copilot", U_EXITED, &nested)],
+    );
+    save(
+        &state,
+        "DEMO-3",
+        vec![session(
+            "s1",
+            "Claude",
+            "11111111-1111-4111-8111-111111112222",
+            &other,
+        )],
+    );
+    let store = ted::work::Store::new(&state);
+    assert_eq!(
+        claim_current_handoff(&store, "DEMO-2", "s1").unwrap(),
+        LaunchClaim::NotHandoff
+    );
+    let p = store.handoff_preview("DEMO-1", "s1", Some("text")).unwrap();
+    let (_, target) = store
+        .handoff_create(
+            "DEMO-1",
+            "s1",
+            "text",
+            true,
+            p["approval"]["token"].as_str().unwrap(),
+        )
+        .unwrap();
+    let refuse = || {
+        for (key, id) in [("DEMO-1", "s2"), ("DEMO-2", "s1")] {
+            let before = std::fs::read(state.join("work").join(key).join("work.json")).unwrap();
+            assert!(
+                store.verify_ordinary_launch(key, id).is_err(),
+                "external ordinary launch allowed"
+            );
+            assert!(
+                claim_current_handoff(&store, key, id).is_err(),
+                "native ordinary launch allowed"
+            );
+            assert_eq!(
+                std::fs::read(state.join("work").join(key).join("work.json")).unwrap(),
+                before
+            );
+        }
+        assert!(store.verify_ordinary_launch("DEMO-3", "s1").is_ok());
+        assert_eq!(
+            claim_current_handoff(&store, "DEMO-3", "s1").unwrap(),
+            LaunchClaim::NotHandoff
+        );
+    };
+    refuse();
+    let LaunchClaim::Claimed(token) = claim_current_handoff(&store, "DEMO-1", &target).unwrap()
+    else {
+        panic!("claim")
+    };
+    refuse();
+    let uuid = store
+        .load("DEMO-1")
+        .unwrap()
+        .sessions
+        .into_iter()
+        .find(|s| s.id == target)
+        .unwrap()
+        .external_id;
+    let mut fixture = Fixture {
+        children: vec![sleeper()],
+    };
+    let reg = agent_live::register_handoff(
+        &state,
+        &spec(&uuid, "DEMO-1", &target, &repo),
+        fixture.children[0].id(),
+        &token,
+    )
+    .unwrap();
+    store
+        .handoff_complete_launch("DEMO-1", &target, &uuid, &token, &reg)
+        .unwrap();
+    refuse();
+    kill(fixture.children.pop().unwrap());
+    agent_live::mark_ended(&state, &reg).unwrap();
+    assert!(store.verify_ordinary_launch("DEMO-2", "s1").is_ok());
+    assert_eq!(
+        claim_current_handoff(&store, "DEMO-2", "s1").unwrap(),
+        LaunchClaim::NotHandoff
+    );
+}
+
+#[test]
+fn ordinary_guard_holds_same_checkout_lock_until_native_evidence_exists() {
+    use sha2::{Digest, Sha256};
+    let temp = tempfile::tempdir().unwrap();
+    let repo = tree(temp.path(), "repo");
+    git_init(&repo);
+    let state = temp.path().join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo)],
+    );
+    let mut ordinary = session("s1", "Claude", U_OTHER, &repo);
+    ordinary.as_object_mut().unwrap().remove("analysis_session");
+    save(&state, "DEMO-2", vec![ordinary]);
+    let store = ted::work::Store::new(&state);
+    let p = store.handoff_preview("DEMO-1", "s1", Some("text")).unwrap();
+    let selected = ted::workspace::resume_spec(&state, "DEMO-2", "s1").unwrap();
+    let before = std::fs::read(state.join("work/DEMO-2/work.json")).unwrap();
+    assert!(
+        store
+            .guard_ordinary_launch(
+                "DEMO-2",
+                "s1",
+                Some((U_EXITED, selected.program, selected.cwd.as_deref().unwrap()))
+            )
+            .is_err()
+    );
+    assert_eq!(
+        std::fs::read(state.join("work/DEMO-2/work.json")).unwrap(),
+        before
+    );
+    let guard = store
+        .guard_ordinary_launch(
+            "DEMO-2",
+            "s1",
+            Some((
+                &selected.session_id,
+                selected.program,
+                selected.cwd.as_deref().unwrap(),
+            )),
+        )
+        .unwrap()
+        .expect("verified Git checkout guard");
+    // The very same kernel lock that handoff_create/claim take is held.
+    let top = ted::handoff_snapshot::canonical_toplevel(&repo).unwrap();
+    let digest = Sha256::digest(top.to_string_lossy().to_lowercase().as_bytes());
+    let name: String = digest.iter().take(12).map(|b| format!("{b:02x}")).collect();
+    let lock_path = state.join("handoff-locks").join(format!("{name}.lock"));
+    assert!(
+        ted::file_lock::FileLock::try_acquire(&lock_path)
+            .unwrap()
+            .is_none()
+    );
+    let mut fixture = Fixture {
+        children: vec![sleeper()],
+    };
+    let reg = agent_live::register(
+        &state,
+        &spec(U_OTHER, "DEMO-2", "s1", &repo),
+        fixture.children[0].id(),
+    )
+    .unwrap();
+    drop(guard);
+    assert!(
+        ted::file_lock::FileLock::try_acquire(&lock_path)
+            .unwrap()
+            .is_some()
+    );
+    let before = std::fs::read(state.join("work/DEMO-1/work.json")).unwrap();
+    // A handoff created from the earlier preview cannot proceed now: the
+    // synchronous ordinary launch has registered actual live evidence.
+    assert!(
+        store
+            .handoff_create(
+                "DEMO-1",
+                "s1",
+                "text",
+                true,
+                p["approval"]["token"].as_str().unwrap()
+            )
+            .is_err()
+    );
+    assert_eq!(
+        std::fs::read(state.join("work/DEMO-1/work.json")).unwrap(),
+        before
+    );
+    kill(fixture.children.pop().unwrap());
+    agent_live::mark_ended(&state, &reg).unwrap();
+    let fresh = store.handoff_preview("DEMO-1", "s1", Some("text")).unwrap();
+    assert!(
+        store
+            .handoff_create(
+                "DEMO-1",
+                "s1",
+                "text",
+                true,
+                fresh["approval"]["token"].as_str().unwrap()
+            )
+            .is_ok()
+    );
+}
