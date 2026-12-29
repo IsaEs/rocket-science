@@ -2005,16 +2005,15 @@ async fn execute_cli(
     settings_path: Option<PathBuf>,
     env_overrides: HashMap<String, Zeroizing<String>>,
 ) -> Result<()> {
-    if settings_path.is_some()
-        && matches!(
-            &cli.command,
-            Commands::Jira {
-                action: JiraAction::WorklogProof { .. }
-            } | Commands::Tempo {
-                action: TempoAction::WorklogProof { .. }
-            }
-        )
-    {
+    let proof_only = matches!(
+        &cli.command,
+        Commands::Jira {
+            action: JiraAction::WorklogProof { .. }
+        } | Commands::Tempo {
+            action: TempoAction::WorklogProof { .. }
+        }
+    );
+    if settings_path.is_some() && proof_only {
         anyhow::bail!("Worklog proof requires a direct CLI process with stdin");
     }
     match cli.command {
@@ -2288,6 +2287,11 @@ async fn execute_cli(
         Some(path) => Settings::load_path(&path)?,
         None => Settings::load_from(&cwd)?,
     };
+    // Do not even open/create the persistent cache (which performs a write
+    // transaction) before taking the fresh no-cache proof transport copy.
+    if proof_only {
+        settings.cache.enabled = false;
+    }
     let profile_name = cli
         .profile
         .clone()

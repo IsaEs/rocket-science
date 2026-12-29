@@ -40,7 +40,11 @@ async fn run(backend: &'static str, scenario: &'static str) -> (Option<Value>, u
     let url = format!("http://{}", listener.local_addr().unwrap());
     let temp = tempfile::tempdir().unwrap();
     let settings = temp.path().join("settings.json");
-    std::fs::write(&settings,json!({"active_profile":"fixture","profiles":{"fixture":{"jira":{"url":url,"token":"synthetic"}}},"network":{"accept_invalid_certs":false,"timeout_seconds":3,"bypass_proxy":true},"cache":{"enabled":false}}).to_string()).unwrap();
+    // Even with normal caching enabled, proof must not open or initialize
+    // a cache DB (its open path itself commits a write transaction).
+    let cache_root = temp.path().join("cache-root");
+    let cache_for_child = cache_root.clone();
+    std::fs::write(&settings,json!({"active_profile":"fixture","profiles":{"fixture":{"jira":{"url":url,"token":"synthetic"}}},"network":{"accept_invalid_certs":false,"timeout_seconds":3,"bypass_proxy":true},"cache":{"enabled":true}}).to_string()).unwrap();
     let site = format!("{url}/rest/api/2");
     let payload = Payload {
         backend,
@@ -249,6 +253,8 @@ async fn run(backend: &'static str, scenario: &'static str) -> (Option<Value>, u
             let mut c = Command::new(env!("CARGO_BIN_EXE_radar"));
             c.current_dir(temp.path())
                 .env("RADAR_SETTINGS_PATH", settings)
+                .env("XDG_CACHE_HOME", &cache_for_child)
+                .env("LOCALAPPDATA", &cache_for_child)
                 .args(["--json", "--fresh", "--no-daemon", backend, "worklog-proof"])
                 .arg(format!("--token={token}"))
                 .stdin(Stdio::piped())
@@ -264,7 +270,12 @@ async fn run(backend: &'static str, scenario: &'static str) -> (Option<Value>, u
                 .unwrap()
                 .write_all(payload.as_bytes())
                 .unwrap();
-            child.wait_with_output().unwrap()
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                !cache_for_child.exists(),
+                "proof must never create cache state"
+            );
+            output
         }),
     )
     .await
@@ -291,6 +302,8 @@ async fn run(backend: &'static str, scenario: &'static str) -> (Option<Value>, u
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exact_positive_only_and_never_remote_write() {
     let mut tasks = Vec::new();
+    // Avoid spawning dozens of Radar processes concurrently on VDI/CI hosts.
+    let gate = Arc::new(tokio::sync::Semaphore::new(4));
     for backend in ["jira", "tempo"] {
         let mut scenarios = vec![
             "positive",
@@ -331,7 +344,9 @@ async fn exact_positive_only_and_never_remote_write() {
             ]
         });
         for scenario in scenarios {
+            let gate = gate.clone();
             tasks.push(tokio::spawn(async move {
+                let _permit = gate.acquire().await.unwrap();
                 let (result, n) = run(backend, scenario).await;
                 match scenario {
                     "positive" => {
