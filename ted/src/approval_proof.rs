@@ -138,6 +138,26 @@ fn redeem_in(table: &Table, proof: Option<&str>, binding: [u8; 32]) -> Result<()
     Ok(())
 }
 
+/// Fixture-private instance of the real proof machinery. No production caller,
+/// global table, native dialog, network or cross-process identity is implied.
+#[cfg(test)]
+pub(crate) struct TestProofTable(Table);
+
+#[cfg(test)]
+impl TestProofTable {
+    pub(crate) fn new() -> Self {
+        Self(Table::new(Vec::new()))
+    }
+
+    pub(crate) fn mint(&self, binding: [u8; 32]) -> Result<String> {
+        mint_in(&self.0, binding, TTL, None)
+    }
+
+    pub(crate) fn redeem(&self, proof: Option<&str>, binding: [u8; 32]) -> Result<()> {
+        redeem_in(&self.0, proof, binding)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

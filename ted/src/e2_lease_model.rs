@@ -551,6 +551,339 @@ impl Fixture {
     }
 }
 
+// This adapter models the *combination* of the existing actual one-time
+// proof mechanism and the durable CAS. It is never a production controller
+// or executor: the trusted fixture issues proofs for exact simulated principals.
+mod proof_bound {
+    use super::*;
+    use crate::approval_proof::{self, TestProofTable};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Effect {
+        Grant(Actor),
+        Revoke,
+        Rollback,
+        OrdinaryStart(Actor),
+        Resume(Actor),
+        HandoffStart(Actor),
+    }
+
+    impl Effect {
+        fn authority_action(self) -> (Authority, Action) {
+            match self {
+                Self::Grant(actor) => (Authority::Controller, Action::Grant(actor)),
+                Self::Revoke => (Authority::Controller, Action::Revoke),
+                Self::Rollback => (Authority::Controller, Action::Rollback),
+                Self::OrdinaryStart(actor) | Self::Resume(actor) | Self::HandoffStart(actor) => {
+                    (Authority::Owner(actor), Action::Begin)
+                }
+            }
+        }
+
+        fn tag(self) -> &'static str {
+            match self {
+                Self::Grant(Actor::Alice) => "grant/alice",
+                Self::Grant(Actor::Bob) => "grant/bob",
+                Self::Revoke => "revoke",
+                Self::Rollback => "rollback",
+                Self::OrdinaryStart(Actor::Alice) => "ordinary/alice",
+                Self::OrdinaryStart(Actor::Bob) => "ordinary/bob",
+                Self::Resume(Actor::Alice) => "resume/alice",
+                Self::Resume(Actor::Bob) => "resume/bob",
+                Self::HandoffStart(Actor::Alice) => "handoff/alice",
+                Self::HandoffStart(Actor::Bob) => "handoff/bob",
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct Request {
+        expected: Expected,
+        effect: Effect,
+        // Deliberately fixture identities, not provider credentials or records.
+        record: &'static str,
+        provider: &'static str,
+        session: &'static str,
+    }
+
+    impl Request {
+        fn new(observed: &State, effect: Effect) -> Self {
+            Self {
+                expected: observed.expected(),
+                effect,
+                record: "synthetic-s1",
+                provider: "synthetic-provider",
+                session: "11111111-1111-4111-8111-111111111111",
+            }
+        }
+
+        fn binding(&self) -> [u8; 32] {
+            approval_proof::binding(
+                "e2-fixture.admission.v1",
+                &[
+                    &self.expected.scope,
+                    &self.expected.revision.to_string(),
+                    &self.expected.generation.to_string(),
+                    &self.expected.rollback_epoch.to_string(),
+                    match self.expected.actor {
+                        None => "vacant",
+                        Some(Actor::Alice) => "alice",
+                        Some(Actor::Bob) => "bob",
+                    },
+                    self.effect.tag(),
+                    self.record,
+                    self.provider,
+                    self.session,
+                ],
+            )
+        }
+
+        fn admit(
+            &self,
+            f: &Fixture,
+            proofs: &TestProofTable,
+            proof: Option<&str>,
+        ) -> Result<State> {
+            // The proof is consumed on the exact approved effect before touching
+            // the durable store. An obsolete proof cannot revive old generations.
+            proofs.redeem(proof, self.binding())?;
+            let (authority, action) = self.effect.authority_action();
+            f.guard().commit(&self.expected, authority, action)
+        }
+    }
+
+    fn approve_apply(f: &Fixture, proofs: &TestProofTable, request: &Request) -> State {
+        let grant = proofs.mint(request.binding()).unwrap();
+        request.admit(f, proofs, Some(&grant)).unwrap()
+    }
+
+    #[test]
+    fn real_one_time_proof_binds_each_effect_actor_revision_and_session() {
+        let f = Fixture::new();
+        let proofs = TestProofTable::new();
+        let initial = f.state();
+        let grant = Request::new(&initial, Effect::Grant(Actor::Alice));
+        assert!(grant.admit(&f, &proofs, None).is_err());
+        assert_eq!(f.state(), initial);
+        let granted = approve_apply(&f, &proofs, &grant);
+        let approved = Request::new(&granted, Effect::OrdinaryStart(Actor::Alice));
+
+        let mut variants = vec![];
+        for effect in [
+            Effect::OrdinaryStart(Actor::Bob),
+            Effect::Resume(Actor::Alice),
+            Effect::Resume(Actor::Bob),
+            Effect::HandoffStart(Actor::Alice),
+            Effect::HandoffStart(Actor::Bob),
+            Effect::Revoke,
+            Effect::Rollback,
+            Effect::Grant(Actor::Bob),
+        ] {
+            let mut other = approved.clone();
+            other.effect = effect;
+            variants.push(other);
+        }
+        let mut other = approved.clone();
+        other.expected.scope = new_scope();
+        variants.push(other);
+        let mut other = approved.clone();
+        other.expected.revision += 1;
+        variants.push(other);
+        let mut other = approved.clone();
+        other.expected.generation += 1;
+        variants.push(other);
+        let mut other = approved.clone();
+        other.expected.rollback_epoch += 1;
+        variants.push(other);
+        let mut other = approved.clone();
+        other.expected.actor = Some(Actor::Bob);
+        variants.push(other);
+        let mut other = approved.clone();
+        other.session = "22222222-2222-4222-8222-222222222222";
+        variants.push(other);
+        let mut other = approved.clone();
+        other.provider = "other-provider";
+        variants.push(other);
+        let mut other = approved.clone();
+        other.record = "synthetic-s2";
+        variants.push(other);
+        for other in variants {
+            let proof = proofs.mint(approved.binding()).unwrap();
+            assert!(other.admit(&f, &proofs, Some(&proof)).is_err());
+            assert!(
+                approved.admit(&f, &proofs, Some(&proof)).is_err(),
+                "mismatch burns proof"
+            );
+            assert_eq!(f.state(), granted);
+        }
+
+        let fresh = proofs.mint(approved.binding()).unwrap();
+        // A different process/restarted proof table has no issued authority.
+        assert!(
+            approved
+                .admit(&f, &TestProofTable::new(), Some(&fresh))
+                .is_err()
+        );
+        assert_eq!(f.state(), granted);
+        let started = approved.admit(&f, &proofs, Some(&fresh)).unwrap();
+        assert!(matches!(started.phase, Phase::Starting { .. }));
+        assert!(approved.admit(&f, &proofs, Some(&fresh)).is_err());
+        assert_eq!(f.state(), started);
+        for effect in [
+            Effect::Resume(Actor::Alice),
+            Effect::HandoffStart(Actor::Alice),
+            Effect::Revoke,
+            Effect::Rollback,
+        ] {
+            let request = Request::new(&started, effect);
+            let proof = proofs.mint(request.binding()).unwrap();
+            assert!(request.admit(&f, &proofs, Some(&proof)).is_err());
+            assert_eq!(f.state(), started);
+        }
+    }
+
+    #[test]
+    fn proof_process_worker() {
+        let Some(root) = std::env::var_os("TED_E2_PROOF_FIXTURE") else {
+            return;
+        };
+        let scope = std::env::var("TED_E2_PROOF_SCOPE").unwrap();
+        let mode = std::env::var("TED_E2_PROOF_MODE").unwrap();
+        let guard = StoreGuard::acquire(Path::new(&root), &scope).unwrap();
+        let (observed, _) = guard.load().unwrap();
+        let request = Request::new(&observed, Effect::HandoffStart(Actor::Alice));
+        let proofs = TestProofTable::new();
+        match mode.as_str() {
+            "foreign" => {
+                let mut proof = String::new();
+                std::io::stdin()
+                    .take(33)
+                    .read_to_string(&mut proof)
+                    .unwrap();
+                assert_eq!(proof.len(), 32);
+                assert!(proofs.redeem(Some(&proof), request.binding()).is_err());
+                assert_eq!(guard.load().unwrap().0, observed);
+                println!("E2_PROOF_FOREIGN_DENIED");
+            }
+            "before" | "after" => {
+                let proof = proofs.mint(request.binding()).unwrap();
+                proofs.redeem(Some(&proof), request.binding()).unwrap();
+                let (authority, action) = request.effect.authority_action();
+                if mode == "before" {
+                    let next = observed
+                        .transition(&request.expected, authority, action)
+                        .unwrap();
+                    let _staged = guard.stage(&next).unwrap();
+                    std::process::exit(75);
+                }
+                guard.commit(&request.expected, authority, action).unwrap();
+                std::process::exit(76);
+            }
+            _ => panic!("unknown synthetic proof mode"),
+        }
+    }
+
+    #[test]
+    fn actual_process_boundary_and_crash_leave_no_dispatch_permission() {
+        use std::{
+            io::Write,
+            process::{Command, Stdio},
+        };
+        let f = Fixture::new();
+        let proofs = TestProofTable::new();
+        let granted = approve_apply(
+            &f,
+            &proofs,
+            &Request::new(&f.state(), Effect::Grant(Actor::Alice)),
+        );
+        let request = Request::new(&granted, Effect::HandoffStart(Actor::Alice));
+        let proof = proofs.mint(request.binding()).unwrap();
+        let child = |mode: &str| {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "e2_lease_model::proof_bound::proof_process_worker",
+                "--nocapture",
+            ])
+            .env("TED_E2_PROOF_FIXTURE", f._root.path())
+            .env("TED_E2_PROOF_SCOPE", &f.scope)
+            .env("TED_E2_PROOF_MODE", mode)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+            cmd
+        };
+        let mut foreign = child("foreign").spawn().unwrap();
+        foreign
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(proof.as_bytes())
+            .unwrap();
+        let foreign = foreign.wait_with_output().unwrap();
+        assert!(foreign.status.success());
+        assert!(
+            String::from_utf8(foreign.stdout)
+                .unwrap()
+                .contains("E2_PROOF_FOREIGN_DENIED")
+        );
+        assert_eq!(f.state(), granted);
+
+        let before = child("before").output().unwrap();
+        assert_eq!(before.status.code(), Some(75));
+        assert_eq!(f.state(), granted);
+        let after = child("after").output().unwrap();
+        assert_eq!(after.status.code(), Some(76));
+        let started = f.state();
+        assert!(matches!(started.phase, Phase::Starting { .. }));
+        assert!(
+            request
+                .admit(&f, &proofs, Some(&proof))
+                .unwrap_err()
+                .to_string()
+                .contains("Stale lease CAS")
+        );
+        assert_eq!(f.state(), started);
+        // Never clear a lost dispatch simply because the approving process died.
+        let revoke = Request::new(&started, Effect::Revoke);
+        let proof = proofs.mint(revoke.binding()).unwrap();
+        assert!(revoke.admit(&f, &proofs, Some(&proof)).is_err());
+        assert_eq!(f.state(), started);
+    }
+
+    #[test]
+    fn valid_pre_rollback_proof_cannot_revive_old_owner_generation() {
+        let f = Fixture::new();
+        let proofs = TestProofTable::new();
+        let initial = f.state();
+        let grant = Request::new(&initial, Effect::Grant(Actor::Alice));
+        let old_owner = approve_apply(&f, &proofs, &grant);
+        let stale = Request::new(&old_owner, Effect::HandoffStart(Actor::Alice));
+        let proof = proofs.mint(stale.binding()).unwrap();
+        let rolled = approve_apply(&f, &proofs, &Request::new(&old_owner, Effect::Rollback));
+        let new_owner = approve_apply(
+            &f,
+            &proofs,
+            &Request::new(&rolled, Effect::Grant(Actor::Alice)),
+        );
+        assert!(new_owner.generation > old_owner.generation);
+        assert!(new_owner.rollback_epoch > old_owner.rollback_epoch);
+        assert!(
+            stale
+                .admit(&f, &proofs, Some(&proof))
+                .unwrap_err()
+                .to_string()
+                .contains("Stale lease CAS")
+        );
+        assert_eq!(f.state(), new_owner);
+        let valid_resume = Request::new(&new_owner, Effect::Resume(Actor::Alice));
+        assert!(matches!(
+            approve_apply(&f, &proofs, &valid_resume).phase,
+            Phase::Starting { .. }
+        ));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
