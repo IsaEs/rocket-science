@@ -545,6 +545,23 @@ impl Drop for Fixture {
     }
 }
 
+fn backup_set(fixture: &Fixture) -> AResult<std::collections::BTreeMap<String, String>> {
+    fixture.check_paths()?;
+    let mut files = std::collections::BTreeMap::new();
+    for entry in fs::read_dir(fixture.installed.parent().context("Fixture bin missing")?)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.contains(".old-") {
+            let hash = digest_file(&entry.path())?;
+            ensure!(
+                files.insert(name, hash).is_none(),
+                "Duplicate fixture recovery file"
+            );
+        }
+    }
+    Ok(files)
+}
+
 fn run_report(report: &mut Value) -> AResult<()> {
     let n = Binary::read("N")?;
     let n1 = Binary::read("N1")?;
@@ -592,7 +609,8 @@ fn run_report(report: &mut Value) -> AResult<()> {
         Ok(_) => return Err(anyhow!("Product allowed active terminal installation")),
     };
     ensure!(
-        active_gate_reason.contains("açık oturum"),
+        active_gate_reason
+            == "ertelendi: terminal hostunda 1 açık oturum var. Terminal koruması doğrulanana kadar önce oturumları kapatın.",
         "Product refusal was not the active-session gate"
     );
     ensure!(
@@ -682,15 +700,23 @@ fn run_report(report: &mut Value) -> AResult<()> {
     let _target_lock = UpdateLock::acquire(&fixture.installed).map_err(|e| anyhow!("{e}"))?;
     let missing = fixture.installed.with_file_name("missing-laboratory-stage");
     ensure!(!missing.exists(), "Unexpected missing-stage fixture");
+    n1.verify_installed(&fixture.installed)?;
+    let prior_backups = backup_set(&fixture)?;
+    let missing_error =
+        replace(&fixture.installed, &missing).expect_err("Missing-stage fixture did not refuse");
     ensure!(
-        replace(&fixture.installed, &missing).is_err(),
-        "Missing-stage fixture did not refuse"
+        missing_error.starts_with(&format!("{} yerine konamadı:", fixture.installed.display()))
+            && !missing_error.contains("geri konamadı"),
+        "Missing-stage fixture did not reach successful replacement recovery"
     );
     n1.verify_installed(&fixture.installed)?;
+    ensure!(
+        backup_set(&fixture)? == prior_backups,
+        "Missing-stage recovery altered the prior recovery set"
+    );
     guard.check().map_err(|e| anyhow!("{e}"))?;
     drop(_target_lock);
-    report["phases"]["failed_replace_recovered"] =
-        json!({"installed_sha256":n1.sha256,"guard_still_held":true});
+    report["phases"]["failed_replace_recovered"] = json!({"installed_sha256":n1.sha256,"guard_still_held":true,"replacement_recovery_branch":true,"prior_backup_set_unchanged":true});
 
     let manifest_n = fetch_manifest(&source, &n.tag).map_err(|e| anyhow!("{e}"))?;
     ensure!(
@@ -778,16 +804,76 @@ fn wait_absent(pid: u32) -> AResult<()> {
     Err(anyhow!("Fixture process absence not verified"))
 }
 
+/// The externally selected log path is not trusted merely because it is
+/// set. Create it exclusively inside the report's disposable parent before
+/// any executable probe or host spawn, never reuse an existing directory.
+fn prepare_report_paths(out: &Path, logs: &Path) -> AResult<()> {
+    use std::io::ErrorKind;
+    ensure!(out.is_absolute(), "Report path must be absolute");
+    let parent = out.parent().context("Report parent missing")?;
+    let parent_meta = fs::symlink_metadata(parent)?;
+    ensure!(
+        parent_meta.is_dir() && plain(&parent_meta),
+        "Report parent is linked or invalid"
+    );
+    let parent = fs::canonicalize(parent)?;
+    ensure!(
+        fs::symlink_metadata(out).is_err_and(|e| e.kind() == ErrorKind::NotFound),
+        "Refuse to overwrite a report or linked leaf"
+    );
+    ensure!(
+        logs.is_absolute()
+            && logs
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("terminal-fixture-logs-")),
+        "Set an absolute new terminal-fixture-logs-* directory"
+    );
+    ensure!(
+        fs::canonicalize(logs.parent().context("Log parent missing")?)? == parent,
+        "Log directory must be a fresh child of the report parent"
+    );
+    fs::create_dir(logs).context("Refuse pre-existing fixture log directory")?;
+    let metadata = fs::symlink_metadata(logs)?;
+    ensure!(
+        metadata.is_dir()
+            && plain(&metadata)
+            && fs::canonicalize(logs)?.parent() == Some(parent.as_path())
+            && fs::read_dir(logs)?.next().is_none(),
+        "Fixture log directory changed or escaped report parent"
+    );
+    Ok(())
+}
+
+#[test]
+fn report_log_path_is_exclusive_and_confined() {
+    let root = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let out = root.path().join("report.json");
+    let existing = root.path().join("terminal-fixture-logs-existing");
+    fs::create_dir(&existing).unwrap();
+    fs::write(existing.join("sentinel"), b"untouched").unwrap();
+    assert!(prepare_report_paths(&out, &existing).is_err());
+    assert_eq!(fs::read(existing.join("sentinel")).unwrap(), b"untouched");
+    let outside = other.path().join("terminal-fixture-logs-outside");
+    assert!(prepare_report_paths(&out, &outside).is_err());
+    assert!(!outside.exists());
+    let fresh = root.path().join("terminal-fixture-logs-fresh");
+    prepare_report_paths(&out, &fresh).unwrap();
+    assert!(fresh.is_dir());
+    assert!(prepare_report_paths(&out, &fresh).is_err());
+    assert!(!out.exists());
+}
+
 #[test]
 #[ignore = "Explicit report-only two-tag binary fixture; never run against an installed user binary"]
 fn native_terminal_two_version_report_only() {
     let out =
         PathBuf::from(required("TED_NATIVE_UPGRADE_OUT").expect("explicit report output required"));
-    assert!(!out.exists(), "Refuse to overwrite a report");
-    assert!(
-        std::env::var_os("TED_TOOLS_LOG_DIR").is_some(),
-        "Set a disposable fixture log directory"
+    let logs = PathBuf::from(
+        required("TED_TOOLS_LOG_DIR").expect("explicit new fixture log path required"),
     );
+    prepare_report_paths(&out, &logs).expect("fresh disposable report/log directory");
     let mut report = json!({
         "contract":1,"platform":std::env::consts::OS,"arch":std::env::consts::ARCH,
         "scope":"synthetic local file fixture only","phases":{},

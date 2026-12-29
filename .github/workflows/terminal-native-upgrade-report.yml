@@ -95,12 +95,12 @@ jobs:
           $env:TED_NATIVE_UPGRADE_N1_TAG = $env:N1_TAG
           $resultDir = New-Item -ItemType Directory -Path native-terminal-upgrade-results
           $env:TED_NATIVE_UPGRADE_OUT = Join-Path $resultDir.FullName 'terminal-upgrade-report.json'
-          $env:TED_TOOLS_LOG_DIR = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ('terminal-fixture-logs-' + [guid]::NewGuid().ToString()))).FullName
+          $env:TED_TOOLS_LOG_DIR = Join-Path $resultDir.FullName ('terminal-fixture-logs-' + [guid]::NewGuid().ToString())
           cargo test --release --locked --manifest-path ted/Cargo.toml --lib selfupdate::native_lifecycle_report::native_terminal_two_version_report_only -- --ignored --exact --test-threads=1 --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: terminal-native-two-version-report
-          path: native-terminal-upgrade-results/
+          path: native-terminal-upgrade-results/terminal-upgrade-report.json
           if-no-files-found: error
