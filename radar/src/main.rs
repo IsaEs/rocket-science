@@ -14,6 +14,8 @@ mod mcp;
 mod mirror;
 mod mirror_agent;
 mod mirror_graph;
+#[cfg(test)]
+mod mirror_managed_candidate;
 mod mirror_md;
 mod mirror_sync_preview;
 mod mirror_wiki;
