@@ -239,6 +239,21 @@ async fn configured_local_excerpt_entrypoints_and_denials() {
     let mut disabled = f.mcp(None);
     let listed = disabled.request("tools/list", json!({}));
     assert!(!listed.to_string().contains(PAGE));
+    let base_names: std::collections::BTreeSet<_> = listed["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed["tools"].as_array().unwrap().len(), 111);
+    assert_eq!(base_names.len(), 111);
+    for expected in [
+        "ted_workspace_package_live_proof",
+        "ted_workspace_development_preflight",
+        "ted_worklog_reconcile_preview",
+    ] {
+        assert!(base_names.contains(expected));
+    }
     assert!(!disabled.call(PAGE, page_args()).0);
     assert!(
         !disabled
@@ -278,6 +293,22 @@ async fn configured_local_excerpt_entrypoints_and_denials() {
     let mut scope = f.mcp(Some(&f.mirror));
     let tools = scope.request("tools/list", json!({}));
     assert!(tools.to_string().contains(PAGE));
+    let opted_names: std::collections::BTreeSet<_> = tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(tools["tools"].as_array().unwrap().len(), 113);
+    assert_eq!(opted_names.len(), 113);
+    assert!(base_names.is_subset(&opted_names));
+    assert_eq!(
+        opted_names
+            .difference(&base_names)
+            .copied()
+            .collect::<Vec<_>>(),
+        ["ted_confluence_local_page", "ted_confluence_local_search"]
+    );
     assert_eq!(scope.call(PAGE, page_args()), (true, cli.clone()));
     assert_eq!(scope.call(PAGE, page_args()), (true, cli));
     assert_eq!(

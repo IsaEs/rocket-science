@@ -428,7 +428,45 @@ fn actual_mcp_requires_separate_endpoint_and_same_evidence() {
     let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}});
     let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":TOOL,"arguments":{"page_id":"1"}}});
     let bad = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":TOOL,"arguments":{"page_id":"1","url":"http://127.0.0.1:3"}}});
+    let mut plain = f
+        .cmd()
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(plain.stdin.take().unwrap(), "{list}").unwrap();
+    let result = plain.wait_with_output().unwrap();
+    assert!(result.status.success());
+    redact(&result);
+    let base: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let names = |v: &Value| -> std::collections::BTreeSet<String> {
+        let tools = v["result"]["tools"].as_array().unwrap();
+        let names: std::collections::BTreeSet<String> = tools
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(tools.len(), names.len());
+        names
+    };
+    let base_names = names(&base);
+    assert_eq!(base_names.len(), 59);
     let local = f.mcp(None, &[list.clone(), call.clone()]);
+    let local_names = names(&local[0]);
+    assert_eq!(local_names.len(), 62);
+    assert!(base_names.is_subset(&local_names));
+    assert_eq!(
+        local_names
+            .difference(&base_names)
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        [
+            "confluence_local_context",
+            "confluence_local_page",
+            "confluence_local_search"
+        ]
+    );
     assert!(!local[0].to_string().contains(TOOL));
     assert_eq!(local[1]["result"]["isError"], true);
     assert_eq!(s.count(), 0);
@@ -439,6 +477,16 @@ fn actual_mcp_requires_separate_endpoint_and_same_evidence() {
     let cli = evidence(f.cli(&s.endpoint), "matching_observation", true);
     let results = f.mcp(Some(&s.endpoint), &[list, call, bad]);
     assert!(results[0].to_string().contains(TOOL));
+    let remote_names = names(&results[0]);
+    assert_eq!(remote_names.len(), 63);
+    assert!(local_names.is_subset(&remote_names));
+    assert_eq!(
+        remote_names
+            .difference(&local_names)
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        [TOOL]
+    );
     assert_eq!(results[1]["result"]["isError"], false);
     let mcp: Value =
         serde_json::from_str(results[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();

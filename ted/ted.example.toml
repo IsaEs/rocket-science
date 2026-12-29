@@ -21,6 +21,13 @@ jql = "assignee = currentUser() AND resolution = Unresolved ORDER BY updated DES
 limit = 50
 sprint_field = "customfield_10020"   # Jira field holding the sprint; "" hides sprint info
 
+# Optional exact read-only development child preflight. Disabled by default;
+# enable only after verifying project, site, issue type and option IDs.
+# A matching [releases.repos] service mapping is required. See README for
+# a full synthetic example; no development-child creation/authorization.
+[jira.development]
+enabled = false
+
 # Optional: daily worklog. At run_at on workdays the daemon pulls your open
 # worklog-able issues (issue_types) from Jira, matches them to the day's
 # Bitbucket commits (through Jira's development panel), adds the meeting entry
