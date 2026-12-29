@@ -322,3 +322,12 @@ sayfaların güvenli yerel Markdown baytları en fazla bir kez okunur.
   tüm sayfalar için atomik snapshot veya güncel uzak kanıt değildir.
   Yeni uzak erişim, senkronizasyon, migration, indeks, cloud paylaşımı
   veya mirror yazma yetkisi yoktur. Gerçek mirror/VDI kabulü ayrıdır.
+
+Capability inventory: `radar capabilities` advertises local mirror tools
+as `scope: local_mirror` and the conditional `confluence_mirror_sync_preview`
+as `scope: local_mirror_remote_preview`. Both require the explicit profile
+opt-in and pinned `--allow-local-mirror ABSOLUTE_ROOT`; only remote preview
+also requires separately confirmed `--allow-mirror-remote-preview
+CONFIRMED_ENDPOINT`. `remote_read` is true only for that preview; both scopes
+declare `local_write:false` and `remote_write:false`. Inventory does not
+enable any tool, load credentials, contact the endpoint or authorize writes.
