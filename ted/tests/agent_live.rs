@@ -3059,3 +3059,72 @@ fn failed_resume_releases_only_after_the_exact_child_exited() {
             .is_err()
     );
 }
+
+#[test]
+fn one_session_can_belong_to_two_stories_unless_a_handoff_is_involved() {
+    use ted::work::LaunchClaim;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = tree(root, "repo");
+    git_init(&repo);
+    let state = root.join("state");
+    let shared = "bbbbbbbb-0000-4000-8000-000000000001";
+    let store = ted::work::Store::new(&state);
+    // Ordinary attach of one Claude session to two stories keeps working (as on main), and
+    // so does resuming either row.
+    save(&state, "DEMO-5", vec![]);
+    save(&state, "DEMO-6", vec![]);
+    store
+        .attach_claude("DEMO-5", shared, &repo, None, None, None)
+        .unwrap();
+    store
+        .attach_claude("DEMO-6", shared, &repo, None, None, None)
+        .unwrap();
+    let rows5 = store.load("DEMO-5").unwrap().sessions;
+    ted::workspace::resume_spec(&state, "DEMO-5", &rows5[0].id).unwrap();
+    let rows6 = store.load("DEMO-6").unwrap().sessions;
+    ted::workspace::resume_spec(&state, "DEMO-6", &rows6[0].id).unwrap();
+
+    // A handoff target's UUID recorded by another story afterwards: the target is refused
+    // (claim and resume), the ordinary record elsewhere is untouched.
+    save(
+        &state,
+        "DEMO-1",
+        vec![session("s1", "GitHub Copilot", U_LIVE, &repo)],
+    );
+    save(&state, "DEMO-2", vec![]);
+    let preview = store.handoff_preview("DEMO-1", "s1", Some("text")).unwrap();
+    let (work, target) = store
+        .handoff_create(
+            "DEMO-1",
+            "s1",
+            "text",
+            true,
+            preview["approval"]["token"].as_str().unwrap(),
+        )
+        .unwrap();
+    let uuid = work.sessions[1].external_id.clone();
+    // Direction 1: a handoff owns the UUID, so no other story can attach it.
+    assert!(
+        store
+            .attach_claude("DEMO-2", &uuid, &repo, None, None, None)
+            .is_err()
+    );
+    // Direction 2: an ordinary record elsewhere already holds the handoff target's UUID
+    // (written by an older TED or by hand): the handoff cannot claim or resume.
+    save(
+        &state,
+        "DEMO-2",
+        vec![session("x1", "Claude", &uuid, &repo)],
+    );
+    assert!(claim_current_handoff(&store, "DEMO-1", &target).is_err());
+    assert!(ted::workspace::resume_spec(&state, "DEMO-1", &target).is_err());
+    // A UUID owned by a handoff cannot be resumed under another story either.
+    assert!(ted::workspace::resume_spec(&state, "DEMO-2", "x1").is_err());
+    // Remove the conflict: the handoff claims again.
+    save(&state, "DEMO-2", vec![]);
+    assert!(matches!(
+        claim_current_handoff(&store, "DEMO-1", &target).unwrap(),
+        LaunchClaim::Claimed(_)
+    ));
+}

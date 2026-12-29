@@ -1300,7 +1300,7 @@ impl Store {
         // Re-attaching a handoff would claim a checkout without a
         // generation-bound native process proof. Defer it, even for an
         // ended target. Case aliases must never create an ordinary row.
-        self.validate_claude_uuid_owner(key, &w, external_id, None, true, false)?;
+        self.validate_claude_uuid_owner(key, &w, external_id, None, true, false, false)?;
         if w.sessions
             .iter()
             .any(|s| s.external_id.eq_ignore_ascii_case(external_id) && s.handoff.is_some())
@@ -1695,7 +1695,7 @@ impl Store {
                 break id;
             }
         };
-        self.validate_claude_uuid_owner(key, &w, &external_id, None, false, true)?;
+        self.validate_claude_uuid_owner(key, &w, &external_id, None, false, true, true)?;
         let approved_target_identity =
             crate::handoff_snapshot::target_identity(approval, &id, &external_id);
         w.sessions.push(AgentSession {
@@ -2017,6 +2017,7 @@ impl Store {
 
     /// Provider UUIDs are case-insensitive. Refuse ambiguous stored aliases
     /// and cross-issue duplicates before creating/launching a Claude record.
+    #[allow(clippy::too_many_arguments)] // flags are call-site specific and kept explicit
     fn validate_claude_uuid_owner(
         &self,
         key: &str,
@@ -2025,6 +2026,7 @@ impl Store {
         holder: Option<&str>,
         attach: bool,
         strict: bool,
+        handoff_target: bool,
     ) -> Result<()> {
         let matches: Vec<_> = current
             .sessions
@@ -2045,15 +2047,27 @@ impl Store {
                 "Handoff UUID cannot be attached; native first launch only"
             );
         }
+        // One session may belong to several stories (attach works that way on main); the
+        // exclusive-owner rule applies wherever a handoff is involved, in both directions:
+        // a handoff target needs a UUID no other story records, and a UUID that a handoff
+        // owns elsewhere cannot be used here.
         for other in self.other_records(key, strict)? {
-            ensure!(
-                !other
-                    .sessions
-                    .iter()
-                    .any(|s| s.external_id.eq_ignore_ascii_case(uuid)),
-                "Claude UUID is already recorded by {}",
-                other.key
-            );
+            for s in other
+                .sessions
+                .iter()
+                .filter(|s| s.external_id.eq_ignore_ascii_case(uuid))
+            {
+                ensure!(
+                    !handoff_target && s.handoff.is_none(),
+                    "Claude UUID is already recorded by {}{}",
+                    other.key,
+                    if s.handoff.is_some() {
+                        " as a handoff target"
+                    } else {
+                        ""
+                    }
+                );
+            }
         }
         Ok(())
     }
@@ -2277,6 +2291,7 @@ impl Store {
                 Some(id),
                 false,
                 row.handoff.is_some(),
+                row.handoff.is_some(),
             )?;
         }
         let Some(h) = row.handoff.as_ref() else {
@@ -2368,6 +2383,7 @@ impl Store {
                 Some(id),
                 false,
                 false,
+                row.handoff.is_some(),
             )?;
         }
         Ok(())
@@ -2384,6 +2400,7 @@ impl Store {
                 Some(&row.id),
                 false,
                 false,
+                row.handoff.is_some(),
             )?;
         }
         Ok(())
