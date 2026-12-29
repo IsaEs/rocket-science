@@ -40,7 +40,15 @@ Config dosyasının tamamı: ted manual ayarlar.
 - ted update --check yeni release'i kontrol eder. Kurulum için açık terminal
   oturumlarını kapatın ve TED'i tepsiden tamamen kapatın; aynı yapılandırmayla
   ted update çalıştırın. Açık veya durumu bilinmeyen masaüstü/hostta kurulum
-  ertelenir; hiçbir süreç otomatik kapatılmaz.
+  ertelenir; hiçbir süreç otomatik kapatılmaz. Aynı yapılandırma için
+  masaüstü kilidi ve terminal başlatma kilidi kurulum boyunca tutulur.
+  Eski (başlatma kilidini desteklemeyen) hostta açık terminal görünmese
+  dahi hostun kendiliğinden sonlanmasını bekleyin. `ted update --status`
+  ve `ted_update_status` için `terminal_host.spawn_admission_fenced`
+  yalnızca kimliği doğrulanmış mevcut host yanıtındaki kilit desteğidir;
+  aktif terminallerle güncelleme yetkisi veya başarılı yükseltme kanıtı
+  değildir. Farklı state dizinleri ve eski gizli terminal-host komutları
+  bu süreçler arası yerel kilidin kapsamında değildir.
 
 ## ayarlar
 
