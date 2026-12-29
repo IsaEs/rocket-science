@@ -331,6 +331,14 @@ async fn binding_is_exact_replay_safe_and_preserves_analysis() {
         std::fs::create_dir_all(&target).unwrap();
         let mut v = original.clone();
         v["key"] = story.into();
+        // A provider UUID belongs to one story (resume refuses cross-story duplicates).
+        let n: u32 = story
+            .rsplit('-')
+            .next()
+            .and_then(|d| d.parse().ok())
+            .unwrap_or(0);
+        v["sessions"][0]["external_id"] =
+            format!("12345678-1234-4234-8234-{:012x}", 0x1000 + n).into();
         std::fs::write(target.join("work.json"), serde_json::to_vec(&v).unwrap()).unwrap();
         target
     };
