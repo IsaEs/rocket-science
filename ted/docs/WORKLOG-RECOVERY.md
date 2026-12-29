@@ -45,7 +45,12 @@ Center v4 returns an unpaged array; the read-only POST search must have
 one exact marker among <500 scoped rows; independent detail and repeated
 search must agree. All evidence requires complete HTTP 200 observations, no
 Content-Range, Link, incomplete envelopes, duplicate JSON fields, malformed
-UTF-8 or bodies over 1 MiB. Any failed or throttled read is unknown; one
+UTF-8 or bodies over 1 MiB. The proof-only transport sends Cache-Control:
+no-cache, no-store, refuses any Warning or nonzero/malformed/duplicate Age response
+header, and requires certificate-validated HTTPS (literal loopback HTTP
+fixtures bypass all proxies). The ordinary context/add transport is unchanged.
+An unreported intermediary cache or concurrent remote mutation cannot be
+ruled out by repeated observations. Any failed or throttled read is unknown; one
 25-second deadline bounds the complete observation. The version-2 proof
 envelope carries the context digest rather than raw identity. Neither the
 payload token nor the returned digest is an approval credential.

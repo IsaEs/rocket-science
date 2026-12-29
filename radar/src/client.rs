@@ -148,6 +148,40 @@ impl RadarHttp {
         Ok(copy)
     }
 
+    /// Positive recovery evidence has a stricter transport boundary than
+    /// legacy worklog context/add paths. Only verified HTTPS or literal
+    /// loopback HTTP (local fixtures) can produce positive evidence.
+    pub(crate) fn exact_worklog_proof_copy(&self, api: &str) -> Result<Self> {
+        let url =
+            reqwest::Url::parse(api).map_err(|_| anyhow!("Invalid worklog proof endpoint"))?;
+        let loopback = url
+            .host_str()
+            .and_then(|host| {
+                host.trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .ok()
+            })
+            .is_some_and(|ip| ip.is_loopback());
+        anyhow::ensure!(
+            url.host().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && ((url.scheme() == "https" && !self.network.accept_invalid_certs)
+                    || (url.scheme() == "http" && loopback))
+                && self.network.timeout_seconds > 0,
+            "Worklog proof requires verified HTTPS or literal loopback HTTP"
+        );
+        let mut copy = self.fresh_copy();
+        if loopback {
+            copy.network.bypass_proxy = true;
+        }
+        copy.client = build_reqwest_client_policy(&copy.network, false)?;
+        copy.cache = None;
+        Ok(copy)
+    }
+
     pub(crate) fn network_config(&self) -> &NetworkConfig {
         &self.network
     }
@@ -229,6 +263,7 @@ impl RadarHttp {
         max_bytes: usize,
     ) -> Result<Value> {
         let request = req
+            .header(reqwest::header::CACHE_CONTROL, "no-cache, no-store")
             .build()
             .map_err(|_| anyhow!("Invalid worklog proof request"))?;
         anyhow::ensure!(
@@ -260,6 +295,18 @@ impl RadarHttp {
                     .contains_key(reqwest::header::CONTENT_RANGE)
                 && !response.headers().contains_key(reqwest::header::LINK),
             "Worklog proof requires a complete HTTP 200 observation"
+        );
+        let ages = response.headers().get_all(reqwest::header::AGE);
+        let mut ages = ages.iter();
+        let fresh_age = ages.next().is_none_or(|age| {
+            let value = age.as_bytes();
+            !value.is_empty() && value.iter().all(|b| *b == b'0')
+        });
+        anyhow::ensure!(
+            !response.headers().contains_key(reqwest::header::WARNING)
+                && fresh_age
+                && ages.next().is_none(),
+            "Worklog proof refuses aged, ambiguous or warning-bearing responses"
         );
         let text = read_bounded_text(response, "Worklog proof", max_bytes).await?;
         // The log reader preserves lossy UTF-8 for display; evidence must
@@ -963,6 +1010,56 @@ mod cache_tests {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn worklog_proof_requires_secure_endpoint_but_keeps_legacy_policy() {
+        let net = crate::config::NetworkConfig {
+            accept_invalid_certs: false,
+            timeout_seconds: 3,
+            bypass_proxy: false,
+        };
+        let http = super::RadarHttp::new(&net).unwrap();
+        for endpoint in [
+            "http://192.0.2.1/rest/api/2",
+            "http://localhost/rest/api/2",
+            "https://user@example.invalid/rest/api/2",
+            "https://example.invalid/rest/api/2?secret=fixture",
+            "https://example.invalid/rest/api/2#fragment",
+            "ftp://example.invalid/rest/api/2",
+        ] {
+            assert!(
+                http.exact_worklog_proof_copy(endpoint).is_err(),
+                "{endpoint}"
+            );
+        }
+        for endpoint in ["http://127.0.0.1/rest/api/2", "http://[::1]/rest/api/2"] {
+            let proof = http.exact_worklog_proof_copy(endpoint).unwrap();
+            assert!(proof.network.bypass_proxy);
+            assert!(proof.cache.is_none());
+        }
+        let secure = "https://example.invalid/rest/api/2";
+        assert!(
+            !http
+                .exact_worklog_proof_copy(secure)
+                .unwrap()
+                .network
+                .bypass_proxy
+        );
+        let insecure = super::RadarHttp::new(&crate::config::NetworkConfig {
+            accept_invalid_certs: true,
+            ..net
+        })
+        .unwrap();
+        assert!(insecure.exact_worklog_proof_copy(secure).is_err());
+        // Context and add still have their previous transport behavior.
+        assert!(
+            insecure
+                .exact_worklog_copy()
+                .unwrap()
+                .network
+                .accept_invalid_certs
+        );
+    }
+
     use super::normalize_api_base;
 
     #[test]

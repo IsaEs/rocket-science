@@ -104,16 +104,21 @@ async fn run(backend: &'static str, scenario: &'static str) -> (Option<Value>, u
             };
             let path = line.split_whitespace().nth(1).unwrap();
             let mut len = 0;
+            let mut freshness = false;
             loop {
                 let mut header = String::new();
                 r.read_line(&mut header).await.unwrap();
                 if header == "\r\n" || header.is_empty() {
                     break;
                 }
+                if header.to_ascii_lowercase().trim() == "cache-control: no-cache, no-store" {
+                    freshness = true;
+                }
                 if let Some(n) = header.to_ascii_lowercase().strip_prefix("content-length:") {
                     len = n.trim().parse().unwrap();
                 }
             }
+            assert!(freshness, "Missing proof freshness request header");
             let mut body = vec![0; len];
             r.read_exact(&mut body).await.unwrap();
             requests.fetch_add(1, Ordering::SeqCst);
@@ -236,6 +241,21 @@ async fn run(backend: &'static str, scenario: &'static str) -> (Option<Value>, u
             } else {
                 result.to_string()
             };
+            if scenario == "stale_age" {
+                extra = "Age: 120\r\n";
+            } else if scenario == "stale_bad_age" {
+                extra = "Age: invalid\r\n";
+            } else if scenario == "stale_duplicate_age" {
+                extra = "Age: 0\r\nAge: 10\r\n";
+            } else if scenario == "stale_duplicate_zero" {
+                extra = "Age: 0\r\nAge: 0\r\n";
+            } else if scenario == "stale_signed_age" {
+                extra = "Age: +0\r\n";
+            } else if scenario == "positive" && extra.is_empty() {
+                extra = "Age: 0\r\n";
+            } else if scenario == "stale_warning" {
+                extra = "Warning: 110 fixture \"Response is stale\"\r\n";
+            }
             let mut data = data.into_bytes();
             if scenario == "invalid_utf8"
                 && (path.ends_with("/worklog/42") || path.ends_with("/worklogs/search"))
@@ -377,5 +397,25 @@ async fn exact_positive_only_and_never_remote_write() {
     }
     for t in tasks {
         t.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn stale_intermediary_never_positive() {
+    for backend in ["jira", "tempo"] {
+        for scenario in [
+            "stale_age",
+            "stale_warning",
+            "stale_bad_age",
+            "stale_duplicate_age",
+            "stale_duplicate_zero",
+            "stale_signed_age",
+        ] {
+            let (result, n) = run(backend, scenario).await;
+            assert!(n > 0);
+            let r = result.unwrap();
+            assert_eq!(r["outcome"], "unknown", "{backend} {scenario}: {r}");
+            assert!(r["receipt_id"].is_null());
+        }
     }
 }

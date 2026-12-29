@@ -258,7 +258,7 @@ async fn fetch_positive(
     let site = api
         .strip_suffix("/rest/api/2")
         .context("Invalid exact Jira API")?;
-    let live = http.exact_worklog_copy()?;
+    let live = http.exact_worklog_proof_copy(&api)?;
     ensure!(
         identity(
             live.profile_name(),
