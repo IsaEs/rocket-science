@@ -335,7 +335,33 @@ async function renderIssues(): Promise<void> {
     draw();
     void showDetail(panel, t);
   };
+  // The list container survives filter/sort/refresh draws. Keep just two
+  // handlers here, not one closure pair per displayed issue. Bind each actual
+  // row to its exact task rather than looking it up by a possibly repeated key.
+  let rowTasks = new WeakMap<HTMLElement, MainTask>();
+  const taskForEvent = (event: Event): MainTask | undefined => {
+    const element = event.target instanceof Element
+      ? event.target
+      : event.target instanceof Node ? event.target.parentElement : null;
+    const row = element?.closest(".row");
+    if (!(row instanceof HTMLElement) || row.parentElement !== list) return undefined;
+    // Group headers and descendant interactive controls are not row activation.
+    // The row's own tabindex remains available for keyboard Enter.
+    const control = element?.closest("button,a[href],input,select,textarea,[contenteditable]:not([contenteditable='false']),[role='button'],[role='link'],[tabindex]");
+    if (control && control !== row && row.contains(control)) return undefined;
+    return rowTasks.get(row);
+  };
+  list.addEventListener("click", event => {
+    const task = taskForEvent(event);
+    if (task) openIssue(task);
+  });
+  list.addEventListener("keydown", event => {
+    if (event.key !== "Enter") return;
+    const task = taskForEvent(event);
+    if (task) openIssue(task);
+  });
   const draw = () => {
+    rowTasks = new WeakMap<HTMLElement, MainTask>();
     const q = filter.value.trim().toLowerCase();
     const shown = sortTasks(
       tasks.filter((t) => !q || [t.key, t.summary, t.status, t.issue_type].some((v) => v.toLowerCase().includes(q))),
@@ -364,11 +390,7 @@ async function renderIssues(): Promise<void> {
               textContent: t.children.map((c) => `${c.key} · ${c.status}`).join("   "),
             }),
         );
-        const open = () => openIssue(t);
-        row.addEventListener("click", open);
-        row.addEventListener("keydown", (e) => {
-          if (e.key === "Enter") open();
-        });
+        rowTasks.set(row, t);
         if(sort.value==="status"){
           const category=t.status_category||"new";
           if(category!==group){
