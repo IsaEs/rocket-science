@@ -595,19 +595,19 @@ async function connect(target) {
     await terminal.eval("window.__TAURI__.core.invoke('terminal_close',{sessionId:"+JSON.stringify(newUuid)+"})");
     await wait(()=>terminal.eval("document.querySelectorAll('#tabs button').length===0"),"handoff terminal closed");
     const afterExit=fs.readFileSync(handoffWork);
-    await denyWorkspace({action:"resume_info",key:"DEMO-3",id:handoffId},/Handoff resume is deferred/);
-    await denyWorkspace({action:"resume",key:"DEMO-3",id:handoffId,confirmed:true},/Handoff resume is deferred/);
+    // The first process is verified gone, so a native resume is allowed from TED's terminal only:
+    // resume info stays metadata (no argv, nothing launchable) and external resume is refused.
+    const info=await workspace({action:"resume_info",key:"DEMO-3",id:handoffId});
+    assert.equal(info.can_launch,false,"handoff resume info is metadata only");
+    assert.deepEqual(info.args,[],"handoff resume info exposes no argv");
+    await denyWorkspace({action:"resume",key:"DEMO-3",id:handoffId,confirmed:true},/native TED terminal/);
     await selectHandoff();
     await wait(async()=>{
       const snapshot=await terminal.eval("window.__TAURI__.core.invoke('terminal_snapshot')");
-      return !snapshot.pending&&snapshot.tabs.length===0&&snapshot.error?.includes("Handoff resume is deferred");
-    },"native handoff re-selection refused without pending launch");
-    await wait(()=>terminal.eval("document.getElementById('pending').hidden"),"handoff start UI no longer offered");
-    const forcedStart=await terminal.eval("window.__TAURI__.core.invoke('terminal_start',{sessionId:"+JSON.stringify(newUuid)+",cols:80,rows:24}).then(()=>false,()=>true)");
-    assert.equal(forcedStart,true,"native direct start refused without pending handoff");
-    assert.equal((await terminal.eval("window.__TAURI__.core.invoke('terminal_snapshot')")).tabs.length,0);
-    assert.ok(fs.readFileSync(handoffWork).equals(afterExit),"denied re-selection and start preserve exact work.json");
-    console.log("Native pending handoff exact claim, UUID, cwd, argv, ConPTY round-trip; external and post-exit resume denied");
+      return snapshot.tabs.length===0&&snapshot.pending?.new_session===false&&snapshot.pending?.session_id===newUuid;
+    },"native handoff re-selection offers a resume of the exact earlier UUID without starting it");
+    assert.ok(fs.readFileSync(handoffWork).equals(afterExit),"selecting a native resume preserves exact work.json until it starts");
+    console.log("Native pending handoff exact claim, UUID, cwd, argv, ConPTY round-trip; external resume denied, native resume offered after verified exit");
     // Use the real review prepare endpoint and generated local folder.
     // The isolated fake Radar returns synthetic PR/diff data, never company data.
     const reviewBase=origin+"/api/prs/DEMO/coupon-svc/42/drafts";
