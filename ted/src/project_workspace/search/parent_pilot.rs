@@ -139,7 +139,7 @@ struct Fixture {
 }
 
 fn fixture_git(path: &Path, args: &[&str]) {
-    let mut command = std::process::Command::new("git");
+    let mut command = crate::background_process::command("git");
     for (key, _) in std::env::vars_os() {
         if key
             .to_string_lossy()
