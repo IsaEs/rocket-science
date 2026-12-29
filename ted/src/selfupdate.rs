@@ -1200,3 +1200,9 @@ mod tests {
         }
     }
 }
+
+// TED-only orchestration; independent Radar/Pist single-tool updater copies remain unchanged.
+pub(crate) mod bundle;
+
+#[cfg(test)]
+mod bundle_regression;

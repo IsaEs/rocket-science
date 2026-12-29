@@ -340,6 +340,9 @@ enum Command {
         /// Also replace a local (untagged) build.
         #[arg(long)]
         force: bool,
+        /// Explicitly approve the target digest printed by an earlier check.
+        #[arg(long, conflicts_with_all = ["check", "status"])]
+        target_digest: Option<String>,
         /// Print the stored update status and terminal host state as JSON; no network.
         #[arg(long, conflicts_with_all = ["check", "force"])]
         status: bool,
@@ -2198,6 +2201,7 @@ async fn run(command: Command) -> Result<()> {
             check,
             force,
             status,
+            target_digest,
         } => {
             let config = match config {
                 Some(path) => path,
@@ -2209,7 +2213,13 @@ async fn run(command: Command) -> Result<()> {
                 return Ok(());
             }
             let report = tokio::task::spawn_blocking(move || {
-                ted::update::run(&settings, &state_dir, check, force)
+                ted::update::run_with_target_digest(
+                    &settings,
+                    &state_dir,
+                    check,
+                    force,
+                    target_digest.as_deref(),
+                )
             })
             .await??;
             println!(
@@ -2217,6 +2227,11 @@ async fn run(command: Command) -> Result<()> {
                 report.latest,
                 report.current.as_deref().unwrap_or("local build")
             );
+            if let Some(digest) = &report.target_digest {
+                println!("Checked target digest: {digest}");
+            } else {
+                println!("Target identity unavailable; recheck before installing.");
+            }
             for tool in &report.tools {
                 println!(
                     "  {:<6} {:<10} {}",
