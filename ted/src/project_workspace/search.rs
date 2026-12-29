@@ -15,9 +15,9 @@ use anyhow::{Result, ensure};
 use cap_std::{ambient_authority, fs::Dir};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     io::Read,
-    sync::LazyLock,
+    sync::{Condvar, LazyLock, Mutex},
     time::{Duration, Instant},
 };
 
@@ -44,6 +44,10 @@ pub(super) struct Limits {
     /// One budget for inventory + scan + revalidation. The scan stops at 3/4
     /// of it so revalidation always has time left.
     pub(super) budget: Duration,
+    /// Bounded read-ahead workers for the scan (opening and reading files only).
+    /// 1 keeps the sequential reads and is the default; 2 and above overlap file
+    /// reads while the same single consumer applies every rule in inventory order.
+    pub(super) read_workers: usize,
     /// Test seam: runs after the scan and before hits are revalidated.
     #[cfg(test)]
     pub(super) before_revalidate: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
@@ -60,6 +64,7 @@ impl Default for Limits {
             max_output: 128 * 1024,
             max_per_file: 20,
             budget: Duration::from_secs(2),
+            read_workers: 1,
             #[cfg(test)]
             before_revalidate: None,
             #[cfg(test)]
@@ -191,6 +196,137 @@ pub(super) struct Scan {
     /// Symbol search: `parse_error` is part of `skipped` and `complete`.
     pub(super) symbols: bool,
 }
+pub(super) struct Fetched {
+    /// False when the parent directory could not be opened without following links.
+    pub(super) parent_ok: bool,
+    pub(super) loaded: Loaded,
+    pub(super) used: u64,
+}
+
+pub(super) enum Take {
+    Got(Fetched),
+    /// The scan deadline or a cancel arrived first: nothing may be trusted as read.
+    Halt,
+    /// The slot does not belong to this path: the caller reads it itself.
+    Mismatch,
+}
+
+struct AheadState {
+    next: usize,
+    consumed: usize,
+    stop: bool,
+    done: HashMap<usize, Fetched>,
+}
+
+/// Read-ahead for the scan: workers open and read the eligible files in inventory
+/// order, at most `window` files ahead of the single consumer, which still applies
+/// every budget, skip, match and limit rule one file at a time in the same order.
+/// Memory is bounded by `window` files of at most `MAX_TEXT` bytes each. Every file is
+/// opened through the same `parent` + `load` capability path as the sequential scan.
+pub(super) struct ReadAhead {
+    paths: Vec<String>,
+    window: usize,
+    state: Mutex<AheadState>,
+    wake: Condvar,
+}
+
+impl ReadAhead {
+    pub(super) fn new(paths: Vec<String>, workers: usize) -> Self {
+        Self {
+            paths,
+            window: workers.max(1) * 2,
+            state: Mutex::new(AheadState {
+                next: 0,
+                consumed: 0,
+                stop: false,
+                done: HashMap::new(),
+            }),
+            wake: Condvar::new(),
+        }
+    }
+
+    pub(super) fn work(&self, dir: &Dir, max_bytes: u64) {
+        loop {
+            let index = {
+                let mut state = self.state.lock().unwrap();
+                while !state.stop
+                    && state.next < self.paths.len()
+                    && state.next - state.consumed >= self.window
+                {
+                    state = self.wake.wait(state).unwrap();
+                }
+                if state.stop || state.next >= self.paths.len() {
+                    return;
+                }
+                state.next += 1;
+                state.next - 1
+            };
+            let fetched = match parent(dir, &self.paths[index]) {
+                Ok((directory, name)) => {
+                    let (loaded, used) = load(&directory, &name, max_bytes);
+                    Fetched {
+                        parent_ok: true,
+                        loaded,
+                        used,
+                    }
+                }
+                Err(_) => Fetched {
+                    parent_ok: false,
+                    loaded: Loaded::NotRegular,
+                    used: 0,
+                },
+            };
+            let mut state = self.state.lock().unwrap();
+            if state.stop {
+                return;
+            }
+            state.done.insert(index, fetched);
+            self.wake.notify_all();
+        }
+    }
+
+    pub(super) fn take(
+        &self,
+        index: usize,
+        path: &str,
+        deadline: Instant,
+        halted: &dyn Fn() -> bool,
+    ) -> Take {
+        if self.paths.get(index).map(String::as_str) != Some(path) {
+            return Take::Mismatch;
+        }
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if let Some(fetched) = state.done.remove(&index) {
+                state.consumed = index + 1;
+                self.wake.notify_all();
+                return Take::Got(fetched);
+            }
+            if halted() || Instant::now() >= deadline {
+                return Take::Halt;
+            }
+            state = self
+                .wake
+                .wait_timeout(state, Duration::from_millis(2))
+                .unwrap()
+                .0;
+        }
+    }
+
+    pub(super) fn stop(&self) {
+        self.state.lock().unwrap().stop = true;
+        self.wake.notify_all();
+    }
+}
+
+/// Apply the sequential byte-budget rule to a file that was read with the whole budget.
+pub(super) fn charge(fetched: Fetched, remaining: u64) -> (Loaded, u64) {
+    match fetched.loaded {
+        Loaded::File(file) if file.bytes.len() as u64 > remaining => (Loaded::OverBudget, 0),
+        loaded => (loaded, fetched.used),
+    }
+}
+
 pub(super) fn note(list: &mut Vec<&'static str>, reason: &'static str) {
     if !list.contains(&reason) {
         list.push(reason)
@@ -439,6 +575,26 @@ fn scan(
     let mut hits: Vec<Hit> = Vec::new();
     let mut out_bytes = ENVELOPE;
     let (mut scanned_files, mut scanned_bytes) = (0usize, 0u64);
+    let workers = limits.read_workers.min(4);
+    let ahead = (workers >= 2).then(|| {
+        ReadAhead::new(
+            inventory
+                .iter()
+                .take(limits.max_files)
+                .filter(|p| allowed(p) && !ignored.contains(*p))
+                .cloned()
+                .collect(),
+            workers,
+        )
+    });
+    let mut eligible = 0usize;
+    let looped: Result<()> = std::thread::scope(|scope| {
+        if let Some(ahead) = &ahead {
+            for _ in 0..workers {
+                scope.spawn(|| ahead.work(&dir, limits.max_bytes));
+            }
+        }
+        let result = (|| -> Result<()> {
     'files: for path in inventory.iter().take(limits.max_files) {
         if !allowed(path) {
             skipped.not_allowlisted += 1;
@@ -448,19 +604,38 @@ fn scan(
             skipped.ignored_tracked += 1;
             continue;
         }
+        let slot = eligible;
+        eligible += 1;
         if Instant::now() >= scan_deadline {
             note(&mut partial, "time");
             break;
         }
-        let Ok((directory, name)) = parent(&dir, path) else {
-            skipped.not_regular += 1;
-            continue;
+        let remaining = limits.max_bytes.saturating_sub(scanned_bytes);
+        let fetched = match &ahead {
+            Some(ahead) => match ahead.take(slot, path, scan_deadline, &|| false) {
+                Take::Got(fetched) => Some(fetched),
+                Take::Halt => {
+                    note(&mut partial, "time");
+                    break;
+                }
+                Take::Mismatch => None,
+            },
+            None => None,
         };
-        let (loaded, used) = load(
-            &directory,
-            &name,
-            limits.max_bytes.saturating_sub(scanned_bytes),
-        );
+        let (loaded, used) = match fetched {
+            Some(fetched) if !fetched.parent_ok => {
+                skipped.not_regular += 1;
+                continue;
+            }
+            Some(fetched) => charge(fetched, remaining),
+            None => {
+                let Ok((directory, name)) = parent(&dir, path) else {
+                    skipped.not_regular += 1;
+                    continue;
+                };
+                load(&directory, &name, remaining)
+            }
+        };
         scanned_bytes += used;
         let file = match loaded {
             Loaded::File(f) => f,
@@ -531,6 +706,14 @@ fn scan(
             }
         }
     }
+            Ok(())
+        })();
+        if let Some(ahead) = &ahead {
+            ahead.stop();
+        }
+        result
+    });
+    looped?;
     #[cfg(test)]
     if let Some(hook) = &limits.before_revalidate {
         hook();
@@ -1574,3 +1757,5 @@ pub(in crate::project_workspace) mod tests {
 
 #[cfg(test)]
 mod parent_pilot;
+#[cfg(test)]
+mod two_worker_pilot;
