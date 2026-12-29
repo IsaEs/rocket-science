@@ -865,6 +865,9 @@ pub fn list_code(rows: &[Unbound]) -> String {
         .collect()
 }
 
+/// Geri alma doğrulanamadığında hata metninde geçen işaret (JSON çıktısı bunu ayrıştırır).
+pub const ROLLBACK_INCOMPLETE: &str = "GERİ ALMA TAMAMLANAMADI";
+
 #[cfg(test)]
 thread_local! {
     /// Yalnız testler: 1 = yazma sonrası doğrulama hatası, 2 = ayrıca yan kaydın silinmesi başarısız.
@@ -880,6 +883,14 @@ pub fn adopt_unbound(
     id: &str,
     branch: &str,
 ) -> io::Result<Unbound> {
+    if !plain_name(profile) || !plain_name(id) {
+        return Err(err(format!("{profile}/{id}: geçersiz ad; kaydedilmedi")));
+    }
+    if !config.services.contains_key(id) && !config.libs.contains_key(id) {
+        return Err(err(format!(
+            "{profile}/{id}: '{id}' pist.toml'da servis/kütüphane olarak tanımlı değil; kaydedilmedi"
+        )));
+    }
     let repo = config.repo(id);
     if !repo.is_dir() {
         return Err(err(format!("{id}: repo yok: {}", repo.display())));
@@ -915,7 +926,8 @@ pub fn adopt_unbound(
             "{profile}/{id}: ortak kayıt yolu belirlenemedi; kaydedilmedi: {e}"
         ))
     })?;
-    let written = write_binding(config, profile, id, branch);
+    // Tam yakalanan yollar yazılır, doğrulanır ve temizlenir (yol bir daha hesaplanmaz).
+    let written = write_atomic(&common, branch).and_then(|()| write_atomic(&side, branch));
     // Yazma sonrası tam doğrulama: HEAD aynı (pozitif), branch aynı, iki kayıt tam branch adı.
     let checked = written
         .map_err(|e| format!("kayıt yazılamadı: {e}"))
@@ -972,7 +984,7 @@ pub fn adopt_unbound(
             format!("{profile}/{id}: {why}; iki kayıt da silindi (doğrulandı)")
         } else {
             format!(
-                "{profile}/{id}: {why}; GERİ ALMA TAMAMLANAMADI, elle kontrol edin: {}",
+                "{profile}/{id}: {why}; {ROLLBACK_INCOMPLETE}, elle kontrol edin: {}",
                 left.join(", ")
             )
         }));
@@ -1884,8 +1896,13 @@ mod tests {
             Some(a.as_path())
         );
         // Yazma sonrası doğrulama hatası: iki kayıt da silinir ve bu okunarak doğrulanır; worktree aynı.
-        let (head_c, wip) = (head(&e), std::fs::read(b.join("wip.txt")).unwrap());
         let f = add("STORY-9", "svc-f", "feature/CHILD-6");
+        std::fs::write(f.join("wip-f.txt"), "f").unwrap();
+        let (head_f, wip_f) = (head(&f), std::fs::read(f.join("wip-f.txt")).unwrap());
+        let (side_f, common_f) = (
+            binding_path(&config, "STORY-9", "svc-f"),
+            common_binding_path(&config, "STORY-9", "svc-f").unwrap(),
+        );
         FAULT.with(|c| c.set(1));
         let failed = adopt_unbound(&config, "STORY-9", "svc-f", "feature/CHILD-6").unwrap_err();
         FAULT.with(|c| c.set(0));
@@ -1893,10 +1910,7 @@ mod tests {
             failed.to_string().contains("iki kayıt da silindi"),
             "{failed}"
         );
-        assert!(!binding_path(&config, "STORY-9", "svc-f").exists());
-        assert!(!common_binding_path(&config, "STORY-9", "svc-f")
-            .unwrap()
-            .exists());
+        assert!(!side_f.exists() && !common_f.exists());
         assert!(!has_binding(&config, "STORY-9", "svc-f") && f.is_dir());
         // Silme de başarısızsa kalan kayıt açıkça raporlanır, başarı iddia edilmez.
         FAULT.with(|c| c.set(2));
@@ -1907,8 +1921,29 @@ mod tests {
             "{stuck}"
         );
         assert!(stuck.to_string().contains("kalan kayıt"), "{stuck}");
-        assert_eq!(head(&e), head_c);
-        assert_eq!(std::fs::read(b.join("wip.txt")).unwrap(), wip);
+        assert!(stuck.to_string().contains(&side_f.display().to_string()));
+        assert!(
+            side_f.exists() && !common_f.exists(),
+            "kalan tam olarak yan kayıt"
+        );
+        // Hedef worktree'nin HEAD'i ve içeriği iki başarısızlıkta da aynı.
+        assert_eq!(head(&f), head_f);
+        assert_eq!(std::fs::read(f.join("wip-f.txt")).unwrap(), wip_f);
+        // Yapılandırılmamış servis: kayıtlı ağaç olsa bile hiçbir kayıt yazılmaz.
+        git(
+            &repos,
+            &[
+                "clone",
+                "-q",
+                root.join("origins/svc-a").to_str().unwrap(),
+                "svc-x",
+            ],
+        );
+        let x = add("STORY-9", "svc-x", "feature/CHILD-7");
+        let unknown = adopt_unbound(&config, "STORY-9", "svc-x", "feature/CHILD-7").unwrap_err();
+        assert!(unknown.to_string().contains("tanımlı değil"), "{unknown}");
+        assert!(!binding_path(&config, "STORY-9", "svc-x").exists() && x.is_dir());
+        assert!(!config.repo("svc-x").join(".git/pist-bindings").exists());
         // Kayıttan sonra yanlış branch'e geçilirse çalıştırma reddedilir; ikinci kayıt denemesi de.
         assert!(adopt_unbound(&config, "STORY-9", "svc-a", "feature/CHILD-1").is_err());
         git(&a, &["checkout", "-q", "-b", "feature/MOVED"]);

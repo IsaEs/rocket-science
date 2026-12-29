@@ -275,6 +275,73 @@ fn worktree_adopt_is_cli_only_and_lists_without_writing() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// Gerçek CLI: pist.toml'da olmayan servis, repo'su ve kayıtlı worktree'si olsa bile kaydedilmez.
+#[test]
+fn worktree_adopt_refuses_unconfigured_service_over_real_cli() {
+    let home = std::env::temp_dir().join(format!("pist-adopt-unk-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    let work = home.join("work");
+    let repo = work.join("repos/svc-x");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.email=t@example.com", "-c", "user.name=t"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+    };
+    git(&repo, &["init", "-q", "-b", "develop"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "base"]);
+    let tree = work.join(".worktrees/STORY-1/svc-x");
+    std::fs::create_dir_all(tree.parent().unwrap()).unwrap();
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feature/X-1",
+            tree.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(
+        home.join("pist.toml"),
+        format!(
+            "workspace = '{}'\n[services.shop]\nport = 18000\n",
+            work.display()
+        ),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_pist"))
+        .env("PIST_HOME", &home)
+        .env("LIVE_VERSIONS_FILE", home.join("live.toml"))
+        .args([
+            "worktree-adopt",
+            "--only",
+            "STORY-1/svc-x=feature/X-1",
+            "--confirm",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["changed"], false, "{json}");
+    assert!(json["recorded"].as_array().unwrap().is_empty());
+    assert!(json["failed"][0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("tanımlı değil"));
+    assert!(!work.join(".worktrees/STORY-1/.branch-svc-x").exists());
+    assert!(!repo.join(".git/pist-bindings").exists());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 #[test]
 fn start_expect_is_validated_over_cli_and_mcp() {
     use std::io::Write;

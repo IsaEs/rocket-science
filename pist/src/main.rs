@@ -753,17 +753,35 @@ fn execute(command: Cmd) -> io::Result<u8> {
                 }
             }
             if json {
-                writeln!(
-                    out,
-                    "{}",
+                writeln!(out, "{}", {
+                    let recorded: Vec<String> = results
+                        .iter()
+                        .filter(|r| r.2.is_ok())
+                        .map(|r| format!("{}={}", r.0, r.1))
+                        .collect();
+                    let failed: Vec<_> = results
+                        .iter()
+                        .filter_map(|r| {
+                            r.2.as_ref().err().map(|e| {
+                                serde_json::json!({
+                                    "target": r.0,
+                                    "error": e,
+                                    "rollback_incomplete": e.contains(git::ROLLBACK_INCOMPLETE),
+                                })
+                            })
+                        })
+                        .collect();
+                    let unknown = failed.iter().any(|f| f["rollback_incomplete"] == true);
                     serde_json::json!({
                         "listed": rows,
                         "code": list_code,
-                        "recorded": results.iter().filter(|r| r.2.is_ok()).map(|r| format!("{}={}", r.0, r.1)).collect::<Vec<_>>(),
-                        "failed": results.iter().filter_map(|r| r.2.as_ref().err().map(|e| serde_json::json!({"target": r.0, "error": e}))).collect::<Vec<_>>(),
-                        "changed": confirm,
+                        "recorded": recorded,
+                        "failed": failed,
+                        // Yalnız gerçekten kaydedilen varsa true; kalıntı bilinmiyorsa ayrıca işaretlenir.
+                        "changed": !recorded.is_empty(),
+                        "residue_unknown": unknown,
                     })
-                )?;
+                })?;
             } else {
                 if rows.is_empty() {
                     writeln!(out, "Kayıtsız worktree yok.")?;
