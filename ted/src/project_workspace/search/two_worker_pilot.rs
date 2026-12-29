@@ -189,34 +189,37 @@ async fn read_ahead_stops_when_the_request_is_dropped() {
     let expected = corpus(20000);
     let fixture = Fixture::new(&expected);
     let tree = fixture.verified().await;
+    // Warm Git and the file cache: a cold first inventory waits on child processes without using our CPU.
+    let _ = search_symbols(&tree, "NoSuchSymbolAnywhere".into(), None, None, with(4, |l| l.budget = Duration::from_secs(120))).await.unwrap();
     for workers in [1usize, 2, 4] {
         let limits = with(workers, |l| l.budget = Duration::from_secs(120));
         let started = process_cpu_ms().unwrap();
         let t0 = Instant::now();
-        let outcome = tokio::time::timeout(
-            Duration::from_millis(1500),
-            search_symbols(&tree, "no_such_text_anywhere".into(), None, None, limits),
-        )
-        .await;
-        assert!(outcome.is_err(), "the search must still be running when dropped");
+        let mut search = Box::pin(search_symbols(&tree, "NoSuchSymbolAnywhere".into(), None, None, limits));
+        let mut timeline = Vec::new();
+        for _ in 0..10 {
+            tokio::select! {
+                _ = &mut search => panic!("the search must still be running when dropped"),
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                    timeline.push((process_cpu_ms().unwrap() - started).round());
+                }
+            }
+        }
+        drop(search);
         let dropped = Instant::now();
-        let before = process_cpu_ms().unwrap() - started;
-        assert!(before > 400.0, "the scan had not started yet: {before} ms of CPU");
-        // CPU used in the window 150..450 ms after the drop: a scan that keeps going shows ~100% of a core.
+        // CPU used in the window 150..450 ms after the drop: a scan that keeps going shows ~100% of a core per worker.
         tokio::time::sleep(Duration::from_millis(150)).await;
         let c0 = process_cpu_ms().unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
         let busy = process_cpu_ms().unwrap() - c0;
         println!(
-            "cancel workers {workers}: dropped after {:.0} ms, cpu before drop {:.0} ms, cpu in 150-450 ms after drop {:.0} ms",
+            "cancel workers {workers}: cumulative CPU every 250 ms before drop {timeline:?}; dropped at {:.0} ms; CPU in 150-450 ms after drop {busy:.0} ms",
             (dropped - t0).as_secs_f64() * 1000.0,
-            c0 - started,
-            busy
         );
+        assert!(timeline[9] > 1000.0, "the scan was not running before the drop: {timeline:?}");
         assert!(busy < 100.0, "scan still burning CPU after drop: {busy} ms");
     }
 }
-
 fn junction(link: &Path, target: &Path) -> bool {
     std::process::Command::new("cmd")
         .args(["/C", "mklink", "/J"])
