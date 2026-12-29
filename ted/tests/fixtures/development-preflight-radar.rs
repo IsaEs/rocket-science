@@ -78,16 +78,17 @@ fn main() {
         writeln!(calls, "view {key}").unwrap();
         if key == "DEMO-1" {
             let extra = match mode {
-                "duplicate_child" => r#",{"id":"102","key":"DEMO-3"}"#,
-                "duplicate_service" => r#",{"id":"103","key":"DEMO-3"}"#,
-                _ => "",
+                "duplicate_child" => r#",{"id":"102","key":"DEMO-3"}"#.to_string(),
+                "duplicate_service" | "remote_unrepresented" => r#",{"id":"103","key":"DEMO-3"}"#.to_string(),
+                "large_scope" => (3..=16).map(|i|format!(r#",{{"id":"{}","key":"DEMO-{i}"}}"#,100+i)).collect(),
+                _ => String::new(),
             };
             let stale = if mode == "stale" {
                 r#","_radar_cache":{"status":"stale"}"#
             } else {
                 ""
             };
-            let type_id = if mode == "parent_changed" && std::fs::metadata("parent-seen").is_ok() {
+            let type_id = if mode == "wrong_parent_type_id" || mode == "parent_changed" && std::fs::metadata("parent-seen").is_ok() {
                 "2"
             } else {
                 "1"
@@ -105,14 +106,22 @@ fn main() {
             );
             return;
         }
+        if let Some(i) = key.strip_prefix("DEMO-").and_then(|s| s.parse::<u32>().ok()).filter(|i| mode == "large_scope" && (3..=16).contains(i)) {
+            let child_id=100+i;
+            let content=200+i;
+            println!(r#"{{"id":"{child_id}","key":"{key}","self":"http://127.0.0.1:1/rest/api/2/issue/{child_id}","fields":{{"issuetype":{{"id":"101","name":"Development Task","subtask":true}},"parent":{{"id":"100","key":"DEMO-1"}},"project":{{"key":"DEMO"}},"customfield_1":{{"id":"{child_id}","value":"Fixture"}},"customfield_2":{{"id":"{content}","value":"Fixture"}}}}}}"#);
+            return;
+        }
         if key == "DEMO-2" || key == "DEMO-3" {
             let child_id = if key == "DEMO-2" { "102" } else { "103" };
             let service = if mode == "unknown_service" {
                 "999"
+            } else if mode == "remote_unrepresented" && key=="DEMO-3" {
+                "12"
             } else {
                 "11"
             };
-            let content = if mode == "wrong_content" { "999" } else { "21" };
+            let content = if mode == "wrong_content" { "999" } else if mode=="remote_unrepresented" && key=="DEMO-3" {"22"} else { "21" };
             let parent = if mode == "wrong_parent" { "999" } else { "100" };
             println!(
                 r#"{{"id":"{child_id}","key":"{key}","self":"http://127.0.0.1:1/rest/api/2/issue/{child_id}","fields":{{"issuetype":{{"id":"101","name":"Development Task","subtask":true}},"parent":{{"id":"{parent}","key":"DEMO-1"}},"project":{{"key":"DEMO"}},"customfield_1":{{"id":"{service}","value":"Beta"}},"customfield_2":{{"id":"{content}","value":"Example"}}}}}}"#

@@ -21,7 +21,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const MAX_SERVICES: usize = 12;
+pub(crate) const MAX_SERVICES: usize = 16;
 const MAX_CHILDREN: usize = 40;
 const WORK_LIMIT: usize = 4 * 1024 * 1024;
 
@@ -35,6 +35,8 @@ pub struct DevelopmentPreflightConfig {
     pub issue_type: String,
     pub issue_type_id: String,
     pub parent_types: Vec<String>,
+    /// Optional exact site-specific ID for every allowed parent type.
+    pub parent_type_ids: BTreeMap<String, String>,
     pub service_field: String,
     pub content_type_field: String,
     pub services: BTreeMap<String, ServiceMapping>,
@@ -48,6 +50,7 @@ impl Default for DevelopmentPreflightConfig {
             issue_type: "Development Task".into(),
             issue_type_id: String::new(),
             parent_types: vec!["Story".into(), "Bug".into()],
+            parent_type_ids: BTreeMap::new(),
             service_field: String::new(),
             content_type_field: String::new(),
             services: BTreeMap::new(),
@@ -150,6 +153,22 @@ impl DevelopmentPreflightConfig {
                 && self.parent_types.iter().all(|s| clean(s, 80)),
             "Configure exact development issue type and parent types"
         );
+        let parent_names: BTreeSet<_> = self.parent_types.iter().collect();
+        ensure!(
+            parent_names.len() == self.parent_types.len(),
+            "Duplicate parent type name"
+        );
+        if !self.parent_type_ids.is_empty() {
+            let ids: BTreeSet<_> = self.parent_type_ids.values().collect();
+            ensure!(
+                self.parent_type_ids.keys().collect::<BTreeSet<_>>() == parent_names
+                    && ids.len() == parent_names.len()
+                    && ids
+                        .iter()
+                        .all(|id| numeric_id(id) && id.as_str() != self.issue_type_id),
+                "Configure unique exact parent type IDs for every allowed parent name"
+            );
+        }
         ensure!(
             extra_field(&self.service_field)
                 && self.service_field != self.content_type_field
@@ -209,6 +228,8 @@ impl DevelopmentPreflightConfig {
 pub struct PlanRequest {
     pub key: String,
     pub services: Vec<String>,
+    #[serde(default)]
+    pub require_complete_scope: bool,
     pub expected_revision: u64,
     pub expected_draft_digest: String,
     pub expected_binding: String,
@@ -236,7 +257,7 @@ fn select(cfg: &DevelopmentPreflightConfig, request: &PlanRequest) -> Result<Vec
         same_project(&request.key, &cfg.project)
             && !request.services.is_empty()
             && request.services.len() <= MAX_SERVICES,
-        "Select an exact configured parent and 1..12 affected services"
+        "Select an exact configured parent and 1..16 affected services"
     );
     let mut selected = request.services.clone();
     selected.sort();
@@ -339,6 +360,7 @@ struct ParentInventory {
     parent_id: String,
     parent_type_id: String,
     parent_type: String,
+    parent_type_id_verified: bool,
     children: BTreeMap<String, String>,
 }
 fn verifies_issue_site(
@@ -370,6 +392,15 @@ fn parent_inventory(
             && fields["project"]["key"] == cfg.project,
         "Unexpected Jira parent identity/type"
     );
+    let parent_type_id_verified = !cfg.parent_type_ids.is_empty();
+    if parent_type_id_verified {
+        ensure!(
+            cfg.parent_type_ids
+                .get(parent_type)
+                .is_some_and(|expected| expected == parent_type_id),
+            "Jira parent type ID differs from configured exact mapping"
+        );
+    }
     let subtasks = fields["subtasks"]
         .as_array()
         .context("Missing Jira child inventory")?;
@@ -394,6 +425,7 @@ fn parent_inventory(
         parent_id: parent_id.into(),
         parent_type_id: parent_type_id.into(),
         parent_type: parent_type.into(),
+        parent_type_id_verified,
         children,
     })
 }
@@ -504,25 +536,26 @@ async fn inventory(
     }
     Ok((parent, children))
 }
-fn local_packages<'a>(
+/// Verify every local package before remote reads even for a partial request.
+/// Planning-only rows carry no service identity and cannot prove exhaustive scope.
+fn local_package_scope<'a>(
     w: &'a Work,
     cfg: &DevelopmentPreflightConfig,
-    children: &[ChildEvidence],
-) -> Result<BTreeMap<String, &'a crate::work::Package>> {
+) -> Result<(BTreeMap<String, &'a crate::work::Package>, usize)> {
     let mut ids = BTreeSet::new();
     let mut child_keys = BTreeSet::new();
     let mut mapped = BTreeMap::new();
+    let mut planning_only = 0;
     for p in &w.packages {
         ensure!(
             clean(&p.id, 80) && ids.insert(&p.id),
             "Duplicate/invalid local package ID"
         );
         if p.is_planning_only() {
+            planning_only += 1;
             continue;
         }
-        // Work::Package.repo is the exact Pist service/library key, not a
-        // Bitbucket PROJECT/repo or slug. The validated explicit config map
-        // binds that key to the separately reported remote repository.
+        // Exact Pist service/library key, not Bitbucket slug or display name.
         let (name, _) = cfg
             .services
             .get_key_value(&p.repo)
@@ -531,11 +564,12 @@ fn local_packages<'a>(
             mapped.insert(name.clone(), p).is_none() && clean(&p.title, 240),
             "Duplicate local service package or invalid title"
         );
-        let observed = children.iter().find(|c| c.service.as_deref() == Some(name));
         if !p.subtask.is_empty() {
             ensure!(
-                child_keys.insert(&p.subtask) && observed.is_some_and(|c| c.key == p.subtask),
-                "Local subtask differs from exact observed Jira development child"
+                same_project(&p.subtask, &cfg.project)
+                    && p.subtask != w.key
+                    && child_keys.insert(&p.subtask),
+                "Duplicate or invalid local subtask identity"
             );
         }
         if !p.branch.is_empty() {
@@ -545,7 +579,79 @@ fn local_packages<'a>(
             );
         }
     }
+    Ok((mapped, planning_only))
+}
+fn verify_local_children(
+    mapped: &BTreeMap<String, &crate::work::Package>,
+    children: &[ChildEvidence],
+) -> Result<()> {
+    for (name, p) in mapped {
+        if !p.subtask.is_empty() {
+            ensure!(
+                children
+                    .iter()
+                    .any(|c| c.service.as_ref() == Some(name) && c.key == p.subtask),
+                "Local subtask differs from exact observed Jira development child"
+            );
+        }
+    }
+    Ok(())
+}
+fn local_packages<'a>(
+    w: &'a Work,
+    cfg: &DevelopmentPreflightConfig,
+    children: &[ChildEvidence],
+) -> Result<BTreeMap<String, &'a crate::work::Package>> {
+    let (mapped, _) = local_package_scope(w, cfg)?;
+    verify_local_children(&mapped, children)?;
     Ok(mapped)
+}
+
+/// Coverage of the recorded local concrete identities, never inferred scope
+/// from free-form requirements or a claim about missing external work.
+#[derive(Debug, Serialize)]
+struct ScopeCoverage {
+    require_complete_scope: bool,
+    recorded_service_count: usize,
+    selected_service_count: usize,
+    unselected_services: Vec<String>,
+    planning_only_package_count: usize,
+    complete_recorded_scope: bool,
+    unrepresented_jira_development_services: Vec<String>,
+    jira_development_scope_reconciled: bool,
+}
+fn scope_coverage(
+    mapped: &BTreeMap<String, &crate::work::Package>,
+    planning_only: usize,
+    selected: &[String],
+    require_complete_scope: bool,
+) -> Result<ScopeCoverage> {
+    ensure!(
+        selected.iter().all(|name| mapped.contains_key(name)),
+        "Selected service has no exact local package; prepare and review its plan first"
+    );
+    let unselected_services: Vec<_> = mapped
+        .keys()
+        .filter(|name| selected.binary_search(name).is_err())
+        .cloned()
+        .collect();
+    let complete_recorded_scope = unselected_services.is_empty() && planning_only == 0;
+    ensure!(
+        !require_complete_scope || complete_recorded_scope,
+        "Complete recorded scope required; omitted services: {}; unresolved planning-only package count: {}",
+        unselected_services.join(", "),
+        planning_only
+    );
+    Ok(ScopeCoverage {
+        require_complete_scope,
+        recorded_service_count: mapped.len(),
+        selected_service_count: selected.len(),
+        unselected_services,
+        planning_only_package_count: planning_only,
+        complete_recorded_scope,
+        unrepresented_jira_development_services: Vec::new(),
+        jira_development_scope_reconciled: false,
+    })
 }
 fn fields_for(cfg: &DevelopmentPreflightConfig, name: &str) -> Map<String, Value> {
     let s = &cfg.services[name];
@@ -640,11 +746,20 @@ pub async fn preflight(
         let before=work_bytes(&dir)?;
         let work:Work=serde_json::from_slice(&before)?;
         local_snapshot(&work,&r)?;
+        let (packages, planning_only)=local_package_scope(&work,cfg)?;
+        let mut scope=scope_coverage(&packages,planning_only,&selected,r.require_complete_scope)?;
         let bridge=RadarBridge::new(&config.radar,cwd);
         let context=bridge.worklog_context().await?;
         context_valid(&context,cfg)?;
         let (parent, children)=inventory(&bridge,cfg,&r.key).await?;
-        let packages=local_packages(&work,cfg,&children)?;
+        verify_local_children(&packages,&children)?;
+        scope.unrepresented_jira_development_services=children.iter().filter_map(|child|child.service.as_ref())
+            .filter(|name|!packages.contains_key(*name)).cloned().collect();
+        scope.unrepresented_jira_development_services.sort();
+        scope.jira_development_scope_reconciled=scope.unrepresented_jira_development_services.is_empty();
+        ensure!(!r.require_complete_scope||scope.jira_development_scope_reconciled,
+            "Complete scope requires reconciling existing Jira Development Tasks absent from the recorded local service plan: {}",
+            scope.unrepresented_jira_development_services.join(", "));
         let mut rows=vec![];
         for name in selected {
             let p=packages.get(&name).context("Selected service has no exact local package; prepare and review its plan first")?;
@@ -679,8 +794,8 @@ pub async fn preflight(
             "analysis_revision":r.expected_revision,"draft_digest":r.expected_draft_digest,
             "package_binding_revision":work.package_binding_revision,"package_binding_digest":r.expected_binding,
             "work_snapshot_digest":hash(&before),"jira_context":context,"inventory":parent,
-            "child_evidence":children,"services":rows,"apply_supported":false,"write_authorized":false,
-            "warnings":["No Jira create, local binding, Git ref, deploy or launch authorization. Inventory is an advisory observation, not distributed uniqueness or a durable receipt."]});
+            "child_evidence":children,"services":rows,"scope_coverage":scope,"apply_supported":false,"write_authorized":false,
+            "warnings":["No Jira create, local binding, Git ref, deploy or launch authorization. Inventory is an advisory observation, not distributed uniqueness or a durable receipt.","Scope coverage quantifies recorded local service packages only, never infers affected services from free-form analysis or proves external completeness."]});
         plan["plan_digest"]=json!(hash(&serde_json::to_vec(&plan)?));
         Ok::<_,anyhow::Error>(plan)
     }).await.context("Development preflight timed out; no writes")?
@@ -743,6 +858,7 @@ pub async fn readiness(
         let plan = PlanRequest {
             key: request.key.clone(), services: vec![p.repo.clone()],
             expected_revision: request.expected_revision,
+            require_complete_scope: false,
             expected_binding: request.expected_binding.clone(),
             expected_draft_digest: request.expected_draft_digest.clone(),
         };
@@ -815,6 +931,7 @@ pub async fn readiness(
             "package_binding_digest":request.expected_binding,"package_binding_revision":work.package_binding_revision,
             "work_snapshot_digest":hash(&before),"jira_evidence_digest":jira_evidence_digest,
             "jira_development_type_id":child.issue_type_id,"jira_content_type_id":remote_repo.content_type_id,
+            "jira_parent_type_id_verified":parent.parent_type_id_verified,
             "jira_exact_child_rechecked":true
         });
         let git_and_limits=json!({
