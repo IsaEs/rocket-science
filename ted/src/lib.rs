@@ -17,6 +17,8 @@ pub mod daemon;
 pub mod deploy;
 pub mod deployment;
 mod doctor;
+#[cfg(test)]
+mod e2_lease_model;
 pub mod epic_integration;
 pub mod epic_pr;
 pub mod errlog;
