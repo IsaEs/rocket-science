@@ -796,17 +796,30 @@ function copilotHandoffForm(key:string,s:AgentSession,reload:()=>void):HTMLEleme
  });
  panel.append(h("summary",{textContent:"Claude’a aktar"}),load,body,msg);return panel;
 }
+type HandoffState="pending"|"starting"|"live"|"interrupted"|"ended";
+function handoffStateOf(s:AgentSession):HandoffState|null{const d=s.handoff;return d?(d.launch_state??(d.launched?"live":"pending")):null;}
+/** Why a handoff target can or cannot be opened right now, in plain words (the backend decides; this only explains). */
+function handoffStateHint(state:HandoffState):string{
+ switch(state){
+  case "pending":return "Yalnız TED yerel terminalinde ilk açılış desteklenir.";
+  case "starting":return "Başlatma sürüyor ya da yarım kaldı: ikinci süreç açılmaz. Süreç gerçekten çalışmıyorsa kanıt: ted agent handoff clear-start; temizleme TED içindeki insan onayını bekler.";
+  case "live":return "Çalışıyor olabilir. Önceki sürecin çıkışı işletim sisteminde doğrulanınca TED terminalinden devam edilebilir; çıkış doğrulanmazsa devam reddedilir. Harici açılış ve bağlama kapalı.";
+  case "interrupted":return "Temizlenmiş başlatma kaydı: devam bu aşamada kapalı; çıkış doğrulanıp onaylanana kadar sahiplik tutulur.";
+  default:return "Aktarım hedefi başlatılmadan kapatıldı.";
+ }
+}
 function savedHandoff(s:AgentSession):HTMLElement|null {
  const data=s.handoff;if(!data)return null;
  const summary=h("textarea",{rows:6,readOnly:true,ariaLabel:"Onaylanan aktarım metni"});summary.value=data.context;
  const copy=h("button",{type:"button",textContent:"Aktarım metnini kopyala"});const status=h("p",{class:"small",role:"status"});
  copy.addEventListener("click",async()=>{try{if(!navigator.clipboard)throw new Error("Pano kullanılamıyor");await navigator.clipboard.writeText(data.context);status.textContent="Kopyalandı. Claude terminaline kendin yapıştırıp gönder.";}catch{summary.focus();summary.select();status.textContent="Metin seçildi. Ctrl+C ile kopyala.";}});
  const state=data.launch_state??(data.launched?"live":"pending");
- return h("details",{class:"session-handoff",open:!data.launched},h("summary",{textContent:"Copilot · "+data.source_record_id+" üzerinden aktarım"}),
+ const closesWithTed=state==="ended"?"":" Bu terminal TED kapanınca kapanır (diğer terminaller açık kalır).";
+ return h("details",{class:"session-handoff",open:state!=="ended"},h("summary",{textContent:"Copilot · "+data.source_record_id+" üzerinden aktarım"}),
     h("p",{class:"muted small session-path",textContent:"Kaynak Copilot ID: "+data.source_external_id}),
     h("p",{class:"muted small",textContent:"Aşağıdaki onaylanmış yerel metni kopyala, Claude terminaline kendin yapıştır. Otomatik gönderim yapılmaz."}),
     summary,h("div",{class:"bar"},copy),
-    h("p",{class:"muted small",textContent:state==="pending"?"Yalnız TED yerel terminalinde ilk açılış desteklenir.":"Aktarım devamı/harici bağlama bu aşamada kapalı; sahiplik kanıtı korunur."}),status);
+    h("p",{class:"muted small",textContent:handoffStateHint(state)+closesWithTed}),status);
 }
 function sessionCard(key:string,s:AgentSession,reload:()=>void,analysisReady=true):HTMLElement{
  const shell = h("div",{class:"session-card"});
@@ -817,8 +830,10 @@ function sessionCard(key:string,s:AgentSession,reload:()=>void,analysisReady=tru
  const status = s.ended_at ? pill("Kayıt kapalı") : pill("Açık kayıt · canlı durum bilinmiyor","indeterminate");
  const msg=h("div",{class:"small",role:"status"});
  const blocked=s.analysis_session?.stage==="development"&&!analysisReady;
- const handoffPending=!s.handoff || (s.handoff.launch_state??(s.handoff.launched?"live":"pending"))==="pending";
- const resume=h("button",{type:"button",class:"primary",textContent:s.analysis_session?.stage==="analysis"?"Analiz terminalini aç":s.analysis_session?.stage==="development"?"Development terminalini aç":s.handoff?"Claude’da aç":s.cli_prepared===false?"Yeni "+provider+" oturumu":"Devam et",disabled:!launchable||blocked||!handoffPending});
+ const hstate=handoffStateOf(s);
+ // The backend decides (verified exit, checkout claim); the button stays usable for pending and live targets so a refusal can say why.
+ const handoffPending=!s.handoff || hstate==="pending" || hstate==="live" || hstate==="starting";
+ const resume=h("button",{type:"button",class:"primary",textContent:s.analysis_session?.stage==="analysis"?"Analiz terminalini aç":s.analysis_session?.stage==="development"?"Development terminalini aç":s.handoff?(hstate==="pending"?"Claude’da aç":"Claude’da devam et"):s.cli_prepared===false?"Yeni "+provider+" oturumu":"Devam et",disabled:!launchable||blocked||!handoffPending});
  const copy=h("button",{type:"button",textContent:"Oturum ID kopyala",disabled:!s.external_id});
  copy.addEventListener("click",()=>{if(!navigator.clipboard){msg.textContent=s.external_id;return;}void navigator.clipboard.writeText(s.external_id).then(()=>{msg.textContent="ID kopyalandı";},()=>{msg.textContent=s.external_id;});});
  resume.addEventListener("click",async()=>{
@@ -833,7 +848,7 @@ function sessionCard(key:string,s:AgentSession,reload:()=>void,analysisReady=tru
      const r=await workspaceRequest<{launched:boolean}>({action:"resume",key,id:s.id,confirmed:true});
      if(r.launched){msg.append(h("p",{textContent:provider+" terminali açıldı."}));if(spec.new_session)reload();}
     }
-   }catch(e){showError(msg,e);}finally{resume.disabled=false;}
+   }catch(e){showError(msg,e);if(hstate&&hstate!=="pending")msg.append(h("p",{class:"muted small",textContent:handoffStateHint(hstate)}));}finally{resume.disabled=false;}
  });
  const close=h("button",{type:"button",textContent:"Kaydı kapat",disabled:!!s.ended_at});
  close.addEventListener("click",async()=>{if(!confirm("Sadece TED oturum kaydı kapanır; sağlayıcı sohbeti silinmez veya durdurulmaz."))return;try{await workspaceRequest({action:"session_end",key,id:s.id});reload();}catch(e){showError(msg,e);}});
