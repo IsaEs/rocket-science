@@ -1,7 +1,7 @@
 {
   "identifier": "dashboard",
-  "description": "Only the TED dashboard may request native analysis approval.",
+  "description": "Only the TED dashboard may request native analysis approval and local worklog evidence record.",
   "webviews": ["ted-main-ui"],
   "remote": { "urls": ["http://127.0.0.1:*/"] },
-  "permissions": ["allow-analysis-approve-native"]
+  "permissions": ["allow-analysis-approve-native", "allow-worklog-record-evidence-native"]
 }

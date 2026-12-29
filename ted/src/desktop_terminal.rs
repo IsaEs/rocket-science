@@ -2039,7 +2039,10 @@ fn native_approval_origin_is_exact_and_untrusted_routes_are_denied() {
 
 /// Permissions of the run-time `dashboard` capability: one per approval command.
 /// Add the command here and in `build.rs` (nothing else is copied per action).
-pub const DASHBOARD_PERMISSIONS: &[&str] = &["allow-analysis-approve-native"];
+pub const DASHBOARD_PERMISSIONS: &[&str] = &[
+    "allow-analysis-approve-native",
+    "allow-worklog-record-evidence-native",
+];
 
 static DIALOG_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LAST_DENIED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
@@ -2115,6 +2118,45 @@ pub async fn analysis_approve_native(
     store
         .native_approval_apply(&key, &review, &proof)
         .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// This state is pinned to the same startup Radar configuration/cwd and
+/// state directory as the desktop daemon, not supplied by the webview.
+pub struct WorklogEvidenceContext {
+    pub state_dir: PathBuf,
+    pub radar_cwd: PathBuf,
+    pub radar: ted::config::RadarConfig,
+}
+
+#[tauri::command]
+pub async fn worklog_record_evidence_native(
+    window: Webview,
+    ctx: State<'_, WorklogEvidenceContext>,
+    request: ted::worklog::RecoveryRequest,
+    expected_id: String,
+) -> Result<(), String> {
+    let epoch = ted::approval_proof::epoch();
+    if window.label() != MAIN || !window.url().is_ok_and(|url| dashboard_url(&url)) {
+        return Err("Kanıt kaydı yalnız TED masaüstü penceresinden yapılabilir.".into());
+    }
+    // This platform does not provide the trusted OS approval channel.
+    if !cfg!(windows) {
+        return Err("Bu platformda yerel kanıt kaydı onayı desteklenmiyor.".into());
+    }
+    let store = ted::worklog::Store::new(&ctx.state_dir);
+    let bridge = ted::radar_bridge::RadarBridge::new(&ctx.radar, &ctx.radar_cwd);
+    let (binding, summary) =
+        ted::worklog::native_evidence_prepare(&bridge, &store, &request, &expected_id)
+            .await
+            .map_err(|_| {
+                "Kesin pozitif kanıt yok veya kayıt değişti; yeniden doğrulayın.".to_string()
+            })?;
+    let proof =
+        confirm_and_mint(&window, "TED · Yerel kanıt kaydı", summary, binding, epoch).await?;
+    ted::worklog::native_evidence_record(&bridge, &store, &request, &expected_id, &proof)
+        .await
+        .map_err(|_| "Yerel kanıt kaydı sonucu doğrulanamadı; kaydı yenileyin.".to_string())?;
     Ok(())
 }
 

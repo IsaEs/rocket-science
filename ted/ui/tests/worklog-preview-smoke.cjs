@@ -75,6 +75,24 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
   assert.equal(proofs.length,2);
   assert.equal(sends.length,1);
   assert.ok(await open.isDisabled());
+  // Browser cannot present native record button; simulate desktop IPC only
+  // for the rendering contract. This is not actual native OS authority.
+  const record=page.getByRole("button",{name:"Yerel kanıtı kaydet (native onay)",exact:true});
+  assert.equal(await record.count(),0);
+  await page.evaluate(()=>{window.mockRecords=[];window.__TAURI__={core:{invoke:(command,args)=>{window.mockRecords.push({command,args});return Promise.resolve();}}};});
+  await jiraProof.click();await record.waitFor();
+  await page.getByRole("textbox",{name:"Jira worklog ID"}).fill("99");assert.equal(await record.count(),0);
+  await page.getByRole("textbox",{name:"Jira worklog ID"}).fill("42");
+  await jiraProof.click();await record.waitFor();
+  await record.click();
+  await page.getByText("Yerel kanıt kaydedildi. Günün gönderim engeli korunuyor; yeniden gönderme yok.",{exact:true}).waitFor();
+  assert.deepEqual(await page.evaluate(()=>window.mockRecords),[{command:"worklog_record_evidence_native",args:{request:{date,issue:"DEMO-1",revision:"three",jira_id:"42"},expectedId:"42"}}]);
+  assert.ok(await open.isDisabled());assert.equal(sends.length,1);
+  draft.entries[0].receipt.local_observation={receipt_id:"42",reviewed_at:"2026-12-15T00:00:00Z"};
+  await page.reload();await page.getByRole("button",{name:"Worklog",exact:true}).click();
+  await page.getByText("Önceki yerel kanıt kaydı (ID 42)",{exact:false}).waitFor();
+  assert.equal(await record.count(),0);assert.ok(await open.isDisabled());
+  delete draft.entries[0].receipt.local_observation;
   // Reload a separate synthetic blocked draft (not an actual reset).
   observeMode=true;draft.entries[0].status="blocked";draft.entries[0].note="";draft.revision="blocked-fixture";
   await page.reload();
