@@ -580,6 +580,8 @@ project = "DEMO"
 issue_type = "Development Task"
 issue_type_id = "101"
 parent_types = ["Story", "Bug"]
+# Optional exact site-specific IDs for every listed parent type (synthetic):
+parent_type_ids = { Story = "1", Bug = "2" }
 service_field = "customfield_12345"
 content_type_field = "customfield_12346"
 
@@ -603,7 +605,7 @@ ted work --config ted.toml development-preflight DEMO-1 --service alpha-app \
 
 MCP `ted_workspace_development_preflight`, auth HTTP `POST /api/workspace`
 (`action: "development_preflight"`) aynı `key, services, expected_revision,
-expected_draft_digest, expected_binding` girişini ve aynı salt okunur planı
+expected_draft_digest, expected_binding, require_complete_scope?` girişini ve aynı salt okunur planı
 kullanır. Jira site/actor, parent/child ID ilişkisi, özgün servis/Content Type
 ve eksik child için güncel create metadata doğrulanır. Radar'ın varlık kontrolüne
 ek olarak seçilen option ID'nin izinli/etkin olduğuna dair sınırlı tür kanıtı
@@ -613,6 +615,23 @@ geçerliliği, atomik envanter veya dağıtık benzersizlik ispatı değildir.
 ise gönderilmeyen create body ve metadata kararını döndürür. Her zaman
 `apply_supported:false` ve `write_authorized:false`; lokal bağlama, Git, deploy,
 Jira POST ve otomatik apply yok. Çakışmada veya belirsiz eşlemede durur.
+
+Bir preflight en fazla 16 açık servis/kütüphane seçimini kabul eder. `scope_coverage`
+yalnız yerel kayıtta bulunan servis paketlerinin kapsamını gösterir; analiz
+metninden başka etkilenen servis çıkarmaz. Seçilmemiş servisleri ve servis kimliği
+olmayan planning-only paket sayısını ayrı belirtir. Tüm kayıtlı kapsamı istediğinde
+`--require-complete-scope` (JSON/MCP: `require_complete_scope: true`) ekle;
+eksik seçim veya unresolved planning-only paket varsa Radar çağrılmadan durur.
+Jira envanterinde yerel planda karşılığı olmayan Development Task servisleri
+`unrepresented_jira_development_services` ile raporlanır; strict kapsam bu
+eşlemeleri açıklığa kavuşturmadan create metadata aşamasına geçmez.
+Varsayılan false ile tek servis planı geriye uyumludur, ama kapsamı eksikse
+`complete_recorded_scope:false` olarak işaretlenir. Bu bir Jira oluşturma izni değildir.
+
+`parent_type_ids` isteğe bağlıdır; verilirse `parent_types` listesinin tamamına
+benzersiz gerçek Jira ID eşlemesi şarttır. Aynı isim fakat farklı ID reddedilir.
+Eski isim-temelli konfigurasyonda `parent_type_id_verified:false` açıkça görülür;
+doğrulanmış ID eşlemesi varsayılmaz.
 Geçerli bir plan digest'i yazma izni/insan onayı değildir. Legacy CLI ile
 Development Task oluşturma, yapılandırılmış proje için de toplu generic subtask
 oluşturma kapalıdır; güvenli insan onayı ve makbuzla reconcile/apply ayrı iş.

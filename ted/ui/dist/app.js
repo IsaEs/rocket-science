@@ -53,11 +53,12 @@ const CONFIG_GUIDE = [
             "development.issue_type": "Jira'daki tam Development Task tür adı; varsayılan Development Task.",
             "development.issue_type_id": "Jira create metadata'dan doğrulanmış sayısal issue type ID (metin olarak); ad ile birlikte eşleşmeli.",
             "development.parent_types": "İzinli kesin üst görev tür adları; varsayılan [Story, Bug].",
+            "development.parent_type_ids": "İsteğe bağlı, listedeki tüm üst görev türlerinin gerçek site-specific sayısal ID eşlemesi; verdiğinizde ad ve ID birlikte doğrulanır.",
             "development.service_field": "Jira hizmet alanının kesin alan ID'si; Content Type ile farklı olmalı.",
             "development.content_type_field": "Jira Content Type alanının kesin customfield_ ID'si; metadata'daki adı doğrulanır.",
             "development.services": "Her tam servis için açık eşleme tablosu. Repo releases.repos içindeki PROJECT/repo ile aynı; service_value doğrulanmış metin veya { id = sayısal metin }, content_type_id sayısal option ID, additional_fields isteğe bağlı tür/option doğrulamalı alanlar. Aynı repo/değer iki servise atanamaz.",
         },
-        example: `[jira]\njql = "assignee = currentUser() AND resolution = Unresolved ORDER BY updated DESC"\nlimit = 50\n\n[releases.repos]\nalpha = "BT/alpha"\n\n[jira.development]\nenabled = false\nsite = "https://jira.example.invalid/rest/api/2"\nproject = "DEMO"\nissue_type = "Development Task"\nissue_type_id = "101"\nparent_types = ["Story", "Bug"]\nservice_field = "customfield_12345"\ncontent_type_field = "customfield_12346"\n\n[jira.development.services.alpha]\nrepo = "BT/alpha"\nservice_value = { id = "10" }\ncontent_type_id = "20"`,
+        example: `[jira]\njql = "assignee = currentUser() AND resolution = Unresolved ORDER BY updated DESC"\nlimit = 50\n\n[releases.repos]\nalpha = "BT/alpha"\n\n[jira.development]\nenabled = false\nsite = "https://jira.example.invalid/rest/api/2"\nproject = "DEMO"\nissue_type = "Development Task"\nissue_type_id = "101"\nparent_types = ["Story", "Bug"]\nparent_type_ids = { Story = "1", Bug = "2" }\nservice_field = "customfield_12345"\ncontent_type_field = "customfield_12346"\n\n[jira.development.services.alpha]\nrepo = "BT/alpha"\nservice_value = { id = "10" }\ncontent_type_id = "20"`,
         note: "Development örneği sentetiktir ve kapalıdır. Gerçek alan/option kimliklerini ve tam repo eşlemesini kullanıcı doğrulamadan etkinleştirmeyin. Plan çıktısı yazma/onay yetkisi vermez.",
     },
     {
@@ -4463,12 +4464,33 @@ function worklogProofControl(draft, entry) {
                 ...(backend === "jira" ? { jira_id: jiraId } : {}) };
             const view = await api(`/worklog/${draft.date}/reconcile/preview`, { method: "POST", body: JSON.stringify(request) });
             if (view.date !== draft.date || view.issue !== entry.key || view.revision !== draft.revision ||
-                view.backend !== backend || view.apply_available !== false || view.retry_allowed !== false)
+                view.backend !== backend || view.status !== entry.status || view.full_day_blocked !== true ||
+                view.apply_available !== false || view.retry_allowed !== false)
                 throw new Error("Kanıt sonucu eşleşmedi");
-            result.textContent = view.outcome === "positive" && typeof view.receipt_id === "string" && /^[1-9][0-9]{0,19}$/.test(view.receipt_id) &&
-                (backend === "tempo" || view.receipt_id === jiraId)
-                ? `Uzak kayıt doğrulandı (ID ${view.receipt_id}). Yerel durum değişmedi; yeniden gönderme izni yok.`
-                : "Kesin pozitif kanıt yok. Durum değişmedi; yeniden göndermeyin.";
+            if (view.outcome === "positive" && typeof view.receipt_id === "string" && /^[1-9][0-9]{0,19}$/.test(view.receipt_id) &&
+                (backend === "tempo" || view.receipt_id === jiraId)) {
+                const plan = view.review_plan;
+                const pendingReview = entry.status === "uncertain" && view.diagnosis === "exact_positive_observation" &&
+                    plan?.action === "record_positive_observation_only" && plan.unchanged_status === "uncertain" &&
+                    plan.native_confirmation_required === true && plan.local_write_available === false &&
+                    plan.remote_write_available === false && plan.day_unlock_available === false;
+                const blockedReview = entry.status === "blocked" && view.diagnosis === "exact_positive_preflight_blocked" && plan === null;
+                if (!pendingReview && !blockedReview)
+                    throw new Error("İnceleme önerisi eşleşmedi");
+                result.replaceChildren(h("div", { textContent: `Uzak kayıt doğrulandı (ID ${view.receipt_id}). Yerel durum değişmedi; yeniden gönderme izni yok.` }), h("div", { textContent: pendingReview
+                        ? "İnceleme önerisi: yalnızca gözlemi kaydetme. Ayrı yerel kullanıcı onayı gerekli; henüz uygulanamaz. Günün gönderim engeli sürüyor."
+                        : "Ön kontrol engeli devam ediyor; mevcut kayıt ayrı incelenmeli." }));
+            }
+            else if (view.outcome === "unknown" && view.receipt_id === null && view.review_plan === null) {
+                const description = view.diagnosis === "remote_facts_unverified" ? "Mevcut uzak kayıt kesin doğrulanamadı."
+                    : view.diagnosis === "proof_unavailable" ? "Kanıt okuması tamamlanamadı veya uyumlu değil."
+                        : view.diagnosis === "proof_binding_mismatch" ? "Kanıt mevcut kayıtla eşleşmedi." : null;
+                if (!description)
+                    throw new Error("Kanıt tanısı eşleşmedi");
+                result.textContent = `${description} Durum değişmedi; yeniden göndermeyin.`;
+            }
+            else
+                throw new Error("Kanıt sonucu eşleşmedi");
         }
         catch {
             result.textContent = "Kanıt doğrulanamadı; gerekirse kaydı yenileyin. Yerel durum değişmedi.";

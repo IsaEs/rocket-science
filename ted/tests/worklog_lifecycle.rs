@@ -767,7 +767,7 @@ async fn local_inventory_actual_cli_mcp_http_redacts_and_never_dispatches() {
     assert_eq!(rows[0]["receipt_outcome"], "unknown_legacy");
     assert_eq!(rows[0]["blocked_reason"], "unknown_legacy");
     assert_eq!(rows[0]["receipt_id"], Value::Null);
-    assert_eq!(rows[0]["next_action"], "verify_exact_jira_id_separately");
+    assert_eq!(rows[0]["next_action"], "blocked_no_usable_receipt");
     assert_eq!(
         rows[1]["next_action"],
         "verify_exact_tempo_marker_separately"
@@ -941,6 +941,15 @@ async fn recovery_preview_parity_preserves_fence_and_never_replays() {
     assert!(status.contains("200"), "{status} {http}");
     assert_eq!(http["outcome"], "positive");
     assert_eq!(http["receipt_id"], "42");
+    assert_eq!(http["diagnosis"], "exact_positive_observation");
+    assert_eq!(
+        http["review_plan"],
+        json!({
+            "action":"record_positive_observation_only","unchanged_status":"uncertain",
+            "native_confirmation_required":true,"local_write_available":false,
+            "remote_write_available":false,"day_unlock_available":false
+        })
+    );
     assert_eq!(http["apply_available"], false);
     assert_eq!(http["retry_allowed"], false);
     assert_eq!(http["full_day_blocked"], true);
@@ -1000,6 +1009,30 @@ async fn recovery_preview_parity_preserves_fence_and_never_replays() {
     assert_eq!(value["outcome"], "positive");
     assert_eq!(value["backend"], "tempo");
     assert_eq!(value["receipt_id"], "42");
+    assert_eq!(value["review_plan"], http["review_plan"]);
+
+    // A real locally saved *preflight-blocked* receipt can have positive
+    // evidence, but never receives the uncertain-attempt review proposal.
+    let mut blocked = raw.clone();
+    blocked["entries"][1]["status"] = json!("blocked");
+    blocked["entries"][1]["receipt"]["outcome"] = json!("blocked");
+    blocked["entries"][1]["receipt"]["blocked_reason"] = json!("ambiguous_search");
+    let blocked_bytes = serde_json::to_vec_pretty(&blocked).unwrap();
+    std::fs::write(&path, &blocked_bytes).unwrap();
+    let (_, inventory) = f.http("GET", "/inventory", Value::Null).await;
+    let blocked_request = json!({"date":DATE,"issue":"DEMO-2","revision":inventory["revision"]});
+    let (status, blocked_view) = f.http("POST", "/reconcile/preview", blocked_request).await;
+    assert!(status.contains("200"), "{status} {blocked_view}");
+    assert_eq!(blocked_view["outcome"], "positive");
+    assert_eq!(
+        blocked_view["diagnosis"],
+        "exact_positive_preflight_blocked"
+    );
+    assert_eq!(blocked_view["review_plan"], Value::Null);
+    assert_eq!(blocked_view["full_day_blocked"], true);
+    assert_eq!(blocked_view["retry_allowed"], false);
+    assert_eq!(std::fs::read(&path).unwrap(), blocked_bytes);
+    std::fs::write(&path, &before).unwrap();
     for mode in [
         "wrong-id",
         "wrong-token",
@@ -1016,6 +1049,15 @@ async fn recovery_preview_parity_preserves_fence_and_never_replays() {
         assert!(status.contains("200"), "{mode}: {status} {view}");
         assert_eq!(view["outcome"], "unknown", "{mode}");
         assert_eq!(view["receipt_id"], Value::Null);
+        let expected_diagnosis = match mode {
+            "wrong-id" | "wrong-token" | "wrong-identity" | "old-version" => {
+                "proof_binding_mismatch"
+            }
+            "unknown" => "remote_facts_unverified",
+            _ => "proof_unavailable",
+        };
+        assert_eq!(view["diagnosis"], expected_diagnosis, "{mode}");
+        assert_eq!(view["review_plan"], Value::Null);
         assert_eq!(view["retry_allowed"], false);
         assert!(!view.to_string().contains("SECRET"));
     }
