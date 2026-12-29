@@ -22,7 +22,9 @@ $result = [ordered]@{
     matched_viewport_stratum=$false; viewport_comparisons=@()
     vdi_verified=$false; native_scanout_verified=$false; gpu_mode_verified=$false
     gpui_source=$Pin; gpui_lock_sha256=$GpuiLock; ted_lock_sha256=$TedLock
-    ted_head=$null; rustc=$null; os=[Environment]::OSVersion.VersionString
+    ted_head=$null; actual_gpui_head=$null; actual_gpui_lock_sha256=$null; actual_ted_lock_sha256=$null
+    gpui_prebuild_status_count=$null; user_interactive=[Environment]::UserInteractive
+    rustc=$null; os=[Environment]::OSVersion.VersionString
     architecture=[System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()
     logical_processors=[Environment]::ProcessorCount
     build=@{}; runs=@(); outcome='started'; failure_stage=$null
@@ -37,22 +39,42 @@ $result = [ordered]@{
 }
 function Save-Report { $result | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $Report -Encoding utf8 }
 Save-Report
-$stage='preflight'
+$stage='preflight-runner'
 try {
     if (-not $IsWindows -or $result.architecture -ne 'X64' -or -not [Environment]::UserInteractive) {
         throw 'Interactive isolated Windows x64 runner required.'
     }
+    $stage='preflight-ted-head'
     $result.ted_head=(& git -C $Repo rev-parse HEAD).Trim()
     if ($LASTEXITCODE -ne 0) { throw 'TED commit unavailable.' }
-    if ((& git -C $Source rev-parse HEAD).Trim() -ne $Pin -or $LASTEXITCODE -ne 0) { throw 'GPUI commit mismatch.' }
-    if ((Get-FileHash (Join-Path $Source 'Cargo.lock') -Algorithm SHA256).Hash.ToLowerInvariant() -ne $GpuiLock) { throw 'GPUI lock mismatch.' }
-    if ((Get-FileHash (Join-Path $Repo 'ted/Cargo.lock') -Algorithm SHA256).Hash.ToLowerInvariant() -ne $TedLock) { throw 'TED lock mismatch; re-pin separately.' }
+    $stage='preflight-gpui-head'
+    $result.actual_gpui_head=(& git -C $Source rev-parse HEAD).Trim()
+    if ($LASTEXITCODE -ne 0 -or $result.actual_gpui_head -ne $Pin) { throw 'GPUI commit mismatch.' }
+    $stage='preflight-gpui-lock'
+    $result.actual_gpui_lock_sha256=(Get-FileHash -LiteralPath (Join-Path $Source 'Cargo.lock') -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($result.actual_gpui_lock_sha256 -ne $GpuiLock) { throw 'GPUI lock mismatch.' }
+    $stage='preflight-ted-lock'
+    $result.actual_ted_lock_sha256=(Get-FileHash -LiteralPath (Join-Path $Repo 'ted/Cargo.lock') -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($result.actual_ted_lock_sha256 -ne $TedLock) { throw 'TED lock mismatch; re-pin separately.' }
+    $stage='preflight-gpui-clean'
     $clean=@(& git -C $Source status --porcelain=v1 --untracked-files=all)
-    if ($LASTEXITCODE -ne 0 -or $clean.Count -ne 0) { throw 'GPUI source not clean.' }
-    $result.rustc=(& rustc -vV)-join "`n"
-    if ($LASTEXITCODE -ne 0 -or $result.rustc -notmatch 'release: 1\.100\.0' -or $result.rustc -notmatch 'host: x86_64-pc-windows-msvc') {
-        throw 'Exact Rust 1.100 MSVC required.'
-    }
+    $statusExit=$LASTEXITCODE
+    $result.gpui_prebuild_status_count=$clean.Count
+    if ($statusExit -ne 0 -or $clean.Count -ne 0) { throw 'GPUI source not clean.' }
+    & git -C $Source diff --quiet HEAD --
+    if ($LASTEXITCODE -ne 0) { throw 'Tracked GPUI source differs.' }
+    $stage='preflight-ted-clean'
+    & git -C $Repo diff --quiet HEAD --
+    if ($LASTEXITCODE -ne 0) { throw 'Tracked TED source differs.' }
+    $stage='preflight-toolchain'
+    Push-Location $Source
+    try {
+        $result.rustc=(& rustc -vV)-join "`n"
+        if ($LASTEXITCODE -ne 0 -or $result.rustc -notmatch '(?m)^release: 1[.]100[.]0$' -or $result.rustc -notmatch '(?m)^host: x86_64-pc-windows-msvc$') {
+            throw 'Exact Rust 1.100 MSVC required.'
+        }
+    } finally { Pop-Location }
+    Save-Report
     $stage='build-gpui'
     $gpuiExample=Join-Path $Source 'crates/gpui/examples/ted_issue_pilot.rs'
     if (Test-Path $gpuiExample) { throw 'Existing GPUI example denied.' }
@@ -332,6 +354,9 @@ public static class PilotForeground {
     $result.failure_stage=$stage
     $result.outcome='incomplete'
     Save-Report
+    if ($stage.StartsWith('preflight-')) {
+        Write-Host ("Preflight evidence: Windows={0}; architecture={1}; interactive={2}; TED={3}; GPUI={4}; GPUI lock={5}; TED lock={6}; GPUI status count={7}" -f $IsWindows,$result.architecture,$result.user_interactive,$result.ted_head,$result.actual_gpui_head,$result.actual_gpui_lock_sha256,$result.actual_ted_lock_sha256,$result.gpui_prebuild_status_count)
+    }
     throw "Matched fixture pilot incomplete at $stage. See report (no superiority claim)."
 }
 Save-Report
