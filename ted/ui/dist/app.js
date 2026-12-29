@@ -6158,7 +6158,7 @@ function confirmWorklogPreview(detail, observeOnly = false) {
 }
 // A fresh observation is deliberately separate from save/send, including
 // the old observe-only blocked-send action. It never changes row or draft.
-function worklogProofControl(draft, entry) {
+function worklogProofControl(draft, entry, onRecorded) {
     const backend = entry.receipt?.payload?.backend;
     if (!(backend === "jira" || backend === "tempo") ||
         !((entry.status === "uncertain" && entry.receipt?.outcome === "attempted") ||
@@ -6166,16 +6166,56 @@ function worklogProofControl(draft, entry) {
         return null;
     const box = h("div", { class: "worklog-proof" });
     const result = h("div", { class: "muted", role: "status" });
+    if (entry.receipt?.local_observation) {
+        box.append(h("p", { class: "muted", textContent: `Önceki yerel kanıt kaydı (ID ${entry.receipt.local_observation.receipt_id}). Günün gönderim engeli korunuyor; güncel uzak kanıt veya gönderim izni değil.` }));
+        return box;
+    }
     const id = h("input", { type: "text", size: 10, maxLength: 20, inputMode: "numeric",
         ariaLabel: "Jira worklog ID", placeholder: "Worklog ID", value: entry.receipt?.id ?? "" });
     const check = h("button", { type: "button", textContent: "Kaydı doğrula (salt okuma)" });
+    const record = h("button", { type: "button", textContent: "Yerel kanıtı kaydet (native onay)", hidden: true });
+    let observed = null;
+    id.addEventListener("input", () => { observed = null; record.hidden = true; });
+    record.addEventListener("click", async () => {
+        const invoke = window.__TAURI__?.core?.invoke;
+        if (!invoke || !observed)
+            return;
+        const exact = observed;
+        record.disabled = true;
+        check.disabled = true;
+        id.disabled = true;
+        try {
+            await invoke("worklog_record_evidence_native", { request: exact.request, expectedId: exact.id });
+            result.textContent = "Yerel kanıt kaydedildi. Günün gönderim engeli korunuyor; yeniden gönderme yok.";
+            observed = null;
+            record.hidden = true;
+            check.hidden = true;
+            id.hidden = true;
+            if (entry.receipt)
+                entry.receipt.local_observation = { receipt_id: exact.id, reviewed_at: "" };
+            onRecorded();
+        }
+        catch {
+            result.textContent = "Yerel kanıt kaydı sonucu doğrulanamadı. Günün gönderim engeli korunuyor; kaydı yenileyin.";
+            observed = null;
+            record.hidden = true;
+        }
+        finally {
+            record.disabled = false;
+            check.disabled = false;
+            id.disabled = false;
+        }
+    });
     check.addEventListener("click", async () => {
+        observed = null;
+        record.hidden = true;
         const jiraId = id.value.trim();
         if (backend === "jira" && !/^[1-9][0-9]{0,19}$/.test(jiraId)) {
             result.textContent = "Jira'daki pozitif worklog ID girin.";
             return;
         }
         check.disabled = true;
+        id.disabled = true;
         result.textContent = "Kanıt okunuyor…";
         try {
             const request = { date: draft.date, issue: entry.key, revision: draft.revision,
@@ -6195,8 +6235,13 @@ function worklogProofControl(draft, entry) {
                 const blockedReview = entry.status === "blocked" && view.diagnosis === "exact_positive_preflight_blocked" && plan === null;
                 if (!pendingReview && !blockedReview)
                     throw new Error("İnceleme önerisi eşleşmedi");
+                // The separate native confirmation (desktop only) records the observation locally.
+                if (pendingReview && window.__TAURI__?.core?.invoke) {
+                    observed = { request, id: view.receipt_id };
+                    record.hidden = false;
+                }
                 result.replaceChildren(h("div", { textContent: `Uzak kayıt doğrulandı (ID ${view.receipt_id}). Yerel durum değişmedi; yeniden gönderme izni yok.` }), h("div", { textContent: pendingReview
-                        ? "İnceleme önerisi: yalnızca gözlemi kaydetme. Ayrı yerel kullanıcı onayı gerekli; henüz uygulanamaz. Günün gönderim engeli sürüyor."
+                        ? "İnceleme önerisi: yalnızca gözlemi kaydetme. Ayrı yerel native onay gerekli (masaüstü); uzak yazma ve günün kilidini açma yok. Günün gönderim engeli sürüyor."
                         : "Ön kontrol engeli devam ediyor; mevcut kayıt ayrı incelenmeli." }));
             }
             else if (view.outcome === "unknown" && view.receipt_id === null && view.review_plan === null) {
@@ -6215,11 +6260,12 @@ function worklogProofControl(draft, entry) {
         }
         finally {
             check.disabled = false;
+            id.disabled = false;
         }
     });
     if (backend === "jira")
         box.append(id);
-    box.append(check, result);
+    box.append(check, result, record);
     return box;
 }
 function drawDraft(body, draft) {
@@ -6245,7 +6291,7 @@ function drawDraft(body, draft) {
             textContent: [entry.issue_type, entry.parent ? `${entry.parent} ${entry.parent_summary ?? ""}`.trim() : "", entry.commits ? `${entry.commits} commit` : ""]
                 .filter(Boolean)
                 .join(" · "),
-        })), h("td", {}, minutes), h("td", {}, comment, entry.error ? h("div", { class: "error", textContent: entry.error }) : null, entry.note ? h("div", { class: "muted", textContent: entry.note }) : null), h("td", {}, pill(entry.status === "sent" ? "gönderildi" : entry.status === "failed" ? "hata" : entry.status === "uncertain" ? "belirsiz; tekrar gönderme" : entry.status === "blocked" ? "ön kontrol engeli; POST yok" : "taslak", entry.status)), h("td", {}, remove, worklogProofControl(draft, entry)));
+        })), h("td", {}, minutes), h("td", {}, comment, entry.error ? h("div", { class: "error", textContent: entry.error }) : null, entry.note ? h("div", { class: "muted", textContent: entry.note }) : null), h("td", {}, pill(entry.status === "sent" ? "gönderildi" : entry.status === "failed" ? "hata" : entry.status === "uncertain" ? "belirsiz; tekrar gönderme" : entry.status === "blocked" ? "ön kontrol engeli; POST yok" : "taslak", entry.status)), h("td", {}, remove, worklogProofControl(draft, entry, () => { busy(isBusy); message.textContent = "Yerel kanıt kaydedildi; günün gönderim engeli korunuyor."; })));
         remove.addEventListener("click", () => {
             record.removed = true;
             tr.remove();
@@ -6284,6 +6330,7 @@ function drawDraft(body, draft) {
     const send = h("button", { type: "button", class: "primary", textContent: hasBlocked ? "Engelli kaydı yeniden kontrol et" : draft.entries.some(e => e.status === "failed") ? "Kalanları gönder" : "Gönder" });
     const hasSent = draft.entries.some((e) => e.status !== "draft");
     const hasUncertain = draft.entries.some(e => e.status === "uncertain");
+    const hasLocalEvidence = () => draft.entries.some(e => !!e.receipt?.local_observation);
     const rebuild = h("button", { type: "button", textContent: "Yeniden hazırla", disabled: hasSent });
     const cooldown = () => Math.max(0, (draft.retry_not_before ?? 0) * 1000 - Date.now());
     let isBusy = false;
@@ -6291,7 +6338,7 @@ function drawDraft(body, draft) {
     const busy = (on) => {
         isBusy = on;
         save.disabled = add.disabled = on;
-        send.disabled = on || hasUncertain || unresolvedSend || cooldown() > 0;
+        send.disabled = on || hasUncertain || hasLocalEvidence() || unresolvedSend || cooldown() > 0;
         rebuild.disabled = on || hasSent || unresolvedSend || cooldown() > 0;
     };
     const remaining = draft.entries.filter(e => e.status !== "sent" && e.minutes > 0).length;
@@ -6331,7 +6378,7 @@ function drawDraft(body, draft) {
         }
     });
     send.addEventListener("click", async () => {
-        if (cooldown() > 0)
+        if (cooldown() > 0 || hasLocalEvidence())
             return;
         const pending = edits().filter((e) => e.minutes > 0 && rows.find((r) => r.entry.key === e.key)?.entry.status !== "sent");
         if (pending.length === 0) {
