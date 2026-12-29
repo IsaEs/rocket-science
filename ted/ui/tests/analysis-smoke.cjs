@@ -22,7 +22,14 @@ const path=require("node:path"),fs=require("node:fs");
   const ready=()=>!!recorded()&&work.analysis.revision===recorded().revision&&!bindingPending&&!(same&&invalidTarget);
   const candidate=()=>sessions.length===1&&!invalidTarget?{binding:{record_id:"s1",provider:"copilot",external_id:analysisUuid,cwd,canonical_cwd:driftIdentity?"C:/fixture/other repo":cwd},fingerprint:(driftFingerprint?"c":"a").repeat(64)}:null;
   const shell=path.join(__dirname,".."), requests=[], errors=[];
-  let failRefreshAfterSave=false, failNextWorkRead=false;
+  let failRefreshAfterSave=false, failNextWorkRead=false, holdNextAnalysis=null;
+  const holdAnalysisReply=()=>{
+    let seen,release,done;
+    const started=new Promise(r=>seen=r),released=new Promise(r=>release=r),finished=new Promise(r=>done=r);
+    holdNextAnalysis={seen,released,done};
+    return {started,release,finished};
+  };
+  const browserSettled=()=>page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
   const draftDigest=()=>require("node:crypto").createHash("sha256").update(JSON.stringify(work.analysis?.draft??{})).digest("hex");
   const bindingDigest="b".repeat(64);
   await page.exposeFunction("fixtureNativeApproval",async (req)=>{
@@ -37,7 +44,10 @@ const path=require("node:path"),fs=require("node:fs");
      if(!same&&sessions.length===1)sessions.push({...base,id:"s2",external_id:developmentUuid,analysis_session:{stage:"development",launched:false,source_record_id:"s1"}});
      return;
   });
-  await page.addInitScript(()=>{window.__TAURI__={core:{invoke:async (command,args)=>{
+  await page.addInitScript(()=>{
+    window.fixtureClipboardWrites=[];
+    Object.defineProperty(navigator,"clipboard",{configurable:true,value:{writeText:async text=>{window.fixtureClipboardWrites.push(text);}}});
+    window.__TAURI__={core:{invoke:async (command,args)=>{
      if(command!=="analysis_approve_native")throw new Error("Unexpected native call");
      await window.fixtureNativeApproval(args.review);
   }}}});
@@ -64,9 +74,14 @@ const path=require("node:path"),fs=require("node:fs");
      work.analysis={revision:0,draft:{...blank},updated_at:null,approval:null};
      sessions.push({...base,agent:"Copilot",id:"s1",external_id:analysisUuid,analysis_session:{stage:"analysis",launched:false}});
      return send({id:"s1",work});
-    case "analysis_get":return send({analysis:work.analysis,draft_digest:draftDigest(),package_binding_digest:driftDigest?"d".repeat(64):bindingDigest,development_mode:driftMode?"new_session":same?"same_session":"new_session",package_bindings_need_review:bindingPending,ready:ready(),development_error:invalidTarget?"Hedef değişti":null,same_session_candidate:candidate(),
-      analysis_prompt:"Claude ile iş kurallarını çıkar, TED MCP analysis_save ile kaydet. Kod değiştirme.",
-      development_prompt:ready()?`Onaylı r${work.analysis.revision}: ${work.analysis.draft.requirements}; ${recorded().question_reason}`:null});
+    case "analysis_get":{
+      const snapshot=JSON.parse(JSON.stringify({analysis:work.analysis,draft_digest:draftDigest(),package_binding_digest:driftDigest?"d".repeat(64):bindingDigest,development_mode:driftMode?"new_session":same?"same_session":"new_session",package_bindings_need_review:bindingPending,ready:ready(),development_error:invalidTarget?"Hedef değişti":null,same_session_candidate:candidate(),
+        analysis_prompt:"Claude ile iş kurallarını çıkar, TED MCP analysis_save ile kaydet. Kod değiştirme.",
+        development_prompt:ready()?`Onaylı r${work.analysis.revision}: ${work.analysis.draft.requirements}; ${recorded().question_reason}`:null}));
+      const held=holdNextAnalysis;
+      if(held){holdNextAnalysis=null;held.seen();await held.released;}
+      try{return await send(snapshot);}finally{held?.done();}
+    }
     case "analysis_save":
      assert.equal(req.expected_revision,work.analysis.revision);
      work.analysis={...work.analysis,revision:work.analysis.revision+1,draft:req.draft,updated_at:"2026-12-23T05:10:00Z"};
@@ -185,9 +200,74 @@ const path=require("node:path"),fs=require("node:fs");
       assert.equal(await panel.getByRole("textbox",{name:"Onaylı development yönergesi"}).isVisible(),false);
     }
     driftFingerprint=driftDigest=driftMode=driftIdentity=false;
+    const continuation=panel.locator(".analysis-continuation");
+    const promptBox=continuation.getByRole("textbox",{name:"Onaylı development yönergesi"});
+    const copySame=continuation.getByRole("button",{name:"Yönergeyi kopyala"});
+    const refreshPanel=async()=>{
+      const previous=await continuation.elementHandle();
+      await panel.getByRole("button",{name:"Analizi yenile"}).click();
+      await page.waitForFunction(node=>!node.isConnected,previous);
+      await continueSame.waitFor();
+    };
+    // Fresh panel resets the 4.5s poll timer, so the held request is
+    // deterministically the user's copy rather than a background read.
+    await refreshPanel();
     await continueSame.click();
-    await panel.getByRole("textbox",{name:"Onaylı development yönergesi"}).waitFor();
+    await promptBox.waitFor();
+    const beforeClipboard=await page.evaluate(()=>window.fixtureClipboardWrites.length);
+    const oldCopy=holdAnalysisReply();
+    await copySame.click();
+    await oldCopy.started;
+    driftFingerprint=true;failNextWorkRead=true;
+    // Poll observes drift, then the refreshed work GET fails. The old
+    // panel is still mounted when the older successful copy reply arrives.
+    try {
+      await panel.getByText(/Analiz ekranı yenilenemedi/).waitFor({timeout:12000});
+    } finally {oldCopy.release();}
+    await oldCopy.finished;await browserSettled();
+    assert.equal(await page.evaluate(()=>window.fixtureClipboardWrites.length),beforeClipboard,"late copy reply must not write old prompt after observed drift");
+    assert.equal(await promptBox.isVisible(),false,"failed refresh must hide invalidated old prompt");
+    assert.equal(await continueSame.isDisabled(),true,"failed refresh must keep old continuation blocked");
+    driftFingerprint=false;
+    await refreshPanel();
+    // A transient local dirty edit invalidates a pending preview even if
+    // the exact saved content is restored before the old response arrives.
+    const oldPreview=holdAnalysisReply();
+    await continueSame.click();
+    await oldPreview.started;
     const openedDraft=panel.getByText("Analiz taslağı · r2",{exact:true});
+    await openedDraft.click();
+    const pendingRequirements=panel.getByRole("textbox",{name:"Gereksinimler / iş kuralları"});
+    try {
+      await pendingRequirements.fill("Transient dirty edit");
+      await pendingRequirements.fill("Revised business rule");
+    } finally {oldPreview.release();}
+    await oldPreview.finished;await browserSettled();
+    assert.equal(await promptBox.isVisible(),false,"dirty→clean must not revive in-flight preview");
+    assert.equal(await continueSame.isEnabled(),true,"new explicit preview remains possible");
+    await openedDraft.click();
+    await continueSame.click();
+    await promptBox.waitFor();
+    // Exact current prompt can still be copied normally after revalidation.
+    await copySame.click();
+    await continuation.getByText(/Kopyalandı/).waitFor();
+    assert.equal(await page.evaluate(()=>window.fixtureClipboardWrites.length),beforeClipboard+1);
+    // A transient edit while a copy request is in flight clears the shown
+    // preview and invalidates that specific copy, not the next explicit one.
+    const transientCopy=holdAnalysisReply();
+    await copySame.click();
+    await transientCopy.started;
+    await openedDraft.click();
+    try{
+      await pendingRequirements.fill("Transient second edit");
+      await pendingRequirements.fill("Revised business rule");
+    }finally{transientCopy.release();}
+    await transientCopy.finished;await browserSettled();
+    assert.equal(await page.evaluate(()=>window.fixtureClipboardWrites.length),beforeClipboard+1,"dirty→clean must not revive in-flight copy");
+    assert.equal(await promptBox.isVisible(),false);
+    await openedDraft.click();
+    await continueSame.click();
+    await promptBox.waitFor();
     await openedDraft.click();
     const requirements=panel.getByRole("textbox",{name:"Gereksinimler / iş kuralları"});
     await requirements.fill("Unsaved refinement");
