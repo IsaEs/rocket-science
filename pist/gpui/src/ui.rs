@@ -51,7 +51,7 @@ pub(crate) const SANS: &str = "Segoe UI";
 const MONO: &str = "Cascadia Mono";
 
 #[derive(Clone, Debug, Default, PartialEq)]
-struct Tree {
+pub(crate) struct Tree {
     found: bool,
     dir: String,
     branch: Option<String>,
@@ -81,6 +81,7 @@ pub(crate) enum SvcRow {
         label: String,
         count: usize,
         open: bool,
+        #[allow(dead_code)]
         names: Vec<String>,
         all: Vec<String>,
         running: Vec<String>,
@@ -329,7 +330,7 @@ impl PistApp {
     // ---- veri ----
     fn tick(&mut self, cx: &mut Context<Self>) {
         self.refresh(cx);
-        if self.ticks % 8 == 0 {
+        if self.ticks.is_multiple_of(8) {
             self.load_trees(cx);
         }
         self.ticks += 1;
@@ -1115,6 +1116,7 @@ impl PistApp {
 
 impl Render for PistApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        trace_first_frame(window);
         let p = Palette::of(window);
         let profile = self.profile.clone();
         let live = profile == LIVE;
@@ -1855,10 +1857,10 @@ impl PistApp {
             };
             detail.push_str(&format!(" · {what}"));
         }
-        if let Some(st) = &status {
-            if !st.detail.is_empty() {
-                detail.push_str(&format!(" · {}", st.detail));
-            }
+        if let Some(st) = &status
+            && !st.detail.is_empty()
+        {
+            detail.push_str(&format!(" · {}", st.detail));
         }
         if other {
             detail.push_str(" · seçimden farklı (↻ seçimle başlatır)");
@@ -2222,6 +2224,7 @@ impl PistApp {
                 )]);
                 let svc = l.service.clone();
                 let view = cx.entity();
+                #[allow(clippy::single_range_in_vec_init)]
                 let interactive = InteractiveText::new(("logt", ix), styled).on_click(
                     vec![0..plen],
                     move |_, _, cx| {
@@ -2267,6 +2270,25 @@ impl PistApp {
     }
 }
 
+/// Ölçüm için: `PIST_UI_TRACE=<dosya>` verilirse ilk çerçeve sunulduğunda (render çağrısından sonraki
+/// çerçeve) epoch milisaniyesi dosyaya yazılır. Sadece zaman damgası; veri veya yol yazılmaz.
+fn trace_first_frame(window: &mut Window) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static DONE: AtomicBool = AtomicBool::new(false);
+    let Some(path) = std::env::var_os("PIST_UI_TRACE") else {
+        return;
+    };
+    if DONE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    window.on_next_frame(move |_, _| {
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        let _ = std::fs::write(&path, ms.to_string());
+    });
+}
+
 pub fn run() -> io::Result<()> {
     let runner = Arc::new(Runner::default());
     pist::background_update();
@@ -2282,6 +2304,11 @@ pub fn run() -> io::Result<()> {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(940.), px(600.))),
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some("pist".into()),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
             move |window, cx| cx.new(|cx| PistApp::new(runner, window, cx)),

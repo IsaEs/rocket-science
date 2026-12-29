@@ -38,3 +38,13 @@ Build order: (1) core extraction + feature gate, (2) shell: window, theme, fonts
 header, split, banner, polling, (3) services + start/stop + profiles, (4) log panel full,
 (5) text input widget, (6) versions/layout dialogs, (7) settings/vmoptions editor,
 (8) side-by-side screenshot pass when a session is connected.
+
+## Status at stage 4 (full GPUI app on the real core)
+
+Rows 1-11 and 13 are implemented in `pist/gpui` (window title "pist", 1240x800, min 940x600).
+Row 12: custom text input and multi-line editor with IME, focus/tab order, Esc closing dialogs, roles and
+labels for buttons/checkboxes/inputs are in; lists have thin scrollbars. Known gaps: exe icon (needs a
+resource step; Tauri embeds it), word-wise caret movement in the single-line input, native scrollbars,
+screen-reader behaviour unverified, side-by-side screenshots and real Turkish IME check wait for a
+visible session. Replacements: native `confirm` -> in-app "press again", split/section prefs in
+`PIST_HOME/ui-gpui.json` instead of localStorage.

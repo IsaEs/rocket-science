@@ -96,20 +96,17 @@ impl PistApp {
             .map(|s| s.name.clone())
             .collect();
         names.sort_by_key(|n| !Self::in_profile(&set, n));
-        if let Some(f) = &focus {
-            if let Some(at) = names.iter().position(|n| n == f) {
-                let n = names.remove(at);
-                names.insert(0, n);
-            }
+        if let Some(f) = &focus
+            && let Some(at) = names.iter().position(|n| n == f)
+        {
+            let n = names.remove(at);
+            names.insert(0, n);
         }
         let queue = Arc::new(Mutex::new(names.into_iter().collect::<VecDeque<_>>()));
         for _ in 0..VERSION_WORKERS {
             let queue = queue.clone();
             cx.spawn(async move |this, cx| {
-                loop {
-                    let Some(name) = queue.lock().ok().and_then(|mut q| q.pop_front()) else {
-                        break;
-                    };
+                while let Some(name) = queue.lock().ok().and_then(|mut q| q.pop_front()) {
                     let job = name.clone();
                     let result = cx
                         .background_executor()
@@ -120,13 +117,13 @@ impl PistApp {
                             if t.vers.generation != generation || t.dialog != Dialog::Versions {
                                 return false;
                             }
-                            if let Ok(list) = &result {
-                                if list.is_empty() {
-                                    t.vers.notes.insert(
-                                        name.clone(),
-                                        format!("{name}: filtreye uyan tag/branch yok"),
-                                    );
-                                }
+                            if let Ok(list) = &result
+                                && list.is_empty()
+                            {
+                                t.vers.notes.insert(
+                                    name.clone(),
+                                    format!("{name}: filtreye uyan tag/branch yok"),
+                                );
                             }
                             if let Err(e) = &result {
                                 t.vers.notes.insert(name.clone(), format!("{name}: {e}"));
@@ -242,57 +239,53 @@ impl PistApp {
                     cx.notify();
                 })),
         );
-        if open {
-            if let Some(Ok(list)) = &loaded {
-                let mut all = vec![String::new()];
-                if !saved.is_empty() && !list.contains(&saved) {
-                    all.push(saved.clone());
-                }
-                all.extend(list.iter().cloned());
-                let svc = name.clone();
-                select = select.child(
-                    div()
-                        .id(SharedString::from(format!("vlist:{name}")))
-                        .absolute()
-                        .top(px(34.))
-                        .left_0()
-                        .w_full()
-                        .max_h(px(240.))
-                        .overflow_y_scroll()
-                        .occlude()
-                        .bg(p.panel)
-                        .border_1()
-                        .border_color(p.line)
-                        .rounded(px(8.))
-                        .py(px(4.))
-                        .children(all.into_iter().map(|v| {
-                            let current = v == saved;
-                            let svc = svc.clone();
-                            let value = v.clone();
-                            div()
-                                .id(SharedString::from(format!("v:{svc}:{v}")))
-                                .px(px(11.))
-                                .py(px(3.))
-                                .cursor_pointer()
-                                .tab_index(0)
-                                .focus_visible(|s| {
-                                    s.border_1().border_color(crate::theme::FOCUS_RING)
-                                })
-                                .when(current, |d| d.bg(p.accent_soft).text_color(p.accent))
-                                .hover(|d| d.bg(p.accent_soft))
-                                .child(if v.is_empty() {
-                                    "Repodaki açık hali".to_owned()
-                                } else {
-                                    v.clone()
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.vers.open = None;
-                                    let (s, val) = (svc.clone(), value.clone());
-                                    this.run_state(cx, move || ui_api::set_live(s, val), None);
-                                }))
-                        })),
-                );
+        if open && let Some(Ok(list)) = &loaded {
+            let mut all = vec![String::new()];
+            if !saved.is_empty() && !list.contains(&saved) {
+                all.push(saved.clone());
             }
+            all.extend(list.iter().cloned());
+            let svc = name.clone();
+            select = select.child(
+                div()
+                    .id(SharedString::from(format!("vlist:{name}")))
+                    .absolute()
+                    .top(px(34.))
+                    .left_0()
+                    .w_full()
+                    .max_h(px(240.))
+                    .overflow_y_scroll()
+                    .occlude()
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.line)
+                    .rounded(px(8.))
+                    .py(px(4.))
+                    .children(all.into_iter().map(|v| {
+                        let current = v == saved;
+                        let svc = svc.clone();
+                        let value = v.clone();
+                        div()
+                            .id(SharedString::from(format!("v:{svc}:{v}")))
+                            .px(px(11.))
+                            .py(px(3.))
+                            .cursor_pointer()
+                            .tab_index(0)
+                            .focus_visible(|s| s.border_1().border_color(crate::theme::FOCUS_RING))
+                            .when(current, |d| d.bg(p.accent_soft).text_color(p.accent))
+                            .hover(|d| d.bg(p.accent_soft))
+                            .child(if v.is_empty() {
+                                "Repodaki açık hali".to_owned()
+                            } else {
+                                v.clone()
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.vers.open = None;
+                                let (s, val) = (svc.clone(), value.clone());
+                                this.run_state(cx, move || ui_api::set_live(s, val), None);
+                            }))
+                    })),
+            );
         }
         div()
             .flex()
@@ -501,11 +494,11 @@ impl PistApp {
                     .map(|s| s.name.clone())
                     .collect();
                 names.sort_by_key(|n| !Self::in_profile(&set, n));
-                if let Some(f) = self.vers.focus.clone() {
-                    if let Some(at) = names.iter().position(|n| *n == f) {
-                        let n = names.remove(at);
-                        names.insert(0, n);
-                    }
+                if let Some(f) = self.vers.focus.clone()
+                    && let Some(at) = names.iter().position(|n| *n == f)
+                {
+                    let n = names.remove(at);
+                    names.insert(0, n);
                 }
                 let rows: Vec<AnyElement> = names
                     .into_iter()

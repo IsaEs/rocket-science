@@ -107,10 +107,12 @@ impl TextInput {
         self.selected_range = text.len()..text.len();
     }
 
+    #[allow(dead_code)]
     pub fn is_focused(&self, window: &Window) -> bool {
         self.focus_handle.is_focused(window)
     }
 
+    #[allow(dead_code)]
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         window.focus(&self.focus_handle, cx);
     }
@@ -638,7 +640,7 @@ impl Element for TextElement {
         let palette = Palette::of(window);
 
         let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), palette.muted.into())
+            (input.placeholder.clone(), palette.muted)
         } else {
             (content, style.color)
         };

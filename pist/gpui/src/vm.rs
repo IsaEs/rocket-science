@@ -195,10 +195,10 @@ pub fn render(model: &Model) -> Result<String, String> {
 }
 
 pub fn add(model: &mut Model, kind: Kind) {
-    if let Some(last) = model.rows.last_mut() {
-        if last.eol.is_empty() {
-            last.eol = model.eol.clone();
-        }
+    if let Some(last) = model.rows.last_mut()
+        && last.eol.is_empty()
+    {
+        last.eol = model.eol.clone();
     }
     let mut row = Row {
         raw: String::new(),

@@ -3,6 +3,8 @@
 use crate::text_area::{TextArea, TextAreaEvent};
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme::Palette;
+
+type PickFn = Rc<dyn Fn(&mut PistApp, String, &mut Context<PistApp>)>;
 use crate::ui::{PistApp, pill};
 use crate::vm::{self, Kind};
 use gpui::{
@@ -1171,7 +1173,7 @@ impl PistApp {
         current: &str,
         p: &Palette,
         cx: &mut Context<Self>,
-        on_pick: Rc<dyn Fn(&mut PistApp, String, &mut Context<PistApp>)>,
+        on_pick: PickFn,
     ) -> AnyElement {
         let open = self.settings.select_open.as_deref() == Some(id);
         let label = options

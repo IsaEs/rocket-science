@@ -1,4 +1,4 @@
-//! pist GPUI penceresi. Komut satÄ±rÄ± ve MCP, Tauri sÃ¼rÃ¼mÃ¼yle aynÄ± Ã§ekirdekten (`pist` kÃ¼tÃ¼phanesi) gelir.
+//! pist GPUI penceresi. Komut satırı ve MCP, Tauri sürümüyle aynı çekirdekten (`pist` kütüphanesi) gelir.
 mod data;
 mod dialogs;
 mod settings;

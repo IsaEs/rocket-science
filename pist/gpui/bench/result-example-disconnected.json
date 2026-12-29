@@ -1,0 +1,50 @@
+{
+ "kind": "gpui-full",
+ "exe": "pist.exe",
+ "services": 500,
+ "logLines": "2000",
+ "startupsMs": [
+  727,
+  390,
+  360,
+  367,
+  359
+ ],
+ "startupMedianMs": 367,
+ "startupDefinition": "process spawn -> next frame after first render() (not a pixel-presented timestamp)",
+ "idleMem": {
+  "cpuSeconds": 0.203,
+  "processes": 1,
+  "privateBytes": 28766208
+ },
+ "idleCpuPct10s": 0.62,
+ "cliStatusMs": [
+  27.7,
+  25.8,
+  26,
+  24.8,
+  25.1,
+  24.9,
+  25.5,
+  25.1,
+  25.4,
+  26.8
+ ],
+ "cliStatusMedianMs": 25.5,
+ "cliStatusAllOk": true,
+ "startAction": {
+  "ok": true,
+  "ms": 47.1147
+ },
+ "busyMem": {
+  "cpuSeconds": 22.578,
+  "processes": 61,
+  "privateBytes": 1711714304
+ },
+ "statusWhileBusy": {
+  "ok": true,
+  "ms": 8343.8301
+ },
+ "sessionLines": "unknown",
+ "validity": "startup samples complete"
+}

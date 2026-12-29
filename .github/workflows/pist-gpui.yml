@@ -38,7 +38,7 @@ jobs:
         with:
           workspaces: pist/gpui
       - run: cargo fmt --all --check
-      - run: cargo clippy --locked --all-targets  # TODO: -D warnings once the 18 current lints are fixed
+      - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo build --locked --release
       - name: Interface marker and CLI smoke

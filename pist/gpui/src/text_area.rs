@@ -9,7 +9,7 @@ use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font, GlobalElementId, Hsla,
     KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    ScrollDelta, ScrollWheelEvent, ShapedLine, SharedString, Style, TextRun, UTF16Selection,
+    ScrollDelta, ScrollEvent, ShapedLine, SharedString, Style, TextRun, UTF16Selection,
     UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, size,
 };
 use std::ops::Range;
@@ -456,7 +456,7 @@ impl TextArea {
             self.select_to(i, w, cx);
         }
     }
-    fn on_scroll(&mut self, e: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_scroll(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let lh = self.last_font.as_ref().map_or(px(19.), |f| f.2);
         let d = match e.delta {
             ScrollDelta::Pixels(p) => p,
@@ -887,7 +887,7 @@ impl Render for TextArea {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .on_scroll_wheel(cx.listener(Self::on_scroll))
+            .on_scroll(cx.listener(Self::on_scroll))
             .size_full()
             .bg(p.panel)
             .border_1()
@@ -921,7 +921,7 @@ mod tests {
     use gpui::{TestAppContext, VisualTestContext};
 
     fn setup(cx: &mut TestAppContext) -> (Entity<TextArea>, &mut VisualTestContext) {
-        cx.update(|cx| bind_keys(cx));
+        cx.update(bind_keys);
         let window = cx.add_window(|_, cx| TextArea::new(cx, true));
         let area = window.root(cx).unwrap();
         let vcx = VisualTestContext::from_window(window.into(), cx).into_mut();

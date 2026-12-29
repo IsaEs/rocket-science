@@ -17,6 +17,7 @@ pub struct Service {
 #[derive(Clone, Debug, Default)]
 pub struct Status {
     pub profile: String,
+    #[allow(dead_code)] // JSON alanı korunur (Tauri ile aynı veri)
     pub log_profile: String,
     pub source: String,
     pub version: Option<String>,
