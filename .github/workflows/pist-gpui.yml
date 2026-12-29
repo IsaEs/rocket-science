@@ -33,7 +33,7 @@ jobs:
         with:
           persist-credentials: false
       # Toolchain version comes from pist/gpui/rust-toolchain.toml (1.100.0).
-      - run: rustup show active-toolchain || rustup toolchain install --profile minimal --component rustfmt,clippy
+      - run: rustup component add rustfmt clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: pist/gpui
