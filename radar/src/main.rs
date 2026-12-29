@@ -1455,10 +1455,17 @@ fn print_mirror_status(data: &Value, json: bool) -> Result<()> {
     for page in data["pages"].as_array().into_iter().flatten() {
         let dirty = page["dirty"] == true;
         let ahead = page["remote_ahead"] == true;
-        if dirty || ahead {
+        let unknown = page.get("dirty").is_some_and(Value::is_null);
+        if dirty || ahead || unknown {
             println!(
                 "{}{} {} (id {}, v{})",
-                if dirty { "M" } else { " " },
+                if unknown {
+                    "?"
+                } else if dirty {
+                    "M"
+                } else {
+                    " "
+                },
                 if ahead { "U" } else { " " },
                 page["path"].as_str().unwrap_or("-"),
                 page["id"].as_str().unwrap_or("-"),
@@ -1466,10 +1473,64 @@ fn print_mirror_status(data: &Value, json: bool) -> Result<()> {
             );
         }
     }
-    println!(
-        "{} sayfa, {} yerelde değişmiş (M), {} Confluence'ta daha yeni (U), {} _stale altında",
-        data["total"], data["dirty"], data["remote_ahead"], data["stale"]
-    );
+    if data["remote_checked"] == false {
+        println!(
+            "{} sayfa, {} yerelde değişmiş (M), {} _stale altında; uzak sürüm denetlenmedi",
+            data["total"], data["dirty"], data["stale"]
+        );
+    } else {
+        println!(
+            "{} sayfa, {} yerelde değişmiş (M), {} Confluence'ta daha yeni (U), {} _stale altında",
+            data["total"], data["dirty"], data["remote_ahead"], data["stale"]
+        );
+    }
+    if data["complete"] == false {
+        println!(
+            "{} sayfanın değişiklik durumu bilinmiyor (?)",
+            data["dirty_unknown"]
+        );
+        print_local_mirror_partial(data);
+    }
+    Ok(())
+}
+
+fn print_local_mirror_partial(data: &Value) {
+    if data["complete"] == false {
+        println!("KISMİ SONUÇ: Sayılar/sonuçlar tam olmayabilir; eksiksiz veya temiz olduğu varsayılmamalı.");
+        if data["limit_reached"] == true {
+            println!("Arama sonuç sınırına ulaşıldı; başka eşleşmeler olabilir.");
+        }
+        if data["output_limited"] == true {
+            println!("Arama çıktı bayt sınırına ulaşıldı; başka eşleşmeler olabilir.");
+        }
+        if data["too_large"] == true {
+            println!("Fark hesaplama sınırını aştı.");
+        }
+        if data["truncated"] == true {
+            println!("Fark çıktısı sınır nedeniyle kısaltıldı.");
+        }
+        for issue in data["issues"].as_array().into_iter().flatten() {
+            println!(
+                "{}: {}",
+                issue["path"].as_str().unwrap_or("-"),
+                issue["error"].as_str().unwrap_or("?")
+            );
+        }
+        if data["issue_count"].as_u64().unwrap_or(0)
+            > data["issues"].as_array().map_or(0, |a| a.len()) as u64
+        {
+            println!("Bazı sorunlar çıktı sınırı nedeniyle listelenmedi.");
+        }
+    }
+}
+
+fn local_mirror_result(data: &Value) -> Result<()> {
+    if data["issue_count"].as_u64().unwrap_or(0) > 0 || data["too_large"] == true {
+        // Like other partial Radar reads: preserve the JSON/text evidence, but
+        // do not let an automation mistake incomplete inspection for success.
+        std::io::Write::flush(&mut std::io::stdout())?;
+        return Err(ExitStatus(PARTIAL_EXIT_CODE).into());
+    }
     Ok(())
 }
 
@@ -2024,6 +2085,76 @@ async fn execute_cli(
             }
             return Ok(());
         }
+        Commands::Confluence {
+            action: ConfluenceAction::Show { target, mirror },
+        } => {
+            let dir = mirror::resolve_dir(&cwd, mirror)?;
+            let data = mirror::show(&dir, &cwd, &target)?;
+            print_json(&data)?;
+            return local_mirror_result(&data);
+        }
+        Commands::Confluence {
+            action: ConfluenceAction::Diff { target, mirror },
+        } => {
+            let dir = mirror::resolve_dir(&cwd, mirror)?;
+            let data = mirror::diff(&dir, &cwd, &target)?;
+            if cli.json {
+                print_json(&data)?;
+            } else {
+                for l in data["lines"].as_array().into_iter().flatten() {
+                    let op = l["op"].as_str().unwrap_or("=");
+                    println!(
+                        "{} {}",
+                        if op == "=" { " " } else { op },
+                        l["text"].as_str().unwrap_or("")
+                    );
+                }
+                println!("+{} -{}", data["added"], data["removed"]);
+                print_local_mirror_partial(&data);
+            }
+            return local_mirror_result(&data);
+        }
+        Commands::Confluence {
+            action:
+                ConfluenceAction::Find {
+                    term,
+                    mirror,
+                    limit,
+                },
+        } => {
+            let dir = mirror::resolve_dir(&cwd, mirror)?;
+            let data = mirror::find(&dir, &term, limit)?;
+            if cli.json {
+                print_json(&data)?;
+            } else {
+                for hit in data["hits"].as_array().into_iter().flatten() {
+                    println!(
+                        "{}:{}: {}",
+                        hit["file"].as_str().unwrap_or("-"),
+                        hit["line"],
+                        hit["text"].as_str().unwrap_or("")
+                    );
+                    if hit["text_truncated"] == true {
+                        println!("  [Satır kısaltıldı]");
+                    }
+                }
+                println!("{} eşleşme", data["count"]);
+                print_local_mirror_partial(&data);
+            }
+            return local_mirror_result(&data);
+        }
+        Commands::Confluence {
+            action:
+                ConfluenceAction::Status {
+                    mirror,
+                    remote: false,
+                },
+        } => {
+            let dir = mirror::resolve_dir(&cwd, mirror)?;
+            let data = mirror::status(None, &dir).await?;
+            print_mirror_status(&data, cli.json)?;
+            return local_mirror_result(&data);
+        }
         Commands::Daemon { .. } => anyhow::bail!("Daemon yönetimi doğrudan çalıştırılmalıdır"),
         Commands::Update { .. } => anyhow::bail!("Güncelleme doğrudan çalıştırılmalıdır"),
         _ => {}
@@ -2438,66 +2569,6 @@ async fn execute_cli(
                 std::io::Write::flush(&mut std::io::stdout())?;
                 return Err(ExitStatus(1).into());
             }
-        }
-        Commands::Confluence {
-            action: ConfluenceAction::Show { target, mirror },
-        } => {
-            let dir = mirror::resolve_dir(&cwd, mirror)?;
-            print_json(&mirror::show(&dir, &cwd, &target)?)?;
-        }
-        Commands::Confluence {
-            action: ConfluenceAction::Diff { target, mirror },
-        } => {
-            let dir = mirror::resolve_dir(&cwd, mirror)?;
-            let data = mirror::diff(&dir, &cwd, &target)?;
-            if cli.json {
-                print_json(&data)?;
-            } else {
-                for l in data["lines"].as_array().into_iter().flatten() {
-                    let op = l["op"].as_str().unwrap_or("=");
-                    println!(
-                        "{} {}",
-                        if op == "=" { " " } else { op },
-                        l["text"].as_str().unwrap_or("")
-                    );
-                }
-                println!("+{} -{}", data["added"], data["removed"]);
-            }
-        }
-        Commands::Confluence {
-            action:
-                ConfluenceAction::Find {
-                    term,
-                    mirror,
-                    limit,
-                },
-        } => {
-            let dir = mirror::resolve_dir(&cwd, mirror)?;
-            let data = mirror::find(&dir, &term, limit)?;
-            if cli.json {
-                print_json(&data)?;
-            } else {
-                for hit in data["hits"].as_array().into_iter().flatten() {
-                    println!(
-                        "{}:{}: {}",
-                        hit["file"].as_str().unwrap_or("-"),
-                        hit["line"],
-                        hit["text"].as_str().unwrap_or("")
-                    );
-                }
-                println!("{} eşleşme", data["count"]);
-            }
-        }
-        Commands::Confluence {
-            action:
-                ConfluenceAction::Status {
-                    mirror,
-                    remote: false,
-                },
-        } => {
-            let dir = mirror::resolve_dir(&cwd, mirror)?;
-            let data = mirror::status(None, &dir).await?;
-            print_mirror_status(&data, cli.json)?;
         }
         Commands::Confluence { action } => {
             let cfg = profile

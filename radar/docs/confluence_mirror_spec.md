@@ -122,3 +122,51 @@ Taşımayı radar yapar (ted değil): biçimin sahibi radar'dır, ted yalnızca 
 ## Süslemeli tablolar
 
 `class`, `colgroup`, hücre öznitelikleri olan tablolar markdown tablo olarak düzenlenir, önlerine `<!-- radar:tpl T1 -->` işaretçisi konur. Push sırasında yeni satırlara şablondaki öznitelikler konum eşlemesiyle uygulanır, `colgroup` ve tablo öznitelikleri korunur. Fazladan eklenen satır/sütunlar süssüz olur.
+
+## Yerel okuma güvenliği (P1, aşama A)
+
+`show`, `find`, `status` (yalnız **--remote olmadan**) ve `diff` açık bir
+`--mirror <klasör>` / `RADAR_MIRROR_DIR` ile çalışır; profil/uzak sunucu,
+token, HTTP istemcisi ve cache kurulumu gerektirmez. Geçerli şema 2
+`.radar-mirror` işaretçisi aranır; okuma hiçbir dosyayı yazmaz, ayna taşımaz,
+çekmez veya eşitlemez.
+
+- Sayfa yolu seçili kökün içinde olmalıdır. Dışarıdaki cwd klasörü veya
+  mutlak yol, `..`, symlink/junction/Windows reparse noktaları, hardlink dosyalar,
+  `_stale`/`_wiki` gibi ayrılmış dizinlerden sayfa okuma reddedilir.
+  `show` ve `diff` sayfa ID ile istenirse eksik veya yinelenen kimlikli
+  taramada hata verir; güvenilir açık ayna içi sayfa yolu kullanılabilir.
+  Unix inode/cihaz ve link sayısı; Windows açılmış dosya tanıtıcısının
+  volume/128-bit file ID ve link sayısı yeniden denetlenir. Bu kanıtı vermeyen
+  dosya sistemi okuma için reddedilir.
+- Tarama en çok 20.000 kayıt, 2.000 sayfa, 64 klasör derinliği ve toplam
+  32 MiB dosya okuması (boyut değişikliğini denetleyen tek ek bayt hariç),
+  4 KiB göreli yol; işaretçi 256 KiB, sayfa metası 64 KiB, sayfa metni
+  ve XHTML ayrı ayrı 1 MiB. Durum satırları 4 MiB, alt sayfa listesi 2 MiB
+  kodlanmış öğe bütçesine tabidir. Sonuçlar sınır, eksik/geçersiz dosya veya erişim
+  hatasında `complete: false`, `issue_count`, en çok 64 göreli yol/sorun,
+  `entries_scanned` ve `bytes_read` ile döner. `dirty: null`
+  bilinmeyen durumu belirtir; `dirty_unknown` ve `stale_complete` sayaçları
+  eksiksiz/temiz olduğu varsayımını engeller. Yerel durum
+  `remote_checked: false` ile uzak sürüm hakkında kanıt vermediğini gösterir.
+- `find`: limit 1–1.000, boş olmayan en çok 4 KiB terim, 2 MiB kodlanmış
+  eşleşme bütçesi; sınır için `limit_reached` / `output_limited` ve
+  `complete: false`. Eşleşme satırı/başlığı 4 KiB ile sınırlanır; UTF-8
+  sınırında kısaltılır ve açık bayrakla belirtilir.
+- `diff`: `raw.xhtml` hash'i son çekilen `baselineHash` ile eşleşmeli.
+  XHTML dönüşümü 64 iç içe seviye ve 50.000 token; fark girdisi 50.000
+  toplam satır ve mevcut 16 milyon LCS hücre sınırı ile sınırlı.
+  Hesaplanamayan fark `too_large` ve `added/removed: null` verir;
+  2.000 satır / 1 MiB metin çıktı sınırında `truncated: true` ve
+  `complete: false` olur (hesaplandığı durumda sayılar tamdır).
+- Kısmi hata/başarısız fark hesabı çıkış kodu 3 ve korunmuş JSON/metin
+  kanıtı; bilinçli arama/çıktı sınırı hata değildir ama tamlık bayrağı
+  yine false. Geçersiz kök/yol/kimlik veya okunamayan tek hedef hata kodu
+  döndürür. Bu kontroller seçili yerel depoyu okuma sınırlarıdır;
+  eşzamanlı kötü niyetli dosya sistemi değişikliklerine karşı izolasyon
+  mekanizması veya anlık snapshot garantisi değildir.
+
+Bu aşama mevcut dört **CLI** komutunu kapsar; MCP/UI yerel okuma parity,
+indeks performansı, uzak `status --remote`, graph/wiki, pull/push/sync/migrate
+ve eşzamanlı düzenleme sözleşmeleri ayrı aşamalardır. Var olan ayna biçimi
+değişmez; mevcut ayna üzerinde otomatik işlem yapılmaz.
