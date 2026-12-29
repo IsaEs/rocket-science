@@ -4397,3 +4397,387 @@ fn ordinary_non_git_admission_requires_disjoint_verified_reservations() {
             .is_none()
     );
 }
+
+fn external_session(id: &str, uuid: &str, cwd: &Path) -> Value {
+    let mut row = session(id, "GitHub Copilot", uuid, cwd);
+    row.as_object_mut().unwrap().remove("analysis_session");
+    row
+}
+
+#[test]
+fn external_ordinary_spawn_without_native_registration_blocks_future_handoff() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = tree(temp.path(), "repo");
+    git_init(&repo);
+    let state = temp.path().join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![external_session("s1", U_LIVE, &repo)],
+    );
+    save(
+        &state,
+        "DEMO-2",
+        vec![external_session("s1", U_OTHER, &repo)],
+    );
+    let store = ted::work::Store::new(&state);
+    // Simulate external Windows spawn's lifecycle: checkout admission during
+    // dispatch, then no native registration and no process handle retained.
+    let spec = ted::workspace::resume_spec(&state, "DEMO-2", "s1").unwrap();
+    let selected = (
+        &*spec.session_id,
+        spec.program,
+        spec.cwd.as_deref().unwrap(),
+    );
+    // Crash after marker persistence but before spawn: no positive process
+    // evidence, nevertheless no future handoff authority.
+    drop(
+        store
+            .begin_external_dispatch("DEMO-2", "s1", selected)
+            .unwrap(),
+    );
+    let marker_dir = state.join("handoff-external-attempts");
+    let attempts = handoff_files(&marker_dir);
+    assert_eq!(attempts.len(), 1);
+    let p = store.handoff_preview("DEMO-1", "s1", Some("text")).unwrap();
+    assert!(
+        store
+            .handoff_create(
+                "DEMO-1",
+                "s1",
+                "text",
+                true,
+                p["approval"]["token"].as_str().unwrap()
+            )
+            .is_err()
+    );
+    // Synchronous failure/ordinary repeated dispatch does not erase or
+    // multiply the same exact marker.
+    drop(
+        store
+            .begin_external_dispatch("DEMO-2", "s1", selected)
+            .unwrap(),
+    );
+    assert_eq!(handoff_files(&marker_dir), attempts);
+    let guard = store
+        .begin_external_dispatch("DEMO-2", "s1", selected)
+        .unwrap();
+    let mut fixture = Fixture {
+        children: vec![sleeper()],
+    };
+    drop(guard);
+    assert!(fixture.children[0].try_wait().unwrap().is_none());
+    let p = store.handoff_preview("DEMO-1", "s1", Some("text")).unwrap();
+    let dir = state.join("work/DEMO-1");
+    // Existing issue lock carries no durable writer evidence.
+    drop(ted::file_lock::FileLock::acquire(&dir.join(".work.lock")).unwrap());
+    let before = handoff_files(&dir);
+    assert!(
+        store
+            .handoff_create(
+                "DEMO-1",
+                "s1",
+                "text",
+                true,
+                p["approval"]["token"].as_str().unwrap()
+            )
+            .is_err(),
+        "external ordinary process can still write, but another handoff was admitted"
+    );
+    assert_eq!(handoff_files(&dir), before);
+    assert_eq!(handoff_files(&marker_dir), attempts);
+    // Record ended does not prove an external wrapper/provider exit.
+    store.end_session("DEMO-2", "s1", None).unwrap();
+    assert_eq!(handoff_files(&marker_dir), attempts);
+    let p = store.handoff_preview("DEMO-1", "s1", Some("text")).unwrap();
+    assert!(
+        store
+            .handoff_create(
+                "DEMO-1",
+                "s1",
+                "text",
+                true,
+                p["approval"]["token"].as_str().unwrap()
+            )
+            .is_err()
+    );
+    assert!(fixture.children[0].try_wait().unwrap().is_none());
+}
+
+#[test]
+fn external_attempt_disjoint_checkout_allowed_and_corrupt_or_moved_scope_refuses() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = tree(temp.path(), "repo");
+    let other = tree(temp.path(), "other");
+    let third = tree(temp.path(), "third");
+    git_init(&repo);
+    git_init(&other);
+    git_init(&third);
+    let state = temp.path().join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![external_session("s1", U_LIVE, &repo)],
+    );
+    save(
+        &state,
+        "DEMO-2",
+        vec![external_session("s1", U_OTHER, &other)],
+    );
+    save(
+        &state,
+        "DEMO-3",
+        vec![external_session("s1", U_EXITED, &third)],
+    );
+    let store = ted::work::Store::new(&state);
+    let spec = ted::workspace::resume_spec(&state, "DEMO-1", "s1").unwrap();
+    drop(
+        store
+            .begin_external_dispatch(
+                "DEMO-1",
+                "s1",
+                (&spec.session_id, spec.program, spec.cwd.as_deref().unwrap()),
+            )
+            .unwrap(),
+    );
+    let marker_dir = state.join("handoff-external-attempts");
+    let marker = std::fs::read_dir(&marker_dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let p = store.handoff_preview("DEMO-2", "s1", Some("text")).unwrap();
+    store
+        .handoff_create(
+            "DEMO-2",
+            "s1",
+            "text",
+            true,
+            p["approval"]["token"].as_str().unwrap(),
+        )
+        .unwrap();
+    // An unresolved marker must not look disjoint merely because its
+    // original checkout changed or vanished.
+    std::fs::rename(&repo, temp.path().join("moved")).unwrap();
+    let p = store.handoff_preview("DEMO-3", "s1", Some("text")).unwrap();
+    let dir = state.join("work/DEMO-3");
+    drop(ted::file_lock::FileLock::acquire(&dir.join(".work.lock")).unwrap());
+    let before = handoff_files(&dir);
+    assert!(
+        store
+            .handoff_create(
+                "DEMO-3",
+                "s1",
+                "text",
+                true,
+                p["approval"]["token"].as_str().unwrap()
+            )
+            .is_err()
+    );
+    assert_eq!(handoff_files(&dir), before);
+    std::fs::rename(temp.path().join("moved"), &repo).unwrap();
+    // Crash left partial/corrupt marker. Never discard it automatically.
+    std::fs::write(&marker, b"{").unwrap();
+    let marker_before = handoff_files(&marker_dir);
+    assert!(
+        store
+            .handoff_create(
+                "DEMO-3",
+                "s1",
+                "text",
+                true,
+                p["approval"]["token"].as_str().unwrap()
+            )
+            .is_err()
+    );
+    assert_eq!(handoff_files(&dir), before);
+    assert_eq!(handoff_files(&marker_dir), marker_before);
+}
+
+#[test]
+fn external_dispatch_and_handoff_admission_cannot_both_win() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = tree(temp.path(), "repo");
+    git_init(&repo);
+    let state = temp.path().join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![external_session("s1", U_LIVE, &repo)],
+    );
+    save(
+        &state,
+        "DEMO-2",
+        vec![external_session("s1", U_OTHER, &repo)],
+    );
+    let store = ted::work::Store::new(&state);
+    let p = store.handoff_preview("DEMO-1", "s1", Some("text")).unwrap();
+    let token = p["approval"]["token"].as_str().unwrap();
+    let spec = ted::workspace::resume_spec(&state, "DEMO-2", "s1").unwrap();
+    let gate = std::sync::Barrier::new(2);
+    let (external, handoff) = std::thread::scope(|scope| {
+        let ext = scope.spawn(|| {
+            gate.wait();
+            store
+                .begin_external_dispatch(
+                    "DEMO-2",
+                    "s1",
+                    (&spec.session_id, spec.program, spec.cwd.as_deref().unwrap()),
+                )
+                .map(drop)
+        });
+        let handoff = scope.spawn(|| {
+            gate.wait();
+            store.handoff_create("DEMO-1", "s1", "text", true, token)
+        });
+        (ext.join().unwrap(), handoff.join().unwrap())
+    });
+    assert_ne!(external.is_ok(), handoff.is_ok());
+    if external.is_ok() {
+        assert_eq!(
+            handoff_files(&state.join("handoff-external-attempts")).len(),
+            1
+        );
+        assert_eq!(store.load("DEMO-1").unwrap().owner_generation, 0);
+    } else {
+        assert!(!state.join("handoff-external-attempts").exists());
+        assert_eq!(store.load("DEMO-1").unwrap().owner_generation, 1);
+    }
+}
+
+#[test]
+fn external_attempt_after_verified_target_exit_blocks_resume_and_rollback() {
+    use ted::work::LaunchClaim;
+    let temp = tempfile::tempdir().unwrap();
+    let repo = tree(temp.path(), "repo");
+    git_init(&repo);
+    let state = temp.path().join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![external_session("s1", U_LIVE, &repo)],
+    );
+    save(
+        &state,
+        "DEMO-2",
+        vec![external_session("s1", U_OTHER, &repo)],
+    );
+    let store = ted::work::Store::new(&state);
+    let p = store.handoff_preview("DEMO-1", "s1", Some("text")).unwrap();
+    let (w, target) = store
+        .handoff_create(
+            "DEMO-1",
+            "s1",
+            "text",
+            true,
+            p["approval"]["token"].as_str().unwrap(),
+        )
+        .unwrap();
+    let uuid = w
+        .sessions
+        .iter()
+        .find(|s| s.id == target)
+        .unwrap()
+        .external_id
+        .clone();
+    let LaunchClaim::Claimed(token) = claim_current_handoff(&store, "DEMO-1", &target).unwrap()
+    else {
+        panic!("claim")
+    };
+    let child = sleeper();
+    let registration = agent_live::register_handoff(
+        &state,
+        &spec(&uuid, "DEMO-1", &target, &repo),
+        child.id(),
+        &token,
+    )
+    .unwrap();
+    store
+        .handoff_complete_launch("DEMO-1", &target, &uuid, &token, &registration)
+        .unwrap();
+    kill(child);
+    let other = ted::workspace::resume_spec(&state, "DEMO-2", "s1").unwrap();
+    drop(
+        store
+            .begin_external_dispatch(
+                "DEMO-2",
+                "s1",
+                (
+                    &other.session_id,
+                    other.program,
+                    other.cwd.as_deref().unwrap(),
+                ),
+            )
+            .unwrap(),
+    );
+    let dir = state.join("work/DEMO-1");
+    let before = handoff_files(&dir);
+    assert!(claim_current_handoff(&store, "DEMO-1", &target).is_err());
+    let plan = store.handoff_rollback_plan("DEMO-1").unwrap();
+    assert!(
+        store
+            .handoff_rollback("DEMO-1", 1, plan["digest"].as_str().unwrap(), true)
+            .is_err()
+    );
+    assert_eq!(handoff_files(&dir), before);
+}
+
+#[test]
+fn external_non_git_ancestor_attempt_blocks_nested_handoff_but_not_disjoint() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = tree(temp.path(), "workspace");
+    let nested = tree(&parent, "repo");
+    let disjoint = tree(temp.path(), "other");
+    git_init(&nested);
+    git_init(&disjoint);
+    let state = temp.path().join("state");
+    save(
+        &state,
+        "DEMO-1",
+        vec![external_session("s1", U_LIVE, &parent)],
+    );
+    save(
+        &state,
+        "DEMO-2",
+        vec![external_session("s1", U_OTHER, &nested)],
+    );
+    save(
+        &state,
+        "DEMO-3",
+        vec![external_session("s1", U_EXITED, &disjoint)],
+    );
+    let store = ted::work::Store::new(&state);
+    let spec = ted::workspace::resume_spec(&state, "DEMO-1", "s1").unwrap();
+    drop(
+        store
+            .begin_external_dispatch(
+                "DEMO-1",
+                "s1",
+                (&spec.session_id, spec.program, spec.cwd.as_deref().unwrap()),
+            )
+            .unwrap(),
+    );
+    let p = store.handoff_preview("DEMO-2", "s1", Some("text")).unwrap();
+    assert!(
+        store
+            .handoff_create(
+                "DEMO-2",
+                "s1",
+                "text",
+                true,
+                p["approval"]["token"].as_str().unwrap()
+            )
+            .is_err()
+    );
+    let p = store.handoff_preview("DEMO-3", "s1", Some("text")).unwrap();
+    store
+        .handoff_create(
+            "DEMO-3",
+            "s1",
+            "text",
+            true,
+            p["approval"]["token"].as_str().unwrap(),
+        )
+        .unwrap();
+}

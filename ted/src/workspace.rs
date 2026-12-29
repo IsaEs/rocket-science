@@ -307,13 +307,6 @@ fn resume(state_dir: &Path, key: &str, id: &str, confirmed: bool) -> Result<Valu
         !spec.native_handoff,
         "Handoff launch is supported only by the native TED terminal"
     );
-    let _ordinary_guard = Store::new(state_dir).guard_ordinary_launch(
-        key,
-        id,
-        spec.cwd
-            .as_deref()
-            .map(|cwd| (spec.session_id.as_str(), spec.program, cwd)),
-    )?;
     // A resume is the only interactive command here. Never launch arbitrary recorded commands.
     #[cfg(windows)]
     if spec.can_launch {
@@ -327,21 +320,40 @@ fn resume(state_dir: &Path, key: &str, id: &str, confirmed: bool) -> Result<Valu
             crate::claude_mcp_setup::discover_claude_cli(&home)
         }
         .context("İstenen CLI bulunamadı")?;
+        let cwd = spec.cwd.as_deref().context("Oturum dizini bilinmiyor")?;
+        let _dispatch_guard = Store::new(state_dir).begin_external_dispatch(
+            key,
+            id,
+            (&spec.session_id, spec.program, cwd),
+        )?;
+        // The durable attempt is deliberately retained regardless of the
+        // synchronous spawn result. Wrapper exit is not provider exit proof.
         if let Err(e) = std::process::Command::new(cli.program)
             .args(cli.prefix)
             .args(spec.launch_args())
-            .current_dir(spec.cwd.as_ref().unwrap())
+            .current_dir(cwd)
             .creation_flags(0x00000010)
             .spawn()
         {
-            return Err(anyhow::Error::new(e).context("CLI terminali açılamadı"));
+            return Err(anyhow::Error::new(e).context("CLI terminali açılamadı; harici deneme kaydı belirsiz olarak saklandı, handoff bekletilir"));
         }
         if spec.new_session {
             mark_handoff_launched(state_dir, key, id, &spec.session_id)
-                .context("CLI süreci açıldı, ancak oturum kaydı güncellenemedi")?;
+                .context("CLI süreci açıldı, ancak oturum kaydı güncellenemedi; harici deneme kaydı saklandı")?;
         }
-        return Ok(json!({"launched":true,"resume":spec}));
+        return Ok(
+            json!({"launched":true,"resume":spec,"external_attempt":"retained_unknown","handoff_authority":false}),
+        );
     }
+    // Read-only resume advice on non-Windows or non-launchable records is
+    // not a dispatch attempt, and should never create a marker.
+    let _ordinary_guard = Store::new(state_dir).guard_ordinary_launch(
+        key,
+        id,
+        spec.cwd
+            .as_deref()
+            .map(|cwd| (spec.session_id.as_str(), spec.program, cwd)),
+    )?;
     Ok(
         json!({"launched":false,"resume":spec,"message":"Komutu kayıtlı yerel dizinde terminalde çalıştırın ve gerekiyorsa gerçek sağlayıcı UUID’yi bağlayın; TED burada süreç başlatmadı."}),
     )

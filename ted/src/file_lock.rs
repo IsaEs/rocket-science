@@ -112,6 +112,12 @@ impl FileLock {
         Ok(Some(lock))
     }
 
+    /// Acquire an already opened, independently validated nofollow leaf.
+    pub(crate) fn acquire_from_file(file: fs::File) -> Result<Self> {
+        FileExt::lock_exclusive(&file).context("Cannot lock external admission file")?;
+        Ok(Self(file))
+    }
+
     /// Waits for the lock. Only for short critical sections with no network calls.
     pub fn acquire(path: &Path) -> Result<Self> {
         let file = open(path)?;

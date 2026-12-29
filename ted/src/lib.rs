@@ -20,6 +20,7 @@ mod doctor;
 pub mod epic_integration;
 pub mod epic_pr;
 pub mod errlog;
+mod external_attempt;
 pub mod file_lock;
 pub mod files;
 pub mod git_diff;

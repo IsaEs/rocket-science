@@ -535,6 +535,13 @@ pub(crate) fn next_id(prefix: &str, ids: impl Iterator<Item = String>) -> String
     format!("{prefix}{}", max + 1)
 }
 
+/// Keeps synchronous external dispatch serialized with E2 admissions.
+/// Dropping it does not clear the persisted unknown-attempt observation.
+pub struct ExternalDispatchGuard {
+    _checkout: Option<crate::file_lock::FileLock>,
+    _admission: crate::external_attempt::Admission,
+}
+
 pub struct Store {
     root: PathBuf,
     pub(crate) session_root: Option<PathBuf>,
@@ -1581,11 +1588,13 @@ impl Store {
         {
             bail!("Aktarım metni 1-20000 bayt olmalı ve komut kontrol karakterleri içermemeli");
         }
-        // Per-worktree claim lock (outer), then the per-issue lock: two issues, two requests
-        // or two processes can never claim one Git checkout at the same time.
+        // External admission -> checkout -> issue, in that order. A durable
+        // unknown external dispatch must exclude a new handoff on its scope.
+        let external = crate::external_attempt::Admission::acquire(&self.state_dir())?;
         let (_worktree_lock, locked_top) = self.worktree_claim_lock(key, source_id)?;
         let _lock = self.lock(key)?;
         let mut w = self.load(key)?;
+        external.deny_overlap(&locked_top)?;
         let source = w
             .sessions
             .iter()
@@ -1803,10 +1812,12 @@ impl Store {
             .iter()
             .find(|s| s.handoff.is_some())
             .context("No handoff target for rollback")?;
+        let external = crate::external_attempt::Admission::acquire(&self.state_dir())?;
         let (_checkout_lock, locked_top) = self.worktree_claim_lock(key, &first.id)?;
         let _lock = self.lock(key)?;
         let snapshot = crate::handoff_recovery::RecoverySnapshot::read(&self.state_dir(), key)?;
         let current = snapshot.current_work(key)?;
+        external.deny_overlap(&locked_top)?;
         let epoch = snapshot.epoch()?;
         let next_epoch = crate::handoff_recovery::next_fence(epoch)?;
         if current.owner_generation != expected_generation || expected_generation == 0 {
@@ -2294,7 +2305,8 @@ impl Store {
             let _ordinary = self.guard_ordinary_launch(key, id, None)?;
             return Ok(LaunchClaim::NotHandoff);
         }
-        // Maintain the checkout->issue lock order.
+        // External admission precedes checkout, UUID, and issue locks.
+        let external = crate::external_attempt::Admission::acquire(&self.state_dir())?;
         let checkout = if before_row
             .handoff
             .as_ref()
@@ -2398,6 +2410,7 @@ impl Store {
             // evidence that an ordinary agent hasn't since taken this checkout.
             self.validate_resume_ownership(key, &w, row)?;
         }
+        external.deny_overlap(&top)?;
         if let Some((other_key, other_id)) = self.pending_handoff_on(&top, &w, Some(id))? {
             bail!("Checkout held by {other_key}/{other_id}");
         }
@@ -2441,6 +2454,49 @@ impl Store {
         id: &str,
         selected: Option<(&str, &str, &Path)>,
     ) -> Result<Option<crate::file_lock::FileLock>> {
+        self.guard_ordinary_launch_inner(key, id, selected)
+            .map(|(guard, _)| guard)
+    }
+
+    /// The only external dispatch path calls this before spawn. No provider
+    /// call occurs here; marker persists even on failure or process crash.
+    /// Existing ordinary launches remain possible; this is not a duplicate
+    /// ordinary-launch claim or a process-lifetime lock.
+    pub fn begin_external_dispatch(
+        &self,
+        key: &str,
+        id: &str,
+        selected: (&str, &str, &Path),
+    ) -> Result<ExternalDispatchGuard> {
+        let admission = crate::external_attempt::Admission::acquire(&self.state_dir())?;
+        let (checkout, identity) = self.guard_ordinary_launch_inner(key, id, Some(selected))?;
+        admission.record(key, id, selected.0, selected.1, &identity)?;
+        // Selection or checkout may have changed independently; never turn
+        // a durable diagnostic marker into authorization to retarget.
+        let spec = crate::workspace::resume_spec(&self.state_dir(), key, id)?;
+        ensure!(
+            spec.native_handoff_identity.is_none()
+                && spec.session_id == selected.0
+                && spec.program == selected.1
+                && spec.cwd.as_deref() == Some(selected.2)
+                && crate::handoff_snapshot::ordinary_checkout(Some(selected.2))? == identity,
+            "External selection changed after attempt record; dispatch refused, marker retained"
+        );
+        Ok(ExternalDispatchGuard {
+            _checkout: checkout,
+            _admission: admission,
+        })
+    }
+
+    fn guard_ordinary_launch_inner(
+        &self,
+        key: &str,
+        id: &str,
+        selected: Option<(&str, &str, &Path)>,
+    ) -> Result<(
+        Option<crate::file_lock::FileLock>,
+        crate::handoff_snapshot::OrdinaryCheckout,
+    )> {
         let before = self.load(key)?;
         let before_row = before
             .sessions
@@ -2529,7 +2585,7 @@ impl Store {
             ordinary_checkout(current_cwd)? == identity,
             "Ordinary checkout changed during reservation check"
         );
-        Ok(checkout)
+        Ok((checkout, identity))
     }
 
     pub(crate) fn verify_resume_uuid(&self, key: &str, w: &Work, row: &AgentSession) -> Result<()> {
