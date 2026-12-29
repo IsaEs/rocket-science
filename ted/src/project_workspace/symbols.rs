@@ -10,8 +10,8 @@
 //! nothing to redact. Files that do not parse cleanly are counted, never
 //! guessed at.
 use super::search::{
-    Hit, Inventory, Limits, Loaded, ReadAhead, Scan, Skipped, Take, charge, load, note, revalidate,
-    run,
+    Hit, Inventory, Limits, Loaded, ReadAhead, Scan, Skipped, StopOnDrop, Take, charge, load, note,
+    revalidate, run,
 };
 use super::structural::Language;
 use super::{Tree, Verified, parent, revision};
@@ -501,8 +501,12 @@ fn scan(
             workers,
         )
     });
+    #[cfg(test)]
+    let ahead = ahead.map(|a| a.with_read_hook(limits.ahead_read.clone()));
     let mut eligible = 0usize;
     std::thread::scope(|scope| {
+        // Releases the workers on every exit, including a panic of this consumer.
+        let _release = ahead.as_ref().map(StopOnDrop);
         if let Some(ahead) = &ahead {
             for _ in 0..workers {
                 scope.spawn(|| ahead.work(&dir, limits.max_bytes));

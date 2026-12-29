@@ -494,3 +494,73 @@ async fn read_ahead_measurements() {
         std::fs::write(path, serde_json::to_string_pretty(&*rows.borrow()).unwrap()).unwrap();
     }
 }
+
+/// Normal-CI cancel evidence: counts files the read-ahead workers read after the request is
+/// dropped, instead of sampling CPU. The consumer sees the cancel flag at its next file and stops
+/// the workers, so at most the window plus the in-flight reads may still complete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn read_ahead_reads_stay_bounded_after_the_request_is_dropped() {
+    use std::sync::{Arc, atomic::AtomicUsize};
+    let expected = corpus(20000);
+    let fixture = Fixture::new(&expected);
+    let tree = fixture.verified().await;
+    for workers in [2usize, 4] {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counter = reads.clone();
+        let limits = with(workers, |l| {
+            l.budget = Duration::from_secs(120);
+            l.ahead_read = Some(Arc::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(2));
+            }));
+        });
+        let search = Box::pin(search_symbols(
+            &tree,
+            "NoSuchSymbolAnywhere".into(),
+            None,
+            None,
+            limits,
+        ));
+        let mut search = search;
+        let started = Instant::now();
+        loop {
+            tokio::select! {
+                _ = &mut search => panic!("the search must still be running when dropped"),
+                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+            if reads.load(Ordering::SeqCst) >= 40 {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "no reads started"
+            );
+        }
+        drop(search);
+        let at_drop = reads.load(Ordering::SeqCst);
+        // Wait until the count is stable for a while: the scan has stopped.
+        let mut last = at_drop;
+        let mut stable = 0;
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let now = reads.load(Ordering::SeqCst);
+            stable = if now == last { stable + 1 } else { 0 };
+            last = now;
+            if stable >= 10 {
+                break;
+            }
+        }
+        assert!(stable >= 10, "reads never settled after the drop: {last}");
+        let after = last - at_drop;
+        // Window is 2 files per worker; each worker may also finish the file it holds.
+        let bound = workers * 3 + 2;
+        println!(
+            "cancel workers {workers}: reads at drop {at_drop}, after drop {after}, bound {bound}"
+        );
+        assert!(
+            after <= bound,
+            "{after} files read after the drop (bound {bound})"
+        );
+        assert!(last < 20000, "the whole corpus was read: {last}");
+    }
+}

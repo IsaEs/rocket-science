@@ -54,6 +54,9 @@ pub(super) struct Limits {
     /// Test seam: runs before the final identity check.
     #[cfg(test)]
     pub(super) before_final: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    /// Test seam: runs on a read-ahead worker after each file it read.
+    #[cfg(test)]
+    pub(super) ahead_read: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -69,6 +72,8 @@ impl Default for Limits {
             before_revalidate: None,
             #[cfg(test)]
             before_final: None,
+            #[cfg(test)]
+            ahead_read: None,
         }
     }
 }
@@ -228,6 +233,8 @@ pub(super) struct ReadAhead {
     window: usize,
     state: Mutex<AheadState>,
     wake: Condvar,
+    #[cfg(test)]
+    on_read: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl ReadAhead {
@@ -242,7 +249,19 @@ impl ReadAhead {
                 done: HashMap::new(),
             }),
             wake: Condvar::new(),
+            #[cfg(test)]
+            on_read: None,
         }
+    }
+
+    /// Test seam: observe every file a worker has read.
+    #[cfg(test)]
+    pub(super) fn with_read_hook(
+        mut self,
+        hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
+        self.on_read = hook;
+        self
     }
 
     pub(super) fn work(&self, dir: &Dir, max_bytes: u64) {
@@ -276,6 +295,10 @@ impl ReadAhead {
                     used: 0,
                 },
             };
+            #[cfg(test)]
+            if let Some(hook) = &self.on_read {
+                hook();
+            }
             let mut state = self.state.lock().unwrap();
             if state.stop {
                 return;
@@ -601,6 +624,8 @@ fn scan(
             workers,
         )
     });
+    #[cfg(test)]
+    let ahead = ahead.map(|a| a.with_read_hook(limits.ahead_read.clone()));
     let mut eligible = 0usize;
     let looped: Result<()> = std::thread::scope(|scope| {
         let _release = ahead.as_ref().map(StopOnDrop);
