@@ -1725,7 +1725,7 @@ impl PistApp {
                 let (profile, service) = (restart_target.clone(), restart_name.clone());
                 this.run_bg(cx, move || ui_api::start(&runner, profile, service));
             }));
-        let free = free_who.map(|who| {
+        let _free = free_who.map(|who| {
             let (free_target, free_name) = (target.clone(), name.clone());
             pill(p, "Portu boşalt")
                 .id(SharedString::from(format!("fr:{name}")))
@@ -1788,7 +1788,8 @@ impl PistApp {
                     .flex_none()
                     .justify_end()
                     .gap(px(4.))
-                    .children(free)
+                    // "Portu boşalt" doğrulama ve onay akışı eklenene kadar kapalı.
+                    .children(None::<gpui::AnyElement>)
                     .when(is_busy, |d| d.child(restart))
                     .child(action),
             )
