@@ -132,10 +132,13 @@ token, HTTP istemcisi ve cache kurulumu gerektirmez. Geçerli şema 2
 çekmez veya eşitlemez.
 
 - Sayfa yolu seçili kökün içinde olmalıdır. Dışarıdaki cwd klasörü veya
-  mutlak yol, `..`, symlink/junction/Windows reparse noktaları,
+  mutlak yol, `..`, symlink/junction/Windows reparse noktaları, hardlink dosyalar,
   `_stale`/`_wiki` gibi ayrılmış dizinlerden sayfa okuma reddedilir.
   `show` ve `diff` sayfa ID ile istenirse eksik veya yinelenen kimlikli
   taramada hata verir; güvenilir açık ayna içi sayfa yolu kullanılabilir.
+  Unix inode/cihaz ve link sayısı; Windows açılmış dosya tanıtıcısının
+  volume/128-bit file ID ve link sayısı yeniden denetlenir. Bu kanıtı vermeyen
+  dosya sistemi okuma için reddedilir.
 - Tarama en çok 20.000 kayıt, 2.000 sayfa, 64 klasör derinliği ve toplam
   32 MiB dosya okuması (boyut değişikliğini denetleyen tek ek bayt hariç),
   4 KiB göreli yol; işaretçi 256 KiB, sayfa metası 64 KiB, sayfa metni

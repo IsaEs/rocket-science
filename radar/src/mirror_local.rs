@@ -117,6 +117,75 @@ fn same_file(a: &Metadata, b: &Metadata) -> bool {
     true
 }
 
+/// Positive single-link identity from the opened file, not a pathname. Windows
+/// needs the stable handle API because std's by-handle MetadataExt methods are
+/// not stable. Unsupported filesystems fail closed instead of reading an
+/// unproven file.
+#[cfg(unix)]
+fn single_link_identity(file: &File) -> Result<(u64, u128)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    if !meta.is_file() || link_like(&meta) || meta.nlink() != 1 {
+        bail!("Hardlink veya normal olmayan dosya reddedildi");
+    }
+    Ok((meta.dev(), u128::from(meta.ino())))
+}
+
+#[cfg(windows)]
+fn single_link_identity(file: &File) -> Result<(u64, u128)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdInfo, FileStandardInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
+        FILE_STANDARD_INFO,
+    };
+    let mut standard = FILE_STANDARD_INFO::default();
+    let mut id = FILE_ID_INFO::default();
+    // SAFETY: file owns a live handle, both structures are writable buffers
+    // of the stated lengths, and fields are used only on success.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileStandardInfo,
+            (&mut standard as *mut FILE_STANDARD_INFO).cast(),
+            std::mem::size_of::<FILE_STANDARD_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error()).context("Dosya link sayısı doğrulanamadı");
+    }
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || link_like(&meta)
+        || standard.Directory
+        || standard.DeletePending
+        || standard.NumberOfLinks != 1
+    {
+        bail!("Hardlink veya normal olmayan dosya reddedildi");
+    }
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            (&mut id as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error()).context("Dosya kimliği doğrulanamadı");
+    }
+    // FILE_ID_INFO also supports 128-bit file IDs (e.g. ReFS).
+    let index = u128::from_le_bytes(id.FileId.Identifier);
+    if index == 0 {
+        bail!("Dosya kimliği doğrulanamadı");
+    }
+    Ok((id.VolumeSerialNumber, index))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn single_link_identity(_file: &File) -> Result<(u64, u128)> {
+    bail!("Bu platformda dosya kimliği/link sayısı doğrulanamıyor")
+}
+
 struct LocatedPage {
     path: PathBuf,
     meta: PageMeta,
@@ -212,6 +281,7 @@ impl Reader {
         if !opened.is_file() || link_like(&opened) || !same_file(&before, &opened) {
             bail!("Dosya açılış sırasında değişti veya normal dosya değil");
         }
+        let identity = single_link_identity(&file)?;
         let mut buf = Vec::new();
         let read = (&mut file).take(limit as u64 + 1).read_to_end(&mut buf);
         self.bytes = self.bytes.saturating_add(buf.len());
@@ -222,8 +292,22 @@ impl Reader {
         let after = self
             .checked(rel)?
             .ok_or_else(|| anyhow!("Dosya okuma sırasında kayboldu"))?;
-        if !same_file(&opened, &file.metadata()?) || !same_file(&opened, &after) {
+        if !same_file(&opened, &file.metadata()?)
+            || !same_file(&opened, &after)
+            || single_link_identity(&file)? != identity
+        {
             bail!("Dosya okuma sırasında değişti");
+        }
+        // Verify that the checked path still opens the *same* regular file,
+        // including on Windows where stable std Metadata lacks a file index.
+        #[cfg(windows)]
+        {
+            let reopened = open_regular(&self.root.join(rel))?;
+            if single_link_identity(&reopened)? != identity
+                || !same_file(&opened, &reopened.metadata()?)
+            {
+                bail!("Yerel dosya yolu okuma sırasında değişti");
+            }
         }
         String::from_utf8(buf).context("Yerel dosya UTF-8 değil")
     }

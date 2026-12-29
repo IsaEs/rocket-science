@@ -384,3 +384,61 @@ fn search_limit_and_diff_bounds_are_explicit() {
         .status
         .success());
 }
+
+#[cfg(any(unix, windows))]
+#[test]
+fn hardlinked_marker_meta_markdown_and_raw_never_expose_outside_content() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mirror = root(&tmp.path().join("mirror"));
+    let p = mirror.join("page");
+    page(&p, "1", FIXTURE, BASELINE);
+    let outside = tmp.path().join("private.txt");
+    fs::write(&outside, "HARDLINK_PRIVATE_OUTSIDE").unwrap();
+
+    // Even the same-volume inode cannot be adopted into the local read scope
+    // via a second name under the mirror.
+    for filename in ["page.md", "meta.json", "raw.xhtml"] {
+        page(&p, "1", FIXTURE, BASELINE);
+        fs::remove_file(p.join(filename)).unwrap();
+        fs::hard_link(&outside, p.join(filename)).unwrap();
+        let command = if filename == "raw.xhtml" {
+            "diff"
+        } else {
+            "show"
+        };
+        let out = invoke(tmp.path(), &mirror, &[command, "page"], true);
+        assert!(!out.status.success(), "{filename} hardlink was accepted");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("Hardlink"),
+            "wrong refusal: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("HARDLINK_PRIVATE_OUTSIDE"));
+        if filename == "page.md" {
+            let s = value(invoke(tmp.path(), &mirror, &["status"], true), 3);
+            assert_eq!(s["pages"][0]["dirty"], Value::Null);
+            let f = value(
+                invoke(
+                    tmp.path(),
+                    &mirror,
+                    &["find", "HARDLINK_PRIVATE_OUTSIDE"],
+                    true,
+                ),
+                3,
+            );
+            assert_eq!(f["count"], 0);
+        }
+        fs::remove_file(p.join(filename)).unwrap();
+        assert_eq!(
+            fs::read_to_string(&outside).unwrap(),
+            "HARDLINK_PRIVATE_OUTSIDE"
+        );
+    }
+    // A valid-looking marker must still be single-linked.
+    fs::write(&outside, r#"{"schema":2,"sources":[]}"#).unwrap();
+    fs::remove_file(mirror.join(".radar-mirror")).unwrap();
+    fs::hard_link(&outside, mirror.join(".radar-mirror")).unwrap();
+    assert!(!invoke(tmp.path(), &mirror, &["status"], true)
+        .status
+        .success());
+}
