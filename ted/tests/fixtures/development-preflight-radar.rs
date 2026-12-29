@@ -27,7 +27,7 @@ fn main() {
         assert_eq!(eq("--summary="), "Alpha task");
         assert_eq!(
             eq("--description="),
-            "Development task of DEMO-1; configured service: alpha."
+            "Development task of DEMO-1; configured service: alpha-app."
         );
         assert_eq!(
             eq("--fields="),
@@ -40,7 +40,7 @@ fn main() {
         };
         let version = if mode == "old_radar" { 0 } else { 1 };
         let ok = mode != "required";
-        let body = r#"{"fields":{"project":{"key":"DEMO"},"parent":{"key":"DEMO-1"},"summary":"Alpha task","description":"Development task of DEMO-1; configured service: alpha.","issuetype":{"name":"Development Task"},"customfield_1":{"id":"10"},"customfield_2":{"id":"20"},"customfield_3":false}}"#;
+        let body = r#"{"fields":{"project":{"key":"DEMO"},"parent":{"key":"DEMO-1"},"summary":"Alpha task","description":"Development task of DEMO-1; configured service: alpha-app.","issuetype":{"name":"Development Task"},"customfield_1":{"id":"10"},"customfield_2":{"id":"20"},"customfield_3":false}}"#;
         println!(
             r#"{{"dry_run":true,"method":"POST","path":"http://127.0.0.1:1/rest/api/2/issue","body":{body},"check":{{"checked":true,"ok":{ok},"metadata_complete":true,"scope":"field_presence_only","issue_type_id":"101","issue_type_name":"Development Task","subtask":true,"missing_required":[],"unknown_fields":[],"field_names":{{"customfield_2":"Content Type"}},"value_check_version":{version},"value_checks":{{"customfield_1":{{"kind":"option","status":"verified"}},"customfield_2":{{"kind":"option","status":"{option}"}},"customfield_3":{{"kind":"boolean","status":"verified"}}}}}}}}"#
         );

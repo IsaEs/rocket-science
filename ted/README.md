@@ -565,7 +565,7 @@ değerler **sentetik örneklerdir**, varsayılanı kapalıdır:
 
 ```toml
 [releases.repos]
-alpha = "BT/alpha"
+alpha-app = "BT/alpha"
 
 [jira.development]
 enabled = true
@@ -577,7 +577,7 @@ parent_types = ["Story", "Bug"]
 service_field = "customfield_12345"
 content_type_field = "customfield_12346"
 
-[jira.development.services.alpha]
+[jira.development.services.alpha-app]
 repo = "BT/alpha"
 service_value = { id = "10" }
 content_type_id = "20"
@@ -585,13 +585,13 @@ content_type_id = "20"
 additional_fields = { customfield_12347 = false }
 ```
 
-Önce TED'deki onaylı analiz ve tam repo kimlikli yerel paketi inceleyin.
+Önce TED'deki onaylı analiz ve tam Pist servis/kütüphane anahtarını taşıyan yerel paketi inceleyin. Work paketindeki `repo` alanı **Pist anahtarıdır** (örneğin `alpha-app`); `[jira.development.services.alpha-app].repo` ile `[releases.repos].alpha-app` ise açıkça eşleşen uzak `BT/alpha` kimliğidir. Slug, büyük/küçük harf veya depo adından tahmin yapılmaz. Plan ayrı `service` (Pist anahtarı) ve `repo` (uzak depo) verir.
 `ted work show KEY` veya `ted_workspace_work_get` güncel analiz revizyonunu,
 `draft_digest` ve `package_binding_digest` değerlerini sağlar. Açıkça seçilen
 servisler için:
 
 ```sh
-ted work --config ted.toml development-preflight DEMO-1 --service alpha \
+ted work --config ted.toml development-preflight DEMO-1 --service alpha-app \
   --expected-revision 2 --expected-draft-digest <digest> --expected-binding <digest>
 ```
 

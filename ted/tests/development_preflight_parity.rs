@@ -90,13 +90,13 @@ impl Fixture {
         let work_path = workdir.join("work.json");
         let draft = json!({"problem":"fixture","requirements":"fixture","acceptance_criteria":"fixture","assumptions":"","open_questions":"","decisions_risks":""});
         let record = json!({"key":"DEMO-1","package_binding_revision":3,
-            "packages":[{"id":"p1","repo":"BT/alpha","title":"Alpha task","status":"todo"},
-                {"id":"p2","repo":"BT/beta","title":"Beta task","status":"todo","subtask":"DEMO-2","branch":"feature/DEMO-2"}],
+            "packages":[{"id":"p1","repo":"alpha-app","title":"Alpha task","status":"todo"},
+                {"id":"p2","repo":"beta-app","title":"Beta task","status":"todo","subtask":"DEMO-2","branch":"feature/DEMO-2"}],
             "analysis":{"revision":2,"draft":draft,"updated_at":null,
               "approval":{"revision":2,"draft":draft,"reviewed_at":"2026-12-15T09:00:00Z","accepted_questions":true,"question_reason":""}}});
         std::fs::write(&work_path, record.to_string()).unwrap();
         let work: Work = serde_json::from_value(record).unwrap();
-        let args = json!({"key":"DEMO-1","services":["alpha","beta"],"expected_revision":2,
+        let args = json!({"key":"DEMO-1","services":["alpha-app","beta-app"],"expected_revision":2,
             "expected_draft_digest":draft_digest(work.analysis.as_ref().unwrap()),"expected_binding":work.package_binding_digest()});
         let radar = root.join(format!(
             "development-preflight-radar{}",
@@ -144,8 +144,8 @@ enabled=false
 [update]
 enabled=false
 [releases.repos]
-alpha="BT/alpha"
-beta="BT/beta"
+alpha-app="BT/alpha"
+beta-app="BT/beta"
 [jira.development]
 enabled=true
 site="http://127.0.0.1:1/rest/api/2"
@@ -154,12 +154,12 @@ issue_type="Development Task"
 issue_type_id="101"
 service_field="customfield_1"
 content_type_field="customfield_2"
-[jira.development.services.alpha]
+[jira.development.services.alpha-app]
 repo="BT/alpha"
 service_value={{id="10"}}
 content_type_id="20"
 additional_fields={{customfield_3=false}}
-[jira.development.services.beta]
+[jira.development.services.beta-app]
 repo="BT/beta"
 service_value={{id="11"}}
 content_type_id="21"
@@ -219,11 +219,15 @@ async fn exact_read_only_plan_across_cli_mcp_http_and_legacy_denied() {
     assert_eq!(plan["apply_supported"], false);
     assert_eq!(plan["write_authorized"], false);
     assert_eq!(plan["package_binding_revision"], 3);
+    assert_eq!(plan["services"][0]["service"], "alpha-app");
+    assert_eq!(plan["services"][0]["repo"], "BT/alpha");
     assert_eq!(plan["services"][0]["action"], "missing_child_preview_only");
     assert_eq!(
         plan["services"][0]["creation_preview"]["body"]["fields"]["customfield_2"],
         json!({"id":"20"})
     );
+    assert_eq!(plan["services"][1]["service"], "beta-app");
+    assert_eq!(plan["services"][1]["repo"], "BT/beta");
     assert_eq!(plan["services"][1]["action"], "reuse_existing_child");
     assert_eq!(plan["services"][1]["child"], "DEMO-2");
     assert_eq!(plan["services"][1]["local_binding_matches"], true);
@@ -298,7 +302,7 @@ fn stale_local_and_invalid_selection_deny_before_radar_and_remote_mismatch_denie
         ("expected_revision", json!(3)),
         ("expected_binding", json!("bogus")),
         ("expected_draft_digest", json!("bogus")),
-        ("services", json!(["alpha", "alpha"])),
+        ("services", json!(["alpha-app", "alpha-app"])),
         ("services", json!(["unconfigured"])),
         ("key", json!("OTHER-1")),
     ] {
@@ -373,4 +377,196 @@ fn explicit_mapping_rejects_duplicate_repo_or_service_value() {
             .validate()
             .is_err()
     );
+}
+
+// One approved work record must satisfy both independently guarded operations,
+// even when the Pist key is deliberately different from the Bitbucket slug.
+#[test]
+fn same_approved_package_preflight_and_live_proof_use_exact_pist_key() {
+    let f = Fixture::new();
+    let mut work: Work = serde_json::from_slice(&std::fs::read(&f.work_path).unwrap()).unwrap();
+    work.packages.retain(|p| p.id == "p2");
+    assert!(work.development_ready());
+    let record = serde_json::to_vec(&work).unwrap();
+    std::fs::write(&f.work_path, &record).unwrap();
+    let mut args = f.args.clone();
+    args["services"] = json!(["beta-app"]);
+    args["expected_binding"] = json!(work.package_binding_digest());
+
+    let real_git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|p| p.join(format!("git{}", std::env::consts::EXE_SUFFIX)))
+        .find(|p| p.is_file())
+        .expect("Git test dependency");
+    let git = |cwd: &Path, argv: &[&str]| {
+        let mut command = Command::new(&real_git);
+        for (key, _) in std::env::vars_os() {
+            if key
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("GIT_")
+            {
+                command.env_remove(key);
+            }
+        }
+        let output = command
+            .current_dir(cwd)
+            .args(argv)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .env(
+                "GIT_CONFIG_SYSTEM",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{argv:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let origin = f.root.join("remote.git");
+    let seed = f.root.join("seed");
+    let clone = f.root.join("repos/beta-app");
+    std::fs::create_dir_all(&seed).unwrap();
+    std::fs::create_dir_all(clone.parent().unwrap()).unwrap();
+    git(
+        &f.root,
+        &["init", "--bare", "-b", "main", origin.to_str().unwrap()],
+    );
+    git(&seed, &["init", "-b", "main"]);
+    git(&seed, &["config", "user.name", "fixture"]);
+    git(&seed, &["config", "user.email", "fixture@example.invalid"]);
+    std::fs::write(seed.join("fixture"), "fixture").unwrap();
+    git(&seed, &["add", "fixture"]);
+    git(&seed, &["commit", "-qm", "fixture"]);
+    let expected = git(&seed, &["rev-parse", "HEAD"]);
+    git(&seed, &["branch", "release/live"]);
+    git(
+        &seed,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&seed, &["push", "origin", "main", "release/live"]);
+    git(
+        &f.root,
+        &["clone", origin.to_str().unwrap(), clone.to_str().unwrap()],
+    );
+    let fictional = "https://fixture.invalid/scm/BT/beta.git";
+    git(&clone, &["remote", "set-url", "origin", fictional]);
+    let quote = |p: &Path| toml::Value::String(p.to_string_lossy().into_owned()).to_string();
+    let pist = f.root.join("pist");
+    std::fs::create_dir_all(&pist).unwrap();
+    std::fs::write(
+        pist.join("pist.toml"),
+        format!(
+            "workspace={}\nrepos='repos'\n[services.beta-app]\nport=12345\n",
+            quote(&f.root)
+        ),
+    )
+    .unwrap();
+    let live = f.root.join("live.toml");
+    std::fs::write(
+        &live,
+        "version=1\n[services]\nbeta-app='origin/release/live'\n",
+    )
+    .unwrap();
+    let full_config = format!(
+        "{}\n[agent.repos.beta-app]\npath={}\norigin_url={fictional:?}\n",
+        f.raw,
+        quote(&clone)
+    );
+    std::fs::write(&f.config, &full_config).unwrap();
+    let bin = f.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let wrapper = bin.join(format!("git{}", std::env::consts::EXE_SUFFIX));
+    assert!(
+        Command::new("rustc")
+            .args([
+                "--edition=2021",
+                "tests/fixtures/local-live-proof-git.rs",
+                "-o"
+            ])
+            .arg(&wrapper)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let path = std::env::join_paths(
+        std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let observations = f.root.join("observations");
+    let request = json!({"action":"package_live_proof","key":"DEMO-1","package":"p2","expected_revision":2,"expected_binding":work.package_binding_digest(),"live_key":"beta-app"});
+    let request_file = f.root.join("proof.json");
+    std::fs::write(&request_file, request.to_string()).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_ted"))
+        .current_dir(&f.root)
+        .args(["workspace", "--config"])
+        .arg(&f.config)
+        .arg("--request")
+        .arg(&request_file)
+        .env("PATH", path)
+        .env("PIST_HOME", pist)
+        .env("LIVE_VERSIONS_FILE", live)
+        .env("HOME", &f.root)
+        .env("USERPROFILE", &f.root)
+        .env("FIXTURE_REAL_GIT", &real_git)
+        .env("FIXTURE_LOCAL_REMOTE", &origin)
+        .env("FIXTURE_OBSERVATIONS", &observations)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let proof: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(proof["service"], "beta-app");
+    assert_eq!(proof["commit_sha"], expected);
+    assert_eq!(proof["package_binding_digest"], args["expected_binding"]);
+    assert_eq!(proof["worktree_preparation_authorized"], false);
+    assert_eq!(proof["write_authorized"], false);
+    assert_eq!(
+        std::fs::read_to_string(observations)
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    let out = f.cli(&args);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let plan: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(plan["services"][0]["service"], "beta-app");
+    assert_eq!(plan["services"][0]["repo"], "BT/beta");
+    assert_eq!(plan["services"][0]["package_id"], proof["package"]);
+    assert_eq!(
+        plan["package_binding_digest"],
+        proof["package_binding_digest"]
+    );
+    assert_eq!(plan["services"][0]["child"], proof["subtask"]);
+    assert_eq!(plan["write_authorized"], false);
+    assert_eq!(std::fs::read(&f.work_path).unwrap(), record);
+    assert!(!f.root.join("unexpected-jira-write").exists());
+    // Slug, remote identity, case aliases and unconfigured keys are never
+    // accepted as a substitute for an explicit Pist service key.
+    for bad in ["beta", "BT/beta", "Beta-app", "unknown"] {
+        let mut malformed = work.clone();
+        malformed.packages[0].repo = bad.into();
+        let mut changed = args.clone();
+        changed["expected_binding"] = json!(malformed.package_binding_digest());
+        let bytes = serde_json::to_vec(&malformed).unwrap();
+        std::fs::write(&f.work_path, &bytes).unwrap();
+        assert!(!f.cli(&changed).status.success(), "{bad}");
+        assert_eq!(std::fs::read(&f.work_path).unwrap(), bytes);
+        assert!(!f.root.join("unexpected-jira-write").exists());
+    }
 }

@@ -635,6 +635,9 @@ async fn real_radar_contract_against_local_http() {
                 }
                 Err(error) => panic!("Local mock server failed: {error}"),
             };
+            // BSD/Windows accepted sockets can inherit nonblocking mode.
+            // The timeout alone does not reset it; wait for actual request bytes.
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();

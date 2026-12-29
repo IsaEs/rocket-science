@@ -520,11 +520,13 @@ fn local_packages<'a>(
         if p.is_planning_only() {
             continue;
         }
+        // Work::Package.repo is the exact Pist service/library key, not a
+        // Bitbucket PROJECT/repo or slug. The validated explicit config map
+        // binds that key to the separately reported remote repository.
         let (name, _) = cfg
             .services
-            .iter()
-            .find(|(_, s)| s.repo == p.repo)
-            .context("Local package lacks an exact configured service repository")?;
+            .get_key_value(&p.repo)
+            .context("Local package lacks an exact configured Pist service key")?;
         ensure!(
             mapped.insert(name.clone(), p).is_none() && clean(&p.title, 240),
             "Duplicate local service package or invalid title"
