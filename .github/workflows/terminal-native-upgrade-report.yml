@@ -1,0 +1,106 @@
+# Opt-in laboratory report, not a live-update authorization or release gate.
+name: Terminal native two-version report
+on:
+  workflow_dispatch:
+    inputs:
+      reference_sha:
+        description: "Exact compatible reference commit SHA"
+        required: true
+        type: string
+  pull_request:
+    paths:
+      - ".github/workflows/terminal-native-upgrade-report.yml"
+      - "ted/src/selfupdate/native_lifecycle_report.rs"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: terminal-native-upgrade-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native-fixture:
+    runs-on: windows-latest
+    timeout-minutes: 100
+    env:
+      REFERENCE_SHA: ${{ github.event.pull_request.base.sha || inputs.reference_sha }}
+      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      N_TAG: vfixture-n
+      N1_TAG: vfixture-n1
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify exact candidate and reference identities
+        shell: pwsh
+        run: |
+          if ($env:REFERENCE_SHA -notmatch '^[0-9a-fA-F]{40}$' -or $env:CANDIDATE_SHA -notmatch '^[0-9a-fA-F]{40}$') { throw 'Exact commit SHAs required.' }
+          if ($env:REFERENCE_SHA -eq $env:CANDIDATE_SHA) { throw 'Distinct reference and candidate builds required.' }
+          if ((git rev-parse HEAD).Trim() -ne $env:CANDIDATE_SHA) { throw 'Candidate identity mismatch.' }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha || inputs.reference_sha }}
+          path: .terminal-upgrade-reference
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: ted
+          cache-on-failure: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - name: Build separately tagged reference binary
+        shell: pwsh
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/terminal-upgrade-reference-target
+          RELEASE_TAG: vfixture-n
+        run: |
+          if ((git -C .terminal-upgrade-reference rev-parse HEAD).Trim() -ne $env:REFERENCE_SHA) { throw 'Reference identity mismatch.' }
+          npm ci --prefix .terminal-upgrade-reference/ted/ui
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run build --prefix .terminal-upgrade-reference/ted/ui
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked --manifest-path .terminal-upgrade-reference/ted/Cargo.toml --bin ted
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build separately tagged candidate binary
+        shell: pwsh
+        env:
+          RELEASE_TAG: vfixture-n1
+        run: |
+          npm ci --prefix ted/ui
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run build --prefix ted/ui
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git diff --exit-code ted/ui/dist ted/desktop-assets/vendor
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked --manifest-path ted/Cargo.toml --bin ted
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Two-version synthetic PTY and local fixture replacement (report only)
+        shell: pwsh
+        env:
+          RELEASE_TAG: vfixture-n1
+        run: |
+          $env:TED_NATIVE_UPGRADE_N_EXE = (Resolve-Path (Join-Path $env:RUNNER_TEMP 'terminal-upgrade-reference-target/release/ted.exe')).Path
+          $env:TED_NATIVE_UPGRADE_N1_EXE = (Resolve-Path ted/target/release/ted.exe).Path
+          $env:TED_NATIVE_UPGRADE_N_SHA256 = (Get-FileHash -LiteralPath $env:TED_NATIVE_UPGRADE_N_EXE -Algorithm SHA256).Hash.ToLowerInvariant()
+          $env:TED_NATIVE_UPGRADE_N1_SHA256 = (Get-FileHash -LiteralPath $env:TED_NATIVE_UPGRADE_N1_EXE -Algorithm SHA256).Hash.ToLowerInvariant()
+          $env:TED_NATIVE_UPGRADE_N_COMMIT = $env:REFERENCE_SHA
+          $env:TED_NATIVE_UPGRADE_N1_COMMIT = $env:CANDIDATE_SHA
+          $env:TED_NATIVE_UPGRADE_N_TAG = $env:N_TAG
+          $env:TED_NATIVE_UPGRADE_N1_TAG = $env:N1_TAG
+          $resultDir = New-Item -ItemType Directory -Path native-terminal-upgrade-results
+          $env:TED_NATIVE_UPGRADE_OUT = Join-Path $resultDir.FullName 'terminal-upgrade-report.json'
+          $env:TED_TOOLS_LOG_DIR = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ('terminal-fixture-logs-' + [guid]::NewGuid().ToString()))).FullName
+          cargo test --release --locked --manifest-path ted/Cargo.toml --lib selfupdate::native_lifecycle_report::native_terminal_two_version_report_only -- --ignored --exact --test-threads=1 --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: terminal-native-two-version-report
+          path: native-terminal-upgrade-results/
+          if-no-files-found: error

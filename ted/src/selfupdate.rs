@@ -1200,3 +1200,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod native_lifecycle_report;
