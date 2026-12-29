@@ -2127,7 +2127,7 @@ async fn execute_cli(
             if settings_path.is_some() {
                 anyhow::bail!("Ayna ajan okuması doğrudan CLI süreci gerektirir");
             }
-            let settings = Settings::load_from(&cwd)?;
+            let settings = mirror_agent::load_settings(Some(&cwd))?;
             let scope = mirror_agent::Scope::from_settings(
                 &settings,
                 cli.profile.as_deref(),
@@ -2149,7 +2149,7 @@ async fn execute_cli(
             if settings_path.is_some() {
                 anyhow::bail!("Ayna ajan okuması doğrudan CLI süreci gerektirir");
             }
-            let settings = Settings::load_from(&cwd)?;
+            let settings = mirror_agent::load_settings(Some(&cwd))?;
             let scope = mirror_agent::Scope::from_settings(
                 &settings,
                 cli.profile.as_deref(),

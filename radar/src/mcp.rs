@@ -115,7 +115,7 @@ pub async fn run_mcp_server(
         // The user's separate absolute-root launch confirmation and enabled
         // profile are both required. Pin once, never reload a broader root
         // from a tool call or changed settings.json.
-        let settings = Settings::load()?;
+        let settings = crate::mirror_agent::load_settings(None)?;
         ctx.local_mirror = Some(crate::mirror_agent::Scope::from_settings(
             &settings,
             ctx.profile_override.as_deref(),

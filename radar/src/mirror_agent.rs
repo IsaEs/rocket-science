@@ -14,6 +14,17 @@ pub const MAX_HITS: usize = 50;
 pub const MAX_LINES: usize = 100;
 pub const MAX_TERM_BYTES: usize = 256;
 
+/// Parsing failures may quote invalid config values, including token-like
+/// strings. Keep this new local capability's diagnostics value-free without
+/// changing the existing remote settings loader's behavior.
+pub fn load_settings(cwd: Option<&Path>) -> Result<Settings> {
+    let loaded = match cwd {
+        Some(cwd) => Settings::load_from(cwd),
+        None => Settings::load(),
+    };
+    loaded.map_err(|_| anyhow!("Yerel ajan ayarları okunamadı veya geçersiz"))
+}
+
 #[derive(Debug)]
 pub struct Scope {
     root: mirror::AgentRoot,
@@ -31,7 +42,8 @@ impl Scope {
     ) -> Result<Self> {
         let profile = profile.unwrap_or(&settings.active_profile).to_owned();
         let cfg = settings
-            .profile(Some(&profile))?
+            .profile(Some(&profile))
+            .map_err(|_| anyhow!("Yerel ajan ayna profili bulunamadı"))?
             .confluence_local
             .as_ref()
             .filter(|cfg| cfg.enabled)
@@ -57,7 +69,9 @@ impl Scope {
             bail!("Onaylanan kök profilin tanımlı mutlak ayna köküyle birebir eşleşmiyor");
         }
         Ok(Self {
-            root: mirror::pin_local_agent_root(&root)?,
+            root: mirror::pin_local_agent_root(&root).map_err(|_| {
+                anyhow!("Yerel ajan ayna kökü güvenli ve geçerli olarak doğrulanamadı")
+            })?,
             profile,
         })
     }
@@ -88,11 +102,13 @@ impl Scope {
     pub fn call(&self, name: &str, arguments: &Value) -> Result<Value> {
         match name {
             SEARCH => {
-                let args: SearchArguments = serde_json::from_value(arguments.clone())?;
+                let args: SearchArguments = serde_json::from_value(arguments.clone())
+                    .map_err(|_| anyhow!("Geçersiz yerel ayna arama argümanları (term, limit)"))?;
                 self.search(&args.term, args.limit)
             }
             PAGE => {
-                let args: PageArguments = serde_json::from_value(arguments.clone())?;
+                let args: PageArguments = serde_json::from_value(arguments.clone())
+                    .map_err(|_| anyhow!("Geçersiz yerel ayna sayfa argümanları (page_id, start_line, line_count)"))?;
                 self.page(&args.page_id, args.start_line, args.line_count)
             }
             _ => bail!("Bilinmeyen yerel ayna ajan aracı"),

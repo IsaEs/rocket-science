@@ -463,3 +463,73 @@ fn pinned_directory_identity_rejects_same_path_replacement_and_alias() {
     // Restore the original approved directory before cleanup.
     fs::rename(old, &f.root).unwrap();
 }
+
+#[test]
+fn malformed_arguments_and_new_local_startup_errors_never_echo_supplied_values() {
+    const SECRET: &str = "SYNTHETIC_SENSITIVE_INPUT_DO_NOT_ECHO";
+    let f = Fixture::new();
+    let mut client = f.mcp(Some(&f.root));
+    assert!(listed(&client.list(), "confluence_local_page"));
+    // Remove the marker after startup. A valid request must fail upon root
+    // validation, but malformed arguments must stop even before that read.
+    fs::remove_file(f.root.join(".radar-mirror")).unwrap();
+    let valid = client.call("confluence_local_page", json!({"page_id":"1"}));
+    assert_eq!(valid["isError"], true);
+    assert!(!valid["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("argümanları"));
+    for (name, args, diagnostic) in [
+        (
+            "confluence_local_search",
+            json!({"term":"fixture","limit":SECRET}),
+            "Hata: Geçersiz yerel ayna arama argümanları (term, limit)",
+        ),
+        (
+            "confluence_local_search",
+            json!({"term":"fixture", (SECRET):SECRET}),
+            "Hata: Geçersiz yerel ayna arama argümanları (term, limit)",
+        ),
+        (
+            "confluence_local_page",
+            json!({"page_id":"1","line_count":SECRET}),
+            "Hata: Geçersiz yerel ayna sayfa argümanları (page_id, start_line, line_count)",
+        ),
+        (
+            "confluence_local_page",
+            json!({"page_id":"1", (SECRET):SECRET}),
+            "Hata: Geçersiz yerel ayna sayfa argümanları (page_id, start_line, line_count)",
+        ),
+    ] {
+        let result = client.call(name, args);
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["content"][0]["text"], diagnostic);
+        assert!(!result.to_string().contains(SECRET));
+    }
+    drop(client);
+
+    // serde_json's wrong-type diagnostics can quote input strings; entry
+    // points for new local authority must not relay raw settings failures.
+    fs::write(
+        f.cwd.join("settings.json"),
+        json!({
+            "active_profile":"fixture","profiles":{},
+            "network":{"accept_invalid_certs":false,"timeout_seconds":SECRET,"bypass_proxy":true}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    for out in [
+        f.invalid_launch(&f.root),
+        f.cli(&["local-page", "1"], &f.root),
+    ] {
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Yerel ajan ayarları okunamadı veya geçersiz"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains(SECRET));
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(SECRET));
+    }
+}
