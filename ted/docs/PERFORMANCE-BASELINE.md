@@ -224,8 +224,15 @@ cargo test --release --manifest-path ted/Cargo.toml --test project_search_perf -
 Hedefler (kapı değil, ölçümle revize edilir): 20.000 dosyada p95 <= 800 ms,
 ek RAM <= 100 MiB. Hedef yalnız **tamamlanmış** taramalar (`complete` bölümü)
 için geçerlidir; sonuç limitine ulaşıp erken duran (`limit_reached`) ve süre/bayt
-sınırında kesilen (`cut_short`) çalıştırmalar ayrı raporlanır, çünkü kısmi bir
-cevabın hızlı olması hızlı arama sayılmaz. "miss" senaryosu en kötü durumdur.
+sınırında kesilen ya da ilgili dosyası atlanan (`cut_short`) çalıştırmalar ayrı
+raporlanır, çünkü kısmi bir cevabın hızlı olması hızlı arama sayılmaz. V2 raporu
+her örnekte açık `complete:true` bayrağını, sentetik match kimliğini/sayısını ve
+tam tarama kapsamını doğrular; `timed_out` / `other_incomplete` alt kategorileri
+ve ham örnek kanıtları verir. `cut_short` bu iki alt kategorinin toplamıdır.
+Fixture sonuç doğrulaması zaman ölçümüne dahil değildir; test process RSS
+report/oracle tahsisini de içerebilir. V1/V2 bellek rakamlarını doğrudan
+kıyaslamayın. "miss" senaryosu tam tarama için önemli bir ölçümdür.
+[29 Aralık ölçüm kanıtı ve regresyon planı](PERFORMANCE-EVIDENCE-POLICY.md).
 Ayrıntı ve sınırlar: `docs/SEARCH-TEXT.md`.
 
 İlk Linux ölçümü (bulut, sıcak cache, dev makine değil): 20.000 dosya / 54 MiB

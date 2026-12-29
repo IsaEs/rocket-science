@@ -21,11 +21,19 @@ release EXE bytes is assumed.
 
 | Evidence | GitHub run / PR head | Scope |
 |---|---|---|
-| [#137 baseline](https://github.com/IsaEs/rocket-science/actions/runs/52181667726) | `5e9442e`, succeeded | Windows CLI, MCP, Chromium + search |
+| [#137 baseline](https://github.com/IsaEs/rocket-science/actions/runs/52181667726) | `5e9442e`, succeeded | Windows CLI, MCP, Chromium + search; source tree equals .28.1 |
+| [#145 baseline](https://github.com/IsaEs/rocket-science/actions/runs/52202565115) | `ce37992`, succeeded | Same fixtures; source tree equals .28.2 |
 | [#161 candidate baseline](https://github.com/IsaEs/rocket-science/actions/runs/52241126535) | `b392c50`, succeeded | Same fixtures; old candidate, not published |
 | [#163 candidate baseline](https://github.com/IsaEs/rocket-science/actions/runs/52276245550) | `73e7a89`, succeeded | Same fixtures; candidate, not .28.3 |
 | [#166 baseline](https://github.com/IsaEs/rocket-science/actions/runs/52277668052) | `0867ade`, cancelled | No performance artifact; no pass claim for exact .28.3 |
 | [#119 baseline](https://github.com/IsaEs/rocket-science/actions/runs/52295410807) | `21594f5`, succeeded | Most recent available; later than .28.3, not released in it |
+
+Checkout logs plus Git tree objects confirm #137 built PR merge commit
+`567fefe9` (tree `4308fd6149e0959fa2bdaad453df20462e0ce0a3`), equal to
+published .28.1 source `b15b37a8`. #145 built PR merge commit `a87ed712`
+(tree `4595a2a7872c65ed466af0d7779a74b0eeadee93`), equal to published
+.28.2 source `04b4ac8b`. These are source-identical synthetic benchmark runs,
+not bitwise verification against release assets.
 
 ### Synthetic Windows hosted P95 (milliseconds; not a before/after comparison)
 
@@ -34,19 +42,19 @@ cases assert zero measured upstream requests after a separate fresh prime.
 The runs are on different hosted machines, so the ranges are useful to
 prioritize investigation but are **not a speedup or regression attribution**.
 
-| Scenario | #137 | #161 | #163 | #119 |
-|---|---:|---:|---:|---:|
-| Radar CLI process fresh | 203.3 | 149.9 | 147.5 | 241.1 |
-| Radar CLI process cache hit | 488.9 | 159.1 | 140.7 | 285.7 |
-| Radar CLI IPC fresh | 255.4 | 5299.2 | 349.9 | 157.3 |
-| Radar CLI IPC cache hit | 337.8 | 2513.4 | 121.8 | 156.6 |
-| Radar MCP persistent fresh | 196.3 | 65.0 | 53.8 | 78.4 |
-| TED headless daemon ready | 43.1 | 43.9 | 44.7 | 44.4 |
-| TED 50 issues CLI fresh | 369.9 | 138.9 | 157.0 | 213.3 |
-| TED 50 issues persistent MCP fresh | 260.3 | 138.4 | 128.5 | 165.9 |
-| Chromium 2,000 issue list, first render | 117.9 | 104.0 | 139.8 | 130.1 |
-| Chromium 2,000 issue list, warm | 100.7 | 83.9 | 121.7 | 104.7 |
-| Chromium 2,000 issue filter, frame observation | 22.1 | 18.5 | 22.6 | 25.5 |
+| Scenario | .28.1 tree | .28.2 tree | #161 | #163 | #119 |
+|---|---:|---:|---:|---:|---:|
+| Radar CLI process fresh | 203.3 | 350.6 | 149.9 | 147.5 | 241.1 |
+| Radar CLI process cache hit | 488.9 | 176.6 | 159.1 | 140.7 | 285.7 |
+| Radar CLI IPC fresh | 255.4 | 114.3 | 5299.2 | 349.9 | 157.3 |
+| Radar CLI IPC cache hit | 337.8 | 175.0 | 2513.4 | 121.8 | 156.6 |
+| Radar MCP persistent fresh | 196.3 | 80.4 | 65.0 | 53.8 | 78.4 |
+| TED headless daemon ready | 43.1 | 43.7 | 43.9 | 44.7 | 44.4 |
+| TED 50 issues CLI fresh | 369.9 | 126.4 | 138.9 | 157.0 | 213.3 |
+| TED 50 issues persistent MCP fresh | 260.3 | 268.0 | 138.4 | 128.5 | 165.9 |
+| Chromium 2,000 issue list, first render | 117.9 | 133.0 | 104.0 | 139.8 | 130.1 |
+| Chromium 2,000 issue list, warm | 100.7 | 106.6 | 83.9 | 121.7 | 104.7 |
+| Chromium 2,000 issue filter, frame observation | 22.1 | 24.2 | 18.5 | 22.6 | 25.5 |
 
 The #161 IPC P95 5.30 s had P50 only 126.25 ms and maximum 5.67 s. Its cache
 hit P95 was 2.51 s, P50 126.36 ms. This is a tail-latency investigation, not
@@ -58,15 +66,17 @@ readiness time does not mean native WebView2 is ready.
 
 ### A real gap: complete 20,000-file worktree search on Windows
 
-All four corresponding search artifact pairs (`search-text.json` /
+All five corresponding search artifact pairs (`search-text.json` /
 `search-symbols.json`) report **zero complete misses out of 20 measured misses
-each**. The 20/20 cutoff reason is time. A zero-match incomplete response
+each**. All samples were in the cut-short bucket, with time as the final
+sample's explicit reason (v1 did not retain every reason). A zero-match incomplete response
 is not proof that the query is absent. A common result-limited query is not a
 complete scan either.
 
 | Evidence | Text miss partial P95 / last scanned | Symbol miss partial P95 / last scanned | Git path pilot complete warm miss P95 |
 |---|---:|---:|---:|
-| #137 | 1,661.9 ms / 12,960 files | 1,686.8 ms / 12,727 files | 384.8 ms |
+| .28.1 tree (#137) | 1,661.9 ms / 12,960 files | 1,686.8 ms / 12,727 files | 384.8 ms |
+| .28.2 tree (#145) | 1,696.1 ms / 12,413 files | 1,698.8 ms / 12,323 files | 384.4 ms |
 | #161 | 1,659.2 ms / 17,215 files | 1,674.0 ms / 17,518 files | 273.4 ms |
 | #163 | 1,734.3 ms / 12,568 files | 1,733.2 ms / 11,962 files | 451.5 ms |
 | #119 | 1,688.3 ms / 12,697 files | 1,694.3 ms / 12,393 files | 388.8 ms |
@@ -77,14 +87,16 @@ literal matching paths, not snippets/line numbers, untracked worktree content,
 redaction, AST declaration identities or revalidation. It uses zero extra
 index bytes; process-tree peak RSS is unavailable. Do not replace TED's search
 by that pilot or advertise its time as an equivalent completed search. The
-latest 2,000-file text/symbol misses are complete in all 20 samples, P95
-426.9/468.5 ms, respectively.
+latest 2,000-file text/symbol misses have all 20 samples in the v1 complete
+bucket, P95 426.9/468.5 ms, respectively; the last explicit complete flags are
+true, but v1 did not verify each sample's flag.
 
 Source inspection at `99624af` identifies plausible stages, not profiling
 evidence: shared inventory runs Git commands; each file reopens verified
 capability directories and performs regular/no-follow/hardlink/identity
-checks before and after read; symbols additionally parse AST and rank
-declarations. Default search budget is 2 s, scanning stops at 3/4 (1.5 s)
+checks before and after read; symbols additionally fold/filter text, then
+parse AST and rank declarations only for candidate files. The miss fixture does
+not enter AST parsing if its needle is absent. Default search budget is 2 s, scanning stops at 3/4 (1.5 s)
 to retain revalidation time; initial candidate validation precedes this
 budget. A 20k file miss typically stops with only 21–30 MiB read, before the
 48 MiB scan cap. Low measured RAM by itself is therefore not success.
@@ -99,15 +111,23 @@ or other safe bounded concurrency if it improves disk/CPU use without reducing
 coverage. Do not silently change the 2 s bound, bypass live-worktree identity,
 or switch to stale committed/indexed content to achieve a lower latency.
 
-**Benchmark integrity improvement before any gate:** current
-`project_search_perf.rs` groups by `partial_reasons`, but production
+**Benchmark integrity correction (report-only):** the v1
+`project_search_perf.rs` report groups by `partial_reasons`, but production
 `search.rs` sets `complete=false` for skipped relevant files even when that
-array is empty. The report also captures scan counts and complete flag from
-only the final invocation. A corrected benchmark must classify each sample
-from explicit `complete:true` / result limit / partial / error and check
-expected exact output (match identities/count and scanned file coverage for
-complete scans), never infer completeness from empty reasons. Add deterministic
-negative samples for skipped relevant files, stale hit/branch and budget cut.
+array is empty. V1 also captures scan counts and complete flag from only the
+final invocation. The accompanying v2 harness checks every explicit complete
+flag, expected text/declaration identity, exact hit count and scan coverage.
+Incomplete samples are kept separate (pure limit, timed out, other incomplete);
+per-sample evidence is recorded as well as the existing aggregate cut-short
+bucket. Malformed or contradictory results are functional failures, not timing
+regressions. Regression fixtures include actual undecodable tracked source,
+false positive/duplicate hit, wrong complete coverage, stale and timeout
+classifications. No production behavior or timing limits change. The v1 20k misses shown above have all 20 samples in the cut-short bucket
+and last explicit flag false / reason time in each scenario. The aggregate
+v1 artifact does not establish every cut-short sample's individual reason;
+the classification flaw does not turn them into successful searches.
+For future A/B memory measurements use the same v2 harness for both labels:
+the test process RSS includes oracle/report allocations, not product-only RAM.
 
 Report-only next acceptance milestone: 20/20 completed zero-match 20k text and
 symbol misses with all 20k expected files scanned, no stale/unverified hits
